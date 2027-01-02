@@ -31243,3 +31243,7 @@ src/kernelbase_win10_sec.cpp           ^test_h87_p3_perf6_1440\b
 src/cryptui.cpp                        ^test_h87_p3_perf6_1440\b
 src/credui.cpp                         ^test_h87_p3_perf6_1440\b
 tests/test_h87_p3_perf6_1440.c         ^test_h87_p3_perf6_1440\b
+src/mf_ext_asf.cpp                     ^test_h87_p3_com18_1440\b
+src/mfengine.cpp                       ^test_h87_p3_com18_1440\b
+src/mfplay.cpp                         ^test_h87_p3_com18_1440\b
+tests/test_h87_p3_com18_1440.c         ^test_h87_p3_com18_1440\b

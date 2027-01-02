@@ -21,6 +21,7 @@
 #include "util/call_refs.h"
 #include "util/istream_read.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -112,10 +113,15 @@ struct AsfGuard {
     AsfGuard &operator=(const AsfGuard &) = delete;
 };
 
-/* Non-COMDAT 0-spill, 0-canary out-pointer probe (single atomic store, no partial clobbers) */
-static WINAPI TT_NOSP __attribute__((noinline)) bool probe_out_ptr(void **ppv)
+static inline __attribute__((always_inline)) bool asf_poke_u16(void *dst, uint16_t v)
 {
-    return ppv && tt_poke<false>(ppv, (void *)nullptr);
+    uintptr_t a = (uintptr_t)dst;
+    return a != 0u && a + sizeof(uint16_t) - 1u >= a && tt_probe_poke_u16(dst, v);
+}
+static inline __attribute__((always_inline)) bool asf_poke_u64(void *dst, uint64_t v)
+{
+    uintptr_t a = (uintptr_t)dst;
+    return a != 0u && a + sizeof(uint64_t) - 1u >= a && tt_probe_poke_u64(dst, v);
 }
 static WINAPI __attribute__((noinline, cold)) bool asf_mem_writable_ms(void *p, size_t n)
 {
@@ -437,11 +443,12 @@ public:
         }
         return false;
     }
+    static WINAPI [[gnu::noinline, gnu::cold]] void destroy_ms(StreamConfig *self) { destroy(self); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
         return (ULONG)r;
     }
     void grab_ref() { AddRef(); }
@@ -472,7 +479,7 @@ public:
     }
     HRESULT WINAPI GetMediaType(IMFMediaType_ **type) override
     {
-        if (!probe_out_ptr((void **)type)) return E_POINTER;
+        if (!tt::com_clear(type)) return E_POINTER;
         ObjRef<IMFMediaType_> *t = nullptr;
         {
             tt::CallLock l(&lock_);
@@ -491,7 +498,7 @@ public:
             t_u.end();
             t->drop();
         }
-        if (!tt_poke(type, p)) return E_POINTER;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(type), p)) return E_POINTER;
         refs.give(p);
         return S_OK;
     }
@@ -513,27 +520,32 @@ public:
         if (!n) return E_POINTER;
         WORD cnt;
         { tt::CallLock l(&lock_); cnt = (WORD)exts_.size(); }
-        *n = cnt;
-        return S_OK;
+        return asf_poke_u16(n, cnt) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetPayloadExtension(WORD i, GUID *id, WORD *data_size, BYTE *info, DWORD *info_size) override
     {
+        if ((id && !tt_mem_writable(id, sizeof(*id))) ||
+            (data_size && !tt_mem_writable(data_size, sizeof(*data_size))))
+            return E_POINTER;
+        DWORD cap = 0;
+        if (info_size && (!tt_mem_writable(info_size, sizeof(*info_size)) || !tt_peek_copy(&cap, info_size, sizeof cap)))
+            return E_INVALIDARG;
         PayloadExt e;
         {
             tt::CallLock l(&lock_);
             if (i >= exts_.size()) return MF_E_INVALIDINDEX;
             if (!copy_payload_ext(exts_[i], &e)) return E_OUTOFMEMORY;
         }
-        if (id && !tt_poke_copy(id, &e.id, sizeof e.id)) return E_POINTER;
-        if (data_size && !tt_poke_copy(data_size, &e.data_size, sizeof e.data_size)) return E_POINTER;
-        if (!info_size) return S_OK;
-        DWORD cap = 0;
-        if (!tt_mem_writable(info_size, sizeof *info_size) || !tt_peek_copy(&cap, info_size, sizeof cap)) return E_INVALIDARG;
         DWORD need = (DWORD)e.info.size();
-        if (!info) return tt_poke_copy(info_size, &need, sizeof need) ? S_OK : E_INVALIDARG;
-        if (cap < need) return tt_poke_copy(info_size, &need, sizeof need) ? MF_E_BUFFERTOOSMALL : E_INVALIDARG;
-        if (need && (!tt_mem_writable(info, need) || !tt_poke_copy(info, e.info.data(), need))) return E_INVALIDARG;
-        return tt_poke_copy(info_size, &need, sizeof need) ? S_OK : E_INVALIDARG;
+        if (info_size && info && cap >= need && need && !tt_mem_writable(info, need))
+            return E_INVALIDARG;
+        if (id && !tt_poke_copy(id, &e.id, sizeof e.id)) return E_POINTER;
+        if (data_size && !asf_poke_u16(data_size, e.data_size)) return E_POINTER;
+        if (!info_size) return S_OK;
+        if (!info) return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(info_size), need) ? S_OK : E_INVALIDARG;
+        if (cap < need) return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(info_size), need) ? MF_E_BUFFERTOOSMALL : E_INVALIDARG;
+        if (need && !tt_poke_copy(info, e.info.data(), need)) return E_INVALIDARG;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(info_size), need) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI AddPayloadExtension(GUID id, WORD data_size, BYTE *info, DWORD info_size) override
     {
@@ -553,12 +565,9 @@ public:
     HRESULT WINAPI RemoveAllPayloadExtensions() override { tt::CallLock l(&lock_); exts_.clear(); return S_OK; }
     HRESULT WINAPI TT_NOSP Clone(IMFASFStreamConfig_ **out) override
     {
-        if (!probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         StreamConfig *c = clone();
-        if (!c) return E_OUTOFMEMORY;
-        IMFASFStreamConfig_ *res = c;
-        if (!tt_poke_copy(out, &res, sizeof(res))) { c->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, static_cast<IMFASFStreamConfig_ *>(c), c);
     }
     WINAPI __attribute__((noinline)) StreamConfig *clone()
     {
@@ -733,19 +742,26 @@ public:
         { AsfGuard l(lock_); g = type_; }
         return tt_poke_copy(t, &g, sizeof g) ? S_OK : E_POINTER;
     }
-    HRESULT WINAPI TT_NOSP SetType(const GUID &t) override { GUID g = t; AsfGuard l(lock_); type_ = g; return S_OK; }
+    HRESULT WINAPI TT_NOSP SetType(const GUID &t) override
+    {
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(t), &g)) return E_POINTER;
+        AsfGuard l(lock_);
+        type_ = g;
+        return S_OK;
+    }
     HRESULT WINAPI TT_NOSP GetRecordCount(DWORD *n) override
     {
         if (!n) return E_POINTER;
         DWORD cnt;
         { AsfGuard l(lock_); cnt = (DWORD)records_.size(); }
-        return tt_poke(n, cnt) ? S_OK : E_POINTER;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), cnt) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetStreamsForRecord(DWORD rec, WORD *nums, DWORD *n) override
     {
         if (!n) return E_POINTER;
         DWORD cap = 0;
-        if (!tt_peek_copy(&cap, n, sizeof cap)) return E_POINTER;
+        if (!tt_mem_writable(n, sizeof(*n)) || !tt_peek_copy(&cap, n, sizeof cap)) return E_POINTER;
         std::vector<WORD> r;
         {
             AsfGuard l(lock_);
@@ -755,11 +771,11 @@ public:
         }
         DWORD need = (DWORD)r.size();
         if (!nums || cap < need) {
-            if (!tt_poke(n, need)) return E_POINTER;
+            if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), need)) return E_POINTER;
             return nums ? MF_E_BUFFERTOOSMALL : S_OK;
         }
         if (need && !tt_poke_copy(nums, r.data(), need * sizeof(WORD))) return E_INVALIDARG;
-        if (!tt_poke(n, need)) return E_POINTER;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), need)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI AddStreamForRecord(DWORD rec, WORD num) override
@@ -797,7 +813,7 @@ public:
             records_.emplace_back();
             idx = (DWORD)records_.size() - 1;
         }
-        if (!tt_poke(rec, idx)) return E_POINTER;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(rec), idx)) return E_POINTER;
         return S_OK;
     }
     WINAPI __attribute__((noinline)) MutualExclusion *clone_me()
@@ -824,15 +840,9 @@ public:
     }
     HRESULT WINAPI TT_NOSP Clone(IMFASFMutualExclusion_ **out) override
     {
-        if (!probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         MutualExclusion *c = clone_me();
-        if (!c) return E_OUTOFMEMORY;
-        IMFASFMutualExclusion_ *out_p = c;
-        if (!tt_probe_poke_copy(out, &out_p, sizeof out_p)) {
-            c->Release();
-            return E_POINTER;
-        }
-        return S_OK;
+        return tt::com_publish_owned(out, static_cast<IMFASFMutualExclusion_ *>(c), c);
     }
 };
 
@@ -847,11 +857,12 @@ public:
         if (!n) return E_POINTER;
         DWORD cnt;
         { AsfGuard l(lock_); cnt = (DWORD)streams_.size(); }
-        return tt_poke(n, cnt) ? S_OK : E_POINTER;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), cnt) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI TT_NOSP GetStream(DWORD i, WORD *num, WORD *flags) override
     {
-        if (!num) return E_POINTER;
+        if (!asf_mem_writable_ms(num, sizeof(*num)) || (flags && !asf_mem_writable_ms(flags, sizeof(*flags))))
+            return E_POINTER;
         WORD sn = 0, fl = 0;
         {
             AsfGuard l(lock_);
@@ -859,8 +870,8 @@ public:
             sn = streams_[i].first;
             fl = streams_[i].second;
         }
-        if (!tt_poke_copy(num, &sn, sizeof sn)) return E_POINTER;
-        if (flags && !tt_poke_copy(flags, &fl, sizeof fl)) return E_POINTER;
+        if (!asf_poke_u16(num, sn)) return E_POINTER;
+        if (flags && !asf_poke_u16(flags, fl)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI AddStream(WORD num, WORD flags) override
@@ -894,15 +905,9 @@ public:
     }
     HRESULT WINAPI TT_NOSP Clone(IMFASFStreamPrioritization_ **out) override
     {
-        if (!probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         StreamPrioritization *c = clone_me();
-        if (!c) return E_OUTOFMEMORY;
-        IMFASFStreamPrioritization_ *out_p = c;
-        if (!tt_probe_poke_copy(out, &out_p, sizeof out_p)) {
-            c->Release();
-            return E_POINTER;
-        }
-        return S_OK;
+        return tt::com_publish_owned(out, static_cast<IMFASFStreamPrioritization_ *>(c), c);
     }
 };
 
@@ -998,14 +1003,13 @@ public:
         if (!n) return E_POINTER;
         DWORD cnt;
         { tt::CallLock l(&lock_); cnt = (DWORD)streams_.size(); }
-        *n = cnt;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), cnt) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetStream(DWORD i, WORD *num, IMFASFStreamConfig_ **out) override
     {
-        if (!out && !num) return E_POINTER;
-        if (num && !tt_probe_write_obj(num)) return E_POINTER;
-        if (out && !probe_out_ptr((void **)out)) return E_POINTER;
+        if (!num && !out) return E_POINTER;
+        if (num && !asf_mem_writable_ms(num, sizeof(*num))) return E_POINTER;
+        if (out && !tt::com_clear(out)) return E_POINTER;
         WORD sn = 0;
         StreamConfig *sc = nullptr;
         {
@@ -1014,21 +1018,20 @@ public:
             if (num) sn = streams_[i]->GetStreamNumber();
             if (out) { sc = streams_[i]; sc->grab_ref(); }
         }
-        if (num) *num = sn;
-        if (out) *out = sc;
+        if (num && !asf_poke_u16(num, sn)) { if (sc) sc->Release(); return E_POINTER; }
+        if (out) return tt::com_publish_owned(out, static_cast<IMFASFStreamConfig_ *>(sc), sc);
         return S_OK;
     }
     HRESULT WINAPI GetStreamByNumber(WORD num, IMFASFStreamConfig_ **out) override
     {
-        if (!probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         StreamConfig *sc = nullptr;
         {
             tt::CallLock l(&lock_);
             for (StreamConfig *s : streams_) if (s->GetStreamNumber() == num) { sc = s; sc->grab_ref(); break; }
         }
         if (!sc) return MF_E_INVALIDSTREAMNUMBER;
-        *out = sc;
-        return S_OK;
+        return tt::com_publish_owned(out, static_cast<IMFASFStreamConfig_ *>(sc), sc);
     }
     HRESULT WINAPI SetStream(IMFASFStreamConfig_ *cfg) override
     {
@@ -1070,7 +1073,7 @@ public:
     }
     HRESULT WINAPI CreateStream(IMFMediaType_ *type, IMFASFStreamConfig_ **out) override
     {
-        if (!type || !probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out) || !type) return E_POINTER;
         StreamConfig *c = new (std::nothrow) StreamConfig;
         if (!c) return E_OUTOFMEMORY;
         tt::UnwindUndo c_undo(static_cast<tt::IUnknown *>(c), unwind_release_own);
@@ -1078,23 +1081,18 @@ public:
         c_undo.end();
         if (hr < 0) { c->Release(); return hr; }
         if (!c->publish()) { c->Release(); return E_OUTOFMEMORY; }
-        IMFASFStreamConfig_ *out_p = c;
-        if (!tt_probe_poke_copy(out, &out_p, sizeof out_p)) {
-            c->Release();
-            return E_POINTER;
-        }
-        return S_OK;
+        return tt::com_publish_owned(out, static_cast<IMFASFStreamConfig_ *>(c), c);
     }
     HRESULT WINAPI GetMutualExclusionCount(DWORD *n) override
     {
         if (!n) return E_POINTER;
         DWORD cnt;
         { tt::CallLock l(&lock_); cnt = (DWORD)mutexes_.size(); }
-        return tt_poke(n, cnt) ? S_OK : E_POINTER;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), cnt) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetMutualExclusion(DWORD i, IMFASFMutualExclusion_ **out) override
     {
-        if (!probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         MutualExclusion *me = nullptr;
         {
             tt::CallLock l(&lock_);
@@ -1102,9 +1100,7 @@ public:
             me = mutexes_[i];
             me->grab_ref();
         }
-        IMFASFMutualExclusion_ *out_p = me;
-        if (!tt_probe_poke_copy(out, &out_p, sizeof out_p)) { me->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, static_cast<IMFASFMutualExclusion_ *>(me), me);
     }
     HRESULT WINAPI AddMutualExclusion(IMFASFMutualExclusion_ *m) override
     {
@@ -1134,16 +1130,12 @@ public:
     }
     HRESULT WINAPI CreateMutualExclusion(IMFASFMutualExclusion_ **out) override
     {
-        if (!probe_out_ptr((void **)out)) return E_POINTER;
-        MutualExclusion *m = new (std::nothrow) MutualExclusion;
-        if (!m) return E_OUTOFMEMORY;
-        IMFASFMutualExclusion_ *out_p = m;
-        if (!tt_probe_poke_copy(out, &out_p, sizeof out_p)) { m->Release(); return E_POINTER; }
-        return S_OK;
+        if (!tt::com_clear(out)) return E_POINTER;
+        return tt::com_publish_owned(out, new (std::nothrow) MutualExclusion);
     }
     HRESULT WINAPI GetStreamPrioritization(IMFASFStreamPrioritization_ **out) override
     {
-        if (!probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         StreamPrioritization *p = nullptr;
         {
             tt::CallLock l(&lock_);
@@ -1151,9 +1143,7 @@ public:
             if (p) p->grab_ref();
         }
         if (!p) return MF_E_NOT_FOUND;
-        IMFASFStreamPrioritization_ *out_p = p;
-        if (!tt_probe_poke_copy(out, &out_p, sizeof out_p)) { p->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, static_cast<IMFASFStreamPrioritization_ *>(p), p);
     }
     HRESULT WINAPI AddStreamPrioritization(IMFASFStreamPrioritization_ *p) override
     {
@@ -1174,21 +1164,14 @@ public:
     }
     HRESULT WINAPI CreateStreamPrioritization(IMFASFStreamPrioritization_ **out) override
     {
-        if (!probe_out_ptr((void **)out)) return E_POINTER;
-        StreamPrioritization *sp = new (std::nothrow) StreamPrioritization;
-        if (!sp) return E_OUTOFMEMORY;
-        IMFASFStreamPrioritization_ *out_p = sp;
-        if (!tt_probe_poke_copy(out, &out_p, sizeof out_p)) { sp->Release(); return E_POINTER; }
-        return S_OK;
+        if (!tt::com_clear(out)) return E_POINTER;
+        return tt::com_publish_owned(out, new (std::nothrow) StreamPrioritization);
     }
     HRESULT WINAPI TT_NOSP Clone(IMFASFProfile_ **out) override
     {
-        if (!probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         Profile *p = clone();
-        if (!p) return E_OUTOFMEMORY;
-        IMFASFProfile_ *out_p = p;
-        if (!tt_probe_poke_copy(out, &out_p, sizeof out_p)) { p->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, static_cast<IMFASFProfile_ *>(p), p);
     }
     WINAPI __attribute__((noinline)) Profile *clone()
     {
@@ -1536,11 +1519,12 @@ public:
         }
         return false;
     }
+    static WINAPI [[gnu::noinline, gnu::cold]] void destroy_ms(ContentInfo *self) { destroy(self); }
     ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (__builtin_expect(!r, 0)) destroy(this);
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1548,7 +1532,7 @@ public:
         return qi(iid, out, { &IID_IMFASFContentInfo });
     }
     /* ---- for the splitter, multiplexer, indexer and sinks */
-    Profile *profile() { tt::ScopedLock l(lock_); if (profile_) profile_->grab_ref(); return profile_; }
+    Profile *profile() { tt::SysvScopedLock l(lock_); if (profile_) profile_->grab_ref(); return profile_; }
     FileProps props() { tt::SysvScopedLock l(lock_); return fp_; }
     QWORD header_size() { tt::SysvScopedLock l(lock_); return header_size_; }
     DWORD packet_size()
@@ -1902,7 +1886,7 @@ public:
         if (h->size() > 0xFFFFFFFFu) return E_OUTOFMEMORY;
         if (buf && !tt_probe_com_iface(buf, 7, true)) return E_INVALIDARG;
         const DWORD hsz = (DWORD)h->size();
-        if (!tt_poke(size, hsz)) return E_POINTER;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(size), hsz)) return E_POINTER;
         if (!buf) return S_OK;
         tt::CallRefs refs;
         BYTE *data = nullptr;
@@ -1921,11 +1905,11 @@ public:
     }
     HRESULT WINAPI GetProfile(IMFASFProfile_ **out) override
     {
-        if (!probe_out_ptr((void **)out)) return E_POINTER;
-        IMFASFProfile_ *p = profile();
+        if (!tt::com_clear(out)) return E_POINTER;
+        Profile *p = nullptr;
+        { tt::ScopedLock l(lock_); p = profile_; if (p) p->grab_ref(); }
         if (!p) return MF_E_NOT_INITIALIZED;
-        if (!tt_poke(out, p)) { p->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, static_cast<IMFASFProfile_ *>(p), p);
     }
     HRESULT WINAPI SetProfile(IMFASFProfile_ *p) override
     {
@@ -1939,7 +1923,7 @@ public:
     HRESULT WINAPI GeneratePresentationDescriptor(IMFPresentationDescriptor_ **out) override;
     HRESULT WINAPI GetEncodingConfigurationPropertyStore(WORD stream, IPropertyStore_mfx **out) override
     {
-        if (!probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         if (stream > MAX_STREAM_NUMBER) return MF_E_INVALIDSTREAMNUMBER;
         ObjRef<IPropertyStore_mfx> *ref = nullptr;
         {
@@ -1959,7 +1943,7 @@ public:
                 ref_u.end();
                 ref->drop();
             }
-            if (!tt_poke(out, p)) return E_POINTER;
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), p)) return E_POINTER;
             refs.give(p);
             return S_OK;
         }
@@ -1996,7 +1980,7 @@ public:
         ref_u.back();
         ref_u.end();
         ref->drop();
-        if (!tt_poke(out, p)) return E_POINTER;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), p)) return E_POINTER;
         refs.give(p);
         return S_OK;
     }
@@ -2006,8 +1990,7 @@ public:
  * properties as MF_PD_ASF_* attributes when `fp` is given */
 HRESULT make_pd(Profile *prof, const FileProps *fp, QWORD header_size, IMFPresentationDescriptor_ **out)
 {
-    IMFPresentationDescriptor_ *null_pd = nullptr;
-    if (!tt_poke_copy(out, &null_pd, sizeof(null_pd))) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     std::vector<StreamConfig *> streams;
     if (!prof->streams(streams)) return E_OUTOFMEMORY;
     std::vector<IMFStreamDescriptor_ *> sds;
@@ -2056,13 +2039,12 @@ HRESULT make_pd(Profile *prof, const FileProps *fp, QWORD header_size, IMFPresen
         pd->SetString(MF_PD_MIME_TYPE, (const WCHAR *)u"video/x-ms-asf");
     }
     if (hr < 0) { if (pd) pd->Release(); return hr; }
-    if (!tt_poke_copy(out, &pd, sizeof(pd))) { pd->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, pd);
 }
 
 HRESULT WINAPI __attribute__((noinline)) ContentInfo::GeneratePresentationDescriptor(IMFPresentationDescriptor_ **out)
 {
-    if (!probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     Profile *p = profile();
     if (!p) return MF_E_NOT_INITIALIZED;
     FileProps fp = props();
@@ -2539,7 +2521,7 @@ public:
         if (!flags) return E_POINTER;
         DWORD fl;
         { AsfGuard l(lock_); fl = flags_; }
-        return tt_poke<false>(flags, fl) ? S_OK : E_POINTER;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(flags), fl) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SelectStreams(WORD *nums, WORD n) override
     {
@@ -2576,11 +2558,11 @@ public:
         }
         WORD need = (WORD)sel.size();
         if (!nums || cap < need) {
-            if (!tt_poke_copy(n, &need, sizeof need)) return E_POINTER;
+            if (!asf_poke_u16(n, need)) return E_POINTER;
             return nums ? MF_E_BUFFERTOOSMALL : S_OK;
         }
         if (need && !tt_poke_copy(nums, sel.data(), (size_t)need * sizeof(WORD))) return E_INVALIDARG;
-        if (!tt_poke_copy(n, &need, sizeof need)) return E_POINTER;
+        if (!asf_poke_u16(n, need)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI ParseData(IMFMediaBuffer_ *buf, DWORD offset, DWORD length) override
@@ -2635,9 +2617,12 @@ public:
     }
     HRESULT WINAPI GetNextSample(DWORD *status, WORD *num, IMFSample_ **out) override
     {
-        if (!asf_mem_writable_ms(status, sizeof(*status)) || !probe_out_ptr((void **)out)) return E_POINTER;
-        if (num && !asf_mem_writable_ms(num, sizeof(*num))) return E_POINTER;
-        if (!tt_poke<false>(status, (DWORD)0)) return E_POINTER;
+        if (!asf_mem_writable_ms(status, sizeof(*status)) ||
+            !asf_mem_writable_ms(out, sizeof(*out)) ||
+            (num && !asf_mem_writable_ms(num, sizeof(*num))))
+            return E_POINTER;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(status), 0u) || !tt::com_clear(out))
+            return E_POINTER;
         Ready r;
         bool more;
         {
@@ -2649,11 +2634,15 @@ public:
             ready_bytes_ -= r.data.size();
             more = !ready_.empty();
         }
-        HRESULT hr = make_sample((const uint8_t *)r.data.data(), r.data.size(), r.time, r.key, out);
+        IMFSample_ *smp = nullptr;
+        HRESULT hr = make_sample((const uint8_t *)r.data.data(), r.data.size(), r.time, r.key, &smp);
         if (hr < 0) return hr;
-        if (num) *num = r.stream;
-        *status = more ? ASF_STATUSFLAGS_INCOMPLETE : 0;
-        return S_OK;
+        if ((num && !asf_poke_u16(num, r.stream)) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(status), more ? ASF_STATUSFLAGS_INCOMPLETE : 0u)) {
+            smp->Release();
+            return E_POINTER;
+        }
+        return tt::com_publish_owned(out, smp);
     }
     HRESULT WINAPI Flush() override
     {
@@ -2666,7 +2655,7 @@ public:
         if (!ms) return E_POINTER;
         DWORD t;
         { AsfGuard l(lock_); t = last_send_; }
-        return tt_poke<false>(ms, t) ? S_OK : E_POINTER;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(ms), t) ? S_OK : E_POINTER;
     }
 };
 
@@ -2705,8 +2694,7 @@ public:
         if (!flags) return E_POINTER;
         DWORD fl;
         { AsfGuard l(lock_); fl = flags_; }
-        *flags = fl;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(flags), fl) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI ProcessSample(WORD num, IMFSample_ *sample, LONGLONG adjust) override
     {
@@ -2732,8 +2720,8 @@ public:
     }
     HRESULT WINAPI GetNextPacket(DWORD *status, IMFSample_ **out) override
     {
-        if (!asf_mem_writable_ms(status, sizeof(*status)) || !probe_out_ptr((void **)out)) return E_POINTER;
-        if (!tt_poke<false>(status, (DWORD)0)) return E_POINTER;
+        if (!asf_mem_writable_ms(status, sizeof(*status)) || !asf_mem_writable_ms(out, sizeof(*out))) return E_POINTER;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(status), 0u) || !tt::com_clear(out)) return E_POINTER;
         MuxCore::Packet p;
         bool more;
         {
@@ -2744,10 +2732,14 @@ public:
             mux_.ready.pop_front();
             more = !mux_.ready.empty();
         }
-        HRESULT hr = make_sample(p.bytes.data(), p.bytes.size(), (LONGLONG)p.send_ms * 10000, false, out);
+        IMFSample_ *smp = nullptr;
+        HRESULT hr = make_sample(p.bytes.data(), p.bytes.size(), (LONGLONG)p.send_ms * 10000, false, &smp);
         if (hr < 0) return hr;
-        *status = more ? ASF_STATUSFLAGS_INCOMPLETE : 0;
-        return S_OK;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(status), more ? ASF_STATUSFLAGS_INCOMPLETE : 0u)) {
+            smp->Release();
+            return E_POINTER;
+        }
+        return tt::com_publish_owned(out, smp);
     }
     HRESULT WINAPI Flush() override
     {
@@ -2789,9 +2781,8 @@ public:
             if (!st) return MF_E_INVALIDSTREAMNUMBER;
             written = st->written;
         }
-        stats->cFramesWritten = written;
-        stats->cFramesDropped = 0;
-        return S_OK;
+        ASF_MUX_STATISTICS_ st = { written, 0 };
+        return tt_poke_copy(stats, &st, sizeof st) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI TT_NOSP SetSyncTolerance(DWORD ms) override { AsfGuard l(lock_); tolerance_ = ms; return S_OK; }
 };
@@ -2839,7 +2830,7 @@ public:
         if (!flags) return E_POINTER;
         DWORD fl;
         { AsfGuard l(lock_); fl = flags_; }
-        return tt_poke(flags, fl) ? S_OK : E_POINTER;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(flags), fl) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI Initialize(IMFASFContentInfo_ *ci) override
     {
@@ -2959,13 +2950,19 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetIndexByteStreamCount(DWORD *n) override { return n && tt_poke(n, (DWORD)1) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetIndexByteStreamCount(DWORD *n) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), 1u) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetIndexStatus(ASF_INDEX_IDENTIFIER_ *id, BOOL *indexed, BYTE *desc, DWORD *cb) override
     {
         ASF_INDEX_IDENTIFIER_ id_copy = {};
         HRESULT hr = check_id(id, &id_copy);
         if (hr < 0) return hr;
-        if (!indexed) return E_POINTER;
+        if (!indexed || !tt_mem_writable(indexed, sizeof(*indexed))) return E_POINTER;
+        DWORD had = 0;
+        if (cb) {
+            if (!tt_mem_writable(cb, sizeof(*cb)) || !tt_peek_copy(&had, cb, sizeof had)) return E_INVALIDARG;
+            if (desc && had >= sizeof(ASF_INDEX_DESCRIPTOR_) && !tt_mem_writable(desc, sizeof(ASF_INDEX_DESCRIPTOR_)))
+                return E_INVALIDARG;
+        }
         BOOL is_indexed = FALSE;
         uint64_t interval = 10000000;
         {
@@ -2976,19 +2973,17 @@ public:
             is_indexed = (ix && (!ix->entries.empty() || ix->generate)) ? TRUE : FALSE;
             if (ix) interval = ix->interval;
         }
-        if (!tt_poke(indexed, is_indexed)) return E_POINTER;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(indexed), (uint32_t)is_indexed)) return E_POINTER;
         if (!cb) return S_OK;
-        DWORD had = 0;
-        if (!tt_mem_writable(cb, sizeof *cb) || !tt_peek_copy(&had, cb, sizeof had)) return E_INVALIDARG;
         if (!desc || had < sizeof(ASF_INDEX_DESCRIPTOR_)) {
-            if (!tt_poke(cb, (DWORD)sizeof(ASF_INDEX_DESCRIPTOR_))) return E_INVALIDARG;
+            if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(cb), (DWORD)sizeof(ASF_INDEX_DESCRIPTOR_))) return E_INVALIDARG;
             return desc || had ? MF_E_BUFFERTOOSMALL : S_OK;
         }
         ASF_INDEX_DESCRIPTOR_ d = {};
         d.Identifier = id_copy;
         d.cPerEntryBytes = 6;
         d.dwInterval = (DWORD)(interval / 10000);
-        if (!tt_poke_copy(desc, &d, sizeof d) || !tt_poke(cb, (DWORD)sizeof d)) return E_INVALIDARG;
+        if (!tt_poke_copy(desc, &d, sizeof d) || !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(cb), (DWORD)sizeof d)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI SetIndexStatus(BYTE *desc, DWORD cb, BOOL generate) override
@@ -3022,6 +3017,10 @@ public:
         HRESULT hr = check_id(id, &id_copy);
         if (hr < 0) return hr;
         if (!value || !offset) return E_POINTER;
+        if (!tt_mem_writable(offset, sizeof(*offset)) ||
+            (approx && !tt_mem_writable(approx, sizeof(*approx))) ||
+            (payload && !tt_mem_writable(payload, sizeof(*payload))))
+            return E_POINTER;
         PROPVARIANT val_copy = {};
         if (!tt_peek_copy(&val_copy, value, sizeof val_copy) || val_copy.vt != VT_I8 || val_copy.hVal < 0) return E_INVALIDARG;
         WORD snum = id_copy.wStreamNumber;
@@ -3039,9 +3038,9 @@ public:
             out_off = (QWORD)ix->entries[(size_t)i].first * psize_;
             out_approx = (LONGLONG)(i * ix->interval);
         }
-        if (!tt_poke_copy(offset, &out_off, sizeof out_off)) return E_POINTER;
-        if (approx && !tt_poke_copy(approx, &out_approx, sizeof out_approx)) return E_POINTER;
-        if (payload && !tt_poke(payload, (DWORD)0)) return E_POINTER;
+        if (!asf_poke_u64(offset, out_off)) return E_POINTER;
+        if (approx && !asf_poke_u64(approx, (uint64_t)out_approx)) return E_POINTER;
+        if (payload && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(payload), 0u)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GenerateIndexEntries(IMFSample_ *packet) override
@@ -3131,7 +3130,7 @@ public:
             if (!init_) return MF_E_NOT_INITIALIZED;
             sz = completed_.size();
         }
-        return tt_poke_copy(cb, &sz, sizeof sz) ? S_OK : E_POINTER;
+        return asf_poke_u64(cb, sz) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetCompletedIndex(IMFMediaBuffer_ *buf, QWORD offset) override
     {
@@ -3161,8 +3160,7 @@ public:
         if (hr < 0) return hr;
         refs.hold(buf, unwind_unlock_buf);
         DWORD n = part->size() < max ? (DWORD)part->size() : max;
-        if (n && (!data || !tt_mem_writable(data, n))) return E_INVALIDARG;
-        if (n) memcpy(data, part->data(), n);
+        if (n && (!data || !tt_mem_writable(data, n) || !tt_poke_copy(data, part->data(), n))) return E_INVALIDARG;
         refs.undo(buf);
         { tt::AppCall app; hr = buf->SetCurrentLength(n); }
         return hr;
@@ -3207,20 +3205,20 @@ public:
         if (!n) return E_POINTER;
         DWORD cnt;
         { AsfGuard l(lock_); cnt = (DWORD)streams_.size(); }
-        return tt_poke<false>(n, cnt) ? S_OK : E_POINTER;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), cnt) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI TT_NOSP GetOutputCount(DWORD *n) override
     {
         if (!n) return E_POINTER;
         DWORD cnt;
         { AsfGuard l(lock_); cnt = (DWORD)streams_.size(); }
-        return tt_poke<false>(n, cnt) ? S_OK : E_POINTER;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), cnt) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI TT_NOSP GetOutputStreamCount(DWORD out, DWORD *n) override
     {
         if (!asf_mem_writable_ms(n, sizeof(*n))) return E_POINTER;
         { AsfGuard l(lock_); if (out >= streams_.size()) return MF_E_INVALIDINDEX; }
-        return tt_poke<false>(n, (DWORD)1) ? S_OK : E_POINTER;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), 1u) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI TT_NOSP GetOutputStreamNumbers(DWORD out, WORD *nums) override
     {
@@ -3232,7 +3230,7 @@ public:
             num = streams_[out];
         }
         if (!asf_mem_writable_ms(nums, sizeof(num))) return E_INVALIDARG;
-        return tt_poke_copy(nums, &num, sizeof(num)) ? S_OK : E_INVALIDARG;
+        return asf_poke_u16(nums, num) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI TT_NOSP GetOutputFromStream(WORD num, DWORD *out) override
     {
@@ -3245,7 +3243,7 @@ public:
                 if (streams_[i] == num) { idx = (DWORD)i; found = true; break; }
         }
         if (!found) return MF_E_INVALIDSTREAMNUMBER;
-        return tt_poke<false>(out, idx) ? S_OK : E_POINTER;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(out), idx) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI TT_NOSP GetOutputOverride(DWORD out, int *sel) override
     {
@@ -3256,7 +3254,7 @@ public:
             if (out >= overrides_.size()) return MF_E_INVALIDINDEX;
             val = overrides_[out];
         }
-        return tt_poke<false>(sel, val) ? S_OK : E_POINTER;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(sel), (uint32_t)val) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI TT_NOSP SetOutputOverride(DWORD out, int sel) override
     {
@@ -3270,18 +3268,18 @@ public:
     {
         if (!asf_mem_writable_ms(n, sizeof(*n))) return E_POINTER;
         { AsfGuard l(lock_); if (out >= streams_.size()) return MF_E_INVALIDINDEX; }
-        return tt_poke<false>(n, (DWORD)0) ? S_OK : E_POINTER;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), 0u) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI TT_NOSP GetOutputMutex(DWORD out, DWORD, tt::IUnknown **m) override
     {
-        if (!probe_out_ptr((void **)m)) return E_POINTER;
+        if (!tt::com_clear(m)) return E_POINTER;
         (void)out;
         return MF_E_INVALIDINDEX;   /* no output has a mutex */
     }
     HRESULT WINAPI SetOutputMutexSelection(DWORD, DWORD, WORD) override { return MF_E_INVALIDINDEX; }
     HRESULT WINAPI TT_NOSP GetBandwidthStepCount(DWORD *n) override
     {
-        return (n && tt_poke<false>(n, (DWORD)1)) ? S_OK : E_POINTER;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), 1u) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetBandwidthStep(DWORD step, DWORD *bitrate, WORD *nums, int *sels) override
     {
@@ -3300,19 +3298,18 @@ public:
         if (nums && n && (!tt::checked_mul(n, sizeof(WORD), &nbytes) || !tt_mem_writable(nums, nbytes))) return E_INVALIDARG;
         if (sels && n && (!tt::checked_mul(n, sizeof(int), &sbytes) || !tt_mem_writable(sels, sbytes))) return E_INVALIDARG;
         DWORD br = sum > 0xFFFFFFFFu ? 0xFFFFFFFFu : (DWORD)sum;
-        if (!tt_poke(bitrate, br)) return E_POINTER;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(bitrate), br)) return E_POINTER;
         if (nums && n && !tt_poke_copy(nums, st.data(), nbytes)) return E_INVALIDARG;
         if (sels) {
-            int all_units = ASF_STATUS_ALLDATAUNITS;
             for (size_t i = 0; i < n; i++)
-                if (!tt_poke_copy(&sels[i], &all_units, sizeof all_units)) return E_INVALIDARG;
+                if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&sels[i]), (uint32_t)ASF_STATUS_ALLDATAUNITS)) return E_INVALIDARG;
         }
         return S_OK;
     }
     HRESULT WINAPI TT_NOSP BitrateToStepNumber(DWORD bitrate, DWORD *step) override
     {
         (void)bitrate;
-        return (step && tt_poke<false>(step, (DWORD)0)) ? S_OK : E_POINTER;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(step), 0u) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI TT_NOSP SetStreamSelectorFlags(DWORD flags) override
     {
@@ -3414,7 +3411,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFByteStream }); }
     HRESULT WINAPI TT_NOSP GetCapabilities(DWORD *caps) override
     {
-        return (caps && tt_poke<false>(caps, (DWORD)(1 | 4))) ? S_OK : E_POINTER;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(caps), (uint32_t)(1 | 4)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetLength(QWORD *len) override
     {
@@ -3425,7 +3422,7 @@ public:
         { tt::AppCall app; hr = inner_->GetLength(&l); }
         if (hr >= 0) {
             QWORD out_l = l > base_ ? l - base_ : 0;
-            if (!tt_poke_copy(len, &out_l, sizeof(out_l))) hr = E_POINTER;
+            if (!asf_poke_u64(len, out_l)) hr = E_POINTER;
         }
         return hr;
     }
@@ -3435,7 +3432,7 @@ public:
         if (!asf_mem_writable_ms(pos, sizeof(*pos))) return E_POINTER;
         QWORD p;
         { AsfGuard l(lock_); p = pos_; }
-        return tt_poke_copy(pos, &p, sizeof(p)) ? S_OK : E_POINTER;
+        return asf_poke_u64(pos, p) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI TT_NOSP SetCurrentPosition(QWORD pos) override
     {
@@ -3453,13 +3450,12 @@ public:
         if (hr >= 0) {
             BOOL e;
             { AsfGuard l(lock_); e = pos_ >= len; }
-            if (!tt_poke_copy(eos, &e, sizeof(e))) hr = E_POINTER;
+            if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(eos), (uint32_t)e)) hr = E_POINTER;
         }
         return hr;
     }
-    HRESULT WINAPI Read(BYTE *buf, ULONG n, ULONG *got) override
+    [[gnu::noinline]] HRESULT WINAPI read_body_ms(BYTE *buf, ULONG n, ULONG *got)
     {
-        if (!got || !tt_mem_writable(got, sizeof(*got)) || !tt_poke(got, (ULONG)0)) return E_POINTER;
         tt::SelfPin<IndexerByteStream> self_pin(this);
         QWORD p;
         { AsfGuard l(lock_); p = pos_; }
@@ -3470,7 +3466,7 @@ public:
         { tt::AppCall app; hr = inner_->SetCurrentPosition(abs_pos); if (hr >= 0) hr = inner_->Read(buf, n, &read_n); }
         if (hr >= 0) {
             if (read_n > n) read_n = n;
-            if (!tt_poke(got, read_n)) {
+            if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(got), read_n)) {
                 hr = E_POINTER;
             } else {
                 AsfGuard l(lock_);
@@ -3480,6 +3476,11 @@ public:
             }
         }
         return hr;
+    }
+    HRESULT WINAPI TT_NOSP Read(BYTE *buf, ULONG n, ULONG *got) override
+    {
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(got), 0u)) return E_POINTER;
+        return read_body_ms(buf, n, got);
     }
     HRESULT WINAPI BeginRead(BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
@@ -3513,7 +3514,7 @@ public:
         if (!rr) return E_INVALIDARG;
         ULONG out_got = rr->got;
         rr->Release();
-        if (!tt_poke_copy(got, &out_got, sizeof(out_got))) return E_POINTER;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(got), out_got)) return E_POINTER;
         { tt::AppCall ac; return r->GetStatus(); }
     }
     HRESULT WINAPI Write(const BYTE *, ULONG, ULONG *) override { return E_ACCESSDENIED_; }
@@ -3533,7 +3534,7 @@ public:
             np = from + (QWORD)offset;
             pos_ = np;
         }
-        if (pos && !tt_poke_copy(pos, &np, sizeof(np))) return E_POINTER;
+        if (pos && !asf_poke_u64(pos, np)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI Flush() override { return S_OK; }
@@ -3576,18 +3577,19 @@ public:
         }
         delete self;
     }
+    static WINAPI [[gnu::noinline, gnu::cold]] void destroy_ms(AsfTypeHandler *self) { destroy(self); }
     ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (__builtin_expect(!r, 0)) destroy(this);
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
         return (ULONG)r;
     }
     ~AsfTypeHandler() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaTypeHandler }); }
     HRESULT WINAPI IsMediaTypeSupported(IMFMediaType_ *type, IMFMediaType_ **closest) override
     {
-        if (closest && !probe_out_ptr((void **)closest)) return E_POINTER;
+        if (closest && !tt::com_clear(closest)) return E_POINTER;
         if (!type) return E_POINTER;
         if (!tt_probe_com_iface(type, 11, true)) return E_INVALIDARG;
         tt::SelfPin<AsfTypeHandler> self_pin(this);
@@ -3606,10 +3608,13 @@ public:
         }
         return hr;
     }
-    HRESULT WINAPI GetMediaTypeCount(DWORD *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetMediaTypeCount(DWORD *n) override
+    {
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), 1u) ? S_OK : E_POINTER;
+    }
     HRESULT WINAPI GetMediaTypeByIndex(DWORD i, IMFMediaType_ **out) override
     {
-        if (!probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         if (i) return MF_E_NO_MORE_TYPES;
         return GetCurrentMediaType(out);
     }
@@ -3630,7 +3635,7 @@ public:
     }
     HRESULT WINAPI GetCurrentMediaType(IMFMediaType_ **out) override
     {
-        if (!probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         ObjRef<IMFMediaType_> *t = nullptr;
         {
             tt::SysvScopedLock l(lock_);
@@ -3649,7 +3654,7 @@ public:
             t_u.end();
             t->drop();
         }
-        if (!tt_poke(out, p)) return E_POINTER;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), p)) return E_POINTER;
         refs.give(p);
         return S_OK;
     }
@@ -3696,13 +3701,11 @@ public:
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetMediaSink(IMFMediaSink_ **out) override;
-    HRESULT WINAPI TT_NOSP GetIdentifier(DWORD *id) override { return (id && tt_poke<false>(id, id_)) ? S_OK : E_POINTER; }
+    HRESULT WINAPI TT_NOSP GetIdentifier(DWORD *id) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(id), id_) ? S_OK : E_POINTER; }
     HRESULT WINAPI TT_NOSP GetMediaTypeHandler(IMFMediaTypeHandler_ **out) override
     {
-        if (!probe_out_ptr((void **)out)) return E_POINTER;
-        *out = handler_;
-        handler_->AddRef();
-        return S_OK;
+        if (!tt::com_clear(out)) return E_POINTER;
+        return tt::com_publish(out, static_cast<IMFMediaTypeHandler_ *>(handler_), handler_);
     }
     HRESULT WINAPI ProcessSample(IMFSample_ *sample) override;
     HRESULT WINAPI PlaceMarker(DWORD type, const PROPVARIANT *value, const PROPVARIANT *context) override;
@@ -3999,19 +4002,18 @@ public:
             tt::ScopedLock l(lock_);
             if (shut_) return MF_E_SHUTDOWN;
         }
-        *caps = MEDIASINK_FIXED_STREAMS_ | MEDIASINK_RATELESS_;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(caps), MEDIASINK_FIXED_STREAMS_ | MEDIASINK_RATELESS_) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI AddStreamSink(DWORD, IMFMediaType_ *, IMFStreamSink_ **out) override
     {
-        if (out) *out = nullptr;
+        if (out && !tt::com_clear(out)) return E_POINTER;
         tt::ScopedLock l(lock_);
         return shut_ ? MF_E_SHUTDOWN : MF_E_STREAMSINKS_FIXED;
     }
     HRESULT WINAPI RemoveStreamSink(DWORD) override { tt::ScopedLock l(lock_); return shut_ ? MF_E_SHUTDOWN : MF_E_STREAMSINKS_FIXED; }
     HRESULT WINAPI GetStreamSinkCount(DWORD *n) override
     {
-        if (!n) return E_POINTER;
+        if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
         DWORD cnt = 0;
         {
             tt::SysvScopedLock l(lock_);
@@ -4020,12 +4022,11 @@ public:
             if (hr < 0 && hr != MF_E_NOT_INITIALIZED) return hr;
             cnt = (DWORD)streams_.size();
         }
-        *n = cnt;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), cnt) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetStreamSinkByIndex(DWORD i, IMFStreamSink_ **out) override
     {
-        if (!probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         AsfStreamSink *ss = nullptr;
         {
             tt::SysvScopedLock l(lock_);
@@ -4036,12 +4037,11 @@ public:
             AddRef();   /* AsfStreamSink shares refcount with AsfSink (this) */
             ss = streams_[i];
         }
-        *out = ss;
-        return S_OK;
+        return tt::com_publish_owned(out, static_cast<IMFStreamSink_ *>(ss), this);
     }
     HRESULT WINAPI GetStreamSinkById(DWORD id, IMFStreamSink_ **out) override
     {
-        if (!probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         AsfStreamSink *found = nullptr;
         {
             tt::SysvScopedLock l(lock_);
@@ -4055,8 +4055,7 @@ public:
             }
         }
         if (!found) return MF_E_INVALIDSTREAMNUMBER;
-        *out = found;
-        return S_OK;
+        return tt::com_publish_owned(out, static_cast<IMFStreamSink_ *>(found), this);
     }
     struct ClockSetUndo {
         AsfSink *sink;
@@ -4148,7 +4147,7 @@ public:
     }
     HRESULT WINAPI GetPresentationClock(IMFPresentationClock_ **out) override
     {
-        if (!probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         ObjRef<IMFPresentationClock_> *c = nullptr;
         {
             tt::SysvScopedLock l(lock_);
@@ -4163,7 +4162,7 @@ public:
             c_undo.end();
         }
         IMFPresentationClock_ *ptr = c->ptr;
-        bool ok = tt_poke_copy(out, &ptr, sizeof(ptr));
+        bool ok = tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), ptr);
         {
             tt::UnwindUndo p_undo(ok ? nullptr : static_cast<tt::IUnknown *>(ptr), unwind_release_guest);
             { tt::AppCall app; c->drop(); }
@@ -4341,11 +4340,9 @@ void AsfStreamSink::shutdown()
 }
 HRESULT WINAPI TT_NOSP AsfStreamSink::GetMediaSink(IMFMediaSink_ **out)
 {
-    if (!probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (__atomic_load_n(&shut_, __ATOMIC_ACQUIRE)) return MF_E_STREAMSINK_REMOVED;
-    sink_->AddRef();
-    *out = sink_;
-    return S_OK;
+    return tt::com_publish(out, static_cast<IMFMediaSink_ *>(sink_), sink_);
 }
 HRESULT WINAPI AsfStreamSink::PlaceMarker(DWORD type, const PROPVARIANT *value, const PROPVARIANT *context)
 {
@@ -4364,8 +4361,7 @@ HRESULT WINAPI AsfStreamSink::ProcessSample(IMFSample_ *sample)
 
 WINAPI __attribute__((noinline)) HRESULT create_asf_sink(IMFByteStream_ *bs, bool streaming, AsfSink **out)
 {
-    AsfSink *zero = nullptr;
-    if (!out || !tt_probe_poke_copy(out, &zero, sizeof(zero))) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (!bs || !tt_probe_com_iface(bs, 17, true)) return E_INVALIDARG;
     QWORD base = 0;
     HRESULT ghr;
@@ -4378,7 +4374,7 @@ WINAPI __attribute__((noinline)) HRESULT create_asf_sink(IMFByteStream_ *bs, boo
     if (!s) { tt::com_release_safe(bs); return E_OUTOFMEMORY; }
     if (!s->init_ok()) { s->Release(); return E_OUTOFMEMORY; }
     if (streaming) s->mark_broadcast();
-    if (!tt_probe_poke_copy(out, &s, sizeof(s))) { s->Shutdown(); s->Release(); return E_POINTER; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), s)) { s->Shutdown(); s->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -4425,11 +4421,12 @@ public:
         }
         delete self;
     }
+    static WINAPI [[gnu::noinline, gnu::cold]] void destroy_ms(AsfSinkActivate *self) { destroy(self); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
         return (ULONG)r;
     }
     HRESULT create(tt::IUnknown **out)
@@ -4458,8 +4455,7 @@ public:
             if (!copy) { sink->Shutdown(); sink->Release(); return E_OUTOFMEMORY; }
             sink->content_info()->set_profile_owned(copy);
         }
-        tt::IUnknown *res = static_cast<IMFMediaSink_ *>(sink);
-        if (!tt_probe_poke_copy(out, &res, sizeof(res))) { sink->Shutdown(); sink->Release(); return E_POINTER; }
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IMFMediaSink_ *>(sink))) { sink->Shutdown(); sink->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -4483,7 +4479,7 @@ HRESULT profile_of(IMFASFContentInfo_ *ci, Profile **out)
 
 HRESULT tt_mfx_create_asf_sink_for_types(IMFByteStream_ *bs, IMFMediaType_ *video, IMFMediaType_ *audio, IMFMediaSink_ **out)
 {
-    if (!probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (!bs || (!video && !audio)) return E_INVALIDARG;
     Profile *p = new (std::nothrow) Profile;
     if (!p) return E_OUTOFMEMORY;
@@ -4509,8 +4505,7 @@ HRESULT tt_mfx_create_asf_sink_for_types(IMFByteStream_ *bs, IMFMediaType_ *vide
     p_undo.end();
     if (hr < 0) { p->Release(); return hr; }
     sink->content_info()->set_profile_owned(p);
-    IMFMediaSink_ *res = sink;
-    if (!tt_poke_copy(out, &res, sizeof(res))) { sink->Shutdown(); sink->Release(); return E_POINTER; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IMFMediaSink_ *>(sink))) { sink->Shutdown(); sink->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -4519,30 +4514,24 @@ HRESULT tt_mfx_create_asf_sink_for_types(IMFByteStream_ *bs, IMFMediaType_ *vide
 static WINAPI HRESULT tt_MFCreateASFContentInfo(IMFASFContentInfo_ **out)
 {
     if (!out) return E_INVALIDARG;
-    if (!probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     ContentInfo *ci = new (std::nothrow) ContentInfo;
     if (!ci) return E_OUTOFMEMORY;
     if (!ci->publish()) { ci->Release(); return E_OUTOFMEMORY; }
-    IMFASFContentInfo_ *res = ci;
-    if (!tt_poke_copy(out, &res, sizeof(res))) { ci->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<IMFASFContentInfo_ *>(ci), ci);
 }
 static WINAPI HRESULT tt_MFCreateASFProfile(IMFASFProfile_ **out)
 {
     if (!out) return E_INVALIDARG;
-    if (!probe_out_ptr((void **)out)) return E_POINTER;
-    Profile *p = new (std::nothrow) Profile;
-    if (!p) return E_OUTOFMEMORY;
-    IMFASFProfile_ *res = p;
-    if (!tt_poke_copy(out, &res, sizeof(res))) { p->Release(); return E_POINTER; }
-    return S_OK;
+    if (!tt::com_clear(out)) return E_POINTER;
+    return tt::com_publish_owned(out, new (std::nothrow) Profile);
 }
 /* every stream of the descriptor becomes a stream config (number: the stream identifier when it is a free
  * ASF stream number, the next free one otherwise; type: the current or first media type) */
 static WINAPI HRESULT tt_MFCreateASFProfileFromPresentationDescriptor(IMFPresentationDescriptor_ *pd, IMFASFProfile_ **out)
 {
     if (!pd || !out) return E_INVALIDARG;
-    if (!probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (!tt_probe_com_iface(pd, 35, true)) return E_INVALIDARG;
     Profile *p = new (std::nothrow) Profile;
     if (!p) return E_OUTOFMEMORY;
@@ -4608,14 +4597,12 @@ static WINAPI HRESULT tt_MFCreateASFProfileFromPresentationDescriptor(IMFPresent
     }
     p_undo.end();
     if (hr < 0) { p->Release(); return hr; }
-    IMFASFProfile_ *res = p;
-    if (!tt_poke_copy(out, &res, sizeof(res))) { p->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<IMFASFProfile_ *>(p), p);
 }
 static WINAPI HRESULT tt_MFCreatePresentationDescriptorFromASFProfile(IMFASFProfile_ *profile, IMFPresentationDescriptor_ **out)
 {
     if (!profile || !out) return E_INVALIDARG;
-    if (!probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     Profile *p = nullptr;
     HRESULT hr = copy_profile(profile, &p);
     if (hr < 0) return hr;
@@ -4626,51 +4613,39 @@ static WINAPI HRESULT tt_MFCreatePresentationDescriptorFromASFProfile(IMFASFProf
 static WINAPI HRESULT tt_MFCreateASFSplitter(IMFASFSplitter_ **out)
 {
     if (!out) return E_INVALIDARG;
-    if (!probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     constexpr size_t sp_probe = sizeof(Splitter) + ((sizeof(uint8_t) > 512u ? sizeof(uint8_t) : 512u) + 16u * sizeof(void *));
     Splitter *s = tt::try_alloc_probe(sp_probe) ? new (std::nothrow) Splitter : nullptr;
-    if (!s) return E_OUTOFMEMORY;
-    IMFASFSplitter_ *res = s;
-    if (!tt_poke_copy(out, &res, sizeof res)) { s->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<IMFASFSplitter_ *>(s), s);
 }
 static WINAPI HRESULT tt_MFCreateASFMultiplexer(IMFASFMultiplexer_ **out)
 {
     if (!out) return E_INVALIDARG;
-    if (!probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     constexpr size_t mux_probe = sizeof(Multiplexer) + ((sizeof(MuxCore::Packet) > 512u ? sizeof(MuxCore::Packet) : 512u) + 16u * sizeof(void *));
     Multiplexer *m = tt::try_alloc_probe(mux_probe) ? new (std::nothrow) Multiplexer : nullptr;
-    if (!m) return E_OUTOFMEMORY;
-    IMFASFMultiplexer_ *res = m;
-    if (!tt_poke_copy(out, &res, sizeof res)) { m->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<IMFASFMultiplexer_ *>(m), m);
 }
 static WINAPI HRESULT tt_MFCreateASFIndexer(IMFASFIndexer_ **out)
 {
     if (!out) return E_INVALIDARG;
-    if (!probe_out_ptr((void **)out)) return E_POINTER;
-    Indexer *ix = new (std::nothrow) Indexer;
-    if (!ix) return E_OUTOFMEMORY;
-    IMFASFIndexer_ *res = ix;
-    if (!tt_poke_copy(out, &res, sizeof res)) { ix->Release(); return E_POINTER; }
-    return S_OK;
+    if (!tt::com_clear(out)) return E_POINTER;
+    return tt::com_publish_owned(out, new (std::nothrow) Indexer);
 }
 static WINAPI HRESULT tt_MFCreateASFIndexerByteStream(IMFByteStream_ *content, QWORD index_offset, IMFByteStream_ **out)
 {
     if (!content || !out) return E_INVALIDARG;
-    if (!probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (!tt_probe_com_iface(content, 10, true)) return E_INVALIDARG;
     { tt::AppCall app; content->AddRef(); }
     IndexerByteStream *ibs = new (std::nothrow) IndexerByteStream(content, index_offset);
     if (!ibs) { tt::com_release_safe(content); return E_OUTOFMEMORY; }
-    IMFByteStream_ *res = ibs;
-    if (!tt_poke_copy(out, &res, sizeof(res))) { ibs->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<IMFByteStream_ *>(ibs), ibs);
 }
 static WINAPI HRESULT tt_MFCreateASFStreamSelector(IMFASFProfile_ *profile, IMFASFStreamSelector_ **out)
 {
     if (!profile || !out) return E_INVALIDARG;
-    if (!probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     Profile *p = nullptr;
     HRESULT hr = copy_profile(profile, &p);
     if (hr < 0) return hr;
@@ -4679,36 +4654,32 @@ static WINAPI HRESULT tt_MFCreateASFStreamSelector(IMFASFProfile_ *profile, IMFA
     hr = s->init(p);
     p->Release();
     if (hr < 0) { s->Release(); return hr; }
-    IMFASFStreamSelector_ *res = s;
-    if (!tt_poke_copy(out, &res, sizeof(res))) { s->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<IMFASFStreamSelector_ *>(s), s);
 }
 static WINAPI HRESULT tt_MFCreateASFMediaSink(IMFByteStream_ *bs, IMFMediaSink_ **out)
 {
     if (!bs || !out) return E_INVALIDARG;
-    if (!probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     AsfSink *s = nullptr;
     HRESULT hr = create_asf_sink(bs, false, &s);
     if (hr < 0) return hr;
-    IMFMediaSink_ *res = s;
-    if (!tt_poke_copy(out, &res, sizeof(res))) { s->Shutdown(); s->Release(); return E_POINTER; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IMFMediaSink_ *>(s))) { s->Shutdown(); s->Release(); return E_POINTER; }
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateASFStreamingMediaSink(IMFByteStream_ *bs, IMFMediaSink_ **out)
 {
     if (!bs || !out) return E_INVALIDARG;
-    if (!probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     AsfSink *s = nullptr;
     HRESULT hr = create_asf_sink(bs, true, &s);
     if (hr < 0) return hr;
-    IMFMediaSink_ *res = s;
-    if (!tt_poke_copy(out, &res, sizeof(res))) { s->Shutdown(); s->Release(); return E_POINTER; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IMFMediaSink_ *>(s))) { s->Shutdown(); s->Release(); return E_POINTER; }
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateASFMediaSinkActivate(const WCHAR *file, IMFASFContentInfo_ *ci, IMFActivate_ **out)
 {
     if (!file || !ci || !out) return E_INVALIDARG;
-    if (!probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     std::u16string snap;
     bool oom = false;
     if (!tt_peek_guest_wstr(file, snap, false, &oom))
@@ -4725,14 +4696,12 @@ static WINAPI HRESULT tt_MFCreateASFMediaSinkActivate(const WCHAR *file, IMFASFC
     if (hr < 0) return hr;
     AsfSinkActivate *a = new (std::nothrow) AsfSinkActivate(std::move(path), nullptr, p, false);
     if (!a) { if (p) p->Release(); return E_OUTOFMEMORY; }
-    IMFActivate_ *res = a;
-    if (!tt_poke_copy(out, &res, sizeof(res))) { a->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<IMFActivate_ *>(a), a);
 }
 static WINAPI HRESULT tt_MFCreateASFStreamingMediaSinkActivate(IMFActivate_ *bs_activate, IMFASFContentInfo_ *ci, IMFActivate_ **out)
 {
     if (!bs_activate || !ci || !out) return E_INVALIDARG;
-    if (!probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (!tt_probe_com_iface(bs_activate, 34, true)) return E_INVALIDARG;
     Profile *p = nullptr;
     HRESULT hr = profile_of(ci, &p);
@@ -4744,9 +4713,7 @@ static WINAPI HRESULT tt_MFCreateASFStreamingMediaSinkActivate(IMFActivate_ *bs_
     }
     AsfSinkActivate *a = new (std::nothrow) AsfSinkActivate({}, bs_activate, p, true);
     if (!a) { tt::com_release_safe(bs_activate); if (p) p->Release(); return E_OUTOFMEMORY; }
-    IMFActivate_ *res = a;
-    if (!tt_poke_copy(out, &res, sizeof(res))) { a->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<IMFActivate_ *>(a), a);
 }
 
 TT_EXPORTS("mf", mf_ext_asf,

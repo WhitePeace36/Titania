@@ -33,6 +33,7 @@
 #include "mf_dxva_ifaces.h"
 #include "util/box_vec.h"
 #include "util/call_refs.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/try_alloc.h"
@@ -41,7 +42,6 @@
 #include "util/io_threads.h"
 #include "util/com_box.h"
 #include "util/guest_probe.h"
-#include "util/com_slots.h"
 #include "util/overread.h"
 #include "util/sysv_lock.h"
 #include "wasapi_com.h"
@@ -61,6 +61,11 @@ using namespace tt_mfattr;
 
 namespace {
 using tt::StackGuid;
+static inline __attribute__((always_inline)) bool mfeng_poke_u64(void *dst, uint64_t v)
+{
+    uintptr_t a = (uintptr_t)dst;
+    return a != 0u && a + sizeof(uint64_t) - 1u >= a && tt_probe_poke_u64(dst, v);
+}
 }
 
 TT_GUID(CLSID_MFMediaEngineClassFactory, 0xb44392da, 0x499b, 0x446b, 0xa4, 0xcb, 0x00, 0x5f, 0xea, 0xd0, 0xe6, 0xd5);
@@ -247,8 +252,7 @@ public:
             if (i >= r_.size()) return E_INVALIDARG;
             v = r_[i].first;
         }
-        *t = v;
-        return S_OK;
+        return mfeng_poke_u64(t, __builtin_bit_cast(uint64_t, v)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetEnd(DWORD i, double *t) override
     {
@@ -259,8 +263,7 @@ public:
             if (i >= r_.size()) return E_INVALIDARG;
             v = r_[i].second;
         }
-        *t = v;
-        return S_OK;
+        return mfeng_poke_u64(t, __builtin_bit_cast(uint64_t, v)) ? S_OK : E_POINTER;
     }
     BOOL WINAPI ContainsTime(double t) override
     {
@@ -339,8 +342,7 @@ public:
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetService(const GUID &, const GUID &, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         return MF_E_UNSUPPORTED_SERVICE;
     }
 };
@@ -1717,26 +1719,41 @@ public:
     }
 
     /* ---- IUnknown ---- */
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    [[gnu::noinline, gnu::cold]] static WINAPI HRESULT qi_tt_ms(Engine *self, const GUID *piid, void **out)
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        if (*piid == IID_IUnknown || *piid == IID_IMFMediaEngine || *piid == IID_IMFMediaEngineEx) { AddRef(); *out = this; return S_OK; }
-        if (*piid == IID_IMFGetService) { AddRef(); *out = &get_service_; return S_OK; }
-        if (*piid == tt_mf_ifaces::IID_IMFTimedText) {
-            tt::ScopedLock l(ext_lock_);
-            if (!tt_state_) tt_state_ = tt_mf_ifaces::new_timed_text_state(this);
-            return tt_mf_ifaces::qi_timed_text(tt_state_, *piid, out);
+        tt_mf_ifaces::TimedTextState *st = nullptr;
+        {
+            tt::SysvScopedLock l(self->ext_lock_);
+            if (!self->tt_state_) self->tt_state_ = tt_mf_ifaces::new_timed_text_state(self);
+            st = self->tt_state_;
         }
-        if (*piid == tt_mf_ifaces::IID_IMFMediaEngineExtension ||
-            *piid == tt_mf_ifaces::IID_IMFMediaEngineSrcElements ||
-            *piid == tt_mf_ifaces::IID_IMFMediaEngineAudioEndpointId) {
-            tt::ScopedLock l(ext_lock_);
-            if (!ext_state_) ext_state_ = tt_mf_ifaces::new_engine_ext_state(this);
-            return tt_mf_ifaces::qi_engine_ext(ext_state_, *piid, out);
+        return tt_mf_ifaces::qi_timed_text(st, *piid, out);
+    }
+    [[gnu::noinline, gnu::cold]] static WINAPI HRESULT qi_ext_ms(Engine *self, const GUID *piid, void **out)
+    {
+        tt_mf_ifaces::EngineExtState *st = nullptr;
+        {
+            tt::SysvScopedLock l(self->ext_lock_);
+            if (!self->ext_state_) self->ext_state_ = tt_mf_ifaces::new_engine_ext_state(self);
+            st = self->ext_state_;
         }
-        *out = nullptr;
+        return tt_mf_ifaces::qi_engine_ext(st, *piid, out);
+    }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IMFMediaEngine || g == IID_IMFMediaEngineEx)
+            return tt::com_publish(out, static_cast<IMFMediaEngineEx_ *>(this), this);
+        if (g == IID_IMFGetService)
+            return tt::com_publish(out, &get_service_, this);
+        if (g == tt_mf_ifaces::IID_IMFTimedText)
+            return qi_tt_ms(this, &g, out);
+        if (g == tt_mf_ifaces::IID_IMFMediaEngineExtension ||
+            g == tt_mf_ifaces::IID_IMFMediaEngineSrcElements ||
+            g == tt_mf_ifaces::IID_IMFMediaEngineAudioEndpointId)
+            return qi_ext_ms(this, &g, out);
         return E_NOINTERFACE;
     }
     ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL); }
@@ -1764,8 +1781,7 @@ public:
     /* ---- IMFMediaEngine ---- */
     HRESULT WINAPI GetError(IMFMediaError_ **error) override
     {
-        if (!error) return E_POINTER;
-        *error = nullptr;
+        if (!error || !tt_poke_zero(error, sizeof(*error))) return E_POINTER;
         USHORT code = ERR_NOERROR;
         HRESULT ext = S_OK;
         {
@@ -1774,11 +1790,8 @@ public:
             code = err_code_;
             ext = err_ext_;
         }
-        if (code != ERR_NOERROR) {
-            MediaError *e = new (std::nothrow) MediaError(code, ext);
-            if (!e) return E_OUTOFMEMORY;
-            *error = e;
-        }
+        if (code != ERR_NOERROR)
+            return tt::com_publish_owned(error, new (std::nothrow) MediaError(code, ext));
         return S_OK;
     }
     HRESULT WINAPI SetErrorCode(DWORD code) override
@@ -1867,15 +1880,21 @@ public:
     HRESULT WINAPI SetSource(BSTR url) override { return set_source(url, nullptr); }
     HRESULT WINAPI GetCurrentSource(BSTR *url) override
     {
-        if (!url) return E_POINTER;
-        *url = nullptr;
+        if (!tt::com_clear(url)) return E_POINTER;
         std::u16string u;
         {
             tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (have_url_ && !url_.empty()) u = url_;
         }
-        if (!u.empty()) *url = bstr_dup((const WCHAR *)u.c_str());
+        if (!u.empty()) {
+            BSTR b = bstr_dup((const WCHAR *)u.c_str());
+            if (!b) return E_OUTOFMEMORY;
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(url), b)) {
+                tt_SysFreeString(b);
+                return E_POINTER;
+            }
+        }
         return S_OK;
     }
     USHORT WINAPI GetNetworkState() override { tt::ScopedLock l(lock_); return shutdown_ ? (USHORT)NET_EMPTY : net_; }
@@ -1883,8 +1902,7 @@ public:
     HRESULT WINAPI SetPreload(DWORD p) override { tt::ScopedLock l(lock_); preload_ = p; return S_OK; }
     HRESULT range(IMFMediaTimeRange_ **out, int which)
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         TimeRange *r = nullptr;
         double cur_t = (which == 1) ? current_time() : 0.0;
         {
@@ -1897,8 +1915,7 @@ public:
                 else if (which == 1) { double end = fmax((double)played_end_ / 1e7, cur_t); if (end > 0) r->AddRange(0, end); }
             }
         }
-        *out = r;
-        return S_OK;
+        return tt::com_publish_owned(out, static_cast<IMFMediaTimeRange_ *>(r), r);
     }
     HRESULT WINAPI GetBuffered(IMFMediaTimeRange_ **out) override { return range(out, 0); }   /* local and progressive sources: all of it */
     HRESULT WINAPI Load() override
@@ -1966,7 +1983,10 @@ public:
             if (ext_ref) ext_ref->grab();
             audio_only = (flags_ & CREATE_AUDIOONLY) != 0;
         }
-        *answer = 0;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(answer), 0u)) {
+            if (ext_ref) ext_ref->drop();
+            return E_POINTER;
+        }
         static tt::FiberVal<bool> in_ext;
         if (ext_ref) {
             tt::CallRefs refs;
@@ -1989,8 +2009,7 @@ public:
         if (type_s.empty()) return S_OK;
         tt::U8 m((const WCHAR *)type_s.c_str());
         if (!m.c_str()) return E_OUTOFMEMORY;
-        *answer = can_play(m);
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(answer), can_play(m)) ? S_OK : E_POINTER;
     }
     USHORT WINAPI GetReadyState() override { tt::ScopedLock l(lock_); return shutdown_ ? (USHORT)READY_NOTHING : ready_; }
     BOOL WINAPI IsSeeking() override { tt::ScopedLock l(lock_); return !shutdown_ && (seeking_ || scrub_); }
@@ -2143,8 +2162,9 @@ public:
             if (!has_video_ || !vw_) return E_FAIL;
             w = vw_; h = vh_;
         }
-        if (cx) *cx = w;
-        if (cy) *cy = h;
+        if ((cx && !tt_mem_writable(cx, sizeof(*cx))) || (cy && !tt_mem_writable(cy, sizeof(*cy)))) return E_POINTER;
+        if (cx && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(cx), w)) return E_POINTER;
+        if (cy && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(cy), h)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetVideoAspectRatio(DWORD *cx, DWORD *cy) override
@@ -2160,8 +2180,9 @@ public:
             rx = (DWORD)(a / x);
             ry = (DWORD)(b / x);
         }
-        if (cx) *cx = rx;
-        if (cy) *cy = ry;
+        if ((cx && !tt_mem_writable(cx, sizeof(*cx))) || (cy && !tt_mem_writable(cy, sizeof(*cy)))) return E_POINTER;
+        if (cx && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(cx), rx)) return E_POINTER;
+        if (cy && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(cy), ry)) return E_POINTER;
         return S_OK;
     }
     static void shutdown_self_undo(void *p)
@@ -2268,7 +2289,7 @@ public:
     HRESULT WINAPI OnVideoStreamTick(LONGLONG *pts) override
     {
         { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; }
-        if (!pts) return E_POINTER;
+        if (!pts || !tt_mem_writable(pts, sizeof(*pts))) return E_POINTER;
         LONGLONG out_pts = NO_PTS;
         HRESULT hr = S_FALSE;
         {
@@ -2277,8 +2298,7 @@ public:
             else if (frame_serial_ == ticked_serial_) { out_pts = frame_pts_; hr = S_FALSE; }
             else { ticked_serial_ = frame_serial_; out_pts = frame_pts_; hr = S_OK; }
         }
-        *pts = out_pts;
-        return hr;
+        return mfeng_poke_u64(pts, (uint64_t)out_pts) ? hr : E_POINTER;
     }
 
 #ifdef TT_HAVE_FFMPEG
@@ -2814,7 +2834,7 @@ public:
             if (!flags) return E_POINTER;
             ch = characteristics_;
         }
-        return tt_poke(flags, ch) ? S_OK : E_POINTER;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(flags), ch) ? S_OK : E_POINTER;
     }
     HRESULT grab_pd(tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> **out)
     {
@@ -2827,6 +2847,7 @@ public:
     }
     HRESULT WINAPI GetPresentationAttribute(const GUID &key, PROPVARIANT *v) override
     {
+        if (v && !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         tt::CallRefs refs;
         tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> *pd = nullptr;
         HRESULT hr = grab_pd(&pd);
@@ -2838,13 +2859,16 @@ public:
     }
     HRESULT WINAPI GetNumberOfStreams(DWORD *n) override
     {
+        if (n && !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
         tt::CallRefs refs;
         tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> *pd = nullptr;
         HRESULT hr = grab_pd(&pd);
         if (hr < 0) return hr;
         refs.hold(pd, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> *>(p)->drop(); });
         if (!n) return E_POINTER;
-        { tt::AppCall app; hr = pd->ptr->GetStreamDescriptorCount(n); }
+        DWORD cnt = 0;
+        { tt::AppCall app; hr = pd->ptr->GetStreamDescriptorCount(&cnt); }
+        if (hr >= 0 && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), cnt)) return E_POINTER;
         return hr;
     }
     static HRESULT stream_unlocked(IMFPresentationDescriptor_ *pd, DWORD i, IMFStreamDescriptor_ **sd, BOOL *sel, tt::CallRefs &refs)
@@ -2891,7 +2915,7 @@ public:
         hr = stream_unlocked(pd->ptr, i, nullptr, &sel, refs);
         if (hr < 0) return hr;
         if (!enabled) return E_POINTER;
-        return tt_poke(enabled, sel) ? S_OK : E_POINTER;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(enabled), (uint32_t)sel) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetStreamSelection(DWORD i, BOOL enabled) override
     {
@@ -2918,8 +2942,7 @@ public:
     {
         if (!prot) return E_POINTER;
         { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; }
-        *prot = FALSE;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(prot), 0u) ? S_OK : E_POINTER;
     }
     HRESULT insert_effect(std::vector<EffectEntry> &list, tt::IUnknown *effect, BOOL optional)
     {
@@ -2968,8 +2991,7 @@ public:
         if (!t) return E_POINTER;
         double v;
         { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; v = marker_; }
-        *t = v;
-        return S_OK;
+        return mfeng_poke_u64(t, __builtin_bit_cast(uint64_t, v)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI CancelTimelineMarkerTimer() override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; marker_ = NAN; pthread_cond_signal(&cond_); return S_OK; }
     BOOL WINAPI IsStereo3D() override { return FALSE; }
@@ -2978,8 +3000,7 @@ public:
         if (!m) return E_POINTER;
         DWORD v;
         { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; v = packing_; }
-        *m = v;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(m), v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetStereo3DFramePackingMode(DWORD m) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; packing_ = m; return S_OK; }
     HRESULT WINAPI GetStereo3DRenderMode(DWORD *m) override
@@ -2987,8 +3008,7 @@ public:
         if (!m) return E_POINTER;
         DWORD v;
         { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; v = render3d_; }
-        *m = v;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(m), v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetStereo3DRenderMode(DWORD m) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; render3d_ = m; return S_OK; }
     HRESULT WINAPI EnableWindowlessSwapchainMode(BOOL enable) override
@@ -3040,7 +3060,7 @@ public:
     }
     HRESULT WINAPI GetVideoSwapchainHandle(HANDLE *h) override
     {
-        if (!h || !tt_probe_write_obj(h) || !tt_poke(h, (HANDLE)nullptr)) return E_POINTER;
+        if (!tt::com_clear(h)) return E_POINTER;
         HANDLE dup = nullptr;
         HRESULT hr = S_OK;
         {
@@ -3056,7 +3076,7 @@ public:
         }
         if (hr < 0) return hr;
         tt::Ref dup_obj = tt::handle(dup, 0);
-        if (!tt_poke(h, dup)) {
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(h), dup)) {
             if (dup_obj) tt_handle_close_if(dup, dup_obj.get());
             return E_POINTER;
         }
@@ -3067,24 +3087,21 @@ public:
     {
         UINT v;
         { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; if (!c) return E_POINTER; v = category_; }
-        *c = v;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(c), v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetAudioStreamCategory(UINT c) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; category_ = c; return S_OK; }
     HRESULT WINAPI GetAudioEndpointRole(UINT *r) override
     {
         UINT v;
         { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; if (!r) return E_POINTER; v = role_; }
-        *r = v;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(r), v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetAudioEndpointRole(UINT r) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; role_ = r; return S_OK; }
     HRESULT WINAPI GetRealTimeMode(BOOL *e) override
     {
         BOOL v;
         { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; if (!e) return E_POINTER; v = real_time_; }
-        *e = v;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(e), (uint32_t)v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetRealTimeMode(BOOL e) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; real_time_ = e != 0; return S_OK; }
     HRESULT WINAPI SetCurrentTimeEx(double t, DWORD mode) override { if (mode > 1) return E_INVALIDARG; return seek(t, false); }
@@ -3092,7 +3109,7 @@ public:
 };
 
 SessionEvents::SessionEvents(Engine *eng, IMFMediaSession_ *s, unsigned g) : e(eng), session(s), gen(g) { e->ref(); s->AddRef(); }
-HRESULT WINAPI EngineGetService::QueryInterface(const GUID &iid, void **out) { return e_->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP EngineGetService::QueryInterface(const GUID &iid, void **out) { return e_->QueryInterface(iid, out); }
 ULONG WINAPI EngineGetService::AddRef() { return e_->AddRef(); }
 ULONG WINAPI TT_NOSP EngineGetService::Release() { return e_->Release(); }
 SessionEvents::~SessionEvents() { session->Release(); e->unref(); }
@@ -3140,30 +3157,30 @@ public:
     ~ClassFactory() { tt_mf_ifaces::delete_engine_ext_state(ext_state_); pthread_mutex_destroy(&ext_lock_); }
     [[gnu::noinline, gnu::cold]] static WINAPI HRESULT qi_ext_ms(ClassFactory *self, const GUID *piid, void **out)
     {
-        tt::SysvScopedLock l(self->ext_lock_);
-        if (!self->ext_state_) self->ext_state_ = tt_mf_ifaces::new_engine_ext_state(self);
-        return tt_mf_ifaces::qi_engine_ext(self->ext_state_, *piid, out);
+        tt_mf_ifaces::EngineExtState *st = nullptr;
+        {
+            tt::SysvScopedLock l(self->ext_lock_);
+            if (!self->ext_state_) self->ext_state_ = tt_mf_ifaces::new_engine_ext_state(self);
+            st = self->ext_state_;
+        }
+        return tt_mf_ifaces::qi_engine_ext(st, *piid, out);
     }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID g{};
         if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
-        if (g == IID_IUnknown || g == IID_IMFMediaEngineClassFactory || g == IID_IMFMediaEngineClassFactoryEx) {
-            AddRef();
-            return tt_com_qi_publish_ref(out, static_cast<IMFMediaEngineClassFactoryEx_ *>(this), static_cast<IMFMediaEngineClassFactoryEx_ *>(this));
-        }
-        if (g == tt_mf_ifaces::IID_IMFMediaEngineClassFactory2) {
-            AddRef();
-            return tt_com_qi_publish_ref(out, &cf2_, static_cast<IMFMediaEngineClassFactoryEx_ *>(this));
-        }
+        if (g == IID_IUnknown || g == IID_IMFMediaEngineClassFactory || g == IID_IMFMediaEngineClassFactoryEx)
+            return tt::com_publish(out, static_cast<IMFMediaEngineClassFactoryEx_ *>(this), this);
+        if (g == tt_mf_ifaces::IID_IMFMediaEngineClassFactory2)
+            return tt::com_publish(out, &cf2_, this);
         if (g == tt_mf_ifaces::IID_IMFMediaEngineExtension || g == tt_mf_ifaces::IID_IMFMediaEngineSrcElements)
             return qi_ext_ms(this, &g, out);
         return E_NOINTERFACE;
     }
     HRESULT WINAPI CreateInstance(DWORD flags, IMFAttributes_ *attrs, IMFMediaEngine_ **out) override
     {
-        if (!attrs || !tt_probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out) || !attrs) return E_POINTER;
         if (!tt_probe_com_iface(attrs, 18, true)) return E_INVALIDARG;
         IMFMediaEngineNotify_ *cb = nullptr;
         GUID k_cb = MF_MEDIA_ENGINE_CALLBACK, iid_notify = IID_IMFMediaEngineNotify;
@@ -3266,7 +3283,7 @@ public:
             return E_OUTOFMEMORY;
         }
         refs.give(e);
-        if (!tt_poke(out, static_cast<IMFMediaEngine_ *>(e))) {
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IMFMediaEngine_ *>(e))) {
             e->Shutdown();
             e->Release();
             return E_POINTER;
@@ -3275,19 +3292,13 @@ public:
     }
     HRESULT WINAPI CreateTimeRange(IMFMediaTimeRange_ **out) override
     {
-        if (!out || !tt_probe_out_ptr((void **)out)) return E_POINTER;
-        TimeRange *r = new (std::nothrow) TimeRange;
-        if (!r) { (void)tt_poke(out, (IMFMediaTimeRange_ *)nullptr); return E_OUTOFMEMORY; }
-        if (!tt_poke(out, static_cast<IMFMediaTimeRange_ *>(r))) { r->Release(); return E_POINTER; }
-        return S_OK;
+        if (!out || !tt::com_clear(out)) return E_POINTER;
+        return tt::com_publish_owned(out, new (std::nothrow) TimeRange);
     }
     HRESULT WINAPI CreateError(IMFMediaError_ **out) override
     {
-        if (!out || !tt_probe_out_ptr((void **)out)) return E_POINTER;
-        MediaError *e = new (std::nothrow) MediaError;
-        if (!e) { (void)tt_poke(out, (IMFMediaError_ *)nullptr); return E_OUTOFMEMORY; }
-        if (!tt_poke(out, static_cast<IMFMediaError_ *>(e))) { e->Release(); return E_POINTER; }
-        return S_OK;
+        if (!out || !tt::com_clear(out)) return E_POINTER;
+        return tt::com_publish_owned(out, new (std::nothrow) MediaError);
     }
     HRESULT WINAPI CreateMediaSourceExtension(DWORD flags, IMFAttributes_ *attrs, tt::IUnknown **out) override
     {
@@ -3299,8 +3310,7 @@ public:
     }
     HRESULT WINAPI IsTypeSupported(BSTR type, BSTR system, BOOL *supported) override
     {
-        if (!supported || !tt_mem_writable(supported, sizeof(*supported))) return E_POINTER;
-        *supported = FALSE;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(supported), 0u)) return E_POINTER;
         if (system) {
             std::u16string sys_s;
             bool oom = false;
@@ -3317,8 +3327,7 @@ public:
         if (!tt_peek_guest_wstr(type, type_s, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
         tt::U8 m((const WCHAR *)type_s.c_str());
         if (!m.c_str()) return E_OUTOFMEMORY;
-        *supported = Engine::can_play(m) != 0;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(supported), Engine::can_play(m) != 0 ? (uint32_t)TRUE : 0u) ? S_OK : E_POINTER;
     }
 };
 
@@ -3328,8 +3337,9 @@ ULONG WINAPI ClassFactory2Iface::Release() { return cf_->Release(); }
 
 HRESULT create_factory(const GUID &iid, void **out)
 {
+    if (!tt::com_clear(out)) return E_POINTER;
     ClassFactory *f = new (std::nothrow) ClassFactory;
-    if (!f) { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return E_OUTOFMEMORY; }
+    if (!f) return E_OUTOFMEMORY;
     HRESULT hr = f->QueryInterface(iid, out);
     f->Release();
     return hr;
@@ -3341,7 +3351,7 @@ TT_COM_CLASS(MFMediaEngineClassFactory, CLSID_MFMediaEngineClassFactory, create_
 /* mfmediaengine.dll is loaded for its class factory: DllGetClassObject reaches the registry above */
 static WINAPI TT_NOSP HRESULT tt_mfme_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    if (!out || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (!clsid) return (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE */
     GUID g{};
     if (!tt_probe_read_guid(clsid, &g)) return E_POINTER;
