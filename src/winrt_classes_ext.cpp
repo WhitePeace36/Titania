@@ -5931,18 +5931,18 @@ public:
     {
         if (v && !tt_probe_com_iface(v, 13, true)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IJsonObject_ *>(this));
-        tt::Box<std::u16string> k;
-        if (!k) return E_OUTOFMEMORY;
-        if (!read_hstring_u16(name, *k)) return E_INVALIDARG;
-        std::u16string k_copy;
-        if (!tt::try_str_reserve(k_copy, k->size())) return E_OUTOFMEMORY;
-        k_copy.assign(*k);
+        struct KeyPair { std::u16string k, k_copy; };
+        tt::Box<KeyPair> kp;
+        if (!kp) return E_OUTOFMEMORY;
+        if (!read_hstring_u16(name, kp->k)) return E_INVALIDARG;
+        if (!tt::try_str_reserve(kp->k_copy, kp->k.size())) return E_OUTOFMEMORY;
+        kp->k_copy.assign(kp->k);
         if (v) { tt::AppCall app; v->AddRef(); }
         IJsonValue_ *to_rel = nullptr;
         HRESULT hr = S_OK;
         {
             tt::SysvScopedLock l(mu_);
-            auto it = index_.find(*k);
+            auto it = index_.find(kp->k);
             if (it != index_.end()) {
                 IJsonValue_ *old = entries_[it->second].second;
                 if (old && readers_ > 0) {
@@ -5963,8 +5963,8 @@ public:
                     to_rel = v;
                     hr = E_OUTOFMEMORY;
                 } else {
-                    index_.emplace(std::move(*k), idx);
-                    entries_.push_back({ std::move(k_copy), v });
+                    index_.emplace(std::move(kp->k), idx);
+                    entries_.push_back({ std::move(kp->k_copy), v });
                 }
             }
         }
@@ -15599,12 +15599,13 @@ public:
         { tt::AppCall app; hr = uri->QueryInterface(giid, (void **)&u); }
         if (hr < 0 || !u) return hr < 0 ? hr : E_INVALIDARG;
         tt::UnwindUndo u_undo(u, [](void *p) { tt::com_release_safe(static_cast<IUriRuntimeClass_ *>(p)); });
-        std::u16string abs;
+        tt::Box<std::u16string> abs;
+        if (!abs) { u_undo.end(); tt::com_release_safe(u); return E_OUTOFMEMORY; }
         HSTRING hs = nullptr;
         if (tt_probe_com_iface(u, 7, true)) {
             { tt::AppCall app; hr = u->get_AbsoluteUri(&hs); }
             if (hr >= 0 && hs) {
-                read_hstring_u16(hs, abs);
+                read_hstring_u16(hs, *abs);
                 tt_hstring_delete(hs);
             }
         }
@@ -15612,7 +15613,7 @@ public:
         tt::com_release_safe(u);
         {
             tt::SysvScopedLock l(mu_);
-            uri_source_ = std::move(abs);
+            uri_source_ = std::move(*abs);
             pos_.Duration = 0;
             state_ = auto_play_ ? 3 /* Playing */ : 4 /* Paused */;
         }
@@ -18894,28 +18895,31 @@ public:
         if (!tt_probe_com_iface(other, 18, true)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IUriRuntimeClass_ *>(this));
         HSTRING hs = nullptr;
-        std::u16string os;
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = other->get_SchemeName(&hs); }
-        if (hr >= 0 && hs) { read_hstring_u16(hs, os); tt_hstring_delete(hs); }
-        if (os != scheme_) return S_OK;
+        {
+            std::u16string os;
+            if (hr >= 0 && hs) { read_hstring_u16(hs, os); tt_hstring_delete(hs); }
+            if (os != scheme_) return S_OK;
+        }
         HSTRING ha = nullptr;
-        std::u16string oa;
         { tt::AppCall app; hr = other->get_AbsoluteUri(&ha); }
         if (hr >= 0) {
-            if (ha) { read_hstring_u16(ha, oa); tt_hstring_delete(ha); }
-            if (!abs_.empty() || !oa.empty()) {
-                uint8_t eq = (strip_frag(oa) == strip_frag(abs_)) ? 1 : 0;
-                return tt_probe_poke_copy(v, &eq, sizeof(eq)) ? S_OK : E_POINTER;
-            } else {
-                HSTRING hd = nullptr;
-                std::u16string od;
-                { tt::AppCall app; hr = other->get_DisplayUri(&hd); }
-                if (hr >= 0) {
-                    if (hd) { read_hstring_u16(hd, od); tt_hstring_delete(hd); }
-                    uint8_t eq = (strip_frag(od) == strip_frag(disp_)) ? 1 : 0;
+            {
+                std::u16string oa;
+                if (ha) { read_hstring_u16(ha, oa); tt_hstring_delete(ha); }
+                if (!abs_.empty() || !oa.empty()) {
+                    uint8_t eq = (strip_frag(oa) == strip_frag(abs_)) ? 1 : 0;
                     return tt_probe_poke_copy(v, &eq, sizeof(eq)) ? S_OK : E_POINTER;
                 }
+            }
+            HSTRING hd = nullptr;
+            { tt::AppCall app; hr = other->get_DisplayUri(&hd); }
+            if (hr >= 0) {
+                std::u16string od;
+                if (hd) { read_hstring_u16(hd, od); tt_hstring_delete(hd); }
+                uint8_t eq = (strip_frag(od) == strip_frag(disp_)) ? 1 : 0;
+                return tt_probe_poke_copy(v, &eq, sizeof(eq)) ? S_OK : E_POINTER;
             }
         }
         return S_OK;
@@ -20150,28 +20154,28 @@ public:
                     return E_POINTER;
                 }
             }
-            std::u16string kcopy;
-            if (!wr_try_copy_u16(kcopy, *k)) {
-                Traits::drop_stored(st);
-                return E_OUTOFMEMORY;
-            }
             Stored old{};
             bool had_old = false;
             bool oom = false;
             {
-                tt::SysvScopedLock l(mu_);
-                auto it = items_.find(*k);
-                if (it != items_.end()) {
-                    was_rep = true;
-                    old = std::move(it->second);
-                    had_old = true;
-                    it->second = std::move(st);
-                    __atomic_add_fetch(&version_, 1, __ATOMIC_ACQ_REL);
-                } else if (!tt::try_alloc_probe(sizeof(std::pair<const std::u16string, Stored>) + 64u)) {
+                std::u16string kcopy;
+                if (!wr_try_copy_u16(kcopy, *k)) {
                     oom = true;
                 } else {
-                    items_.emplace(std::move(kcopy), std::move(st));
-                    __atomic_add_fetch(&version_, 1, __ATOMIC_ACQ_REL);
+                    tt::SysvScopedLock l(mu_);
+                    auto it = items_.find(*k);
+                    if (it != items_.end()) {
+                        was_rep = true;
+                        old = std::move(it->second);
+                        had_old = true;
+                        it->second = std::move(st);
+                        __atomic_add_fetch(&version_, 1, __ATOMIC_ACQ_REL);
+                    } else if (!tt::try_alloc_probe(sizeof(std::pair<const std::u16string, Stored>) + 64u)) {
+                        oom = true;
+                    } else {
+                        items_.emplace(std::move(kcopy), std::move(st));
+                        __atomic_add_fetch(&version_, 1, __ATOMIC_ACQ_REL);
+                    }
                 }
             }
             if (oom) {

@@ -17,6 +17,7 @@
 })
 #include "istream.h"
 #include "util/try_alloc.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/com_box.h"
@@ -1421,10 +1422,12 @@ public:
         if (ppAsmOut && !tt::com_clear(ppAsmOut)) return E_POINTER;
         void *ar = nullptr;
         if (!pName || !tt_peek_com_slot(pName, 1, &ar, false) || !com_slot_readable(pName, 2)) return E_INVALIDARG;
-        std::u16string url;
-        if (!pwzAsmURL || !tt_read_guest_wstr(pwzAsmURL, url) || url.empty()) return E_INVALIDARG;
+        if (!pwzAsmURL) return E_INVALIDARG;
 
         tt::SelfPin<ApplicationContextImpl> self_pin(this);
+        tt::Box<std::u16string> url;
+        if (!url) return E_OUTOFMEMORY;
+        if (!tt_read_guest_wstr(pwzAsmURL, *url) || url->empty()) return E_INVALIDARG;
 
         { tt::AppCall app; reinterpret_cast<ULONG (WINAPI *)(void *)>(ar)(pName); }
         NameBox *raw = new (std::nothrow) NameBox(pName);
@@ -1433,7 +1436,7 @@ public:
 
         KnownAssemblyImpl *out_asm = nullptr;
         if (ppAsmOut) {
-            out_asm = new (std::nothrow) KnownAssemblyImpl(ref, url);
+            out_asm = new (std::nothrow) KnownAssemblyImpl(ref, *url);
             if (!out_asm) return E_OUTOFMEMORY;
         }
 
@@ -1442,10 +1445,10 @@ public:
         pthread_mutex_lock(&lock_);
         bool replaced = false;
         for (auto &ka : known_asms_) {
-            if (u16_icmp(ka.url, url) == 0) {
+            if (u16_icmp(ka.url, *url) == 0) {
                 old_ref = std::move(ka.name);
-                ka.name = ref;
-                ka.url = url;
+                ka.name = std::move(ref);
+                ka.url = std::move(*url);
                 replaced = true;
                 break;
             }
@@ -1454,14 +1457,20 @@ public:
             if (!tt::try_vec_grow(known_asms_, known_asms_.size() + 1)) {
                 oom = true;
             } else {
-                known_asms_.push_back({ ref, std::move(url) });
+                known_asms_.push_back({ std::move(ref), std::move(*url) });
             }
         }
         pthread_mutex_unlock(&lock_);
-        old_ref.reset();
         if (oom) {
             if (out_asm) out_asm->Release();
             return E_OUTOFMEMORY;
+        }
+        if (old_ref) {
+            tt::UnwindUndo out_undo(out_asm, [](void *p) {
+                if (p && !tt_unwind_ending) static_cast<KnownAssemblyImpl *>(p)->Release();
+            });
+            old_ref.reset();
+            out_undo.end();
         }
         if (out_asm)
             return tt::com_publish_owned(ppAsmOut, static_cast<IAssembly_ *>(out_asm), out_asm);
