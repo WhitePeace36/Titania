@@ -3193,7 +3193,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_set_deadline(DWORD queue_id, LO
     HANDLE h = nullptr;
     bool oom = false;
     {
-        tt::ScopedLock l(aux_lock);
+        tt::SysvScopedLock l(aux_lock);
         if (!tt::try_vec_grow(deadline_entries, deadline_entries.size() + 1)) {
             oom = true;
         } else {
@@ -3206,14 +3206,20 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_set_deadline(DWORD queue_id, LO
     }
     if (oom) return E_OUTOFMEMORY;
     if (!tt_poke(request, h)) {
-        tt::ScopedLock l(aux_lock);
-        for (size_t i = deadline_entries.size(); i-- > 0;) {
-            if (deadline_entries[i].handle == h) {
-                deadline_entries[i] = deadline_entries.back();
-                deadline_entries.pop_back();
-                break;
+        struct Cold {
+            [[gnu::noinline, gnu::cold]] static void rollback(HANDLE h)
+            {
+                tt::SysvScopedLock l(aux_lock);
+                for (size_t i = deadline_entries.size(); i-- > 0;) {
+                    if (deadline_entries[i].handle == h) {
+                        deadline_entries[i] = deadline_entries.back();
+                        deadline_entries.pop_back();
+                        break;
+                    }
+                }
             }
-        }
+        };
+        Cold::rollback(h);
         return E_POINTER;
     }
     return S_OK;

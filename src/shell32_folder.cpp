@@ -12,6 +12,7 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/call_refs.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 
@@ -1259,7 +1260,7 @@ public:
     void assign(Pidl abs)
     {
         place_.set(std::move(abs));
-        tt::ScopedLock lk(target_mu_);
+        tt::SysvScopedLock lk(target_mu_);
         has_target_ = false;
         target_pidl_.clear();
         target_name_.clear();
@@ -1269,7 +1270,7 @@ public:
     }
     void set_target_info(Pidl tpidl, wstr tname, wstr tnet, DWORD attrs, int csidl)
     {
-        tt::ScopedLock lk(target_mu_);
+        tt::SysvScopedLock lk(target_mu_);
         has_target_ = true;
         target_pidl_ = std::move(tpidl);
         target_name_ = std::move(tname);
@@ -1279,7 +1280,7 @@ public:
     }
     int get_target_info(Pidl &tpidl, wstr &tname, wstr &tnet, DWORD &attrs, int &csidl) const
     {
-        tt::ScopedLock lk(target_mu_);
+        tt::SysvScopedLock lk(target_mu_);
         if (!has_target_) return 0;
         if (!target_pidl_.empty()) {
             if (!tt::try_vec_grow(tpidl, target_pidl_.size())) return -1;

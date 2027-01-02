@@ -491,7 +491,7 @@ HRESULT WINAPI Iterator::get_Current(IInspectable **v)
     if (!v || !tt_mem_writable(v, sizeof *v) || !tt_poke(v, (IInspectable *)nullptr)) return E_POINTER;
     IInspectable *item = nullptr;
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (i_ >= v_->items.size()) return E_BOUNDS;
         item = v_->items[i_];
     }
@@ -875,7 +875,7 @@ template <class O> struct ControllerPart final : Part<IGameController, O> {
         if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER;
         tt::ComBoxNode<HeadsetObj> *box = nullptr;
         if (__atomic_load_n(&this->o_->dev->headset, __ATOMIC_ACQUIRE)) {
-            tt::ScopedLock l(this->o_->dev->lock);
+            tt::SysvScopedLock l(this->o_->dev->lock);
             box = this->o_->dev->headset;
             if (box) box->pin();
         }

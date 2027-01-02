@@ -23,6 +23,7 @@
 #include "util/try_alloc.h"
 #include "util/guid.h"
 #include "util/reg_list.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "com.h"
@@ -310,7 +311,7 @@ public:
         size_t start_pos = 0;
         DWORD to_copy = 0;
         {
-            tt::ScopedLock lock(mu_);
+            tt::SysvScopedLock lock(mu_);
             start_pos = pos_;
             size_t avail = pos_ < items_.size() ? (items_.size() - pos_) : 0;
             to_copy = (DWORD)std::min<size_t>(avail, (size_t)cItemsToFetch);
@@ -318,7 +319,7 @@ public:
         }
 
         auto rollback = [&]() {
-            tt::ScopedLock lock(mu_);
+            tt::SysvScopedLock lock(mu_);
             if (pos_ == start_pos + to_copy) pos_ = start_pos;
         };
 

@@ -6330,10 +6330,11 @@ static void ums_list_release(UmsCompletionList *lst)
     if (destroy) ums_list_destroy(lst);
 }
 
+template <typename Lk = tt::ScopedLock>
 static UmsThreadCtx *ums_ctx_acquire(void *p)
 {
     auto *ctx = (UmsThreadCtx *)p;
-    tt::ScopedLock lk(g_ums_lock);
+    Lk lk(g_ums_lock);
     if (std::find(g_ums_ctxs.begin(), g_ums_ctxs.end(), ctx) == g_ums_ctxs.end()) return nullptr;
     ctx->refs++;
     return ctx;
@@ -6345,11 +6346,12 @@ static void ums_ctx_destroy(UmsThreadCtx *ctx)
     tt_heap_free(ctx);
 }
 
+template <typename Lk = tt::ScopedLock>
 static void ums_ctx_release(UmsThreadCtx *ctx)
 {
     bool destroy = false;
     {
-        tt::ScopedLock lk(g_ums_lock);
+        Lk lk(g_ums_lock);
         if (ctx->refs > 0 && --ctx->refs == 0) destroy = true;
     }
     if (destroy) ums_ctx_destroy(ctx);
@@ -6571,7 +6573,7 @@ static WINAPI BOOL tt_CreateUmsThreadContext(void **ctx_out)
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    ums_ctx_release(ctx);
+    ums_ctx_release<tt::SysvScopedLock>(ctx);
     return TRUE;
 }
 
@@ -6601,7 +6603,7 @@ static WINAPI BOOL tt_DeleteUmsThreadContext(void *ctx_ptr)
 static WINAPI BOOL tt_QueryUmsThreadInformation(void *ctx_ptr, DWORD info_class, void *buf, ULONG len, ULONG *ret_len)
 {
     if (ret_len && !tt_probe_write(ret_len, sizeof(*ret_len))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    UmsThreadCtx *ctx = ums_ctx_acquire(ctx_ptr);
+    UmsThreadCtx *ctx = ums_ctx_acquire<tt::SysvScopedLock>(ctx_ptr);
     if (!ctx) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     BOOL ok = FALSE;
     switch (info_class) {
@@ -6634,14 +6636,14 @@ static WINAPI BOOL tt_QueryUmsThreadInformation(void *ctx_ptr, DWORD info_class,
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         break;
     }
-    ums_ctx_release(ctx);
+    ums_ctx_release<tt::SysvScopedLock>(ctx);
     return ok;
 }
 
 static WINAPI BOOL tt_SetUmsThreadInformation(void *ctx_ptr, DWORD info_class, void *buf, ULONG len)
 {
     if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    UmsThreadCtx *ctx = ums_ctx_acquire(ctx_ptr);
+    UmsThreadCtx *ctx = ums_ctx_acquire<tt::SysvScopedLock>(ctx_ptr);
     if (!ctx) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     BOOL ok = FALSE;
     if (info_class == 1 /* UmsThreadUserContext */) {
@@ -6655,7 +6657,7 @@ static WINAPI BOOL tt_SetUmsThreadInformation(void *ctx_ptr, DWORD info_class, v
     } else {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
     }
-    ums_ctx_release(ctx);
+    ums_ctx_release<tt::SysvScopedLock>(ctx);
     return ok;
 }
 

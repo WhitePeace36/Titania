@@ -987,7 +987,7 @@ template <typename C> static DWORD enum_conns(rasconn<C> *buf, DWORD *cb, DWORD 
     }
     std::vector<ras_active_conn> snap;
     {
-        tt::ScopedLock lk(ras_conn_lock);
+        tt::SysvScopedLock lk(ras_conn_lock);
         snap = ras_conns;
     }
     DWORD n = (DWORD)snap.size();
@@ -1019,7 +1019,7 @@ template <typename C> static DWORD enum_conns(rasconn<C> *buf, DWORD *cb, DWORD 
     return 0;
 }
 static WINAPI DWORD tt_RasEnumConnectionsW(rasconn<WCHAR> *c, DWORD *cb, DWORD *n) { return enum_conns(c, cb, n); }
-static WINAPI DWORD tt_RasEnumConnectionsA(rasconn<char> *c, DWORD *cb, DWORD *n) { return enum_conns(c, cb, n); }
+[[gnu::noinline]] static WINAPI DWORD tt_RasEnumConnectionsA(rasconn<char> *c, DWORD *cb, DWORD *n) { return enum_conns(c, cb, n); }
 /* Win11 26100 rasapi32!RasEnumEntriesW (p8s6 m_ras_pbk): double-NUL (\0\0) terminates the phonebook stream
  * and each enumerated entry requires a MEDIA= link with a Port= line and a DEVICE= line naming a valid RAS
  * device type (empty DEVICE= is also accepted since RasSetEntryPropertiesW writes it when szDeviceType is unset). */
@@ -2745,8 +2745,9 @@ static WINAPI void  tt_DDMRasPbkEntryCleanup(void *p)
     if (!p) return;
     bool owned = false;
     {
-        tt::ScopedLock lk(ras_conn_lock);
-        owned = (g_ddm_allocs.erase(p) > 0);
+        tt::SysvScopedLock lk(ras_conn_lock);
+        auto it = g_ddm_allocs.find(p);
+        if (it != g_ddm_allocs.end()) { g_ddm_allocs.erase(it); owned = true; }
     }
     if (owned) tt_heap_free(p);
     else if (tt_mem_writable(p, sizeof(DWORD))) {
@@ -2831,8 +2832,9 @@ static WINAPI void  tt_RasFreeEntryAdvancedProperties(void *p)
     if (!p) return;
     bool owned = false;
     {
-        tt::ScopedLock lk(ras_conn_lock);
-        owned = (g_ras_adv_props.erase(p) > 0);
+        tt::SysvScopedLock lk(ras_conn_lock);
+        auto it = g_ras_adv_props.find(p);
+        if (it != g_ras_adv_props.end()) { g_ras_adv_props.erase(it); owned = true; }
     }
     if (owned) tt_heap_free(p);
 }

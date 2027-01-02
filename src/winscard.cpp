@@ -13,6 +13,7 @@
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
 #include "util/str_conv.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/unwind_lock.h"
@@ -765,7 +766,7 @@ static LONG get_status_change_impl(SCARDCONTEXT_ hContext, DWORD dwTimeout,
     }
 
     tt::UnwindUndo wait_undo(nullptr, undo_scard_wait, /*at_end=*/true);
-    tt::ScopedLock lk(g_scard_lock);
+    tt::SysvScopedLock lk(g_scard_lock);
     ensure_db_locked();
     auto cit = g_contexts.find(hContext);
     if (cit == g_contexts.end() || !cit->second || !cit->second->alive) {

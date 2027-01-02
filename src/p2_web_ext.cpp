@@ -29,6 +29,7 @@
 #include "util/file_url.h"
 #include "util/oleaut_decl.h"
 #include "util/str_conv.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_undo.h"
 #include <cstdlib>
 #include <cstring>
@@ -183,7 +184,7 @@ static int16_t CDECL npp_new(char *pluginType, NPP_t_ *instance, uint16_t mode, 
     if (pluginType) read_guest_astr_web(pluginType, st->mime_type);
     uint64_t gen = 0;
     {
-        tt::ScopedLock l(g_npp_lock);
+        tt::SysvScopedLock l(g_npp_lock);
         if (!tt::try_hash_insert_probe(g_npp_states)) {
             l.unlock();
             delete st;
@@ -196,7 +197,7 @@ static int16_t CDECL npp_new(char *pluginType, NPP_t_ *instance, uint16_t mode, 
     if (!tt_poke_copy(&instance->pdata, &pdata, sizeof(pdata))) {
         bool owned = false;
         {
-            tt::ScopedLock l(g_npp_lock);
+            tt::SysvScopedLock l(g_npp_lock);
             auto it = g_npp_states.find(st);
             if (it != g_npp_states.end() && it->second == gen) {
                 g_npp_states.erase(it);
@@ -216,7 +217,7 @@ static int16_t CDECL npp_destroy(NPP_t_ *instance, NPSavedData_ **save)
     auto *st = (NpInstanceState *)instance->pdata;
     instance->pdata = nullptr;
     bool owned = false;
-    if (st) { tt::ScopedLock l(g_npp_lock); owned = (g_npp_states.erase(st) != 0); }
+    if (st) { tt::SysvScopedLock l(g_npp_lock); owned = (g_npp_states.erase(st) != 0); }
     if (owned) delete st;
     return NPERR_NO_ERROR_;
 }
@@ -279,7 +280,7 @@ static int32_t CDECL npp_write(NPP_t_ *instance, NPStream_ *stream, int32_t offs
             if (!tmp.append(chunk, take)) return -1;
             off += take;
         }
-        tt::ScopedLock l(g_npp_lock);
+        tt::SysvScopedLock l(g_npp_lock);
         if (g_npp_states.count(st)) {
             if (!st->stream_buf.append(tmp.data(), tmp.size())) return -1;
         }

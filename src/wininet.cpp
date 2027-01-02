@@ -11505,7 +11505,7 @@ static WINAPI void tt_AppCacheCloseHandle(void *h)
     if (!h) return;
     AppCacheHandleObj *obj = nullptr;
     {
-        tt::ScopedLock lk(g_ac_mu);
+        tt::SysvScopedLock lk(g_ac_mu);
         if (g_ac_handles) {
             auto it = g_ac_handles->find((uintptr_t)h);
             if (it != g_ac_handles->end()) { obj = it->second; g_ac_handles->erase(it); }
@@ -11520,7 +11520,7 @@ static WINAPI DWORD tt_AppCacheDuplicateHandle(void *in_h, void **out_h)
     AppCacheHandleObj *obj = ac_get(in_h);
     if (!obj) return ERROR_INVALID_HANDLE;
     void *nh;
-    { tt::ScopedLock lk(g_ac_mu); nh = ac_alloc_handle_locked(obj); }
+    { tt::SysvScopedLock lk(g_ac_mu); nh = ac_alloc_handle_locked(obj); }
     ac_release(obj);
     if (!nh) return ERROR_NOT_ENOUGH_MEMORY;
     *out_h = nh;
@@ -11922,14 +11922,14 @@ static WINAPI void tt_UrlCacheCloseEntryHandle(HANDLE h)
     if (!h) return;
     UrlCacheEntryHandleObj *obj = nullptr;
     {
-        tt::ScopedLock lk(g_uc2_mu);
+        tt::SysvScopedLock lk(g_uc2_mu);
         if (g_uc2_handles) {
             auto it = g_uc2_handles->find((uintptr_t)h);
             if (it != g_uc2_handles->end()) { obj = it->second; g_uc2_handles->erase(it); }
         }
     }
     if (obj) { uc2_handle_release(obj); return; }
-    tt::ScopedLock lk(g_cache_mu);
+    tt::SysvScopedLock lk(g_cache_mu);
     if (g_cache_enums) {
         auto eit = g_cache_enums->find((uintptr_t)h);
         if (eit != g_cache_enums->end()) { delete eit->second; g_cache_enums->erase(eit); }

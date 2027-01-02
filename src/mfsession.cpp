@@ -2587,7 +2587,7 @@ public:
     {
         return tt::com_poke_u32_ms(caps, (DWORD)(2 /* MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ */ | (device_ ? 0 : 8 /* IS_SYSTEM_CLOCK */))) ? S_OK : E_POINTER;
     }
-    HRESULT WINAPI TT_NOSP GetCorrelatedTime(DWORD reserved, LONGLONG *clock, LONGLONG *system) override
+    [[gnu::noinline]] HRESULT WINAPI TT_NOSP GetCorrelatedTime(DWORD reserved, LONGLONG *clock, LONGLONG *system) override
     {
         (void)reserved;
         if (!clock || !system || !tt_mem_writable(clock, sizeof(*clock)) || !tt_mem_writable(system, sizeof(*system))) return E_POINTER;
@@ -2630,7 +2630,7 @@ HRESULT WINAPI TimeSourceSink::OnClockStart(LONGLONG system, LONGLONG offset)
     owner->state_ = MFCLOCK_STATE_RUNNING; owner->start_sys_ = system; owner->start_time_ = offset;
     return S_OK;
 }
-HRESULT WINAPI TimeSourceSink::OnClockStop(LONGLONG)
+[[gnu::noinline]] HRESULT WINAPI TimeSourceSink::OnClockStop(LONGLONG)
 {
     tt::ScopedLock l(owner->lock_);
     if (owner->state_ != MFCLOCK_STATE_INVALID) owner->state_ = MFCLOCK_STATE_STOPPED;
@@ -3032,10 +3032,10 @@ public:
         notify(PAUSE, system_time(), 0, 0);
         return S_OK;
     }
-    HRESULT set_rate(float rate)
+    [[gnu::noinline]] HRESULT set_rate(float rate)
     {
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!source_) return MF_E_CLOCK_NO_TIME_SOURCE;
             rate_ = rate;
             poll_epoch_++;
@@ -6767,7 +6767,7 @@ public:
     HRESULT WINAPI QueueEvent(DWORD type, const GUID &ext, HRESULT status, const PROPVARIANT *v) override
     { return eq_ ? eq_->QueueEventParamVar(type, ext, status, v) : MF_E_SHUTDOWN; }
 
-    HRESULT WINAPI TT_NOSP GetCharacteristics(DWORD *caps) override
+    [[gnu::noinline]] HRESULT WINAPI TT_NOSP GetCharacteristics(DWORD *caps) override
     {
         if (!tt_probe_write_obj(caps)) return E_POINTER;
         {
@@ -6806,7 +6806,7 @@ public:
     {
         if (src_) {
             {
-                tt::ScopedLock l(src_->lock_);
+                tt::SysvScopedLock l(src_->lock_);
                 if (src_->media_stream_ == this) src_->media_stream_ = nullptr;
             }
             src_->Release();
@@ -8691,7 +8691,7 @@ public:
     }
 
     /* ---- IMFMediaSource ---- */
-    HRESULT WINAPI GetCharacteristics(DWORD *caps) override
+    [[gnu::noinline]] HRESULT WINAPI GetCharacteristics(DWORD *caps) override
     {
         if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
         {
