@@ -53,6 +53,7 @@ extern void tt_com_mta_drain_retired(void);
 #include "util/host_clock.h"
 #include "util/random.h"
 #include "util/time64.h"
+#include "util/sysv_lock.h"
 extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
 
 extern uint64_t tt_version_disk_fixed(LPCWSTR file);   /* version.cpp */
@@ -410,7 +411,7 @@ ustr Package::prop_locked(const ustr &n) const
 }
 ustr Package::prop(const ustr &n)
 {
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     return prop_locked(n);
 }
 static bool pkg_map_set(std::map<ustr, ustr> &m, const ustr &k, const ustr &v)
@@ -455,7 +456,7 @@ void Package::set_prop(const ustr &n, const ustr &v)
     const ustr k_sd(u"SourceDir"), k_sdu(u"SOURCEDIR"), k_rd(u"ROOTDRIVE");
     bool need_resolve = false;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (in_deferred) return;
         bool dir_prop = dirs.count(n) != 0;
         bool affects_dirs = dir_prop || n == k_sd || n == k_sdu || n == k_rd;
@@ -490,7 +491,7 @@ static void log_write(bool raw, const char *text)
 {
     std::string path;
     {
-        tt::ScopedLock l(ui_lock);
+        tt::SysvScopedLock l(ui_lock);
         path = ui.log_path;
     }
     if (path.empty()) return;
@@ -527,14 +528,14 @@ void Package::log(const char *fmt, ...)
     std::string path;
     uint32_t gen;
     {
-        tt::ScopedLock l(ui_lock);
+        tt::SysvScopedLock l(ui_lock);
         path = ui.log_path;
         gen = ui.log_gen;
     }
     FILE *old_fp = nullptr;
     bool need_open = false;
     {
-        tt::ScopedLock fl(log_file.lock);
+        tt::SysvScopedLock fl(log_file.lock);
         int32_t dgen = (int32_t)(gen - log_file.gen);
         if (dgen < 0) {
             /* Stale ui.log_gen snapshot: keep newer log_file state intact */
@@ -565,7 +566,7 @@ void Package::log(const char *fmt, ...)
             if (!new_fp) close(fd);
         }
         if (!new_fp) {
-            tt::ScopedLock fl(log_file.lock);
+            tt::SysvScopedLock fl(log_file.lock);
             if ((int32_t)(gen - log_file.gen) >= 0) {
                 old_fp = log_file.fp;
                 log_file.fp = nullptr;
@@ -579,7 +580,7 @@ void Package::log(const char *fmt, ...)
     }
     FILE *drop_fp = nullptr;
     {
-        tt::ScopedLock fl(log_file.lock);
+        tt::SysvScopedLock fl(log_file.lock);
         if (new_fp) {
             int32_t dgen = (int32_t)(gen - log_file.gen);
             if (dgen > 0 || (!log_file.fp && dgen == 0)) {
@@ -674,7 +675,7 @@ static int send_ui_raw(int type, Record *rec, const ustr &text = ustr())
 {
     void *h, *ctx, *rh, *rctx; DWORD filter, rfilter; bool ansi;
     {
-        tt::ScopedLock l(ui_lock);
+        tt::SysvScopedLock l(ui_lock);
         h = ui.handler; ctx = ui.context; filter = ui.filter; ansi = ui.handler_ansi;
         rh = ui.rec_handler; rctx = ui.rec_context; rfilter = ui.rec_filter;
     }
@@ -766,7 +767,7 @@ int Package::message(int type, Record *rec)
     int kind = type & 0xFF000000;
     if (kind == 0x08000000 /* ACTIONSTART */ && rec) {
         ustr an = rec->str(1), at = rec->str(3);
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         action_name = std::move(an);
         action_template = std::move(at);
     }
@@ -775,7 +776,7 @@ int Package::message(int type, Record *rec)
     if (kind == 0x09000000 /* ACTIONDATA */ && rec) {
         ustr an, at;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             an = action_name;
             at = action_template;
         }
@@ -817,7 +818,7 @@ int Package::message(int type, Record *rec)
     }
     int level;
     {
-        tt::ScopedLock l(ui_lock);
+        tt::SysvScopedLock l(ui_lock);
         level = ui.level;
     }
     ustr text = send_rec ? format_record(this, *send_rec) : ustr();
@@ -1208,7 +1209,7 @@ bool Package::resolve_dirs()
         ustr snap_sd, snap_sdu, snap_rd, snap_bp;
         bool snap_compressed = false;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             bool any_unresolved = !dirs_resolved;
             if (!any_unresolved) {
                 for (const auto &kv : dirs) {
@@ -1319,7 +1320,7 @@ bool Package::resolve_dirs()
             for (; !chain.empty(); chain.pop_back()) one(chain.back());
         }
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (dir_gen != gen) continue;
             for (size_t i = 0; i < snap.size(); i++) {
                 auto it = dirs.find(snap[i].id);
@@ -1346,7 +1347,7 @@ bool Package::refresh_file_targets(uint64_t *req_bytes_out)
         uint64_t gen = 0, req = 0;
         std::vector<ustr> cands;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (!dirs_resolved) continue;
             gen = dir_gen;
             if (!tt::try_vec_grow(cands, files.size())) return false;
@@ -1369,7 +1370,7 @@ bool Package::refresh_file_targets(uint64_t *req_bytes_out)
             if (!t.empty() && !under_drive_c(t, true)) t.clear();
         }
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (dir_gen != gen) continue;
             size_t n = std::min(files.size(), cands.size());
             for (size_t i = 0; i < n; i++) files[i].target = std::move(cands[i]);
@@ -1382,7 +1383,7 @@ ustr Package::target_path(const ustr &dir)
 {
     for (;;) {
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             auto it = dirs.find(dir);
             if (it == dirs.end()) return ustr();
             if (it->second.resolved) {
@@ -1397,7 +1398,7 @@ ustr Package::source_path(const ustr &dir)
 {
     for (;;) {
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             auto it = dirs.find(dir);
             if (it == dirs.end()) return ustr();
             if (it->second.resolved) {
@@ -1416,7 +1417,7 @@ static void query(Package *p, const char *sql, std::vector<Ptr<Record>> &out)
     out.clear();
     if (p->db->run(S(sql), nullptr, &out)) out.clear();
 }
-static bool has_table(Package *p, const char *t) { tt::ScopedLock l(p->db->lock); return p->db->table(S(t)) != nullptr; }
+static bool has_table(Package *p, const char *t) { tt::SysvScopedLock l(p->db->lock); return p->db->table(S(t)) != nullptr; }
 
 static void load_tables(Package *p)
 {
@@ -1518,7 +1519,7 @@ UINT Package::costing()
     std::vector<std::pair<ustr, int>> feat_snaps;
     std::vector<CompRegSnap> comp_snaps;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         cost_initialized = true;
         costed = true;
         for (auto &dk : dirs) dk.second.resolved = false;
@@ -1575,7 +1576,7 @@ UINT Package::costing()
     }
     bool any_reg_dir = false;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         for (auto &kv : features) kv.second.installed = IS_ABSENT;
         for (auto &kv : comps) kv.second.installed = kv.second.id.empty() ? IS_UNKNOWN : IS_ABSENT;
         if (installed) {
@@ -1607,7 +1608,7 @@ UINT Package::costing()
     if (any_reg_dir && !resolve_dirs()) return 14 /* ERROR_OUTOFMEMORY */;
     ustr root;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         /* feature levels from the Condition table */
         for (auto &r : cond_rows) {
             auto it = features.find(r->str(1));
@@ -1752,7 +1753,7 @@ UINT Package::costing()
     if (root.size() < 2 || root[1] != u':') root = u"C:\\";
     bool disk_ok = MSI_K32("GetDiskFreeSpaceExW", BOOL (WINAPI *)(const WCHAR *, uint64_t *, uint64_t *, uint64_t *))(wc(root), &avail, &total, &freeb) != FALSE;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (disk_ok) {
             uint64_t avail_512 = avail / 512, req_512 = (req_bytes + 511) / 512;
             uint64_t rem_512 = avail_512 > req_512 ? avail_512 - req_512 : 0;
@@ -1962,7 +1963,7 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
     /* a patch's medium: its files are all in the patch's cabinet */
     bool patch_medium;
     {
-        tt::ScopedLock l(p->db->lock);
+        tt::SysvScopedLock l(p->db->lock);
         patch_medium = job.cabinet.size() > 1 && job.cabinet[0] == u'#' && p->db->ext_streams.count(job.cabinet.substr(1));
     }
     ustr srcdir = with_bs(p->prop(u"SourceDir"));
@@ -2006,7 +2007,7 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
     if (job.cabinet[0] == u'#') {
         bool ok = false;
         {
-            tt::ScopedLock l(p->db->lock);
+            tt::SysvScopedLock l(p->db->lock);
             ok = p->db->stream_reader(job.cabinet.substr(1), rd, size);
         }
         if (!ok) return fail(p, u"The cabinet " + job.cabinet.substr(1) + u" is missing from the package");
@@ -2053,7 +2054,7 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
             if (next_job.cabinet.empty()) return false;
             if (next_job.cabinet[0] == u'#') {
                 std::function<bool(uint64_t, void *, size_t)> nrd; uint64_t nsz = 0;
-                tt::ScopedLock l(p->db->lock);
+                tt::SysvScopedLock l(p->db->lock);
                 if (!p->db->stream_reader(next_job.cabinet.substr(1), nrd, nsz)) return false;
                 next_out.read = nrd;
                 return true;
@@ -2631,7 +2632,7 @@ static UINT act_assemblies(Package *p, bool remove)
                 asm_names_ord[n->str(1)].emplace_back(n->str(2), n->str(3));
             }
         }
-        tt::ScopedLock dl(p->db->lock);
+        tt::SysvScopedLock dl(p->db->lock);
         for (auto &kv : asm_names_ord) {
             std::stable_sort(kv.second.begin(), kv.second.end(), [&](const auto &a, const auto &b) {
                 return p->db->intern(a.first) < p->db->intern(b.first);
@@ -3773,7 +3774,7 @@ static ustr extract_icon(Package *p, const ustr &icon)
     if (!under_drive_c(path, true)) return ustr();
     std::shared_ptr<Blob> b;
     {
-        tt::ScopedLock l(p->db->lock);
+        tt::SysvScopedLock l(p->db->lock);
         b = p->db->stream(u"Icon." + icon);
     }
     if (!b) return ustr();
@@ -4872,7 +4873,7 @@ static UINT run_custom(Package *p, const ustr &action, int type, const ustr &sou
         ustr dll;
         bool temp = base == 1;
         if (base == 1) dll = binary_to_temp(p, source, "dll");
-        else { tt::ScopedLock l(p->lock); auto fi = p->file_index.find(source); if (fi != p->file_index.end()) dll = p->files[fi->second].target; }
+        else { tt::SysvScopedLock l(p->lock); auto fi = p->file_index.find(source); if (fi != p->file_index.end()) dll = p->files[fi->second].target; }
         if (dll.empty()) return ignore ? ERROR_SUCCESS : fail(p, u"Custom action " + action + u": the DLL is missing");
         if (async) {
             struct AsyncDllArg { Ptr<Package> pkg; ustr dll, target; bool ignore, temp; };
@@ -4889,7 +4890,7 @@ static UINT run_custom(Package *p, const ustr &action, int type, const ustr &sou
             };
             bool room_ok = false;
             {
-                tt::ScopedLock l(p->lock);
+                tt::SysvScopedLock l(p->lock);
                 room_ok = tt::try_vec_grow(p->async_threads, p->async_threads.size() + 1u);
             }
             if (!room_ok) {
@@ -4907,7 +4908,7 @@ static UINT run_custom(Package *p, const ustr &action, int type, const ustr &sou
             }
             bool tracked = false;
             {
-                tt::ScopedLock l(p->lock);
+                tt::SysvScopedLock l(p->lock);
                 if (tt::try_vec_grow(p->async_threads, p->async_threads.size() + 1u)) {
                     p->async_threads.push_back(th);
                     tracked = true;
@@ -4933,7 +4934,7 @@ static UINT run_custom(Package *p, const ustr &action, int type, const ustr &sou
     case 18: {   /* EXE: installed file */
         ustr exe;
         {
-            tt::ScopedLock l(p->lock);
+            tt::SysvScopedLock l(p->lock);
             auto fi = p->file_index.find(source);
             if (fi == p->file_index.end()) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
             exe = p->files[fi->second].target;
@@ -4954,7 +4955,7 @@ static UINT run_custom(Package *p, const ustr &action, int type, const ustr &sou
     case 35: {   /* set a directory */
         ustr v = p->format(target);
         {
-            tt::ScopedLock l(p->lock);
+            tt::SysvScopedLock l(p->lock);
             p->dirs_resolved = false;
             p->dir_gen++;
             if (!p->in_deferred) {
@@ -5005,13 +5006,13 @@ static UINT run_custom(Package *p, const ustr &action, int type, const ustr &sou
         if (nested_path.empty()) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
         int saved_ui = 5;
         {
-            tt::ScopedLock l(ui_lock);
+            tt::SysvScopedLock l(ui_lock);
             saved_ui = ui.level;
             if ((ui.level & 0xF) > 3) ui.level = 3 /* INSTALLUILEVEL_BASIC */;
         }
         UINT r = install_package(nested_path, F(target));
         {
-            tt::ScopedLock l(ui_lock);
+            tt::SysvScopedLock l(ui_lock);
             ui.level = saved_ui;
         }
         return ignore ? ERROR_SUCCESS : r;
@@ -5773,7 +5774,7 @@ UINT Package::do_action(const ustr &a)
         std::vector<ustr> sys_dir_names;
         for (int i = 0; sys_dirs[i]; i++) sys_dir_names.push_back(S(sys_dirs[i]));
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             dirs_resolved = false;
             dir_gen++;
             for (const auto &dn : sys_dir_names) {
@@ -5811,14 +5812,14 @@ UINT Package::do_action(const ustr &a)
     if (a == u"LaunchConditions") return act_launch_conditions(this);
     if (a == u"FindRelatedProducts") return act_find_related(this);
     if (a == u"CostInitialize") {
-        { tt::ScopedLock l(lock); cost_initialized = true; costed = false; }
+        { tt::SysvScopedLock l(lock); cost_initialized = true; costed = false; }
         return resolve_dirs() ? ERROR_SUCCESS : 14 /* ERROR_OUTOFMEMORY */;
     }
     if (a == u"ResolveSource") {
         const ustr k_sd(u"SourceDir"), k_sdu(u"SOURCEDIR");
         ustr raw_sd, raw_sdu, bp;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             const ustr *bp_ptr = !package_path.empty() ? &package_path : (db ? &db->path : nullptr);
             if (!copy_opt_ustr_locked(raw_sd, prop_ptr_locked(k_sd)) ||
                 !copy_opt_ustr_locked(raw_sdu, prop_ptr_locked(k_sdu)) ||
@@ -5844,7 +5845,7 @@ UINT Package::do_action(const ustr &a)
             }
         }
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             dirs_resolved = false;
             dir_gen++;
             if (!sd.empty()) {
@@ -5857,7 +5858,7 @@ UINT Package::do_action(const ustr &a)
     }
     if (a == u"CostFinalize") return costing();
     if (a == u"InstallValidate") {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         install_validated = true;
         ustr root = prop_locked(u"ROOTDRIVE");
         ustr pv = (root.size() >= 2 && root[1] == u':') ? root.substr(0, 2) : ustr(u"C:");
@@ -6011,7 +6012,7 @@ UINT Package::sequence(const ustr &table)
     if (!db->has_table(table)) return ERROR_SUCCESS;
     if (table == u"InstallExecuteSequence") {
         const ustr k_sd(u"SourceDir");
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (props.erase(k_sd)) dir_gen++;
     }
     std::vector<Ptr<Record>> rows;
@@ -6038,7 +6039,7 @@ UINT Package::sequence(const ustr &table)
     /* wait for any asynchronous DLL custom actions before returning */
     std::vector<void *> ths;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         ths.swap(async_threads);
     }
     for (void *th : ths) {
@@ -6175,19 +6176,19 @@ static void user_folders(Package *p)
 UINT package_create(Database *db, const ustr &path, const ustr &cmdline, Ptr<Package> &out)
 {
     {
-        tt::ScopedLock l(db->lock);
+        tt::SysvScopedLock l(db->lock);
         if (!db->pkg_props_cb && db->has_table(u"_Property")) return E_INSTALL_PACKAGE_INVALID;
     }
     Ptr<Package> p(new (std::nothrow) Package());
     if (!p) return 14 /* ERROR_OUTOFMEMORY */;
     p->db = ref(db);
     {
-        tt::ScopedLock l(db->lock);
+        tt::SysvScopedLock l(db->lock);
         Package *raw_pkg = p.get();
         db->pkg_attached = true;
         db->pkg_props_owner = raw_pkg;
         db->pkg_props_cb = [raw_pkg](std::vector<std::pair<ustr, ustr>> &kv) {
-            tt::ScopedLock pl(raw_pkg->lock);
+            tt::SysvScopedLock pl(raw_pkg->lock);
             if (!tt::try_vec_grow(kv, kv.size() + raw_pkg->props.size())) return;
             for (const auto &e : raw_pkg->props) {
                 ustr k, v;
@@ -6217,7 +6218,7 @@ UINT package_create(Database *db, const ustr &path, const ustr &cmdline, Ptr<Pac
     if (db && db->suminfo && (db->suminfo->integer(15, 0) & 4)) {
         std::shared_ptr<Blob> ap;
         {
-            tt::ScopedLock dl(db->lock);
+            tt::SysvScopedLock dl(db->lock);
             ap = db->stream(u"AdminProperties");
         }
         if (ap && ap->data.size() >= 2) {
@@ -6258,7 +6259,7 @@ UINT package_create(Database *db, const ustr &path, const ustr &cmdline, Ptr<Pac
         if (mach != p->per_machine()) { if (mach) p->props[u"ALLUSERS"] = u"1"; else p->props.erase(u"ALLUSERS"); user_folders(p.get()); }
     } else p->props[u"ProductState"] = u"-1";
     {
-        tt::ScopedLock l(ui_lock);
+        tt::SysvScopedLock l(ui_lock);
         p->ui_level = ui.level;
     }
     p->props[u"UILevel"] = itos(p->ui_level & 0xF);
@@ -6493,7 +6494,7 @@ static UINT install_package_run_body(const ustr &path, const ustr &cmdline, bool
         ustr cl = u"\"" + exe + u"\" /i \"" + full + u"\" " + (lvl == 2 ? u"/qn" : lvl == 0 || lvl == 1 || lvl == 5 ? u"" : u"/qb");
         std::string log_path_snap;
         {
-            tt::ScopedLock l(ui_lock);
+            tt::SysvScopedLock l(ui_lock);
             if (!ui.log_path.empty() && tt::try_str_reserve(log_path_snap, ui.log_path.size()))
                 log_path_snap = ui.log_path;
         }
@@ -6801,7 +6802,7 @@ static UINT get_target(DWORD h, const ustr &dir, ustr &v, bool source)
     const ustr k_sd(u"SourceDir"), k_sdu(u"SOURCEDIR"), k_tdir(u"TARGETDIR");
     for (;;) {
         {
-            tt::ScopedLock l(p->lock);
+            tt::SysvScopedLock l(p->lock);
             if (!p->cost_initialized) return E_DIRECTORY;
             if (source && (dir == k_sd || dir == k_sdu) && !p->dirs.count(dir)) {
                 auto tit = p->dirs.find(k_tdir);
@@ -6908,7 +6909,7 @@ static UINT set_target(DWORD h, const ustr &dir, const ustr &path)
     }
     ustr final_val = with_bs(clean.empty() ? norm : clean);
     {
-        tt::ScopedLock l(p->lock);
+        tt::SysvScopedLock l(p->lock);
         if (!p->dirs.count(dir)) return E_DIRECTORY;
         p->dirs_resolved = false;
         p->dir_gen++;
@@ -6951,7 +6952,7 @@ static UINT comp_state(DWORD h, const ustr &c, int *inst, int *act, bool feature
     if (!p) return ERROR_INVALID_HANDLE;
     int iv = 0, av = 0;
     {
-        tt::ScopedLock l(p->lock);
+        tt::SysvScopedLock l(p->lock);
         if (!p->cost_initialized) return feature ? E_UNKNOWN_FEATURE : E_UNKNOWN_COMPONENT;
         if (feature) {
             auto it = p->features.find(c);
@@ -7012,7 +7013,7 @@ static UINT set_state(DWORD h, const ustr &c, int state, bool feature)
     if (state == IS_DEFAULT) state = IS_LOCAL;
     bool run_costing = false;
     {
-        tt::ScopedLock l(p->lock);
+        tt::SysvScopedLock l(p->lock);
         if (feature) {
             auto it = p->features.find(c);
             if (it == p->features.end()) return E_UNKNOWN_FEATURE;
@@ -7059,7 +7060,7 @@ static UINT set_feature_attributes_impl(DWORD h, const ustr &feat, DWORD attrs)
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
     if (feat.empty()) return E_UNKNOWN_FEATURE;
-    tt::ScopedLock l(p->lock);
+    tt::SysvScopedLock l(p->lock);
     if (!p->cost_initialized || p->costed || p->prop_locked(u"CostingComplete") == u"1")
         return E_FUNCTION_FAILED;
     auto it = p->features.find(feat);
@@ -7106,7 +7107,7 @@ static WINAPI BOOL tt_MsiGetMode(DWORD h, int mode)
     if (!p) return FALSE;
     switch (mode) {
     case 2: return !p->prop(u"Installed").empty();           /* MSIRUNMODE_MAINTENANCE */
-    case 4: { tt::ScopedLock l(ui_lock); return !ui.log_path.empty(); }   /* LOGENABLED */
+    case 4: { tt::SysvScopedLock l(ui_lock); return !ui.log_path.empty(); }   /* LOGENABLED */
     case 5: return TRUE;                                       /* OPERATIONS */
     case 6: return p->reboot == 1;                             /* REBOOTATEND */
     case 7: return p->reboot == 2;                             /* REBOOTNOW */
@@ -7174,7 +7175,7 @@ static WINAPI UINT tt_MsiGetFeatureCostW(DWORD h, const WCHAR *f, int tree, int 
     if (!p) return ERROR_INVALID_HANDLE;
     int out_cost = 0;
     {
-        tt::ScopedLock l(p->lock);
+        tt::SysvScopedLock l(p->lock);
         if (!p->features.count(fw)) return E_UNKNOWN_FEATURE;
         std::set<ustr> feats;
         auto try_add_feat = [&](const ustr &fn) -> int {
@@ -7242,7 +7243,7 @@ static UINT enum_comp_costs(DWORD h, const ustr *comp, DWORD idx, int state, ust
     if (p && !p->cost_initialized) return E_INVALID_HANDLE_STATE;
     if (p && (!p->costed || !p->install_validated)) return E_FUNCTION_NOT_CALLED;
     if (p && comp && !comp->empty()) {
-        tt::ScopedLock l(p->lock);
+        tt::SysvScopedLock l(p->lock);
         if (!p->comps.count(*comp)) return E_UNKNOWN_COMPONENT;
     }
     if (idx) return ERROR_NO_MORE_ITEMS;
@@ -7250,7 +7251,7 @@ static UINT enum_comp_costs(DWORD h, const ustr *comp, DWORD idx, int state, ust
     if (p && comp && !comp->empty()) {
         int c = 0;
         {
-            tt::ScopedLock l(p->lock);
+            tt::SysvScopedLock l(p->lock);
             c = comp_cost_sectors(p.get(), *comp);
         }
         *cost = c;
@@ -7294,7 +7295,7 @@ static UINT verify_disk_space(Package *p)
     for (;;) {
         bool resolved_all = true;
         {
-            tt::ScopedLock l(p->lock);
+            tt::SysvScopedLock l(p->lock);
             if (!p->cost_initialized) return E_INVALID_HANDLE_STATE;
             if (!p->dirs_resolved) {
                 resolved_all = false;
@@ -7356,7 +7357,7 @@ static WINAPI UINT tt_MsiGetFeatureInfoW(DWORD h, const WCHAR *f, DWORD *attrs, 
     DWORD a = 0;
     ustr ttl, desc;
     {
-        tt::ScopedLock l(p->lock);
+        tt::SysvScopedLock l(p->lock);
         auto it = p->features.find(fw);
         if (it == p->features.end()) return E_UNKNOWN_FEATURE;
         a = map_feature_attrs(it->second.attrs);
@@ -7383,7 +7384,7 @@ static WINAPI UINT tt_MsiGetFeatureInfoA(DWORD h, const char *f, DWORD *attrs, c
     DWORD a = 0;
     ustr ttl, desc;
     {
-        tt::ScopedLock l(p->lock);
+        tt::SysvScopedLock l(p->lock);
         auto it = p->features.find(fw);
         if (it == p->features.end()) return E_UNKNOWN_FEATURE;
         a = map_feature_attrs(it->second.attrs);
@@ -7404,7 +7405,7 @@ static WINAPI UINT tt_MsiGetFeatureValidStatesW(DWORD h, const WCHAR *f, DWORD *
         return ERROR_INVALID_PARAMETER;
     DWORD mask = 0;
     {
-        tt::ScopedLock l(p->lock);
+        tt::SysvScopedLock l(p->lock);
         auto it = p->features.find(fw);
         if (it == p->features.end()) return E_UNKNOWN_FEATURE;
         int a = it->second.attrs;
@@ -7427,7 +7428,7 @@ static ustr read_product_property_val(Package *p, const ustr &name)
 {
     ustr val;
     if (p->db) {
-        tt::ScopedLock dl(p->db->lock);
+        tt::SysvScopedLock dl(p->db->lock);
         if (p->db->has_table(u"Property")) {
             Ptr<Record> prm = make_rec(1);
             if (prm) {

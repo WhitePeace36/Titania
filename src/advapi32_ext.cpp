@@ -19,6 +19,7 @@
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include "fingerprint.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <climits>
 #include <dirent.h>
@@ -1001,7 +1002,7 @@ static WINAPI BOOL tt_IsTokenRestricted(HANDLE tok)
 {
     TokRef t(tok, 8 /* TOKEN_QUERY */);
     if (t.fail()) return FALSE;
-    tt::ScopedLock l(t->lock);
+    tt::SysvScopedLock l(t->lock);
     /* Win11 26100 (sweep168/sweep306): IsTokenRestricted checks restricting SIDs only;
      * WRITE_RESTRICTED with 0 restricting SIDs returns FALSE here (TokenIsRestricted/40 returns 1). */
     return (t->nrestrict > 0 || !t->restrict_sids.empty()) ? TRUE : FALSE;
@@ -2104,7 +2105,7 @@ static WINAPI BOOLEAN tt_AuditQuerySystemPolicy(const GUID_EXT_ *guids, ULONG co
             return FALSE;
         }
     }
-    tt::ScopedLock lk(g_audit_sys_lock);
+    tt::SysvScopedLock lk(g_audit_sys_lock);
     for (ULONG i = 0; i < count; i++) {
         auto it = g_audit_sys_map.find(out[i].AuditSubCategoryGuid);
         out[i].AuditingInformation = (it != g_audit_sys_map.end()) ? it->second : 0u;
@@ -2124,7 +2125,7 @@ void tt_audit_sys_policy_set(const void *sub_guid16, ULONG info)
 {
     GUID_EXT_ g = {};
     memcpy(&g, sub_guid16, sizeof(g));
-    tt::ScopedLock lk(g_audit_sys_lock);
+    tt::SysvScopedLock lk(g_audit_sys_lock);
     auto it = g_audit_sys_map.find(g);
     if (it != g_audit_sys_map.end()) {
         it->second = info;
@@ -2138,7 +2139,7 @@ ULONG tt_audit_sys_policy_get(const void *sub_guid16)
 {
     GUID_EXT_ g = {};
     memcpy(&g, sub_guid16, sizeof(g));
-    tt::ScopedLock lk(g_audit_sys_lock);
+    tt::SysvScopedLock lk(g_audit_sys_lock);
     auto it = g_audit_sys_map.find(g);
     return (it != g_audit_sys_map.end()) ? it->second : 0u;
 }
@@ -2220,7 +2221,7 @@ static WINAPI LONG tt_LsaQueryInformationPolicy(HANDLE pol, int info_class, void
         LONGLONG ret = 0;
         bool shut = false;
         {
-            tt::ScopedLock lk(lsa_ext_lock);
+            tt::SysvScopedLock lk(lsa_ext_lock);
             pct = g_lsa_policy.audit_log_percent;
             max_sz = g_lsa_policy.audit_log_size;
             ret = g_lsa_policy.audit_retention;
@@ -2238,7 +2239,7 @@ static WINAPI LONG tt_LsaQueryInformationPolicy(HANDLE pol, int info_class, void
         bool enabled = false;
         std::vector<DWORD> opts;
         {
-            tt::ScopedLock lk(lsa_ext_lock);
+            tt::SysvScopedLock lk(lsa_ext_lock);
             enabled = g_lsa_policy.audit_enabled;
             opts = g_lsa_policy.audit_options;
         }
@@ -2289,7 +2290,7 @@ static WINAPI LONG tt_LsaQueryInformationPolicy(HANDLE pol, int info_class, void
     case 6: { /* PolicyLsaServerRoleInformation */
         DWORD role = 0;
         {
-            tt::ScopedLock lk(lsa_ext_lock);
+            tt::SysvScopedLock lk(lsa_ext_lock);
             role = g_lsa_policy.server_role;
         }
         auto *p = (POLICY_LSA_SERVER_ROLE_INFO_ *)tt_heap_alloc(sizeof(POLICY_LSA_SERVER_ROLE_INFO_), true);
@@ -2347,7 +2348,7 @@ static WINAPI LONG tt_LsaSetInformationPolicy(HANDLE pol, int info_class, void *
     case 1: { /* PolicyAuditLogInformation */
         POLICY_AUDIT_LOG_INFO_ in{};
         if (!tt_peek_copy(&in, buf, sizeof in)) return ST_INVALID_PARAMETER_;
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         g_lsa_policy.audit_log_size = in.MaximumLogSize;
         g_lsa_policy.audit_retention = in.AuditRetentionPeriod;
         g_lsa_policy.audit_shut_down = in.AuditLogFullShutdownInProgress != FALSE;
@@ -2367,7 +2368,7 @@ static WINAPI LONG tt_LsaSetInformationPolicy(HANDLE pol, int info_class, void *
             if (!tt_peek_copy(opts.data(), in.EventAuditingOptions, obytes))
                 return ST_INVALID_PARAMETER_;
         }
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         g_lsa_policy.audit_enabled = in.AuditingMode != FALSE;
         g_lsa_policy.audit_options = std::move(opts);
         return ST_SUCCESS_;
@@ -2375,14 +2376,14 @@ static WINAPI LONG tt_LsaSetInformationPolicy(HANDLE pol, int info_class, void *
     case 6: { /* PolicyLsaServerRoleInformation */
         POLICY_LSA_SERVER_ROLE_INFO_ in{};
         if (!tt_peek_copy(&in, buf, sizeof in)) return ST_INVALID_PARAMETER_;
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         g_lsa_policy.server_role = in.LsaServerRole;
         return ST_SUCCESS_;
     }
     case 10: { /* PolicyAuditFullSetInformation */
         BOOLEAN shut = 0;
         if (!tt_peek_copy(&shut, buf, sizeof shut)) return ST_INVALID_PARAMETER_;
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         g_lsa_policy.audit_shut_down = shut != FALSE;
         return ST_SUCCESS_;
     }
@@ -2767,7 +2768,7 @@ static WINAPI LONG tt_LsaStorePrivateData(HANDLE pol, LSA_US_ *key, LSA_US_ *dat
     std::u16string kl = to_lower_u16(k);
 
     if (!data) {
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         for (size_t i = 0; i < g_lsa_priv_data.size(); i++) {
             if (g_lsa_priv_data[i]->key_lower == kl) {
                 /* unique_ptr destructor runs ~lsa_private_entry() and explicit_bzero's data. */
@@ -2797,7 +2798,7 @@ static WINAPI LONG tt_LsaStorePrivateData(HANDLE pol, LSA_US_ *key, LSA_US_ *dat
         }
     }
 
-    tt::ScopedLock lk(lsa_ext_lock);
+    tt::SysvScopedLock lk(lsa_ext_lock);
     for (auto &ep : g_lsa_priv_data) {
         if (ep->key_lower == kl) {
             if (!ep->data.empty()) explicit_bzero(ep->data.data(), ep->data.size());
@@ -2837,7 +2838,7 @@ static WINAPI LONG tt_LsaRetrievePrivateData(HANDLE pol, LSA_US_ *key, LSA_US_ *
     LsaVecWipe data_wipe{data};
     bool found = false;
     {
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         for (const auto &ep : g_lsa_priv_data) {
             if (ep->key_lower == kl) {
                 /* Windows opens the secret first: a missing one is OBJECT_NAME_NOT_FOUND whatever the policy access */
@@ -2902,7 +2903,7 @@ static WINAPI LONG tt_LsaSetSecret(HANDLE secret_h, LSA_US_ *cur_val, LSA_US_ *o
         if (!ov.empty()) explicit_bzero(ov.data(), ov.size());
         return st;
     }
-    tt::ScopedLock lk(lsa_ext_lock);
+    tt::SysvScopedLock lk(lsa_ext_lock);
     auto *so = (lsa_secret_obj *)o->u.custom.data;
     if (!so->rec) {
         if (!cv.empty()) explicit_bzero(cv.data(), cv.size());
@@ -2944,7 +2945,7 @@ LONG tt_lsa_create_secret_impl(HANDLE pol, void *secret_name, DWORD access, HAND
 
     LsaRefPtr<lsa_secret_record> rec;
     {
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         for (const auto &r : g_lsa_secret_records) {
             if (r->name_lower == nl) return (LONG)0xC0000035u; /* STATUS_OBJECT_NAME_COLLISION */
         }
@@ -2955,7 +2956,7 @@ LONG tt_lsa_create_secret_impl(HANDLE pol, void *secret_name, DWORD access, HAND
     }
     auto *hobj = new (std::nothrow) lsa_secret_obj{ rec, map_secret_access(access) };
     if (!hobj) {
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         for (size_t i = 0; i < g_lsa_secret_records.size(); i++)
             if (g_lsa_secret_records[i] == rec) { if (i + 1 < g_lsa_secret_records.size()) g_lsa_secret_records[i] = std::move(g_lsa_secret_records.back()); g_lsa_secret_records.pop_back(); break; }
         return ST_NO_MEMORY_;
@@ -2963,7 +2964,7 @@ LONG tt_lsa_create_secret_impl(HANDLE pol, void *secret_name, DWORD access, HAND
     tt::Ref h_hold;
     HANDLE h = lsa_alloc_custom_handle(LSA_KIND_SECRET, (intptr_t)hobj, lsa_secret_destroy, &h_hold);
     if (!h) {
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         for (size_t i = 0; i < g_lsa_secret_records.size(); i++)
             if (g_lsa_secret_records[i] == rec) { if (i + 1 < g_lsa_secret_records.size()) g_lsa_secret_records[i] = std::move(g_lsa_secret_records.back()); g_lsa_secret_records.pop_back(); break; }
         delete hobj;
@@ -2971,7 +2972,7 @@ LONG tt_lsa_create_secret_impl(HANDLE pol, void *secret_name, DWORD access, HAND
     }
     if (!tt_poke(secret_out, h)) {
         if (h_hold) tt_handle_close_if(h, h_hold.get());
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         for (size_t i = 0; i < g_lsa_secret_records.size(); i++)
             if (g_lsa_secret_records[i] == rec) { if (i + 1 < g_lsa_secret_records.size()) g_lsa_secret_records[i] = std::move(g_lsa_secret_records.back()); g_lsa_secret_records.pop_back(); break; }
         return (LONG)0xC0000005u;
@@ -2993,7 +2994,7 @@ LONG tt_lsa_open_secret_impl(HANDLE pol, void *secret_name, DWORD access, HANDLE
 
     LsaRefPtr<lsa_secret_record> rec;
     {
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         for (const auto &r : g_lsa_secret_records) {
             if (r->name_lower == nl) { rec = r; break; }
         }
@@ -3046,7 +3047,7 @@ LONG tt_lsa_query_secret_impl(HANDLE secret_h, void **curr_val, int64_t *curr_ti
     LsaVecWipe cur_wipe{cur_v}, old_wipe{old_v};
     LONGLONG ct = 0, ot = 0;
     {
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         auto *so = (lsa_secret_obj *)o->u.custom.data;
         if (!so->rec) return ST_INVALID_HANDLE_;
         if (!(so->access & 0x00000002u /* SECRET_QUERY_VALUE */)) return ST_ACCESS_DENIED_;
@@ -3113,12 +3114,12 @@ LONG tt_lsa_delete_impl(HANDLE obj_h)
     int kind = o->u.custom.kind;
     void *data = o->u.custom.data;
     if (kind == LSA_KIND_SECRET) {
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         auto *so = (lsa_secret_obj *)data;
         if (!so->rec) return ST_INVALID_HANDLE_;
         if (!(so->access & 0x00010000u /* DELETE */)) return ST_ACCESS_DENIED_;
     } else if (kind == LSA_KIND_TRUSTED_DOMAIN) {
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         auto *tdo = (lsa_td_handle_obj *)data;
         if (!tdo->rec) return ST_INVALID_HANDLE_;
         if (!(tdo->access & 0x00010000u /* DELETE */)) return ST_ACCESS_DENIED_;
@@ -3132,7 +3133,7 @@ LONG tt_lsa_delete_impl(HANDLE obj_h)
     NTSTATUS cst = tt_handle_close_if_nt(obj_h, o.get());
     if (cst != 0) return (LONG)cst;
     if (kind == LSA_KIND_SECRET) {
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         auto *so = (lsa_secret_obj *)data;
         if (so->rec) {
             for (size_t i = 0; i < g_lsa_secret_records.size(); i++) {
@@ -3146,7 +3147,7 @@ LONG tt_lsa_delete_impl(HANDLE obj_h)
     } else if (kind == LSA_KIND_TRUSTED_DOMAIN) {
         LsaRefPtr<lsa_trusted_domain> rec;
         {
-            tt::ScopedLock lk(lsa_ext_lock);
+            tt::SysvScopedLock lk(lsa_ext_lock);
             auto *tdo = (lsa_td_handle_obj *)data;
             if (tdo->rec) {
                 rec = tdo->rec;
@@ -3323,7 +3324,7 @@ static WINAPI LONG tt_LsaCreateTrustedDomainEx(HANDLE pol, TRUSTED_DOMAIN_INFO_E
         if (!tt::try_str_reserve(flat, name.size())) return ST_NO_MEMORY_;
         flat = name;
     }
-    tt::ScopedLock lk(lsa_ext_lock);
+    tt::SysvScopedLock lk(lsa_ext_lock);
     for (const auto &tdp : g_trusted_domains) {
         if (tdp->name_lower == nl || sid_eq(tdp->sid.b, sb.b))
             return ST_OBJECT_NAME_COLLISION_;
@@ -3352,7 +3353,7 @@ static WINAPI LONG tt_LsaCreateTrustedDomainEx(HANDLE pol, TRUSTED_DOMAIN_INFO_E
     lk.unlock();
     if (!tt_poke(dom_out, h)) {
         if (h_hold) tt_handle_close_if(h, h_hold.get());
-        tt::ScopedLock lk2(lsa_ext_lock);
+        tt::SysvScopedLock lk2(lsa_ext_lock);
         for (size_t i = 0; i < g_trusted_domains.size(); i++) {
             if (g_trusted_domains[i] == td.get()) {
                 g_trusted_domains.erase_at(i);
@@ -3373,7 +3374,7 @@ static WINAPI LONG tt_LsaDeleteTrustedDomain(HANDLE pol, void *sid)
     if (!sid_copy(sb, sid, &pst)) return ST_INVALID_PARAMETER_;
     LsaRefPtr<lsa_trusted_domain> rec;
     {
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         for (size_t i = 0; i < g_trusted_domains.size(); i++) {
             if (sid_eq(g_trusted_domains[i]->sid.b, sb.b)) {
                 rec = g_trusted_domains.ref_at(i);
@@ -3400,7 +3401,7 @@ static WINAPI LONG tt_LsaOpenTrustedDomainByName(HANDLE pol, LSA_US_ *name, DWOR
     std::u16string nm;
     if (!read_lsa_us(name, nm, false, &st)) return st;
     std::u16string nl = to_lower_u16(nm);
-    tt::ScopedLock lk(lsa_ext_lock);
+    tt::SysvScopedLock lk(lsa_ext_lock);
     for (size_t i = 0; i < g_trusted_domains.size(); i++) {
         auto *tdp = g_trusted_domains[i];
         if (tdp->name_lower == nl || tdp->flat_lower == nl) {
@@ -3475,7 +3476,7 @@ static WINAPI LONG tt_LsaEnumerateTrustedDomains(HANDLE pol, ULONG *ctx, void **
     ULONG next_ctx = 0;
     bool more = false;
     {
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         if (start >= g_trusted_domains.size()) return ST_NO_MORE_ENTRIES_;
         const size_t max_bytes = (pref_max == 0xFFFFFFFFu) ? SIZE_MAX : (size_t)pref_max;
         for (size_t i = start; i < g_trusted_domains.size(); i++) {
@@ -3555,7 +3556,7 @@ static WINAPI LONG tt_LsaEnumerateTrustedDomainsEx(HANDLE pol, ULONG *ctx, void 
     ULONG next_ctx = 0;
     bool more = false;
     {
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         if (start >= g_trusted_domains.size()) return ST_NO_MORE_ENTRIES_;
         const size_t max_bytes = (pref_max == 0xFFFFFFFFu) ? SIZE_MAX : (size_t)pref_max;
         for (size_t i = start; i < g_trusted_domains.size(); i++) {
@@ -3782,7 +3783,7 @@ static WINAPI LONG tt_LsaQueryTrustedDomainInfo(HANDLE pol, void *sid, int info_
     lsa_trusted_domain snap{};
     bool found = false;
     {
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         for (const auto &tdp : g_trusted_domains) {
             if (sid_eq(tdp->sid.b, sb.b)) {
                 if (!copy_td_query_snap(snap, *tdp)) return ST_NO_MEMORY_;
@@ -3807,7 +3808,7 @@ static WINAPI LONG tt_LsaQueryTrustedDomainInfoByName(HANDLE pol, LSA_US_ *name,
     lsa_trusted_domain snap{};
     bool found = false;
     {
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         for (const auto *tdp : g_trusted_domains) {
             if (tdp->name_lower == nl || tdp->flat_lower == nl) {
                 if (!copy_td_query_snap(snap, *tdp)) return ST_NO_MEMORY_;
@@ -3826,7 +3827,7 @@ static WINAPI LONG tt_LsaSetTrustedDomainInformation(HANDLE pol, void *sid, int 
     NTSTATUS pst = 0;
     sid_buf sb;
     if (!sid_copy(sb, sid, &pst)) return ST_INVALID_PARAMETER_;
-    tt::ScopedLock lk(lsa_ext_lock);
+    tt::SysvScopedLock lk(lsa_ext_lock);
     for (auto &tdp : g_trusted_domains) {
         if (sid_eq(tdp->sid.b, sb.b)) return set_td_info(*tdp, info_class, buf);
     }
@@ -3840,7 +3841,7 @@ static WINAPI LONG tt_LsaSetTrustedDomainInfoByName(HANDLE pol, LSA_US_ *name, i
     std::u16string nm;
     if (!read_lsa_us(name, nm, false, &st)) return st;
     std::u16string nl = to_lower_u16(nm);
-    tt::ScopedLock lk(lsa_ext_lock);
+    tt::SysvScopedLock lk(lsa_ext_lock);
     for (auto *tdp : g_trusted_domains) {
         if (tdp->name_lower == nl || tdp->flat_lower == nl)
             return set_td_info(*tdp, info_class, buf);
@@ -3873,7 +3874,7 @@ static WINAPI BOOL tt_SaferCreateLevel(DWORD scope, DWORD level, DWORD open_flag
     obj->scope = scope;
     obj->level = level;
     {
-        tt::ScopedLock lk(safer_lock);
+        tt::SysvScopedLock lk(safer_lock);
         if (!tt::try_vec_grow(g_safer_levels, g_safer_levels.size() + 1)) {
             lk.unlock();
             delete obj;
@@ -3885,7 +3886,7 @@ static WINAPI BOOL tt_SaferCreateLevel(DWORD scope, DWORD level, DWORD open_flag
     if (!tt_poke(handle_out, (void *)obj)) {
         bool removed = false;
         {
-            tt::ScopedLock lk(safer_lock);
+            tt::SysvScopedLock lk(safer_lock);
             for (size_t i = 0; i < g_safer_levels.size(); i++) {
                 if (g_safer_levels[i] == obj) {
                     if (i + 1 < g_safer_levels.size()) g_safer_levels[i] = g_safer_levels.back();
@@ -3910,7 +3911,7 @@ static WINAPI BOOL tt_SaferCloseLevel(void *handle)
     if (!handle) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
     safer_level_obj *gone = nullptr;
     {
-        tt::ScopedLock lk(safer_lock);
+        tt::SysvScopedLock lk(safer_lock);
         for (size_t i = 0; i < g_safer_levels.size(); i++) {
             if (g_safer_levels[i] == handle) {
                 gone = g_safer_levels[i];
@@ -3930,7 +3931,7 @@ static WINAPI BOOL tt_SaferComputeTokenFromLevel(void *handle, HANDLE in_tok, HA
 {
     DWORD level = 0;
     {
-        tt::ScopedLock lk(safer_lock);
+        tt::SysvScopedLock lk(safer_lock);
         bool found = false;
         for (auto *x : g_safer_levels) if (x == handle) { level = x->level; found = true; break; }
         if (!found) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
@@ -4119,7 +4120,7 @@ static WINAPI BOOL tt_SaferSetLevelInformation(void *handle, DWORD info_class, v
         }
     }
 
-    tt::ScopedLock lk(safer_lock);
+    tt::SysvScopedLock lk(safer_lock);
     safer_level_obj *obj = nullptr;
     for (auto *x : g_safer_levels) if (x == handle) { obj = x; break; }
     if (!obj) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
@@ -4291,7 +4292,7 @@ static DWORD open_efs_raw_utf8(const char *path, ULONG flags, void **ctx_out)
     c->fd = fd;
     c->flags = flags;
     {
-        tt::ScopedLock lk(efs_raw_lock);
+        tt::SysvScopedLock lk(efs_raw_lock);
         if (!tt::try_vec_grow(g_efs_ctxs, g_efs_ctxs.size() + 1)) {
             lk.unlock();
             close(fd);
@@ -4304,7 +4305,7 @@ static DWORD open_efs_raw_utf8(const char *path, ULONG flags, void **ctx_out)
     if (!tt_poke(ctx_out, (void *)c)) {
         bool removed = false;
         {
-            tt::ScopedLock lk(efs_raw_lock);
+            tt::SysvScopedLock lk(efs_raw_lock);
             for (size_t i = 0; i < g_efs_ctxs.size(); i++) {
                 if (g_efs_ctxs[i] == c) {
                     if (i + 1 < g_efs_ctxs.size()) g_efs_ctxs[i] = g_efs_ctxs.back();
@@ -4359,7 +4360,7 @@ static WINAPI DWORD tt_ReadEncryptedFileRaw(fe_export_cb cb, void *cb_ctx, void 
     tt::UnwindUndo fd_undo((void *)nullptr, [](void *p) { if (!p) return; tt::KeepErrno ke; close((int)(intptr_t)p - 1); }, true);
     {
         tt::KeepErrno ke;
-        tt::ScopedLock lk(efs_raw_lock);
+        tt::SysvScopedLock lk(efs_raw_lock);
         for (auto *c : g_efs_ctxs) {
             if (c == ctx && c->fd >= 0) {
                 if (c->flags & 1u /* CREATE_FOR_IMPORT */) { wrong_mode = true; break; }
@@ -4422,7 +4423,7 @@ static WINAPI DWORD tt_WriteEncryptedFileRaw(fe_import_cb cb, void *cb_ctx, void
     tt::UnwindUndo fd_undo((void *)nullptr, [](void *p) { if (!p) return; tt::KeepErrno ke; close((int)(intptr_t)p - 1); }, true);
     {
         tt::KeepErrno ke;
-        tt::ScopedLock lk(efs_raw_lock);
+        tt::SysvScopedLock lk(efs_raw_lock);
         for (auto *c : g_efs_ctxs) {
             if (c == ctx && c->fd >= 0) {
                 if ((c->flags & 1u /* CREATE_FOR_IMPORT */) == 0) { wrong_mode = true; break; }
@@ -4488,7 +4489,7 @@ static WINAPI void tt_CloseEncryptedFileRaw(void *ctx)
     if (!ctx) return;
     efs_raw_ctx *gone = nullptr;
     {
-        tt::ScopedLock lk(efs_raw_lock);
+        tt::SysvScopedLock lk(efs_raw_lock);
         for (size_t i = 0; i < g_efs_ctxs.size(); i++) {
             if (g_efs_ctxs[i] == ctx) {
                 gone = g_efs_ctxs[i];
@@ -4524,7 +4525,7 @@ static WINAPI void *tt_OpenThreadWaitChainSession(DWORD flags, void *callback)
     s->flags = flags;
     s->callback = callback;
     {
-        tt::ScopedLock lk(wct_lock);
+        tt::SysvScopedLock lk(wct_lock);
         if (!tt::try_vec_grow(g_wct_sessions, g_wct_sessions.size() + 1)) {
             lk.unlock();
             delete s;
@@ -4542,7 +4543,7 @@ static WINAPI void tt_CloseThreadWaitChainSession(void *handle)
     if (!handle) return;
     wct_session *gone = nullptr;
     {
-        tt::ScopedLock lk(wct_lock);
+        tt::SysvScopedLock lk(wct_lock);
         for (size_t i = 0; i < g_wct_sessions.size(); i++) {
             if (g_wct_sessions[i] == handle) {
                 gone = g_wct_sessions[i];
@@ -4569,7 +4570,7 @@ static WINAPI BOOL tt_GetThreadWaitChain(void *handle, ULONG_PTR ctx, DWORD flag
     DWORD sflags = 0;
     void *scb = nullptr;
     {
-        tt::ScopedLock lk(wct_lock);
+        tt::SysvScopedLock lk(wct_lock);
         bool valid = false;
         for (auto *s : g_wct_sessions) {
             if (s == handle) { sflags = s->flags; scb = s->callback; valid = true; break; }
@@ -4798,7 +4799,7 @@ LONG lsa_td_create_basic(HANDLE pol, const std::u16string &name, const void *sid
     if (!sid_copy(sb, sid, &pst)) return ST_INVALID_PARAMETER_;
 
     std::u16string nl = to_lower_u16(name);
-    tt::ScopedLock lk(lsa_ext_lock);
+    tt::SysvScopedLock lk(lsa_ext_lock);
     for (const auto &tdp : g_trusted_domains) {
         if (tdp->name_lower == nl || sid_eq(tdp->sid.b, sb.b))
             return ST_OBJECT_NAME_COLLISION_;
@@ -4830,7 +4831,7 @@ LONG lsa_td_create_basic(HANDLE pol, const std::u16string &name, const void *sid
     lk.unlock();
     if (!tt_poke(dom_out, h)) {
         if (h_hold) tt_handle_close_if(h, h_hold.get());
-        tt::ScopedLock lk2(lsa_ext_lock);
+        tt::SysvScopedLock lk2(lsa_ext_lock);
         for (size_t i = 0; i < g_trusted_domains.size(); i++) {
             if (g_trusted_domains[i] == td.get()) {
                 g_trusted_domains.erase_at(i);
@@ -4854,7 +4855,7 @@ LONG lsa_td_open_by_sid(HANDLE pol, const void *sid, DWORD access, HANDLE *dom_o
     sid_buf sb;
     if (!sid_copy(sb, sid, &pst)) return ST_INVALID_PARAMETER_;
 
-    tt::ScopedLock lk(lsa_ext_lock);
+    tt::SysvScopedLock lk(lsa_ext_lock);
     for (size_t i = 0; i < g_trusted_domains.size(); i++) {
         auto *tdp = g_trusted_domains[i];
         if (sid_eq(tdp->sid.b, sb.b)) {
@@ -4884,7 +4885,7 @@ LONG lsa_td_query_by_handle(HANDLE td_h, int info_class, void **buf_out)
         return ST_INVALID_HANDLE_;
     lsa_trusted_domain snap{};
     {
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         auto *hobj = (lsa_td_handle_obj *)o->u.custom.data;
         if (!hobj->rec) return ST_INVALID_HANDLE_;
         DWORD need = 0;
@@ -4906,7 +4907,7 @@ LONG lsa_td_set_by_handle(HANDLE td_h, int info_class, void *buf)
     tt::Ref o = tt::handle(td_h, TT_OBJ_CUSTOM);
     if (!o || o->u.custom.kind != LSA_KIND_TRUSTED_DOMAIN || !o->u.custom.data)
         return ST_INVALID_HANDLE_;
-    tt::ScopedLock lk(lsa_ext_lock);
+    tt::SysvScopedLock lk(lsa_ext_lock);
     auto *hobj = (lsa_td_handle_obj *)o->u.custom.data;
     if (!hobj->rec) return ST_INVALID_HANDLE_;
     if (info_class == 3 && !(hobj->access & 0x0010u /* TRUSTED_SET_POSIX */))
@@ -4921,7 +4922,7 @@ bool lsa_td_exists_by_name(const std::u16string &name, std::u16string *canonical
 {
     if (canonical_lower_out) canonical_lower_out->clear();
     std::u16string nl = to_lower_u16(name);
-    tt::ScopedLock lk(lsa_ext_lock);
+    tt::SysvScopedLock lk(lsa_ext_lock);
     for (const auto *tdp : g_trusted_domains) {
         if (tdp->name_lower == nl || tdp->flat_lower == nl) {
             if (canonical_lower_out) {
@@ -4942,13 +4943,13 @@ bool lsa_handle_sd_get(HANDLE h, std::vector<BYTE> &out, DWORD *granted_out)
     if (!o) return false;
     if (o->u.custom.kind == 'L') {
         if (granted_out) *granted_out = (DWORD)(uintptr_t)o->u.custom.data;
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         if (!tt::try_vec_grow(out, g_lsa_policy.sd_blob.size())) return false;
         out = g_lsa_policy.sd_blob;
         return true;
     }
     if (o->u.custom.kind == LSA_KIND_TRUSTED_DOMAIN && o->u.custom.data) {
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         auto *hobj = (lsa_td_handle_obj *)o->u.custom.data;
         if (!hobj->rec) return false;
         if (granted_out) *granted_out = hobj->access;
@@ -4957,7 +4958,7 @@ bool lsa_handle_sd_get(HANDLE h, std::vector<BYTE> &out, DWORD *granted_out)
         return true;
     }
     if (o->u.custom.kind == LSA_KIND_SECRET && o->u.custom.data) {
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         auto *so = (lsa_secret_obj *)o->u.custom.data;
         if (!so->rec) return false;
         if (granted_out) *granted_out = so->access;
@@ -4982,19 +4983,19 @@ bool lsa_handle_sd_set(HANDLE h, const std::vector<BYTE> &sd, DWORD *granted_out
     staged = sd;
     if (kind == 'L') {
         if (granted_out) *granted_out = (DWORD)(uintptr_t)o->u.custom.data;
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         g_lsa_policy.sd_blob = std::move(staged);
         return true;
     }
     if (kind == LSA_KIND_TRUSTED_DOMAIN) {
-        tt::ScopedLock lk(lsa_ext_lock);
+        tt::SysvScopedLock lk(lsa_ext_lock);
         auto *hobj = (lsa_td_handle_obj *)o->u.custom.data;
         if (!hobj->rec) return false;
         if (granted_out) *granted_out = hobj->access;
         hobj->rec->sd_blob = std::move(staged);
         return true;
     }
-    tt::ScopedLock lk(lsa_ext_lock);
+    tt::SysvScopedLock lk(lsa_ext_lock);
     auto *so = (lsa_secret_obj *)o->u.custom.data;
     if (!so->rec) return false;
     if (granted_out) *granted_out = so->access;
@@ -5005,7 +5006,7 @@ bool lsa_handle_sd_set(HANDLE h, const std::vector<BYTE> &sd, DWORD *granted_out
 BOOL safer_level_handle_valid(void *handle, DWORD *level_out, DWORD *scope_out)
 {
     if (!handle) return FALSE;
-    tt::ScopedLock lk(safer_lock);
+    tt::SysvScopedLock lk(safer_lock);
     for (auto *x : g_safer_levels) {
         if (x == handle) {
             if (level_out) *level_out = x->level;
@@ -5057,7 +5058,7 @@ BOOL safer_get_level_info_impl(void *handle, DWORD info_class, void *buf, DWORD 
     }
     safer_level_obj copy, *obj = nullptr;   /* the program's buffer is not written under the lock */
     {
-        tt::ScopedLock lk(safer_lock);
+        tt::SysvScopedLock lk(safer_lock);
         for (auto *x : g_safer_levels) if (x == handle) { copy = *x; obj = &copy; break; }
     }
     if (!obj) {
@@ -5156,7 +5157,7 @@ BOOL safer_set_policy_info_impl(DWORD scope, DWORD info_class, DWORD bufsz, void
         tt_set_last_error(ERR_NOACCESS_);
         return FALSE;
     }
-    tt::ScopedLock lk(safer_lock);
+    tt::SysvScopedLock lk(safer_lock);
     safer_policy_state &ps = g_safer_policy[scope == 1 ? 0 : 1];
     switch (info_class) {
     case 2: /* SaferPolicyEnableTransparentEnforcement */

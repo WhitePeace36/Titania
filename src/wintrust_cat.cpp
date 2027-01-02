@@ -23,6 +23,7 @@
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -1234,7 +1235,7 @@ std::vector<ActionCacheEntry> *g_action_cache;
 
 void invalidate_action_cache(const GUID_ &g)
 {
-    tt::ScopedLock l(action_lock);
+    tt::SysvScopedLock l(action_lock);
     if (!g_action_cache) return;
     for (auto it = g_action_cache->begin(); it != g_action_cache->end(); ++it) {
         if (guid_eq(it->guid, g)) { g_action_cache->erase(it); return; }
@@ -2065,7 +2066,7 @@ static WINAPI BOOL tt_WintrustLoadFunctionPointers(GUID_ *pgActionID, CRYPT_PROV
     CRYPT_PROVIDER_FUNCTIONS_ cached{};
     bool hit = false;
     {
-        tt::ScopedLock l(action_lock);
+        tt::SysvScopedLock l(action_lock);
         if (g_action_cache) {
             for (const auto &e : *g_action_cache) {
                 if (guid_eq(e.guid, action_guid)) {
@@ -2168,7 +2169,7 @@ static WINAPI BOOL tt_WintrustLoadFunctionPointers(GUID_ *pgActionID, CRYPT_PROV
     memcpy(pPfns, &f, copy_sz);
     pPfns->cbStruct = cb;
     {
-        tt::ScopedLock l(action_lock);
+        tt::SysvScopedLock l(action_lock);
         if (!g_action_cache) g_action_cache = new (std::nothrow) std::vector<ActionCacheEntry>();
         if (g_action_cache) {
             bool exists = false;
@@ -2451,7 +2452,7 @@ static WINAPI BOOL tt_WTHelperGetKnownUsages(DWORD action, const void ***usages)
         arr[list.size()] = nullptr;
         bool ok = false;
         {
-            tt::ScopedLock l(known_usages_lock);
+            tt::SysvScopedLock l(known_usages_lock);
             if (!g_known_usage_allocs) g_known_usage_allocs = new (std::nothrow) std::vector<void *>();
             if (g_known_usage_allocs && tt::try_vec_grow(*g_known_usage_allocs, g_known_usage_allocs->size() + 1u)) {
                 g_known_usage_allocs->push_back((void *)arr);
@@ -2461,7 +2462,7 @@ static WINAPI BOOL tt_WTHelperGetKnownUsages(DWORD action, const void ***usages)
         if (!ok) { tt_heap_free(arr); return fail(14 /* ERROR_OUTOFMEMORY */); }
         if (!tt_poke_copy(usages, &arr, sizeof(arr))) {
             {
-                tt::ScopedLock l(known_usages_lock);
+                tt::SysvScopedLock l(known_usages_lock);
                 if (g_known_usage_allocs) {
                     for (auto it = g_known_usage_allocs->begin(); it != g_known_usage_allocs->end(); ++it) {
                         if (*it == (void *)arr) { g_known_usage_allocs->erase(it); break; }
@@ -2478,7 +2479,7 @@ static WINAPI BOOL tt_WTHelperGetKnownUsages(DWORD action, const void ***usages)
         if (!p) return TRUE;
         bool owned = false;
         {
-            tt::ScopedLock l(known_usages_lock);
+            tt::SysvScopedLock l(known_usages_lock);
             if (g_known_usage_allocs) {
                 for (auto it = g_known_usage_allocs->begin(); it != g_known_usage_allocs->end(); ++it) {
                     if (*it == p) { g_known_usage_allocs->erase(it); owned = true; break; }
@@ -2823,7 +2824,7 @@ static BOOL register_and_poke_cat_admin(cat_admin *c, void **out)
 {
     uint64_t cid = 0;
     {
-        tt::ScopedLock l(cat_lock);
+        tt::SysvScopedLock l(cat_lock);
         cid = g_next_cat_admin_id++;
         c->id = cid;
         if (!g_cat_admins) g_cat_admins = new (std::nothrow) std::vector<cat_admin *>();
@@ -2836,7 +2837,7 @@ static BOOL register_and_poke_cat_admin(cat_admin *c, void **out)
     if (!tt_poke(out, (void *)c)) {
         bool erased = false;
         {
-            tt::ScopedLock l(cat_lock);
+            tt::SysvScopedLock l(cat_lock);
             if (g_cat_admins) {
                 for (auto it = g_cat_admins->begin(); it != g_cat_admins->end(); ++it) {
                     if (*it == c && (*it)->id == cid) { g_cat_admins->erase(it); erased = true; break; }
@@ -2903,7 +2904,7 @@ static WINAPI BOOL tt_CryptCATAdminReleaseContext(void *h, DWORD flags)
     cat_admin *c = nullptr;
     cat_info *orphans = nullptr;
     {
-        tt::ScopedLock l(cat_lock);
+        tt::SysvScopedLock l(cat_lock);
         if (g_cat_admins) {
             for (auto it = g_cat_admins->begin(); it != g_cat_admins->end(); ++it) {
                 if (*it == h) { c = *it; g_cat_admins->erase(it); break; }
@@ -2945,7 +2946,7 @@ static WINAPI BOOL tt_CryptCATAdminCalcHashFromFileHandle2(void *h, HANDLE file,
 {
     const EVP_MD *md = nullptr;
     {
-        tt::ScopedLock l(cat_lock);
+        tt::SysvScopedLock l(cat_lock);
         cat_admin *c = find_cat_admin_locked(h);
         if (c) md = c->md;
     }
@@ -3056,7 +3057,7 @@ static void extract_catalog_hashes(const std::vector<unsigned char> &cat_bytes, 
 
 static void invalidate_cat_dir_cache(const std::string &unix_dir)
 {
-    tt::ScopedLock l(g_cat_idx_lock);
+    tt::SysvScopedLock l(g_cat_idx_lock);
     g_cat_idx_gen++;
     if (g_cat_dir_cache) g_cat_dir_cache->erase(unix_dir);
 }
@@ -3132,7 +3133,7 @@ static void lookup_cat_dir_matches(const std::string &unix_dir, const std::strin
         bool oom_locked = false;
         uint64_t gen0 = 0;
         {
-            tt::ScopedLock l(g_cat_idx_lock);
+            tt::SysvScopedLock l(g_cat_idx_lock);
             gen0 = g_cat_idx_gen;
             if (g_cat_dir_cache) {
                 auto it = g_cat_dir_cache->find(unix_dir);
@@ -3174,7 +3175,7 @@ static void lookup_cat_dir_matches(const std::string &unix_dir, const std::strin
             }
             bool hit = false;
             {
-                tt::ScopedLock l(g_cat_idx_lock);
+                tt::SysvScopedLock l(g_cat_idx_lock);
                 if (g_cat_idx_gen != gen0) {
                     invalidated = true;
                 } else if (g_cat_dir_cache) {
@@ -3213,7 +3214,7 @@ static void lookup_cat_dir_matches(const std::string &unix_dir, const std::strin
         if (!any_file_changed) {
             bool cache_miss = false;
             {
-                tt::ScopedLock l(g_cat_idx_lock);
+                tt::SysvScopedLock l(g_cat_idx_lock);
                 if (g_cat_idx_gen != gen0 || !g_cat_dir_cache) {
                     cache_miss = true;
                 } else {
@@ -3238,7 +3239,7 @@ static void lookup_cat_dir_matches(const std::string &unix_dir, const std::strin
         if (!reused_names.empty()) {
             bool need_retry = false;
             {
-                tt::ScopedLock l(g_cat_idx_lock);
+                tt::SysvScopedLock l(g_cat_idx_lock);
                 if (g_cat_idx_gen != gen0 || !g_cat_dir_cache) {
                     need_retry = true;
                 } else {
@@ -3288,7 +3289,7 @@ static void lookup_cat_dir_matches(const std::string &unix_dir, const std::strin
         if (key_ok) key_copy.assign(unix_dir.data(), unix_dir.size());
         bool committed = true;
         {
-            tt::ScopedLock l(g_cat_idx_lock);
+            tt::SysvScopedLock l(g_cat_idx_lock);
             if (g_cat_idx_gen != gen0) {
                 committed = false;
             } else {
@@ -3328,7 +3329,7 @@ static WINAPI void *tt_CryptCATAdminAddCatalog(void *h, WCHAR *catalogFile, WCHA
     GUID_ sub{};
     uint64_t admin_id = 0;
     {
-        tt::ScopedLock l(cat_lock);
+        tt::SysvScopedLock l(cat_lock);
         cat_admin *c = find_cat_admin_locked(h);
         if (!c) return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
         sub = c->subsystem;
@@ -3382,7 +3383,7 @@ static WINAPI void *tt_CryptCATAdminAddCatalog(void *h, WCHAR *catalogFile, WCHA
     ci->owner_id = admin_id;
     ci->win_path = std::move(win_full_w);
     {
-        tt::ScopedLock l(cat_lock);
+        tt::SysvScopedLock l(cat_lock);
         cat_admin *c = find_cat_admin_locked(h);
         if (!c || c->id != admin_id) { delete ci; return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER); }
         if (!g_cat_infos) g_cat_infos = new (std::nothrow) std::vector<cat_info *>();
@@ -3404,7 +3405,7 @@ static WINAPI BOOL tt_CryptCATAdminRemoveCatalog(void *h, const WCHAR *catalogFi
     if (!cat_snap[0] || flags) return fail(ERROR_INVALID_PARAMETER);
     GUID_ sub{};
     {
-        tt::ScopedLock l(cat_lock);
+        tt::SysvScopedLock l(cat_lock);
         cat_admin *c = find_cat_admin_locked(h);
         if (!c) return fail(ERROR_INVALID_PARAMETER);
         sub = c->subsystem;
@@ -3456,7 +3457,7 @@ static WINAPI BOOL tt_CryptCATAdminResolveCatalogPath(void *h, WCHAR *catalogFil
     if (!is_safe_cat_basename_u8(base8)) return fail(ERROR_INVALID_PARAMETER);
     GUID_ sub{};
     {
-        tt::ScopedLock l(cat_lock);
+        tt::SysvScopedLock l(cat_lock);
         cat_admin *c = find_cat_admin_locked(h);
         if (!c) return fail(ERROR_INVALID_PARAMETER);
         sub = c->subsystem;
@@ -3485,7 +3486,7 @@ static WINAPI void *tt_CryptCATAdminEnumCatalogFromHash(void *h, BYTE *hash, DWO
         cat_info *next_ci = nullptr;
         DWORD err = 0;
         {
-            tt::ScopedLock l(cat_lock);
+            tt::SysvScopedLock l(cat_lock);
             cat_admin *c = find_cat_admin_locked(h);
             if (!c) {
                 err = ERROR_INVALID_PARAMETER;
@@ -3534,7 +3535,7 @@ static WINAPI void *tt_CryptCATAdminEnumCatalogFromHash(void *h, BYTE *hash, DWO
         return nullptr;
     }
     {
-        tt::ScopedLock l(cat_lock);
+        tt::SysvScopedLock l(cat_lock);
         cat_admin *c = find_cat_admin_locked(h);
         if (!c) return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
         sub = c->subsystem;
@@ -3567,7 +3568,7 @@ static WINAPI void *tt_CryptCATAdminEnumCatalogFromHash(void *h, BYTE *hash, DWO
     }
     DWORD insert_err = 0;
     {
-        tt::ScopedLock l(cat_lock);
+        tt::SysvScopedLock l(cat_lock);
         cat_admin *c = find_cat_admin_locked(h);
         if (!c || c->id != admin_id) {
             insert_err = ERROR_INVALID_PARAMETER;
@@ -3595,7 +3596,7 @@ static WINAPI BOOL tt_CryptCATAdminReleaseCatalogContext(void *h, void *ctx, DWO
     if (flags || !ctx) return fail(ERROR_INVALID_PARAMETER);
     cat_info *ci = nullptr;
     {
-        tt::ScopedLock l(cat_lock);
+        tt::SysvScopedLock l(cat_lock);
         cat_admin *c = find_cat_admin_locked(h);
         if (!c || !g_cat_infos) return fail(ERROR_INVALID_PARAMETER);
         for (auto it = g_cat_infos->begin(); it != g_cat_infos->end(); ++it) {
@@ -3616,7 +3617,7 @@ static WINAPI BOOL tt_CryptCATCatalogInfoFromContext(void *ctx, CATALOG_INFO_ *i
         return fail(ERROR_INVALID_PARAMETER);
     std::vector<WCHAR> path;
     {
-        tt::ScopedLock l(cat_lock);
+        tt::SysvScopedLock l(cat_lock);
         cat_info *ci = find_cat_info_locked(ctx);
         if (!ci) return fail(ERROR_INVALID_PARAMETER);
         if (!tt::try_vec_grow(path, ci->win_path.size())) return fail(ERROR_NOT_ENOUGH_MEMORY);
@@ -3740,7 +3741,7 @@ static WINAPI HANDLE tt_CryptCATOpen(WCHAR *pwszFileName, DWORD fdwOpenFlags, UL
     s->bind();
 
     {
-        tt::ScopedLock l(catstore_lock);
+        tt::SysvScopedLock l(catstore_lock);
         s->id = g_next_cat_store_id++;
         if (!g_cat_stores) g_cat_stores = new (std::nothrow) std::vector<CatStore *>();
         if (!g_cat_stores || !tt::try_vec_grow(*g_cat_stores, g_cat_stores->size() + 1)) { delete s; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return (HANDLE)(intptr_t)-1; }
@@ -3787,7 +3788,7 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATAllocSortedMemberInfo(HANDLE hCatalog,
 
     SortedMemberAlloc *alloc = nullptr;
     {
-        tt::ScopedLock l(catstore_lock);
+        tt::SysvScopedLock l(catstore_lock);
         CatStore *s = find_cat_store_locked(hCatalog);
         if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
         CatMemberEntry *found = nullptr;
@@ -3829,7 +3830,7 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATAllocSortedMemberInfo(HANDLE hCatalog,
     }
 
     {
-        tt::ScopedLock l(sorted_member_lock);
+        tt::SysvScopedLock l(sorted_member_lock);
         if (!g_sorted_members) g_sorted_members = new (std::nothrow) std::vector<SortedMemberAlloc *>();
         if (!g_sorted_members || !tt::try_vec_grow(*g_sorted_members, g_sorted_members->size() + 1)) { delete alloc; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
         g_sorted_members->push_back(alloc);
@@ -3843,7 +3844,7 @@ static WINAPI void tt_CryptCATFreeSortedMemberInfo(HANDLE hCatalog, CRYPTCATMEMB
     if (!pCatMember) return;
     SortedMemberAlloc *alloc = nullptr;
     {
-        tt::ScopedLock l(sorted_member_lock);
+        tt::SysvScopedLock l(sorted_member_lock);
         if (g_sorted_members) {
             for (auto it = g_sorted_members->begin(); it != g_sorted_members->end(); ++it) {
                 if ((*it)->entry.pub.get() == pCatMember) {
@@ -3867,7 +3868,7 @@ static WINAPI BOOL tt_CryptCATVerifyMember(HANDLE hCatalog, CRYPTCATMEMBER_ *pCa
     std::vector<WCHAR> filename_w;
     bool from_store = false;
     {
-        tt::ScopedLock l(catstore_lock);
+        tt::SysvScopedLock l(catstore_lock);
         CatStore *s = find_cat_store_locked(hCatalog);
         if (!s) return fail(ERROR_INVALID_PARAMETER);
         CatMemberEntry *m = find_member_in_store(s, pCatMember);
@@ -3961,7 +3962,7 @@ static WINAPI BOOL tt_CryptCATClose(HANDLE hCatalog)
 {
     CatStore *s = nullptr;
     {
-        tt::ScopedLock l(catstore_lock);
+        tt::SysvScopedLock l(catstore_lock);
         if (g_cat_stores) {
             for (auto it = g_cat_stores->begin(); it != g_cat_stores->end(); ++it) {
                 if (*it == hCatalog) { s = *it; g_cat_stores->erase(it); break; }
@@ -3997,7 +3998,7 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATGetMemberInfo(HANDLE hCatalog, WCHAR *
     if (!cat_copy_guest_wstr_z(pwszReferenceTag, tag_copy, cerr)) {
         tt_set_last_error(cerr); return nullptr;
     }
-    tt::ScopedLock l(catstore_lock);
+    tt::SysvScopedLock l(catstore_lock);
     CatStore *s = find_cat_store_locked(hCatalog);
     if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     for (auto &m : s->members) {
@@ -4034,7 +4035,7 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATGetAttrInfo(HANDLE hCatalog, CRYPTC
     if (!cat_copy_guest_wstr_z(pwszReferenceTag, tag_copy, cerr)) {
         tt_set_last_error(cerr); return nullptr;
     }
-    tt::ScopedLock l(catstore_lock);
+    tt::SysvScopedLock l(catstore_lock);
     CatStore *s = find_cat_store_locked(hCatalog);
     if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     CatMemberEntry *m = find_member_in_store(s, pCatMember);
@@ -4071,7 +4072,7 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATGetCatAttrInfo(HANDLE hCatalog, WCH
     if (!cat_copy_guest_wstr_z(pwszReferenceTag, tag_copy, cerr)) {
         tt_set_last_error(cerr); return nullptr;
     }
-    tt::ScopedLock l(catstore_lock);
+    tt::SysvScopedLock l(catstore_lock);
     CatStore *s = find_cat_store_locked(hCatalog);
     if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     for (auto &a : s->cat_attrs) {
@@ -4239,7 +4240,7 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATPutMemberInfo(HANDLE hCatalog, WCHAR *
         }
     }
 
-    tt::ScopedLock l(catstore_lock);
+    tt::SysvScopedLock l(catstore_lock);
     CatStore *s = find_cat_store_locked(hCatalog);
     if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (!tt::try_vec_grow(s->members, s->members.size() + 1u)) {
@@ -4270,7 +4271,7 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATPutAttrInfo(HANDLE hCatalog, CRYPTC
     }
     ae->bind();
 
-    tt::ScopedLock l(catstore_lock);
+    tt::SysvScopedLock l(catstore_lock);
     CatStore *s = find_cat_store_locked(hCatalog);
     if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     CatMemberEntry *m = find_member_in_store(s, pCatMember);
@@ -4302,7 +4303,7 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATPutCatAttrInfo(HANDLE hCatalog, WCH
     }
     ae->bind();
 
-    tt::ScopedLock l(catstore_lock);
+    tt::SysvScopedLock l(catstore_lock);
     CatStore *s = find_cat_store_locked(hCatalog);
     if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (!tt::try_vec_grow(s->cat_attrs, s->cat_attrs.size() + 1u)) {
@@ -4332,7 +4333,7 @@ static BOOL persist_cat_store(HANDLE hCatalog, uint64_t expected_id = 0)
     std::vector<MemberSnap> msnaps;
     std::vector<AttrSnap> csnaps;
     {
-        tt::ScopedLock l(catstore_lock);
+        tt::SysvScopedLock l(catstore_lock);
         CatStore *s = find_cat_store_locked(hCatalog);
         if (!s || (expected_id && s->id != expected_id)) return fail(ERROR_INVALID_PARAMETER);
         if (!tt::try_str_reserve(unix_path, s->unix_path.size())) return fail(ERROR_NOT_ENOUGH_MEMORY);
@@ -4820,7 +4821,7 @@ static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARS
 
     uint64_t hcat_id = 0;
     {
-        tt::ScopedLock l(catstore_lock);
+        tt::SysvScopedLock l(catstore_lock);
         CatStore *s = find_cat_store_locked(hcat);
         if (s) hcat_id = s->id;
     }
@@ -4851,7 +4852,7 @@ static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARS
 
     bool registered = false;
     {
-        tt::ScopedLock l(catcdf_lock);
+        tt::SysvScopedLock l(catcdf_lock);
         cdf->id = g_next_cat_cdf_id++;
         if (!g_cat_cdfs) g_cat_cdfs = new (std::nothrow) std::vector<CatCdf *>();
         if (g_cat_cdfs && tt::try_vec_grow(*g_cat_cdfs, g_cat_cdfs->size() + 1)) {
@@ -4881,7 +4882,7 @@ static WINAPI BOOL tt_CryptCATCDFClose(CRYPTCATCDF_ *pCDF)
     if (!pCDF) return fail(ERROR_INVALID_PARAMETER);
     CatCdf *cdf = nullptr;
     {
-        tt::ScopedLock l(catcdf_lock);
+        tt::SysvScopedLock l(catcdf_lock);
         if (g_cat_cdfs) {
             for (auto it = g_cat_cdfs->begin(); it != g_cat_cdfs->end(); ++it) {
                 if ((*it)->pub.get() == pCDF) { cdf = *it; g_cat_cdfs->erase(it); break; }
@@ -4897,7 +4898,7 @@ static WINAPI BOOL tt_CryptCATCDFClose(CRYPTCATCDF_ *pCDF)
         DWORD saved_err = tt_get_last_error();
         bool there;   /* (the program may have closed it) */
         {
-            tt::ScopedLock l(catstore_lock);
+            tt::SysvScopedLock l(catstore_lock);
             CatStore *s = find_cat_store_locked(cdf->owned_hcat);
             there = s && s->id == cdf->owned_hcat_id;
         }
@@ -4905,7 +4906,7 @@ static WINAPI BOOL tt_CryptCATCDFClose(CRYPTCATCDF_ *pCDF)
         tt_set_last_error(saved_err);
         CatStore *s = nullptr;
         {
-            tt::ScopedLock l(catstore_lock);
+            tt::SysvScopedLock l(catstore_lock);
             if (g_cat_stores) {
                 for (auto it = g_cat_stores->begin(); it != g_cat_stores->end(); ++it) {
                     if (*it == cdf->owned_hcat && (*it)->id == cdf->owned_hcat_id) {
@@ -4945,7 +4946,7 @@ static CRYPTCATATTRIBUTE_ *cat_put_attr_checked(HANDLE hCatalog, uint64_t expect
     ae->pub->dwAttrTypeAndAction = attr_type;
     ae->bind();
 
-    tt::ScopedLock l(catstore_lock);
+    tt::SysvScopedLock l(catstore_lock);
     CatStore *s = find_cat_store_locked(hCatalog);
     if (!s || s->id != expected_id) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -5040,7 +5041,7 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATCDFEnumCatAttributes(CRYPTCATCDF_ *
         HANDLE hcat = nullptr;
         uint64_t hcat_id = 0;
         {
-            tt::ScopedLock l(catcdf_lock);
+            tt::SysvScopedLock l(catcdf_lock);
             CatCdf *cdf = find_cat_cdf_locked(pCDF);
             if (!cdf || (cdf_id && cdf->id != cdf_id)) {
                 tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -5083,7 +5084,7 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATCDFEnumCatAttributes(CRYPTCATCDF_ *
             sc->val_bytes.empty() ? nullptr : sc->val_bytes.data());
         if (!attr) return finish(nullptr);
 
-        tt::ScopedLock l(catcdf_lock);
+        tt::SysvScopedLock l(catcdf_lock);
         CatCdf *cdf = find_cat_cdf_locked(pCDF);
         if (!cdf || cdf->id != cdf_id) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -5120,7 +5121,7 @@ static CRYPTCATMEMBER_ *cat_put_member_checked(HANDLE hCatalog, uint64_t expecte
     m->indirect = std::move(ind);
     m->bind();
 
-    tt::ScopedLock l(catstore_lock);
+    tt::SysvScopedLock l(catstore_lock);
     CatStore *s = find_cat_store_locked(hCatalog);
     if (!s || s->id != expected_id) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -5151,7 +5152,7 @@ static CRYPTCATATTRIBUTE_ *cat_put_member_attr_checked(HANDLE hCatalog, uint64_t
     ae->pub->dwAttrTypeAndAction = attr_type;
     ae->bind();
 
-    tt::ScopedLock l(catstore_lock);
+    tt::SysvScopedLock l(catstore_lock);
     CatStore *s = find_cat_store_locked(hCatalog);
     if (!s || s->id != expected_id) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -5211,7 +5212,7 @@ static bool cdf_enum_member_core(CRYPTCATCDF_ *pCDF, const CRYPTCATMEMBER_ *pPre
         HANDLE hcat = nullptr;
         uint64_t hcat_id = 0;
         {
-            tt::ScopedLock l(catcdf_lock);
+            tt::SysvScopedLock l(catcdf_lock);
             CatCdf *cdf = find_cat_cdf_locked(pCDF);
             if (!cdf || (cdf_id && cdf->id != cdf_id)) {
                 tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -5337,7 +5338,7 @@ static bool cdf_enum_member_core(CRYPTCATCDF_ *pCDF, const CRYPTCATMEMBER_ *pPre
         if (!mapped_ok) {
             invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_MEMBER_, CRYPTCAT_E_CDF_MEMBER_FILENOTFOUND_, sc->full_line);
             {
-                tt::ScopedLock l(catcdf_lock);
+                tt::SysvScopedLock l(catcdf_lock);
                 CatCdf *cdf = find_cat_cdf_locked(pCDF);
                 if (!cdf || cdf->id != cdf_id || idx >= cdf->members.size()) {
                     tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -5357,7 +5358,7 @@ static bool cdf_enum_member_core(CRYPTCATCDF_ *pCDF, const CRYPTCATMEMBER_ *pPre
         if (digest.empty()) {
             invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_MEMBER_, CRYPTCAT_E_CDF_MEMBER_INDIRECTDATA_, sc->full_line);
             {
-                tt::ScopedLock l(catcdf_lock);
+                tt::SysvScopedLock l(catcdf_lock);
                 CatCdf *cdf = find_cat_cdf_locked(pCDF);
                 if (!cdf || cdf->id != cdf_id || idx >= cdf->members.size()) {
                     tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -5402,7 +5403,7 @@ static bool cdf_enum_member_core(CRYPTCATCDF_ *pCDF, const CRYPTCATMEMBER_ *pPre
             hcat, hcat_id, sc->resolved_w, ref_tag_w, subj_guid, 0x200, std::move(ind), enc_ind);
         if (!member) return finish_sc(false);
 
-        tt::ScopedLock l(catcdf_lock);
+        tt::SysvScopedLock l(catcdf_lock);
         CatCdf *cdf = find_cat_cdf_locked(pCDF);
         if (!cdf || cdf->id != cdf_id || idx >= cdf->members.size()) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -5492,7 +5493,7 @@ static CRYPTCATATTRIBUTE_ *cdf_enum_member_attrs_core(CRYPTCATCDF_ *pCDF, const 
         HANDLE hcat = nullptr;
         uint64_t hcat_id = 0;
         {
-            tt::ScopedLock l(catcdf_lock);
+            tt::SysvScopedLock l(catcdf_lock);
             CatCdf *cdf = find_cat_cdf_locked(pCDF);
             if (!cdf || (cdf_id && cdf->id != cdf_id)) {
                 tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -5557,7 +5558,7 @@ static CRYPTCATATTRIBUTE_ *cdf_enum_member_attrs_core(CRYPTCATCDF_ *pCDF, const 
             (DWORD)sc->val_bytes.size(), sc->val_bytes.empty() ? nullptr : sc->val_bytes.data());
         if (!attr) return finish(nullptr);
 
-        tt::ScopedLock l(catcdf_lock);
+        tt::SysvScopedLock l(catcdf_lock);
         CatCdf *cdf = find_cat_cdf_locked(pCDF);
         if (!cdf || cdf->id != cdf_id || midx >= cdf->members.size()) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);

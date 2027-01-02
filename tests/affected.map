@@ -30802,3 +30802,17 @@ src/powrprof.cpp                       ^test_h85_p3_perf8_1440\b
 src/p4_doc_satellites.cpp              ^test_h85_p3_perf8_1440\b
 src/security.cpp                       ^test_h85_p3_perf8_1440\b
 tests/test_h85_p3_perf8_1440.c         ^test_h85_p3_perf8_1440\b
+src/wldap32.cpp                        ^test_h85_p3_perf9_1440\b
+src/pdh.cpp                            ^test_h85_p3_perf9_1440\b
+src/p2_security_ext.cpp                ^test_h85_p3_perf9_1440\b
+src/msi_package.cpp                    ^test_h85_p3_perf9_1440\b
+src/winsqlite3.cpp                     ^test_h85_p3_perf9_1440\b
+src/httpapi.cpp                        ^test_h85_p3_perf9_1440\b
+src/msacm.cpp                          ^test_h85_p3_perf9_1440\b
+src/crypt32.cpp                        ^test_h85_p3_perf9_1440\b
+src/mshtml_events.cpp                  ^test_h85_p3_perf9_1440\b
+src/wintrust_cat.cpp                   ^test_h85_p3_perf9_1440\b
+src/advapi32_ext.cpp                   ^test_h85_p3_perf9_1440\b
+src/samlib.cpp                         ^test_h85_p3_perf9_1440\b
+src/dstorage.cpp                       ^test_h85_p3_perf9_1440\b
+tests/test_h85_p3_perf9_1440.c         ^test_h85_p3_perf9_1440\b

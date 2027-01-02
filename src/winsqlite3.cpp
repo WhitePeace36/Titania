@@ -17,6 +17,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/url_pct.h"
+#include "util/sysv_lock.h"
 #include <sys/mman.h>
 #include <ctype.h>
 #include <dlfcn.h>
@@ -709,7 +710,7 @@ uint64_t g_sq_gen;
 void sq_reg(const void *p, uint8_t kind)
 {
     if (!p) return;
-    tt::ScopedLock lk(g_sq_live_lock);
+    tt::SysvScopedLock lk(g_sq_live_lock);
     if (!g_sq_live) {
         g_sq_live = new (std::nothrow) std::unordered_map<const void *, SqLiveEntry>();
         if (!g_sq_live) return;
@@ -719,7 +720,7 @@ void sq_reg(const void *p, uint8_t kind)
 bool sq_unreg(const void *p, uint8_t kind)
 {
     if (!p) return false;
-    tt::ScopedLock lk(g_sq_live_lock);
+    tt::SysvScopedLock lk(g_sq_live_lock);
     if (g_sq_live) {
         auto it = g_sq_live->find(p);
         if (it != g_sq_live->end() && it->second.kind == kind && !it->second.closing) {
@@ -732,7 +733,7 @@ bool sq_unreg(const void *p, uint8_t kind)
 bool sq_begin_close(const void *p, uint64_t *out_gen)
 {
     if (!p) return false;
-    tt::ScopedLock lk(g_sq_live_lock);
+    tt::SysvScopedLock lk(g_sq_live_lock);
     if (g_sq_live) {
         auto it = g_sq_live->find(p);
         if (it != g_sq_live->end() && it->second.kind == SQ_KIND_DB && !it->second.closing) {
@@ -746,7 +747,7 @@ bool sq_begin_close(const void *p, uint64_t *out_gen)
 uint64_t sq_get_gen(const void *p, uint8_t kind)
 {
     if (!p) return 0;
-    tt::ScopedLock lk(g_sq_live_lock);
+    tt::SysvScopedLock lk(g_sq_live_lock);
     if (g_sq_live) {
         auto it = g_sq_live->find(p);
         if (it != g_sq_live->end() && it->second.kind == kind) return it->second.gen;
@@ -755,7 +756,7 @@ uint64_t sq_get_gen(const void *p, uint8_t kind)
 }
 void sq_end_close(const void *p, uint64_t gen, const void *dm, uint64_t dm_gen, bool closed)
 {
-    tt::ScopedLock lk(g_sq_live_lock);
+    tt::SysvScopedLock lk(g_sq_live_lock);
     if (!g_sq_live) return;
     auto it = g_sq_live->find(p);
     if (it != g_sq_live->end() && it->second.gen == gen) {
@@ -771,7 +772,7 @@ void sq_end_close(const void *p, uint64_t gen, const void *dm, uint64_t dm_gen, 
 bool sq_valid(const void *p, uint8_t kind)
 {
     if (!p) return false;
-    tt::ScopedLock lk(g_sq_live_lock);
+    tt::SysvScopedLock lk(g_sq_live_lock);
     if (g_sq_live) {
         auto it = g_sq_live->find(p);
         return (it != g_sq_live->end() && it->second.kind == kind);
@@ -781,7 +782,7 @@ bool sq_valid(const void *p, uint8_t kind)
 bool sq_mutex_valid(const void *m)
 {
     if (!m) return false;
-    tt::ScopedLock lk(g_sq_live_lock);
+    tt::SysvScopedLock lk(g_sq_live_lock);
     if (g_sq_live) {
         auto it = g_sq_live->find(m);
         if (it != g_sq_live->end()) {
@@ -875,7 +876,7 @@ static std::unordered_map<uint64_t, void *> *g_sq_slice_cache;
 static const char *sq_guest_cstr(const char *s)
 {
     if (!s || (uintptr_t)s <= tt_probe_user_max()) return s;
-    tt::ScopedLock lk(g_sq_str_mu);
+    tt::SysvScopedLock lk(g_sq_str_mu);
     if (!g_sq_cstr_cache) g_sq_cstr_cache = new (std::nothrow) std::unordered_map<const void *, void *>();
     if (g_sq_cstr_cache) {
         auto it = g_sq_cstr_cache->find(s);
@@ -901,7 +902,7 @@ static const char *sq_guest_cstr_n(const char *s, size_t len)
     if (!s || (uintptr_t)s <= tt_probe_user_max()) return s;
     if (len == SIZE_MAX) return nullptr;
     uint64_t key = ((uint64_t)(uintptr_t)s << 32) | static_cast<uint32_t>(len);
-    tt::ScopedLock lk(g_sq_str_mu);
+    tt::SysvScopedLock lk(g_sq_str_mu);
     if (!g_sq_slice_cache) g_sq_slice_cache = new (std::nothrow) std::unordered_map<uint64_t, void *>();
     if (g_sq_slice_cache) {
         auto it = g_sq_slice_cache->find(key);
@@ -929,7 +930,7 @@ static const void *sq_guest_wstr(const void *s)
     size_t wlen = tt_wcslen(ws);
     size_t n = 0;
     if (__builtin_mul_overflow(wlen + 1u, sizeof(WCHAR), &n)) return nullptr;
-    tt::ScopedLock lk(g_sq_str_mu);
+    tt::SysvScopedLock lk(g_sq_str_mu);
     if (!g_sq_wstr_cache) g_sq_wstr_cache = new (std::nothrow) std::unordered_map<const void *, void *>();
     if (g_sq_wstr_cache) {
         auto it = g_sq_wstr_cache->find(s);
@@ -1073,7 +1074,7 @@ static void sysv_dtor_dispatch(void *p, void *ctx)
 
 static bool is_dtor_trampoline(HostDestructor fn)
 {
-    tt::ScopedLock lk(g_dtor_mutex);
+    tt::SysvScopedLock lk(g_dtor_mutex);
     return g_dtor_tramp_set.count(fn) != 0;
 }
 
@@ -1095,7 +1096,7 @@ static int resolve_destructor(GuestDestructor xDel, HostDestructor &out_hd)
         return SQLITE_OK_;
     }
     if (!tt_code_callable(reinterpret_cast<const void *>(xDel))) return SQLITE_MISUSE_;
-    tt::ScopedLock lk(g_dtor_mutex);
+    tt::SysvScopedLock lk(g_dtor_mutex);
     auto it = g_dtor_map.find(xDel);
     if (it != g_dtor_map.end()) {
         out_hd = it->second;
@@ -1218,7 +1219,7 @@ static inline void load_db_hook(sqlite3 *db, Cb DbHooks::*cb_m, void *DbHooks::*
 {
     if (g_hooks_count.load(std::memory_order_acquire) == 0) return;
     HookShard &sh = hook_shard(db);
-    tt::ScopedRdLock lk(sh.lock);
+    tt::SysvScopedRdLock lk(sh.lock);
     auto it = sh.map.find(db);
     if (it != sh.map.end()) {
         cb = it->second.get()->*cb_m;
@@ -1232,7 +1233,7 @@ static void erase_db_hooks(sqlite3 *db)
     HookShard &sh = hook_shard(db);
     SqRef<DbHooks> doomed;
     {
-        tt::ScopedWrLock lk(sh.lock);
+        tt::SysvScopedWrLock lk(sh.lock);
         auto it = sh.map.find(db);
         if (it != sh.map.end()) {
             doomed = std::move(it->second);
@@ -1256,11 +1257,11 @@ static SqRef<DbHooks> get_or_create_db_hooks(sqlite3 *db)
 {
     HookShard &sh = hook_shard(db);
     {
-        tt::ScopedRdLock lk(sh.lock);
+        tt::SysvScopedRdLock lk(sh.lock);
         auto it = sh.map.find(db);
         if (it != sh.map.end()) return it->second;
     }
-    tt::ScopedWrLock lk(sh.lock);
+    tt::SysvScopedWrLock lk(sh.lock);
     auto it = sh.map.find(db);
     if (it != sh.map.end()) return it->second;
     SqRef<DbHooks> h(new (std::nothrow) DbHooks());
@@ -1472,7 +1473,7 @@ static void sysv_func_xDestroy(void *p)
     auto *fc = static_cast<FuncCtx *>(p);
     if (!fc) return;
     {
-        tt::ScopedLock lk(g_func_ctx_mutex);
+        tt::SysvScopedLock lk(g_func_ctx_mutex);
         g_func_ctx_set.erase(fc);
     }
     GuestDestructor d = fc->xDestroy;
@@ -1625,7 +1626,7 @@ static int sysv_shadow_dispatch(const char *zName, void *ctx)
 static HostShadowNameCb alloc_shadow_tramp(GuestShadowNameCb fn)
 {
     if (!fn) return nullptr;
-    tt::ScopedLock lk(g_shadow_mutex);
+    tt::SysvScopedLock lk(g_shadow_mutex);
     auto it = g_shadow_map.find(fn);
     if (it != g_shadow_map.end()) return it->second;
     void *tramp = g_shadow_pool.alloc(reinterpret_cast<void *>(&sysv_shadow_dispatch), reinterpret_cast<void *>(fn), 1);
@@ -1661,7 +1662,7 @@ static int sysv_vtab_create(sqlite3 *db, void *pAux, int argc, const char *const
     if (r == SQLITE_OK_ && ppVTab && *ppVTab) {
         bool ok = false;
         {
-            tt::ScopedLock lk(g_vtab_mutex);
+            tt::SysvScopedLock lk(g_vtab_mutex);
             auto it = g_vtab_map.find(*ppVTab);
             if (it != g_vtab_map.end()) { it->second = mw; ok = true; }
             else if (tt::try_hash_insert_probe(g_vtab_map)) { g_vtab_map.emplace(*ppVTab, mw); ok = true; }
@@ -1684,7 +1685,7 @@ static int sysv_vtab_connect(sqlite3 *db, void *pAux, int argc, const char *cons
     if (r == SQLITE_OK_ && ppVTab && *ppVTab) {
         bool ok = false;
         {
-            tt::ScopedLock lk(g_vtab_mutex);
+            tt::SysvScopedLock lk(g_vtab_mutex);
             auto it = g_vtab_map.find(*ppVTab);
             if (it != g_vtab_map.end()) { it->second = mw; ok = true; }
             else if (tt::try_hash_insert_probe(g_vtab_map)) { g_vtab_map.emplace(*ppVTab, mw); ok = true; }
@@ -1700,14 +1701,14 @@ static int sysv_vtab_connect(sqlite3 *db, void *pAux, int argc, const char *cons
 
 static ModWrap *lookup_vtab_wrap(sqlite3_vtab *vt)
 {
-    tt::ScopedLock lk(g_vtab_mutex);
+    tt::SysvScopedLock lk(g_vtab_mutex);
     auto it = g_vtab_map.find(vt);
     return it != g_vtab_map.end() ? it->second : nullptr;
 }
 
 static ModWrap *lookup_cursor_wrap(sqlite3_vtab_cursor *cur)
 {
-    tt::ScopedLock lk(g_vtab_mutex);
+    tt::SysvScopedLock lk(g_vtab_mutex);
     auto it = g_vtab_cursor_map.find(cur);
     return it != g_vtab_cursor_map.end() ? it->second : nullptr;
 }
@@ -1724,7 +1725,7 @@ static int sysv_vtab_disconnect(sqlite3_vtab *vt)
 {
     ModWrap *mw = nullptr;
     {
-        tt::ScopedLock lk(g_vtab_mutex);
+        tt::SysvScopedLock lk(g_vtab_mutex);
         auto it = g_vtab_map.find(vt);
         if (it != g_vtab_map.end()) { mw = it->second; g_vtab_map.erase(it); }
     }
@@ -1737,7 +1738,7 @@ static int sysv_vtab_destroy(sqlite3_vtab *vt)
 {
     ModWrap *mw = nullptr;
     {
-        tt::ScopedLock lk(g_vtab_mutex);
+        tt::SysvScopedLock lk(g_vtab_mutex);
         auto it = g_vtab_map.find(vt);
         if (it != g_vtab_map.end()) { mw = it->second; g_vtab_map.erase(it); }
     }
@@ -1755,7 +1756,7 @@ static int sysv_vtab_open(sqlite3_vtab *vt, sqlite3_vtab_cursor **ppCur)
     if (r == SQLITE_OK_ && ppCur && *ppCur) {
         bool ok = false;
         {
-            tt::ScopedLock lk(g_vtab_mutex);
+            tt::SysvScopedLock lk(g_vtab_mutex);
             auto it = g_vtab_cursor_map.find(*ppCur);
             if (it != g_vtab_cursor_map.end()) { it->second = mw; ok = true; }
             else if (tt::try_hash_insert_probe(g_vtab_cursor_map)) { g_vtab_cursor_map.emplace(*ppCur, mw); ok = true; }
@@ -1773,7 +1774,7 @@ static int sysv_vtab_close(sqlite3_vtab_cursor *cur)
 {
     ModWrap *mw = nullptr;
     {
-        tt::ScopedLock lk(g_vtab_mutex);
+        tt::SysvScopedLock lk(g_vtab_mutex);
         auto it = g_vtab_cursor_map.find(cur);
         if (it != g_vtab_cursor_map.end()) { mw = it->second; g_vtab_cursor_map.erase(it); }
     }
@@ -1911,7 +1912,7 @@ static int sysv_vtab_find_function(
         fc->xFunc = gfn;
         bool inserted = false;
         {
-            tt::ScopedLock lk(g_func_ctx_mutex);
+            tt::SysvScopedLock lk(g_func_ctx_mutex);
             if (tt::try_hash_insert_probe(g_func_ctx_set)) {
                 g_func_ctx_set.insert(fc);
                 inserted = true;
@@ -1920,7 +1921,7 @@ static int sysv_vtab_find_function(
         if (!inserted) { delete fc; return 0; }
         bool pushed = false;
         {
-            tt::ScopedLock lk(g_vtab_mutex);
+            tt::SysvScopedLock lk(g_vtab_mutex);
             if (tt::try_vec_grow(mw->find_func_ctxs, mw->find_func_ctxs.size() + 1u)) {
                 mw->find_func_ctxs.push_back(fc);
                 pushed = true;
@@ -1928,7 +1929,7 @@ static int sysv_vtab_find_function(
         }
         if (!pushed) {
             {
-                tt::ScopedLock lk(g_func_ctx_mutex);
+                tt::SysvScopedLock lk(g_func_ctx_mutex);
                 g_func_ctx_set.erase(fc);
             }
             delete fc;
@@ -1957,7 +1958,7 @@ static void sysv_vtab_mod_dtor(void *p)
     if (!mw) return;
     std::vector<FuncCtx *> fcs;
     {
-        tt::ScopedLock lk(g_vtab_mutex);
+        tt::SysvScopedLock lk(g_vtab_mutex);
         for (auto it = g_vtab_map.begin(); it != g_vtab_map.end(); ) {
             if (it->second == mw) it = g_vtab_map.erase(it);
             else ++it;
@@ -1969,7 +1970,7 @@ static void sysv_vtab_mod_dtor(void *p)
         fcs.swap(mw->find_func_ctxs);
     }
     if (!fcs.empty()) {
-        tt::ScopedLock lk(g_func_ctx_mutex);
+        tt::SysvScopedLock lk(g_func_ctx_mutex);
         for (FuncCtx *fc : fcs) {
             g_func_ctx_set.erase(fc);
             tt::kill_magic(fc->magic);
@@ -2010,7 +2011,7 @@ static void sysv_mem_alarm_tramp(void *p, sqlite3_int64 used, int type)
     GuestMemAlarmCb cb = nullptr;
     void *arg = nullptr;
     {
-        tt::ScopedLock lk(g_global_cb_mutex);
+        tt::SysvScopedLock lk(g_global_cb_mutex);
         cb = g_mem_alarm_cb;
         arg = g_mem_alarm_arg;
     }
@@ -2026,7 +2027,7 @@ static void sysv_log_tramp(void *p, int err, const char *msg)
     GuestLogCb cb = nullptr;
     void *arg = nullptr;
     {
-        tt::ScopedLock lk(g_global_cb_mutex);
+        tt::SysvScopedLock lk(g_global_cb_mutex);
         cb = g_log_cb;
         arg = g_log_arg;
     }
@@ -2428,10 +2429,10 @@ static WINAPI int tt_sqlite3_auto_extension(void (WINAPI *xEntryPoint)(void))
     if (!h->auto_extension) return SQLITE_ERROR_;
     if (!xEntryPoint || !cb_fn_ok(xEntryPoint)) return SQLITE_MISUSE_;
     auto fn = reinterpret_cast<GuestAutoExtCb>(xEntryPoint);
-    tt::ScopedLock op_lk(g_auto_ext_op_mutex);
+    tt::SysvScopedLock op_lk(g_auto_ext_op_mutex);
     HostAutoExtEntry tramp = nullptr;
     {
-        tt::ScopedLock lk(g_global_cb_mutex);
+        tt::SysvScopedLock lk(g_global_cb_mutex);
         if (__atomic_load_n(&g_auto_ext_open_inflight, __ATOMIC_SEQ_CST) == 0)
             g_auto_ext_pool.drain_retired();
         if (g_auto_ext_map.find(fn) != g_auto_ext_map.end()) return SQLITE_OK_;
@@ -2447,7 +2448,7 @@ static WINAPI int tt_sqlite3_auto_extension(void (WINAPI *xEntryPoint)(void))
     }
     int r = h->auto_extension(tramp);
     if (r != SQLITE_OK_) {
-        tt::ScopedLock lk(g_global_cb_mutex);
+        tt::SysvScopedLock lk(g_global_cb_mutex);
         auto it = g_auto_ext_map.find(fn);
         if (it != g_auto_ext_map.end() && it->second == tramp) {
             g_auto_ext_map.erase(it);
@@ -2691,7 +2692,7 @@ static WINAPI int tt_sqlite3_busy_handler(sqlite3 *db, GuestBusyCb cb, void *arg
     auto hk = get_or_create_db_hooks(db);
     if (!hk) return SQLITE_NOMEM_;
     {
-        tt::ScopedWrLock lk(hook_shard(db).lock);
+        tt::SysvScopedWrLock lk(hook_shard(db).lock);
         hk->busy_cb = cb;
         hk->busy_arg = arg;
     }
@@ -2709,10 +2710,10 @@ static WINAPI int tt_sqlite3_cancel_auto_extension(void (WINAPI *xEntryPoint)(vo
     auto *h = sq();
     if (!h->cancel_auto_extension || !xEntryPoint) return 0;
     auto fn = reinterpret_cast<GuestAutoExtCb>(xEntryPoint);
-    tt::ScopedLock op_lk(g_auto_ext_op_mutex);
+    tt::SysvScopedLock op_lk(g_auto_ext_op_mutex);
     HostAutoExtEntry tramp = nullptr;
     {
-        tt::ScopedLock lk(g_global_cb_mutex);
+        tt::SysvScopedLock lk(g_global_cb_mutex);
         auto it = g_auto_ext_map.find(fn);
         if (it == g_auto_ext_map.end()) return 0;
         tramp = it->second;
@@ -2721,7 +2722,7 @@ static WINAPI int tt_sqlite3_cancel_auto_extension(void (WINAPI *xEntryPoint)(vo
     }
     int r = h->cancel_auto_extension(tramp);
     {
-        tt::ScopedLock lk(g_global_cb_mutex);
+        tt::SysvScopedLock lk(g_global_cb_mutex);
         bool busy = __atomic_load_n(&g_auto_ext_open_inflight, __ATOMIC_SEQ_CST) != 0;
         g_auto_ext_pool.release(reinterpret_cast<void *>(tramp), busy);
         if (!busy) g_auto_ext_pool.drain_retired();
@@ -2781,7 +2782,7 @@ static WINAPI int tt_sqlite3_close_v2(sqlite3 *db)
         SqRef<DbHooks> hk;
         bool need_attach = false;
         {
-            tt::ScopedWrLock lk(sh.lock);
+            tt::SysvScopedWrLock lk(sh.lock);
             auto it = sh.map.find(db);
             if (it != sh.map.end()) {
                 has_hooks = true;
@@ -2799,7 +2800,7 @@ static WINAPI int tt_sqlite3_close_v2(sqlite3 *db)
                                        sysv_zombie_dummy_coll, sysv_db_hooks_cleanup) == SQLITE_OK_) {
                 sentinel_ok = true;
             } else {
-                tt::ScopedWrLock lk(sh.lock);
+                tt::SysvScopedWrLock lk(sh.lock);
                 hk->zombie_sentinel_attached = false;
             }
         }
@@ -2824,7 +2825,7 @@ static WINAPI int tt_sqlite3_collation_needed(sqlite3 *db, void *arg, GuestCollN
     auto hk = get_or_create_db_hooks(db);
     if (!hk) return SQLITE_NOMEM_;
     {
-        tt::ScopedWrLock lk(hook_shard(db).lock);
+        tt::SysvScopedWrLock lk(hook_shard(db).lock);
         hk->coll_needed_cb = cb;
         hk->coll_needed_arg = arg;
     }
@@ -2838,7 +2839,7 @@ static WINAPI int tt_sqlite3_collation_needed16(sqlite3 *db, void *arg, GuestCol
     auto hk = get_or_create_db_hooks(db);
     if (!hk) return SQLITE_NOMEM_;
     {
-        tt::ScopedWrLock lk(hook_shard(db).lock);
+        tt::SysvScopedWrLock lk(hook_shard(db).lock);
         hk->coll_needed16_cb = cb;
         hk->coll_needed16_arg = arg;
     }
@@ -2875,7 +2876,7 @@ static WINAPI void *tt_sqlite3_commit_hook(sqlite3 *db, GuestCommitCb cb, void *
     if (!hk) return nullptr;
     void *prev = nullptr;
     {
-        tt::ScopedWrLock lk(hook_shard(db).lock);
+        tt::SysvScopedWrLock lk(hook_shard(db).lock);
         prev = hk->commit_arg;
         hk->commit_cb = cb;
         hk->commit_arg = arg;
@@ -2964,7 +2965,7 @@ static CDECL int tt_sqlite3_config(int op, ...)
         void *arg = __builtin_va_arg(ap, void *);
         if (!cb_fn_ok(cb)) { r = SQLITE_MISUSE_; break; }
         {
-            tt::ScopedLock lk(g_global_cb_mutex);
+            tt::SysvScopedLock lk(g_global_cb_mutex);
             g_log_cb = cb;
             g_log_arg = arg;
         }
@@ -3087,7 +3088,7 @@ static WINAPI int tt_sqlite3_create_function_v2(
     fc->xFinal = xFinal;
     fc->xDestroy = xDestroy;
     {
-        tt::ScopedLock lk(g_func_ctx_mutex);
+        tt::SysvScopedLock lk(g_func_ctx_mutex);
         if (!tt::try_hash_insert_probe(g_func_ctx_set)) { lk.unlock(); delete fc; return SQLITE_NOMEM_; }
         g_func_ctx_set.insert(fc);
     }
@@ -3218,7 +3219,7 @@ static WINAPI int tt_sqlite3_create_window_function(
     fc->xInverse = xInverse;
     fc->xDestroy = xDestroy;
     {
-        tt::ScopedLock lk(g_func_ctx_mutex);
+        tt::SysvScopedLock lk(g_func_ctx_mutex);
         if (!tt::try_hash_insert_probe(g_func_ctx_set)) { lk.unlock(); delete fc; return SQLITE_NOMEM_; }
         g_func_ctx_set.insert(fc);
     }
@@ -3516,7 +3517,7 @@ static WINAPI int tt_sqlite3_memory_alarm(GuestMemAlarmCb cb, void *arg, sqlite3
     if (!h->memory_alarm) return SQLITE_ERROR_;
     if (!cb_fn_ok(cb)) return SQLITE_MISUSE_;
     {
-        tt::ScopedLock lk(g_global_cb_mutex);
+        tt::SysvScopedLock lk(g_global_cb_mutex);
         g_mem_alarm_cb = cb;
         g_mem_alarm_arg = arg;
     }
@@ -3687,7 +3688,7 @@ static WINAPI void *tt_sqlite3_profile(sqlite3 *db, GuestProfileCb cb, void *arg
     if (!hk) return nullptr;
     void *prev = nullptr;
     {
-        tt::ScopedWrLock lk(hook_shard(db).lock);
+        tt::SysvScopedWrLock lk(hook_shard(db).lock);
         prev = hk->profile_arg;
         hk->profile_cb = cb;
         hk->profile_arg = arg;
@@ -3703,7 +3704,7 @@ static WINAPI void tt_sqlite3_progress_handler(sqlite3 *db, int nOps, GuestProgr
     auto hk = get_or_create_db_hooks(db);
     if (!hk) return;
     {
-        tt::ScopedWrLock lk(hook_shard(db).lock);
+        tt::SysvScopedWrLock lk(hook_shard(db).lock);
         hk->progress_cb = cb;
         hk->progress_arg = arg;
     }
@@ -3756,10 +3757,10 @@ static WINAPI int tt_sqlite3_reset(sqlite3_stmt *s)
 static WINAPI void tt_sqlite3_reset_auto_extension(void)
 {
     auto *h = sq();
-    tt::ScopedLock op_lk(g_auto_ext_op_mutex);
+    tt::SysvScopedLock op_lk(g_auto_ext_op_mutex);
     if (h->reset_auto_extension) h->reset_auto_extension();
     {
-        tt::ScopedLock lk(g_global_cb_mutex);
+        tt::SysvScopedLock lk(g_global_cb_mutex);
         bool busy = __atomic_load_n(&g_auto_ext_open_inflight, __ATOMIC_SEQ_CST) != 0;
         size_t n = g_auto_ext_map.size();
         for (const auto &kv : g_auto_ext_map)
@@ -3918,7 +3919,7 @@ static WINAPI void *tt_sqlite3_rollback_hook(sqlite3 *db, GuestRollbackCb cb, vo
     if (!hk) return nullptr;
     void *prev = nullptr;
     {
-        tt::ScopedWrLock lk(hook_shard(db).lock);
+        tt::SysvScopedWrLock lk(hook_shard(db).lock);
         prev = hk->rollback_arg;
         hk->rollback_cb = cb;
         hk->rollback_arg = arg;
@@ -3938,7 +3939,7 @@ static WINAPI int tt_sqlite3_rtree_geometry_callback(sqlite3 *db, const char *zG
     if (!rc) return SQLITE_NOMEM_;
     RtreeGeomCtx *raw = rc.get();
     {
-        tt::ScopedWrLock lk(hook_shard(db).lock);
+        tt::SysvScopedWrLock lk(hook_shard(db).lock);
         if (!tt::try_vec_grow(hk->rtree_geoms, hk->rtree_geoms.size() + 1u))
             return SQLITE_NOMEM_;
     }
@@ -3946,7 +3947,7 @@ static WINAPI int tt_sqlite3_rtree_geometry_callback(sqlite3 *db, const char *zG
     if (r == SQLITE_OK_) {
         bool stored = false;
         {
-            tt::ScopedWrLock lk(hook_shard(db).lock);
+            tt::SysvScopedWrLock lk(hook_shard(db).lock);
             if (tt::try_vec_grow(hk->rtree_geoms, hk->rtree_geoms.size() + 1u)) {
                 hk->rtree_geoms.push_back(std::move(rc));
                 stored = true;
@@ -3990,7 +3991,7 @@ static WINAPI int tt_sqlite3_set_authorizer(sqlite3 *db, GuestAuthCb cb, void *a
     auto hk = get_or_create_db_hooks(db);
     if (!hk) return SQLITE_NOMEM_;
     {
-        tt::ScopedWrLock lk(hook_shard(db).lock);
+        tt::SysvScopedWrLock lk(hook_shard(db).lock);
         hk->auth_cb = cb;
         hk->auth_arg = arg;
     }
@@ -4283,7 +4284,7 @@ static WINAPI void *tt_sqlite3_trace(sqlite3 *db, GuestTraceCb cb, void *arg)
     if (!hk) return nullptr;
     void *prev = nullptr;
     {
-        tt::ScopedWrLock lk(hook_shard(db).lock);
+        tt::SysvScopedWrLock lk(hook_shard(db).lock);
         prev = hk->trace_arg;
         hk->trace_cb = cb;
         hk->trace_arg = arg;
@@ -4299,7 +4300,7 @@ static WINAPI int tt_sqlite3_trace_v2(sqlite3 *db, unsigned uMask, GuestTraceV2C
     auto hk = get_or_create_db_hooks(db);
     if (!hk) return SQLITE_NOMEM_;
     {
-        tt::ScopedWrLock lk(hook_shard(db).lock);
+        tt::SysvScopedWrLock lk(hook_shard(db).lock);
         hk->trace_v2_cb = cb;
         hk->trace_v2_arg = pCtx;
     }
@@ -4326,7 +4327,7 @@ static WINAPI void *tt_sqlite3_update_hook(sqlite3 *db, GuestUpdateCb cb, void *
     if (!hk) return nullptr;
     void *prev = nullptr;
     {
-        tt::ScopedWrLock lk(hook_shard(db).lock);
+        tt::SysvScopedWrLock lk(hook_shard(db).lock);
         prev = hk->update_arg;
         hk->update_cb = cb;
         hk->update_arg = arg;
@@ -4361,7 +4362,7 @@ static WINAPI void *tt_sqlite3_user_data(sqlite3_context *ctx)
     if (!h->user_data || !ctx) return nullptr;
     void *raw = h->user_data(ctx);
     if (!raw) return nullptr;
-    tt::ScopedLock lk(g_func_ctx_mutex);
+    tt::SysvScopedLock lk(g_func_ctx_mutex);
     if (g_func_ctx_set.count(raw)) {
         return static_cast<FuncCtx *>(raw)->guest_pApp;
     }
@@ -4407,7 +4408,7 @@ static WINAPI sqlite3_vfs *tt_sqlite3_vfs_find(const char *zVfsName)
     if (name && (strcmp(name, "win32") == 0 || strcmp(name, "win32-longpath") == 0)) name = nullptr;
     sqlite3_vfs *vfs = h->vfs_find(name);
     if (vfs) {
-        tt::ScopedLock lk(g_vfs_mutex);
+        tt::SysvScopedLock lk(g_vfs_mutex);
         if (!g_host_vfs_set.count(vfs) && tt::try_hash_insert_probe(g_host_vfs_set))
             g_host_vfs_set.insert(vfs);
     }
@@ -4421,7 +4422,7 @@ static WINAPI int tt_sqlite3_vfs_register(sqlite3_vfs *vfs, int makeDflt)
     /* Only allow re-registering known host SysV VFS objects; never pass a raw guest WINAPI VFS table to SysV SQLite */
     bool known = false;
     {
-        tt::ScopedLock lk(g_vfs_mutex);
+        tt::SysvScopedLock lk(g_vfs_mutex);
         known = (g_host_vfs_set.count(vfs) != 0);
     }
     if (!known) return SQLITE_ERROR_;
@@ -4433,7 +4434,7 @@ static WINAPI int tt_sqlite3_vfs_unregister(sqlite3_vfs *vfs)
     if (!h->vfs_unregister || !vfs) return SQLITE_OK_;
     bool known = false;
     {
-        tt::ScopedLock lk(g_vfs_mutex);
+        tt::SysvScopedLock lk(g_vfs_mutex);
         known = (g_host_vfs_set.count(vfs) != 0);
     }
     /* SQLite spec: unregistering an unregistered or NULL VFS is a no-op returning SQLITE_OK */
@@ -4534,7 +4535,7 @@ static WINAPI void *tt_sqlite3_wal_hook(sqlite3 *db, GuestWalCb cb, void *arg)
     if (!hk) return nullptr;
     void *prev = nullptr;
     {
-        tt::ScopedWrLock lk(hook_shard(db).lock);
+        tt::SysvScopedWrLock lk(hook_shard(db).lock);
         prev = hk->wal_arg;
         hk->wal_cb = cb;
         hk->wal_arg = arg;
@@ -4632,7 +4633,7 @@ static WINAPI int tt_sqlite3_win32_set_directory8(DWORD type, const char *zValue
         }
     }
 
-    tt::ScopedLock lk(g_global_cb_mutex);
+    tt::SysvScopedLock lk(g_global_cb_mutex);
     if (*target) { if (h->free_fn) h->free_fn(*target); else tt_heap_free(*target); }
     *target = new_win;
     if (host_target) {
@@ -4686,7 +4687,7 @@ extern "C" void tt_winsqlite3_module_unloaded(const void *base, size_t size)
     uintptr_t lo = reinterpret_cast<uintptr_t>(base);
     uintptr_t hi = (size > UINTPTR_MAX - lo) ? UINTPTR_MAX : lo + size;
     {
-        tt::ScopedLock lk(g_dtor_mutex);
+        tt::SysvScopedLock lk(g_dtor_mutex);
         for (auto it = g_dtor_map.begin(); it != g_dtor_map.end(); ) {
             uintptr_t addr = reinterpret_cast<uintptr_t>(it->first);
             if (addr >= lo && addr < hi) {
@@ -4700,7 +4701,7 @@ extern "C" void tt_winsqlite3_module_unloaded(const void *base, size_t size)
         }
     }
     {
-        tt::ScopedLock lk(g_shadow_mutex);
+        tt::SysvScopedLock lk(g_shadow_mutex);
         for (auto it = g_shadow_map.begin(); it != g_shadow_map.end(); ) {
             uintptr_t addr = reinterpret_cast<uintptr_t>(it->first);
             if (addr >= lo && addr < hi) {
@@ -4713,11 +4714,11 @@ extern "C" void tt_winsqlite3_module_unloaded(const void *base, size_t size)
         }
     }
     {
-        tt::ScopedLock op_lk(g_auto_ext_op_mutex);
+        tt::SysvScopedLock op_lk(g_auto_ext_op_mutex);
         for (;;) {
             HostAutoExtEntry tramp = nullptr;
             {
-                tt::ScopedLock lk(g_global_cb_mutex);
+                tt::SysvScopedLock lk(g_global_cb_mutex);
                 for (auto it = g_auto_ext_map.begin(); it != g_auto_ext_map.end(); ++it) {
                     uintptr_t addr = reinterpret_cast<uintptr_t>(it->first);
                     if (addr >= lo && addr < hi) {
@@ -4731,7 +4732,7 @@ extern "C" void tt_winsqlite3_module_unloaded(const void *base, size_t size)
             if (!tramp) break;
             if (g_sq.cancel_auto_extension) g_sq.cancel_auto_extension(tramp);
             {
-                tt::ScopedLock lk(g_global_cb_mutex);
+                tt::SysvScopedLock lk(g_global_cb_mutex);
                 bool busy = __atomic_load_n(&g_auto_ext_open_inflight, __ATOMIC_SEQ_CST) != 0;
                 g_auto_ext_pool.release(reinterpret_cast<void *>(tramp), busy);
                 if (!busy) g_auto_ext_pool.drain_retired();

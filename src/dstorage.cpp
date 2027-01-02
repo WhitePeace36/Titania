@@ -24,6 +24,7 @@
 #include "util/unwind_lock.h"
 #include "util/plain_lock.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/io_uring.h>
@@ -849,7 +850,7 @@ class DsFile final : public tt::LiveCom<DsFile, IDStorageFile> {
 public:
     DsFile(int fd, std::u16string path) : fd_(fd), win_path_(std::move(path))
     {
-        tt::ScopedLock l(gstate().lock);
+        tt::SysvScopedLock l(gstate().lock);
         gstate().active_files++;
         counted_ = true;
     }
@@ -914,7 +915,7 @@ public:
 
     int acquire_fd()
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (closed_ || fd_ < 0) return -1;
         inflight_++;
         return fd_;
@@ -924,7 +925,7 @@ public:
     {
         int to_close = -1;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (inflight_ > 0) inflight_--;
             if (closed_ && inflight_ == 0 && fd_ >= 0) {
                 to_close = fd_;
@@ -1108,7 +1109,7 @@ class DsCustomDecompQueue final : public IDStorageCustomDecompressionQueue1 {
     {
         j->owned_src.reset();
         j->owned_dst.reset();
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (!destroying_ && job_pool_.size() < kMaxPooledJobs &&
             tt::try_vec_grow(job_pool_, job_pool_.size() + 1u)) {
             job_pool_.push_back(j);
@@ -1154,7 +1155,7 @@ public:
     ~DsCustomDecompQueue()
     {
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             destroying_ = true;
             pending_.clear();
             for (auto &kv : inflight_) {
@@ -1183,7 +1184,7 @@ public:
     {
         HANDLE src = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             ensure_event_locked();
             src = ev_handle_;
         }
@@ -1214,7 +1215,7 @@ public:
     {
         bool any_inflight = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             any_inflight = !inflight_.empty();
         }
         if (!any_inflight) return;
@@ -1222,7 +1223,7 @@ public:
             const auto &res = chunk[i];
             Job *j = nullptr;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 auto it = inflight_.find(res.Id);
                 if (it != inflight_.end()) {
                     j = it->second;
@@ -1253,7 +1254,7 @@ public:
                 Job *done_jobs[64];
                 UINT32 ndone = 0;
                 {
-                    tt::ScopedLock l(lock_);
+                    tt::SysvScopedLock l(lock_);
                     if (inflight_.empty()) continue;
                     for (UINT32 i = 0; i < take; ++i) {
                         auto it = inflight_.find(chunk[i].Id);
@@ -1290,7 +1291,7 @@ public:
     /* a queue closes: its thread in submit_batch_and_wait looks at its abort_flag, which is set already */
     void wake_waiters()
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         pthread_cond_broadcast(&wait_cv_);
     }
 
@@ -1312,7 +1313,7 @@ public:
         }
         size_t enqueued = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             ensure_event_locked();
             for (size_t i = 0; i < count; i++) {
                 Job *j = acquire_job_locked();
@@ -2159,7 +2160,7 @@ class DsQueue final : public IDStorageQueue2 {
 
     void record_error(HRESULT hr, const Cmd &c)
     {
-        tt::ScopedLock l(err_lock_);
+        tt::SysvScopedLock l(err_lock_);
         if (err_rec_.FailureCount == 0) {
             memset(&err_rec_.FirstFailure, 0, sizeof err_rec_.FirstFailure);
             err_rec_.FirstFailure.HResult = hr;
@@ -2404,7 +2405,7 @@ class DsQueue final : public IDStorageQueue2 {
             if (ws->work[j].type == DS_CMD_REQUEST) done_reqs++;
         }
         if (done_reqs) {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             uint32_t cur = queued_reqs_;
             __atomic_store_n(&queued_reqs_, cur >= done_reqs ? cur - done_reqs : 0u, __ATOMIC_RELEASE);
             ws->reqs_accounted = up_to;
@@ -2460,7 +2461,7 @@ class DsQueue final : public IDStorageQueue2 {
                 if (ws->work[j].type == DS_CMD_REQUEST) dropped++;
             }
             if (dropped) {
-                tt::ScopedLock l(ws->q->lock_);
+                tt::SysvScopedLock l(ws->q->lock_);
                 ws->reqs_accounted = ws->work.size();
                 uint32_t cur = ws->q->queued_reqs_;
                 __atomic_store_n(&ws->q->queued_reqs_, cur >= dropped ? cur - dropped : 0u, __ATOMIC_RELEASE);
@@ -2517,7 +2518,7 @@ class DsQueue final : public IDStorageQueue2 {
         {
             tt::NoStop ns;
             {
-                tt::ScopedLock l(q->lock_);
+                tt::SysvScopedLock l(q->lock_);
                 q->worker_done_ = true;
                 q->worker_tid_ = 0;
                 pthread_cond_broadcast(&q->cv_);
@@ -2562,7 +2563,7 @@ class DsQueue final : public IDStorageQueue2 {
         for (;;) {
             work.clear();
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 ws->work_idx = 0;
                 ws->reqs_accounted = 0;
                 ws->batch_n = 0;
@@ -2956,7 +2957,7 @@ class DsQueue final : public IDStorageQueue2 {
         }
         const pid_t tid = (pid_t)syscall(SYS_gettid);
         {
-            tt::ScopedLock l(q->lock_);
+            tt::SysvScopedLock l(q->lock_);
             q->worker_tid_ = tid;
         }
         q->worker_loop();
@@ -2964,7 +2965,7 @@ class DsQueue final : public IDStorageQueue2 {
         {
             tt::NoStop ns;
             {
-                tt::ScopedLock l(q->lock_);
+                tt::SysvScopedLock l(q->lock_);
                 q->worker_done_ = true;
                 q->worker_tid_ = 0;
                 pthread_cond_broadcast(&q->cv_);
@@ -3010,7 +3011,7 @@ public:
         if (err_ev_handle_) err_ev_obj_ = tt_handle_get(err_ev_handle_, TT_OBJ_EVENT);
 
         {
-            tt::ScopedLock gl(gstate().lock);
+            tt::SysvScopedLock gl(gstate().lock);
             gstate().active_queues++;
             counted_ = true;
         }
@@ -3031,7 +3032,7 @@ public:
             return false;
         }
         tt_object *th_obj = tt_handle_get(th, TT_OBJ_THREAD);
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         worker_thread_ = th;
         worker_thread_obj_ = th_obj;
         worker_started_ = true;
@@ -3301,7 +3302,7 @@ public:
         tt::UnwindUndo closer_undo(nullptr, join_closer_undo, /*at_end=*/true);
         HANDLE th = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (tt_pin_count(&worker_tid_)) return;
             while (worker_started_ && !worker_done_ && !tt_process_is_shutting_down()) {
                 if (tt_pin_count(&worker_tid_)) return;
@@ -3322,7 +3323,7 @@ public:
             HANDLE close_th = nullptr;
             tt_object *close_th_obj = nullptr;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (closer_tid_ == me) {
                     if (joined || worker_done_) {
                         close_th = worker_thread_;
@@ -3378,20 +3379,20 @@ public:
         for (;;) {
             Cmd *back = nullptr;
             {
-                tt::ScopedLock l(q->lock_);
+                tt::SysvScopedLock l(q->lock_);
                 if (!q->staged_.empty()) back = &q->staged_.back();
             }
             if (!back) break;
             release_cmd_refs(*back);
             {
-                tt::ScopedLock l(q->lock_);
+                tt::SysvScopedLock l(q->lock_);
                 if (!q->staged_.empty()) q->staged_.pop_back();
             }
         }
         q->join_worker();
         bool do_cleanup = false;
         {
-            tt::ScopedLock l(q->lock_);
+            tt::SysvScopedLock l(q->lock_);
             do_cleanup = q->cleanup_pending_;
             q->cleanup_pending_ = false;
         }
@@ -3416,7 +3417,7 @@ public:
         bool first_close = false;
         bool dec_global = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!closed_) {
                 first_close = true;
                 __atomic_store_n(&closed_, true, __ATOMIC_RELEASE);
@@ -3434,7 +3435,7 @@ public:
         }
         if (custom_q_) custom_q_->wake_waiters();
         if (dec_global) {
-            tt::ScopedLock gl(gstate().lock);
+            tt::SysvScopedLock gl(gstate().lock);
             if (gstate().active_queues > 0) gstate().active_queues--;
         }
         if (cs) {
@@ -3874,7 +3875,7 @@ HRESULT WINAPI TT_NOSP DsGDeflateCodec::DecompressBuffer(
 {
     std::vector<DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST> matched;
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         size_t n_match = 0;
         for (Job *j : pending_) {
             bool is_custom = j->req.CompressionFormat >= DS_COMP_CUSTOM_0;
@@ -3966,7 +3967,7 @@ HRESULT WINAPI TT_NOSP DsQueue::QueryInterface(const GUID &riid, void **ppv)
     if (!tt_probe_write_obj(record)) return;
     DSTORAGE_ERROR_RECORD snap = {};
     {
-        tt::ScopedLock l(err_lock_);
+        tt::SysvScopedLock l(err_lock_);
         snap = err_rec_;
         memset(&err_rec_, 0, sizeof err_rec_);
         if (err_ev_obj_) tt_event_reset(err_ev_obj_);
@@ -4024,7 +4025,7 @@ static DsFactory *g_factory_singleton = nullptr;
 {
     constexpr size_t fac_probe = sizeof(DsFactory) + ((sizeof(void *) > 512u ? sizeof(void *) : 512u) + 16u * sizeof(void *));
     if (!tt::try_alloc_probe(fac_probe)) return nullptr;
-    tt::ScopedLock l(gstate().lock);
+    tt::SysvScopedLock l(gstate().lock);
     DsFactory *cur = __atomic_load_n(&g_factory_singleton, __ATOMIC_RELAXED);
     if (!cur) {
         cur = new (std::nothrow) DsFactory();
@@ -4062,7 +4063,7 @@ static WINAPI HRESULT tt_DStorageSetConfiguration(const tt_ds::DSTORAGE_CONFIGUR
         if (!tt_probe_read_obj(configuration) || !tt_probe_peek_copy(&cfg1, configuration, sizeof(*configuration)))
             return E_POINTER;
     }
-    tt::ScopedLock l(tt_ds::gstate().lock);
+    tt::SysvScopedLock l(tt_ds::gstate().lock);
     if (tt_ds::gstate().active_queues > 0 || tt_ds::gstate().active_files > 0)
         return tt_ds::E_DS_STAGING_BUFFER_LOCKED;
     tt_ds::gstate().cfg = cfg1;
@@ -4079,7 +4080,7 @@ static WINAPI HRESULT tt_DStorageSetConfiguration1(const tt_ds::DSTORAGE_CONFIGU
             return E_POINTER;
         if (cfg1.ForceFileBuffering && !cfg1.DisableBypassIO) return E_INVALIDARG;
     }
-    tt::ScopedLock l(tt_ds::gstate().lock);
+    tt::SysvScopedLock l(tt_ds::gstate().lock);
     if (tt_ds::gstate().active_queues > 0 || tt_ds::gstate().active_files > 0)
         return tt_ds::E_DS_STAGING_BUFFER_LOCKED;
     tt_ds::gstate().cfg = cfg1;

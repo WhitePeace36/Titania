@@ -39,6 +39,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/unwind_lock.h"
+#include "util/sysv_lock.h"
 extern "C" bool tt_ws2_tcp_ep_in_use(int family, uint32_t addr4, const uint8_t addr6[16], uint16_t port_host);
 void *tt_tls_get_x509_store(unsigned *out_gen);                                                          /* src/crypt32.cpp */
 extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std::vector<BYTE> *out); /* src/security_objects.cpp */
@@ -1571,7 +1572,7 @@ static void drain_retired_sync_ops()
     tt::UnwindUndo repush(nullptr, repush_retired_sync_ops, /*at_end=*/true);
     PendingOp *list = nullptr;
     {
-        tt::ScopedLock l(g_mu);
+        tt::SysvScopedLock l(g_mu);
         list = g_retired_sync_ops;
         __atomic_store_n(&g_retired_sync_ops, (PendingOp *)nullptr, __ATOMIC_RELAXED);
         repush.held(list);
@@ -1602,7 +1603,7 @@ void unlock_and_flush_done(tt::ScopedLock &lk, AsyncDoneList &done)
         g_flushing++;
         lk.unlock();
         flush_async_done(done);
-        tt::ScopedLock lk2(g_mu);
+        tt::SysvScopedLock lk2(g_mu);
         if (--g_flushing == 0) pthread_cond_broadcast(&g_io_cv);
     }
     drain_retired_sync_ops();
@@ -2190,7 +2191,7 @@ void ensure_ssl_ctx_for_port(uint16_t port)
     ssl_reg_list_all(reg_all);
     std::vector<SslCertBinding> todo;
     {
-        tt::ScopedLock lk(g_mu);
+        tt::SysvScopedLock lk(g_mu);
         for (auto it = g_ssl_certs.begin(); it != g_ssl_certs.end(); ) {
             if (it->ep.port != port) { ++it; continue; }
             bool in_reg = false;
@@ -2217,7 +2218,7 @@ void ensure_ssl_ctx_for_port(uint16_t port)
         SSL_CTX *ctx = build_ssl_ctx_from_store(n.hash, n.store_name, n.default_flags);
         if (!ctx) continue;
         n.ssl_ctx = ctx;
-        tt::ScopedLock lk(g_mu);
+        tt::SysvScopedLock lk(g_mu);
         bool updated = false;
         for (auto &b : g_ssl_certs) {
             if (b.ep == n.ep) {
@@ -3969,7 +3970,7 @@ void *io_thread_main(void *)
         if (pr < 0) {
             if (errno == EINTR) continue;
             /* Abnormal poll() exit: drain g_fds_to_close and exit through final cleanup (H4) */
-            tt::ScopedLock elk(g_mu);
+            tt::SysvScopedLock elk(g_mu);
             for (int fd : g_fds_to_close) close(fd);
             g_fds_to_close.clear();
             for (const auto &kv : g_draining_fds) close(kv.first);
@@ -4231,7 +4232,7 @@ void *io_thread_main(void *)
     g_draining_fds.clear();
     unlock_and_flush_done(flk, done);
     {
-        tt::ScopedLock xlk(g_mu);
+        tt::SysvScopedLock xlk(g_mu);
         if (g_io_stopping) {
             if (g_io_abandoned) {
                 pthread_detach(pthread_self());
@@ -4568,7 +4569,7 @@ ULONG prepare_tx_chunks(HttpQueue *q, USHORT count, const void *chunks_raw, std:
             TxSegment cached_seg;
             bool have_cached_seg = false;
             {
-                tt::ScopedLock lk(g_mu);
+                tt::SysvScopedLock lk(g_mu);
                 if (q->closed) {
                     ferr = ERR_INVALID_HANDLE;
                 } else {
@@ -4771,7 +4772,7 @@ static WINAPI ULONG tt_HttpInitialize(HTTPAPI_VERSION_ v, ULONG flags, void *res
 {
     if (!((v.major == 1 && v.minor == 0) || (v.major == 2 && v.minor == 0))) return ERR_INVALID_DLL;
     if (reserved || (flags & ~7u) || (!flags && v.major == 1)) return ERR_INVALID_PARAMETER;
-    tt::ScopedLock lk(g_mu);
+    tt::SysvScopedLock lk(g_mu);
     reap_abandoned_io_stop_locked();
     if (flags & HTTP_INIT_SERVER)
         __atomic_store_n(&g_server_init_count, g_server_init_count + 1, __ATOMIC_RELEASE);
@@ -4860,7 +4861,7 @@ static ULONG set_or_update_service_config(HANDLE h, ULONG id, void *info, ULONG 
     if (h || ov) return ERR_INVALID_PARAMETER;
     {
         bool cfg_init;
-        { tt::ScopedLock lk(g_mu); cfg_init = g_config_init_count > 0; }
+        { tt::SysvScopedLock lk(g_mu); cfg_init = g_config_init_count > 0; }
         if (!cfg_init && !id && !info && !len) { tt_set_last_error(0); return ERR_INVALID_HANDLE; }
     }
     if (id == HttpServiceConfigIPListenList) {
@@ -4871,7 +4872,7 @@ static ULONG set_or_update_service_config(HANDLE h, ULONG id, void *info, ULONG 
         BindEndpoint ep;
         ULONG pe = parse_win_sockaddr_ep(p.pAddress, p.AddrLength, false, ep);
         if (pe != NO_ERROR) return pe;
-        tt::ScopedLock lk(g_mu);
+        tt::SysvScopedLock lk(g_mu);
         for (const auto &e : g_ip_listen_list) {
             if (e == ep) return ERR_ALREADY_EXISTS;
         }
@@ -4913,7 +4914,7 @@ static ULONG set_or_update_service_config(HANDLE h, ULONG id, void *info, ULONG 
         if (reg_err != NO_ERROR) return reg_err;
         b.ssl_ctx = build_ssl_ctx_from_store(b.hash, b.store_name, b.default_flags);
 
-        tt::ScopedLock lk(g_mu);
+        tt::SysvScopedLock lk(g_mu);
         size_t found_idx = g_ssl_certs.size();
         for (size_t i = 0; i < g_ssl_certs.size(); ++i) {
             if (g_ssl_certs[i].ep == b.ep) { found_idx = i; break; }
@@ -4970,7 +4971,7 @@ static WINAPI ULONG tt_HttpDeleteServiceConfiguration(HANDLE h, ULONG id, void *
     if (h || ov) return ERR_INVALID_PARAMETER;
     {
         bool cfg_init;
-        { tt::ScopedLock lk(g_mu); cfg_init = g_config_init_count > 0; }
+        { tt::SysvScopedLock lk(g_mu); cfg_init = g_config_init_count > 0; }
         if (!cfg_init && !id && !info && !len) { tt_set_last_error(0); return ERR_INVALID_HANDLE; }
     }
     if (id == HttpServiceConfigIPListenList) {
@@ -4980,7 +4981,7 @@ static WINAPI ULONG tt_HttpDeleteServiceConfiguration(HANDLE h, ULONG id, void *
         BindEndpoint ep;
         ULONG pe = parse_win_sockaddr_ep(p.pAddress, p.AddrLength, false, ep);
         if (pe != NO_ERROR) return pe;
-        tt::ScopedLock lk(g_mu);
+        tt::SysvScopedLock lk(g_mu);
         for (auto it = g_ip_listen_list.begin(); it != g_ip_listen_list.end(); ++it) {
             if (*it == ep) {
                 g_ip_listen_list.erase(it);
@@ -4997,7 +4998,7 @@ static WINAPI ULONG tt_HttpDeleteServiceConfiguration(HANDLE h, ULONG id, void *
         ULONG pe = parse_win_sockaddr_ep(k.pIpPort, 28, true, ep);
         if (pe != NO_ERROR) return pe;
         {
-            tt::ScopedLock lk(g_mu);
+            tt::SysvScopedLock lk(g_mu);
             for (auto it = g_ssl_certs.begin(); it != g_ssl_certs.end(); ++it) {
                 if (it->ep == ep) {
                     g_ssl_certs.erase(it);
@@ -5036,7 +5037,7 @@ static WINAPI ULONG tt_HttpQueryServiceConfiguration(HANDLE h, ULONG id, void *i
     if (id == HttpServiceConfigIPListenList) {
         std::vector<BindEndpoint> snap;
         {
-            tt::ScopedLock lk(g_mu);
+            tt::SysvScopedLock lk(g_mu);
             if (!tt::try_vec_grow(snap, g_ip_listen_list.size())) return ERR_OUTOFMEMORY;
             snap.assign(g_ip_listen_list.begin(), g_ip_listen_list.end());
         }
@@ -5149,7 +5150,7 @@ static WINAPI ULONG tt_HttpCreateHttpHandle(HANDLE *out_handle, ULONG reserved)
     HANDLE h = nullptr;
     tt::Ref pin;
     {
-        tt::ScopedLock lk(g_mu);
+        tt::SysvScopedLock lk(g_mu);
         if (!g_server_init_count) return ERR_DLL_INIT_FAILED;
         if (!tt::try_vec_grow(g_queues, g_queues.size() + 1)) return ERR_OUTOFMEMORY;
         o = tt_object_new(TT_OBJ_CUSTOM);
@@ -5197,7 +5198,7 @@ static WINAPI ULONG tt_HttpAddUrl(HANDLE queue, const WCHAR *url, void *reserved
     if (pe != NO_ERROR) return pe;
     if (pu.https) ensure_ssl_ctx_for_port(pu.port);
 
-    tt::ScopedLock lk(g_mu);
+    tt::SysvScopedLock lk(g_mu);
     wait_io_stop_locked();
     if (g_io_stopping) return ERR_OPERATION_ABORTED;
     if (!g_server_init_count) return ERR_DLL_INIT_FAILED;
@@ -5265,7 +5266,7 @@ static WINAPI ULONG tt_HttpCreateServerSession(HTTPAPI_VERSION_ v, uint64_t *out
         return ERR_REVISION_MISMATCH;
     uint64_t id = 0;
     {
-        tt::ScopedLock lk(g_mu);
+        tt::SysvScopedLock lk(g_mu);
         if (!g_server_init_count) return ERR_DLL_INIT_FAILED;
         if (!tt::try_vec_grow(g_sessions, g_sessions.size() + 1)) return ERR_OUTOFMEMORY;
         auto *s = new (std::nothrow) HttpServerSession();
@@ -5348,7 +5349,7 @@ static WINAPI ULONG tt_HttpSetServerSessionProperty(uint64_t session_id, ULONG p
     }
 
     {
-        tt::ScopedLock lk(g_mu);
+        tt::SysvScopedLock lk(g_mu);
         if (!g_server_init_count) return ERR_DLL_INIT_FAILED;
         HttpServerSession *s = find_session_locked(session_id);
         if (!s) {
@@ -5373,7 +5374,7 @@ static WINAPI ULONG tt_HttpQueryServerSessionProperty(uint64_t session_id, ULONG
     HTTP_TIMEOUT_LIMIT_INFO_ ti = {};
     ULONG v503 = 0;
     {
-        tt::ScopedLock lk(g_mu);
+        tt::SysvScopedLock lk(g_mu);
         if (!g_server_init_count) return ERR_DLL_INIT_FAILED;
         HttpServerSession *s = find_session_locked(session_id);
         if (!s) {
@@ -5419,7 +5420,7 @@ static WINAPI ULONG tt_HttpCreateUrlGroup(uint64_t session_id, uint64_t *out_gro
     if (!tt_mem_writable(out_group_id, sizeof *out_group_id)) return ERR_NOACCESS;
     uint64_t id = 0;
     {
-        tt::ScopedLock lk(g_mu);
+        tt::SysvScopedLock lk(g_mu);
         if (!g_server_init_count) {
             lk.unlock();
             tt_set_last_error(0);
@@ -5489,7 +5490,7 @@ static WINAPI ULONG tt_HttpAddUrlToUrlGroup(uint64_t group_id, const WCHAR *url,
     if (pe != NO_ERROR) return pe;
     if (pu.https) ensure_ssl_ctx_for_port(pu.port);
 
-    tt::ScopedLock lk(g_mu);
+    tt::SysvScopedLock lk(g_mu);
     wait_io_stop_locked();
     if (g_io_stopping) return ERR_OPERATION_ABORTED;
     if (!g_server_init_count) return ERR_DLL_INIT_FAILED;
@@ -5623,7 +5624,7 @@ static WINAPI ULONG tt_HttpSetUrlGroupProperty(uint64_t group_id, ULONG prop, vo
         return ERR_INVALID_PARAMETER;
     }
 
-    tt::ScopedLock lk(g_mu);
+    tt::SysvScopedLock lk(g_mu);
     if (!g_server_init_count) return ERR_DLL_INIT_FAILED;
     HttpUrlGroup *g = find_group_locked(group_id);
     if (!g) {
@@ -5665,7 +5666,7 @@ static WINAPI ULONG tt_HttpQueryUrlGroupProperty(uint64_t group_id, ULONG prop, 
     HTTP_TIMEOUT_LIMIT_INFO_ ti = {};
     ULONG v503 = 0;
     {
-        tt::ScopedLock lk(g_mu);
+        tt::SysvScopedLock lk(g_mu);
         if (!g_server_init_count) {
             /* like Set/AddUrl: without server init no group handle is valid (Win11: 6) */
             lk.unlock();
@@ -5753,7 +5754,7 @@ static WINAPI ULONG tt_HttpCreateRequestQueue(HTTPAPI_VERSION_ v, const WCHAR *n
     tt_object *o = nullptr;
     HANDLE h = nullptr;
     {
-        tt::ScopedLock lk(g_mu);
+        tt::SysvScopedLock lk(g_mu);
         if (!g_server_init_count) return ERR_DLL_INIT_FAILED;
 
         if (!name_lower.empty()) {
@@ -5899,7 +5900,7 @@ static WINAPI ULONG tt_HttpSetRequestQueueProperty(HANDLE queue, ULONG prop, voi
         return ERR_INVALID_PARAMETER;
     }
 
-    tt::ScopedLock lk(g_mu);
+    tt::SysvScopedLock lk(g_mu);
     if (!g_server_init_count) return ERR_DLL_INIT_FAILED;
     HttpQueue *q = queue_of(qobj.get());
     if (!q || q->closed) return ERR_INVALID_HANDLE;
@@ -5924,7 +5925,7 @@ static WINAPI ULONG tt_HttpQueryRequestQueueProperty(HANDLE queue, ULONG prop, v
     ULONG v503 = 0;
     HTTP_TIMEOUT_LIMIT_INFO_ ti = {};
     {
-        tt::ScopedLock lk(g_mu);
+        tt::SysvScopedLock lk(g_mu);
         if (!g_server_init_count) return ERR_DLL_INIT_FAILED;
         HttpQueue *q = queue_of(qobj.get());
         if (!q || q->closed) return ERR_INVALID_HANDLE;
@@ -6744,7 +6745,7 @@ static WINAPI ULONG tt_HttpAddFragmentToCache(HANDLE queue, const WCHAR *url_pre
     if (ge != NO_ERROR) return ge;
 
     {
-        tt::ScopedLock lk(g_mu);
+        tt::SysvScopedLock lk(g_mu);
         if (!g_server_init_count) return ERR_DLL_INIT_FAILED;
         HttpQueue *q = queue_of(qobj.get());
         if (!q || q->closed) return ERR_INVALID_HANDLE;
@@ -6790,7 +6791,7 @@ static WINAPI ULONG tt_HttpReadFragmentFromCache(HANDLE queue, const WCHAR *url_
     ULONG need = 0;
     bool eof = false, more_data = false, oom = false;
     {
-        tt::ScopedLock lk(g_mu);
+        tt::SysvScopedLock lk(g_mu);
         if (!g_server_init_count) return ERR_DLL_INIT_FAILED;
         HttpQueue *q = queue_of(qobj.get());
         if (!q || q->closed) return ERR_INVALID_HANDLE;
@@ -6850,7 +6851,7 @@ static WINAPI ULONG tt_HttpFlushResponseCache(HANDLE queue, const WCHAR *url_pre
     key = to_lower_ascii(key);
 
     {
-        tt::ScopedLock lk(g_mu);
+        tt::SysvScopedLock lk(g_mu);
         if (!g_server_init_count) return ERR_DLL_INIT_FAILED;
         HttpQueue *q = queue_of(qobj.get());
         if (!q || q->closed) return ERR_INVALID_HANDLE;
@@ -6904,7 +6905,7 @@ static WINAPI ULONG tt_HttpReceiveClientCertificate(HANDLE queue, uint64_t conn_
     ULONG cert_flags = 0;
     std::vector<uint8_t> cert_der;
     {
-        tt::ScopedLock lk(g_mu);
+        tt::SysvScopedLock lk(g_mu);
         if (!g_server_init_count) return ERR_DLL_INIT_FAILED;
         HttpQueue *q = queue_of(qobj.get());
         if (!q || q->closed) return ERR_INVALID_HANDLE;
@@ -7215,7 +7216,7 @@ static WINAPI ULONG tt_HttpFindUrlGroupId(const WCHAR *url, HANDLE queue, uint64
     if (pe != NO_ERROR) return ERR_FILE_NOT_FOUND;
     uint64_t found = 0;
     {
-        tt::ScopedLock lk(g_mu);
+        tt::SysvScopedLock lk(g_mu);
         if (!g_server_init_count) return ERR_DLL_INIT_FAILED;
         HttpQueue *q = queue_of(qobj.get());
         if (!q || q->closed) return ERR_INVALID_HANDLE;

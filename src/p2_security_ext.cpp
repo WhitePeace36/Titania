@@ -22,6 +22,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/wipe.h"
+#include "util/sysv_lock.h"
 #include <arpa/inet.h>
 #include <sys/statvfs.h>
 #include <atomic>
@@ -254,13 +255,13 @@ static void authz_drain_retired()
     tt::UnwindUndo repush(nullptr, authz_repush_retired, /*at_end=*/true);
     AuthzClientCtx *list = nullptr;
     {
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         list = g_authz_retired_ctxs;
         __atomic_store_n(&g_authz_retired_ctxs, (AuthzClientCtx *)nullptr, __ATOMIC_RELAXED);
         repush.held(list);
     }
     while (list) {
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         AuthzClientCtx *cur = list;
         list = cur->next_retired;
         repush.held(list);
@@ -390,7 +391,7 @@ static bool populate_dynamic_groups(HANDLE hctx, PFN_AUTHZ_COMPUTE_DYNAMIC_GROUP
     }
     {
         auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = find_live_ctx(st, hctx);
         if (it == st.ctxs.end()) return false;
         size_t gneed = 0, rneed = 0;
@@ -479,14 +480,14 @@ static WINAPI BOOL tt_AuthzInitializeResourceManager(DWORD flags, PFN_AUTHZ_DYNA
     HANDLE h = nullptr;
     {
         auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!tt::try_hash_insert_probe(st.rms)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         h = (HANDLE)(st.next_id++);
         st.rms.emplace(h, std::move(rm));
     }
     if (!tt_probe_poke_copy(handle, &h, sizeof h)) {
         auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.rms.erase(h);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -498,7 +499,7 @@ static WINAPI BOOL tt_AuthzFreeResourceManager(HANDLE handle)
 {
     if (!handle) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto &st = authz_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto it = st.rms.find(handle);
     if (it == st.rms.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     st.rms.erase(it);
@@ -525,7 +526,7 @@ static WINAPI BOOL tt_AuthzInstallSecurityEventSource(DWORD flags, AUTHZ_SOURCE_
     }
     for (char &c : key) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
     auto &st = authz_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto it = st.event_sources.find(key);
     if (it != st.event_sources.end()) {
         it->second = std::move(name);
@@ -575,7 +576,7 @@ static WINAPI BOOL tt_AuthzInitializeContextFromSid(DWORD flags, void *sid, HAND
     tt::UnwindUndo ctx_undo(nullptr, authz_ctx_undo, /*at_end=*/true);
     {
         auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = st.rms.find(rm);
         if (it == st.rms.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (!tt::try_hash_insert_probe(st.ctxs)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -591,7 +592,7 @@ static WINAPI BOOL tt_AuthzInitializeContextFromSid(DWORD flags, void *sid, HAND
         DWORD err = tt_get_last_error();
         {
             auto &st = authz_state();
-            tt::ScopedLock lk(st.mu);
+            tt::SysvScopedLock lk(st.mu);
             st.ctxs.erase(h);
             ctx_undo.end();
         }
@@ -601,7 +602,7 @@ static WINAPI BOOL tt_AuthzInitializeContextFromSid(DWORD flags, void *sid, HAND
     if (!tt_poke_copy(client_context, &h, sizeof(h))) {
         {
             auto &st = authz_state();
-            tt::ScopedLock lk(st.mu);
+            tt::SysvScopedLock lk(st.mu);
             st.ctxs.erase(h);
             ctx_undo.end();
         }
@@ -699,7 +700,7 @@ static WINAPI BOOL tt_AuthzInitializeContextFromToken(DWORD flags, HANDLE token_
     tt::UnwindUndo ctx_undo(nullptr, authz_ctx_undo, /*at_end=*/true);
     {
         auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = st.rms.find(rm);
         if (it == st.rms.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (!tt::try_hash_insert_probe(st.ctxs)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -714,7 +715,7 @@ static WINAPI BOOL tt_AuthzInitializeContextFromToken(DWORD flags, HANDLE token_
         DWORD err = tt_get_last_error();
         {
             auto &st = authz_state();
-            tt::ScopedLock lk(st.mu);
+            tt::SysvScopedLock lk(st.mu);
             st.ctxs.erase(h);
             ctx_undo.end();
         }
@@ -724,7 +725,7 @@ static WINAPI BOOL tt_AuthzInitializeContextFromToken(DWORD flags, HANDLE token_
     if (!tt_poke_copy(client_context, &h, sizeof(h))) {
         {
             auto &st = authz_state();
-            tt::ScopedLock lk(st.mu);
+            tt::SysvScopedLock lk(st.mu);
             st.ctxs.erase(h);
             ctx_undo.end();
         }
@@ -742,7 +743,7 @@ static WINAPI BOOL tt_AuthzFreeContext(HANDLE client_context)
     SID_AND_ATTRIBUTES_A_ *p1 = nullptr, *p2 = nullptr;
     {
         auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = find_live_ctx(st, client_context);
         if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         free_cb = it->second.free_groups_cb;
@@ -821,7 +822,7 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
     AuthzClientCtx &ctx_copy = acs->ctx_copy;
     {
         auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = find_live_ctx(st, client_context);
         if (it == st.ctxs.end()) { finish_acs(); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         ctx_copy = it->second;
@@ -952,7 +953,7 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
         HANDLE hr;
         {
             auto &st = authz_state();
-            tt::ScopedLock lk(st.mu);
+            tt::SysvScopedLock lk(st.mu);
             if (!tt::try_hash_insert_probe(st.results)) {
                 tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                 return FALSE;
@@ -962,7 +963,7 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
         }
         if (!tt_poke_copy(access_check_result, &hr, sizeof(hr))) {
             auto &st = authz_state();
-            tt::ScopedLock lk(st.mu);
+            tt::SysvScopedLock lk(st.mu);
             st.results.erase(hr);
             tt_set_last_error(ERROR_NOACCESS);
             return FALSE;
@@ -975,7 +976,7 @@ static WINAPI BOOL tt_AuthzFreeHandle(HANDLE handle)
 {
     if (!handle) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto &st = authz_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto it = st.results.find(handle);
     if (it == st.results.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     st.results.erase(it);
@@ -1024,7 +1025,7 @@ static WINAPI BOOL tt_AuthzAddSidsToContext(HANDLE client_context, SID_AND_ATTRI
     HANDLE h = nullptr;
     {
         auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = find_live_ctx(st, client_context);
         if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         const AuthzClientCtx &src = it->second;
@@ -1075,7 +1076,7 @@ static WINAPI BOOL tt_AuthzAddSidsToContext(HANDLE client_context, SID_AND_ATTRI
     }
     if (!tt_probe_poke_copy(new_context, &h, sizeof h)) {
         auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.ctxs.erase(h);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1112,7 +1113,7 @@ static WINAPI BOOL tt_AuthzCachedAccessCheck(DWORD flags, HANDLE results_handle,
     DWORD cached = 0;
     {
         auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = st.results.find(results_handle);
         if (it == st.results.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         cached = it->second;
@@ -1154,7 +1155,7 @@ static WINAPI BOOL tt_AuthzInitializeContextFromAuthzContext(DWORD flags, HANDLE
     HANDLE h = nullptr;
     {
         auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = find_live_ctx(st, client_context);
         if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (!tt::try_hash_insert_probe(st.ctxs)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -1168,7 +1169,7 @@ static WINAPI BOOL tt_AuthzInitializeContextFromAuthzContext(DWORD flags, HANDLE
     }
     if (!tt_probe_poke_copy(new_context, &h, sizeof h)) {
         auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.ctxs.erase(h);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1193,7 +1194,7 @@ static WINAPI BOOL tt_AuthzGetInformationFromContext(HANDLE client_context, DWOR
     AuthzClientCtx ctx;
     {
         auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = find_live_ctx(st, client_context);
         if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         ctx = it->second;
@@ -1288,7 +1289,7 @@ static WINAPI BOOL tt_AuthzEvaluateSacl(HANDLE client_context, AUTHZ_ACCESS_REQU
         return FALSE;
     }
     auto &st = authz_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (find_live_ctx(st, client_context) == st.ctxs.end()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1307,7 +1308,7 @@ static WINAPI BOOL tt_AuthzOpenObjectAudit(DWORD flags, HANDLE client_context, A
         return FALSE;
     }
     auto &st = authz_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (find_live_ctx(st, client_context) == st.ctxs.end()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1335,14 +1336,14 @@ static CDECL BOOL tt_AuthzInitializeObjectAccessAuditEvent(DWORD flags, HANDLE a
     HANDLE h = nullptr;
     {
         auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!tt::try_hash_insert_probe(st.audit_events)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         h = (HANDLE)(st.next_id++);
         st.audit_events.insert(h);
     }
     if (!tt_probe_poke_copy(audit_event, &h, sizeof h)) {
         auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.audit_events.erase(h);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1365,7 +1366,7 @@ static WINAPI BOOL tt_AuthzFreeAuditEvent(HANDLE audit_event)
 {
     if (!audit_event) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto &st = authz_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto it = st.audit_events.find(audit_event);
     if (it == st.audit_events.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     st.audit_events.erase(it);
@@ -1384,7 +1385,7 @@ static WINAPI BOOL tt_AuthzUninstallSecurityEventSource(DWORD flags, const WCHAR
     if (!tt_u16_to_utf8(name, key)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     for (char &c : key) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
     auto &st = authz_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto it = st.event_sources.find(key);
     if (it == st.event_sources.end()) { tt_set_last_error(4312u /* ERROR_OBJECT_NOT_FOUND */); return FALSE; }
     st.event_sources.erase(it);
@@ -1402,7 +1403,7 @@ static WINAPI BOOL tt_AuthzEnumerateSecurityEventSources(DWORD flags, AUTHZ_SOUR
     std::vector<std::u16string> names;
     {
         auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!tt::try_vec_grow(names, st.event_sources.size())) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
@@ -1454,14 +1455,14 @@ static WINAPI BOOL tt_AuthzRegisterSecurityEventSource(DWORD flags, const WCHAR 
     HANDLE h = nullptr;
     {
         auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!tt::try_hash_insert_probe(st.event_providers)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         h = (HANDLE)(st.next_id++);
         st.event_providers.insert(h);
     }
     if (!tt_probe_poke_copy(provider, &h, sizeof h)) {
         auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.event_providers.erase(h);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1482,7 +1483,7 @@ static WINAPI BOOL tt_AuthzUnregisterSecurityEventSource(DWORD flags, HANDLE *pr
     }
     {
         auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = st.event_providers.find(cur);
         if (it == st.event_providers.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         st.event_providers.erase(it);
@@ -1538,7 +1539,7 @@ static WINAPI BOOL tt_AuthziAllocateAuditParams(void **ppParams, USHORT num_para
     bool ins_ok = false;
     {
         auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (tt::try_hash_insert_probe(st.audit_params)) {
             my_gen = ++st.next_param_gen;
             st.audit_params[mem] = my_gen;
@@ -1550,7 +1551,7 @@ static WINAPI BOOL tt_AuthziAllocateAuditParams(void **ppParams, USHORT num_para
         bool owned = false;
         {
             auto &st = authz_state();
-            tt::ScopedLock lk(st.mu);
+            tt::SysvScopedLock lk(st.mu);
             auto it = st.audit_params.find(mem);
             if (it != st.audit_params.end() && it->second == my_gen) {
                 st.audit_params.erase(it);
@@ -1568,7 +1569,7 @@ static WINAPI BOOL tt_AuthziFreeAuditParams(void *pParams)
 {
     if (!pParams) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto &st = authz_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto it = st.audit_params.find(pParams);
     if (it == st.audit_params.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     st.audit_params.erase(it);
@@ -1591,7 +1592,7 @@ static WINAPI BOOL tt_AuthziCheckContextMembership(HANDLE client_context, void *
     AuthzClientCtx ctx;
     {
         auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = find_live_ctx(st, client_context);
         if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         ctx = it->second;
@@ -1612,14 +1613,14 @@ static WINAPI BOOL tt_AuthziInitializeAuditEventType(DWORD flags, USHORT categor
     HANDLE h = nullptr;
     {
         auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!tt::try_hash_insert_probe(st.audit_event_types)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         h = (HANDLE)(st.next_id++);
         st.audit_event_types.insert(h);
     }
     if (!tt_probe_poke_copy(event_type, &h, sizeof h)) {
         auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.audit_event_types.erase(h);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1645,7 +1646,7 @@ static WINAPI BOOL tt_AuthziFreeAuditEventType(HANDLE event_type)
 {
     if (!event_type) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto &st = authz_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto it = st.audit_event_types.find(event_type);
     if (it == st.audit_event_types.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     st.audit_event_types.erase(it);
@@ -1663,14 +1664,14 @@ static WINAPI BOOL tt_AuthziInitializeAuditQueue(HANDLE rm, DWORD flags, DWORD h
     HANDLE h = nullptr;
     {
         auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!tt::try_hash_insert_probe(st.audit_queues)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         h = (HANDLE)(st.next_id++);
         st.audit_queues.insert(h);
     }
     if (!tt_probe_poke_copy(queue, &h, sizeof h)) {
         auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.audit_queues.erase(h);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1696,7 +1697,7 @@ static WINAPI BOOL tt_AuthziFreeAuditQueue(HANDLE queue)
 {
     if (!queue) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto &st = authz_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto it = st.audit_queues.find(queue);
     if (it == st.audit_queues.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     st.audit_queues.erase(it);
@@ -1719,7 +1720,7 @@ static WINAPI BOOL tt_AuthziModifyAuditEvent(DWORD flags, HANDLE audit_event, HA
     std::u16string tmp;
     if (!read_wstr_u16(add_info, tmp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto &st = authz_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (st.audit_events.find(audit_event) == st.audit_events.end()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -2218,7 +2219,7 @@ static WINAPI DWORD tt_DsGetSpnA(DWORD svc_type, const char *svc_class, const ch
     bool ins_ok = false;
     {
         auto &ds = ds_alloc_state();
-        tt::ScopedLock lk(ds.mu);
+        tt::SysvScopedLock lk(ds.mu);
         if (tt::try_hash_insert_probe(ds.spn_allocs)) {
             my_gen = ++ds.next_gen;
             ds.spn_allocs[arr] = my_gen;
@@ -2231,7 +2232,7 @@ static WINAPI DWORD tt_DsGetSpnA(DWORD svc_type, const char *svc_class, const ch
         bool owned = false;
         {
             auto &ds = ds_alloc_state();
-            tt::ScopedLock lk(ds.mu);
+            tt::SysvScopedLock lk(ds.mu);
             auto it = ds.spn_allocs.find(arr);
             if (it != ds.spn_allocs.end() && it->second == my_gen) {
                 ds.spn_allocs.erase(it);
@@ -2251,7 +2252,7 @@ static WINAPI void tt_DsFreeSpnArrayA(DWORD cSpn, char **rpszSpn)
     bool owned = false;
     {
         auto &ds = ds_alloc_state();
-        tt::ScopedLock lk(ds.mu);
+        tt::SysvScopedLock lk(ds.mu);
         owned = ds.spn_allocs.erase(rpszSpn) > 0;
     }
     if (owned) free(rpszSpn);
@@ -2469,7 +2470,7 @@ static WINAPI DWORD tt_DsCrackNamesW(HANDLE hDS, DWORD flags, DWORD offered, DWO
     bool ins_ok = false;
     {
         auto &ds = ds_alloc_state();
-        tt::ScopedLock lk(ds.mu);
+        tt::SysvScopedLock lk(ds.mu);
         if (tt::try_hash_insert_probe(ds.res_allocs)) {
             my_gen = ++ds.next_gen;
             ds.res_allocs[res] = my_gen;
@@ -2481,7 +2482,7 @@ static WINAPI DWORD tt_DsCrackNamesW(HANDLE hDS, DWORD flags, DWORD offered, DWO
         bool owned = false;
         {
             auto &ds = ds_alloc_state();
-            tt::ScopedLock lk(ds.mu);
+            tt::SysvScopedLock lk(ds.mu);
             auto it = ds.res_allocs.find(res);
             if (it != ds.res_allocs.end() && it->second == my_gen) {
                 ds.res_allocs.erase(it);
@@ -2571,7 +2572,7 @@ static WINAPI DWORD tt_DsCrackNamesA(HANDLE hDS, DWORD flags, DWORD offered, DWO
     bool ins_ok = false;
     {
         auto &ds = ds_alloc_state();
-        tt::ScopedLock lk(ds.mu);
+        tt::SysvScopedLock lk(ds.mu);
         if (tt::try_hash_insert_probe(ds.res_allocs)) {
             my_gen = ++ds.next_gen;
             ds.res_allocs[res] = my_gen;
@@ -2583,7 +2584,7 @@ static WINAPI DWORD tt_DsCrackNamesA(HANDLE hDS, DWORD flags, DWORD offered, DWO
         bool owned = false;
         {
             auto &ds = ds_alloc_state();
-            tt::ScopedLock lk(ds.mu);
+            tt::SysvScopedLock lk(ds.mu);
             auto it = ds.res_allocs.find(res);
             if (it != ds.res_allocs.end() && it->second == my_gen) {
                 ds.res_allocs.erase(it);
@@ -2602,7 +2603,7 @@ static void ds_free_name_result_ptr(void *p)
     bool owned = false;
     {
         auto &ds = ds_alloc_state();
-        tt::ScopedLock lk(ds.mu);
+        tt::SysvScopedLock lk(ds.mu);
         owned = ds.res_allocs.erase(p) > 0;
     }
     if (owned) free(p);
@@ -2742,7 +2743,7 @@ static WINAPI DWORD tt_DsGetSpnW(DWORD svc_type, const WCHAR *svc_class, const W
     bool ins_ok = false;
     {
         auto &ds = ds_alloc_state();
-        tt::ScopedLock lk(ds.mu);
+        tt::SysvScopedLock lk(ds.mu);
         if (tt::try_hash_insert_probe(ds.spn_allocs)) {
             my_gen = ++ds.next_gen;
             ds.spn_allocs[arr] = my_gen;
@@ -2755,7 +2756,7 @@ static WINAPI DWORD tt_DsGetSpnW(DWORD svc_type, const WCHAR *svc_class, const W
         bool owned = false;
         {
             auto &ds = ds_alloc_state();
-            tt::ScopedLock lk(ds.mu);
+            tt::SysvScopedLock lk(ds.mu);
             auto it = ds.spn_allocs.find(arr);
             if (it != ds.spn_allocs.end() && it->second == my_gen) {
                 ds.spn_allocs.erase(it);
@@ -3036,7 +3037,7 @@ static WINAPI DWORD tt_DsMakePasswordCredentialsW(const WCHAR *User, const WCHAR
     bool ins_ok = false;
     {
         auto &ds = ds_alloc_state();
-        tt::ScopedLock lk(ds.mu);
+        tt::SysvScopedLock lk(ds.mu);
         if (tt::try_hash_insert_probe(ds.cred_allocs)) {
             my_gen = ++ds.next_gen;
             ds.cred_allocs[id] = { total, my_gen };
@@ -3053,7 +3054,7 @@ static WINAPI DWORD tt_DsMakePasswordCredentialsW(const WCHAR *User, const WCHAR
         bool owned = false;
         {
             auto &ds = ds_alloc_state();
-            tt::ScopedLock lk(ds.mu);
+            tt::SysvScopedLock lk(ds.mu);
             auto it = ds.cred_allocs.find(id);
             if (it != ds.cred_allocs.end() && it->second.second == my_gen) {
                 ds.cred_allocs.erase(it);
@@ -3097,7 +3098,7 @@ static WINAPI void tt_DsFreePasswordCredentials(void *AuthIdentity)
     bool owned = false;
     {
         auto &ds = ds_alloc_state();
-        tt::ScopedLock lk(ds.mu);
+        tt::SysvScopedLock lk(ds.mu);
         auto it = ds.cred_allocs.find(AuthIdentity);
         if (it != ds.cred_allocs.end()) {
             total_bytes = it->second.first;
@@ -3539,7 +3540,7 @@ static WINAPI void tt_DsFreeDomainControllerInfoW(DWORD level, DWORD cInfo, void
     bool owned = false;
     {
         auto &ds = ds_alloc_state();
-        tt::ScopedLock lk(ds.mu);
+        tt::SysvScopedLock lk(ds.mu);
         owned = ds.dc_info_allocs.erase(pInfo) > 0;
     }
     if (owned) free(pInfo);
@@ -3569,7 +3570,7 @@ static WINAPI void tt_DsFreeSchemaGuidMapW(void *p)
     bool owned = false;
     {
         auto &ds = ds_alloc_state();
-        tt::ScopedLock lk(ds.mu);
+        tt::SysvScopedLock lk(ds.mu);
         owned = ds.schema_guid_allocs.erase(p) > 0;
     }
     if (owned) free(p);
@@ -3792,7 +3793,7 @@ static WINAPI void tt_DsReplicaFreeInfo(DWORD infoType, void *pInfo)
     bool owned = false;
     {
         auto &ds = ds_alloc_state();
-        tt::ScopedLock lk(ds.mu);
+        tt::SysvScopedLock lk(ds.mu);
         owned = ds.replica_info_allocs.erase(pInfo) > 0;
     }
     if (owned) free(pInfo);
@@ -3979,7 +3980,7 @@ static WINAPI DWORD tt_DavRegisterAuthCallback(void *cb, ULONG version)
         return 0;
     }
     auto &st = dav_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     DWORD h = st.next_handle;
     if (h == 0) h = 1u;
     if (!st.callbacks.count(h) && !tt::try_hash_insert_probe(st.callbacks)) {
@@ -3995,7 +3996,7 @@ static WINAPI void tt_DavUnregisterAuthCallback(DWORD handle)
 {
     if (!handle) return;
     auto &st = dav_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     st.callbacks.erase(handle);
 }
 
@@ -4116,14 +4117,14 @@ static WINAPI DWORD tt_NPOpenEnum(DWORD scope, DWORD type, DWORD usage, void *lp
     HANDLE h = nullptr;
     {
         auto &st = dav_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!tt::try_hash_insert_probe(st.enums)) return ERROR_NOT_ENOUGH_MEMORY;
         h = (HANDLE)(uintptr_t)(st.next_enum++);
         st.enums.insert(h);
     }
     if (!tt_probe_poke_copy(lphEnum, &h, sizeof h)) {
         auto &st = dav_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.enums.erase(h);
         return ERROR_INVALID_PARAMETER;
     }
@@ -4150,7 +4151,7 @@ static WINAPI DWORD tt_NPEnumResource(HANDLE hEnum, DWORD *lpcCount, void *lpBuf
 static WINAPI DWORD tt_NPCloseEnum(HANDLE hEnum)
 {
     auto &st = dav_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     return st.enums.erase(hEnum) ? WN_SUCCESS_ : WN_BAD_HANDLE_;
 }
 
@@ -4273,7 +4274,7 @@ static WINAPI DWORD scardsvr_ctrl_handler(DWORD ctrl, DWORD event_type, void *ev
     bool is_stop = (ctrl == 1 /* SERVICE_CONTROL_STOP */ || ctrl == 5 /* SERVICE_CONTROL_SHUTDOWN */);
     {
         auto &st = scardsvr_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!st.active) return ERROR_SUCCESS;
         if (is_stop) st.stopping = true;
         hsvc = st.svc_handle;
@@ -4317,7 +4318,7 @@ static WINAPI void tt_CalaisMain(DWORD argc, WCHAR **argv)
     auto &st = scardsvr_state();
     bool already_active = false;
     {
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (st.active) {
             already_active = true;
         } else {
@@ -4336,7 +4337,7 @@ static WINAPI void tt_CalaisMain(DWORD argc, WCHAR **argv)
     HANDLE svc = pRegCtrl(svc_name, (void *)scardsvr_ctrl_handler, nullptr);
     if (!svc) {
         {
-            tt::ScopedLock lk(st.mu);
+            tt::SysvScopedLock lk(st.mu);
             st.active = false;
             st.stopping = false;
             st.stop_event = nullptr;
@@ -4348,7 +4349,7 @@ static WINAPI void tt_CalaisMain(DWORD argc, WCHAR **argv)
 
     bool already_stopping = false;
     {
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.svc_handle = svc;
         already_stopping = st.stopping;
     }
@@ -4364,7 +4365,7 @@ static WINAPI void tt_CalaisMain(DWORD argc, WCHAR **argv)
     }
 
     {
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.active = false;
         st.stopping = false;
         st.stop_event = nullptr;

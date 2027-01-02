@@ -36,6 +36,7 @@
 #include "util/tls_certs.h"
 #include "util/tls_out.h"
 #include "util/wipe.h"
+#include "util/sysv_lock.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -451,7 +452,7 @@ template <typename T>
 static bool track_add(std::unordered_set<T> &set, T p)
 {
     if (!p) return false;
-    tt::ScopedLock l(g_allocs.lock);
+    tt::SysvScopedLock l(g_allocs.lock);
     if (!tt::try_hash_insert_probe(set)) return false;
     set.insert(p);
     return true;
@@ -469,7 +470,7 @@ template <typename T>
 static bool track_has(std::unordered_set<T> &set, T p)
 {
     if (!p) return false;
-    tt::ScopedLock l(g_allocs.lock);
+    tt::SysvScopedLock l(g_allocs.lock);
     return set.count(p) > 0;
 }
 
@@ -477,7 +478,7 @@ template <typename K, typename E>
 static bool track_vec_put(std::unordered_map<K, std::vector<E>> &map, K key, std::vector<E> &children)
 {
     if (!key) return false;
-    tt::ScopedLock l(g_allocs.lock);
+    tt::SysvScopedLock l(g_allocs.lock);
     if (!tt::try_hash_insert_probe(map)) return false;
     map.emplace(key, std::move(children));
     return true;
@@ -487,7 +488,7 @@ template <typename K, typename E>
 static bool track_vec_take(std::unordered_map<K, std::vector<E>> &map, K key, std::vector<E> &out)
 {
     if (!key) return false;
-    tt::ScopedLock l(g_allocs.lock);
+    tt::SysvScopedLock l(g_allocs.lock);
     auto it = map.find(key);
     if (it == map.end()) return false;
     out = std::move(it->second);
@@ -629,7 +630,7 @@ static BERVAL_ *alloc_berval(const void *data, size_t len)
     bv->bv_val = val;
     bool ok = false;
     {
-        tt::ScopedLock l(g_allocs.lock);
+        tt::SysvScopedLock l(g_allocs.lock);
         if (tt::try_hash_insert_probe(g_allocs.bervals)) {
             g_allocs.bervals.emplace(bv, val);
             ok = true;
@@ -648,7 +649,7 @@ static void free_berval_owned(BERVAL_ *bv)
     if (!bv) return;
     char *val = nullptr;
     {
-        tt::ScopedLock l(g_allocs.lock);
+        tt::SysvScopedLock l(g_allocs.lock);
         auto it = g_allocs.bervals.find(bv);
         if (it == g_allocs.bervals.end()) return;
         val = it->second;
@@ -702,7 +703,7 @@ struct BerImpl {
 static BerImpl *ber_impl(BerElement_ *ber)
 {
     if (!ber) return nullptr;
-    tt::ScopedLock l(g_allocs.lock);
+    tt::SysvScopedLock l(g_allocs.lock);
     auto it = g_allocs.bers.find(ber);
     return it != g_allocs.bers.end() ? it->second : nullptr;
 }
@@ -715,7 +716,7 @@ static BerElement_ *ber_wrap(BerImpl *impl)
     b->opaque = nullptr;
     bool ok = false;
     {
-        tt::ScopedLock l(g_allocs.lock);
+        tt::SysvScopedLock l(g_allocs.lock);
         if (tt::try_hash_insert_probe(g_allocs.bers)) {
             g_allocs.bers.emplace(b, impl);
             ok = true;
@@ -946,7 +947,7 @@ struct MsgDataRef {
 static MsgDataRef msg_data_acquire(LDAPMessage_ *entry)
 {
     if (!entry) return {};
-    tt::ScopedLock l(g_allocs.lock);
+    tt::SysvScopedLock l(g_allocs.lock);
     auto it = g_allocs.msg_nodes.find(entry);
     if (it == g_allocs.msg_nodes.end() || !it->second) return {};
     __atomic_add_fetch(&it->second->refs, 1, __ATOMIC_ACQ_REL);
@@ -963,7 +964,7 @@ static LDAPMessage_ *alloc_ldap_msg(LDAP_ *ld, MsgData *data)
     m->Connection = ld;
     m->lm_returncode = data->result_code;
     {
-        tt::ScopedLock l(g_allocs.lock);
+        tt::SysvScopedLock l(g_allocs.lock);
         if (!tt::try_hash_insert_probe(g_allocs.msg_nodes)) {
             l.unlock();
             msg_data_release(data);
@@ -981,7 +982,7 @@ static void free_ldap_msg_chain_untracked(LDAPMessage_ *m)
         LDAPMessage_ *next = m->lm_chain ? m->lm_chain : m->lm_next;
         MsgData *md = nullptr;
         {
-            tt::ScopedLock l(g_allocs.lock);
+            tt::SysvScopedLock l(g_allocs.lock);
             auto it = g_allocs.msg_nodes.find(m);
             if (it != g_allocs.msg_nodes.end()) {
                 md = it->second;
@@ -1590,7 +1591,7 @@ struct UnwindSessionRef {
 static SessionRef session_acquire_nodrain(LDAP_ *ld)
 {
     if (!ld) return {};
-    tt::ScopedLock l(g_sessions_lock);
+    tt::SysvScopedLock l(g_sessions_lock);
     auto *s = (LdapSession *)ld;
     if (!g_sessions.count(s)) return {};
     s->refs.fetch_add(1, std::memory_order_acq_rel);
@@ -1640,7 +1641,7 @@ static LdapSession *session_create(const std::string &host, ULONG port, bool ssl
     s->pub.ld_cldaptimeout = 3;
     session_update_host_pub_locked(s);
     {
-        tt::ScopedLock l(g_sessions_lock);
+        tt::SysvScopedLock l(g_sessions_lock);
         if (!tt::try_hash_insert_probe(g_sessions)) {
             l.unlock();
             session_destroy_final(s);
@@ -1702,7 +1703,7 @@ struct SearchRef {
 static SearchRef search_acquire(void *p)
 {
     if (!p) return {};
-    tt::ScopedLock l(g_searches_lock);
+    tt::SysvScopedLock l(g_searches_lock);
     auto *st = (LdapSearchState *)p;
     if (!g_searches.count(st)) return {};
     st->refs.fetch_add(1, std::memory_order_acq_rel);
@@ -3201,14 +3202,14 @@ static LDAPMessage_ *session_take_locked(LdapSession *s, LdapWaiter &w)
 
 static ULONG session_new_id(LdapSession *s)
 {
-    tt::ScopedLock l(s->lock);
+    tt::SysvScopedLock l(s->lock);
     return s->pub.ld_msgid = s->next_msgid++;
 }
 
 /* Send an LDAP request and read its complete response chain (deadline + message cap) */
 static ULONG session_transact(LdapSession *s, ULONG msgid, const std::vector<uint8_t> &wire, Op op, int timeout_ms, LDAPMessage_ **out_chain)
 {
-    tt::ScopedLock l(s->lock);
+    tt::SysvScopedLock l(s->lock);
     if (out_chain) *out_chain = nullptr;
     if (timeout_ms <= 0) timeout_ms = REPLY_WAIT_MS;
     int64_t deadline = now_ms() + timeout_ms;
@@ -3261,7 +3262,7 @@ static ULONG session_post(LdapSession *s, ULONG msgid, const std::vector<uint8_t
 {
     ULONG rc;
     {
-        tt::ScopedLock l(s->lock);
+        tt::SysvScopedLock l(s->lock);
         int interval_ms = s->use_udp && op == Op::Search ? (int)std::clamp<ULONG>(s->pub.ld_cldaptimeout, 1, 300) * 1000 : 0;
         rc = session_send_request_locked(s, msgid, wire, op, true, now_ms() + REPLY_WAIT_MS, interval_ms);
         if (rc != LDAP_SUCCESS) s->waiting.erase(msgid);
@@ -3434,7 +3435,7 @@ static LDAPControlA_ *make_control_a(const std::string &oid, const std::vector<u
     c->ldctl_value.bv_val = val_p;
     bool ok = false;
     {
-        tt::ScopedLock l(g_allocs.lock);
+        tt::SysvScopedLock l(g_allocs.lock);
         if (tt::try_hash_insert_probe(g_allocs.ctrl_a)) {
             g_allocs.ctrl_a.emplace(c, OwnedCtrl{ oid_p, val_p });
             ok = true;
@@ -3469,7 +3470,7 @@ static LDAPControlW_ *make_control_w(const std::string &oid, const std::vector<u
     c->ldctl_value.bv_val = val_p;
     bool ok = false;
     {
-        tt::ScopedLock l(g_allocs.lock);
+        tt::SysvScopedLock l(g_allocs.lock);
         if (tt::try_hash_insert_probe(g_allocs.ctrl_w)) {
             g_allocs.ctrl_w.emplace(c, OwnedCtrl{ oid_p, val_p });
             ok = true;
@@ -3897,7 +3898,7 @@ static CDECL void tt_ber_free(BerElement_ *ber, INT freebuf)
     if (!ber) return;
     BerImpl *impl = nullptr;
     {
-        tt::ScopedLock l(g_allocs.lock);
+        tt::SysvScopedLock l(g_allocs.lock);
         auto it = g_allocs.bers.find(ber);
         if (it == g_allocs.bers.end()) return;
         impl = it->second;
@@ -4485,7 +4486,7 @@ static CDECL WCHAR *tt_ldap_err2stringW(ULONG err)
     LdapErrWCache *cp = __atomic_load_n(&g_ldap_err_w_cache, __ATOMIC_ACQUIRE);
     LdapErrWCache &cache = __builtin_expect(cp != nullptr, 1) ? *cp : *ldap_err_w_cache_init_slow();
     const char *s = ldap_err_text_a(err);
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     auto it = cache.find(s);
     if (it != cache.end()) return it->second;
     size_t n = strlen(s);
@@ -4575,7 +4576,7 @@ static CDECL ULONG tt_ldap_control_freeA(LDAPControlA_ *ctrl)
     if (!ctrl) return LDAP_SUCCESS;
     OwnedCtrl owned{};
     {
-        tt::ScopedLock l(g_allocs.lock);
+        tt::SysvScopedLock l(g_allocs.lock);
         auto it = g_allocs.ctrl_a.find(ctrl);
         if (it == g_allocs.ctrl_a.end()) return LDAP_SUCCESS;
         owned = it->second;
@@ -4592,7 +4593,7 @@ static CDECL ULONG tt_ldap_control_freeW(LDAPControlW_ *ctrl)
     if (!ctrl) return LDAP_SUCCESS;
     OwnedCtrl owned{};
     {
-        tt::ScopedLock l(g_allocs.lock);
+        tt::SysvScopedLock l(g_allocs.lock);
         auto it = g_allocs.ctrl_w.find(ctrl);
         if (it == g_allocs.ctrl_w.end()) return LDAP_SUCCESS;
         owned = it->second;
@@ -4673,9 +4674,9 @@ static CDECL LDAP_ *tt_ldap_openA(char *host, ULONG port)
     LdapSession *s = session_create(h, port, false, false);
     if (!s) return nullptr;
     ULONG crc;
-    { tt::ScopedLock l(s->lock); crc = session_connect_locked(s, nullptr, Op::Connect); }
+    { tt::SysvScopedLock l(s->lock); crc = session_connect_locked(s, nullptr, Op::Connect); }
     if (crc != LDAP_SUCCESS) {
-        { tt::ScopedLock l(g_sessions_lock); g_sessions.erase(s); }
+        { tt::SysvScopedLock l(g_sessions_lock); g_sessions.erase(s); }
         session_destroy_final(s);
         return nullptr;
     }
@@ -4690,9 +4691,9 @@ static CDECL LDAP_ *tt_ldap_openW(WCHAR *host, ULONG port)
     LdapSession *s = session_create(h, port, false, false);
     if (!s) return nullptr;
     ULONG crc;
-    { tt::ScopedLock l(s->lock); crc = session_connect_locked(s, nullptr, Op::Connect); }
+    { tt::SysvScopedLock l(s->lock); crc = session_connect_locked(s, nullptr, Op::Connect); }
     if (crc != LDAP_SUCCESS) {
-        { tt::ScopedLock l(g_sessions_lock); g_sessions.erase(s); }
+        { tt::SysvScopedLock l(g_sessions_lock); g_sessions.erase(s); }
         session_destroy_final(s);
         return nullptr;
     }
@@ -4736,7 +4737,7 @@ static CDECL ULONG tt_ldap_connect(LDAP_ *ld, LDAP_TIMEVAL_ *timeout)
     if (timeout && !tt_probe_read_val(timeout, &limit)) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     UnwindSessionRef s(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
-    tt::ScopedLock l(s->lock);
+    tt::SysvScopedLock l(s->lock);
     return session_connect_locked(s.get(), timeout ? &limit : nullptr, Op::Connect);
 }
 
@@ -4747,7 +4748,7 @@ static CDECL ULONG tt_ldap_unbind(LDAP_ *ld)
     if (!ld) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     SessionRef owned;
     {
-        tt::ScopedLock l(g_sessions_lock);
+        tt::SysvScopedLock l(g_sessions_lock);
         auto *s = (LdapSession *)ld;
         if (!g_sessions.erase(s)) {
             set_ldap_err(nullptr, LDAP_PARAM_ERROR);
@@ -4756,7 +4757,7 @@ static CDECL ULONG tt_ldap_unbind(LDAP_ *ld)
         owned = SessionRef(s); /* takes ownership of the table's ref */
     }
     {
-        tt::ScopedLock l(owned->lock);
+        tt::SysvScopedLock l(owned->lock);
         owned->unbound = true;
         owned->stored_bind.forget();
         if (owned->connected && owned->sock >= 0 && !owned->exclusive_fid && !owned->writer) {
@@ -4884,7 +4885,7 @@ static ULONG get_option_common(LDAP_ *ld, INT option, void *outvalue, bool wide)
     }
     SessionRef s = session_acquire(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
-    tt::ScopedLock l(s->lock);
+    tt::SysvScopedLock l(s->lock);
     auto write_u32 = [&](ULONG v) -> ULONG {
         if (!tt_poke((ULONG *)outvalue, v)) { set_ldap_err(&s->pub, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
         return LDAP_SUCCESS;
@@ -4964,7 +4965,7 @@ static ULONG set_option_common(LDAP_ *ld, INT option, const void *invalue, bool 
             return LDAP_PARAM_ERROR;
         }
     }
-    tt::ScopedLock l(s->lock);
+    tt::SysvScopedLock l(s->lock);
     auto read_u32 = [&](ULONG &out) -> bool {
         return tt_peek_copy(&out, invalue, sizeof(ULONG));
     };
@@ -5234,7 +5235,7 @@ static ULONG sspi_bind(LDAP_ *ld, LdapSession *s, const Char *dn, const void *cr
     ULONG sspi_flags_snap = 0;
     bool want_sign = false, want_encrypt = false;
     {
-        tt::ScopedLock l(s->lock);
+        tt::SysvScopedLock l(s->lock);
         host_copy = s->host;
         sspi_flags_snap = s->sspi_flags;
         want_sign = s->sign != 0;
@@ -5335,7 +5336,7 @@ static ULONG sspi_bind(LDAP_ *ld, LdapSession *s, const Char *dn, const void *cr
             final_rc = LDAP_NO_MEMORY;
         } else {
             {
-                tt::ScopedLock l(s->lock);
+                tt::SysvScopedLock l(s->lock);
                 session_free_sasl_locked(s);
                 delete s->sasl_bag;
                 s->sasl_bag = new_bag;
@@ -5365,7 +5366,7 @@ static ULONG bind_unsupported_method(LdapSession *s, bool sync)
 {
     ULONG rc;
     {
-        tt::ScopedLock l(s->lock);
+        tt::SysvScopedLock l(s->lock);
         rc = session_connect_locked(s, nullptr, Op::Bind);
     }
     if (rc != LDAP_SUCCESS) return sync ? rc : ~0u;
@@ -5709,7 +5710,7 @@ static CDECL ULONG tt_ldap_abandon(LDAP_ *ld, ULONG msgid)
     if (!ld) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); tt_set_last_error(0); return ~0u; }
     SessionRef s = session_acquire(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
-    tt::ScopedLock l(s->lock);
+    tt::SysvScopedLock l(s->lock);
     /* (a thread that waits for the reply in a synchronous call goes on waiting) */
     if (auto it = s->waiting.find(msgid); it != s->waiting.end() && !it->second.tid) {
         s->waiting.erase(it);
@@ -5837,7 +5838,7 @@ struct SessionExclusive {
         if (!s) return;
         LdapSession *p = s;
         s = nullptr;
-        tt::ScopedLock l(p->lock);
+        tt::SysvScopedLock l(p->lock);
         session_release_locked(p);
         if (undo) { undo->end(); undo = nullptr; }
         if (p->connected && !p->writer && session_flush_out_locked(p) < 0) session_close_transport_locked(p);
@@ -5862,7 +5863,7 @@ struct SessionExclusive {
     SessionExclusive exclusive;   /* (destroyed before excl_undo; ends excl_undo atomically under s->lock) */
     bool was_bound;
     {
-        tt::ScopedLock l(s->lock);
+        tt::SysvScopedLock l(s->lock);
         ULONG rc = LDAP_SUCCESS;
         was_bound = s->bound;
         if (s->start_tls == StartTls::On) rc = LDAP_UNWILLING_TO_PERFORM;   /* RECORDED: .StartTLS_twice.agreed_both, .lost.StartTLS.StartTLS */
@@ -5876,7 +5877,7 @@ struct SessionExclusive {
     struct MsgOwner { LDAPMessage_ *&m; ~MsgOwner() { free_ldap_msg_chain_tracked(m); } } owner{ msg };
     if (srv_ret) *srv_ret = rc;
     if (rc != LDAP_SUCCESS) {
-        tt::ScopedLock l(s->lock);
+        tt::SysvScopedLock l(s->lock);
         /* RECORDED: refused, 80 and the connection goes on; closed without an answer, 52, or 80 if there was a bind */
         if (msg) { s->start_tls = StartTls::None; rc = LDAP_OTHER; }
         else if (s->start_tls == StartTls::Asked && rc == LDAP_SERVER_DOWN) rc = was_bound ? LDAP_OTHER : LDAP_UNAVAILABLE;
@@ -5894,7 +5895,7 @@ struct SessionExclusive {
     tt::UnwindUndo fd_undo(nullptr, start_tls_pending_unwind, true);
     StartTlsPending *tp = nullptr;
     {
-        tt::ScopedLock l(s->lock);
+        tt::SysvScopedLock l(s->lock);
         int dup_fd = -1;
         /* (plain bytes behind the answer must not pass for TLS data) */
         if (!s->unbound && !s->ssl && s->sock >= 0 && s->in_pos == s->in.size()) dup_fd = fcntl(s->sock, F_DUPFD_CLOEXEC, 0);
@@ -5916,7 +5917,7 @@ struct SessionExclusive {
     }
     bool need_drain_tp = false;
     {
-        tt::ScopedLock l(s->lock);
+        tt::SysvScopedLock l(s->lock);
         SSL_CTX *new_ctx = tp->ctx;
         SSL *new_ssl = tp->ssl;
         int dup_fd = tp->fd;
@@ -5978,7 +5979,7 @@ static CDECL BOOLEAN tt_ldap_stop_tls_s(LDAP_ *ld)
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return FALSE; }
     tt::UnwindUndo excl_undo(nullptr, [](void *p) { session_exclusive_unwind((LdapSession *)p); }, true);
     SessionExclusive exclusive;   /* (destroyed before excl_undo; ends excl_undo atomically under s->lock) */
-    tt::ScopedLock l(s->lock);
+    tt::SysvScopedLock l(s->lock);
     if (!s->ssl) return FALSE;   /* RECORDED: q1440.ldap.ldap_stop_tls_s.on_a_plain_connection */
     if (s->exclusive_fid == tt_fiber_id()) { set_ldap_err(&s->pub, LDAP_LOCAL_ERROR); return FALSE; }
     exclusive.claim_locked(s.get(), &excl_undo);
@@ -6022,7 +6023,7 @@ static CDECL ULONG tt_ldap_result(LDAP_ *ld, ULONG msgid, ULONG all, LDAP_TIMEVA
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return ~0u; }
     LDAPMessage_ *head = nullptr, *tail = nullptr;
     {
-        tt::ScopedLock l(s->lock);
+        tt::SysvScopedLock l(s->lock);
         const bool part = all == LDAP_MSG_ONE_ || all == LDAP_MSG_RECEIVED_;
         /* a request with something to fetch; else one whose connection is gone */
         bool outstanding = false;
@@ -6932,7 +6933,7 @@ static CDECL ULONG tt_ldap_create_sort_controlA(LDAP_ *ld, LDAPSortKeyA_ **keys,
         set_ldap_err(&s->pub, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
     }
-    { tt::ScopedLock l(s->lock); if (s->pub.ld_version < LDAP_VERSION3_) s->pub.ld_version = LDAP_VERSION3_; }
+    { tt::SysvScopedLock l(s->lock); if (s->pub.ld_version < LDAP_VERSION3_) s->pub.ld_version = LDAP_VERSION3_; }
     return LDAP_SUCCESS;
 }
 
@@ -6951,7 +6952,7 @@ static CDECL ULONG tt_ldap_create_sort_controlW(LDAP_ *ld, LDAPSortKeyW_ **keys,
         set_ldap_err(&s->pub, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
     }
-    { tt::ScopedLock l(s->lock); if (s->pub.ld_version < LDAP_VERSION3_) s->pub.ld_version = LDAP_VERSION3_; }
+    { tt::SysvScopedLock l(s->lock); if (s->pub.ld_version < LDAP_VERSION3_) s->pub.ld_version = LDAP_VERSION3_; }
     return LDAP_SUCCESS;
 }
 
@@ -7245,7 +7246,7 @@ static CDECL void *tt_ldap_search_init_pageA(LDAP_ *ld, char *base, ULONG scope,
     st->size_limit = sizelimit;
     bool ins_ok = false;
     {
-        tt::ScopedLock l(g_searches_lock);
+        tt::SysvScopedLock l(g_searches_lock);
         if (tt::try_hash_insert_probe(g_searches)) {
             g_searches.insert(st);
             ins_ok = true;
@@ -7292,7 +7293,7 @@ static CDECL void *tt_ldap_search_init_pageW(LDAP_ *ld, WCHAR *base, ULONG scope
     st->size_limit = sizelimit;
     bool ins_ok = false;
     {
-        tt::ScopedLock l(g_searches_lock);
+        tt::SysvScopedLock l(g_searches_lock);
         if (tt::try_hash_insert_probe(g_searches)) {
             g_searches.insert(st);
             ins_ok = true;
@@ -7348,7 +7349,7 @@ static CDECL ULONG tt_ldap_get_next_page(LDAP_ *ld, void *search_block, ULONG pa
     std::vector<ParsedControl> ctrls;
     std::vector<uint8_t> cookie;
     {
-        tt::ScopedLock l(st->lock);
+        tt::SysvScopedLock l(st->lock);
         if (st->done) { set_ldap_err(&s->pub, LDAP_NO_RESULTS_RETURNED); return LDAP_NO_RESULTS_RETURNED; }
         if (!snapshot_paged_search_locked(*st.st, base, filter, scope, attrs_only, tlim, slim, attrs, ctrls, cookie)) {
             set_ldap_err(&s->pub, LDAP_NO_MEMORY);
@@ -7385,7 +7386,7 @@ static CDECL ULONG tt_ldap_get_paged_count(LDAP_ *ld, void *search_block, ULONG 
     }
     ULONG out_count = 0;
     {
-        tt::ScopedLock l(st->lock);
+        tt::SysvScopedLock l(st->lock);
         bool matched = false;
         for (const auto &c : md->controls) {
             if (c.oid == OID_PAGED_RESULT) {
@@ -7438,7 +7439,7 @@ static CDECL ULONG tt_ldap_get_next_page_s(LDAP_ *ld, void *search_block, LDAP_T
     std::vector<ParsedControl> ctrls;
     std::vector<uint8_t> cookie;
     {
-        tt::ScopedLock l(st->lock);
+        tt::SysvScopedLock l(st->lock);
         if (st->done) { set_ldap_err(&s->pub, LDAP_NO_RESULTS_RETURNED); return LDAP_NO_RESULTS_RETURNED; }
         if (!snapshot_paged_search_locked(*st.st, base, filter, scope, attrs_only, tlim, slim, attrs, ctrls, cookie)) {
             set_ldap_err(&s->pub, LDAP_NO_MEMORY);
@@ -7469,7 +7470,7 @@ static CDECL ULONG tt_ldap_search_abandon_page(LDAP_ *ld, void *search_block)
     if (!search_block) return LDAP_PARAM_ERROR;
     SearchRef owned;
     {
-        tt::ScopedLock l(g_searches_lock);
+        tt::SysvScopedLock l(g_searches_lock);
         auto *st = (LdapSearchState *)search_block;
         if (!g_searches.erase(st)) return LDAP_PARAM_ERROR;
         owned = SearchRef(st);

@@ -15,6 +15,7 @@
 #include "util/wipe.h"
 #include "fingerprint.h"
 #include "security_internal.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <map>
 #include <memory>
@@ -574,7 +575,7 @@ static void *sam_alloc(size_t bytes)
     if (!p) return nullptr;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!st.allocs.count(p) && !tt::try_hash_insert_probe(st.allocs)) {
             lk.unlock();
             tt_heap_free(p);
@@ -591,7 +592,7 @@ static void sam_free_internal(void *p)
     bool owned = false;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         owned = st.allocs.erase(p) > 0;
     }
     if (owned) tt_heap_free(p);
@@ -782,7 +783,7 @@ static WINAPI NTSTATUS tt_SamConnect(UNICODE_STRING *ServerName, HANDLE *ServerH
     HANDLE h = nullptr;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.ensure_seeded_locked();
         SamHandleEntry e;
         e.kind = SAM_OBJ_SERVER;
@@ -809,14 +810,14 @@ static WINAPI NTSTATUS tt_SamCloseHandle(HANDLE SamHandle)
 {
     if (!SamHandle) return ST_INVALID_HANDLE;
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     return st.handles.erase((uintptr_t)SamHandle) ? ST_SUCCESS : ST_INVALID_HANDLE;
 }
 
 static WINAPI NTSTATUS tt_SamShutdownSamServer(HANDLE ServerHandle)
 {
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     SamHandleEntry e;
     if (!lookup_handle_locked(st, ServerHandle, e) || e.kind != SAM_OBJ_SERVER)
         return ST_INVALID_HANDLE;
@@ -828,7 +829,7 @@ static WINAPI NTSTATUS tt_SamGetCompatibilityMode(HANDLE ObjectHandle, ULONG *Mo
     if (!Mode || !tt_mem_writable(Mode, sizeof(*Mode))) return ST_INVALID_PARAMETER;
     *Mode = 0;
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     SamHandleEntry e;
     if (!lookup_handle_locked(st, ObjectHandle, e)) return ST_INVALID_HANDLE;
     return ST_SUCCESS;
@@ -850,7 +851,7 @@ static WINAPI NTSTATUS tt_SamEnumerateDomainsInSamServer(HANDLE ServerHandle, UL
     std::vector<std::pair<ULONG, std::u16string>> doms;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.ensure_seeded_locked();
         SamHandleEntry e;
         if (!lookup_handle_locked(st, ServerHandle, e) || e.kind != SAM_OBJ_SERVER)
@@ -887,7 +888,7 @@ static WINAPI NTSTATUS tt_SamLookupDomainInSamServer(HANDLE ServerHandle, UNICOD
     std::vector<BYTE> found_sid;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.ensure_seeded_locked();
         SamHandleEntry e;
         if (!lookup_handle_locked(st, ServerHandle, e) || e.kind != SAM_OBJ_SERVER)
@@ -920,7 +921,7 @@ static WINAPI NTSTATUS tt_SamOpenDomain(HANDLE ServerHandle, ACCESS_MASK Desired
     HANDLE h = nullptr;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.ensure_seeded_locked();
         SamHandleEntry e;
         if (!lookup_handle_locked(st, ServerHandle, e) || e.kind != SAM_OBJ_SERVER)
@@ -966,7 +967,7 @@ static WINAPI NTSTATUS tt_SamQueryInformationDomain(HANDLE DomainHandle, ULONG D
     SamDomain snap;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
@@ -1129,7 +1130,7 @@ static WINAPI NTSTATUS tt_SamSetInformationDomain(HANDLE DomainHandle, ULONG Dom
     }
 
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     SamHandleEntry e;
     if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
@@ -1191,7 +1192,7 @@ static WINAPI NTSTATUS tt_SamLookupIdsInDomain(HANDLE DomainHandle, ULONG Count,
 
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
@@ -1279,7 +1280,7 @@ static WINAPI NTSTATUS tt_SamLookupNamesInDomain(HANDLE DomainHandle, ULONG Coun
     ULONG mapped = 0;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
@@ -1332,7 +1333,7 @@ static WINAPI NTSTATUS tt_SamRidToSid(HANDLE ObjectHandle, ULONG Rid, void **Sid
     std::vector<BYTE> dom_sid;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, ObjectHandle, e) || e.kind == SAM_OBJ_SERVER || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
@@ -1371,7 +1372,7 @@ static WINAPI NTSTATUS tt_SamQueryDisplayInformation(HANDLE DomainHandle, ULONG 
     std::vector<DispGroup> groups;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
@@ -1534,7 +1535,7 @@ static WINAPI NTSTATUS tt_SamGetDisplayEnumerationIndex(HANDLE DomainHandle, ULO
     std::vector<std::u16string> names;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
@@ -1597,7 +1598,7 @@ static WINAPI NTSTATUS tt_SamCreateUser2InDomain(HANDLE DomainHandle, UNICODE_ST
     ULONG rid = 0;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
@@ -1650,7 +1651,7 @@ static WINAPI NTSTATUS tt_SamOpenUser(HANDLE DomainHandle, ACCESS_MASK DesiredAc
     HANDLE uh = nullptr;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
@@ -1671,7 +1672,7 @@ static WINAPI NTSTATUS tt_SamOpenUser(HANDLE DomainHandle, ACCESS_MASK DesiredAc
 static WINAPI NTSTATUS tt_SamDeleteUser(HANDLE UserHandle)
 {
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     SamHandleEntry e;
     if (!lookup_handle_locked(st, UserHandle, e) || e.kind != SAM_OBJ_USER || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
@@ -1703,7 +1704,7 @@ static WINAPI NTSTATUS tt_SamEnumerateUsersInDomain(HANDLE DomainHandle, ULONG *
     std::vector<std::pair<ULONG, std::u16string>> items;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
@@ -1748,7 +1749,7 @@ static WINAPI NTSTATUS tt_SamQueryInformationUser(HANDLE UserHandle, ULONG UserI
     SamUser u;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, UserHandle, e) || e.kind != SAM_OBJ_USER || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
@@ -1942,7 +1943,7 @@ static WINAPI NTSTATUS tt_SamSetInformationUser(HANDLE UserHandle, ULONG UserInf
     }
 
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     SamHandleEntry e;
     if (!lookup_handle_locked(st, UserHandle, e) || e.kind != SAM_OBJ_USER || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
@@ -1995,7 +1996,7 @@ static WINAPI NTSTATUS tt_SamCreateGroupInDomain(HANDLE DomainHandle, UNICODE_ST
     ULONG rid = 0;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
@@ -2037,7 +2038,7 @@ static WINAPI NTSTATUS tt_SamOpenGroup(HANDLE DomainHandle, ACCESS_MASK DesiredA
     HANDLE gh = nullptr;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
@@ -2057,7 +2058,7 @@ static WINAPI NTSTATUS tt_SamOpenGroup(HANDLE DomainHandle, ACCESS_MASK DesiredA
 static WINAPI NTSTATUS tt_SamDeleteGroup(HANDLE GroupHandle)
 {
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     SamHandleEntry e;
     if (!lookup_handle_locked(st, GroupHandle, e) || e.kind != SAM_OBJ_GROUP || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
@@ -2087,7 +2088,7 @@ static WINAPI NTSTATUS tt_SamEnumerateGroupsInDomain(HANDLE DomainHandle, ULONG 
     std::vector<std::pair<ULONG, std::u16string>> items;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
@@ -2120,7 +2121,7 @@ static WINAPI NTSTATUS tt_SamQueryInformationGroup(HANDLE GroupHandle, ULONG Gro
     SamGroup g;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, GroupHandle, e) || e.kind != SAM_OBJ_GROUP || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
@@ -2179,7 +2180,7 @@ static WINAPI NTSTATUS tt_SamSetInformationGroup(HANDLE GroupHandle, ULONG Group
     }
 
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     SamHandleEntry e;
     if (!lookup_handle_locked(st, GroupHandle, e) || e.kind != SAM_OBJ_GROUP || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
@@ -2197,7 +2198,7 @@ static WINAPI NTSTATUS tt_SamSetInformationGroup(HANDLE GroupHandle, ULONG Group
 static WINAPI NTSTATUS tt_SamAddMemberToGroup(HANDLE GroupHandle, ULONG MemberId, ULONG Attributes)
 {
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     SamHandleEntry e;
     if (!lookup_handle_locked(st, GroupHandle, e) || e.kind != SAM_OBJ_GROUP || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
@@ -2215,7 +2216,7 @@ static WINAPI NTSTATUS tt_SamAddMemberToGroup(HANDLE GroupHandle, ULONG MemberId
 static WINAPI NTSTATUS tt_SamRemoveMemberFromGroup(HANDLE GroupHandle, ULONG MemberId)
 {
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     SamHandleEntry e;
     if (!lookup_handle_locked(st, GroupHandle, e) || e.kind != SAM_OBJ_GROUP || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
@@ -2231,7 +2232,7 @@ static WINAPI NTSTATUS tt_SamRemoveMemberFromGroup(HANDLE GroupHandle, ULONG Mem
 static WINAPI NTSTATUS tt_SamSetMemberAttributesOfGroup(HANDLE GroupHandle, ULONG MemberId, ULONG Attributes)
 {
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     SamHandleEntry e;
     if (!lookup_handle_locked(st, GroupHandle, e) || e.kind != SAM_OBJ_GROUP || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
@@ -2260,7 +2261,7 @@ static WINAPI NTSTATUS tt_SamGetMembersInGroup(HANDLE GroupHandle, ULONG **Membe
     std::vector<std::pair<ULONG, ULONG>> mems;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, GroupHandle, e) || e.kind != SAM_OBJ_GROUP || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
@@ -2310,7 +2311,7 @@ static WINAPI NTSTATUS tt_SamGetGroupsForUser(HANDLE UserHandle, GROUP_MEMBERSHI
     std::vector<GROUP_MEMBERSHIP_> list;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, UserHandle, e) || e.kind != SAM_OBJ_USER || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
@@ -2362,7 +2363,7 @@ static WINAPI NTSTATUS tt_SamCreateAliasInDomain(HANDLE DomainHandle, UNICODE_ST
     ULONG rid = 0;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
@@ -2404,7 +2405,7 @@ static WINAPI NTSTATUS tt_SamOpenAlias(HANDLE DomainHandle, ACCESS_MASK DesiredA
     HANDLE ah = nullptr;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
@@ -2424,7 +2425,7 @@ static WINAPI NTSTATUS tt_SamOpenAlias(HANDLE DomainHandle, ACCESS_MASK DesiredA
 static WINAPI NTSTATUS tt_SamDeleteAlias(HANDLE AliasHandle)
 {
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     SamHandleEntry e;
     if (!lookup_handle_locked(st, AliasHandle, e) || e.kind != SAM_OBJ_ALIAS || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
@@ -2454,7 +2455,7 @@ static WINAPI NTSTATUS tt_SamEnumerateAliasesInDomain(HANDLE DomainHandle, ULONG
     std::vector<std::pair<ULONG, std::u16string>> items;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
@@ -2489,7 +2490,7 @@ static WINAPI NTSTATUS tt_SamQueryInformationAlias(HANDLE AliasHandle, ULONG Ali
     SamAlias a;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, AliasHandle, e) || e.kind != SAM_OBJ_ALIAS || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
@@ -2531,7 +2532,7 @@ static WINAPI NTSTATUS tt_SamSetInformationAlias(HANDLE AliasHandle, ULONG Alias
     if (!probe_ustr((const UNICODE_STRING *)Buffer, s, false)) return ST_INVALID_PARAMETER;
 
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     SamHandleEntry e;
     if (!lookup_handle_locked(st, AliasHandle, e) || e.kind != SAM_OBJ_ALIAS || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
@@ -2550,7 +2551,7 @@ static WINAPI NTSTATUS tt_SamAddMemberToAlias(HANDLE AliasHandle, void *MemberId
     std::vector<BYTE> sid;
     if (!sid_bytes_from_guest(MemberId, sid)) return ST_INVALID_SID;
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     SamHandleEntry e;
     if (!lookup_handle_locked(st, AliasHandle, e) || e.kind != SAM_OBJ_ALIAS || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
@@ -2572,7 +2573,7 @@ static WINAPI NTSTATUS tt_SamAddMultipleMembersToAlias(HANDLE AliasHandle, void 
 {
     if (MemberCount == 0) {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, AliasHandle, e) || e.kind != SAM_OBJ_ALIAS) return ST_INVALID_HANDLE;
         if (!sam_has_access(e, 0x0001u /* ALIAS_ADD_MEMBER */)) return ST_ACCESS_DENIED;
@@ -2589,7 +2590,7 @@ static WINAPI NTSTATUS tt_SamAddMultipleMembersToAlias(HANDLE AliasHandle, void 
         if (!tt_peek_ptr(&MembersBuffer[i], &sp) || !sid_bytes_from_guest(sp, sids[i])) return ST_INVALID_SID;
     }
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     SamHandleEntry e;
     if (!lookup_handle_locked(st, AliasHandle, e) || e.kind != SAM_OBJ_ALIAS || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
@@ -2621,7 +2622,7 @@ static WINAPI NTSTATUS tt_SamRemoveMemberFromAlias(HANDLE AliasHandle, void *Mem
     std::vector<BYTE> sid;
     if (!sid_bytes_from_guest(MemberId, sid)) return ST_INVALID_SID;
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     SamHandleEntry e;
     if (!lookup_handle_locked(st, AliasHandle, e) || e.kind != SAM_OBJ_ALIAS || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
@@ -2643,7 +2644,7 @@ static WINAPI NTSTATUS tt_SamRemoveMultipleMembersFromAlias(HANDLE AliasHandle, 
 {
     if (MemberCount == 0) {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, AliasHandle, e) || e.kind != SAM_OBJ_ALIAS) return ST_INVALID_HANDLE;
         if (!sam_has_access(e, 0x0002u /* ALIAS_REMOVE_MEMBER */)) return ST_ACCESS_DENIED;
@@ -2660,7 +2661,7 @@ static WINAPI NTSTATUS tt_SamRemoveMultipleMembersFromAlias(HANDLE AliasHandle, 
         if (!tt_peek_ptr(&MembersBuffer[i], &sp) || !sid_bytes_from_guest(sp, sids[i])) return ST_INVALID_SID;
     }
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     SamHandleEntry e;
     if (!lookup_handle_locked(st, AliasHandle, e) || e.kind != SAM_OBJ_ALIAS || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
@@ -2688,7 +2689,7 @@ static WINAPI NTSTATUS tt_SamGetMembersInAlias(HANDLE AliasHandle, void ***Membe
     std::vector<std::vector<BYTE>> mems;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, AliasHandle, e) || e.kind != SAM_OBJ_ALIAS || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
@@ -2734,7 +2735,7 @@ static WINAPI NTSTATUS tt_SamGetAliasMembership(HANDLE DomainHandle, ULONG Passe
     std::vector<ULONG> hit_aliases;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
@@ -2775,7 +2776,7 @@ static WINAPI NTSTATUS tt_SamRemoveMemberFromForeignDomain(HANDLE DomainHandle, 
     std::vector<BYTE> sid;
     if (!sid_bytes_from_guest(MemberSid, sid)) return ST_INVALID_SID;
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     SamHandleEntry e;
     if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
@@ -2826,7 +2827,7 @@ static WINAPI NTSTATUS tt_SamQuerySecurityObject(HANDLE ObjectHandle, DWORD Secu
     std::vector<BYTE> sd;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, ObjectHandle, e)) return ST_INVALID_HANDLE;
         if ((what & 0x17u) && !(e.access & 0x00020000u /* READ_CONTROL */))
@@ -2874,7 +2875,7 @@ static WINAPI NTSTATUS tt_SamSetSecurityObject(HANDLE ObjectHandle, DWORD Securi
     bool has_sacl_priv = need_sacl_priv ? tt_sec::priv_enabled(8 /* SeSecurityPrivilege */) : true;
 
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     SamHandleEntry e;
     if (!lookup_handle_locked(st, ObjectHandle, e)) return ST_INVALID_HANDLE;
     if ((e.access & need) != need) return ST_ACCESS_DENIED;
@@ -2915,7 +2916,7 @@ static WINAPI NTSTATUS tt_SamSetSecurityObject(HANDLE ObjectHandle, DWORD Securi
 static WINAPI NTSTATUS tt_SamTestPrivateFunctionsDomain(HANDLE DomainHandle)
 {
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     SamHandleEntry e;
     if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN)
         return ST_INVALID_HANDLE;
@@ -2925,7 +2926,7 @@ static WINAPI NTSTATUS tt_SamTestPrivateFunctionsDomain(HANDLE DomainHandle)
 static WINAPI NTSTATUS tt_SamTestPrivateFunctionsUser(HANDLE UserHandle)
 {
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     SamHandleEntry e;
     if (!lookup_handle_locked(st, UserHandle, e) || e.kind != SAM_OBJ_USER)
         return ST_INVALID_HANDLE;
@@ -2958,7 +2959,7 @@ static WINAPI NTSTATUS tt_SamChangePasswordUser(HANDLE UserHandle, UNICODE_STRIN
     if (!probe_ustr(OldPassword, old_pw, false) || !probe_ustr(NewPassword, new_pw, false))
         return ST_INVALID_PARAMETER;
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     SamHandleEntry e;
     if (!lookup_handle_locked(st, UserHandle, e) || e.kind != SAM_OBJ_USER || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
@@ -2980,7 +2981,7 @@ static WINAPI NTSTATUS tt_SamChangePasswordUser2(UNICODE_STRING *ServerName, UNI
     if (!is_local_server_name(sname)) return ST_RPC_SERVER_UNAVAILABLE;
 
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     st.ensure_seeded_locked();
     auto &d = st.domains[0];
     for (auto &kv : d.users) {
@@ -3013,7 +3014,7 @@ static WINAPI NTSTATUS tt_SamChangePasswordUser3(UNICODE_STRING *ServerName, UNI
     DOMAIN_PASSWORD_INFORMATION_ pol{};
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.ensure_seeded_locked();
         auto &d = st.domains[0];
         pol.MinPasswordLength = d.min_pwd_len;
@@ -3052,7 +3053,7 @@ static WINAPI NTSTATUS tt_SamiChangePasswordUser(HANDLE UserHandle, BOOLEAN LmPr
                       (!NewNtEncryptedWithOldNt || !tt_mem_readable(NewNtEncryptedWithOldNt, 16))))
         return ST_INVALID_PARAMETER;
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     SamHandleEntry e;
     if (!lookup_handle_locked(st, UserHandle, e) || e.kind != SAM_OBJ_USER || e.domain_idx >= st.domains.size())
         return ST_INVALID_HANDLE;
@@ -3078,7 +3079,7 @@ static WINAPI NTSTATUS tt_SamiChangePasswordUser2(UNICODE_STRING *ServerName, UN
     if (!is_local_server_name(sname)) return ST_RPC_SERVER_UNAVAILABLE;
 
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     st.ensure_seeded_locked();
     for (const auto &kv : st.domains[0].users) {
         if (u16_ieq(kv.second.name, uname)) return ST_SUCCESS;
@@ -3136,7 +3137,7 @@ static WINAPI NTSTATUS tt_SamiOemChangePasswordUser2(SAM_OEM_STRING_ *ServerName
 
     std::u16string u16 = oem_to_u16(uname);
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     st.ensure_seeded_locked();
     for (const auto &kv : st.domains[0].users) {
         if (u16_ieq(kv.second.name, u16)) return ST_SUCCESS;
@@ -3147,7 +3148,7 @@ static WINAPI NTSTATUS tt_SamiOemChangePasswordUser2(SAM_OEM_STRING_ *ServerName
 static WINAPI NTSTATUS tt_SamiChangeKeys(void)
 {
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     st.ensure_seeded_locked();
     st.domains[0].modified_count++;
     return ST_SUCCESS;
@@ -3172,7 +3173,7 @@ static WINAPI NTSTATUS tt_SamiGetBootKeyInformation(HANDLE ServerHandle, ULONG *
     ULONG bk = 0;
     {
         auto &st = sam_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         SamHandleEntry e;
         if (!lookup_handle_locked(st, ServerHandle, e) || e.kind != SAM_OBJ_SERVER)
             return ST_INVALID_HANDLE;
@@ -3188,7 +3189,7 @@ static WINAPI NTSTATUS tt_SamiSetBootKeyInformation(HANDLE ServerHandle, ULONG B
     (void)OldKey; (void)NewKey;
     if (BootKeyType > 3) return ST_INVALID_PARAMETER;
     auto &st = sam_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     SamHandleEntry e;
     if (!lookup_handle_locked(st, ServerHandle, e) || e.kind != SAM_OBJ_SERVER)
         return ST_INVALID_HANDLE;

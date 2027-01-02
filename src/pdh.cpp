@@ -34,6 +34,7 @@
 #include "proclist.h"
 #include "rpc_server_flag.h"
 #include "fingerprint.h"
+#include "util/sysv_lock.h"
 #include <stddef.h>
 #include <algorithm>
 #include <ctype.h>
@@ -2083,7 +2084,7 @@ void *bg_collect_thread_fn(void *arg)
         std::vector<collect_job> jobs;
         PDH_STATUS st = PDH_CSTATUS_VALID_DATA_;
         {
-            tt::ScopedLock l(pdh_lock);
+            tt::SysvScopedLock l(pdh_lock);
             if (q->stop_bg) break;
             if (q->bg_interval_sec == 0) {
                 pthread_cond_wait(&q->bg_cond, &pdh_lock);
@@ -2109,7 +2110,7 @@ void *bg_collect_thread_fn(void *arg)
 
         tt_object *ev = nullptr;
         {
-            tt::ScopedLock l(pdh_lock);
+            tt::SysvScopedLock l(pdh_lock);
             if (q->stop_bg) break;
             if (st == PDH_CSTATUS_VALID_DATA_) commit_collect_locked(q, results);
             ev = q->bg_event_obj;
@@ -2178,7 +2179,7 @@ static PDH_STATUS open_query_impl(bool has_src, const std::string &s, DWORD_PTR 
     q->magic = QMAGIC;
     q->user_data = user;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         if (!tt::try_hash_insert_probe(live_queries)) {
             delete q;
             return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
@@ -2189,7 +2190,7 @@ static PDH_STATUS open_query_impl(bool has_src, const std::string &s, DWORD_PTR 
     if (!tt_probe_poke_copy(out, &q, sizeof q)) {
         bool erased = false;
         {
-            tt::ScopedLock l(pdh_lock);
+            tt::SysvScopedLock l(pdh_lock);
             erased = live_queries.erase(q) > 0;
         }
         if (erased) delete q;
@@ -2226,7 +2227,7 @@ static PDH_STATUS add_counter_impl(void *hq, const std::string &path_str, DWORD_
     counter *c = nullptr;
     uint64_t my_id = 0;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         query *q = as_query_locked(hq);
         if (!q) return PDH_INVALID_HANDLE_;
 
@@ -2285,7 +2286,7 @@ static PDH_STATUS add_counter_impl(void *hq, const std::string &path_str, DWORD_
     if (!tt_probe_poke_copy(out, &pub, sizeof pub)) {
         counter *doomed = nullptr;
         {
-            tt::ScopedLock l(pdh_lock);
+            tt::SysvScopedLock l(pdh_lock);
             auto it = live_counters.find(c);
             if (it != live_counters.end() && (*it)->id == my_id) {
                 doomed = *it;
@@ -2797,7 +2798,7 @@ static WINAPI PDH_STATUS tt_PdhCollectQueryData(void *hq)
     uint64_t qid = 0;
     std::vector<collect_job> jobs;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         query *q = as_query_locked(hq);
         if (!q) return PDH_INVALID_HANDLE_;
         qid = q->id;
@@ -2809,7 +2810,7 @@ static WINAPI PDH_STATUS tt_PdhCollectQueryData(void *hq)
     PDH_STATUS st = run_collect_jobs(jobs, results, nullptr);
     if (st != PDH_CSTATUS_VALID_DATA_) return st;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         query *q = as_query_locked(hq);
         if (!q || q->id != qid) return PDH_INVALID_HANDLE_;
         commit_collect_locked(q, results);
@@ -2824,7 +2825,7 @@ static WINAPI PDH_STATUS tt_PdhCollectQueryDataWithTime(void *hq, LONGLONG *pllT
     std::vector<collect_job> jobs;
     PDH_STATUS snap_st = PDH_CSTATUS_VALID_DATA_;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         query *q = as_query_locked(hq);
         if (!q) return PDH_INVALID_HANDLE_;
         qid = q->id;
@@ -2841,7 +2842,7 @@ static WINAPI PDH_STATUS tt_PdhCollectQueryDataWithTime(void *hq, LONGLONG *pllT
     PDH_STATUS st = run_collect_jobs(jobs, results, &ts);
     if (st != PDH_CSTATUS_VALID_DATA_) return st;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         query *q = as_query_locked(hq);
         if (!q || q->id != qid) return PDH_INVALID_HANDLE_;
         commit_collect_locked(q, results);
@@ -2867,7 +2868,7 @@ static WINAPI PDH_STATUS tt_PdhCollectQueryDataEx(void *hq, DWORD interval_sec, 
     std::vector<collect_job> jobs;
     PDH_STATUS snap_st = PDH_CSTATUS_VALID_DATA_;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         query *q = as_query_locked(hq);
         if (!q) {
             snap_st = PDH_INVALID_HANDLE_;
@@ -2891,7 +2892,7 @@ static WINAPI PDH_STATUS tt_PdhCollectQueryDataEx(void *hq, DWORD interval_sec, 
     tt_object *old_ev = nullptr;
     tt_object *imm_ev = nullptr;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         query *q = as_query_locked(hq);
         if (!q || q->id != qid) {
             old_ev = ev_obj;
@@ -2945,7 +2946,7 @@ static WINAPI PDH_STATUS tt_PdhGetFormattedCounterValue(void *hc, DWORD fmt, DWO
     int samples = 0;
     PDH_RAW_COUNTER_ cur = {}, prev = {};
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         counter *c = as_counter_locked(hc);
         if (!c) return PDH_INVALID_HANDLE_;
         desc = c->desc;
@@ -2984,7 +2985,7 @@ static WINAPI PDH_STATUS tt_PdhGetRawCounterValue(void *hc, DWORD *type, PDH_RAW
     bool has_inst = false;
     PDH_RAW_COUNTER_ cur = {};
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         counter *c = as_counter_locked(hc);
         if (!c) return PDH_INVALID_HANDLE_;
         perf_type = c->desc->perf_type;
@@ -3012,7 +3013,7 @@ static WINAPI PDH_STATUS tt_PdhCalculateCounterFromRawValue(void *hc, DWORD fmt,
     const counter_desc *desc = nullptr;
     LONG scale_factor = 0;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         counter *c = as_counter_locked(hc);
         if (!c) return PDH_INVALID_HANDLE_;
         desc = c->desc;
@@ -3035,7 +3036,7 @@ static WINAPI PDH_STATUS tt_PdhComputeCounterStatistics(void *hc, DWORD fmt, DWO
     const counter_desc *desc = nullptr;
     LONG scale_factor = 0;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         counter *c = as_counter_locked(hc);
         if (!c) return PDH_INVALID_HANDLE_;
         desc = c->desc;
@@ -3100,7 +3101,7 @@ static PDH_STATUS get_formatted_array_impl(void *hc, DWORD fmt, DWORD *buf_sz, D
     const counter_desc *desc = nullptr;
     LONG scale_factor = 0;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         counter *c = as_counter_locked(hc);
         if (!c) return PDH_INVALID_HANDLE_;
         if (!valid_fmt_type(fmt)) return PDH_INVALID_ARGUMENT_;
@@ -3171,7 +3172,7 @@ static PDH_STATUS get_raw_array_impl(void *hc, DWORD *buf_sz, DWORD *item_cnt, P
         return PDH_INVALID_ARGUMENT_;
     std::vector<inst_sample> insts;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         counter *c = as_counter_locked(hc);
         if (!c) return PDH_INVALID_HANDLE_;
         insts = c->instances;
@@ -3238,7 +3239,7 @@ static PDH_STATUS get_counter_info_impl(void *hc, BOOLEAN explain, DWORD *buf_sz
     LONG scale_factor = 0;
     DWORD_PTR user_data = 0, q_user_data = 0;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         counter *c = as_counter_locked(hc);
         if (!c) return PDH_INVALID_HANDLE_;
         explain_str = (explain && c->desc->explain) ? c->desc->explain : "";
@@ -3327,7 +3328,7 @@ static WINAPI PDH_STATUS tt_PdhGetCounterTimeBase(void *hc, LONGLONG *pTimeBase)
 {
     if (!pTimeBase || !tt_mem_writable(pTimeBase, sizeof(LONGLONG))) return PDH_INVALID_ARGUMENT_;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         if (!as_counter_locked(hc)) return PDH_INVALID_HANDLE_;
     }
     *pTimeBase = 10000000LL; /* 100ns ticks per second */
@@ -3336,7 +3337,7 @@ static WINAPI PDH_STATUS tt_PdhGetCounterTimeBase(void *hc, LONGLONG *pTimeBase)
 
 static WINAPI PDH_STATUS tt_PdhSetCounterScaleFactor(void *hc, LONG lFactor)
 {
-    tt::ScopedLock l(pdh_lock);
+    tt::SysvScopedLock l(pdh_lock);
     counter *c = as_counter_locked(hc);
     if (!c) return PDH_INVALID_HANDLE_;
     if (lFactor < PDH_MIN_SCALE_ || lFactor > PDH_MAX_SCALE_) return PDH_INVALID_ARGUMENT_;
@@ -3424,7 +3425,7 @@ static WINAPI PDH_STATUS tt_PdhGetLogFileTypeW(const WCHAR *path, DWORD *out_typ
 
 static WINAPI PDH_STATUS tt_PdhRemoveCounter(void *hc)
 {
-    tt::ScopedLock l(pdh_lock);
+    tt::SysvScopedLock l(pdh_lock);
     counter *c = as_counter_locked(hc);
     if (!c) return PDH_INVALID_HANDLE_;
     live_counters.erase(c);
@@ -3443,7 +3444,7 @@ static WINAPI PDH_STATUS tt_PdhCloseQuery(void *hq)
     bool join_it = false;
     pthread_t th = 0;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         q = as_query_locked(hq);
         if (!q) return PDH_INVALID_HANDLE_;
         live_queries.erase(q);
@@ -3647,7 +3648,7 @@ static PDH_STATUS pdh_open_log_common(std::string fn, DWORD access_flags, DWORD 
     DWORD req_type = 0;
     if (!tt_peek_copy(&req_type, log_type, sizeof(req_type))) return PDH_INVALID_ARGUMENT_;
     if (hq) {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         if (!as_query_locked(hq)) return PDH_INVALID_HANDLE_;
     }
     auto *lo = new (std::nothrow) PdhLogObj();
@@ -3740,7 +3741,7 @@ static PDH_STATUS pdh_open_log_common(std::string fn, DWORD access_flags, DWORD 
     void *out_h = lo;
     bool inserted = false;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         if (tt::try_hash_insert_probe(pdh_logs)) {
             pdh_logs[lo] = sp;
             inserted = true;
@@ -3752,7 +3753,7 @@ static PDH_STATUS pdh_open_log_common(std::string fn, DWORD access_flags, DWORD 
         tt_poke_copy(log_type, &req_type, sizeof(req_type));
         std::shared_ptr<PdhLogObj> drop;
         {
-            tt::ScopedLock l(pdh_lock);
+            tt::SysvScopedLock l(pdh_lock);
             auto it = pdh_logs.find(out_h);
             if (it != pdh_logs.end() && it->second.get() == sp.get()) {
                 drop = std::move(it->second);
@@ -3794,7 +3795,7 @@ static WINAPI PDH_STATUS tt_PdhAdd009CounterW(void *q, const WCHAR *path, DWORD_
 static WINAPI PDH_STATUS tt_PdhOpenQueryH(void *hDataSource, DWORD_PTR user, void **out)
 {
     if (!valid_realtime_ds(hDataSource)) {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         if (!as_log_locked(hDataSource)) return PDH_INVALID_HANDLE_;
     }
     return tt_PdhOpenQueryW(nullptr, user, out);
@@ -3802,7 +3803,7 @@ static WINAPI PDH_STATUS tt_PdhOpenQueryH(void *hDataSource, DWORD_PTR user, voi
 
 static WINAPI BOOL tt_PdhIsRealTimeQuery(void *hq)
 {
-    tt::ScopedLock l(pdh_lock);
+    tt::SysvScopedLock l(pdh_lock);
     return as_query_locked(hq) != nullptr ? TRUE : FALSE;
 }
 
@@ -4090,7 +4091,7 @@ static WINAPI PDH_STATUS tt_PdhCloseLog(void *h_log, DWORD flags)
     (void)flags;
     std::shared_ptr<PdhLogObj> lo;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         lo = as_log_sp_locked(h_log);
         if (!lo) return PDH_INVALID_HANDLE_;
         pdh_logs.erase(h_log);
@@ -4103,7 +4104,7 @@ static WINAPI PDH_STATUS tt_PdhUpdateLogA(void *h_log, const char *user_str)
     bool hu = false;
     std::string s;
     if (!read_opt_guest_str_a(user_str, hu, s)) return PDH_INVALID_ARGUMENT_;
-    tt::ScopedLock l(pdh_lock);
+    tt::SysvScopedLock l(pdh_lock);
     PdhLogObj *lo = as_log_locked(h_log);
     if (!lo) return PDH_INVALID_HANDLE_;
     lo->file_size += 64;
@@ -4115,7 +4116,7 @@ static WINAPI PDH_STATUS tt_PdhUpdateLogW(void *h_log, const WCHAR *user_str)
     bool hu = false;
     std::string s;
     if (!read_opt_guest_str_w(user_str, hu, s)) return PDH_INVALID_ARGUMENT_;
-    tt::ScopedLock l(pdh_lock);
+    tt::SysvScopedLock l(pdh_lock);
     PdhLogObj *lo = as_log_locked(h_log);
     if (!lo) return PDH_INVALID_HANDLE_;
     lo->file_size += 64;
@@ -4124,7 +4125,7 @@ static WINAPI PDH_STATUS tt_PdhUpdateLogW(void *h_log, const WCHAR *user_str)
 
 static WINAPI PDH_STATUS tt_PdhUpdateLogFileCatalog(void *h_log)
 {
-    tt::ScopedLock l(pdh_lock);
+    tt::SysvScopedLock l(pdh_lock);
     return as_log_locked(h_log) ? PDH_CSTATUS_VALID_DATA_ : PDH_INVALID_HANDLE_;
 }
 
@@ -4133,7 +4134,7 @@ static WINAPI PDH_STATUS tt_PdhGetLogFileSize(void *h_log, LONGLONG *ll_size)
     if (!ll_size || !tt_mem_writable(ll_size, sizeof(LONGLONG))) return PDH_INVALID_ARGUMENT_;
     LONGLONG sz = 0;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         PdhLogObj *lo = as_log_locked(h_log);
         if (!lo) return PDH_INVALID_HANDLE_;
         sz = lo->file_size;
@@ -4149,7 +4150,7 @@ static WINAPI PDH_STATUS tt_PdhGetLogSetGUID(void *h_log, void *p_guid, int *p_r
     BYTE guid[16];
     int run_id = 0;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         PdhLogObj *lo = as_log_locked(h_log);
         if (!lo) return PDH_INVALID_HANDLE_;
         memcpy(guid, lo->guid, 16);
@@ -4162,7 +4163,7 @@ static WINAPI PDH_STATUS tt_PdhGetLogSetGUID(void *h_log, void *p_guid, int *p_r
 
 static WINAPI PDH_STATUS tt_PdhSetLogSetRunID(void *h_log, int run_id)
 {
-    tt::ScopedLock l(pdh_lock);
+    tt::SysvScopedLock l(pdh_lock);
     PdhLogObj *lo = as_log_locked(h_log);
     if (!lo) return PDH_INVALID_HANDLE_;
     lo->run_id = run_id;
@@ -4175,7 +4176,7 @@ static WINAPI PDH_STATUS tt_PdhReadRawLogRecord(void *h_log, PDH_FILETIME_ ft_re
     if (!p_len || !tt_mem_writable(p_len, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
     if (buf && *p_len && !tt_mem_writable(buf, *p_len)) return PDH_INVALID_ARGUMENT_;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         if (!as_log_locked(h_log)) return PDH_INVALID_HANDLE_;
     }
     *p_len = 0;
@@ -4211,7 +4212,7 @@ static WINAPI PDH_STATUS tt_PdhGetDataSourceTimeRangeH(void *h_ds, DWORD *num_en
     if (!num_entries || !tt_mem_writable(num_entries, sizeof(DWORD)) ||
         !buf_size || !tt_mem_writable(buf_size, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
     if (!valid_realtime_ds(h_ds)) {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         if (!as_log_locked(h_ds)) return PDH_INVALID_HANDLE_;
     }
     constexpr DWORD TIME_INFO_SZ = 24; /* PDH_TIME_INFO: 3 * LONGLONG */
@@ -4248,7 +4249,7 @@ static WINAPI PDH_STATUS tt_PdhGetDataSourceTimeRangeW(const WCHAR *src, DWORD *
 static WINAPI PDH_STATUS tt_PdhSetQueryTimeRange(void *hq, void *info)
 {
     if (!info || !tt_mem_readable(info, 24)) return PDH_INVALID_ARGUMENT_;
-    tt::ScopedLock l(pdh_lock);
+    tt::SysvScopedLock l(pdh_lock);
     return as_query_locked(hq) ? PDH_CSTATUS_VALID_DATA_ : PDH_INVALID_HANDLE_;
 }
 
@@ -4323,7 +4324,7 @@ static PDH_STATUS pdh_relog_impl(void *h_log, PDH_RELOG_INFO_T<C> *param)
     DWORD in_type = PDH_LOG_TYPE_CSV_;
     std::string in_upath;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         PdhLogObj *src = as_log_locked(h_log);
         if (!src || !as_query_locked(ri.hQuery)) return PDH_INVALID_HANDLE_;
         in_type = src->log_type;
@@ -4344,7 +4345,7 @@ static PDH_STATUS pdh_relog_impl(void *h_log, PDH_RELOG_INFO_T<C> *param)
 
     int out_fd = -1;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         PdhLogObj *dst = as_log_locked(out_h);
         if (dst && dst->fd >= 0) out_fd = fcntl(dst->fd, F_DUPFD_CLOEXEC, 0);
     }
@@ -4448,7 +4449,7 @@ static PDH_STATUS pdh_relog_impl(void *h_log, PDH_RELOG_INFO_T<C> *param)
         return st;
     }
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         PdhLogObj *dst = as_log_locked(out_h);
         if (dst) {
             dst->file_size = written;
@@ -4484,7 +4485,7 @@ static WINAPI PDH_STATUS tt_PdhGetExplainText(void *hc, WCHAR *buf, DWORD *pcch)
     if (!pcch || !tt_mem_writable(pcch, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
     std::string explain;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         counter *c = as_counter_locked(hc);
         if (!c) return PDH_INVALID_HANDLE_;
         explain = (c->desc && c->desc->explain && c->desc->explain[0]) ? c->desc->explain : "Performance counter";
@@ -4495,7 +4496,7 @@ static WINAPI PDH_STATUS tt_PdhGetExplainText(void *hc, WCHAR *buf, DWORD *pcch)
 static WINAPI void tt_PdhResetRelogCounterValues(void *h_query)
 {
     if (!h_query) return;
-    tt::ScopedLock l(pdh_lock);
+    tt::SysvScopedLock l(pdh_lock);
     query *q = as_query_locked(h_query);
     if (!q) return;
     for (counter *c : q->counters) {
@@ -4513,13 +4514,13 @@ static WINAPI PDH_STATUS tt_PdhSetCounterValue(void *hc, const void *raw_val, DW
     (void)flags;
     if (!hc) return PDH_INVALID_HANDLE_;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         if (!as_counter_locked(hc)) return PDH_INVALID_HANDLE_;
     }
     if (!raw_val || !tt_mem_readable(raw_val, sizeof(PDH_RAW_COUNTER_))) return PDH_INVALID_ARGUMENT_;
     PDH_RAW_COUNTER_ rv{};
     memcpy(&rv, raw_val, sizeof(rv));
-    tt::ScopedLock l(pdh_lock);
+    tt::SysvScopedLock l(pdh_lock);
     counter *c = as_counter_locked(hc);
     if (!c) return PDH_INVALID_HANDLE_;
     if (c->instances.empty()) {
@@ -4572,7 +4573,7 @@ static WINAPI PDH_STATUS tt_PdhWriteRelogSample(void *h_log, void *h_query, LONG
     hdr_fields.push_back(std::move(first_hdr));
     row_fields.push_back(std::move(ts_str));
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         lo = as_log_sp_locked(h_log);
         query *q = as_query_locked(h_query);
         if (!lo || !q) return PDH_INVALID_HANDLE_;
@@ -4614,7 +4615,7 @@ static WINAPI PDH_STATUS tt_PdhWriteRelogSample(void *h_log, void *h_query, LONG
             row_fields.push_back(std::move(val_s));
         }
     }
-    tt::ScopedLock wl(lo->write_mu);
+    tt::SysvScopedLock wl(lo->write_mu);
     if (lo->fd >= 0) {
         bool need_hdr = !lo->header_written;
         LONGLONG added = 0;
@@ -4629,11 +4630,11 @@ static WINAPI PDH_STATUS tt_PdhWriteRelogSample(void *h_log, void *h_query, LONG
         }
         if (!ok) return PDH_INVALID_DATA_;
         lo->header_written = true;
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         lo->file_size += added;
     } else {
         lo->header_written = true;
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         lo->file_size += 64;
     }
     return PDH_CSTATUS_VALID_DATA_;
@@ -4718,7 +4719,7 @@ static WINAPI DWORD tt_PdhVbCreateCounterPathList(DWORD detail, DWORD flags)
     size_t limit = (detail > 0 && detail < 200u) ? 4u : (sizeof(kDefaultPaths) / sizeof(kDefaultPaths[0]));
     list.reserve(limit);
     for (size_t i = 0; i < limit; i++) list.emplace_back(kDefaultPaths[i]);
-    tt::ScopedLock l(pdh_lock);
+    tt::SysvScopedLock l(pdh_lock);
     g_vb_counter_paths = std::move(list);
     return (DWORD)g_vb_counter_paths.size();
 }
@@ -4768,7 +4769,7 @@ static WINAPI DWORD tt_PdhVbGetCounterPathFromList(DWORD idx, char *buf, DWORD b
     buf[0] = '\0';
     std::string path;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         /* Windows VB counter path list is 1-based (1..count) */
         if (idx == 0 || idx > g_vb_counter_paths.size()) return 0;
         path = g_vb_counter_paths[(size_t)(idx - 1)];
@@ -4858,7 +4859,7 @@ static PDH_STATUS pla_create_impl(const std::string &name, const std::string &ma
     } else {
         col.info_blob.resize(sizeof(hdr), 0);
     }
-    tt::ScopedLock l(pdh_lock);
+    tt::SysvScopedLock l(pdh_lock);
     if (g_pla_collections.count(key)) return PDH_PLA_ERROR_ALREADY_EXISTS_;
     if (!tt::try_hash_insert_probe(g_pla_collections))
         return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
@@ -4870,7 +4871,7 @@ static PDH_STATUS pla_delete_impl(const std::string &name, const std::string &ma
 {
     PDH_STATUS st = pla_validate_name_and_machine(name, machine);
     if (st != PDH_CSTATUS_VALID_DATA_) return st;
-    tt::ScopedLock l(pdh_lock);
+    tt::SysvScopedLock l(pdh_lock);
     auto it = g_pla_collections.find(pla_key(name));
     if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
     if (it->second.running) return PDH_PLA_COLLECTION_ALREADY_RUNNING_;
@@ -4888,7 +4889,7 @@ static PDH_STATUS pla_add_item_impl(const std::string &name, const std::string &
         return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
     item_copy = item;
     std::string key = pla_key(name);
-    tt::ScopedLock l(pdh_lock);
+    tt::SysvScopedLock l(pdh_lock);
     auto it = g_pla_collections.find(key);
     if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
     if (!tt::try_vec_grow(it->second.items, it->second.items.size() + 1))
@@ -4901,7 +4902,7 @@ static PDH_STATUS pla_remove_all_impl(const std::string &name, const std::string
 {
     PDH_STATUS st = pla_validate_name_and_machine(name, machine);
     if (st != PDH_CSTATUS_VALID_DATA_) return st;
-    tt::ScopedLock l(pdh_lock);
+    tt::SysvScopedLock l(pdh_lock);
     auto it = g_pla_collections.find(pla_key(name));
     if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
     it->second.items.clear();
@@ -4915,7 +4916,7 @@ static PDH_STATUS pla_get_info_impl(const std::string &name, const std::string &
     if (!sz || !tt_mem_writable(sz, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
     std::vector<uint8_t> blob;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         auto it = g_pla_collections.find(pla_key(name));
         if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
         DWORD hdr[4] = { it->second.mask, it->second.type, it->second.format, it->second.running ? 1u : it->second.mode };
@@ -4939,7 +4940,7 @@ static PDH_STATUS pla_set_info_impl(const std::string &name, const std::string &
     if (!info || !tt_mem_readable(info, sizeof(DWORD) * 4)) return PDH_INVALID_ARGUMENT_;
     DWORD hdr[4] = {};
     memcpy(hdr, info, sizeof(hdr));
-    tt::ScopedLock l(pdh_lock);
+    tt::SysvScopedLock l(pdh_lock);
     auto it = g_pla_collections.find(pla_key(name));
     if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
     it->second.mask = hdr[0];
@@ -4957,7 +4958,7 @@ static PDH_STATUS pla_get_log_filename_impl(const std::string &name, const std::
     if (st != PDH_CSTATUS_VALID_DATA_) return st;
     if (info && !tt_mem_readable(info, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         auto it = g_pla_collections.find(pla_key(name));
         if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
         out = it->second.log_filename;
@@ -4975,7 +4976,7 @@ static PDH_STATUS pla_schedule_impl(const std::string &name, const std::string &
         if (!tt_mem_readable(tinfo, sizeof(ti))) return PDH_INVALID_ARGUMENT_;
         memcpy(&ti, tinfo, sizeof(ti));
     }
-    tt::ScopedLock l(pdh_lock);
+    tt::SysvScopedLock l(pdh_lock);
     auto it = g_pla_collections.find(pla_key(name));
     if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
     it->second.sched_action = action;
@@ -4993,7 +4994,7 @@ static PDH_STATUS pla_get_schedule_impl(const std::string &name, const std::stri
     DWORD act = 0;
     PDH_PLA_TIME_INFO_ ti = {};
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         auto it = g_pla_collections.find(pla_key(name));
         if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
         act = it->second.sched_action;
@@ -5028,7 +5029,7 @@ static PDH_STATUS pla_set_item_list_impl(const std::string &name, const std::str
             }
         }
     }
-    tt::ScopedLock l(pdh_lock);
+    tt::SysvScopedLock l(pdh_lock);
     auto it = g_pla_collections.find(pla_key(name));
     if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
     it->second.items = std::move(new_items);
@@ -5039,7 +5040,7 @@ static PDH_STATUS pla_set_runas_impl(const std::string &name, const std::string 
 {
     PDH_STATUS st = pla_validate_name_and_machine(name, machine);
     if (st != PDH_CSTATUS_VALID_DATA_) return st;
-    tt::ScopedLock l(pdh_lock);
+    tt::SysvScopedLock l(pdh_lock);
     auto it = g_pla_collections.find(pla_key(name));
     if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
     it->second.run_as_user = user;
@@ -5050,7 +5051,7 @@ static PDH_STATUS pla_start_impl(const std::string &name, const std::string &mac
 {
     PDH_STATUS st = pla_validate_name_and_machine(name, machine);
     if (st != PDH_CSTATUS_VALID_DATA_) return st;
-    tt::ScopedLock l(pdh_lock);
+    tt::SysvScopedLock l(pdh_lock);
     auto it = g_pla_collections.find(pla_key(name));
     if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
     if (it->second.running) return PDH_PLA_COLLECTION_ALREADY_RUNNING_;
@@ -5062,7 +5063,7 @@ static PDH_STATUS pla_stop_impl(const std::string &name, const std::string &mach
 {
     PDH_STATUS st = pla_validate_name_and_machine(name, machine);
     if (st != PDH_CSTATUS_VALID_DATA_) return st;
-    tt::ScopedLock l(pdh_lock);
+    tt::SysvScopedLock l(pdh_lock);
     auto it = g_pla_collections.find(pla_key(name));
     if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
     it->second.running = false;
@@ -5162,7 +5163,7 @@ static WINAPI PDH_STATUS tt_PdhPlaEnumCollectionsA(const char *machine, DWORD *p
     if (!is_local_machine(m)) return PDH_CSTATUS_NO_MACHINE_;
     std::vector<std::string> names;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         if (!tt::try_vec_grow(names, g_pla_collections.size()))
             return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
         for (const auto &kv : g_pla_collections) {
@@ -5183,7 +5184,7 @@ static WINAPI PDH_STATUS tt_PdhPlaEnumCollectionsW(const WCHAR *machine, DWORD *
     if (!is_local_machine(m)) return PDH_CSTATUS_NO_MACHINE_;
     std::vector<std::string> names;
     {
-        tt::ScopedLock l(pdh_lock);
+        tt::SysvScopedLock l(pdh_lock);
         if (!tt::try_vec_grow(names, g_pla_collections.size()))
             return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
         for (const auto &kv : g_pla_collections) {

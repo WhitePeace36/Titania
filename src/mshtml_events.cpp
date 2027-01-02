@@ -16,6 +16,7 @@
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/com_cold.h"
+#include "util/sysv_lock.h"
 
 #include <pthread.h>
 #include <time.h>
@@ -406,9 +407,9 @@ static inline void drain_vec_ev(V &v)
     }
 }
 
-static void reg_html_ev(const void *p) { tt::ScopedLock l(g_ev_reg_mu); if (tt::try_hash_insert_probe(g_html_ev_objs)) g_html_ev_objs.insert(p); }
+static void reg_html_ev(const void *p) { tt::SysvScopedLock l(g_ev_reg_mu); if (tt::try_hash_insert_probe(g_html_ev_objs)) g_html_ev_objs.insert(p); }
 static void unreg_html_ev(const void *p) { tt::ScopedLock l(g_ev_reg_mu); g_html_ev_objs.erase(p); }
-static void reg_dom_ev(const void *p) { tt::ScopedLock l(g_ev_reg_mu); if (tt::try_hash_insert_probe(g_dom_ev_objs)) g_dom_ev_objs.insert(p); }
+static void reg_dom_ev(const void *p) { tt::SysvScopedLock l(g_ev_reg_mu); if (tt::try_hash_insert_probe(g_dom_ev_objs)) g_dom_ev_objs.insert(p); }
 static void unreg_dom_ev(const void *p) { tt::ScopedLock l(g_ev_reg_mu); g_dom_ev_objs.erase(p); }
 
 static HRESULT qi_com_box(tt::IUnknown *raw, const GUID &iid, void **ppv)
@@ -542,7 +543,7 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
             if (!box) return E_OUTOFMEMORY;
             std::shared_ptr<VariantBox> old;
             {
-                tt::ScopedLock l(o_->d_->mu_);
+                tt::SysvScopedLock l(o_->d_->mu_);
                 auto it = o_->d_->expandos.find(*key);
                 if (it != o_->d_->expandos.end()) {
                     old = std::move(it->second);
@@ -563,7 +564,7 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
                 std::u16string nm;
                 if (!read_bstr_ev(name, nm) || nm.empty()) return E_INVALIDARG;
                 std::u16string key = tt_u16_ascii_lower(nm);
-                tt::ScopedLock l(o_->d_->mu_);
+                tt::SysvScopedLock l(o_->d_->mu_);
                 auto it = o_->d_->expandos.find(key);
                 if (it != o_->d_->expandos.end()) found = it->second;
             }
@@ -579,7 +580,7 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
                 std::u16string nm;
                 if (!read_bstr_ev(name, nm) || nm.empty()) return E_INVALIDARG;
                 std::u16string key = tt_u16_ascii_lower(nm);
-                tt::ScopedLock l(o_->d_->mu_);
+                tt::SysvScopedLock l(o_->d_->mu_);
                 auto it = o_->d_->expandos.find(key);
                 if (it != o_->d_->expandos.end()) { dropped = std::move(it->second); o_->d_->expandos.erase(it); }
             }
@@ -1235,7 +1236,7 @@ public:
         *t = nullptr;
         return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispDOMEvent_ev, t) : kDispEBadIdx_ev;
     }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT c, LCID, DISPID *ids) override
+    [[gnu::noinline]] HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT c, LCID, DISPID *ids) override
     {
         if (!ids || !names || c == 0) return E_INVALIDARG;
         size_t names_bytes = 0, ids_bytes = 0;
@@ -1518,7 +1519,7 @@ void tt_mshtml_ev_drop_script_handlers(const std::shared_ptr<EventTargetStore> &
     for (;;) {
         if (want_on && !tt::try_vec_grow(*snap_on.v, want_on)) return;
         if (want_disp && !tt::try_vec_grow(*snap_disp.v, want_disp)) return;
-        tt::ScopedLock l(st->mu_);
+        tt::SysvScopedLock l(st->mu_);
         size_t need_on = st->on_handlers_.size();
         size_t need_disp = 0;
         if (!tt::checked_add(st->attached_.size(), st->listeners_.size(), &need_disp)) return;
@@ -1551,7 +1552,7 @@ void tt_mshtml_ev_drop_script_handlers(const std::shared_ptr<EventTargetStore> &
     for (;;) {
         if (want_on && !tt::try_vec_grow(*drop_on.v, want_on)) return;
         if (want_disp && !tt::try_vec_grow(*drop_disp.v, want_disp)) return;
-        tt::ScopedLock l(st->mu_);
+        tt::SysvScopedLock l(st->mu_);
         size_t need_on = st->on_handlers_.size();
         size_t need_disp = 0;
         if (!tt::checked_add(st->attached_.size(), st->listeners_.size(), &need_disp)) return;
@@ -1620,7 +1621,7 @@ HRESULT WINAPI tt_mshtml_ev_put_on(const std::shared_ptr<EventTargetStore> &st, 
         std::shared_ptr<VariantBox> old;
         {
             std::u16string key = normalize_ev_name(nm, true);
-            tt::ScopedLock l(st->mu_);
+            tt::SysvScopedLock l(st->mu_);
             auto it = st->on_handlers_.find(key);
             if (it != st->on_handlers_.end()) { old = std::move(it->second); st->on_handlers_.erase(it); }
         }
@@ -1630,7 +1631,7 @@ HRESULT WINAPI tt_mshtml_ev_put_on(const std::shared_ptr<EventTargetStore> &st, 
         std::shared_ptr<VariantBox> old;
         {
             std::u16string key = normalize_ev_name(nm, true);
-            tt::ScopedLock l(st->mu_);
+            tt::SysvScopedLock l(st->mu_);
             auto it = st->on_handlers_.find(key);
             if (it != st->on_handlers_.end()) { old = std::move(it->second); st->on_handlers_.erase(it); }
         }
@@ -1642,7 +1643,7 @@ HRESULT WINAPI tt_mshtml_ev_put_on(const std::shared_ptr<EventTargetStore> &st, 
             std::shared_ptr<VariantBox> old;
             {
                 std::u16string key = normalize_ev_name(nm, true);
-                tt::ScopedLock l(st->mu_);
+                tt::SysvScopedLock l(st->mu_);
                 auto it = st->on_handlers_.find(key);
                 if (it != st->on_handlers_.end()) { old = std::move(it->second); st->on_handlers_.erase(it); }
             }
@@ -1660,7 +1661,7 @@ HRESULT WINAPI tt_mshtml_ev_put_on(const std::shared_ptr<EventTargetStore> &st, 
     if (!box) return E_OUTOFMEMORY;
     std::shared_ptr<VariantBox> old;
     {
-        tt::ScopedLock l(stp->mu_);
+        tt::SysvScopedLock l(stp->mu_);
         auto it = stp->on_handlers_.find(pin->key);
         if (it != stp->on_handlers_.end()) {
             old = std::move(it->second);
@@ -1683,7 +1684,7 @@ HRESULT WINAPI tt_mshtml_ev_get_on(const std::shared_ptr<EventTargetStore> &st, 
     std::shared_ptr<VariantBox> snap;
     {
         std::u16string key = normalize_ev_name(ev_name ? ev_name : u"", true);
-        tt::ScopedLock l(st->mu_);
+        tt::SysvScopedLock l(st->mu_);
         auto it = st->on_handlers_.find(key);
         if (it != st->on_handlers_.end()) snap = it->second;
     }
@@ -1713,7 +1714,7 @@ HRESULT WINAPI tt_mshtml_ev_attach(const std::shared_ptr<EventTargetStore> &st, 
     auto rem = EvRemovedPtr::create();
     if (!rem) return E_OUTOFMEMORY;
     {
-        tt::ScopedLock l(stp->mu_);
+        tt::SysvScopedLock l(stp->mu_);
         if (!tt::try_vec_grow(stp->attached_, stp->attached_.size() + 1u)) return E_OUTOFMEMORY;
         VARIANT_BOOL vt = VARIANT_TRUE;
         if (pfResult && !tt_poke_copy(pfResult, &vt, sizeof(vt))) return E_POINTER;
@@ -1731,7 +1732,7 @@ HRESULT WINAPI tt_mshtml_ev_detach(const std::shared_ptr<EventTargetStore> &st, 
         if (!read_bstr_ev(ev_name, nm)) return E_INVALIDARG;
         if (!disp) return S_OK;
         std::u16string key = normalize_ev_name(nm, true);
-        tt::ScopedLock l(st->mu_);
+        tt::SysvScopedLock l(st->mu_);
         for (size_t i = st->attached_.size(); i > 0; i--) {
             if (st->attached_[i - 1].type == key && st->attached_[i - 1].disp.get() == disp) {
                 if (st->attached_[i - 1].removed)
@@ -1766,7 +1767,7 @@ HRESULT WINAPI tt_mshtml_ev_add_listener(const std::shared_ptr<EventTargetStore>
     auto rem = EvRemovedPtr::create();
     if (!rem) return E_OUTOFMEMORY;
     {
-        tt::ScopedLock l(stp->mu_);
+        tt::SysvScopedLock l(stp->mu_);
         bool dup = false;
         for (const auto &e : stp->listeners_) {
             if (e.type == pin->key && e.disp.get() == listener && e.capture == cap) { dup = true; break; }
@@ -1790,7 +1791,7 @@ HRESULT WINAPI tt_mshtml_ev_remove_listener(const std::shared_ptr<EventTargetSto
         if (!listener) return S_OK;
         std::u16string key = normalize_ev_name(nm, false);
         bool cap = (useCapture != VARIANT_FALSE);
-        tt::ScopedLock l(st->mu_);
+        tt::SysvScopedLock l(st->mu_);
         for (auto it = st->listeners_.begin(); it != st->listeners_.end(); ++it) {
             if (it->type == key && it->disp.get() == listener && it->capture == cap) {
                 if (it->removed) it->removed->store(true, std::memory_order_release);
@@ -1825,7 +1826,7 @@ HRESULT tt_mshtml_ev_cp_advise(const std::shared_ptr<EventTargetStore> &st, cons
     if (!box) return E_OUTOFMEMORY;
     DWORD ck = 0;
     {
-        tt::ScopedLock l(stp->mu_);
+        tt::SysvScopedLock l(stp->mu_);
         if (!tt::try_vec_grow(stp->cp_sinks_, stp->cp_sinks_.size() + 1u)) return E_OUTOFMEMORY;
         ck = ++stp->next_cookie_;
         stp->cp_sinks_.push_back(CpSinkEntry{ ck, diid, takes_event_arg, std::move(box) });
@@ -2257,7 +2258,7 @@ static void invoke_event_handler(IDispatch *fn, IDispatch *this_disp, IDispatch 
         auto box = VariantBox::copy_from(out->res);
         std::shared_ptr<VariantBox> old;
         {
-            tt::ScopedLock l(ev->mu_);
+            tt::SysvScopedLock l(ev->mu_);
             old = std::move(ev->return_val);
             ev->return_val = std::move(box);
             if (ev->cancelable) ev->default_prevented = true;
@@ -2290,7 +2291,7 @@ static void invoke_cp_sinks(const std::vector<CpSinkEntry> &sinks, DISPID dispid
         UINT arg_err = 0;
         { tt::AppCall app; d->Invoke(dispid, iid_null, 0, 1 /* DISPATCH_METHOD */, &dp, &out->res, &out->ei, &arg_err); }
         if (out->res.vt == VT_BOOL && out->res.boolVal == VARIANT_FALSE && ev) {
-            tt::ScopedLock l(ev->mu_);
+            tt::SysvScopedLock l(ev->mu_);
             if (ev->cancelable) ev->default_prevented = true;
         }
         out_undo.end();
@@ -2335,7 +2336,7 @@ static void invoke_cp_sinks(const std::vector<CpSinkEntry> &sinks, DISPID dispid
             if (!u) return (void *)nullptr;
             bool claimed = false;
             {
-                tt::ScopedLock l(e->mu_);
+                tt::SysvScopedLock l(e->mu_);
                 if (!e->dispatching) {
                     e->dispatching = true;
                     claimed = true;
@@ -2465,7 +2466,7 @@ static void invoke_cp_sinks(const std::vector<CpSinkEntry> &sinks, DISPID dispid
             auto &cap_list = dguard.st->cap_list;
             drain_vec_ev(cap_list);
             {
-                tt::ScopedLock l(node.store->mu_);
+                tt::SysvScopedLock l(node.store->mu_);
                 for (const auto &li : node.store->listeners_) {
                     if (li.capture && li.type == ev_type && tt::try_vec_grow(cap_list, cap_list.size() + 1u))
                         cap_list.push_back(SnapHandler{ li.disp, li.removed });
@@ -2499,7 +2500,7 @@ static void invoke_cp_sinks(const std::vector<CpSinkEntry> &sinks, DISPID dispid
         drain_vec_ev(cp_list);
 
         if (node.store) {
-            tt::ScopedLock l(node.store->mu_);
+            tt::SysvScopedLock l(node.store->mu_);
             auto it = node.store->on_handlers_.find(ev_type);
             if (it != node.store->on_handlers_.end()) on_h = it->second;
             /* Trident fires attached handlers in LIFO order */

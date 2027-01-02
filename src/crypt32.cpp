@@ -31,6 +31,7 @@
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -170,7 +171,7 @@ store *store_new()
     if (!s) return nullptr;
     bool ok = false;
     {
-        tt::ScopedWrLock l(store_table_lock);
+        tt::SysvScopedWrLock l(store_table_lock);
         alignas(std::unordered_set<void *>) static unsigned char buf[sizeof(std::unordered_set<void *>)];
         if (!live_stores) live_stores = new (buf) std::unordered_set<void *>();
         if (tt::try_hash_insert_probe(*live_stores)) {
@@ -195,7 +196,7 @@ DWORD store_release(store *s)
     }
     bool drop = false;
     {
-        tt::ScopedWrLock l(store_table_lock);
+        tt::SysvScopedWrLock l(store_table_lock);
         if (__atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL) == 0) {
             if (live_stores) live_stores->erase(s);
             drop = true;
@@ -206,7 +207,7 @@ DWORD store_release(store *s)
 store *store_grant_handle(store *s)
 {
     if (s && !s->permanent) {
-        tt::ScopedRdLock l(store_table_lock);
+        tt::SysvScopedRdLock l(store_table_lock);
         __atomic_add_fetch(&s->handles, 1, __ATOMIC_ACQ_REL);
     }
     return s;
@@ -225,7 +226,7 @@ struct store_ref {
 store_ref as_store(const void *h)
 {
     if (!h) return store_ref{};
-    tt::ScopedRdLock l(store_table_lock);
+    tt::SysvScopedRdLock l(store_table_lock);
     if (!live_stores || !live_stores->count((void *)h)) return store_ref{};
     store *s = (store *)h;
     if (!s->permanent) __atomic_add_fetch(&s->refs, 1, __ATOMIC_ACQ_REL);
@@ -272,7 +273,7 @@ WINAPI void ctx_release(context *c)
     store *s = c->st;
     if (!s) { if (!__atomic_sub_fetch(&c->ext, 1, __ATOMIC_ACQ_REL)) ctx_free(c); return; }
     bool last, mine;
-    { tt::ScopedLock l(s->lock); last = !__atomic_sub_fetch(&c->ext, 1, __ATOMIC_ACQ_REL); mine = last && !c->in_store; }
+    { tt::SysvScopedLock l(s->lock); last = !__atomic_sub_fetch(&c->ext, 1, __ATOMIC_ACQ_REL); mine = last && !c->in_store; }
     if (!last) return;
     if (mine) ctx_free(c);
     store_release(s);
@@ -388,7 +389,7 @@ cdata *data_from_der(ctype t, const BYTE *der, size_t n, DWORD *err)
 }
 const BYTE *data_sha1(cdata *d)
 {
-    tt::ScopedLock l(d->lock);
+    tt::SysvScopedLock l(d->lock);
     if (!d->sha1_done) { unsigned n = 20; EVP_Digest(d->der.data(), d->der.size(), d->sha1, &n, EVP_sha1(), NULL); d->sha1_done = true; }
     return d->sha1;
 }
@@ -404,7 +405,7 @@ void ser_put(std::vector<BYTE> &o, DWORD id, const BYTE *d, size_t n)
     o.insert(o.end(), (const BYTE *)&h, (const BYTE *)&h + sizeof h);
     if (n) o.insert(o.end(), d, d + n);
 }
-std::vector<prop> props_of(cprops *p) { tt::ScopedLock l(p->lock); return p->list; }
+std::vector<prop> props_of(cprops *p) { tt::SysvScopedLock l(p->lock); return p->list; }
 void serialize_el(const cdata *d, const std::vector<prop> &list, bool omit_hashes, std::vector<BYTE> &o)
 {
     /* newest property first, as Windows keeps them (Win11 26100: a SHA-256 hash fetched after the cached SHA-1
@@ -452,7 +453,7 @@ void set_prop_raw(cprops *p, DWORD id, const BYTE *d, size_t n);
 bool ctx_hash_20(const context *c, BYTE out[20], bool cache = true)
 {
     if (c->p) {
-        tt::ScopedLock l(c->p->lock);
+        tt::SysvScopedLock l(c->p->lock);
         for (auto &x : c->p->list) if (x.id == 3 && x.v.size() == 20) { memcpy(out, x.v.data(), 20); return true; }
     }
     memcpy(out, data_sha1(c->d), 20);
@@ -505,7 +506,7 @@ void copy_missing_props(cprops *to, cprops *from)
 {
     if (to == from) return;
     std::vector<prop> src = props_of(from);
-    tt::ScopedLock l(to->lock);
+    tt::SysvScopedLock l(to->lock);
     add_missing(to->list, src);
     to->sync_archived();
 }
@@ -566,7 +567,7 @@ store *add_target(store *s)
     if (s->kind != SK_COLLECTION) { store_addref(s); return s; }
     std::vector<store *> cand;
     {
-        tt::ScopedLock l(s->lock);
+        tt::SysvScopedLock l(s->lock);
         size_t n = 0;
         for (auto &sb : s->sibs) if (sb.flags & 1 /* CERT_PHYSICAL_STORE_ADD_ENABLE_FLAG */) n++;
         if (tt::try_vec_grow(cand, n)) {
@@ -612,7 +613,7 @@ void cert_idx_insert_locked(store *s, context *c)
     if (it != s->cert_idx.end() && tt::try_vec_grow(it->second, it->second.size() + 1u)) {
         bool owners_ok = true;
         if (!c->indexed && c->p) {
-            tt::ScopedLock pl(c->p->lock);
+            tt::SysvScopedLock pl(c->p->lock);
             if (tt::try_vec_grow(c->p->idx_owners, c->p->idx_owners.size() + 1u))
                 c->p->idx_owners.push_back(c);
             else
@@ -678,7 +679,7 @@ void cert_idx_erase_locked(store *s, context *c)
             if (vec.empty()) s->cert_idx.erase(it);
         }
         if (c->p) {
-            tt::ScopedLock pl(c->p->lock);
+            tt::SysvScopedLock pl(c->p->lock);
             auto &v = c->p->idx_owners;
             for (auto oit = v.begin(); oit != v.end(); ++oit) {
                 if (*oit == c) { v.erase(oit); break; }
@@ -710,7 +711,7 @@ void cert_idx_detach_all_locked(store *s, std::vector<context *> &to_free)
             c->indexed = false;
             c->custom_hash = false;
             if (c->p) {
-                tt::ScopedLock pl(c->p->lock);
+                tt::SysvScopedLock pl(c->p->lock);
                 auto &v = c->p->idx_owners;
                 for (auto it = v.begin(); it != v.end(); ++it) {
                     if (*it == c) { v.erase(it); break; }
@@ -735,7 +736,7 @@ void cert_idx_reindex_props(cprops *p)
     if (!p) return;
     std::vector<std::pair<store_ref, context *>> owners;
     {
-        tt::ScopedLock pl(p->lock);
+        tt::SysvScopedLock pl(p->lock);
         for (context *x : p->idx_owners) {
             if (!tt::try_vec_grow(owners, owners.size() + 1u)) break;
             store_ref sr = as_store(x->st);
@@ -746,7 +747,7 @@ void cert_idx_reindex_props(cprops *p)
         context *x = o.second;
         store *s = o.first.get();
         {
-            tt::ScopedLock l(s->lock);
+            tt::SysvScopedLock l(s->lock);
             if (x->in_store && x->indexed) {
                 cert_idx_erase_locked(s, x);
                 cert_idx_insert_locked(s, x);
@@ -765,7 +766,7 @@ context *find_existing_in_store(store *s, context *probe, store **owner_out, boo
         if (probe->d->type == CT_CERT) {
             Sha1Key pk;
             ctx_hash_20(probe, pk.b, false);
-            tt::ScopedLock l(s->lock);
+            tt::SysvScopedLock l(s->lock);
             auto it = s->cert_idx.find(pk);
             if (it != s->cert_idx.end() && !it->second.empty()) {
                 context *c = it->second.front();
@@ -777,7 +778,7 @@ context *find_existing_in_store(store *s, context *probe, store **owner_out, boo
             }
             if (!s->cert_unindexed_count) return nullptr;
         }
-        tt::ScopedLock l(s->lock);
+        tt::SysvScopedLock l(s->lock);
         for (context *c : s->items)
             if (matches_for_add(c, probe)) {
                 if (owner_out) { store_addref(s); *owner_out = s; }
@@ -788,7 +789,7 @@ context *find_existing_in_store(store *s, context *probe, store **owner_out, boo
     }
     std::vector<store *> subs;
     {
-        tt::ScopedLock l(s->lock);
+        tt::SysvScopedLock l(s->lock);
         if (tt::try_vec_grow(subs, s->sibs.size()))
             for (auto &sb : s->sibs) { store_addref(sb.s); subs.push_back(sb.s); }
     }
@@ -810,7 +811,7 @@ bool copy_props_list(cprops *src, std::vector<prop> &dst)
 {
     std::vector<prop> tmp;
     {
-        tt::ScopedLock l(src->lock);
+        tt::SysvScopedLock l(src->lock);
         if (!tt::try_vec_grow(tmp, src->list.size())) return false;
         for (const prop &x : src->list) {
             std::vector<BYTE> bv;
@@ -921,7 +922,7 @@ int store_try_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWOR
         change_guard g(loading ? nullptr : s);
         if (existing) {
             bool replace_all = (disp == ADD_REPLACE || disp == ADD_REPLACE_INHERIT);
-            tt::ScopedLock l(s->lock);
+            tt::SysvScopedLock l(s->lock);
             stale = !existing->in_store;
             auto push_old = [&](context *x) -> bool {
                 if (!tt::try_vec_grow(olds, olds.size() + 1u)) { err = ERROR_NOT_ENOUGH_MEMORY; return false; }
@@ -947,7 +948,7 @@ int store_try_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWOR
             if (!err && s->kind == SK_REG) set_prop_raw(c->p, 3, data_sha1(d), 20);
         }
         if (!stale && !err) {
-            tt::ScopedLock l(s->lock);
+            tt::SysvScopedLock l(s->lock);
             if (olds.empty() && !tt::try_vec_grow(s->items, s->items.size() + 1u)) {
                 err = ERROR_NOT_ENOUGH_MEMORY;
             } else {
@@ -997,7 +998,7 @@ WINAPI BOOL store_remove(context *c)
         change_guard g(s);
         if (!c->in_store) return TRUE;   /* another thread was faster */
         if (s->kind == SK_REG) if (DWORD err = reg_delete(s, c->d)) return fail(err);
-        tt::ScopedLock l(s->lock);
+        tt::SysvScopedLock l(s->lock);
         auto it = std::lower_bound(s->items.begin(), s->items.end(), c->seq,
                                    [](const context *x, uint64_t v) { return x->seq < v; });
         if (it != s->items.end() && *it == c) s->items.erase(it);
@@ -1032,7 +1033,7 @@ context *enum_next(store *s, ctype t, context *prev, bool include_archived)
 {
     bool show_archived = include_archived || (s->flags & 0x200 /* CERT_STORE_ENUM_ARCHIVED_FLAG */) != 0;
     if (s->kind != SK_COLLECTION) {
-        tt::ScopedLock l(s->lock);
+        tt::SysvScopedLock l(s->lock);
         /* Windows inserts new contexts at the head (LIFO enumeration): scan s->items from highest seq down */
         size_t pos = s->items.size();
         if (prev) {
@@ -1048,7 +1049,7 @@ context *enum_next(store *s, ctype t, context *prev, bool include_archived)
         return nullptr;
     }
     std::vector<sibling> sibs;
-    { tt::ScopedLock l(s->lock); sibs = s->sibs; for (auto &x : sibs) store_addref(x.s); }
+    { tt::SysvScopedLock l(s->lock); sibs = s->sibs; for (auto &x : sibs) store_addref(x.s); }
     size_t i = 0;
     context *child_prev = prev ? prev->link : nullptr;
     if (child_prev) {
@@ -1067,7 +1068,7 @@ std::vector<context *> all_of(store *s, ctype t)
 {
     std::vector<context *> v;
     if (s->kind != SK_COLLECTION) {
-        tt::ScopedLock l(s->lock);
+        tt::SysvScopedLock l(s->lock);
         /* enumeration order (newest first, see enum_next): a saved and reloaded store comes back reversed */
         size_t n = 0;
         for (auto it = s->items.rbegin(); it != s->items.rend(); ++it) if ((*it)->d->type == t) n++;
@@ -1078,7 +1079,7 @@ std::vector<context *> all_of(store *s, ctype t)
     }
     std::vector<sibling> sibs;
     {
-        tt::ScopedLock l(s->lock);
+        tt::SysvScopedLock l(s->lock);
         if (tt::try_vec_grow(sibs, s->sibs.size())) {
             sibs.assign(s->sibs.begin(), s->sibs.end());
             for (auto &x : sibs) store_addref(x.s);
@@ -1106,7 +1107,7 @@ DWORD store_free(store *s)
         __atomic_store_n(&s->refs, 0, __ATOMIC_RELEASE);
     }
     std::vector<context *> to_free;
-    { tt::ScopedLock l(s->lock); cert_idx_detach_all_locked(s, to_free); }
+    { tt::SysvScopedLock l(s->lock); cert_idx_detach_all_locked(s, to_free); }
     for (context *c : to_free) ctx_free(c);
     for (auto &sb : s->sibs) { DWORD e = store_release(sb.s); if (!err) err = e; }
     if (s->hkey) CR_API("advapi32", "RegCloseKey", LONG (WINAPI *)(HANDLE))(s->hkey);
@@ -1313,7 +1314,7 @@ void reg_load(store *s)   /* a store that nobody else sees yet */
  * alone stay. True when something changed */
 bool take_props(cprops *p, const std::vector<prop> &saved)
 {
-    tt::ScopedLock l(p->lock);
+    tt::SysvScopedLock l(p->lock);
     auto in = [](const std::vector<prop> &v, DWORD id) { return std::find_if(v.begin(), v.end(), [&](const prop &x) { return x.id == id; }); };
     bool changed = std::erase_if(p->list, [&](const prop &x) { return !x.local && !is_hash_prop(x.id) && in(saved, x.id) == saved.end(); }) != 0;
     for (const prop &x : saved) {
@@ -1351,7 +1352,7 @@ DWORD reg_refresh(store *s)
         change_guard g(s);
         reg_load(now);
         err = now->load_err;
-        tt::ScopedLock l(s->lock);
+        tt::SysvScopedLock l(s->lock);
         changed = s->load_err != err;
         std::unordered_map<Sha1Key, std::vector<context *>, Sha1Hash> olds;
         auto key = [](context *c) { Sha1Key k; memcpy(k.b, data_sha1(c->d), 20); return k; };
@@ -1861,7 +1862,7 @@ DWORD write_unix(const std::string &path, const std::vector<BYTE> &d)
 DWORD file_save(store *s, bool force, bool *wrote)
 {
     if (wrote) *wrote = false;
-    tt::ScopedLock l(s->io_lock);
+    tt::SysvScopedLock l(s->io_lock);
     uint64_t gen = __atomic_load_n(&s->dirty_gen, __ATOMIC_ACQUIRE);
     if (!force && gen <= s->flushed_gen) return 0;
     std::vector<BYTE> d = s->file_fmt == 1 ? store_pkcs7(s) : store_serialized(s);
@@ -1885,7 +1886,7 @@ constexpr int N_MS_WINDOWS_ROOTS = (int)(sizeof MS_WINDOWS_ROOTS / sizeof MS_WIN
 store *host_root_store()
 {
     if (store *s = __atomic_load_n(&host_roots, __ATOMIC_ACQUIRE)) { store_addref(s); return s; }
-    tt::ScopedLock l(host_lock);
+    tt::SysvScopedLock l(host_lock);
     if (host_roots) { store_addref(host_roots); return host_roots; }
     store *s = store_new();
     if (!s) return nullptr;
@@ -1972,7 +1973,7 @@ store *physical_shared(DWORD loc, const std::string &name, DWORD flags, DWORD *e
     store *hit = nullptr;
     bool known_absent = false;
     {
-        tt::ScopedRdLock l(phys_lock);
+        tt::SysvScopedRdLock l(phys_lock);
         if (phys_cache)
             for (auto &e : *phys_cache) if (e.first == k) { store_addref(e.second); hit = e.second; break; }
         if (!hit && (flags & OPEN_EXISTING) && phys_absent) {
@@ -1996,7 +1997,7 @@ store *physical_shared(DWORD loc, const std::string &name, DWORD flags, DWORD *e
     if (!s) {
         if (err) *err = open_err;
         if ((flags & OPEN_EXISTING) && open_err == ERROR_FILE_NOT_FOUND) {
-            tt::ScopedWrLock l(phys_lock);
+            tt::SysvScopedWrLock l(phys_lock);
             if (!phys_absent) phys_absent = new (std::nothrow) std::unordered_map<std::string, uint64_t>();
             if (phys_absent) {
                 auto it = phys_absent->find(k);
@@ -2008,7 +2009,7 @@ store *physical_shared(DWORD loc, const std::string &name, DWORD flags, DWORD *e
     }
     store *winner = nullptr;
     {
-        tt::ScopedWrLock l(phys_lock);
+        tt::SysvScopedWrLock l(phys_lock);
         if (phys_absent) phys_absent->erase(k);
         if (!phys_cache) phys_cache = new (std::nothrow) std::vector<std::pair<std::string, store *>>();
         if (!phys_cache) return s;
@@ -2029,7 +2030,7 @@ void physical_forget(DWORD loc, const std::string &name)
     for (auto &c : k) c = (char)tt_ascii_tolower((unsigned char)c);
     store *drop = nullptr;
     {
-        tt::ScopedWrLock l(phys_lock);
+        tt::SysvScopedWrLock l(phys_lock);
         if (phys_absent) phys_absent->erase(k);
         if (phys_cache) for (auto it = phys_cache->begin(); it != phys_cache->end(); ++it) if (it->first == k) { drop = it->second; phys_cache->erase(it); break; }
     }
@@ -2037,7 +2038,7 @@ void physical_forget(DWORD loc, const std::string &name)
 }
 bool coll_add(store *coll, store *sib, DWORD flags, DWORD prio)
 {
-    tt::ScopedLock l(coll->lock);
+    tt::SysvScopedLock l(coll->lock);
     for (auto &x : coll->sibs) if (x.s == sib) return true;
     if (!tt::try_vec_grow(coll->sibs, coll->sibs.size() + 1)) return false;
     store_addref(sib);
@@ -2449,7 +2450,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
     default: *err = ERROR_FILE_NOT_FOUND; return nullptr;
     }
 }
-static WINAPI void *tt_CertOpenStore(const char *provider, DWORD enc, ULONG_PTR prov, DWORD flags, const void *para)
+static WINAPI [[gnu::noinline]] void *tt_CertOpenStore(const char *provider, DWORD enc, ULONG_PTR prov, DWORD flags, const void *para)
 {
     DWORD err = 0;
     store *s = open_store(provider, enc, prov, flags, para, &err);
@@ -2498,7 +2499,7 @@ static WINAPI BOOL tt_CertCloseStore(void *h, DWORD flags)
     store *s = nullptr;
     bool last, gone;
     {
-        tt::ScopedWrLock l(store_table_lock);
+        tt::SysvScopedWrLock l(store_table_lock);
         if (!live_stores || !live_stores->count(h)) return fail(E_INVALIDARG_);
         s = (store *)h;
         if (s == w) return fail(0x8000FFFFu /* E_UNEXPECTED */);
@@ -2510,7 +2511,7 @@ static WINAPI BOOL tt_CertCloseStore(void *h, DWORD flags)
     DWORD saved_err = tt_get_last_error();
     DWORD err = last && s->kind == SK_FILE && s->commit && !(s->flags & 4) ? file_save(s, false) : 0;
     {
-        tt::ScopedWrLock l(store_table_lock);
+        tt::SysvScopedWrLock l(store_table_lock);
         gone = __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL) == 0;
         if (gone) live_stores->erase(s);
     }
@@ -2532,7 +2533,7 @@ static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const v
         if (ctrl == 1) cr::store_load_error(s.get());   /* what could not be opened may be there now */
         bool oom = false;
         {
-            tt::ScopedLock l(s->lock);
+            tt::SysvScopedLock l(s->lock);
             if (!tt::try_vec_grow(subs, s->sibs.size())) oom = true;
             else for (auto &sb : s->sibs) { store_addref(sb.s); subs.push_back(sb.s); }
         }
@@ -2559,7 +2560,7 @@ static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const v
         if (s->kind == SK_FILE) {
             if ((s->flags & OPEN_READONLY) || !s->commit) return fail(ERROR_CALL_NOT_IMPLEMENTED);
             if (flags & 2 /* CERT_STORE_CTRL_COMMIT_CLEAR_FLAG */) {
-                tt::ScopedLock l(s->io_lock);
+                tt::SysvScopedLock l(s->io_lock);
                 uint64_t gen = __atomic_load_n(&s->dirty_gen, __ATOMIC_ACQUIRE);
                 if (gen > s->flushed_gen) __atomic_store_n(&s->flushed_gen, gen, __ATOMIC_RELEASE);
                 return TRUE;
@@ -2595,7 +2596,7 @@ static bool coll_contains(store *root, store *target, std::vector<store *> &pinn
         std::vector<store *> children;
         bool step_oom = false;
         {
-            tt::ScopedLock l(cur->lock);
+            tt::SysvScopedLock l(cur->lock);
             if (!tt::try_vec_grow(children, cur->sibs.size())) {
                 step_oom = true;
             } else {
@@ -2641,7 +2642,7 @@ static WINAPI BOOL tt_CertAddStoreToCollection(void *coll, void *sib, DWORD flag
     std::vector<store *> pinned;
     bool cyclic = false, added = true, oom = false;
     {
-        tt::ScopedLock gl(coll_graph_lock);
+        tt::SysvScopedLock gl(coll_graph_lock);
         cyclic = coll_contains(s.get(), c.get(), pinned, &oom);
         if (!cyclic && !oom) added = coll_add(c.get(), s.get(), flags, prio);
     }
@@ -2657,7 +2658,7 @@ static WINAPI void tt_CertRemoveStoreFromCollection(void *coll, void *sib)
     if (!c || !s || c->kind != SK_COLLECTION) return;
     store *drop = nullptr;
     {
-        tt::ScopedLock l(c->lock);
+        tt::SysvScopedLock l(c->lock);
         for (auto it = c->sibs.begin(); it != c->sibs.end(); ++it) if (it->s == s.get()) { drop = s.get(); c->sibs.erase(it); break; }
     }
     store_release(drop);
@@ -2679,7 +2680,7 @@ static WINAPI BOOL tt_CertSetStoreProperty(void *h, DWORD id, DWORD flags, const
             if (!tt_peek_copy(payload.data(), b.pbData, b.cbData)) return fail(E_INVALIDARG_);
         }
     }
-    tt::ScopedLock l(s->lock);
+    tt::SysvScopedLock l(s->lock);
     for (auto it = s->props.begin(); it != s->props.end(); ++it) {
         if (it->id == id) {
             if (data) it->v = std::move(payload);
@@ -2704,7 +2705,7 @@ static WINAPI BOOL tt_CertGetStoreProperty(void *h, DWORD id, void *out, DWORD *
     std::vector<BYTE> found;
     bool hit = false;
     {
-        tt::ScopedLock l(s->lock);
+        tt::SysvScopedLock l(s->lock);
         for (auto &p : s->props) if (p.id == id) { found = p.v; hit = true; break; }
     }
     if (hit) return put_bytes(found.data(), found.size(), out, len);
@@ -2865,7 +2866,7 @@ static WINAPI BOOL tt_CertAddCertificateLinkToStore(void *s, const CERT_CONTEXT 
 static WINAPI BOOL tt_CertAddCRLLinkToStore(void *s, const CRL_CONTEXT *c, DWORD disp, const CRL_CONTEXT **out) { return add_context(CT_CRL, s, c, disp, (const void **)out, true); }
 static WINAPI BOOL tt_CertAddCTLLinkToStore(void *s, const CTL_CONTEXT *c, DWORD disp, const CTL_CONTEXT **out) { return add_context(CT_CTL, s, c, disp, (const void **)out, true); }
 
-static WINAPI const void *enum_ctx(ctype t, void *h, const void *prev_pub)
+static WINAPI [[gnu::noinline]] const void *enum_ctx(ctype t, void *h, const void *prev_pub)
 {
     context *prev = prev_pub ? as_ctx(prev_pub) : nullptr;
     if (prev_pub && (!prev || prev->d->type != t)) return (void *)(intptr_t)fail(E_INVALIDARG_);
@@ -3010,7 +3011,7 @@ namespace {
 void md_of(const BYTE *d, size_t n, const EVP_MD *md, std::vector<BYTE> &out) { BYTE h[EVP_MAX_MD_SIZE]; unsigned l = 0; EVP_Digest(d, n, h, &l, md, NULL); out.assign(h, h + l); }
 bool find_prop(cprops *p, DWORD id, std::vector<BYTE> &out)
 {
-    tt::ScopedLock l(p->lock);
+    tt::SysvScopedLock l(p->lock);
     for (auto &x : p->list) if (x.id == id) { out = x.v; return true; }
     return false;
 }
@@ -3021,7 +3022,7 @@ void set_prop_raw(cprops *p, DWORD id, const BYTE *d, size_t n)
         if (!tt::try_vec_grow(v, n)) return;
         v.assign(d, d + n);
     }
-    tt::ScopedLock l(p->lock);
+    tt::SysvScopedLock l(p->lock);
     if (prop_set_move(p->list, id, std::move(v)) && id == 19)
         p->archived.store(true, std::memory_order_release);
 }
@@ -3175,7 +3176,7 @@ WINAPI BOOL get_prop(context *c0, DWORD id, void *out, DWORD *len)
         ULONG_PTR h = 0;
         bool ok = false;
         {
-            tt::ScopedLock l(p->lock);
+            tt::SysvScopedLock l(p->lock);
             if (p->has_key_ctx && !(id == 1 && p->key_ncrypt) && !(id == 78 && !p->key_ncrypt)) {
                 h = p->key_handle;
                 ok = true;
@@ -3188,7 +3189,7 @@ WINAPI BOOL get_prop(context *c0, DWORD id, void *out, DWORD *len)
         KEY_CONTEXT k{};
         bool ok = false;
         {
-            tt::ScopedLock l(p->lock);
+            tt::SysvScopedLock l(p->lock);
             if (p->has_key_ctx) {
                 k = { sizeof(KEY_CONTEXT), p->key_handle, p->key_spec };
                 ok = true;
@@ -3199,7 +3200,7 @@ WINAPI BOOL get_prop(context *c0, DWORD id, void *out, DWORD *len)
     }
     case 6: {   /* KEY_SPEC: the key context's, else the key provider info's */
         DWORD spec = 0; bool have = false;
-        { tt::ScopedLock l(p->lock); if (p->has_key_ctx) { spec = p->key_spec; have = true; } }
+        { tt::SysvScopedLock l(p->lock); if (p->has_key_ctx) { spec = p->key_spec; have = true; } }
         if (!have && find_prop(p, 2, v) && v.size() >= sizeof(store_kpi)) { spec = ((store_kpi *)v.data())->keyspec; have = true; }
         if (!have) return fail_prop(E_NOT_FOUND);
         return put_bytes(&spec, 4, out, len);
@@ -3246,7 +3247,7 @@ WINAPI BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
             if (kc.cbSize != sizeof(KEY_CONTEXT)) return fail(E_INVALIDARG_);
         }
         bool is_nc = (id == 78) || (id == 79 && data && ncrypt_is_key((ULONG_PTR)data));
-        tt::ScopedLock l(p->lock);
+        tt::SysvScopedLock l(p->lock);
         bool had_ctx = p->has_key_ctx;
         DWORD old_spec = p->key_spec;
         key_ctx_release(p);
@@ -3349,7 +3350,7 @@ WINAPI BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
             if (!tt::try_vec_grow(sha, 20)) return fail(ERROR_NOT_ENOUGH_MEMORY);
             sha.assign(data_sha1(t->d), data_sha1(t->d) + 20);
         }
-        tt::ScopedLock l(p->lock);
+        tt::SysvScopedLock l(p->lock);
         if (saved) {
             bool has3 = false;
             for (auto &x : p->list) if (x.id == 3) { has3 = true; break; }
@@ -3377,7 +3378,7 @@ DWORD enum_props(context *c, DWORD prev)
     std::vector<DWORD> ids;
     bool oom = false;
     {
-        tt::ScopedLock l(p->lock);
+        tt::SysvScopedLock l(p->lock);
         size_t need = 0;
         if (__builtin_add_overflow(p->list.size(), (size_t)2u, &need) || !tt::try_vec_grow(ids, need)) {
             oom = true;
@@ -3643,7 +3644,7 @@ DWORD store_load_error(void *h, bool decides)
     std::vector<store *> subs;
     bool oom = false;
     {
-        tt::ScopedLock l(s->lock);
+        tt::SysvScopedLock l(s->lock);
         if (!tt::try_vec_grow(subs, s->sibs.size())) oom = true;
         else for (auto &sb : s->sibs) { store_addref(sb.s); subs.push_back(sb.s); }
     }
@@ -3686,7 +3687,7 @@ context *find_cert_by_sha1_rec(store *s, const Sha1Key &sha1, context *prev, boo
 {
     bool show_archived = include_archived || (s->flags & 0x200 /* CERT_STORE_ENUM_ARCHIVED_FLAG */) != 0;
     if (s->kind != SK_COLLECTION) {
-        tt::ScopedLock l(s->lock);
+        tt::SysvScopedLock l(s->lock);
         if ((by_data_sha1 && s->custom_hash_count > 0) || s->cert_unindexed_count > 0) {
             size_t pos = s->items.size();
             if (prev) {
@@ -3726,7 +3727,7 @@ context *find_cert_by_sha1_rec(store *s, const Sha1Key &sha1, context *prev, boo
         return nullptr;
     }
     std::vector<sibling> sibs;
-    { tt::ScopedLock l(s->lock); sibs = s->sibs; for (auto &x : sibs) store_addref(x.s); }
+    { tt::SysvScopedLock l(s->lock); sibs = s->sibs; for (auto &x : sibs) store_addref(x.s); }
     size_t i = 0;
     context *child_prev = prev ? prev->link : nullptr;
     if (child_prev) {
@@ -3746,7 +3747,7 @@ context *find_cert_by_subj_rec(store *s, uint64_t sh, context *prev, bool includ
 {
     bool show_archived = include_archived || (s->flags & 0x200 /* CERT_STORE_ENUM_ARCHIVED_FLAG */) != 0;
     if (s->kind != SK_COLLECTION) {
-        tt::ScopedLock l(s->lock);
+        tt::SysvScopedLock l(s->lock);
         if (s->subj_unindexed_count > 0) {
             size_t pos = s->items.size();
             if (prev) {
@@ -3778,7 +3779,7 @@ context *find_cert_by_subj_rec(store *s, uint64_t sh, context *prev, bool includ
         return nullptr;
     }
     std::vector<sibling> sibs;
-    { tt::ScopedLock l(s->lock); sibs = s->sibs; for (auto &x : sibs) store_addref(x.s); }
+    { tt::SysvScopedLock l(s->lock); sibs = s->sibs; for (auto &x : sibs) store_addref(x.s); }
     size_t i = 0;
     context *child_prev = prev ? prev->link : nullptr;
     if (child_prev) {
@@ -3927,7 +3928,7 @@ const std::vector<std::string> &ms_windows_root_ders()
 void collect_store_cert_ders(store *s, std::vector<std::string> &out)
 {
     if (!s) return;
-    tt::ScopedLock l(s->lock);
+    tt::SysvScopedLock l(s->lock);
     size_t add = 0;
     for (context *c : s->items)
         if (c && c->d && c->d->type == CT_CERT && !c->d->der.empty()) add++;
@@ -3953,7 +3954,7 @@ void tls_trust_ensure()
     tls_trust_cache &tc = tls_cache();
     unsigned cur = tls_raw_generation();
     {
-        tt::ScopedLock l(tc.lock);
+        tt::SysvScopedLock l(tc.lock);
         if (tc.scan_gen == cur && !tls_unreadable.load(std::memory_order_acquire)) return;
     }
     tt::AsProcess self;   /* the lists are the process's, whomever the thread impersonates */
@@ -4003,7 +4004,7 @@ void tls_trust_ensure()
 
     X509_STORE *old_st = nullptr;
     {
-        tt::ScopedLock l(tc.lock);
+        tt::SysvScopedLock l(tc.lock);
         if (!tc.scan_gen || (int32_t)(target - tc.scan_gen) > 0 || (target == tc.scan_gen && tls_unreadable.load(std::memory_order_relaxed))) {
             bool changed = !tc.effective_gen || roots != tc.extra_root_ders || dis_ders != tc.disallowed_ders;
             tc.scan_gen = target;
@@ -4036,7 +4037,7 @@ bool tt_tls_is_disallowed_der(const unsigned char *der, size_t len)
 {
     if (!der || !len || !tls_disallowed_nonempty.load(std::memory_order_acquire)) return false;
     tls_trust_cache &tc = tls_cache();
-    tt::ScopedLock l(tc.lock);
+    tt::SysvScopedLock l(tc.lock);
     return tc.disallowed_set.count(TLS_DISTRUST_UNREADABLE) || tc.disallowed_set.count(std::string((const char *)der, len));
 }
 
@@ -4044,7 +4045,7 @@ unsigned tt_tls_get_trust_ders(std::vector<std::string> &roots, std::vector<std:
 {
     tls_trust_ensure();
     tls_trust_cache &tc = tls_cache();
-    tt::ScopedLock l(tc.lock);
+    tt::SysvScopedLock l(tc.lock);
     roots = tc.extra_root_ders;
     disallowed = tc.disallowed_ders;
     return tc.effective_gen;
@@ -4057,7 +4058,7 @@ void *tt_tls_get_x509_store(unsigned *out_gen)
     std::vector<std::string> roots, disallowed;
     unsigned gen = 0;
     {
-        tt::ScopedLock l(tc.lock);
+        tt::SysvScopedLock l(tc.lock);
         if (tc.ossl_store && tc.ossl_store_gen == tc.effective_gen) {
             X509_STORE_up_ref(tc.ossl_store);
             if (out_gen) *out_gen = tc.effective_gen;
@@ -4095,7 +4096,7 @@ void *tt_tls_get_x509_store(unsigned *out_gen)
     ERR_clear_error();
     X509_STORE *old_st = nullptr;
     {
-        tt::ScopedLock l(tc.lock);
+        tt::SysvScopedLock l(tc.lock);
         if (tc.effective_gen == gen && !tc.ossl_store) {
             tc.ossl_store = st;
             tc.ossl_store_gen = gen;

@@ -34,6 +34,7 @@
 #ifdef TT_HAVE_FFMPEG
 #include <dlfcn.h>
 #include "ffmpeg_libs.h"
+#include "util/sysv_lock.h"
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/channel_layout.h>
@@ -440,7 +441,7 @@ class StreamUse {
     {
         if (!p) return;
         if (tt_unwind_ending) { tt::PlainLock l(lock); left((Stream *)p); return; }
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         left((Stream *)p);
     }
 public:
@@ -470,16 +471,16 @@ struct Converting {
     {
         if (!p) return;
         if (tt_unwind_ending) { tt::PlainLock l(lock); ((Stream *)p)->converting--; return; }
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         ((Stream *)p)->converting--;
     }
     __attribute__((always_inline)) explicit Converting(Stream *s) : st(s), entry(drop)
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         st->converting++;
         entry.held(st);
     }
-    ~Converting() { tt::ScopedLock l(lock); st->converting--; entry.pop(); }
+    ~Converting() { tt::SysvScopedLock l(lock); st->converting--; entry.pop(); }
 };
 
 bool pcm16_or_8(const Format &f) { return f.tag == TAG_PCM && (f.bits == 8 || f.bits == 16) && f.channels <= 2; }
@@ -892,7 +893,7 @@ void acm_drain_retired()
     OpenDrv *ol = nullptr;
     FuncDrv *fl = nullptr;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         ol = retired_open_drvs; __atomic_store_n(&retired_open_drvs, (OpenDrv *)nullptr, __ATOMIC_RELAXED);
         for (OpenDrv *p = ol; p; p = p->next_retired) open_drvs.erase(p);
         fl = retired_func_drvs; __atomic_store_n(&retired_func_drvs, (FuncDrv *)nullptr, __ATOMIC_RELAXED);
@@ -935,13 +936,13 @@ class FuncDrvUse {
 public:
     __attribute__((always_inline)) explicit FuncDrvUse(HANDLE h) : on_unwind_(nullptr, [](void *p) { if (p) { tt::PlainLock l(lock); left((FuncDrv *)p); } }, true)
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (!vec_has(func_drvs, (FuncDrv *)h) || (((FuncDrv *)h)->remover && !tt_pin_count(h)) || !tt_pin_add(h)) return;   /* (in a call it waits for: yes) */
         fd_ = (FuncDrv *)h;
         fd_->users++;
         on_unwind_.held(fd_);
     }
-    ~FuncDrvUse() { if (fd_) { tt::ScopedLock l(lock); left(fd_); on_unwind_.end(); } }
+    ~FuncDrvUse() { if (fd_) { tt::SysvScopedLock l(lock); left(fd_); on_unwind_.end(); } }
     FuncDrvUse(const FuncDrvUse &) = delete;
     FuncDrvUse &operator=(const FuncDrvUse &) = delete;
     FuncDrv *get() const { return fd_; }
@@ -954,7 +955,7 @@ Drv *drv_id(HANDLE h) { for (auto &d : drvs) if ((HANDLE)&d == h) return &d; ret
 Drv *drv_open(HANDLE h) { tt::ScopedLock l(lock); return open_drv_live_locked((OpenDrv *)h) ? ((OpenDrv *)h)->drv : nullptr; }
 FuncDrv *func_drv(HANDLE h, DWORD_PTR *id = nullptr)   /* of an open function driver */
 {
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     if (!open_drv_live_locked((OpenDrv *)h)) return nullptr;
     if (id) *id = ((OpenDrv *)h)->id;
     return ((OpenDrv *)h)->fd;
@@ -1017,7 +1018,7 @@ static WINAPI MMRESULT tt_acmStreamOpen(HANDLE *phas, HANDLE had, const void *ws
     }
     bool ins_ok = false;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (tt::try_alloc_probe(sizeof(Stream *) + 64u)) {
             streams.insert(st);
             ins_ok = true;
@@ -1040,7 +1041,7 @@ static WINAPI MMRESULT tt_acmStreamClose(HANDLE has, DWORD flags)
         pthread_cond_broadcast(&idle);
     }, /*at_end=*/true);
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         st = streams.count((Stream *)has) ? (Stream *)has : nullptr;
         if (!st || st->closing) return MMSYSERR_INVALHANDLE;
         if (flags) return MMSYSERR_INVALFLAG;
@@ -1643,7 +1644,7 @@ static MMRESULT func_open(HANDLE *phad, HANDLE hadid, DWORD flags)
     o->fd = fd; o->id = id;
     bool ins_ok = false;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (tt::try_alloc_probe(sizeof(OpenDrv *) + 64u)) {
             open_drvs.insert(o); fd->opens++;
             /* a waiting acmDriverRemove gives up at once, not when the last call is over: the driver is open from here (bug: it answered nobody until then) */
@@ -1668,7 +1669,7 @@ static WINAPI MMRESULT tt_acmDriverOpen(HANDLE *phad, HANDLE hadid, DWORD flags)
     o->drv = d;
     bool ins_ok = false;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (tt::try_alloc_probe(sizeof(OpenDrv *) + 64u)) {
             open_drvs.insert(o);
             ins_ok = true;
@@ -1701,7 +1702,7 @@ static WINAPI MMRESULT tt_acmDriverClose(HANDLE had, DWORD flags)
         }
     }, true);
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (!open_drv_live_locked(o)) return MMSYSERR_INVALHANDLE;
         if (flags) return MMSYSERR_INVALFLAG;
         if (o->fd) { hadid = (HANDLE)o->fd; o->closing++; close_undo.held(o); }
@@ -1711,7 +1712,7 @@ static WINAPI MMRESULT tt_acmDriverClose(HANDLE had, DWORD flags)
         if (u.get()) call_drv(u.get()->proc, o->id, hadid, 0x0004 /* DRV_CLOSE */, 0, 0);
         bool mine = false, del = false;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (open_drvs.count(o)) {
                 mine = !o->dead;
                 o->dead = true;
@@ -1725,7 +1726,7 @@ static WINAPI MMRESULT tt_acmDriverClose(HANDLE had, DWORD flags)
         return mine ? MMSYSERR_NOERROR : MMSYSERR_INVALHANDLE;
     }
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (!open_drv_live_locked(o)) return MMSYSERR_INVALHANDLE;
         for (Stream *st : streams) if (st->drvh == had && !st->closing) return ACMERR_BUSY;   /* streams still open on it */
         o->dead = true;
@@ -1741,7 +1742,7 @@ static WINAPI MMRESULT tt_acmDriverID(HANDLE hao, HANDLE *phadid, DWORD flags)
     if (!d) d = drv_open(hao);
     if (!d) d = func_drv(hao);
     if (!d) {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         Stream *st = (Stream *)hao;
         if (streams.count(st) && !st->closing)
             d = drv_for(st->kind, st->src.tag, st->dst.tag);
@@ -1786,7 +1787,7 @@ static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, D
         if (!n) return MMSYSERR_NOMEM;
         n->hwnd = (HANDLE)lp; n->msg = prio;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (!tt::try_vec_grow(notifies, notifies.size() + 1)) {
                 l.unlock();
                 delete n;
@@ -1796,7 +1797,7 @@ static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, D
         }
         HANDLE h_out = (HANDLE)n;
         if (!tt_probe_poke_copy(phadid, &h_out, sizeof h_out)) {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (vec_erase(notifies, n)) { tt::kill_magic(n->magic); l.unlock(); delete n; }
             return MMSYSERR_INVALPARAM;
         }
@@ -1834,7 +1835,7 @@ static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, D
         }
         bool added_ok = false;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (tt::try_vec_grow(func_drvs, func_drvs.size() + 1)) {
                 static unsigned added;
                 fd->nr = ++added;
@@ -1903,7 +1904,7 @@ static WINAPI MMRESULT tt_acmDriverRemove(HANDLE hadid, DWORD flags)
         remove_done_locked((FuncDrv *)p, /*defer=*/true);
     }, true);
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (vec_has(notifies, (Notify *)hadid)) {
             if (flags) return MMSYSERR_INVALFLAG;
             Notify *n = (Notify *)hadid; vec_erase(notifies, n); tt::kill_magic(n->magic); delete n; return MMSYSERR_NOERROR;
@@ -1934,13 +1935,13 @@ static WINAPI MMRESULT tt_acmDriverRemove(HANDLE hadid, DWORD flags)
         }
     }
     for (UINT msg = 0x0004 /* DRV_CLOSE */; msg <= 0x0006 /* DRV_DISABLE, DRV_FREE */; msg++) {
-        { tt::ScopedLock l(lock); if (fd->gone) break; fd->closing = msg == 0x0004; }
+        { tt::SysvScopedLock l(lock); if (fd->gone) break; fd->closing = msg == 0x0004; }
         call_drv(fd->proc, msg == 0x0004 ? fd->drv_id : 0, hadid, msg, 0, 0);
     }
     bool gone = false;
     FuncDrv *del = nullptr;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         gone = fd->gone;
         if (!gone) { vec_erase(func_drvs, fd); fd->gone = true; }
         del = remove_done_locked(fd);
