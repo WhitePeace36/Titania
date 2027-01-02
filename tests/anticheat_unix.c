@@ -275,7 +275,7 @@ static void **v19_got_munmap;
 static int v19_p32_got_all_libc, v19_p32_sa_libc, v19_p32_sm_libc, v19_p32_no_tt;
 static volatile int v19_p32_teb128k_seen, v19_p32_ptracer_seen;
 static int v19_armed, v19_pre_pe, v19_prctl3, v19_ntdll_hdr, v19_k32_hdr, v19_main_exe_hdr;
-static uintptr_t v19_ntso_rx_lo, v19_ntso_rx_hi;
+static uintptr_t v19_ntso_rx_lo, v19_ntso_rx_hi, v19_ntso_base;
 static void *v19_ntso_ucall, *v19_ntso_scall, *v19_ntso_ufuncs;
 static int v19_ntso_non_ff25;
 static uintptr_t v19_res_addr;
@@ -602,6 +602,12 @@ void *dlopen(const char *path, int flags)
             if (pr.found && pr.has_pfx && wine_main && pr.has_libc && !pr.has_stdcxx && pr.has_textrel == 0 && pre_pe == 0 && ok_p5) {
                 __atomic_store_n(&v19_ntso_rx_lo, pr.rx_lo, __ATOMIC_RELEASE);
                 __atomic_store_n(&v19_ntso_rx_hi, pr.rx_hi, __ATOMIC_RELEASE);
+                {
+                    Dl_info di33;
+                    memset(&di33, 0, sizeof di33);
+                    if (sc_sym && dladdr(sc_sym, &di33) && di33.dli_fbase)
+                        __atomic_store_n(&v19_ntso_base, (uintptr_t)di33.dli_fbase, __ATOMIC_RELEASE);
+                }
                 __atomic_store_n(&v19_ntso_ucall, uc_sym, __ATOMIC_RELEASE);
                 __atomic_store_n(&v19_ntso_scall, sc_sym, __ATOMIC_RELEASE);
                 __atomic_store_n(&v19_ntso_ufuncs, uf_sym, __ATOMIC_RELEASE);
@@ -776,6 +782,21 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                 if (off == 0 && orig && p3 && res_addr == (uintptr_t)ret) {
                     snprintf(v19_last_dll, sizeof v19_last_dll, "%s", dll);
                 }
+                if (getenv("TT_V19_P33_WP_READ") && off == 0 && orig && p3 && gs_ok && !strcmp(dll, "kernel32.dll")) {
+                    uint8_t *peb33 = *(uint8_t **)(gs + 0x60);
+                    uintptr_t peb_ldr33 = peb33 ? *(const volatile uintptr_t *)(peb33 + 0x18) : 0u;
+                    uint8_t *nt33 = v19_find_ldr_base(gs, "ntdll.dll");
+                    uint16_t mz33 = nt33 ? *(const volatile uint16_t *)nt33 : 0u;
+                    uint8_t *ldrl33 = nt33 ? find_export_named(nt33, "LdrLoadDll") : NULL;
+                    uintptr_t ldr_rva33 = (nt33 && ldrl33) ? (uintptr_t)(ldrl33 - nt33) : 0u;
+                    uint32_t ldr_b0 = ldrl33 ? *(const volatile uint32_t *)ldrl33 : 0u;
+                    uintptr_t so_b33 = __atomic_load_n(&v19_ntso_base, __ATOMIC_ACQUIRE);
+                    uint32_t elf33 = so_b33 ? *(const volatile uint32_t *)so_b33 : 0u;
+                    snprintf(line, sizeof line, "V19_P33_WP_READ mz=0x%x ldr_rva=0x%lx ldr_b0=0x%x peb_ldr=0x%lx elf=0x%x\n",
+                             (unsigned)mz33, (unsigned long)ldr_rva33, (unsigned)ldr_b0,
+                             (unsigned long)peb_ldr33, (unsigned)elf33);
+                    v19_log_line(logp, line);
+                }
                 if (off == 0 && orig && p3 && gs_ok && !strcmp(dll, "kernel32.dll")) {
                     uint8_t *nt = v19_find_ldr_base(gs, "ntdll.dll");
                     uint8_t *uc_slot = nt ? find_export_named(nt, "__wine_unix_call_dispatcher") : NULL;
@@ -866,7 +887,7 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                     v19_log_line(logp, line);
                     p10_gate = hdr_sig && nt_sig && ldr_ep_ok;
                 }
-                if ((getenv("TT_V19_LOG_P25") || getenv("TT_V19_LOG_P26") || getenv("TT_V19_LOG_P27") || getenv("TT_V19_LOG_P28") || getenv("TT_V19_LOG_P29") || getenv("TT_V19_LOG_P30") || getenv("TT_V19_LOG_P31") || getenv("TT_V19_LOG_P32")) && hdr_ok && orig && p3 && gs_ok) {
+                if ((getenv("TT_V19_LOG_P25") || getenv("TT_V19_LOG_P26") || getenv("TT_V19_LOG_P27") || getenv("TT_V19_LOG_P28") || getenv("TT_V19_LOG_P29") || getenv("TT_V19_LOG_P30") || getenv("TT_V19_LOG_P31") || getenv("TT_V19_LOG_P32") || getenv("TT_V19_LOG_P33")) && hdr_ok && orig && p3 && gs_ok) {
                     uint8_t *wf = *(uint8_t **)(gs + 0x378);
                     unsigned long long cs = 0, ss = 0, efl = 0, rip = 0, rsp = 0, rbp = 0, rax = 0, rcx = 0, rdx = 0, r10 = 0;
                     unsigned int scid = 0;
@@ -1232,7 +1253,7 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                                  dll, (unsigned)fcw, (unsigned)mxcsr, (unsigned)mxmask, got_sa_hit, got_sm_hit, got_mm_hit, mm_not_titania);
                         v19_log_line(logp, line);
                     }
-                    if (getenv("TT_V19_LOG_P32") && (!strcmp(dll, "kernel32.dll") || !strcmp(dll, "kernelbase.dll"))) {
+                    if ((getenv("TT_V19_LOG_P32") || getenv("TT_V19_LOG_P33")) && (!strcmp(dll, "kernel32.dll") || !strcmp(dll, "kernelbase.dll"))) {
                         uintptr_t rx_lo32 = __atomic_load_n(&v19_ntso_rx_lo, __ATOMIC_ACQUIRE);
                         uintptr_t rx_hi32 = __atomic_load_n(&v19_ntso_rx_hi, __ATOMIC_ACQUIRE);
                         void *sc_sym32 = __atomic_load_n(&v19_ntso_scall, __ATOMIC_ACQUIRE);
@@ -1324,6 +1345,23 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                         snprintf(line, sizeof line, "V19_P32_MAPVIEW %s ntso_frames=%d host_frames=%d disp_ok=%d win_unwind_ok=%d teb340=%u rflags=%u\n",
                                  dll, ntso_frames, host_frames, disp_ok, win_unwind_ok, (unsigned)teb340_32, (unsigned)rflags_32);
                         v19_log_line(logp, line);
+                        if (getenv("TT_V19_LOG_P33")) {
+                            uint64_t wf_rbx = wf ? *(const uint64_t *)(wf + 0x08) : 0xDEADull;
+                            int no_host_ptr33 = 1;
+                            if (wf && rsp_ok) {
+                                unsigned long long sb33 = *(const unsigned long long *)(gs + 0x08);
+                                for (uintptr_t spq = (uintptr_t)rsp; spq + 8u <= sb33 && spq < (uintptr_t)rsp + 0x200u; spq += 8u) {
+                                    uint64_t qv = *(const uint64_t *)spq;
+                                    if (qv >= 0x700000000000ULL || v19_addr_in_host_exe((const void *)(uintptr_t)qv))
+                                        no_host_ptr33 = 0;
+                                }
+                            } else {
+                                no_host_ptr33 = 0;
+                            }
+                            snprintf(line, sizeof line, "V19_P33_FRAME %s rbx=0x%llx no_host_ptr=%d win_unwind_ok=%d\n",
+                                     dll, (unsigned long long)wf_rbx, no_host_ptr33, win_unwind_ok);
+                            v19_log_line(logp, line);
+                        }
                         if (getenv("TT_V19_P32_SYNTH_PATCH") && !strcmp(dll, "kernelbase.dll")) {
                             /* Apply safe forwarding/cold synthetic patches to verify eos-diag(post-hooks) detects all 4 diffs. */
                             void *nh32 = v_real_dlopen ? v_real_dlopen("ntdll.so", RTLD_NOLOAD | RTLD_NOW) : NULL;

@@ -9804,8 +9804,8 @@ if x64:
         data = open(p, "rb").read()
         if data[0x40:0x60] != wsig:
             fail("%s+0x40 mismatch: %r" % (dll, data[0x40:0x60]))
-        if data[0x60:0x80] != b"t be run in DOS mode.\r\r\n$" + b"\x00" * 7:
-            fail("%s+0x60..0x7F Wine DOS tail mismatch: %r" % (dll, data[0x60:0x80]))
+        if data[0x60:0x80] != b"\x00" * 32:
+            fail("%s+0x60..0x7F expected zero-padded DOS tail: %r" % (dll, data[0x60:0x80]))
         lf = struct.unpack_from("<I", data, 0x3C)[0]
         if lf != 0x80: fail("%s e_lfanew=0x%x != 0x80" % (dll, lf))
         if dll == "ntdll.dll":
@@ -9946,7 +9946,7 @@ if x64:
         p = os.path.abspath(os.path.join("..", "lib", "wine", "x86_64-windows", dll))
         data = open(p, "rb").read()
         lf = struct.unpack_from("<I", data, 0x3C)[0]
-        wtail = b"t be run in DOS mode.\r\r\n$" + b"\x00" * 7
+        wtail = b"\x00" * 32
         if lf != 0x80 or data[0x40:0x60] != wsig or data[0x60:0x80] != wtail:
             fail("%s bad Wine 11 DOS header lf=0x%x" % (dll, lf))
         ib = struct.unpack_from("<Q", data, lf + 24 + 24)[0]
@@ -11616,6 +11616,101 @@ run "test_h84_p1_av1_1440 (Bug Hunt 84 Wave 1: H84-AV-01..10 + SysvScopedLock ac
 run "test_h84_p0_wsi1_1440 (Bug Hunt 84 Wave 1: opengl non-nosuspend swap, D2D1 FLock/PropsT/SysvScopedLock/probes, dwrite >1M glyphs/probes, hrtfapo/dsound_capture/d3drm/pipe)" "TEST_H84_P0_WSI1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania test_h84_p0_wsi1_1440.exe
 run "test_h84_p0_dlk1_1440 (Bug Hunt 84 P0/P1: completing.h/hid/dcomp/httpapi/process_thread/ole32/file_lock/shobj/cabinet/crypt_asn1 unwind & SysvScopedLock)" "TEST_H84_P0_DLK1_1440 OK" env TITANIA_STRICT=1 ../titania test_h84_p0_dlk1_1440.exe
 run "test_h84_p2_tail_1440 (Bug Hunt 84 Wave 3: H84-DLK-15/17, H84-AV-11, H84-PRF-09 across process/wininet/ntdll_vm/com_runtime/crypto/ddraw/nsi/mshtml/cryptui)" "TEST_H84_P2_TAIL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null prlimit --core=1 ../titania test_h84_p2_tail_1440.exe
+run "test_bodycam_p33_1440 (Bodycam Pass 33: builtin_view_fill init_block base, mapview_wrap rbx==0, clean Wine DOS stub, tt_sud_unwrap_caller ntdll.so .Lsvc_dispatch, TITANIA_EOS_DIAG=2 read-watchpoint probe)" "TEST_BODYCAM_P33_1440 OK" python3 -I -c '
+import os, re, shutil, signal, subprocess, sys, tempfile
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+x64 = b"x86-64" in subprocess.check_output(["../titania", "--version"])
+def fail(m): print("FAIL: " + m); sys.exit(1)
+ntso = os.path.abspath("../ntdll.so")
+dynsym = subprocess.check_output(["readelf", "--dyn-syms", "-W", ntso], text=True)
+leaked = re.findall(r"\b__tt_\w+", dynsym)
+if leaked:
+    fail("%s leaked __tt_* in .dynsym: %r" % (ntso, leaked))
+base_env = os.environ.copy()
+for k in ("EAC_LAUNCHERDIR", "TITANIA_EAC", "TITANIA_DEBUG", "TITANIA_LOG", "TITANIA_EOS_DIAG", "LD_PRELOAD", "TT_V19_LOG", "TT_V19_TARGET", "TT_V19_STRICT_P5", "TT_V19_STRICT_P6", "TT_V19_STRICT_P10", "TT_V19_LOG_LDR", "TT_V19_LOG_P25", "TT_V19_LOG_P26", "TT_V19_LOG_P27", "TT_V19_LOG_P28", "TT_V19_LOG_P29", "TT_V19_LOG_P30", "TT_V19_LOG_P31", "TT_V19_LOG_P32", "TT_V19_LOG_P33", "TT_V19_P32_SYNTH_PATCH", "TT_V19_P33_WP_READ"):
+    base_env.pop(k, None)
+base_env.update({"WAYLAND_DISPLAY": "titania-none-%d" % os.getpid(), "PIPEWIRE_REMOTE": "titania-no-such-server", "TITANIA_STRICT": "1"})
+exe = os.path.abspath("test_bodycam_p33_1440.exe")
+r0 = subprocess.run([os.path.abspath("../titania"), exe, "--normal"], env=base_env, capture_output=True, text=True)
+if r0.returncode != 0: fail("--normal failed rc=%d out=%r err=%r" % (r0.returncode, r0.stdout, r0.stderr))
+td = tempfile.mkdtemp(prefix="tt-p33-")
+try:
+    if not x64:
+        e32 = base_env.copy()
+        e32.update({"EAC_LAUNCHERDIR": "/nowhere"})
+        r32 = subprocess.run([os.path.abspath("../titania"), exe, "--eos-p33"], env=e32, capture_output=True, text=True)
+        if r32.returncode != 0: fail("i386 --eos-p33 failed rc=%d out=%r err=%r" % (r32.returncode, r32.stdout, r32.stderr))
+        st32_log = os.path.join(td, "st32.log")
+        est32 = e32.copy(); est32["TITANIA_LOG"] = st32_log
+        rst32 = subprocess.run([os.path.abspath("../titania"), exe, "--self-ntterm"], env=est32, capture_output=True, text=True)
+        st32_txt = open(st32_log).read() if os.path.exists(st32_log) else ""
+        if rst32.returncode != 0x33: fail("i386 --self-ntterm rc=%d expected 0x33 log=%r" % (rst32.returncode, st32_txt))
+        if "self-NtTerminateProcess(code=0x33) from test_bodycam_p33_1440.exe+0x" not in st32_txt:
+            fail("i386 --self-ntterm missing guest caller:\n%s" % st32_txt)
+        print("TEST_BODYCAM_P33_1440 OK"); sys.exit(0)
+    nt_disk_win = "Z:" + os.path.abspath("../x86_64-windows/ntdll.dll").replace("/", "\\")
+    # 1. Hooked EOS run with TITANIA_EOS_DIAG unset: verify rbx==0, zero host ptrs, clean DOS stub,
+    #    builtin_view_fill init block, and ZERO watchpoint activity
+    lg0 = os.path.join(td, "v19_0.log"); dbg0 = os.path.join(td, "dbg_0.log")
+    e0 = base_env.copy()
+    e0.update({"TITANIA_ANTICHEAT": "1", "EAC_LAUNCHERDIR": "/nowhere", "TITANIA_BUNDLED": "0",
+               "TITANIA_DEBUG": "1", "TITANIA_LOG": dbg0,
+               "LD_PRELOAD": os.path.abspath("anticheat_fix/eac_v19_hook.so"),
+               "TT_V19_LOG": lg0, "TT_V19_LOG_P33": "1"})
+    r1 = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"),
+                         exe, "--eos-p33", "--ntdll-copy", nt_disk_win], env=e0, capture_output=True, text=True)
+    l0 = open(lg0).read() if os.path.exists(lg0) else ""
+    d0 = open(dbg0).read() if os.path.exists(dbg0) else ""
+    if r1.returncode != 0: fail("unset DIAG failed rc=%d out=%r err=%r log=%r" % (r1.returncode, r1.stdout, r1.stderr, l0))
+    for dll in ("kernel32.dll", "kernelbase.dll"):
+        want = "V19_P33_FRAME %s rbx=0x0 no_host_ptr=1 win_unwind_ok=1" % dll
+        if want not in l0:
+            fail("missing %r in v19_0.log:\n%s" % (want, l0))
+    if "eos-diag(watchpoint)" in d0:
+        fail("unexpected watchpoint activity when TITANIA_EOS_DIAG unset:\n%s" % d0[-1200:])
+    # 2. TITANIA_EOS_DIAG=1: still ZERO watchpoint activity
+    lg1 = os.path.join(td, "v19_1.log"); dbg1 = os.path.join(td, "dbg_1.log")
+    e1 = e0.copy(); e1.update({"TITANIA_EOS_DIAG": "1", "TITANIA_LOG": dbg1, "TT_V19_LOG": lg1})
+    r2 = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"),
+                         exe, "--eos-p33"], env=e1, capture_output=True, text=True)
+    d1 = open(dbg1).read() if os.path.exists(dbg1) else ""
+    if r2.returncode != 0: fail("DIAG=1 failed rc=%d out=%r err=%r" % (r2.returncode, r2.stdout, r2.stderr))
+    if "eos-diag(watchpoint)" in d1:
+        fail("unexpected watchpoint activity when TITANIA_EOS_DIAG=1:\n%s" % d1[-1200:])
+    # 3. TITANIA_EOS_DIAG=2 with mock mmap reads of ntdll+0x0, LdrLoadDll, PEB+0x18, ntdll.so+0x0
+    lg2 = os.path.join(td, "v19_2.log"); dbg2 = os.path.join(td, "dbg_2.log")
+    e2 = e0.copy()
+    e2.update({"TITANIA_EOS_DIAG": "2", "TITANIA_LOG": dbg2, "TT_V19_LOG": lg2, "TT_V19_P33_WP_READ": "1"})
+    r3 = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"),
+                         exe, "--eos-p33", "--check-maps"], env=e2, capture_output=True, text=True)
+    l2 = open(lg2).read() if os.path.exists(lg2) else ""
+    d2 = open(dbg2).read() if os.path.exists(dbg2) else ""
+    if r3.returncode != 0: fail("DIAG=2 failed rc=%d out=%r err=%r v19=%r dbg=%r" % (r3.returncode, r3.stdout, r3.stderr, l2, d2[-1500:]))
+    mw = re.search(r"V19_P33_WP_READ mz=0x([0-9a-f]+) ldr_rva=0x([0-9a-f]+) ldr_b0=0x([0-9a-f]+) peb_ldr=0x([0-9a-f]+) elf=0x([0-9a-f]+)", l2)
+    if not mw:
+        fail("missing V19_P33_WP_READ in v19_2.log:\n%s" % l2)
+    mz_s, ldr_rva_s, ldr_b0_s, peb_ldr_s, elf_s = mw.groups()
+    if mz_s != "5a4d" or int(ldr_rva_s, 16) == 0 or int(ldr_b0_s, 16) == 0 or int(peb_ldr_s, 16) == 0 or elf_s != "464c457f":
+        fail("bad transparent watchpoint read values: %s" % mw.group(0))
+    for want in ("eos-diag(watchpoint): total=", " ntdll+0x0 ", " ntdll+0x" + ldr_rva_s + " ", " peb+0x18 ", " ntdll.so+0x0 "):
+        if want not in d2:
+            fail("missing %r in DIAG=2 log:\n%s" % (want, d2[-2000:]))
+    # 4. tt_sud_unwrap_caller on ntdll.so .Lsvc_dispatch: self-NtTerminateProcess reports guest exe+offset
+    st_log = os.path.join(td, "st_eos.log")
+    est = base_env.copy()
+    est.update({"TITANIA_ANTICHEAT": "1", "EAC_LAUNCHERDIR": "/nowhere", "TITANIA_BUNDLED": "0", "TITANIA_LOG": st_log})
+    rst = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"),
+                          exe, "--self-ntterm"], env=est, capture_output=True, text=True)
+    st_txt = open(st_log).read() if os.path.exists(st_log) else ""
+    if rst.returncode != 0x33:
+        fail("EOS --self-ntterm rc=%d expected 0x33 log=%r" % (rst.returncode, st_txt))
+    if "self-NtTerminateProcess(code=0x33) from test_bodycam_p33_1440.exe+0x" not in st_txt:
+        fail("EOS --self-ntterm failed to unwrap ntdll.so .Lsvc_dispatch:\n%s" % st_txt)
+finally:
+    shutil.rmtree(td, ignore_errors=True)
+print("TEST_BODYCAM_P33_1440 OK")
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -983,21 +983,50 @@ void tt_syscall_stack_unwind(uintptr_t sp)
     }
 }
 extern uint8_t *tt_ntdll_stubs(void);             /* loader.cpp */
-extern "C" uint8_t *tt_instr_w32_stub_base;       /* instrcb.cpp: win32u's stubs */
+extern "C" {
+extern uint8_t *tt_instr_w32_stub_base;           /* instrcb.cpp: win32u's stubs */
+__attribute__((visibility("hidden"))) extern uintptr_t tt_ntdll_so_rx_lo;   /* unixlib.cpp */
+__attribute__((visibility("hidden"))) extern uintptr_t tt_ntdll_so_rx_hi;   /* unixlib.cpp */
+}
 const void *tt_sud_unwrap_caller(const void *ra)
 {
+    auto unwrap_stub = [](uintptr_t c, uintptr_t gsp) -> const void * {
+        uint8_t *nt = tt_ntdll_stubs();
+        uint8_t *w32 = __atomic_load_n(&tt_instr_w32_stub_base, __ATOMIC_ACQUIRE);
+        bool in_stub = (nt && c >= (uintptr_t)nt && c < (uintptr_t)nt + (size_t)NSYS * 32u) ||
+                       (w32 && c >= (uintptr_t)w32 && c < (uintptr_t)w32 + (size_t)NW32 * 32u);
+        void *ret = nullptr;
+        if (in_stub && gsp && tt_peek_ptr((const void *)gsp, &ret) && ret) return ret;
+        return (const void *)c;
+    };
     uintptr_t pc = (uintptr_t)ra;
     if (pc >= (uintptr_t)tt_sud_nt_entry && pc < (uintptr_t)tt_sud_nt_entry_end) {
         uintptr_t c = tt_sud_last_caller;
-        if (c) {
-            uint8_t *nt = tt_ntdll_stubs();
-            uint8_t *w32 = __atomic_load_n(&tt_instr_w32_stub_base, __ATOMIC_ACQUIRE);
-            bool in_stub = (nt && c >= (uintptr_t)nt && c < (uintptr_t)nt + (size_t)NSYS * 32u) ||
-                           (w32 && c >= (uintptr_t)w32 && c < (uintptr_t)w32 + (size_t)NW32 * 32u);
-            uintptr_t gsp = tt_sud_last_guest_rsp;
-            void *ret = nullptr;
-            if (in_stub && gsp && tt_peek_ptr((const void *)gsp, &ret) && ret) return ret;
-            return (const void *)c;
+        if (c) return unwrap_stub(c, tt_sud_last_guest_rsp);
+    }
+    uintptr_t so_lo = __atomic_load_n(&tt_ntdll_so_rx_lo, __ATOMIC_ACQUIRE);
+    uintptr_t so_hi = so_lo ? __atomic_load_n(&tt_ntdll_so_rx_hi, __ATOMIC_RELAXED) : 0u;
+    if (so_lo && so_hi > so_lo && pc >= so_lo && pc < so_hi && tt_thread_has_teb()) {
+        uint8_t *teb = tt_teb();
+        uintptr_t lo = tt_sys_stack_lo, hi = tt_sys_stack_top;
+        if (tt_wine_frame_root && tt_wine_frame_root + TT_WINE_FRAME_ROOT_SPAN > hi)
+            hi = tt_wine_frame_root + TT_WINE_FRAME_ROOT_SPAN;
+        void *cur_p = nullptr;
+        if (teb && lo && hi > lo && tt_peek_ptr(teb + 0x378, &cur_p) && cur_p) {
+            uintptr_t cur = (uintptr_t)cur_p;
+            uintptr_t fstep = tt_wine_frame_step(teb);
+            if (cur <= UINTPTR_MAX - fstep) {
+                uintptr_t frame = cur + fstep;
+                uint32_t rflags = 0;
+                if (frame >= lo && frame <= hi && hi - frame >= 0xC0u &&
+                    tt_peek_u32((const void *)(frame + 0xB4u), &rflags) && (rflags & 0x10000u)) {
+                    void *frip = nullptr, *frsp = nullptr;
+                    if (tt_peek_ptr((const void *)(frame + 0x70u), &frip) && frip) {
+                        (void)tt_peek_ptr((const void *)(frame + 0x88u), &frsp);
+                        return unwrap_stub((uintptr_t)frip, (uintptr_t)frsp);
+                    }
+                }
+            }
         }
     }
     return ra;

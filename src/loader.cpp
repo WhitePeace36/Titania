@@ -2522,7 +2522,7 @@ enum : uint32_t {
     NT_BODY_KUCB_OFF          = 0x340, /* 32-byte aligned x64 KiUserCallbackDispatcher: PEB/KCB prologue + jmp [ptrs+0x40] */
     NT_BODY_WINE_VER_OFF      = 0x360, /* 16-byte aligned wine_get_version: in-image lea rax,[rip+str]; ret (x64) / mov eax,imm; ret (i386) */
     NT_BODY_WINE_BID_OFF      = 0x370, /* 16-byte aligned wine_get_build_id: in-image lea rax,[rip+str]; ret (x64) / mov eax,imm; ret (i386) */
-    NT_BODY_MAPVIEW_OFF       = 0x380, /* 16-byte aligned x64 10-arg NtMapViewOfSection trampoline unwinding via LdrInitializeThunk+0x18 (107 bytes) */
+    NT_BODY_MAPVIEW_OFF       = 0x380, /* 16-byte aligned x64 10-arg NtMapViewOfSection trampoline unwinding via LdrInitializeThunk+0x18 (100 bytes) */
     K32_BODY_BTIT_OFF   = 0x40,   /* x64 in-image kernel32!BaseThreadInitThunk frame trampoline with .pdata/.xdata (K32_BTIT_LEN bytes) */
     K32_BTIT_LEN        = 55,
     K32_BODY_DISP_OFF   = 0x80,   /* x64 in-image kernel32!GetProcAddress shared dispatch stub (12 bytes) */
@@ -2897,7 +2897,7 @@ static_assert(NT_DATA_UNIXCALL_OFF + 8 <= NT_DATA_FLTUSED_OFF, "__wine_unix_call
 static_assert(NT_DATA_FLTUSED_OFF + 4 <= NT_DATA_SYSCALL_OFF && NT_DATA_SYSCALL_OFF + 8 <= NT_DATA_UNIXHANDLE_OFF &&
               NT_DATA_UNIXHANDLE_OFF + 8 <= NT_DATA_INITBLK_OFF, "wine .data exports fit before LdrSystemDllInitBlock");
 static_assert(NT_DATA_INITBLK_OFF + sizeof(PS_SYSTEM_DLL_INIT_BLOCK) <= NT_DATA_PTRS_OFF, "nt_body_ptrs past LdrSystemDllInitBlock");
-static_assert(NT_DATA_PTRS_OFF + 0x48 <= NT_DATA_LDR_OFF, "ldr_global_mem past nt_body_ptrs");
+static_assert(NT_DATA_PTRS_OFF + 0x50 <= NT_DATA_LDR_OFF, "ldr_global_mem past nt_body_ptrs");
 static_assert(NT_DATA_LDR_OFF + sizeof(ldr_global_mem) <= NT_DATA_PEBLOCK_OFF, "FastPebLock past ldr_global_mem");
 static_assert(NT_DATA_PEBLOCK_OFF + sizeof(rtl_cs) <= 0x1000u, "FastPebLock fits ntdll .data page");
 struct TT_USER32_WNDMSG {
@@ -4595,7 +4595,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
          *             UWOP_ALLOC_LARGE 0xa8, 8x UWOP_PUSH_NONVOL: kb_ntcall_code's prolog, MSVC's shape)
          *  +168 (8B): NT_BODY_CALL5_OFF (PrologSize=19: UWOP_ALLOC_SMALL 0x30 @19, UWOP_PUSH_NONVOL RBX @1)
          *  +176 (12B): NT_BODY_NT2UNIX_OFF (PrologSize=8, FrameRegister=RBP: UWOP_ALLOC_SMALL 0x40 @8, UWOP_SET_FPREG @4, UWOP_PUSH_NONVOL RBP @1)
-         *  +188 (8B): NT_BODY_MAPVIEW_OFF (PrologSize=0x16: UWOP_ALLOC_SMALL 0x50 @0x16, UWOP_PUSH_NONVOL RBX @1) */
+         *  +188 (8B): NT_BODY_MAPVIEW_OFF (PrologSize=0x04: UWOP_ALLOC_SMALL 0x58 @4) */
         static const uint8_t unwind_tbl[196] = {
             0x01, 0x00, 0x00, 0x00,
             0x01, 0x13, 0x02, 0x00, 0x13, 0x32, 0x01, 0x30,
@@ -4625,7 +4625,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             0x00, 0x00,
             0x01, 0x13, 0x02, 0x00, 0x13, 0x52, 0x01, 0x30,
             0x01, 0x08, 0x03, 0x05, 0x08, 0x72, 0x04, 0x03, 0x01, 0x50, 0x00, 0x00,
-            0x01, 0x16, 0x02, 0x00, 0x16, 0x92, 0x01, 0x30,
+            0x01, 0x04, 0x01, 0x00, 0x04, 0xA2, 0x00, 0x00,
         };
         static_assert(sizeof unwind_tbl <= NT_UNWIND_RESERVE, "unwind_tbl fits NT_UNWIND_RESERVE");
         if (L.unwind_rva) {
@@ -4675,7 +4675,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             pdata_add(L.nt_body_rva + NT_BODY_KUCB_OFF,     L.nt_body_rva + NT_BODY_KUCB_OFF + NT_BODY_JMP + 6u, L.unwind_rva + 52u);
             pdata_add(L.nt_body_rva + NT_BODY_WINE_VER_OFF, L.nt_body_rva + NT_BODY_WINE_VER_OFF + 8u);
             pdata_add(L.nt_body_rva + NT_BODY_WINE_BID_OFF, L.nt_body_rva + NT_BODY_WINE_BID_OFF + 8u);
-            pdata_add(L.nt_body_rva + NT_BODY_MAPVIEW_OFF,  L.nt_body_rva + NT_BODY_MAPVIEW_OFF + 107u, L.unwind_rva + 188u);
+            pdata_add(L.nt_body_rva + NT_BODY_MAPVIEW_OFF,  L.nt_body_rva + NT_BODY_MAPVIEW_OFF + 100u, L.unwind_rva + 188u);
         }
         if (L.u32_data) pdata_add(L.u32_kcb_rva, L.u32_kcb_rva + 6u);
         if (L.body) {
@@ -5793,40 +5793,38 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva, bool 
     int32_t wbid_disp = (int32_t)((int64_t)(data_rva + NT_DATA_WINE_BID_OFF) - ((int64_t)code_rva + NT_BODY_WINE_BID_OFF + 7));
     memcpy(wbid + 3, &wbid_disp, 4);
     memcpy(at + NT_BODY_WINE_BID_OFF, wbid, sizeof wbid);
-    /* 10-arg NtMapViewOfSection trampoline: saves host ret in rbx, writes LdrInitializeThunk+0x18 into [rsp+8],
-     * allocates 0x50B (16B aligned) so guest stack unwinds cleanly through ntdll.dll -> LdrInitializeThunk -> 0. */
-    uint8_t mapview_wrap[107] = {
-        0x53,                                               /* 0x00: push rbx */
-        0x48, 0x8B, 0x5C, 0x24, 0x08,                       /* 0x01: mov rbx, [rsp+8] */
-        0x48, 0x8D, 0x05, 0, 0, 0, 0,                       /* 0x06: lea rax, [rip + LdrInitializeThunk+0x18] */
-        0x48, 0x89, 0x44, 0x24, 0x08,                       /* 0x0D: mov [rsp+8], rax */
-        0x48, 0x83, 0xEC, 0x50,                             /* 0x12: sub rsp, 0x50 */
-        0x48, 0x89, 0xC8,                                   /* 0x16: mov rax, rcx (fn) */
-        0x4C, 0x8B, 0x52, 0x20,                             /* 0x19: mov r10, [rdx+0x20] (args[4]) */
-        0x4C, 0x89, 0x54, 0x24, 0x20,                       /* 0x1D: mov [rsp+0x20], r10 */
-        0x4C, 0x8B, 0x52, 0x28,                             /* 0x22: mov r10, [rdx+0x28] (args[5]) */
-        0x4C, 0x89, 0x54, 0x24, 0x28,                       /* 0x26: mov [rsp+0x28], r10 */
-        0x4C, 0x8B, 0x52, 0x30,                             /* 0x2B: mov r10, [rdx+0x30] (args[6]) */
-        0x4C, 0x89, 0x54, 0x24, 0x30,                       /* 0x2F: mov [rsp+0x30], r10 */
-        0x4C, 0x8B, 0x52, 0x38,                             /* 0x34: mov r10, [rdx+0x38] (args[7]) */
-        0x4C, 0x89, 0x54, 0x24, 0x38,                       /* 0x38: mov [rsp+0x38], r10 */
-        0x4C, 0x8B, 0x52, 0x40,                             /* 0x3D: mov r10, [rdx+0x40] (args[8]) */
-        0x4C, 0x89, 0x54, 0x24, 0x40,                       /* 0x41: mov [rsp+0x40], r10 */
-        0x4C, 0x8B, 0x52, 0x48,                             /* 0x46: mov r10, [rdx+0x48] (args[9]) */
-        0x4C, 0x89, 0x54, 0x24, 0x48,                       /* 0x4A: mov [rsp+0x48], r10 */
-        0x48, 0x8B, 0x0A,                                   /* 0x4F: mov rcx, [rdx+0x00] (args[0]) */
-        0x4C, 0x8B, 0x42, 0x10,                             /* 0x52: mov r8,  [rdx+0x10] (args[2]) */
-        0x4C, 0x8B, 0x4A, 0x18,                             /* 0x56: mov r9,  [rdx+0x18] (args[3]) */
-        0x48, 0x8B, 0x52, 0x08,                             /* 0x5A: mov rdx, [rdx+0x08] (args[1]) */
-        0xFF, 0xD0,                                         /* 0x5E: call rax */
-        0x48, 0x83, 0xC4, 0x50,                             /* 0x60: add rsp, 0x50 */
-        0x48, 0x89, 0x5C, 0x24, 0x08,                       /* 0x64: mov [rsp+8], rbx */
-        0x5B,                                               /* 0x69: pop rbx */
-        0xC3,                                               /* 0x6A: ret */
+    /* 10-arg NtMapViewOfSection trampoline: allocates 0x58B (16B aligned), writes LdrInitializeThunk+0x18 into [rsp+0x58]
+     * (zero host ptrs on Windows stack & rbx==0 across call into NtMapViewOfSection), and tail-jumps via ptrs+0x48. */
+    uint8_t mapview_wrap[100] = {
+        0x48, 0x83, 0xEC, 0x58,                             /* 0x00: sub rsp, 0x58 */
+        0x48, 0x8D, 0x05, 0, 0, 0, 0,                       /* 0x04: lea rax, [rip + LdrInitializeThunk+0x18] */
+        0x48, 0x89, 0x44, 0x24, 0x58,                       /* 0x0B: mov [rsp+0x58], rax */
+        0x48, 0x89, 0xC8,                                   /* 0x10: mov rax, rcx (fn) */
+        0x4C, 0x8B, 0x52, 0x20,                             /* 0x13: mov r10, [rdx+0x20] (args[4]) */
+        0x4C, 0x89, 0x54, 0x24, 0x20,                       /* 0x17: mov [rsp+0x20], r10 */
+        0x4C, 0x8B, 0x52, 0x28,                             /* 0x1C: mov r10, [rdx+0x28] (args[5]) */
+        0x4C, 0x89, 0x54, 0x24, 0x28,                       /* 0x20: mov [rsp+0x28], r10 */
+        0x4C, 0x8B, 0x52, 0x30,                             /* 0x25: mov r10, [rdx+0x30] (args[6]) */
+        0x4C, 0x89, 0x54, 0x24, 0x30,                       /* 0x29: mov [rsp+0x30], r10 */
+        0x4C, 0x8B, 0x52, 0x38,                             /* 0x2E: mov r10, [rdx+0x38] (args[7]) */
+        0x4C, 0x89, 0x54, 0x24, 0x38,                       /* 0x32: mov [rsp+0x38], r10 */
+        0x4C, 0x8B, 0x52, 0x40,                             /* 0x37: mov r10, [rdx+0x40] (args[8]) */
+        0x4C, 0x89, 0x54, 0x24, 0x40,                       /* 0x3B: mov [rsp+0x40], r10 */
+        0x4C, 0x8B, 0x52, 0x48,                             /* 0x40: mov r10, [rdx+0x48] (args[9]) */
+        0x4C, 0x89, 0x54, 0x24, 0x48,                       /* 0x44: mov [rsp+0x48], r10 */
+        0x48, 0x8B, 0x0A,                                   /* 0x49: mov rcx, [rdx+0x00] (args[0]) */
+        0x4C, 0x8B, 0x42, 0x10,                             /* 0x4C: mov r8,  [rdx+0x10] (args[2]) */
+        0x4C, 0x8B, 0x4A, 0x18,                             /* 0x50: mov r9,  [rdx+0x18] (args[3]) */
+        0x48, 0x8B, 0x52, 0x08,                             /* 0x54: mov rdx, [rdx+0x08] (args[1]) */
+        0xFF, 0xD0,                                         /* 0x58: call rax */
+        0x48, 0x83, 0xC4, 0x60,                             /* 0x5A: add rsp, 0x60 */
+        0xFF, 0x25, 0, 0, 0, 0,                             /* 0x5E: jmp qword ptr [rip + ptrs+0x48] */
     };
     static_assert((NT_BODY_MAPVIEW_OFF & 15u) == 0 && NT_BODY_MAPVIEW_OFF + sizeof mapview_wrap <= 0x1000u, "mapview_wrap fits");
-    int32_t mv_ldr_disp = (int32_t)((int64_t)(NT_BODY_LDR_OFF + 0x18) - (int64_t)(NT_BODY_MAPVIEW_OFF + 0x0D));
-    memcpy(mapview_wrap + 9, &mv_ldr_disp, 4);
+    int32_t mv_ldr_disp = (int32_t)((int64_t)(NT_BODY_LDR_OFF + 0x18) - (int64_t)(NT_BODY_MAPVIEW_OFF + 0x0B));
+    int32_t mv_ret_disp = (int32_t)((int64_t)(ptr_rva + 0x48u) - (int64_t)(code_rva + NT_BODY_MAPVIEW_OFF + 0x64u));
+    memcpy(mapview_wrap + 7, &mv_ldr_disp, 4);
+    memcpy(mapview_wrap + 0x60, &mv_ret_disp, 4);
     memcpy(at + NT_BODY_MAPVIEW_OFF, mapview_wrap, sizeof mapview_wrap);
 }
 #else
@@ -6092,8 +6090,10 @@ extern "C" const void *tt_image_proc_host(const void *p)
  * or the sentinels of its used slots (x86-64: Topic 525). */
 static void builtin_headers(uint8_t *b, const char *lname, const builtin_layout &L, uint64_t image_base, bool wine_sig = false)
 {
-    if (wine_sig && is_core_wine_dll(lname)) tt_builtin_dos_header_wine(b);
-    else tt_builtin_dos_header(b);
+    if (wine_sig && is_core_wine_dll(lname)) {
+        tt_builtin_dos_header_wine(b);
+        memset(b + 0x50, 0, TT_BUILTIN_NT_OFF_WINE - 0x50);
+    } else tt_builtin_dos_header(b);
     IMAGE_NT_HEADERS_N *nt = builtin_nt(b);
     nt->Signature = 0x4550; nt->FileHeader.Machine = PE_MACHINE;
     nt->FileHeader.TimeDateStamp = TT_BUILTIN_TIMESTAMP;   /* part of the file recognition, see image_nt_off */
@@ -6518,10 +6518,13 @@ void tt_eos_mapview_end(void)
     g_eos_mapview_diag = nullptr;
 }
 extern "C" LONG tt_eos_invoke_mapview(void *win_rsp, void *win_rbp, void *tramp, void *nt_fn, const uint64_t args[10]);
+extern "C" void tt_eos_invoke_mapview_ret(void);
+extern "C" bool tt_unixlib_is_ntdll_code(const void *);
 __asm__(
     ".pushsection .text\n"
     ".p2align 4\n"
     ".globl tt_eos_invoke_mapview\n.hidden tt_eos_invoke_mapview\n.type tt_eos_invoke_mapview,@function\n"
+    ".globl tt_eos_invoke_mapview_ret\n.hidden tt_eos_invoke_mapview_ret\n"
     "tt_eos_invoke_mapview:\n"
     "    .cfi_startproc\n"
     "    pushq %rbp\n"
@@ -6546,7 +6549,7 @@ __asm__(
     "    .cfi_def_cfa_register %r12\n"
     "    movq %rdx, %rax\n"
     "    movq %r8,  %rdx\n"
-    "    movq %rdi, %rsp\n"
+    "    leaq -8(%rdi), %rsp\n"
     "    movq %rsi, %rbp\n"
     "    xorl %ebx, %ebx\n"
     "    xorl %edi, %edi\n"
@@ -6554,7 +6557,8 @@ __asm__(
     "    xorl %r13d, %r13d\n"
     "    xorl %r14d, %r14d\n"
     "    xorl %r15d, %r15d\n"
-    "    callq *%rax\n"
+    "    jmpq *%rax\n"
+    "tt_eos_invoke_mapview_ret:\n"
     "    movq %gs:0x30, %rcx\n"
     "    movb $0, 0x340(%rcx)\n"
     "    movq %r12, %rsp\n"
@@ -6576,6 +6580,11 @@ __asm__(
     ".size tt_eos_invoke_mapview, . - tt_eos_invoke_mapview\n"
     ".popsection\n"
 );
+static int eos_diag_level(void)
+{
+    const char *v = getenv("TITANIA_EOS_DIAG");
+    return (v && *v) ? atoi(v) : 0;
+}
 #endif
 /* When ntdll.so is preloaded (EOS EAC), reserve [0, SizeOfImage) with PROT_READ|PROT_WRITE + MAP_FIXED_NOREPLACE
  * (matching Proton 11.0 virtual_map_image/map_view/anon_mmap_tryfixed, preserving live .data); map header and each
@@ -6584,8 +6593,11 @@ __asm__(
 static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_t map_len, int fd,
                                    const uint8_t hdr[0x1000], uint32_t iat_lo, const uint64_t *iat_vals,
                                    size_t iat_bytes, const std::vector<saved_text_page> &saved_text, int *err_out,
-                                   const char *restore_eat_name = nullptr)
+                                   const char *restore_eat_name = nullptr, bool is_k32 = false)
 {
+#ifndef __x86_64__
+    (void)is_k32;
+#endif
     if ((LAZY_TEXT_AT & 0xFFFu) != 0 || (L.text_end & 0xFFFu) != 0 ||
         (L.dir_rva & 0xFFFu) != 0 || (L.dir_end & 0xFFFu) != 0 ||
         (map_len & 0xFFFu) != 0 || (L.size & 0xFFFu) != 0 ||
@@ -6723,10 +6735,92 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
                     (uint64_t)(uintptr_t)win_view_size,
                     1ull, 0ull, 0x40ull
                 };
+                tt_eos_wp_range wp_ranges[TT_EOS_WP_MAX_RANGES];
+                int wp_n = 0;
+                uint32_t wp_total_pages = 0;
+                std::vector<uint64_t> wp_bits;
+                std::vector<tt_eos_wp_hit> wp_hits;
+                if (is_k32 && eos_diag_level() >= 2) {
+                    uintptr_t teb_pg = (uintptr_t)teb & ~(uintptr_t)0xFFFull;
+                    auto add_wp = [&](uintptr_t lo, uintptr_t hi, uintptr_t tag_base, int orig_prot, uint8_t tag_id) {
+                        lo &= ~(uintptr_t)0xFFFull;
+                        hi = (hi + 0xFFFu) & ~(uintptr_t)0xFFFull;
+                        if (hi <= lo || wp_n >= TT_EOS_WP_MAX_RANGES) return;
+                        if (lo < teb_pg + 0x2000u && hi > teb_pg) return;
+                        for (int j = 0; j < wp_n; j++)
+                            if (lo < wp_ranges[j].hi && hi > wp_ranges[j].lo) return;
+                        uint32_t np = (uint32_t)((hi - lo) >> 12);
+                        if (np > UINT32_MAX - wp_total_pages) return;
+                        wp_ranges[wp_n++] = { lo, hi, tag_base, orig_prot, wp_total_pages, tag_id };
+                        wp_total_pages += np;
+                    };
+                    uint8_t *nt_b = __atomic_load_n(&nt_body_base, __ATOMIC_ACQUIRE);
+                    if (nt_b) {
+                        const IMAGE_NT_HEADERS_N *nth = builtin_nt(nt_b);
+                        uintptr_t ntb = (uintptr_t)nt_b;
+                        size_t ntsz = nth->OptionalHeader.SizeOfImage;
+                        add_wp(ntb, ntb + 0x1000u, ntb, PROT_READ, 0u);
+                        const IMAGE_SECTION_HEADER *sh = (const IMAGE_SECTION_HEADER *)(const void *)((const uint8_t *)&nth->OptionalHeader + nth->FileHeader.SizeOfOptionalHeader);
+                        for (uint16_t si = 0; si < nth->FileHeader.NumberOfSections; si++) {
+                            size_t slen = sh[si].VirtualSize > sh[si].SizeOfRawData ? sh[si].VirtualSize : sh[si].SizeOfRawData;
+                            if (!slen || sh[si].VirtualAddress >= ntsz) continue;
+                            if (slen > ntsz - sh[si].VirtualAddress) slen = ntsz - sh[si].VirtualAddress;
+                            int pr = PROT_READ;
+                            if (sh[si].Characteristics & 0x20000000u) pr |= PROT_EXEC;
+                            if (sh[si].Characteristics & 0x80000000u) pr |= PROT_WRITE;
+                            add_wp(ntb + sh[si].VirtualAddress, ntb + sh[si].VirtualAddress + slen, ntb, pr, 0u);
+                        }
+                    }
+                    uintptr_t peb_a = 0, ldr_a = 0;
+                    if (tt_peek_copy(&peb_a, teb + 0x60, sizeof peb_a) && peb_a) {
+                        uintptr_t peb_pg = peb_a & ~(uintptr_t)0xFFFull;
+                        add_wp(peb_pg, peb_pg + 0x1000u, peb_a, PROT_READ | PROT_WRITE, 1u);
+                        if (tt_peek_copy(&ldr_a, (const uint8_t *)peb_a + 0x18, sizeof ldr_a) && ldr_a) {
+                            uintptr_t ldr_pg = ldr_a & ~(uintptr_t)0xFFFull;
+                            add_wp(ldr_pg, ldr_pg + 0x1000u, ldr_a, PROT_READ | PROT_WRITE, 2u);
+                        }
+                    }
+                    extern uintptr_t tt_unixlib_ntdll_so_base(void);
+                    uintptr_t so_b = tt_unixlib_ntdll_so_base();
+                    if (so_b && (so_b & 0xFFFu) == 0 && !tt_unixlib_is_ntdll_code((const void *)so_b))
+                        add_wp(so_b, so_b + 0x1000u, so_b, PROT_READ, 3u);
+                    size_t nwords = ((size_t)wp_total_pages + 63u) / 64u;
+                    if (wp_n > 0 && nwords > 0 &&
+                        tt::try_vec_grow(wp_bits, nwords) &&
+                        tt::try_vec_grow(wp_hits, TT_EOS_WP_MAX_HITS)) {
+                        wp_bits.assign(nwords, ~0ULL);
+                        if (wp_total_pages & 63u)
+                            wp_bits[nwords - 1u] = (1ULL << (wp_total_pages & 63u)) - 1ULL;
+                        wp_hits.resize(TT_EOS_WP_MAX_HITS);
+                        req.watchpoint_diag = 1;
+                        req.wp_ranges = wp_ranges;
+                        req.wp_n_ranges = wp_n;
+                        req.wp_armed_bits = wp_bits.data();
+                        req.wp_armed_words = nwords;
+                        req.wp_hits = wp_hits.data();
+                        req.wp_max_hits = TT_EOS_WP_MAX_HITS;
+                    }
+                }
                 set_req(&req);
                 (void)tt_eos_invoke_mapview(win_buf + 0x180, win_buf + 0x1B0, mv_tramp, mv_stub, mv_args);
                 set_req(nullptr);
                 memcpy(win_buf, saved_win, sizeof saved_win);
+                if (req.watchpoint_diag) {
+                    static const char *const wp_tags[4] = { "ntdll", "peb", "peb_ldr", "ntdll.so" };
+                    uint32_t total = req.wp_total_hits;
+                    uint32_t rec = total < req.wp_max_hits ? total : req.wp_max_hits;
+                    uint32_t show = rec < 64u ? rec : 64u;
+                    tt_log("eos-diag(watchpoint): total=%u recorded=%u ranges=%d\n", total, rec, req.wp_n_ranges);
+                    for (uint32_t hi = 0; hi < show; hi++) {
+                        const tt_eos_wp_hit &h = req.wp_hits[hi];
+                        const char *tg = h.tag_id < 4u ? wp_tags[h.tag_id] : "?";
+                        tt_log("eos-diag(watchpoint): [%u] %s+0x%lx fault=0x%lx rip=0x%lx w=%u\n",
+                               hi, tg, (unsigned long)h.offset, (unsigned long)h.fault_addr,
+                               (unsigned long)h.rip, (unsigned)((h.err_code & 2u) != 0));
+                    }
+                    if (total > show)
+                        tt_log("eos-diag(watchpoint): ... (%u more hits omitted, total=%u)\n", total - show, total);
+                }
                 if (req.executed) {
                     if (!req.ok && err_out) *err_out = req.err_out ? req.err_out : EIO;
                     return req.ok != 0;
@@ -7025,7 +7119,7 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
                     iat[0] = (uint64_t)(uintptr_t)k32_iat_addr();
                 }
                 int e = 0;
-                ok = file_back_map_sections(d.base, L, map_len, fd, hdr, iat_lo, iat_lo ? iat : nullptr, iat_bytes, saved_text, &e, restore_eat_name);
+                ok = file_back_map_sections(d.base, L, map_len, fd, hdr, iat_lo, iat_lo ? iat : nullptr, iat_bytes, saved_text, &e, restore_eat_name, !strcmp(n, "kernel32"));
                 close(fd);
                 fd = -1;
                 if (ok) { if (is_core) record_core_fb_path(n, path, d.base, LAZY_TEXT_AT, L.text_end - LAZY_TEXT_AT); }
@@ -7131,7 +7225,7 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
     }
     memcpy(hdr, d.base, sizeof hdr);
     int e = 0;
-    bool ok = file_back_map_sections(d.base, L, map_len, fd, hdr, iat_lo, iat_lo ? saved_iat : nullptr, iat_bytes, saved_text, &e, restore_eat_name);
+    bool ok = file_back_map_sections(d.base, L, map_len, fd, hdr, iat_lo, iat_lo ? saved_iat : nullptr, iat_bytes, saved_text, &e, restore_eat_name, !strcmp(n, "kernel32"));
     close(fd);
     if (ok) { if (is_core) record_core_fb_path(n, path, d.base, LAZY_TEXT_AT, L.text_end - LAZY_TEXT_AT); }
     else tt_log("file-back %s from %s failed: %s\n", mod_name, path, strerror(e));
@@ -7938,7 +8032,8 @@ static int builtin_view_fill(uint8_t *base, size_t size, bool manual, uintptr_t 
             int32_t flt = 1;
             memcpy(base + table_rva + NT_DATA_FLTUSED_OFF, &flt, sizeof flt);
             PS_SYSTEM_DLL_INIT_BLOCK blk;
-            fill_ntdll_init_block((uint8_t *)(uintptr_t)nt->OptionalHeader.ImageBase, L.nt_body_rva, L.data_rva, &blk);
+            const bool wine_sig = (nt_off == TT_BUILTIN_NT_OFF_WINE) || !memcmp(base + 0x40, "Wine builtin DLL", 17);
+            fill_ntdll_init_block(wine_sig ? base : (uint8_t *)(uintptr_t)nt->OptionalHeader.ImageBase, L.nt_body_rva, L.data_rva, &blk);
             memcpy(base + table_rva + NT_DATA_INITBLK_OFF, &blk, sizeof blk);
         }
     }
@@ -8372,6 +8467,8 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             memcpy(ptrs + 0x30, &fn_gret, sizeof fn_gret);
             memcpy(ptrs + 0x38, &fn_btit, sizeof fn_btit);
             memcpy(ptrs + 0x40, &fn_kucb, sizeof fn_kucb);
+            void *fn_mvret = (void *)tt_eos_invoke_mapview_ret;
+            memcpy(ptrs + 0x48, &fn_mvret, sizeof fn_mvret);
             memcpy(data_pg + NT_DATA_UNIXCALL_OFF, &fn_ucall, sizeof fn_ucall);
             memcpy(data_pg + NT_DATA_FLTUSED_OFF, &flt, sizeof flt);
             memcpy(data_pg + NT_DATA_SYSCALL_OFF, &fn_sc, sizeof fn_sc);

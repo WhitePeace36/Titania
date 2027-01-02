@@ -28,10 +28,7 @@ static int g_fail = 0;
 } while (0)
 
 static const uint8_t k_wine_sig[32] = "Wine builtin DLL";
-static const uint8_t k_wine_dos_tail[32] = {
-    't',' ','b','e',' ','r','u','n',' ','i','n',' ','D','O','S',' ','m','o','d','e','.','\r','\r','\n','$',
-    0, 0, 0, 0, 0, 0, 0
-};
+static const uint8_t k_wine_dos_tail[32] = { 0 };
 
 static BYTE *read_file_all(const char *path, DWORD *out_sz)
 {

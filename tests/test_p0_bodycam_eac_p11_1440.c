@@ -189,10 +189,7 @@ int main(int argc, char **argv)
 #endif
     } else if (strcmp(mode, "--eos-p11") == 0) {
         static const char k_wine_sig[32] = "Wine builtin DLL";
-        static const uint8_t wine_dos_tail[0x80 - 0x60] = {
-            't',' ','b','e',' ','r','u','n',' ','i','n',' ','D','O','S',' ','m','o','d','e','.','\r','\r','\n','$',
-            0, 0, 0, 0, 0, 0, 0
-        };
+        static const uint8_t zero_tail[0x80 - 0x60] = { 0 };
         for (int i = 0; i < 3; i++) {
             HMODULE m = GetModuleHandleA(core[i]);
             const uint8_t *b = (const uint8_t *)m;
@@ -200,7 +197,7 @@ int main(int argc, char **argv)
             DWORD lf = ((const IMAGE_DOS_HEADER *)b)->e_lfanew;
             CHECK(lf == 0x80u, "eos-p11: %s e_lfanew=0x%lx != 0x80", core[i], (unsigned long)lf);
             CHECK(memcmp(b + 0x40, k_wine_sig, 32) == 0, "eos-p11: %s+0x40 Wine sig missing", core[i]);
-            CHECK(memcmp(b + 0x60, wine_dos_tail, sizeof wine_dos_tail) == 0, "eos-p11: %s+0x60..0x7F Wine DOS tail mismatch", core[i]);
+            CHECK(memcmp(b + 0x60, zero_tail, sizeof zero_tail) == 0, "eos-p11: %s+0x60..0x7F expected zero-padded DOS tail", core[i]);
             HMODULE ldr_base = NULL;
             WCHAR bn[64] = { 0 };
             CHECK(find_ldr_entry(m, bn, 64, &ldr_base) && ldr_base == m,

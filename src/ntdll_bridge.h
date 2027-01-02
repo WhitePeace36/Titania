@@ -12,6 +12,25 @@
 #ifdef __x86_64__
 #define TT_EOS_MAP_MAGIC_HANDLE ((void *)(uintptr_t)0x5454454F534D4150ULL)
 #define TT_EOS_MAX_SECS 8
+#define TT_EOS_WP_MAX_RANGES 64
+#define TT_EOS_WP_MAX_HITS   512
+
+struct tt_eos_wp_range {
+    uintptr_t lo;
+    uintptr_t hi;
+    uintptr_t tag_base;
+    int orig_prot;
+    uint32_t bit_base;
+    uint8_t tag_id; /* 0=ntdll, 1=peb, 2=peb_ldr, 3=ntdll.so */
+};
+
+struct tt_eos_wp_hit {
+    uintptr_t fault_addr;
+    uintptr_t rip;
+    uintptr_t offset;
+    uint64_t err_code;
+    uint8_t tag_id;
+};
 
 struct tt_eos_map_sec {
     uint32_t rva;
@@ -50,6 +69,14 @@ struct tt_eos_map_req {
     size_t n_saved_pages;
     void (*pre_mmap_diag)(void *teb);
     void *diag_teb;
+    int watchpoint_diag;
+    const struct tt_eos_wp_range *wp_ranges;
+    int wp_n_ranges;
+    uint64_t *wp_armed_bits;
+    size_t wp_armed_words;
+    struct tt_eos_wp_hit *wp_hits;
+    uint32_t wp_max_hits;
+    uint32_t wp_total_hits;
     int executed;
     int ok;
     int err_out;

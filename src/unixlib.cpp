@@ -278,6 +278,7 @@ std::vector<ntdll_gotplt_entry> ntdll_gotplt_snap;
 const ntdll_gotplt_entry *ntdll_gotplt_ptr;
 size_t ntdll_gotplt_n;
 char ntdll_so_path[PATH_MAX];
+uintptr_t ntdll_so_base;
 uintptr_t ntdll_so_rx_foff;
 size_t ntdll_so_rx_fsz;
 #ifdef __x86_64__
@@ -474,6 +475,7 @@ void record_shim(void *h)
                 }
             }
             if (sc.path[0]) snprintf(ntdll_so_path, sizeof ntdll_so_path, "%s", sc.path);
+            __atomic_store_n(&ntdll_so_base, sc.fbase, __ATOMIC_RELEASE);
             ntdll_so_rx_foff = sc.rx_foff;
             ntdll_so_rx_fsz = sc.rx_fsz;
             if (sc.rx_lo && sc.rx_hi > sc.rx_lo) {
@@ -634,6 +636,10 @@ extern "C" bool tt_unixlib_is_ntdll_code(const void *pc)
     uintptr_t hi = __atomic_load_n(&tt_ntdll_so_rx_hi, __ATOMIC_RELAXED);
     uintptr_t p = (uintptr_t)pc;
     return p >= lo && p < hi;
+}
+uintptr_t tt_unixlib_ntdll_so_base(void)
+{
+    return __atomic_load_n(&ntdll_so_base, __ATOMIC_ACQUIRE);
 }
 long tt_unixlib_ntdll_gotplt_diff(size_t *total_out)
 {

@@ -15,6 +15,9 @@
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#ifdef __x86_64__
+#include <ucontext.h>
+#endif
 
 typedef uint16_t WCHAR;
 typedef unsigned int NTSTATUS;
@@ -241,6 +244,174 @@ static inline int nt_raw_mprotect(void *a, size_t n, int prot)
     long r = nt_raw_sc6(SYS_mprotect, (long)(uintptr_t)a, (long)n, prot, 0, 0, 0);
     return (r < 0 && r >= -4095) ? -1 : 0;
 }
+static inline long nt_raw_rt_sigaction(int sig, const void *act, void *old, size_t sigsetsize)
+{
+    return nt_raw_sc6(SYS_rt_sigaction, sig, (long)(uintptr_t)act, (long)(uintptr_t)old, (long)sigsetsize, 0, 0);
+}
+struct nt_k_sigaction {
+    void (*sa_fn)(int, siginfo_t *, void *);
+    unsigned long sa_flags;
+    void (*sa_restorer)(void);
+    uint64_t sa_mask;
+};
+extern void __tt_wp_sigreturn(void) __attribute__((visibility("hidden")));
+__asm__(
+    ".pushsection .text\n"
+    ".p2align 4\n"
+    ".globl __tt_wp_sigreturn\n.hidden __tt_wp_sigreturn\n.type __tt_wp_sigreturn,@function\n"
+    "__tt_wp_sigreturn:\n"
+    "    movl $15, %eax\n"
+    "    syscall\n"
+    ".size __tt_wp_sigreturn, . - __tt_wp_sigreturn\n"
+    ".popsection\n"
+);
+static struct tt_eos_map_req *wp_active_req;
+static struct nt_k_sigaction wp_orig_sa;
+static int wp_armed;
+static uintptr_t wp_last_page;
+static uintptr_t wp_last_rip;
+static long wp_last_tid;
+
+static void nt_wp_disarm_pages(struct tt_eos_map_req *req)
+{
+    if (!req || !req->wp_ranges || !req->wp_armed_bits || !req->wp_armed_words) return;
+    for (int i = 0; i < req->wp_n_ranges; i++) {
+        const struct tt_eos_wp_range *r = &req->wp_ranges[i];
+        size_t npages = (r->hi > r->lo) ? (size_t)((r->hi - r->lo) >> 12) : 0u;
+        size_t run_start = 0, run_len = 0;
+        for (size_t p = 0; p < npages; p++) {
+            size_t bit = (size_t)r->bit_base + p;
+            size_t w = bit >> 6;
+            uint64_t mask = 1ULL << (bit & 63u);
+            uint64_t prev = (w < req->wp_armed_words)
+                ? __atomic_fetch_and(&req->wp_armed_bits[w], ~mask, __ATOMIC_ACQ_REL)
+                : 0ULL;
+            if (prev & mask) {
+                if (!run_len) run_start = p;
+                run_len++;
+            } else if (run_len) {
+                nt_raw_mprotect((void *)(r->lo + (run_start << 12)), run_len << 12, r->orig_prot);
+                run_len = 0;
+            }
+        }
+        if (run_len)
+            nt_raw_mprotect((void *)(r->lo + (run_start << 12)), run_len << 12, r->orig_prot);
+    }
+}
+
+static void nt_wp_sigsegv_handler(int sig, siginfo_t *si, void *ucv)
+{
+    struct tt_eos_map_req *req = __atomic_load_n(&wp_active_req, __ATOMIC_ACQUIRE);
+    if (req && si && ucv && si->si_code > 0 && req->wp_ranges && req->wp_armed_bits) {
+        uintptr_t fault_addr = (uintptr_t)si->si_addr;
+        uintptr_t fault_page = fault_addr & ~(uintptr_t)0xFFFULL;
+        const ucontext_t *uc = (const ucontext_t *)ucv;
+        uintptr_t rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+        uint64_t err = (uint64_t)uc->uc_mcontext.gregs[REG_ERR];
+        const struct tt_eos_wp_range *hit_r = NULL;
+        for (int i = 0; i < req->wp_n_ranges; i++) {
+            if (fault_addr >= req->wp_ranges[i].lo && fault_addr < req->wp_ranges[i].hi) {
+                hit_r = &req->wp_ranges[i];
+                break;
+            }
+        }
+        if (hit_r) {
+            int can_satisfy = (!(err & 2u) || (hit_r->orig_prot & PROT_WRITE)) &&
+                              (!(err & 16u) || (hit_r->orig_prot & PROT_EXEC));
+            size_t bit = (size_t)hit_r->bit_base + (size_t)((fault_page - hit_r->lo) >> 12);
+            size_t w = bit >> 6;
+            uint64_t mask = 1ULL << (bit & 63u);
+            uint64_t prev = (w < req->wp_armed_words)
+                ? __atomic_fetch_and(&req->wp_armed_bits[w], ~mask, __ATOMIC_ACQ_REL)
+                : 0ULL;
+            int mp_ok = (nt_raw_mprotect((void *)fault_page, 0x1000u, hit_r->orig_prot) == 0);
+            if (prev & mask) {
+                uint32_t idx = __atomic_fetch_add(&req->wp_total_hits, 1u, __ATOMIC_RELAXED);
+                if (req->wp_hits && idx < req->wp_max_hits) {
+                    req->wp_hits[idx].fault_addr = fault_addr;
+                    req->wp_hits[idx].rip = rip;
+                    req->wp_hits[idx].offset = fault_addr - hit_r->tag_base;
+                    req->wp_hits[idx].err_code = err;
+                    req->wp_hits[idx].tag_id = hit_r->tag_id;
+                }
+                if (can_satisfy && mp_ok) {
+                    long tid = nt_raw_sc6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+                    __atomic_store_n(&wp_last_page, fault_page, __ATOMIC_RELAXED);
+                    __atomic_store_n(&wp_last_rip, rip, __ATOMIC_RELAXED);
+                    __atomic_store_n(&wp_last_tid, tid, __ATOMIC_RELEASE);
+                    return;
+                }
+            } else if (can_satisfy && mp_ok) {
+                long tid = nt_raw_sc6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+                long ptid = __atomic_load_n(&wp_last_tid, __ATOMIC_ACQUIRE);
+                uintptr_t pp = __atomic_load_n(&wp_last_page, __ATOMIC_RELAXED);
+                uintptr_t pr = __atomic_load_n(&wp_last_rip, __ATOMIC_RELAXED);
+                if (!(ptid == tid && pp == fault_page && pr == rip)) {
+                    __atomic_store_n(&wp_last_page, fault_page, __ATOMIC_RELAXED);
+                    __atomic_store_n(&wp_last_rip, rip, __ATOMIC_RELAXED);
+                    __atomic_store_n(&wp_last_tid, tid, __ATOMIC_RELEASE);
+                    return;
+                }
+            }
+        }
+    }
+    if (req) nt_wp_disarm_pages(req);
+    nt_raw_rt_sigaction(SIGSEGV, &wp_orig_sa, NULL, 8u);
+    __atomic_store_n(&wp_active_req, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&wp_armed, 0, __ATOMIC_RELEASE);
+    if (!si || si->si_code <= 0) {
+        long pid = nt_raw_sc6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+        long tid = nt_raw_sc6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+        nt_raw_sc6(SYS_tgkill, pid, tid, sig, 0, 0, 0);
+    }
+}
+
+static void nt_wp_arm(struct tt_eos_map_req *req)
+{
+    if (!req || !req->wp_ranges || req->wp_n_ranges <= 0 || !req->wp_armed_bits || !req->wp_armed_words)
+        return;
+    wp_orig_sa.sa_fn = NULL;
+    wp_orig_sa.sa_flags = 0;
+    wp_orig_sa.sa_restorer = NULL;
+    wp_orig_sa.sa_mask = 0;
+    if (nt_raw_rt_sigaction(SIGSEGV, NULL, &wp_orig_sa, 8u) < 0) return;
+    struct nt_k_sigaction new_sa;
+    new_sa.sa_fn = nt_wp_sigsegv_handler;
+    new_sa.sa_flags = (unsigned long)SA_SIGINFO | 0x04000000UL /* SA_RESTORER */ | (wp_orig_sa.sa_flags & (unsigned long)SA_ONSTACK);
+    new_sa.sa_restorer = __tt_wp_sigreturn;
+    new_sa.sa_mask = 0;
+    __atomic_store_n(&wp_last_tid, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&wp_last_page, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&wp_last_rip, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&wp_active_req, req, __ATOMIC_RELEASE);
+    if (nt_raw_rt_sigaction(SIGSEGV, &new_sa, &wp_orig_sa, 8u) < 0) {
+        __atomic_store_n(&wp_active_req, NULL, __ATOMIC_RELEASE);
+        return;
+    }
+    __atomic_store_n(&wp_armed, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < req->wp_n_ranges; i++) {
+        const struct tt_eos_wp_range *r = &req->wp_ranges[i];
+        if (r->hi <= r->lo) continue;
+        if (nt_raw_mprotect((void *)r->lo, (size_t)(r->hi - r->lo), PROT_NONE) != 0) {
+            size_t npages = (size_t)((r->hi - r->lo) >> 12);
+            for (size_t p = 0; p < npages; p++) {
+                size_t bit = (size_t)r->bit_base + p;
+                size_t w = bit >> 6;
+                if (w < req->wp_armed_words)
+                    __atomic_fetch_and(&req->wp_armed_bits[w], ~(1ULL << (bit & 63u)), __ATOMIC_RELAXED);
+            }
+        }
+    }
+}
+
+static void nt_wp_disarm(struct tt_eos_map_req *req)
+{
+    if (!__atomic_load_n(&wp_armed, __ATOMIC_ACQUIRE)) return;
+    nt_wp_disarm_pages(req);
+    nt_raw_rt_sigaction(SIGSEGV, &wp_orig_sa, NULL, 8u);
+    __atomic_store_n(&wp_active_req, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&wp_armed, 0, __ATOMIC_RELEASE);
+}
 static ssize_t nt_raw_pread_eintr(int fd, void *buf, size_t len, off_t off)
 {
     long r;
@@ -378,7 +549,9 @@ static NTSTATUS map_pe_header(struct tt_eos_map_req *req)
         if (req->saved_data) nt_memcpy(base + map_len, req->saved_data, data_len);
     }
 
+    if (req->watchpoint_diag) nt_wp_arm(req);
     void *hp = mmap(p_hdr, 0x1000u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, req->fd, 0);
+    if (req->watchpoint_diag) nt_wp_disarm(req);
     if (hp != p_hdr) {
         int e = (hp == MAP_FAILED) ? errno : EIO;
         if (hp != MAP_FAILED) nt_raw_munmap(hp, 0x1000u);
