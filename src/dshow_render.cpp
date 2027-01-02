@@ -24,6 +24,7 @@
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/fiber_tls.h"
 #include "util/guest_copy.h"
@@ -494,6 +495,7 @@ namespace ds {
 HRESULT input_pin_dynamic_disconnect(InputPin *pin);
 namespace {
 
+static inline __attribute__((always_inline)) bool zero_out(auto **p) { return tt::com_clear(p); }
 enum Kind { KIND_VR, KIND_VMR7, KIND_VMR9, KIND_EVR };
 constexpr LONG WS_OVERLAPPEDWINDOW_ = 0x00CF0000, WS_CHILD_ = 0x40000000, WS_POPUP_ = (LONG)0x80000000, WS_VISIBLE_ = 0x10000000,
     WS_CLIPSIBLINGS_ = 0x04000000, WS_CLIPCHILDREN_ = 0x02000000, WS_DISABLED_ = 0x08000000, WS_HSCROLL_ = 0x00100000,
@@ -737,8 +739,8 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = 1; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override { if (!ti || !tt_mem_writable(ti, sizeof(*ti))) return E_POINTER; *ti = nullptr; if (i != 0) return (HRESULT)0x8002000Bu; return create_dispatch_typeinfo(IID_IVideoWindow, ti); }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), 1u) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override { if (__builtin_expect(!ti, 0)) return E_POINTER; if (!tt::com_clear(ti)) return E_POINTER; if (i != 0) return (HRESULT)0x8002000Bu; return create_dispatch_typeinfo(IID_IVideoWindow, ti); }
     HRESULT WINAPI GetIDsOfNames(const GUID &iid, WCHAR **names, UINT n, LCID lcid, DISPID *ids) override;
     HRESULT WINAPI Invoke(DISPID id, const GUID &iid, LCID lcid, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override;
     HRESULT WINAPI put_Caption(BSTR v) override;
@@ -788,8 +790,8 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = 1; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override { if (!ti || !tt_mem_writable(ti, sizeof(*ti))) return E_POINTER; *ti = nullptr; if (i != 0) return (HRESULT)0x8002000Bu; return create_dispatch_typeinfo(IID_IBasicVideo, ti); }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), 1u) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override { if (__builtin_expect(!ti, 0)) return E_POINTER; if (!tt::com_clear(ti)) return E_POINTER; if (i != 0) return (HRESULT)0x8002000Bu; return create_dispatch_typeinfo(IID_IBasicVideo, ti); }
     HRESULT WINAPI GetIDsOfNames(const GUID &iid, WCHAR **names, UINT n, LCID lcid, DISPID *ids) override;
     HRESULT WINAPI Invoke(DISPID id, const GUID &iid, LCID lcid, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override;
     HRESULT WINAPI get_AvgTimePerFrame(REFTIME *t) override;
@@ -1147,19 +1149,15 @@ public:
     ~VmrAllocator() { if (inner_) inner_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IMemAllocator) {
-            AddRef();
-            *out = static_cast<IMemAllocator_ *>(this);
-            return S_OK;
-        }
+        if (*piid == IID_IUnknown || *piid == IID_IMemAllocator)
+            return tt::com_publish(out, static_cast<IMemAllocator_ *>(this), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)refs_.fetch_add(1, std::memory_order_acq_rel) + 1; }
-    ULONG WINAPI Release() override
+    [[gnu::noinline]] ULONG WINAPI Release() override
     {
         LONG c = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
         if (c == 0) delete this;
@@ -1704,14 +1702,13 @@ public:
         HRESULT WINAPI Get(const GUID &set, DWORD, void *, DWORD, void *, DWORD, DWORD *ret) override
         {
             if (!tt_mem_readable(&set, sizeof(GUID))) return E_POINTER;
-            if (ret) { if (!tt_mem_writable(ret, sizeof(*ret))) return E_POINTER; *ret = 0; }
+            if (ret && !tt::com_poke_u32_ms((uint32_t *)ret, 0u)) return E_POINTER;
             return (HRESULT)0x80070492u;
         }
         HRESULT WINAPI QuerySupported(const GUID &set, DWORD, DWORD *sup) override
         {
             if (!tt_mem_readable(&set, sizeof(GUID))) return E_POINTER;
-            if (!sup || !tt_mem_writable(sup, sizeof(*sup))) return E_POINTER;
-            *sup = 0;
+            if (!tt::com_poke_u32_ms((uint32_t *)sup, 0u)) return E_POINTER;
             return (HRESULT)0x80070492u;
         }
     } ks_{ static_cast<IBaseFilter_ *>(this) };
@@ -1728,15 +1725,12 @@ public:
     struct CoppStub final : IAMCertifiedOutputProtection_r_ {
         tt::IUnknown *o_; explicit CoppStub(tt::IUnknown *o) : o_(o) {}
         DS_DELEGATE_UNKNOWN(o_)
-        HRESULT WINAPI TT_NOSP KeyExchange(GUID *rnd, BYTE **cert, DWORD *len) override
+        HRESULT WINAPI KeyExchange(GUID *rnd, BYTE **cert, DWORD *len) override
         {
-            BYTE *null_c = nullptr;
-            DWORD zero_l = 0;
-            if (cert && tt_mem_writable(cert, sizeof(*cert))) tt_poke_copy(cert, &null_c, sizeof null_c);
-            if (len && tt_mem_writable(len, sizeof(*len))) tt_poke_copy(len, &zero_l, sizeof zero_l);
             if (!rnd || !cert || !len || !tt_mem_writable(rnd, sizeof(*rnd)) ||
                 !tt_mem_writable(cert, sizeof(*cert)) || !tt_mem_writable(len, sizeof(*len)))
                 return E_POINTER;
+            if (!tt::com_clear(cert) || !tt::com_poke_u32_ms((uint32_t *)len, 0u)) return E_POINTER;
             return (HRESULT)0x80040273u; /* VFW_E_DDRAW_CAPS_NOT_SUITABLE: no COPP hardware session */
         }
         HRESULT WINAPI SessionSequenceStart(void *sig) override
@@ -1806,15 +1800,12 @@ public:
         ULONG WINAPI Release() override { return r_->Release(); }
         HRESULT WINAPI GetVideoAcceleratorGUIDs(DWORD *cnt, GUID *) override
         {
-            if (!cnt || !tt_mem_writable(cnt, sizeof(*cnt))) return E_POINTER;
-            *cnt = 0;
+            if (!tt::com_poke_u32_ms((uint32_t *)cnt, 0u)) return E_POINTER;
             return r_->connected_() ? S_OK : VFW_E_NOT_CONNECTED;
         }
-        HRESULT WINAPI TT_NOSP GetUncompFormatsSupported(const GUID *g, DWORD *cnt, void *) override
+        HRESULT WINAPI GetUncompFormatsSupported(const GUID *g, DWORD *cnt, void *) override
         {
-            DWORD zero = 0;
-            if (cnt && tt_mem_writable(cnt, sizeof(*cnt))) tt_poke_copy(cnt, &zero, sizeof zero);
-            if (!g || !cnt || !tt_mem_readable(g, sizeof(GUID)) || !tt_mem_writable(cnt, sizeof(*cnt))) return E_POINTER;
+            if (!g || !cnt || !tt_mem_readable(g, sizeof(GUID)) || !tt::com_poke_u32_ms((uint32_t *)cnt, 0u)) return E_POINTER;
             return r_->connected_() ? E_INVALIDARG : VFW_E_NOT_CONNECTED;
         }
         HRESULT WINAPI GetInternalMemInfo(const GUID *g, const void *fmt, void *info) override
@@ -1824,20 +1815,16 @@ public:
                 return E_POINTER;
             return r_->connected_() ? E_INVALIDARG : VFW_E_NOT_CONNECTED;
         }
-        HRESULT WINAPI TT_NOSP GetCompBufferInfo(const GUID *g, const void *fmt, DWORD *cnt, void *) override
+        HRESULT WINAPI GetCompBufferInfo(const GUID *g, const void *fmt, DWORD *cnt, void *) override
         {
-            DWORD zero = 0;
-            if (cnt && tt_mem_writable(cnt, sizeof(*cnt))) tt_poke_copy(cnt, &zero, sizeof zero);
             if (!g || !fmt || !cnt || !tt_mem_readable(g, sizeof(GUID)) ||
-                !tt_mem_readable(fmt, sizeof(DWORD)) || !tt_mem_writable(cnt, sizeof(*cnt)))
+                !tt_mem_readable(fmt, sizeof(DWORD)) || !tt::com_poke_u32_ms((uint32_t *)cnt, 0u))
                 return E_POINTER;
             return r_->connected_() ? E_INVALIDARG : VFW_E_NOT_CONNECTED;
         }
-        HRESULT WINAPI TT_NOSP GetInternalCompBufferInfo(DWORD *cnt, void *) override
+        HRESULT WINAPI GetInternalCompBufferInfo(DWORD *cnt, void *) override
         {
-            if (!cnt || !tt_mem_writable(cnt, sizeof(*cnt))) return E_POINTER;
-            DWORD zero = 0;
-            if (!tt_poke_copy(cnt, &zero, sizeof zero)) return E_POINTER;
+            if (!tt::com_poke_u32_ms((uint32_t *)cnt, 0u)) return E_POINTER;
             return r_->connected_() ? S_OK : VFW_E_NOT_CONNECTED;
         }
         HRESULT WINAPI BeginFrame(const void *info) override
@@ -1850,13 +1837,10 @@ public:
             if (!info || !tt_mem_readable(info, sizeof(DWORD))) return E_POINTER;
             return r_->connected_() ? VFW_E_WRONG_STATE : VFW_E_NOT_CONNECTED;
         }
-        HRESULT WINAPI TT_NOSP GetBuffer(DWORD, DWORD, BOOL, void **buf, LONG *stride) override
+        HRESULT WINAPI GetBuffer(DWORD, DWORD, BOOL, void **buf, LONG *stride) override
         {
-            void *null_b = nullptr;
-            LONG zero_s = 0;
-            if (buf && tt_mem_writable(buf, sizeof(*buf))) tt_poke_copy(buf, &null_b, sizeof null_b);
-            if (stride && tt_mem_writable(stride, sizeof(*stride))) tt_poke_copy(stride, &zero_s, sizeof zero_s);
             if (!buf || !stride || !tt_mem_writable(buf, sizeof(*buf)) || !tt_mem_writable(stride, sizeof(*stride))) return E_POINTER;
+            if (!tt::com_clear(buf) || !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(stride), 0u)) return E_POINTER;
             return r_->connected_() ? VFW_E_WRONG_STATE : VFW_E_NOT_CONNECTED;
         }
         HRESULT WINAPI ReleaseBuffer(DWORD, DWORD) override { return r_->connected_() ? VFW_E_WRONG_STATE : VFW_E_NOT_CONNECTED; }
@@ -2018,7 +2002,7 @@ public:
     HRESULT query_extra(const GUID &iid, void **out) override
     {
         void *p = nullptr;
-        if (iid == IID_IAMFilterMiscFlags && kind_ == KIND_VR) { *out = nullptr; return E_NOINTERFACE; }
+        if (iid == IID_IAMFilterMiscFlags && kind_ == KIND_VR) { (void)tt::com_clear(out); return E_NOINTERFACE; }
         if (iid == IID_IVideoWindow && windowed()) p = static_cast<IVideoWindow_ *>(&vw_);
         else if ((iid == IID_IBasicVideo || iid == IID_IBasicVideo2) &&
                  (kind_ == KIND_VR || ((kind_ == KIND_VMR7 || kind_ == KIND_VMR9) && mode_ == VMRMode_Windowed)))
@@ -2029,16 +2013,10 @@ public:
         else if ((iid == IID_IVMRAspectRatioControl9_ && kind_ == KIND_VMR9) || (iid == IID_IVMRAspectRatioControl_ && kind_ == KIND_VMR7))
             p = static_cast<IVMRAspectRatioControl_ *>(&ar_);
         else if (iid == IID_IVMRSurfaceAllocatorNotify9 && kind_ == KIND_VMR9 && mode_ == VMRMode_Renderless) {
-            void *zero = nullptr;
-            if (outer() && !tt::com_outer_slot_ok(outer(), 1)) { (void)tt_probe_poke_copy(out, &zero, sizeof zero); return E_FAIL; }
+            if (outer() && !tt::com_outer_slot_ok(outer(), 1)) { (void)tt::com_clear(out); return E_FAIL; }
             auto *n = new (std::nothrow) AllocNotify(notify9_state_);
-            if (!n) { (void)tt_probe_poke_copy(out, &zero, sizeof zero); return E_OUTOFMEMORY; }
-            void *out_p = static_cast<IVMRSurfaceAllocatorNotify9_ *>(n);
-            if (!tt_probe_poke_copy(out, &out_p, sizeof out_p)) {
-                n->Release();
-                return E_POINTER;
-            }
-            return S_OK;
+            if (!n) { (void)tt::com_clear(out); return E_OUTOFMEMORY; }
+            return tt::com_publish_owned(out, static_cast<IVMRSurfaceAllocatorNotify9_ *>(n), n);
         }
         else if (iid == IID_IVMRSurfaceAllocatorNotify_ && kind_ == KIND_VMR7 && mode_ == VMRMode_Renderless) p = static_cast<IVMRSurfaceAllocatorNotify7_ *>(&an7_);
         else if (((iid == IID_IVMRMixerControl9_ && kind_ == KIND_VMR9) || (iid == IID_IVMRMixerControl_ && kind_ == KIND_VMR7)) && streams_ > 0) p = static_cast<IVMRMixerControl9_ *>(&mix_);
@@ -2059,28 +2037,17 @@ public:
             if (iid == kIID_IPersistStream) p = static_cast<PersistStreamTearOff *>(&ps_);
         }
         if (!p) return Renderer::query_extra(iid, out);
-        AddRef();
-        *out = p;
-        return S_OK;
+        return tt::com_publish(out, p, this);
     }
     HRESULT pin_query_extra(const GUID &iid, void **out) override
     {
-        if (iid == IID_IOverlay_ && (kind_ == KIND_VR || kind_ == KIND_VMR7 || kind_ == KIND_VMR9)) {
-            AddRef();
-            *out = static_cast<IOverlay_ *>(&ov_);
-            return S_OK;
-        }
-        if (iid == IID_IPinConnection_ && kind_ == KIND_VR) {
-            AddRef();
-            *out = static_cast<IPinConnection_r_ *>(&pin_conn_);
-            return S_OK;
-        }
-        if (iid == IID_IAMVideoAccelerator_ && (kind_ == KIND_VMR7 || kind_ == KIND_VMR9)) {
-            AddRef();
-            *out = static_cast<IAMVideoAccelerator_r_ *>(&va_);
-            return S_OK;
-        }
-        *out = nullptr;
+        if (iid == IID_IOverlay_ && (kind_ == KIND_VR || kind_ == KIND_VMR7 || kind_ == KIND_VMR9))
+            return tt::com_publish(out, static_cast<IOverlay_ *>(&ov_), this);
+        if (iid == IID_IPinConnection_ && kind_ == KIND_VR)
+            return tt::com_publish(out, static_cast<IPinConnection_r_ *>(&pin_conn_), this);
+        if (iid == IID_IAMVideoAccelerator_ && (kind_ == KIND_VMR7 || kind_ == KIND_VMR9))
+            return tt::com_publish(out, static_cast<IAMVideoAccelerator_r_ *>(&va_), this);
+        if (!tt::com_clear(out)) return E_POINTER;
         return E_NOINTERFACE;
     }
 
@@ -3601,9 +3568,18 @@ LRESULT WINAPI video_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 
 /* ---- IVideoWindow ---- */
 #define VW_CHECK(p) if (!(p) || !tt_mem_writable((p), sizeof(*(p)))) return E_POINTER; if (!r->hwnd_ || !r->connected_()) return VFW_E_NOT_CONNECTED
-static inline HRESULT dsr_poke_long(LONG *p, LONG v) { return tt_poke(p, v) ? S_OK : E_POINTER; }
-static inline HRESULT dsr_poke_dword(DWORD *p, DWORD v) { return tt_poke(p, v) ? S_OK : E_POINTER; }
-static inline HRESULT dsr_poke_oahwnd(OAHWND *p, OAHWND v) { return tt_poke(p, v) ? S_OK : E_POINTER; }
+static inline __attribute__((always_inline)) HRESULT dsr_poke_long(LONG *p, LONG v)
+{
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(p), (uint32_t)v) ? S_OK : E_POINTER;
+}
+static inline __attribute__((always_inline)) HRESULT dsr_poke_dword(DWORD *p, DWORD v)
+{
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(p), (uint32_t)v) ? S_OK : E_POINTER;
+}
+static inline __attribute__((always_inline)) HRESULT dsr_poke_oahwnd(OAHWND *p, OAHWND v)
+{
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(p), reinterpret_cast<void *>(v)) ? S_OK : E_POINTER;
+}
 static WINAPI [[gnu::noinline, gnu::cold]] HRESULT put_caption_empty(HWND hwnd)
 {
     tt::GuestScratch<WCHAR> empty;
@@ -3639,7 +3615,7 @@ HRESULT VideoWindowImpl::get_Caption(BSTR *v)
     size_t len = n > 0 ? ((size_t)n < cap - 1 ? (size_t)n : cap - 1) : 0;
     BSTR b = tt_alloc_bstr(reinterpret_cast<const WCHAR *>(gbuf.get()), len);
     if (!b) return E_OUTOFMEMORY;
-    if (!tt_poke_copy(v, &b, sizeof b)) { tt_SysFreeString(b); return E_POINTER; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(v), b)) { tt_SysFreeString(b); return E_POINTER; }
     return S_OK;
 }
 HRESULT VideoWindowImpl::put_WindowStyle(LONG v)
@@ -3821,13 +3797,18 @@ static HRESULT ds_disp_get_ids(const DsDispEntry *tbl, size_t ntbl, const GUID &
         return E_POINTER;
     HRESULT hr = S_OK;
     for (UINT i = 0; i < n; ++i) {
-        ids[i] = -1 /* DISPID_UNKNOWN */;
-        if (i == 0 && names[0]) {
-            for (size_t k = 0; k < ntbl; ++k) {
-                if (ds_ascii_ieq(names[0], tbl[k].name)) { ids[0] = tbl[k].id; break; }
+        DISPID id = -1 /* DISPID_UNKNOWN */;
+        if (i == 0) {
+            WCHAR *nm0 = nullptr;
+            if (!tt_peek_ptr(names, (void **)&nm0)) return E_POINTER;
+            if (nm0) {
+                for (size_t k = 0; k < ntbl; ++k) {
+                    if (ds_ascii_ieq(nm0, tbl[k].name)) { id = tbl[k].id; break; }
+                }
             }
         }
-        if (ids[i] == -1) hr = DISP_E_UNKNOWNNAME;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(ids + i), (uint32_t)id)) return E_POINTER;
+        if (id == -1) hr = DISP_E_UNKNOWNNAME;
     }
     return hr;
 }
@@ -3878,9 +3859,11 @@ static HRESULT ds_disp_ret_long(VARIANT *res, LONG v)
 {
     if (res) {
         if (!tt_mem_writable(res, sizeof(*res))) return E_POINTER;
-        tt_VariantInit(res);
-        res->vt = VT_I4;
-        res->lVal = v;
+        VARIANT out{};
+        tt_VariantInit(&out);
+        out.vt = VT_I4;
+        out.lVal = v;
+        if (!tt_poke_copy(res, &out, sizeof(out))) return E_POINTER;
     }
     return S_OK;
 }
@@ -3889,14 +3872,16 @@ static HRESULT ds_disp_ret_ptr(VARIANT *res, LONG_PTR v)
 {
     if (res) {
         if (!tt_mem_writable(res, sizeof(*res))) return E_POINTER;
-        tt_VariantInit(res);
+        VARIANT out{};
+        tt_VariantInit(&out);
 #if TT_64
-        res->vt = VT_I8;
-        res->llVal = (LONGLONG)v;
+        out.vt = VT_I8;
+        out.llVal = (LONGLONG)v;
 #else
-        res->vt = VT_I4;
-        res->lVal = (LONG)v;
+        out.vt = VT_I4;
+        out.lVal = (LONG)v;
 #endif
+        if (!tt_poke_copy(res, &out, sizeof(out))) return E_POINTER;
     }
     return S_OK;
 }
@@ -3905,9 +3890,11 @@ static HRESULT ds_disp_ret_double(VARIANT *res, double v)
 {
     if (res) {
         if (!tt_mem_writable(res, sizeof(*res))) return E_POINTER;
-        tt_VariantInit(res);
-        res->vt = VT_R8;
-        res->dblVal = v;
+        VARIANT out{};
+        tt_VariantInit(&out);
+        out.vt = VT_R8;
+        out.dblVal = v;
+        if (!tt_poke_copy(res, &out, sizeof(out))) return E_POINTER;
     }
     return S_OK;
 }
@@ -3916,9 +3903,11 @@ static HRESULT ds_disp_ret_bstr(VARIANT *res, BSTR v)
 {
     if (res) {
         if (!tt_mem_writable(res, sizeof(*res))) { if (v) tt_SysFreeString(v); return E_POINTER; }
-        tt_VariantInit(res);
-        res->vt = VT_BSTR;
-        res->bstrVal = v;
+        VARIANT out{};
+        tt_VariantInit(&out);
+        out.vt = VT_BSTR;
+        out.bstrVal = v;
+        if (!tt_poke_copy(res, &out, sizeof(out))) { if (v) tt_SysFreeString(v); return E_POINTER; }
     } else if (v) {
         tt_SysFreeString(v);
     }
@@ -4118,9 +4107,10 @@ TT_NOSP HRESULT VideoWindowImpl::GetWindowPosition(LONG *l, LONG *t, LONG *w, LO
         return E_POINTER;
     if (!r->hwnd_ || !r->connected_()) return VFW_E_NOT_CONNECTED;
     RECT rc = window_rect(r->hwnd_);
-    LONG vl = rc.left, vt = rc.top, vw = rc.right - rc.left, vh = rc.bottom - rc.top;
-    if (!tt_poke_copy(l, &vl, sizeof vl) || !tt_poke_copy(t, &vt, sizeof vt) ||
-        !tt_poke_copy(w, &vw, sizeof vw) || !tt_poke_copy(h, &vh, sizeof vh))
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(l), (uint32_t)rc.left) ||
+        !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(t), (uint32_t)rc.top) ||
+        !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(w), (uint32_t)(rc.right - rc.left)) ||
+        !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(h), (uint32_t)(rc.bottom - rc.top)))
         return E_POINTER;
     return S_OK;
 }
@@ -4138,7 +4128,9 @@ TT_NOSP HRESULT VideoWindowImpl::GetMinIdealImageSize(LONG *w, LONG *h)
     if (vmr_stopped(r)) return VFW_E_WRONG_STATE;
     LONG vw = r->kind_ == KIND_VMR9 ? 1 : r->w_;
     LONG vh = r->kind_ == KIND_VMR9 ? 1 : r->h_;
-    if (!tt_poke_copy(w, &vw, sizeof vw) || !tt_poke_copy(h, &vh, sizeof vh)) return E_POINTER;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(w), (uint32_t)vw) ||
+        !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(h), (uint32_t)vh))
+        return E_POINTER;
     return S_OK;
 }
 HRESULT VideoWindowImpl::GetMaxIdealImageSize(LONG *w, LONG *h)
@@ -4148,7 +4140,9 @@ HRESULT VideoWindowImpl::GetMaxIdealImageSize(LONG *w, LONG *h)
     if (vmr_stopped(r)) return VFW_E_WRONG_STATE;
     LONG vw = r->kind_ == KIND_VMR9 ? w32.GetSystemMetrics(0) + 1 : r->w_;
     LONG vh = r->kind_ == KIND_VMR9 ? w32.GetSystemMetrics(1) + 1 : r->h_;
-    if (!tt_poke_copy(w, &vw, sizeof vw) || !tt_poke_copy(h, &vh, sizeof vh)) return E_POINTER;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(w), (uint32_t)vw) ||
+        !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(h), (uint32_t)vh))
+        return E_POINTER;
     return S_OK;
 }
 HRESULT VideoWindowImpl::GetRestorePosition(LONG *l, LONG *t, LONG *w, LONG *h) { return GetWindowPosition(l, t, w, h); }
@@ -4218,12 +4212,19 @@ HRESULT BasicVideoImpl::SetSourcePosition(LONG l, LONG t, LONG w, LONG h)
     r->src_default_ = !l && !t && w == r->w_ && h == r->h_;   /* Win11: the whole frame is the default source */
     return S_OK;
 }
-HRESULT BasicVideoImpl::GetSourcePosition(LONG *l, LONG *t, LONG *w, LONG *h)
+TT_NOSP HRESULT BasicVideoImpl::GetSourcePosition(LONG *l, LONG *t, LONG *w, LONG *h)
 {
     if (!l || !t || !w || !h) return E_POINTER;
     if (!r->connected_()) return VFW_E_NOT_CONNECTED;
     const RECT rc = tt::locked_copy(r->frame_lock_, r->src_);
-    *l = rc.left; *t = rc.top; *w = rc.right - rc.left; *h = rc.bottom - rc.top;
+    if (!tt_mem_writable(l, sizeof(*l))) { tt_raise_av(true, l); return E_POINTER; }
+    if (!tt_mem_writable(t, sizeof(*t))) { tt_raise_av(true, t); return E_POINTER; }
+    if (!tt_mem_writable(w, sizeof(*w))) { tt_raise_av(true, w); return E_POINTER; }
+    if (!tt_mem_writable(h, sizeof(*h))) { tt_raise_av(true, h); return E_POINTER; }
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(l), (uint32_t)rc.left)) { tt_raise_av(true, l); return E_POINTER; }
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(t), (uint32_t)rc.top)) { tt_raise_av(true, t); return E_POINTER; }
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(w), (uint32_t)(rc.right - rc.left))) { tt_raise_av(true, w); return E_POINTER; }
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(h), (uint32_t)(rc.bottom - rc.top))) { tt_raise_av(true, h); return E_POINTER; }
     return S_OK;
 }
 HRESULT BasicVideoImpl::SetDefaultSourcePosition()
@@ -4244,14 +4245,21 @@ HRESULT BasicVideoImpl::SetDestinationPosition(LONG l, LONG t, LONG w, LONG h)
     r->dst_default_ = false;
     return S_OK;
 }
-HRESULT BasicVideoImpl::GetDestinationPosition(LONG *l, LONG *t, LONG *w, LONG *h)
+TT_NOSP HRESULT BasicVideoImpl::GetDestinationPosition(LONG *l, LONG *t, LONG *w, LONG *h)
 {
     if (!l || !t || !w || !h) return E_POINTER;
     if (!r->connected_()) return VFW_E_NOT_CONNECTED;
     HWND hw = r->windowed() ? r->hwnd_ : r->clip_;
     RECT rc;
     { tt::ScopedLock lk(r->frame_lock_); rc = hw ? r->dest(hw) : r->dst_; }
-    *l = rc.left; *t = rc.top; *w = rc.right - rc.left; *h = rc.bottom - rc.top;
+    if (!tt_mem_writable(l, sizeof(*l))) { tt_raise_av(true, l); return E_POINTER; }
+    if (!tt_mem_writable(t, sizeof(*t))) { tt_raise_av(true, t); return E_POINTER; }
+    if (!tt_mem_writable(w, sizeof(*w))) { tt_raise_av(true, w); return E_POINTER; }
+    if (!tt_mem_writable(h, sizeof(*h))) { tt_raise_av(true, h); return E_POINTER; }
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(l), (uint32_t)rc.left)) { tt_raise_av(true, l); return E_POINTER; }
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(t), (uint32_t)rc.top)) { tt_raise_av(true, t); return E_POINTER; }
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(w), (uint32_t)(rc.right - rc.left))) { tt_raise_av(true, w); return E_POINTER; }
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(h), (uint32_t)(rc.bottom - rc.top))) { tt_raise_av(true, h); return E_POINTER; }
     return S_OK;
 }
 HRESULT BasicVideoImpl::SetDefaultDestinationPosition()
@@ -4279,8 +4287,9 @@ TT_NOSP HRESULT BasicVideoImpl::GetVideoSize(LONG *w, LONG *h)
 {
     if (!w || !h || !tt_mem_writable(w, sizeof(*w)) || !tt_mem_writable(h, sizeof(*h))) return E_POINTER;
     if (!r->connected_()) return VFW_E_NOT_CONNECTED;
-    LONG vw = r->w_, vh = r->h_;
-    if (!tt_poke_copy(w, &vw, sizeof vw) || !tt_poke_copy(h, &vh, sizeof vh)) return E_POINTER;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(w), (uint32_t)r->w_) ||
+        !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(h), (uint32_t)r->h_))
+        return E_POINTER;
     return S_OK;
 }
 HRESULT BasicVideoImpl::GetCurrentImage(LONG *size, LONG *image)
@@ -4461,8 +4470,7 @@ TT_NOSP HRESULT BasicVideoImpl::GetVideoPaletteEntries(LONG, LONG, LONG *got, LO
 {
     if (!got || !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
     if (!r->connected_()) return VFW_E_NOT_CONNECTED;
-    LONG zero = 0;
-    if (!tt_poke_copy(got, &zero, sizeof zero)) return E_POINTER;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(got), 0u)) return E_POINTER;
     return (HRESULT)0x80040220; /* VFW_E_NO_PALETTE_AVAILABLE: frames are RGB */
 }
 HRESULT BasicVideoImpl::IsUsingDefaultSource() { if (!r->connected_()) return VFW_E_NOT_CONNECTED; return r->src_default_ ? S_OK : S_FALSE; }
@@ -4471,8 +4479,9 @@ TT_NOSP HRESULT BasicVideoImpl::GetPreferredAspectRatio(LONG *x, LONG *y)
 {
     if (!x || !y || !tt_mem_writable(x, sizeof(*x)) || !tt_mem_writable(y, sizeof(*y))) return E_POINTER;
     if (!r->connected_()) return VFW_E_NOT_CONNECTED;
-    LONG ax = r->arx_, ay = r->ary_;
-    if (!tt_poke_copy(x, &ax, sizeof ax) || !tt_poke_copy(y, &ay, sizeof ay)) return E_POINTER;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(x), (uint32_t)r->arx_) ||
+        !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(y), (uint32_t)r->ary_))
+        return E_POINTER;
     return S_OK;
 }
 
@@ -4535,7 +4544,13 @@ TT_NOSP HRESULT FilterConfig::GetNumberOfStreams(DWORD *n)
     return dsr_poke_dword(n, c);
 }
 HRESULT FilterConfig::SetRenderingPrefs(DWORD p) { tt::UnwindLock l(r->lock_); r->prefs_ = p; return S_OK; }
-HRESULT FilterConfig::GetRenderingPrefs(DWORD *p) { if (!p) return E_POINTER; *p = ds::locked_copy(r->lock_, r->prefs_); return S_OK; }
+TT_NOSP HRESULT FilterConfig::GetRenderingPrefs(DWORD *p)
+{
+    if (!p) return E_POINTER;
+    DWORD v = ds::locked_copy(r->lock_, r->prefs_);
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(p), v)) { tt_raise_av(true, p); return E_POINTER; }
+    return S_OK;
+}
 HRESULT FilterConfig::SetRenderingMode(DWORD m)
 {
     if (m != VMRMode_Windowed && m != VMRMode_Windowless && m != VMRMode_Renderless) return E_INVALIDARG;
@@ -4549,33 +4564,48 @@ HRESULT FilterConfig::SetRenderingMode(DWORD m)
     if (m != VMRMode_Windowed) r->destroy_window();
     return S_OK;
 }
-HRESULT FilterConfig::GetRenderingMode(DWORD *m) { if (!m) return E_POINTER; *m = ds::locked_copy(r->lock_, r->mode_); return S_OK; }
+TT_NOSP HRESULT FilterConfig::GetRenderingMode(DWORD *m)
+{
+    if (!m) return E_POINTER;
+    DWORD v = ds::locked_copy(r->lock_, r->mode_);
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(m), v)) { tt_raise_av(true, m); return E_POINTER; }
+    return S_OK;
+}
 
 /* ---- IVMRWindowlessControl(9) ---- */
-HRESULT WindowlessControl::GetNativeVideoSize(LONG *w, LONG *h, LONG *arw, LONG *arh)
+TT_NOSP HRESULT WindowlessControl::GetNativeVideoSize(LONG *w, LONG *h, LONG *arw, LONG *arh)
 {
     if (!w || !h) return E_POINTER;
     LONG cw, ch, cx, cy;
     { tt::ScopedLock l(r->frame_lock_); cw = r->w_; ch = r->h_; cx = r->arx_; cy = r->ary_; }
-    *w = cw;
-    *h = ch;
-    if (arw) *arw = cx;
-    if (arh) *arh = cy;
+    if (!tt_mem_writable(w, sizeof(*w))) { tt_raise_av(true, w); return E_POINTER; }
+    if (!tt_mem_writable(h, sizeof(*h))) { tt_raise_av(true, h); return E_POINTER; }
+    if (arw && !tt_mem_writable(arw, sizeof(*arw))) { tt_raise_av(true, arw); return E_POINTER; }
+    if (arh && !tt_mem_writable(arh, sizeof(*arh))) { tt_raise_av(true, arh); return E_POINTER; }
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(w), (uint32_t)cw)) { tt_raise_av(true, w); return E_POINTER; }
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(h), (uint32_t)ch)) { tt_raise_av(true, h); return E_POINTER; }
+    if (arw && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(arw), (uint32_t)cx)) { tt_raise_av(true, arw); return E_POINTER; }
+    if (arh && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(arh), (uint32_t)cy)) { tt_raise_av(true, arh); return E_POINTER; }
     return S_OK;
 }
-HRESULT WindowlessControl::GetMinIdealVideoSize(LONG *w, LONG *h)
+TT_NOSP HRESULT WindowlessControl::GetMinIdealVideoSize(LONG *w, LONG *h)
 {
     if (!w || !h) return E_POINTER;
     LONG cw, ch;
     { tt::ScopedLock l(r->frame_lock_); cw = r->w_; ch = r->h_; }
-    *w = cw ? 1 : 0; *h = ch ? 1 : 0;
+    if (!tt_mem_writable(w, sizeof(*w))) { tt_raise_av(true, w); return E_POINTER; }
+    if (!tt_mem_writable(h, sizeof(*h))) { tt_raise_av(true, h); return E_POINTER; }
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(w), cw ? 1u : 0u)) { tt_raise_av(true, w); return E_POINTER; }
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(h), ch ? 1u : 0u)) { tt_raise_av(true, h); return E_POINTER; }
     return S_OK;
 }
 HRESULT WindowlessControl::GetMaxIdealVideoSize(LONG *w, LONG *h)
 {
     if (!w || !h || !tt_mem_writable(w, sizeof(*w)) || !tt_mem_writable(h, sizeof(*h))) return E_POINTER;
     LONG vw = w32.GetSystemMetrics(0), vh = w32.GetSystemMetrics(1);
-    if (!tt_poke_copy(w, &vw, sizeof vw) || !tt_poke_copy(h, &vh, sizeof vh)) return E_POINTER;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(w), (uint32_t)vw) ||
+        !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(h), (uint32_t)vh))
+        return E_POINTER;
     return S_OK;
 }
 TT_NOSP HRESULT WindowlessControl::SetVideoPosition(const RECT *src, const RECT *dst)
@@ -4598,19 +4628,22 @@ TT_NOSP HRESULT WindowlessControl::SetVideoPosition(const RECT *src, const RECT 
     }
     return S_OK;
 }
-HRESULT WindowlessControl::GetVideoPosition(RECT *src, RECT *dst)
+TT_NOSP HRESULT WindowlessControl::GetVideoPosition(RECT *src, RECT *dst)
 {
     if (!src && !dst) return E_POINTER;
     RECT s, d;
     { tt::ScopedLock l(r->frame_lock_); s = r->src_; d = r->dst_; }
-    if (src) *src = s;
-    if (dst) *dst = d;
+    if (src && !tt_mem_writable(src, sizeof(*src))) { tt_raise_av(true, src); return E_POINTER; }
+    if (dst && !tt_mem_writable(dst, sizeof(*dst))) { tt_raise_av(true, dst); return E_POINTER; }
+    if (src && !tt_poke_copy(src, &s, sizeof s)) { tt_raise_av(true, src); return E_POINTER; }
+    if (dst && !tt_poke_copy(dst, &d, sizeof d)) { tt_raise_av(true, dst); return E_POINTER; }
     return S_OK;
 }
-HRESULT WindowlessControl::GetAspectRatioMode(DWORD *m)
+TT_NOSP HRESULT WindowlessControl::GetAspectRatioMode(DWORD *m)
 {
     if (!m) return E_POINTER;
-    *m = tt::locked_copy(r->frame_lock_, r->ar_mode_);
+    DWORD v = tt::locked_copy(r->frame_lock_, r->ar_mode_);
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(m), v)) { tt_raise_av(true, m); return E_POINTER; }
     return S_OK;
 }
 HRESULT WindowlessControl::SetAspectRatioMode(DWORD m)
@@ -4620,7 +4653,7 @@ HRESULT WindowlessControl::SetAspectRatioMode(DWORD m)
     r->ar_mode_ = m;
     return S_OK;
 }
-HRESULT AspectRatioControl::GetAspectRatioMode(DWORD *m) { return r->wl_.GetAspectRatioMode(m); }
+TT_NOSP HRESULT AspectRatioControl::GetAspectRatioMode(DWORD *m) { return r->wl_.GetAspectRatioMode(m); }
 HRESULT AspectRatioControl::SetAspectRatioMode(DWORD m) { return r->wl_.SetAspectRatioMode(m); }
 HRESULT WindowlessControl::SetVideoClippingWindow(HWND hwnd)
 {
@@ -4639,8 +4672,7 @@ HRESULT WindowlessControl::RepaintVideo(HWND hwnd, HDC hdc)
 }
 HRESULT WindowlessControl::GetCurrentImage(BYTE **dib)
 {
-    if (!dib || !tt_mem_writable(dib, sizeof(*dib))) return E_POINTER;
-    *dib = nullptr;
+    if (!tt::com_clear(dib)) return E_POINTER;
     BYTE *p = nullptr;
     bool ok = false;
     {
@@ -4651,7 +4683,7 @@ HRESULT WindowlessControl::GetCurrentImage(BYTE **dib)
         ok = r->make_dib(p);
     }
     if (!ok) { tt_CoTaskMemFree(p); return E_FAIL; }
-    if (!tt_poke_copy(dib, &p, sizeof p)) { tt_CoTaskMemFree(p); return E_POINTER; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(dib), p)) { tt_CoTaskMemFree(p); return E_POINTER; }
     return S_OK;
 }
 HRESULT WindowlessControl::SetBorderColor(DWORD c) { tt::ScopedLock l(r->frame_lock_); r->border_ = c; return S_OK; }
@@ -4662,15 +4694,11 @@ TT_NOSP HRESULT WindowlessControl::GetColorKey(DWORD *c) { if (!c || !tt_mem_wri
 /* ---- IVMRSurfaceAllocatorNotify9 ---- */
 HRESULT AllocNotify::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-    if (*piid == IID_IUnknown || *piid == IID_IVMRSurfaceAllocatorNotify9) {
-        AddRef();
-        *out = static_cast<IVMRSurfaceAllocatorNotify9_ *>(this);
-        return S_OK;
-    }
+    if (*piid == IID_IUnknown || *piid == IID_IVMRSurfaceAllocatorNotify9)
+        return tt::com_publish(out, static_cast<IVMRSurfaceAllocatorNotify9_ *>(this), this);
     Notify9Pin pin(state_);
     return pin.r ? pin.r->QueryInterface(*piid, out) : E_NOINTERFACE;
 }
@@ -4816,7 +4844,7 @@ HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, I
     if (!dev_b) return E_FAIL;
     refs.hold(dev_b, [](void *x) { static_cast<VideoRenderer::ApBox *>(x)->unpin(); });
     /* Win11: fewer buffers than MinBuffers allocates none and succeeds (checked after device presence) */
-    if (req_n < loc.MinBuffers) { DWORD z = 0; tt_poke_copy(n, &z, sizeof z); return S_OK; }
+    if (req_n < loc.MinBuffers) { return tt::com_poke_u32_ms((uint32_t *)n, 0u) ? S_OK : E_POINTER; }
     size_t s_bytes = 0;
     if (!tt::checked_mul((size_t)req_n, sizeof(*s), &s_bytes) || !tt_mem_writable(s, s_bytes)) return E_POINTER;
     if (!staged_box.v || !tt::try_vec_grow(*staged_box.v, (size_t)req_n)) return E_OUTOFMEMORY;
@@ -4825,7 +4853,7 @@ HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, I
     IDirect3DDevice9_ *dev = static_cast<IDirect3DDevice9_ *>(dev_b->p);
     if (!loc.Format) {
         loc.Format = D3DFMT_X8R8G8B8;   /* Win11 reports the format it picked */
-        tt_poke_copy(&info->Format, &loc.Format, sizeof(loc.Format));
+        (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&info->Format), loc.Format);
     }
     UINT fmt = loc.Format;
     auto rel_com = [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); };
@@ -4864,8 +4892,7 @@ HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, I
         }
         if (hr < 0 || !sf) {
             tt_poke_zero(s, s_bytes);
-            DWORD z = 0;
-            tt_poke_copy(n, &z, sizeof z);   /* Win11: no surfaces on failure */
+            (void)tt::com_poke_u32_ms((uint32_t *)n, 0u);   /* Win11: no surfaces on failure */
             return hr < 0 ? hr : E_FAIL;
         }
         staged[i] = sf;
@@ -4934,24 +4961,23 @@ HRESULT AllocNotify7::SetBorderColor(DWORD c) { tt::ScopedLock l(r->frame_lock_)
 /* ---- the EVR's display control ---- */
 HRESULT EvrService::GetService(const GUID &service, const GUID &iid, void **out)
 {
-    if (!out || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     GUID svc_g{}, iid_g{};
     if (!tt_probe_guid_ref(service, &svc_g) || !tt_probe_guid_ref(iid, &iid_g)) return E_INVALIDARG;
     if (!(svc_g == MR_VIDEO_RENDER_SERVICE)) return (HRESULT)0xC00D36BA;   /* MF_E_UNSUPPORTED_SERVICE */
-    if (iid_g == IID_IMFVideoDisplayControl) {
-        r->AddRef();
-        if (!tt_poke(out, static_cast<void *>(static_cast<IMFVideoDisplayControl_ *>(&r->evd_)))) { r->Release(); return E_POINTER; }
-        return S_OK;
-    }
+    if (iid_g == IID_IMFVideoDisplayControl)
+        return tt::com_publish(out, static_cast<IMFVideoDisplayControl_ *>(&r->evd_), r);
     return E_NOINTERFACE;
 }
-HRESULT EvrDisplay::GetNativeVideoSize(SIZE *video, SIZE *ar)
+TT_NOSP HRESULT EvrDisplay::GetNativeVideoSize(SIZE *video, SIZE *ar)
 {
     if (!video && !ar) return E_POINTER;
     SIZE v, a;
     { tt::ScopedLock l(r->frame_lock_); v = { r->w_, r->h_ }; a = { r->arx_, r->ary_ }; }
-    if (video) *video = v;
-    if (ar) *ar = a;
+    if (video && !tt_mem_writable(video, sizeof(*video))) { tt_raise_av(true, video); return E_POINTER; }
+    if (ar && !tt_mem_writable(ar, sizeof(*ar))) { tt_raise_av(true, ar); return E_POINTER; }
+    if (video && !tt_poke_copy(video, &v, sizeof v)) { tt_raise_av(true, video); return E_POINTER; }
+    if (ar && !tt_poke_copy(ar, &a, sizeof a)) { tt_raise_av(true, ar); return E_POINTER; }
     return S_OK;
 }
 HRESULT EvrDisplay::GetIdealVideoSize(SIZE *mn, SIZE *mx)
@@ -4996,7 +5022,7 @@ TT_NOSP HRESULT EvrDisplay::SetVideoPosition(const MFVideoNormalizedRect_ *src, 
     }
     return S_OK;
 }
-HRESULT EvrDisplay::GetVideoPosition(MFVideoNormalizedRect_ *src, RECT *dst)
+TT_NOSP HRESULT EvrDisplay::GetVideoPosition(MFVideoNormalizedRect_ *src, RECT *dst)
 {
     if (!src || !dst) return E_POINTER;
     MFVideoNormalizedRect_ s = { 0, 0, 1, 1 };
@@ -5009,8 +5035,10 @@ HRESULT EvrDisplay::GetVideoPosition(MFVideoNormalizedRect_ *src, RECT *dst)
             s = { (float)r->src_.left / r->w_, (float)r->src_.top / r->h_, (float)r->src_.right / r->w_, (float)r->src_.bottom / r->h_ };
         d = r->dst_;
     }
-    *src = s;
-    *dst = d;
+    if (!tt_mem_writable(src, sizeof(*src))) { tt_raise_av(true, src); return E_POINTER; }
+    if (!tt_mem_writable(dst, sizeof(*dst))) { tt_raise_av(true, dst); return E_POINTER; }
+    if (!tt_poke_copy(src, &s, sizeof s)) { tt_raise_av(true, src); return E_POINTER; }
+    if (!tt_poke_copy(dst, &d, sizeof d)) { tt_raise_av(true, dst); return E_POINTER; }
     return S_OK;
 }
 HRESULT EvrDisplay::SetAspectRatioMode(DWORD m)
@@ -5023,8 +5051,7 @@ HRESULT EvrDisplay::SetAspectRatioMode(DWORD m)
 TT_NOSP HRESULT EvrDisplay::GetAspectRatioMode(DWORD *m)
 {
     if (!m || !tt_mem_writable(m, sizeof(*m))) return E_POINTER;
-    DWORD v = tt::locked_copy(r->frame_lock_, r->ar_mode_);
-    return tt_poke_copy(m, &v, sizeof v) ? S_OK : E_POINTER;
+    return dsr_poke_dword(m, tt::locked_copy(r->frame_lock_, r->ar_mode_));
 }
 HRESULT EvrDisplay::SetVideoWindow(HWND hwnd)
 {
@@ -5037,7 +5064,7 @@ TT_NOSP HRESULT EvrDisplay::GetVideoWindow(HWND *hwnd)
 {
     if (!hwnd || !tt_mem_writable(hwnd, sizeof(*hwnd))) return E_POINTER;
     HWND h = ds::locked_copy(r->lock_, r->clip_);
-    return tt_poke_copy(hwnd, &h, sizeof h) ? S_OK : E_POINTER;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(hwnd), h) ? S_OK : E_POINTER;
 }
 HRESULT EvrDisplay::RepaintVideo()
 {
@@ -5051,7 +5078,7 @@ HRESULT EvrDisplay::GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **dib, DWORD *s
         !tt_mem_writable(dib, sizeof(*dib)) || !tt_mem_writable(size, sizeof(*size)) ||
         (time && !tt_mem_writable(time, sizeof(*time))))
         return E_POINTER;
-    if (!tt_poke_zero(dib, sizeof(*dib)) || !tt_poke_zero(size, sizeof(*size))) return E_POINTER;
+    if (!zero_out(dib) || !tt::com_poke_u32_ms((uint32_t *)size, 0u)) return E_POINTER;
     DWORD bi_size = 0;
     if (!tt_peek_copy(&bi_size, &bih->biSize, sizeof bi_size)) return E_POINTER;
     if (bi_size != sizeof *bih) return E_INVALIDARG;
@@ -5074,9 +5101,8 @@ HRESULT EvrDisplay::GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **dib, DWORD *s
     memcpy(&head, p, sizeof head);
     memmove(p, p + sizeof head, bytes);
     if (!tt_poke_copy(bih, &head, sizeof head) || (time && !tt_poke_copy(time, &start, sizeof start)) ||
-        !tt_poke_copy(size, &bytes, sizeof bytes) || !tt_poke_copy(dib, &p, sizeof p)) {
-        DWORD z = 0;
-        tt_poke_copy(size, &z, sizeof z);
+        !tt::com_poke_u32_ms((uint32_t *)size, bytes) || !tt::com_poke_ptr_ms(reinterpret_cast<void **>(dib), p)) {
+        (void)tt::com_poke_u32_ms((uint32_t *)size, 0u);
         tt_CoTaskMemFree(p);
         return E_POINTER;
     }
@@ -5086,8 +5112,7 @@ HRESULT EvrDisplay::SetBorderColor(DWORD c) { tt::ScopedLock l(r->frame_lock_); 
 TT_NOSP HRESULT EvrDisplay::GetBorderColor(DWORD *c)
 {
     if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
-    DWORD v = tt::locked_copy(r->frame_lock_, r->border_);
-    return tt_poke_copy(c, &v, sizeof v) ? S_OK : E_POINTER;
+    return dsr_poke_dword(c, tt::locked_copy(r->frame_lock_, r->border_));
 }
 HRESULT EvrConfig::SetNumberOfStreams(DWORD n)
 {
@@ -5101,8 +5126,7 @@ TT_NOSP HRESULT EvrConfig::GetNumberOfStreams(DWORD *n)
 {
     if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
     const DWORD c = ds::locked_copy(r->lock_, r->streams_);
-    DWORD v = c ? c : 1;
-    return tt_poke_copy(n, &v, sizeof v) ? S_OK : E_POINTER;
+    return dsr_poke_dword(n, c ? c : 1u);
 }
 
 HRESULT EvrDisplay::SetRenderingPrefs(DWORD f)
@@ -5114,8 +5138,7 @@ HRESULT EvrDisplay::SetRenderingPrefs(DWORD f)
 HRESULT EvrDisplay::GetRenderingPrefs(DWORD *f)
 {
     if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER;
-    DWORD v = tt::locked_copy(r->frame_lock_, r->evr_prefs_);
-    return tt_poke(f, v) ? S_OK : E_POINTER;
+    return dsr_poke_dword(f, tt::locked_copy(r->frame_lock_, r->evr_prefs_));
 }
 HRESULT EvrDisplay::SetFullscreen(BOOL f)
 {
@@ -5126,8 +5149,7 @@ HRESULT EvrDisplay::SetFullscreen(BOOL f)
 HRESULT EvrDisplay::GetFullscreen(BOOL *f)
 {
     if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER;
-    BOOL v = tt::locked_copy(r->frame_lock_, r->evr_fullscreen_);
-    return tt_poke(f, v) ? S_OK : E_POINTER;
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(f), (uint32_t)tt::locked_copy(r->frame_lock_, r->evr_fullscreen_)) ? S_OK : E_POINTER;
 }
 HRESULT EvrVideoRenderer::QueryInterface(const GUID &iid, void **out) { return r->QueryInterface(iid, out); }
 ULONG EvrVideoRenderer::AddRef() { return r->AddRef(); }
@@ -5146,7 +5168,7 @@ HRESULT OverlayImpl::GetWindowHandle(HWND *pHwnd)
     if (!pHwnd || !tt_mem_writable(pHwnd, sizeof(*pHwnd))) return E_POINTER;
     if (!r->windowed()) return (HRESULT)0x80040227 /* VFW_E_WRONG_STATE */;
     if (!r->hwnd_) r->create_window();
-    *pHwnd = r->hwnd_;
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(pHwnd), r->hwnd_)) return E_POINTER;
     return r->hwnd_ ? S_OK : E_FAIL;
 }
 bool OverlayImpl::window_only() const { return r->kind_ == KIND_VMR7; }
@@ -5154,7 +5176,7 @@ HRESULT OverlayImpl::GetPalette(DWORD *n, void **pal)
 {
     if (window_only()) return E_NOTIMPL;
     if (!n || !tt_mem_writable(n, sizeof(*n)) || !pal || !tt_mem_writable(pal, sizeof(*pal))) return E_POINTER;
-    *n = 0; *pal = nullptr;
+    if (!tt::com_poke_u32_ms((uint32_t *)n, 0u) || !zero_out(pal)) return E_POINTER;
     std::vector<DWORD> copy;
     bool oom = false;
     {
@@ -5170,7 +5192,8 @@ HRESULT OverlayImpl::GetPalette(DWORD *n, void **pal)
     if (!buf) return E_OUTOFMEMORY;
     memcpy(buf, copy.data(), copy.size() * sizeof(DWORD));
     DWORD cnt = (DWORD)copy.size();
-    if (!tt_poke_copy(n, &cnt, sizeof cnt) || !tt_poke_copy(pal, &buf, sizeof buf)) {
+    if (!tt::com_poke_u32_ms((uint32_t *)n, cnt) || !tt::com_poke_ptr_ms(pal, buf)) {
+        (void)tt::com_poke_u32_ms((uint32_t *)n, 0u);
         tt_CoTaskMemFree(buf);
         return E_POINTER;
     }
@@ -5232,7 +5255,7 @@ HRESULT OverlayImpl::GetClipList(RECT *src, RECT *dst, void **rgn)
         !dst || !tt_mem_writable(dst, sizeof(RECT)) ||
         !rgn || !tt_mem_writable(rgn, sizeof(*rgn)))
         return E_POINTER;
-    *rgn = nullptr;
+    if (!tt::com_clear(rgn)) return E_POINTER;
     RECT s{}, d{};
     {
         tt::SysvScopedLock l(r->frame_lock_);
@@ -5247,7 +5270,7 @@ HRESULT OverlayImpl::GetClipList(RECT *src, RECT *dst, void **rgn)
     rd->nRgnSize = sizeof(RECT);
     rd->rcBound = d;
     rd->rc = d;
-    if (!tt_poke_copy(src, &s, sizeof s) || !tt_poke_copy(dst, &d, sizeof d) || !tt_poke_copy(rgn, &rd, sizeof rd)) {
+    if (!tt_poke_copy(src, &s, sizeof s) || !tt_poke_copy(dst, &d, sizeof d) || !tt::com_poke_ptr_ms(rgn, rd)) {
         tt_CoTaskMemFree(rd);
         return E_POINTER;
     }
@@ -5259,8 +5282,7 @@ HRESULT OverlayImpl::GetVideoPosition(RECT *src, RECT *dst)
     if (!src || !tt_mem_writable(src, sizeof(RECT)) || !dst || !tt_mem_writable(dst, sizeof(RECT))) return E_POINTER;
     RECT s, d;
     { tt::SysvScopedLock l(r->frame_lock_); s = r->src_; d = r->hwnd_ ? r->dest(r->hwnd_) : r->dst_; }
-    *src = s;
-    *dst = d;
+    if (!tt_poke_copy(src, &s, sizeof s) || !tt_poke_copy(dst, &d, sizeof d)) return E_POINTER;
     return S_OK;
 }
 HRESULT OverlayImpl::Advise(tt::IUnknown *notify, DWORD interests)
@@ -5317,7 +5339,7 @@ HRESULT MixerControl9::GetAlpha(DWORD id, float *alpha)
         if (id >= r->streams_) return E_INVALIDARG;
         v = r->mix_alpha_[id];
     }
-    return tt_poke_copy(alpha, &v, sizeof(v)) ? S_OK : E_POINTER;
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(alpha), __builtin_bit_cast(uint32_t, v)) ? S_OK : E_POINTER;
 }
 HRESULT MixerControl9::SetZOrder(DWORD id, DWORD z)
 {
@@ -5335,7 +5357,7 @@ HRESULT MixerControl9::GetZOrder(DWORD id, DWORD *z)
         if (id >= r->streams_) return E_INVALIDARG;
         v = r->mix_z_[id];
     }
-    return tt_poke(z, v) ? S_OK : E_POINTER;
+    return dsr_poke_dword(z, v);
 }
 HRESULT MixerControl9::SetOutputRect(DWORD id, const VMR9NormalizedRect_ *rc)
 {
@@ -5362,15 +5384,13 @@ HRESULT MixerControl9::SetBackgroundClr(DWORD clr) { tt::UnwindLock l(r->lock_);
 HRESULT MixerControl9::GetBackgroundClr(DWORD *clr)
 {
     if (!clr || !tt_mem_writable(clr, sizeof(*clr))) return E_POINTER;
-    *clr = ds::locked_copy(r->lock_, r->mix_bg_);
-    return S_OK;
+    return dsr_poke_dword(clr, ds::locked_copy(r->lock_, r->mix_bg_));
 }
 HRESULT MixerControl9::SetMixingPrefs(DWORD prefs) { tt::UnwindLock l(r->lock_); r->mix_prefs_ = prefs; return S_OK; }
 HRESULT MixerControl9::GetMixingPrefs(DWORD *prefs)
 {
     if (!prefs || !tt_mem_writable(prefs, sizeof(*prefs))) return E_POINTER;
-    *prefs = ds::locked_copy(r->lock_, r->mix_prefs_);
-    return S_OK;
+    return dsr_poke_dword(prefs, ds::locked_copy(r->lock_, r->mix_prefs_));
 }
 HRESULT MixerControl9::SetProcAmpControl(DWORD id, void *ctrl)
 {
@@ -5425,8 +5445,7 @@ HRESULT VideoRenderer::DDrawVideoStub::GetSwitches(DWORD *sw)
     if (!sw || !tt_mem_writable(sw, sizeof(*sw))) return E_POINTER;
     DWORD v;
     { tt::UnwindLock l(r_->lock_); v = r_->ddv_switches_; }
-    *sw = v;
-    return S_OK;
+    return dsr_poke_dword(sw, v);
 }
 HRESULT VideoRenderer::DDrawVideoStub::SetSwitches(DWORD sw)
 {
@@ -5460,12 +5479,13 @@ HRESULT VideoRenderer::DDrawVideoStub::GetFourCCCodes(DWORD *cnt, DWORD *codes)
 {
     if (!cnt || !tt_mem_writable(cnt, sizeof(*cnt))) return E_POINTER;
     static const DWORD kFourCC[] = { 0x32595559u /* YUY2 */, 0x32315659u /* YV12 */ };
-    if (!codes) { *cnt = 2; return S_OK; }
-    DWORD n = *cnt < 2 ? *cnt : 2;
+    if (!codes) return dsr_poke_dword(cnt, 2u);
+    DWORD req = 0;
+    if (!tt_peek_u32(cnt, &req)) return E_POINTER;
+    DWORD n = req < 2u ? req : 2u;
     if (n > 0 && !tt_mem_writable(codes, (size_t)n * sizeof(DWORD))) return E_POINTER;
-    for (DWORD i = 0; i < n; ++i) codes[i] = kFourCC[i];
-    *cnt = n;
-    return S_OK;
+    if (n > 0 && !tt_poke_copy(codes, kFourCC, (size_t)n * sizeof(DWORD))) return E_POINTER;
+    return dsr_poke_dword(cnt, n);
 }
 HRESULT VideoRenderer::DDrawVideoStub::SetDirectDraw(void *dd)
 {
@@ -5487,8 +5507,7 @@ HRESULT VideoRenderer::DDrawVideoStub::SetDirectDraw(void *dd)
 }
 HRESULT VideoRenderer::DDrawVideoStub::GetDirectDraw(void **dd)
 {
-    if (!dd || !tt_mem_writable(dd, sizeof(*dd))) return E_POINTER;
-    *dd = nullptr;
+    if (!tt::com_clear(dd)) return E_POINTER;
     VideoRenderer::ApBox *b = nullptr;
     { tt::UnwindLock l(r_->lock_); b = r_->ddv_ddraw_; if (b) b->pin(); }
     if (!b) return S_FALSE;
@@ -5499,14 +5518,12 @@ HRESULT VideoRenderer::DDrawVideoStub::GetDirectDraw(void **dd)
     b_undo.end();
     b->unpin();
     if (!ok) return E_FAIL;
-    if (!tt_poke(dd, (void *)raw)) { tt::com_release_safe(raw); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_guest_owned(dd, raw);
 }
 HRESULT VideoRenderer::DDrawVideoStub::GetSurfaceType(DWORD *st)
 {
     if (!st || !tt_mem_writable(st, sizeof(*st))) return E_POINTER;
-    *st = r_->connected_() ? 0x10u /* AMDDS_RGBOFF */ : 0u;
-    return S_OK;
+    return dsr_poke_dword(st, r_->connected_() ? 0x10u /* AMDDS_RGBOFF */ : 0u);
 }
 HRESULT VideoRenderer::DDrawVideoStub::SetDefault()
 {
@@ -5527,8 +5544,7 @@ HRESULT VideoRenderer::DDrawVideoStub::UseScanLine(LONG v)
 HRESULT VideoRenderer::DDrawVideoStub::CanUseScanLine(LONG *v)
 {
     if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-    *v = ds::locked_copy(r_->lock_, r_->ddv_scanline_);
-    return S_OK;
+    return dsr_poke_long(v, ds::locked_copy(r_->lock_, r_->ddv_scanline_));
 }
 HRESULT VideoRenderer::DDrawVideoStub::UseOverlayStretch(LONG v)
 {
@@ -5540,8 +5556,7 @@ HRESULT VideoRenderer::DDrawVideoStub::UseOverlayStretch(LONG v)
 HRESULT VideoRenderer::DDrawVideoStub::CanUseOverlayStretch(LONG *v)
 {
     if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-    *v = ds::locked_copy(r_->lock_, r_->ddv_stretch_);
-    return S_OK;
+    return dsr_poke_long(v, ds::locked_copy(r_->lock_, r_->ddv_stretch_));
 }
 HRESULT VideoRenderer::DDrawVideoStub::UseWhenFullScreen(LONG v)
 {
@@ -5553,21 +5568,18 @@ HRESULT VideoRenderer::DDrawVideoStub::UseWhenFullScreen(LONG v)
 HRESULT VideoRenderer::DDrawVideoStub::WillUseFullScreen(LONG *v)
 {
     if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-    *v = ds::locked_copy(r_->lock_, r_->ddv_fs_);
-    return S_OK;
+    return dsr_poke_long(v, ds::locked_copy(r_->lock_, r_->ddv_fs_));
 }
 
 HRESULT VideoRenderer::QualPropStub::get_FramesDroppedInRenderer(int *v)
 {
     if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-    *v = tt::locked_copy(r_->frame_lock_, r_->frames_dropped_);
-    return S_OK;
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), (uint32_t)tt::locked_copy(r_->frame_lock_, r_->frames_dropped_)) ? S_OK : E_POINTER;
 }
 HRESULT VideoRenderer::QualPropStub::get_FramesDrawn(int *v)
 {
     if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-    *v = tt::locked_copy(r_->frame_lock_, r_->frames_drawn_);
-    return S_OK;
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), (uint32_t)tt::locked_copy(r_->frame_lock_, r_->frames_drawn_)) ? S_OK : E_POINTER;
 }
 HRESULT VideoRenderer::QualPropStub::get_AvgFrameRate(int *v)
 {
@@ -5575,12 +5587,12 @@ HRESULT VideoRenderer::QualPropStub::get_AvgFrameRate(int *v)
     REFERENCE_TIME dt;
     int drawn;
     { tt::ScopedLock l(r_->frame_lock_); dt = r_->last_frame_ts_ - r_->first_frame_ts_; drawn = r_->frames_drawn_; }
-    *v = drawn > 1 && dt > 0 ? (int)(((int64_t)(drawn - 1) * 1000000000LL) / dt) : 0;   /* 100x fps */
-    return S_OK;
+    int fps = drawn > 1 && dt > 0 ? (int)(((int64_t)(drawn - 1) * 1000000000LL) / dt) : 0;   /* 100x fps */
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), (uint32_t)fps) ? S_OK : E_POINTER;
 }
-HRESULT VideoRenderer::QualPropStub::get_Jitter(int *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = 0; return S_OK; }
-HRESULT VideoRenderer::QualPropStub::get_AvgSyncOffset(int *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = 0; return S_OK; }
-HRESULT VideoRenderer::QualPropStub::get_DevSyncOffset(int *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = 0; return S_OK; }
+HRESULT VideoRenderer::QualPropStub::get_Jitter(int *v) { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), 0u) ? S_OK : E_POINTER; }
+HRESULT VideoRenderer::QualPropStub::get_AvgSyncOffset(int *v) { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), 0u) ? S_OK : E_POINTER; }
+HRESULT VideoRenderer::QualPropStub::get_DevSyncOffset(int *v) { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), 0u) ? S_OK : E_POINTER; }
 
 HRESULT VideoRenderer::PinConnStub::DynamicQueryAccept(const AM_MEDIA_TYPE *mt)
 {
@@ -5602,8 +5614,7 @@ HRESULT VideoRenderer::VmrDeintStub::GetNumberOfDeinterlaceModes(void *desc, DWO
 {
     if (!desc || !tt_mem_readable(desc, sizeof(DWORD)) || !num || !tt_mem_writable(num, sizeof(*num))) return E_POINTER;
     (void)modes;
-    *num = 0;
-    return S_OK;
+    return dsr_poke_dword(num, 0u);
 }
 TT_NOSP HRESULT VideoRenderer::VmrDeintStub::GetDeinterlaceModeCaps(GUID *mode, void *desc, void *caps)
 {
@@ -5616,18 +5627,18 @@ TT_NOSP HRESULT VideoRenderer::VmrDeintStub::GetDeinterlaceModeCaps(GUID *mode, 
     VMRDeinterlaceCaps_r_ out{ sizeof(VMRDeinterlaceCaps_r_), 0, 0, 0, 1u /* BOBLineReplicate */ };
     return tt_poke_copy(caps, &out, sizeof(out)) ? S_OK : E_POINTER;
 }
-HRESULT VideoRenderer::VmrDeintStub::GetDeinterlaceMode(DWORD stream, GUID *mode)
+TT_NOSP HRESULT VideoRenderer::VmrDeintStub::GetDeinterlaceMode(DWORD stream, GUID *mode)
 {
     if (!mode || !tt_mem_writable(mode, sizeof(GUID))) return E_POINTER;
     if (stream >= 16) return E_INVALIDARG;
-    *mode = ds::locked_copy(r_->lock_, r_->deint_mode_[stream]);
-    return S_OK;
+    GUID g = ds::locked_copy(r_->lock_, r_->deint_mode_[stream]);
+    return tt_poke_copy(mode, &g, sizeof(g)) ? S_OK : E_POINTER;
 }
-HRESULT VideoRenderer::VmrDeintStub::SetDeinterlaceMode(DWORD stream, GUID *mode)
+TT_NOSP HRESULT VideoRenderer::VmrDeintStub::SetDeinterlaceMode(DWORD stream, GUID *mode)
 {
-    if (mode && !tt_mem_readable(mode, sizeof(GUID))) return E_POINTER;
+    GUID g = GUID_NULL_;
+    if (mode && !tt_peek_copy(&g, mode, sizeof(g))) return E_POINTER;
     if (stream != 0xFFFFFFFFu && stream >= 16) return E_INVALIDARG;
-    GUID g = mode ? *mode : GUID_NULL_;
     tt::UnwindLock l(r_->lock_);
     if (stream == 0xFFFFFFFFu) {
         for (int i = 0; i < 16; ++i) r_->deint_mode_[i] = g;
@@ -5639,8 +5650,7 @@ HRESULT VideoRenderer::VmrDeintStub::SetDeinterlaceMode(DWORD stream, GUID *mode
 HRESULT VideoRenderer::VmrDeintStub::GetDeinterlacePrefs(DWORD *prefs)
 {
     if (!prefs || !tt_mem_writable(prefs, sizeof(*prefs))) return E_POINTER;
-    *prefs = ds::locked_copy(r_->lock_, r_->deint_prefs_);
-    return S_OK;
+    return dsr_poke_dword(prefs, ds::locked_copy(r_->lock_, r_->deint_prefs_));
 }
 HRESULT VideoRenderer::VmrDeintStub::SetDeinterlacePrefs(DWORD prefs)
 {
@@ -5732,14 +5742,15 @@ HRESULT VideoRenderer::VmrMon7Stub::GetDefaultMonitor(void *g)
 HRESULT VideoRenderer::VmrMon7Stub::GetAvailableMonitors(void *info, DWORD max_n, DWORD *out_n)
 {
     if (!out_n || !tt_mem_writable(out_n, sizeof(*out_n))) return E_POINTER;
-    if (!info) return tt_poke(out_n, (DWORD)1) ? S_OK : E_POINTER;
-    if (max_n == 0) { (void)tt_poke(out_n, (DWORD)0); return E_INVALIDARG; }
+    if (!info) return dsr_poke_dword(out_n, 1u);
+    if (max_n == 0) { (void)tt::com_poke_u32_ms((uint32_t *)out_n, 0u); return E_INVALIDARG; }
+    if (!tt_mem_writable(info, sizeof(VMRMONITORINFO_r_))) return E_POINTER;
     VMRMONITORINFO_r_ mi{};
     mi.rcMonitor = { 0, 0, 1920, 1080 };
     mi.dwFlags = 1 /* MONITORINFOF_PRIMARY */;
     wcopy(mi.szDevice, 32, DSW("\\\\.\\DISPLAY1"));
     wcopy(mi.szDescription, 256, DSW("Primary Display Driver"));
-    if (!tt_poke_copy(info, &mi, sizeof(mi)) || !tt_poke(out_n, (DWORD)1)) return E_POINTER;
+    if (!tt_poke_copy(info, &mi, sizeof(mi)) || !tt::com_poke_u32_ms((uint32_t *)out_n, 1u)) return E_POINTER;
     return S_OK;
 }
 
@@ -5753,8 +5764,7 @@ HRESULT VideoRenderer::VmrMon9Stub::SetMonitor(UINT dev)
 HRESULT VideoRenderer::VmrMon9Stub::GetMonitor(UINT *dev)
 {
     if (!dev || !tt_mem_writable(dev, sizeof(*dev))) return E_POINTER;
-    *dev = ds::locked_copy(r_->lock_, r_->mon9_dev_);
-    return S_OK;
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(dev), ds::locked_copy(r_->lock_, r_->mon9_dev_)) ? S_OK : E_POINTER;
 }
 HRESULT VideoRenderer::VmrMon9Stub::SetDefaultMonitor(UINT dev)
 {
@@ -5766,21 +5776,21 @@ HRESULT VideoRenderer::VmrMon9Stub::SetDefaultMonitor(UINT dev)
 HRESULT VideoRenderer::VmrMon9Stub::GetDefaultMonitor(UINT *dev)
 {
     if (!dev || !tt_mem_writable(dev, sizeof(*dev))) return E_POINTER;
-    *dev = ds::locked_copy(r_->lock_, r_->mon9_def_);
-    return S_OK;
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(dev), ds::locked_copy(r_->lock_, r_->mon9_def_)) ? S_OK : E_POINTER;
 }
 HRESULT VideoRenderer::VmrMon9Stub::GetAvailableMonitors(void *info, DWORD max_n, DWORD *out_n)
 {
     if (!out_n || !tt_mem_writable(out_n, sizeof(*out_n))) return E_POINTER;
-    if (!info) return tt_poke(out_n, (DWORD)1) ? S_OK : E_POINTER;
-    if (max_n == 0) { (void)tt_poke(out_n, (DWORD)0); return E_INVALIDARG; }
+    if (!info) return dsr_poke_dword(out_n, 1u);
+    if (max_n == 0) { (void)tt::com_poke_u32_ms((uint32_t *)out_n, 0u); return E_INVALIDARG; }
+    if (!tt_mem_writable(info, sizeof(VMR9MonitorInfo_r_))) return E_POINTER;
     VMR9MonitorInfo_r_ mi{};
     mi.uDevID = 0;
     mi.rcMonitor = { 0, 0, 1920, 1080 };
     mi.dwFlags = 1 /* MONITORINFOF_PRIMARY */;
     wcopy(mi.szDevice, 32, DSW("\\\\.\\DISPLAY1"));
     wcopy(mi.szDescription, 512, DSW("Primary Display Driver"));
-    if (!tt_poke_copy(info, &mi, sizeof(mi)) || !tt_poke(out_n, (DWORD)1)) return E_POINTER;
+    if (!tt_poke_copy(info, &mi, sizeof(mi)) || !tt::com_poke_u32_ms((uint32_t *)out_n, 1u)) return E_POINTER;
     return S_OK;
 }
 
@@ -5794,8 +5804,8 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = 1; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override { if (!ti || !tt_mem_writable(ti, sizeof(*ti))) return E_POINTER; *ti = nullptr; if (i != 0) return (HRESULT)0x8002000Bu; return create_dispatch_typeinfo(IID_IBasicAudio, ti); }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), 1u) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override { if (__builtin_expect(!ti, 0)) return E_POINTER; if (!tt::com_clear(ti)) return E_POINTER; if (i != 0) return (HRESULT)0x8002000Bu; return create_dispatch_typeinfo(IID_IBasicAudio, ti); }
     HRESULT WINAPI GetIDsOfNames(const GUID &iid, WCHAR **names, UINT n, LCID lcid, DISPID *ids) override;
     HRESULT WINAPI Invoke(DISPID id, const GUID &iid, LCID lcid, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override;
     HRESULT WINAPI put_Volume(LONG v) override;
@@ -5883,12 +5893,16 @@ public:
             if (!sc) return E_OUTOFMEMORY;
             tt::UnwindUndo sc_undo(sc, tt_heap_free);
             if (r_->dsound_) {
+                GUID g;
+                { tt::SysvScopedLock l(r_->dev_lock_); g = r_->ds_guid_; }
                 sc->v.vt = VT_BSTR;
-                sc->v.bstrVal = tt_SysAllocString((const WCHAR *)tt_guid_format_w(tt::locked_copy(r_->dev_lock_, r_->ds_guid_)).c_str());
+                sc->v.bstrVal = tt_SysAllocString((const WCHAR *)tt_guid_format_w(g).c_str());
                 if (!sc->v.bstrVal) { sc_undo.end(); tt_heap_free(sc); return E_OUTOFMEMORY; }
             } else {
+                UINT wid;
+                { tt::SysvScopedLock l(r_->dev_lock_); wid = r_->wave_id_; }
                 sc->v.vt = VT_I4;
-                sc->v.lVal = (LONG)tt::locked_copy(r_->dev_lock_, r_->wave_id_);
+                sc->v.lVal = (LONG)wid;
             }
             tt::UnwindUndo bstr_undo(r_->dsound_ ? (void *)sc->v.bstrVal : nullptr, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); }, false);
             HRESULT hr;
@@ -5943,15 +5957,14 @@ public:
         {
             if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER;
             IReferenceClock_ *sc = ensure_sys_clock();
-            if (!sc) { *t = now_100ns(); return S_OK; }
+            if (!sc) { REFERENCE_TIME now = now_100ns(); return tt_poke_copy(t, &now, sizeof(now)) ? S_OK : E_POINTER; }
             HRESULT hr = sc->GetTime(t);
             sc->Release();
             return hr;
         }
         HRESULT WINAPI AdviseTime(REFERENCE_TIME base, REFERENCE_TIME off, HANDLE ev, DWORD_PTR *c) override
         {
-            if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
-            *c = 0;
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(c), nullptr)) return E_POINTER;
             IReferenceClock_ *sc = ensure_sys_clock();
             if (!sc) return E_OUTOFMEMORY;
             HRESULT hr = sc->AdviseTime(base, off, ev, c);
@@ -5960,8 +5973,7 @@ public:
         }
         HRESULT WINAPI AdvisePeriodic(REFERENCE_TIME start, REFERENCE_TIME period, HANDLE sem, DWORD_PTR *c) override
         {
-            if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
-            *c = 0;
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(c), nullptr)) return E_POINTER;
             IReferenceClock_ *sc = ensure_sys_clock();
             if (!sc) return E_OUTOFMEMORY;
             HRESULT hr = sc->AdvisePeriodic(start, period, sem, c);
@@ -5983,8 +5995,7 @@ public:
         DS_DELEGATE_UNKNOWN(r_)
         HRESULT WINAPI GetDirectSoundInterface(void **pp) override
         {
-            if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
-            *pp = nullptr;
+            if (!tt::com_clear(pp)) return E_POINTER;
             tt::CallRefs self_pin;
             r_->AddRef();
             self_pin.hold(r_);
@@ -6005,19 +6016,16 @@ public:
                     if (--r_->ds_inflight_ == 0) pthread_cond_broadcast(&r_->ds_inflight_cv_);
                 }
             }
-            if (!tt_poke(pp, (void *)ds)) { ds->Release(); return E_POINTER; }
-            return S_OK;
+            return tt::com_publish_owned(pp, ds);
         }
         HRESULT WINAPI GetPrimaryBufferInterface(void **pp) override
         {
-            if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
-            *pp = nullptr;
+            if (!tt::com_clear(pp)) return E_POINTER;
             return E_NOTIMPL;
         }
         HRESULT WINAPI GetSecondaryBufferInterface(void **pp) override
         {
-            if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
-            *pp = nullptr;
+            if (!tt::com_clear(pp)) return E_POINTER;
             tt::CallRefs self_pin;
             r_->AddRef();
             self_pin.hold(r_);
@@ -6038,8 +6046,7 @@ public:
                     if (--r_->ds_inflight_ == 0) pthread_cond_broadcast(&r_->ds_inflight_cv_);
                 }
             }
-            if (!tt_poke(pp, (void *)buf)) { buf->Release(); return E_POINTER; }
-            return S_OK;
+            return tt::com_publish_owned(pp, buf);
         }
         HRESULT WINAPI ReleaseDirectSoundInterface(void *p) override
         {
@@ -6073,8 +6080,8 @@ public:
             HWND h;
             BOOL gl;
             { tt::ScopedLock l(r_->dev_lock_); h = r_->focus_hwnd_; gl = r_->focus_global_; }
-            if (hwnd) *hwnd = h;
-            if (global) *global = gl;
+            if (hwnd && !tt::com_poke_ptr_ms(reinterpret_cast<void **>(hwnd), h)) return E_POINTER;
+            if (global && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(global), (uint32_t)gl)) return E_POINTER;
             return S_OK;
         }
     };
@@ -6095,8 +6102,8 @@ public:
             if ((in_a && !tt_mem_writable(in_a, sizeof(*in_a))) || (out_a && !tt_mem_writable(out_a, sizeof(*out_a)))) return E_POINTER;
             if (!in_a && !out_a) return E_INVALIDARG;
             const auto cur = tt::locked_copy(r_->dev_lock_, r_->ds3d_params_);
-            if (in_a && !tt_poke(in_a, cur.dwInsideConeAngle)) return E_POINTER;
-            if (out_a && !tt_poke(out_a, cur.dwOutsideConeAngle)) return E_POINTER;
+            if (in_a && !tt::com_poke_u32_ms((uint32_t *)in_a, cur.dwInsideConeAngle)) return E_POINTER;
+            if (out_a && !tt::com_poke_u32_ms((uint32_t *)out_a, cur.dwOutsideConeAngle)) return E_POINTER;
             return S_OK;
         }
         HRESULT WINAPI TT_NOSP GetConeOrientation(void *v) override
@@ -6108,24 +6115,24 @@ public:
         HRESULT WINAPI GetConeOutsideVolume(LONG *vol) override
         {
             if (!vol || !tt_mem_writable(vol, sizeof(*vol))) return E_POINTER;
-            return tt_poke(vol, tt::locked_copy(r_->dev_lock_, r_->ds3d_params_.lConeOutsideVolume)) ? S_OK : E_POINTER;
+            return dsr_poke_long(vol, tt::locked_copy(r_->dev_lock_, r_->ds3d_params_.lConeOutsideVolume));
         }
         HRESULT WINAPI TT_NOSP GetMaxDistance(float *d) override
         {
             if (!d || !tt_mem_writable(d, sizeof(*d))) return E_POINTER;
             float v = tt::locked_copy(r_->dev_lock_, r_->ds3d_params_.flMaxDistance);
-            return tt_poke_copy(d, &v, sizeof(v)) ? S_OK : E_POINTER;
+            return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(d), __builtin_bit_cast(uint32_t, v)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI TT_NOSP GetMinDistance(float *d) override
         {
             if (!d || !tt_mem_writable(d, sizeof(*d))) return E_POINTER;
             float v = tt::locked_copy(r_->dev_lock_, r_->ds3d_params_.flMinDistance);
-            return tt_poke_copy(d, &v, sizeof(v)) ? S_OK : E_POINTER;
+            return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(d), __builtin_bit_cast(uint32_t, v)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI GetMode(DWORD *m) override
         {
             if (!m || !tt_mem_writable(m, sizeof(*m))) return E_POINTER;
-            return tt_poke(m, tt::locked_copy(r_->dev_lock_, r_->ds3d_params_.dwMode)) ? S_OK : E_POINTER;
+            return dsr_poke_dword(m, tt::locked_copy(r_->dev_lock_, r_->ds3d_params_.dwMode));
         }
         HRESULT WINAPI TT_NOSP GetPosition(void *v) override
         {
@@ -6276,13 +6283,13 @@ public:
     ~AudioRenderer() { pthread_cond_destroy(&ds_inflight_cv_); pthread_mutex_destroy(&dev_lock_); }
     HRESULT query_extra(const GUID &iid, void **out) override
     {
-        if (iid == IID_IBasicAudio) { AddRef(); *out = static_cast<IBasicAudio_ *>(&ba_); return S_OK; }
-        if (iid == IID_IAMFilterMiscFlags) { *out = nullptr; return E_NOINTERFACE; }
-        if (iid == IID_IPersistPropertyBag_R) { AddRef(); *out = &ppb_; return S_OK; }
+        if (iid == IID_IBasicAudio) return tt::com_publish(out, static_cast<IBasicAudio_ *>(&ba_), this);
+        if (iid == IID_IAMFilterMiscFlags) { (void)tt::com_clear(out); return E_NOINTERFACE; }
+        if (iid == IID_IPersistPropertyBag_R) return tt::com_publish(out, &ppb_, this);
         if (dsound_) {
-            if (iid == IID_IReferenceClock) { AddRef(); *out = static_cast<IReferenceClock_ *>(&clk_); return S_OK; }
-            if (iid == IID_IAMDirectSound_) { AddRef(); *out = static_cast<IAMDirectSound_r_ *>(&am_ds_); return S_OK; }
-            if (iid == IID_IDirectSound3DBuffer_) { AddRef(); *out = static_cast<IDirectSound3DBuffer_r_ *>(&ds3d_); return S_OK; }
+            if (iid == IID_IReferenceClock) return tt::com_publish(out, static_cast<IReferenceClock_ *>(&clk_), this);
+            if (iid == IID_IAMDirectSound_) return tt::com_publish(out, static_cast<IAMDirectSound_r_ *>(&am_ds_), this);
+            if (iid == IID_IDirectSound3DBuffer_) return tt::com_publish(out, static_cast<IDirectSound3DBuffer_r_ *>(&ds3d_), this);
         }
         return Renderer::query_extra(iid, out);
     }
@@ -6817,7 +6824,7 @@ public:
     NullRenderer() : Renderer(CLSID_NullRenderer) {}
     HRESULT query_extra(const GUID &iid, void **out) override
     {
-        if (iid == IID_IAMFilterMiscFlags || iid == IID_IQualityControl) { *out = nullptr; return E_NOINTERFACE; }
+        if (iid == IID_IAMFilterMiscFlags || iid == IID_IQualityControl) { (void)tt::com_clear(out); return E_NOINTERFACE; }
         return Renderer::query_extra(iid, out);
     }
     HRESULT flushing_receive_hr() const override { return E_FAIL; }
@@ -6826,8 +6833,7 @@ public:
 
 template <class F> HRESULT make_agg(F &&ctor, tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
     if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;

@@ -31247,3 +31247,7 @@ src/mf_ext_asf.cpp                     ^test_h87_p3_com18_1440\b
 src/mfengine.cpp                       ^test_h87_p3_com18_1440\b
 src/mfplay.cpp                         ^test_h87_p3_com18_1440\b
 tests/test_h87_p3_com18_1440.c         ^test_h87_p3_com18_1440\b
+src/mfsinks.cpp                        ^test_h87_p3_com19_1440\b
+src/dshow_render.cpp                   ^test_h87_p3_com19_1440\b
+src/com_runtime.cpp                    ^test_h87_p3_com19_1440\b
+tests/test_h87_p3_com19_1440.c         ^test_h87_p3_com19_1440\b
