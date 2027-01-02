@@ -11,6 +11,7 @@
 #include "util/guest_copy.h"
 #include "util/try_alloc.h"
 #include "util/wipe.h"
+#include "util/sysv_lock.h"
 #include "security_internal.h"
 #include <map>
 #include <string>
@@ -243,7 +244,7 @@ static void *wb_alloc(size_t bytes)
     bool ok = false;
     {
         auto &st = wb_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (tt::try_hash_insert_probe(st.allocs)) {
             st.allocs.insert(p);
             ok = true;
@@ -257,7 +258,7 @@ static bool wb_link_child(void *parent, void *child)
 {
     if (!parent || !child) return true;
     auto &st = wb_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto it = st.child_allocs.find(parent);
     if (it != st.child_allocs.end()) {
         it->second = child;
@@ -274,7 +275,7 @@ static bool wb_free(void *p)
     void *child = nullptr;
     {
         auto &st = wb_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         owned = st.allocs.erase(p) > 0;
         if (owned) {
             auto cit = st.child_allocs.find(p);
@@ -477,7 +478,7 @@ static WINAPI HRESULT tt_WinBioAsyncOpenFramework(ULONG NotificationMethod, HWND
     ULONG fh = 0;
     {
         auto &st = wb_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!tt::try_hash_insert_probe(st.frameworks)) return E_OUTOFMEMORY;
         fh = st.next_framework++;
         WbFramework f;
@@ -490,7 +491,7 @@ static WINAPI HRESULT tt_WinBioAsyncOpenFramework(ULONG NotificationMethod, HWND
     }
     if (!tt_probe_poke_copy(FrameworkHandle, &fh, sizeof fh)) {
         auto &st = wb_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.frameworks.erase(fh);
         return E_POINTER;
     }
@@ -512,7 +513,7 @@ static WINAPI HRESULT tt_WinBioCloseFramework(ULONG FrameworkHandle)
 {
     if (FrameworkHandle == 0) return WB_E_HANDLE;
     auto &st = wb_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     return st.frameworks.erase(FrameworkHandle) ? S_OK : WB_E_HANDLE;
 }
 
@@ -524,7 +525,7 @@ static WINAPI HRESULT tt_WinBioAsyncEnumServiceProviders(ULONG FrameworkHandle, 
     uint64_t seq = 0;
     {
         auto &st = wb_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = st.frameworks.find(FrameworkHandle);
         if (it == st.frameworks.end()) return WB_E_HANDLE;
         seq = ++it->second.seq;
@@ -564,7 +565,7 @@ static WINAPI HRESULT tt_WinBioAsyncEnumBiometricUnits(ULONG FrameworkHandle, UL
     uint64_t seq = 0;
     {
         auto &st = wb_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = st.frameworks.find(FrameworkHandle);
         if (it == st.frameworks.end()) return WB_E_HANDLE;
         seq = ++it->second.seq;
@@ -591,7 +592,7 @@ static WINAPI HRESULT tt_WinBioAsyncEnumDatabases(ULONG FrameworkHandle, ULONG F
     uint64_t seq = 0;
     {
         auto &st = wb_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = st.frameworks.find(FrameworkHandle);
         if (it == st.frameworks.end()) return WB_E_HANDLE;
         seq = ++it->second.seq;
@@ -653,7 +654,7 @@ static WINAPI HRESULT tt_WinBioOpenSession(ULONG Factor, ULONG PoolType, ULONG F
     ULONG sh = 0;
     {
         auto &st = wb_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!tt::try_hash_insert_probe(st.sessions)) return E_OUTOFMEMORY;
         sh = st.next_session++;
         WbSession s;
@@ -664,7 +665,7 @@ static WINAPI HRESULT tt_WinBioOpenSession(ULONG Factor, ULONG PoolType, ULONG F
     }
     if (!tt_probe_poke_copy(SessionHandle, &sh, sizeof sh)) {
         auto &st = wb_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.sessions.erase(sh);
         return E_POINTER;
     }
@@ -695,7 +696,7 @@ static WINAPI HRESULT tt_WinBioAsyncOpenSession(ULONG Factor, ULONG PoolType, UL
     ULONG sh = 0;
     {
         auto &st = wb_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!tt::try_hash_insert_probe(st.sessions)) return E_OUTOFMEMORY;
         sh = st.next_session++;
         WbSession s;
@@ -710,7 +711,7 @@ static WINAPI HRESULT tt_WinBioAsyncOpenSession(ULONG Factor, ULONG PoolType, UL
     }
     if (!tt_probe_poke_copy(SessionHandle, &sh, sizeof sh)) {
         auto &st = wb_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.sessions.erase(sh);
         return E_POINTER;
     }
@@ -721,7 +722,7 @@ static WINAPI HRESULT tt_WinBioCloseSession(ULONG SessionHandle)
 {
     if (SessionHandle == 0) return WB_E_HANDLE;
     auto &st = wb_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     return st.sessions.erase(SessionHandle) ? S_OK : WB_E_HANDLE;
 }
 
@@ -762,7 +763,7 @@ static WINAPI HRESULT tt_WinBioGetProperty(ULONG SessionHandle, ULONG PropertyTy
     WbSession snap;
     {
         auto &st = wb_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = st.sessions.find(SessionHandle);
         if (it == st.sessions.end()) return WB_E_HANDLE;
         snap = it->second;
@@ -807,7 +808,7 @@ static WINAPI HRESULT tt_WinBioSetProperty(ULONG SessionHandle, ULONG PropertyTy
     WB_ANTI_SPOOF_POLICY_ pol{};
     if (PropertyType == WB_PROP_TYPE_UNIT) {
         auto &st = wb_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         return st.sessions.count(SessionHandle) ? WB_E_INVALID_UNIT : WB_E_HANDLE;
     }
     if (PropertyType != WB_PROP_TYPE_SESSION && PropertyType != WB_PROP_TYPE_ACCOUNT)
@@ -817,7 +818,7 @@ static WINAPI HRESULT tt_WinBioSetProperty(ULONG SessionHandle, ULONG PropertyTy
     memcpy(&pol, PropertyBuffer, sizeof(pol));
 
     auto &st = wb_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto it = st.sessions.find(SessionHandle);
     if (it == st.sessions.end()) return WB_E_HANDLE;
     it->second.anti_spoof = pol;
@@ -846,7 +847,7 @@ static WINAPI HRESULT tt_WinBioEnumEnrollments(ULONG SessionHandle, ULONG UnitId
     WB_IDENTITY_ id{};
     if (!probe_identity(Identity, id)) return E_INVALIDARG;
     auto &st = wb_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     return st.sessions.count(SessionHandle) ? WB_E_INVALID_UNIT : WB_E_HANDLE;
 }
 
@@ -896,7 +897,7 @@ static WINAPI HRESULT tt_WinBioDeleteTemplate(ULONG SessionHandle, ULONG UnitId,
     WB_IDENTITY_ id{};
     if (!probe_identity(Identity, id)) return E_INVALIDARG;
     auto &st = wb_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     return st.sessions.count(SessionHandle) ? WB_E_INVALID_UNIT : WB_E_HANDLE;
 }
 
@@ -1017,7 +1018,7 @@ static WINAPI HRESULT tt_WinBioVerify(ULONG SessionHandle, WB_IDENTITY_ *Identit
     WB_IDENTITY_ id{};
     if (!probe_identity(Identity, id)) return E_INVALIDARG;
     auto &st = wb_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     return st.sessions.count(SessionHandle) ? WB_E_SENSOR_UNAVAILABLE : WB_E_HANDLE;
 }
 
@@ -1029,7 +1030,7 @@ static WINAPI HRESULT tt_WinBioVerifyWithCallback(ULONG SessionHandle, WB_IDENTI
     if (!probe_identity(Identity, id)) return E_INVALIDARG;
     if (!tt_code_callable(VerifyCallback)) return E_INVALIDARG;
     auto &st = wb_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     return st.sessions.count(SessionHandle) ? WB_E_SENSOR_UNAVAILABLE : WB_E_HANDLE;
 }
 
@@ -1122,7 +1123,7 @@ static WINAPI HRESULT tt_WinBioSetCredential(ULONG Type, BYTE *Credential, SIZE_
     std::vector<BYTE> old_data;
     {
         auto &st = wb_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = st.creds.find(key);
         if (it != st.creds.end()) {
             old_data = std::move(it->second);
@@ -1157,7 +1158,7 @@ static WINAPI HRESULT tt_WinBioGetCredentialState(WB_IDENTITY_ Identity, ULONG T
     bool found = false;
     {
         auto &st = wb_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         found = st.creds.count(WbCredKey{ sid, Type }) > 0;
     }
     *CredentialState = found ? WB_CREDENTIAL_SET : WB_CREDENTIAL_NOT_SET;
@@ -1179,7 +1180,7 @@ static WINAPI HRESULT tt_WinBioRemoveCredential(WB_IDENTITY_ Identity, ULONG Typ
         return E_INVALIDARG;
     }
     auto &st = wb_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto it = st.creds.find(WbCredKey{ sid, Type });
     if (it == st.creds.end()) return WB_E_CRED_PROV_NO_CREDENTIAL;
     tt_wipe(it->second);
@@ -1190,7 +1191,7 @@ static WINAPI HRESULT tt_WinBioRemoveCredential(WB_IDENTITY_ Identity, ULONG Typ
 static WINAPI HRESULT tt_WinBioRemoveAllCredentials(void)
 {
     auto &st = wb_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     for (auto &kv : st.creds) tt_wipe(kv.second);
     st.creds.clear();
     return S_OK;
@@ -1199,7 +1200,7 @@ static WINAPI HRESULT tt_WinBioRemoveAllCredentials(void)
 static WINAPI HRESULT tt_WinBioRemoveAllDomainCredentials(void)
 {
     auto &st = wb_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     for (auto it = st.creds.begin(); it != st.creds.end(); ) {
         if (it->first.type == 2) { tt_wipe(it->second); it = st.creds.erase(it); }
         else ++it;
@@ -1331,7 +1332,7 @@ static WINAPI HRESULT tt_WinBioNgcOpenAuthorizationSession(HANDLE *AuthSessionHa
     uintptr_t h = 0;
     {
         auto &st = wb_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!tt::try_hash_insert_probe(st.ngc_sessions)) return E_OUTOFMEMORY;
         h = st.next_ngc;
         st.next_ngc += 4;
@@ -1340,7 +1341,7 @@ static WINAPI HRESULT tt_WinBioNgcOpenAuthorizationSession(HANDLE *AuthSessionHa
     HANDLE hv = (HANDLE)h;
     if (!tt_probe_poke_copy(AuthSessionHandle, &hv, sizeof hv)) {
         auto &st = wb_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.ngc_sessions.erase(h);
         return E_POINTER;
     }
@@ -1351,7 +1352,7 @@ static WINAPI HRESULT tt_WinBioNgcCloseAuthorizationSession(HANDLE AuthSessionHa
 {
     if (!AuthSessionHandle) return WB_E_HANDLE;
     auto &st = wb_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     return st.ngc_sessions.erase((uintptr_t)AuthSessionHandle) ? S_OK : WB_E_HANDLE;
 }
 
@@ -1432,7 +1433,7 @@ static WINAPI HRESULT tt_WinBioRegisterServiceMonitor(void *Callback, void *Cont
     uintptr_t tok = 0;
     {
         auto &st = wb_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!tt::try_hash_insert_probe(st.service_monitors)) return E_OUTOFMEMORY;
         tok = st.next_monitor;
         st.next_monitor += 4;
@@ -1441,7 +1442,7 @@ static WINAPI HRESULT tt_WinBioRegisterServiceMonitor(void *Callback, void *Cont
     void *tv = (void *)tok;
     if (!tt_probe_poke_copy(MonitorHandle, &tv, sizeof tv)) {
         auto &st = wb_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.service_monitors.erase(tok);
         return E_POINTER;
     }
@@ -1452,7 +1453,7 @@ static WINAPI HRESULT tt_WinBioUnregisterServiceMonitor(void *MonitorHandle)
 {
     if (!MonitorHandle) return E_INVALIDARG;
     auto &st = wb_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     return st.service_monitors.erase((uintptr_t)MonitorHandle) ? S_OK : E_INVALIDARG;
 }
 

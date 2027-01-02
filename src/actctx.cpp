@@ -49,6 +49,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/random.h"
+#include "util/sysv_lock.h"
 #include "nt_internal.h"
 #include "sxs_com.h"
 #include "module_lookup.h"
@@ -374,7 +375,7 @@ static actctx *ctx_unused;   /* under live_lock */
 static actctx *ctx_new(void)
 {
     {
-        tt::ScopedWrLock lk(live_lock);
+        tt::SysvScopedWrLock lk(live_lock);
         if (actctx *c = ctx_unused) {
             ctx_unused = c->next_free;
             c->next_free = nullptr;
@@ -388,13 +389,13 @@ static void ctx_free(actctx *c)   /* its refs are 0 */
     free(c->source); free(c->asm_dir); free(c->manifest); delete c->sxs;
     c->source = c->asm_dir = nullptr; c->manifest = nullptr; c->sxs = nullptr;
     c->magic = 0; c->handles = 0; c->zombie = c->no_inherit = false; c->manifest_len = 0; c->names = 0;
-    tt::ScopedWrLock lk(live_lock);
+    tt::SysvScopedWrLock lk(live_lock);
     c->next_free = ctx_unused;
     ctx_unused = c;
 }
 static bool ctx_publish(actctx *c, LONG handles = 1)   /* with one reference; 1: the program's */
 {
-    tt::ScopedWrLock lk(live_lock);
+    tt::SysvScopedWrLock lk(live_lock);
     auto &lv = live();
     if (lv.find(c) == lv.end() && !tt::try_hash_insert_probe(lv)) return false;
     c->magic = ACTCTX_MAGIC;
@@ -430,7 +431,7 @@ static inline actctx *ctx_ref_last(HANDLE h)
 {
     bool last = false;
     {
-        tt::ScopedWrLock lk(live_lock);
+        tt::SysvScopedWrLock lk(live_lock);
         last = !__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
         if (last) live().erase(c);
     }
@@ -548,7 +549,7 @@ static void ctx_release_handle(HANDLE h)
     if (!c || c == (actctx *)INVALID_HANDLE_VALUE) return;
     bool last = false;
     {
-        tt::ScopedWrLock lk(live_lock);
+        tt::SysvScopedWrLock lk(live_lock);
         if (!live().count(c) || __atomic_load_n(&c->handles, __ATOMIC_ACQUIRE) <= 0) return;
         __atomic_sub_fetch(&c->handles, 1, __ATOMIC_ACQ_REL);
         if (!__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL)) { last = true; live().erase(c); }
@@ -2399,7 +2400,7 @@ static void process_flags(const sxs_set &set)
 static bool ctx_sxs_make(actctx *c)
 {
     {
-        tt::ScopedRdLock rl(sxs_lock);
+        tt::SysvScopedRdLock rl(sxs_lock);
         if (ctx_sxs_ready(c)) return true;
     }
     sxs_set *fresh = new (std::nothrow) sxs_set;
@@ -2426,7 +2427,7 @@ static bool ctx_sxs_make(actctx *c)
     if (!u || !tt_main_module || !tt_main_module->unix_path || strcmp(u, tt_main_module->unix_path)) fresh->own_dir = dir_of(u);
     free(u);
     {
-        tt::ScopedWrLock wl(sxs_lock);
+        tt::SysvScopedWrLock wl(sxs_lock);
         if (!ctx_sxs_ready(c)) {
             __atomic_store_n(&c->names, redirected_names(*fresh), __ATOMIC_RELEASE);
             if (!c->sxs) { c->sxs = fresh; fresh = nullptr; }
@@ -2441,7 +2442,7 @@ static bool process_sxs_make()
 {
     if (actctx *pd = __atomic_load_n(&process_default_ctx, __ATOMIC_ACQUIRE)) return ctx_sxs_make(pd);
     {
-        tt::ScopedRdLock rl(sxs_lock);
+        tt::SysvScopedRdLock rl(sxs_lock);
         if (process_sxs_ready()) return true;
     }
     sxs_set fresh;
@@ -2457,7 +2458,7 @@ static bool process_sxs_make()
         mwin = unix_to_win_str(ext.empty() ? tt_main_module->unix_path : ext);
     }
     resolve_set(fresh, xml, len, tt_main_module ? dir_of(tt_main_module->unix_path) : "", mwin);
-    tt::ScopedWrLock wl(sxs_lock);
+    tt::SysvScopedWrLock wl(sxs_lock);
     if (process_sxs_ready() || __atomic_load_n(&process_default_ctx, __ATOMIC_ACQUIRE)) return true;
     put_set(process_set, std::move(fresh));
     process_flags(process_set);
@@ -2471,7 +2472,7 @@ static void module_sxs_make(const tt_module *m)
     char *xml = module_manifest((HMODULE)m->base, (LPCWSTR)(uintptr_t)2, &len);
     resolve_set(fresh, xml, len, dir_of(m->unix_path));
     free(xml);
-    tt::ScopedWrLock wl(sxs_lock);
+    tt::SysvScopedWrLock wl(sxs_lock);
     module_set &ms = module_sets()[m->base];
     ms.path = m->unix_path;
     put_set(ms.set, std::move(fresh));
@@ -2481,7 +2482,7 @@ template <class F> static bool with_sxs_sets(actctx *c, bool want_proc, F &&fn)
     want_proc = want_proc && tt_main_module;
     for (;;) {
         {
-            tt::ScopedRdLock rl(sxs_lock);
+            tt::SysvScopedRdLock rl(sxs_lock);
             if ((!c || ctx_sxs_ready(c)) && (!want_proc || process_sxs_ready()))
                 return fn(c ? &ctx_sxs_rd(c) : nullptr, want_proc ? &process_sxs_rd() : nullptr);
         }
@@ -2522,7 +2523,7 @@ extern "C" char *tt_sxs_dll_path(tt_module *importer, const char *name, bool *mi
     for (;;) {
         bool imp_ready = true;
         {
-            tt::ScopedRdLock rl(sxs_lock);
+            tt::SysvScopedRdLock rl(sxs_lock);
             const sxs_set *imp_set = nullptr;
             if (want_imp) {
                 auto it = module_sets().find(importer->base);
@@ -2564,7 +2565,7 @@ extern "C" bool tt_sxs_find_dll(tt_module *importer, const char *name, char *out
 extern "C" void tt_sxs_module_unloaded(const void *base)
 {
     if (!base) return;
-    tt::ScopedWrLock wl(sxs_lock);
+    tt::SysvScopedWrLock wl(sxs_lock);
     module_sets().erase(base);
 }
 /* the loader's import scan (src/loader.cpp, redist_scan) for a DLL file not mapped yet: `xml` is its manifest (resource 2),
@@ -2581,7 +2582,7 @@ extern "C" bool tt_sxs_find_dll_xml(const char *xml, size_t len, const char *uni
     struct scan_set { std::string path, xml; tt::FileSources from; sxs_set set; };
     static scan_set *kept;
     std::string path;
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     if (!kept || kept->path != unix_path || kept->xml.compare(0, std::string::npos, xml, len) || !kept->from.current()) {
         delete kept;
         kept = new (std::nothrow) scan_set{ unix_path, std::string(xml, len), {}, {} };
@@ -2599,7 +2600,7 @@ extern "C" bool tt_sxs_find_dll_xml(const char *xml, size_t len, const char *uni
 /* assemblies were installed (src/redist.cpp): everything resolves again at its next use */
 extern "C" void tt_sxs_flush(void)
 {
-    tt::ScopedWrLock wl(sxs_lock);
+    tt::SysvScopedWrLock wl(sxs_lock);
     module_sets().clear();
     __atomic_add_fetch(&sxs_generation, 1, __ATOMIC_ACQ_REL);
     __atomic_store_n(&sxs_proc_has_classes, -1, __ATOMIC_RELEASE);
@@ -2789,7 +2790,7 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
     if (set_proc_default) {   /* (its handle is never given to the program) */
         if (!ctx_publish(c, 0)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         {   /* under sxs_lock: its readers see the old or the new one */
-            tt::ScopedWrLock wl(sxs_lock);
+            tt::SysvScopedWrLock wl(sxs_lock);
             actctx *expected = nullptr;
             if (__atomic_compare_exchange_n(&process_default_ctx, &expected, c, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) process_flags(*c->sxs);
             else set_proc_default = false;

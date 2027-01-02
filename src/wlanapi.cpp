@@ -28,6 +28,7 @@
 #include "util/unwind_lock.h"
 #include "util/retire_drain.h"
 #include "util/wipe.h"
+#include "util/sysv_lock.h"
 #include <new>
 #include <dirent.h>
 #include <errno.h>
@@ -647,7 +648,7 @@ bool is_wireless_name(const std::string &name)
     constexpr uint64_t kTtlMs = 5000ULL;
     uint64_t now = wlan_mono_ms();
     {
-        tt::ScopedLock lk(g_wlan_sysfs_mu);
+        tt::SysvScopedLock lk(g_wlan_sysfs_mu);
         if (WlanBoolCache *e = g_wlan_is_wireless_cache.find(name); e && (now - e->ts_ms) < kTtlMs)
             return e->val;
     }
@@ -655,7 +656,7 @@ bool is_wireless_name(const std::string &name)
     bool w = stat(("/sys/class/net/" + name + "/wireless").c_str(), &st) == 0 ||
              stat(("/sys/class/net/" + name + "/phy80211").c_str(), &st) == 0;
     {
-        tt::ScopedLock lk(g_wlan_sysfs_mu);
+        tt::SysvScopedLock lk(g_wlan_sysfs_mu);
         g_wlan_is_wireless_cache.try_put(name, WlanBoolCache{ w, now }, 256, name.size() + 1u);
     }
     return w;
@@ -671,7 +672,7 @@ std::string wireless_description(const std::string &ifname)
     constexpr uint64_t kTtlMs = 5000ULL;
     uint64_t now = wlan_mono_ms();
     {
-        tt::ScopedLock lk(g_wlan_sysfs_mu);
+        tt::SysvScopedLock lk(g_wlan_sysfs_mu);
         if (WlanStrCache *e = g_wlan_desc_cache.find(ifname); e && (now - e->ts_ms) < kTtlMs) {
             std::string res;
             if (tt::try_str_reserve(res, e->val.size())) {
@@ -698,7 +699,7 @@ std::string wireless_description(const std::string &ifname)
     std::string cached_desc;
     if (tt::try_str_reserve(cached_desc, desc.size())) {
         cached_desc.assign(desc);
-        tt::ScopedLock lk(g_wlan_sysfs_mu);
+        tt::SysvScopedLock lk(g_wlan_sysfs_mu);
         g_wlan_desc_cache.try_put(ifname, WlanStrCache{ std::move(cached_desc), now }, 256, ifname.size() + 1u);
     }
     return desc;
@@ -727,7 +728,7 @@ bool read_proc_wireless(const std::string &ifname, int *rssi_dbm, uint32_t *qual
     uint64_t now = wlan_mono_ms();
     int fd = -1;
     {
-        tt::ScopedLock lk(g_wlan_sysfs_mu);
+        tt::SysvScopedLock lk(g_wlan_sysfs_mu);
         if (g_wlan_proc_valid) {
             uint64_t ttl = g_wlan_proc_missing ? kMissingTtlMs : kProcTtlMs;
             if ((now - g_wlan_proc_ts_ms) < ttl) {
@@ -744,7 +745,7 @@ bool read_proc_wireless(const std::string &ifname, int *rssi_dbm, uint32_t *qual
     if (fd < 0) {
         do { fd = open("/proc/net/wireless", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
         if (fd < 0) {
-            tt::ScopedLock lk(g_wlan_sysfs_mu);
+            tt::SysvScopedLock lk(g_wlan_sysfs_mu);
             g_wlan_proc_snap.clear();
             g_wlan_proc_ts_ms = now;
             g_wlan_proc_valid = true;
@@ -798,7 +799,7 @@ bool read_proc_wireless(const std::string &ifname, int *rssi_dbm, uint32_t *qual
     int drop_fd = -1;
     bool found = false;
     {
-        tt::ScopedLock lk(g_wlan_sysfs_mu);
+        tt::SysvScopedLock lk(g_wlan_sysfs_mu);
         if (opened_new) {
             DWORD self = tt_self_pid();
             if (g_wlan_proc_fd >= 0 && g_wlan_proc_pid == self) drop_fd = fd;
@@ -829,7 +830,7 @@ void read_rfkill_state(const std::string &ifname, DWORD *sw_state, DWORD *hw_sta
     std::string cached_dir;
     bool had_dir = false;
     {
-        tt::ScopedLock lk(g_wlan_sysfs_mu);
+        tt::SysvScopedLock lk(g_wlan_sysfs_mu);
         if (WlanRfkillCache *e = g_wlan_rfkill_cache.find(ifname)) {
             uint64_t ttl = e->has_dir ? kRfkillTtlMs : kRfkillMissingTtlMs;
             if ((now - e->ts_ms) < ttl) {
@@ -881,7 +882,7 @@ void read_rfkill_state(const std::string &ifname, DWORD *sw_state, DWORD *hw_sta
         }
     }
     {
-        tt::ScopedLock lk(g_wlan_sysfs_mu);
+        tt::SysvScopedLock lk(g_wlan_sysfs_mu);
         g_wlan_rfkill_cache.try_put(ifname, WlanRfkillCache{ std::move(found_dir), has_dir, sw, hw, now }, 256, ifname.size() + 1u);
     }
     *sw_state = sw;
@@ -893,7 +894,7 @@ std::string cached_ieee80211_regdom(void)
     constexpr uint64_t kRegdomTtlMs = 5000ULL;
     uint64_t now = wlan_mono_ms();
     {
-        tt::ScopedLock lk(g_wlan_sysfs_mu);
+        tt::SysvScopedLock lk(g_wlan_sysfs_mu);
         if (g_wlan_regdom_valid && (now - g_wlan_regdom_ts_ms) < kRegdomTtlMs) {
             std::string res;
             if (tt::try_str_reserve(res, g_wlan_regdom_val.size())) {
@@ -906,7 +907,7 @@ std::string cached_ieee80211_regdom(void)
     std::string cached_reg;
     if (tt::try_str_reserve(cached_reg, reg.size())) {
         cached_reg.assign(reg);
-        tt::ScopedLock lk(g_wlan_sysfs_mu);
+        tt::SysvScopedLock lk(g_wlan_sysfs_mu);
         g_wlan_regdom_val = std::move(cached_reg);
         g_wlan_regdom_ts_ms = now;
         g_wlan_regdom_valid = true;
@@ -1452,7 +1453,7 @@ DWORD check_handle(HANDLE h)
 {
     if (!h) return ERR_INVALID_PARAMETER_;
     wlan_state &st = state();
-    tt::ScopedLock l(st.lock);
+    tt::SysvScopedLock l(st.lock);
     return lookup_handle_locked(st, h) ? ERR_SUCCESS_ : ERR_INVALID_HANDLE_;
 }
 
@@ -1511,7 +1512,7 @@ static void wlan_drain_retired_cbs_hook(void) { reap_retired_cbs(state()); }
     if (!targets_b.v) return;
     auto &targets = *targets_b.v;
     {
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         for (size_t i = 0; i < st.handles.size(); i++) {
             const wlan_handle &h = st.handles[i];
             if (h.active && h.callback && (h.notif_src & src)) {
@@ -1548,7 +1549,7 @@ static void wlan_drain_retired_cbs_hook(void) { reap_retired_cbs(state()); }
             delete r;
         }, true);
         {
-            tt::ScopedLock l(st.lock);
+            tt::SysvScopedLock l(st.lock);
             if (t.idx < st.handles.size()) {
                 wlan_handle &h = st.handles[t.idx];
                 if (h.active && h.gen == t.gen && h.callback && (h.notif_src & src)) {
@@ -1574,7 +1575,7 @@ static void wlan_drain_retired_cbs_hook(void) { reap_retired_cbs(state()); }
         if (!cb) continue;
         if (tt_code_callable((const void *)cb)) { tt::AppCall app; cb(&nd, ctx); }
         {
-            tt::ScopedLock l(st.lock);
+            tt::SysvScopedLock l(st.lock);
             cb_done_locked(st, rec);
             cb_unwind.end();
         }
@@ -1611,7 +1612,7 @@ void on_net_change(void *)
             if (cur.state == WLAN_IF_STATE_CONNECTED)
                 tt_wlan_query_link_impl(cur.ifc.name.c_str(), &cur.ssid, nullptr, nullptr, &cur.secured);
         }
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         auto find_old = [&](const GUID &g) -> const wlan_if_snap * {
             for (const auto &x : st.last_ifs) if (x.guid == g) return &x;
             return nullptr;
@@ -1661,7 +1662,7 @@ void start_iphlp_listener()
     }
     {
         wlan_state &st = state();
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         if (!st.listening) {
             st.last_ifs = std::move(init);
             st.listening = true;
@@ -1676,7 +1677,7 @@ DWORD WINAPI scan_worker_proc(void *)
     for (;;) {
         GUID guid = {};
         {
-            tt::ScopedLock l(st.lock);
+            tt::SysvScopedLock l(st.lock);
             while (st.scan_queue.empty() && !tt_process_is_terminating()) tt_cond_wait_look(&st.scan_cond, &st.lock);
             if (st.scan_queue.empty()) { st.scan_worker_started = false; return 0; }
             guid = st.scan_queue.front();
@@ -1692,7 +1693,7 @@ void enqueue_scan_complete(const GUID &guid)
     wlan_state &st = state();
     bool need_spawn = false;
     {
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         if (!tt::try_vec_grow(st.scan_queue, st.scan_queue.size() + 1u)) return;
         st.scan_queue.push_back(guid);
         if (!st.scan_worker_started) {
@@ -1709,7 +1710,7 @@ void enqueue_scan_complete(const GUID &guid)
         HANDLE th = ct ? ct(nullptr, 64 << 10, scan_worker_proc, nullptr, 0, nullptr) : nullptr;
         if (th) { if (ch) ch(th); }
         else {
-            tt::ScopedLock l(st.lock);
+            tt::SysvScopedLock l(st.lock);
             st.scan_worker_started = false;
         }
     }
@@ -1872,7 +1873,7 @@ static WINAPI DWORD tt_WlanOpenHandle(DWORD dwClientVersion, void *pReserved, DW
     uint32_t out_gen = 0;
     {
         wlan_state &st = state();
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         size_t slot = st.handles.size();
         for (size_t i = 0; i < st.handles.size(); i++) {
             if (!st.handles[i].active && st.handles[i].active_cbs.empty() && st.handles[i].waiters == 0) { slot = i; break; }
@@ -1895,7 +1896,7 @@ static WINAPI DWORD tt_WlanOpenHandle(DWORD dwClientVersion, void *pReserved, DW
     }
     if (!tt_poke(pdwNegotiatedVersion, dwClientVersion) || !tt_poke(phClientHandle, out_h)) {
         wlan_state &st = state();
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         auto it = st.handle_map.find(out_h);
         if (it != st.handle_map.end() && it->second == out_slot &&
             out_slot < st.handles.size() && st.handles[out_slot].gen == out_gen) {
@@ -1934,7 +1935,7 @@ static WINAPI DWORD tt_WlanCloseHandle(HANDLE hClientHandle, void *pReserved)
     tt::UnwindUndo w_undo(nullptr, wlan_waiter_at_end, true);
     active_cb_rec *wrec = nullptr;
     {
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         size_t idx = 0;
         wlan_handle *e = lookup_handle_locked(st, hClientHandle, &idx);
         if (!e) return ERR_INVALID_HANDLE_;
@@ -2003,7 +2004,7 @@ static WINAPI DWORD tt_WlanRegisterNotification(HANDLE hClientHandle, DWORD dwNo
     reap_retired_cbs(st);
     tt::UnwindUndo w_undo(nullptr, wlan_waiter_at_end, true);
     {
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         size_t idx = 0;
         wlan_handle *e = lookup_handle_locked(st, hClientHandle, &idx);
         if (!e) return ERR_INVALID_HANDLE_;
@@ -2083,7 +2084,7 @@ static WINAPI DWORD tt_WlanQueryInterface(HANDLE hClientHandle, const GUID *pInt
         DWORD val = 0;
         {
             wlan_state &st = state();
-            tt::ScopedLock l(st.lock);
+            tt::SysvScopedLock l(st.lock);
             static const wlan_if_state_cfg kDef{};
             const wlan_if_state_cfg *cp = find_cfg_locked(st, snap.guid);
             const wlan_if_state_cfg &c = cp ? *cp : kDef;
@@ -2113,7 +2114,7 @@ static WINAPI DWORD tt_WlanQueryInterface(HANDLE hClientHandle, const GUID *pInt
             read_rfkill_state(snap.ifc.name, &sw, &hw);
             {
                 wlan_state &st = state();
-                tt::ScopedLock l(st.lock);
+                tt::SysvScopedLock l(st.lock);
                 const wlan_if_state_cfg *cp = find_cfg_locked(st, snap.guid);
                 DWORD ov = cp ? cp->sw_radio_override : 0;
                 if (ov == DOT11_RADIO_ON || ov == DOT11_RADIO_OFF) sw = ov;
@@ -2272,7 +2273,7 @@ static WINAPI DWORD tt_WlanSetInterface(HANDLE hClientHandle, const GUID *pInter
         if (prs.dot11SoftwareRadioState != DOT11_RADIO_ON && prs.dot11SoftwareRadioState != DOT11_RADIO_OFF)
             return ERR_INVALID_PARAMETER_;
         wlan_state &st = state();
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         wlan_if_state_cfg *cp = cfg_locked(st, snap.guid);
         if (!cp) return ERR_NOT_ENOUGH_MEMORY_;
         cp->sw_radio_override = prs.dot11SoftwareRadioState;
@@ -2295,7 +2296,7 @@ static WINAPI DWORD tt_WlanSetInterface(HANDLE hClientHandle, const GUID *pInter
     DWORD val = 0;
     if (!tt_peek_copy(&val, pData, sizeof val)) return ERR_INVALID_PARAMETER_;
     wlan_state &st = state();
-    tt::ScopedLock l(st.lock);
+    tt::SysvScopedLock l(st.lock);
     wlan_if_state_cfg *cp = cfg_locked(st, snap.guid);
     if (!cp) return ERR_NOT_ENOUGH_MEMORY_;
     wlan_if_state_cfg &c = *cp;
@@ -2352,7 +2353,7 @@ static WINAPI DWORD tt_WlanQueryAutoConfigParameter(HANDLE hClientHandle, DWORD 
     DWORD val = 0;
     {
         wlan_state &st = state();
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         switch (OpCode) {
         case AC_OP_SHOW_DENIED:      val = (DWORD)st.show_denied; break;
         case AC_OP_POWER_SETTING:    val = st.power_setting; break;
@@ -2386,7 +2387,7 @@ static WINAPI DWORD tt_WlanSetAutoConfigParameter(HANDLE hClientHandle, DWORD Op
     DWORD val = 0;
     if (!tt_peek_copy(&val, pData, sizeof val)) return ERR_INVALID_PARAMETER_;
     wlan_state &st = state();
-    tt::ScopedLock l(st.lock);
+    tt::SysvScopedLock l(st.lock);
     switch (OpCode) {
     case AC_OP_SHOW_DENIED:      st.show_denied = val ? TRUE : FALSE; return ERR_SUCCESS_;
     case AC_OP_POWER_SETTING:    if (val > 3) return ERR_INVALID_PARAMETER_; st.power_setting = val; return ERR_SUCCESS_;
@@ -2609,7 +2610,7 @@ static WINAPI DWORD tt_WlanGetProfileList(HANDLE hClientHandle, const GUID *pInt
     std::vector<std::pair<std::u16string, DWORD>> items;
     {
         wlan_state &st = state();
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         const wlan_if_state_cfg *cp = find_cfg_locked(st, snap.guid);
         if (cp) {
             if (!tt::try_vec_grow(items, cp->profiles.size())) return ERR_NOT_ENOUGH_MEMORY_;
@@ -2660,7 +2661,7 @@ static WINAPI DWORD tt_WlanGetProfile(HANDLE hClientHandle, const GUID *pInterfa
     DWORD flags = 0;
     {
         wlan_state &st = state();
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         const wlan_if_state_cfg *cp = find_cfg_locked(st, snap.guid);
         bool found = false;
         if (cp) {
@@ -2716,7 +2717,7 @@ static WINAPI DWORD tt_WlanSetProfile(HANDLE hClientHandle, const GUID *pInterfa
     bool write_reason = false;
     {
         wlan_state &st = state();
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         wlan_if_state_cfg *cp = cfg_locked(st, snap.guid);
         if (!cp) return ERR_NOT_ENOUGH_MEMORY_;
         wlan_if_state_cfg &c = *cp;
@@ -2765,7 +2766,7 @@ static WINAPI DWORD tt_WlanDeleteProfile(HANDLE hClientHandle, const GUID *pInte
     if (!find_wlan_if(pInterfaceGuid, &snap)) return ERR_NOT_FOUND_;
 
     wlan_state &st = state();
-    tt::ScopedLock l(st.lock);
+    tt::SysvScopedLock l(st.lock);
     wlan_if_state_cfg *cp = find_cfg_locked(st, snap.guid);
     if (!cp) return ERR_NOT_FOUND_;
     wlan_if_state_cfg &c = *cp;
@@ -2790,7 +2791,7 @@ static WINAPI DWORD tt_WlanRenameProfile(HANDLE hClientHandle, const GUID *pInte
 
     if (newn.size() >= WLAN_MAX_NAME_LEN) return ERR_INVALID_PARAMETER_;
     wlan_state &st = state();
-    tt::ScopedLock l(st.lock);
+    tt::SysvScopedLock l(st.lock);
     wlan_if_state_cfg *cp = find_cfg_locked(st, snap.guid);
     if (!cp) return ERR_NOT_FOUND_;
     wlan_if_state_cfg &c = *cp;
@@ -2820,7 +2821,7 @@ static WINAPI DWORD tt_WlanGetProfileCustomUserData(HANDLE hClientHandle, const 
     std::vector<BYTE> data;
     {
         wlan_state &st = state();
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         const wlan_if_state_cfg *cp = find_cfg_locked(st, snap.guid);
         bool found = false;
         if (cp) {
@@ -2865,7 +2866,7 @@ static WINAPI DWORD tt_WlanSetProfileCustomUserData(HANDLE hClientHandle, const 
         if (!tt_peek_copy(data_copy.data(), pData, dwDataSize)) return ERR_INVALID_PARAMETER_;
     }
     wlan_state &st = state();
-    tt::ScopedLock l(st.lock);
+    tt::SysvScopedLock l(st.lock);
     wlan_if_state_cfg *cp = find_cfg_locked(st, snap.guid);
     if (!cp) return ERR_NOT_FOUND_;
     wlan_if_state_cfg &c = *cp;
@@ -2910,7 +2911,7 @@ static WINAPI DWORD tt_WlanSetProfileList(HANDLE hClientHandle, const GUID *pInt
     if (!find_wlan_if(pInterfaceGuid, &snap)) return ERR_NOT_FOUND_;
 
     wlan_state &st = state();
-    tt::ScopedLock l(st.lock);
+    tt::SysvScopedLock l(st.lock);
     wlan_if_state_cfg *cp = find_cfg_locked(st, snap.guid);
     if (!cp || cp->profiles.empty()) return ERR_SUCCESS_;
     wlan_if_state_cfg &c = *cp;
@@ -2948,7 +2949,7 @@ static WINAPI DWORD tt_WlanSetProfilePosition(HANDLE hClientHandle, const GUID *
     if (!find_wlan_if(pInterfaceGuid, &snap)) return ERR_NOT_FOUND_;
 
     wlan_state &st = state();
-    tt::ScopedLock l(st.lock);
+    tt::SysvScopedLock l(st.lock);
     wlan_if_state_cfg *cp = find_cfg_locked(st, snap.guid);
     if (!cp) return ERR_NOT_FOUND_;
     wlan_if_state_cfg &c = *cp;
@@ -2986,7 +2987,7 @@ static WINAPI DWORD tt_WlanSetProfileEapUserData(HANDLE hClientHandle, const GUI
         if (!tt_peek_copy(eap_copy.data(), pbEapUserData, dwEapUserDataSize)) return ERR_INVALID_PARAMETER_;
     }
     wlan_state &st = state();
-    tt::ScopedLock l(st.lock);
+    tt::SysvScopedLock l(st.lock);
     wlan_if_state_cfg *cp = find_cfg_locked(st, snap.guid);
     if (!cp) return ERR_NOT_FOUND_;
     wlan_if_state_cfg &c = *cp;
@@ -3015,7 +3016,7 @@ static WINAPI DWORD tt_WlanSetProfileEapXmlUserData(HANDLE hClientHandle, const 
     if (!find_wlan_if(pInterfaceGuid, &snap)) return ERR_NOT_FOUND_;
 
     wlan_state &st = state();
-    tt::ScopedLock l(st.lock);
+    tt::SysvScopedLock l(st.lock);
     wlan_if_state_cfg *cp = find_cfg_locked(st, snap.guid);
     if (!cp) return ERR_NOT_FOUND_;
     wlan_if_state_cfg &c = *cp;
@@ -3094,7 +3095,7 @@ static WINAPI DWORD tt_WlanGetFilterList(HANDLE hClientHandle, DWORD wlanFilterL
     std::vector<DOT11_NETWORK_> copy;
     {
         wlan_state &st = state();
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         if (!tt::try_vec_grow(copy, st.filters[wlanFilterListType].size())) return ERR_NOT_ENOUGH_MEMORY_;
         copy = st.filters[wlanFilterListType];
     }
@@ -3144,7 +3145,7 @@ static WINAPI DWORD tt_WlanSetFilterList(HANDLE hClientHandle, DWORD wlanFilterL
     std::vector<DOT11_NETWORK_> old_items;
     {
         wlan_state &st = state();
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         old_items = std::move(st.filters[wlanFilterListType]);
         st.filters[wlanFilterListType] = std::move(items);
     }
@@ -3171,7 +3172,7 @@ static WINAPI DWORD tt_WlanGetSecuritySettings(HANDLE hClientHandle, DWORD Secur
     bool user_set = false;
     {
         wlan_state &st = state();
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         user_set = !st.sddls[SecurableObject].empty();
         if (user_set) {
             if (!tt::try_str_reserve(sddl, st.sddls[SecurableObject].size()))
@@ -3208,7 +3209,7 @@ static WINAPI DWORD tt_WlanSetSecuritySettings(HANDLE hClientHandle, DWORD Secur
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
     wlan_state &st = state();
-    tt::ScopedLock l(st.lock);
+    tt::SysvScopedLock l(st.lock);
     st.sddls[SecurableObject] = std::move(sddl_copy);
     return ERR_SUCCESS_;
 }
@@ -3297,7 +3298,7 @@ static WINAPI DWORD tt_WlanHostedNetworkQueryStatus(HANDLE hClientHandle, WLAN_H
     BOOL en = FALSE;
     {
         wlan_state &st = state();
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         en = st.hosted.enabled;
     }
     WLAN_HOSTED_NETWORK_STATUS_ *st = (WLAN_HOSTED_NETWORK_STATUS_ *)wlan_alloc(sizeof(WLAN_HOSTED_NETWORK_STATUS_));
@@ -3323,7 +3324,7 @@ static WINAPI DWORD tt_WlanHostedNetworkQueryProperty(HANDLE hClientHandle, DWOR
     wlan_state &st = state();
     if (OpCode == WLAN_HOSTED_OP_ENABLE) {
         BOOL en = FALSE;
-        { tt::ScopedLock l(st.lock); en = st.hosted.enabled; }
+        { tt::SysvScopedLock l(st.lock); en = st.hosted.enabled; }
         BOOL *v = (BOOL *)wlan_alloc(sizeof(BOOL));
         if (!v) return ERR_NOT_ENOUGH_MEMORY_;
         *v = en;
@@ -3335,7 +3336,7 @@ static WINAPI DWORD tt_WlanHostedNetworkQueryProperty(HANDLE hClientHandle, DWOR
     if (OpCode == WLAN_HOSTED_OP_CONN) {
         WLAN_HOSTED_NETWORK_CONNECTION_SETTINGS_ cs{};
         bool has = false;
-        { tt::ScopedLock l(st.lock); has = st.hosted.has_conn; cs = st.hosted.conn; }
+        { tt::SysvScopedLock l(st.lock); has = st.hosted.has_conn; cs = st.hosted.conn; }
         if (!has) return ERR_BAD_CONFIGURATION_;
         auto *v = (WLAN_HOSTED_NETWORK_CONNECTION_SETTINGS_ *)wlan_alloc(sizeof(WLAN_HOSTED_NETWORK_CONNECTION_SETTINGS_));
         if (!v) return ERR_NOT_ENOUGH_MEMORY_;
@@ -3348,7 +3349,7 @@ static WINAPI DWORD tt_WlanHostedNetworkQueryProperty(HANDLE hClientHandle, DWOR
     if (OpCode == WLAN_HOSTED_OP_SEC) {
         WLAN_HOSTED_NETWORK_SECURITY_SETTINGS_ ss{};
         bool has = false;
-        { tt::ScopedLock l(st.lock); has = st.hosted.has_sec || st.hosted.has_conn; ss = st.hosted.sec; }
+        { tt::SysvScopedLock l(st.lock); has = st.hosted.has_sec || st.hosted.has_conn; ss = st.hosted.sec; }
         if (!has) return ERR_BAD_CONFIGURATION_;
         auto *v = (WLAN_HOSTED_NETWORK_SECURITY_SETTINGS_ *)wlan_alloc(sizeof(WLAN_HOSTED_NETWORK_SECURITY_SETTINGS_));
         if (!v) return ERR_NOT_ENOUGH_MEMORY_;
@@ -3379,7 +3380,7 @@ static WINAPI DWORD tt_WlanHostedNetworkQuerySecondaryKey(HANDLE hClientHandle, 
     bool has_key = false;
     {
         wlan_state &st = state();
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         has_key = st.hosted.has_key;
         if (has_key) {
             key_copy = st.hosted.key;
@@ -3428,7 +3429,7 @@ static WINAPI DWORD tt_WlanHostedNetworkSetProperty(HANDLE hClientHandle, DWORD 
         if (!tt_peek_copy(&val, pvData, sizeof(val))) return ERR_INVALID_PARAMETER_;
         {
             wlan_state &st = state();
-            tt::ScopedLock l(st.lock);
+            tt::SysvScopedLock l(st.lock);
             st.hosted.enabled = val ? TRUE : FALSE;
         }
         if (pFailReason) *pFailReason = WLAN_HOSTED_REASON_SUCCESS;
@@ -3448,7 +3449,7 @@ static WINAPI DWORD tt_WlanHostedNetworkSetProperty(HANDLE hClientHandle, DWORD 
         }
         {
             wlan_state &st = state();
-            tt::ScopedLock l(st.lock);
+            tt::SysvScopedLock l(st.lock);
             st.hosted.conn = cs;
             st.hosted.has_conn = true;
             st.hosted.has_sec = true;
@@ -3486,7 +3487,7 @@ static WINAPI DWORD tt_WlanHostedNetworkSetSecondaryKey(HANDLE hClientHandle, DW
     }
     {
         wlan_state &st = state();
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         tt_wipe(st.hosted.key);
         st.hosted.key = std::move(key);
         st.hosted.key_is_passphrase = bIsPassPhrase ? TRUE : FALSE;
@@ -3507,7 +3508,7 @@ static DWORD hosted_init_settings_impl(HANDLE hClientHandle, DWORD *pFailReason,
     if (herr) return herr;
     {
         wlan_state &st = state();
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         if (!st.hosted.has_conn) {
             static const char kDefSsid[] = "TitaniaHosted";
             st.hosted.conn.hostedNetworkSSID.uSSIDLength = (ULONG)(sizeof(kDefSsid) - 1);

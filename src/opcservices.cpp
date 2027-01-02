@@ -35,6 +35,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/xml_esc.h"
+#include "util/sysv_lock.h"
 #include <zlib.h>
 #include <algorithm>
 #include <atomic>
@@ -796,7 +797,7 @@ public:
                 if (!bounce.append(pv, cb)) return E_OUTOFMEMORY;
                 src = (const uint8_t *)bounce.data();
             }
-            tt::ScopedLock l(buf_->lock);
+            tt::SysvScopedLock l(buf_->lock);
             uint64_t end = 0;
             if (!tt::checked_add(pos_, (uint64_t)cb, &end) || end > (uint64_t)SIZE_MAX) return E_OUTOFMEMORY;
             if (end > buf_->sz && !buf_->resize_locked((size_t)end)) return E_OUTOFMEMORY;
@@ -835,7 +836,7 @@ public:
     HRESULT WINAPI SetSize(uint64_t sz) override
     {
         if (sz > (uint64_t)SIZE_MAX) return E_OUTOFMEMORY;
-        tt::ScopedLock l(buf_->lock);
+        tt::SysvScopedLock l(buf_->lock);
         if (!buf_->resize_locked((size_t)sz)) return E_OUTOFMEMORY;
         return S_OK;
     }
@@ -870,7 +871,7 @@ public:
                 ULONG want = rem > sizeof chunk ? (ULONG)sizeof chunk : (ULONG)rem;
                 ULONG got = 0;
                 {
-                    tt::ScopedLock l(buf_->lock);
+                    tt::SysvScopedLock l(buf_->lock);
                     if (pos_ < buf_->sz) {
                         uint64_t avail = buf_->sz - pos_;
                         got = (ULONG)(want < avail ? want : avail);
@@ -902,7 +903,7 @@ public:
         STATSTG_ tmp = {};
         tmp.type = 2; /* STGTY_STREAM */
         {
-            tt::ScopedLock l(buf_->lock);
+            tt::SysvScopedLock l(buf_->lock);
             tmp.cbSize = buf_->sz;
         }
         return tt_probe_poke_copy(st, &tmp, sizeof tmp) ? S_OK : E_POINTER;
@@ -975,7 +976,7 @@ public:
             BOOL ok = FALSE;
             DWORD err = 0;
             {
-                tt::ScopedLock l(box_->lock);
+                tt::SysvScopedLock l(box_->lock);
                 if (!sfpe(box_->h, (int64_t)pos_, nullptr, 0)) {
                     err = last_err();
                 } else {
@@ -1012,7 +1013,7 @@ public:
             BOOL ok = FALSE;
             DWORD err = 0;
             {
-                tt::ScopedLock l(box_->lock);
+                tt::SysvScopedLock l(box_->lock);
                 if (!sfpe(box_->h, (int64_t)pos_, nullptr, 0)) {
                     err = last_err();
                 } else {
@@ -1119,7 +1120,7 @@ public:
         st->grfMode = 0; /* STGM_READ (Win11 reports 0 for OPC file streams regardless of mode) */
         int64_t sz = 0;
         {
-            tt::ScopedLock l(box_->lock);
+            tt::SysvScopedLock l(box_->lock);
             if (!((BOOL (WINAPI *)(HANDLE, int64_t *))TT_CACHED_FN("kernel32", "GetFileSizeEx"))(box_->h, &sz))
                 return hr_from_win32(last_err());
         }
@@ -1133,7 +1134,7 @@ public:
         if (!box_) return E_FAIL;
         uint64_t p = 0;
         {
-            tt::ScopedLock l(box_->lock);
+            tt::SysvScopedLock l(box_->lock);
             p = pos_;
         }
         box_->add();
@@ -1351,7 +1352,7 @@ public:
 
     bool empty()
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         return rels_.empty();
     }
 
@@ -1368,7 +1369,7 @@ public:
         if (!tt_read_guest_wstr(id, sid)) return E_INVALIDARG;
         OpcRelationshipObj *found = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (auto *r : rels_) {
                 if (r->id() == sid) {
                     r->retain();
@@ -1409,7 +1410,7 @@ public:
             if (!tt_read_guest_wstr(id, sid)) return E_INVALIDARG;
             if (sid.empty()) return E_INVALIDARG;
             /* Check duplicate ID before target validation (Win11 precedence). */
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (auto *r : rels_) {
                 if (r->id() == sid) return OPC_E_DUPLICATE_RELATIONSHIP_;
             }
@@ -1425,7 +1426,7 @@ public:
         for (;;) {
             cand_id = sid;
             if (!has_id) {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 for (;;) {
                     char buf[16];
                     snprintf(buf, sizeof buf, "R%08X", (unsigned)next_id_++);
@@ -1439,7 +1440,7 @@ public:
             if (!obj) return E_OUTOFMEMORY;
             bool dup = false;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 for (auto *r : rels_) {
                     if (r->id() == cand_id) { dup = true; break; }
                 }
@@ -1464,7 +1465,7 @@ public:
                 if (!tt_probe_poke_copy(relationship, &out_rel, sizeof out_rel)) {
                     bool erased = false;
                     {
-                        tt::ScopedLock l(lock_);
+                        tt::SysvScopedLock l(lock_);
                         for (size_t i = 0; i < rels_.size(); i++) {
                             if (rels_[i] == obj) { rels_.erase(rels_.begin() + (ptrdiff_t)i); gen_++; erased = true; break; }
                         }
@@ -1485,7 +1486,7 @@ public:
         if (!tt_read_guest_wstr(id, sid)) return E_INVALIDARG;
         OpcRelationshipObj *victim = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (size_t i = 0; i < rels_.size(); i++) {
                 if (rels_[i]->id() == sid) {
                     victim = rels_[i];
@@ -1508,7 +1509,7 @@ public:
         if (!tt_read_guest_wstr(id, sid)) return E_INVALIDARG;
         BOOL found = FALSE;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (auto *r : rels_) {
                 if (r->id() == sid) { found = TRUE; break; }
             }
@@ -1522,7 +1523,7 @@ public:
         std::vector<OpcRelationshipObj *> snap;
         uint64_t g = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             g = gen_;
             snap = rels_;
             for (auto *r : snap) r->retain();
@@ -1545,7 +1546,7 @@ public:
         std::vector<OpcRelationshipObj *> snap;
         uint64_t g = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             g = gen_;
             size_t match_n = 0;
             for (auto *r : rels_) if (r->type() == stype) match_n++;
@@ -1572,7 +1573,7 @@ public:
         tt::CallRefs refs;
         std::vector<OpcRelationshipObj *> snap;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             snap = rels_;
             for (auto *r : snap) r->retain();
         }
@@ -1870,7 +1871,7 @@ public:
         if (!uri_lower(name, key)) return E_INVALIDARG;
         OpcPartObj *found = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (auto *p : parts_) {
                 if (p->name_lower() == key) {
                     p->retain();
@@ -1911,7 +1912,7 @@ public:
         }
         bool dup = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (auto *ex : parts_) {
                 if (ex->name_lower() == p->name_lower()) { dup = true; break; }
             }
@@ -1941,7 +1942,7 @@ public:
         if (!uri_lower(name, key)) return E_INVALIDARG;
         OpcPartObj *victim = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (size_t i = 0; i < parts_.size(); i++) {
                 if (parts_[i]->name_lower() == key) {
                     victim = parts_[i];
@@ -1964,7 +1965,7 @@ public:
         if (!uri_lower(name, key)) return E_INVALIDARG;
         BOOL found = FALSE;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (auto *p : parts_) {
                 if (p->name_lower() == key) { found = TRUE; break; }
             }
@@ -1978,7 +1979,7 @@ public:
         std::vector<OpcPartObj *> snap;
         uint64_t g = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             g = gen_;
             snap = parts_;
             for (auto *p : snap) p->retain();
@@ -2098,7 +2099,7 @@ class OpcPackageObj final : public tt::Com<OpcPackageObj, IOpcPackage> {
             tt_mutex_unlock_plain(&o->load_lock_);
         }, /*at_end=*/true);
         {
-            tt::ScopedLock l(load_lock_);
+            tt::SysvScopedLock l(load_lock_);
             while (load_state_ == LOADING) {
                 if (loader_pinned_ ? (tt_pin_count(&load_cv_) != 0) : pthread_equal(loader_thr_, self)) return E_FAIL;
                 tt_cond_wait_look(&load_cv_, &load_lock_);
@@ -2118,7 +2119,7 @@ class OpcPackageObj final : public tt::Com<OpcPackageObj, IOpcPackage> {
         });
         HRESULT hr = stm ? populate_package_from_stream(stm->ptr, parts_, rels_) : E_FAIL;
         {
-            tt::ScopedLock l(load_lock_);
+            tt::SysvScopedLock l(load_lock_);
             if (loader_pinned_) { tt_pin_drop(&load_cv_); loader_pinned_ = false; }
             load_hr_ = hr;
             load_state_ = LOADED;
@@ -3321,7 +3322,7 @@ public:
         if (!probe_out(out)) return E_POINTER;
         std::u16string copy;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_str_reserve(copy, sig_id_.size())) return E_OUTOFMEMORY;
             copy.assign(sig_id_);
         }
@@ -3331,7 +3332,7 @@ public:
     {
         std::u16string v;
         if (s && !tt_read_guest_wstr(s, v)) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         sig_id_ = std::move(v);
         return S_OK;
     }
@@ -3340,7 +3341,7 @@ public:
         if (!probe_out(out)) return E_POINTER;
         std::u16string copy;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_str_reserve(copy, sig_method_.size())) return E_OUTOFMEMORY;
             copy.assign(sig_method_);
         }
@@ -3350,7 +3351,7 @@ public:
     {
         std::u16string v;
         if (!s || !tt_read_guest_wstr(s, v) || v.empty()) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         sig_method_ = std::move(v);
         return S_OK;
     }
@@ -3359,7 +3360,7 @@ public:
         if (!probe_out(out)) return E_POINTER;
         std::u16string copy;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_str_reserve(copy, digest_method_.size())) return E_OUTOFMEMORY;
             copy.assign(digest_method_);
         }
@@ -3369,7 +3370,7 @@ public:
     {
         std::u16string v;
         if (!s || !tt_read_guest_wstr(s, v) || v.empty()) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         digest_method_ = std::move(v);
         return S_OK;
     }
@@ -3378,7 +3379,7 @@ public:
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         DWORD v;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             v = cert_embed_;
         }
         return tt_probe_poke_copy(out, &v, sizeof v) ? S_OK : E_POINTER;
@@ -3394,7 +3395,7 @@ public:
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         DWORD v;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             v = time_fmt_;
         }
         return tt_probe_poke_copy(out, &v, sizeof v) ? S_OK : E_POINTER;
@@ -3415,7 +3416,7 @@ public:
         if (!probe_out(out)) return E_POINTER;
         tt::ComBoxNode<IOpcPartUri> *n = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             n = sig_part_name_.node();
             if (n) n->pin();
         }
@@ -3439,7 +3440,7 @@ public:
         if (name) next = tt::ComBox<IOpcPartUri>(tt::ComBoxNode<IOpcPartUri>::retain(name));
         tt::ComBox<IOpcPartUri> old;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             old = std::move(sig_part_name_);
             sig_part_name_ = std::move(next);
         }
@@ -3598,7 +3599,7 @@ public:
                 tt::Box<tt::ComBox<IOpcPartUri>> ov;
                 if (!ov) return E_OUTOFMEMORY;
                 {
-                    tt::ScopedLock l(lock_);
+                    tt::SysvScopedLock l(lock_);
                     *ov = origin_override_;
                 }
                 if (*ov) {
@@ -3633,7 +3634,7 @@ public:
             next = tt::ComBox<IOpcPartUri>(tt::ComBoxNode<IOpcPartUri>::retain(signatureOriginPartName));
         tt::ComBox<IOpcPartUri> old;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             old = std::move(origin_override_);
             origin_override_ = std::move(next);
         }
@@ -3933,7 +3934,7 @@ public:
         if (hr < 0) return hr;
         if (hr != S_OK || !origin_uri) {
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 bufs->ov = origin_override_;
             }
             if (bufs->ov) {

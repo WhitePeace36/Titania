@@ -27,6 +27,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <dirent.h>
 #include <errno.h>
 #include <climits>
@@ -148,7 +149,7 @@ static void adl_drain_retired(void)
     tt::UnwindUndo repush(nullptr, adl_repush_retired, /*at_end=*/true);
     ADLContextImpl *list = nullptr;
     {
-        tt::ScopedLock l(adl_lock);
+        tt::SysvScopedLock l(adl_lock);
         list = adl_retired;
         __atomic_store_n(&adl_retired, (ADLContextImpl *)nullptr, __ATOMIC_RELAXED);
         repush.held(list);
@@ -223,7 +224,7 @@ static void adl_release(void *p, tt::UnwindUndo *u = nullptr)
     ADLContextImpl *c = static_cast<ADLContextImpl *>(p);
     bool del = false;
     {
-        tt::ScopedLock l(adl_lock);
+        tt::SysvScopedLock l(adl_lock);
         if (u) u->end();
         if (--c->refs == 0) del = true;
     }
@@ -251,7 +252,7 @@ struct Held {
     ADLContextImpl *c = nullptr;
     static ADLContextImpl *acquire(void *handle, adl_malloc_t *alloc_out, int *err_out, tt::UnwindUndo *u)
     {
-        tt::ScopedLock l(adl_lock);
+        tt::SysvScopedLock l(adl_lock);
         ADLContextImpl *r = handle ? nullptr : adl_default;
         for (ADLContextImpl *p = adl_contexts; handle && p; p = p->next) if (p == handle) { r = p; break; }
         if (!r) { *err_out = handle ? ADL_ERR_INVALID_PARAM : ADL_ERR_NOT_INIT; return nullptr; }
@@ -306,13 +307,13 @@ static CDECL int tt_ADL2_Main_Control_Create(adl_malloc_t alloc, int enum_connec
     ADLContextImpl *c = build(alloc);
     if (!c) return ADL_ERR;
     {
-        tt::ScopedLock l(adl_lock);
+        tt::SysvScopedLock l(adl_lock);
         c->next = adl_contexts; adl_contexts = c;
     }
     if (!tt_mem_writable(out, sizeof *out) || !tt_poke_copy(out, &c, sizeof c)) {
         ADLContextImpl *doomed = nullptr;
         {
-            tt::ScopedLock l(adl_lock);
+            tt::SysvScopedLock l(adl_lock);
             if (unlink_ctx_locked(c) && --c->refs == 0) doomed = c;
         }
         delete doomed;
@@ -325,7 +326,7 @@ static CDECL int tt_ADL2_Main_Control_Destroy(void *handle)
     if (!handle) return ADL_ERR_NULL_POINTER;
     ADLContextImpl *doomed = nullptr;
     {
-        tt::ScopedLock l(adl_lock);
+        tt::SysvScopedLock l(adl_lock);
         ADLContextImpl *c = nullptr;
         for (ADLContextImpl *p = adl_contexts; p; p = p->next) if (p == handle) { c = p; break; }
         if (!c) return ADL_ERR_INVALID_PARAM;
@@ -344,13 +345,13 @@ static CDECL int tt_ADL_Main_Control_Create(adl_malloc_t alloc, int enum_connect
     (void)enum_connected;
     if (!tt_code_callable((const void *)alloc)) return ADL_ERR_INVALID_CALLBACK;
     {
-        tt::ScopedLock l(adl_lock);
+        tt::SysvScopedLock l(adl_lock);
         if (adl_default) { adl_default->alloc = alloc; return ADL_OK; }
     }
     ADLContextImpl *c = build(alloc);
     if (!c) return ADL_ERR;
     {
-        tt::ScopedLock l(adl_lock);
+        tt::SysvScopedLock l(adl_lock);
         if (adl_default) { adl_default->alloc = alloc; }
         else { c->next = adl_contexts; adl_contexts = c; adl_default = c; c = nullptr; }
     }
@@ -361,7 +362,7 @@ static CDECL int tt_ADL_Main_Control_Destroy(void)
 {
     ADLContextImpl *doomed = nullptr;
     {
-        tt::ScopedLock l(adl_lock);
+        tt::SysvScopedLock l(adl_lock);
         ADLContextImpl *c = adl_default;
         if (!c) return ADL_OK;   /* nothing to release */
         unlink_ctx_locked(c);
@@ -509,14 +510,14 @@ static long long adl_vram_used_cached(const tt_gpu &g)
     constexpr uint64_t kVramTtlMs = 200ULL;
     uint64_t now = adl_mono_ms();
     {
-        tt::ScopedLock lk(g_adl_sysfs_mu);
+        tt::SysvScopedLock lk(g_adl_sysfs_mu);
         auto it = g_adl_sysfs_cache.find(key);
         if (it != g_adl_sysfs_cache.end() && it->second.vram_valid && (now - it->second.vram_ts_ms) < kVramTtlMs)
             return it->second.vram_used;
     }
     long long v = tt_gpu_sysfs_int(g, "mem_info_vram_used", -1);
     {
-        tt::ScopedLock lk(g_adl_sysfs_mu);
+        tt::SysvScopedLock lk(g_adl_sysfs_mu);
         auto it = g_adl_sysfs_cache.find(key);
         if (it != g_adl_sysfs_cache.end()) {
             it->second.vram_used = v;
@@ -536,14 +537,14 @@ static long long adl_vis_vram_total_cached(const tt_gpu &g)
     uint64_t key = adl_gpu_key(g);
     if (!key) return -1;
     {
-        tt::ScopedLock lk(g_adl_sysfs_mu);
+        tt::SysvScopedLock lk(g_adl_sysfs_mu);
         auto it = g_adl_sysfs_cache.find(key);
         if (it != g_adl_sysfs_cache.end() && it->second.vis_vram_valid)
             return it->second.vis_vram;
     }
     long long v = tt_gpu_sysfs_int(g, "mem_info_vis_vram_total", -1);
     {
-        tt::ScopedLock lk(g_adl_sysfs_mu);
+        tt::SysvScopedLock lk(g_adl_sysfs_mu);
         auto it = g_adl_sysfs_cache.find(key);
         if (it != g_adl_sysfs_cache.end()) {
             it->second.vis_vram = v;
@@ -562,14 +563,14 @@ static long long adl_max_link_width_cached(const tt_gpu &g, long long fallback)
     uint64_t key = adl_gpu_key(g);
     if (!key) return fallback;
     {
-        tt::ScopedLock lk(g_adl_sysfs_mu);
+        tt::SysvScopedLock lk(g_adl_sysfs_mu);
         auto it = g_adl_sysfs_cache.find(key);
         if (it != g_adl_sysfs_cache.end() && it->second.max_link_valid)
             return it->second.max_link >= 0 ? it->second.max_link : fallback;
     }
     long long v = tt_gpu_sysfs_int(g, "max_link_width", -1);
     {
-        tt::ScopedLock lk(g_adl_sysfs_mu);
+        tt::SysvScopedLock lk(g_adl_sysfs_mu);
         auto it = g_adl_sysfs_cache.find(key);
         if (it != g_adl_sysfs_cache.end()) {
             it->second.max_link = v;
@@ -590,7 +591,7 @@ static AdlActivitySnap adl_activity_cached(const tt_gpu &g)
     constexpr uint64_t kActTtlMs = 200ULL;
     uint64_t now = adl_mono_ms();
     {
-        tt::ScopedLock lk(g_adl_sysfs_mu);
+        tt::SysvScopedLock lk(g_adl_sysfs_mu);
         auto it = g_adl_sysfs_cache.find(key);
         if (it != g_adl_sysfs_cache.end() && it->second.act_valid && (now - it->second.act_ts_ms) < kActTtlMs)
             return it->second.act;
@@ -601,7 +602,7 @@ static AdlActivitySnap adl_activity_cached(const tt_gpu &g)
     snap.m_ok = dpm_levels_read(g, "pp_dpm_mclk", &snap.m_lo, &snap.m_hi, &snap.m_cur);
     snap.cur_link = tt_gpu_sysfs_int(g, "current_link_width", 0);
     {
-        tt::ScopedLock lk(g_adl_sysfs_mu);
+        tt::SysvScopedLock lk(g_adl_sysfs_mu);
         auto it = g_adl_sysfs_cache.find(key);
         if (it != g_adl_sysfs_cache.end()) {
             it->second.act = snap;
@@ -826,7 +827,7 @@ static CDECL int tt_ADL2_Adapter_VRAMUsage_Get(void *ctx, int i, int *mb)
 static CDECL int tt_ADL2_Adapter_DedicatedVRAMUsage_Get(void *ctx, int i, int *mb) { return tt_ADL2_Adapter_VRAMUsage_Get(ctx, i, mb); }
 
 /* ---- Crossfire: one GPU renders */
-static CDECL int tt_ADL2_Adapter_Crossfire_Caps(void *ctx, int i, int *preferred, int *n, void **combos)
+[[gnu::noinline]] static CDECL int tt_ADL2_Adapter_Crossfire_Caps(void *ctx, int i, int *preferred, int *n, void **combos)
 {
     Held h(ctx);
     if (!h.c) return h.err;
@@ -1024,7 +1025,7 @@ static int temperature_mc(const tt_gpu &g)   /* millidegrees Celsius, -1 unknown
     uint64_t now = adl_mono_ms();
     std::string cached_path;
     {
-        tt::ScopedLock lk(g_adl_sysfs_mu);
+        tt::SysvScopedLock lk(g_adl_sysfs_mu);
         auto it = g_adl_sysfs_cache.find(key);
         if (it != g_adl_sysfs_cache.end() && it->second.temp_known) {
             uint64_t ttl = it->second.temp_mc >= 0 ? kTempTtlMs : kHwmonNegTtlMs;
@@ -1039,7 +1040,7 @@ static int temperature_mc(const tt_gpu &g)   /* millidegrees Celsius, -1 unknown
         if (FILE *f = fopen(cached_path.c_str(), "re")) {
             if (fscanf(f, "%d", &r) != 1) r = -1;
             fclose(f);
-            tt::ScopedLock lk(g_adl_sysfs_mu);
+            tt::SysvScopedLock lk(g_adl_sysfs_mu);
             auto it = g_adl_sysfs_cache.find(key);
             if (it != g_adl_sysfs_cache.end()) {
                 it->second.temp_mc = r;
@@ -1071,7 +1072,7 @@ static int temperature_mc(const tt_gpu &g)   /* millidegrees Celsius, -1 unknown
         closedir(d);
     }
     {
-        tt::ScopedLock lk(g_adl_sysfs_mu);
+        tt::SysvScopedLock lk(g_adl_sysfs_mu);
         auto it = g_adl_sysfs_cache.find(key);
         if (it != g_adl_sysfs_cache.end()) {
             it->second.temp_path = std::move(found_path);

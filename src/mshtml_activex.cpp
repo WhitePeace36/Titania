@@ -19,6 +19,7 @@
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include "util/com_cold.h"
+#include "util/sysv_lock.h"
 
 #include <cstddef>
 #include <cstdlib>
@@ -689,7 +690,7 @@ public:
         auto box = tt::ComBox<IDispatch>::retain(h);
         tt::ComBox<IDispatch> old;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             auto it = handlers_.find(id);
             if (it != handlers_.end()) {
                 old = std::move(it->second);
@@ -706,7 +707,7 @@ public:
     {
         std::unordered_map<DISPID, tt::ComBox<IDispatch>> old;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             old.swap(handlers_);
         }
     }
@@ -735,7 +736,7 @@ public:
         }
         tt::ComBox<IDispatch> tmp;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             auto it = handlers_.find(id);
             if (it != handlers_.end()) tmp = it->second;
         }
@@ -771,7 +772,7 @@ class AxPluginSite final : public IOleClientSite_ax {
 
     IMshtmlDocumentHost *lock_doc()
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (!doc_host_ || !doc_host_->host_try_addref()) return nullptr;
         return doc_host_;
     }
@@ -896,7 +897,7 @@ class AxPluginSite final : public IOleClientSite_ax {
                 if (!doc) { if (frame) frame->Release(); return E_OUTOFMEMORY; }
             }
             RECT r{};
-            { tt::ScopedLock l(s_->mu_); r = s_->pos_rect_; }
+            { tt::SysvScopedLock l(s_->mu_); r = s_->pos_rect_; }
             bool ok = true;
             if (ppFrame) { void *fp = frame; if (!tt_probe_poke_copy(ppFrame, &fp, sizeof(fp))) ok = false; }
             if (ok && ppDoc) { void *dp = doc; if (!tt_probe_poke_copy(ppDoc, &dp, sizeof(dp))) ok = false; }
@@ -931,7 +932,7 @@ class AxPluginSite final : public IOleClientSite_ax {
         {
             RECT tmp{};
             if (r && tt_probe_peek_copy(&tmp, r, sizeof(tmp))) {
-                tt::ScopedLock l(s_->mu_);
+                tt::SysvScopedLock l(s_->mu_);
                 s_->pos_rect_ = tmp;
             }
             return S_OK;
@@ -940,7 +941,7 @@ class AxPluginSite final : public IOleClientSite_ax {
         {
             bool first = false;
             {
-                tt::ScopedLock l(s_->mu_);
+                tt::SysvScopedLock l(s_->mu_);
                 if (!s_->ip_activated_) { s_->ip_activated_ = true; first = true; }
             }
             if (!first) return S_OK;
@@ -1080,45 +1081,45 @@ public:
 
     void set_owner(std::weak_ptr<ActiveXHostImpl> owner)
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         owner_ = std::move(owner);
     }
 
     void detach()
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         doc_host_ = nullptr;
         owner_.reset();
     }
 
     bool is_ui_active()
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         return ui_active_;
     }
 
     void set_pos_size(LONG w, LONG h)
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (w > 0) pos_rect_.right = pos_rect_.left + w;
         if (h > 0) pos_rect_.bottom = pos_rect_.top + h;
     }
 
     RECT get_pos_rect()
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         return pos_rect_;
     }
 
     void set_ready_state(LONG rs)
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         ready_state_ = rs;
     }
 
     LONG get_ready_state()
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         return ready_state_;
     }
 
@@ -1279,7 +1280,7 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
 
     std::shared_ptr<AxComState> snap_com()
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (closed_) return nullptr;
         return com_;
     }
@@ -1319,7 +1320,7 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
         IOleInPlaceObject_ax *ip = nullptr;
         IMshtmlDocumentHost *dh = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_ || inplace_active_ || !com_) { ch_u.end(); delete ch; return; }
             *ch = com_;
             ole = (*ch)->ole_obj;
@@ -1351,7 +1352,7 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
 
         /* Re-read ip after DoVerb (OnInPlaceActivate -> query_inplace_window may have populated it). */
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (!closed_) ip = (*ch)->ip_obj;
         }
         if (!ip && unk && tt_probe_com_iface(unk, 3, true)) {
@@ -1361,7 +1362,7 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
             if (qi_ip) {
                 IOleInPlaceObject_ax *discard = nullptr;
                 {
-                    tt::ScopedLock l(mu_);
+                    tt::SysvScopedLock l(mu_);
                     if (!closed_ && !(*ch)->ip_obj) { (*ch)->ip_obj = qi_ip; ip = qi_ip; }
                     else { ip = (*ch)->ip_obj; discard = qi_ip; }
                 }
@@ -1407,7 +1408,7 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
         tt::IUnknown *unk = nullptr;
         IOleControl_ax *ole_ctrl = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) return false;
             if (has_ev_sink_) return true;
             *ch = com_;
@@ -1535,7 +1536,7 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
         }
         bool installed = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (!closed_ && !has_ev_sink_) {
                 ev_source_iid_ = src_iid;
                 ev_cookie_ = cookie;
@@ -1551,7 +1552,7 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
             cp->Unadvise(cookie);
         }
         refs.undo(cp);
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         return !closed_ && has_ev_sink_;
     }
 
@@ -1573,7 +1574,7 @@ public:
         IDispatch *d = nullptr;
         AxPluginSite *s = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (!closed_ && com_) {
                 *ch = com_;
                 d = (*ch)->disp;
@@ -1597,7 +1598,7 @@ public:
         tt::IUnknown *u = nullptr;
         IOleInPlaceObject_ax *ip = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (!closed_ && com_) {
                 *ch = com_;
                 u = (*ch)->unk;
@@ -1612,7 +1613,7 @@ public:
                 if (qi_ip) {
                     IOleInPlaceObject_ax *discard = nullptr;
                     {
-                        tt::ScopedLock l(mu_);
+                        tt::SysvScopedLock l(mu_);
                         if (!closed_ && !(*ch)->ip_obj) { (*ch)->ip_obj = qi_ip; ip = qi_ip; }
                         else { ip = (*ch)->ip_obj; discard = qi_ip; }
                     }
@@ -1638,7 +1639,7 @@ public:
         tt::UnwindUndo init_u(this, [](void *p) { if (p && !tt_unwind_ending) static_cast<ActiveXHostImpl *>(p)->close(); });
         AxComState *cs = ch->get();
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) { init_u.end(); return false; }
             com_ = *ch;
         }
@@ -1647,7 +1648,7 @@ public:
             ax_safe_release(u);
         };
         auto store_field = [&](auto &slot, auto *val) -> bool {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) return false;
             slot = val;
             return true;
@@ -1826,7 +1827,7 @@ public:
 
         bool published = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             published = !closed_;
         }
         init_u.end();
@@ -1932,7 +1933,7 @@ public:
         /* Remap into disjoint kAxDispidBase..kAxDispidMax range so control DISPIDs (1..40, etc.) never collide with DOM built-ins */
         DISPID mapped = -1;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) return kDispEUnknown_ax;
             for (size_t i = 0; i < disp_map_.size(); i++) {
                 if (disp_map_[i] == inner) {
@@ -1978,7 +1979,7 @@ public:
         IDispatch *disp = nullptr;
         IDispatchEx_ax *dispex = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_ || !com_ || idx >= disp_map_.size()) return kDispEMember_ax;
             fh->c = com_;
             disp = fh->c->disp;
@@ -2044,7 +2045,7 @@ public:
         {
             std::u16string key = event_name;
             for (char16_t &ch : key) if (ch >= u'A' && ch <= u'Z') ch = (char16_t)(ch + 32);
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_ || !ev_sink_) { delete sh; return E_NOINTERFACE; }
             auto it = ev_name_to_dispid_.find(key);
             if (it == ev_name_to_dispid_.end()) { delete sh; return kDispEUnknown_ax; }
@@ -2105,7 +2106,7 @@ public:
         DWORD ev_cookie = 0;
         bool was_ip_active = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) {
                 hold_u.end();
                 delete hold;
@@ -2183,7 +2184,7 @@ void AxPluginSite::refresh_readystate_from_owner()
 {
     auto *ow = new (std::nothrow) std::shared_ptr<ActiveXHostImpl>();
     if (!ow) return;
-    { tt::ScopedLock l(mu_); *ow = owner_.lock(); }
+    { tt::SysvScopedLock l(mu_); *ow = owner_.lock(); }
     tt::UnwindUndo ow_u(ow, ax_drop_sp_box<ActiveXHostImpl>);
     if (*ow) (*ow)->refresh_readystate();
     ow_u.end();
@@ -2194,7 +2195,7 @@ void AxPluginSite::query_owner_inplace_window()
 {
     auto *ow = new (std::nothrow) std::shared_ptr<ActiveXHostImpl>();
     if (!ow) return;
-    { tt::ScopedLock l(mu_); *ow = owner_.lock(); }
+    { tt::SysvScopedLock l(mu_); *ow = owner_.lock(); }
     tt::UnwindUndo ow_u(ow, ax_drop_sp_box<ActiveXHostImpl>);
     if (*ow) (*ow)->query_inplace_window();
     ow_u.end();

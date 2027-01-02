@@ -23,6 +23,7 @@
 #include "util/random.h"
 #include "util/url_pct.h"
 #include "util/wipe.h"
+#include "util/sysv_lock.h"
 unsigned tt_tls_trust_generation(void);                                                                  /* src/crypt32.cpp */
 DWORD tt_tls_revocation(const std::vector<std::string> &ders);   /* src/crypt_chain.cpp */
 unsigned tt_tls_get_trust_ders(std::vector<std::string> &roots, std::vector<std::string> &disallowed);   /* src/crypt32.cpp */
@@ -493,7 +494,7 @@ static void box_stop_mux(tt_http_share_box *b)
     if (!b) return;
     CURLM *wake = nullptr;
     {
-        tt::ScopedLock lk(b->mux_mu);
+        tt::SysvScopedLock lk(b->mux_mu);
         b->mux_stop = true;
         if (b->mux_running && b->mux_m) wake = b->mux_m;
     }
@@ -868,7 +869,7 @@ DWORD tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie, 
     if (gone) until = 1;
     else if (aged && (from_server || !until || until >= now)) until = age <= 0 ? 1 : now + std::min<long long>(age, LLONG_MAX - now);
     jar_cookie jc{ domain.empty() ? host : domain, cpath, std::string(name), std::string(val), !alone, secure, httponly, until };
-    tt::ScopedLock l(s->jar_mu);
+    tt::SysvScopedLock l(s->jar_mu);
     if (!httponly_ok)
         for (const jar_cookie &o : s->cookies)
             if (o.httponly && o.name == name && domain_covers(o.domain, host) && !expired(o, now)) return 4317 /* ERROR_INVALID_OPERATION */;
@@ -889,7 +890,7 @@ std::string tt_http_cookies_netscape(tt_http_share *s)
     std::string r;
     if (!s || !cu_ready()) return r;
     int64_t now = tt_host_clock(CLOCK_REALTIME).sec;
-    tt::ScopedLock l(s->jar_mu);
+    tt::SysvScopedLock l(s->jar_mu);
     for (const jar_cookie &c : s->cookies) if (c.expires && !expired(c, now)) { if (!append_jar_line(r, c, true)) break; }
     return r;
 }
@@ -913,7 +914,7 @@ bool tt_http_cookie_import_line(tt_http_share *s, const char *line)
     if (c.expires <= 0 || c.expires < tt_host_clock(CLOCK_REALTIME).sec) return true;
     for (char &ch : c.domain) ch = (char)tolower((unsigned char)ch);
     c.subdomains = !tt_http_public_suffix(c.domain, true) && !numeric_end(c.domain);
-    tt::ScopedLock l(s->jar_mu);
+    tt::SysvScopedLock l(s->jar_mu);
     jar_set(s, std::move(c));
     return true;
 }
@@ -936,7 +937,7 @@ static std::string get_cookies_impl(tt_http_share *s, const char *url, bool http
     if (!s || !cu_ready()) return r;
     bool secure; std::string path, host = url_host(url, &path, &secure), dir = path_dir(path);
     int64_t now = tt_host_clock(CLOCK_REALTIME).sec;
-    tt::ScopedLock l(s->jar_mu);
+    tt::SysvScopedLock l(s->jar_mu);
     for (const jar_cookie &c : s->cookies) {
         if ((!all && !long_cookie(c)) || (name && c.name != name) || !cookie_matches(c, host, secure, httponly_ok, now)) continue;
         if (!(for_request ? path_matches(c.path, path) : !dir.compare(0, c.path.size(), c.path))) continue;
@@ -956,7 +957,7 @@ static std::string request_cookies(tt_http_share *s, const char *url)
     if (!s) return {};
     bool https; std::string r, path, host = url_host(url, &path, &https);
     int64_t now = tt_host_clock(CLOCK_REALTIME).sec;
-    tt::ScopedLock l(s->jar_mu);
+    tt::SysvScopedLock l(s->jar_mu);
     std::vector<const jar_cookie *> v;
     for (const jar_cookie &c : s->cookies) {
         if (cookie_matches(c, host, https, true, now) && path_matches(path_key(c.path), path)) {
@@ -1369,9 +1370,9 @@ struct HostSlots {
         drain_retired_waiters();
         /* Uncontended fast path: zero Waiter alloc, zero pthread_cond_init, zero clock_gettime, zero UnwindUndo. */
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             bool c;
-            { tt::ScopedLock rl(r->mu); c = r->cancel; }
+            { tt::SysvScopedLock rl(r->mu); c = r->cancel; }
             if (c || tt_process_only_exiter()) return 0;
             auto oit = origins.find(origin);
             if (oit == origins.end()) {
@@ -1407,7 +1408,7 @@ struct HostSlots {
         tt::UnwindUndo waiter_undo(w, waiter_at_end, /*at_end=*/true);
         int rc = 0;
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             auto oit = origins.find(origin);
             if (oit == origins.end()) {
                 size_t extra = 0;
@@ -1421,20 +1422,20 @@ struct HostSlots {
             Origin &o = oit->second;
             for (;;) {
                 bool c;
-                { tt::ScopedLock rl(r->mu); c = r->cancel; }
+                { tt::SysvScopedLock rl(r->mu); c = r->cancel; }
                 if (c || tt_process_only_exiter()) { rc = 0; break; }
                 if (o.active < limit) { o.active++; rc = 1; break; }
                 if (!w->linked) {
                     w->orig = &o;
                     link_locked(o, w);
                     w->linked = true;
-                    { tt::ScopedLock rl(r->mu); c = r->cancel; }
+                    { tt::SysvScopedLock rl(r->mu); c = r->cancel; }
                     if (c || tt_process_only_exiter()) { rc = 0; break; }
                 }
                 bool waited = tt_cond_wait_look(&w->cv, &mu, deadline_ns);
                 w->signaled = false;
                 if (!waited) {
-                    { tt::ScopedLock rl(r->mu); c = r->cancel; }
+                    { tt::SysvScopedLock rl(r->mu); c = r->cancel; }
                     if (c || tt_process_only_exiter()) { rc = 0; break; }
                     if (o.active < limit) { o.active++; rc = 1; break; }
                     rc = -1;
@@ -1450,7 +1451,7 @@ struct HostSlots {
         pthread_cond_destroy(&w->cv);
         delete w;
         if (rc < 0) {
-            tt::ScopedLock rl(r->mu);
+            tt::SysvScopedLock rl(r->mu);
             r->timed_out = true;
         }
         return rc;
@@ -1525,7 +1526,7 @@ void HostSlots::drain_retired_waiters()
         }
         HostSlots *hs = cur->owner;
         if (hs && !cur->origin.empty()) {
-            tt::ScopedLock lk(hs->mu);
+            tt::SysvScopedLock lk(hs->mu);
             auto it = hs->origins.find(cur->origin);
             if (it != hs->origins.end() && it->second.active == 0 && !it->second.head)
                 hs->origins.erase(it);
@@ -1594,7 +1595,7 @@ void jar_load(xfer *x)
     cu.easy_setopt(x->h, CURLOPT_COOKIELIST, "ALL");
     if (!x->sh) return;
     int64_t now = tt_host_clock(CLOCK_REALTIME).sec;
-    tt::ScopedLock l(x->sh->jar_mu);
+    tt::SysvScopedLock l(x->sh->jar_mu);
     for (const jar_cookie &c : x->sh->cookies)
         if (!long_cookie(c) && !expired(c, now)) cu.easy_setopt(x->h, CURLOPT_COOKIELIST, jar_line(c).c_str());
 }
@@ -2338,7 +2339,7 @@ unsigned ossl_sync_trust()
         /* another TLS library: it cannot be told what Windows disallows, so the transfer needs to know whether there is anything */
         static std::atomic<unsigned> seen{ ~0u };
         if (seen.load(std::memory_order_acquire) != raw) {
-            tt::ScopedLock lk(ossl_trust_mu);
+            tt::SysvScopedLock lk(ossl_trust_mu);
             if (seen.load(std::memory_order_relaxed) != raw) {
                 std::vector<std::string> roots, disallowed;
                 tt_tls_get_trust_ders(roots, disallowed);
@@ -2854,7 +2855,7 @@ void *mux_worker(void *arg)
     for (;;) {
         std::vector<tt_http_req *> incoming;
         {
-            tt::ScopedLock lk(box->mux_mu);
+            tt::SysvScopedLock lk(box->mux_mu);
             if (!box->mux_q.empty()) incoming.swap(box->mux_q);
             else if (active.empty()) {
                 if (box->mux_stop) {
@@ -2983,7 +2984,7 @@ bool mux_try_submit(tt_http_req *r)
     tt_http_share *sh = nullptr;
     unsigned trust_gen = 0;
     {
-        tt::ScopedLock lk(r->mu);
+        tt::SysvScopedLock lk(r->mu);
         if (r->upload_total > 0 && !(r->up_pos == 0 && r->up.size() == r->upload_total))
             return false;
         sh = r->xfer_share;
@@ -2995,7 +2996,7 @@ bool mux_try_submit(tt_http_req *r)
     bool spawn = false, queued = false;
     CURLM *wake_m = nullptr;
     {
-        tt::ScopedLock lk(box->mux_mu);
+        tt::SysvScopedLock lk(box->mux_mu);
         if (!box->mux_stop) {
             if (!box->mux_m) {
                 box->mux_m = multi_new();
@@ -3030,7 +3031,7 @@ bool mux_try_submit(tt_http_req *r)
             bool removed = false;
             std::vector<tt_http_req *> stranded;
             {
-                tt::ScopedLock lk(box->mux_mu);
+                tt::SysvScopedLock lk(box->mux_mu);
                 box->mux_running = false;
                 stranded.swap(box->mux_q);
             }
@@ -3120,7 +3121,7 @@ static bool xfer_pool_submit(tt_http_req *r)
     XferPool &p = xfer_pool();
     tt::NoStop ns;
     {
-        tt::ScopedLock lk(p.mu);
+        tt::SysvScopedLock lk(p.mu);
         if (!http_dq_push(p.q, r)) return false;
         if (p.idle > 0) {
             p.idle--;
@@ -3139,7 +3140,7 @@ static bool xfer_pool_submit(tt_http_req *r)
     pthread_attr_destroy(&a);
     if (!e) return true;
 
-    tt::ScopedLock lk(p.mu);
+    tt::SysvScopedLock lk(p.mu);
     p.total--;
     if (!p.q) return true;
     auto it = std::find(p.q->begin(), p.q->end(), r);
@@ -3230,7 +3231,7 @@ tt_ws_conn *tt_ws_take(tt_http_req *r)
 {
     if (!tt_http_is_started(r)) return nullptr;
     {
-        tt::ScopedLock lk(r->mu);
+        tt::SysvScopedLock lk(r->mu);
         while (!r->done && !tt_process_only_exiter()) tt_cond_wait_look(&r->cv, &r->mu);   /* the transfer thread ends right after the handshake */
     }
     tt_http_stop(r);
@@ -3287,7 +3288,7 @@ bool tt_ws_send_all(tt_ws_conn *c, const void *p, size_t n)
             c->senders++;
             snd_u.held(c);
         }
-        tt::ScopedLock iolk(c->io);
+        tt::SysvScopedLock iolk(c->io);
         {
             tt::NoStop ns;
             c->senders--;
@@ -3763,7 +3764,7 @@ bool tt_http_start(tt_http_req *r)
         pthread_mutex_unlock(&r->mu);
         ok = xfer_submit(r);
         if (!ok) {
-            tt::ScopedLock lk(r->mu);
+            tt::SysvScopedLock lk(r->mu);
             share_unref(r->xfer_share); r->xfer_share = nullptr;
             r->started = false; r->joined = true;
             r->err = TT_HTTP_OTHER; r->done = r->headers_done = true;
@@ -3833,7 +3834,7 @@ bool tt_http_write(tt_http_req *r, const void *p, size_t n, long send_ms, tt_htt
         if (!tt_peek_copy(chunk.get(), (const char *)p + off, c)) return false;
         int room;
         {
-            tt::ScopedLock lk(r->mu);
+            tt::SysvScopedLock lk(r->mu);
             room = wait_for_room(r, c, send_ms, begin, why);
             if (room > 0) {
                 drop_sent(r);
@@ -3847,7 +3848,7 @@ bool tt_http_write(tt_http_req *r, const void *p, size_t n, long send_ms, tt_htt
 }
 bool tt_http_wait_sent(tt_http_req *r, uint64_t bytes)
 {
-    tt::ScopedLock lk(r->mu);
+    tt::SysvScopedLock lk(r->mu);
     while (!r->done && !r->headers_done && !(bytes ? r->up_sent >= bytes : r->sent) && !tt_process_only_exiter())
         tt_cond_wait_look(&r->cv, &r->mu);
     /* a transfer that went out (on_prereq noted the peer, or a response came) and failed since: the response fails, not the send */
@@ -3898,7 +3899,7 @@ bool tt_http_decompressed(tt_http_req *r)
 }
 bool tt_http_wait_headers(tt_http_req *r)
 {
-    tt::ScopedLock lk(r->mu);
+    tt::SysvScopedLock lk(r->mu);
     while (!r->headers_done && !r->done && !tt_process_only_exiter()) tt_cond_wait_look(&r->cv, &r->mu);
     bool ok = r->headers_done && (r->err == TT_HTTP_OK || !r->done || r->status);
     if (r->done && r->err != TT_HTTP_OK && !r->status) ok = false;
@@ -3906,7 +3907,7 @@ bool tt_http_wait_headers(tt_http_req *r)
 }
 size_t tt_http_avail(tt_http_req *r, bool wait)
 {
-    tt::ScopedLock lk(r->mu);
+    tt::SysvScopedLock lk(r->mu);
     while (wait && r->body.size() == r->body_pos && !r->done && !tt_process_only_exiter()) tt_cond_wait_look(&r->cv, &r->mu);
     size_t avail = r->body.size() - r->body_pos;
     uint64_t read_off = r->received - avail;
@@ -3943,7 +3944,7 @@ static long http_read_impl(tt_http_req *r, void *p, size_t n, bool fill, bool no
         char *dst = small;
         bool more = false;
         {
-            tt::ScopedLock lk(r->mu);
+            tt::SysvScopedLock lk(r->mu);
             if (nonblock && !got && r->body.size() == r->body_pos && !r->done) return -2;
             while (r->body.size() == r->body_pos && !r->done && (fill || !got) && !tt_process_only_exiter())
                 tt_cond_wait_look(&r->cv, &r->mu);
@@ -4022,13 +4023,13 @@ void tt_http_cancel_plain(tt_http_req *r)
 void tt_http_stop(tt_http_req *r)
 {
     {
-        tt::ScopedLock lk(r->mu);
+        tt::SysvScopedLock lk(r->mu);
         if (!r->started || r->joined) return;
         if (!r->done) cancel_locked(r);
         pthread_cond_broadcast(&r->cv);
     }
     host_slots().wake(r);
-    tt::ScopedLock lk(r->mu);
+    tt::SysvScopedLock lk(r->mu);
     while (!r->joined && !tt_process_only_exiter()) tt_cond_wait_look(&r->cv, &r->mu);
 }
 uint64_t tt_http_content_length(tt_http_req *r)
@@ -4388,7 +4389,7 @@ TT_RETIRE_DRAIN_HOOK(g_cb_rescue_hook, cb_drain_retired_host)
 static void cb_clear_stranded_worker(tt_http_worker *w)
 {
     if (!w) return;
-    tt::ScopedLock wlk(w->mu);
+    tt::SysvScopedLock wlk(w->mu);
     w->running = false;
     pthread_cond_broadcast(&w->cv);
 }
@@ -4463,7 +4464,7 @@ static void cb_drain_retired_host(void)
     CbRescueNode *retired = nullptr;
     CbWorkerState *retired_st = nullptr;
     {
-        tt::ScopedLock lk(p.mu);
+        tt::SysvScopedLock lk(p.mu);
         retired = p.retired_nodes;
         __atomic_store_n(&p.retired_nodes, (CbRescueNode *)nullptr, __ATOMIC_RELAXED);
         retired_st = p.retired_states;
@@ -4508,7 +4509,7 @@ static void cb_drain_rescued(void)
     CbRescueNode *rescued = nullptr;
     bool respawn = false;
     {
-        tt::ScopedLock lk(p.mu);
+        tt::SysvScopedLock lk(p.mu);
         rescued = p.rescue_head;
         __atomic_store_n(&p.rescue_head, (CbRescueNode *)nullptr, __ATOMIC_RELAXED);
         respawn = p.need_respawn;
@@ -4532,7 +4533,7 @@ static void cb_drain_rescued(void)
         if (respawn) {
             std::unique_ptr<std::deque<tt_http_worker *>> stranded;
             {
-                tt::ScopedLock lk(p.mu);
+                tt::SysvScopedLock lk(p.mu);
                 if (p.total == 0) stranded = std::move(p.q);
                 respawn_u.held(nullptr);
             }
@@ -4557,7 +4558,7 @@ static void cb_drain_rescued(void)
     if (respawn) {
         bool do_spawn = false;
         {
-            tt::ScopedLock lk(p.mu);
+            tt::SysvScopedLock lk(p.mu);
             if (p.total == 0 && !http_dq_empty(p.q)) {
                 p.total++;
                 respawn_u.held((void *)2);
@@ -4582,7 +4583,7 @@ static void cb_drain_rescued(void)
             if (!t) {
                 std::unique_ptr<std::deque<tt_http_worker *>> stranded;
                 {
-                    tt::ScopedLock lk(p.mu);
+                    tt::SysvScopedLock lk(p.mu);
                     p.total--;
                     if (p.total == 0) stranded = std::move(p.q);
                     respawn_u.held(nullptr);
@@ -4685,7 +4686,7 @@ static WINAPI DWORD cb_worker_main(void *)
     if (!st) {
         std::unique_ptr<std::deque<tt_http_worker *>> stranded;
         {
-            tt::ScopedLock lk(p.mu);
+            tt::SysvScopedLock lk(p.mu);
             if (p.total > 0) p.total--;
             if (p.total == 0) stranded = std::move(p.q);
         }
@@ -4699,7 +4700,7 @@ static WINAPI DWORD cb_worker_main(void *)
         tt_http_worker *w = nullptr;
         CbRescueNode *used_rn = nullptr;
         {
-            tt::ScopedLock lk(p.mu);
+            tt::SysvScopedLock lk(p.mu);
             int64_t deadline_ns = -1;
             while (http_dq_empty(p.q) && !p.rescue_head) {
                 if (p.idle >= CbPool::MAX_IDLE || tt_process_is_terminating()) {
@@ -4749,7 +4750,7 @@ static WINAPI DWORD cb_worker_main(void *)
             std::function<void()> last;
             bool done_worker = false;
             {
-                tt::ScopedLock wlk(w->mu);
+                tt::SysvScopedLock wlk(w->mu);
                 if (w->q.empty()) {
                     if (w->quit) last = std::move(w->on_exit);
                     w->running = false;
@@ -4771,7 +4772,7 @@ static WINAPI DWORD cb_worker_main(void *)
             f();
             job_undo.back();
             {
-                tt::ScopedLock wlk(w->mu);
+                tt::SysvScopedLock wlk(w->mu);
                 w->active = false;
                 w->active_fid = 0;
                 job_undo.held(nullptr);
@@ -4786,7 +4787,7 @@ static bool schedule_worker(tt_http_worker *w)
     {
         tt::NoStop ns;
         {
-            tt::ScopedLock lk(p.mu);
+            tt::SysvScopedLock lk(p.mu);
             if (!http_dq_push(p.q, w)) return false;
             if (p.idle > 0) {
                 p.idle--;
@@ -4805,7 +4806,7 @@ static bool schedule_worker(tt_http_worker *w)
             return true;
         }
 
-        tt::ScopedLock lk(p.mu);
+        tt::SysvScopedLock lk(p.mu);
         p.total--;
         if (!p.q) return true;
         auto it = std::find(p.q->begin(), p.q->end(), w);
@@ -4861,7 +4862,7 @@ int tt_http_worker::try_enter_inline()
 {
     cb_drain_rescued();
     uint64_t self = tt_fiber_id();
-    tt::ScopedLock lk(mu);
+    tt::SysvScopedLock lk(mu);
     int st = 0;
     if (!quit && q.empty()) {
         if (!running) {
@@ -4889,7 +4890,7 @@ void tt_http_worker::leave_inline_guarded(tt::UnwindUndo *outer_u, void *st_in)
         bool has_jobs = false;
         std::function<void()> last;
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             active = false;
             active_fid = 0;
             if (!q.empty()) {
@@ -4928,7 +4929,7 @@ void tt_http_worker::leave_inline_guarded(tt::UnwindUndo *outer_u, void *st_in)
         }
         std::function<void()> f;
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             if (!q.empty()) {
                 f = std::move(q.front());
                 q.pop_front();
@@ -4941,7 +4942,7 @@ void tt_http_worker::leave_inline_guarded(tt::UnwindUndo *outer_u, void *st_in)
         f();
         u->back();
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             active = false;
             active_fid = 0;
         }
@@ -4960,7 +4961,7 @@ bool tt_http_worker::post(std::function<void()> f, tt::UnwindUndo *disarm_on_pus
     {
         tt::NoStop ns;
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             if (!tt::try_deque_push_ok(q)) return false;
             q.push_back(std::move(f));
             need_sched = !running;
@@ -4975,7 +4976,7 @@ bool tt_http_worker::post(std::function<void()> f, tt::UnwindUndo *disarm_on_pus
             if (disarm_on_push) disarm_on_push->end();
             return true;
         }
-        tt::ScopedLock lk(mu);
+        tt::SysvScopedLock lk(mu);
         q.pop_front();
         post_u.held((void *)((uintptr_t)this | 1u));
     }
@@ -4994,7 +4995,7 @@ void tt_http_worker::finish(std::function<void()> last)
 {
     cb_drain_rescued();
     {
-        tt::ScopedLock lk(mu);
+        tt::SysvScopedLock lk(mu);
         if (!running) { lk.unlock(); last(); return; }
         if (!active && q.empty()) {
             quit = true;

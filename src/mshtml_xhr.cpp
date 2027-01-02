@@ -23,6 +23,7 @@ void tt_http_cancel_plain(tt_http_req *r); /* http.cpp: plain-lock cancel for at
 #include "util/nosuspend.h"
 #include "util/plain_lock.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 
 #include <climits>
 #include <cstdlib>
@@ -290,7 +291,7 @@ static AptWorkerMap &apt_worker_map()
 
 static bool apt_worker_register(HWND h, AptWorkerSlot *s)
 {
-    tt::ScopedLock gl(g_apt_jobs_mu);
+    tt::SysvScopedLock gl(g_apt_jobs_mu);
     auto &mp = apt_worker_map();
     auto it = mp.find(h);
     if (it == mp.end()) {
@@ -312,7 +313,7 @@ static void apt_worker_unregister(HWND h, AptWorkerSlot *s)
 {
     bool removed = false;
     {
-        tt::ScopedLock gl(g_apt_jobs_mu);
+        tt::SysvScopedLock gl(g_apt_jobs_mu);
         auto &mp = apt_worker_map();
         auto it = mp.find(h);
         if (it != mp.end()) {
@@ -335,7 +336,7 @@ static void apt_workers_destroy(HWND h)
 {
     std::vector<AptWorkerSlot *> slots;
     {
-        tt::ScopedLock gl(g_apt_jobs_mu);
+        tt::SysvScopedLock gl(g_apt_jobs_mu);
         auto &mp = apt_worker_map();
         auto it = mp.find(h);
         if (it != mp.end()) {
@@ -347,7 +348,7 @@ static void apt_workers_destroy(HWND h)
         void *drop_obj = nullptr;
         void (*drop_fn)(void *) = nullptr;
         {
-            tt::ScopedLock sl(s->mu);
+            tt::SysvScopedLock sl(s->mu);
             if (!s->claimed) {
                 s->claimed = true;
                 drop_obj = s->obj;
@@ -1057,7 +1058,7 @@ static void async_fetch_worker(void *arg)
 
     bool unreg = false;
     {
-        tt::ScopedLock sl(slot->mu);
+        tt::SysvScopedLock sl(slot->mu);
         slot->req = nullptr;
         if (!slot->claimed) {
             auto *d = new (std::nothrow) AsyncFetchDelivery();
@@ -1356,7 +1357,7 @@ static HRESULT set_handler_var(pthread_mutex_t &mu, tt::ComBox<IDispatch> &slot,
     }
     tt::ComBox<IDispatch> old;
     {
-        tt::ScopedLock l(mu);
+        tt::SysvScopedLock l(mu);
         old = std::move(slot);
         slot = std::move(next);
     }
@@ -1368,7 +1369,7 @@ static HRESULT get_handler_var(pthread_mutex_t &mu, const tt::ComBox<IDispatch> 
     if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER;
     tt_VariantInit(p);
     tt::ComBox<IDispatch> tmp;
-    { tt::ScopedLock l(mu); tmp = slot; }
+    { tt::SysvScopedLock l(mu); tmp = slot; }
     tt::ComBoxPin<IDispatch> sh(std::move(tmp));
     IDispatch *d = sh.get();
     if (!d) {
@@ -1451,7 +1452,7 @@ static void snapshot_http_headers(tt_http_req *r, HttpHeaderSnap &out)
 {
     std::string raw;
     {
-        tt::ScopedLock rl(r->mu);
+        tt::SysvScopedLock rl(r->mu);
         out.status = (LONG)r->status;
         out.status_text = r->status_text;
         out.resp = r->resp;
@@ -1660,7 +1661,7 @@ class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
     void fire_readystatechange_now()
     {
         tt::ComBox<IDispatch> tmp;
-        { tt::ScopedLock l(mu_); tmp = onreadystatechange_; }
+        { tt::SysvScopedLock l(mu_); tmp = onreadystatechange_; }
         tt::ComBoxPin<IDispatch> hb(std::move(tmp));
         if (hb.get()) invoke_mshtml_event_handler(hb.get(), static_cast<IDispatch *>(this));
     }
@@ -1704,10 +1705,10 @@ class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
             snapshot_http_headers(r, hsnap);
             bool live = false;
             {
-                tt::ScopedLock sl(slot->mu);
+                tt::SysvScopedLock sl(slot->mu);
                 if (!slot->claimed) {
                     auto *x = static_cast<HtmlXhrObj *>(slot->obj);
-                    tt::ScopedLock l(x->mu_);
+                    tt::SysvScopedLock l(x->mu_);
                     live = (my_gen == x->gen_);
                     if (live) {
                         x->apply_headers_locked(hsnap);
@@ -1717,10 +1718,10 @@ class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
             }
             tt::TryBuf body;
             if (live && read_http_body_all(r, body) >= 0) {
-                tt::ScopedLock sl(slot->mu);
+                tt::SysvScopedLock sl(slot->mu);
                 if (!slot->claimed) {
                     auto *x = static_cast<HtmlXhrObj *>(slot->obj);
-                    tt::ScopedLock l(x->mu_);
+                    tt::SysvScopedLock l(x->mu_);
                     if (my_gen == x->gen_) {
                         x->resp_body_.swap(body);
                         ok = true;
@@ -1734,12 +1735,12 @@ class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
         }
         bool unreg = false;
         {
-            tt::ScopedLock sl(slot->mu);
+            tt::SysvScopedLock sl(slot->mu);
             slot->req = nullptr;
             if (!slot->claimed) {
                 auto *x = static_cast<HtmlXhrObj *>(slot->obj);
                 {
-                    tt::ScopedLock l(x->mu_);
+                    tt::SysvScopedLock l(x->mu_);
                     if (my_gen == x->gen_) {
                         if (!ok) {
                             x->status_ = 0;
@@ -1815,7 +1816,7 @@ public:
 
     void detach_req_for_teardown(unsigned my_gen)
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (gen_ == my_gen) {
             cur_req_ = nullptr;
             in_flight_ = false;
@@ -1831,7 +1832,7 @@ public:
             tt::ComBox<IDispatch> tmp;
             bool fire = false;
             {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 if (pending_timeout_) {
                     pending_timeout_ = false;
                     tmp = ontimeout_;
@@ -1845,7 +1846,7 @@ public:
         for (;;) {
             LONG next_state = -1;
             {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 if (pending_states_.empty()) break;
                 next_state = pending_states_.front();
                 pending_states_.pop_front();
@@ -1939,7 +1940,7 @@ public:
         }
         return tt_poke_copy(&ids[0], &neg, sizeof(neg)) ? DISP_E_UNKNOWNNAME : E_POINTER;
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
+    [[gnu::noinline]] HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
         if (res) tt_VariantInit(res);
@@ -2008,7 +2009,7 @@ public:
         *p = nullptr;
         tt::TryBuf snap;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (ready_state_ < 3) return S_OK;
             if (!snap.append(resp_body_.data(), resp_body_.size())) return E_OUTOFMEMORY;
         }
@@ -2026,7 +2027,7 @@ public:
         if (!snap) return E_OUTOFMEMORY;
         tt::UnwindUndo snap_u(snap.get(), [](void *x) { if (x && !tt_unwind_ending) delete static_cast<tt::TryBuf *>(x); });
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (ready_state_ < 4) return S_OK;
             if (!snap->append(resp_body_.data(), resp_body_.size())) return E_OUTOFMEMORY;
         }
@@ -2143,7 +2144,7 @@ public:
         *p = nullptr;
         std::string st;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (ready_state_ < 2) return E_FAIL;
             st = status_text_;
         }
@@ -2161,7 +2162,7 @@ public:
         tt::SelfPin<HtmlXhrObj> pin(this);
         bool fire_done = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             gen_++;
             pending_states_.clear();
             pending_timeout_ = false;
@@ -2184,7 +2185,7 @@ public:
         }
         if (fire_done) {
             fire_readystatechange_now();
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (ready_state_ == 4) ready_state_ = 0;
         }
         return S_OK;
@@ -2259,7 +2260,7 @@ public:
         res_u8 = tt::TryBuf();
 
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             gen_++;
             pending_states_.clear();
             pending_timeout_ = false;
@@ -2288,7 +2289,7 @@ public:
         mshtml_drain_retired_send_guards();
         bool as = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (ready_state_ != 1 || in_flight_) return E_FAIL;
             as = async_mode_;
         }
@@ -2325,7 +2326,7 @@ public:
         for (;;) {
             bool need_wnd = false;
             {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 if (ready_state_ != 1 || in_flight_) { delete sg; delete r; body_u.end(); delete body_data; return E_FAIL; }
                 as = async_mode_;
                 if (as && !w) {
@@ -2373,7 +2374,7 @@ public:
 
         if (!tt_http_start(r)) {
             {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 if (gen_ == my_gen) in_flight_ = false;
                 sg->cleared = true;
                 send_end_undo.end();
@@ -2392,7 +2393,7 @@ public:
         body_data = nullptr;
 
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (gen_ != my_gen) {
                 sg->cleared = true;
                 send_end_undo.end();
@@ -2458,26 +2459,26 @@ public:
             snapshot_http_headers(r, hsnap);
             bool live = false;
             {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 live = (gen_ == my_gen);
                 if (live) { apply_headers_locked(hsnap); ready_state_ = 2; }
             }
             if (live) fire_readystatechange_now();
             {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 live = (gen_ == my_gen);
                 if (live) ready_state_ = 3;
             }
             if (live) fire_readystatechange_now();
             tt::TryBuf body;
-            { tt::ScopedLock l(mu_); live = (gen_ == my_gen); }
+            { tt::SysvScopedLock l(mu_); live = (gen_ == my_gen); }
             if (live) hr = read_http_body_all(r, body);
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (gen_ == my_gen && hr >= 0) resp_body_.swap(body);
         }
         bool live = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             live = (gen_ == my_gen);
             if (live) {
                 cur_req_ = nullptr;
@@ -2502,7 +2503,7 @@ public:
         *p = nullptr;
         std::string raw;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (ready_state_ < 2) return E_FAIL;
             raw = raw_headers_;
         }
@@ -2525,7 +2526,7 @@ public:
         std::string out;
         bool found = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (ready_state_ < 2) return E_FAIL;
             for (const auto &kv : resp_headers_) {
                 if (kv.first.size() == h8.size() &&
@@ -2563,7 +2564,7 @@ public:
         h8 = tt::TryBuf();
         if (!try_assign_str_x(vv, v8.data(), v8.size())) return E_OUTOFMEMORY;
         v8 = tt::TryBuf();
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (ready_state_ != 1 || in_flight_) return E_FAIL;
         for (auto &kv : req_headers_) {
             if (!strcasecmp(kv.first.c_str(), hh.c_str())) {
@@ -2755,12 +2756,12 @@ class HtmlXdrObj final : public IHTMLXDomainRequest_x {
         }
         bool unreg = false;
         {
-            tt::ScopedLock sl(slot->mu);
+            tt::SysvScopedLock sl(slot->mu);
             slot->req = nullptr;
             if (!slot->claimed) {
                 auto *x = static_cast<HtmlXdrObj *>(slot->obj);
                 {
-                    tt::ScopedLock l(x->mu_);
+                    tt::SysvScopedLock l(x->mu_);
                     if (my_gen == x->gen_) {
                         x->cur_req_ = nullptr;
                         x->in_flight_ = false;
@@ -2847,7 +2848,7 @@ public:
 
     void detach_req_for_teardown(unsigned my_gen)
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (gen_ == my_gen) {
             cur_req_ = nullptr;
             in_flight_ = false;
@@ -2866,7 +2867,7 @@ public:
         bool nosniff = false;
         bool valid = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             while (!pending_events_.empty()) {
                 auto ev = pending_events_.front();
                 pending_events_.pop_front();
@@ -2918,7 +2919,7 @@ public:
                                   0, &sniffed, 0);
                 if (shr >= 0 && sniffed && *sniffed) {
                     std::string final_ct = tt_u16_to_utf8(reinterpret_cast<const char16_t *>(sniffed), tt_wcslen(sniffed));
-                    tt::ScopedLock l(mu_);
+                    tt::SysvScopedLock l(mu_);
                     if (gen_ == ev_gen) {
                         content_type_ = std::move(final_ct);
                         has_content_type_ = !content_type_.empty();
@@ -2933,7 +2934,7 @@ public:
             tt::ComBox<IDispatch> tmp;
             bool still_live = false;
             {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 still_live = (gen_ == ev_gen);
                 if (still_live) {
                     if (ev_outcome == XDR_MSG_LOAD) tmp = onload_;
@@ -3003,7 +3004,7 @@ public:
         *p = nullptr;
         tt::TryBuf snap;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (!snap.append(resp_body_.data(), resp_body_.size())) return E_OUTOFMEMORY;
         }
         BSTR b = utf8_response_to_bstr(snap.data() ? snap.data() : "", snap.size());
@@ -3056,7 +3057,7 @@ public:
 
     HRESULT WINAPI abort() override
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         gen_++;
         pending_events_.clear();
         if (cur_req_) { tt_http_cancel(cur_req_); cur_req_ = nullptr; }
@@ -3088,7 +3089,7 @@ public:
         std::string resolved;
         if (!try_assign_str_x(resolved, res_u8.data(), res_u8.size())) return E_OUTOFMEMORY;
         res_u8 = tt::TryBuf();
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         gen_++;
         pending_events_.clear();
         if (cur_req_) { tt_http_cancel(cur_req_); cur_req_ = nullptr; }
@@ -3139,7 +3140,7 @@ public:
 
         unsigned my_gen = 0;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (!opened_ || in_flight_) { delete sg; delete r; body_u.end(); delete body_data; return E_FAIL; }
             r->method = method_;
             r->url = url_;
@@ -3167,7 +3168,7 @@ public:
         }
         if (!tt_http_start(r)) {
             {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 if (gen_ == my_gen) in_flight_ = false;
                 sg->cleared = true;
                 send_end_undo.end();
@@ -3185,7 +3186,7 @@ public:
         delete body_data;
         body_data = nullptr;
 
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (gen_ != my_gen) {
             sg->cleared = true;
             send_end_undo.end();

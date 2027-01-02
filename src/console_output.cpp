@@ -28,6 +28,7 @@
 #include "util/sa_copy.h"
 #include "util/mb_tail.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -1353,7 +1354,7 @@ void show_primary(Buffer *b)
 extern "C" void tt_console_nls_destroy(const void *key);
 void destroy(void *p)
 {
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     Buffer *b = (Buffer *)p;
     if (--b->refs > 0) return;
     if (b == primary_buf) return;
@@ -1437,7 +1438,7 @@ template <class F> bool stream_text(F find, const char *s, size_t n, AnsiBuf *ou
     if (!tt::try_str_reserve(t, n)) return false;
     t.assign(s, n);                       /* (the program's memory is not read under lock) */
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (Buffer *b = find()) {
             const bool prepend = !b->rest.empty() && b->rest_cp == cp;
             if (prepend) {
@@ -1535,7 +1536,7 @@ void tt_console_written(int fd, const void *buf, size_t n)
             wlen = w.len;
         }
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             Buffer *b = primary(fd);
             if (b && wdata && wlen) {
                 int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
@@ -1570,7 +1571,7 @@ bool tt_console_buffer_write(HANDLE h, const void *buf, DWORD n, DWORD *written,
     AnsiBuf w;
     if (!stream_text([h] { return buffer_of(h); }, (const char *)buf, n, &w)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); *ok = FALSE; return true; }
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         Buffer *b = buffer_of(h);
         if (!b) { tt_set_last_error(ERROR_INVALID_HANDLE); *ok = FALSE; return true; }
         if (pcon_out_fd() >= 0) {
@@ -1594,7 +1595,7 @@ bool tt_console_buffer_write(HANDLE h, const void *buf, DWORD n, DWORD *written,
 static BOOL write_console_w_host(HANDLE h, const WCHAR *s, DWORD n, DWORD *written, void *reserved)
 {
     (void)reserved;
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
     if (o && (o->u.custom.kind == CSB_KIND || o->u.custom.kind == TT_CONDRV_OUT_KIND)) {
         Buffer *b = buffer_of(h);
@@ -1699,7 +1700,7 @@ bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w, int *
 {
     int bw = 0, bh = 0, ww = 0, wh = 0;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         Buffer *b = buffer_of(h);
         if (!b) return false;
         bw = b->w; bh = b->h;
@@ -1720,7 +1721,7 @@ static WINAPI BOOL tt_GetConsoleScreenBufferInfo(HANDLE h, CSBI_ *i)
     CSBI_ out = {};
     int lw = 80, lh = 25;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         Buffer *b = get(h);
         if (!b) return FALSE;
         out.dwSize = { (short)b->w, (short)b->h };
@@ -1741,7 +1742,7 @@ static WINAPI BOOL tt_GetConsoleScreenBufferInfoEx(HANDLE h, CSBIEX_ *i)
     out.cbSize = sizeof out;
     int lw = 80, lh = 25;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         Buffer *b = get(h);
         if (!b) return FALSE;
         out.dwSize = { (short)b->w, (short)b->h };
@@ -1761,7 +1762,7 @@ static WINAPI BOOL tt_SetConsoleScreenBufferInfoEx(HANDLE h, const CSBIEX_ *i)
     CSBIEX_ in;
     if (!take(i, &in)) return FALSE;
     if (in.cbSize != sizeof in) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     Buffer *b = get(h);
     if (!b) return FALSE;
     if (in.dwSize.X <= 0 || in.dwSize.Y <= 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1777,7 +1778,7 @@ static WINAPI BOOL tt_SetConsoleScreenBufferInfoEx(HANDLE h, const CSBIEX_ *i)
 }
 static WINAPI BOOL tt_SetConsoleTextAttribute(HANDLE h, WORD a)
 {
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     Buffer *b = get(h);
     if (!b) return FALSE;
     if (a & 0x2000) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* the one bit no attribute has (conhost) */
@@ -1789,7 +1790,7 @@ static WINAPI BOOL tt_SetConsoleTextAttribute(HANDLE h, WORD a)
 }
 static WINAPI BOOL tt_SetConsoleCursorPosition(HANDLE h, COORD_ c)
 {
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     Buffer *b = get(h);
     if (!b) return FALSE;
     if (c.X < 0 || c.Y < 0 || c.X >= b->w || c.Y >= b->h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1815,7 +1816,7 @@ static WINAPI BOOL tt_GetConsoleCursorInfo(HANDLE h, CURSOR_INFO_ *ci)
 {
     CURSOR_INFO_ out = {};
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         Buffer *b = get(h);
         if (!b) return FALSE;
         out.dwSize = b->cursor_size; out.bVisible = b->cursor_visible;
@@ -1826,7 +1827,7 @@ static WINAPI BOOL tt_SetConsoleCursorInfo(HANDLE h, const CURSOR_INFO_ *ci)
 {
     CURSOR_INFO_ in;
     if (!take(ci, &in)) return FALSE;
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     Buffer *b = get(h);
     if (!b) return FALSE;
     if (in.dwSize < 1 || in.dwSize > 100) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1850,7 +1851,7 @@ static BOOL fill(HANDLE h, bool chars, WCHAR ch, WORD attr, DWORD n, COORD_ c, D
     if (done && tt_mem_writable(done, sizeof *done)) *done = 0;
     DWORD wrote = 0;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         Buffer *b = get(h);
         if (!b) return FALSE;
         wrote = each_cell(b, c, n, [&](Cell &cell, DWORD) { if (chars) cell.ch = ch; else cell.attr = attr; });
@@ -1872,7 +1873,7 @@ static BOOL write_cells_host(HANDLE h, const WCHAR *chars, const WORD *attrs, DW
 {
     DWORD wrote = 0;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         Buffer *b = get(h);
         if (!b) return FALSE;
         wrote = each_cell(b, c, n, [&](Cell &cell, DWORD k) { if (chars) cell.ch = chars[k]; else cell.attr = attrs[k]; });
@@ -1888,7 +1889,7 @@ static BOOL write_cells(HANDLE h, const WCHAR *chars, const WORD *attrs, DWORD n
     if (done) (void)tt_poke(done, (DWORD)0);
     size_t avail = 0;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         Buffer *b = get(h);
         if (!b) return FALSE;
         if (c.X >= 0 && c.Y >= 0 && c.X < b->w && c.Y < b->h)
@@ -1917,7 +1918,7 @@ static WINAPI BOOL tt_WriteConsoleOutputCharacterA(HANDLE h, const char *s, DWOR
     if (n && !s) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     size_t avail = 0;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         Buffer *b = get(h);
         if (!b) return FALSE;
         if (c.X >= 0 && c.Y >= 0 && c.X < b->w && c.Y < b->h)
@@ -1951,7 +1952,7 @@ static BOOL read_cells(HANDLE h, void *out, bool chars, bool ansi, DWORD n, COOR
     if (n && !out) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }   /* (sweep125 43-62) */
     size_t avail = 0;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         Buffer *b = get(h);
         if (!b) return FALSE;
         if (c.X >= 0 && c.Y >= 0 && c.X < b->w && c.Y < b->h)
@@ -1967,7 +1968,7 @@ static BOOL read_cells(HANDLE h, void *out, bool chars, bool ansi, DWORD n, COOR
     if (!host) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     DWORD got = 0;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         Buffer *b = get(h);
         if (!b) { free(host); return FALSE; }
         got = each_cell(b, c, (DWORD)count, [&](Cell &cell, DWORD k) { host[k] = chars ? (WORD)cell.ch : cell.attr; });
@@ -2015,7 +2016,7 @@ static BOOL rect_io(HANDLE h, CHAR_INFO_ *ci, COORD_ size, COORD_ at, SMALL_RECT
     int bw = 0, bh = 0;
     bool found = false;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (Buffer *b = get(h)) {
             found = true;
             bw = b->w; bh = b->h;
@@ -2058,7 +2059,7 @@ static BOOL rect_io(HANDLE h, CHAR_INFO_ *ci, COORD_ size, COORD_ at, SMALL_RECT
     }
     bool empty = false;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         Buffer *b = get(h);
         if (!b) { free(host); return FALSE; }
         if (r0 >= b->w) r0 = b->w - 1;
@@ -2116,7 +2117,7 @@ static BOOL scroll(HANDLE h, const SMALL_RECT_ *src, const SMALL_RECT_ *clip, CO
     SMALL_RECT_ s, clip_in = {};
     CHAR_INFO_ fill_in;
     if (!take(src, &s) || (clip && !take(clip, &clip_in)) || !take(fillc, &fill_in)) return FALSE;
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     Buffer *b = get(h);
     if (!b) return FALSE;
     if (s.Left < 0) s.Left = 0;
@@ -2191,7 +2192,7 @@ static WINAPI HANDLE tt_CreateConsoleScreenBuffer(DWORD access, DWORD share, con
     bool have_src = false;
     tt::KeepErrno ke;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         Buffer *src = active ? active : primary_buf;
         if (src) {
             w = src->w; hgt = src->h;
@@ -2210,7 +2211,7 @@ static WINAPI HANDLE tt_CreateConsoleScreenBuffer(DWORD access, DWORD share, con
     Buffer *b = new_buffer(w, hgt);
     if (!b) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         b->sess = sess_ref(ensure_sess_locked(w, hgt));
     }
     if (have_src) {
@@ -2245,7 +2246,7 @@ static WINAPI BOOL tt_SetConsoleActiveScreenBuffer(HANDLE h)
     std::string out;
     int wfd = -1;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         DWORD acc = 0;
         Buffer *b = get(h, &acc);
         if (!b) return FALSE;
@@ -2274,7 +2275,7 @@ static WINAPI BOOL tt_SetConsoleActiveScreenBuffer(HANDLE h)
 }
 static WINAPI BOOL tt_SetConsoleScreenBufferSize(HANDLE h, COORD_ size)
 {
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     Buffer *b = get(h);
     if (!b) return FALSE;
     int ww = b->window.Right - b->window.Left + 1, wh = b->window.Bottom - b->window.Top + 1;
@@ -2292,7 +2293,7 @@ static WINAPI BOOL tt_SetConsoleWindowInfo(HANDLE h, BOOL absolute, const SMALL_
     std::string out;
     int wfd = -1;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         Buffer *b = get(h);
         if (!b) return FALSE;
         SMALL_RECT_ n = absolute ? in : SMALL_RECT_{ (short)(b->window.Left + in.Left), (short)(b->window.Top + in.Top), (short)(b->window.Right + in.Right), (short)(b->window.Bottom + in.Bottom) };
@@ -2311,7 +2312,7 @@ static WINAPI BOOL tt_SetConsoleWindowInfo(HANDLE h, BOOL absolute, const SMALL_
 static WINAPI DWORD tt_GetLargestConsoleWindowSize(HANDLE h)
 {
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         Buffer *b = get(h);
         if (!b) return 0;
     }
@@ -2353,7 +2354,7 @@ static WINAPI BOOL tt_SetConsoleTitleW(const WCHAR *t)
         return FALSE;
     }
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (!tt::try_str_reserve(title, n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         title.assign((const char16_t *)copy.p, n);
         if (pcon_out_fd() >= 0) {
@@ -2433,7 +2434,7 @@ static WINAPI BOOL tt_SetConsoleTitleA(const char *t)
             }
         }
     }
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     if (!__atomic_load_n(&title_inited, __ATOMIC_RELAXED)) {
         if (tt::try_str_reserve(title, tmp.size()) && tt::try_str_reserve(original_title, tmp.size())) {
             title = tmp;
@@ -2450,7 +2451,7 @@ static DWORD get_title_safe(const std::u16string &src_field, void *buf, DWORD n,
     ensure_title_inited();
     std::u16string copy;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (!tt::try_str_reserve(copy, src_field.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
         copy = src_field;
     }
@@ -2493,7 +2494,7 @@ HANDLE tt_console_open_conout(void)
     tt::KeepErrno ke;
     if (!tt_console_attached()) return nullptr;
     bool headless = (tt_pcon_out_fd() >= 0) || (!isatty(1) && !isatty(2));
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     if (!active && !primary_buf && headless) primary(-1);
     if (active) {
         tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
@@ -2524,7 +2525,7 @@ bool tt_console_buffer_mode(HANDLE h, DWORD *get_mode, const DWORD *set_mode)
     }
     DWORD out = 0;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         Buffer *b = buffer_of(h);
         if (!b) return false;
         out = b->mode;
@@ -2589,7 +2590,7 @@ void tt_console_echo(const WCHAR *s, size_t n)
         tt_console_raw = false;
         return;
     }
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     Buffer *b = active ? active : primary(-1);
     if (!b) return;
     if (pcon) { pcon_write_console(b, s, n); return; }
@@ -2610,7 +2611,7 @@ static void sess_destroy_cb(void *p) { tt_console_sess_release((tt_console_sess 
 tt_console_sess *tt_console_sess_current(void)
 {
     if (!tt_console_attached()) return nullptr;
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     return sess_ref(ensure_sess_locked());
 }
 tt_console_sess *tt_console_sess_peek(void)
@@ -2630,7 +2631,7 @@ uint32_t tt_console_sess_peek_input_count(void)
 int tt_console_current_shm_fd(void)
 {
     if (!tt_console_attached()) return -1;
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     tt_console_sess *s = ensure_sess_locked();
     if (!s || s->fd < 0) return -1;
     return fcntl(s->fd, F_DUPFD_CLOEXEC, 3);
@@ -2640,7 +2641,7 @@ bool tt_console_sess_attach_fd(int fd)
     tt::KeepErrno ke;
     tt_console_sess *s = sess_from_fd(fd);
     if (!s) return false;
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     tt_tty_bind(s->fd);
     sess_add_pid(s->shm, (uint32_t)getpid());
     tt_console_sess *old = nullptr;
@@ -2688,7 +2689,7 @@ static bool sess_has_live_pids(tt_console_shm *shm)
 void tt_console_sess_alloc_new(int w, int h, bool has_window)
 {
     tt::KeepErrno ke;
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     if (g_last_freed_sess) {
         if (g_last_freed_sess->shm && !sess_has_live_pids(g_last_freed_sess->shm))
             __atomic_store_n(&g_last_freed_sess->shm->orphaned, 1u, __ATOMIC_RELEASE);
@@ -2718,7 +2719,7 @@ void tt_console_sess_alloc_new(int w, int h, bool has_window)
 void tt_console_sess_detach(void)
 {
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         tt_console_sess *old = nullptr;
         pthread_mutex_lock(&sess_cnt_lock);
         old = g_sess;
@@ -2763,7 +2764,7 @@ DWORD tt_console_sess_get_pids(DWORD *out, DWORD max_n)
     DWORD live[TT_CONSOLE_SHM_MAXPIDS];
     DWORD count = 0;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         tt_console_sess *s = ensure_sess_locked();
         if (!s || !s->shm) return 0;
         uint32_t me = (uint32_t)getpid();
@@ -2792,7 +2793,7 @@ DWORD tt_console_sess_get_pids(DWORD *out, DWORD max_n)
 bool tt_console_sess_has_window(void)
 {
     if (!tt_console_attached()) return false;
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     tt_console_sess *s = ensure_sess_locked();
     return s && s->shm && s->shm->has_window != 0;
 }
@@ -2801,7 +2802,7 @@ HANDLE tt_console_open_condrv(int kind, bool inherit, DWORD access)
     tt_console_sess *s = nullptr;
     if (kind != TT_CONDRV_SRV_KIND) {
         if (!tt_console_attached()) return nullptr;
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         s = sess_ref(ensure_sess_locked());
         if (!s) return nullptr;
     }
@@ -2818,7 +2819,7 @@ uint64_t tt_console_obj_export_meta(const tt_object *o)
 {
     if (!o || o->type != TT_OBJ_CUSTOM || o->u.custom.kind != TT_CSB_KIND || !o->u.custom.data) return 0;
     const Buffer *b = (const Buffer *)o->u.custom.data;
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     uint64_t m = b->primary ? 1ull : 0ull;
     m |= ((uint64_t)(uint16_t)b->w << 1) | ((uint64_t)(uint16_t)b->h << 17) |
          ((uint64_t)(uint16_t)b->attr << 33) | ((uint64_t)(b->mode & 0x7FFFu) << 49);
@@ -2843,7 +2844,7 @@ int tt_console_obj_export_alt_fd(tt_object *o)
 {
     if (!o || o->type != TT_OBJ_CUSTOM || o->u.custom.kind != TT_CSB_KIND || !o->u.custom.data) return -1;
     Buffer *b = (Buffer *)o->u.custom.data;
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     if (b->primary) return -1;
     if (!b->ensure_alt_shm()) return -1;
     shm_push(b);

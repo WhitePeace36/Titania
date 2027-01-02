@@ -22,6 +22,7 @@
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <atomic>
 #include <climits>
@@ -398,7 +399,7 @@ public:
             if (!sz || !tt_mem_writable(sz, sizeof(*sz))) return E_INVALIDARG;
             SelfPin self_pin(static_cast<IWICMetadataWriter_ *>(outer));
             DWORD opts = 0;
-            { tt::ScopedLock l(outer->mu); opts = outer->persist_opts; }
+            { tt::SysvScopedLock l(outer->mu); opts = outer->persist_opts; }
             auto *buf = new (std::nothrow) tt::TryBuf();
             if (!buf) return E_OUTOFMEMORY;
             tt::UnwindUndo bu(buf, [](void *p) { delete (tt::TryBuf *)p; });
@@ -426,7 +427,7 @@ public:
             StreamBox *sb = nullptr;
             uint64_t pos = 0;
             {
-                tt::ScopedLock l(outer->mu);
+                tt::SysvScopedLock l(outer->mu);
                 sb = outer->stream_box;
                 if (sb) sb->retain();
                 pos = outer->load_pos;
@@ -489,7 +490,7 @@ public:
         StreamBox *nb = new (std::nothrow) StreamBox(st);
         if (!nb) { tt::com_release_safe(st); return false; }
         StreamBox *old = nullptr;
-        { tt::ScopedLock l(mu); old = stream_box; stream_box = nb; load_pos = pos; persist_opts = opts; }
+        { tt::SysvScopedLock l(mu); old = stream_box; stream_box = nb; load_pos = pos; persist_opts = opts; }
         if (old) old->release();
         return true;
     }
@@ -549,7 +550,7 @@ public:
     {
         std::vector<ItemRef *> fresh, prev;
         init_defaults_into(fresh);
-        { tt::ScopedLock l(mu); prev.swap(items); items.swap(fresh); items_gen++; }
+        { tt::SysvScopedLock l(mu); prev.swap(items); items.swap(fresh); items_gen++; }
         release_item_refs(prev);
     }
     HRESULT load_stream(IStream_ *s, const GUID *pv, DWORD opts)
@@ -561,7 +562,7 @@ public:
         std::vector<ItemRef *> old_items;
         StreamBox *old_stream = nullptr;
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             persist_opts = opts;
             vendor = vend;
             old_items.swap(items);
@@ -582,12 +583,12 @@ public:
             StreamBox *nb = new (std::nothrow) StreamBox(s);
             if (!nb) { tt::com_release_safe(s); return E_OUTOFMEMORY; }
             StreamBox *raced = nullptr;
-            { tt::ScopedLock l(mu); raced = stream_box; stream_box = nb; }
+            { tt::SysvScopedLock l(mu); raced = stream_box; stream_box = nb; }
             if (raced) raced->release();
         }
         uint64_t start_pos = 0;
         (void)tt_istream_seek(s, 0, 1, &start_pos, true);
-        { tt::ScopedLock l(mu); load_pos = start_pos; }
+        { tt::SysvScopedLock l(mu); load_pos = start_pos; }
         /* Read from current stream position into fallible buffer; keep buf_heap guarded across later AppCalls */
         auto *buf_heap = new (std::nothrow) tt::TryBuf();
         if (!buf_heap) return E_OUTOFMEMORY;
@@ -860,7 +861,7 @@ public:
             push_item_ref(fresh, it);
         }
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             items.swap(fresh);
             items_gen++;
             dirty = false;
@@ -911,7 +912,7 @@ public:
         std::vector<ItemRef *> snap;
         GUID cur_fmt;
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             cur_fmt = fmt;
             if (!tt::try_vec_grow(snap, items.size())) return E_OUTOFMEMORY;
             for (ItemRef *r : items) { r->retain(); snap.push_back(r); }
@@ -1272,7 +1273,7 @@ public:
             return E_INVALIDARG;
         ItemRef *ref = nullptr;
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             if (i >= items.size()) return E_INVALIDARG;
             ref = items[i];
             ref->retain();
@@ -1337,7 +1338,7 @@ public:
             ItemRef *ref = nullptr;
             uint64_t gen = 0;
             {
-                tt::ScopedLock l(mu);
+                tt::SysvScopedLock l(mu);
                 if (k >= items.size()) break;
                 ref = items[k];
                 ref->retain();
@@ -1390,7 +1391,7 @@ public:
                     tt::com_release_safe(sub);
                 }
                 uint64_t cur_gen;
-                { tt::ScopedLock l(mu); cur_gen = items_gen; }
+                { tt::SysvScopedLock l(mu); cur_gen = items_gen; }
                 ref_undo.end(); ref->release();
                 if (cur_gen != gen) { k = 0; continue; }
                 k++; continue;
@@ -1480,7 +1481,7 @@ public:
         ItemRef *old = nullptr;
         bool oom = false;
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             for (auto *&ref : items) {
                 if (use_schema && cs.vt != VT_EMPTY && ref->it.schema.vt != VT_EMPTY && !wic_pv_equal(cs, ref->it.schema)) continue;
                 if (wic_pv_equal(ci, ref->it.id)) {
@@ -1514,7 +1515,7 @@ public:
         if (!id || !val || !tt_mem_readable(id, sizeof(*id)) || !tt_mem_readable(val, sizeof(*val))) return E_INVALIDARG;
         if (schema && !tt_mem_readable(schema, sizeof(*schema))) return E_INVALIDARG;
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             if (idx >= items.size()) return E_INVALIDARG;
         }
         SelfPin self_pin(static_cast<IWICMetadataWriter_ *>(this));
@@ -1528,7 +1529,7 @@ public:
         if (!nr) { wic_pv_clear(&cs); wic_pv_clear(&ci); wic_pv_clear(&cv); return E_OUTOFMEMORY; }
         ItemRef *old = nullptr;
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             if (idx >= items.size()) {
                 l.unlock();
                 nr->release();
@@ -1564,7 +1565,7 @@ public:
         auto erase_ref = [&](ItemRef *target) -> bool {
             ItemRef *dead = nullptr;
             {
-                tt::ScopedLock l(mu);
+                tt::SysvScopedLock l(mu);
                 for (size_t j = 0; j < items.size(); j++) {
                     if (items[j] == target) {
                         dead = items[j];
@@ -1583,7 +1584,7 @@ public:
             ItemRef *ref = nullptr;
             uint64_t gen = 0;
             {
-                tt::ScopedLock l(mu);
+                tt::SysvScopedLock l(mu);
                 if (k >= items.size()) break;
                 ref = items[k];
                 ref->retain();
@@ -1622,7 +1623,7 @@ public:
                     return removed ? S_OK : WINCODEC_ERR_PROPERTYNOTFOUND;
                 }
                 uint64_t cur_gen;
-                { tt::ScopedLock l(mu); cur_gen = items_gen; }
+                { tt::SysvScopedLock l(mu); cur_gen = items_gen; }
                 ref_undo.end(); ref->release();
                 if (cur_gen != gen) { k = 0; continue; }
                 k++; continue;
@@ -1638,7 +1639,7 @@ public:
         SelfPin self_pin(static_cast<IWICMetadataWriter_ *>(this));
         ItemRef *dead = nullptr;
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             if (idx >= items.size()) return E_INVALIDARG;
             dead = items[idx];
             items.erase(items.begin() + idx);
@@ -1679,8 +1680,8 @@ public:
         for (; k < n; k++) {
             ItemRef *ref = nullptr;
             {
-                tt::ScopedLock el(mu);
-                tt::ScopedLock ol(owner->mu);
+                tt::SysvScopedLock el(mu);
+                tt::SysvScopedLock ol(owner->mu);
                 if (pos >= owner->items.size()) break;
                 ref = owner->items[pos++];
                 ref->retain();
@@ -1730,7 +1731,7 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
         *out = nullptr;
         size_t cur;
-        { tt::ScopedLock el(mu); cur = pos; }
+        { tt::SysvScopedLock el(mu); cur = pos; }
         EnumItems *e = new (std::nothrow) EnumItems(owner);
         if (!e) return E_OUTOFMEMORY;
         e->pos = cur;
@@ -2036,14 +2037,14 @@ public:
     QueryReader() = default;
     bool publish()
     {
-        tt::ScopedLock l(wic_qr_live_lock);
+        tt::SysvScopedLock l(wic_qr_live_lock);
         if (!tt::try_hash_insert_probe(live_wic_qrs)) return false;
         live_wic_qrs.insert(static_cast<IWICMetadataQueryReader_ *>(this));
         return true;
     }
     void unreg()
     {
-        tt::ScopedLock l(wic_qr_live_lock);
+        tt::SysvScopedLock l(wic_qr_live_lock);
         live_wic_qrs.erase(static_cast<IWICMetadataQueryReader_ *>(this));
     }
     ~QueryReader() { unreg(); }
@@ -2088,7 +2089,7 @@ public:
     static QueryReader *acquire_own(IWICMetadataQueryReader_ *r)
     {
         if (!r) return nullptr;
-        tt::ScopedLock l(wic_qr_live_lock);
+        tt::SysvScopedLock l(wic_qr_live_lock);
         if (!live_wic_qrs.count(r)) return nullptr;
         QueryReader *q = static_cast<QueryReader *>(r);
         return q->try_addref() ? q : nullptr;
@@ -2613,14 +2614,14 @@ public:
     QueryWriter() = default;
     bool publish()
     {
-        tt::ScopedLock l(wic_qw_live_lock);
+        tt::SysvScopedLock l(wic_qw_live_lock);
         if (!tt::try_hash_insert_probe(live_wic_qws)) return false;
         live_wic_qws.insert(static_cast<IWICMetadataQueryReader_ *>(this));
         return true;
     }
     void unreg()
     {
-        tt::ScopedLock l(wic_qw_live_lock);
+        tt::SysvScopedLock l(wic_qw_live_lock);
         live_wic_qws.erase(static_cast<IWICMetadataQueryReader_ *>(this));
     }
     ~QueryWriter()
@@ -2674,7 +2675,7 @@ public:
     static QueryWriter *acquire_own(IWICMetadataQueryReader_ *r)
     {
         if (!r) return nullptr;
-        tt::ScopedLock l(wic_qw_live_lock);
+        tt::SysvScopedLock l(wic_qw_live_lock);
         if (!live_wic_qws.count(r)) return nullptr;
         QueryWriter *q = static_cast<QueryWriter *>(r);
         return q->try_addref() ? q : nullptr;
@@ -2735,7 +2736,7 @@ public:
         }
         QwItem *hit = nullptr;
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             for (auto *i : items)
                 if (!wcsicmp_((const WCHAR *)i->key.c_str(), (const WCHAR *)qbox.p->c_str())) {
                     hit = i; hit->retain(); break;
@@ -2790,7 +2791,7 @@ public:
         if (!en) { *e = nullptr; return E_OUTOFMEMORY; }
         bool oom = false;
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             if (!tt::try_vec_grow(en->s, items.size())) {
                 oom = true;
             } else {
@@ -3072,7 +3073,7 @@ public:
         QwItem *old = nullptr;
         bool oom = false;
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             for (auto *&i : items)
                 if (!wcsicmp_((const WCHAR *)i->key.c_str(), (const WCHAR *)ni->key.c_str())) {
                     old = i; i = ni; ni = nullptr; break;
@@ -3137,7 +3138,7 @@ public:
         }
         QwItem *dead = nullptr;
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             for (size_t k = 0; k < items.size(); k++)
                 if (!wcsicmp_((const WCHAR *)items[k]->key.c_str(), (const WCHAR *)qbox.p->c_str())) {
                     dead = items[k];
