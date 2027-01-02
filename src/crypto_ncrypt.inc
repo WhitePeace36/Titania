@@ -93,7 +93,7 @@ WINAPI void nc_put(nc_obj *o)
 }
 bool nc_register(nc_obj *o)
 {
-    tt::ScopedWrLock l(nc_lock);
+    tt::SysvScopedWrLock l(nc_lock);
     alignas(std::unordered_set<void *>) static unsigned char buf[sizeof(std::unordered_set<void *>)];
     if (!nc_handles) nc_handles = new (buf) std::unordered_set<void *>();
     if (!tt::try_hash_insert_probe(*nc_handles)) return false;
@@ -126,7 +126,7 @@ bool nc_close(ULONG_PTR h)
 {
     nc_obj *o;
     {
-        tt::ScopedWrLock l(nc_lock);
+        tt::SysvScopedWrLock l(nc_lock);
         if (!h || !nc_handles || !nc_handles->count((void *)h)) return false;
         o = (nc_obj *)h;
         if (o->magic == NC_PROV_MAGIC && --((nc_prov *)o)->handles > 0) { /* still handed out */ }
@@ -619,11 +619,11 @@ static WINAPI LONG tt_NCryptFinalizeKey(ULONG_PTR h, DWORD flags)
     nc_ref<nc_key> k(as_nckey(h));
     if (!k) return NTE_INVALID_HANDLE__;
     if (flags & ~(NCRYPT_SILENT | NCRYPT_NO_KEY_VALIDATION | NCRYPT_WRITE_KEY_TO_LEGACY_STORE)) return NTE_BAD_FLAGS__;
-    tt::ScopedLock l(k->lock);
+    tt::SysvScopedLock l(k->lock);
     if (k->finalized) return NTE_INVALID_HANDLE__;   /* as Windows: a second NCryptFinalizeKey */
     cng_akey *a = k->k;
     if (!a->finalized) {
-        tt::ScopedLock la(a->lock);
+        tt::SysvScopedLock la(a->lock);
         if ((a->kind == AK_ECDH || a->kind == AK_ECDSA) && a->curve < 0) return NTE_INVALID_PARAMETER__;   /* generic ECC without ECCCurveName */
         NTSTATUS_ st = finalize_pair(a);
         if (st) return st == ST_INTERNAL_ERROR ? NTE_FAIL__ : nt2nte(st);
@@ -662,7 +662,7 @@ static WINAPI LONG tt_NCryptDeleteKey(ULONG_PTR h, DWORD flags)
     /* an unfinalized key owns no file yet: a key created with NCRYPT_OVERWRITE_KEY_FLAG over a stored
      * name leaves the stored key alone (bug: it was deleted) */
     bool stored;
-    { tt::ScopedLock l(k->lock); stored = k->finalized; }
+    { tt::SysvScopedLock l(k->lock); stored = k->finalized; }
     if (stored && !k->name.empty()) {
         tt::KeepErrno keep_errno;
         unlink(nc_path(k->name, k->machine).c_str());
@@ -766,7 +766,7 @@ LONG key_property(nc_key *k, const WCHAR *prop, BYTE *out, DWORD cb, DWORD *res)
         if (!tt_mem_writable(out, sizeof ph)) return NTE_INVALID_PARAMETER__;
         /* the key's provider, one more handle reference for the caller to free (as .NET does) */
         {
-            tt::ScopedWrLock l(nc_lock);
+            tt::SysvScopedWrLock l(nc_lock);
             if (!nc_handles->count(k->prov)) {
                 if (!tt::try_hash_insert_probe(*nc_handles)) return NTE_NO_MEMORY__;
                 k->prov->handles = 0;
@@ -786,7 +786,7 @@ LONG key_property(nc_key *k, const WCHAR *prop, BYTE *out, DWORD cb, DWORD *res)
         DWORD ui_version = 0, ui_flags = 0;
         std::vector<WCHAR> ui_title, ui_friendly, ui_desc;
         {
-            tt::ScopedLock lk(k->lock);
+            tt::SysvScopedLock lk(k->lock);
             has_ui = k->has_ui;
             if (has_ui) {
                 ui_version = k->ui_version; ui_flags = k->ui_flags;
@@ -810,7 +810,7 @@ LONG key_property(nc_key *k, const WCHAR *prop, BYTE *out, DWORD cb, DWORD *res)
         std::string name;
         bool machine = false;
         {
-            tt::ScopedLock lk(k->lock);
+            tt::SysvScopedLock lk(k->lock);
             name = k->name; machine = k->machine;
         }
         if (pn(prop, "Unique Name")) {
@@ -840,8 +840,8 @@ LONG key_property(nc_key *k, const WCHAR *prop, BYTE *out, DWORD cb, DWORD *res)
     std::shared_ptr<tt::TryBuf> staged_blob;
     {
         cng_akey *a = k->k;
-        tt::ScopedLock lk(k->lock);    /* the properties SetProperty changes */
-        tt::ScopedLock la(a->lock);
+        tt::SysvScopedLock lk(k->lock);    /* the properties SetProperty changes */
+        tt::SysvScopedLock la(a->lock);
         int kind = a->kind;
         if (kind != AK_RSA && kind != AK_DH && kind != AK_DSA && a->curve < 0 && a->pk) a->curve = curve_from_pkey(a->pk);
         DWORD v;
@@ -1014,13 +1014,13 @@ static WINAPI LONG tt_NCryptSetProperty(ULONG_PTR h, const WCHAR *prop, BYTE *in
             !copy_opt_wstr(ui_staged.desc, ui_desc))
             return NTE_INVALID_PARAMETER__;
     }
-    tt::ScopedLock l(k->lock);
+    tt::SysvScopedLock l(k->lock);
     bool locked = k->finalized && !k->name.empty();   /* a stored key: its policy and usage are fixed */
     if (pn(pname, "Length")) {
         if (!in_ptr || cb != 4) return NTE_INVALID_PARAMETER__;
         DWORD v; memcpy(&v, in_ptr, 4);
         cng_akey *a = k->k;
-        tt::ScopedLock la(a->lock);
+        tt::SysvScopedLock la(a->lock);
         /* after the fact Windows changes nothing; a generated key refuses another size (Win11 26100: a finalized
          * RSA key, 1000 -> NTE_NOT_SUPPORTED, a P-256 key, 256 -> 0), an imported public key takes any */
         if (k->finalized || a->finalized) return a->priv && (int)v != a->bits ? NTE_NOT_SUPPORTED__ : 0;
@@ -1050,7 +1050,7 @@ static WINAPI LONG tt_NCryptSetProperty(ULONG_PTR h, const WCHAR *prop, BYTE *in
     if (pn(pname, "ParameterSetName")) {
         if (k->finalized) return NTE_PERM___;
         cng_akey *a = k->k;
-        tt::ScopedLock la(a->lock);
+        tt::SysvScopedLock la(a->lock);
         if (a->finalized) return NTE_PERM___;
         if (a->kind != AK_MLKEM) return NTE_NOT_SUPPORTED__;
         if (!in_ptr || cb < 2) return NTE_INVALID_PARAMETER__;
@@ -1063,7 +1063,7 @@ static WINAPI LONG tt_NCryptSetProperty(ULONG_PTR h, const WCHAR *prop, BYTE *in
     if (pn(pname, "ECCCurveName") || pn(pname, "DHParameters") || pn(pname, "DSAParameters")) {
         if (k->finalized) return NTE_PERM___;
         cng_akey *a = k->k;
-        tt::ScopedLock la(a->lock);
+        tt::SysvScopedLock la(a->lock);
         if (a->finalized) return NTE_PERM___;   /* imported */
         NTSTATUS_ st = set_akey_property(a, pname, in_ptr, cb);
         return nt2nte(st);
@@ -1963,7 +1963,7 @@ static WINAPI __attribute__((noinline, cold)) void nc_notify_drain_retired_slow(
         }
         bool erased_map = false;
         if (__atomic_load_n(&reg->in_map, __ATOMIC_ACQUIRE)) {
-            tt::ScopedLock lk(nc_notify_lock);
+            tt::SysvScopedLock lk(nc_notify_lock);
             if (nc_notify_map) {
                 auto it = nc_notify_map->find(reg->ev_handle);
                 if (it != nc_notify_map->end() && it->second == reg) {
@@ -2028,7 +2028,7 @@ static WINAPI LONG tt_NCryptNotifyChangeKey(ULONG_PTR prov, HANDLE *event, DWORD
         if (!h) return NTE_INVALID_PARAMETER__;
         NcNotifyReg *reg = nullptr;
         {
-            tt::ScopedLock lk(nc_notify_lock);
+            tt::SysvScopedLock lk(nc_notify_lock);
             if (nc_notify_map) {
                 auto it = nc_notify_map->find(h);
                 if (it != nc_notify_map->end()) {
@@ -2051,13 +2051,13 @@ static WINAPI LONG tt_NCryptNotifyChangeKey(ULONG_PTR prov, HANDLE *event, DWORD
         HANDLE existing = nullptr;
         memcpy(&existing, event, sizeof existing);
         if (existing) {
-            tt::ScopedLock lk(nc_notify_lock);
+            tt::SysvScopedLock lk(nc_notify_lock);
             if (nc_notify_map && nc_notify_map->find(existing) != nc_notify_map->end())
                 return 0;
         }
     }
     {
-        tt::ScopedLock lk(nc_notify_lock);
+        tt::SysvScopedLock lk(nc_notify_lock);
         if (!nc_notify_map) nc_notify_map = new (std::nothrow) std::unordered_map<HANDLE, NcNotifyReg *>();
         if (!nc_notify_map) return NTE_NO_MEMORY__;
     }
@@ -2122,7 +2122,7 @@ static WINAPI LONG tt_NCryptNotifyChangeKey(ULONG_PTR prov, HANDLE *event, DWORD
     }
     bool map_ok = false;
     {
-        tt::ScopedLock lk(nc_notify_lock);
+        tt::SysvScopedLock lk(nc_notify_lock);
         if (nc_notify_map && tt::try_hash_insert_probe(*nc_notify_map)) {
             __atomic_add_fetch(&reg->refs, 1, __ATOMIC_ACQ_REL);
             __atomic_store_n(&reg->in_map, true, __ATOMIC_RELEASE);
@@ -2460,7 +2460,7 @@ std::string cng_fp_key(ULONG table, const std::string &ctx_u, ULONG iface, const
     return std::string(hdr) + ctx_u + "|" + fn_u;
 }
 
-void cng_notify_unlock(CngCfgState &st, tt::ScopedLock &lk)
+void cng_notify_unlock(CngCfgState &st, tt::SysvScopedLock &lk)
 {
     if (st.notify_events.empty()) { lk.unlock(); return; }
     std::vector<tt::Ref> evs;
@@ -2657,7 +2657,7 @@ static WINAPI NTSTATUS_ tt_BCryptAddContextFunction(ULONG table, const WCHAR *ct
     std::string ck = cng_ctx_key(table, cu);
     CngCfgKey cfg_k{ table, std::move(cu), iface };
     auto &st = cng_cfg();
-    tt::ScopedLock lk(st.lock);
+    tt::SysvScopedLock lk(st.lock);
     if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
     if (st.contexts.find(ck) == st.contexts.end())
         return (NTSTATUS_)0xC0000225u /* STATUS_NOT_FOUND */;
@@ -2695,7 +2695,7 @@ static WINAPI NTSTATUS_ tt_BCryptRemoveContextFunction(ULONG table, const WCHAR 
     if (!cng_read_wstr(ctx, ctx_s) || !cng_read_wstr(func, func_s)) return ST_INVALID_PARAMETER;
     CngCfgKey cfg_k{ table, cng_upper(ctx_s), iface };
     auto &st = cng_cfg();
-    tt::ScopedLock lk(st.lock);
+    tt::SysvScopedLock lk(st.lock);
     if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
     auto it = st.ctx_funcs.find(cfg_k);
     if (it == st.ctx_funcs.end()) return ST_NOT_FOUND_;
@@ -2722,7 +2722,7 @@ static WINAPI NTSTATUS_ tt_BCryptAddContextFunctionProvider(ULONG table, const W
     std::string ck = cng_ctx_key(table, cu);
     std::string fpk = cng_fp_key(table, cu, iface, cng_upper(func_s));
     auto &st = cng_cfg();
-    tt::ScopedLock lk(st.lock);
+    tt::SysvScopedLock lk(st.lock);
     if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
     if (st.contexts.find(ck) == st.contexts.end())
         return (NTSTATUS_)0xC0000225u /* STATUS_NOT_FOUND */;
@@ -2762,7 +2762,7 @@ static WINAPI NTSTATUS_ tt_BCryptRemoveContextFunctionProvider(ULONG table, cons
         return ST_INVALID_PARAMETER;
     std::string fpk = cng_fp_key(table, cng_upper(ctx_s), iface, cng_upper(func_s));
     auto &st = cng_cfg();
-    tt::ScopedLock lk(st.lock);
+    tt::SysvScopedLock lk(st.lock);
     if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
     auto it = st.func_provs.find(fpk);
     if (it == st.func_provs.end()) return ST_NOT_FOUND_;
@@ -2790,7 +2790,7 @@ static WINAPI NTSTATUS_ tt_BCryptEnumContextFunctions(ULONG table, const WCHAR *
     std::vector<std::string> items;
     {
         auto &st = cng_cfg();
-        tt::ScopedLock lk(st.lock);
+        tt::SysvScopedLock lk(st.lock);
         if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
         auto it = st.ctx_funcs.find(cfg_k);
         if (it == st.ctx_funcs.end()) return ST_NOT_FOUND_;
@@ -2827,7 +2827,7 @@ static WINAPI NTSTATUS_ tt_BCryptRegisterProvider(const WCHAR *provider, ULONG f
     }
     std::string key = cng_upper(prov_s);
     auto &st = cng_cfg();
-    tt::ScopedLock lk(st.lock);
+    tt::SysvScopedLock lk(st.lock);
     if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
     auto it = st.providers.find(key);
     if (it != st.providers.end()) {
@@ -2848,7 +2848,7 @@ static WINAPI NTSTATUS_ tt_BCryptUnregisterProvider(const WCHAR *provider)
     if (!cng_read_wstr(provider, prov_s)) return ST_INVALID_PARAMETER;
     std::string key = cng_upper(prov_s);
     auto &st = cng_cfg();
-    tt::ScopedLock lk(st.lock);
+    tt::SysvScopedLock lk(st.lock);
     if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
     auto it = st.providers.find(key);
     if (it == st.providers.end()) return ST_NOT_FOUND_;
@@ -2888,7 +2888,7 @@ static WINAPI NTSTATUS_ tt_BCryptEnumRegisteredProviders(ULONG *buflen, CRYPT_PR
     std::vector<std::string> names;
     {
         auto &st = cng_cfg();
-        tt::ScopedLock lk(st.lock);
+        tt::SysvScopedLock lk(st.lock);
         if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
         if (!tt::try_vec_grow(names, st.providers.size())) return ST_NO_MEMORY;
         for (const auto &kv : st.providers) {
@@ -2915,7 +2915,7 @@ static WINAPI NTSTATUS_ tt_BCryptQueryProviderRegistration(const WCHAR *provider
     std::vector<std::pair<ULONG, std::vector<std::string>>> ifaces;
     {
         auto &st = cng_cfg();
-        tt::ScopedLock lk(st.lock);
+        tt::SysvScopedLock lk(st.lock);
         if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
         auto it = st.providers.find(prov_u);
         if (it == st.providers.end()) return ST_NOT_FOUND;
@@ -3060,7 +3060,7 @@ static WINAPI NTSTATUS_ tt_BCryptCreateContext(ULONG table, const WCHAR *ctx, CR
     }
     std::string k = cng_ctx_key(table, cng_upper(ctx_s));
     auto &st = cng_cfg();
-    tt::ScopedLock lk(st.lock);
+    tt::SysvScopedLock lk(st.lock);
     if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
     if (st.contexts.find(k) != st.contexts.end()) return ST_OBJECT_NAME_COLLISION_;
     if (!tt::try_hash_insert_probe(st.contexts)) return ST_NO_MEMORY;
@@ -3078,7 +3078,7 @@ static WINAPI NTSTATUS_ tt_BCryptDeleteContext(ULONG table, const WCHAR *ctx)
     std::string cu = cng_upper(ctx_s);
     std::string ck = cng_ctx_key(table, cu);
     auto &st = cng_cfg();
-    tt::ScopedLock lk(st.lock);
+    tt::SysvScopedLock lk(st.lock);
     if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
     auto it = st.contexts.find(ck);
     if (it == st.contexts.end()) return ST_NOT_FOUND;
@@ -3103,7 +3103,7 @@ static WINAPI NTSTATUS_ tt_BCryptEnumContexts(ULONG table, ULONG *buflen, CRYPT_
     std::vector<std::string> items;
     {
         auto &st = cng_cfg();
-        tt::ScopedLock lk(st.lock);
+        tt::SysvScopedLock lk(st.lock);
         if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
         for (const auto &kv : st.contexts) {
             if (kv.first.compare(0, plen, prefix) == 0) {
@@ -3128,7 +3128,7 @@ static WINAPI NTSTATUS_ tt_BCryptConfigureContext(ULONG table, const WCHAR *ctx,
     ULONG cfg_flags = cfg->dwFlags;
     std::string ck = cng_ctx_key(table, cng_upper(ctx_s));
     auto &st = cng_cfg();
-    tt::ScopedLock lk(st.lock);
+    tt::SysvScopedLock lk(st.lock);
     if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
     auto it = st.contexts.find(ck);
     if (it == st.contexts.end()) return ST_NOT_FOUND;
@@ -3149,7 +3149,7 @@ static WINAPI NTSTATUS_ tt_BCryptQueryContextConfiguration(ULONG table, const WC
     ULONG flags = 0;
     {
         auto &st = cng_cfg();
-        tt::ScopedLock lk(st.lock);
+        tt::SysvScopedLock lk(st.lock);
         if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
         auto it = st.contexts.find(ck);
         if (it == st.contexts.end()) return ST_NOT_FOUND;
@@ -3189,7 +3189,7 @@ static WINAPI NTSTATUS_ tt_BCryptConfigureContextFunction(ULONG table, const WCH
     std::string ck = cng_ctx_key(table, cu);
     std::string fpk = cng_fp_key(table, cu, iface, cng_upper(func_s));
     auto &st = cng_cfg();
-    tt::ScopedLock lk(st.lock);
+    tt::SysvScopedLock lk(st.lock);
     if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
     if (st.contexts.find(ck) == st.contexts.end()) return ST_NOT_FOUND;
     auto it = st.func_configs.find(fpk);
@@ -3218,7 +3218,7 @@ static WINAPI NTSTATUS_ tt_BCryptQueryContextFunctionConfiguration(ULONG table, 
     ULONG flags = 0;
     {
         auto &st = cng_cfg();
-        tt::ScopedLock lk(st.lock);
+        tt::SysvScopedLock lk(st.lock);
         if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
         if (st.contexts.find(ck) == st.contexts.end()) return ST_NOT_FOUND;
         auto cit = st.func_configs.find(fpk);
@@ -3269,7 +3269,7 @@ static WINAPI NTSTATUS_ tt_BCryptEnumContextFunctionProviders(ULONG table, const
     bool use_default = false;
     {
         auto &st = cng_cfg();
-        tt::ScopedLock lk(st.lock);
+        tt::SysvScopedLock lk(st.lock);
         if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
         auto it = st.func_provs.find(fpk);
         if (it != st.func_provs.end() && !it->second.empty()) {
@@ -3316,7 +3316,7 @@ static WINAPI NTSTATUS_ tt_BCryptSetContextFunctionProperty(ULONG table, const W
     std::string ck = cng_ctx_key(table, cu);
     std::string pk = cng_fp_key(table, cu, iface, cng_upper(func_s)) + "|" + cng_upper(prop_s);
     auto &st = cng_cfg();
-    tt::ScopedLock lk(st.lock);
+    tt::SysvScopedLock lk(st.lock);
     if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
     if (st.contexts.find(ck) == st.contexts.end()) return ST_NOT_FOUND;
     if (cbval == 0 && !pbval) {
@@ -3347,7 +3347,7 @@ static WINAPI NTSTATUS_ tt_BCryptQueryContextFunctionProperty(ULONG table, const
     std::shared_ptr<tt::TryBuf> val;
     {
         auto &st = cng_cfg();
-        tt::ScopedLock lk(st.lock);
+        tt::SysvScopedLock lk(st.lock);
         if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
         auto it = st.func_props.find(pk);
         if (it == st.func_props.end()) return ST_NOT_FOUND;
@@ -3402,7 +3402,7 @@ static WINAPI NTSTATUS_ tt_BCryptResolveProviders(const WCHAR *ctx, ULONG iface,
     std::vector<Resolved> out;
     {
         auto &st = cng_cfg();
-        tt::ScopedLock lk(st.lock);
+        tt::SysvScopedLock lk(st.lock);
         if (!cng_cfg_init_locked(st)) return ST_NO_MEMORY;
         std::string fpk, pr_u;
         for (const auto &kv : st.ctx_funcs) {
@@ -3528,7 +3528,7 @@ static WINAPI NTSTATUS_ tt_BCryptRegisterConfigChangeNotify(HANDLE *phEvent)
     tt::Ref stale;
     {
         auto &st = cng_cfg();
-        tt::ScopedLock lk(st.lock);
+        tt::SysvScopedLock lk(st.lock);
         auto it = st.notify_events.find(h);
         if (it != st.notify_events.end()) {
             stale = std::move(it->second);
@@ -3546,7 +3546,7 @@ static WINAPI NTSTATUS_ tt_BCryptRegisterConfigChangeNotify(HANDLE *phEvent)
         tt::Ref dropped;
         {
             auto &st = cng_cfg();
-            tt::ScopedLock lk(st.lock);
+            tt::SysvScopedLock lk(st.lock);
             auto it = st.notify_events.find(h);
             if (it != st.notify_events.end() && it->second.get() == hold.get()) {
                 dropped = std::move(it->second);
@@ -3565,7 +3565,7 @@ static WINAPI NTSTATUS_ tt_BCryptUnregisterConfigChangeNotify(HANDLE hEvent)
     tt::Ref removed;
     {
         auto &st = cng_cfg();
-        tt::ScopedLock lk(st.lock);
+        tt::SysvScopedLock lk(st.lock);
         auto it = st.notify_events.find(hEvent);
         if (it == st.notify_events.end()) return ST_INVALID_HANDLE;
         removed = std::move(it->second);
@@ -3757,7 +3757,7 @@ inline DpapiNgState &dpapi_ng()
 template <class T> T *dng_get(void *h, DWORD magic)
 {
     auto &st = dpapi_ng();
-    tt::ScopedLock lk(st.lock);
+    tt::SysvScopedLock lk(st.lock);
     if (!h || !st.handles.count(h)) return nullptr;
     T *t = (T *)h;
     if (t->magic != magic) return nullptr;
@@ -3776,7 +3776,7 @@ template <class T> bool dng_close(void *h, DWORD magic)
     T *o = nullptr;
     {
         auto &st = dpapi_ng();
-        tt::ScopedLock lk(st.lock);
+        tt::SysvScopedLock lk(st.lock);
         if (!h || !st.handles.count(h)) return false;
         T *t = (T *)h;
         if (t->magic != magic) return false;
@@ -3790,7 +3790,7 @@ template <class T> bool dng_close(void *h, DWORD magic)
 bool dng_insert_handle(void *h)
 {
     auto &st = dpapi_ng();
-    tt::ScopedLock lk(st.lock);
+    tt::SysvScopedLock lk(st.lock);
     if (!tt::try_alloc_probe(64u)) return false;
     st.handles.insert(h);
     return true;
@@ -4018,7 +4018,7 @@ static WINAPI LONG tt_NCryptRegisterProtectionDescriptorName(const WCHAR *name, 
     if (desc && !cng_read_wstr(desc, desc_s, 4096)) return NTE_INVALID_PARAMETER__;
     std::string key = std::string((flags & NCRYPT_MACHINE_KEY_) ? "m:" : "u:") + cng_upper(name_s);
     auto &st = dpapi_ng();
-    tt::ScopedLock lk(st.lock);
+    tt::SysvScopedLock lk(st.lock);
     if (!desc) {
         st.named_descs.erase(key);
         return 0;
@@ -4048,7 +4048,7 @@ static WINAPI LONG tt_NCryptQueryProtectionDescriptorName(const WCHAR *name, WCH
     std::string found;
     {
         auto &st = dpapi_ng();
-        tt::ScopedLock lk(st.lock);
+        tt::SysvScopedLock lk(st.lock);
         auto it = st.named_descs.find(key);
         if (it == st.named_descs.end()) return NTE_NOT_FOUND__;
         if (!cng_try_copy_str(found, it->second)) return NTE_NO_MEMORY__;
@@ -4083,7 +4083,7 @@ static WINAPI LONG tt_NCryptCreateProtectionDescriptor(const WCHAR *desc_str, DW
     if (flags & NCRYPT_NAMED_DESC_) {
         std::string key = std::string((flags & NCRYPT_MACHINE_KEY_) ? "m:" : "u:") + cng_upper(s);
         auto &st = dpapi_ng();
-        tt::ScopedLock lk(st.lock);
+        tt::SysvScopedLock lk(st.lock);
         auto it = st.named_descs.find(key);
         if (it == st.named_descs.end()) return NTE_NOT_FOUND__;
         if (!cng_try_copy_str(rule, it->second)) return NTE_NO_MEMORY__;

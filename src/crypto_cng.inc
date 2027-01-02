@@ -44,7 +44,7 @@ template <class T> struct pooled {
     {
         cng_list &l = lists[(unsigned)sched_getcpu() % 16];
         {
-            tt::ScopedLock lk(l.lock);
+            tt::SysvScopedLock lk(l.lock);
             if (void *p = l.head) { l.head = tail(p, n)->next; return p; }
         }
         void *p = ::operator new(n + sizeof(cng_tail), std::nothrow);
@@ -57,7 +57,7 @@ template <class T> struct pooled {
     {
         if (!p) return;
         cng_tail *t = tail(p, n);
-        tt::ScopedLock lk(t->home->lock);
+        tt::SysvScopedLock lk(t->home->lock);
         t->next = t->home->head;
         t->home->head = p;
     }
@@ -84,7 +84,7 @@ static inline CngShard &cng_shard(const void *p)
 bool publish(cng_obj *o, DWORD magic)
 {
     CngShard &sh = cng_shard(o);
-    CryptoWrLock l(sh.lock);
+    tt::SysvScopedWrLock l(sh.lock);
     if (!sh.set) sh.set = new (sh.set_buf) std::unordered_set<void *>();
     if (!tt::try_hash_insert_probe(*sh.set)) return false;
     o->magic.store(magic, std::memory_order_release);
@@ -130,7 +130,7 @@ template <class T> bool obj_destroy(void *h, DWORD magic)
     T *o;
     {
         CngShard &sh = cng_shard(h);
-        CryptoWrLock l(sh.lock);
+        tt::SysvScopedWrLock l(sh.lock);
         if (!sh.set) return false;
         auto it = sh.set->find(h);
         if (it == sh.set->end()) return false;

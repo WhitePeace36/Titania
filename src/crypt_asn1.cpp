@@ -3132,13 +3132,12 @@ static WINAPI BOOL tt_CryptEnumOIDInfo(DWORD group, DWORD flags, void *arg, enum
 
 static WINAPI BOOL tt_CryptRegisterOIDInfo(const OID_INFO_ *info, DWORD flags)
 {
-    if (!info || !tt_mem_readable(info, sizeof(DWORD))) return fail(E_INVALIDARG_);
+    DWORD cb = 0;
+    if (!info || !tt_peek_copy(&cb, &info->cbSize, sizeof cb)) return fail(E_INVALIDARG_);
     const size_t min_sz = sizeof(OID_INFO_) - 2 * sizeof(void *);
-    DWORD cb = __atomic_load_n(&info->cbSize, __ATOMIC_RELAXED);
     if (cb != sizeof(OID_INFO_) && cb != min_sz) return fail(E_INVALIDARG_);
-    if (!tt_mem_readable(info, cb)) return fail(E_INVALIDARG_);
     OID_INFO_ in{};
-    memcpy(&in, info, cb);
+    if (!tt_peek_copy(&in, info, cb)) return fail(E_INVALIDARG_);
     std::string oid_str;
     if (!in.pszOID || !tt_peek_guest_astr(in.pszOID, oid_str) || oid_str.empty()) return fail(E_INVALIDARG_);
     if (!in.dwGroupId) return TRUE;
@@ -3370,12 +3369,12 @@ static DWORD out_wstr(const std::vector<WCHAR> &s, WCHAR *out, DWORD cch)
     if (!out || !cch) return n + 1;
     if (n >= cch) n = cch - 1;
     size_t bytes = 0;
-    if (!tt::checked_mul((size_t)n + 1u, sizeof(WCHAR), &bytes) || !tt_mem_writable(out, bytes)) {
+    WCHAR nul = 0;
+    if (!tt::checked_mul((size_t)n + 1u, sizeof(WCHAR), &bytes) || !tt_mem_writable(out, bytes) ||
+        (n && !tt_poke_copy(out, s.data(), (size_t)n * 2)) || !tt_poke_copy(out + n, &nul, sizeof nul)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if (n) memcpy(out, s.data(), (size_t)n * 2);
-    out[n] = 0;
     return n + 1;
 }
 static DWORD out_astr(const std::vector<WCHAR> &s, char *out, DWORD cch)
@@ -3396,12 +3395,18 @@ static DWORD out_astr(const std::vector<WCHAR> &s, char *out, DWORD cch)
     DWORD n = (DWORD)alen;
     if (!out || !cch) return n + 1;
     /* too small: Windows' conversion fills the buffer, then the call returns an empty string (1) */
+    char nul = 0;
     if (n >= cch) {
-        if (!tt_mem_writable(out, cch)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-        memcpy(out, a, cch); out[0] = 0; return 1;
+        if (!tt_mem_writable(out, cch) || !tt_poke_copy(out, a, cch) || !tt_poke_copy(out, &nul, 1)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        return 1;
     }
-    if (!tt_mem_writable(out, (size_t)n + 1u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    memcpy(out, a, n); out[n] = 0;
+    if (!tt_mem_writable(out, (size_t)n + 1u) || (n && !tt_poke_copy(out, a, n)) || !tt_poke_copy(out + n, &nul, 1)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     return n + 1;
 }
 static bool probe_guest_blob(const BLOB *in, BLOB &out)
@@ -3447,8 +3452,9 @@ static WINAPI DWORD tt_CertRDNValueToStrW(DWORD type, const BLOB *v, WCHAR *out,
     std::vector<WCHAR> s = v && type != 1 && type != 2 ? value_text(type, b, &oom) : std::vector<WCHAR>();
     if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     if (out && cch && s.size() >= cch) {
-        if (!tt_mem_writable(out, sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-        out[0] = 0; return 1;
+        WCHAR nul = 0;
+        if (!tt_mem_writable(out, sizeof(WCHAR)) || !tt_poke_copy(out, &nul, sizeof nul)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        return 1;
     }   /* too small: an empty string, unlike CertNameToStrW */
     return out_wstr(s, out, cch);
 }
@@ -3706,23 +3712,31 @@ static WINAPI BOOL tt_CryptFormatObject(DWORD enc, DWORD ftype, DWORD fstr, void
             !tt::checked_mul(need_chars, sizeof(WCHAR), &need_bytes) ||
             need_bytes > UINT32_MAX)
             return fail(ERROR_NOT_ENOUGH_MEMORY);
-        if (!out) { *len = (DWORD)need_bytes; return TRUE; }
-        if (*len < need_bytes) { *len = (DWORD)need_bytes; return fail(ERROR_MORE_DATA); }
+        if (!out) { if (!tt_poke(len, (DWORD)need_bytes)) return fail(E_ACCESS_VIOLATION); return TRUE; }
+        DWORD cap = 0;
+        if (!tt_peek_copy(&cap, len, sizeof cap)) return fail(E_ACCESS_VIOLATION);
+        if (cap < need_bytes) { if (!tt_poke(len, (DWORD)need_bytes)) return fail(E_ACCESS_VIOLATION); return fail(ERROR_MORE_DATA); }
         if (!tt_mem_writable(out, need_bytes)) return fail(E_ACCESS_VIOLATION);
         WCHAR *wbuf = (WCHAR *)malloc(need_bytes);
         if (!wbuf) return fail(ERROR_NOT_ENOUGH_MEMORY);
         static const char hx[] = "0123456789abcdef";
         size_t pos = 0;
-        for (DWORD i = 0; i < n; i++) {
-            if (i) wbuf[pos++] = ' ';
-            wbuf[pos++] = (WCHAR)hx[d[i] >> 4];
-            wbuf[pos++] = (WCHAR)hx[d[i] & 15];
+        BYTE chunk[256];
+        for (DWORD off = 0; off < n; ) {
+            DWORD take = n - off < sizeof(chunk) ? n - off : (DWORD)sizeof(chunk);
+            if (!tt_peek_copy(chunk, d + off, take)) { free(wbuf); return fail(E_ACCESS_VIOLATION); }
+            for (DWORD i = 0; i < take; i++) {
+                if (off + i) wbuf[pos++] = ' ';
+                wbuf[pos++] = (WCHAR)hx[chunk[i] >> 4];
+                wbuf[pos++] = (WCHAR)hx[chunk[i] & 15];
+            }
+            off += take;
         }
         if (multi && chars) { wbuf[pos++] = '\r'; wbuf[pos++] = '\n'; }
         wbuf[pos++] = 0;
-        memcpy(out, wbuf, need_bytes);
+        bool ok = tt_poke_copy(out, wbuf, need_bytes);
         free(wbuf);
-        *len = (DWORD)need_bytes;
+        if (!ok || !tt_poke(len, (DWORD)need_bytes)) return fail(E_ACCESS_VIOLATION);
         return TRUE;
     }
     if (multi && !s.empty()) append_str(s, "\r\n");
@@ -4024,12 +4038,20 @@ static WINAPI BOOL tt_CryptInstallOIDFunctionAddress(HMODULE mod, DWORD enc, con
 static WINAPI BOOL tt_CryptGetOIDFunctionAddress(void *set, DWORD enc, const char *oid, DWORD flags, void **fn, void **hfunc)
 {
     (void)flags;
-    if (fn && tt_mem_writable(fn, sizeof(void *))) *fn = nullptr;
-    if (hfunc && tt_mem_writable(hfunc, sizeof(void *))) *hfunc = nullptr;
+    if (fn && tt_mem_writable(fn, sizeof(void *))) (void)tt_poke(fn, (void *)nullptr);
+    if (hfunc && tt_mem_writable(hfunc, sizeof(void *))) (void)tt_poke(hfunc, (void *)nullptr);
     oid_set *s = as_oidset(set);
     if (!s || !fn || !tt_mem_writable(fn, sizeof(void *)) ||
         !hfunc || !tt_mem_writable(hfunc, sizeof(void *)))
         return fail(E_INVALIDARG_);
+    auto publish_addr = [&](void *addr, oid_func_addr *ha) -> BOOL {
+        if (!tt_poke(fn, addr) || !tt_poke(hfunc, (void *)ha)) {
+            (void)tt_poke(fn, (void *)nullptr);
+            release_func_addr_ref(ha);
+            return fail(E_INVALIDARG_);
+        }
+        return TRUE;
+    };
     if (!oid) return fail(ERROR_FILE_NOT_FOUND);
     std::string oid_s;
     const char *oid_key = oid;
@@ -4041,9 +4063,7 @@ static WINAPI BOOL tt_CryptGetOIDFunctionAddress(void *set, DWORD enc, const cha
     if (f) {
         oid_func_addr *ha = alloc_func_addr(nullptr, false);
         if (!ha) return fail(ERROR_NOT_ENOUGH_MEMORY);
-        *fn = f;
-        *hfunc = ha;
-        return TRUE;
+        return publish_addr(f, ha);
     }
     /* Fallback: check registry-registered OID function DLL */
     std::string set_name;
@@ -4095,9 +4115,7 @@ static WINAPI BOOL tt_CryptGetOIDFunctionAddress(void *set, DWORD enc, const cha
                         if (lib) if (auto fl = (BOOL (WINAPI *)(HMODULE))TT_CACHED_BUILTIN("kernel32", "FreeLibrary")) fl(lib);
                         return fail(ERROR_NOT_ENOUGH_MEMORY);
                     }
-                    *fn = addr;
-                    *hfunc = ha;
-                    return TRUE;
+                    return publish_addr(addr, ha);
                 }
             }
         }
@@ -4113,9 +4131,7 @@ static WINAPI BOOL tt_CryptGetOIDFunctionAddress(void *set, DWORD enc, const cha
                     if (lib) if (auto fl = (BOOL (WINAPI *)(HMODULE))TT_CACHED_BUILTIN("kernel32", "FreeLibrary")) fl(lib);
                     return fail(ERROR_NOT_ENOUGH_MEMORY);
                 }
-                *fn = addr;
-                *hfunc = ha;
-                return TRUE;
+                return publish_addr(addr, ha);
             }
         }
     }
@@ -4157,18 +4173,26 @@ static WINAPI BOOL tt_CryptGetDefaultOIDDllList(void *set, DWORD enc, WCHAR *lis
     }
     if (need_sz > UINT32_MAX) return fail(ERROR_NOT_ENOUGH_MEMORY);
     DWORD need = (DWORD)need_sz;
-    if (!list) { *len = need; return TRUE; }
-    if (*len < need) { *len = need; return fail(ERROR_MORE_DATA); }
+    if (!list) {
+        if (!tt_poke(len, need)) return fail(E_INVALIDARG_);
+        return TRUE;
+    }
+    DWORD cap = 0;
+    if (!tt_peek_copy(&cap, len, sizeof cap)) return fail(E_INVALIDARG_);
+    if (cap < need) {
+        if (!tt_poke(len, need)) return fail(E_INVALIDARG_);
+        return fail(ERROR_MORE_DATA);
+    }
     size_t need_bytes = 0;
     if (!tt::checked_mul(need_sz, sizeof(WCHAR), &need_bytes) || !tt_mem_writable(list, need_bytes)) return fail(E_INVALIDARG_);
     WCHAR *p = list;
+    WCHAR nul = 0;
     for (const auto &d : dlls) {
-        memcpy(p, d.data(), d.size() * sizeof(WCHAR));
+        if (!d.empty() && !tt_poke_copy(p, d.data(), d.size() * sizeof(WCHAR))) return fail(E_INVALIDARG_);
         p += d.size();
-        *p++ = 0;
+        if (!tt_poke_copy(p++, &nul, sizeof nul)) return fail(E_INVALIDARG_);
     }
-    *p = 0;
-    *len = need;
+    if (!tt_poke_copy(p, &nul, sizeof nul) || !tt_poke(len, need)) return fail(E_INVALIDARG_);
     return TRUE;
 }
 static WINAPI BOOL tt_CryptGetDefaultOIDFunctionAddress(void *set, DWORD enc, const WCHAR *dll, DWORD flags,
@@ -4178,7 +4202,7 @@ static WINAPI BOOL tt_CryptGetDefaultOIDFunctionAddress(void *set, DWORD enc, co
     oid_set *s = as_oidset(set);
     if (!s || !fn_out || !hfunc_inout || !tt_mem_writable(fn_out, sizeof(void *)) || !tt_mem_writable(hfunc_inout, sizeof(void *)))
         return fail(E_INVALIDARG_);
-    *fn_out = nullptr;
+    if (!tt_poke(fn_out, (void *)nullptr)) return fail(E_INVALIDARG_);
     std::string set_name;
     { tt::ScopedRdLock l(oid_lock); set_name = s->name; }
 
@@ -4188,7 +4212,7 @@ static WINAPI BOOL tt_CryptGetDefaultOIDFunctionAddress(void *set, DWORD enc, co
         if (!tt_peek_guest_wstr(dll, dll_copy, false, &oom))
             return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_);
         if (dll_copy.empty()) return fail(E_INVALIDARG_);
-        *hfunc_inout = nullptr;
+        if (!tt_poke(hfunc_inout, (void *)nullptr)) return fail(E_INVALIDARG_);
         HMODULE lib = nullptr;
         void *addr = nullptr;
         if (!load_func_from_dll((const WCHAR *)dll_copy.c_str(), set_name.c_str(), &lib, &addr)) return fail(ERROR_FILE_NOT_FOUND);
@@ -4197,14 +4221,20 @@ static WINAPI BOOL tt_CryptGetDefaultOIDFunctionAddress(void *set, DWORD enc, co
             if (lib) if (auto fl = (BOOL (WINAPI *)(HMODULE))TT_CACHED_BUILTIN("kernel32", "FreeLibrary")) fl(lib);
             return fail(ERROR_NOT_ENOUGH_MEMORY);
         }
-        *fn_out = addr;
-        *hfunc_inout = ha;
+        if (!tt_poke(fn_out, addr) || !tt_poke(hfunc_inout, (void *)ha)) {
+            (void)tt_poke(fn_out, (void *)nullptr);
+            release_func_addr_ref(ha);
+            return fail(E_INVALIDARG_);
+        }
         return TRUE;
     }
 
+    void *hin = nullptr;
+    if (!tt_peek_copy(&hin, hfunc_inout, sizeof hin)) return fail(E_INVALIDARG_);
     oid_func_addr *cur = nullptr;
-    if (*hfunc_inout) {
-        cur = acquire_func_addr(*hfunc_inout);
+    bool created = false;
+    if (hin) {
+        cur = acquire_func_addr(hin);
         if (!cur) return fail(E_INVALIDARG_);
     } else {
         std::vector<std::u16string> dlls;
@@ -4216,7 +4246,12 @@ static WINAPI BOOL tt_CryptGetDefaultOIDFunctionAddress(void *set, DWORD enc, co
         if (!cur) return fail(ERROR_NOT_ENOUGH_MEMORY);
         cur->dll_list = std::move(dlls);
         cur->dll_idx = 0;
-        *hfunc_inout = cur;
+        created = true;
+        if (!tt_poke(hfunc_inout, (void *)cur)) {
+            tt_CryptFreeOIDFunctionAddress(cur, 0);
+            release_func_addr_ref(cur);
+            return fail(E_INVALIDARG_);
+        }
     }
 
     /* Release previously loaded DLL from prior iteration outside locks */
@@ -4255,15 +4290,22 @@ static WINAPI BOOL tt_CryptGetDefaultOIDFunctionAddress(void *set, DWORD enc, co
                 typedef BOOL (WINAPI *fl_t)(HMODULE);
                 if (auto fl = (fl_t)TT_CACHED_BUILTIN("kernel32", "FreeLibrary")) fl(stale);
             }
-            *fn_out = addr;
-            *hfunc_inout = cur;
+            if (!tt_poke(fn_out, addr) || !tt_poke(hfunc_inout, (void *)cur)) {
+                (void)tt_poke(fn_out, (void *)nullptr);
+                if (created) {
+                    (void)tt_poke(hfunc_inout, (void *)nullptr);
+                    tt_CryptFreeOIDFunctionAddress(cur, 0);
+                }
+                release_func_addr_ref(cur);
+                return fail(E_INVALIDARG_);
+            }
             release_func_addr_ref(cur);
             return TRUE;
         }
     }
     tt_CryptFreeOIDFunctionAddress(cur, 0);
     release_func_addr_ref(cur);
-    *hfunc_inout = nullptr;
+    if (!tt_poke(hfunc_inout, (void *)nullptr)) return fail(E_INVALIDARG_);
     return fail(ERROR_FILE_NOT_FOUND);
 }
 static WINAPI BOOL tt_CryptRegisterDefaultOIDFunction(DWORD enc, const char *func, DWORD index, const WCHAR *dll)

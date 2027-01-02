@@ -383,7 +383,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_get_property_ms(void *h
         std::vector<BYTE> staged;
         NTSTATUS_ st;
         {
-            tt::ScopedLock l(k->lock);   /* bits/curve/params change under it (SetProperty, FinalizeKeyPair) */
+            tt::SysvScopedLock l(k->lock);   /* bits/curve/params change under it (SetProperty, FinalizeKeyPair) */
             st = akey_property_stage(k.get(), pbuf, staged);
         }
         if (st) return st;
@@ -647,7 +647,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ set_property(void *h, const WC
         if (is_psn) {
             if (!in || (cb && cb > 256)) return ST_INVALID_PARAMETER;
             int ps = mlkem_parse_ps(prop_str(in_ptr, in_cb));
-            tt::ScopedLock l(k->lock);
+            tt::SysvScopedLock l(k->lock);
             if (k->kind != AK_MLKEM) return ST_NOT_SUPPORTED;
             if (k->finalized) return ST_INVALID_HANDLE;
             if (!ps) return ST_INVALID_PARAMETER;
@@ -657,10 +657,10 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ set_property(void *h, const WC
         }
         if (is(pname, "ECCParameters")) {
             if (!in || !cb) return ST_INVALID_PARAMETER;
-            tt::ScopedLock l(k->lock);
+            tt::SysvScopedLock l(k->lock);
             return set_ecc_explicit_params(k.get(), in_ptr, in_cb);
         }
-        tt::ScopedLock l(k->lock);
+        tt::SysvScopedLock l(k->lock);
         return set_akey_property(k.get(), pname, in_ptr, in_cb);
     }
     case MAGIC_HASH: {

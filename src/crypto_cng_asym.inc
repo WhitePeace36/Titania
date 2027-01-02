@@ -749,7 +749,7 @@ static WINAPI NTSTATUS_ tt_BCryptFinalizeKeyPair(void *key, ULONG flags)
     NTSTATUS_ st;
     if (!k) st = ST_INVALID_HANDLE;
     else {
-        tt::ScopedLock l(k->lock);   /* two threads finalizing one key: one wins, the other sees a finished key */
+        tt::SysvScopedLock l(k->lock);   /* two threads finalizing one key: one wins, the other sees a finished key */
         if (k->finalized) st = ST_INVALID_HANDLE;
         else if (flags) st = ST_INVALID_PARAMETER;
         else st = finalize_pair(k.get());

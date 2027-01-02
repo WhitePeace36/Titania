@@ -158,7 +158,7 @@ EVP_PKEY *gen_dsa_key(DWORD bitlen)
          * construct cached FIPS 186-2 (p, q, g) directly via BIGNUM for 512..960-bit keys (dssenh.c). */
         dsa_dom dom;
         {
-            tt::ScopedLock l(dss_param_lock);
+            tt::SysvScopedLock l(dss_param_lock);
             auto it = dsa_small_cache.find(bitlen);
             if (it != dsa_small_cache.end() &&
                 tt::try_vec_grow(dom.p, it->second.p.size()) &&
@@ -197,7 +197,7 @@ EVP_PKEY *gen_dsa_key(DWORD bitlen)
                 dom.p.resize(np); BN_bn2bin(p, dom.p.data());
                 dom.q.resize(nq); BN_bn2bin(q, dom.q.data());
                 dom.g.resize(ng); BN_bn2bin(g, dom.g.data());
-                tt::ScopedLock l(dss_param_lock);
+                tt::SysvScopedLock l(dss_param_lock);
                 if (dsa_small_cache.find(bitlen) == dsa_small_cache.end() &&
                     tt::try_hash_insert_probe(dsa_small_cache)) {
                     dsa_small_cache.emplace(bitlen, std::move(dom));
@@ -230,7 +230,7 @@ EVP_PKEY *gen_dsa_key(DWORD bitlen)
     }
     EVP_PKEY *params = nullptr;
     {
-        tt::ScopedLock l(dss_param_lock);
+        tt::SysvScopedLock l(dss_param_lock);
         auto it = dsa_param_cache.find(bitlen);
         if (it != dsa_param_cache.end()) { params = it->second; EVP_PKEY_up_ref(params); }
     }
@@ -248,7 +248,7 @@ EVP_PKEY *gen_dsa_key(DWORD bitlen)
             EVP_PKEY_CTX_free(pctx); ERR_clear_error(); return nullptr;
         }
         EVP_PKEY_CTX_free(pctx);
-        tt::ScopedLock l(dss_param_lock);
+        tt::SysvScopedLock l(dss_param_lock);
         if (dsa_param_cache.find(bitlen) == dsa_param_cache.end() &&
             tt::try_hash_insert_probe(dsa_param_cache)) {
             EVP_PKEY_up_ref(params);
@@ -270,7 +270,7 @@ EVP_PKEY *gen_dh_key(DWORD bitlen)
 {
     std::vector<BYTE> p_be;
     {
-        tt::ScopedLock l(dss_param_lock);
+        tt::SysvScopedLock l(dss_param_lock);
         auto it = dh_prime_cache.find(bitlen);
         if (it != dh_prime_cache.end() && tt::try_vec_grow(p_be, it->second.size()))
             p_be = it->second;
@@ -289,7 +289,7 @@ EVP_PKEY *gen_dh_key(DWORD bitlen)
         if (tt::try_vec_grow(p_be, np)) {
             p_be.resize(np);
             BN_bn2bin(p_bn, p_be.data());
-            tt::ScopedLock l(dss_param_lock);
+            tt::SysvScopedLock l(dss_param_lock);
             if (dh_prime_cache.find(bitlen) == dh_prime_cache.end() &&
                 tt::try_hash_insert_probe(dh_prime_cache)) {
                 dh_prime_cache.emplace(bitlen, std::move(p_be));
@@ -522,7 +522,7 @@ bool store_pair(capi_prov *p, DWORD spec, EVP_PKEY *k, bool exportable, DWORD *e
     EVP_PKEY *old_k = nullptr;
     bool wrote = true;
     {
-        tt::ScopedLock l(p->lock);
+        tt::SysvScopedLock l(p->lock);
         old_k = p->keys[spec];
         EVP_PKEY_up_ref(k);
         p->keys[spec] = k; p->exportable[spec] = exportable;
@@ -625,7 +625,7 @@ TT_NOSP EVP_PKEY *capi_prov_key(ULONG_PTR h, DWORD spec, bool *exportable)
 {
     auto p = as_prov(h);
     if (!p || (spec != 1 && spec != 2)) return nullptr;
-    tt::ScopedLock l(p->lock);
+    tt::SysvScopedLock l(p->lock);
     if (p->keys[spec]) EVP_PKEY_up_ref(p->keys[spec]);
     if (exportable) *exportable = p->keys[spec] && p->exportable[spec];
     return p->keys[spec];
@@ -1007,7 +1007,7 @@ static WINAPI __attribute__((noinline)) BOOL crypt_set_prov_param_ms(ULONG_PTR h
         std::string kf_sig = key_file(p.get(), AT_SIGNATURE_);
         EVP_PKEY *old_ex = nullptr, *old_sig = nullptr;
         {
-            tt::ScopedLock l(p->lock);
+            tt::SysvScopedLock l(p->lock);
             old_ex = p->keys[AT_KEYEXCHANGE_]; p->keys[AT_KEYEXCHANGE_] = nullptr;
             old_sig = p->keys[AT_SIGNATURE_]; p->keys[AT_SIGNATURE_] = nullptr;
             unlink(kf_ex.c_str());
@@ -1113,7 +1113,7 @@ static WINAPI __attribute__((noinline)) BOOL crypt_get_user_key_ms(ULONG_PTR h, 
     EVP_PKEY *pk = nullptr;
     bool exp = false;
     {
-        tt::ScopedLock l(p->lock);
+        tt::SysvScopedLock l(p->lock);
         if (!p->keys[spec]) return fail(NTE_NO_KEY__);
         pk = p->keys[spec];
         EVP_PKEY_up_ref(pk);
@@ -1263,7 +1263,7 @@ static WINAPI __attribute__((noinline)) BOOL crypt_import_key_ms(ULONG_PTR h, co
             kx = x->pk;
             if (kx) EVP_PKEY_up_ref(kx);
         } else {
-            tt::ScopedLock l(p->lock);
+            tt::SysvScopedLock l(p->lock);
             kx = p->keys[AT_KEYEXCHANGE_];
             if (kx) EVP_PKEY_up_ref(kx);
         }
@@ -1531,7 +1531,7 @@ static WINAPI __attribute__((noinline)) BOOL sign_hash(ULONG_PTR hh, DWORD spec,
     if (spec != AT_KEYEXCHANGE_ && spec != AT_SIGNATURE_) return fail(NTE_BAD_ALGID);
     capi_prov *p = h->prov;
     EVP_PKEY *k = nullptr;
-    if (p) { tt::ScopedLock lk(p->lock); k = p->keys[spec]; if (k) EVP_PKEY_up_ref(k); }
+    if (p) { tt::SysvScopedLock lk(p->lock); k = p->keys[spec]; if (k) EVP_PKEY_up_ref(k); }
     if (!k) return fail(NTE_NO_KEY__);
     DWORD in_len = 0;
     if (!tt_peek_copy(&in_len, l, sizeof in_len)) { EVP_PKEY_free(k); return fail(ERROR_INVALID_PARAMETER); }

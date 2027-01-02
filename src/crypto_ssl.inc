@@ -247,12 +247,12 @@ inline SslState &ssl_state()
 bool ssl_register(ssl_obj *o)
 {
     auto &st = ssl_state();
-    tt::ScopedLock lk(st.lock);
+    tt::SysvScopedLock lk(st.lock);
     if (!tt::try_alloc_probe(sizeof(void *) + 64u)) return false;
     st.handles.insert(o);
     return true;
 }
-WINAPI void ssl_put(ssl_obj *o)
+WINAPI __attribute__((noinline)) void ssl_put(ssl_obj *o)
 {
     if (!o || o->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
     DWORD m = o->magic;
@@ -277,7 +277,7 @@ bool ssl_close(ULONG_PTR h)
     ssl_obj *o = nullptr;
     {
         auto &st = ssl_state();
-        tt::ScopedLock lk(st.lock);
+        tt::SysvScopedLock lk(st.lock);
         if (!h || !st.handles.count((void *)h)) return false;
         o = (ssl_obj *)h;
         if (o->magic == SSL_PROV_MAGIC && --((ssl_prov *)o)->handles > 0) {
@@ -496,7 +496,7 @@ static WINAPI LONG tt_SslDecrementProviderReferenceCount(ULONG_PTR h_prov)
     ssl_obj *o = nullptr;
     {
         auto &st = ssl_state();
-        tt::ScopedLock lk(st.lock);
+        tt::SysvScopedLock lk(st.lock);
         if (!h_prov || !st.handles.count((void *)h_prov)) return NTE_INVALID_HANDLE__;
         o = (ssl_obj *)h_prov;
         if (o->magic != SSL_PROV_MAGIC) return NTE_INVALID_HANDLE__;
