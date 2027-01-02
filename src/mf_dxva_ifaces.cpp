@@ -41,6 +41,7 @@
 #include "util/oleaut_decl.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include "mf_attr.h"
 #include <memory>
 #include <ctype.h>
@@ -388,7 +389,7 @@ public:
     HRESULT WINAPI AddRange(double s, double e) override
     {
         if (isnan(s) || isnan(e) || s > e) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         for (auto &c : r_) {
             if (c.first <= s && c.second >= e) return S_OK;
             if (c.first >= s && c.second <= e) { c.first = s; c.second = e; return S_OK; }
@@ -426,7 +427,7 @@ public:
     explicit TaskIdObj(DWORD id) : task_id(id) {}
     bool publish()
     {
-        tt::ScopedLock l(task_id_live_lock);
+        tt::SysvScopedLock l(task_id_live_lock);
         if (!tt::try_hash_insert_probe(live_task_ids)) return false;
         live_task_ids.insert(static_cast<tt::IUnknown *>(this));
         registered_ = true;
@@ -467,7 +468,7 @@ public:
 TaskIdObj *acquire_own_task_id(tt::IUnknown *obj)
 {
     if (!obj) return nullptr;
-    tt::ScopedLock l(task_id_live_lock);
+    tt::SysvScopedLock l(task_id_live_lock);
     if (!live_task_ids.count(obj)) return nullptr;
     TaskIdObj *tok = static_cast<TaskIdObj *>(obj);
     return tok->try_addref() ? tok : nullptr;
@@ -526,7 +527,7 @@ public:
         if (!tt::try_str_reserve(def_cls, 8u)) return E_OUTOFMEMORY;
         def_cls.assign(u"Playback", 8u);
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             auto it = topo_queues_.find(0);
             if (it == topo_queues_.end()) {
                 if (!tt::try_alloc_probe(sizeof(decltype(topo_queues_)::value_type) + 64u)) return E_OUTOFMEMORY;
@@ -548,7 +549,7 @@ public:
     HRESULT WINAPI BeginUnregisterTopologyWorkQueuesWithMMCSS(IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             topo_queues_.clear();
         }
         return fire_async(cb, state, nullptr, S_OK);
@@ -564,7 +565,7 @@ public:
     {
         std::u16string cls;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             auto it = topo_queues_.find(queue);
             if (it != topo_queues_.end()) cls = it->second.cls;
         }
@@ -614,7 +615,7 @@ public:
     HRESULT WINAPI BeginUnregisterPlatformWorkQueueWithMMCSS(DWORD platform_queue, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             plat_queues_.erase(platform_queue);
         }
         return fire_async(cb, state, nullptr, S_OK);
@@ -630,7 +631,7 @@ public:
     {
         std::u16string cls;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             auto it = plat_queues_.find(platform_queue);
             if (it != plat_queues_.end()) cls = it->second.cls;
         }
@@ -668,7 +669,7 @@ public:
         if (!read_wstr_opt(classname, cls)) return E_POINTER;
         DWORD assigned = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             auto it = plat_queues_.find(platform_queue);
             if (it == plat_queues_.end() && !mf_map_node_oom_ok(plat_queues_))
                 return E_OUTOFMEMORY;
@@ -736,7 +737,7 @@ public:
         if (t && !nr) return;
         tt::ComBox<IMFTopology_> old;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             old = std::move(topo_);
             topo_ = std::move(nr);
         }
@@ -764,7 +765,7 @@ public:
         if (!topo) {
             tt::ComBox<IMFTopology_> tr;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 tr = topo_;
             }
             topo = hold_combox(refs, std::move(tr));
@@ -989,7 +990,7 @@ public:
     {
         std::u16string cls;
         if (!read_wstr_opt(classname, cls)) return E_POINTER;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         task_index_ = task_index;
         classname_ = std::move(cls);
         registered_ = true;
@@ -1022,7 +1023,7 @@ HRESULT WINAPI RealTimeClientExIface::RegisterThreadsEx(DWORD *task_index, const
     if (!read_wstr_opt(classname, cls)) return E_POINTER;
     if (idx == 0) idx = 1;
     {
-        tt::ScopedLock l(rt_->lock_);
+        tt::SysvScopedLock l(rt_->lock_);
         rt_->task_index_ = idx;
         rt_->classname_ = std::move(cls);
         rt_->base_priority_ = basepriority;
@@ -1573,7 +1574,7 @@ public:
         if (!read_wstr_opt(id, target)) return E_POINTER;
         TimedTextCue *res = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (auto *c : cues_) {
                 if (c->original_id() == target) { c->grab_ref(); res = c; break; }
             }
@@ -1592,7 +1593,7 @@ public:
         if (!read_wstr_opt(text, txt)) return E_POINTER;
         TimedTextCue *ret = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             TimedTextCue *c = new (std::nothrow) TimedTextCue(next_cue_id_++, track_id_, track_kind_, start, duration);
             if (!c || !c->init(txt, nullptr, 0) || !tt::try_vec_grow(cues_, cues_.size() + 1)) {
                 l.unlock();
@@ -1617,7 +1618,7 @@ public:
         if (!tt_probe_peek_copy(bin.p, data, data_size)) return E_POINTER;
         TimedTextCue *ret = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             TimedTextCue *c = new (std::nothrow) TimedTextCue(next_cue_id_++, track_id_, 3 /* METADATA */, start, duration);
             if (!c || !c->init(u"", bin.p, data_size) || !tt::try_vec_grow(cues_, cues_.size() + 1)) {
                 l.unlock();
@@ -1669,7 +1670,7 @@ public:
           cues_(new (std::nothrow) TimedTextCueList(id, kind)) {}
     bool init_ok() const { return cues_ != nullptr; }
     ~TimedTextTrack() { if (cues_) cues_->Release(); }
-    void set_active(bool a) { tt::ScopedLock l(lock_); active_ = a; }
+    void set_active(bool a) { tt::SysvScopedLock l(lock_); active_ = a; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
@@ -1680,21 +1681,21 @@ public:
     HRESULT WINAPI GetLabel(WCHAR **label) override
     {
         std::u16string copy;
-        { tt::ScopedLock l(lock_); copy = label_; }
+        { tt::SysvScopedLock l(lock_); copy = label_; }
         return co_dup_u16(copy, label);
     }
     HRESULT WINAPI SetLabel(const WCHAR *label) override
     {
         std::u16string s;
         if (!read_wstr_opt(label, s)) return E_POINTER;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         label_ = std::move(s);
         return S_OK;
     }
     HRESULT WINAPI GetLanguage(WCHAR **language) override
     {
         std::u16string copy;
-        { tt::ScopedLock l(lock_); copy = language_; }
+        { tt::SysvScopedLock l(lock_); copy = language_; }
         return co_dup_u16(copy, language);
     }
     DWORD WINAPI GetTrackKind() override { return kind_; }
@@ -1809,7 +1810,7 @@ public:
         if (notify && !nr) return E_OUTOFMEMORY;
         tt::ComBox<IMFTimedTextNotify_> old;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             old = std::move(notify_);
             notify_ = std::move(nr);
         }
@@ -1819,7 +1820,7 @@ public:
     {
         bool found = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (auto *t : tracks_) {
                 if (t->GetId() == id) { t->set_active(selected != 0); found = true; break; }
             }
@@ -1842,7 +1843,7 @@ public:
         DWORD tid = 0;
         TimedTextTrack *trk = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(tracks_, tracks_.size() + 1)) return E_OUTOFMEMORY;
             tid = next_track_id_++;
             trk = new (std::nothrow) TimedTextTrack(tid, std::move(lbl), std::move(lang), kind, is_default != 0);
@@ -1852,7 +1853,7 @@ public:
         if (id && !mf_poke(id, tid)) {
             bool erased = false;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 for (size_t i = tracks_.size(); i--;) {
                     if (tracks_[i] == trk) { tracks_.erase(tracks_.begin() + (ptrdiff_t)i); erased = true; break; }
                 }
@@ -1886,7 +1887,7 @@ public:
         DWORD tid = 0;
         TimedTextTrack *trk = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(tracks_, tracks_.size() + 1)) return E_OUTOFMEMORY;
             tid = next_track_id_++;
             trk = new (std::nothrow) TimedTextTrack(tid, std::move(lbl), std::move(lang), kind, is_default != 0);
@@ -1896,7 +1897,7 @@ public:
         if (id && !mf_poke(id, tid)) {
             bool erased = false;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 for (size_t i = tracks_.size(); i--;) {
                     if (tracks_[i] == trk) { tracks_.erase(tracks_.begin() + (ptrdiff_t)i); erased = true; break; }
                 }
@@ -1924,7 +1925,7 @@ public:
         TimedTextTrack *t = nullptr;
         DWORD tid = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(tracks_, tracks_.size() + 1)) return E_OUTOFMEMORY;
             tid = next_track_id_++;
             t = new (std::nothrow) TimedTextTrack(tid, std::move(lbl), std::move(lang), kind, false);
@@ -1935,7 +1936,7 @@ public:
         if (!mf_poke(track, static_cast<IMFTimedTextTrack_ *>(t))) {
             bool erased = false;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 for (size_t i = tracks_.size(); i--;) {
                     if (tracks_[i] == t) { tracks_.erase(tracks_.begin() + (ptrdiff_t)i); erased = true; break; }
                 }
@@ -1956,7 +1957,7 @@ public:
         TimedTextTrack *removed = nullptr;
         DWORD tid = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (size_t i = 0; i < tracks_.size(); i++) {
                 if (static_cast<IMFTimedTextTrack_ *>(tracks_[i]) == track) {
                     removed = tracks_[i];
@@ -1995,7 +1996,7 @@ public:
         if (!mf_poke(tracks, (IMFTimedTextTrackList_ *)nullptr)) return E_POINTER;
         std::vector<TimedTextTrack *> sel;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(sel, tracks_.size())) return E_OUTOFMEMORY;
             for (auto *t : tracks_) {
                 DWORD k = t->GetTrackKind();
@@ -2112,7 +2113,7 @@ public:
         MseTimeRange *r = new (std::nothrow) MseTimeRange;
         if (!r) return E_OUTOFMEMORY;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (const auto &x : ranges_) r->AddRange(x.first, x.second);
         }
         IMFMediaTimeRange_ *out_p = r;
@@ -2162,7 +2163,7 @@ public:
         tt::SelfPin<SourceBuffer> self_pin(this);
         tt::UnwindUndo upd_undo((void *)nullptr, unwind_updating, /*at_end=*/true);
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (updating_) return E_INVALID_OPERATION_;
             uint64_t next_total = 0;
             if (!tt::checked_add(total_bytes_, len, &next_total)) return E_OUTOFMEMORY;
@@ -2174,7 +2175,7 @@ public:
         if (n && tt_probe_com_iface(n, 8, true)) { tt::AppCall app; n->OnUpdateStart(); }
         bool oom = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (len > 0) {
                 double s = ts_offset_ > win_start_ ? ts_offset_ : win_start_;
                 double dur = (double)len / 10000.0;
@@ -2240,7 +2241,7 @@ public:
     HRESULT WINAPI Abort() override
     {
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             updating_ = false;
         }
         tt::CallRefs refs;
@@ -2255,7 +2256,7 @@ public:
         tt::SelfPin<SourceBuffer> self_pin(this);
         tt::UnwindUndo upd_undo((void *)nullptr, unwind_updating, /*at_end=*/true);
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (updating_) return E_INVALID_OPERATION_;
             updating_ = true;
             upd_undo.held(this);
@@ -2265,7 +2266,7 @@ public:
         if (n && tt_probe_com_iface(n, 8, true)) { tt::AppCall app; n->OnUpdateStart(); }
         bool oom = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             std::vector<std::pair<double, double>> kept;
             size_t exact_kept = 0;
             for (const auto &r : ranges_) {
@@ -2356,7 +2357,7 @@ class MediaSourceExtension final : public tt::Com<MediaSourceExtension, IMFMedia
 
     tt::ComBox<IMFMediaSourceExtensionNotify_> snap_notify()
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         return notify_;
     }
 public:
@@ -2411,7 +2412,7 @@ public:
     {
         std::vector<SourceBuffer *> snap;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(snap, bufs_.size())) return nullptr;
             for (auto *b : bufs_) { b->grab_ref(); snap.push_back(b); }
         }
@@ -2450,7 +2451,7 @@ public:
         SourceBuffer *sb = new (std::nothrow) SourceBuffer(std::move(*mime), std::move(nb));
         if (!sb) return E_OUTOFMEMORY;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (ready_state_ == 1 /* CLOSED */) {
                 l.unlock();
                 sb->Release();
@@ -2467,7 +2468,7 @@ public:
         if (!mf_poke(source_buffer, static_cast<IMFSourceBuffer_ *>(sb))) {
             bool erased = false;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 for (size_t i = bufs_.size(); i--;) {
                     if (bufs_[i] == sb) { bufs_.erase(bufs_.begin() + (ptrdiff_t)i); erased = true; break; }
                 }
@@ -2500,7 +2501,7 @@ public:
     {
         if (error > 3 /* MF_MSE_ERROR_UNKNOWN_ERROR */) return E_INVALIDARG;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             ready_state_ = 3 /* MF_MSE_READY_ENDED */;
         }
         tt::CallRefs refs;
@@ -2518,7 +2519,7 @@ public:
     }
     IMFSourceBuffer_ *WINAPI GetSourceBuffer(DWORD stream_index) override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (stream_index >= bufs_.size()) return nullptr;
         bufs_[stream_index]->grab_ref();
         return bufs_[stream_index];
@@ -2600,7 +2601,7 @@ public:
     {
         std::u16string ks;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_str_reserve(ks, key_system_.size())) return E_OUTOFMEMORY;
             ks = key_system_;
         }
@@ -2610,7 +2611,7 @@ public:
     {
         std::u16string sid;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_str_reserve(sid, session_id_.size())) return E_OUTOFMEMORY;
             sid = session_id_;
         }
@@ -2626,7 +2627,7 @@ public:
         std::unique_ptr<BYTE[]> old_key;
         tt::ComBox<IMFMediaKeySessionNotify_> n;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (closed_) return MF_E_SHUTDOWN;
             old_key = std::move(key_data_);
             key_data_ = std::move(buf);
@@ -2686,7 +2687,7 @@ public:
         tt::ComBox<IMFMediaKeySessionNotify_> nb_call = nb;
         std::u16string ks, sid;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             char buf[32];
             int n = snprintf(buf, sizeof(buf), "%u", next_session_id_);
@@ -2726,7 +2727,7 @@ public:
         *key_system = nullptr;
         std::u16string ks;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             ks = key_system_;
         }
@@ -2738,7 +2739,7 @@ public:
         if (!tt_probe_out_ptr((void **)notify)) return E_POINTER;
         *notify = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
         }
         IMFCdmSuspendNotify_ *n = new (std::nothrow) CdmSuspendNotify;
@@ -2822,7 +2823,7 @@ public:
         *url = nullptr;
         std::u16string copy;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (index >= elems_.size()) return E_INVALIDARG;
             copy = elems_[index].url;
         }
@@ -2834,7 +2835,7 @@ public:
         *type = nullptr;
         std::u16string copy;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (index >= elems_.size()) return E_INVALIDARG;
             copy = elems_[index].type;
         }
@@ -2846,7 +2847,7 @@ public:
         *media = nullptr;
         std::u16string copy;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (index >= elems_.size()) return E_INVALIDARG;
             copy = elems_[index].media;
         }
@@ -2857,12 +2858,12 @@ public:
         Elem e;
         if (!read_wstr_opt(url, e.url) || !read_wstr_opt(type, e.type) || !read_wstr_opt(media, e.media))
             return E_POINTER;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (!tt::try_vec_grow(elems_, elems_.size() + 1)) return E_OUTOFMEMORY;
         elems_.push_back(std::move(e));
         return S_OK;
     }
-    HRESULT WINAPI RemoveAllElements() override { tt::ScopedLock l(lock_); elems_.clear(); return S_OK; }
+    HRESULT WINAPI RemoveAllElements() override { tt::SysvScopedLock l(lock_); elems_.clear(); return S_OK; }
 };
 
 class MediaEngineAudioEndpointId final : public AggCom<MediaEngineAudioEndpointId, IMFMediaEngineAudioEndpointId_> {
@@ -2878,14 +2879,14 @@ public:
     {
         std::u16string s;
         if (!read_wstr_opt(id, s)) return E_POINTER;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         endpoint_ = std::move(s);
         return S_OK;
     }
     HRESULT WINAPI GetAudioEndpointId(WCHAR **id) override
     {
         std::u16string copy;
-        { tt::ScopedLock l(lock_); copy = endpoint_; }
+        { tt::SysvScopedLock l(lock_); copy = endpoint_; }
         return co_dup_u16(copy, id);
     }
 };
@@ -3006,7 +3007,7 @@ public:
         if (!tt_probe_com_iface(sample, 42, true) || !tt_probe_com_iface(callback, 5, true)) return E_INVALIDARG;
         if (state && !tt_probe_com_iface(state, 3, true)) return E_INVALIDARG;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (closed_) return MF_E_SHUTDOWN;
         }
         tt::CallRefs refs;
@@ -3134,28 +3135,28 @@ public:
     {
         std::u16string s;
         if (!read_wstr_opt(name, s)) return E_POINTER;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         display_name_ = std::move(s);
         return S_OK;
     }
     HRESULT WINAPI GetDisplayName(WCHAR **name) override
     {
         std::u16string copy;
-        { tt::ScopedLock l(lock_); copy = display_name_; }
+        { tt::SysvScopedLock l(lock_); copy = display_name_; }
         return co_dup_u16(copy, name);
     }
     HRESULT WINAPI SetIconPath(const WCHAR *path) override
     {
         std::u16string s;
         if (!read_wstr_opt(path, s)) return E_POINTER;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         icon_path_ = std::move(s);
         return S_OK;
     }
     HRESULT WINAPI GetIconPath(WCHAR **path) override
     {
         std::u16string copy;
-        { tt::ScopedLock l(lock_); copy = icon_path_; }
+        { tt::SysvScopedLock l(lock_); copy = icon_path_; }
         return co_dup_u16(copy, path);
     }
 };
@@ -3192,7 +3193,7 @@ public:
         std::u16string s_key;
         if (!tt::try_str_reserve(s_key, s.size())) return E_OUTOFMEMORY;
         s_key = s;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         auto it = store_.find(s);
         if (it == store_.end()) {
             if (!mf_map_node_oom_ok(store_)) return E_OUTOFMEMORY;
@@ -3205,7 +3206,7 @@ public:
     {
         std::u16string copy;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_str_reserve(copy, lang_.size())) return E_OUTOFMEMORY;
             copy = lang_;
         }
@@ -3215,7 +3216,7 @@ public:
     {
         std::vector<std::u16string> langs;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(langs, store_.size())) return E_OUTOFMEMORY;
             for (const auto &kv : store_) {
                 std::u16string s;
@@ -3238,7 +3239,7 @@ public:
         if (hr < 0) return hr;
         std::shared_ptr<PvHolder> old;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             auto lit = store_.find(lang_);
             if (lit == store_.end()) {
                 if (!mf_map_node_oom_ok(store_, lang_.size() * sizeof(char16_t))) return E_OUTOFMEMORY;
@@ -3264,7 +3265,7 @@ public:
         if (!read_wstr_opt(name, k)) return E_POINTER;
         std::shared_ptr<PvHolder> snap;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             auto lit = store_.find(lang_);
             if (lit == store_.end()) return MF_E_NOT_FOUND;
             auto it = lit->second.find(k);
@@ -3284,7 +3285,7 @@ public:
         if (!read_wstr_opt(name, k)) return E_POINTER;
         std::shared_ptr<PvHolder> old;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             auto lit = store_.find(lang_);
             if (lit != store_.end()) {
                 auto it = lit->second.find(k);
@@ -3301,7 +3302,7 @@ public:
     {
         std::vector<std::u16string> keys;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             auto lit = store_.find(lang_);
             if (lit != store_.end()) {
                 if (!tt::try_vec_grow(keys, lit->second.size())) return E_OUTOFMEMORY;
@@ -3334,7 +3335,7 @@ public:
         if (descriptor && !probe_vtable(descriptor, 35)) return E_INVALIDARG;
         Metadata *m = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             auto it = by_stream_.find(identifier);
             if (it == by_stream_.end()) {
                 m = new (std::nothrow) Metadata;
@@ -3506,7 +3507,7 @@ public:
         if (output_device && !tt::com_addref_safe(output_device)) return E_INVALIDARG;
         tt::IUnknown *old = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             old = output_dev_;
             output_dev_ = output_device;
         }
@@ -3643,7 +3644,7 @@ public:
         if (clock && !nr) return E_OUTOFMEMORY;
         tt::ComBox<IMFPresentationClock_> old;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             old = std::move(clock_);
             clock_ = std::move(nr);
         }
@@ -3655,7 +3656,7 @@ public:
         *clock = nullptr;
         tt::ComBox<IMFPresentationClock_> cr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             cr = clock_;
         }
         if (!cr) return MF_E_NO_CLOCK;

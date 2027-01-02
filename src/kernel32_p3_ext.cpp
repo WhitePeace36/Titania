@@ -64,6 +64,7 @@ extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread u
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/win_path.h"
+#include "util/sysv_lock.h"
 #include "codepage.h"
 #include "fingerprint.h"
 #include "ktm_internal.h"
@@ -181,7 +182,7 @@ static bool tx_ref_active(HANDLE h, tt_ktm::KtmRef<tt_ktm::tx_state> &out)
     auto *t = (tt_ktm::tx_state *)r->u.custom.data;
     {
         auto &reg = tt_ktm::ktm_reg();
-        tt::ScopedLock lk(reg.mu);
+        tt::SysvScopedLock lk(reg.mu);
         if (t->state != 0) {
             tt_set_last_error(6701 /* ERROR_TRANSACTION_NOT_ACTIVE */);
             return false;
@@ -400,7 +401,7 @@ struct DosDevWriteGate {
     bool held_ = false;
     [[gnu::noinline]] void acquire()
     {
-        tt::ScopedLock l(g_dosdev_write_lock);
+        tt::SysvScopedLock l(g_dosdev_write_lock);
         while (g_dosdev_write_busy) {
             if (tt_process_only_exiter()) return;
             tt_cond_wait_look(&g_dosdev_write_cv, &g_dosdev_write_lock);
@@ -413,7 +414,7 @@ struct DosDevWriteGate {
     [[gnu::noinline]] void release()
     {
         if (!held_) return;
-        tt::ScopedLock l(g_dosdev_write_lock);
+        tt::SysvScopedLock l(g_dosdev_write_lock);
         if (__atomic_load_n(&g_dosdev_write_gen, __ATOMIC_ACQUIRE) & 1u)
             __atomic_add_fetch(&g_dosdev_write_gen, 1u, __ATOMIC_RELEASE);
         held_ = false;
@@ -885,7 +886,7 @@ static void dosdev_sync_if_needed()
     if (!have_gen && __builtin_expect(dosdev_snap_matches(phash, plen, exists, st), 1)) return;
 
     if (!exists) {
-        tt::ScopedWrLock lk(g_dosdev_lock);
+        tt::SysvScopedWrLock lk(g_dosdev_lock);
         if (__atomic_load_n(&g_dosdev_write_gen, __ATOMIC_ACQUIRE) != wg0) return;
         if (__atomic_load_n(&g_dosdev_reload_gen, __ATOMIC_ACQUIRE) != rg0) {
             struct stat cur{};
@@ -905,7 +906,7 @@ static void dosdev_sync_if_needed()
     DosDevReadRes rr = dosdev_read_offlock(path, fresh, fst);
     if (rr == DosDevReadRes::Error) return;
 
-    tt::ScopedWrLock lk(g_dosdev_lock);
+    tt::SysvScopedWrLock lk(g_dosdev_lock);
     if (__atomic_load_n(&g_dosdev_write_gen, __ATOMIC_ACQUIRE) != wg0) return;
     if (__atomic_load_n(&g_dosdev_reload_gen, __ATOMIC_ACQUIRE) != rg0) {
         struct stat cur{};
@@ -1048,7 +1049,7 @@ static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, con
     bool need_persist = false;
     std::vector<uint8_t> blob;
     {
-        tt::ScopedWrLock lk(g_dosdev_lock);
+        tt::SysvScopedWrLock lk(g_dosdev_lock);
         if (disk_rr == DosDevReadRes::Loaded) {
             g_dosdev_map.swap(disk_map);
             dosdev_recompute_mask_locked();
@@ -1164,7 +1165,7 @@ static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, con
             }
         }
         {
-            tt::ScopedWrLock lk(g_dosdev_lock);
+            tt::SysvScopedWrLock lk(g_dosdev_lock);
             if (stat_valid) dosdev_record_stat_locked(pfx, post_exists, post_st, have_new_gen, new_gen);
             __atomic_add_fetch(&g_dosdev_write_gen, 1u, __ATOMIC_RELEASE);   /* even: persist complete */
         }
@@ -1215,7 +1216,7 @@ extern "C" bool tt_dos_device_lookup_drive(char drive_lower, char *out, size_t c
     if (__builtin_expect(!(__atomic_load_n(&g_dosdev_drive_mask, __ATOMIC_ACQUIRE) & (1u << (drive_lower - 'a'))), 1))
         return false;
     char key[3] = { drive_lower, ':', 0 };
-    tt::ScopedRdLock lk(g_dosdev_lock);
+    tt::SysvScopedRdLock lk(g_dosdev_lock);
     auto it = g_dosdev_map.find(key);
     if (it == g_dosdev_map.end() || it->second.targets.empty()) return false;
     const std::string &tgt = it->second.targets.back();
@@ -1281,7 +1282,7 @@ static BOOL set_volume_mount_point_impl(const std::u16string &mp_w, const std::u
     }
     std::string key = to_lower_ascii(ms);
     VolMountEntry val{ ms, vs };
-    tt::ScopedWrLock lk(g_dosdev_lock);
+    tt::SysvScopedWrLock lk(g_dosdev_lock);
     auto it = g_vol_mounts.find(key);
     if (it != g_vol_mounts.end()) {
         it->second = std::move(val);
@@ -1332,7 +1333,7 @@ static BOOL delete_volume_mount_point_impl(const std::u16string &mp_w)
     dioc_t pDIOC = (dioc_t)tt_cached_builtin(&pDIOC_s, "kernel32", "DeviceIoControl");
     ch_t pCH = (ch_t)tt_cached_builtin(&pCH_s, "kernel32", "CloseHandle");
     {
-        tt::ScopedWrLock lk(g_dosdev_lock);
+        tt::SysvScopedWrLock lk(g_dosdev_lock);
         auto it = g_vol_mounts.find(to_lower_ascii(ms));
         if (it == g_vol_mounts.end()) {
             lk.unlock();
@@ -1402,7 +1403,7 @@ static HANDLE find_first_volume_mount_point_impl(const std::u16string &rp_w, voi
     std::vector<std::string> found;
     bool oom = false;
     {
-        tt::ScopedRdLock lk(g_dosdev_lock);
+        tt::SysvScopedRdLock lk(g_dosdev_lock);
         for (const auto &[mp, entry] : g_vol_mounts) {
             if (mp.size() > rs.size() && mp.compare(0, rs.size(), rs) == 0) {
                 std::string sub;
@@ -1555,7 +1556,7 @@ bool tt_tx_stage_gone(tt_object *o, const char *path, uint8_t how, bool gone)
     const char *name = strrchr(p, '/');
     bool found = false;
     auto &reg = tt_ktm::ktm_reg();
-    tt::ScopedLock lk(reg.mu);
+    tt::SysvScopedLock lk(reg.mu);
     for (auto &kv : reg.txs)
         for (auto &f : ((tt_ktm::tx_state *)kv.second->u.custom.data)->staged_files) {
             const std::string &stage = f.second.stage_unix;
@@ -1579,14 +1580,14 @@ DWORD tt_vol_mount_find_take(HANDLE h, DWORD (*accept)(const std::string &item, 
     std::string item;
     size_t idx = 0;
     {
-        tt::ScopedRdLock lk(g_dosdev_lock);
+        tt::SysvScopedRdLock lk(g_dosdev_lock);
         if (st->idx >= st->items.size()) return ERROR_NO_MORE_FILES;
         idx = st->idx;
         item = st->items[idx];
     }
     DWORD err = accept(item, ctx);
     if (err == 0) {
-        tt::ScopedWrLock lk(g_dosdev_lock);
+        tt::SysvScopedWrLock lk(g_dosdev_lock);
         if (st->idx == idx && idx < st->items.size()) st->idx++;
     }
     return err;
@@ -1608,7 +1609,7 @@ static BOOL set_volume_label_impl(const std::u16string *rp_w, const std::u16stri
     int drive;
     if (!tt_volume_root((const WCHAR *)root.c_str(), &drive)) return FALSE;
     const std::string key = { (char)('a' + drive), ':', '\\' };
-    tt::ScopedWrLock lk(g_dosdev_lock);
+    tt::SysvScopedWrLock lk(g_dosdev_lock);
     auto it = g_vol_labels.find(key);
     if (it != g_vol_labels.end()) {
         it->second = std::move(lbl);
@@ -1936,7 +1937,7 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
         bool ro_pass = false;
         {
             auto &reg = tt_ktm::ktm_reg();
-            tt::ScopedLock lk(reg.mu);
+            tt::SysvScopedLock lk(reg.mu);
             if (t->state != 0) { tt_set_last_error(6701); return INVALID_HANDLE_VALUE; }
             auto it = t->staged_files.find(key);
             if (it != t->staged_files.end()) {
@@ -1969,7 +1970,7 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
             tt::Ref hf_obj = tt::handle(hf, 0);
             bool doc = flags & 0x04000000u /* FILE_FLAG_DELETE_ON_CLOSE */, made = disp == DISP_CREATE_NEW || (is_creating_disp && !tt_get_last_error());
             if (doc || made) {
-                tt::ScopedLock lk(tt_ktm::ktm_reg().mu);
+                tt::SysvScopedLock lk(tt_ktm::ktm_reg().mu);
                 auto it = t->staged_files.find(key);
                 if (it != t->staged_files.end() && it->second.stage_unix == existing_stage_unix)
                     it->second.own_delete = (uint8_t)((made ? 0 : it->second.own_delete) | doc);   /* made anew: an older delete is over */
@@ -1978,7 +1979,7 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
                 bool tx_inactive = false, stale = false;
                 {
                     auto &reg = tt_ktm::ktm_reg();
-                    tt::ScopedLock lk(reg.mu);
+                    tt::SysvScopedLock lk(reg.mu);
                     if (t->state != 0) {
                         tx_inactive = true;
                     } else {
@@ -2058,7 +2059,7 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
         std::string old_stage;
         {
             auto &reg = tt_ktm::ktm_reg();
-            tt::ScopedLock lk(reg.mu);
+            tt::SysvScopedLock lk(reg.mu);
             if (t->state != 0) {
                 tx_inactive = true;
             } else {
@@ -2156,7 +2157,7 @@ static BOOL tx_delete_file_w(const WCHAR *name, HANDLE tx, bool from_guest = tru
         bool handled = false;
         {
             auto &reg = tt_ktm::ktm_reg();
-            tt::ScopedLock lk(reg.mu);
+            tt::SysvScopedLock lk(reg.mu);
             if (t->state != 0) { tt_set_last_error(6701); return FALSE; }
             auto it = t->staged_files.find(key);
             if (it != t->staged_files.end()) {
@@ -2177,7 +2178,7 @@ static BOOL tx_delete_file_w(const WCHAR *name, HANDLE tx, bool from_guest = tru
     std::string old_stage;
     {
         auto &reg = tt_ktm::ktm_reg();
-        tt::ScopedLock lk(reg.mu);
+        tt::SysvScopedLock lk(reg.mu);
         if (t->state != 0) { tt_set_last_error(6701); return FALSE; }
         auto &ent = t->staged_files[key];
         old_stage = std::move(ent.stage_unix);
@@ -2244,7 +2245,7 @@ static BOOL tx_get_file_attrs_w(const WCHAR *name, DWORD info_lvl, void *info, H
         std::u16string stage_win;
         {
             auto &reg = tt_ktm::ktm_reg();
-            tt::ScopedLock lk(reg.mu);
+            tt::SysvScopedLock lk(reg.mu);
             if (t->state != 0) { tt_set_last_error(6701); return FALSE; }
             auto it = t->staged_files.find(key);
             if (it != t->staged_files.end()) {
@@ -2292,7 +2293,7 @@ static BOOL tx_move_file_owned(std::unique_ptr<MovePaths_> paths, LPPROGRESS_ROU
                 bool dst_staged = false, dst_deleted = false;
                 {
                     auto &reg = tt_ktm::ktm_reg();
-                    tt::ScopedLock lk(reg.mu);
+                    tt::SysvScopedLock lk(reg.mu);
                     if (t->state != 0) { tt_set_last_error(6701); return FALSE; }
                     tx_seq = t->create_seq;
                     auto sit = t->staged_files.find(src_key);
@@ -2381,7 +2382,7 @@ static BOOL tx_move_file_owned(std::unique_ptr<MovePaths_> paths, LPPROGRESS_ROU
                 bool oom = false;
                 {
                     auto &reg = tt_ktm::ktm_reg();
-                    tt::ScopedLock lk(reg.mu);
+                    tt::SysvScopedLock lk(reg.mu);
                     if (t->state != 0) {
                         tx_inactive = true;
                     } else {
@@ -2582,7 +2583,7 @@ static std::vector<BackupStreamCtx *> g_backup_ctxs;
 static BackupStreamCtx *backup_ctx_acquire(void *raw, bool expect_writing)
 {
     auto *ctx = (BackupStreamCtx *)raw;
-    tt::ScopedLock lk(g_backup_lock);
+    tt::SysvScopedLock lk(g_backup_lock);
     auto it = std::find(g_backup_ctxs.begin(), g_backup_ctxs.end(), ctx);
     if (it == g_backup_ctxs.end() || ctx->writing != expect_writing) return nullptr;
     ctx->refs++;
@@ -2593,7 +2594,7 @@ static void backup_ctx_release(BackupStreamCtx *ctx)
 {
     bool destroy = false;
     {
-        tt::ScopedLock lk(g_backup_lock);
+        tt::SysvScopedLock lk(g_backup_lock);
         if (ctx->refs > 0 && --ctx->refs == 0) destroy = true;
     }
     if (destroy) delete ctx;
@@ -2610,7 +2611,7 @@ static BOOL backup_ctx_abort(void **ctx_ptr, bool expect_writing)
     BackupStreamCtx *ctx = nullptr;
     bool destroy = false;
     {
-        tt::ScopedLock lk(g_backup_lock);
+        tt::SysvScopedLock lk(g_backup_lock);
         auto it = std::find(g_backup_ctxs.begin(), g_backup_ctxs.end(), (BackupStreamCtx *)raw);
         if (it == g_backup_ctxs.end() || (*it)->writing != expect_writing) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -2668,7 +2669,7 @@ static WINAPI BOOL tt_BackupRead(HANDLE hfile, BYTE *buf, DWORD to_read, DWORD *
         ctx->refs = 2; /* 1 for registry, 1 for this call */
         bool reg_ok = false;
         {
-            tt::ScopedLock lk(g_backup_lock);
+            tt::SysvScopedLock lk(g_backup_lock);
             if (tt::try_vec_grow(g_backup_ctxs, g_backup_ctxs.size() + 1)) {
                 g_backup_ctxs.push_back(ctx);
                 reg_ok = true;
@@ -2678,7 +2679,7 @@ static WINAPI BOOL tt_BackupRead(HANDLE hfile, BYTE *buf, DWORD to_read, DWORD *
         if (!tt_poke(ctx_ptr, (void *)ctx)) {
             bool destroy = false;
             {
-                tt::ScopedLock lk(g_backup_lock);
+                tt::SysvScopedLock lk(g_backup_lock);
                 bool removed = false;
                 auto it = std::find(g_backup_ctxs.begin(), g_backup_ctxs.end(), ctx);
                 if (it != g_backup_ctxs.end()) {
@@ -2707,7 +2708,7 @@ static WINAPI BOOL tt_BackupRead(HANDLE hfile, BYTE *buf, DWORD to_read, DWORD *
     DWORD fail_err = 0;
     uint8_t *stage = nullptr;
     {
-        tt::ScopedLock op_lk(ctx->op_lock);
+        tt::SysvScopedLock op_lk(ctx->op_lock);
         if (ctx->total_file_size != 0 && to_read > 0) {
             uint64_t avail_hdr = ctx->header_pos < 20u ? (20u - ctx->header_pos) : 0;
             uint64_t avail_data = ctx->data_pos < ctx->total_file_size ? (ctx->total_file_size - ctx->data_pos) : 0;
@@ -2802,7 +2803,7 @@ static WINAPI BOOL tt_BackupSeek(HANDLE hfile, DWORD low, DWORD high, DWORD *low
     uint64_t actual = 0;
     bool short_seek = false;
     {
-        tt::ScopedLock op_lk(ctx->op_lock);
+        tt::SysvScopedLock op_lk(ctx->op_lock);
         uint64_t want = ((uint64_t)high << 32) | (uint64_t)low;
         if (want == 0) {
             ok = FALSE; /* Win11 26100 (S133-RP-01): 0-byte seek returns FALSE with LastError preserved */
@@ -2874,7 +2875,7 @@ static WINAPI BOOL tt_BackupWrite(HANDLE hfile, BYTE *buf, DWORD to_write, DWORD
         ctx->refs = 2; /* 1 for registry, 1 for this call */
         bool reg_ok = false;
         {
-            tt::ScopedLock lk(g_backup_lock);
+            tt::SysvScopedLock lk(g_backup_lock);
             if (tt::try_vec_grow(g_backup_ctxs, g_backup_ctxs.size() + 1)) {
                 g_backup_ctxs.push_back(ctx);
                 reg_ok = true;
@@ -2884,7 +2885,7 @@ static WINAPI BOOL tt_BackupWrite(HANDLE hfile, BYTE *buf, DWORD to_write, DWORD
         if (!tt_poke(ctx_ptr, (void *)ctx)) {
             bool destroy = false;
             {
-                tt::ScopedLock lk(g_backup_lock);
+                tt::SysvScopedLock lk(g_backup_lock);
                 bool removed = false;
                 auto it = std::find(g_backup_ctxs.begin(), g_backup_ctxs.end(), ctx);
                 if (it != g_backup_ctxs.end()) {
@@ -2913,7 +2914,7 @@ static WINAPI BOOL tt_BackupWrite(HANDLE hfile, BYTE *buf, DWORD to_write, DWORD
     BOOL ok = TRUE;
     DWORD off = 0;
     {
-        tt::ScopedLock op_lk(ctx->op_lock);
+        tt::SysvScopedLock op_lk(ctx->op_lock);
         while (off < to_write) {
             if (ctx->cur_name_rem > 0) {
                 size_t skip = (size_t)std::min<uint64_t>(ctx->cur_name_rem, to_write - off);
@@ -3122,7 +3123,7 @@ static std::string mailslot_shm_path(const std::string &key)
 {
     uint32_t dlen = __atomic_load_n(&g_mailslot_dir_len, __ATOMIC_ACQUIRE);
     if (!dlen) {
-        tt::ScopedLock lk(g_mailslot_dir_lock);
+        tt::SysvScopedLock lk(g_mailslot_dir_lock);
         dlen = __atomic_load_n(&g_mailslot_dir_len, __ATOMIC_RELAXED);
         if (!dlen) {
             if (!tt_shared_run_dir("titania-mailslots", g_mailslot_dir, sizeof g_mailslot_dir)) return {};
@@ -3212,7 +3213,7 @@ static void mailslot_drain_retired_sw(void)
     tt::UnwindUndo repush_u(nullptr, mailslot_repush_sw, /*at_end=*/true);
     mailslot_sync_wait *list = nullptr;
     {
-        tt::ScopedLock lk(g_mailslot_lock);
+        tt::SysvScopedLock lk(g_mailslot_lock);
         list = g_mailslot_retired_sw;
         __atomic_store_n(&g_mailslot_retired_sw, (mailslot_sync_wait *)nullptr, __ATOMIC_RELEASE);
         repush_u.held(list);
@@ -3273,7 +3274,7 @@ static bool mailslot_extract_key(const std::string &raw, bool allow_nt, std::str
 static mailslot_handle *mailslot_lookup(tt_object *o, mailslot_core **core_out)
 {
     if (!o || !__atomic_load_n(&g_mailslot_count, __ATOMIC_ACQUIRE)) return nullptr;
-    tt::ScopedLock lk(g_mailslot_lock);
+    tt::SysvScopedLock lk(g_mailslot_lock);
     auto it = g_mailslot_objs.find(o);
     if (it == g_mailslot_objs.end()) return nullptr;
     if (core_out) { *core_out = it->second->core; mailslot_core_ref(*core_out); }
@@ -3536,7 +3537,7 @@ static bool mailslot_ensure_watcher_locked(mailslot_core *c)
 static mailslot_core *mailslot_attach_core(int io_fd, mailslot_shm_hdr *hdr, const mailslot_file_id &id,
                                            const std::string &key, const std::string &shm_path)
 {
-    tt::ScopedLock lk(g_mailslot_lock);
+    tt::SysvScopedLock lk(g_mailslot_lock);
     auto it = g_mailslots_by_id.find(id);
     if (it != g_mailslots_by_id.end()) {
         mailslot_core *existing = it->second;
@@ -3663,7 +3664,7 @@ void tt_mailslot_last_close(tt_object *o)
     mailslot_core *c = nullptr;
     mailslot_handle *mh = nullptr;
     {
-        tt::ScopedLock lk(g_mailslot_lock);
+        tt::SysvScopedLock lk(g_mailslot_lock);
         auto it = g_mailslot_objs.find(o);
         if (it == g_mailslot_objs.end()) return;
         mh = it->second;
@@ -3684,7 +3685,7 @@ bool tt_mailslot_cancel_sync(uint64_t serial)
         mailslot_core *batch[32];
         size_t bn = 0;
         {
-            tt::ScopedLock lk(g_mailslot_lock);
+            tt::SysvScopedLock lk(g_mailslot_lock);
             for (const auto &kv : g_mailslot_objs) {
                 if (!kv.second || !kv.second->is_server || !kv.second->core) continue;
                 uintptr_t k = (uintptr_t)kv.first;
@@ -3732,7 +3733,7 @@ void tt_mailslot_thread_gone(tt_thread *t)
         mailslot_core *batch[32];
         size_t bn = 0;
         {
-            tt::ScopedLock lk(g_mailslot_lock);
+            tt::SysvScopedLock lk(g_mailslot_lock);
             for (const auto &kv : g_mailslot_objs) {
                 if (!kv.second || !kv.second->is_server || !kv.second->core) continue;
                 uintptr_t k = (uintptr_t)kv.first;
@@ -3791,7 +3792,7 @@ void tt_mailslot_destroy_obj(tt_object *o)
     if (!o || !__atomic_load_n(&g_mailslot_count, __ATOMIC_ACQUIRE)) return;
     mailslot_handle *mh = nullptr;
     {
-        tt::ScopedLock lk(g_mailslot_lock);
+        tt::SysvScopedLock lk(g_mailslot_lock);
         auto it = g_mailslot_objs.find(o);
         if (it == g_mailslot_objs.end()) return;
         mh = it->second;
@@ -3887,7 +3888,7 @@ tt_object *tt_mailslot_import(int fd, const char *path, uint32_t flags, DWORD ac
     o->u.file.overlapped = (flags & 1u) != 0;
     o->u.file.access = access;
     {
-        tt::ScopedLock lk(g_mailslot_lock);
+        tt::SysvScopedLock lk(g_mailslot_lock);
         if (g_mailslot_objs.find(o) == g_mailslot_objs.end() &&
             !tt::try_hash_insert_probe(g_mailslot_objs)) {
             lk.unlock();
@@ -4076,7 +4077,7 @@ static HANDLE create_mailslot_common(const std::string &key, DWORD max_msg_size,
     DWORD mapped = access ? tt_file_access(access) : 0x00120089u /* FILE_GENERIC_READ */;
     o->u.file.access = mapped;
     {
-        tt::ScopedLock lk(g_mailslot_lock);
+        tt::SysvScopedLock lk(g_mailslot_lock);
         if (g_mailslot_objs.find(o) == g_mailslot_objs.end() &&
             !tt::try_hash_insert_probe(g_mailslot_objs)) {
             lk.unlock();
@@ -4181,7 +4182,7 @@ bool tt_mailslot_object_name(tt_object *o, std::u16string &out)
     if (!o || !__atomic_load_n(&g_mailslot_count, __ATOMIC_ACQUIRE)) return false;
     std::string key;
     {
-        tt::ScopedLock lk(g_mailslot_lock);
+        tt::SysvScopedLock lk(g_mailslot_lock);
         auto it = g_mailslot_objs.find(o);
         if (it == g_mailslot_objs.end() || !it->second || !it->second->core) return false;
         key = it->second->core->key;
@@ -4220,7 +4221,7 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
         o->u.file.access = mapped;
         bool tracked = false;
         {
-            tt::ScopedLock lk(g_mailslot_lock);
+            tt::SysvScopedLock lk(g_mailslot_lock);
             if (tt::try_hash_insert_probe(g_mailslot_objs)) {
                 g_mailslot_objs.emplace(o, mh);
                 __atomic_add_fetch(&g_mailslot_count, 1, __ATOMIC_RELEASE);
@@ -4353,7 +4354,7 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
     o->u.file.access = mapped;
     bool tracked = false;
     {
-        tt::ScopedLock lk(g_mailslot_lock);
+        tt::SysvScopedLock lk(g_mailslot_lock);
         if (tt::try_hash_insert_probe(g_mailslot_objs)) {
             g_mailslot_objs.emplace(o, mh);
             __atomic_add_fetch(&g_mailslot_count, 1, __ATOMIC_RELEASE);
@@ -4624,7 +4625,7 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
             mailslot_file_unlock(c);
             pthread_mutex_unlock(&c->mu);
             {
-                tt::ScopedLock lk(g_mailslot_lock);
+                tt::SysvScopedLock lk(g_mailslot_lock);
                 retire_sw->next_retired = g_mailslot_retired_sw;
                 __atomic_store_n(&g_mailslot_retired_sw, retire_sw, __ATOMIC_RELEASE);
                 tt_retire_drain_mark(&g_mailslot_sw_drain_hook);
@@ -5051,7 +5052,7 @@ static BOOL add_console_alias_impl(std::u16string sorig, const std::u16string *t
         tcopy = *tstr;
     }
 
-    tt::ScopedLock lk(g_con_ext_lock);
+    tt::SysvScopedLock lk(g_con_ext_lock);
     if (!tstr) {
         auto it = g_con_aliases.find(ek);
         if (it != g_con_aliases.end()) {
@@ -5138,7 +5139,7 @@ static WINAPI DWORD tt_GetConsoleAliasW(const WCHAR *source, WCHAR *target_buf, 
     std::u16string sk = to_lower_u16(sw);
     std::u16string val;
     {
-        tt::ScopedLock lk(g_con_ext_lock);
+        tt::SysvScopedLock lk(g_con_ext_lock);
         auto eit = g_con_aliases.find(ek);
         if (eit == g_con_aliases.end()) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return 0; }
         auto sit = eit->second.find(sk);
@@ -5170,7 +5171,7 @@ static WINAPI DWORD tt_GetConsoleAliasA(const char *source, char *target_buf, DW
     std::u16string sk = to_lower_u16(wptr_to_u16(ws.c_str()));
     std::u16string val;
     {
-        tt::ScopedLock lk(g_con_ext_lock);
+        tt::SysvScopedLock lk(g_con_ext_lock);
         auto eit = g_con_aliases.find(ek);
         if (eit == g_con_aliases.end()) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return 0; }
         auto sit = eit->second.find(sk);
@@ -5219,7 +5220,7 @@ static WINAPI DWORD tt_GetConsoleAliasExesLengthA(void)
 {
     std::vector<std::u16string> exes;
     {
-        tt::ScopedLock lk(g_con_ext_lock);
+        tt::SysvScopedLock lk(g_con_ext_lock);
         if (tt::try_vec_grow(exes, g_con_aliases.size())) {
             for (const auto &[exe, _] : g_con_aliases) {
                 std::u16string cp;
@@ -5249,7 +5250,7 @@ static WINAPI DWORD tt_GetConsoleAliasesLengthW(const WCHAR *exe_name)
     std::u16string ew;
     if (!tt_probe_copy_wstr(exe_name, ew)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     std::u16string ek = to_lower_u16(ew);
-    tt::ScopedLock lk(g_con_ext_lock);
+    tt::SysvScopedLock lk(g_con_ext_lock);
     auto it = g_con_aliases.find(ek);
     if (it == g_con_aliases.end()) return 0;
     size_t bytes = 0;
@@ -5276,7 +5277,7 @@ static WINAPI DWORD tt_GetConsoleAliasesLengthA(const char *exe_name)
     std::u16string ek = to_lower_u16(wptr_to_u16(we.c_str()));
     std::vector<std::pair<std::u16string, std::u16string>> items;
     {
-        tt::ScopedLock lk(g_con_ext_lock);
+        tt::SysvScopedLock lk(g_con_ext_lock);
         auto it = g_con_aliases.find(ek);
         if (it == g_con_aliases.end()) return 0;
         if (tt::try_vec_grow(items, it->second.size())) {
@@ -5308,7 +5309,7 @@ static WINAPI DWORD tt_GetConsoleAliasesLengthA(const char *exe_name)
 static void expunge_console_command_history_impl(const std::u16string &ew)
 {
     std::u16string ek = to_lower_u16(ew);
-    tt::ScopedLock lk(g_con_ext_lock);
+    tt::SysvScopedLock lk(g_con_ext_lock);
     g_con_history.erase(ek);
 }
 
@@ -5336,7 +5337,7 @@ static WINAPI DWORD tt_GetConsoleCommandHistoryLengthW(const WCHAR *exe_name)
     std::u16string ew;
     if (!tt_probe_copy_wstr(exe_name, ew)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     std::u16string ek = to_lower_u16(ew);
-    tt::ScopedLock lk(g_con_ext_lock);
+    tt::SysvScopedLock lk(g_con_ext_lock);
     auto it = g_con_history.find(ek);
     if (it == g_con_history.end()) return 0;
     size_t bytes = 0;
@@ -5360,7 +5361,7 @@ static WINAPI DWORD tt_GetConsoleCommandHistoryLengthA(const char *exe_name)
     std::u16string ek = to_lower_u16(wptr_to_u16(we.c_str()));
     std::vector<std::u16string> lines;
     {
-        tt::ScopedLock lk(g_con_ext_lock);
+        tt::SysvScopedLock lk(g_con_ext_lock);
         auto it = g_con_history.find(ek);
         if (it == g_con_history.end()) return 0;
         lines = it->second;
@@ -5388,7 +5389,7 @@ static WINAPI DWORD tt_GetConsoleCommandHistoryW(WCHAR *buf, DWORD buf_bytes, co
     std::u16string ek = to_lower_u16(ew);
     std::vector<std::u16string> lines;
     {
-        tt::ScopedLock lk(g_con_ext_lock);
+        tt::SysvScopedLock lk(g_con_ext_lock);
         auto it = g_con_history.find(ek);
         if (it == g_con_history.end()) return 0;
         if (!tt::try_vec_grow(lines, it->second.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
@@ -5420,7 +5421,7 @@ static WINAPI DWORD tt_GetConsoleCommandHistoryA(char *buf, DWORD buf_bytes, con
     std::u16string ek = to_lower_u16(wptr_to_u16(we.c_str()));
     std::vector<std::u16string> lines;
     {
-        tt::ScopedLock lk(g_con_ext_lock);
+        tt::SysvScopedLock lk(g_con_ext_lock);
         auto it = g_con_history.find(ek);
         if (it == g_con_history.end()) return 0;
         if (!tt::try_vec_grow(lines, it->second.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
@@ -5447,7 +5448,7 @@ static WINAPI BOOL tt_GetConsoleInputExeNameW(DWORD buf_chars, WCHAR *buf)
 {
     std::u16string cur;
     {
-        tt::ScopedLock lk(g_con_ext_lock);
+        tt::SysvScopedLock lk(g_con_ext_lock);
         cur = get_console_input_exe_locked();
     }
     if (!buf || buf_chars <= cur.size()) {
@@ -5466,7 +5467,7 @@ static WINAPI BOOL tt_GetConsoleInputExeNameA(DWORD buf_chars, char *buf)
 {
     std::u16string cur;
     {
-        tt::ScopedLock lk(g_con_ext_lock);
+        tt::SysvScopedLock lk(g_con_ext_lock);
         cur = get_console_input_exe_locked();
     }
     std::string a;
@@ -5485,7 +5486,7 @@ static WINAPI BOOL tt_GetConsoleInputExeNameA(DWORD buf_chars, char *buf)
 static BOOL set_console_input_exe_name_impl(std::u16string s)
 {
     if (s.empty() || s.size() >= 256) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt::ScopedLock lk(g_con_ext_lock);
+    tt::SysvScopedLock lk(g_con_ext_lock);
     g_con_input_exe = std::move(s);
     return TRUE;
 }
@@ -5645,7 +5646,7 @@ static void pcon_fetch_shm(PseudoConsoleObj *pc)
 {
     std::vector<PconChild> live;
     {
-        tt::ScopedLock lk(pc->mu);
+        tt::SysvScopedLock lk(pc->mu);
         if (pc->con_shm && pcon_pidfd_alive(pc->con_shm_pidfd)) return;
         pcon_prune_dead_locked(pc);
         if (tt::try_vec_grow(live, pc->children.size())) {
@@ -5687,7 +5688,7 @@ static void pcon_fetch_shm(PseudoConsoleObj *pc)
         tt_console_shm *old_shm = nullptr;
         int old_fd = -1, old_pfd = -1;
         {
-            tt::ScopedLock lk(pc->mu);
+            tt::SysvScopedLock lk(pc->mu);
             old_shm = pc->con_shm;
             old_fd = pc->con_shm_fd;
             old_pfd = pc->con_shm_pidfd;
@@ -5706,7 +5707,7 @@ static void pcon_fetch_shm(PseudoConsoleObj *pc)
 static bool pcon_processed_input(PseudoConsoleObj *pc)
 {
     pcon_fetch_shm(pc);
-    tt::ScopedLock lk(pc->mu);
+    tt::SysvScopedLock lk(pc->mu);
     if (!pc->con_shm) return true;   /* default console input mode (0x1F7) has ENABLE_PROCESSED_INPUT */
     return (__atomic_load_n(&pc->con_shm->in_mode, __ATOMIC_ACQUIRE) & 1u) != 0;
 }
@@ -5718,7 +5719,7 @@ static void pcon_signal_attached(PseudoConsoleObj *pc, int sig)
     int shm_fd = -1;
     std::vector<uint32_t> extra_pids;
     {
-        tt::ScopedLock lk(pc->mu);
+        tt::SysvScopedLock lk(pc->mu);
         pcon_prune_dead_locked(pc);
         if (tt::try_vec_grow(snap, pc->children.size())) {
             for (const PconChild &ch : pc->children) {
@@ -5916,7 +5917,7 @@ static WINAPI HRESULT tt_CreatePseudoConsole(DWORD size_coord, HANDLE input, HAN
     }
     bool hp_ok = false;
     {
-        tt::ScopedLock lk(g_hpcon_lock);
+        tt::SysvScopedLock lk(g_hpcon_lock);
         if (tt::try_vec_grow(g_hpcons, g_hpcons.size() + 1)) {
             g_hpcons.push_back(pc);
             hp_ok = true;
@@ -5931,7 +5932,7 @@ static WINAPI HRESULT tt_CreatePseudoConsole(DWORD size_coord, HANDLE input, HAN
     if (!tt_poke(out_hpcon, (void *)pc)) {
         bool removed = false;
         {
-            tt::ScopedLock lk(g_hpcon_lock);
+            tt::SysvScopedLock lk(g_hpcon_lock);
             auto it = std::find(g_hpcons.begin(), g_hpcons.end(), pc);
             if (it != g_hpcons.end()) {
                 *it = g_hpcons.back();
@@ -5975,7 +5976,7 @@ static WINAPI void tt_ClosePseudoConsole(void *hpcon)
 {
     PseudoConsoleObj *pc = nullptr;
     {
-        tt::ScopedLock lk(g_hpcon_lock);
+        tt::SysvScopedLock lk(g_hpcon_lock);
         auto it = std::find(g_hpcons.begin(), g_hpcons.end(), (PseudoConsoleObj *)hpcon);
         if (it == g_hpcons.end()) return;
         pc = *it;
@@ -6002,7 +6003,7 @@ static WINAPI void tt_ClosePseudoConsole(void *hpcon)
 bool tt_pseudoconsole_dims(void *hpcon, SHORT *cols, SHORT *rows)
 {
     if (!hpcon) return false;
-    tt::ScopedLock lk(g_hpcon_lock);
+    tt::SysvScopedLock lk(g_hpcon_lock);
     auto *pc = (PseudoConsoleObj *)hpcon;
     if (std::find(g_hpcons.begin(), g_hpcons.end(), pc) == g_hpcons.end() || pc->magic != HPCON_MAGIC) return false;
     if (cols) *cols = pc->cols;
@@ -6017,7 +6018,7 @@ bool tt_pseudoconsole_export_fds(void *hpcon, SHORT *cols, SHORT *rows, int *in_
     tt::Ref oin, oout;
     int child_in_r = -1;
     {
-        tt::ScopedLock lk(g_hpcon_lock);
+        tt::SysvScopedLock lk(g_hpcon_lock);
         auto *pc = (PseudoConsoleObj *)hpcon;
         if (std::find(g_hpcons.begin(), g_hpcons.end(), pc) == g_hpcons.end() || pc->magic != HPCON_MAGIC) return false;
         if (cols) *cols = pc->cols;
@@ -6042,13 +6043,13 @@ bool tt_pseudoconsole_export_fds(void *hpcon, SHORT *cols, SHORT *rows, int *in_
 void tt_pseudoconsole_attach_child(void *hpcon, pid_t child_pid, int child_pidfd)
 {
     if (!hpcon || child_pid <= 0 || child_pidfd < 0) return;
-    tt::ScopedLock lk(g_hpcon_lock);
+    tt::SysvScopedLock lk(g_hpcon_lock);
     auto *pc = (PseudoConsoleObj *)hpcon;
     if (std::find(g_hpcons.begin(), g_hpcons.end(), pc) == g_hpcons.end() || pc->magic != HPCON_MAGIC) return;
     int dup_pfd = fcntl(child_pidfd, F_DUPFD_CLOEXEC, 3);
     if (dup_pfd < 0) return;
     {
-        tt::ScopedLock cl(pc->mu);
+        tt::SysvScopedLock cl(pc->mu);
         pcon_prune_dead_locked(pc);
         if (tt::try_vec_grow(pc->children, pc->children.size() + 1)) {
             pc->children.push_back({ child_pid, dup_pfd });
@@ -6152,7 +6153,7 @@ static WINAPI BOOL tt_SetCurrentConsoleFontEx(HANDLE h, BOOL max_win, CONSOLE_FO
     }
     if (tt_console_kind(h) != 'o') { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     snap.FaceName[31] = 0;
-    tt::ScopedLock lk(g_con_ext_lock);
+    tt::SysvScopedLock lk(g_con_ext_lock);
     g_con_font = snap;
     g_con_font_custom = true;
     return TRUE;
@@ -6264,7 +6265,7 @@ TT_RETIRE_DRAIN_HOOK(g_ums_list_drain_hook, ums_list_drain_retired)
 static UmsCompletionList *ums_list_acquire(void *p)
 {
     auto *lst = (UmsCompletionList *)p;
-    tt::ScopedLock lk(g_ums_lock);
+    tt::SysvScopedLock lk(g_ums_lock);
     if (std::find(g_ums_lists.begin(), g_ums_lists.end(), lst) == g_ums_lists.end()) return nullptr;
     lst->refs++;
     return lst;
@@ -6301,7 +6302,7 @@ static void ums_list_drain_retired(void)
     tt::UnwindUndo repush(nullptr, ums_list_repush_unwind, true);
     UmsCompletionList *list = nullptr;
     {
-        tt::ScopedLock lk(g_ums_lock);
+        tt::SysvScopedLock lk(g_ums_lock);
         list = g_retired_ums_lists;
         __atomic_store_n(&g_retired_ums_lists, (UmsCompletionList *)nullptr, __ATOMIC_RELEASE);
         repush.held(list);
@@ -6323,7 +6324,7 @@ static void ums_list_release(UmsCompletionList *lst)
 {
     bool destroy = false;
     {
-        tt::ScopedLock lk(g_ums_lock);
+        tt::SysvScopedLock lk(g_ums_lock);
         if (lst->refs > 0 && --lst->refs == 0) destroy = true;
     }
     if (destroy) ums_list_destroy(lst);
@@ -6377,7 +6378,7 @@ static WINAPI BOOL tt_CreateUmsCompletionList(void **list_out)
     lst->refs = 2; /* 1 for registry, 1 for this create call */
     bool reg_ok = false;
     {
-        tt::ScopedLock lk(g_ums_lock);
+        tt::SysvScopedLock lk(g_ums_lock);
         if (tt::try_vec_grow(g_ums_lists, g_ums_lists.size() + 1)) {
             g_ums_lists.push_back(lst);
             reg_ok = true;
@@ -6392,7 +6393,7 @@ static WINAPI BOOL tt_CreateUmsCompletionList(void **list_out)
     if (!tt_poke_copy(list_out, &out_p, sizeof out_p)) {
         bool destroy = false;
         {
-            tt::ScopedLock lk(g_ums_lock);
+            tt::SysvScopedLock lk(g_ums_lock);
             bool removed = false;
             auto it = std::find(g_ums_lists.begin(), g_ums_lists.end(), lst);
             if (it != g_ums_lists.end()) {
@@ -6416,7 +6417,7 @@ static WINAPI BOOL tt_DeleteUmsCompletionList(void *list_ptr)
 {
     UmsCompletionList *lst = nullptr;
     {
-        tt::ScopedLock lk(g_ums_lock);
+        tt::SysvScopedLock lk(g_ums_lock);
         auto it = std::find(g_ums_lists.begin(), g_ums_lists.end(), (UmsCompletionList *)list_ptr);
         if (it == g_ums_lists.end()) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -6428,7 +6429,7 @@ static WINAPI BOOL tt_DeleteUmsCompletionList(void *list_ptr)
             return FALSE;
         }
         {
-            tt::ScopedLock llk(lst->lock);
+            tt::SysvScopedLock llk(lst->lock);
             if (lst->head) {
                 tt_set_last_error(ERROR_BUSY);
                 return FALSE;
@@ -6477,7 +6478,7 @@ static WINAPI BOOL tt_DequeueUmsCompletionListItems(void *list_ptr, DWORD timeou
     void *res = nullptr;
     HANDLE wait_ev = nullptr;
     {
-        tt::ScopedLock lk(lst->lock);
+        tt::SysvScopedLock lk(lst->lock);
         if (lst->head || timeout_ms == 0) {
             res = lst->head;
             lst->head = nullptr;
@@ -6489,7 +6490,7 @@ static WINAPI BOOL tt_DequeueUmsCompletionListItems(void *list_ptr, DWORD timeou
         static void *s_wfso;
         auto pWait = k32_fn<DWORD (WINAPI *)(HANDLE, DWORD)>(&s_wfso, "WaitForSingleObject");
         if (pWait) pWait(wait_ev, timeout_ms);
-        tt::ScopedLock lk(lst->lock);
+        tt::SysvScopedLock lk(lst->lock);
         res = lst->head;
         lst->head = nullptr;
     }
@@ -6497,7 +6498,7 @@ static WINAPI BOOL tt_DequeueUmsCompletionListItems(void *list_ptr, DWORD timeou
         if (res) {
             UmsThreadCtx *tail = static_cast<UmsThreadCtx *>(res);
             while (tail->next) tail = tail->next;
-            tt::ScopedLock lk(lst->lock);
+            tt::SysvScopedLock lk(lst->lock);
             tail->next = lst->head;
             lst->head = static_cast<UmsThreadCtx *>(res);
         }
@@ -6539,7 +6540,7 @@ static WINAPI BOOL tt_CreateUmsThreadContext(void **ctx_out)
     ctx->refs = 2; /* 1 for registry, 1 for this create call */
     bool reg_ok = false;
     {
-        tt::ScopedLock lk(g_ums_lock);
+        tt::SysvScopedLock lk(g_ums_lock);
         if (tt::try_vec_grow(g_ums_ctxs, g_ums_ctxs.size() + 1)) {
             g_ums_ctxs.push_back(ctx);
             reg_ok = true;
@@ -6554,7 +6555,7 @@ static WINAPI BOOL tt_CreateUmsThreadContext(void **ctx_out)
     if (!tt_poke_copy(ctx_out, &out_p, sizeof out_p)) {
         bool destroy = false;
         {
-            tt::ScopedLock lk(g_ums_lock);
+            tt::SysvScopedLock lk(g_ums_lock);
             bool removed = false;
             auto it = std::find(g_ums_ctxs.begin(), g_ums_ctxs.end(), ctx);
             if (it != g_ums_ctxs.end()) {
@@ -6578,7 +6579,7 @@ static WINAPI BOOL tt_DeleteUmsThreadContext(void *ctx_ptr)
 {
     UmsThreadCtx *ctx = nullptr;
     {
-        tt::ScopedLock lk(g_ums_lock);
+        tt::SysvScopedLock lk(g_ums_lock);
         auto it = std::find(g_ums_ctxs.begin(), g_ums_ctxs.end(), (UmsThreadCtx *)ctx_ptr);
         if (it == g_ums_ctxs.end()) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -7194,7 +7195,7 @@ static DWORD g_next_ls_sel = 0x10070000u;
 static WINAPI DWORD tt_MapLS(void *ptr)
 {
     if (!ptr) return 0;
-    tt::ScopedLock lk(g_ls_lock);
+    tt::SysvScopedLock lk(g_ls_lock);
     auto it = g_ptr_to_ls.find(ptr);
     if (it != g_ptr_to_ls.end()) {
         g_ls_to_ptr[it->second].refs++;
@@ -7431,7 +7432,7 @@ static WINAPI void *tt_I_ScRegisterDeviceNotification(HANDLE recipient, DEV_BROA
 
     bool inserted = false;
     {
-        tt::ScopedLock lk(g_sc_devnotify_lock);
+        tt::SysvScopedLock lk(g_sc_devnotify_lock);
         if (tt::try_hash_insert_probe(g_sc_devnotifies)) {
             g_sc_devnotifies.insert(n);
             inserted = true;
@@ -7478,7 +7479,7 @@ bool tt_query_custom_dos_devices(const char *name, std::vector<std::string> &out
 {
     dosdev_sync_if_needed();
     std::string key = name ? to_lower_ascii(name) : std::string();
-    tt::ScopedRdLock lk(g_dosdev_lock);
+    tt::SysvScopedRdLock lk(g_dosdev_lock);
     if (name) {
         auto it = g_dosdev_map.find(key);
         if (it == g_dosdev_map.end() || it->second.targets.empty()) return false;
@@ -7516,7 +7517,7 @@ bool tt_lookup_custom_vol_mount(const char *mount_path, std::string &vol_out)
 {
     if (!mount_path) return false;
     std::string key = to_lower_ascii(mount_path);
-    tt::ScopedRdLock lk(g_dosdev_lock);
+    tt::SysvScopedRdLock lk(g_dosdev_lock);
     auto it = g_vol_mounts.find(key);
     if (it == g_vol_mounts.end()) return false;
     if (!tt::try_str_reserve(vol_out, it->second.vol_name.size())) return false;
@@ -7528,7 +7529,7 @@ void tt_list_custom_vol_mounts(const char *vol_name, std::vector<std::string> &o
 {
     if (!vol_name) return;
     std::string want = to_lower_ascii(vol_name);
-    tt::ScopedRdLock lk(g_dosdev_lock);
+    tt::SysvScopedRdLock lk(g_dosdev_lock);
     for (const auto &[mp, entry] : g_vol_mounts) {
         if (!strcasecmp(entry.vol_name.c_str(), want.c_str())) {
             if (!tt::try_vec_grow(out, out.size() + 1)) break;
@@ -7544,7 +7545,7 @@ bool tt_lookup_custom_vol_label(const char *root_path, std::u16string &label_out
 {
     if (!root_path) return false;
     std::string key = to_lower_ascii(root_path);
-    tt::ScopedRdLock lk(g_dosdev_lock);
+    tt::SysvScopedRdLock lk(g_dosdev_lock);
     auto it = g_vol_labels.find(key);
     if (it == g_vol_labels.end()) return false;
     if (!tt::try_str_reserve(label_out, it->second.size())) return false;
@@ -7557,7 +7558,7 @@ bool tt_get_custom_console_font(void *out_info, size_t size)
     if (!out_info || size != sizeof(CONSOLE_FONT_INFOEX_K32)) return false;
     CONSOLE_FONT_INFOEX_K32 snap;
     {
-        tt::ScopedLock lk(g_con_ext_lock);
+        tt::SysvScopedLock lk(g_con_ext_lock);
         if (!g_con_font_custom) return false;
         snap = g_con_font;
     }
@@ -7567,7 +7568,7 @@ bool tt_get_custom_console_font(void *out_info, size_t size)
 
 DWORD tt_get_console_display_mode_state(void)
 {
-    tt::ScopedLock lk(g_con_ext_lock);
+    tt::SysvScopedLock lk(g_con_ext_lock);
     return g_con_display_mode;
 }
 
@@ -7903,7 +7904,7 @@ TT_EXPORTS("profapi", profapi_win26100_ord,
 void tt_con_snapshot_alias_exes(std::vector<std::u16string> &out)
 {
     out.clear();
-    tt::ScopedLock lk(g_con_ext_lock);
+    tt::SysvScopedLock lk(g_con_ext_lock);
     if (!tt::try_vec_grow(out, g_con_aliases.size())) return;
     for (const auto &kv : g_con_aliases) {
         std::u16string k;
@@ -7917,7 +7918,7 @@ bool tt_con_snapshot_aliases(const std::u16string &exe_lower,
                              std::vector<std::pair<std::u16string, std::u16string>> &out)
 {
     out.clear();
-    tt::ScopedLock lk(g_con_ext_lock);
+    tt::SysvScopedLock lk(g_con_ext_lock);
     auto it = g_con_aliases.find(exe_lower);
     if (it == g_con_aliases.end()) return false;
     if (!tt::try_vec_grow(out, it->second.size())) return false;

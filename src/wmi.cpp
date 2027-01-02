@@ -41,6 +41,7 @@
 #include "util/try_shared.h"
 #include "util/tpm.h"
 #include "util/win_id.h"
+#include "util/sysv_lock.h"
 #include "com_server.h"
 #include "proclist.h"
 #include "user.h"
@@ -616,7 +617,7 @@ static std::string dmi(const char *field)
     if (!field) return {};
     std::string key(field);
     {
-        tt::ScopedRdLock l(g_dmi_lock);
+        tt::SysvScopedRdLock l(g_dmi_lock);
         if (g_dmi_cache) {
             auto it = g_dmi_cache->find(key);
             if (it != g_dmi_cache->end()) return it->second;
@@ -626,7 +627,7 @@ static std::string dmi(const char *field)
     std::string val_copy;
     if (tt::try_str_reserve(val_copy, val.size())) {
         val_copy = val;
-        tt::ScopedWrLock l(g_dmi_lock);
+        tt::SysvScopedWrLock l(g_dmi_lock);
         if (!g_dmi_cache) g_dmi_cache = new (std::nothrow) std::unordered_map<std::string, std::string>();
         if (g_dmi_cache) {
             auto it = g_dmi_cache->find(key);
@@ -641,7 +642,7 @@ static std::string serial_or(const char *field, const char *salt)
     if (!field || !salt) return {};
     std::string key = std::string(field) + "|" + salt;
     {
-        tt::ScopedRdLock l(g_dmi_lock);
+        tt::SysvScopedRdLock l(g_dmi_lock);
         if (g_serial_cache) {
             auto it = g_serial_cache->find(key);
             if (it != g_serial_cache->end()) return it->second;
@@ -651,7 +652,7 @@ static std::string serial_or(const char *field, const char *salt)
     std::string val_copy;
     if (tt::try_str_reserve(val_copy, val.size())) {
         val_copy = val;
-        tt::ScopedWrLock l(g_dmi_lock);
+        tt::SysvScopedWrLock l(g_dmi_lock);
         if (!g_serial_cache) g_serial_cache = new (std::nothrow) std::unordered_map<std::string, std::string>();
         if (g_serial_cache) {
             auto it = g_serial_cache->find(key);
@@ -815,7 +816,7 @@ static unsigned cpu_load_percent()
 {
     unsigned long long total = 0, idle = 0;
     bool ok = cpu_times(&total, &idle);
-    tt::ScopedLock lk2(load_lock);
+    tt::SysvScopedLock lk2(load_lock);
     if (ok && total > load_last_total && idle >= load_last_idle) {   /* (no tick since: the value before) */
         unsigned long long dt = total - load_last_total, di = idle - load_last_idle;
         load_last_pct = di >= dt ? 0 : (unsigned)(((dt - di) * 100 + dt / 2) / dt);
@@ -3418,7 +3419,7 @@ public:
         std::vector<entry> snap;
         bool oom = false;
         {
-            tt::ScopedLock lk2(lock_);
+            tt::SysvScopedLock lk2(lock_);
             if (!tt::try_vec_grow(snap, entries_.size())) {
                 oom = true;
             } else {
@@ -3442,7 +3443,7 @@ public:
         std::vector<std::u16string> out;
         bool oom = false;
         {
-            tt::ScopedLock lk2(lock_);
+            tt::SysvScopedLock lk2(lock_);
             if (!tt::try_vec_grow(out, entries_.size())) {
                 oom = true;
             } else {
@@ -3478,7 +3479,7 @@ public:
     {
         if (flags != 0) return WBEM_E_INVALID_PARAMETER;
         entry snap;
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         if (!enumerating_) { lk2.unlock(); return WBEM_E_UNEXPECTED; }
         if (iter_ >= entries_.size()) { lk2.unlock(); return WBEM_S_NO_MORE_DATA; }
         snap = entries_[iter_++];
@@ -3507,7 +3508,7 @@ public:
         std::u16string key;
         if (!tt_read_guest_wstr(name, key) || key.empty()) return WBEM_E_INVALID_PARAMETER;
         std::shared_ptr<const VarBox> old;
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         bool found = false;
         for (entry &e : entries_) {
             if (ieq_u16(e.name, key)) {
@@ -3531,7 +3532,7 @@ public:
             return WBEM_E_INVALID_PARAMETER;
         entry snap;
         bool found = false;
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         for (const entry &e : entries_) {
             if (ieq_u16(e.name, key)) {
                 snap = e;
@@ -3554,7 +3555,7 @@ public:
         if (flags != 0 || !name || !tt_read_guest_wstr(name, key) || key.empty()) return WBEM_E_INVALID_PARAMETER;
         entry doomed;
         bool found = false;
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
             if (ieq_u16(it->name, key)) { doomed = std::move(*it); entries_.erase(it); found = true; break; }
         }
@@ -3564,7 +3565,7 @@ public:
     HRESULT WINAPI DeleteAll() override
     {
         std::vector<entry> doomed;
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         doomed.swap(entries_);
         iter_ = 0;
         lk2.unlock();
@@ -3590,7 +3591,7 @@ class ClassObject final : public tt::Com<ClassObject, IWbemObjectAccess> {
     bool method_enum_active_ = false;
 
     struct ObjLock {
-        tt::ScopedLock lk;
+        tt::SysvScopedLock lk;
         explicit ObjLock(ClassObject *self) : lk(self->lock_) {
             pthread_t me = pthread_self();
             while (self->user_locks_ > 0 && !pthread_equal(self->user_owner_, me) &&
@@ -4977,9 +4978,8 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI Lock(LONG flags) override
+    [[gnu::noinline]] HRESULT WINAPI lock_slow()
     {
-        if (flags != 0) return WBEM_E_INVALID_PARAMETER;
         ObjLock ol(this);
         pthread_t me = pthread_self();
         if (user_locks_ > 0 && !pthread_equal(user_owner_, me)) user_locks_ = 0;
@@ -4987,6 +4987,11 @@ public:
         user_owner_tid_ = tt_current()->tid;
         user_locks_++;
         return S_OK;
+    }
+    HRESULT WINAPI Lock(LONG flags) override
+    {
+        if (flags != 0) return WBEM_E_INVALID_PARAMETER;
+        return lock_slow();
     }
     HRESULT WINAPI Unlock(LONG flags) override
     {
@@ -5425,14 +5430,14 @@ public:
         if (!objs || !returned || !tt_mem_writable(returned, sizeof(*returned))) return WBEM_E_INVALID_PARAMETER;
         if (count && !tt_mem_writable(objs, sizeof(IWbemClassObject *))) return WBEM_E_INVALID_PARAMETER;
         if (err_ != S_OK) return tt_poke(returned, (ULONG)0) ? err_ : WBEM_E_INVALID_PARAMETER;
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         size_t start = pos_;
         size_t left = objs_.size() - pos_;
         size_t take = count < left ? (size_t)count : left;
         pos_ += take;
         lk2.unlock();
         auto rollback_pos = [&]() {
-            tt::ScopedLock lk3(lock_);
+            tt::SysvScopedLock lk3(lock_);
             if (pos_ == start + take) pos_ = start;
             lk3.unlock();
         };
@@ -5488,7 +5493,7 @@ public:
         }
         size_t start = 0, take = 0;
         if (count > 0) {
-            tt::ScopedLock lk2(lock_);
+            tt::SysvScopedLock lk2(lock_);
             start = pos_;
             size_t left = objs_.size() - pos_;
             take = count < left ? (size_t)count : left;
@@ -5500,7 +5505,7 @@ public:
         if (take > 0) {
             std::vector<IWbemClassObject *> batch;
             if (!tt::try_vec_grow(batch, take)) {
-                tt::ScopedLock lk2(lock_);
+                tt::SysvScopedLock lk2(lock_);
                 if (pos_ == start + take) pos_ = start;
                 lk2.unlock();
                 sink_release_guarded(sink);
@@ -5510,7 +5515,7 @@ public:
                 auto *co = new (std::nothrow) ClassObject(objs_[start + i]);
                 if (!co) {
                     for (auto *p : batch) p->Release();
-                    tt::ScopedLock lk2(lock_);
+                    tt::SysvScopedLock lk2(lock_);
                     if (pos_ == start + take) pos_ = start;
                     lk2.unlock();
                     sink_release_guarded(sink);
@@ -5535,7 +5540,7 @@ public:
         *e = nullptr;
         Enumerator *c = err_ != S_OK ? new (std::nothrow) Enumerator(err_) : new (std::nothrow) Enumerator(objs_);
         if (!c) return WBEM_E_OUT_OF_MEMORY;
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         c->pos_ = pos_;
         lk2.unlock();
         *e = c;
@@ -5604,7 +5609,7 @@ class NotifEnumerator final : public WmiCom<NotifEnumerator, IEnumWbemClassObjec
             if (items.empty()) return S_OK;
             std::vector<IWbemClassObject *> drop;
             bool oom = false;
-            tt::ScopedLock lk2(owner_->lock_);
+            tt::SysvScopedLock lk2(owner_->lock_);
             if (!owner_->closed_) {
                 size_t probe = ((items.size() + 63u) / 64u + 2u) * 512u +
                                ((owner_->queue_.size() + items.size()) / 64u + 16u) * sizeof(void *);
@@ -5695,7 +5700,7 @@ public:
         bool is_closed = false;
         HRESULT fin_err = S_OK;
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             if (queue_.empty() && !closed_) {
                 if (timeout == 0)
                     return WBEM_S_TIMEDOUT;
@@ -5741,7 +5746,7 @@ public:
             if (n > 0) {
                 bool requeued = false;
                 {
-                    tt::ScopedLock lk(lock_);
+                    tt::SysvScopedLock lk(lock_);
                     size_t probe = ((taken.size() + 63u) / 64u + 2u) * 512u +
                                    ((queue_.size() + taken.size()) / 64u + 16u) * sizeof(void *);
                     if (!closed_ && tt::try_alloc_probe(probe)) {
@@ -6248,7 +6253,7 @@ public:
     }
     void unlink_async_op(const std::shared_ptr<async_op> &op)
     {
-        tt::ScopedLock lk2(async_lock_);
+        tt::SysvScopedLock lk2(async_lock_);
         for (auto it = active_ops_.begin(); it != active_ops_.end(); ++it)
             if (*it == op) { active_ops_.erase(it); break; }
         lk2.unlock();
@@ -6345,7 +6350,7 @@ public:
             rem.swap(notif_sinks_);
             lk2.unlock();
         } else {
-            tt::ScopedLock lk2(async_lock_);
+            tt::SysvScopedLock lk2(async_lock_);
             rem.swap(notif_sinks_);
             lk2.unlock();
             for (IWbemObjectSink *s : rem) {
@@ -6411,7 +6416,7 @@ public:
     {
         if (!sink) return WBEM_E_INVALID_PARAMETER;
         std::vector<IWbemObjectSink *> to_rel;
-        tt::ScopedLock lk2(async_lock_);
+        tt::SysvScopedLock lk2(async_lock_);
         for (const auto &op : active_ops_) if (op->sink == sink) __atomic_store_n(&op->cancelled, true, __ATOMIC_RELEASE);
         size_t matches = 0;
         for (IWbemObjectSink *s : notif_sinks_) if (s == sink) matches++;
@@ -6485,7 +6490,7 @@ public:
         if (!sink_addref_guarded(sink)) { if (co) co->Release(); return S_OK; }
         auto op = tt::try_make_shared<async_op>(async_op{ sink, false });
         if (!op) { if (co) co->Release(); sink_release_guarded(sink); return WBEM_E_OUT_OF_MEMORY; }
-        tt::ScopedLock lk2(async_lock_);
+        tt::SysvScopedLock lk2(async_lock_);
         if (!tt::try_vec_grow(active_ops_, active_ops_.size() + 1)) {
             lk2.unlock();
             if (co) co->Release();
@@ -6511,7 +6516,7 @@ public:
                     tt::AppCall app;
                     c->sink->SetStatus(WBEM_STATUS_PROGRESS, 0, nullptr, nullptr);
                 }
-                tt::ScopedLock lk3(c->svc->async_lock_);
+                tt::SysvScopedLock lk3(c->svc->async_lock_);
                 bool cancelled = (*c->op)->cancelled;
                 lk3.unlock();
                 if (cancelled) {
@@ -6519,7 +6524,7 @@ public:
                 } else if (c->co) {
                     IWbemClassObject *o = c->co;
                     { tt::AppCall app; c->sink->Indicate(1, &o); }
-                    tt::ScopedLock lk4(c->svc->async_lock_);
+                    tt::SysvScopedLock lk4(c->svc->async_lock_);
                     if ((*c->op)->cancelled) c->final_hr = WBEM_E_CALL_CANCELLED;
                     lk4.unlock();
                 }
@@ -6822,7 +6827,7 @@ public:
         constexpr size_t ne_probe = sizeof(NotifEnumerator) + 512u + 32u * sizeof(void *);
         auto *en = tt::try_alloc_probe(ne_probe) ? new (std::nothrow) NotifEnumerator(this) : nullptr;
         if (!en) return WBEM_E_OUT_OF_MEMORY;
-        tt::ScopedLock lk2(async_lock_);
+        tt::SysvScopedLock lk2(async_lock_);
         if (!tt::try_vec_grow(notif_sinks_, notif_sinks_.size() + 1)) {
             lk2.unlock();
             en->Release();
@@ -6850,7 +6855,7 @@ public:
         if (!parse_wql(t, true).ok) return WBEM_E_UNPARSABLE_QUERY;
         tt::SelfPin<Services> self(this);
         if (!sink_addref_guarded(sink)) return S_OK;
-        tt::ScopedLock lk2(async_lock_);
+        tt::SysvScopedLock lk2(async_lock_);
         if (!tt::try_vec_grow(notif_sinks_, notif_sinks_.size() + 1)) {
             lk2.unlock();
             sink_release_guarded(sink);
@@ -7851,7 +7856,7 @@ static void wmi_async_drain_retired(void)
     tt::UnwindUndo states_u(nullptr, wmi_repush_retired_states, /*at_end=*/true);
     WmiWorkerState *retired_st = nullptr;
     {
-        tt::ScopedLock lk(p->mu);
+        tt::SysvScopedLock lk(p->mu);
         retired_st = p->retired_states;
         __atomic_store_n(&p->retired_states, (WmiWorkerState *)nullptr, __ATOMIC_RELAXED);
         states_u.held(retired_st);
@@ -7884,7 +7889,7 @@ static void wmi_async_drain_com(void)
         tt::UnwindUndo respawn_u(nullptr, wmi_rearm_respawn, /*at_end=*/true);
         bool respawn = false;
         {
-            tt::ScopedLock lk(p->mu);
+            tt::SysvScopedLock lk(p->mu);
             respawn = p->need_respawn;
             __atomic_store_n(&p->need_respawn, false, __ATOMIC_RELAXED);
             if (respawn) respawn_u.held((void *)1);
@@ -7895,7 +7900,7 @@ static void wmi_async_drain_com(void)
             } else {
                 bool do_spawn = false;
                 {
-                    tt::ScopedLock lk(p->mu);
+                    tt::SysvScopedLock lk(p->mu);
                     const bool has_work = !p->q_empty() || p->retired_jobs != nullptr;
                     if (p->total == 0 && has_work) {
                         p->total++;
@@ -7916,7 +7921,7 @@ static void wmi_async_drain_com(void)
                         t = wmi_async_spawn_thread(p);
                         if (t) {
                             {
-                                tt::ScopedLock lk(p->mu);
+                                tt::SysvScopedLock lk(p->mu);
                                 if (p->spawning > 0) p->spawning--;
                             }
                             respawn_u.held(nullptr);
@@ -7925,7 +7930,7 @@ static void wmi_async_drain_com(void)
                         }
                     }
                     if (!t) {
-                        tt::ScopedLock lk(p->mu);
+                        tt::SysvScopedLock lk(p->mu);
                         if (p->spawning > 0) p->spawning--;
                         if (p->total > 0) p->total--;
                         respawn_u.held(nullptr);
@@ -7940,7 +7945,7 @@ static void wmi_async_drain_com(void)
     WmiAsyncJob *retired_jobs = nullptr;
     WmiAsyncJob *stranded = nullptr;
     {
-        tt::ScopedLock lk(p->mu);
+        tt::SysvScopedLock lk(p->mu);
         retired_jobs = p->retired_jobs;
         __atomic_store_n(&p->retired_jobs, (WmiAsyncJob *)nullptr, __ATOMIC_RELAXED);
         jobs_u.held(retired_jobs);
@@ -8052,7 +8057,7 @@ static DWORD WINAPI wmi_async_worker_main(void *arg)
     if (!st) {
         WmiAsyncJob *stranded = nullptr;
         {
-            tt::ScopedLock lk(p->mu);
+            tt::SysvScopedLock lk(p->mu);
             if (p->total > 0) p->total--;
             if (p->total == 0) {
                 stranded = p->q_take_all();
@@ -8069,7 +8074,7 @@ static DWORD WINAPI wmi_async_worker_main(void *arg)
         WmiAsyncJob *job = nullptr;
         bool do_drain = false;
         {
-            tt::ScopedLock lk(p->mu);
+            tt::SysvScopedLock lk(p->mu);
             while (p->q_empty()) {
                 if (tt_process_is_terminating() || tt_process_only_exiter()) {
                     if (p->total > 0) p->total--;
@@ -8139,7 +8144,7 @@ static bool wmi_async_enqueue(WmiAsyncJob *job)
     {
         tt::NoStop ns;
         {
-            tt::ScopedLock lk(p->mu);
+            tt::SysvScopedLock lk(p->mu);
             p->q_push(job);
             if (p->idle > 0) {
                 p->idle--;
@@ -8154,7 +8159,7 @@ static bool wmi_async_enqueue(WmiAsyncJob *job)
         HANDLE t = wmi_async_spawn_thread(p);
         if (t) {
             {
-                tt::ScopedLock lk(p->mu);
+                tt::SysvScopedLock lk(p->mu);
                 if (p->spawning > 0) p->spawning--;
             }
             ho = tt::handle(t, TT_OBJ_THREAD);
@@ -8162,7 +8167,7 @@ static bool wmi_async_enqueue(WmiAsyncJob *job)
             return true;
         }
 
-        tt::ScopedLock lk(p->mu);
+        tt::SysvScopedLock lk(p->mu);
         if (p->spawning > 0) p->spawning--;
         if (p->total > 0) p->total--;
         if (!p->q_contains(job)) {
@@ -8190,7 +8195,7 @@ HRESULT Services::queue_async(WmiAsyncJobKind kind, std::string &&text, bool que
     auto *job = new (std::nothrow) WmiAsyncJob{ this, sink, op, kind, flags, query_valid, std::move(text) };
     if (!job) { sink_release_guarded(sink); return WBEM_E_OUT_OF_MEMORY; }
     {
-        tt::ScopedLock lk2(async_lock_);
+        tt::SysvScopedLock lk2(async_lock_);
         if (!tt::try_vec_grow(active_ops_, active_ops_.size() + 1)) {
             lk2.unlock();
             delete job;
@@ -8483,7 +8488,7 @@ public:
             st->boxes[st->nboxes++] = b;
         }
         HRESULT hr = S_OK;
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         size_t need = 0;
         if (count && (!tt::checked_add(items_n_, (size_t)count, &need) || !reserve_items_locked(need))) {
             hr = E_OUTOFMEMORY;
@@ -8522,7 +8527,7 @@ public:
                 return E_OUTOFMEMORY;
             }
             const LONG *local_ids = reinterpret_cast<const LONG *>(local_buf.data());
-            tt::ScopedLock lk2(lock_);
+            tt::SysvScopedLock lk2(lock_);
             size_t max_rm = std::min<size_t>((size_t)count, items_n_);
             if (max_rm) {
                 size_t bytes = 0;
@@ -8595,7 +8600,7 @@ public:
         tt::UnwindUndo st_undo(st, GetObjState::cleanup);
         ULONG n = 0;
         bool oom = false;
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         n = (ULONG)items_n_;
         if (count >= n && n) {
             size_t bbytes = 0, rbytes = 0;
@@ -8684,7 +8689,7 @@ public:
         auto *doomed = new (std::nothrow) AllState();
         if (!doomed) return E_OUTOFMEMORY;
         tt::UnwindUndo doomed_undo(doomed, AllState::cleanup);
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         doomed->arr = items_;
         doomed->n = items_n_;
         items_ = nullptr;
@@ -8851,7 +8856,7 @@ public:
             return WBEM_E_INVALID_PARAMETER;
         HRESULT commit_hr = WBEM_E_INVALID_PARAMETER;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             LONG new_id = next_id_;
             if (!tt::try_vec_grow(objs_, objs_.size() + 1)) {
                 commit_hr = WBEM_E_OUT_OF_MEMORY;
@@ -8913,7 +8918,7 @@ public:
             return WBEM_E_INVALID_PARAMETER;
         HRESULT commit_hr = WBEM_E_INVALID_PARAMETER;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             LONG new_id = next_id_;
             if (!tt::try_vec_grow(objs_, objs_.size() + 1)) {
                 commit_hr = WBEM_E_OUT_OF_MEMORY;
@@ -8946,7 +8951,7 @@ public:
         refs.hold(ch_box, WmiBox<IWbemRefresher>::drop_fn);
         HRESULT commit_hr = WBEM_E_INVALID_PARAMETER;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             LONG new_id = next_id_;
             if (!tt::try_vec_grow(children_, children_.size() + 1)) {
                 commit_hr = WBEM_E_OUT_OF_MEMORY;
@@ -8989,7 +8994,7 @@ public:
             return WBEM_E_INVALID_PARAMETER;
         HRESULT commit_hr = WBEM_E_INVALID_PARAMETER;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             LONG new_id = next_id_;
             if (!tt::try_vec_grow(enums_, enums_.size() + 1)) {
                 commit_hr = WBEM_E_OUT_OF_MEMORY;
@@ -9017,7 +9022,7 @@ public:
         WmiBox<HiPerfEnum> *rel_en = nullptr;
         WmiBox<IWbemRefresher> *rel_child = nullptr;
         bool found = false;
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         for (auto it = objs_.begin(); it != objs_.end(); ++it) {
             if (it->id == id) { rel_ns = it->ns; rel_obj = it->obj; objs_.erase(it); found = true; break; }
         }
@@ -9168,7 +9173,7 @@ public:
         st->in_active = true;
 
         bool snap_oom = false;
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         if (!tt::try_vec_grow(st->snap_objs, objs_.size()) ||
             !tt::try_vec_grow(st->snap_enums, enums_.size()) ||
             !tt::try_vec_grow(st->snap_children, children_.size())) {

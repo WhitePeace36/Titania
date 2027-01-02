@@ -39,6 +39,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/wine_frame.h"
+#include "util/sysv_lock.h"
 #include "proclist.h"
 #include "thread_times.h"
 #include "module_lookup.h"
@@ -230,7 +231,7 @@ static void *log_writer_main(void *)
     for (;;) {
         log_chunk *batch = nullptr;
         {
-            tt::ScopedLock l(log_mu);
+            tt::SysvScopedLock l(log_mu);
             while (!log_head && !log_stop) {
                 log_writer_busy = false;
                 if (log_flush_waiters) pthread_cond_broadcast(&log_done_cv);
@@ -266,7 +267,7 @@ static void *log_writer_main(void *)
             }
         }
         if (keep_head) {
-            tt::ScopedLock l(log_mu);
+            tt::SysvScopedLock l(log_mu);
             while (keep_head) {
                 log_chunk *c = keep_head;
                 keep_head = c->next;
@@ -295,7 +296,7 @@ static int log_ensure_started(void)
         pthread_atfork(nullptr, nullptr, log_atfork_child);
         atexit(tt_process::tt_log_flush_sync);
     });
-    tt::ScopedLock sl(log_start_mu);
+    tt::SysvScopedLock sl(log_start_mu);
     int st = __atomic_load_n(&log_started, __ATOMIC_ACQUIRE);
     if (st != 0) return st;
     if (__atomic_load_n(&log_sync_mode, __ATOMIC_ACQUIRE)) return -1;
@@ -355,7 +356,7 @@ void tt_process::tt_log_write_raw(const char *buf, size_t n)
         bool fallback_direct = false;
         bool need_alloc = false;
         {
-            tt::ScopedLock l(log_mu);
+            tt::SysvScopedLock l(log_mu);
             if (__atomic_load_n(&log_sync_mode, __ATOMIC_SEQ_CST)) {
                 fallback_direct = true;
             } else if (log_tail && log_tail->len + n <= log_tail->cap) {
@@ -413,7 +414,7 @@ void tt_process::tt_log_flush_sync(void)
     struct timespec dl = {};
     clock_gettime(CLOCK_MONOTONIC, &dl);
     dl.tv_sec += 1;   /* bounded 1 s wait: well under shutdown_watchdog (5 s) and test_exit_waits_1440 (2 s) */
-    tt::ScopedLock l(log_mu);
+    tt::SysvScopedLock l(log_mu);
     log_stop = true;
     pthread_cond_signal(&log_cv);
     log_flush_waiters++;
@@ -1578,7 +1579,7 @@ static void live_teb_remove_locked(live_teb_chunk *c, uint16_t idx)
 static void thread_list_index_tid(tt_thread *t, DWORD tid)
 {
     if (!tid) return;
-    tt::ScopedWrLock wlk(tt_threads_lock);
+    tt::SysvScopedWrLock wlk(tt_threads_lock);
     tlist_node *node = tlist_nodes.find(t);
     if (!node || node->ended || node->indexed_tid || node->tid_oom) return;
     unindexed_live_threads--;
@@ -1591,7 +1592,7 @@ void tt_thread_list_add(tt_thread *t)
     uintptr_t teb = (uintptr_t)__atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
     DWORD tid = (DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
     struct Woke { ~Woke() { tt_kuser_woke(); } } woke;   /* the page's clock runs for it (after the lock) */
-    tt::ScopedWrLock wlk(tt_threads_lock);
+    tt::SysvScopedWrLock wlk(tt_threads_lock);
 #if TT_64
     if (teb) {
         extern void *tt_wine_syscall_table(void);
@@ -1637,7 +1638,7 @@ void tt_process::thread_list_remove(tt_thread *t)
      * before leaving so ~ScopedWrLock() never parks a dead, unlisted thread permanently. */
     if (self) tt_nosuspend_enter();
     {
-        tt::ScopedWrLock wlk(tt_threads_lock);
+        tt::SysvScopedWrLock wlk(tt_threads_lock);
         if (tlist_node *node = tlist_nodes.find(t)) {
             if (!node->ended) {
                 tt_thread *prev = node->prev;
@@ -1779,7 +1780,7 @@ void tt_thread_object_destroy(tt_object *o)
         return;
     }
     {
-        tt::ScopedWrLock wlk(tt_threads_lock);
+        tt::SysvScopedWrLock wlk(tt_threads_lock);
         if (tlist_node *node = tlist_nodes.find(t)) {
             if (node->ended) {
                 tt_thread *prev = node->prev;
@@ -1819,7 +1820,7 @@ tt_object *tt_thread_object_by_id(DWORD tid)
     tt_object *obj = NULL;
     if (!tid) return NULL;
     {
-        tt::ScopedRdLock rlk(tt_threads_lock);
+        tt::SysvScopedRdLock rlk(tt_threads_lock);
         obj = live_tid_map.find_live_ref(tid);
         if (!obj && (unindexed_live_threads || live_tid_oom)) {
             for (tt_thread *t = tt_threads; t && !obj; t = t->next)
@@ -1842,7 +1843,7 @@ tt_object *tt_thread_object_by_id(DWORD tid)
 }
 void tt_thread_enum_tids(std::vector<DWORD> &out)
 {
-    tt::ScopedRdLock rlk(tt_threads_lock);
+    tt::SysvScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next)
         if (t->tid) {
             if (!tt::try_vec_grow(out, out.size() + 1)) return;
@@ -2558,7 +2559,7 @@ tt_thread *tt_thread_setup(void *, void *)
 void tt_process_update_wine_sdt(void *sdt)
 {
     if (!sdt) return;
-    tt::ScopedRdLock rlk(tt_threads_lock);
+    tt::SysvScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next)
         if (t->teb) __atomic_store_n((void **)(t->teb + 0x370), sdt, __ATOMIC_RELEASE);
 }
@@ -2567,7 +2568,7 @@ void tt_process_update_wine_sdt(void *sdt)
 void tt_process_update_wow64_transition(void *fn)
 {
     if (!fn) return;
-    tt::ScopedRdLock rlk(tt_threads_lock);
+    tt::SysvScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next)
         if (t->teb) __atomic_store_n((void **)(t->teb + 0xC0), fn, __ATOMIC_RELEASE);
 }
@@ -4105,7 +4106,7 @@ static void thread_create_sd_kill_locked(tt_object *o)
     tt_thread *t = o->u.thread.t;
     bool killed = false;
     {
-        tt::ScopedLock lk(suspend_lock);
+        tt::SysvScopedLock lk(suspend_lock);
         if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
             uint32_t st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE);
             while (st != START_RUNNING &&
@@ -4422,7 +4423,7 @@ static HANDLE thread_create_nt_body(SIZE_T commit_req, SIZE_T reserve_req, ULONG
         }
         if (hold_for_sd) {
             extern void tt_dr_ran(tt_thread *t);
-            tt::ScopedLock lk(suspend_lock);
+            tt::SysvScopedLock lk(suspend_lock);
             if (t->suspended && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
                 tt_suspended_peb_restore();
                 t->suspended = 0;

@@ -36,6 +36,7 @@
 #include "util/builtin_api.h"
 #include "util/unwind_undo.h"
 #include "util/com_cold.h"
+#include "util/sysv_lock.h"
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
@@ -822,7 +823,7 @@ static WINAPI HRESULT tt_VarTokenizeFormatString(WCHAR *pstrFormat, BYTE *rgbTok
     return S_OK;
 }
 
-static WINAPI HRESULT var_format_num_common(VARIANT *pvarIn, int iNumDig, int iIncLead, int iUseParens,
+[[gnu::noinline]] static WINAPI HRESULT var_format_num_common(VARIANT *pvarIn, int iNumDig, int iIncLead, int iUseParens,
                                      int iGroup, ULONG dwFlags, bool as_pct, bool as_cur, BSTR *pbstrOut)
 {
     (void)dwFlags;
@@ -1503,7 +1504,7 @@ static void hfont_free_locked(HfontItem **pp)
 /* an internal reference to the HFONT for lf, created when no equal one is cached */
 static HANDLE hfont_acquire(const LOGFONTW_ &lf)
 {
-    tt::ScopedLock l(g_hfont_lock);
+    tt::SysvScopedLock l(g_hfont_lock);
     for (HfontItem *it = g_hfonts; it; it = it->next)
         if (!memcmp(&it->lf, &lf, sizeof(lf))) { it->int_refs++; it->total_refs++; return it->h; }
     auto cfi = (HANDLE (WINAPI *)(const LOGFONTW_ *))EXT_API("gdi32", "CreateFontIndirectW");
@@ -1520,7 +1521,7 @@ static HANDLE hfont_acquire(const LOGFONTW_ &lf)
 }
 static void hfont_release_int(HANDLE h)
 {
-    tt::ScopedLock l(g_hfont_lock);
+    tt::SysvScopedLock l(g_hfont_lock);
     HfontItem **pp = hfont_find_locked(h);
     if (!*pp) return;
     (*pp)->int_refs--; (*pp)->total_refs--;
@@ -1538,11 +1539,11 @@ static HRESULT hfont_ext_ref(HANDLE h, LONG delta)
 }
 static void hfont_pin(HANDLE h)
 {
-    tt::ScopedLock l(g_hfont_lock);
+    tt::SysvScopedLock l(g_hfont_lock);
     HfontItem *it = *hfont_find_locked(h);
     if (it) { it->int_refs++; it->total_refs++; }
 }
-static void hfont_font_created() { tt::ScopedLock l(g_hfont_lock); g_font_objects++; }
+static void hfont_font_created() { tt::SysvScopedLock l(g_hfont_lock); g_font_objects++; }
 /* a font object is gone: drops its HFONT, or the whole cache with the last font */
 static void hfont_font_destroyed(HANDLE h)
 {
@@ -1643,7 +1644,7 @@ struct OleFontImpl final : IFont_ {
         if (!pname) return E_POINTER;
         std::basic_string<WCHAR> nm;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             nm = name;
         }
         return oa_poke_bstr(pname, tt_alloc_bstr(nm.data(), nm.size()), E_POINTER);
@@ -1653,7 +1654,7 @@ struct OleFontImpl final : IFont_ {
         if (!nm) return (HRESULT)0x800A017C;   /* CTL_E_INVALIDPROPERTYVALUE */
         std::basic_string<WCHAR> s(nm, tt_SysStringLen(nm));
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             name = std::move(s);
             if (wci_eq(name.c_str(), "Marlett") || wci_eq(name.c_str(), "Symbol") ||
                 wci_eq(name.c_str(), "Wingdings") || wci_eq(name.c_str(), "Webdings"))
@@ -1682,7 +1683,7 @@ struct OleFontImpl final : IFont_ {
         if (!phfont) return E_POINTER;
         HANDLE hf = nullptr;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             hf = ensure_hfont_locked();
         }
         if (!tt_poke_copy(phfont, &hf, sizeof hf)) return E_POINTER;
@@ -1695,7 +1696,7 @@ struct OleFontImpl final : IFont_ {
         OleFontImpl *c = new (std::nothrow) OleFontImpl();
         if (!c) return E_OUTOFMEMORY;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             c->name = name; c->size = size; c->weight = weight; c->charset = charset;
             c->italic = italic; c->underline = underline; c->strikethrough = strikethrough;
             c->cy_logical = cy_logical; c->cy_himetric = cy_himetric;
@@ -1730,7 +1731,7 @@ struct OleFontImpl final : IFont_ {
                 return S_FALSE;
             }
         }
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         bool eq = (osz.int64 == size.int64 && ow == weight && oc == charset &&
                    (!!oi) == (!!italic) && (!!ou) == (!!underline) && (!!os) == (!!strikethrough) &&
                    oname_u16.size() == name.size() &&
@@ -1751,7 +1752,7 @@ struct OleFontImpl final : IFont_ {
         if (!pTM) return E_POINTER;
         HANDLE hf = nullptr;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             hf = ensure_hfont_locked();
             if (!hf) return E_FAIL;
             hfont_pin(hf);   /* keeps the HFONT while it is used outside the lock (H10) */
@@ -1809,7 +1810,7 @@ void FontPoint::snapshot(std::vector<tt::IUnknown *> &out)
     if (!boxes.v) return;
     tt::UnwindUndo boxes_drain(boxes.v, font_drain_sink_boxes);
     {
-        tt::ScopedLock l(o->lock);
+        tt::SysvScopedLock l(o->lock);
         if (!tt::try_vec_grow(*boxes.v, sinks.size())) return;
         for (const auto &s : sinks) {
             SinkBox *b = s.second.node();
@@ -1867,7 +1868,7 @@ HRESULT WINAPI FontPoint::Advise(tt::IUnknown *sink, DWORD *cookie)
     if (!box) return E_OUTOFMEMORY;
     DWORD ck = 0;
     {
-        tt::ScopedLock l(o->lock);
+        tt::SysvScopedLock l(o->lock);
         DWORD cand = next + 1;
         if (sinks.find(cand) == sinks.end() &&
             !tt::try_alloc_probe(sizeof(std::pair<const DWORD, SinkRef>) + 64u)) {
@@ -1881,7 +1882,7 @@ HRESULT WINAPI FontPoint::Advise(tt::IUnknown *sink, DWORD *cookie)
     if (!tt_poke(cookie, ck)) {
         SinkRef drop;
         {
-            tt::ScopedLock l(o->lock);
+            tt::SysvScopedLock l(o->lock);
             auto it = sinks.find(ck);
             if (it != sinks.end()) { drop = std::move(it->second); sinks.erase(it); }
         }
@@ -1894,7 +1895,7 @@ HRESULT WINAPI FontPoint::Unadvise(DWORD cookie)
 {
     SinkRef drop;
     {
-        tt::ScopedLock l(o->lock);
+        tt::SysvScopedLock l(o->lock);
         auto it = sinks.find(cookie);
         if (it == sinks.end()) return (HRESULT)0x80040200;   /* CONNECT_E_NOCONNECTION */
         drop = std::move(it->second);
@@ -1996,7 +1997,7 @@ HRESULT WINAPI FontPoint::EnumConnections(tt::IUnknown **out)
     if (!en) return E_OUTOFMEMORY;
     bool oom = false;
     {
-        tt::ScopedLock l(o->lock);
+        tt::SysvScopedLock l(o->lock);
         if (!tt::try_vec_grow(en->items, sinks.size())) {
             oom = true;
         } else {
@@ -2660,7 +2661,7 @@ struct OlePictureImpl final : IPicture_ {
         size_t buf_sz = 0;
         HANDLE emf = nullptr;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (desc.picType == PICTYPE_ENHMETAFILE) emf = desc.emf.hemf;
             if (!raw_data.empty() && (fSaveMemCopy || keep_orig)) {
                 buf_sz = raw_data.size();
@@ -2872,7 +2873,7 @@ static HRESULT stream_write_exact(IStream_ *stm, const void *src, ULONG len)
  * name's length (1) and the name in the ANSI code page */
 std::string OleFontPersistTearOff::bytes()
 {
-    tt::ScopedLock l(o->lock);
+    tt::SysvScopedLock l(o->lock);
     std::string name;
     tt_u16_to_acp((const char16_t *)o->name.data(), o->name.size(), name);
     if (name.size() > 255) name.resize(255);
@@ -2909,7 +2910,7 @@ HRESULT WINAPI OleFontPersistTearOff::Load(IStream_ *pStm)
     wname.assign((const WCHAR *)w.data(), w.size());
     uint32_t size;
     memcpy(&size, h + 6, 4);
-    tt::ScopedLock l(o->lock);
+    tt::SysvScopedLock l(o->lock);
     memcpy(&o->charset, h + 1, 2);
     o->italic = !!(h[3] & 2); o->underline = !!(h[3] & 4); o->strikethrough = !!(h[3] & 8);
     memcpy(&o->weight, h + 4, 2);
@@ -3001,7 +3002,7 @@ HRESULT WINAPI OleFontPropBagTearOff::Save(tt::IUnknown *pPropBag, BOOL, BOOL)
     for (int i = 0; i < 7; i++) { tt_VariantInit(&v[i]); v[i].vt = font_props[i].vt; }
     HRESULT hr = S_OK;
     {
-        tt::ScopedLock l(o->lock);
+        tt::SysvScopedLock l(o->lock);
         v[0].bstrVal = tt_alloc_bstr(o->name.data(), o->name.size());
         if (!v[0].bstrVal) hr = E_OUTOFMEMORY;
         v[1].cyVal = o->size;
@@ -3077,7 +3078,7 @@ HRESULT WINAPI OlePicPersistTearOff::Load(IStream_ *pStm)
     size_t total;
     HRESULT hr = read_picture_stream(pStm, 0, &buf, &total);
     if (hr < 0) return hr;
-    tt::ScopedLock l(o->lock);
+    tt::SysvScopedLock l(o->lock);
     if (buf) {
         hr = o->load_bytes_locked(buf, total);
         free(buf);
@@ -3127,7 +3128,7 @@ HRESULT WINAPI OlePicPersistTearOff::GetSizeMax(uint64_t *pcbSize)
     if (!pcbSize) return E_INVALIDARG;
     size_t raw_sz = 0;
     {
-        tt::ScopedLock l(o->lock);
+        tt::SysvScopedLock l(o->lock);
         raw_sz = o->raw_data.size();
     }
     if (raw_sz) { *pcbSize = 8 + raw_sz; return S_OK; }
@@ -4770,7 +4771,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     {
         bool del = false;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             state &= ~TI_OWNED_BIT;
             del = (state == 0u);
         }
@@ -4805,7 +4806,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     {
         std::basic_string<WCHAR> v;
         if (!ctl_read_wstr(s, v, true)) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         doc = std::move(v);
         return S_OK;
     }
@@ -4829,7 +4830,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
             return (HRESULT)0x80029C83; /* TYPE_E_INCONSISTENTPROPFUNCS */
         int fk = flocal.funckind;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             bool kind_ok = false;
             if (tkind == 2 /* TKIND_MODULE */) kind_ok = (fk == 3 /* FUNC_STATIC */);
             else if (tkind == 3 /* TKIND_INTERFACE */) kind_ok = (fk == 0 || fk == 1);
@@ -4904,7 +4905,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         }
         HRESULT res = S_OK;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (index > funcs.size()) res = (HRESULT)0x8002802B; /* TYPE_E_ELEMENTNOTFOUND */
             else if (funcs.size() >= 0xFFFFu || !tt::try_vec_grow(funcs, funcs.size() + 1)) res = E_OUTOFMEMORY;
             else {
@@ -4924,7 +4925,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         bool mark_disp = false;
         int my_kind = 0;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             my_kind = tkind;
         }
         if (my_kind != 3 /* TKIND_INTERFACE */ && my_kind != 4 /* TKIND_DISPATCH */ && my_kind != 5 /* TKIND_COCLASS */)
@@ -4965,7 +4966,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
                 tt::com_release_safe(base_ti);
             }
         }
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (index != impls.size()) return (HRESULT)0x8002802B;
         if (impls.size() >= 0xFFFFu ||
             !tt::try_vec_grow(impls, impls.size() + 1) ||
@@ -4997,7 +4998,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         if (vlocal.varkind < 0 || vlocal.varkind > 3) return E_INVALIDARG;
         int vk = vlocal.varkind;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             bool ok = false;
             if (tkind == 0 /* TKIND_ENUM */) ok = (vk == 2 /* VAR_CONST */);
             else if (tkind == 1 /* TKIND_RECORD */ || tkind == 7 /* TKIND_UNION */) ok = (vk == 0 /* VAR_PERINSTANCE */);
@@ -5031,7 +5032,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
             v.oInst = vlocal.oInst;
         }
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (vars.size() >= 0xFFFFu || !tt::try_vec_grow(vars, vars.size() + 1)) return E_OUTOFMEMORY;
             if (v.memid == -1) v.memid = 0x40000000 + next_auto_var_memid++;
             if (index >= vars.size()) vars.push_back(std::move(v));
@@ -5046,7 +5047,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         if (!rgszNames) return E_INVALIDARG;
         if (!cNames) return (HRESULT)0x8002802B;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (index >= funcs.size()) return (HRESULT)0x8002802B;
             size_t max_names = 1 + funcs[index].params.size();
             if ((funcs[index].invkind == 4 || funcs[index].invkind == 8) && max_names > 1) max_names--;
@@ -5066,7 +5067,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
                 names_in.push_back({ false, {} });
             }
         }
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (index >= funcs.size()) return (HRESULT)0x8002802B;
         size_t max_names = 1 + funcs[index].params.size();
         if ((funcs[index].invkind == 4 || funcs[index].invkind == 8) && max_names > 1) max_names--;
@@ -5091,7 +5092,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     {
         std::basic_string<WCHAR> nm;
         if (!ctl_read_wstr(szName, nm)) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (index >= vars.size()) return (HRESULT)0x8002802B; /* TYPE_E_ELEMENTNOTFOUND */
         vars[index].name = std::move(nm);
         return S_OK;
@@ -5101,7 +5102,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         if (!p) return E_INVALIDARG;
         CtlTypeDesc td;
         if (!CtlTypeDesc::from_td(p, td)) return E_POINTER;
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (tkind != 6 /* TKIND_ALIAS */) return (HRESULT)0x800288BD; /* TYPE_E_BADMODULEKIND */
         alias_td = std::move(td);
         return S_OK;
@@ -5110,7 +5111,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     {
         std::basic_string<WCHAR> pval;
         if (proc && !ctl_read_wstr(proc, pval)) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (index >= funcs.size()) return (HRESULT)0x8002802B;
         if (proc) funcs[index].dll_entry = std::move(pval);
         return S_OK;
@@ -5119,7 +5120,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     {
         std::basic_string<WCHAR> v;
         if (!ctl_read_wstr(s, v)) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (index >= funcs.size()) return (HRESULT)0x8002802B;
         funcs[index].doc = std::move(v);
         return S_OK;
@@ -5128,7 +5129,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     {
         std::basic_string<WCHAR> v;
         if (!ctl_read_wstr(s, v)) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (index >= vars.size()) return (HRESULT)0x8002802B;
         vars[index].doc = std::move(v);
         return S_OK;
@@ -5160,7 +5161,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
                 memcpy(&val[0], tmp.data(), tmp.size() * sizeof(WCHAR));
             }
         }
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (index >= funcs.size()) return (HRESULT)0x8002802B;
         if (!val.empty()) {
             auto it = mops.find(funcs[index].memid);
@@ -5187,7 +5188,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     {
         CtlFunc dead;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (index >= funcs.size()) return (HRESULT)0x8002802B;
             dead = std::move(funcs[index]);
             funcs.erase(funcs.begin() + index);
@@ -5199,7 +5200,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         CtlFunc dead;
         bool found = false;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             for (auto it = funcs.begin(); it != funcs.end(); ++it) {
                 if (it->memid == memid && it->invkind == invKind) {
                     dead = std::move(*it);
@@ -5215,7 +5216,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     {
         CtlVar dead;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (index >= vars.size()) return (HRESULT)0x8002802B;
             dead = std::move(vars[index]);
             vars.erase(vars.begin() + index);
@@ -5229,7 +5230,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         CtlVar dead;
         bool found = false;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             for (auto it = vars.begin(); it != vars.end(); ++it) {
                 if (it->memid == memid) {
                     dead = std::move(*it);
@@ -5247,7 +5248,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     {
         CtlCustVec dead_cust;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (index >= impls.size()) return (HRESULT)0x8002802B;
             impls.erase(impls.begin() + index);
             if (index < impl_custdata.size()) {
@@ -5264,7 +5265,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         HRESULT hr = ctl_stage_cust(g, v, key, entry);
         if (hr < 0) return hr;
         bool ok = false;
-        { tt::ScopedLock l(lock); ok = ctl_put_cust_locked(custdata, key, std::move(entry), old); }
+        { tt::SysvScopedLock l(lock); ok = ctl_put_cust_locked(custdata, key, std::move(entry), old); }
         return ok ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI SetFuncCustData(UINT index, const GUID &g, VARIANT *v) override
@@ -5275,7 +5276,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         if (hr < 0) return hr;
         HRESULT res = S_OK;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (index >= funcs.size()) res = (HRESULT)0x8002802B;
             else if (!ctl_put_cust_locked(funcs[index].custdata, key, std::move(entry), old)) res = E_OUTOFMEMORY;
         }
@@ -5289,7 +5290,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         if (hr < 0) return hr;
         HRESULT res = S_OK;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (indexFunc >= funcs.size() || indexParam >= funcs[indexFunc].params.size()) res = (HRESULT)0x8002802B;
             else if (!ctl_put_cust_locked(funcs[indexFunc].params[indexParam].custdata, key, std::move(entry), old)) res = E_OUTOFMEMORY;
         }
@@ -5303,7 +5304,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         if (hr < 0) return hr;
         HRESULT res = S_OK;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (index >= vars.size()) res = (HRESULT)0x8002802B;
             else if (!ctl_put_cust_locked(vars[index].custdata, key, std::move(entry), old)) res = E_OUTOFMEMORY;
         }
@@ -5317,7 +5318,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         if (hr < 0) return hr;
         HRESULT res = S_OK;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (index >= impls.size()) res = (HRESULT)0x8002802B;
             else if (impl_custdata.size() < impls.size() && !tt::try_vec_grow(impl_custdata, impls.size())) res = E_OUTOFMEMORY;
             else {
@@ -5347,7 +5348,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     {
         std::basic_string<WCHAR> nm;
         if (!ctl_read_wstr(szName, nm)) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         name = std::move(nm);
         return S_OK;
     }
@@ -5459,7 +5460,7 @@ HRESULT WINAPI CreateTypeInfoView::GetTypeAttr(TYPEATTR **out)
     int tkind = 0;
     uint32_t bslots = 0;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         ta->guid = parent->guid;
         tkind = parent->tkind;
         ta->typekind = disp_view ? 4 /* TKIND_DISPATCH */ : tkind;
@@ -5484,7 +5485,7 @@ HRESULT WINAPI CreateTypeInfoView::GetTypeAttr(TYPEATTR **out)
         if (!var_tds_b.v) { ta_undo.end(); tt_heap_free(ta); return E_OUTOFMEMORY; }
         bool oom = false;
         {
-            tt::ScopedLock l(parent->lock);
+            tt::SysvScopedLock l(parent->lock);
             if (!tt::try_vec_grow(*var_tds_b.v, parent->vars.size())) {
                 oom = true;
             } else {
@@ -5519,7 +5520,7 @@ HRESULT WINAPI CreateTypeInfoView::GetTypeAttr(TYPEATTR **out)
     ta_undo.end();
     bool tracked = false;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         tracked = ctl_try_set_insert(parent->live_typeattrs, ta);
     }
     if (!tracked) { ctl_free_td(&ta->tdescAlias); tt_heap_free(ta); return E_OUTOFMEMORY; }
@@ -5530,7 +5531,7 @@ void WINAPI CreateTypeInfoView::ReleaseTypeAttr(TYPEATTR *p)
 {
     if (!p) return;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         if (!parent->live_typeattrs.erase(p)) return;
     }
     ctl_free_td(&p->tdescAlias);
@@ -5568,7 +5569,7 @@ HRESULT WINAPI CreateTypeInfoView::GetFuncDesc(UINT index, FUNCDESC **out)
     WORD flags = 0;
     bool oom = false;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         if (index >= parent->funcs.size()) return (HRESULT)0x8002802B;
         const CtlFunc &f = parent->funcs[index];
         memid = f.memid;
@@ -5623,7 +5624,7 @@ HRESULT WINAPI CreateTypeInfoView::GetFuncDesc(UINT index, FUNCDESC **out)
     fd_undo.end();
     bool tracked = false;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         tracked = ctl_try_set_insert(parent->live_funcdescs, fd);
     }
     if (!tracked) { ctl_free_funcdesc(fd); return E_OUTOFMEMORY; }
@@ -5634,7 +5635,7 @@ void WINAPI CreateTypeInfoView::ReleaseFuncDesc(FUNCDESC *p)
 {
     if (!p) return;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         if (!parent->live_funcdescs.erase(p)) return;
     }
     ctl_free_funcdesc(p);
@@ -5688,7 +5689,7 @@ HRESULT WINAPI CreateTypeInfoView::GetVarDesc(UINT index, VARDESC **out)
     WORD flags = 0;
     ULONG oInst = 0;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         if (index >= parent->vars.size()) return (HRESULT)0x8002802B;
         const CtlVar &v = parent->vars[index];
         memid = v.memid;
@@ -5720,7 +5721,7 @@ HRESULT WINAPI CreateTypeInfoView::GetVarDesc(UINT index, VARDESC **out)
     vd_undo.end();
     bool tracked = false;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         tracked = ctl_try_set_insert(parent->live_vardescs, vd);
     }
     if (!tracked) { ctl_free_vardesc(vd); return E_OUTOFMEMORY; }
@@ -5731,7 +5732,7 @@ void WINAPI CreateTypeInfoView::ReleaseVarDesc(VARDESC *p)
 {
     if (!p) return;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         if (!parent->live_vardescs.erase(p)) return;
     }
     ctl_free_vardesc(p);
@@ -5787,7 +5788,7 @@ HRESULT WINAPI CreateTypeInfoView::GetIDsOfNames(WCHAR **rgszNames, UINT cNames,
     const WCHAR *n0 = name_at(0);
     HRESULT hr = DISP_E_UNKNOWNNAME;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         for (const auto &f : parent->funcs) {
             if (!f.name.empty() && ctl_ieq_wstr(f.name, n0)) {
                 ids.get()[0] = f.memid;
@@ -5863,7 +5864,7 @@ HRESULT WINAPI CreateTypeInfoView::GetCustData(const GUID &g, VARIANT *v)
     HRESULT bhr = ctl_begin_cust_get(g, v, &key);
     if (bhr < 0) return bhr;
     std::shared_ptr<CtlCustVar> snap;
-    { tt::ScopedLock l(parent->lock); snap = ctl_find_cust_locked(parent->custdata, key); }
+    { tt::SysvScopedLock l(parent->lock); snap = ctl_find_cust_locked(parent->custdata, key); }
     return ctl_deliver_cust(std::move(snap), v);
 }
 HRESULT WINAPI CreateTypeInfoView::GetFuncCustData(UINT index, const GUID &g, VARIANT *v)
@@ -5873,7 +5874,7 @@ HRESULT WINAPI CreateTypeInfoView::GetFuncCustData(UINT index, const GUID &g, VA
     if (bhr < 0) return bhr;
     std::shared_ptr<CtlCustVar> snap;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         if (index >= parent->funcs.size()) return (HRESULT)0x8002802B;
         snap = ctl_find_cust_locked(parent->funcs[index].custdata, key);
     }
@@ -5886,7 +5887,7 @@ HRESULT WINAPI CreateTypeInfoView::GetParamCustData(UINT indexFunc, UINT indexPa
     if (bhr < 0) return bhr;
     std::shared_ptr<CtlCustVar> snap;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         if (indexFunc >= parent->funcs.size() || indexParam >= parent->funcs[indexFunc].params.size())
             return (HRESULT)0x8002802B;
         snap = ctl_find_cust_locked(parent->funcs[indexFunc].params[indexParam].custdata, key);
@@ -5900,7 +5901,7 @@ HRESULT WINAPI CreateTypeInfoView::GetVarCustData(UINT index, const GUID &g, VAR
     if (bhr < 0) return bhr;
     std::shared_ptr<CtlCustVar> snap;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         if (index >= parent->vars.size()) return (HRESULT)0x8002802B;
         snap = ctl_find_cust_locked(parent->vars[index].custdata, key);
     }
@@ -5913,7 +5914,7 @@ HRESULT WINAPI CreateTypeInfoView::GetImplTypeCustData(UINT index, const GUID &g
     if (bhr < 0) return bhr;
     std::shared_ptr<CtlCustVar> snap;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         if (index >= parent->impls.size()) return (HRESULT)0x8002802B;
         if (index < parent->impl_custdata.size()) snap = ctl_find_cust_locked(parent->impl_custdata[index], key);
     }
@@ -5926,7 +5927,7 @@ HRESULT WINAPI CreateTypeInfoView::GetAllCustData(CUSTDATA *p)
     CustSnapGuard snap;
     if (!snap.v) return E_OUTOFMEMORY;
     bool ok = false;
-    { tt::ScopedLock l(parent->lock); ok = ctl_copy_cust_locked(*snap.v, parent->custdata); }
+    { tt::SysvScopedLock l(parent->lock); ok = ctl_copy_cust_locked(*snap.v, parent->custdata); }
     if (!ok) return E_OUTOFMEMORY;
     return ctl_deliver_all_cust(*snap.v, p);
 }
@@ -5938,7 +5939,7 @@ HRESULT WINAPI CreateTypeInfoView::GetAllFuncCustData(UINT index, CUSTDATA *p)
     if (!snap.v) return E_OUTOFMEMORY;
     HRESULT err = S_OK;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         if (index >= parent->funcs.size()) err = (HRESULT)0x8002802B;
         else if (!ctl_copy_cust_locked(*snap.v, parent->funcs[index].custdata)) err = E_OUTOFMEMORY;
     }
@@ -5953,7 +5954,7 @@ HRESULT WINAPI CreateTypeInfoView::GetAllParamCustData(UINT indexFunc, UINT inde
     if (!snap.v) return E_OUTOFMEMORY;
     HRESULT err = S_OK;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         if (indexFunc >= parent->funcs.size() || indexParam >= parent->funcs[indexFunc].params.size())
             err = (HRESULT)0x8002802B;
         else if (!ctl_copy_cust_locked(*snap.v, parent->funcs[indexFunc].params[indexParam].custdata))
@@ -5970,7 +5971,7 @@ HRESULT WINAPI CreateTypeInfoView::GetAllVarCustData(UINT index, CUSTDATA *p)
     if (!snap.v) return E_OUTOFMEMORY;
     HRESULT err = S_OK;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         if (index >= parent->vars.size()) err = (HRESULT)0x8002802B;
         else if (!ctl_copy_cust_locked(*snap.v, parent->vars[index].custdata)) err = E_OUTOFMEMORY;
     }
@@ -5985,7 +5986,7 @@ HRESULT WINAPI CreateTypeInfoView::GetAllImplTypeCustData(UINT index, CUSTDATA *
     if (!snap.v) return E_OUTOFMEMORY;
     HRESULT err = S_OK;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         if (index >= parent->impls.size()) err = (HRESULT)0x8002802B;
         else if (index < parent->impl_custdata.size() && !ctl_copy_cust_locked(*snap.v, parent->impl_custdata[index]))
             err = E_OUTOFMEMORY;
@@ -6005,7 +6006,7 @@ HRESULT WINAPI CreateTypeInfoView::GetNames(MEMBERID memid, BSTR *rgBstrNames, U
     bool found = false;
     bool oom = false;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         auto push_name = [&](const std::basic_string<WCHAR> &s) -> bool {
             std::basic_string<WCHAR> cp;
             if (!tt::try_str_reserve(cp, s.size()) || !tt::try_vec_grow(names, names.size() + 1u)) {
@@ -6072,7 +6073,7 @@ HRESULT WINAPI CreateTypeInfoView::GetFuncIndexOfMemId(MEMBERID memid, int invKi
     UINT idx = 0;
     bool found = false;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         for (size_t i = 0; i < parent->funcs.size(); i++) {
             if (parent->funcs[i].memid == memid && (invKind == 0 || parent->funcs[i].invkind == invKind)) {
                 idx = (UINT)i;
@@ -6170,7 +6171,7 @@ HRESULT WINAPI CreateTypeInfoView::Invoke(void *pvInstance, MEMBERID memid, WORD
         bool found = false, oom = false;
         int fn_funckind = 0;
         {
-            tt::ScopedLock l(parent->lock);
+            tt::SysvScopedLock l(parent->lock);
             for (const auto &f : parent->funcs) {
                 if (f.memid == memid && (f.invkind & wFlags)) {
                     found = true;
@@ -6318,7 +6319,7 @@ HRESULT WINAPI CreateTypeInfoView::GetMops(MEMBERID memid, BSTR *out)
     std::basic_string<WCHAR> s;
     bool oom = false;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         auto it = parent->mops.find(memid);
         if (it != parent->mops.end() && !ctl_copy_wstr(s, it->second)) oom = true;
     }
@@ -6371,7 +6372,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
             auto *t = self->types.back();
             self->types.pop_back();
             {
-                tt::ScopedLock tl(t->lock);
+                tt::SysvScopedLock tl(t->lock);
                 t->owner = nullptr;
                 t->holds_owner = false;
             }
@@ -6440,9 +6441,9 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
         ti->name = std::move(nm);
         bool full = false, dup = false;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             for (auto *et : types) {
-                tt::ScopedLock tl(et->lock);
+                tt::SysvScopedLock tl(et->lock);
                 if (wci_eq_w(et->name.c_str(), ti->name.c_str())) { dup = true; break; }
             }
             if (!dup) {
@@ -6464,7 +6465,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
         if (!tt_probe_poke_copy(ppCTInfo, &out_ti, sizeof(out_ti))) {
             bool removed = false;
             {
-                tt::ScopedLock l(lock);
+                tt::SysvScopedLock l(lock);
                 for (auto it = types.begin(); it != types.end(); ++it) {
                     if (*it == ti) {
                         types.erase(it);
@@ -6475,7 +6476,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
             }
             if (removed) {
                 {
-                    tt::ScopedLock tl(ti->lock);
+                    tt::SysvScopedLock tl(ti->lock);
                     ti->owner = nullptr;
                     ti->holds_owner = false;
                 }
@@ -6491,7 +6492,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
     {
         std::basic_string<WCHAR> v;
         if (!ctl_read_wstr(s, v)) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         name = std::move(v);
         return S_OK;
     }
@@ -6514,7 +6515,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
     {
         std::basic_string<WCHAR> v;
         if (!ctl_read_wstr(s, v, true)) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         doc = std::move(v);
         return S_OK;
     }
@@ -6522,7 +6523,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
     {
         std::basic_string<WCHAR> v;
         if (!ctl_read_wstr(s, v, true)) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         helpfile = std::move(v);
         return S_OK;
     }
@@ -6536,11 +6537,11 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
         CreateTypeInfo2Impl *victim = nullptr;
         bool had_owner_ref = false;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             for (auto it = types.begin(); it != types.end(); ++it) {
                 bool match = false;
                 {
-                    tt::ScopedLock tl((*it)->lock);
+                    tt::SysvScopedLock tl((*it)->lock);
                     match = wci_eq_w((*it)->name.c_str(), target.c_str());
                     if (match) {
                         (*it)->owner = nullptr;
@@ -6567,7 +6568,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
         HRESULT hr = ctl_stage_cust(g, v, key, entry);
         if (hr < 0) return hr;
         bool ok = false;
-        { tt::ScopedLock l(lock); ok = ctl_put_cust_locked(custdata, key, std::move(entry), old); }
+        { tt::SysvScopedLock l(lock); ok = ctl_put_cust_locked(custdata, key, std::move(entry), old); }
         return ok ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI SetHelpStringContext(ULONG h) override { tt::ScopedLock l(lock); helpstrctx = h; return S_OK; }
@@ -6575,7 +6576,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
     {
         std::basic_string<WCHAR> v;
         if (!ctl_read_wstr(s, v, true)) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         helpdll = std::move(v);
         return S_OK;
     }
@@ -6586,7 +6587,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
         std::vector<CreateTypeInfo2Impl *> snap;
         tt::CallRefs snap_refs;
         {
-            tt::ScopedLock lib_lk(lock);
+            tt::SysvScopedLock lib_lk(lock);
             snap = types;
             for (auto *t : snap) t->pin_ref();
         }
@@ -6605,7 +6606,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
         std::vector<uint8_t> out;
         bool oom = false;
         {
-        tt::ScopedLock lib_lk(lock);
+        tt::SysvScopedLock lib_lk(lock);
         if (file_path.empty()) return E_INVALIDARG;
         if (!tt::try_str_reserve(path_copy, file_path.size())) return E_OUTOFMEMORY;
         path_copy.assign(file_path);
@@ -6766,7 +6767,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
         if (!tt::try_vec_grow(type_meta, types.size())) return E_OUTOFMEMORY;
         type_meta.resize(types.size());
         for (size_t i = 0; i < types.size(); i++) {
-            tt::ScopedLock tl(types[i]->lock);
+            tt::SysvScopedLock tl(types[i]->lock);
             type_meta[i] = { types[i]->tkind, types[i]->align };
         }
 
@@ -6780,7 +6781,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
         member_blobs.resize(types.size());
         for (size_t i = 0; i < types.size() && !oom; i++) {
             CreateTypeInfo2Impl *t = types[i];
-            tt::ScopedLock tl(t->lock);
+            tt::SysvScopedLock tl(t->lock);
             int32_t tg = add_guid(t->guid);
             int32_t tn = t->name.empty() ? add_name_raw(kDefaultTypeName, 1u) : add_name(t->name);
             int32_t td_doc = add_str(t->doc);
@@ -7102,7 +7103,7 @@ ULONG WINAPI CreateTypeInfo2Impl::Release()
     uint64_t snap_gen = 0;
     WORD ti_align = 4;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (!layout_dirty) return;
         snap_gen = layout_gen;
         my_kind = tkind;
@@ -7140,13 +7141,13 @@ ULONG WINAPI CreateTypeInfo2Impl::Release()
                     CreateTypeInfo2Impl *bimpl = nullptr;
                     CreateTypeLib2Impl *lib = nullptr;
                     {
-                        tt::ScopedLock l(lock);
+                        tt::SysvScopedLock l(lock);
                         lib = owner;
                         if (lib && !lib->try_addref()) lib = nullptr;
                     }
                     if (lib) {
                         {
-                            tt::ScopedLock ll(lib->lock);
+                            tt::SysvScopedLock ll(lib->lock);
                             for (auto *x : lib->types) {
                                 if (static_cast<ICreateTypeInfo_ *>(x) == base_cti) {
                                     local = true;
@@ -7167,7 +7168,7 @@ ULONG WINAPI CreateTypeInfo2Impl::Release()
                         tt::UnwindUndo bimpl_undo(static_cast<void *>(bimpl), [](void *p) { static_cast<CreateTypeInfo2Impl *>(p)->Release(); });
                         bimpl->ensure_layout(rec_depth + 1);
                         {
-                            tt::ScopedLock bl(bimpl->lock);
+                            tt::SysvScopedLock bl(bimpl->lock);
                             depth = bimpl->inherit_depth + 1;
                             b_vft = bimpl->cb_size_vft;
                             b_slots = bimpl->base_vft_slots + (uint32_t)bimpl->funcs.size();
@@ -7217,7 +7218,7 @@ ULONG WINAPI CreateTypeInfo2Impl::Release()
         }
         laid_out_vars = true;
     }
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     if (layout_gen != snap_gen) return; /* concurrent/re-entrant mutation: stay dirty */
     inherit_depth = depth;
     base_vft_slots = b_slots;
@@ -7258,13 +7259,13 @@ static int ctl_lib_syskind(CreateTypeInfo2Impl *ti)
 {
     CreateTypeLib2Impl *lib = nullptr;
     {
-        tt::ScopedLock l(ti->lock);
+        tt::SysvScopedLock l(ti->lock);
         lib = ti->owner;
         if (lib && !lib->try_addref()) lib = nullptr;
     }
     if (!lib) return 1 /* SYS_WIN32 */;
     int sk = 1;
-    { tt::ScopedLock ll(lib->lock); sk = lib->syskind; }
+    { tt::SysvScopedLock ll(lib->lock); sk = lib->syskind; }
     lib->Release();
     return sk;
 }
@@ -7333,7 +7334,7 @@ HRESULT WINAPI CreateTypeInfoView::GetDocumentation(MEMBERID memid, BSTR *pName,
     DWORD hc = 0;
     bool found = false, oom = false;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         lib = parent->owner;
         if (lib && !lib->try_addref()) lib = nullptr;
         if (memid == -1) {
@@ -7366,7 +7367,7 @@ HRESULT WINAPI CreateTypeInfoView::GetDocumentation(MEMBERID memid, BSTR *pName,
     }
     if (lib) {
         if (found && !oom && pHelpFile) {
-            tt::ScopedLock ll(lib->lock);
+            tt::SysvScopedLock ll(lib->lock);
             if (!ctl_copy_wstr(hf, lib->helpfile)) oom = true;
         }
         lib->Release();
@@ -7486,7 +7487,7 @@ HRESULT WINAPI CreateTypeInfoView::GetRefTypeInfo(HREFTYPE href, ITypeInfo **out
     CreateTypeLib2Impl *lib = nullptr;
     WORD flags = 0;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         lib = parent->owner;
         if (lib && !lib->try_addref()) lib = nullptr;
         flags = parent->flags;
@@ -7504,7 +7505,7 @@ HRESULT WINAPI CreateTypeInfoView::GetRefTypeInfo(HREFTYPE href, ITypeInfo **out
         HREFTYPE o = href & ~3u;
         CreateTypeInfo2Impl *target = nullptr;
         {
-            tt::ScopedLock ll(lib->lock);
+            tt::SysvScopedLock ll(lib->lock);
             if ((o % 0x64u) == 0 && (o / 0x64u) < lib->types.size()) {
                 target = lib->types[o / 0x64u];
                 target->pin_ref();
@@ -7519,7 +7520,7 @@ HRESULT WINAPI CreateTypeInfoView::GetRefTypeInfo(HREFTYPE href, ITypeInfo **out
         ITypeInfo *ext = nullptr;
         int target_sk = 0;
         {
-            tt::ScopedLock ll(lib->lock);
+            tt::SysvScopedLock ll(lib->lock);
             target_sk = lib->syskind;
             if ((o % 12u) == 0 && (o / 12u) < lib->imp_entries.size()) ext = lib->imp_entries[o / 12u].ti;
         }
@@ -7641,7 +7642,7 @@ HRESULT WINAPI CreateTypeLibView::GetLibAttr(TLIBATTR **out)
     TLIBATTR *la = (TLIBATTR *)tt_heap_alloc(sizeof(TLIBATTR), true);
     if (!la) return E_OUTOFMEMORY;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         la->guid = parent->guid;
         la->lcid = parent->lcid;
         la->syskind = parent->syskind;
@@ -7663,7 +7664,7 @@ HRESULT WINAPI CreateTypeLibView::GetDocumentation(INT index, BSTR *pName, BSTR 
     DWORD hc = 0;
     bool oom = false;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         if (pHelpFile && !ctl_copy_wstr(hf, parent->helpfile)) {
             oom = true;
         } else if (index == -1) {
@@ -7674,7 +7675,7 @@ HRESULT WINAPI CreateTypeLibView::GetDocumentation(INT index, BSTR *pName, BSTR 
                 hc = parent->helpctx;
         } else if (index >= 0 && (size_t)index < parent->types.size()) {
             CreateTypeInfo2Impl *t = parent->types[(size_t)index];
-            tt::ScopedLock tl(t->lock);
+            tt::SysvScopedLock tl(t->lock);
             if ((pName && !ctl_copy_wstr(nm, t->name)) ||
                 (pDoc && !ctl_copy_wstr(dc, t->doc)))
                 oom = true;
@@ -7701,14 +7702,14 @@ HRESULT WINAPI CreateTypeLibView::IsName(WCHAR *szNameBuf, ULONG, BOOL *pfName)
     std::basic_string<WCHAR> matched;
     bool found = false;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         if (ctl_ieq_wstr(parent->name, want_p)) {
             if (!ctl_copy_wstr(matched, parent->name)) oom = true;
             else found = true;
         }
         for (size_t i = 0; !found && !oom && i < parent->types.size(); ++i) {
             CreateTypeInfo2Impl *t = parent->types[i];
-            tt::ScopedLock tl(t->lock);
+            tt::SysvScopedLock tl(t->lock);
             const std::basic_string<WCHAR> *hit = nullptr;
             if (ctl_ieq_wstr(t->name, want_p)) hit = &t->name;
             for (const auto &f : t->funcs) {
@@ -7754,10 +7755,10 @@ HRESULT WINAPI CreateTypeLibView::FindName(WCHAR *szNameBuf, ULONG, ITypeInfo **
     const WCHAR *want_p = reinterpret_cast<const WCHAR *>(want.c_str());
     std::vector<std::pair<CreateTypeInfo2Impl *, MEMBERID>> hits;
     {
-        tt::ScopedLock l(parent->lock);
+        tt::SysvScopedLock l(parent->lock);
         for (CreateTypeInfo2Impl *t : parent->types) {
             if (hits.size() >= cap) break;
-            tt::ScopedLock tl(t->lock);
+            tt::SysvScopedLock tl(t->lock);
             MEMBERID mid = (MEMBERID)-1;
             bool matched = ctl_ieq_wstr(t->name, want_p);
             if (!matched) {
@@ -7822,7 +7823,7 @@ HRESULT WINAPI CreateTypeLibView::GetCustData(const GUID &g, VARIANT *v)
     HRESULT bhr = ctl_begin_cust_get(g, v, &key);
     if (bhr < 0) return bhr;
     std::shared_ptr<CtlCustVar> snap;
-    { tt::ScopedLock l(parent->lock); snap = ctl_find_cust_locked(parent->custdata, key); }
+    { tt::SysvScopedLock l(parent->lock); snap = ctl_find_cust_locked(parent->custdata, key); }
     return ctl_deliver_cust(std::move(snap), v);
 }
 HRESULT WINAPI CreateTypeLibView::GetAllCustData(CUSTDATA *p)
@@ -7832,7 +7833,7 @@ HRESULT WINAPI CreateTypeLibView::GetAllCustData(CUSTDATA *p)
     CustSnapGuard snap;
     if (!snap.v) return E_OUTOFMEMORY;
     bool ok = false;
-    { tt::ScopedLock l(parent->lock); ok = ctl_copy_cust_locked(*snap.v, parent->custdata); }
+    { tt::SysvScopedLock l(parent->lock); ok = ctl_copy_cust_locked(*snap.v, parent->custdata); }
     if (!ok) return E_OUTOFMEMORY;
     return ctl_deliver_all_cust(*snap.v, p);
 }
@@ -7879,12 +7880,12 @@ struct LiveTypeComp final : ITypeComp {
             std::vector<CreateTypeInfo2Impl *> mods;
             bool oom = false;
             {
-                tt::ScopedLock l(lib->lock);
+                tt::SysvScopedLock l(lib->lock);
                 if (!tt::try_vec_grow(mods, lib->types.size())) {
                     oom = true;
                 } else {
                     for (CreateTypeInfo2Impl *t : lib->types) {
-                        tt::ScopedLock tl(t->lock);
+                        tt::SysvScopedLock tl(t->lock);
                         if (t->tkind == 0 /* TKIND_ENUM */ || t->tkind == 2 /* TKIND_MODULE */) {
                             t->pin_ref_locked();
                             mods.push_back(t);
@@ -7908,7 +7909,7 @@ struct LiveTypeComp final : ITypeComp {
             if (res >= 0 && dk_cur == 0) {
                 for (CreateTypeInfo2Impl *t : mods) {
                     bool match = false;
-                    { tt::ScopedLock tl(t->lock); match = !t->name.empty() && ctl_ieq_wstr(t->name, want_buf); }
+                    { tt::SysvScopedLock tl(t->lock); match = !t->name.empty() && ctl_ieq_wstr(t->name, want_buf); }
                     if (match) {
                         ITypeComp *tc = nullptr;
                         if (t->ti_view.GetTypeComp(&tc) >= 0 && tc) {
@@ -8050,9 +8051,9 @@ struct LiveTypeComp final : ITypeComp {
         if (!lib) return S_OK;
         CreateTypeInfo2Impl *hit = nullptr;
         {
-            tt::ScopedLock l(lib->lock);
+            tt::SysvScopedLock l(lib->lock);
             for (CreateTypeInfo2Impl *t : lib->types) {
-                tt::ScopedLock tl(t->lock);
+                tt::SysvScopedLock tl(t->lock);
                 if (!t->name.empty() && ctl_ieq_wstr(t->name, want.c_str())) { t->pin_ref_locked(); hit = t; break; }
             }
         }
@@ -8089,7 +8090,7 @@ HRESULT WINAPI CreateTypeInfo2Impl::AddRefTypeInfo(ITypeInfo *pTInfo, HREFTYPE *
     if (!tt_poke_zero(phRefType, sizeof(*phRefType))) return E_POINTER;
     CreateTypeLib2Impl *lib = nullptr;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         lib = owner;
         if (lib && !lib->try_addref()) lib = nullptr;
     }
@@ -8104,7 +8105,7 @@ HRESULT WINAPI CreateTypeInfo2Impl::AddRefTypeInfo(ITypeInfo *pTInfo, HREFTYPE *
     { tt::AppCall app; qhr = pTInfo->QueryInterface(giid, (void **)&cti); }
     if (qhr >= 0 && cti) {
         {
-            tt::ScopedLock ll(lib->lock);
+            tt::SysvScopedLock ll(lib->lock);
             for (size_t i = 0; i < lib->types.size(); i++) {
                 if (static_cast<ICreateTypeInfo_ *>(lib->types[i]) == cti) {
                     out_href = (HREFTYPE)(i * 0x64u);
@@ -8148,7 +8149,7 @@ HRESULT WINAPI CreateTypeInfo2Impl::AddRefTypeInfo(ITypeInfo *pTInfo, HREFTYPE *
         { tt::AppCall app; pTInfo->AddRef(); }
         bool added = false, oom = false;
         {
-            tt::ScopedLock ll(lib->lock);
+            tt::SysvScopedLock ll(lib->lock);
             for (size_t i = 0; i < lib->imp_entries.size(); i++) {
                 if (lib->imp_entries[i].ti == pTInfo) {
                     out_href = (HREFTYPE)((i * 12u) | 1u);

@@ -48,6 +48,7 @@
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/retire_drain.h"
+#include "util/sysv_lock.h"
 #include <pthread.h>
 #include <errno.h>
 #include <arpa/inet.h>
@@ -1157,7 +1158,7 @@ static HANDLE g_mf_io_port = nullptr;
 static WINAPI __attribute__((noinline, cold)) HANDLE io_port_init_cold()
 {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    tt::ScopedLock l(mu);
+    tt::SysvScopedLock l(mu);
     HANDLE p = __atomic_load_n(&g_mf_io_port, __ATOMIC_RELAXED);
     if (p) return p;
     typedef HANDLE (WINAPI *ciocp_t)(HANDLE, HANDLE, ULONG_PTR, DWORD);
@@ -1406,7 +1407,7 @@ static uint8_t g_ws2_ready = 0;
 static WINAPI __attribute__((noinline, cold)) const Ws2 *ws2_init_cold()
 {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    tt::ScopedLock l(mu);
+    tt::SysvScopedLock l(mu);
     if (__atomic_load_n(&g_ws2_ready, __ATOMIC_RELAXED)) return &g_ws2;
     Ws2 r = {
         (decltype(Ws2::WSAStartup))tt_mfx_fn("ws2_32", "WSAStartup"),
@@ -1591,14 +1592,14 @@ public:
     HostLookup() = default;
     bool publish()
     {
-        tt::ScopedLock l(host_lookup_live_lock);
+        tt::SysvScopedLock l(host_lookup_live_lock);
         if (!tt::try_hash_insert_probe(live_host_lookups)) return false;
         live_host_lookups.insert(static_cast<tt::IUnknown *>(this));
         return true;
     }
     void unreg()
     {
-        tt::ScopedLock l(host_lookup_live_lock);
+        tt::SysvScopedLock l(host_lookup_live_lock);
         live_host_lookups.erase(static_cast<tt::IUnknown *>(this));
     }
     ~HostLookup() { unreg(); }
@@ -2163,7 +2164,7 @@ class TranscodeProfile final : public tt::Com<TranscodeProfile, IMFTranscodeProf
         }
         ObjRef<IMFAttributes_> *old;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             old = sets_[i];
             sets_[i] = next;
         }
@@ -2177,7 +2178,7 @@ class TranscodeProfile final : public tt::Com<TranscodeProfile, IMFTranscodeProf
         tt::CallRefs refs;
         ObjRef<IMFAttributes_> *cur;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             cur = sets_[i];
             if (cur) cur->grab();
         }
@@ -2351,7 +2352,7 @@ class TranscodeSinkActivate final : public ActivateBase<TranscodeSinkActivate> {
     }
     template <class T> GuestObjRef<T> *take_ref(GuestObjRef<T> *slot)
     {
-        tt::ScopedLock l(cfg_lock_);
+        tt::SysvScopedLock l(cfg_lock_);
         if (slot) slot->grab();
         return slot;
     }
@@ -2388,7 +2389,7 @@ public:
         if (!snap.empty()) memcpy(tmp.data(), snap.data(), snap.size() * sizeof(WCHAR));
         GuestObjRef<IMFActivate_> *old_bs = nullptr;
         {
-            tt::ScopedLock l(cfg_lock_);
+            tt::SysvScopedLock l(cfg_lock_);
             path_.swap(tmp);
             old_bs = bs_activate_;
             bs_activate_ = nullptr;
@@ -2446,7 +2447,7 @@ public:
             tt::BoxVec<WCHAR> path;
             if (!path.v) return E_OUTOFMEMORY;
             {
-                tt::ScopedLock l(cfg_lock_);
+                tt::SysvScopedLock l(cfg_lock_);
                 if (!tt::try_vec_grow(*path.v, path_.size())) return E_OUTOFMEMORY;
                 *path.v = path_;
             }
@@ -2787,7 +2788,7 @@ class AggregateSource final : public EventGen<AggregateSource, IMFMediaSource_> 
     /* the active members (atomic GuestObjRef grabs, zero guest calls under lock_) */
     HRESULT snapshot(bool only_active, std::vector<Member> &v)
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (shut_) return MF_E_SHUTDOWN;
         for (Member &m : members_) {
             if (only_active && !m.active) continue;
@@ -3048,7 +3049,7 @@ public:
         for (uint8_t a : active) n_active += a ? 1u : 0u;
         if (hr >= 0 && !n_active) hr = E_INVALIDARG;
         if (hr >= 0) {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shut_) hr = MF_E_SHUTDOWN;
             else {
                 for (size_t i = 0; i < members_.size() && i < active.size(); i++) members_[i].active = active[i] != 0;
@@ -3070,7 +3071,7 @@ public:
         HRESULT hr = snapshot(true, *vb.v);
         hold_snap(refs, *vb.v);
         if (hr >= 0) {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shut_) hr = MF_E_SHUTDOWN;
             else {
                 expected_ = (unsigned)vb.v->size();
@@ -3090,7 +3091,7 @@ public:
         tt::BoxVec<Member> mb;
         if (!mb.v) return E_OUTOFMEMORY;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shut_) return MF_E_SHUTDOWN;
             shut_ = true;
             mb.v->swap(members_);
@@ -3190,7 +3191,7 @@ class NetCredential final : public tt::Com<NetCredential, IMFNetCredential_> {
             if (!tmp.resize(cb)) return E_OUTOFMEMORY;
             if (!tt_peek_copy(tmp.data(), data, cb)) return E_INVALIDARG;
         }
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         field.swap(tmp);
         have = true;
         return S_OK;
@@ -3202,7 +3203,7 @@ class NetCredential final : public tt::Com<NetCredential, IMFNetCredential_> {
         if (!tt_mem_writable(cb, sizeof *cb) || !tt_peek_copy(&cap, cb, sizeof cap)) return E_INVALIDARG;
         tt::TryBuf snap;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (field.size() && !snap.append(field.data(), field.size())) return E_OUTOFMEMORY;
         }
         DWORD need = (DWORD)snap.size();
@@ -3229,7 +3230,7 @@ public:
     void set_logged_on(bool v) { tt::ScopedLock l(lock_); logged_on_ = v; }
     DWORD requirements(DWORD options)
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         DWORD r = (options & CRED_OPT_SAVE) ? REQUIRE_SAVE_SELECTED : 0;
         if (logged_on_ && !have_user_) return r;
         if (!have_user_ || !have_password_) r |= REQUIRE_PROMPT;
@@ -3294,7 +3295,7 @@ public:
         NetCredential *c = nullptr;
         DWORD opts = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (Entry &e : entries_) if (e.url == u && e.realm == r) { c = e.cred; opts = e.options; break; }
             if (!c) {
                 if (!tt::try_vec_grow(entries_, entries_.size() + 1u)) return E_OUTOFMEMORY;
@@ -3406,7 +3407,7 @@ public:
         next.emplace_back();
         std::vector<std::u16string> old;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             list_.swap(next);
             old.swap(next);
             current_ = 0;
@@ -3428,7 +3429,7 @@ public:
         if (!tt_mem_writable(cch, sizeof *cch) || !tt_probe_peek_copy(&cap, cch, sizeof cap)) return E_INVALIDARG;
         std::u16string p;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (list_.empty()) return MF_E_INVALIDREQUEST;   /* FindFirstProxy first */
             if (!tt::try_str_reserve(p, list_[current_].size())) return E_OUTOFMEMORY;
             p = list_[current_];
@@ -3450,7 +3451,7 @@ public:
         if (!c) return E_OUTOFMEMORY;
         bool ok = true;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(c->list_, list_.size())) {
                 ok = false;
             } else {
@@ -3894,7 +3895,7 @@ class TwoDOnOneDBuffer final : public tt::Com<TwoDOnOneDBuffer, IMFMediaBuffer_>
             return hr < 0 ? hr : (ok_addr ? E_ACCESSDENIED_ : MF_E_BUFFERTOOSMALL);
         }
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             locked_base_ = sub;
             lock_count_++;
         }
@@ -3956,7 +3957,7 @@ public:
         HRESULT hr = lock_base(&base);
         if (hr >= 0) {
             DWORD cl = 0;
-            if (cur) { tt::ScopedLock l(lock_); cl = cur_len_; }
+            if (cur) { tt::SysvScopedLock l(lock_); cl = cur_len_; }
             DWORD tb = total_bytes_;
             if ((max && !tt_poke(max, tb)) || (cur && !tt_poke(cur, cl)) || !tt_poke(data, base)) {
                 Unlock();
@@ -4276,7 +4277,7 @@ public:
     }
     HANDLE dup_handle()
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (closed_ || !h_) return nullptr;
         auto gcp = (HANDLE (WINAPI *)())tt_mfx_fn("kernel32", "GetCurrentProcess");
         auto dh = (BOOL (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD))tt_mfx_fn("kernel32", "DuplicateHandle");
@@ -5173,7 +5174,7 @@ class StagingSurfaceWrapperObj final : public tt::Com<StagingSurfaceWrapperObj, 
             if (!tt_probe_guid_ref(guid, &g) || !tt_probe_guid_ref(riid, &r)) return E_INVALIDARG;
             GuestObjRef<tt::IUnknown> *found = nullptr;
             {
-                tt::ScopedLock l(o->lock_);
+                tt::SysvScopedLock l(o->lock_);
                 for (auto &kv : o->unk_map_) {
                     if (kv.first == g) { found = kv.second; found->grab(); break; }
                 }
@@ -5202,7 +5203,7 @@ class StagingSurfaceWrapperObj final : public tt::Com<StagingSurfaceWrapperObj, 
             GuestObjRef<tt::IUnknown> *old = nullptr;
             bool oom = false;
             {
-                tt::ScopedLock l(o->lock_);
+                tt::SysvScopedLock l(o->lock_);
                 for (auto it = o->unk_map_.begin(); it != o->unk_map_.end(); ++it) {
                     if (it->first == g) {
                         old = it->second;
@@ -5371,7 +5372,7 @@ class SocketByteStream final : public tt::Com<SocketByteStream, IMFByteStream_> 
     ProxyTearOff proxy_iface_{ this };
     ProxyLocator *ensure_proxy()
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (!proxy_) proxy_ = new (std::nothrow) ProxyLocator(u"");
         return proxy_;
     }
@@ -5457,7 +5458,7 @@ public:
         res->Release();
         return S_OK;
     }
-    HRESULT WINAPI EndRead(IMFAsyncResult_ *r, ULONG *got) override
+    [[gnu::noinline]] HRESULT WINAPI EndRead(IMFAsyncResult_ *r, ULONG *got) override
     {
         if (!r || !got || !tt_mem_writable(got, sizeof *got)) return E_POINTER;
         *got = 0;

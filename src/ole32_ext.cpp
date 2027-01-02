@@ -41,6 +41,7 @@
 #include "util/unwind_undo.h"
 #include "util/retire_drain.h"
 #include "util/com_cold.h"
+#include "util/sysv_lock.h"
 #include <limits.h>
 #include <new>
 #include <pthread.h>
@@ -859,7 +860,7 @@ class ObjrefMoniker final : public IMoniker {
         if (!p) return nullptr;
         LiveReg *r = LiveReg::get();
         if (!r) return nullptr;
-        tt::ScopedLock l(r->mu);
+        tt::SysvScopedLock l(r->mu);
         auto it = r->map.find(p);
         if (it == r->map.end()) return nullptr;
         return it->second->try_addref() ? it->second : nullptr;
@@ -868,7 +869,7 @@ class ObjrefMoniker final : public IMoniker {
     {
         LiveReg *r = LiveReg::get();
         if (!r) return false;
-        tt::ScopedLock l(r->mu);
+        tt::SysvScopedLock l(r->mu);
         if (!tt::try_hash_insert_probe(r->map)) return false;
         r->map.emplace(static_cast<IMoniker *>(this), this);
         if (!tt::try_hash_insert_probe(r->map)) {
@@ -894,7 +895,7 @@ public:
     ~ObjrefMoniker()
     {
         if (LiveReg *r = LiveReg::get()) {
-            tt::ScopedLock l(r->mu);
+            tt::SysvScopedLock l(r->mu);
             r->map.erase(static_cast<IMoniker *>(this));
             r->map.erase(static_cast<IMarshal_e *>(&marshal_));
         }
@@ -904,7 +905,7 @@ public:
         auto *self = static_cast<ObjrefMoniker *>(p);
         if (!self || tt_unwind_ending) return;
         if (LiveReg *r = LiveReg::get()) {
-            tt::ScopedLock l(r->mu);
+            tt::SysvScopedLock l(r->mu);
             r->map.erase(static_cast<IMoniker *>(self));
             r->map.erase(static_cast<IMarshal_e *>(&self->marshal_));
         }
@@ -1275,7 +1276,7 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         size_t p;
-        { tt::ScopedLock l(mu_); p = pos_; }
+        { tt::SysvScopedLock l(mu_); p = pos_; }
         std::vector<FORMATETC_> copy;
         if (!items_.empty()) {
             if (!tt::try_vec_grow(copy, items_.size())) return E_OUTOFMEMORY;
@@ -1337,7 +1338,7 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         size_t p;
-        { tt::ScopedLock l(mu_); p = pos_; }
+        { tt::SysvScopedLock l(mu_); p = pos_; }
         std::vector<STATDATA_> copy;
         if (!items_.empty()) {
             if (!tt::try_vec_grow(copy, items_.size())) return E_OUTOFMEMORY;
@@ -2032,7 +2033,7 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         SIZE_ got_ext = { 0, 0 };
         MedBox *cached = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (const auto &s : slots_) {
                 if (!(s.fmt.dwAspect & aspect)) continue;
                 if (cf_filter && s.fmt.cfFormat != cf_filter && !(is_dib_or_bm(s.fmt.cfFormat) && is_dib_or_bm(cf_filter))) continue;
@@ -2091,7 +2092,7 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         MedBox *adopted = nullptr;
         SIZE_ ret_ext = { 0, 0 };
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (auto &s : slots_) {
                 if (s.conn == slot_conn) {
                     if (!s.box) {
@@ -2116,7 +2117,7 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
     {
         UnkBox *sb = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (view_sink_ && (view_aspects_ & aspect)) {
                 sb = view_sink_;
                 sb->pin();
@@ -2226,7 +2227,7 @@ public:
             reg_fmt.tymed = 32 /* TYMED_MFPICT */;
         }
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             WORD scf = 0; DWORD stym = 0;
             if (static_picture_fmt(clsid_, &scf, &stym)) {
                 if (reg_fmt.dwAspect == 1 /* DVASPECT_CONTENT */) {
@@ -2275,7 +2276,7 @@ public:
             if (dhr >= 0) {
                 bool installed = false;
                 {
-                    tt::ScopedLock l(lock_);
+                    tt::SysvScopedLock l(lock_);
                     if (running_data_ == run_box) {
                         for (auto &s : slots_) {
                             if (s.conn == new_conn && !s.dadvise_conn) {
@@ -2301,7 +2302,7 @@ public:
         DWORD dconn = 0;
         bool found = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (size_t i = 0; i < slots_.size(); i++) {
                 if (slots_[i].conn == conn) {
                     drop = slots_[i].box;
@@ -2330,7 +2331,7 @@ public:
         *out = nullptr;
         std::vector<STATDATA_> v;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             size_t need = slots_.size();
             for (const auto &s : slots_) if (s.fmt.cfFormat == 8 /* CF_DIB */) need++;
             if (!tt::try_vec_grow(v, need)) return E_OUTOFMEMORY;
@@ -2369,7 +2370,7 @@ public:
         bool matched = false;
         SIZE_ ext = extent_of_med(mlocal);
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (auto &s : slots_) {
                 bool cf_match = (s.fmt.cfFormat == flocal.cfFormat) ||
                                 (is_dib_or_bm(s.fmt.cfFormat) && is_dib_or_bm(flocal.cfFormat)) ||
@@ -2402,7 +2403,7 @@ public:
         }
         matched = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (auto &s : slots_) {
                 bool cf_match = (s.fmt.cfFormat == flocal.cfFormat) ||
                                 (is_dib_or_bm(s.fmt.cfFormat) && is_dib_or_bm(flocal.cfFormat)) ||
@@ -2454,7 +2455,7 @@ public:
         tt::CallRefs refs;
         refs.hold(uw, [](void *p) { delete static_cast<UpdateWork *>(p); });
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(uw->snap, slots_.size()) || !tt::try_vec_grow(uw->drops, slots_.size()))
                 return E_OUTOFMEMORY;
             for (const auto &s : slots_) uw->snap.push_back({ s.conn, s.fmt, s.advf, s.box != nullptr });
@@ -2557,7 +2558,7 @@ public:
                 bool placed = false;
                 bool drop_oom = false;
                 {
-                    tt::ScopedLock l(lock_);
+                    tt::SysvScopedLock l(lock_);
                     for (auto &s : slots_) {
                         if (s.conn == it.conn) {
                             if (s.box && !tt::try_vec_grow(uw->drops, uw->drops.size() + 1u)) {
@@ -2602,7 +2603,7 @@ public:
             size_t n = 0;
             bool more = false;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (opts == 0 /* DISCARDCACHE_SAVEIFDIRTY */ && !stg_) return (HRESULT)0x80040012; /* OLE_E_NOSTORAGE */
                 for (auto &s : slots_) {
                     if (s.box) {
@@ -2627,7 +2628,7 @@ public:
         STGMEDIUM_ zm{};
         if (!tt_probe_poke_copy(med, &zm, sizeof zm)) return E_INVALIDARG;
         if (f.cfFormat == 0) {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (const auto &s : slots_) {
                 if ((s.fmt.dwAspect & f.dwAspect) && s.box && s.fmt.cfFormat != 0)
                     return DV_E_CLIPFORMAT_;
@@ -2740,7 +2741,7 @@ public:
         if (dir != 1 /* DATADIR_GET */) { *out = nullptr; return E_NOTIMPL; }
         std::vector<FORMATETC_> v;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(v, slots_.size())) return E_OUTOFMEMORY;
             for (const auto &s : slots_) v.push_back(s.fmt);
         }
@@ -2798,7 +2799,7 @@ public:
         bool prime = (sink != nullptr && (advf & 0x2u /* ADVF_PRIMEFIRST */) != 0);
         if (prime) nb->pin();
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             old = view_sink_;
             view_sink_ = nb;
             view_aspects_ = aspects;
@@ -2868,7 +2869,7 @@ public:
         if (!stg || !tt_probe_com_iface(stg, 18, true)) return E_INVALIDARG;
         tt::SelfPin<DataCacheInner> pin(&inner_);
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (stg_) return (HRESULT)0x800401F1; /* CO_E_ALREADYINITIALIZED */
         }
         STATSTG st{};
@@ -2881,7 +2882,7 @@ public:
         bool already = false;
         bool oom = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (stg_) {
                 already = true;
             } else {
@@ -2925,7 +2926,7 @@ public:
         tt::SelfPin<DataCacheInner> pin(&inner_);
         GUID own_clsid;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             own_clsid = clsid_;
         }
         STATSTG st{};
@@ -2934,7 +2935,7 @@ public:
         { tt::AppCall app; shr = stg->Stat(&st, STATFLAG_NONAME); }
         if (shr >= 0 && !(st.clsid == CLSID_NULL_e)) {
             stg_clsid = st.clsid;
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             clsid_ = st.clsid;
         }
         WORD own_scf = 0, stg_scf = 0; DWORD own_stym = 0, stg_stym = 0;
@@ -3055,7 +3056,7 @@ public:
         refs.hold(pl, [](void *p) { delete static_cast<PostLoad *>(p); });
         bool load_oom = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(pl->drops, slots_.size()) ||
                 !tt::try_vec_grow(pl->old_dconns, slots_.size()) ||
                 (running_data_ && !tt::try_vec_grow(pl->new_adv, loaded->size()))) {
@@ -3098,7 +3099,7 @@ public:
                     if (dhr >= 0) {
                         bool installed = false;
                         {
-                            tt::ScopedLock l(lock_);
+                            tt::SysvScopedLock l(lock_);
                             if (running_data_ == pl->run_box) {
                                 for (auto &s : slots_) {
                                     if (s.conn == std::get<0>(it) && !s.dadvise_conn) {
@@ -3132,7 +3133,7 @@ public:
         refs.hold(sw, [](void *p) { delete static_cast<SaveWork *>(p); });
         GUID cur_clsid;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             cur_clsid = clsid_;
             if (!tt::try_vec_grow(sw->items, slots_.size())) return E_OUTOFMEMORY;
             for (const auto &s : slots_) {
@@ -3220,7 +3221,7 @@ public:
                         }
                     }
                     if (wrote_contents) {
-                        tt::ScopedLock l(lock_);
+                        tt::SysvScopedLock l(lock_);
                         if (fSameAsLoad || (stg_ && stg == static_cast<IStorage *>(stg_->ptr))) {
                             for (auto &s : slots_) if (s.conn == it.conn) { s.stream_name = u"CONTENTS"; s.is_contents = true; break; }
                         }
@@ -3287,7 +3288,7 @@ public:
                     std::u16string sname;
                     if (tt::try_str_reserve(sname, nlen)) {
                         sname.assign(np, nlen);
-                        tt::ScopedLock l(lock_);
+                        tt::SysvScopedLock l(lock_);
                         if (fSameAsLoad || (stg_ && stg == static_cast<IStorage *>(stg_->ptr))) {
                             for (auto &s : slots_) if (s.conn == it.conn) { s.stream_name = std::move(sname); s.is_contents = false; break; }
                         }
@@ -3299,7 +3300,7 @@ public:
             if (it.box) { it.box->release(); it.box = nullptr; }
         }
         if (fSameAsLoad) {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             dirty_ = false;
         }
         return S_OK;
@@ -3315,7 +3316,7 @@ public:
             { tt::AppCall app; stg->AddRef(); }
             UnkBox *old = nullptr;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 old = stg_;
                 stg_ = nb;
                 dirty_ = false;
@@ -3358,7 +3359,7 @@ public:
         UnkBox *old_box = nullptr;
         bool run_oom = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(st->old_conns, slots_.size()) || !tt::try_vec_grow(st->snap, slots_.size())) {
                 run_oom = true;
             } else {
@@ -3396,7 +3397,7 @@ public:
                 if (dhr >= 0) {
                     bool installed = false;
                     {
-                        tt::ScopedLock l(lock_);
+                        tt::SysvScopedLock l(lock_);
                         if (running_data_ == run_box) {
                             for (auto &s : slots_) {
                                 if (s.conn == std::get<0>(it) && !s.dadvise_conn) {
@@ -3422,7 +3423,7 @@ public:
         UnkBox *old_box = nullptr;
         auto *conns = new (std::nothrow) std::vector<DWORD>();
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             old_box = running_data_;
             running_data_ = nullptr;
             if (conns) (void)tt::try_vec_grow(*conns, slots_.size());
@@ -3581,7 +3582,7 @@ class DefaultHandler final : public IOleObject_, public IRunnableObject_, public
         if (hr >= 0) {
             bool pushed = false;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (tt::try_vec_grow(forwarded_, forwarded_.size() + 1u)) {
                     forwarded_.push_back({ held, remote });
                     pushed = true;
@@ -3620,7 +3621,7 @@ class DefaultHandler final : public IOleObject_, public IRunnableObject_, public
         auto *gone = new (std::nothrow) std::vector<Forwarded>();
         if (!gone) return;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             gone->swap(forwarded_);
         }
         if (gone->empty()) { delete gone; return; }
@@ -3742,7 +3743,7 @@ public:
         if (s && !nb) { { tt::AppCall app; s->Release(); } return E_OUTOFMEMORY; }
         UnkBox *old = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             old = client_site_;
             client_site_ = nb;
         }
@@ -3775,7 +3776,7 @@ public:
     {
         UnkBox *old = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             old = delegate_;
             delegate_ = nullptr;
         }
@@ -3841,7 +3842,7 @@ public:
         if (!IsRunning()) { sz->cx = 0; sz->cy = 0; return OLE_E_BLANK_; }
         SIZE_ s = {};
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             s = extent_;
         }
         *sz = s;
@@ -3858,7 +3859,7 @@ public:
             if (!nb) { raw->Release(); return E_OUTOFMEMORY; }
             UnkBox *drop = nullptr;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (!advise_holder_) { advise_holder_ = nb; ah = nb; ah->pin(); }
                 else { ah = advise_holder_; ah->pin(); drop = nb; }
             }
@@ -3897,7 +3898,7 @@ public:
     {
         tt::SelfPin<tt::IUnknown> pin(static_cast<IOleObject_ *>(this));
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (delegate_) return S_OK;
         }
         tt::IUnknown *d = nullptr;
@@ -3917,7 +3918,7 @@ public:
         if (!nb) { tt::com_release_safe(d); return E_OUTOFMEMORY; }
         UnkBox *drop = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!delegate_) { delegate_ = nb; nb->pin(); }
             else drop = nb;
         }
@@ -4020,7 +4021,7 @@ public:
         DWORD remote = 0;
         bool found = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (size_t i = 0; i < forwarded_.size() && !found; i++)
                 if (forwarded_[i].held == c) { remote = forwarded_[i].remote; forwarded_.erase(forwarded_.begin() + (long)i); found = true; }
         }
@@ -4055,7 +4056,7 @@ public:
         if (!IsRunning()) { sz->cx = 0; sz->cy = 0; return OLE_E_BLANK_; }
         SIZE_ ex;
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             ex = extent_;
         }
         *sz = ex;
@@ -4522,7 +4523,7 @@ static WINAPI HRESULT tt_CoRegisterChannelHook(const GUID *ext_uuid, tt::IUnknow
     { tt::AppCall app; hook->AddRef(); }
     tt::IUnknown *old = nullptr;
     {
-        tt::ScopedLock l(g_com_ext_lock);
+        tt::SysvScopedLock l(g_com_ext_lock);
         auto it = g_channel_hooks.find(id);
         if (it != g_channel_hooks.end()) {
             old = it->second;
@@ -4557,7 +4558,7 @@ static WINAPI HRESULT tt_CoRegisterMallocSpy(tt::IUnknown *spy)
     tt::IUnknown *ms = (tt::IUnknown *)im;
     bool already = false;
     {
-        tt::ScopedLock l(g_com_ext_lock);
+        tt::SysvScopedLock l(g_com_ext_lock);
         if (g_malloc_spy) already = true;
         else {
             g_malloc_spy = ms;
@@ -4590,7 +4591,7 @@ static WINAPI HRESULT tt_CoRevokeMallocSpy(void)
 tt::IUnknown *tt_ole32_pin_malloc_spy(void)
 {
     if (!__atomic_load_n(&tt_ole32_malloc_spy_active, __ATOMIC_ACQUIRE)) return nullptr;
-    tt::ScopedLock l(g_com_ext_lock);
+    tt::SysvScopedLock l(g_com_ext_lock);
     if (!g_malloc_spy) return nullptr;   /* one whose revoke waits for its blocks still sees new ones (Windows 11) */
     g_malloc_spy_in_use++;
     return g_malloc_spy;
@@ -4598,19 +4599,19 @@ tt::IUnknown *tt_ole32_pin_malloc_spy(void)
 bool tt_ole32_malloc_spy_is_spied(void *p)
 {
     if (!p) return false;
-    tt::ScopedLock l(g_com_ext_lock);
+    tt::SysvScopedLock l(g_com_ext_lock);
     return g_malloc_spy_ptrs.find(p) != g_malloc_spy_ptrs.end();
 }
 void tt_ole32_malloc_spy_track_alloc(void *p)
 {
     if (!p) return;
-    tt::ScopedLock l(g_com_ext_lock);
+    tt::SysvScopedLock l(g_com_ext_lock);
     if (g_malloc_spy && tt::try_hash_insert_probe(g_malloc_spy_ptrs)) g_malloc_spy_ptrs.insert(p);
 }
 void tt_ole32_malloc_spy_track_free(void *p)
 {
     if (!p) return;
-    tt::ScopedLock l(g_com_ext_lock);
+    tt::SysvScopedLock l(g_com_ext_lock);
     g_malloc_spy_ptrs.erase(p);
 }
 void tt_ole32_unpin_malloc_spy(tt::IUnknown *s)
@@ -4618,7 +4619,7 @@ void tt_ole32_unpin_malloc_spy(tt::IUnknown *s)
     if (!s) return;
     tt::IUnknown *drop = nullptr;
     {
-        tt::ScopedLock l(g_com_ext_lock);
+        tt::SysvScopedLock l(g_com_ext_lock);
         if (--g_malloc_spy_in_use == 0 && g_malloc_spy && g_malloc_spy_revoke_pending && g_malloc_spy_ptrs.empty()) {
             drop = g_malloc_spy;
             g_malloc_spy = nullptr;
@@ -4656,7 +4657,7 @@ static WINAPI HRESULT tt_CoRegisterSurrogateEx(const GUID *pid, void *reserved)
 
 bool tt_ole32_is_surrogate_registered(void)
 {
-    tt::ScopedLock l(g_com_ext_lock);
+    tt::SysvScopedLock l(g_com_ext_lock);
     static const GUID zero_guid{};
     return g_surrogate != nullptr || !(g_surrogate_pid == zero_guid);
 }
@@ -7787,7 +7788,7 @@ static void msg_disp_drain_hook(void)
     MsgDispSlot *dead = nullptr;
     bool any_live = false;
     {
-        tt::ScopedLock l(g_msg_disp_lock);
+        tt::SysvScopedLock l(g_msg_disp_lock);
         dead = __atomic_exchange_n(&g_msg_disp_dead, (MsgDispSlot *)nullptr, __ATOMIC_ACQ_REL);
         for (MsgDispSlot *s = g_msg_disp_head; s; ) {
             MsgDispSlot *nx = s->next;
@@ -7811,7 +7812,7 @@ static void msg_disp_drain_hook(void)
             tt_thread_unref(owner);
         }
         if (cur->disp) {
-            tt::ScopedLock l(g_msg_disp_lock);
+            tt::SysvScopedLock l(g_msg_disp_lock);
             dead = cur->next;
             cur->next = g_msg_disp_retired;
             __atomic_store_n(&g_msg_disp_retired, cur, __ATOMIC_RELEASE);
@@ -7837,7 +7838,7 @@ static void msg_disp_drain_retired(void)
     for (;;) {
         MsgDispSlot *s = nullptr;
         {
-            tt::ScopedLock l(g_msg_disp_lock);
+            tt::SysvScopedLock l(g_msg_disp_lock);
             s = g_msg_disp_retired;
             if (s) __atomic_store_n(&g_msg_disp_retired, s->next, __ATOMIC_RELEASE);
         }
@@ -7860,7 +7861,7 @@ struct MsgDispTls {
         MsgDispSlot *to_del = nullptr;
         tt::IUnknown *direct_disp = nullptr;
         {
-            tt::ScopedLock l(g_msg_disp_lock);
+            tt::SysvScopedLock l(g_msg_disp_lock);
             for (MsgDispSlot *s = g_msg_disp_head; s; s = s->next) {
                 if (s == target && s->serial == serial) {
                     if (s->prev) s->prev->next = s->next; else g_msg_disp_head = s->next;
@@ -7920,7 +7921,7 @@ static WINAPI void tt_CoSetMessageDispatcher(tt::IUnknown *pMsgDisp)
                 slot->serial = ser;
                 slot->disp = pMsgDisp;
                 {
-                    tt::ScopedLock l(g_msg_disp_lock);
+                    tt::SysvScopedLock l(g_msg_disp_lock);
                     slot->next = g_msg_disp_head;
                     if (g_msg_disp_head) g_msg_disp_head->prev = slot;
                     g_msg_disp_head = slot;
@@ -7929,7 +7930,7 @@ static WINAPI void tt_CoSetMessageDispatcher(tt::IUnknown *pMsgDisp)
                 g_tls_msg_dispatcher.slot = slot;
                 mark_hook = (me != nullptr);
             } else {
-                tt::ScopedLock l(g_msg_disp_lock);
+                tt::SysvScopedLock l(g_msg_disp_lock);
                 old = slot->disp;
                 slot->disp = pMsgDisp;
             }
@@ -7937,7 +7938,7 @@ static WINAPI void tt_CoSetMessageDispatcher(tt::IUnknown *pMsgDisp)
             g_tls_msg_dispatcher.slot = nullptr;
             tt_thread *ow = nullptr;
             {
-                tt::ScopedLock l(g_msg_disp_lock);
+                tt::SysvScopedLock l(g_msg_disp_lock);
                 if (slot->prev) slot->prev->next = slot->next; else g_msg_disp_head = slot->next;
                 if (slot->next) slot->next->prev = slot->prev;
                 slot->prev = slot->next = nullptr;

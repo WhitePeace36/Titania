@@ -29,6 +29,7 @@
 #include "util/oleaut_decl.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include <ctype.h>
 #include <limits.h>
 #include <locale.h>
@@ -1113,7 +1114,7 @@ public:
         PROPERTYKEY k{};
         HRESULT hr = E_INVALIDARG_;
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             if (iProp < items_.size()) {
                 k = items_[iProp].key;
                 hr = S_OK;
@@ -1132,7 +1133,7 @@ public:
         if (k.fmtid == FMTID_NamedProperties_) { write_pv(pv, empty); return E_FAIL_; }
         PvBox *box = nullptr;
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             Entry *e = find_locked(k);
             if (e && e->val) { box = e->val; box->pin(); }
         }
@@ -1162,7 +1163,7 @@ public:
         if (!key || !pv || !tt_mem_readable(key, sizeof(PROPERTYKEY)) || !tt_mem_readable(pv, sizeof(PROPVARIANT))) return E_POINTER_;
         PROPERTYKEY k = read_pkey(key);
         if (k.fmtid == FMTID_NamedProperties_) return E_FAIL_;
-        { tt::ScopedLock lk(lock_); if (persist_flags_ & 1u /* FPSPS_READONLY */) return STG_E_ACCESSDENIED_; }
+        { tt::SysvScopedLock lk(lock_); if (persist_flags_ & 1u /* FPSPS_READONLY */) return STG_E_ACCESSDENIED_; }
         PROPVARIANT src = {};
         memcpy(&src, pv, sizeof src);
         HRESULT hr = S_OK;
@@ -1171,7 +1172,7 @@ public:
         PvBox *old = nullptr;
         bool ro = false, oom = false;
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             if (persist_flags_ & 1u /* FPSPS_READONLY */) {
                 ro = true;
             } else {
@@ -1225,7 +1226,7 @@ public:
         DWORD found_st = PSC_NORMAL_;
         bool found = false;
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             Entry *e = find_locked(k);
             if (e) {
                 found = true;
@@ -1274,7 +1275,7 @@ public:
         if (!key || !tt_mem_readable(key, sizeof(PROPERTYKEY))) return E_POINTER_;
         PROPERTYKEY k = read_pkey(key);
         if (k.fmtid == FMTID_NamedProperties_) return E_FAIL_;
-        { tt::ScopedLock lk(lock_); if (persist_flags_ & 1u /* FPSPS_READONLY */) return STG_E_ACCESSDENIED_; }
+        { tt::SysvScopedLock lk(lock_); if (persist_flags_ & 1u /* FPSPS_READONLY */) return STG_E_ACCESSDENIED_; }
         PvBox *nb = nullptr;
         if (pv) {
             if (!tt_mem_readable(pv, sizeof(PROPVARIANT))) return E_POINTER_;
@@ -1287,7 +1288,7 @@ public:
         PvBox *old = nullptr;
         bool ro = false, oom = false;
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             if (persist_flags_ & 1u /* FPSPS_READONLY */) {
                 ro = true;
             } else {
@@ -1320,7 +1321,7 @@ public:
         if (!pszName || !tt_read_guest_wstr(pszName, name)) { write_pv(pv, empty); return E_INVALIDARG_; }
         PvBox *box = nullptr;
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             NamedEntry *e = find_named_locked((const WCHAR *)name.c_str());
             if (e && e->val) { box = e->val; box->pin(); }
         }
@@ -1343,7 +1344,7 @@ public:
     {
         if (!pszName || !pv) return E_INVALIDARG_;
         if (!tt_mem_readable(pv, sizeof(PROPVARIANT))) return E_POINTER_;
-        { tt::ScopedLock lk(lock_); if (persist_flags_ & 1u /* FPSPS_READONLY */) return STG_E_ACCESSDENIED_; }
+        { tt::SysvScopedLock lk(lock_); if (persist_flags_ & 1u /* FPSPS_READONLY */) return STG_E_ACCESSDENIED_; }
         std::u16string name;
         if (!tt_read_guest_wstr(pszName, name)) return E_INVALIDARG_;
         PROPVARIANT src = {};
@@ -1357,7 +1358,7 @@ public:
         PvBox *old = nullptr;
         bool ro = false, oom = false;
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             if (persist_flags_ & 1u /* FPSPS_READONLY */) {
                 ro = true;
             } else {
@@ -1401,7 +1402,7 @@ public:
         std::u16string s;
         bool found = false, oom = false;
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             if (iProp < named_.size()) {
                 if (!tt::try_str_reserve(s, named_[iProp].name.size())) oom = true;
                 else {
@@ -1621,7 +1622,7 @@ public:
             std::vector<Entry> old_items;
             std::vector<NamedEntry> old_named;
             {
-                tt::ScopedLock lk(lock_);
+                tt::SysvScopedLock lk(lock_);
                 old_items.swap(items_);
                 old_named.swap(named_);
             }
@@ -1691,7 +1692,7 @@ public:
         std::vector<Entry> old_items;
         std::vector<NamedEntry> old_named;
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             old_items.swap(items_);
             old_named.swap(named_);
             items_.swap(new_items);
@@ -1715,7 +1716,7 @@ public:
         if (!box.v) return E_OUTOFMEMORY_;
         std::vector<BYTE> &data = *box.v;
         HRESULT hr;
-        { tt::ScopedLock lk(lock_); hr = serialize_locked(data); }
+        { tt::SysvScopedLock lk(lock_); hr = serialize_locked(data); }
         if (hr < 0) return hr;
         if (data.empty()) {
             DWORD zero = 0;
@@ -1728,7 +1729,7 @@ public:
                                     (HRESULT)0x8003001Du /* STG_E_WRITEFAULT */, false, true);
         if (hr < 0) return hr;
         if (fClearDirty) {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             dirty_ = false;
         }
         return S_OK;
@@ -1767,7 +1768,7 @@ public:
             hr = set_property_storage(buf.data(), (DWORD)buf.size());
         }
         if (hr >= 0) {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             dirty_ = false;
         }
         return hr;
@@ -1781,7 +1782,7 @@ public:
         *pcb = 0;
         std::vector<BYTE> data;
         HRESULT hr;
-        { tt::ScopedLock lk(lock_); hr = serialize_locked(data); }
+        { tt::SysvScopedLock lk(lock_); hr = serialize_locked(data); }
         if (hr < 0) return hr;
         if (data.empty()) return S_OK;
         void *buf = co_alloc(data.size());
@@ -1798,7 +1799,7 @@ public:
         *pcb = 0;
         std::vector<BYTE> data;
         HRESULT hr;
-        { tt::ScopedLock lk(lock_); hr = serialize_locked(data); }
+        { tt::SysvScopedLock lk(lock_); hr = serialize_locked(data); }
         if (hr < 0) return hr;
         *pcb = (DWORD)data.size();
         return S_OK;
@@ -1811,7 +1812,7 @@ public:
         if (cb > 0 && (!psps || !tt_mem_writable(psps, cb))) return E_POINTER_;
         std::vector<BYTE> data;
         HRESULT hr;
-        { tt::ScopedLock lk(lock_); hr = serialize_locked(data); }
+        { tt::SysvScopedLock lk(lock_); hr = serialize_locked(data); }
         if (hr < 0) return hr;
         if (data.size() > cb) return HRESULT_INSUFFICIENT_BUFFER_;
         if (!data.empty()) memcpy(psps, data.data(), data.size());
@@ -1834,7 +1835,7 @@ public:
         if (!pszFilePath || !tt_peek_guest_wstr(pszFilePath, local_path, false, &oom))
             return oom ? E_OUTOFMEMORY_ : E_INVALIDARG_;
         if (local_path.empty()) return E_INVALIDARG_;
-        tt::ScopedLock lk(lock_);
+        tt::SysvScopedLock lk(lock_);
         if (initialized_) return (HRESULT)0x800704DF /* HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED) */;
         initialized_ = true;
         init_file_ = std::move(local_path);
@@ -1850,7 +1851,7 @@ public:
         { tt::AppCall app; pstream->AddRef(); }
         bool already = false;
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             if (initialized_) {
                 already = true;
             } else {
@@ -1907,7 +1908,7 @@ public:
         std::vector<std::pair<PROPERTYKEY, std::vector<BYTE>>> encoded;
         bool oom = false;
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             PROPVARIANT empty_pv = {};
             for (const auto &e : items_) {
                 if (!keys.v->empty()) {
@@ -4939,7 +4940,7 @@ HRESULT register_schema_impl(const WCHAR *pszPath)
 {
     std::u16string path;
     if (!pszPath || !tt_read_guest_wstr(pszPath, path) || path.empty()) return E_INVALIDARG_;
-    tt::ScopedLock lk(schema_lock);
+    tt::SysvScopedLock lk(schema_lock);
     bool exists = false;
     for (const auto &s : registered_schemas) {
         if (!wcsicmp_ascii((const WCHAR *)s.c_str(), (const WCHAR *)path.c_str())) { exists = true; break; }
@@ -4955,7 +4956,7 @@ HRESULT unregister_schema_impl(const WCHAR *pszPath)
 {
     std::u16string path;
     if (!pszPath || !tt_read_guest_wstr(pszPath, path) || path.empty()) return E_INVALIDARG_;
-    tt::ScopedLock lk(schema_lock);
+    tt::SysvScopedLock lk(schema_lock);
     for (auto it = registered_schemas.begin(); it != registered_schemas.end(); ++it) {
         if (!wcsicmp_ascii((const WCHAR *)it->c_str(), (const WCHAR *)path.c_str())) {
             registered_schemas.erase(it);

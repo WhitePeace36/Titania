@@ -34,6 +34,7 @@
 #include "util/retire_drain.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
@@ -57,7 +58,7 @@ bool tt_mf_started(void) { return tt_rtwq_started(); }
 bool tt_mf_sockets_started(void)
 {
     if (!tt_rtwq_started()) return false;
-    tt::ScopedLock l(g_mf_sock_lock);
+    tt::SysvScopedLock l(g_mf_sock_lock);
     return g_mf_sock_refs > 0;
 }
 static WINAPI HRESULT tt_MFStartup(ULONG version, DWORD flags)
@@ -68,7 +69,7 @@ static WINAPI HRESULT tt_MFStartup(ULONG version, DWORD flags)
         bool sock = !(flags & 1u /* MFSTARTUP_NOSOCKET */);
         bool oom = false;
         {
-            tt::ScopedLock l(g_mf_sock_lock);
+            tt::SysvScopedLock l(g_mf_sock_lock);
             if (!tt::try_vec_grow(g_mf_sock_stack, g_mf_sock_stack.size() + 1)) {
                 oom = true;
             } else {
@@ -87,7 +88,7 @@ static WINAPI HRESULT tt_MFShutdown(void)
 {
     HRESULT hr = tt_rtwq_shutdown();
     if (hr >= 0) {
-        tt::ScopedLock l(g_mf_sock_lock);
+        tt::SysvScopedLock l(g_mf_sock_lock);
         if (!g_mf_sock_stack.empty()) {
             bool sock = g_mf_sock_stack.back() != 0;
             g_mf_sock_stack.pop_back();
@@ -1450,7 +1451,7 @@ public:
         *ev = nullptr;
         IMFMediaEvent_ *res = nullptr;
         {
-            tt::ScopedLock l(m_);
+            tt::SysvScopedLock l(m_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (waiting_ || in_flight_) return MF_E_MULTIPLE_SUBSCRIBERS_;
             while (events_.empty()) {
@@ -1473,7 +1474,7 @@ public:
         if (!cb || !tt_probe_com_iface(cb, 5, true)) return E_INVALIDARG;
         if (state && !tt_probe_com_iface(state, 3, true)) return E_INVALIDARG;
         {
-            tt::ScopedLock l(m_);
+            tt::SysvScopedLock l(m_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (waiting_ || in_flight_) {
                 IMFAsyncCallback_ *cur_cb = waiting_ ? waiting_cb_ : in_flight_cb_;
@@ -1497,7 +1498,7 @@ public:
         IMFMediaEvent_ *ov = nullptr;
         HRESULT ret = S_OK;
         {
-            tt::ScopedLock l(m_);
+            tt::SysvScopedLock l(m_);
             if (shutdown_) {
                 ret = MF_E_SHUTDOWN;
             } else if (waiting_ || in_flight_) {
@@ -1536,7 +1537,7 @@ public:
         IMFMediaEvent_ *res = nullptr;
         bool found = false;
         {
-            tt::ScopedLock l(m_);
+            tt::SysvScopedLock l(m_);
             for (auto it = completed_.begin(); it != completed_.end(); ++it) {
                 if (it->first == result) {
                     res = it->second;
@@ -1596,7 +1597,7 @@ public:
         IMFMediaEvent_ *ov = nullptr;
         HRESULT ret = S_OK;
         {
-            tt::ScopedLock l(m_);
+            tt::SysvScopedLock l(m_);
             if (shutdown_) {
                 ret = MF_E_SHUTDOWN;
             } else {
@@ -1644,7 +1645,7 @@ public:
         bool already = false;
         bool oom_fallback = false;
         {
-            tt::ScopedLock l(m_);
+            tt::SysvScopedLock l(m_);
             if (shutdown_) {
                 already = true;
             } else {
@@ -1689,7 +1690,7 @@ public:
                 IMFMediaEvent_ *e = nullptr;
                 bool have = false;
                 {
-                    tt::ScopedLock l(m_);
+                    tt::SysvScopedLock l(m_);
                     if (!events_.empty()) {
                         e = events_.back();
                         events_.pop_back();
@@ -1905,7 +1906,7 @@ public:
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         tt_mfattr::UnkBox *b = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (i >= count_) return E_INVALIDARG;
             size_t pos = lower_bound_locked(i);
             if (pos < nslots_ && slots_[pos].idx == i) {
@@ -1941,7 +1942,7 @@ public:
         if (hr < 0) return hr;
         bool ok = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (count_ < UINT32_MAX && (!box || ensure_cap_locked(nslots_ + 1))) {
                 if (box) slots_[nslots_++] = { count_, box };
                 count_++;
@@ -1956,7 +1957,7 @@ public:
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         tt_mfattr::UnkBox *b = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (i >= count_) return E_INVALIDARG;
             size_t pos = lower_bound_locked(i);
             if (pos < nslots_ && slots_[pos].idx == i) {
@@ -1988,7 +1989,7 @@ public:
         if (hr < 0) return hr;
         bool ok = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (count_ < UINT32_MAX && i < UINT32_MAX && (!box || ensure_cap_locked(nslots_ + 1))) {
                 if (i >= count_) {
                     if (box) slots_[nslots_++] = { i, box };
@@ -2017,7 +2018,7 @@ public:
         Slot *drop = nullptr;
         size_t drop_n = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             drop = slots_; drop_n = nslots_;
             slots_ = nullptr; nslots_ = cap_ = 0; count_ = 0;
         }
@@ -2333,7 +2334,7 @@ public:
         if (data) {
             bool already = false;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 already = is_locked_;
                 base = locked_;
             }
@@ -2344,7 +2345,7 @@ public:
                 if (hr < 0) return hr;
                 bool extra = false;
                 {
-                    tt::ScopedLock l(lock_);
+                    tt::SysvScopedLock l(lock_);
                     if (!is_locked_) {
                         locked_ = p;
                         is_locked_ = true;
@@ -3189,7 +3190,7 @@ public:
         if (!key || !tt_probe_peek_copy(&k, key, sizeof(k))) return S_FALSE;
         Holder *snap = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             for (const auto &e : items_) {
                 if (e.key == k) { snap = e.val; if (snap) snap->grab(); break; }
             }
@@ -3215,7 +3216,7 @@ public:
         Holder *old = nullptr;
         bool full = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             for (auto &e : items_) {
                 if (e.key == k) {
                     old = e.val;
@@ -3301,7 +3302,7 @@ public:
         GUID found;
         bool ok = false;
         {
-            tt::ScopedLock l(plugin_lock);
+            tt::SysvScopedLock l(plugin_lock);
             for (const auto &e : preferred_plugins())
                 if (e.type == type && pc_selector_eq(e.selector.data(), (const WCHAR *)sel_u16.c_str())) {
                     found = e.clsid;
@@ -3323,7 +3324,7 @@ public:
         GUID found;
         bool ok = false, oom = false;
         {
-            tt::ScopedLock l(plugin_lock);
+            tt::SysvScopedLock l(plugin_lock);
             DWORD cur = 0;
             for (const auto &e : preferred_plugins()) {
                 if (e.type != type) continue;
@@ -3374,7 +3375,7 @@ public:
         sel.resize(sel_u16.size() + 1u);
         memcpy(sel.data(), sel_u16.data(), sel_u16.size() * sizeof(WCHAR));
         sel[sel_u16.size()] = 0;
-        tt::ScopedLock l(plugin_lock);
+        tt::SysvScopedLock l(plugin_lock);
         auto &prefs = preferred_plugins();
         for (size_t i = 0; i < prefs.size(); i++) {
             if (prefs[i].type == type && pc_selector_eq(prefs[i].selector.data(), sel.data())) {
@@ -3398,7 +3399,7 @@ public:
         if (!clsid || !tt_peek_copy(&g, clsid, sizeof g)) return E_POINTER;
         if (!valid_plugin_type(type)) return E_INVALIDARG;
         if (!__atomic_load_n(&disabled_plugin_count, __ATOMIC_ACQUIRE)) return MF_E_NOT_FOUND;
-        tt::ScopedLock l(plugin_lock);
+        tt::SysvScopedLock l(plugin_lock);
         for (const auto &e : disabled_plugins())
             if (e.type == type && guid_eq(e.clsid, g)) return S_OK;
         return MF_E_NOT_FOUND;
@@ -3410,7 +3411,7 @@ public:
         GUID found;
         bool ok = false;
         {
-            tt::ScopedLock l(plugin_lock);
+            tt::SysvScopedLock l(plugin_lock);
             DWORD cur = 0;
             for (const auto &e : disabled_plugins()) {
                 if (e.type != type) continue;
@@ -3430,7 +3431,7 @@ public:
         GUID g;
         if (!clsid || !tt_peek_copy(&g, clsid, sizeof g)) return E_POINTER;
         if (!valid_plugin_type(type)) return E_INVALIDARG;
-        tt::ScopedLock l(plugin_lock);
+        tt::SysvScopedLock l(plugin_lock);
         auto &dis = disabled_plugins();
         for (size_t i = 0; i < dis.size(); i++) {
             if (dis[i].type == type && guid_eq(dis[i].clsid, g)) {
@@ -3454,7 +3455,7 @@ public:
 bool tt_mf_plugin_is_disabled(DWORD plugin_type, const GUID &clsid)
 {
     if (!__atomic_load_n(&disabled_plugin_count, __ATOMIC_ACQUIRE)) return false;
-    tt::ScopedLock l(plugin_lock);
+    tt::SysvScopedLock l(plugin_lock);
     for (const auto &e : disabled_plugins())
         if (e.type == plugin_type && guid_eq(e.clsid, clsid)) return true;
     return false;
@@ -3575,7 +3576,7 @@ public:
     {
         if (!hEvent || hEvent == INVALID_HANDLE_VALUE) return E_INVALIDARG;
         UINT64 val;
-        { tt::ScopedLock l(lock_); val = release_val_; }
+        { tt::SysvScopedLock l(lock_); val = release_val_; }
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
@@ -3590,7 +3591,7 @@ public:
         UINT64 relcomp = d3d12_fence_completed(release_fence_);
         if (rcomp == ~(UINT64)0 || relcomp == ~(UINT64)0) return (HRESULT)0x887A0005;   /* DXGI_ERROR_DEVICE_REMOVED */
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (ready_enqueued_ || rcomp >= ready_val_) {
                 ready_val_ = (rcomp >= ready_val_ ? rcomp : ready_val_) + 1;
                 ready_enqueued_ = false;
@@ -3610,13 +3611,13 @@ HRESULT WINAPI D3D12SyncCommands::EnqueueResourceReady(void *producer_queue)
     if (!producer_queue) return E_POINTER;
     if (!tt_probe_com_slots(producer_queue, { 14 }, false)) return E_INVALIDARG;
     UINT64 val;
-    { tt::ScopedLock l(o_->lock_); val = o_->ready_val_; }
+    { tt::SysvScopedLock l(o_->lock_); val = o_->ready_val_; }
     tt::CallRefs refs;
     o_->AddRef();
     refs.hold(o_);
     HRESULT hr = d3d12_queue_signal(producer_queue, o_->ready_fence_, val);
     if (hr >= 0) {
-        tt::ScopedLock l(o_->lock_);
+        tt::SysvScopedLock l(o_->lock_);
         if (o_->ready_val_ == val) o_->ready_enqueued_ = true;
     }
     return hr;
@@ -3626,7 +3627,7 @@ HRESULT WINAPI D3D12SyncCommands::EnqueueResourceReadyWait(void *consumer_queue)
     if (!consumer_queue) return E_POINTER;
     if (!tt_probe_com_slots(consumer_queue, { 15 }, false)) return E_INVALIDARG;
     UINT64 val;
-    { tt::ScopedLock l(o_->lock_); val = o_->ready_val_; }
+    { tt::SysvScopedLock l(o_->lock_); val = o_->ready_val_; }
     tt::CallRefs refs;
     o_->AddRef();
     refs.hold(o_);
@@ -3636,7 +3637,7 @@ HRESULT WINAPI D3D12SyncCommands::SignalEventOnResourceReady(HANDLE hEvent)
 {
     if (!hEvent || hEvent == INVALID_HANDLE_VALUE) return E_INVALIDARG;
     UINT64 val;
-    { tt::ScopedLock l(o_->lock_); val = o_->ready_val_; }
+    { tt::SysvScopedLock l(o_->lock_); val = o_->ready_val_; }
     tt::CallRefs refs;
     o_->AddRef();
     refs.hold(o_);
@@ -3647,13 +3648,13 @@ HRESULT WINAPI D3D12SyncCommands::EnqueueResourceRelease(void *consumer_queue)
     if (!consumer_queue) return E_POINTER;
     if (!tt_probe_com_slots(consumer_queue, { 14 }, false)) return E_INVALIDARG;
     UINT64 next;
-    { tt::ScopedLock l(o_->lock_); next = ++o_->release_next_; }
+    { tt::SysvScopedLock l(o_->lock_); next = ++o_->release_next_; }
     tt::CallRefs refs;
     o_->AddRef();
     refs.hold(o_);
     HRESULT hr = d3d12_queue_signal(consumer_queue, o_->release_fence_, next);
     if (hr >= 0) {
-        tt::ScopedLock l(o_->lock_);
+        tt::SysvScopedLock l(o_->lock_);
         if (next > o_->release_val_) o_->release_val_ = next;
     }
     return hr;
