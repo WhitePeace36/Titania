@@ -19,6 +19,7 @@
 #include "util/fiber_tls.h"
 #include "util/try_alloc.h"
 #include "util/com_cold.h"
+#include "util/com_publish.h"
 #include "util/sysv_lock.h"
 #include <cstdarg>
 #include <new>
@@ -289,9 +290,7 @@ public:
     }
     HRESULT WINAPI GetTrustLevel(int *level) override
     {
-        if (!level || !tt_mem_writable(level, sizeof(*level))) return E_POINTER;
-        *level = 0;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(level), 0u) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI Complete() override
     {
@@ -319,9 +318,7 @@ public:
     }
     HRESULT WINAPI GetTrustLevel(int *level) override
     {
-        if (!level || !tt_mem_writable(level, sizeof(*level))) return E_POINTER;
-        *level = 0;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(level), 0u) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetDeferral(IInspectable **result) override;
 };
@@ -504,9 +501,7 @@ public:
     }
     HRESULT WINAPI GetTrustLevel(int *level) override
     {
-        if (!level || !tt_mem_writable(level, sizeof(*level))) return E_POINTER;
-        *level = 0;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(level), 0u) ? S_OK : E_POINTER;
     }
 
     HRESULT WINAPI put_Completed(IAsyncActionCompletedHandler_CM *handler) override
@@ -554,8 +549,7 @@ public:
     }
     HRESULT WINAPI get_Completed(IAsyncActionCompletedHandler_CM **handler) override
     {
-        if (!handler || !tt_mem_writable(handler, sizeof(*handler))) return E_POINTER;
-        *handler = nullptr;
+        if (!tt::com_clear(handler)) return E_POINTER;
         AsyncHandlerNode *node = nullptr;
         tt::SysvScopedLock lk2(lock_);
         if (closed_) {
@@ -571,7 +565,7 @@ public:
             IAsyncActionCompletedHandler_CM *h = node->handler;
             if (h) {
                 { tt::AppCall app; h->AddRef(); }
-                if (!tt_poke(handler, h)) { tt::com_release_safe(h); return E_POINTER; }
+                return tt::com_publish_guest_owned(handler, h);
             }
         }
         return S_OK;
@@ -593,8 +587,7 @@ public:
         bool cl = closed_;
         lk2.unlock();
         if (cl) return E_ILLEGAL_METHOD_CALL_;
-        *id = id_;
-        return S_OK;
+        return tt::com_poke_u32_ms(id, id_) ? S_OK : E_POINTER;
     }
     HRESULT info_get_status(int32_t *st)
     {
@@ -603,9 +596,11 @@ public:
         bool cl = closed_;
         int32_t cur = status_;
         lk2.unlock();
-        if (cl) { *st = 4; return E_ILLEGAL_METHOD_CALL_; }
-        *st = cur;
-        return S_OK;
+        if (cl) {
+            (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(st), 4u);
+            return E_ILLEGAL_METHOD_CALL_;
+        }
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(st), static_cast<uint32_t>(cur)) ? S_OK : E_POINTER;
     }
     HRESULT info_get_error(HRESULT *err)
     {
@@ -614,8 +609,7 @@ public:
         bool cl = closed_;
         lk2.unlock();
         if (cl) return E_ILLEGAL_METHOD_CALL_;
-        *err = S_OK;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(err), 0u) ? S_OK : E_POINTER;
     }
     HRESULT info_cancel()
     {
@@ -786,19 +780,16 @@ public:
     }
     HRESULT WINAPI GetTrustLevel(int *level) override
     {
-        if (!level || !tt_mem_writable(level, sizeof(*level))) return E_POINTER;
-        *level = 0;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(level), 0u) ? S_OK : E_POINTER;
     }
 
-    HRESULT WINAPI get_Interval(TimeSpan_ *value) override
+    HRESULT WINAPI TT_NOSP get_Interval(TimeSpan_ *value) override
     {
         if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
         tt::ScopedLock lk2(lock_);
         int64_t dur = interval_100ns_;
         lk2.unlock();
-        memcpy(&value->Duration, &dur, sizeof(dur));
-        return S_OK;
+        return tt_poke_copy(&value->Duration, &dur, sizeof(dur)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI put_Interval(TimeSpan_ value) override
     {
@@ -811,23 +802,21 @@ public:
         if (was_running) Start();
         return S_OK;
     }
-    HRESULT WINAPI get_IsRunning(BYTE *value) override
+    HRESULT WINAPI TT_NOSP get_IsRunning(BYTE *value) override
     {
         if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
         tt::ScopedLock lk2(lock_);
         BYTE r = running_ ? 1 : 0;
         lk2.unlock();
-        *value = r;
-        return S_OK;
+        return tt_poke_copy(value, &r, sizeof(r)) ? S_OK : E_POINTER;
     }
-    HRESULT WINAPI get_IsRepeating(BYTE *value) override
+    HRESULT WINAPI TT_NOSP get_IsRepeating(BYTE *value) override
     {
         if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
         tt::ScopedLock lk2(lock_);
         BYTE rep = repeating_ ? 1 : 0;
         lk2.unlock();
-        *value = rep;
-        return S_OK;
+        return tt_poke_copy(value, &rep, sizeof(rep)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI put_IsRepeating(BYTE value) override
     {
@@ -842,7 +831,7 @@ public:
     {
         if (!token || !tt_mem_writable(token, sizeof(*token))) return E_POINTER;
         EventRegistrationToken zero = { 0 };
-        tt_poke_copy(token, &zero, sizeof(zero));
+        if (!tt_poke_copy(token, &zero, sizeof(zero))) return E_POINTER;
         if (!handler || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
         tt::SelfPin<DispatcherQueueTimerImpl> pin(this);
         { tt::AppCall app; handler->AddRef(); }
@@ -1630,10 +1619,7 @@ public:
 
     HRESULT request_shutdown(IAsyncAction_CM **out_action)
     {
-        if (out_action) {
-            IAsyncAction_CM *nul = nullptr;
-            if (!tt_probe_poke_copy(out_action, &nul, sizeof(nul))) return E_POINTER;
-        }
+        if (out_action && !tt::com_clear(out_action)) return E_POINTER;
         ShutdownAsyncAction *act = nullptr;
 
         if (out_action) {
@@ -1641,13 +1627,7 @@ public:
             if (state_ == QState::ShutDown) {
                 lk2.unlock();
                 act = new (std::nothrow) ShutdownAsyncAction(true);
-                if (!act) return E_OUTOFMEMORY;
-                IAsyncAction_CM *out_ptr = act;
-                if (!tt_probe_poke_copy(out_action, &out_ptr, sizeof(out_ptr))) {
-                    act->Release();
-                    return E_POINTER;
-                }
-                return S_OK;
+                return tt::com_publish_owned(out_action, act);
             }
             act = new (std::nothrow) ShutdownAsyncAction(false);
             if (!act) { lk2.unlock(); return E_OUTOFMEMORY; }
@@ -1660,8 +1640,7 @@ public:
             shutdown_actions_.push_back(act);
             lk2.unlock();
 
-            IAsyncAction_CM *out_ptr = act;
-            if (!tt_probe_poke_copy(out_action, &out_ptr, sizeof(out_ptr))) {
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out_action), static_cast<IAsyncAction_CM *>(act))) {
                 bool removed = false;
                 {
                     tt::SysvScopedLock lk_rb(lock_);
@@ -1750,15 +1729,13 @@ public:
     }
     HRESULT WINAPI GetTrustLevel(int *level) override
     {
-        if (!level || !tt_mem_writable(level, sizeof(*level))) return E_POINTER;
-        *level = 0;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(level), 0u) ? S_OK : E_POINTER;
     }
 
     /* IDispatcherQueue */
     HRESULT WINAPI CreateTimer(IDispatcherQueueTimer_CM **result) override
     {
-        if (!result || !tt_poke_zero(result, sizeof *result)) return E_POINTER;
+        if (!tt::com_clear(result)) return E_POINTER;
         tt::SysvScopedLock lk2(lock_);
         UINT_PTR tid = next_timer_id_++;
         lk2.unlock();
@@ -1772,12 +1749,7 @@ public:
         }
         timers_.push_back(t);
         lk3.unlock();
-        IDispatcherQueueTimer_CM *out_t = t;
-        if (!tt_probe_poke_copy(result, &out_t, sizeof out_t)) {
-            t->Release();
-            return E_POINTER;
-        }
-        return S_OK;
+        return tt::com_publish_owned(result, t);
     }
 
     HRESULT WINAPI TryEnqueue(IDispatcherQueueHandler_ *callback, BYTE *result) override
@@ -1789,7 +1761,7 @@ public:
     {
         if (!result || !tt_mem_writable(result, sizeof(*result))) return E_POINTER;
         BYTE z = 0;
-        tt_poke_copy(result, &z, sizeof z);
+        if (!tt_poke_copy(result, &z, sizeof z)) return E_POINTER;
         if (!callback || !tt_probe_com_iface(callback, 4, true)) return E_INVALIDARG;
         drain_retired();
 
@@ -1830,7 +1802,7 @@ public:
     {
         if (!token || !tt_mem_writable(token, sizeof(*token))) return E_POINTER;
         EventRegistrationToken zero = { 0 };
-        tt_poke_copy(token, &zero, sizeof(zero));
+        if (!tt_poke_copy(token, &zero, sizeof(zero))) return E_POINTER;
         if (!handler || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
         tt::SelfPin<DispatcherQueueImpl> pin(this);
         { tt::AppCall app; handler->AddRef(); }
@@ -1872,7 +1844,7 @@ public:
     {
         if (!token || !tt_mem_writable(token, sizeof(*token))) return E_POINTER;
         EventRegistrationToken zero = { 0 };
-        tt_poke_copy(token, &zero, sizeof(zero));
+        if (!tt_poke_copy(token, &zero, sizeof(zero))) return E_POINTER;
         if (!handler || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
         tt::SelfPin<DispatcherQueueImpl> pin(this);
         { tt::AppCall app; handler->AddRef(); }
@@ -1918,12 +1890,12 @@ ULONG WINAPI TT_NOSP DispatcherQueue2TearOff::Release() { return owner->Release(
 HRESULT WINAPI DispatcherQueue2TearOff::GetIids(ULONG *count, GUID **iids) { return owner->GetIids(count, iids); }
 HRESULT WINAPI DispatcherQueue2TearOff::GetRuntimeClassName(HSTRING *name) { return owner->GetRuntimeClassName(name); }
 HRESULT WINAPI DispatcherQueue2TearOff::GetTrustLevel(int *level) { return owner->GetTrustLevel(level); }
-HRESULT WINAPI DispatcherQueue2TearOff::get_HasThreadAccess(BYTE *value)
+HRESULT WINAPI TT_NOSP DispatcherQueue2TearOff::get_HasThreadAccess(BYTE *value)
 {
     if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
     DWORD tid = owner->owner_tid();
-    *value = (tid != 0 && cm_current_tid() == tid) ? 1 : 0;
-    return S_OK;
+    BYTE has = (tid != 0 && cm_current_tid() == tid) ? 1 : 0;
+    return tt_poke_copy(value, &has, sizeof(has)) ? S_OK : E_POINTER;
 }
 
 DispatcherQueueTimerImpl::DispatcherQueueTimerImpl(DispatcherQueueImpl *q, UINT_PTR tid)
@@ -2085,16 +2057,15 @@ ShutdownStartingArgs::~ShutdownStartingArgs()
 
 HRESULT WINAPI ShutdownStartingArgs::GetDeferral(IInspectable **result)
 {
-    if (!result || !tt_mem_writable(result, sizeof(*result))) return E_POINTER;
-    *result = nullptr;
+    if (!result) return E_POINTER;
+    if (!tt_poke_zero(result, sizeof(*result))) return E_POINTER;
     if (!queue_ || !queue_->add_shutdown_deferral()) return E_ILLEGAL_METHOD_CALL_;
     auto *def = new (std::nothrow) ShutdownDeferralObj(queue_);
     if (!def) {
         queue_->complete_shutdown_deferral();
         return E_OUTOFMEMORY;
     }
-    *result = def;
-    return S_OK;
+    return tt::com_publish_owned(result, static_cast<IInspectable *>(def), def);
 }
 
 /* Drained strictly at unlocked coremessaging API entry points (never inside TT_RETIRE_DRAIN_HOOK:
@@ -2536,27 +2507,20 @@ public:
     }
     HRESULT WINAPI GetTrustLevel(int *level) override
     {
-        if (!level || !tt_mem_writable(level, sizeof(*level))) return E_POINTER;
-        *level = 0;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(level), 0u) ? S_OK : E_POINTER;
     }
 
     HRESULT WINAPI get_DispatcherQueue(IDispatcherQueue_CM **value) override
     {
-        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
-        *value = nullptr;
+        if (!tt::com_clear(value)) return E_POINTER;
         if (!queue_) return E_FAIL;
-        queue_->AddRef();
-        *value = queue_;
-        return S_OK;
+        return tt::com_publish(value, static_cast<IDispatcherQueue_CM *>(queue_), queue_);
     }
 
     HRESULT WINAPI ShutdownQueueAsync(IAsyncAction_CM **operation) override
     {
         dq_drain_retired_all();
-        if (!operation || !tt_mem_writable(operation, sizeof(*operation))) return E_POINTER;
-        IAsyncAction_CM *nul = nullptr;
-        if (!tt_probe_poke_copy(operation, &nul, sizeof(nul))) return E_POINTER;
+        if (!tt::com_clear(operation)) return E_POINTER;
         if (!queue_) return E_FAIL;
         return queue_->request_shutdown(operation);
     }
@@ -2574,7 +2538,7 @@ HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQu
     if (options.threadType == DQTYPE_DEDICATED_ &&
         (options.apartmentType < DQTAT_ASTA_ || options.apartmentType > DQTAT_STA_))
         return E_INVALIDARG;
-    if (!tt_poke(out, (IDispatcherQueueController_CM *)nullptr)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
 
     if (options.threadType == DQTYPE_CURRENT_) {
         DWORD tid = cm_current_tid();
@@ -2600,11 +2564,7 @@ HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQu
         DispatcherQueueControllerImpl *ctrl = new (std::nothrow) DispatcherQueueControllerImpl(q, nullptr);
         q->Release();
         if (!ctrl) return E_OUTOFMEMORY;
-        if (!tt_poke(out, static_cast<IDispatcherQueueController_CM *>(ctrl))) {
-            ctrl->Release();
-            return E_POINTER;
-        }
-        return S_OK;
+        return tt::com_publish_owned(out, static_cast<IDispatcherQueueController_CM *>(ctrl), ctrl);
     }
 
     /* DQTYPE_THREAD_DEDICATED: load coremessaging.dll on caller thread before spawning worker */
@@ -2660,7 +2620,7 @@ HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQu
         q->Release();
         return E_OUTOFMEMORY;
     }
-    if (!tt_poke(out, static_cast<IDispatcherQueueController_CM *>(ctrl))) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IDispatcherQueueController_CM *>(ctrl))) {
         q->request_shutdown(nullptr);
         if (!tt_process_only_exiter())
             CM_API("kernel32", "WaitForSingleObject", wfso_t)(th, 5000);
@@ -2727,14 +2687,11 @@ public:
     }
     HRESULT WINAPI GetTrustLevel(int *level) override
     {
-        if (!level || !tt_mem_writable(level, sizeof(*level))) return E_POINTER;
-        *level = 0;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(level), 0u) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI ActivateInstance(IInspectable **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         return E_NOTIMPL;
     }
 };
@@ -2748,8 +2705,7 @@ HRESULT WINAPI DqStaticsTearOff::GetTrustLevel(int *level) { return owner->GetTr
 HRESULT WINAPI DqStaticsTearOff::GetForCurrentThread(IDispatcherQueue_CM **result)
 {
     dq_drain_retired_all();
-    if (!result || !tt_mem_writable(result, sizeof(*result))) return E_POINTER;
-    *result = nullptr;
+    if (!tt::com_clear(result)) return E_POINTER;
     DWORD tid = cm_current_tid();
     DispatcherQueueImpl *q = nullptr;
     tt::SysvScopedLock lk2(g_dq_table_lock);
@@ -2757,7 +2713,10 @@ HRESULT WINAPI DqStaticsTearOff::GetForCurrentThread(IDispatcherQueue_CM **resul
         if (p.first == tid) { if (p.second->try_addref()) q = p.second; break; }
     }
     lk2.unlock();
-    *result = q;
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(result), static_cast<IDispatcherQueue_CM *>(q))) {
+        if (q) q->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -2804,14 +2763,11 @@ public:
     }
     HRESULT WINAPI GetTrustLevel(int *level) override
     {
-        if (!level || !tt_mem_writable(level, sizeof(*level))) return E_POINTER;
-        *level = 0;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(level), 0u) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI ActivateInstance(IInspectable **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         return E_NOTIMPL;
     }
 };
@@ -2922,13 +2878,14 @@ TT_WINRT_CLASS(DispatcherQueueController, u"Windows.System.DispatcherQueueContro
 
 #ifdef __x86_64__
 /* Win64 ABI passes 12-byte DispatcherQueueOptions by hidden pointer in RCX */
-static WINAPI HRESULT tt_CreateDispatcherQueueController(const DispatcherQueueOptions_ *options, IDispatcherQueueController_CM **dispatcherQueueController)
+static WINAPI TT_NOSP HRESULT tt_CreateDispatcherQueueController(const DispatcherQueueOptions_ *options, IDispatcherQueueController_CM **dispatcherQueueController)
 {
-    if (!dispatcherQueueController || !tt_mem_writable(dispatcherQueueController, sizeof(*dispatcherQueueController)))
+    if (!dispatcherQueueController || !tt_poke_zero(dispatcherQueueController, sizeof(*dispatcherQueueController)))
         return E_POINTER;
-    if (!options || !tt_mem_readable(options, sizeof(*options)))
+    DispatcherQueueOptions_ opt{};
+    if (!options || !tt_peek_copy(&opt, options, sizeof(opt)))
         return E_POINTER;
-    return create_dq_controller_impl(*options, dispatcherQueueController);
+    return create_dq_controller_impl(opt, dispatcherQueueController);
 }
 #else
 static WINAPI HRESULT tt_CreateDispatcherQueueController(DispatcherQueueOptions_ options, IDispatcherQueueController_CM **dispatcherQueueController)
@@ -2951,8 +2908,7 @@ static WINAPI HRESULT tt_CreateDispatcherQueueForCurrentThread(IDispatcherQueueC
 static WINAPI HRESULT tt_GetDispatcherQueueForCurrentThread(IDispatcherQueue_CM **result)
 {
     dq_drain_retired_all();
-    if (!result || !tt_mem_writable(result, sizeof(*result)) ||
-        !tt_poke(result, (IDispatcherQueue_CM *)nullptr))
+    if (!tt::com_clear(result))
         return E_POINTER;
     DWORD tid = cm_current_tid();
     DispatcherQueueImpl *q = nullptr;
@@ -2961,7 +2917,7 @@ static WINAPI HRESULT tt_GetDispatcherQueueForCurrentThread(IDispatcherQueue_CM 
         if (p.first == tid) { if (p.second->try_addref()) q = p.second; break; }
     }
     lk2.unlock();
-    if (!tt_poke(result, static_cast<IDispatcherQueue_CM *>(q))) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(result), static_cast<IDispatcherQueue_CM *>(q))) {
         if (q) q->Release();
         return E_POINTER;
     }
@@ -3233,7 +3189,8 @@ CoreUIEndpointImpl *coreui_ref_endpoint(void *p)
 
 HRESULT coreui_create_impl(DWORD flags, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+    if (!out) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (flags & ~0x0000FFFFu) return E_INVALIDARG;
     DWORD tid = cm_current_tid();
     DispatcherQueueImpl *q = nullptr;
@@ -3267,11 +3224,7 @@ HRESULT coreui_create_impl(DWORD flags, void **out)
     if (ctrl) ctrl->Release();
     if (!sess) return E_OUTOFMEMORY;
     if (!sess->publish()) { sess->Release(); return E_OUTOFMEMORY; }
-    if (!tt_poke(out, static_cast<void *>(static_cast<IUnknown *>(sess)))) {
-        sess->Release();
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<IUnknown *>(sess), sess);
 }
 
 /* CoreUICall* CDECL varargs messaging entry points (undecorated in libcoremessaging.a).
@@ -3306,17 +3259,13 @@ static CDECL HRESULT tt_CoreUICallCreateConversationHost(void *a1, ...)
     tt_va_start(ap, a1);
     void **out = va_arg(ap, void **);
     tt_va_end(ap);
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) { sess->Release(); return E_POINTER; }
+    if (!tt::com_clear(out)) { sess->Release(); return E_POINTER; }
     constexpr size_t ep_probe = sizeof(CoreUIEndpointImpl) + 512u + 32u * sizeof(void *);
     auto *ep = tt::try_alloc_probe(ep_probe) ? new (std::nothrow) CoreUIEndpointImpl(sess, 0, true) : nullptr;
     sess->Release();
     if (!ep) return E_OUTOFMEMORY;
     if (!ep->publish()) { ep->Release(); return E_OUTOFMEMORY; }
-    if (!tt_poke(out, static_cast<void *>(static_cast<IUnknown *>(ep)))) {
-        ep->Release();
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<IUnknown *>(ep), ep);
 }
 static CDECL HRESULT tt_CoreUICallCreateEndpointHost(void *a1, ...)
 {
@@ -3328,17 +3277,13 @@ static CDECL HRESULT tt_CoreUICallCreateEndpointHost(void *a1, ...)
     tt_va_start(ap, a1);
     void **out = va_arg(ap, void **);
     tt_va_end(ap);
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) { sess->Release(); return E_POINTER; }
+    if (!tt::com_clear(out)) { sess->Release(); return E_POINTER; }
     constexpr size_t ep_probe = sizeof(CoreUIEndpointImpl) + 512u + 32u * sizeof(void *);
     auto *ep = tt::try_alloc_probe(ep_probe) ? new (std::nothrow) CoreUIEndpointImpl(sess, 0, false) : nullptr;
     sess->Release();
     if (!ep) return E_OUTOFMEMORY;
     if (!ep->publish()) { ep->Release(); return E_OUTOFMEMORY; }
-    if (!tt_poke(out, static_cast<void *>(static_cast<IUnknown *>(ep)))) {
-        ep->Release();
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<IUnknown *>(ep), ep);
 }
 static CDECL HRESULT tt_CoreUICallCreateEndpointHostWithSendPriority(void *a1, ...)
 {
@@ -3351,17 +3296,13 @@ static CDECL HRESULT tt_CoreUICallCreateEndpointHostWithSendPriority(void *a1, .
     DWORD prio = va_arg(ap, DWORD);
     void **out = va_arg(ap, void **);
     tt_va_end(ap);
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) { sess->Release(); return E_POINTER; }
+    if (!tt::com_clear(out)) { sess->Release(); return E_POINTER; }
     constexpr size_t ep_probe = sizeof(CoreUIEndpointImpl) + 512u + 32u * sizeof(void *);
     auto *ep = tt::try_alloc_probe(ep_probe) ? new (std::nothrow) CoreUIEndpointImpl(sess, prio, false) : nullptr;
     sess->Release();
     if (!ep) return E_OUTOFMEMORY;
     if (!ep->publish()) { ep->Release(); return E_OUTOFMEMORY; }
-    if (!tt_poke(out, static_cast<void *>(static_cast<IUnknown *>(ep)))) {
-        ep->Release();
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<IUnknown *>(ep), ep);
 }
 static CDECL TT_NOSP HRESULT tt_CoreUICallGetAddressOfParameterInBuffer(void *a1, ...)
 {
@@ -3438,55 +3379,51 @@ static WINAPI HRESULT tt_CoreUIConfigureUserIntegration(DWORD flags)
 }
 static WINAPI HRESULT tt_CoreUICreate(void **out)
 {
+    if (!out) return E_POINTER;
     return coreui_create_impl(0, out);
 }
-static WINAPI HRESULT tt_CoreUICreateAnonymousStream(void **out)
+static WINAPI TT_NOSP HRESULT tt_CoreUICreateAnonymousStream(void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!out) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     typedef HRESULT (WINAPI *cs_t)(HANDLE, BOOL, void **);
     auto fn = CM_API("ole32", "CreateStreamOnHGlobal", cs_t);
     if (!fn) return E_FAIL;
-    return fn(nullptr, TRUE, out);
+    void *stm = nullptr;
+    HRESULT hr = fn(nullptr, TRUE, &stm);
+    if (hr < 0) return hr;
+    return tt::com_publish_guest_owned(out, stm);
 }
 static WINAPI HRESULT tt_CoreUICreateEx(DWORD flags, void **out)
 {
+    if (!out) return E_POINTER;
     return coreui_create_impl(flags, out);
 }
 /* the CoreMessaging test registrar ships only in Windows test builds; CoreUIRouteToTestRegistrar fails the same way */
 static WINAPI HRESULT tt_CoreUIInitializeTestService(void *a1, void *a2, void *a3)
 {
-    if (a3) {
-        if (!tt_mem_writable(a3, sizeof(void *))) return E_POINTER;
-        *(void **)a3 = nullptr;
-    }
+    if (a3 && !tt::com_clear(reinterpret_cast<void **>(a3))) return E_POINTER;
     if (a1 && !tt_mem_readable(a1, sizeof(WCHAR))) return E_INVALIDARG;
     if (a2 && !tt_mem_readable(a2, sizeof(void *))) return E_INVALIDARG;
     return E_NOTIMPL;
 }
 static WINAPI HRESULT tt_CoreUIOpenExisting(void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+    if (!out) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     DWORD tid = cm_current_tid();
     CoreUISessionImpl *s = nullptr;
-    tt::ScopedLock lk2(g_coreui_lock);
+    tt::SysvScopedLock lk2(g_coreui_lock);
     for (auto it = g_tid_coreui.rbegin(); it != g_tid_coreui.rend(); ++it) {
         if (it->first == tid && it->second->try_addref()) { s = it->second; break; }
     }
     lk2.unlock();
     if (!s) return coreui_create_impl(0, out);
-    if (!tt_poke(out, static_cast<void *>(static_cast<IUnknown *>(s)))) {
-        s->Release();
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<IUnknown *>(s), s);
 }
 static WINAPI HRESULT tt_CoreUIRouteToTestRegistrar(void *a1, void *a2)
 {
-    if (a2) {
-        if (!tt_mem_writable(a2, sizeof(void *))) return E_POINTER;
-        *(void **)a2 = nullptr;
-    }
+    if (a2 && !tt::com_clear(reinterpret_cast<void **>(a2))) return E_POINTER;
     if (a1 && !tt_mem_readable(a1, sizeof(WCHAR))) return E_INVALIDARG;
     return E_NOTIMPL;
 }
@@ -3497,7 +3434,7 @@ static WINAPI HRESULT tt_MsgRelease(void *msg);
 
 static WINAPI HRESULT tt_MsgBlobCreateShared(const void *data, DWORD size, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (size && (!data || !tt_mem_readable(data, size))) return E_INVALIDARG;
     tt::Malloc<BYTE> buf(size ? (BYTE *)malloc(size) : nullptr);
     if (size && !buf) return E_OUTOFMEMORY;
@@ -3514,7 +3451,7 @@ static WINAPI HRESULT tt_MsgBlobCreateShared(const void *data, DWORD size, void 
         }
         g_msg_bufs.push_back(b);
     }
-    if (!tt_poke(out, (void *)b)) {
+    if (!tt::com_poke_ptr_ms(out, (void *)b)) {
         tt_MsgRelease(b);
         return E_POINTER;
     }
@@ -3526,13 +3463,13 @@ static WINAPI HRESULT tt_MsgBlobCreateStack(void *buf, DWORD buf_sz, const void 
     if (!buf || !tt_mem_writable(buf, buf_sz)) return E_POINTER;
     if (size && (!data || !tt_mem_readable(data, size))) return E_INVALIDARG;
     if (size > buf_sz) return E_INVALIDARG;
-    if (size) memcpy(buf, data, size);
+    if (size && !tt_copy_guest(buf, data, size)) return E_POINTER;
     return S_OK;
 }
 
 static WINAPI HRESULT tt_MsgBufferShare(void *msg, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (!msg) return E_INVALIDARG;
     tt::ScopedLock lk2(g_msg_lock);
     bool found = false;
@@ -3541,7 +3478,7 @@ static WINAPI HRESULT tt_MsgBufferShare(void *msg, void **out)
     }
     lk2.unlock();
     if (!found) return E_INVALIDARG;
-    if (!tt_poke(out, msg)) {
+    if (!tt::com_poke_ptr_ms(out, msg)) {
         tt_MsgRelease(msg);
         return E_POINTER;
     }
@@ -3569,7 +3506,7 @@ static WINAPI HRESULT tt_MsgRelease(void *msg)
 
 static WINAPI HRESULT tt_MsgStringCreateShared(const WCHAR *str, DWORD cch, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     size_t bytes = 0, total = 0;
     if (!tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes) ||
         !tt::checked_add(bytes, sizeof(WCHAR), &total))
@@ -3591,7 +3528,7 @@ static WINAPI HRESULT tt_MsgStringCreateShared(const WCHAR *str, DWORD cch, void
         }
         g_msg_bufs.push_back(b);
     }
-    if (!tt_poke(out, (void *)b)) {
+    if (!tt::com_poke_ptr_ms(out, (void *)b)) {
         tt_MsgRelease(b);
         return E_POINTER;
     }
@@ -3604,8 +3541,8 @@ static WINAPI HRESULT tt_MsgStringCreateStack(void *buf, DWORD buf_sz, const WCH
     if (buf_sz < sizeof(WCHAR) || cch > (buf_sz - sizeof(WCHAR)) / sizeof(WCHAR)) return E_INVALIDARG;
     size_t bytes = (size_t)cch * sizeof(WCHAR);
     if (bytes && (!str || !tt_mem_readable(str, bytes))) return E_INVALIDARG;
-    if (bytes) memcpy(buf, str, bytes);
-    memset((BYTE *)buf + bytes, 0, sizeof(WCHAR));
+    if (bytes && !tt_copy_guest(buf, str, bytes)) return E_POINTER;
+    if (!tt_poke_zero((BYTE *)buf + bytes, sizeof(WCHAR))) return E_POINTER;
     return S_OK;
 }
 
@@ -3653,8 +3590,7 @@ static WINAPI HRESULT tt_cm_DllCanUnloadNow() { return S_FALSE; }
 
 static WINAPI HRESULT tt_cm_DllGetActivationFactory(HSTRING activatableClassId, tt::IActivationFactory **factory)
 {
-    if (!factory || !tt_mem_writable(factory, sizeof(*factory))) return E_POINTER;
-    *factory = nullptr;
+    if (!tt::com_clear(factory)) return E_POINTER;
     if (!activatableClassId) return E_INVALIDARG;
     uint32_t len = 0;
     const WCHAR *buf = tt_hstring_buffer(activatableClassId, &len);
@@ -3674,8 +3610,7 @@ static WINAPI HRESULT tt_ta_DllCanUnloadNow() { return S_FALSE; }
 
 static WINAPI HRESULT tt_ta_DllGetActivationFactory(HSTRING activatableClassId, tt::IActivationFactory **factory)
 {
-    if (!factory || !tt_mem_writable(factory, sizeof(void *))) return E_POINTER;
-    *factory = nullptr;
+    if (!tt::com_clear(factory)) return E_POINTER;
     if (!activatableClassId) return E_INVALIDARG;
     uint32_t len = 0;
     const WCHAR *buf = tt_hstring_buffer(activatableClassId, &len);
@@ -3694,8 +3629,10 @@ static WINAPI HRESULT tt_ta_DllGetActivationFactory(HSTRING activatableClassId, 
         if (len == clen && !memcmp(buf, cls, clen * sizeof(WCHAR))) {
             auto ro_af = CM_API("combase", "RoGetActivationFactory", HRESULT (WINAPI *)(HSTRING, const GUID *, void **));
             if (!ro_af) return CLASS_E_CLASSNOTAVAILABLE_CM_;
-            HRESULT hr = ro_af(activatableClassId, &IID_IActivationFactory, (void **)factory);
-            return hr == REGDB_E_CLASSNOTREG ? CLASS_E_CLASSNOTAVAILABLE_CM_ : hr;
+            void *fac = nullptr;
+            HRESULT hr = ro_af(activatableClassId, &IID_IActivationFactory, &fac);
+            if (hr < 0) return hr == REGDB_E_CLASSNOTREG ? CLASS_E_CLASSNOTAVAILABLE_CM_ : hr;
+            return tt::com_publish_guest_owned(factory, static_cast<tt::IActivationFactory *>(fac));
         }
     }
     return CLASS_E_CLASSNOTAVAILABLE_CM_;
@@ -3703,8 +3640,7 @@ static WINAPI HRESULT tt_ta_DllGetActivationFactory(HSTRING activatableClassId, 
 
 static WINAPI HRESULT tt_ta_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
         return E_INVALIDARG;
     return CLASS_E_CLASSNOTAVAILABLE_CM_;
@@ -3715,8 +3651,7 @@ static WINAPI void tt_UnregisterAppConstrainedChangeNotification(void *registrat
 
 static WINAPI ULONG tt_RegisterAppStateChangeNotification(void *routine, void *context, void **registration)
 {
-    if (!registration || !tt_mem_writable(registration, sizeof(*registration)) ||
-        !tt_poke(registration, (void *)nullptr))
+    if (!tt::com_clear(registration))
         return 87 /* ERROR_INVALID_PARAMETER */;
     if (!routine) return 87 /* ERROR_INVALID_PARAMETER */;
     tt::SysvScopedLock lk2(g_appstate_lock);
@@ -3726,7 +3661,7 @@ static WINAPI ULONG tt_RegisterAppStateChangeNotification(void *routine, void *c
     if (g_appstate_next == 0) g_appstate_next = 0x41530001u;
     g_appstate_regs.push_back({ (void *)h, routine, context });
     lk2.unlock();
-    if (!tt_poke(registration, (void *)h)) {
+    if (!tt::com_poke_ptr_ms(registration, (void *)h)) {
         tt_UnregisterAppStateChangeNotification((void *)h);
         return 87 /* ERROR_INVALID_PARAMETER */;
     }
@@ -3736,7 +3671,7 @@ static WINAPI ULONG tt_RegisterAppStateChangeNotification(void *routine, void *c
 static WINAPI void tt_UnregisterAppStateChangeNotification(void *registration)
 {
     if (!registration) return;
-    tt::ScopedLock lk2(g_appstate_lock);
+    tt::SysvScopedLock lk2(g_appstate_lock);
     for (auto it = g_appstate_regs.begin(); it != g_appstate_regs.end(); ++it) {
         if (it->handle == registration) {
             g_appstate_regs.erase(it);
@@ -3748,18 +3683,19 @@ static WINAPI void tt_UnregisterAppStateChangeNotification(void *registration)
 
 static WINAPI ULONG tt_RegisterAppConstrainedChangeNotification(void *routine, void *context, void **registration)
 {
-    if (!registration || !tt_mem_writable(registration, sizeof(*registration)) ||
-        !tt_poke(registration, (void *)nullptr))
+    if (!registration)
+        return 87 /* ERROR_INVALID_PARAMETER */;
+    if (!tt::com_clear(registration))
         return 87 /* ERROR_INVALID_PARAMETER */;
     if (!routine) return 87 /* ERROR_INVALID_PARAMETER */;
-    tt::ScopedLock lk2(g_appconstrain_lock);
+    tt::SysvScopedLock lk2(g_appconstrain_lock);
     if (!tt::try_vec_grow(g_appconstrain_regs, g_appconstrain_regs.size() + 1u))
         return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
     uintptr_t h = g_appconstrain_next++;
     if (g_appconstrain_next == 0) g_appconstrain_next = 0x41430001u;
     g_appconstrain_regs.push_back({ (void *)h, routine, context });
     lk2.unlock();
-    if (!tt_poke(registration, (void *)h)) {
+    if (!tt::com_poke_ptr_ms(registration, (void *)h)) {
         tt_UnregisterAppConstrainedChangeNotification((void *)h);
         return 87 /* ERROR_INVALID_PARAMETER */;
     }
@@ -3769,7 +3705,7 @@ static WINAPI ULONG tt_RegisterAppConstrainedChangeNotification(void *routine, v
 static WINAPI void tt_UnregisterAppConstrainedChangeNotification(void *registration)
 {
     if (!registration) return;
-    tt::ScopedLock lk2(g_appconstrain_lock);
+    tt::SysvScopedLock lk2(g_appconstrain_lock);
     for (auto it = g_appconstrain_regs.begin(); it != g_appconstrain_regs.end(); ++it) {
         if (it->handle == registration) {
             g_appconstrain_regs.erase(it);
@@ -3871,22 +3807,20 @@ static WINAPI void tt_BiPtFreeMemory(void *p) { tt_BiPlmFreeMemory(p); }
 
 static WINAPI TT_NOSP DWORD tt_BiGetCancellationTimeoutInMs(DWORD *out_ms)
 {
-    if (!out_ms || !tt_mem_writable(out_ms, sizeof(*out_ms))) {
+    if (!out_ms || !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(out_ms), 5000u)) {
         cm_raise_av(1, out_ms);
         return 87 /* ERROR_INVALID_PARAMETER */;
     }
-    *out_ms = 5000;
     return 0;
 }
 
-static WINAPI NTSTATUS tt_BiIsApplicationTerminateSensitive(const WCHAR *pkg, BOOLEAN *sensitive)
+static WINAPI TT_NOSP NTSTATUS tt_BiIsApplicationTerminateSensitive(const WCHAR *pkg, BOOLEAN *sensitive)
 {
     (void)pkg;
-    if (!sensitive || !tt_mem_writable(sensitive, sizeof(*sensitive))) return (NTSTATUS)0xC000000D;
-    *sensitive = 0;
+    if (!sensitive || !tt_poke_zero(sensitive, sizeof(*sensitive))) return (NTSTATUS)0xC000000D;
     return (NTSTATUS)0xC000000D;
 }
-static WINAPI NTSTATUS tt_BiIsApplicationTerminateSensitiveForUser(void *sid, const WCHAR *pkg, BOOLEAN *sensitive)
+static WINAPI TT_NOSP NTSTATUS tt_BiIsApplicationTerminateSensitiveForUser(void *sid, const WCHAR *pkg, BOOLEAN *sensitive)
 {
     (void)sid;
     return tt_BiIsApplicationTerminateSensitive(pkg, sensitive);
@@ -3896,18 +3830,15 @@ static WINAPI NTSTATUS tt_BiEnumerateWorkItemsForPackageNameAndUser(void *sid, c
 {
     (void)sid; (void)pkg; (void)flags;
     if (!count || !tt_mem_writable(count, sizeof(*count))) return (NTSTATUS)0xC000000D;
-    *count = 0;
-    if (items) {
-        if (!tt_mem_writable(items, sizeof(*items))) return (NTSTATUS)0xC000000D;
-        *items = nullptr;
-    }
+    if (items && !tt_mem_writable(items, sizeof(*items))) return (NTSTATUS)0xC000000D;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(count), 0u)) return (NTSTATUS)0xC000000D;
+    if (items && !tt::com_clear(items)) return (NTSTATUS)0xC000000D;
     return 0;
 }
 
 static WINAPI NTSTATUS tt_BiGetActiveBackgroundTasksEvent(HANDLE *ev)
 {
-    if (!ev || !tt_mem_writable(ev, sizeof(*ev))) return (NTSTATUS)0xC000000D;
-    *ev = nullptr;
+    if (!tt::com_clear(ev)) return (NTSTATUS)0xC000000D;
     return 0;
 }
 static WINAPI NTSTATUS tt_BiGetActiveBackgroundTasksEventForUser(void *sid, HANDLE *ev)
@@ -3955,7 +3886,7 @@ static WINAPI TT_NOSP NTSTATUS tt_BiQueryWorkItemForUser(void *sid, const GUID *
         cm_raise_av(0, sid);
         return BI_INVALID_PARAMETER;
     }
-    if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+    if (out) (void)tt::com_clear(out);
     return (NTSTATUS)0xC0000225 /* STATUS_NOT_FOUND */;
 }
 static WINAPI NTSTATUS tt_BiResetActiveSessionForPackage(const WCHAR *pkg) { return bi_package_call(nullptr, false, pkg); }
@@ -4013,11 +3944,10 @@ static WINAPI NTSTATUS tt_BiPtCreateEventForPackageName(const WCHAR *pkg, const 
     (void)pkg;
     return tt_BiPtCreateEvent(trigger_id, flags, out_id);
 }
-static WINAPI NTSTATUS tt_BiPtDeleteEvent(const GUID *id)
+[[gnu::noinline]] static NTSTATUS bi_pt_delete_event_body(const GUID *id)
 {
-    if (!bi_guid_ok(id)) return BI_INVALID_PARAMETER;
-    GUID g;
-    memcpy(&g, id, sizeof(g));
+    GUID g{};
+    if (!tt_probe_read_guid(id, &g)) return BI_INVALID_PARAMETER;
     NTSTATUS st = BI_NOT_FOUND;
     tt::SysvScopedLock lk2(g_bi_psm_lock);
     for (auto it = g_bi_evts.begin(); g.d2 == 0x4249 && it != g_bi_evts.end(); ++it) {
@@ -4025,6 +3955,11 @@ static WINAPI NTSTATUS tt_BiPtDeleteEvent(const GUID *id)
     }
     lk2.unlock();
     return st;
+}
+static WINAPI NTSTATUS tt_BiPtDeleteEvent(const GUID *id)
+{
+    if (!id) return BI_INVALID_PARAMETER;
+    return bi_pt_delete_event_body(id);
 }
 static WINAPI NTSTATUS tt_BiPtActivateDeferredWorkItem(const GUID *id) { return bi_work_item(id); }
 static WINAPI NTSTATUS tt_BiPtActivateInBackground(const GUID *id, DWORD flags) { (void)flags; return bi_work_item(id); }
@@ -4043,8 +3978,9 @@ static WINAPI NTSTATUS tt_BiPtEnableWorkItem(const GUID *id) { return bi_work_it
 static WINAPI NTSTATUS tt_BiPtEnumerateBrokeredEvents(DWORD *count, void **events)
 {
     if (!count || !tt_mem_writable(count, sizeof(*count))) return (NTSTATUS)0xC000000D;
-    *count = 0;
-    if (events && tt_mem_writable(events, sizeof(*events))) *events = nullptr;
+    if (events && !tt_mem_writable(events, sizeof(*events))) return (NTSTATUS)0xC000000D;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(count), 0u)) return (NTSTATUS)0xC000000D;
+    if (events && !tt::com_clear(events)) return (NTSTATUS)0xC000000D;
     return 0;
 }
 static WINAPI NTSTATUS tt_BiPtEnumerateBrokeredEventsEx(DWORD flags, DWORD *count, void **events)
@@ -4065,19 +4001,19 @@ static WINAPI NTSTATUS tt_BiPtEnumerateWorkItemsForPackageNameEx(const WCHAR *pk
 static WINAPI NTSTATUS tt_BiPtGetStatusStateNameFromBrokerEventId(const GUID *id, void *state_name)
 {
     (void)id;
-    if (state_name && tt_mem_writable(state_name, sizeof(uint64_t))) memset(state_name, 0, sizeof(uint64_t));
+    if (state_name) (void)tt_poke_zero(state_name, sizeof(uint64_t));
     return (NTSTATUS)0xC0000225;
 }
 static WINAPI NTSTATUS tt_BiPtQueryBrokerEventId(const GUID *work_item, GUID *event_id)
 {
     (void)work_item;
-    if (event_id && tt_mem_writable(event_id, sizeof(*event_id))) memset(event_id, 0, sizeof(*event_id));
+    if (event_id) (void)tt_poke_zero(event_id, sizeof(*event_id));
     return (NTSTATUS)0xC0000225;
 }
 static WINAPI NTSTATUS tt_BiPtQueryBrokeredEvent(const GUID *id, void **out)
 {
     (void)id;
-    if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+    if (out) (void)tt::com_clear(out);
     return (NTSTATUS)0xC0000225;
 }
 static WINAPI NTSTATUS tt_BiPtQuerySystemStateBroadcastChannels(DWORD *count, void **channels)
@@ -4087,7 +4023,7 @@ static WINAPI NTSTATUS tt_BiPtQuerySystemStateBroadcastChannels(DWORD *count, vo
 static WINAPI NTSTATUS tt_BiPtQueryWorkItem(const GUID *id, void **out)
 {
     (void)id;
-    if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+    if (out) (void)tt::com_clear(out);
     return (NTSTATUS)0xC0000225;
 }
 static WINAPI NTSTATUS tt_BiPtQueryWorkItemEx(const GUID *id, DWORD flags, void **out)
@@ -4119,8 +4055,7 @@ static WINAPI NTSTATUS tt_BiPtSignalTriggerEventEx(const GUID *id, void *data, D
 static WINAPI NTSTATUS tt_PsmQueryCurrentAppState(HANDLE proc, DWORD *state)
 {
     (void)proc;
-    if (!state || !tt_mem_writable(state, sizeof(*state))) return (NTSTATUS)0xC000000D;
-    *state = 0; /* unpackaged Win32 process on Win11 */
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(state), 0u)) return (NTSTATUS)0xC000000D;
     return 0;
 }
 static WINAPI NTSTATUS tt_PsmIsProcessInApplication(HANDLE proc, const WCHAR *app, BOOLEAN *in_app)
@@ -4144,9 +4079,7 @@ static WINAPI void tt_PsmUnregisterAppStateChangeNotification(void *registration
 }
 static WINAPI NTSTATUS tt_PsmTimerInitialize(void **timer)
 {
-    if (!timer || !tt_mem_writable(timer, sizeof(*timer))) return (NTSTATUS)0xC000000D;
-    void *nil = nullptr;
-    if (!tt_poke_copy(timer, &nil, sizeof nil)) return (NTSTATUS)0xC000000D;
+    if (!tt::com_clear(timer)) return (NTSTATUS)0xC000000D;
     uintptr_t h = (uintptr_t)timer;
     tt::SysvScopedLock lk2(g_bi_psm_lock);
     bool found = false;
@@ -4243,7 +4176,7 @@ static WINAPI NTSTATUS tt_PsmDisconnect(void *a1) { return bi_lookup(a1); }
 static WINAPI NTSTATUS tt_PsmGetSessionInfo(DWORD sid, void *buf, DWORD *len)
 {
     (void)sid; (void)buf;
-    if (len && tt_mem_writable(len, sizeof(*len))) *len = 0;
+    if (len) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(len), 0u);
     return 0;
 }
 /* PSM extensions load into the PSM server: a system-only call, and Titania runs no PSM server to extend */
@@ -4257,7 +4190,7 @@ static WINAPI NTSTATUS tt_PsmInitializeExtension(void *a1, void *a2)
 static WINAPI NTSTATUS tt_PsmQueryApplicationInformation(void *a1, DWORD cls, void *buf, DWORD len, DWORD *ret_len)
 {
     (void)a1; (void)cls; (void)buf; (void)len;
-    if (ret_len && tt_mem_writable(ret_len, sizeof(*ret_len))) *ret_len = 0;
+    if (ret_len) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(ret_len), 0u);
     return (NTSTATUS)0xC0000225;
 }
 static WINAPI NTSTATUS tt_PsmQueryApplicationInformation2(void *a1, void *a2, DWORD cls, void *buf, DWORD len, DWORD *ret_len)
@@ -4268,8 +4201,7 @@ static WINAPI NTSTATUS tt_PsmQueryApplicationInformation2(void *a1, void *a2, DW
 static WINAPI NTSTATUS tt_PsmQueryApplicationInterferenceCount(void *a1, DWORD *count)
 {
     (void)a1;
-    if (!count || !tt_mem_writable(count, sizeof(*count))) return (NTSTATUS)0xC000000D;
-    *count = 0;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(count), 0u)) return (NTSTATUS)0xC000000D;
     return 0;
 }
 static WINAPI NTSTATUS tt_PsmQueryApplicationInterferenceCount2(void *a1, void *a2, DWORD *count)
@@ -4280,7 +4212,7 @@ static WINAPI NTSTATUS tt_PsmQueryApplicationInterferenceCount2(void *a1, void *
 static WINAPI NTSTATUS tt_PsmQueryApplicationList(void *a1, void *buf, DWORD *len)
 {
     (void)a1; (void)buf;
-    if (len && tt_mem_writable(len, sizeof(*len))) *len = 0;
+    if (len) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(len), 0u);
     return 0;
 }
 static WINAPI NTSTATUS tt_PsmQueryApplicationList2(void *a1, void *a2, void *buf, DWORD *len)
@@ -4291,7 +4223,7 @@ static WINAPI NTSTATUS tt_PsmQueryApplicationList2(void *a1, void *a2, void *buf
 static WINAPI NTSTATUS tt_PsmQueryApplicationProperties(void *a1, void *props, DWORD *len)
 {
     (void)a1; (void)props;
-    if (len && tt_mem_writable(len, sizeof(*len))) *len = 0;
+    if (len) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(len), 0u);
     return 0;
 }
 static WINAPI NTSTATUS tt_PsmQueryApplicationProperties2(void *a1, void *a2, void *props, DWORD *len)
@@ -4312,7 +4244,7 @@ static WINAPI NTSTATUS tt_PsmQueryApplicationPropertiesByUser(void *sid, void *a
 static WINAPI NTSTATUS tt_PsmQueryApplicationResourceUsage(void *a1, void *usage, DWORD *len)
 {
     (void)a1; (void)usage;
-    if (len && tt_mem_writable(len, sizeof(*len))) *len = 0;
+    if (len) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(len), 0u);
     return 0;
 }
 static WINAPI NTSTATUS tt_PsmQueryApplicationResourceUsage2(void *a1, void *a2, void *usage, DWORD *len)
@@ -4327,7 +4259,7 @@ static WINAPI NTSTATUS tt_PsmQueryApplicationResourceUsageForTimer(void *timer, 
 static WINAPI NTSTATUS tt_PsmQueryMaxMemoryUsage(void *a1, uint64_t *bytes)
 {
     (void)a1;
-    if (bytes && tt_mem_writable(bytes, sizeof(*bytes))) *bytes = 0;
+    if (bytes) (void)tt_poke_zero(bytes, sizeof(*bytes));
     return 0;
 }
 static WINAPI NTSTATUS tt_PsmQueryMaxMemoryUsage2(void *a1, void *a2, uint64_t *bytes) { (void)a2; return tt_PsmQueryMaxMemoryUsage(a1, bytes); }
@@ -4338,14 +4270,14 @@ static WINAPI NTSTATUS tt_PsmQuerySharedCommitByUser(void *sid, uint64_t *bytes)
 static WINAPI NTSTATUS tt_PsmQueryProcessList(void *a1, DWORD *pids, DWORD *count)
 {
     (void)a1; (void)pids;
-    if (count && tt_mem_writable(count, sizeof(*count))) *count = 0;
+    if (count) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(count), 0u);
     return 0;
 }
 static WINAPI NTSTATUS tt_PsmQueryProcessList2(void *a1, void *a2, DWORD *pids, DWORD *count) { (void)a2; return tt_PsmQueryProcessList(a1, pids, count); }
 static WINAPI NTSTATUS tt_PsmQueryTaskCompletionInformation(void *a1, void *info, DWORD *len)
 {
     (void)a1; (void)info;
-    if (len && tt_mem_writable(len, sizeof(*len))) *len = 0;
+    if (len) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(len), 0u);
     return 0;
 }
 static WINAPI NTSTATUS tt_PsmQueryTaskCompletionInformation2(void *a1, void *a2, void *info, DWORD *len)
@@ -4383,7 +4315,7 @@ static WINAPI NTSTATUS tt_PsmRegisterKeyNotification(void *key, void *cb, void *
 static WINAPI NTSTATUS tt_PsmRegisterManagerType(DWORD type, void **handle)
 {
     (void)type;
-    if (handle && tt_mem_writable(handle, sizeof(*handle))) *handle = (void *)(uintptr_t)0x504D0001u;
+    if (handle) (void)tt::com_poke_ptr_ms(handle, (void *)(uintptr_t)0x504D0001u);
     return 0;
 }
 static WINAPI NTSTATUS tt_PsmResetMaxMemoryUsage(void *a1) { return bi_lookup(a1); }

@@ -28,6 +28,7 @@
 #include "util/call_refs.h"
 #include "util/close_error.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/fiber_tls.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
@@ -689,17 +690,20 @@ struct MediaType {
     HRESULT get(WM_MEDIA_TYPE_ *out, DWORD *size) const
     {
         if (!size) return E_POINTER;
+        DWORD cap = 0;
+        if (!tt_mem_writable(size, sizeof(*size)) || !tt_peek_copy(&cap, size, sizeof(cap))) return E_POINTER;
         DWORD need = 0;
         if (fmt.size() > 0xFFFFFFFFu || !tt::checked_add((DWORD)sizeof(WM_MEDIA_TYPE_), (DWORD)fmt.size(), &need))
             return E_OUTOFMEMORY;
-        if (!out) { *size = need; return S_OK; }
-        if (*size < need) { *size = need; return ASF_E_BUFFERTOOSMALL; }
-        *out = mt;
-        out->cbFormat = (ULONG)fmt.size();
-        out->pbFormat = fmt.empty() ? nullptr : (BYTE *)(out + 1);
-        if (!fmt.empty()) memcpy(out + 1, fmt.data(), fmt.size());
-        *size = need;
-        return S_OK;
+        if (!out) return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(size), need) ? S_OK : E_POINTER;
+        if (cap < need) return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(size), need) ? ASF_E_BUFFERTOOSMALL : E_POINTER;
+        if (!tt_mem_writable(out, need)) return E_POINTER;
+        WM_MEDIA_TYPE_ tmp = mt;
+        tmp.cbFormat = (ULONG)fmt.size();
+        tmp.pbFormat = fmt.empty() ? nullptr : (BYTE *)(out + 1);
+        if (!tt_poke_copy(out, &tmp, sizeof(tmp))) return E_POINTER;
+        if (!fmt.empty() && !tt_poke_copy(out + 1, fmt.data(), fmt.size())) return E_POINTER;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(size), need) ? S_OK : E_POINTER;
     }
     template <class T> const T *format() const { return fmt.size() >= sizeof(T) ? (const T *)fmt.data() : nullptr; }
     /* WAVEFORMATEX or PCMWAVEFORMAT (16 bytes, no cbSize: only the fields before it are read) */
@@ -914,14 +918,16 @@ public:
     }
     bool ok() const { return data_ != nullptr; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_INSSBuffer }); }
-    HRESULT WINAPI GetLength(DWORD *len) override { if (!len) return E_INVALIDARG; return tt_poke(len, len_) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetLength(DWORD *len) override { if (!len) return E_INVALIDARG; return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(len), len_) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetLength(DWORD len) override { if (len > max_) return E_INVALIDARG; len_ = len; return S_OK; }
-    HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len) return E_INVALIDARG; return tt_poke(len, max_) ? S_OK : E_POINTER; }
-    HRESULT WINAPI GetBuffer(BYTE **buf) override { if (!buf) return E_INVALIDARG; return tt_poke(buf, data_) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len) return E_INVALIDARG; return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(len), max_) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetBuffer(BYTE **buf) override { if (!buf) return E_INVALIDARG; return tt::com_poke_ptr_ms(reinterpret_cast<void **>(buf), data_) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetBufferAndLength(BYTE **buf, DWORD *len) override
     {
         if (!buf || !len) return E_INVALIDARG;
-        return (tt_poke(buf, data_) && tt_poke(len, len_)) ? S_OK : E_POINTER;
+        if (!tt_mem_writable(buf, sizeof(*buf)) || !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
+        return (tt::com_poke_ptr_ms(reinterpret_cast<void **>(buf), data_) &&
+                tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(len), len_)) ? S_OK : E_POINTER;
     }
 };
 
@@ -970,7 +976,7 @@ public:
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, {}); }
-    HRESULT WINAPI GetCapabilities(DWORD *caps) override { if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER; *caps = 1 | 2 | 4; return S_OK; }
+    HRESULT WINAPI GetCapabilities(DWORD *caps) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(caps), 1u | 2u | 4u) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetLength(QWORD *len) override
     {
         if (!len || !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
@@ -1019,7 +1025,7 @@ public:
         QWORD p = 0, l = 0;
         GetCurrentPosition(&p); GetLength(&l);
         BOOL val = p >= l;
-        return tt_poke(eos, val) ? S_OK : E_POINTER;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(eos), static_cast<uint32_t>(val)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI Read(BYTE *buf, ULONG n, ULONG *got) override
     {
@@ -1039,7 +1045,7 @@ public:
             if (head.size() >= end) tt_peek_copy(head.data() + pos_, buf, end - (size_t)pos_);
         }
         if (hr >= 0) pos_ += g;
-        if (got && !tt_poke(got, g)) return E_POINTER;
+        if (got && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(got), g)) return E_POINTER;
         return hr < 0 ? hr : S_OK;
     }
     HRESULT WINAPI BeginRead(BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
@@ -1063,8 +1069,7 @@ public:
     }
     HRESULT WINAPI EndRead(IMFAsyncResult_ *res, ULONG *got) override
     {
-        if (!got || !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
-        *got = 0;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(got), 0u)) return E_POINTER;
         if (!res || !tt_probe_com_iface(res, 7, true)) return E_INVALIDARG;
         tt::CallRefs refs;
         tt::IUnknown *obj = nullptr;
@@ -1078,7 +1083,7 @@ public:
                 refs.hold(p, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
                 ULONG bytes = static_cast<IoDone *>(p)->bytes;
                 refs.undo(p);
-                if (!tt_poke(got, bytes)) return E_POINTER;
+                if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(got), bytes)) return E_POINTER;
             }
             refs.undo(obj);
         }
@@ -1098,7 +1103,7 @@ public:
         ULONG w = (ULONG)w_sz;
         if (w > n) w = n;
         if (hr >= 0) pos_ += w;
-        if (written && !tt_poke(written, w)) return E_POINTER;
+        if (written && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(written), w)) return E_POINTER;
         return hr < 0 ? hr : S_OK;
     }
     HRESULT WINAPI BeginWrite(const BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
@@ -1798,7 +1803,7 @@ public:
             if (hr >= 0) {
                 if (a) { tt::AppCall app; b->SetLength(size); }
                 else b->SetLength(size);
-                if (!tt_poke(out, b)) return E_POINTER;
+                if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), b)) return E_POINTER;
                 refs.give(b);
             }
         }
@@ -2100,7 +2105,7 @@ class StreamConfig final : public tt::Com<StreamConfig, IWMStreamConfig_> {
         using TearOff::TearOff;
         MediaType type;
         HRESULT WINAPI GetType(GUID *t) override { if (!t || !tt_probe_poke_copy(t, &type.mt.majortype, sizeof(*t))) return E_POINTER; return S_OK; }
-        HRESULT WINAPI GetMediaType(WM_MEDIA_TYPE_ *mt, DWORD *size) override { return type.get(mt, size); }
+        HRESULT WINAPI __attribute__((no_stack_protector)) GetMediaType(WM_MEDIA_TYPE_ *mt, DWORD *size) override { return type.get(mt, size); }
         HRESULT WINAPI SetMediaType(WM_MEDIA_TYPE_ *mt) override
         {
             WM_MEDIA_TYPE_ snap{};
@@ -2121,14 +2126,11 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID g{};
         if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
-        if (g == IID_IWMMediaProps) {
-            AddRef();
-            if (!tt_poke(out, (void *)static_cast<IWMMediaProps_ *>(&props_))) { Release(); return E_POINTER; }
-            return S_OK;
-        }
+        if (g == IID_IWMMediaProps)
+            return tt::com_publish(out, static_cast<IWMMediaProps_ *>(&props_), this);
         return qi(g, out, { &IID_IWMStreamConfig });
     }
     HRESULT WINAPI GetStreamType(GUID *t) override { if (!t || !tt_probe_poke_copy(t, &props_.type.mt.majortype, sizeof(*t))) return E_POINTER; return S_OK; }
@@ -2158,9 +2160,9 @@ public:
         conn_ = std::move(tmp);
         return S_OK;
     }
-    HRESULT WINAPI GetBitrate(DWORD *r) override { if (!r || !tt_probe_poke_copy(r, &bitrate_, sizeof(*r))) return E_POINTER; return S_OK; }
+    HRESULT WINAPI GetBitrate(DWORD *r) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(r), bitrate_) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetBitrate(DWORD r) override { bitrate_ = r; return S_OK; }
-    HRESULT WINAPI GetBufferWindow(DWORD *ms) override { if (!ms || !tt_probe_poke_copy(ms, &window_, sizeof(*ms))) return E_POINTER; return S_OK; }
+    HRESULT WINAPI GetBufferWindow(DWORD *ms) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(ms), window_) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetBufferWindow(DWORD ms) override { window_ = ms; return S_OK; }
 };
 
@@ -2173,7 +2175,7 @@ public:
     OutputProps(const MediaType &t, WORD stream) : major_(t.mt.majortype), type_(t), conn_(std::to_string(stream)) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWMMediaProps, &IID_IWMOutputMediaProps }); }
     HRESULT WINAPI GetType(GUID *t) override { if (!t || !tt_probe_poke_copy(t, &major_, sizeof(*t))) return E_POINTER; return S_OK; }
-    HRESULT WINAPI GetMediaType(WM_MEDIA_TYPE_ *mt, DWORD *size) override { return type_.get(mt, size); }
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetMediaType(WM_MEDIA_TYPE_ *mt, DWORD *size) override { return type_.get(mt, size); }
     HRESULT WINAPI SetMediaType(WM_MEDIA_TYPE_ *mt) override
     {
         WM_MEDIA_TYPE_ snap{};
@@ -2229,7 +2231,8 @@ public:
     }
     HRESULT WINAPI GetType(GUID *t) override
     {
-        GUID g = tt::locked_copy(lock_, type_);
+        GUID g{};
+        { tt::SysvScopedLock l(lock_); g = type_; }
         if (!t || !tt_probe_poke_copy(t, &g, sizeof(g))) return E_POINTER;
         return S_OK;
     }
@@ -2288,7 +2291,8 @@ public:
     }
     HRESULT WINAPI GetType(GUID *t) override
     {
-        GUID g = tt::locked_copy(lock_, type_);
+        GUID g{};
+        { tt::SysvScopedLock l(lock_); g = type_; }
         if (!t || !tt_probe_poke_copy(t, &g, sizeof(g))) return E_POINTER;
         return S_OK;
     }
@@ -2305,7 +2309,8 @@ public:
         if (!br || !buf || !tt_mem_writable(br, sizeof(*br)) || !tt_mem_writable(buf, sizeof(*buf))) return E_POINTER;
         DWORD br_v = 0, buf_v = 0;
         { tt::ScopedLock l(lock_); br_v = bitrate_; buf_v = buffer_; }
-        if (!tt_poke(br, br_v) || !tt_poke(buf, buf_v)) return E_POINTER;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(br), br_v) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(buf), buf_v)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI SetBandwidth(DWORD br, DWORD buf) override
@@ -2419,7 +2424,12 @@ public:
         tt::SysvScopedLock l(plock_);
         version_ = ver; storage_fmt_ = sf; name_ = name; desc_ = desc;
     }
-    HRESULT get_version(int *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = tt::locked_copy(plock_, version_); return S_OK; }
+    HRESULT get_version(int *v)
+    {
+        if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+        int val = tt::locked_copy(plock_, version_);
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), static_cast<uint32_t>(val)) ? S_OK : E_POINTER;
+    }
     HRESULT get_name(WCHAR *name, DWORD *len)
     {
         if (!len || !tt_mem_writable(len, sizeof(*len))) return E_INVALIDARG;
@@ -2472,14 +2482,12 @@ public:
             for (const auto &s : c_->streams)
                 if (std::find(rem.begin(), rem.end(), s.number) == rem.end()) total++;
         }
-        *count = total;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(count), total) ? S_OK : E_POINTER;
     }
     HRESULT get_stream(DWORD i, IWMStreamConfig_ **config)
     {
         if (!config) return E_INVALIDARG;
-        if (!tt_mem_writable(config, sizeof(*config))) return E_POINTER;
-        *config = nullptr;
+        if (!tt::com_clear(config)) return E_POINTER;
         DWORD core_idx = 0;
         if (c_) {
             std::vector<WORD> rem;
@@ -2502,11 +2510,7 @@ public:
                     core_idx++;
                 }
             }
-            if (matched) {
-                if (!sc) return E_OUTOFMEMORY;
-                if (!tt_poke(config, static_cast<IWMStreamConfig_ *>(sc))) { sc->Release(); return E_POINTER; }
-                return S_OK;
-            }
+            if (matched) return tt::com_publish_owned(config, static_cast<IWMStreamConfig_ *>(sc), sc);
         }
         DWORD ei = i - core_idx;
         tt::CallRefs refs;
@@ -2519,14 +2523,12 @@ public:
         }
         refs.hold(box, [](void *x) { static_cast<tt::ComBoxNode<IWMStreamConfig_> *>(x)->unpin(); });
         if (!tt::com_addref_safe(box->ptr)) return E_FAIL;
-        if (!tt_poke(config, box->ptr)) { tt::com_release_safe(box->ptr); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_guest_owned(config, box->ptr);
     }
     HRESULT get_stream_by_number(WORD n, IWMStreamConfig_ **config)
     {
         if (!config) return E_INVALIDARG;
-        if (!tt_mem_writable(config, sizeof(*config))) return E_POINTER;
-        *config = nullptr;
+        if (!tt::com_clear(config)) return E_POINTER;
         tt::CallRefs refs;
         self_->AddRef();
         refs.hold(self_);
@@ -2548,10 +2550,7 @@ public:
                 break;
             }
         }
-        if (found_cfg) {
-            if (!tt_poke(config, found_cfg)) { tt::com_release_safe(found_cfg); return E_POINTER; }
-            return S_OK;
-        }
+        if (found_cfg) return tt::com_publish_guest_owned(config, found_cfg);
         if (c_ && !core_removed) {
             StreamConfig *sc = nullptr;
             bool matched = false;
@@ -2563,11 +2562,7 @@ public:
                     matched = true;
                 }
             }
-            if (matched) {
-                if (!sc) return E_OUTOFMEMORY;
-                if (!tt_poke(config, static_cast<IWMStreamConfig_ *>(sc))) { sc->Release(); return E_POINTER; }
-                return S_OK;
-            }
+            if (matched) return tt::com_publish_owned(config, static_cast<IWMStreamConfig_ *>(sc), sc);
         }
         return NS_E_NO_STREAM;
     }
@@ -2656,26 +2651,25 @@ public:
     }
     HRESULT create_new_stream(const GUID &type, IWMStreamConfig_ **c)
     {
-        if (!c || !tt_mem_writable(c, sizeof(*c)) || !tt_poke(c, (IWMStreamConfig_ *)nullptr)) return E_POINTER;
+        if (!c) return E_POINTER;
+        if (!tt::com_clear(c)) return E_POINTER;
         GUID g{};
         if (!tt_probe_guid_ref(type, &g)) return E_INVALIDARG;
         auto *obj = new (std::nothrow) StreamConfig(g);
-        if (!obj) return E_OUTOFMEMORY;
-        if (!tt_poke(c, static_cast<IWMStreamConfig_ *>(obj))) { obj->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(c, static_cast<IWMStreamConfig_ *>(obj), obj);
     }
-    HRESULT get_mutex_count(DWORD *n) { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG; DWORD c = 0; { tt::ScopedLock l(plock_); c = (DWORD)mutexes_.size(); } return tt_poke(n, c) ? S_OK : E_POINTER; }
+    HRESULT get_mutex_count(DWORD *n) { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG; DWORD c = 0; { tt::ScopedLock l(plock_); c = (DWORD)mutexes_.size(); } return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), c) ? S_OK : E_POINTER; }
     HRESULT get_mutex(DWORD i, tt::IUnknown **me)
     {
-        if (!me || !tt_mem_writable(me, sizeof(*me))) return E_INVALIDARG;
-        if (!tt_poke(me, (tt::IUnknown *)nullptr)) return E_POINTER;
+        if (!me) return E_INVALIDARG;
+        if (!tt_mem_writable(me, sizeof(*me))) return E_INVALIDARG;
+        if (!tt::com_clear(me)) return E_POINTER;
         tt::CallRefs refs;
         tt::ComBoxNode<tt::IUnknown> *b = nullptr;
         { tt::SysvScopedLock l(plock_); if (i >= mutexes_.size()) return E_INVALIDARG; b = mutexes_[i]; b->pin(); }
         refs.hold(b, [](void *x) { static_cast<tt::ComBoxNode<tt::IUnknown> *>(x)->unpin(); });
         if (!tt::com_addref_safe(b->ptr)) return E_FAIL;
-        if (!tt_poke(me, b->ptr)) { tt::com_release_safe(b->ptr); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_guest_owned(me, b->ptr);
     }
     HRESULT add_mutex(tt::IUnknown *me)
     {
@@ -2701,7 +2695,7 @@ public:
         if (!me) return E_INVALIDARG;
         tt::ComBoxNode<tt::IUnknown> *drop = nullptr;
         {
-            tt::ScopedLock l(plock_);
+            tt::SysvScopedLock l(plock_);
             for (auto it = mutexes_.begin(); it != mutexes_.end(); ++it)
                 if ((*it)->ptr == me) { drop = *it; mutexes_.erase(it); break; }
         }
@@ -2711,27 +2705,35 @@ public:
     }
     HRESULT create_new_mutex(tt::IUnknown **me)
     {
-        if (!me || !tt_mem_writable(me, sizeof(*me))) return E_POINTER;
+        if (!me) return E_POINTER;
+        if (!tt::com_clear(me)) return E_POINTER;
         auto *obj = new (std::nothrow) MutualExclusionObj;
-        if (!obj) return E_OUTOFMEMORY;
-        if (!tt_poke(me, static_cast<tt::IUnknown *>(obj))) { obj->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(me, static_cast<tt::IUnknown *>(obj), obj);
     }
-    HRESULT get_profile_id(GUID *id) { if (!id || !tt_mem_writable(id, sizeof(*id))) return E_INVALIDARG; *id = tt::locked_copy(plock_, id_); return S_OK; }
-    HRESULT get_storage_format(int *f) { if (!f || !tt_mem_writable(f, sizeof(*f))) return E_INVALIDARG; *f = tt::locked_copy(plock_, storage_fmt_); return S_OK; }
+    HRESULT get_profile_id(GUID *id)
+    {
+        if (!id || !tt_mem_writable(id, sizeof(*id))) return E_INVALIDARG;
+        GUID g = tt::locked_copy(plock_, id_);
+        return tt_poke_copy(id, &g, sizeof(g)) ? S_OK : E_POINTER;
+    }
+    HRESULT get_storage_format(int *f)
+    {
+        if (!f || !tt_mem_writable(f, sizeof(*f))) return E_INVALIDARG;
+        int val = tt::locked_copy(plock_, storage_fmt_);
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(f), static_cast<uint32_t>(val)) ? S_OK : E_POINTER;
+    }
     HRESULT set_storage_format(int f) { if (f != 0 && f != 1) return E_INVALIDARG; tt::ScopedLock l(plock_); storage_fmt_ = f; return S_OK; }
-    HRESULT get_bw_count(DWORD *n) { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG; DWORD c = 0; { tt::ScopedLock l(plock_); c = (DWORD)bw_shares_.size(); } *n = c; return S_OK; }
+    HRESULT get_bw_count(DWORD *n) { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG; DWORD c = 0; { tt::ScopedLock l(plock_); c = (DWORD)bw_shares_.size(); } return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), c) ? S_OK : E_POINTER; }
     HRESULT get_bw(DWORD i, tt::IUnknown **bs)
     {
         if (!bs || !tt_mem_writable(bs, sizeof(*bs))) return E_INVALIDARG;
-        *bs = nullptr;
+        if (!tt::com_clear(bs)) return E_POINTER;
         tt::CallRefs refs;
         tt::ComBoxNode<tt::IUnknown> *b = nullptr;
         { tt::SysvScopedLock l(plock_); if (i >= bw_shares_.size()) return E_INVALIDARG; b = bw_shares_[i]; b->pin(); }
         refs.hold(b, [](void *x) { static_cast<tt::ComBoxNode<tt::IUnknown> *>(x)->unpin(); });
         if (!tt::com_addref_safe(b->ptr)) return E_FAIL;
-        if (!tt_poke(bs, b->ptr)) { tt::com_release_safe(b->ptr); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_guest_owned(bs, b->ptr);
     }
     HRESULT add_bw(tt::IUnknown *bs)
     {
@@ -2757,7 +2759,7 @@ public:
         if (!bs) return E_INVALIDARG;
         tt::ComBoxNode<tt::IUnknown> *drop = nullptr;
         {
-            tt::ScopedLock l(plock_);
+            tt::SysvScopedLock l(plock_);
             for (auto it = bw_shares_.begin(); it != bw_shares_.end(); ++it)
                 if ((*it)->ptr == bs) { drop = *it; bw_shares_.erase(it); break; }
         }
@@ -2767,24 +2769,22 @@ public:
     }
     HRESULT create_new_bw(tt::IUnknown **bs)
     {
-        if (!bs || !tt_mem_writable(bs, sizeof(*bs))) return E_POINTER;
+        if (!bs) return E_POINTER;
+        if (!tt::com_clear(bs)) return E_POINTER;
         auto *obj = new (std::nothrow) BandwidthSharingObj;
-        if (!obj) return E_OUTOFMEMORY;
-        if (!tt_poke(bs, static_cast<tt::IUnknown *>(obj))) { obj->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(bs, static_cast<tt::IUnknown *>(obj), obj);
     }
     HRESULT get_prio(tt::IUnknown **sp)
     {
         if (!sp || !tt_mem_writable(sp, sizeof(*sp))) return E_INVALIDARG;
-        *sp = nullptr;
+        if (!tt::com_clear(sp)) return E_POINTER;
         tt::CallRefs refs;
         tt::ComBoxNode<tt::IUnknown> *b = nullptr;
         { tt::SysvScopedLock l(plock_); b = prio_; if (b) b->pin(); }
         if (!b) return NS_E_NO_STREAM;
         refs.hold(b, [](void *x) { static_cast<tt::ComBoxNode<tt::IUnknown> *>(x)->unpin(); });
         if (!tt::com_addref_safe(b->ptr)) return E_FAIL;
-        if (!tt_poke(sp, b->ptr)) { tt::com_release_safe(b->ptr); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_guest_owned(sp, b->ptr);
     }
     HRESULT set_prio(tt::IUnknown *sp)
     {
@@ -2809,11 +2809,10 @@ public:
     }
     HRESULT create_new_prio(tt::IUnknown **sp)
     {
-        if (!sp || !tt_mem_writable(sp, sizeof(*sp))) return E_POINTER;
+        if (!sp) return E_POINTER;
+        if (!tt::com_clear(sp)) return E_POINTER;
         auto *obj = new (std::nothrow) StreamPrioObj;
-        if (!obj) return E_OUTOFMEMORY;
-        if (!tt_poke(sp, static_cast<tt::IUnknown *>(obj))) { obj->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(sp, static_cast<tt::IUnknown *>(obj), obj);
     }
     HRESULT get_expected_packets(QWORD ms_dur, QWORD *n)
     {
@@ -2878,11 +2877,11 @@ public:
     HRESULT WINAPI ReconfigStream(IWMStreamConfig_ *c) override { return impl_.reconfig_stream(c); }
     HRESULT WINAPI CreateNewStream(const GUID &t, IWMStreamConfig_ **c) override { return impl_.create_new_stream(t, c); }
     HRESULT WINAPI GetMutualExclusionCount(DWORD *n) override { return impl_.get_mutex_count(n); }
-    HRESULT WINAPI GetMutualExclusion(DWORD i, tt::IUnknown **me) override { return impl_.get_mutex(i, me); }
+    HRESULT WINAPI GetMutualExclusion(DWORD i, tt::IUnknown **me) override { if (!me) return E_INVALIDARG; return impl_.get_mutex(i, me); }
     HRESULT WINAPI RemoveMutualExclusion(tt::IUnknown *me) override { return impl_.remove_mutex(me); }
     HRESULT WINAPI AddMutualExclusion(tt::IUnknown *me) override { return impl_.add_mutex(me); }
     HRESULT WINAPI CreateNewMutualExclusion(tt::IUnknown **me) override { return impl_.create_new_mutex(me); }
-    HRESULT WINAPI GetProfileID(GUID *id) override { return impl_.get_profile_id(id); }
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetProfileID(GUID *id) override { return impl_.get_profile_id(id); }
     HRESULT WINAPI GetStorageFormat(int *f) override { return impl_.get_storage_format(f); }
     HRESULT WINAPI SetStorageFormat(int f) override { return impl_.set_storage_format(f); }
     HRESULT WINAPI GetBandwidthSharingCount(DWORD *n) override { return impl_.get_bw_count(n); }
@@ -2935,11 +2934,11 @@ public:
     HRESULT WINAPI ReconfigStream(IWMStreamConfig_ *c) override { return impl_.reconfig_stream(c); }
     HRESULT WINAPI CreateNewStream(const GUID &t, IWMStreamConfig_ **c) override { return impl_.create_new_stream(t, c); }
     HRESULT WINAPI GetMutualExclusionCount(DWORD *n) override { return impl_.get_mutex_count(n); }
-    HRESULT WINAPI GetMutualExclusion(DWORD i, tt::IUnknown **me) override { return impl_.get_mutex(i, me); }
+    HRESULT WINAPI GetMutualExclusion(DWORD i, tt::IUnknown **me) override { if (!me) return E_INVALIDARG; return impl_.get_mutex(i, me); }
     HRESULT WINAPI RemoveMutualExclusion(tt::IUnknown *me) override { return impl_.remove_mutex(me); }
     HRESULT WINAPI AddMutualExclusion(tt::IUnknown *me) override { return impl_.add_mutex(me); }
     HRESULT WINAPI CreateNewMutualExclusion(tt::IUnknown **me) override { return impl_.create_new_mutex(me); }
-    HRESULT WINAPI GetProfileID(GUID *id) override { return impl_.get_profile_id(id); }
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetProfileID(GUID *id) override { return impl_.get_profile_id(id); }
     HRESULT WINAPI GetStorageFormat(int *f) override { return impl_.get_storage_format(f); }
     HRESULT WINAPI SetStorageFormat(int f) override { return impl_.set_storage_format(f); }
     HRESULT WINAPI GetBandwidthSharingCount(DWORD *n) override { return impl_.get_bw_count(n); }
@@ -2999,14 +2998,14 @@ class HeaderInfo final : public TearOff<IWMHeaderInfo3_> {
     {
         if (a.value.size() > (N)~(N)0) return ASF_E_BUFFERTOOSMALL;
         if (value && *len < a.value.size()) { *len = (N)a.value.size(); return ASF_E_BUFFERTOOSMALL; }
-        *type = a.type;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(type), static_cast<uint32_t>(a.type))) return E_POINTER;
+        if (value && !a.value.empty() && !tt_poke_copy(value, a.value.data(), a.value.size())) return E_POINTER;
         *len = (N)a.value.size();
-        if (value && !a.value.empty()) memcpy(value, a.value.data(), a.value.size());
         return S_OK;
     }
 public:
     HeaderInfo(tt::IUnknown *o, WmCore *c, bool always_open = false) : TearOff(o), c_(c), always_open_(always_open) {}
-    HRESULT WINAPI GetAttributeCount(WORD stream, WORD *count) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetAttributeCount(WORD stream, WORD *count) override
     {
         if (!count) return E_INVALIDARG;
         if (!tt_mem_writable(count, sizeof(*count))) return E_POINTER;
@@ -3017,15 +3016,16 @@ public:
             if (stream && !always_open_ && !c_->by_number(stream)) return E_INVALIDARG;
             n = (WORD)c_->stream_attr_count(stream);
         }
-        *count = n;
-        return S_OK;
+        return tt_poke_copy(count, &n, sizeof(n)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetAttributeByIndex(WORD index, WORD *stream, WCHAR *name, WORD *name_len, int *type, BYTE *value, WORD *len) override
     {
         if (!stream || !name_len || !type || !len) return E_INVALIDARG;
-        if (!tt_mem_readable(stream, sizeof(*stream)) || !tt_mem_writable(name_len, sizeof(*name_len)) ||
-            !tt_mem_writable(type, sizeof(*type)) || !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
-        WORD stream_val = *stream, ncap = *name_len, vcap = *len;
+        WORD stream_val = 0, ncap = 0, vcap = 0;
+        if (!tt_peek_copy(&stream_val, stream, sizeof(stream_val)) ||
+            !tt_mem_writable(name_len, sizeof(*name_len)) || !tt_peek_copy(&ncap, name_len, sizeof(ncap)) ||
+            !tt_mem_writable(type, sizeof(*type)) ||
+            !tt_mem_writable(len, sizeof(*len)) || !tt_peek_copy(&vcap, len, sizeof(vcap))) return E_POINTER;
         asm volatile("" : "+r"(stream_val), "+r"(ncap), "+r"(vcap));
         if (name && ncap && !tt_mem_writable(name, (size_t)ncap * sizeof(WCHAR))) return E_POINTER;
         if (value && vcap && !tt_mem_writable(value, vcap)) return E_POINTER;
@@ -3038,20 +3038,22 @@ public:
             snap = *a;
         }
         HRESULT hr = copy_wstr(snap.name, name, &ncap);
-        *name_len = ncap;
+        if (!tt_poke_copy(name_len, &ncap, sizeof(ncap))) return E_POINTER;
         if (hr < 0) return hr;
         hr = value_out(snap, type, value, &vcap);
-        *len = vcap;
+        if (!tt_poke_copy(len, &vcap, sizeof(vcap))) return E_POINTER;
         return hr;
     }
     HRESULT WINAPI GetAttributeByName(WORD *stream, const WCHAR *name, int *type, BYTE *value, WORD *len) override
     {
         if (!stream || !name || !type || !len) return E_INVALIDARG;
-        if (!tt_mem_readable(stream, sizeof(*stream)) || !tt_mem_writable(type, sizeof(*type)) || !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
+        WORD stream_val = 0, vcap = 0;
+        if (!tt_peek_copy(&stream_val, stream, sizeof(stream_val)) ||
+            !tt_mem_writable(type, sizeof(*type)) ||
+            !tt_mem_writable(len, sizeof(*len)) || !tt_peek_copy(&vcap, len, sizeof(vcap))) return E_POINTER;
         std::string key;
         HRESULT khr = peek_guest_u8(name, key, false, E_POINTER);
         if (khr < 0) return khr;
-        WORD stream_val = *stream, vcap = *len;
         asm volatile("" : "+r"(stream_val), "+r"(vcap));
         if (value && vcap && !tt_mem_writable(value, vcap)) return E_POINTER;
         Attr snap;
@@ -3063,7 +3065,7 @@ public:
             snap = *a;
         }
         HRESULT hr = value_out(snap, type, value, &vcap);
-        *len = vcap;
+        if (!tt_poke_copy(len, &vcap, sizeof(vcap))) return E_POINTER;
         return hr;
     }
     HRESULT WINAPI SetAttribute(WORD stream, const WCHAR *name, int type, const BYTE *value, WORD len) override
@@ -3085,7 +3087,7 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetMarkerCount(WORD *count) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetMarkerCount(WORD *count) override
     {
         if (!count) return E_INVALIDARG;
         if (!tt_mem_writable(count, sizeof(*count))) return E_POINTER;
@@ -3095,14 +3097,14 @@ public:
             if (!open_ok()) return NS_E_INVALID_REQUEST;
             n = (WORD)c_->markers.size();
         }
-        *count = n;
-        return S_OK;
+        return tt_poke_copy(count, &n, sizeof(n)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetMarker(WORD index, WCHAR *name, WORD *name_len, QWORD *time) override
     {
         if (!name_len || !time) return E_INVALIDARG;
-        if (!tt_mem_writable(name_len, sizeof(*name_len)) || !tt_mem_writable(time, sizeof(*time))) return E_POINTER;
-        WORD ncap = *name_len;
+        WORD ncap = 0;
+        if (!tt_mem_writable(name_len, sizeof(*name_len)) || !tt_peek_copy(&ncap, name_len, sizeof(ncap)) ||
+            !tt_mem_writable(time, sizeof(*time))) return E_POINTER;
         asm volatile("" : "+r"(ncap));
         if (name && ncap && !tt_mem_writable(name, (size_t)ncap * sizeof(WCHAR))) return E_POINTER;
         Marker m;
@@ -3113,8 +3115,8 @@ public:
             m = c_->markers[index];
         }
         HRESULT hr = copy_wstr(m.name, name, &ncap);
-        *name_len = ncap;
-        if (hr >= 0) *time = m.time;
+        if (!tt_poke_copy(name_len, &ncap, sizeof(ncap))) return E_POINTER;
+        if (hr >= 0 && !tt_poke_copy(time, &m.time, sizeof(m.time))) return E_POINTER;
         return hr;
     }
     HRESULT WINAPI AddMarker(const WCHAR *name, QWORD time) override
@@ -3139,7 +3141,7 @@ public:
         c_->markers.erase(c_->markers.begin() + index);
         return S_OK;
     }
-    HRESULT WINAPI GetScriptCount(WORD *count) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetScriptCount(WORD *count) override
     {
         if (!count) return E_INVALIDARG;
         if (!tt_mem_writable(count, sizeof(*count))) return E_POINTER;
@@ -3149,15 +3151,16 @@ public:
             if (!open_ok()) return NS_E_INVALID_REQUEST;
             n = (WORD)c_->scripts.size();
         }
-        *count = n;
-        return S_OK;
+        return tt_poke_copy(count, &n, sizeof(n)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetScript(WORD index, WCHAR *type, WORD *type_len, WCHAR *cmd, WORD *cmd_len, QWORD *time) override
     {
         if (!type_len || !cmd_len || !time) return E_INVALIDARG;
-        if (!tt_mem_writable(type_len, sizeof(*type_len)) || !tt_mem_writable(cmd_len, sizeof(*cmd_len)) || !tt_mem_writable(time, sizeof(*time)))
+        WORD tcap = 0, ccap = 0;
+        if (!tt_mem_writable(type_len, sizeof(*type_len)) || !tt_peek_copy(&tcap, type_len, sizeof(tcap)) ||
+            !tt_mem_writable(cmd_len, sizeof(*cmd_len)) || !tt_peek_copy(&ccap, cmd_len, sizeof(ccap)) ||
+            !tt_mem_writable(time, sizeof(*time)))
             return E_POINTER;
-        WORD tcap = *type_len, ccap = *cmd_len;
         asm volatile("" : "+r"(tcap), "+r"(ccap));
         if (type && tcap && !tt_mem_writable(type, (size_t)tcap * sizeof(WCHAR))) return E_POINTER;
         if (cmd && ccap && !tt_mem_writable(cmd, (size_t)ccap * sizeof(WCHAR))) return E_POINTER;
@@ -3169,11 +3172,11 @@ public:
             sc = c_->scripts[index];
         }
         HRESULT hr = copy_wstr(sc.type, type, &tcap);
-        *type_len = tcap;
+        if (!tt_poke_copy(type_len, &tcap, sizeof(tcap))) return E_POINTER;
         if (hr < 0) return hr;
         hr = copy_wstr(sc.cmd, cmd, &ccap);
-        *cmd_len = ccap;
-        if (hr >= 0) *time = sc.time;
+        if (!tt_poke_copy(cmd_len, &ccap, sizeof(ccap))) return E_POINTER;
+        if (hr >= 0 && !tt_poke_copy(time, &sc.time, sizeof(sc.time))) return E_POINTER;
         return hr;
     }
     HRESULT WINAPI AddScript(const WCHAR *type, const WCHAR *cmd, QWORD time) override
@@ -3209,15 +3212,16 @@ public:
             if (!open_ok()) return NS_E_INVALID_REQUEST;
             n = (DWORD)(c_->streams.size() + c_->extra_codecs.size());
         }
-        *count = n;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(count), n) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetCodecInfo(DWORD index, WORD *name_len, WCHAR *name, WORD *desc_len, WCHAR *desc, int *type, WORD *info_len, BYTE *info) override
     {
         if (!name_len || !desc_len || !type || !info_len) return E_INVALIDARG;
-        if (!tt_mem_writable(name_len, sizeof(*name_len)) || !tt_mem_writable(desc_len, sizeof(*desc_len)) ||
-            !tt_mem_writable(type, sizeof(*type)) || !tt_mem_writable(info_len, sizeof(*info_len))) return E_POINTER;
-        WORD ncap = *name_len, dcap = *desc_len, icap = *info_len;
+        WORD ncap = 0, dcap = 0, icap = 0;
+        if (!tt_mem_writable(name_len, sizeof(*name_len)) || !tt_peek_copy(&ncap, name_len, sizeof(ncap)) ||
+            !tt_mem_writable(desc_len, sizeof(*desc_len)) || !tt_peek_copy(&dcap, desc_len, sizeof(dcap)) ||
+            !tt_mem_writable(type, sizeof(*type)) ||
+            !tt_mem_writable(info_len, sizeof(*info_len)) || !tt_peek_copy(&icap, info_len, sizeof(icap))) return E_POINTER;
         asm volatile("" : "+r"(ncap), "+r"(dcap), "+r"(icap));
         if (name && ncap && !tt_mem_writable(name, (size_t)ncap * sizeof(WCHAR))) return E_POINTER;
         if (desc && dcap && !tt_mem_writable(desc, (size_t)dcap * sizeof(WCHAR))) return E_POINTER;
@@ -3271,26 +3275,25 @@ public:
             }
         }
         HRESULT hr = copy_wstr(ci.name, name, &ncap);
-        *name_len = ncap;
+        if (!tt_poke_copy(name_len, &ncap, sizeof(ncap))) return E_POINTER;
         if (hr < 0) return hr;
         hr = copy_wstr(ci.desc, desc, &dcap);
-        *desc_len = dcap;
+        if (!tt_poke_copy(desc_len, &dcap, sizeof(dcap))) return E_POINTER;
         if (hr < 0) return hr;
         WORD n = (WORD)ci.info.size();
-        if (info && icap < n) { *info_len = n; return ASF_E_BUFFERTOOSMALL; }
-        *type = ci.type;
-        *info_len = n;
-        if (info && n) memcpy(info, ci.info.data(), n);
+        if (info && icap < n) return tt_poke_copy(info_len, &n, sizeof(n)) ? ASF_E_BUFFERTOOSMALL : E_POINTER;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(type), static_cast<uint32_t>(ci.type)) ||
+            !tt_poke_copy(info_len, &n, sizeof(n))) return E_POINTER;
+        if (info && n && !tt_poke_copy(info, ci.info.data(), n)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetAttributeCountEx(WORD stream, WORD *count) override { return GetAttributeCount(stream, count); }
     HRESULT WINAPI GetAttributeIndices(WORD stream, const WCHAR *name, WORD *lang, WORD *indices, WORD *count) override
     {
         if (!count) return E_INVALIDARG;
-        if (!tt_mem_writable(count, sizeof(*count))) return E_POINTER;
-        if (lang && !tt_mem_readable(lang, sizeof(*lang))) return E_POINTER;
-        WORD lang_val = lang ? *lang : 0;
-        WORD icap = *count;
+        WORD lang_val = 0, icap = 0;
+        if (!tt_mem_writable(count, sizeof(*count)) || !tt_peek_copy(&icap, count, sizeof(icap))) return E_POINTER;
+        if (lang && !tt_peek_copy(&lang_val, lang, sizeof(lang_val))) return E_POINTER;
         asm volatile("" : "+r"(icap));
         if (indices && icap && !tt_mem_writable(indices, (size_t)icap * sizeof(WORD))) return E_POINTER;
         std::string n;
@@ -3313,18 +3316,21 @@ public:
                 sidx++;
             }
         }
-        if (indices && icap < found.size()) { *count = (WORD)found.size(); return ASF_E_BUFFERTOOSMALL; }
-        *count = (WORD)found.size();
-        if (indices && !found.empty()) memcpy(indices, found.data(), found.size() * sizeof(WORD));
+        WORD fcnt = (WORD)found.size();
+        if (indices && icap < found.size()) return tt_poke_copy(count, &fcnt, sizeof(fcnt)) ? ASF_E_BUFFERTOOSMALL : E_POINTER;
+        if (!tt_poke_copy(count, &fcnt, sizeof(fcnt))) return E_POINTER;
+        if (indices && !found.empty() && !tt_poke_copy(indices, found.data(), found.size() * sizeof(WORD))) return E_POINTER;
         return found.empty() ? ASF_E_NOTFOUND : S_OK;
     }
     HRESULT WINAPI GetAttributeByIndexEx(WORD stream, WORD index, WCHAR *name, WORD *name_len, int *type, WORD *lang, BYTE *value, DWORD *len) override
     {
         if (!name_len || !type || !len) return E_INVALIDARG;
-        if (!tt_mem_writable(name_len, sizeof(*name_len)) || !tt_mem_writable(type, sizeof(*type)) || !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
+        WORD ncap = 0;
+        DWORD vcap = 0;
+        if (!tt_mem_writable(name_len, sizeof(*name_len)) || !tt_peek_copy(&ncap, name_len, sizeof(ncap)) ||
+            !tt_mem_writable(type, sizeof(*type)) ||
+            !tt_mem_writable(len, sizeof(*len)) || !tt_peek_copy(&vcap, len, sizeof(vcap))) return E_POINTER;
         if (lang && !tt_mem_writable(lang, sizeof(*lang))) return E_POINTER;
-        WORD ncap = *name_len;
-        DWORD vcap = *len;
         asm volatile("" : "+r"(ncap), "+r"(vcap));
         if (name && ncap && !tt_mem_writable(name, (size_t)ncap * sizeof(WCHAR))) return E_POINTER;
         if (value && vcap && !tt_mem_writable(value, vcap)) return E_POINTER;
@@ -3337,11 +3343,11 @@ public:
             snap = *a;
         }
         HRESULT hr = copy_wstr(snap.name, name, &ncap);
-        *name_len = ncap;
+        if (!tt_poke_copy(name_len, &ncap, sizeof(ncap))) return E_POINTER;
         if (hr < 0) return hr;
-        if (lang) *lang = snap.lang;
+        if (lang && !tt_poke_copy(lang, &snap.lang, sizeof(snap.lang))) return E_POINTER;
         hr = value_out(snap, type, value, &vcap);
-        *len = vcap;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(len), vcap)) return E_POINTER;
         return hr;
     }
     HRESULT WINAPI ModifyAttribute(WORD stream, WORD index, int type, WORD lang, const BYTE *value, DWORD len) override
@@ -3376,7 +3382,7 @@ public:
             idx = (WORD)c_->stream_attr_count(stream);
             if (!c_->push_attr({ stream, lang, std::move(key), type, std::move(data) })) return E_OUTOFMEMORY;
         }
-        if (index) *index = idx;
+        if (index && !tt_poke_copy(index, &idx, sizeof(idx))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI DeleteAttribute(WORD stream, WORD index) override
@@ -3419,8 +3425,7 @@ struct ReaderCommon {
             if (!c.is_open()) return NS_E_INVALID_REQUEST;
             n = (DWORD)c.outputs.size();
         }
-        *count = n;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(count), n) ? S_OK : E_POINTER;
     }
     static HRESULT get_props(WmCore &c, DWORD o, IWMOutputMediaProps_ **props)
     {
@@ -3435,9 +3440,7 @@ struct ReaderCommon {
             num = s->number;
         }
         auto *p = new (std::nothrow) OutputProps(mt, num);
-        if (!p) return E_OUTOFMEMORY;
-        *props = p;
-        return S_OK;
+        return tt::com_publish_owned(props, static_cast<IWMOutputMediaProps_ *>(p), p);
     }
     static HRESULT set_props(WmCore &c, DWORD o, IWMOutputMediaProps_ *props)
     {
@@ -3481,8 +3484,7 @@ struct ReaderCommon {
             if (!s) return c.is_open() ? E_INVALIDARG : NS_E_INVALID_REQUEST;
             n = c.format_count(*s);
         }
-        *count = n;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(count), n) ? S_OK : E_POINTER;
     }
     static HRESULT get_format(WmCore &c, DWORD o, DWORD i, IWMOutputMediaProps_ **props)
     {
@@ -3498,9 +3500,7 @@ struct ReaderCommon {
             num = s->number;
         }
         auto *p = new (std::nothrow) OutputProps(t, num);
-        if (!p) return E_OUTOFMEMORY;
-        *props = p;
-        return S_OK;
+        return tt::com_publish_owned(props, static_cast<IWMOutputMediaProps_ *>(p), p);
     }
     static HRESULT get_selected(WmCore &c, WORD n, int *sel)
     {
@@ -3512,8 +3512,7 @@ struct ReaderCommon {
             if (!s) return E_INVALIDARG;
             v = s->selection;
         }
-        *sel = v;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(sel), static_cast<uint32_t>(v)) ? S_OK : E_POINTER;
     }
     static HRESULT set_selected(WmCore &c, WORD count, WORD *nums, int *sels)
     {
@@ -3560,8 +3559,7 @@ struct ReaderCommon {
             if (!s) return E_INVALIDARG;
             v = s->compressed;
         }
-        *compressed = v;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(compressed), static_cast<uint32_t>(v)) ? S_OK : E_POINTER;
     }
     static HRESULT max_output(WmCore &c, DWORD o, DWORD *max)
     {
@@ -3574,8 +3572,7 @@ struct ReaderCommon {
             if (!s) return E_INVALIDARG;
             v = c.max_output_size(*s);
         }
-        *max = v;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(max), v) ? S_OK : E_POINTER;
     }
     static HRESULT max_stream(WmCore &c, WORD n, DWORD *max)
     {
@@ -3588,8 +3585,7 @@ struct ReaderCommon {
             if (!s) return E_INVALIDARG;
             v = s->max_stream_size;
         }
-        *max = v;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(max), v) ? S_OK : E_POINTER;
     }
 };
 
@@ -3610,18 +3606,17 @@ class LangListStub final : public TearOff<IWMLanguageList_> {
 public:
     using TearOff::TearOff;
     ~LangListStub() { pthread_mutex_destroy(&lock_); }
-    HRESULT WINAPI GetLanguageCount(WORD *n) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetLanguageCount(WORD *n) override
     {
         if (!n || !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG;
         WORD cnt = 0;
         { tt::ScopedLock l(lock_); cnt = (WORD)langs_.size(); }
-        *n = cnt;
-        return S_OK;
+        return tt_poke_copy(n, &cnt, sizeof(cnt)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetLanguageDetails(WORD idx, WCHAR *lang, WORD *len) override
     {
-        if (!len || !tt_mem_writable(len, sizeof(*len))) return E_INVALIDARG;
-        WORD cap = *len;
+        WORD cap = 0;
+        if (!len || !tt_mem_writable(len, sizeof(*len)) || !tt_peek_copy(&cap, len, sizeof(cap))) return E_INVALIDARG;
         asm volatile("" : "+r"(cap));
         if (lang && cap && !tt_mem_writable(lang, (size_t)cap * sizeof(WCHAR))) return E_POINTER;
         std::string s;
@@ -3631,7 +3626,7 @@ public:
             s = langs_[idx];
         }
         HRESULT hr = copy_wstr(s, lang, &cap);
-        *len = cap;
+        if (!tt_poke_copy(len, &cap, sizeof(cap))) return E_POINTER;
         return hr;
     }
     HRESULT WINAPI AddLanguageByRFC1766String(const WCHAR *lang, WORD *idx) override
@@ -3657,7 +3652,7 @@ public:
                 langs_.push_back(std::move(s));
             }
         }
-        if (idx) *idx = pos;
+        if (idx && !tt_poke_copy(idx, &pos, sizeof(pos))) return E_POINTER;
         return S_OK;
     }
 };
@@ -3665,9 +3660,9 @@ class PacketSizeStub final : public TearOff<IWMPacketSize2_> {
     DWORD max_sz_ = 0, min_sz_ = 0;
 public:
     using TearOff::TearOff;
-    HRESULT WINAPI GetMaxPacketSize(DWORD *s) override { if (!s || !tt_mem_writable(s, sizeof(*s))) return E_POINTER; *s = max_sz_; return S_OK; }
+    HRESULT WINAPI GetMaxPacketSize(DWORD *s) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(s), max_sz_) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetMaxPacketSize(DWORD s) override { max_sz_ = s; return S_OK; }
-    HRESULT WINAPI GetMinPacketSize(DWORD *s) override { if (!s || !tt_mem_writable(s, sizeof(*s))) return E_POINTER; *s = min_sz_; return S_OK; }
+    HRESULT WINAPI GetMinPacketSize(DWORD *s) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(s), min_sz_) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetMinPacketSize(DWORD s) override { min_sz_ = s; return S_OK; }
 };
 class PlaylistBurnStub final : public TearOff<IWMReaderPlaylistBurn_> {
@@ -3681,11 +3676,16 @@ public:
 class TimecodeStub final : public TearOff<IWMReaderTimecode_> {
 public:
     using TearOff::TearOff;
-    HRESULT WINAPI GetTimecodeRangeCount(WORD, WORD *c) override { if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER; *c = 0; return S_OK; }
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetTimecodeRangeCount(WORD, WORD *c) override
+    {
+        WORD z = 0;
+        return (c && tt_poke_copy(c, &z, sizeof(z))) ? S_OK : E_POINTER;
+    }
     HRESULT WINAPI GetTimecodeRangeBounds(WORD, WORD, DWORD *start, DWORD *end) override
     {
         if (!start || !end || !tt_mem_writable(start, sizeof(*start)) || !tt_mem_writable(end, sizeof(*end))) return E_POINTER;
-        *start = 0; *end = 0;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(start), 0u) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(end), 0u)) return E_POINTER;
         return E_INVALIDARG;
     }
 };
@@ -3915,13 +3915,12 @@ public:
     HRESULT WINAPI GetTime(LONGLONG *t) override
     {
         if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER;
-        *t = now_100ns();
-        return S_OK;
+        LONGLONG now = now_100ns();
+        return tt_poke_copy(t, &now, sizeof(now)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI AdviseTime(LONGLONG base, LONGLONG off, HANDLE ev, DWORD_PTR *cookie) override
     {
-        DWORD_PTR z = 0;
-        if (!cookie || !tt_probe_poke_copy(cookie, &z, sizeof z)) return E_POINTER;
+        if (!tt::com_clear(reinterpret_cast<void **>(cookie))) return E_POINTER;
         if (!ev) return E_INVALIDARG;
         if (!st_) return E_OUTOFMEMORY;
         LONGLONG due = sat_add(base, off);
@@ -3929,7 +3928,7 @@ public:
         if (due <= now_100ns()) {
             signal_handle(ev, false);
             { tt::SysvScopedLock l(st_->lock); c = st_->next_cookie++; }
-            return tt_probe_poke_copy(cookie, &c, sizeof c) ? S_OK : E_POINTER;
+            return tt::com_poke_ptr_ms(reinterpret_cast<void **>(cookie), reinterpret_cast<void *>(c)) ? S_OK : E_POINTER;
         }
         {
             tt::SysvScopedLock l(st_->lock);
@@ -3939,7 +3938,7 @@ public:
             st_->items.push_back({ c, due, 0, ev, false });
             pthread_cond_broadcast(&st_->cv);
         }
-        if (!tt_probe_poke_copy(cookie, &c, sizeof c)) {
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(cookie), reinterpret_cast<void *>(c))) {
             tt::SysvScopedLock l(st_->lock);
             for (auto it = st_->items.begin(); it != st_->items.end(); ++it) {
                 if (it->cookie == c) {
@@ -3954,8 +3953,7 @@ public:
     }
     HRESULT WINAPI AdvisePeriodic(LONGLONG start, LONGLONG period, HANDLE sem, DWORD_PTR *cookie) override
     {
-        DWORD_PTR z = 0;
-        if (!cookie || !tt_probe_poke_copy(cookie, &z, sizeof z)) return E_POINTER;
+        if (!tt::com_clear(reinterpret_cast<void **>(cookie))) return E_POINTER;
         if (!sem || period <= 0) return E_INVALIDARG;
         if (!st_) return E_OUTOFMEMORY;
         DWORD_PTR c = 0;
@@ -3967,7 +3965,7 @@ public:
             st_->items.push_back({ c, start, period, sem, true });
             pthread_cond_broadcast(&st_->cv);
         }
-        if (!tt_probe_poke_copy(cookie, &c, sizeof c)) {
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(cookie), reinterpret_cast<void *>(c))) {
             tt::SysvScopedLock l(st_->lock);
             for (auto it = st_->items.begin(); it != st_->items.end(); ++it) {
                 if (it->cookie == c) {
@@ -4000,7 +3998,7 @@ public:
 class AcceleratorStub final : public TearOff<IWMReaderAccelerator_> {
 public:
     using TearOff::TearOff;
-    HRESULT WINAPI GetCodecInterface(DWORD, const GUID &, void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetCodecInterface(DWORD, const GUID &, void **p) override { if (p) (void)tt::com_clear(p); return E_NOTIMPL; }
     HRESULT WINAPI Notify(DWORD, WM_MEDIA_TYPE_ *) override { return E_NOTIMPL; }
 };
 class StreamClockStub final : public TearOff<IWMReaderStreamClock_> {
@@ -4021,8 +4019,8 @@ public:
     HRESULT WINAPI GetTime(QWORD *t) override
     {
         if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER;
-        *t = mono_100ns() - origin_100ns_;
-        return S_OK;
+        QWORD v = mono_100ns() - origin_100ns_;
+        return tt_poke_copy(t, &v, sizeof(v)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetTimer(QWORD when, void *param, DWORD *id) override
     {
@@ -4034,7 +4032,7 @@ public:
             tid = next_id_++;
             timers_.push_back({ tid, when, param });
         }
-        if (!tt_probe_poke_copy(id, &tid, sizeof tid)) {
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(id), tid)) {
             tt::SysvScopedLock l(lock_);
             for (auto it = timers_.begin(); it != timers_.end(); ++it) {
                 if (it->id == tid && it->when == when && it->param == param) {
@@ -4135,12 +4133,17 @@ class NetConfigStub final : public TearOff<IWMReaderNetworkConfig2_> {
 public:
     using TearOff::TearOff;
     ~NetConfigStub() { pthread_mutex_destroy(&lock_); }
-    HRESULT WINAPI GetBufferingTime(QWORD *t) override { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; *t = tt::locked_copy(lock_, buf_time_); return S_OK; }
-    HRESULT WINAPI SetBufferingTime(QWORD t) override { tt::ScopedLock l(lock_); buf_time_ = t; return S_OK; }
-    HRESULT WINAPI GetUDPPortRanges(void *arr, DWORD *n) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetBufferingTime(QWORD *t) override
     {
-        if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
-        DWORD cap = *n;
+        if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER;
+        QWORD v = tt::locked_copy(lock_, buf_time_);
+        return tt_poke_copy(t, &v, sizeof(v)) ? S_OK : E_POINTER;
+    }
+    HRESULT WINAPI SetBufferingTime(QWORD t) override { tt::ScopedLock l(lock_); buf_time_ = t; return S_OK; }
+    [[gnu::noinline]] HRESULT get_udp_port_ranges_body(void *arr, DWORD *n)
+    {
+        DWORD cap = 0;
+        if (!tt_mem_writable(n, sizeof(*n)) || !tt_peek_copy(&cap, n, sizeof(cap))) return E_POINTER;
         asm volatile("" : "+r"(cap));
         if (arr && cap) {
             size_t bytes = 0;
@@ -4150,7 +4153,7 @@ public:
         size_t cnt = 0;
         std::vector<WM_PORT_NUMBER_RANGE_> snap;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             cnt = udp_ranges_.size();
             if (arr && cnt && cap >= cnt) {
                 size_t sbytes = 0;
@@ -4160,10 +4163,14 @@ public:
                 snap = udp_ranges_;
             }
         }
-        if (arr && cap < cnt) { *n = (DWORD)cnt; return ASF_E_BUFFERTOOSMALL; }
-        *n = (DWORD)cnt;
-        if (arr && !snap.empty()) memcpy(arr, snap.data(), snap.size() * sizeof(WM_PORT_NUMBER_RANGE_));
-        return S_OK;
+        if (arr && cap < cnt) return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), (DWORD)cnt) ? ASF_E_BUFFERTOOSMALL : E_POINTER;
+        if (arr && !snap.empty() && !tt_poke_copy(arr, snap.data(), snap.size() * sizeof(WM_PORT_NUMBER_RANGE_))) return E_POINTER;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), (DWORD)cnt) ? S_OK : E_POINTER;
+    }
+    HRESULT WINAPI GetUDPPortRanges(void *arr, DWORD *n) override
+    {
+        if (!n) return E_POINTER;
+        return get_udp_port_ranges_body(arr, n);
     }
     HRESULT WINAPI SetUDPPortRanges(void *arr, DWORD n) override
     {
@@ -4190,8 +4197,7 @@ public:
         if (hr < 0) return hr;
         int val = 0;
         { tt::SysvScopedLock l(lock_); const ProxyCfg *c = find_proxy(p); val = c ? c->setting : 0; }
-        *setting = val;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(setting), static_cast<uint32_t>(val)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetProxySettings(const WCHAR *proto, int setting) override
     {
@@ -4238,8 +4244,7 @@ public:
         if (hr < 0) return hr;
         DWORD val = 0;
         { tt::SysvScopedLock l(lock_); const ProxyCfg *c = find_proxy(p); val = c ? c->port : 0; }
-        *port = val;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(port), val) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetProxyPort(const WCHAR *proto, DWORD port) override
     {
@@ -4286,8 +4291,7 @@ public:
         if (hr < 0) return hr;
         BOOL val = FALSE;
         { tt::SysvScopedLock l(lock_); const ProxyCfg *c = find_proxy(p); val = c ? c->bypass_local : FALSE; }
-        *bypass = val;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(bypass), static_cast<uint32_t>(val)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetProxyBypassForLocal(const WCHAR *proto, BOOL bypass) override
     {
@@ -4304,8 +4308,8 @@ public:
     HRESULT WINAPI GetForceRerunAutoProxyDetection(BOOL *v) override
     {
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-        *v = tt::locked_copy(lock_, force_rerun_auto_proxy_);
-        return S_OK;
+        BOOL val = tt::locked_copy(lock_, force_rerun_auto_proxy_);
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), static_cast<uint32_t>(val)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetForceRerunAutoProxyDetection(BOOL v) override
     {
@@ -4313,18 +4317,18 @@ public:
         force_rerun_auto_proxy_ = v ? TRUE : FALSE;
         return S_OK;
     }
-    HRESULT WINAPI GetEnableMulticast(BOOL *m) override { if (!m || !tt_mem_writable(m, sizeof(*m))) return E_POINTER; *m = tt::locked_copy(lock_, multicast_); return S_OK; }
+    HRESULT WINAPI GetEnableMulticast(BOOL *m) override { if (!m || !tt_mem_writable(m, sizeof(*m))) return E_POINTER; BOOL v = tt::locked_copy(lock_, multicast_); return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(m), static_cast<uint32_t>(v)) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetEnableMulticast(BOOL m) override { tt::ScopedLock l(lock_); multicast_ = m ? TRUE : FALSE; return S_OK; }
-    HRESULT WINAPI GetEnableHTTP(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; *e = tt::locked_copy(lock_, http_); return S_OK; }
+    HRESULT WINAPI GetEnableHTTP(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; BOOL v = tt::locked_copy(lock_, http_); return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(e), static_cast<uint32_t>(v)) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetEnableHTTP(BOOL e) override { tt::ScopedLock l(lock_); http_ = e ? TRUE : FALSE; return S_OK; }
-    HRESULT WINAPI GetEnableUDP(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; *e = tt::locked_copy(lock_, udp_); return S_OK; }
+    HRESULT WINAPI GetEnableUDP(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; BOOL v = tt::locked_copy(lock_, udp_); return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(e), static_cast<uint32_t>(v)) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetEnableUDP(BOOL e) override { tt::ScopedLock l(lock_); udp_ = e ? TRUE : FALSE; return S_OK; }
-    HRESULT WINAPI GetEnableTCP(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; *e = tt::locked_copy(lock_, tcp_); return S_OK; }
+    HRESULT WINAPI GetEnableTCP(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; BOOL v = tt::locked_copy(lock_, tcp_); return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(e), static_cast<uint32_t>(v)) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetEnableTCP(BOOL e) override { tt::ScopedLock l(lock_); tcp_ = e ? TRUE : FALSE; return S_OK; }
     HRESULT WINAPI ResetProtocolRollover() override { return S_OK; }
-    HRESULT WINAPI GetConnectionBandwidth(DWORD *b) override { if (!b || !tt_mem_writable(b, sizeof(*b))) return E_POINTER; *b = tt::locked_copy(lock_, bandwidth_); return S_OK; }
+    HRESULT WINAPI GetConnectionBandwidth(DWORD *b) override { if (!b || !tt_mem_writable(b, sizeof(*b))) return E_POINTER; DWORD v = tt::locked_copy(lock_, bandwidth_); return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(b), v) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetConnectionBandwidth(DWORD b) override { tt::ScopedLock l(lock_); bandwidth_ = b; return S_OK; }
-    HRESULT WINAPI GetNumProtocolsSupported(DWORD *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = 2; return S_OK; }
+    HRESULT WINAPI GetNumProtocolsSupported(DWORD *n) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), 2u) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetSupportedProtocolName(DWORD i, WCHAR *name, DWORD *len) override
     {
         if (!len || !tt_mem_writable(len, sizeof(*len))) return E_INVALIDARG;
@@ -4353,21 +4357,21 @@ public:
         { tt::SysvScopedLock l(lock_); if (i >= log_urls_.size()) return E_INVALIDARG; s = log_urls_[i]; }
         return copy_wstr(s, u, len);
     }
-    HRESULT WINAPI GetLoggingUrlCount(DWORD *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; DWORD c = 0; { tt::ScopedLock l(lock_); c = (DWORD)log_urls_.size(); } *n = c; return S_OK; }
+    HRESULT WINAPI GetLoggingUrlCount(DWORD *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; DWORD c = 0; { tt::ScopedLock l(lock_); c = (DWORD)log_urls_.size(); } return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), c) ? S_OK : E_POINTER; }
     HRESULT WINAPI ResetLoggingUrlList() override { tt::SysvScopedLock l(lock_); log_urls_.clear(); return S_OK; }
-    HRESULT WINAPI GetEnableContentCaching(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; *e = tt::locked_copy(lock_, content_cache_); return S_OK; }
+    HRESULT WINAPI GetEnableContentCaching(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; BOOL v = tt::locked_copy(lock_, content_cache_); return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(e), static_cast<uint32_t>(v)) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetEnableContentCaching(BOOL e) override { tt::ScopedLock l(lock_); content_cache_ = e ? TRUE : FALSE; return S_OK; }
-    HRESULT WINAPI GetEnableFastCache(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; *e = tt::locked_copy(lock_, fast_cache_); return S_OK; }
+    HRESULT WINAPI GetEnableFastCache(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; BOOL v = tt::locked_copy(lock_, fast_cache_); return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(e), static_cast<uint32_t>(v)) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetEnableFastCache(BOOL e) override { tt::ScopedLock l(lock_); fast_cache_ = e ? TRUE : FALSE; return S_OK; }
-    HRESULT WINAPI GetAcceleratedStreamingDuration(QWORD *d) override { if (!d || !tt_mem_writable(d, sizeof(*d))) return E_POINTER; *d = tt::locked_copy(lock_, accel_dur_); return S_OK; }
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetAcceleratedStreamingDuration(QWORD *d) override { if (!d || !tt_mem_writable(d, sizeof(*d))) return E_POINTER; QWORD v = tt::locked_copy(lock_, accel_dur_); return tt_poke_copy(d, &v, sizeof(v)) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetAcceleratedStreamingDuration(QWORD d) override { tt::ScopedLock l(lock_); accel_dur_ = d; return S_OK; }
-    HRESULT WINAPI GetAutoReconnectLimit(DWORD *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; *l = tt::locked_copy(lock_, reconnect_limit_); return S_OK; }
+    HRESULT WINAPI GetAutoReconnectLimit(DWORD *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; DWORD v = tt::locked_copy(lock_, reconnect_limit_); return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(l), v) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetAutoReconnectLimit(DWORD l) override { tt::ScopedLock lk(lock_); reconnect_limit_ = l; return S_OK; }
-    HRESULT WINAPI GetEnableResends(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; *e = tt::locked_copy(lock_, resends_); return S_OK; }
+    HRESULT WINAPI GetEnableResends(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; BOOL v = tt::locked_copy(lock_, resends_); return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(e), static_cast<uint32_t>(v)) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetEnableResends(BOOL e) override { tt::ScopedLock l(lock_); resends_ = e ? TRUE : FALSE; return S_OK; }
-    HRESULT WINAPI GetEnableThinning(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; *e = tt::locked_copy(lock_, thinning_); return S_OK; }
+    HRESULT WINAPI GetEnableThinning(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; BOOL v = tt::locked_copy(lock_, thinning_); return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(e), static_cast<uint32_t>(v)) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetEnableThinning(BOOL e) override { tt::ScopedLock l(lock_); thinning_ = e ? TRUE : FALSE; return S_OK; }
-    HRESULT WINAPI GetMaxNetPacketSize(DWORD *s) override { if (!s || !tt_mem_writable(s, sizeof(*s))) return E_POINTER; *s = 65535; return S_OK; }
+    HRESULT WINAPI GetMaxNetPacketSize(DWORD *s) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(s), 65535u) ? S_OK : E_POINTER; }
 };
 
 /* ================================================================== IWMSyncReader2 */
@@ -4426,7 +4430,7 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID g{};
         if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
         void *res = nullptr;
@@ -4438,7 +4442,7 @@ public:
         else if (g == IID_IWMReaderTimecode) res = static_cast<IWMReaderTimecode_ *>(&timecode_);
         if (res) {
             AddRef();
-            if (!tt_poke(out, res)) { Release(); return E_POINTER; }
+            if (!tt::com_poke_ptr_ms(out, res)) { Release(); return E_POINTER; }
             return S_OK;
         }
         return qi(g, out, { &IID_IWMSyncReader, &IID_IWMSyncReader2 });
@@ -4518,13 +4522,11 @@ public:
     }
     HRESULT WINAPI SetRangeByTimecode(WORD stream, void *pstart, void *pend) override
     {
-        if (!pstart || !tt_mem_readable(pstart, sizeof(WMT_TIMECODE_EXTENSION_DATA_))) return E_INVALIDARG;
         WMT_TIMECODE_EXTENSION_DATA_ st{}, en{};
-        memcpy(&st, pstart, sizeof st);
+        if (!pstart || !tt_peek_copy(&st, pstart, sizeof st)) return E_INVALIDARG;
         bool has_end = false;
         if (pend) {
-            if (!tt_mem_readable(pend, sizeof(WMT_TIMECODE_EXTENSION_DATA_))) return E_INVALIDARG;
-            memcpy(&en, pend, sizeof en);
+            if (!tt_peek_copy(&en, pend, sizeof en)) return E_INVALIDARG;
             has_end = true;
         }
         tt::CallRefs self_pin;
@@ -4552,7 +4554,7 @@ public:
             !tt_mem_writable(duration, sizeof(*duration)) || !tt_mem_writable(flags, sizeof(*flags))) return E_POINTER;
         if (output && !tt_mem_writable(output, sizeof(*output))) return E_POINTER;
         if (stream_out && !tt_mem_writable(stream_out, sizeof(*stream_out))) return E_POINTER;
-        *sample = nullptr;
+        if (!tt_poke_zero(sample, sizeof(*sample))) return E_POINTER;
         if (!stream && !output && !stream_out) return E_INVALIDARG;   /* the caller would not know what it got */
         tt::CallRefs self_pin;
         AddRef();
@@ -4585,8 +4587,10 @@ public:
         if (out_buf) refs.hold(out_buf, [](void *x) { tt::com_release_safe(static_cast<INSSBuffer_ *>(x)); });
         QWORD ts_v = (QWORD)r.ts, dur_v = (QWORD)std::max<LONGLONG>(r.dur, 0);
         if (!tt_poke_copy(time, &ts_v, sizeof(*time)) || !tt_poke_copy(duration, &dur_v, sizeof(*duration)) ||
-            !tt_poke(flags, r.flags) || (output && !tt_poke(output, f.out_num)) ||
-            (stream_out && !tt_poke_copy(stream_out, &f.number, sizeof(*stream_out))) || !tt_poke(sample, out_buf))
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(flags), r.flags) ||
+            (output && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(output), f.out_num)) ||
+            (stream_out && !tt_poke_copy(stream_out, &f.number, sizeof(*stream_out))) ||
+            !tt::com_poke_ptr_ms(reinterpret_cast<void **>(sample), out_buf))
             return E_POINTER;
         if (out_buf) refs.give(out_buf);
         return S_OK;
@@ -4619,10 +4623,9 @@ public:
             if (!s) return E_INVALIDARG;
             out_n = s->out_num;
         }
-        *o = out_n;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(o), out_n) ? S_OK : E_POINTER;
     }
-    HRESULT WINAPI GetStreamNumberForOutput(DWORD o, WORD *n) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetStreamNumberForOutput(DWORD o, WORD *n) override
     {
         if (!n) return E_INVALIDARG;
         if (!tt_mem_writable(n, sizeof(*n))) return E_POINTER;
@@ -4633,8 +4636,7 @@ public:
             if (!s) return E_INVALIDARG;
             s_n = s->number;
         }
-        *n = s_n;
-        return S_OK;
+        return tt_poke_copy(n, &s_n, sizeof(s_n)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetMaxOutputSampleSize(DWORD o, DWORD *max) override { return ReaderCommon::max_output(core_, o, max); }
     HRESULT WINAPI GetMaxStreamSampleSize(WORD n, DWORD *max) override { return ReaderCommon::max_stream(core_, n, max); }
@@ -4668,8 +4670,7 @@ public:
     HRESULT WINAPI GetAllocateForOutput(DWORD o, IWMReaderAllocatorEx_ **a) override
     {
         if (!a) return E_INVALIDARG;
-        if (!tt_mem_writable(a, sizeof(*a))) return E_POINTER;
-        *a = nullptr;
+        if (!tt_poke_zero(a, sizeof(*a))) return E_POINTER;
         tt::CallRefs refs;
         AllocBox *b = nullptr;
         {
@@ -4682,7 +4683,7 @@ public:
         if (b) {
             refs.hold(b, [](void *x) { static_cast<AllocBox *>(x)->release(); });
             if (b->p) { tt::AppCall app; b->p->AddRef(); }
-            if (!tt_poke(a, b->p)) { if (b->p) tt::com_release_safe(b->p); return E_POINTER; }
+            return tt::com_publish_guest_owned(a, b->p);
         }
         return S_OK;
     }
@@ -4716,8 +4717,7 @@ public:
     HRESULT WINAPI GetAllocateForStream(DWORD n, IWMReaderAllocatorEx_ **a) override
     {
         if (!a) return E_INVALIDARG;
-        if (!tt_mem_writable(a, sizeof(*a))) return E_POINTER;
-        *a = nullptr;
+        if (!tt_poke_zero(a, sizeof(*a))) return E_POINTER;
         tt::CallRefs refs;
         AllocBox *b = nullptr;
         {
@@ -4730,7 +4730,7 @@ public:
         if (b) {
             refs.hold(b, [](void *x) { static_cast<AllocBox *>(x)->release(); });
             if (b->p) { tt::AppCall app; b->p->AddRef(); }
-            if (!tt_poke(a, b->p)) { if (b->p) tt::com_release_safe(b->p); return E_POINTER; }
+            return tt::com_publish_guest_owned(a, b->p);
         }
         return S_OK;
     }
@@ -5572,8 +5572,7 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
         {
             if (!user) return E_INVALIDARG;
             if (!tt_mem_writable(user, sizeof(*user))) return E_POINTER;
-            *user = tt::locked_copy(s_->lock, s_->user_clock);
-            return S_OK;
+            return tt::com_poke_u32_ms((uint32_t *)user, (uint32_t)tt::locked_copy(s_->lock, s_->user_clock)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI DeliverTime(QWORD t) override
         {
@@ -5589,11 +5588,11 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
             return S_OK;
         }
         HRESULT WINAPI SetManualStreamSelection(BOOL m) override { manual_ = m; return S_OK; }
-        HRESULT WINAPI GetManualStreamSelection(BOOL *m) override { if (!m) return E_INVALIDARG; *m = manual_; return S_OK; }
+        HRESULT WINAPI GetManualStreamSelection(BOOL *m) override { if (!m) return E_INVALIDARG; return tt::com_poke_u32_ms((uint32_t *)m, (uint32_t)manual_) ? S_OK : E_POINTER; }
         HRESULT WINAPI SetStreamsSelected(WORD count, WORD *nums, int *sels) override { return ReaderCommon::set_selected(s_->core, count, nums, sels); }
         HRESULT WINAPI GetStreamSelected(WORD n, int *sel) override { return ReaderCommon::get_selected(s_->core, n, sel); }
         HRESULT WINAPI SetReceiveSelectionCallbacks(BOOL g) override { sel_callbacks_ = g; return S_OK; }
-        HRESULT WINAPI GetReceiveSelectionCallbacks(BOOL *g) override { if (!g) return E_INVALIDARG; *g = sel_callbacks_; return S_OK; }
+        HRESULT WINAPI GetReceiveSelectionCallbacks(BOOL *g) override { if (!g) return E_INVALIDARG; return tt::com_poke_u32_ms((uint32_t *)g, (uint32_t)sel_callbacks_) ? S_OK : E_POINTER; }
         HRESULT WINAPI SetReceiveStreamSamples(WORD n, BOOL r) override { return ReaderCommon::set_compressed(s_->core, n, r); }
         HRESULT WINAPI GetReceiveStreamSamples(WORD n, BOOL *r) override { return ReaderCommon::get_compressed(s_->core, n, r); }
         HRESULT WINAPI SetAllocateForOutput(DWORD o, BOOL a) override
@@ -5618,8 +5617,7 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
                 if (!s) return E_INVALIDARG;
                 v = s->cb_alloc_output;
             }
-            *a = v;
-            return S_OK;
+            return tt::com_poke_u32_ms((uint32_t *)a, (uint32_t)v) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI SetAllocateForStream(WORD n, BOOL a) override
         {
@@ -5643,42 +5641,48 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
                 if (!s) return E_INVALIDARG;
                 v = s->cb_alloc_stream;
             }
-            *a = v;
-            return S_OK;
+            return tt::com_poke_u32_ms((uint32_t *)a, (uint32_t)v) ? S_OK : E_POINTER;
         }
-        HRESULT WINAPI GetStatistics(void *p) override
+        HRESULT WINAPI __attribute__((no_stack_protector)) GetStatistics(void *p) override
         {
             /* WM_READER_STATISTICS: cbSize, bandwidth, packets received/recovered/lost, quality */
             struct Stats { DWORD cbSize, dwBandwidth, cPacketsReceived, cPacketsRecovered, cPacketsLost; WORD wQuality; };
-            Stats *s = (Stats *)p;
-            if (!s || s->cbSize != sizeof(Stats)) return E_INVALIDARG;
-            *s = { sizeof(Stats), 0, 0, 0, 0, 100 };
-            return S_OK;
+            if (!p) return E_INVALIDARG;
+            DWORD cb = 0;
+            if (!tt_peek_copy(&cb, p, sizeof(cb))) return E_POINTER;
+            if (cb != sizeof(Stats)) return E_INVALIDARG;
+            Stats out{ sizeof(Stats), 0, 0, 0, 0, 100 };
+            return tt_poke_copy(p, &out, sizeof(out)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI SetClientInfo(void *) override { return S_OK; }
         HRESULT WINAPI GetMaxOutputSampleSize(DWORD o, DWORD *max) override { return ReaderCommon::max_output(s_->core, o, max); }
         HRESULT WINAPI GetMaxStreamSampleSize(WORD n, DWORD *max) override { return ReaderCommon::max_stream(s_->core, n, max); }
         HRESULT WINAPI NotifyLateDelivery(QWORD) override { return S_OK; }
         HRESULT WINAPI SetPlayMode(int m) override { if (m < 0 || m > 3) return E_INVALIDARG; mode_ = m; return S_OK; }
-        HRESULT WINAPI GetPlayMode(int *m) override { if (!m) return E_INVALIDARG; *m = mode_; return S_OK; }
+        HRESULT WINAPI GetPlayMode(int *m) override { if (!m) return E_INVALIDARG; return tt::com_poke_u32_ms((uint32_t *)m, (uint32_t)mode_) ? S_OK : E_POINTER; }
         HRESULT WINAPI GetBufferProgress(DWORD *pct, QWORD *buffering) override
         {
             if (!pct || !buffering) return E_INVALIDARG;
-            *pct = 100; *buffering = 0;
+            if (!tt_mem_writable(pct, sizeof(*pct)) || !tt_mem_writable(buffering, sizeof(*buffering))) return E_POINTER;
+            if (!tt::com_poke_u32_ms(pct, 100u) || !tt_poke_zero(buffering, sizeof(*buffering))) return E_POINTER;
             return S_OK;
         }
         HRESULT WINAPI GetDownloadProgress(DWORD *pct, QWORD *bytes, QWORD *dl) override
         {
             if (!pct || !bytes || !dl) return E_INVALIDARG;
-            *pct = 100; *bytes = 0; *dl = 0;
+            if (!tt_mem_writable(pct, sizeof(*pct)) || !tt_mem_writable(bytes, sizeof(*bytes)) ||
+                !tt_mem_writable(dl, sizeof(*dl)))
+                return E_POINTER;
+            if (!tt::com_poke_u32_ms(pct, 100u) || !tt_poke_zero(bytes, sizeof(*bytes)) ||
+                !tt_poke_zero(dl, sizeof(*dl)))
+                return E_POINTER;
             return S_OK;
         }
         DWORD save_pct_ = 0;
         HRESULT WINAPI GetSaveAsProgress(DWORD *pct) override
         {
-            if (!pct || !tt_mem_writable(pct, sizeof(*pct))) return E_INVALIDARG;
-            *pct = __atomic_load_n(&save_pct_, __ATOMIC_ACQUIRE);
-            return S_OK;
+            if (!pct) return E_INVALIDARG;
+            return tt::com_poke_u32_ms(pct, __atomic_load_n(&save_pct_, __ATOMIC_ACQUIRE)) ? S_OK : E_INVALIDARG;
         }
         HRESULT WINAPI SaveFileAs(const WCHAR *path) override
         {
@@ -5763,7 +5767,7 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
         }
         HRESULT WINAPI Preroll(QWORD, QWORD, float) override { return S_OK; }
         HRESULT WINAPI SetLogClientID(BOOL l) override { log_ = l; return S_OK; }
-        HRESULT WINAPI GetLogClientID(BOOL *l) override { if (!l) return E_INVALIDARG; *l = log_; return S_OK; }
+        HRESULT WINAPI GetLogClientID(BOOL *l) override { if (!l) return E_INVALIDARG; return tt::com_poke_u32_ms((uint32_t *)l, (uint32_t)log_) ? S_OK : E_POINTER; }
         HRESULT WINAPI StopBuffering() override { return S_OK; }
         HRESULT WINAPI OpenStream(IStream_ *stm, IWMReaderCallback_ *cb, void *ctx) override;
         /* IWMReaderAdvanced3..6 */
@@ -5780,14 +5784,8 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
         {
             if (fmt != 0 && fmt != 1 && fmt != 4) return E_INVALIDARG;
             QWORD start_val = 0, dur_val = 0;
-            if (pstart) {
-                if (!tt_mem_readable(pstart, sizeof(QWORD))) return E_POINTER;
-                memcpy(&start_val, pstart, sizeof start_val);
-            }
-            if (pdur) {
-                if (!tt_mem_readable(pdur, sizeof(QWORD))) return E_POINTER;
-                memcpy(&dur_val, pdur, sizeof dur_val);
-            }
+            if (pstart && !tt_peek_copy(&start_val, pstart, sizeof(start_val))) return E_POINTER;
+            if (pdur && !tt_peek_copy(&dur_val, pdur, sizeof(dur_val))) return E_POINTER;
             if (fmt == 1 /* WMT_OFFSET_FORMAT_FRAME_NUMBERS */) {
                 tt::UnwindLock l(s_->core.lock);
                 if (!s_->core.is_open()) return NS_E_INVALID_REQUEST;
@@ -5807,10 +5805,10 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
             }
             return start(start_val, dur_val, rate, ctx);
         }
-        HRESULT WINAPI GetLanguageCount(DWORD, WORD *c) override { if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER; *c = 0; return S_OK; }
+        HRESULT WINAPI GetLanguageCount(DWORD, WORD *c) override { if (!c) return E_POINTER; return tt_poke_zero(c, sizeof(*c)) ? S_OK : E_POINTER; }
         HRESULT WINAPI GetLanguage(DWORD, WORD, WCHAR *, WORD *) override { return E_INVALIDARG; }
-        HRESULT WINAPI GetMaxSpeedFactor(double *f) override { if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER; *f = 1.0; return S_OK; }
-        HRESULT WINAPI IsUsingFastCache(BOOL *b) override { if (!b || !tt_mem_writable(b, sizeof(*b))) return E_POINTER; *b = FALSE; return S_OK; }
+        HRESULT WINAPI __attribute__((no_stack_protector)) GetMaxSpeedFactor(double *f) override { if (!f) return E_POINTER; double v = 1.0; return tt_poke_copy(f, &v, sizeof(v)) ? S_OK : E_POINTER; }
+        HRESULT WINAPI IsUsingFastCache(BOOL *b) override { if (!b) return E_POINTER; return tt::com_poke_u32_ms((uint32_t *)b, 0u) ? S_OK : E_POINTER; }
         HRESULT WINAPI AddLogParam(const WCHAR *, const WCHAR *, const WCHAR *) override { return S_OK; }
         HRESULT WINAPI SendLogParams() override { return S_OK; }
         HRESULT WINAPI CanSaveFileAs(BOOL *b) override
@@ -5821,8 +5819,7 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
                 tt::ScopedLock l(s_->lock);
                 can = (!s_->open_path.empty() && s_->thread && !s_->closing) ? TRUE : FALSE;
             }
-            *b = can;
-            return S_OK;
+            return tt::com_poke_u32_ms((uint32_t *)b, (uint32_t)can) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI CancelSaveFileAs() override { __atomic_store_n(&save_pct_, 0u, __ATOMIC_RELEASE); return S_OK; }
         HRESULT WINAPI GetURL(WCHAR *url, DWORD *len) override
@@ -6135,7 +6132,7 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID g{};
         if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
         void *res = nullptr;
@@ -6154,7 +6151,7 @@ public:
         else if (g == IID_IWMReaderNetworkConfig || g == IID_IWMReaderNetworkConfig2) res = static_cast<IWMReaderNetworkConfig2_ *>(&net_cfg_);
         if (res) {
             AddRef();
-            if (!tt_poke(out, res)) { Release(); return E_POINTER; }
+            if (!tt::com_poke_ptr_ms(out, res)) { Release(); return E_POINTER; }
             return S_OK;
         }
         return qi(g, out, { &IID_IWMReader });
@@ -6256,24 +6253,20 @@ public:
     HRESULT WINAPI CreateEmptyProfile(int ver, IWMProfile_ **p) override
     {
         if (!p) return E_INVALIDARG;
-        if (!tt_mem_writable(p, sizeof(*p))) return E_POINTER;
-        *p = nullptr;
+        if (!tt_poke_zero(p, sizeof(*p))) return E_POINTER;
         if (ver != 0x40000 && ver != 0x70000 && ver != 0x80000 && ver != 0x90000) return E_INVALIDARG;
         auto *prof = new (std::nothrow) StandaloneProfile(ver);
         if (!prof) return E_OUTOFMEMORY;
-        if (!tt_poke(p, static_cast<IWMProfile_ *>(prof))) { prof->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(p, static_cast<IWMProfile_ *>(prof));
     }
     HRESULT WINAPI LoadProfileByID(const GUID &id, IWMProfile_ **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(*p)) || !tt_poke(p, (IWMProfile_ *)nullptr)) return E_POINTER;
+        if (!tt::com_clear(p)) return E_POINTER;
         if (!tt_probe_guid_ref(id)) return E_INVALIDARG;
         return E_INVALIDARG; /* 0 system profiles */
     }
-    HRESULT WINAPI LoadProfileByData(const WCHAR *data, IWMProfile_ **p) override
+    [[gnu::noinline]] static WINAPI HRESULT load_profile_by_data_body(const WCHAR *data, IWMProfile_ **p)
     {
-        if (!p || !tt_mem_writable(p, sizeof(*p)) || !tt_poke(p, (IWMProfile_ *)nullptr)) return E_POINTER;
-        if (!data) return E_INVALIDARG;
         std::u16string data_w;
         std::string xml;
         bool oom = false;
@@ -6322,8 +6315,13 @@ public:
             auto *sc = new (std::nothrow) StreamConfig(major, num, sname, cname, bitrate, window);
             if (sc) { prof->AddStream(sc); sc->Release(); }
         }
-        *p = prof;
-        return S_OK;
+        return tt::com_publish_owned(p, static_cast<IWMProfile_ *>(prof));
+    }
+    HRESULT WINAPI LoadProfileByData(const WCHAR *data, IWMProfile_ **p) override
+    {
+        if (!p || !tt::com_clear(p)) return E_POINTER;
+        if (!data) return E_INVALIDARG;
+        return load_profile_by_data_body(data, p);
     }
     HRESULT WINAPI SaveProfile(IWMProfile_ *prof, WCHAR *buf, DWORD *len) override
     {
@@ -6391,9 +6389,9 @@ public:
         *xml += "</profile>";
         return copy_wstr(*xml, buf, len);
     }
-    HRESULT WINAPI GetSystemProfileCount(DWORD *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG; *n = 0; return S_OK; }
-    HRESULT WINAPI LoadSystemProfile(DWORD, IWMProfile_ **p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = nullptr; return E_INVALIDARG; }
-    HRESULT WINAPI GetSystemProfileVersion(int *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = version_; return S_OK; }
+    HRESULT WINAPI GetSystemProfileCount(DWORD *n) override { if (!n) return E_INVALIDARG; return tt::com_poke_u32_ms(n, 0u) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI LoadSystemProfile(DWORD, IWMProfile_ **p) override { if (!tt::com_clear(p)) return E_POINTER; return E_INVALIDARG; }
+    HRESULT WINAPI GetSystemProfileVersion(int *v) override { if (!v) return E_POINTER; return tt::com_poke_u32_ms((uint32_t *)v, (uint32_t)version_) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetSystemProfileVersion(int v) override
     {
         if (v != 0x40000 && v != 0x70000 && v != 0x80000 && v != 0x90000) return E_INVALIDARG;
@@ -6794,12 +6792,12 @@ class Editor final : public tt::Com<Editor, IWMMetadataEditor2_> {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID g{};
         if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
         if (g == IID_IWMHeaderInfo || g == IID_IWMHeaderInfo2 || g == IID_IWMHeaderInfo3) {
             AddRef();
-            if (!tt_poke(out, (void *)static_cast<IWMHeaderInfo3_ *>(&header_))) { Release(); return E_POINTER; }
+            if (!tt::com_poke_ptr_ms(out, (void *)static_cast<IWMHeaderInfo3_ *>(&header_))) { Release(); return E_POINTER; }
             return S_OK;
         }
         return qi(g, out, { &IID_IWMMetadataEditor, &IID_IWMMetadataEditor2 });
@@ -7353,8 +7351,7 @@ class Writer final : public IWMWriter_ {
             if (!pc || !tt_mem_writable(pc, sizeof(*pc))) return E_POINTER;
             DWORD n = 0;
             { tt::UnwindLock l(w_->core_.lock); n = (DWORD)w_->sinks_.size(); }
-            *pc = n;
-            return S_OK;
+            return tt::com_poke_u32_ms(pc, n) ? S_OK : E_POINTER;
         }
         static void sink_reader_host_undo(void *p)
         {
@@ -7382,8 +7379,7 @@ class Writer final : public IWMWriter_ {
         }
         HRESULT WINAPI GetSink(DWORD idx, tt::IUnknown **pp) override
         {
-            if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
-            *pp = nullptr;
+            if (!tt::com_clear(pp)) return E_POINTER;
             WriterPin self_pin(w_);
             tt::IUnknown *s = nullptr;
             tt::UnwindUndo drain_guard((void *)nullptr, sink_retired_drain_undo, /*at_end=*/false);
@@ -7411,7 +7407,7 @@ class Writer final : public IWMWriter_ {
                 need_drain = (!--w_->sink_readers_) && !w_->sink_retired_.empty();
             }
             if (need_drain) sink_retired_drain_undo(w_);
-            if (!tt_poke(pp, s)) return E_POINTER;
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(pp), s)) return E_POINTER;
             if (s) sref.give(s);
             return S_OK;
         }
@@ -7474,8 +7470,8 @@ class Writer final : public IWMWriter_ {
             return w_->record_and_write(0, snum, ts, flags, s);
         }
         HRESULT WINAPI SetLiveSource(BOOL f) override { tt::UnwindLock l(w_->core_.lock); w_->live_ = f != 0; return S_OK; }
-        HRESULT WINAPI IsRealTime(BOOL *f) override { if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER; BOOL v; { tt::UnwindLock l(w_->core_.lock); v = w_->live_; } *f = v; return S_OK; }
-        HRESULT WINAPI GetWriterTime(QWORD *t) override { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; QWORD v; { tt::UnwindLock l(w_->core_.lock); v = w_->last_ts_; } *t = v; return S_OK; }
+        HRESULT WINAPI IsRealTime(BOOL *f) override { if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER; BOOL v; { tt::UnwindLock l(w_->core_.lock); v = w_->live_; } return tt::com_poke_u32_ms((uint32_t *)f, (uint32_t)v) ? S_OK : E_POINTER; }
+        HRESULT WINAPI __attribute__((no_stack_protector)) GetWriterTime(QWORD *t) override { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; QWORD v; { tt::UnwindLock l(w_->core_.lock); v = w_->last_ts_; } return tt_poke_copy(t, &v, sizeof(v)) ? S_OK : E_POINTER; }
         HRESULT WINAPI GetStatistics(WORD, void *st) override
         {
             if (!st || !tt_mem_writable(st, sizeof(WM_WRITER_STATISTICS_))) return E_POINTER;
@@ -7492,11 +7488,10 @@ class Writer final : public IWMWriter_ {
                     out.dwCurrentSampleRate = out.dwAverageSampleRate = sps >= (double)UINT32_MAX ? UINT32_MAX : (DWORD)sps;
                 }
             }
-            memcpy(st, &out, sizeof out);
-            return S_OK;
+            return tt_poke_copy(st, &out, sizeof out) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI SetSyncTolerance(DWORD ms) override { tt::UnwindLock l(w_->core_.lock); w_->sync_tol_ = ms; return S_OK; }
-        HRESULT WINAPI GetSyncTolerance(DWORD *ms) override { if (!ms || !tt_mem_writable(ms, sizeof(*ms))) return E_POINTER; DWORD v; { tt::UnwindLock l(w_->core_.lock); v = w_->sync_tol_; } return tt_poke(ms, v) ? S_OK : E_POINTER; }
+        HRESULT WINAPI GetSyncTolerance(DWORD *ms) override { if (!ms || !tt_mem_writable(ms, sizeof(*ms))) return E_POINTER; DWORD v; { tt::UnwindLock l(w_->core_.lock); v = w_->sync_tol_; } return tt::com_poke_u32_ms(ms, v) ? S_OK : E_POINTER; }
         HRESULT WINAPI GetInputSetting(DWORD input, const WCHAR *name, int *type, BYTE *val, WORD *len) override
         {
             if (!name || !type || !len) return E_INVALIDARG;
@@ -7584,7 +7579,7 @@ class Writer final : public IWMWriter_ {
         }
     public:
         explicit Preprocess(Writer *w) : TearOff(w), w_(w) {}
-        HRESULT WINAPI GetMaxPreprocessingPasses(DWORD, DWORD, DWORD *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 1; return S_OK; }
+        HRESULT WINAPI GetMaxPreprocessingPasses(DWORD, DWORD, DWORD *p) override { if (!p) return E_POINTER; return tt::com_poke_u32_ms(p, 1u) ? S_OK : E_POINTER; }
         HRESULT WINAPI SetNumPreprocessingPasses(DWORD input, DWORD, DWORD passes) override
         {
             if (passes > 1) return E_INVALIDARG;
@@ -7677,7 +7672,7 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID g{};
         if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
         void *res = nullptr;
@@ -7687,7 +7682,7 @@ public:
         else if (g == IID_IWMHeaderInfo || g == IID_IWMHeaderInfo2 || g == IID_IWMHeaderInfo3) res = static_cast<IWMHeaderInfo3_ *>(&header_);
         if (res) {
             AddRef();
-            if (!tt_poke(out, res)) { Release(); return E_POINTER; }
+            if (!tt::com_poke_ptr_ms(out, res)) { Release(); return E_POINTER; }
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -7745,12 +7740,11 @@ public:
         { tt::AppCall app; p->ptr->GetStreamCount(&cnt); }
         prof_guard.end();
         p->unpin();
-        return tt_poke(pc, cnt) ? S_OK : E_POINTER;
+        return tt::com_poke_u32_ms(pc, cnt) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetInputProps(DWORD idx, IWMMediaProps_ **pp) override
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
-        *pp = nullptr;
+        if (!tt::com_clear(pp)) return E_POINTER;
         tt::UnwindUndo prof_guard((void *)nullptr, unpin_prof_unwind, /*at_end=*/false);
         tt::ComBoxNode<IWMProfile_> *p = nullptr;
         MediaType cached;
@@ -7785,8 +7779,7 @@ public:
         p->unpin();
         auto *op = new (std::nothrow) OutputProps(cached, snum);
         if (!op) return E_OUTOFMEMORY;
-        if (!tt_poke(pp, static_cast<IWMMediaProps_ *>(op))) { op->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(pp, static_cast<IWMMediaProps_ *>(op));
     }
     HRESULT WINAPI SetInputProps(DWORD idx, IWMMediaProps_ *props) override
     {
@@ -7831,19 +7824,16 @@ public:
     }
     HRESULT WINAPI GetInputFormatCount(DWORD idx, DWORD *pc) override
     {
-        if (!pc || !tt_mem_writable(pc, sizeof(*pc))) return E_POINTER;
-        *pc = 0;
+        if (!pc || !tt::com_poke_u32_ms(pc, 0u)) return E_POINTER;
         DWORD cnt = 0;
         HRESULT hr = GetInputCount(&cnt);
         if (hr < 0) return hr;
         if (idx >= cnt) return E_INVALIDARG;
-        *pc = 1;
-        return S_OK;
+        return tt::com_poke_u32_ms(pc, 1u) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetInputFormat(DWORD idx, DWORD fmt_idx, IWMMediaProps_ **pp) override
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
-        *pp = nullptr;
+        if (!tt::com_clear(pp)) return E_POINTER;
         if (fmt_idx != 0) return E_INVALIDARG;
         return GetInputProps(idx, pp);
     }
@@ -8041,12 +8031,11 @@ public:
     }
     HRESULT WINAPI AllocateSample(DWORD sz, INSSBuffer_ **pp) override
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
-        *pp = nullptr;
+        if (!pp) return E_POINTER;
+        if (!tt::com_clear(pp)) return E_POINTER;
         auto *b = new (std::nothrow) Buffer(sz);
         if (!b || !b->ok()) { if (b) b->Release(); return E_OUTOFMEMORY; }   /* M2: the payload malloc too */
-        *pp = b;
-        return S_OK;
+        return tt::com_publish_owned(pp, static_cast<INSSBuffer_ *>(b));
     }
     HRESULT WINAPI WriteSample(DWORD input, QWORD ts, DWORD flags, INSSBuffer_ *s) override
     {
@@ -8154,15 +8143,14 @@ public:
         if (empty) lseek(fd_, (off_t)len, SEEK_SET);
         return S_OK;
     }
-    HRESULT WINAPI IsRealTime(BOOL *rt) override { if (!rt || !tt_mem_writable(rt, sizeof(*rt))) return E_POINTER; *rt = FALSE; return S_OK; }
+    HRESULT WINAPI IsRealTime(BOOL *rt) override { if (!rt) return E_POINTER; return tt::com_poke_u32_ms((uint32_t *)rt, 0u) ? S_OK : E_POINTER; }
     HRESULT WINAPI AllocateDataUnit(DWORD sz, INSSBuffer_ **u) override
     {
-        if (!u || !tt_mem_writable(u, sizeof(*u))) return E_POINTER;
-        *u = nullptr;
+        if (!u) return E_POINTER;
+        if (!tt::com_clear(u)) return E_POINTER;
         auto *b = new (std::nothrow) Buffer(sz);
         if (!b || !b->ok()) { if (b) b->Release(); return E_OUTOFMEMORY; }
-        *u = b;
-        return S_OK;
+        return tt::com_publish_owned(u, static_cast<INSSBuffer_ *>(b));
     }
     HRESULT WINAPI OnDataUnit(INSSBuffer_ *u) override
     {
@@ -8230,22 +8218,21 @@ public:
     ~WriterNetworkSink() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWMWriterSink, &IID_IWMWriterNetworkSink }); }
     HRESULT WINAPI OnHeader(INSSBuffer_ *) override { return S_OK; }
-    HRESULT WINAPI IsRealTime(BOOL *rt) override { if (!rt || !tt_mem_writable(rt, sizeof(*rt))) return E_POINTER; *rt = TRUE; return S_OK; }
+    HRESULT WINAPI IsRealTime(BOOL *rt) override { if (!rt) return E_POINTER; return tt::com_poke_u32_ms((uint32_t *)rt, 1u) ? S_OK : E_POINTER; }
     HRESULT WINAPI AllocateDataUnit(DWORD sz, INSSBuffer_ **u) override
     {
-        if (!u || !tt_mem_writable(u, sizeof(*u))) return E_POINTER;
-        *u = nullptr;
+        if (!u) return E_POINTER;
+        if (!tt::com_clear(u)) return E_POINTER;
         auto *b = new (std::nothrow) Buffer(sz);
         if (!b || !b->ok()) { if (b) b->Release(); return E_OUTOFMEMORY; }
-        *u = b;
-        return S_OK;
+        return tt::com_publish_owned(u, static_cast<INSSBuffer_ *>(b));
     }
     HRESULT WINAPI OnDataUnit(INSSBuffer_ *u) override { return u ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI OnEndWriting() override { return S_OK; }
     HRESULT WINAPI SetMaximumClients(DWORD m) override { tt::ScopedLock l(lock_); max_clients_ = m; return S_OK; }
-    HRESULT WINAPI GetMaximumClients(DWORD *m) override { if (!m || !tt_mem_writable(m, sizeof(*m))) return E_POINTER; *m = tt::locked_copy(lock_, max_clients_); return S_OK; }
+    HRESULT WINAPI GetMaximumClients(DWORD *m) override { if (!m || !tt_mem_writable(m, sizeof(*m))) return E_POINTER; return tt::com_poke_u32_ms(m, tt::locked_copy(lock_, max_clients_)) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetNetworkProtocol(int p) override { tt::ScopedLock l(lock_); proto_ = p; return S_OK; }
-    HRESULT WINAPI GetNetworkProtocol(int *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(lock_, proto_); return S_OK; }
+    HRESULT WINAPI GetNetworkProtocol(int *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; return tt::com_poke_u32_ms((uint32_t *)p, (uint32_t)tt::locked_copy(lock_, proto_)) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetHostURL(WCHAR *url, DWORD *len) override
     {
         std::string u;
@@ -8255,13 +8242,14 @@ public:
         }
         return copy_wstr(u, url, len);
     }
-    HRESULT WINAPI Open(DWORD *port) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) Open(DWORD *port) override
     {
         if (!port || !tt_mem_writable(port, sizeof(*port))) return E_POINTER;
-        DWORD p = *port;
+        DWORD p = 0;
+        if (!tt_peek_copy(&p, port, sizeof(p))) return E_POINTER;
         if (p > 65535) return E_INVALIDARG;
         if (p == 0) p = 8080;
-        *port = p;
+        if (!tt::com_poke_u32_ms(port, p)) return E_POINTER;
         tt::ScopedLock l(lock_);
         port_ = p;
         open_ = true;
@@ -8279,15 +8267,14 @@ public:
     ~WriterPushSink() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWMWriterSink, &IID_IWMWriterPushSink }); }
     HRESULT WINAPI OnHeader(INSSBuffer_ *) override { return S_OK; }
-    HRESULT WINAPI IsRealTime(BOOL *rt) override { if (!rt || !tt_mem_writable(rt, sizeof(*rt))) return E_POINTER; *rt = TRUE; return S_OK; }
+    HRESULT WINAPI IsRealTime(BOOL *rt) override { if (!rt) return E_POINTER; return tt::com_poke_u32_ms((uint32_t *)rt, 1u) ? S_OK : E_POINTER; }
     HRESULT WINAPI AllocateDataUnit(DWORD sz, INSSBuffer_ **u) override
     {
-        if (!u || !tt_mem_writable(u, sizeof(*u))) return E_POINTER;
-        *u = nullptr;
+        if (!u) return E_POINTER;
+        if (!tt::com_clear(u)) return E_POINTER;
         auto *b = new (std::nothrow) Buffer(sz);
         if (!b || !b->ok()) { if (b) b->Release(); return E_OUTOFMEMORY; }
-        *u = b;
-        return S_OK;
+        return tt::com_publish_owned(u, static_cast<INSSBuffer_ *>(b));
     }
     HRESULT WINAPI OnDataUnit(INSSBuffer_ *u) override { return u ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI OnEndWriting() override { return S_OK; }
@@ -8326,7 +8313,7 @@ static WINAPI HRESULT tt_WMCreateSyncReader(tt::IUnknown *, DWORD, IWMSyncReader
     if (!out || !tt_mem_writable(out, sizeof(*out))) { wmv_raise_av(1, (ULONG_PTR)out); return E_POINTER; }
     auto *obj = new (std::nothrow) SyncReader;
     if (!obj) return E_OUTOFMEMORY;
-    if (!tt_poke(out, static_cast<IWMSyncReader_ *>(obj))) { obj->Release(); wmv_raise_av(1, (ULONG_PTR)out); return E_POINTER; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IWMSyncReader_ *>(obj))) { obj->Release(); wmv_raise_av(1, (ULONG_PTR)out); return E_POINTER; }
     tt_set_last_error(ERROR_SUCCESS);
     return S_OK;
 }
@@ -8340,7 +8327,7 @@ static WINAPI HRESULT tt_WMCreateReader(tt::IUnknown *, DWORD, IWMReader_ **out)
     if (!st) return E_OUTOFMEMORY;
     AsyncReader *r = new (std::nothrow) AsyncReader(st);
     if (!r) { st->unref(); return E_OUTOFMEMORY; }
-    if (!tt_poke(out, static_cast<IWMReader_ *>(r))) { r->Release(); return E_POINTER; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IWMReader_ *>(r))) { r->Release(); return E_POINTER; }
     tt_set_last_error(ERROR_SUCCESS);
     return S_OK;
 }
@@ -8351,7 +8338,7 @@ static WINAPI HRESULT tt_WMCreateProfileManager(IWMProfileManager_ **out)
     if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     auto *obj = new (std::nothrow) ProfileManager;
     if (!obj) return E_OUTOFMEMORY;
-    if (!tt_poke(out, static_cast<IWMProfileManager_ *>(obj))) { obj->Release(); return E_POINTER; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IWMProfileManager_ *>(obj))) { obj->Release(); return E_POINTER; }
     return S_OK;
 }
 static WINAPI HRESULT tt_WMCreateEditor(IWMMetadataEditor_ **out)
@@ -8359,7 +8346,7 @@ static WINAPI HRESULT tt_WMCreateEditor(IWMMetadataEditor_ **out)
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     auto *obj = new (std::nothrow) Editor;
     if (!obj) return E_OUTOFMEMORY;
-    if (!tt_poke(out, static_cast<IWMMetadataEditor_ *>(obj))) { obj->Release(); return E_POINTER; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IWMMetadataEditor_ *>(obj))) { obj->Release(); return E_POINTER; }
     return S_OK;
 }
 static WINAPI HRESULT tt_WMCreateWriter(tt::IUnknown *, IWMWriter_ **out)
@@ -8367,7 +8354,7 @@ static WINAPI HRESULT tt_WMCreateWriter(tt::IUnknown *, IWMWriter_ **out)
     if (!out || !tt_mem_writable(out, sizeof(*out))) { wmv_raise_av(1, (ULONG_PTR)out); return E_POINTER; }
     auto *obj = new (std::nothrow) Writer;
     if (!obj) return E_OUTOFMEMORY;
-    if (!tt_poke(out, static_cast<IWMWriter_ *>(obj))) { obj->Release(); wmv_raise_av(1, (ULONG_PTR)out); return E_POINTER; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IWMWriter_ *>(obj))) { obj->Release(); wmv_raise_av(1, (ULONG_PTR)out); return E_POINTER; }
     tt_set_last_error(ERROR_SUCCESS);
     return S_OK;
 }
@@ -8377,7 +8364,7 @@ static WINAPI HRESULT tt_WMCreateIndexer(IWMIndexer_ **out)
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     auto *obj = new (std::nothrow) Indexer;
     if (!obj) return E_OUTOFMEMORY;
-    if (!tt_poke(out, static_cast<IWMIndexer_ *>(obj))) { obj->Release(); return E_INVALIDARG; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IWMIndexer_ *>(obj))) { obj->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 static WINAPI HRESULT tt_WMCreateWriterFileSink(IWMWriterFileSink_ **out)
@@ -8385,7 +8372,7 @@ static WINAPI HRESULT tt_WMCreateWriterFileSink(IWMWriterFileSink_ **out)
     if (!out || !tt_mem_writable(out, sizeof(*out))) return (HRESULT)0x8000FFFFu; /* E_UNEXPECTED (Win11 26100) */
     auto *obj = new (std::nothrow) WriterFileSink;
     if (!obj) return E_OUTOFMEMORY;
-    if (!tt_poke(out, static_cast<IWMWriterFileSink_ *>(obj))) { obj->Release(); return (HRESULT)0x8000FFFFu; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IWMWriterFileSink_ *>(obj))) { obj->Release(); return (HRESULT)0x8000FFFFu; }
     return S_OK;
 }
 static WINAPI HRESULT tt_WMCreateWriterNetworkSink(IWMWriterNetworkSink_ **out)
@@ -8393,7 +8380,7 @@ static WINAPI HRESULT tt_WMCreateWriterNetworkSink(IWMWriterNetworkSink_ **out)
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     auto *obj = new (std::nothrow) WriterNetworkSink;
     if (!obj) return E_OUTOFMEMORY;
-    if (!tt_poke(out, static_cast<IWMWriterNetworkSink_ *>(obj))) { obj->Release(); return E_POINTER; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IWMWriterNetworkSink_ *>(obj))) { obj->Release(); return E_POINTER; }
     return S_OK;
 }
 static WINAPI HRESULT tt_WMCreateWriterPushSink(IWMWriterPushSink_ **out)
@@ -8401,7 +8388,7 @@ static WINAPI HRESULT tt_WMCreateWriterPushSink(IWMWriterPushSink_ **out)
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     auto *obj = new (std::nothrow) WriterPushSink;
     if (!obj) return E_OUTOFMEMORY;
-    if (!tt_poke(out, static_cast<IWMWriterPushSink_ *>(obj))) { obj->Release(); return E_POINTER; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IWMWriterPushSink_ *>(obj))) { obj->Release(); return E_POINTER; }
     return S_OK;
 }
 static WINAPI HRESULT tt_WMCreateBackupRestorer(tt::IUnknown *, void **)
@@ -8415,8 +8402,7 @@ static WINAPI HRESULT tt_WMCreateBackupRestorerPrivate(tt::IUnknown *cb, void **
 /* no DRM: fail-closed *prot = TRUE before opening, Win32 file/path errors match Win11 26100 */
 static WINAPI HRESULT tt_WMIsContentProtected(const WCHAR *path, BOOL *prot)
 {
-    if (!path || !prot || !tt_mem_writable(prot, sizeof(*prot))) return E_INVALIDARG;
-    *prot = TRUE;
+    if (!path || !prot || !tt::com_poke_u32_ms((uint32_t *)prot, (uint32_t)TRUE)) return E_INVALIDARG;
     std::u16string pw;
     bool oom = false;
     if (!tt_peek_guest_wstr(path, pw, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
@@ -8439,7 +8425,7 @@ static WINAPI HRESULT tt_WMIsContentProtected(const WCHAR *path, BOOL *prot)
             return (HRESULT)(0x80070000u | (e & 0xFFFFu));
         }
     }
-    *prot = FALSE;
+    if (!tt::com_poke_u32_ms((uint32_t *)prot, (uint32_t)FALSE)) return E_INVALIDARG;
     return S_FALSE;
 }
 /* S_OK when the URL has no extension or names a supported media extension (Win11 26100) */
@@ -8480,48 +8466,47 @@ static WINAPI HRESULT tt_WMCheckURLScheme(const WCHAR *scheme)
 }
 static WINAPI HRESULT tt_WMIsAvailableOffline(const WCHAR *url, const WCHAR *, BOOL *offline)
 {
-    if (!url || !offline) return E_INVALIDARG;
+    if (!url || !offline || !tt_mem_writable(offline, sizeof(*offline))) return E_INVALIDARG;
     std::u16string w;
     bool oom = false;
     if (!tt_peek_guest_wstr(url, w, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     BOOL val = (w.empty() || tt_file_url_to_win_path(w, nullptr)) ? TRUE : FALSE;
-    if (!tt_probe_poke_copy(offline, &val, sizeof(val))) return E_INVALIDARG;
+    if (!tt::com_poke_u32_ms((uint32_t *)offline, (uint32_t)val)) return E_INVALIDARG;
     return S_OK;
 }
 
-static WINAPI HRESULT tt_WMValidateData(BYTE *pbData, DWORD *pdwDataSize)
+static WINAPI __attribute__((no_stack_protector)) HRESULT tt_WMValidateData(BYTE *pbData, DWORD *pdwDataSize)
 {
-    if (!pdwDataSize || !tt_mem_writable(pdwDataSize, sizeof(*pdwDataSize))) return E_INVALIDARG;
+    if (!pdwDataSize) return E_INVALIDARG;
+    if (!tt_mem_writable(pdwDataSize, sizeof(*pdwDataSize))) return E_INVALIDARG;
     static const BYTE asf_hdr_guid[16] = {
         0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11,
         0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C
     };
     constexpr DWORD MIN_VALIDATE_BYTES = 512;
-    if (!pbData) {
-        *pdwDataSize = MIN_VALIDATE_BYTES;
-        return S_OK;
-    }
-    DWORD sz = *pdwDataSize;
-    if (sz == 0) {
-        *pdwDataSize = MIN_VALIDATE_BYTES;
-        return ASF_E_BUFFERTOOSMALL;
-    }
+    if (!pbData)
+        return tt::com_poke_u32_ms(pdwDataSize, MIN_VALIDATE_BYTES) ? S_OK : E_INVALIDARG;
+    DWORD sz = 0;
+    if (!tt_peek_copy(&sz, pdwDataSize, sizeof(sz))) return E_INVALIDARG;
+    if (sz == 0)
+        return tt::com_poke_u32_ms(pdwDataSize, MIN_VALIDATE_BYTES) ? ASF_E_BUFFERTOOSMALL : E_INVALIDARG;
     if (!tt_mem_readable(pbData, sz)) return E_INVALIDARG;
+    BYTE hdr[30]{};
+    DWORD copy_n = sz < sizeof(hdr) ? sz : (DWORD)sizeof(hdr);
+    if (!tt_peek_copy(hdr, pbData, copy_n)) return E_INVALIDARG;
     /* ASF Header Object: 16-byte GUID + 8-byte little-endian size (>= 30) + 4-byte count + 2-byte reserved */
-    if (sz >= 30 && memcmp(pbData, asf_hdr_guid, 16) == 0) {
+    if (sz >= 30 && memcmp(hdr, asf_hdr_guid, 16) == 0) {
         uint64_t obj_sz = 0;
-        memcpy(&obj_sz, pbData + 16, 8);
+        memcpy(&obj_sz, hdr + 16, 8);
         if (obj_sz >= 30) return S_OK;
         return NS_E_UNRECOGNIZED_STREAM_TYPE;
     }
-    if (sz < 30 && memcmp(pbData, asf_hdr_guid, sz < 16 ? sz : 16) == 0) {
-        *pdwDataSize = MIN_VALIDATE_BYTES;
-        return ASF_E_BUFFERTOOSMALL;
-    }
+    if (sz < 30 && memcmp(hdr, asf_hdr_guid, sz < 16 ? sz : 16) == 0)
+        return tt::com_poke_u32_ms(pdwDataSize, MIN_VALIDATE_BYTES) ? ASF_E_BUFFERTOOSMALL : E_INVALIDARG;
     /* MP3 ID3v2 header or MPEG audio frame sync */
-    if (sz >= 10 && pbData[0] == 'I' && pbData[1] == 'D' && pbData[2] == '3' && pbData[3] <= 4)
+    if (sz >= 10 && hdr[0] == 'I' && hdr[1] == 'D' && hdr[2] == '3' && hdr[3] <= 4)
         return S_OK;
-    if (sz >= 4 && pbData[0] == 0xFF && (pbData[1] & 0xE0) == 0xE0)
+    if (sz >= 4 && hdr[0] == 0xFF && (hdr[1] & 0xE0) == 0xE0)
         return S_OK;
     return NS_E_UNRECOGNIZED_STREAM_TYPE;
 }

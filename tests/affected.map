@@ -31271,3 +31271,8 @@ src/dmusic.cpp                         ^test_h87_p3_com23_1440\b
 src/dplay.cpp                          ^test_h87_p3_com23_1440\b
 src/mf_ext.cpp                         ^test_h87_p3_com23_1440\b
 tests/test_h87_p3_com23_1440.c         ^test_h87_p3_com23_1440\b
+# test_h87_p3_com24_1440: Bug Hunt 87 P3 COM24 (H84-AV-12 Part 24 + H87-PRF-06 wmvcore/quartz/coremessaging out-params + SysvScopedLock sweep)
+src/wmvcore.cpp                        ^test_h87_p3_com24_1440\b
+src/quartz.cpp                         ^test_h87_p3_com24_1440\b
+src/coremessaging.cpp                  ^test_h87_p3_com24_1440\b
+tests/test_h87_p3_com24_1440.c         ^test_h87_p3_com24_1440\b
