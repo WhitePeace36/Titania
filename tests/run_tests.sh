@@ -11778,6 +11778,21 @@ run "test_h90_p1_perf1_1440 (Bug Hunt 90 P1+P2 User32 Perf Batch 1: set_window_l
 run "test_h90_p1_perf2_1440 (Bug Hunt 90 P1+P2 perf2: H90-PRF-02 RtlUnicodeToMultiByteN/RtlMultiByteToUnicodeN single-pass ASCII 0-spill fast path, H90-PRF-06 LocalFileTimeToFileTime 0-spill cached TZ, H90-AV-11 GetComputerNameExA probes & dynamic sizing)" "TEST_H90_P1_PERF2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null prlimit --core=1 ../titania test_h90_p1_perf2_1440.exe
 run "test_h90_p1_perf3_1440 (Bug Hunt 90 P2+P3 perf3: WSAIoctl/waveOutWrite/waveInAddBuffer/GetRawInputDeviceList/getenv/QueueUserAPC 0-spill + dcomp cached env & XMM6-15 preservation)" "TEST_H90_P1_PERF3_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null prlimit --core=1 ../titania test_h90_p1_perf3_1440.exe
 run "test_h90_p1_perf3_1440 dcomp_off (Bug Hunt 90 H90-PRF-17: cached TITANIA_DCOMP=0 E_NOTIMPL parity)" "TEST_H90_P1_PERF3_1440 DCOMP_OFF OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_DCOMP=0 TITANIA_STRICT=1 TITANIA_AUDIO=null prlimit --core=1 ../titania test_h90_p1_perf3_1440.exe dcomp_off
+run "test_h90_p1_perf4_1440 (Hunt 90 P1+P2 perf4: H90-PRF-03 XInputGetBatteryInformation seqlock & WGI put_Vibration cache, H90-PRF-04 RtlRcuReadLock/Unlock 0-spill, H90-PRF-11 RtlGetSystemGlobalData 0-spill + XMM6-15)" "TEST_H90_P1_PERF4_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "kill \$FP 2>/dev/null; command rm -rf \"\$D\"" EXIT; mkdir -p "$D/in" || exit 1; python3 -I -c "
+import os, select, socket, struct, sys, time
+d, is32 = sys.argv[1], bool(sys.argv[2])
+evf = \"iiHHi\" if is32 else \"llHHi\"
+def ev(t, c, v): return struct.pack(evf, 0, 0, t, c, v)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind(f\"{d}/new-event1\"); s.listen(8); s.setblocking(False); os.rename(f\"{d}/new-event1\", f\"{d}/in/event1\")
+hdr = b\"TITANIA-PAD 1\\nname Microsoft X-Box 360 pad\\nid 045e 028e\\nbus 3\\nff\\nkey 0x130 0x131 0x133 0x134 0x136 0x137 0x13a 0x13b 0x13d 0x13e\\nabs 0 -32768 32767\\nabs 1 -32768 32767\\nabs 2 0 255\\nabs 3 -32768 32767\\nabs 4 -32768 32767\\nabs 5 0 255\\nend\\n\"
+init = ev(3, 0, 0) + ev(3, 1, 0) + ev(0, 0, 0)
+conns = []
+open(f\"{d}/ready\", \"w\").write(\"ok\")
+end = time.time() + 25
+while time.time() < end and not os.path.exists(f\"{d}/done\"):
+ r, _, _ = select.select([s], [], [], 0.01)
+ if r: c, _ = s.accept(); c.sendall(hdr + init); conns.append(c)
+" "$D" "'$PAD32'" >/dev/null 2>&1 & FP=$!; i=0; until [ -f "$D/ready" ] || [ $i -ge 200 ]; do sleep 0.02; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_INPUT_DIR="$D/in" prlimit --core=1 ../titania test_h90_p1_perf4_1440.exe "$D"; R=$?; touch "$D/done" 2>/dev/null; kill $FP 2>/dev/null; wait $FP 2>/dev/null; exit $R'
 run "test_bodycam_p33_1440 (Bodycam Pass 33: builtin_view_fill init_block base, mapview_wrap rbx==0, clean Wine DOS stub, tt_sud_unwrap_caller ntdll.so .Lsvc_dispatch, TITANIA_EOS_DIAG=2 read-watchpoint probe)" "TEST_BODYCAM_P33_1440 OK" python3 -I -c '
 import os, re, shutil, signal, subprocess, sys, tempfile
 signal.signal(signal.SIGINT, signal.SIG_DFL)

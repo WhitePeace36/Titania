@@ -283,6 +283,8 @@ TT_GUID(IID_IR_Haptics, 0x3C501BA4, 0xEDA4, 0x5238, 0xBD, 0xB7, 0xD1, 0x0B, 0xA3
 #define TT_CACHED_FN(dll, name) ({ static void *slot_ = nullptr; tt_cached_builtin(&slot_, "" dll, "" name); })
 extern "C" {
 WINAPI uint64_t tt_qpc_fast_100ns(void);
+WINAPI uint64_t tt_joy_rumble_gen(void);
+WINAPI int tt_joy_rumble_stamped(uint32_t id, uint16_t strong, uint16_t weak, uint64_t *gen_out);
 }
 /* reading time stamps: QueryPerformanceCounter's clock in microseconds (it counts host suspend; bug: CLOCK_MONOTONIC) */
 static inline __attribute__((always_inline)) ULONGLONG now_us() { return tt_qpc_fast_100ns() / 10; }
@@ -653,6 +655,8 @@ struct Dev {
     tt_pad_layout play;
     bool connected = true, gamepad, xusb, wheel, stick;
     GamepadVibration vib = {};
+    uint16_t vib_sent_strong = 0, vib_sent_weak = 0;
+    uint64_t vib_sent_gen = 0, vib_seq = 0;
     tt::ComBoxNode<IInspectable> *motor = nullptr;
     IInspectable *paired_user = nullptr;   /* not paired to a Windows user */
     tt::ComBoxNode<HeadsetObj> *headset = nullptr;   /* null when no controller headset is attached */
@@ -1074,10 +1078,14 @@ public:
         memcpy(v, &snap, sizeof snap);
         return S_OK;
     }
-    HRESULT WINAPI put_Vibration(GamepadVibration v) override
+    HRESULT WINAPI TT_NOSP put_Vibration(GamepadVibration v) override
     {
         auto clamp = [](DOUBLE x) { return !(x > 0) ? 0.0 : x > 1 ? 1.0 : x; };
         uint16_t strong, weak;
+        bool connected = dev->is_connected();
+        uint64_t rgen = connected ? tt_joy_rumble_gen() : 0;
+        bool send = false;
+        uint64_t my_seq = 0;
         {
             tt::ScopedLock l(dev->lock);
             DOUBLE lm = clamp(v.LeftMotor);
@@ -1088,9 +1096,25 @@ public:
             dev->vib.RightTrigger = clamp(v.RightTrigger);
             strong = (uint16_t)(lm * 65535 + 0.5);
             weak = (uint16_t)(rm * 65535 + 0.5);
+            if (connected && (dev->vib_sent_gen != rgen || !rgen ||
+                              dev->vib_sent_strong != strong || dev->vib_sent_weak != weak)) {
+                dev->vib_sent_gen = 0;
+                my_seq = ++dev->vib_seq;
+                send = true;
+            }
         }
         /* low-frequency (left, strong) and high-frequency (right, weak) motors; evdev has no trigger motors */
-        if (dev->is_connected()) tt_joy_rumble(dev->id, strong, weak);
+        if (send && dev->is_connected()) {
+            uint64_t stamped = 0;
+            if (tt_joy_rumble_stamped(dev->id, strong, weak, &stamped) == 0 && stamped != 0) {
+                tt::ScopedLock l(dev->lock);
+                if (dev->vib_seq == my_seq) {
+                    dev->vib_sent_strong = strong;
+                    dev->vib_sent_weak = weak;
+                    dev->vib_sent_gen = stamped;
+                }
+            }
+        }
         return S_OK;
     }
     static WINAPI __attribute__((noinline, cold)) HRESULT get_current_reading_slow(Dev *d, GamepadReading *r)

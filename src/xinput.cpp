@@ -157,7 +157,7 @@ struct Pad {
     BYTE bat_type = 1, bat_level = 3; /* BATTERY_TYPE_WIRED, BATTERY_LEVEL_FULL until a reading says otherwise */
     bool bat_has_info = false;
     tt_joy_battery_info bat_info = {};
-    UINT64 bat_ms = 0;               /* when it was read */
+    UINT64 bat_qpc = 0;              /* when it was read (tt_qpc_fast_100ns(), 0 = never) */
 };
 
 struct {
@@ -191,6 +191,17 @@ struct {
 struct alignas(64) Snap { uint32_t seq; bool connected, guide, ff; DWORD packet; XINPUT_GAMEPAD pad; };
 static_assert(alignof(Snap) == 64 && sizeof(Snap) == 64, "Snap cache-line padded");
 Snap snap[4];
+/* cached battery snapshot per slot, published under xi.lock so XInputGetBatteryInformation stays lock-free and 0-spill */
+struct alignas(64) BatSnap {
+    uint32_t seq;
+    bool connected, has_dir, req;
+    BYTE type, level;
+    uint64_t qpc;
+};
+static_assert(alignof(BatSnap) == 64 && sizeof(BatSnap) == 64, "BatSnap cache-line padded");
+BatSnap bat_snap[4];
+constexpr UINT64 BAT_REFRESH_100NS = 10000000ULL;   /* 1 s in QPC 100 ns ticks */
+extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);
 uint8_t xi_slot_mask, xi_keyq_mask;   /* bit s: slot connected / has queued keystroke or held repeat (published under xi.lock) */
 alignas(8) uint64_t ks_rep_due[4] = { UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX };   /* 0=queued, UINT64_MAX=idle, else next repeat 100ns QPC */
 alignas(8) uint64_t xi_vib_fast[4];   /* atomic: bit32=valid, bits33..63=overlay_gen, bits0..15=strong, bits16..31=weak */
@@ -200,6 +211,12 @@ uint8_t xi_filter_has_file;            /* 1 if xi.filter->file is non-empty */
 uint64_t xi_filter_want_gen;           /* latest filter_watch_gen published under xi.lock */
 uint64_t xi_filter_watched_gen;        /* filter_watch_gen armed in input_thread's inotify watch (0 = unwatched) */
 alignas(64) uint64_t g_joy_hotplug_gen = 0;   /* bumped under xi.lock on visible pad add/remove/filter change and at start() end */
+alignas(64) uint64_t g_joy_rumble_gen = 1;    /* bumped under xi.lock on every rumble or hotplug mutation (0 = invalid/uncached) */
+static inline void bump_hotplug_gen()
+{
+    __atomic_add_fetch(&g_joy_hotplug_gen, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_joy_rumble_gen, 1, __ATOMIC_RELEASE);
+}
 void publish_key_masks()   /* xi.lock held */
 {
     uint8_t sm = 0, km = 0;
@@ -235,6 +252,31 @@ void publish_vib_fast_locked(int i)   /* xi.lock held */
     }
     __atomic_store_n(&xi_vib_fast[i], v, __ATOMIC_RELEASE);
 }
+void publish_bat_locked(int i)   /* xi.lock held */
+{
+    if (i < 0 || i >= 4) return;
+    BatSnap &bs = bat_snap[i];
+    Pad *p = xi.xinput_off ? nullptr : xi.slot[i];
+    bool conn = p != nullptr;
+    bool has_dir = p && !p->bat_dir.empty();
+    bool req = p && p->bat_req;
+    BYTE type = p ? p->bat_type : 0;
+    BYTE level = p ? p->bat_level : 0;
+    uint64_t qpc = p ? p->bat_qpc : 0;
+    if (bs.connected == conn && bs.has_dir == has_dir && bs.req == req &&
+        bs.type == type && bs.level == level && bs.qpc == qpc)
+        return;
+    uint32_t q = __atomic_load_n(&bs.seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&bs.seq, q + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    bs.connected = conn;
+    bs.has_dir = has_dir;
+    bs.req = req;
+    bs.type = type;
+    bs.level = level;
+    bs.qpc = qpc;
+    __atomic_store_n(&bs.seq, q + 2, __ATOMIC_RELEASE);
+}
 void publish(int i)   /* xi.lock held */
 {
     if (i < 0 || i >= 4) return;
@@ -249,6 +291,7 @@ void publish(int i)   /* xi.lock held */
     s.ff = p && p->ff;
     if (p && xi.enabled) s.pad = p->cur; else memset(&s.pad, 0, sizeof s.pad);   /* XInputEnable(FALSE): neutral state */
     __atomic_store_n(&s.seq, q + 2, __ATOMIC_RELEASE);
+    publish_bat_locked(i);
     publish_key_masks();
     publish_vib_fast_locked(i);
     if (!p) pthread_cond_broadcast(&xi.guide_cond);
@@ -510,7 +553,6 @@ void apply(Pad &p, int type, int code, int v, std::vector<tt_joy_event> *staged 
 constexpr int THUMB_KS_THRESHOLD = 20000;
 constexpr UINT64 KS_REPEAT_DELAY_100NS = 400ULL * 10000;
 constexpr UINT64 KS_REPEAT_PERIOD_100NS = 100ULL * 10000;
-extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);
 const WORD vk_for_bit[32] = {
     0x5810, 0x5811, 0x5812, 0x5813, 0x5814, 0x5815, 0x5816, 0x5817,
     0x5805, 0x5804, 0x5806, 0x5807, 0x5800, 0x5801, 0x5802, 0x5803,
@@ -780,6 +822,7 @@ bool hand_to_motors(const RumbleJobs &jobs)   /* no lock held; false: there is n
  * XInputSetState stalled the game thread there). Written now (via jobs) only without an input thread to wake. */
 void rumble_locked(Pad &p, RumbleJobs &jobs)
 {
+    __atomic_add_fetch(&g_joy_rumble_gen, 1, __ATOMIC_RELEASE);
     /* XInputEnable(FALSE) and the Steam overlay only silence XInput's own requests; the game's value stays in p.vib (bug: they
      * also stopped a WGI vibration, whose later rumble_locked calls took it for XInput's) */
     bool on = !p.vib_from_xinput || (xi.enabled && !(__atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) & 1));
@@ -1123,7 +1166,7 @@ void apply_filter_locked(const tt_si_policy &pol, std::shared_ptr<const tt_si_so
     }
     xi.filter = std::move(src);
     publish_filter_meta_locked();
-    if (vis_changed) __atomic_add_fetch(&g_joy_hotplug_gen, 1, __ATOMIC_RELEASE);
+    if (vis_changed) bump_hotplug_gen();
 }
 /* Non-COMDAT Steam Input source snapshot/check (avoids COMDAT tt_si_source::now tt_peek_table relocs). */
 static bool xinput_si_read_env(void **env, void **version)
@@ -1301,7 +1344,7 @@ void open_device(const std::string &path,
         publish_filter_meta_locked();
         if (!p->hidden) {
             notify(*p, TT_JOY_ADDED, p->keys.test(BTN_GAMEPAD) ? 1 : 0, 0);   /* code: a gamepad (raw input usage 5) */
-            __atomic_add_fetch(&g_joy_hotplug_gen, 1, __ATOMIC_RELEASE);
+            bump_hotplug_gen();
         }
     }
     if (!rjobs.empty()) { if (!hand_to_motors(rjobs)) run_rumble_jobs(rjobs); }
@@ -1345,7 +1388,7 @@ Pad *close_device(Pad *p)   /* xi.lock held */
         if (xi.pads[i] == p) { xi.pads[i] = xi.pads.back(); xi.pads.pop_back(); break; }
     if (xi.pads.empty()) __atomic_store_n(&xi_filter_active, 0, __ATOMIC_RELEASE);
     p->closed = true;
-    if (!p->hidden) __atomic_add_fetch(&g_joy_hotplug_gen, 1, __ATOMIC_RELEASE);
+    if (!p->hidden) bump_hotplug_gen();
     pthread_cond_broadcast(&xi.bat_cond);
     return !p->ff_pins ? p : nullptr;   /* else the last force feedback call in flight frees it */
 }
@@ -1399,7 +1442,10 @@ void resolve_batteries(const std::vector<std::pair<uint32_t, std::string>> &todo
         Pad *p = nullptr;
         for (Pad *q : xi.pads) if (q->id == todo[k].first) p = q;
         if (!p) continue;
-        if (found[k]) { p->bat_dir = std::move(dirs[k]); p->bat_resolve_at = 0; p->bat_req = kick = true; }
+        if (found[k]) {
+            p->bat_dir = std::move(dirs[k]); p->bat_resolve_at = 0; p->bat_req = kick = true;
+            if (p->slot >= 0) publish_bat_locked(p->slot);
+        }
         else p->bat_resolve_at = ++p->bat_tries < 2 ? now + 3000 : 0;   /* wired: one more look, then never again */
     }
     pthread_cond_broadcast(&xi.bat_cond);
@@ -1603,7 +1649,7 @@ void start()
     const char *off = getenv("TITANIA_XINPUT");
     xi.xinput_off = off && !strcmp(off, "0");
     const char *joy = getenv("TITANIA_JOYSTICK");
-    if (joy && !strcmp(joy, "0")) { __atomic_add_fetch(&g_joy_hotplug_gen, 1, __ATOMIC_RELEASE); return; }
+    if (joy && !strcmp(joy, "0")) { bump_hotplug_gen(); return; }
     xi.dir = tt_joy_dev_dir();
     xi.ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (xi.ino >= 0 && (xi.dir_wd = inotify_add_watch(xi.ino, xi.dir.c_str(), IN_CREATE | IN_ATTRIB | IN_MOVED_TO)) < 0) {
@@ -1615,7 +1661,7 @@ void start()
     pthread_t th;
     if (pthread_create(&th, nullptr, input_thread, nullptr)) { if (xi.wake >= 0) close(xi.wake); xi.wake = -1; }   /* rumble then written directly */
     else pthread_detach(th);
-    __atomic_add_fetch(&g_joy_hotplug_gen, 1, __ATOMIC_RELEASE);
+    bump_hotplug_gen();
 }
 
 inline __attribute__((always_inline)) bool filter_env_stale()
@@ -1979,9 +2025,10 @@ void *battery_thread(void *)
                     p->bat_type = 3;                                             /* BATTERY_TYPE_NIMH */
                     p->bat_level = pct <= 5 ? 0 : pct <= 33 ? 1 : pct <= 66 ? 2 : 3;   /* EMPTY, LOW, MEDIUM, FULL */
                 }
-                UINT64 now = now_ms();
-                p->bat_ms = now ? now : 1;
+                UINT64 now = tt_qpc_fast_100ns();
+                p->bat_qpc = now ? now : 1;
                 p->bat_req = false;
+                if (p->slot >= 0) publish_bat_locked(p->slot);
                 pthread_cond_broadcast(&xi.bat_cond);
             }
             pthread_mutex_unlock(&xi.lock);
@@ -2005,19 +2052,15 @@ void bat_kick()   /* no lock held */
 static bool battery_locked(Pad &p, BYTE *type, BYTE *level)
 {
     *type = p.bat_type; *level = p.bat_level;
-    if (p.bat_dir.empty() || p.bat_req || now_ms() - p.bat_ms < 1000) return false;
-    return p.bat_req = true;
+    if (p.bat_dir.empty() || p.bat_req ||
+        (p.bat_qpc != 0 && (int64_t)(tt_qpc_fast_100ns() - p.bat_qpc) < (int64_t)BAT_REFRESH_100NS))
+        return false;
+    p.bat_req = true;
+    if (p.slot >= 0) publish_bat_locked(p.slot);
+    return true;
 }
-/* XInputGetBatteryInformation: a controller with a battery (its power supply) is BATTERY_TYPE_NIMH with
- * the level from its charge (<= 5% empty, <= 33% low, <= 66% medium, else full), or wired and full
- * while it charges on a USB cable; without one it is wired and full. The call only returns the last
- * reading; one older than a second asks the battery thread for a new one (bug: the caller's thread
- * scanned sysfs and read the properties, which can block on the device; earlier still: always wired
- * and full). A headset (BATTERY_DEVTYPE_HEADSET) is never there. */
-static WINAPI DWORD tt_XInputGetBatteryInformation(DWORD i, BYTE type, XINPUT_BATTERY_INFORMATION *b)
+static WINAPI __attribute__((noinline, cold)) DWORD get_battery_slow(DWORD i, BYTE type, XINPUT_BATTERY_INFORMATION *b)
 {
-    if (i >= 4 || !b || !tt_mem_writable(b, sizeof(*b))) return ERROR_BAD_ARGUMENTS;
-    prepare_xinput();
     BYTE bt = 0, bl = 0;                                     /* a headset: BATTERY_TYPE_DISCONNECTED */
     bool kick = false;
     {
@@ -2027,6 +2070,50 @@ static WINAPI DWORD tt_XInputGetBatteryInformation(DWORD i, BYTE type, XINPUT_BA
         kick = type == 0 && battery_locked(*p, &bt, &bl);
     }
     if (kick) bat_kick();
+    XINPUT_BATTERY_INFORMATION info = { bt, bl };
+    if (!tt_poke_copy(b, &info, sizeof info)) return ERROR_BAD_ARGUMENTS;
+    return 0;
+}
+/* XInputGetBatteryInformation: a controller with a battery (its power supply) is BATTERY_TYPE_NIMH with
+ * the level from its charge (<= 5% empty, <= 33% low, <= 66% medium, else full), or wired and full
+ * while it charges on a USB cable; without one it is wired and full. The call only returns the last
+ * reading; one older than a second asks the battery thread for a new one (bug: the caller's thread
+ * scanned sysfs and read the properties, which can block on the device; earlier still: always wired
+ * and full). A headset (BATTERY_DEVTYPE_HEADSET) is never there. */
+static WINAPI TT_NOSP DWORD tt_XInputGetBatteryInformation(DWORD i, BYTE type, XINPUT_BATTERY_INFORMATION *b)
+{
+    if (__builtin_expect(i >= 4 || !b || !tt_probe_write(b, sizeof(*b)), 0)) return ERROR_BAD_ARGUMENTS;
+    if (__builtin_expect(!__atomic_load_n(&xi_started, __ATOMIC_ACQUIRE), 0)) start_slow();
+    if (__builtin_expect(filter_env_stale(), 0)) refresh_filter_slow();
+    const BatSnap &bs = bat_snap[i];
+    bool conn = false, has_dir = false, req = false;
+    BYTE bt = 0, bl = 0;
+    uint64_t qpc = 0;
+    for (int spin = 0;; spin++) {
+        uint32_t q = __atomic_load_n(&bs.seq, __ATOMIC_ACQUIRE);
+        if (!(q & 1u)) {
+            __asm__ __volatile__("" ::: "memory");
+            conn = bs.connected;
+            has_dir = bs.has_dir;
+            req = bs.req;
+            bt = bs.type;
+            bl = bs.level;
+            qpc = bs.qpc;
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            __asm__ __volatile__("" ::: "memory");
+            if (__atomic_load_n(&bs.seq, __ATOMIC_RELAXED) == q) break;
+        }
+        if (spin >= 100) return get_battery_slow(i, type, b);
+        __builtin_ia32_pause();
+    }
+    if (!conn) return ERROR_DEVICE_NOT_CONNECTED;
+    if (type != 0) {
+        bt = 0; bl = 0;
+    } else if (has_dir && !req) {
+        uint64_t now = tt_qpc_fast_100ns();
+        if (qpc == 0 || (int64_t)(now - qpc) >= (int64_t)BAT_REFRESH_100NS)
+            return get_battery_slow(i, type, b);
+    }
     XINPUT_BATTERY_INFORMATION info = { bt, bl };
     if (!tt_poke_copy(b, &info, sizeof info)) return ERROR_BAD_ARGUMENTS;
     return 0;
@@ -2047,11 +2134,11 @@ bool tt_joy_xinput_battery(uint32_t id, uint8_t *type, uint8_t *level)
 static bool wait_bat_snapshot_locked(uint32_t id, tt_joy_battery_info *out, bool *kick)
 {
     Pad *p = by_id_locked(id);
-    if (p && p->bat_ms == 0 && (p->bat_resolve_at == 1 || !p->bat_dir.empty())) {
+    if (p && p->bat_qpc == 0 && (p->bat_resolve_at == 1 || !p->bat_dir.empty())) {
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
         int64_t deadline_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + 100000000LL;
-        while (p && p->bat_ms == 0 && (p->bat_resolve_at == 1 || !p->bat_dir.empty()) &&
+        while (p && p->bat_qpc == 0 && (p->bat_resolve_at == 1 || !p->bat_dir.empty()) &&
                !tt_process_only_exiter()) {
             bool waited = tt_cond_wait_look(&xi.bat_cond, &xi.lock, deadline_ns);
             p = by_id_locked(id);
@@ -2060,8 +2147,13 @@ static bool wait_bat_snapshot_locked(uint32_t id, tt_joy_battery_info *out, bool
     }
     bool ok = false;
     if (p) {
-        if (p->bat_ms != 0 && p->bat_has_info) { *out = p->bat_info; ok = true; }
-        if (!p->bat_dir.empty() && !p->bat_req && now_ms() - p->bat_ms >= 1000) { p->bat_req = true; *kick = true; }
+        if (p->bat_qpc != 0 && p->bat_has_info) { *out = p->bat_info; ok = true; }
+        if (!p->bat_dir.empty() && !p->bat_req &&
+            (p->bat_qpc == 0 || (int64_t)(tt_qpc_fast_100ns() - p->bat_qpc) >= (int64_t)BAT_REFRESH_100NS)) {
+            p->bat_req = true;
+            if (p->slot >= 0) publish_bat_locked(p->slot);
+            *kick = true;
+        }
     }
     return ok;
 }
@@ -2077,11 +2169,15 @@ bool tt_joy_battery_cached(uint32_t id, tt_joy_battery_info *out)
         tt::SysvScopedLock lk(xi.lock);
         Pad *p = by_id_locked(id);
         if (!p) return false;
-        if (p->bat_ms == 0 && (p->bat_resolve_at == 1 || !p->bat_dir.empty())) {
+        if (p->bat_qpc == 0 && (p->bat_resolve_at == 1 || !p->bat_dir.empty())) {
             /* Initial async resolve/read just after hotplug: wake input_thread / battery_thread and
              * wait briefly (<= 100 ms on CLOCK_MONOTONIC) for the first snapshot. */
             wake_fd = (p->bat_resolve_at == 1) ? xi.wake : -1;
-            if (!p->bat_dir.empty() && !p->bat_req) { p->bat_req = true; pre_kick = true; }
+            if (!p->bat_dir.empty() && !p->bat_req) {
+                p->bat_req = true;
+                if (p->slot >= 0) publish_bat_locked(p->slot);
+                pre_kick = true;
+            }
             need_wake = pre_kick || wake_fd >= 0;
         }
         if (!need_wake)
@@ -2407,6 +2503,13 @@ uint64_t WINAPI TT_NOSP tt_joy_hotplug_gen(void)
     if (__builtin_expect(__atomic_load_n(&xi_filter_has_file, __ATOMIC_ACQUIRE) != 0, 0)) sync_filter_file_slow();
     return __atomic_load_n(&g_joy_hotplug_gen, __ATOMIC_ACQUIRE);
 }
+extern "C" uint64_t WINAPI TT_NOSP tt_joy_rumble_gen(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&xi_started, __ATOMIC_ACQUIRE), 0)) start_slow();
+    if (__builtin_expect(filter_env_stale(), 0)) refresh_filter_slow();
+    if (__builtin_expect(__atomic_load_n(&xi_filter_has_file, __ATOMIC_ACQUIRE) != 0, 0)) sync_filter_file_slow();
+    return __atomic_load_n(&g_joy_rumble_gen, __ATOMIC_ACQUIRE);
+}
 bool tt_joy_state(uint32_t id, int *abs, uint8_t *keys)
 {
     if (__builtin_expect(filter_env_stale(), 0)) refresh_filter(false);
@@ -2546,11 +2649,12 @@ bool tt_joy_gamepad(uint32_t id, tt_joy_pad *out)
     }
     return p != nullptr;
 }
-int WINAPI tt_joy_rumble(uint32_t id, uint16_t strong, uint16_t weak)
+extern "C" int WINAPI tt_joy_rumble_stamped(uint32_t id, uint16_t strong, uint16_t weak, uint64_t *gen_out)
 {
     RumbleJobs rjobs;
     if (__builtin_expect(filter_env_stale(), 0)) refresh_filter(false);
     bool found = false;
+    uint64_t stamped = 0;
     {
         tt::SysvScopedLock lk(xi.lock);
         Pad *p = by_id_locked(id);
@@ -2558,10 +2662,16 @@ int WINAPI tt_joy_rumble(uint32_t id, uint16_t strong, uint16_t weak)
             found = true;
             p->vib.wLeftMotorSpeed = strong; p->vib.wRightMotorSpeed = weak; p->vib_from_xinput = false;
             rumble_locked(*p, rjobs);
+            stamped = __atomic_load_n(&g_joy_rumble_gen, __ATOMIC_RELAXED);
         }
     }
     run_rumble_jobs(rjobs);
+    if (found && gen_out) *gen_out = stamped;
     return found ? 0 : -ENODEV;
+}
+int WINAPI tt_joy_rumble(uint32_t id, uint16_t strong, uint16_t weak)
+{
+    return tt_joy_rumble_stamped(id, strong, weak, nullptr);
 }
 void tt_joy_layout_of(const tt_joy_info *j, tt_joy_layout *l)
 {
