@@ -1090,7 +1090,7 @@ public:
         return (ULONG)r;
     }
 
-    HRESULT WINAPI TT_NOSP GetCount(DWORD *cProps) override
+    [[gnu::noinline]] HRESULT WINAPI TT_NOSP GetCount(DWORD *cProps) override
     {
         if (!cProps || !tt_mem_writable(cProps, sizeof(DWORD))) return E_POINTER_;
         DWORD n = 0;
@@ -1431,6 +1431,7 @@ public:
         if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(pbstrName), b)) { tt_SysFreeString(b); return E_POINTER_; }
         return S_OK;
     }
+    void init_persist_flags(DWORD flags) { persist_flags_ = flags; }
     HRESULT set_persist_flags(DWORD flags)
     {
         if (flags & ~3u) return E_INVALIDARG_;
@@ -1949,7 +1950,7 @@ public:
                 pv_clear(&tmp);
             }
         }
-        if (!(flags & 2u /* GPS_READWRITE */)) copy->set_persist_flags(1u /* FPSPS_READONLY */);
+        if (!(flags & 2u /* GPS_READWRITE */)) copy->init_persist_flags(1u /* FPSPS_READONLY */);
         void *res = nullptr;
         HRESULT hr = copy->QueryInterface(target_iid, &res);
         copy->Release();
@@ -5029,7 +5030,7 @@ struct PropSysStoreFactoryTearOff final : IDelayedPropertyStoreFactory {
         }
         auto *s = new (std::nothrow) MemoryPropertyStore();
         if (!s) return E_OUTOFMEMORY_;
-        if (!(flags & 2u /* GPS_READWRITE */)) s->set_persist_flags(1u);
+        if (!(flags & 2u /* GPS_READWRITE */)) s->init_persist_flags(1u);
         void *res = nullptr;
         HRESULT hr = s->QueryInterface(target, &res);
         s->Release();

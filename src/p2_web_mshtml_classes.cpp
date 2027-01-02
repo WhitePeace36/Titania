@@ -1445,7 +1445,7 @@ struct MonProtSink final : IInternetProtocolSink_m {
         drain_retired_sinks();
         return oom ? E_OUTOFMEMORY : S_OK;
     }
-    HRESULT WINAPI ReportResult(HRESULT, DWORD, const WCHAR *) override
+    [[gnu::noinline]] HRESULT WINAPI ReportResult(HRESULT, DWORD, const WCHAR *) override
     {
         tt::ScopedLock lk2(mu_);
         done_ = true;

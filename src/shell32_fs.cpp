@@ -18,6 +18,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_undo.h"
 #include "util/readdir.h"
 #include "util/readlink_str.h"
@@ -280,7 +281,7 @@ public:
                 left -= (DWORD)want;
             }
         }
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         clsid_ = hdr.clsid;
         extra_ = std::move(extra);
         dirty_ = false;
@@ -295,7 +296,7 @@ public:
         if (!box.v) return E_OUTOFMEMORY;
         std::vector<uint8_t> &snap = *box.v;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             cur_clsid = clsid_;
             if (!extra_.empty()) {
                 if (!tt::try_vec_grow(snap, extra_.size())) return E_OUTOFMEMORY;
@@ -310,7 +311,7 @@ public:
             hr = tt_istream_write_exact(pStm, snap.data(), snap.size(), nullptr, (HRESULT)0x8003001Du);
             if (hr < 0) return hr;
         }
-        if (fClearDirty) { tt::ScopedLock lk(mu_); dirty_ = false; }
+        if (fClearDirty) { tt::SysvScopedLock lk(mu_); dirty_ = false; }
         return S_OK;
     }
     HRESULT WINAPI GetSizeMax(ULONGLONG *pcb) override
@@ -328,7 +329,7 @@ public:
         GUID iid;
         if (!tt_probe_guid_ref(riid, &iid)) return E_POINTER;
         GUID clsid;
-        { tt::ScopedLock lk(mu_); clsid = clsid_; }
+        { tt::SysvScopedLock lk(mu_); clsid = clsid_; }
         tt::SelfPin<ClassMonikerImpl> pin(this);
         if (pmkToLeft) {
             if (!tt_probe_com_slots(pmkToLeft, { 8 })) return E_INVALIDARG;
@@ -458,7 +459,7 @@ public:
         if (!ppsz || !tt_mem_writable(ppsz, sizeof(*ppsz))) return E_POINTER;
         *ppsz = nullptr;
         GUID c{};
-        { tt::ScopedLock lk(mu_); c = clsid_; }
+        { tt::SysvScopedLock lk(mu_); c = clsid_; }
         char g[40], buf[64];
         tt_guid_format_a(c, g, sizeof g, true, false);
         snprintf(buf, sizeof(buf), "clsid:%s:", g);

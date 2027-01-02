@@ -1031,13 +1031,15 @@ static WINAPI BOOL tt_SymCleanup(HANDLE process)
     tt_set_last_error(ERROR_INVALID_HANDLE_);
     return FALSE;
 }
-static WINAPI DWORD tt_SymSetOptions(DWORD o)
+template <class LockT>
+static inline __attribute__((always_inline)) DWORD sym_set_options_t(DWORD o)
 {
-    tt::ScopedLock l(sym_lock);
+    LockT l(sym_lock);
     global_options = o;
     for (sym_process *p : procs) p->options = o;
     return o;
 }
+static WINAPI DWORD tt_SymSetOptions(DWORD o) { return sym_set_options_t<tt::ScopedLock>(o); }
 static WINAPI DWORD tt_SymGetOptions(void) { return global_options; }
 static WINAPI BOOL tt_SymGetExtendedOption(DWORD option)
 {
@@ -1372,7 +1374,7 @@ static WINAPI DWORD64 tt_SymLoadModuleExW(HANDLE process, HANDLE file, const WCH
     tt_set_last_error(ok_err);
     return base;
 }
-static WINAPI DWORD64 tt_SymLoadModuleEx(HANDLE process, HANDLE file, const char *image, const char *modname, DWORD64 base, DWORD size, void *data, DWORD flags)
+static WINAPI [[gnu::noinline]] DWORD64 tt_SymLoadModuleEx(HANDLE process, HANDLE file, const char *image, const char *modname, DWORD64 base, DWORD size, void *data, DWORD flags)
 {
     std::string img_s, mod_s;
     if ((image && !read_guest_cstr(image, img_s)) ||
@@ -10438,10 +10440,13 @@ static WINAPI void tt_wdbg_sym(HANDLE proc, HANDLE thread, ULONG64 pc, ULONG cpu
     std::string a;
     if (!wdbg_read_args(args, a)) return;
     DWORD opt = tt_SymGetOptions();
-    if (!strcasecmp(a.c_str(), "noisy")) opt = tt_SymSetOptions(opt | 0x80000000u /* SYMOPT_DEBUG */);
-    else if (!strcasecmp(a.c_str(), "quiet")) opt = tt_SymSetOptions(opt & ~0x80000000u);
-    else if (!strcasecmp(a.c_str(), "deferred")) opt = tt_SymSetOptions(opt | 0x00000004u);
-    else if (!strcasecmp(a.c_str(), "undname")) opt = tt_SymSetOptions(opt | 0x00000002u);
+    bool set = true;
+    if (!strcasecmp(a.c_str(), "noisy")) opt |= 0x80000000u /* SYMOPT_DEBUG */;
+    else if (!strcasecmp(a.c_str(), "quiet")) opt &= ~0x80000000u;
+    else if (!strcasecmp(a.c_str(), "deferred")) opt |= 0x00000004u;
+    else if (!strcasecmp(a.c_str(), "undname")) opt |= 0x00000002u;
+    else set = false;
+    if (set) opt = sym_set_options_t<tt::SysvScopedLock>(opt);
     char msg[128];
     snprintf(msg, sizeof(msg), "SYMOPT=0x%08x (noisy=%d)\n", (unsigned)opt, (opt & 0x80000000u) ? 1 : 0);
     wdbg_emit(msg);
