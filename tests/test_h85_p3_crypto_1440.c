@@ -205,7 +205,7 @@ static void test_crypt_asn1_fault_safety(void)
         DWORD flen = 0;
         CHECK(pFormatObj(X509_ASN_ENCODING_, 0, 0, NULL, "1.2.3.4.5.85", raw, sizeof raw, NULL, &flen), "CryptFormatObject size");
         CHECK(flen >= sizeof(WCHAR) * 12, "CryptFormatObject flen=%lu", (unsigned long)flen);
-        WCHAR fbuf[32];
+        WCHAR fbuf[128];
         DWORD fcap = sizeof fbuf;
         CHECK(pFormatObj(X509_ASN_ENCODING_, 0, 0, NULL, "1.2.3.4.5.85", raw, sizeof raw, fbuf, &fcap), "CryptFormatObject ok");
         CHECK(wcscmp(fbuf, L"de ad be ef") == 0, "CryptFormatObject hex");
@@ -214,7 +214,37 @@ static void test_crypt_asn1_fault_safety(void)
         CHECK(!pFormatObj(X509_ASN_ENCODING_, 0, 0, NULL, "1.2.3.4.5.85", raw, sizeof raw, ro_page, &fcap), "CryptFormatObject RO out");
         fcap = sizeof fbuf;
         CHECK(!pFormatObj(X509_ASN_ENCODING_, 0, 0, NULL, "1.2.3.4.5.85", raw, sizeof raw, na_page, &fcap), "CryptFormatObject NA out");
+        /* Structured X509_BASIC_CONSTRAINTS2 (id=15) snapshot path: valid DER + NOACCESS input */
+        static const BYTE bc2_der[] = { 0x30, 0x03, 0x01, 0x01, 0xff };
+        fcap = sizeof fbuf;
+        CHECK(pFormatObj(X509_ASN_ENCODING_, 0, 0, NULL, (const char *)(uintptr_t)15, bc2_der, sizeof bc2_der, fbuf, &fcap), "CryptFormatObject BC2 ok");
+        CHECK(wcsstr(fbuf, L"Subject Type=CA") != NULL, "CryptFormatObject BC2 text");
+        fcap = sizeof fbuf;
+        CHECK(!pFormatObj(X509_ASN_ENCODING_, 0, 0, NULL, (const char *)(uintptr_t)15, na_page, 5, fbuf, &fcap), "CryptFormatObject BC2 NA");
+        /* probe_guest_blob snapshot: NOACCESS pbData */
+        BLOB_ bad_blob = { 8, na_page };
+        CHECK(pRdnToStrW(3, &bad_blob, fbuf, 32) == 0 && GetLastError() == 0xC0000005u, "CertRDNValueToStrW bad pbData");
+        /* CryptRegisterOIDInfo: NOACCESS info + NOACCESS ExtraInfo.pbData */
         CHECK(!pRegOidInfo(na_page, 0), "CryptRegisterOIDInfo NA");
+        typedef struct {
+            DWORD cbSize;
+            const char *pszOID;
+            const WCHAR *pwszName;
+            DWORD dwGroupId;
+            DWORD Algid;
+            BLOB_ ExtraInfo;
+            const WCHAR *pwszCNGAlgid;
+            const WCHAR *pwszCNGExtraAlgid;
+        } OID_INFO_T;
+        OID_INFO_T oi;
+        memset(&oi, 0, sizeof oi);
+        oi.cbSize = sizeof oi;
+        oi.pszOID = "1.2.840.113549.99.85.1";
+        oi.pwszName = L"H85BadExtra";
+        oi.dwGroupId = 1;
+        oi.ExtraInfo.cbData = 16;
+        oi.ExtraInfo.pbData = na_page;
+        CHECK(!pRegOidInfo(&oi, 0) && GetLastError() == E_INVALIDARG_, "CryptRegisterOIDInfo NA ExtraInfo");
     }
 
     VirtualFree(na_page, 0, MEM_RELEASE);

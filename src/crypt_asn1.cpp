@@ -3145,8 +3145,16 @@ static WINAPI BOOL tt_CryptRegisterOIDInfo(const OID_INFO_ *info, DWORD flags)
     if (!tt_peek_guest_wstr(in.pwszName, name_u16, true)) return fail(E_INVALIDARG_);
     if (!tt_peek_guest_wstr(in.pwszCNGAlgid, cng_u16, true)) return fail(E_INVALIDARG_);
     if (!tt_peek_guest_wstr(in.pwszCNGExtraAlgid, cng2_u16, true)) return fail(E_INVALIDARG_);
-    if (in.ExtraInfo.cbData && (!in.ExtraInfo.pbData || !tt_mem_readable(in.ExtraInfo.pbData, in.ExtraInfo.cbData)))
-        return fail(E_INVALIDARG_);
+    std::vector<BYTE> extra;
+    if (in.ExtraInfo.cbData) {
+        if (!in.ExtraInfo.pbData || !tt_mem_readable(in.ExtraInfo.pbData, in.ExtraInfo.cbData))
+            return fail(E_INVALIDARG_);
+        if (!tt::try_vec_grow(extra, in.ExtraInfo.cbData))
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
+        extra.resize(in.ExtraInfo.cbData);
+        if (!tt_peek_copy(extra.data(), in.ExtraInfo.pbData, in.ExtraInfo.cbData))
+            return fail(E_INVALIDARG_);
+    }
 
     /* Persist in HKLM\Software\Microsoft\Cryptography\OID\EncodingType 0\CryptDllFindOIDInfo\<oid>!<group>.
      * Windows crypt32 only reads registered OID info from registry on load (does not expose it live in-process). */
@@ -3157,7 +3165,7 @@ static WINAPI BOOL tt_CryptRegisterOIDInfo(const OID_INFO_ *info, DWORD flags)
     if (flags) set(u"Flags", 4, &flags, sizeof(flags));
     if (!name_u16.empty()) set(u"Name", 1, name_u16.c_str(), (name_u16.size() + 1u) * 2u);
     if (in.Algid) set(u"Algid", 4, &in.Algid, sizeof(DWORD));
-    if (in.ExtraInfo.cbData) set(u"ExtraInfo", 3, in.ExtraInfo.pbData, in.ExtraInfo.cbData);
+    if (!extra.empty()) set(u"ExtraInfo", 3, extra.data(), extra.size());
     if (!cng_u16.empty()) set(u"CNGAlgid", 1, cng_u16.c_str(), (cng_u16.size() + 1u) * 2u);
     if (!cng2_u16.empty()) set(u"CNGExtraAlgid", 1, cng2_u16.c_str(), (cng2_u16.size() + 1u) * 2u);
     if (!rc) return TRUE;
@@ -3409,11 +3417,23 @@ static DWORD out_astr(const std::vector<WCHAR> &s, char *out, DWORD cch)
     }
     return n + 1;
 }
-static bool probe_guest_blob(const BLOB *in, BLOB &out)
+static bool probe_guest_blob(const BLOB *in, BLOB &out, std::vector<BYTE> &snap, bool *oom_out = nullptr)
 {
+    if (oom_out) *oom_out = false;
     if (!in) return false;
     if (!tt_peek_copy(&out, in, sizeof out)) return false;
-    if (out.cbData && (!out.pbData || !tt_mem_readable(out.pbData, out.cbData))) return false;
+    if (out.cbData) {
+        if (!out.pbData || !tt_mem_readable(out.pbData, out.cbData)) return false;
+        if (!tt::try_vec_grow(snap, out.cbData)) {
+            if (oom_out) *oom_out = true;
+            return false;
+        }
+        snap.resize(out.cbData);
+        if (!tt_peek_copy(snap.data(), out.pbData, out.cbData)) return false;
+        out.pbData = snap.data();
+    } else {
+        out.pbData = nullptr;
+    }
     return true;
 }
 /* the name as text (cut to fit cap characters, see name_to_str); an unknown encoding type: no decoder
@@ -3424,7 +3444,13 @@ static std::vector<WCHAR> name_text(DWORD enc, const BLOB *name, DWORD type, siz
     if ((enc & 0xFFFF) != 1 /* X509_ASN_ENCODING */) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return {}; }
     DWORD err = 0;
     BLOB b{};
-    if (name && !probe_guest_blob(name, b)) { tt_set_last_error(E_ACCESS_VIOLATION); return {}; }
+    std::vector<BYTE> snap;
+    bool blob_oom = false;
+    if (name && !probe_guest_blob(name, b, snap, &blob_oom)) {
+        if (blob_oom && oom_out) *oom_out = true;
+        tt_set_last_error(blob_oom ? ERROR_NOT_ENOUGH_MEMORY : E_ACCESS_VIOLATION);
+        return {};
+    }
     std::vector<WCHAR> s = name ? name_to_str(b, type, cap, &err) : std::vector<WCHAR>();
     if (err == ERROR_NOT_ENOUGH_MEMORY && oom_out) *oom_out = true;
     tt_set_last_error(err);
@@ -3447,8 +3473,12 @@ static WINAPI DWORD tt_CertNameToStrA(DWORD enc, const BLOB *name, DWORD type, c
 static WINAPI DWORD tt_CertRDNValueToStrW(DWORD type, const BLOB *v, WCHAR *out, DWORD cch)
 {
     BLOB b{};
-    if (v && !probe_guest_blob(v, b)) { tt_set_last_error(E_ACCESS_VIOLATION); return 0; }
+    std::vector<BYTE> snap;
     bool oom = false;
+    if (v && !probe_guest_blob(v, b, snap, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : E_ACCESS_VIOLATION);
+        return 0;
+    }
     std::vector<WCHAR> s = v && type != 1 && type != 2 ? value_text(type, b, &oom) : std::vector<WCHAR>();
     if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     if (out && cch && s.size() >= cch) {
@@ -3461,8 +3491,12 @@ static WINAPI DWORD tt_CertRDNValueToStrW(DWORD type, const BLOB *v, WCHAR *out,
 static WINAPI DWORD tt_CertRDNValueToStrA(DWORD type, const BLOB *v, char *out, DWORD cch)
 {
     BLOB b{};
-    if (v && !probe_guest_blob(v, b)) { tt_set_last_error(E_ACCESS_VIOLATION); return 0; }
+    std::vector<BYTE> snap;
     bool oom = false;
+    if (v && !probe_guest_blob(v, b, snap, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : E_ACCESS_VIOLATION);
+        return 0;
+    }
     std::vector<WCHAR> s = v && type != 1 && type != 2 ? value_text(type, b, &oom) : std::vector<WCHAR>();
     if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     return out_astr(s, out, cch);
@@ -3669,8 +3703,21 @@ static WINAPI BOOL tt_CryptFormatObject(DWORD enc, DWORD ftype, DWORD fstr, void
     if (!n && is({12, 14, 15, 31, 32, 35, 36})) return fail(E_INVALIDARG_);
     /* CRYPT_FORMAT_STR_NO_HEX: no hex-dump fallback */
     if ((fstr & 0x10) && !is({12, 15, 36})) return fail(ERROR_FILE_NOT_FOUND);
+    BYTE stack_snap[2048];
+    std::unique_ptr<BYTE[]> heap_snap;
+    const BYTE *src = d;
+    if (n && is({12, 15, 36})) {
+        BYTE *dst = stack_snap;
+        if (n > sizeof stack_snap) {
+            heap_snap.reset(new (std::nothrow) BYTE[n]);
+            if (!heap_snap) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            dst = heap_snap.get();
+        }
+        if (!tt_peek_copy(dst, d, n)) return fail(E_ACCESS_VIOLATION);
+        src = dst;
+    }
     if (cd == find_coder(x509_type(12))) {
-        ALT_INFO *a = (ALT_INFO *)decode_alloc(x509_type(12), d, n, &err);
+        ALT_INFO *a = (ALT_INFO *)decode_alloc(x509_type(12), src, n, &err);
         if (!a) return fail(err);
         for (DWORD i = 0; i < a->cAltEntry; i++) {
             if (i) append_str(s, multi ? "\r\n" : ", ");
@@ -3682,7 +3729,7 @@ static WINAPI BOOL tt_CryptFormatObject(DWORD enc, DWORD ftype, DWORD fstr, void
         }
         tt_heap_free(a);
     } else if (cd == find_coder(x509_type(36))) {
-        USAGE *u = (USAGE *)decode_alloc(x509_type(36), d, n, &err);
+        USAGE *u = (USAGE *)decode_alloc(x509_type(36), src, n, &err);
         if (!u) return fail(err);
         pthread_once(&oid_once, oid_init);
         for (DWORD i = 0; i < u->cUsageIdentifier; i++) {
@@ -3694,7 +3741,7 @@ static WINAPI BOOL tt_CryptFormatObject(DWORD enc, DWORD ftype, DWORD fstr, void
         }
         tt_heap_free(u);
     } else if (cd == find_coder(x509_type(15))) {
-        BASIC2 *b = (BASIC2 *)decode_alloc(x509_type(15), d, n, &err);
+        BASIC2 *b = (BASIC2 *)decode_alloc(x509_type(15), src, n, &err);
         if (!b) return fail(err);
         append_str(s, b->fCA ? "Subject Type=CA" : "Subject Type=End Entity");
         append_str(s, multi ? "\r\n" : ", ");
@@ -4075,7 +4122,7 @@ static WINAPI BOOL tt_CryptGetOIDFunctionAddress(void *set, DWORD enc, const cha
     auto rquery = (rq_t)TT_CACHED_BUILTIN("advapi32", "RegQueryValueExW");
     auto rclose = (rc_t)TT_CACHED_BUILTIN("advapi32", "RegCloseKey");
     if (ropen && rquery && rclose) {
-        std::vector<WCHAR> wkey = u2w(oid_reg_key(enc, set_name.c_str(), oid));
+        std::vector<WCHAR> wkey = u2w(oid_reg_key(enc, set_name.c_str(), oid_key));
         HANDLE hk = nullptr;
         if (ropen((HANDLE)(LONG_PTR)(int)0x80000002, wkey.data(), 0, 0x20019, &hk) == 0 && hk) {
             std::vector<WCHAR> dll_buf;
@@ -4121,7 +4168,7 @@ static WINAPI BOOL tt_CryptGetOIDFunctionAddress(void *set, DWORD enc, const cha
         }
     }
     if (valid_encoding(enc) && (!set_name.compare("CryptDllEncodeObject") || !set_name.compare("CryptDllDecodeObject"))) {
-        if (const WvtCoderPair *p = find_wvt_coder_pair(oid)) {
+        if (const WvtCoderPair *p = find_wvt_coder_pair(oid_key)) {
             const char *wvt = (set_name == "CryptDllEncodeObject") ? p->enc_name : p->dec_name;
             HMODULE lib = nullptr;
             void *addr = nullptr;
