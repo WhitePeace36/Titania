@@ -31672,3 +31672,7 @@ src/richedit.cpp                       ^test_h90_p1_dlk2_1440\b
 src/odbc32.cpp                         ^test_h90_p1_dlk2_1440\b
 src/wintrust_cat.cpp                   ^test_h90_p1_dlk2_1440\b
 tests/test_h90_p1_dlk2_1440.c          ^test_h90_p1_dlk2_1440\b
+# test_h90_p1_tail_1440: Bug Hunt 90 P1+P2 Tail (H90-DLK-05 host_dispatch_storage_event + H90-AV-07/10 mfsource)
+src/p2_web_mshtml_classes.cpp          ^test_h90_p1_tail_1440\b
+src/mfsource.cpp                       ^test_h90_p1_tail_1440\b
+tests/test_h90_p1_tail_1440.c          ^test_h90_p1_tail_1440\b

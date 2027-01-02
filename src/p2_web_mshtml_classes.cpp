@@ -4521,19 +4521,29 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             UnwindHostPinM pin(this);
             bool ie9 = tt_mshtml::tt_mshtml_dom_get_document_mode(o_->dom_tree_) >= 9.0f;
-            std::u16string ev_name = is_local ? u"storagecommit" : u"storage";
+            struct StorageDispatchState {
+                std::u16string ev_name;
+                std::shared_ptr<tt_mshtml::EventData> ev;
+                std::vector<tt_mshtml::EventChainNode> chain;
+            };
+            tt::Box<StorageDispatchState> st;
+            if (!st) return;
+            st->ev_name = is_local ? u"storagecommit" : u"storage";
             /* 1. Document handler: doc.onstoragecommit gets IDOMStorageEvent, doc.onstorage gets MSEventObj */
-            auto ev_doc = tt_mshtml::tt_mshtml_make_event_data(ev_name, tt_mshtml::EventKind::StorageEvent, false, false, true);
-            if (ev_doc) {
-                tt_mshtml::tt_mshtml_event_set_storage(ev_doc,
+            st->ev = tt_mshtml::tt_mshtml_make_event_data(st->ev_name, tt_mshtml::EventKind::StorageEvent, false, false, true);
+            if (st->ev) {
+                tt_mshtml::tt_mshtml_event_set_storage(st->ev,
                     is_local ? false : has_key, key,
                     is_local ? false : has_old, old_val,
                     is_local ? false : has_new, new_val,
                     url, storage_area);
-                tt_mshtml::tt_mshtml_event_set_src_and_target(ev_doc, nullptr, static_cast<IDispatch *>(o_));
-                std::vector<tt_mshtml::EventChainNode> dchain;
-                dchain.push_back(tt_mshtml::EventChainNode{ o_->doc_ev_store_, static_cast<IDispatch *>(o_), true });
-                tt_mshtml::tt_mshtml_dispatch_event(ev_doc, dchain, this, !is_local, ie9);
+                tt_mshtml::tt_mshtml_event_set_src_and_target(st->ev, nullptr, static_cast<IDispatch *>(o_));
+                if (tt::try_vec_grow(st->chain, st->chain.size() + 1u)) {
+                    st->chain.push_back(tt_mshtml::EventChainNode{ o_->doc_ev_store_, static_cast<IDispatch *>(o_), true });
+                    tt_mshtml::tt_mshtml_dispatch_event(st->ev, st->chain, this, !is_local, ie9);
+                }
+                st->chain.clear();
+                st->ev.reset();
             }
             /* 2. Window handler in IE9+ receives IDOMStorageEvent */
             if (!is_local && ie9) {
@@ -4543,18 +4553,21 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 if (w) static_cast<tt::IUnknown *>(w)->AddRef();
                 lk2.unlock();
                 if (w) {
-                    tt::UnwindUndo w_u(w, [](void *x) { static_cast<tt::IUnknown *>(x)->Release(); });
-                    auto ev_win = tt_mshtml::tt_mshtml_make_event_data(ev_name, tt_mshtml::EventKind::StorageEvent, false, false, true);
-                    if (ev_win) {
-                        tt_mshtml::tt_mshtml_event_set_storage(ev_win, has_key, key, has_old, old_val, has_new, new_val, url, storage_area);
-                        tt_mshtml::tt_mshtml_event_set_src_and_target(ev_win, nullptr, tt_mshtml::tt_mshtml_window_raw_dispatch(w));
-                        std::vector<tt_mshtml::EventChainNode> wchain;
-                        wchain.push_back(tt_mshtml::EventChainNode{
-                            tt_mshtml::tt_mshtml_window_event_store(w),
-                            tt_mshtml::tt_mshtml_window_raw_dispatch(w),
-                            false
-                        });
-                        tt_mshtml::tt_mshtml_dispatch_event(ev_win, wchain, this, false, ie9);
+                    tt::UnwindUndo w_u(w, [](void *x) { if (!tt_unwind_ending) static_cast<tt::IUnknown *>(x)->Release(); });
+                    st->ev = tt_mshtml::tt_mshtml_make_event_data(st->ev_name, tt_mshtml::EventKind::StorageEvent, false, false, true);
+                    if (st->ev) {
+                        tt_mshtml::tt_mshtml_event_set_storage(st->ev, has_key, key, has_old, old_val, has_new, new_val, url, storage_area);
+                        tt_mshtml::tt_mshtml_event_set_src_and_target(st->ev, nullptr, tt_mshtml::tt_mshtml_window_raw_dispatch(w));
+                        if (tt::try_vec_grow(st->chain, st->chain.size() + 1u)) {
+                            st->chain.push_back(tt_mshtml::EventChainNode{
+                                tt_mshtml::tt_mshtml_window_event_store(w),
+                                tt_mshtml::tt_mshtml_window_raw_dispatch(w),
+                                false
+                            });
+                            tt_mshtml::tt_mshtml_dispatch_event(st->ev, st->chain, this, false, ie9);
+                        }
+                        st->chain.clear();
+                        st->ev.reset();
                     }
                     w_u.end();
                     static_cast<tt::IUnknown *>(w)->Release();
@@ -6449,7 +6462,7 @@ public:
         pthread_mutex_destroy(&mu_);
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI __attribute__((noinline)) QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
         GUID giid{};
