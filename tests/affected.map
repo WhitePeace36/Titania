@@ -31443,3 +31443,6 @@ src/shlwapi_com.cpp                    ^test_h88_p3_com36_1440\b
 src/ntdll_memstream.cpp                ^test_h88_p3_com36_1440\b
 src/combase_proxy_ext.cpp              ^test_h88_p3_com36_1440\b
 tests/test_h88_p3_com36_1440.c         ^test_h88_p3_com36_1440\b
+# test_h88_p3_com34_1440: Bug Hunt 88 P3 COM34 (H84-AV-12 Part 34 + H87-PRF-06: dshow_classes)
+src/dshow_classes.cpp                  ^test_h88_p3_com34_1440\b
+tests/test_h88_p3_com34_1440.c         ^test_h88_p3_com34_1440\b
