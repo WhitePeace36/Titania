@@ -10,6 +10,7 @@
 #include "util/eos_mprotect.h"
 #include "util/keep_errno.h"
 #include "util/str_is.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include <algorithm>
 #include <array>
@@ -78,7 +79,7 @@ static const BuiltinSymIndex *builtin_sym_index_get()
     tt_export_table *head = __atomic_load_n(&export_tables, __ATOMIC_ACQUIRE);
     BuiltinSymIndex *idx = __atomic_load_n(&g_builtin_sym_idx, __ATOMIC_ACQUIRE);
     if (idx && idx->head == head) return idx;
-    tt::ScopedLock l(g_builtin_sym_idx_lock);
+    tt::SysvScopedLock l(g_builtin_sym_idx_lock);
     head = __atomic_load_n(&export_tables, __ATOMIC_ACQUIRE);
     idx = __atomic_load_n(&g_builtin_sym_idx, __ATOMIC_RELAXED);
     if (idx && idx->head == head) return idx;
@@ -986,7 +987,7 @@ static void init_alias_exports_locked(void)
 static BuiltinExportIdx *exp_idx_get(void)
 {
     if (const BuiltinExportIdx *idx = exp_idx_try_get()) return (BuiltinExportIdx *)idx;
-    tt::ScopedLock l(g_exp_idx_lock);
+    tt::SysvScopedLock l(g_exp_idx_lock);
     init_alias_exports_locked();
     tt_export_table *head = __atomic_load_n(&export_tables, __ATOMIC_ACQUIRE);
     BuiltinExportIdx *cur = __atomic_load_n(&g_exp_idx, __ATOMIC_RELAXED);
@@ -1050,7 +1051,7 @@ static BuiltinGrpIdx *exp_grp_idx_get(BuiltinExportIdx *idx)
 {
     BuiltinGrpIdx *gi = __atomic_load_n(&idx->grp_idx, __ATOMIC_ACQUIRE);
     if (gi) return gi;
-    tt::ScopedLock l(g_exp_idx_lock);
+    tt::SysvScopedLock l(g_exp_idx_lock);
     gi = __atomic_load_n(&idx->grp_idx, __ATOMIC_RELAXED);
     if (gi) return gi;
     uint32_t cap = exp_next_pow2(idx->ntabs), mask = cap - 1u;
@@ -1128,7 +1129,7 @@ static ExpDllHash *exp_dll_hash_get(const BuiltinExportIdx *idx, ExpDllBucket *b
 {
     ExpDllHash *dh = __atomic_load_n(&b->sym_hash, __ATOMIC_ACQUIRE);
     if (dh) return dh;
-    tt::ScopedLock l(g_exp_idx_lock);
+    tt::SysvScopedLock l(g_exp_idx_lock);
     dh = __atomic_load_n(&b->sym_hash, __ATOMIC_RELAXED);
     if (dh) return dh;
     uint32_t cap = exp_next_pow2(b->total_exports * 2u + 4u);
@@ -1158,7 +1159,7 @@ static ExpGrpHash *exp_grp_hash_get(const BuiltinGrpIdx *gi, ExpGrpBucket *b)
 {
     ExpGrpHash *gh = __atomic_load_n(&b->sym_hash, __ATOMIC_ACQUIRE);
     if (gh) return gh;
-    tt::ScopedLock l(g_exp_idx_lock);
+    tt::SysvScopedLock l(g_exp_idx_lock);
     gh = __atomic_load_n(&b->sym_hash, __ATOMIC_RELAXED);
     if (gh) return gh;
     uint32_t nent = b->total_exports;
@@ -2115,7 +2116,7 @@ static void *stub_build_locked(const char *dll, const char *func, void *target)
 }
 void *tt_loader::make_stub(const char *dll, const char *func)
 {
-    tt::ScopedLock l(stub_pool_lock);
+    tt::SysvScopedLock l(stub_pool_lock);
     return stub_build_locked(dll, func, (void *)tt_unimplemented);
 }
 #ifndef __x86_64__
@@ -2128,7 +2129,7 @@ void *tt_loader::make_delay_fail_stub(const char *dll, const char *func)
 {
     static void *by_pop[65];   /* 0, 4, ..., 256 bytes; any other count gets a stub of its own */
     uint16_t pop = stub_arg_bytes(dll, func);
-    tt::ScopedLock l(stub_pool_lock);
+    tt::SysvScopedLock l(stub_pool_lock);
     void **slot = pop <= 256 && !(pop & 3) ? &by_pop[pop / 4] : nullptr;
     if (slot && *slot) return *slot;
     void *s = stub_build_locked(dll, func, (void *)delay_failed);

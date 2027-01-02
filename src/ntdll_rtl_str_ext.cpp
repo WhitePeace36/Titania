@@ -8,6 +8,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_undo.h"
 #include "nls.h"
 #include "fingerprint.h"
@@ -249,12 +250,12 @@ static void bsd_write_file_io_locked(const std::string &path, const BYTE *data, 
 static void bsd_flush_file(const std::string &path, uint64_t target_gen, bool is_default)
 {
     if (path.empty()) return;
-    tt::ScopedLock iolk(g_bsd_io_lock);
+    tt::SysvScopedLock iolk(g_bsd_io_lock);
     if (is_default && target_gen != 0 && target_gen < g_bsd_written_gen) return;
     BYTE snap[BSD_FILE_SIZE];
     uint64_t cur_gen = 0;
     {
-        tt::ScopedLock lk(g_bsd_lock);
+        tt::SysvScopedLock lk(g_bsd_lock);
         bsd_init_defaults_locked();
         memcpy(snap, g_bsd_data, sizeof(snap));
         cur_gen = g_bsd_gen;
@@ -1151,10 +1152,10 @@ static WINAPI NTSTATUS tt_RtlLockBootStatusData(HANDLE *file_handle)
     if (!tt_probe_write_val(file_handle, (HANDLE)nullptr, &st)) return st;
     std::string upath = bsd_default_unix_path();
     {
-        tt::ScopedLock iolk(g_bsd_io_lock);
+        tt::SysvScopedLock iolk(g_bsd_io_lock);
         uint64_t gen0 = 0;
         {
-            tt::ScopedLock lk(g_bsd_lock);
+            tt::SysvScopedLock lk(g_bsd_lock);
             bsd_init_defaults_locked();
             gen0 = g_bsd_gen;
         }
@@ -1163,7 +1164,7 @@ static WINAPI NTSTATUS tt_RtlLockBootStatusData(HANDLE *file_handle)
             BYTE tmp[BSD_FILE_SIZE];
             size_t got = bsd_read_file_io_locked(upath, tmp, sizeof(tmp));
             if (got >= 16) {
-                tt::ScopedLock lk(g_bsd_lock);
+                tt::SysvScopedLock lk(g_bsd_lock);
                 /* Only install disk snapshot if no in-memory mutation raced while reading. */
                 if (g_bsd_gen == gen0) {
                     memset(g_bsd_data, 0, sizeof(g_bsd_data));
@@ -1216,7 +1217,7 @@ static WINAPI NTSTATUS tt_RtlGetSetBootStatusData(HANDLE file_handle, BOOLEAN re
         if (!tt_probe_write_range(buffer, desc.size, &st)) return st;
         BYTE tmp[64];
         {
-            tt::ScopedLock lk(g_bsd_lock);
+            tt::SysvScopedLock lk(g_bsd_lock);
             bsd_init_defaults_locked();
             memcpy(tmp, g_bsd_data + desc.offset, desc.size);
         }
@@ -1228,7 +1229,7 @@ static WINAPI NTSTATUS tt_RtlGetSetBootStatusData(HANDLE file_handle, BOOLEAN re
         bsd_handle_state *bs = static_cast<bsd_handle_state *>(o->u.custom.data);
         uint64_t my_gen = 0;
         {
-            tt::ScopedLock lk(g_bsd_lock);
+            tt::SysvScopedLock lk(g_bsd_lock);
             bsd_init_defaults_locked();
             memcpy(g_bsd_data + desc.offset, tmp, desc.size);
             my_gen = ++g_bsd_gen;

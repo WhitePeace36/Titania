@@ -45,6 +45,7 @@
 #include "util/guest_scratch.h"
 #include "util/peek_len.h"
 #include "util/str_conv.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/code_ptr.h"
@@ -723,7 +724,7 @@ static WINAPI BOOLEAN tt_AuditComputeEffectivePolicyByToken(HANDLE hToken,
 
     sid_buf usid = {};
     {
-        tt::ScopedLock lk(tk->lock);
+        tt::SysvScopedLock lk(tk->lock);
         usid = token_user_sid(tk.t);
     }
     typedef BOOLEAN (WINAPI *acebs_t)(const void *, const GUID_S_ *, ULONG, AUDIT_POLICY_INFO_S_ **);
@@ -2296,7 +2297,7 @@ static void record_overlapped_result(ACTRL_OVERLAPPED_S_ *ov, DWORD result)
 {
     if (!ov) return;
     {
-        tt::ScopedLock lk(g_ov_lock);
+        tt::SysvScopedLock lk(g_ov_lock);
         auto it = g_ov_map.find(ov);
         if (it != g_ov_map.end()) {
             it->second = { result, 1u, false };
@@ -2598,7 +2599,7 @@ static WINAPI DWORD tt_GetOverlappedAccessResults(ACTRL_OVERLAPPED_S_ *ov, BOOL 
         return ERR_INVALID_PARAMETER_;
     OverlappedRec rec = { ERR_SUCCESS_, 0u, false };
     {
-        tt::ScopedLock lk(g_ov_lock);
+        tt::SysvScopedLock lk(g_ov_lock);
         auto it = g_ov_map.find(ov);
         if (it != g_ov_map.end()) {
             rec = it->second;
@@ -2682,7 +2683,7 @@ static WINAPI void *tt_GetSiteSidFromToken(HANDLE hToken)
     sid_buf found = {};
     bool have = false;
     {
-        tt::ScopedLock lk(tk->lock);
+        tt::SysvScopedLock lk(tk->lock);
         for (const auto &rs : tk->restrict_sids) {
             /* SECURITY_INTERNETSITE_AUTHORITY = {0, 0, 0, 0, 0, 7} */
             if (sid_valid(rs.b) && memcmp(rs.b + 2, "\0\0\0\0\0\x07", 6) == 0) {
@@ -2718,7 +2719,7 @@ static WINAPI BOOL tt_IsTokenUntrusted(HANDLE hToken)
 {
     TokRef tk(hToken, 0x8 /* TOKEN_QUERY */);
     if (tk.fail()) return FALSE;
-    tt::ScopedLock lk(tk->lock);
+    tt::SysvScopedLock lk(tk->lock);
     return ((tk->kind & IMP_ANONYMOUS) != 0 || token_il(tk.t) == 0u) ? TRUE : FALSE;
 }
 

@@ -14,6 +14,7 @@
 #include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
+#include "util/sysv_lock.h"
 #include "util/guest_probe.h"
 #include "util/host_io.h"
 #include "util/keep_errno.h"
@@ -186,7 +187,7 @@ struct SipDepthGuard {
 
 void sip_cache_invalidate(GUID_ g)
 {
-    tt::ScopedLock l(sip_lock);
+    tt::SysvScopedLock l(sip_lock);
     if (!g_sip_cache) return;
     for (auto it = g_sip_cache->begin(); it != g_sip_cache->end(); ++it) {
         if (guid_eq(it->guid, g)) { g_sip_cache->erase(it); return; }
@@ -753,7 +754,7 @@ static WINAPI BOOL tt_CryptSIPLoad(const GUID_ *pgSubject, DWORD dwFlags, SIP_DI
     SIP_DISPATCH_INFO_ cached{};
     bool hit = false;
     {
-        tt::ScopedLock l(sip_lock);
+        tt::SysvScopedLock l(sip_lock);
         if (g_sip_cache) {
             for (const auto &e : *g_sip_cache) {
                 if (guid_eq(e.guid, subj)) {
@@ -815,7 +816,7 @@ static WINAPI BOOL tt_CryptSIPLoad(const GUID_ *pgSubject, DWORD dwFlags, SIP_DI
     }
 
     {
-        tt::ScopedLock l(sip_lock);
+        tt::SysvScopedLock l(sip_lock);
         if (!g_sip_cache) {
             g_sip_cache = new (std::nothrow) std::vector<SipCacheEntry>();
             if (!g_sip_cache) { l.unlock(); free_loaded(); return fail(ERROR_NOT_ENOUGH_MEMORY); }
@@ -1408,7 +1409,7 @@ static WINAPI BOOL tt_CryptSIPGetCaps(SIP_SUBJECTINFO_ *pSubjInfo, SIP_CAP_SET_V
         HANDLE temp_mod = nullptr;
         bool in_cache = false;
         {
-            tt::ScopedLock l(sip_lock);
+            tt::SysvScopedLock l(sip_lock);
             if (g_sip_cache) {
                 for (const auto &e : *g_sip_cache) {
                     if (guid_eq(e.guid, subj)) { custom_caps = e.pfGetCaps; in_cache = true; break; }
@@ -1418,7 +1419,7 @@ static WINAPI BOOL tt_CryptSIPGetCaps(SIP_SUBJECTINFO_ *pSubjInfo, SIP_CAP_SET_V
         if (!in_cache) {
             SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
             if (tt_CryptSIPLoad(&subj, 0, &d)) {
-                tt::ScopedLock l(sip_lock);
+                tt::SysvScopedLock l(sip_lock);
                 if (g_sip_cache) {
                     for (const auto &e : *g_sip_cache) {
                         if (guid_eq(e.guid, subj)) { custom_caps = e.pfGetCaps; break; }
@@ -1507,7 +1508,7 @@ static WINAPI BOOL tt_CryptSIPGetSealedDigest(void *pSubjectInfo, const BYTE *pS
         bool in_cache = false;
         bool loaded_sip = false;
         {
-            tt::ScopedLock l(sip_lock);
+            tt::SysvScopedLock l(sip_lock);
             if (g_sip_cache) {
                 for (const auto &e : *g_sip_cache) {
                     if (guid_eq(e.guid, subj)) { custom_sealed = e.pfGetSealedDigest; in_cache = true; loaded_sip = true; break; }
@@ -1518,7 +1519,7 @@ static WINAPI BOOL tt_CryptSIPGetSealedDigest(void *pSubjectInfo, const BYTE *pS
             SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
             if (tt_CryptSIPLoad(&subj, 0, &d)) {
                 loaded_sip = true;
-                tt::ScopedLock l(sip_lock);
+                tt::SysvScopedLock l(sip_lock);
                 if (g_sip_cache) {
                     for (const auto &e : *g_sip_cache) {
                         if (guid_eq(e.guid, subj)) { custom_sealed = e.pfGetSealedDigest; break; }

@@ -17,6 +17,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include <unordered_map>
@@ -476,7 +477,7 @@ std::shared_ptr<uint32_t[]> gp_gradient_lut(const GpBrush *b, ARGB a, ARGB e)
     uint64_t h = grad_lut_hash(b, a, e);
     size_t idx = (size_t)(h & 31u);
     {
-        tt::ScopedLock lk(g_grad_lut_mu);
+        tt::SysvScopedLock lk(g_grad_lut_mu);
         const GradLutSlot &s = g_grad_lut_cache[idx];
         if (s.valid && s.hash == h && s.a == a && s.e == e && s.gamma == b->gamma &&
             vec_bit_eq(s.blend_p, b->blend_p) && vec_bit_eq(s.blend_f, b->blend_f) &&
@@ -525,7 +526,7 @@ std::shared_ptr<uint32_t[]> gp_gradient_lut(const GpBrush *b, ARGB a, ARGB e)
         pc.assign(b->preset_c.begin(), b->preset_c.end());
         std::shared_ptr<uint32_t[]> old_lut;
         {
-            tt::ScopedLock lk(g_grad_lut_mu);
+            tt::SysvScopedLock lk(g_grad_lut_mu);
             GradLutSlot &s = g_grad_lut_cache[idx];
             s.valid = true; s.hash = h; s.a = a; s.e = e; s.gamma = b->gamma;
             s.blend_p.swap(bp); s.blend_f.swap(bf); s.preset_p.swap(pp); s.preset_c.swap(pc);
@@ -1735,7 +1736,7 @@ static void gp_text_dib_destroy(GpGraphics *g)
 {
     HANDLE dib = nullptr;
     {
-        tt::ScopedLock l(g_text_dib_mu);
+        tt::SysvScopedLock l(g_text_dib_mu);
         auto it = g_text_dibs.find(g);
         if (it != g_text_dibs.end()) {
             dib = it->second.dib;
@@ -1751,7 +1752,7 @@ struct TextDibHold {
     TextDibHold(GpGraphics *gr, INT w, INT h) : g(gr)
     {
         {
-            tt::ScopedLock l(g_text_dib_mu);
+            tt::SysvScopedLock l(g_text_dib_mu);
             auto it = g_text_dibs.find(g);
             if (it != g_text_dibs.end()) { c = it->second; it->second = {}; }
         }
@@ -1778,7 +1779,7 @@ struct TextDibHold {
     {
         if (!c.dib) return;
         {
-            tt::ScopedLock l(g_text_dib_mu);
+            tt::SysvScopedLock l(g_text_dib_mu);
             auto it = g_text_dibs.find(g);
             if (it != g_text_dibs.end()) {
                 if (!it->second.dib) { it->second = c; c = {}; }
@@ -3403,7 +3404,7 @@ bool family_exists(const WCHAR *name)
     if (tt::try_str_reserve(key, n)) key.assign((const char16_t *)lbuf, n);
     unsigned gen = tt_gdi_font_generation();
     if (!key.empty()) {
-        tt::ScopedLock lk(g_fam_exists_mu);
+        tt::SysvScopedLock lk(g_fam_exists_mu);
         if (g_fam_exists_gen != gen) { g_fam_exists_cache.clear(); g_fam_exists_gen = gen; }
         auto it = g_fam_exists_cache.find(key);
         if (it != g_fam_exists_cache.end()) return it->second;
@@ -3428,7 +3429,7 @@ bool family_exists(const WCHAR *name)
         for (size_t i = 0; i <= n; i++) if (lower(face[i]) != lower(lf.lfFaceName[i])) { found = false; break; }
     }
     if (!key.empty()) {
-        tt::ScopedLock lk(g_fam_exists_mu);
+        tt::SysvScopedLock lk(g_fam_exists_mu);
         if (tt_gdi_font_generation() == gen) {
             if (g_fam_exists_gen != gen) { g_fam_exists_cache.clear(); g_fam_exists_gen = gen; }
             if (tt::try_hash_insert_probe(g_fam_exists_cache)) g_fam_exists_cache.emplace(std::move(key), found);

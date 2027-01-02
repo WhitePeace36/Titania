@@ -26,6 +26,7 @@
 #include "util/str_conv.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include "util/poll_eintr.h"
 #include "util/unwind_lock.h"
 #include "fingerprint.h"
@@ -260,7 +261,7 @@ std::vector<cups_queue> cups_queues()
     if (!c) return {};
     uint64_t now = tt_monotonic_100ns();
     {
-        tt::ScopedLock g(cups_mu);
+        tt::SysvScopedLock g(cups_mu);
         if (cache_p && now >= when && now - when < 30000000ULL) return *cache_p;
     }
     std::vector<cups_queue> fresh;
@@ -280,7 +281,7 @@ std::vector<cups_queue> cups_queues()
         }
     }
     {
-        tt::ScopedLock g(cups_mu);
+        tt::SysvScopedLock g(cups_mu);
         if (!cache_p) cache_p = new (std::nothrow) std::vector<cups_queue>();
         if (cache_p) { *cache_p = fresh; when = tt_monotonic_100ns(); }
     }
@@ -959,7 +960,7 @@ bool publish_prn_handle(prn_handle *h, HANDLE *out)
     uint64_t my_gen = 0;
     bool ins_ok = false;
     {
-        tt::ScopedLock g(handles_mu);
+        tt::SysvScopedLock g(handles_mu);
         if (tt::try_hash_insert_probe(handles)) {
             my_gen = ++handles_gen;
             h->gen = my_gen;
@@ -972,7 +973,7 @@ bool publish_prn_handle(prn_handle *h, HANDLE *out)
     if (!tt_probe_poke_copy(out, &hp, sizeof hp)) {
         bool owned = false;
         {
-            tt::ScopedLock g(handles_mu);
+            tt::SysvScopedLock g(handles_mu);
             auto it = handles.find(h);
             if (it != handles.end() && (*it)->gen == my_gen) {
                 handles.erase(it);
@@ -1004,7 +1005,7 @@ public:
     {
         prn_handle *p = nullptr;
         {
-            tt::ScopedLock g(handles_mu);
+            tt::SysvScopedLock g(handles_mu);
             if (hp && handles.count((prn_handle *)hp)) { p = (prn_handle *)hp; p->refs.fetch_add(1, std::memory_order_relaxed); }
         }
         if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return; }
@@ -1126,7 +1127,7 @@ static WINAPI BOOL tt_ClosePrinter(HANDLE hp)
 {
     prn_handle *h;
     {
-        tt::ScopedLock g(handles_mu);
+        tt::SysvScopedLock g(handles_mu);
         h = (prn_handle *)hp;
         if (!hp || !handles.count(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         handles.erase(h);   /* new calls fail; calls in progress finish first (mu) */

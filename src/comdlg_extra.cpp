@@ -10,6 +10,7 @@
 #include "util/guest_probe.h"
 #include "util/stdcall_takes.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_undo.h"
 #include "controls_ref.h"
 #include "ui.h"
@@ -266,14 +267,14 @@ static inline DlgStateMap &dlg_state_map()
 }
 void *get_dlg_state(HWND d)
 {
-    tt::ScopedLock g(dlg_state_mu());
+    tt::SysvScopedLock g(dlg_state_mu());
     auto &mp = dlg_state_map();
     auto it = mp.find(d);
     return it == mp.end() ? nullptr : it->second;
 }
 bool set_dlg_state(HWND d, void *p)
 {
-    tt::ScopedLock g(dlg_state_mu());
+    tt::SysvScopedLock g(dlg_state_mu());
     auto &mp = dlg_state_map();
     if (!p) { mp.erase(d); return true; }
     auto it = mp.find(d);
@@ -284,7 +285,7 @@ bool set_dlg_state(HWND d, void *p)
 }
 void *take_dlg_state(HWND d)
 {
-    tt::ScopedLock g(dlg_state_mu());
+    tt::SysvScopedLock g(dlg_state_mu());
     auto &mp = dlg_state_map();
     auto it = mp.find(d);
     if (it == mp.end()) return nullptr;
@@ -300,12 +301,12 @@ template <class T> struct DlgPin {
 };
 bool has_dlg_state(HWND d)
 {
-    tt::ScopedLock g(dlg_state_mu());
+    tt::SysvScopedLock g(dlg_state_mu());
     return dlg_state_map().count(d) != 0;
 }
 template <class T> bool attach_dlg_state(HWND d, T *s)
 {
-    tt::ScopedLock g(dlg_state_mu());
+    tt::SysvScopedLock g(dlg_state_mu());
     auto &mp = dlg_state_map();
     if (mp.count(d) || !tt::try_hash_insert_probe(mp)) return false;
     __atomic_add_fetch(&s->refs, 1u, __ATOMIC_RELAXED);
@@ -314,7 +315,7 @@ template <class T> bool attach_dlg_state(HWND d, T *s)
 }
 template <class T> T *retain_dlg_state(HWND d)
 {
-    tt::ScopedLock g(dlg_state_mu());
+    tt::SysvScopedLock g(dlg_state_mu());
     auto &mp = dlg_state_map();
     auto it = mp.find(d);
     if (it == mp.end() || !it->second) return nullptr;
@@ -366,7 +367,7 @@ inline __attribute__((always_inline)) tt::CtlRef<fr_state> pin_fr_state(HWND d)
 {
     fr_state *s = nullptr;
     {
-        tt::ScopedLock g(dlg_state_mu());
+        tt::SysvScopedLock g(dlg_state_mu());
         auto &mp = dlg_state_map();
         auto it = mp.find(d);
         if (it != mp.end() && it->second) {

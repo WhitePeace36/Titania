@@ -862,7 +862,7 @@ HRESULT WINAPI ObjIterator::get_Current(IInspectable **v)
     self_refs.hold(this);
     IInspectable *item = nullptr;
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (i_ >= v_->items.size()) return E_BOUNDS;
         item = v_->items[i_];
     }

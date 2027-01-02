@@ -12,6 +12,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_undo.h"
 #include "ui.h"
 #include <atomic>
@@ -273,7 +274,7 @@ static LONG tt_is_embedding_enabled_facename_impl(LPCSTR facename, BOOL *enabled
     ascii_lower_in_place(face_snap);
     BOOL res = TRUE;
     {
-        tt::ScopedLock g(t2_mu);
+        tt::SysvScopedLock g(t2_mu);
         res = t2_disabled_faces.count(face_snap) ? FALSE : TRUE;
     }
     *enabled = res;
@@ -293,7 +294,7 @@ static WINAPI LONG tt_TTEnableEmbeddingForFacename(LPCSTR facename, BOOL enable)
         return perr == 8u ? T2_E_NOFREEMEMORY : T2_E_FACENAMEINVALID;
     if (face_snap.empty()) return T2_E_FACENAMEINVALID;
     ascii_lower_in_place(face_snap);
-    tt::ScopedLock g(t2_mu);
+    tt::SysvScopedLock g(t2_mu);
     if (enable) t2_disabled_faces.erase(face_snap);
     else if (!t2_disabled_faces.count(face_snap)) {
         if (!tt::try_alloc_probe(sizeof(std::string) + 64u)) return T2_E_NOFREEMEMORY;
@@ -454,7 +455,7 @@ static WINAPI LONG tt_TTLoadEmbeddedFont(HANDLE *phFontReference, ULONG ulFlags,
     }
     bool tracked = false;
     {
-        tt::ScopedLock g(t2_mu);
+        tt::SysvScopedLock g(t2_mu);
         if (tt::try_alloc_probe(sizeof(embedded_font *) + 64u)) {
             t2_fonts.insert(ef);
             tracked = true;
@@ -466,7 +467,7 @@ static WINAPI LONG tt_TTLoadEmbeddedFont(HANDLE *phFontReference, ULONG ulFlags,
     }
     if (!tt_poke(phFontReference, (HANDLE)ef)) {
         bool owned = false;
-        { tt::ScopedLock g(t2_mu); owned = t2_fonts.erase(ef) != 0; }
+        { tt::SysvScopedLock g(t2_mu); owned = t2_fonts.erase(ef) != 0; }
         if (owned) rollback_ef();
         return 0x0013;
     }
@@ -484,7 +485,7 @@ static WINAPI LONG tt_TTDeleteEmbeddedFont(HANDLE hFontReference, ULONG flags, U
     }
     embedded_font *ef = nullptr;
     {
-        tt::ScopedLock g(t2_mu);
+        tt::SysvScopedLock g(t2_mu);
         auto it = t2_fonts.find((embedded_font *)hFontReference);
         if (it == t2_fonts.end()) return T2_E_FONTREFERENCEINVALID;
         ef = *it;
@@ -746,7 +747,7 @@ static WINAPI LONG tt_TTGetNewFontName(HANDLE *phFontReference, LPWSTR wzWinFami
     std::u16string wname;
     std::string mname;
     {
-        tt::ScopedLock g(t2_mu);
+        tt::SysvScopedLock g(t2_mu);
         auto it = t2_fonts.find((embedded_font *)href);
         if (it == t2_fonts.end()) return T2_E_FONTREFERENCEINVALID;
         if (!tt::try_str_reserve(wname, (*it)->win_family.size()) ||

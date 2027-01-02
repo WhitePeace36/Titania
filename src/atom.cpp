@@ -26,6 +26,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/rwlock.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
@@ -467,7 +468,7 @@ static WINAPI __attribute__((noinline, cold)) shared_file *shared_map_slow()
 {
     tt::UnwindUndo undo(nullptr, shared_init_unwind, /*at_end=*/true);
     {
-        tt::ScopedLock l(shared_init_lock);
+        tt::SysvScopedLock l(shared_init_lock);
         while (shared_init_busy && !__atomic_load_n(&shared_state, __ATOMIC_ACQUIRE)) {
             if (tt_process_only_exiter()) return nullptr;
             tt_cond_wait_look(&shared_init_cv, &shared_init_lock);
@@ -487,21 +488,21 @@ static WINAPI __attribute__((noinline, cold)) shared_file *shared_map_slow()
         e = errno;
     } else {
         {
-            tt::ScopedLock l(shared_init_lock);
+            tt::SysvScopedLock l(shared_init_lock);
             shared_init_fd = fd;
         }
         struct stat st;
         if (!fstat(fd, &st) && st.st_uid == getuid() && !(st.st_mode & 077) && tt_fd_fill(fd, size)) {
             p = tt::mmap_unflocked(fd, size, PROT_READ | PROT_WRITE);
             if (p != MAP_FAILED) {
-                tt::ScopedLock l(shared_init_lock);
+                tt::SysvScopedLock l(shared_init_lock);
                 shared_init_map = p;
             }
         }
         if (p == MAP_FAILED || !byte_lock_fd(fd, tt_self_pid(), F_OFD_SETLK)) {   /* (no lock: nobody could tell we live) */
             e = p != MAP_FAILED ? ENOLCK : errno;
             {
-                tt::ScopedLock l(shared_init_lock);
+                tt::SysvScopedLock l(shared_init_lock);
                 shared_init_fd = -1;
                 shared_init_map = MAP_FAILED;
             }
@@ -513,7 +514,7 @@ static WINAPI __attribute__((noinline, cold)) shared_file *shared_map_slow()
         tt_log("atoms: no shared atom table (%s); global atoms are per process\n", strerror(e));
         p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) {
-            tt::ScopedLock l(shared_init_lock);
+            tt::SysvScopedLock l(shared_init_lock);
             shared_init_busy = false;
             undo.end();
             pthread_cond_broadcast(&shared_init_cv);
@@ -521,7 +522,7 @@ static WINAPI __attribute__((noinline, cold)) shared_file *shared_map_slow()
             return nullptr;
         }
         {
-            tt::ScopedLock l(shared_init_lock);
+            tt::SysvScopedLock l(shared_init_lock);
             shared_init_map = p;
         }
     }
@@ -530,7 +531,7 @@ static WINAPI __attribute__((noinline, cold)) shared_file *shared_map_slow()
     uint32_t zero = 0;
     __atomic_compare_exchange_n(&sf->magic, &zero, SHARED_MAGIC, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     {
-        tt::ScopedLock l(shared_init_lock);
+        tt::SysvScopedLock l(shared_init_lock);
         shared_fd = fd;
         shared = sf;
         shared_init_fd = -1;

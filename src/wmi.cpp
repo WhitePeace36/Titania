@@ -5049,7 +5049,7 @@ public:
     HRESULT WINAPI Unlock(LONG flags) override
     {
         if (flags != 0) return WBEM_E_INVALID_PARAMETER;
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         if (user_locks_ <= 0 || !pthread_equal(user_owner_, pthread_self())) {
             lk2.unlock();
             return WBEM_E_FAILED;

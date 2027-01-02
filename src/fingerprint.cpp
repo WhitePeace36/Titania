@@ -14,6 +14,7 @@
 #include "fingerprint.h"
 #include "prefix_tools.h"
 #include "util/guid.h"
+#include "util/sysv_lock.h"
 #include "util/keep_errno.h"
 #include "util/open_eintr.h"
 #include "util/try_alloc.h"
@@ -346,7 +347,7 @@ static bool kept_disks(const std::string &event, std::vector<disk> &out)
 {
     KeptDisks *snap = nullptr;
     {
-        tt::ScopedLock l(kept_lock);
+        tt::SysvScopedLock l(kept_lock);
         if (event.empty() || !kept_state || event != kept_state->event) return false;
         snap = kept_state;
         __atomic_add_fetch(&snap->refs, 1u, __ATOMIC_RELAXED);
@@ -439,7 +440,7 @@ std::vector<disk> physical_disks()
             next->udev = std::move(udev);
             KeptDisks *old = nullptr;
             {
-                tt::ScopedLock l(kept_lock);
+                tt::SysvScopedLock l(kept_lock);
                 old = kept_state;
                 kept_state = next;
             }
@@ -980,7 +981,7 @@ std::string volume_guid(char letter)
     letter = (char)toupper((unsigned char)letter);
     if (letter < 'A' || letter > 'Z') return "";
     {
-        tt::ScopedLock l(guid_lock);
+        tt::SysvScopedLock l(guid_lock);
         if (!guid_cache[letter - 'A'].empty()) return guid_cache[letter - 'A'];
     }
     std::string g = guid_of_data(md_get(dos_name(letter)));
@@ -989,7 +990,7 @@ std::string volume_guid(char letter)
         g = guid_of_data(claim_mounted_device(letter, new_mounted_device()));
         if (g.empty()) { static bool logged; if (!logged) { logged = true; tt_log("titania: cannot store volume GUIDs in HKLM\\SYSTEM\\MountedDevices\n"); } return ""; }
     }
-    tt::ScopedLock l(guid_lock);
+    tt::SysvScopedLock l(guid_lock);
     if (guid_cache[letter - 'A'].empty()) guid_cache[letter - 'A'] = g;
     return guid_cache[letter - 'A'];
 }
@@ -1034,7 +1035,7 @@ char volume_letter(const std::string &guid)
     if (!want.empty() && want[0] != '{') want = "{" + want + "}";
     uint32_t known = 0, same = 0;
     {   /* the registry only for a GUID no known drive has */
-        tt::ScopedLock lk(guid_lock);
+        tt::SysvScopedLock lk(guid_lock);
         for (int i = 0; i < 26; i++) if (!guid_cache[i].empty()) { known |= 1u << i; if (guid_cache[i] == want) same |= 1u << i; }
     }
     for (int i = 0; i < 26; i++) if ((same >> i & 1) && tt_file::drive_present(i)) return (char)('A' + i);
@@ -1054,11 +1055,11 @@ uint32_t volume_serial(dev_t dev, int fd, const char *path)
     tt::KeepErrno ke;
     if (dev == c_dev()) return c_serial();
     {
-        tt::ScopedLock l(vol_lock);
+        tt::SysvScopedLock l(vol_lock);
         if (vol_cache) { auto it = vol_cache->find(dev); if (it != vol_cache->end()) return it->second; }
     }
     uint32_t s = compute_serial(dev, fd, path);   /* unlocked: it may call the registry */
-    tt::ScopedLock l(vol_lock);
+    tt::SysvScopedLock l(vol_lock);
     if (!vol_cache) {
         vol_cache = new (std::nothrow) std::map<dev_t, uint32_t>;
         if (!vol_cache) return s;

@@ -13,6 +13,7 @@
 #include "util/guest_raise.h"
 #include "util/handle_rights.h"
 #include "util/readlink_str.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 
 #include <new>
@@ -70,7 +71,7 @@ void prof_unref(ThreadProf *s)
 }
 ThreadProf *prof_ref(HANDLE h)
 {
-    tt::ScopedLock l(g_prof_lock);
+    tt::SysvScopedLock l(g_prof_lock);
     auto it = g_prof_handles.find(h);
     if (it == g_prof_handles.end()) return nullptr;
     __atomic_add_fetch(&it->second->refs, 1u, __ATOMIC_RELAXED);
@@ -82,7 +83,7 @@ void prof_sweep()
 {
     std::vector<ThreadProf *> dead;
     {
-        tt::ScopedLock l(g_prof_lock);
+        tt::SysvScopedLock l(g_prof_lock);
         if (g_profs.size() < 256) return;
         for (auto it = g_profs.begin(); it != g_profs.end(); ) {
             if (__atomic_load_n(&it->first->finished, __ATOMIC_ACQUIRE)) {
@@ -147,7 +148,7 @@ WINAPI NTSTATUS tt_RtlEnableThreadProfiling(HANDLE thread, ULONG flags, ULONG64 
         if (o && o->u.thread.t != me) return ST_NOT_SUPPORTED;
     }
     {
-        tt::ScopedLock l(g_prof_lock);
+        tt::SysvScopedLock l(g_prof_lock);
         if (g_profs.count(me)) return ST_ALREADY_ENABLED;   /* (only the thread itself can enable it) */
     }
     prof_sweep();
@@ -165,7 +166,7 @@ WINAPI NTSTATUS tt_RtlEnableThreadProfiling(HANDLE thread, ULONG flags, ULONG64 
     s->cycles = tt_thread_cycles(me);
     HANDLE h;
     {
-        tt::ScopedLock l(g_prof_lock);
+        tt::SysvScopedLock l(g_prof_lock);
         size_t b1 = 0, b2 = 0, need = 0;
         if (!tt::hash_insert_probe_bytes(g_profs, &b1) ||
             !tt::hash_insert_probe_bytes(g_prof_handles, &b2) ||
@@ -200,7 +201,7 @@ WINAPI NTSTATUS tt_RtlDisableThreadProfiling(HANDLE h)
     ThreadProf *s = nullptr;
     bool already_disabled = false;
     {
-        tt::ScopedLock l(g_prof_lock);
+        tt::SysvScopedLock l(g_prof_lock);
         auto it = g_prof_handles.find(h);
         if (it == g_prof_handles.end()) {
             already_disabled = (h == prof_last);
@@ -230,7 +231,7 @@ WINAPI NTSTATUS tt_RtlQueryThreadProfiling(HANDLE thread, BOOLEAN *enabled)
     const tt_thread *t = o ? o->u.thread.t : tt_current();   /* shortcut: a thread of another process (NULL) reads as not profiled */
     bool on;
     {
-        tt::ScopedLock l(g_prof_lock);
+        tt::SysvScopedLock l(g_prof_lock);
         on = g_profs.count(t) != 0;
     }
     *enabled = on;

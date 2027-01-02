@@ -36,6 +36,7 @@
 #include "util/guest_probe.h"
 #include "util/random.h"
 #include "util/str_conv.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include "nls.h"
 #include <dirent.h>
@@ -278,7 +279,7 @@ void file_set_aside(const std::string &path, const char *why)
         bool have_copy = tt::try_str_reserve(copy, path.size());
         if (have_copy) copy = path;
         {
-            tt::ScopedLock g(told_lock);
+            tt::SysvScopedLock g(told_lock);
             for (const std::string &t : told) if (t == path) return;
             if (have_copy && tt::try_vec_grow(told, told.size() + 1u))
                 told.push_back(std::move(copy));
@@ -530,7 +531,7 @@ void session_alive_init()
     if (!prefix_hash_hex(&ph)) return;
     tt::UnwindUndo undo(nullptr, session_alive_unwind, /*at_end=*/true);
     {
-        tt::ScopedLock l(cred_lock);
+        tt::SysvScopedLock l(cred_lock);
         while (session_alive_busy) {
             if (tt_process_only_exiter()) return;
             tt_cond_wait_look(&cred_cv, &cred_lock);
@@ -589,7 +590,7 @@ void session_alive_init()
     }
     int old_fd = -1;
     {
-        tt::ScopedLock l(cred_lock);
+        tt::SysvScopedLock l(cred_lock);
         if (fd >= 0) {
             old_fd = g_session_alive_fd;
             g_session_alive_fd = fd;
@@ -652,7 +653,7 @@ struct CredWriteGate {
     bool held_ = false;
     [[gnu::noinline]] void acquire()
     {
-        tt::ScopedLock l(cred_lock);
+        tt::SysvScopedLock l(cred_lock);
         while (cred_write_busy) {
             if (tt_process_only_exiter()) return;
             tt_cond_wait_look(&cred_cv, &cred_lock);
@@ -665,7 +666,7 @@ struct CredWriteGate {
     [[gnu::noinline]] void release()
     {
         if (!held_) return;
-        tt::ScopedLock l(cred_lock);
+        tt::SysvScopedLock l(cred_lock);
         held_ = false;
         cred_write_busy = false;
         undo_.end();
@@ -706,7 +707,7 @@ int choose_backend()
     if (cur != BK_UNKNOWN) return cur;
     tt::UnwindUndo undo(nullptr, backend_init_unwind, /*at_end=*/true);
     {
-        tt::ScopedLock l(cred_lock);
+        tt::SysvScopedLock l(cred_lock);
         while (backend_busy) {
             if (tt_process_only_exiter()) return BK_UNKNOWN;
             tt_cond_wait_look(&cred_cv, &cred_lock);
@@ -743,7 +744,7 @@ int choose_backend()
         }
     }
     {
-        tt::ScopedLock l(cred_lock);
+        tt::SysvScopedLock l(cred_lock);
         __atomic_store_n(&backend, chosen, __ATOMIC_RELEASE);
         backend_busy = false;
         undo.end();
