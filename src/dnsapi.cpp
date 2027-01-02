@@ -6704,25 +6704,43 @@ static WINAPI DWORD tt_DnsDowncaseDnsNameLabel(char *pchResult, DWORD cchResult,
         }
         len = dyn.size();
         buf = dyn.data();
+    } else if (cchLabel <= 1024u) {
+        size_t max_in = (size_t)cchLabel;
+        while (len < max_in) {
+            if (len > UINTPTR_MAX - (uintptr_t)pchLabel) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+            const char *cur = pchLabel + len;
+            size_t rem = 4096u - ((uintptr_t)cur & 4095u);
+            size_t chunk = max_in - len;
+            if (chunk > rem) chunk = rem;
+            if (!tt_peek_copy(stack_buf + len, cur, chunk)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+            const void *z = memchr(stack_buf + len, 0, chunk);
+            if (z) { len = (size_t)((const char *)z - stack_buf); break; }
+            len += chunk;
+        }
+        stack_buf[len] = '\0';
     } else {
-        if (cchLabel > 1024u) {
-            if (!tt::try_str_reset_resize(dyn, (size_t)cchLabel)) {
+        size_t max_in = (size_t)cchLabel;
+        while (len < max_in) {
+            if (len > UINTPTR_MAX - (uintptr_t)pchLabel) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+            const char *cur = pchLabel + len;
+            size_t rem = 4096u - ((uintptr_t)cur & 4095u);
+            size_t chunk = max_in - len;
+            if (chunk > rem) chunk = rem;
+            if (chunk > 1024u) chunk = 1024u;
+            if (!tt_peek_copy(stack_buf, cur, chunk)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+            const void *z = memchr(stack_buf, 0, chunk);
+            size_t take = z ? (size_t)((const char *)z - stack_buf) : chunk;
+            size_t need = 0;
+            if (take && (!tt::checked_add(dyn.size(), take, &need) || !tt::try_str_reserve(dyn, need))) {
                 tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                 return 0;
             }
-            buf = dyn.data();
+            if (take) dyn.append(stack_buf, take);
+            len += take;
+            if (z) break;
         }
-        size_t max_in = (size_t)cchLabel;
-        while (len < max_in) {
-            size_t rem = 4096u - ((uintptr_t)(pchLabel + len) & 4095u);
-            size_t chunk = max_in - len;
-            if (chunk > rem) chunk = rem;
-            if (!tt_peek_copy(buf + len, pchLabel + len, chunk)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-            const void *z = memchr(buf + len, 0, chunk);
-            if (z) { len = (size_t)((const char *)z - buf); break; }
-            len += chunk;
-        }
-        buf[len] = '\0';
+        len = dyn.size();
+        buf = dyn.data();
     }
     if (len >= (size_t)UINT32_MAX || cchResult < (DWORD)(len + 1u)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     for (size_t i = 0; i < len; i++) {

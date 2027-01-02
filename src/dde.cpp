@@ -2148,18 +2148,34 @@ static WINAPI HANDLE tt_DdeCreateStringHandleA(DWORD idInst, LPCSTR psz, int iCo
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
-    std::string astr;
-    bool oom = false;
-    if (!psz || !tt_peek_guest_astr(psz, astr, false, &oom)) {
+    size_t len = 0;
+    if (!psz || !tt_safe_strnlen(psz, 1, MAX_DDE_STRING_CHARS + 1, &len)) {
         pthread_mutex_lock(&dde_lock);
-        set_entry_err_locked(idInst, oom ? DMLERR_MEMORY_ERROR_ : DMLERR_INVALIDPARAMETER_);
+        set_entry_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
-    if (astr.empty()) return nullptr;
-    if (astr.size() > MAX_DDE_STRING_CHARS) astr.resize(MAX_DDE_STRING_CHARS);
+    if (len == 0) return nullptr;
+    if (len > MAX_DDE_STRING_CHARS) len = MAX_DDE_STRING_CHARS;
 
-    WCHAR *w = tt_acp2w(astr.c_str(), (int)astr.size());
+    std::string astr;
+    if (!tt::try_str_reset_resize(astr, len)) {
+        pthread_mutex_lock(&dde_lock);
+        set_entry_err_locked(idInst, DMLERR_MEMORY_ERROR_);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    if (!tt_probe_peek_copy(astr.data(), psz, len)) {
+        pthread_mutex_lock(&dde_lock);
+        set_entry_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    size_t actual_len = strnlen(astr.data(), len);
+    if (actual_len == 0) return nullptr;
+    astr.resize(actual_len);
+
+    WCHAR *w = tt_acp2w(astr.c_str(), -1);
     if (!w) {
         pthread_mutex_lock(&dde_lock);
         set_entry_err_locked(idInst, DMLERR_MEMORY_ERROR_);

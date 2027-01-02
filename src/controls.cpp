@@ -185,7 +185,7 @@ static int from_param(const listbox *b, LPARAM lp, std::u16string &out)
     if (!tt_peek_guest_astr((const char *)lp, astr, false, &oom))
         return oom ? LB_ERRSPACE : LB_ERR;
     if (astr.empty()) return 0;
-    WCHAR *w = tt_acp2w(astr.c_str(), (int)astr.size());   /* an ANSI list box: the ANSI code page */
+    WCHAR *w = tt_acp2w(astr.c_str(), -1);   /* an ANSI list box: the ANSI code page */
     if (!w) return LB_ERRSPACE;
     size_t wlen = tt_wcslen(w);
     if (!tt::try_str_reserve(out, wlen)) { free(w); return LB_ERRSPACE; }
@@ -672,14 +672,15 @@ static int lb_dir(listbox *b, UINT attrs, LPARAM lp)
         return insert_item(b, -1, std::move(it), true);
     };
     int last = LB_ERR;
-    for (auto &s : files) { int r = add_u16(s); if (r >= 0) last = r; if (b->dead) return LB_ERR; }
-    for (auto &s : dirs)  { int r = add_u16(s); if (r >= 0) last = r; if (b->dead) return LB_ERR; }
+    for (auto &s : files) { int r = add_u16(s); if (r == LB_ERRSPACE) return LB_ERRSPACE; if (r >= 0) last = r; if (b->dead) return LB_ERR; }
+    for (auto &s : dirs)  { int r = add_u16(s); if (r == LB_ERRSPACE) return LB_ERRSPACE; if (r >= 0) last = r; if (b->dead) return LB_ERR; }
     if (want_drives && pGld) {
         DWORD mask = pGld();
         for (int i = 0; i < 26; i++) {
             if (mask & (1u << i)) {
                 std::u16string drv = { u'[', u'-', (char16_t)(u'a' + i), u'-', u']' };
                 int r = add_u16(drv);
+                if (r == LB_ERRSPACE) return LB_ERRSPACE;
                 if (r >= 0) last = r;
                 if (b->dead) return LB_ERR;
             }

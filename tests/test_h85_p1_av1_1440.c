@@ -520,6 +520,19 @@ static void test_guest_string_apis(void)
             HANDLE hsz = pDdeCreateA(inst, "H85Topic", 1004);
             CHECK(hsz != NULL, "DdeCreateStringHandleA valid");
             if (hsz) pDdeFreeStr(inst, hsz);
+
+            /* 65536-byte non-NUL buffer immediately before PAGE_NOACCESS guard page must truncate cleanly */
+            BYTE *dde_pages = (BYTE *)VirtualAlloc(NULL, 65536 + 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (dde_pages) {
+                DWORD op = 0;
+                memset(dde_pages, 'X', 65536);
+                if (VirtualProtect(dde_pages + 65536, 4096, PAGE_NOACCESS, &op)) {
+                    HANDLE hsz_long = pDdeCreateA(inst, (const char *)dde_pages, 1004);
+                    CHECK(hsz_long != NULL, "DdeCreateStringHandleA 65536-byte guard-page bounded");
+                    if (hsz_long) pDdeFreeStr(inst, hsz_long);
+                }
+                VirtualFree(dde_pages, 0, MEM_RELEASE);
+            }
             pDdeUninit(inst);
         }
     }
@@ -580,6 +593,18 @@ static void test_dnsapi_and_crypt32(void)
             DWORD n2 = pDown(out_lbl, sizeof out_lbl, in_lbl, 0);
             CHECK(n2 == 2048 && out_lbl[0] == 'a' && out_lbl[2047] == (char)('a' + (2047 % 26)) && out_lbl[2048] == '\0',
                   "DnsDowncaseDnsNameLabel cchLabel=0 (2048) n=%lu err=%lu", (unsigned long)n2, (unsigned long)GetLastError());
+
+            /* Huge cchLabel with short NUL-terminated string must not eagerly allocate cchLabel */
+            memset(out_lbl, 0, sizeof out_lbl);
+            DWORD n3 = pDown(out_lbl, sizeof out_lbl, "FOO", 0x80000000u);
+            CHECK(n3 == 3 && strcmp(out_lbl, "foo") == 0,
+                  "DnsDowncaseDnsNameLabel short+huge cchLabel n=%lu out=%s err=%lu", (unsigned long)n3, out_lbl, (unsigned long)GetLastError());
+
+            /* Huge cchLabel with NOACCESS input must fail with ERROR_INVALID_PARAMETER, not OOM */
+            SetLastError(0);
+            CHECK(pDown(out_lbl, sizeof out_lbl, (const char *)g_na, 0x80000000u) == 0 &&
+                  GetLastError() == ERROR_INVALID_PARAMETER,
+                  "DnsDowncaseDnsNameLabel NOACCESS+huge cchLabel err=%lu", (unsigned long)GetLastError());
 
             /* Fault-safe bad pointers */
             CHECK(pDown(out_lbl, sizeof out_lbl, (const char *)g_na, 0) == 0, "DnsDowncaseDnsNameLabel NOACCESS in");
