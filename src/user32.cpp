@@ -1405,39 +1405,58 @@ static const char *pseudo_class(HWND h)
 {
     return h == tt_user32::tt_GetDesktopWindow() ? "#32769" : h == HWND_FROM_INDEX(MESSAGE_INDEX) ? "Message" : nullptr;
 }
-WINAPI int tt_user32::tt_GetClassNameW(HWND h, LPWSTR buf, int n)
+static inline __attribute__((always_inline)) bool class_buf_writable(void *p, size_t n)
+{
+    if (__builtin_expect(!p, 0)) return false;
+    uintptr_t a = (uintptr_t)p, last = a + n - 1;
+    if (__builtin_expect(last < a, 0)) return false;
+    for (;;) {
+        if (__builtin_expect(!tt_touch_write_byte((void *)a), 0)) return false;
+        if (__builtin_expect((a | 4095u) >= last, 1)) return true;
+        a = (a | 4095u) + 1u;
+    }
+}
+static WINAPI [[gnu::noinline, gnu::cold]] int get_class_name_w_missing(HWND h, LPWSTR buf, int n)
+{
+    if (const char *pc = pseudo_class(h)) {
+        if (n < 0) { tt_set_last_error(998); return 0; }
+        if (n == 0) { if (buf) tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+        if (n == 1) {
+            if (!buf || !tt_mem_writable(buf, 2)) { tt_set_last_error(998); return 0; }
+            tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return 0;
+        }
+        int l = (int)strlen(pc); if (l >= n) l = n - 1;
+        if (!buf || !tt_mem_writable(buf, (size_t)(l + 1) * 2)) { tt_set_last_error(998); return 0; }
+        WCHAR tmp[16];
+        if (l > 15) l = 15;
+        for (int i = 0; i < l; i++) tmp[i] = (WCHAR)(unsigned char)pc[i];
+        tmp[l] = 0;
+        if (!tt_poke_copy(buf, tmp, (size_t)(l + 1) * 2)) { tt_set_last_error(998); return 0; }
+        return l;
+    }
+    return foreign_class_name(h, buf, n, false);
+}
+WINAPI TT_NOSP int tt_user32::tt_GetClassNameW(HWND h, LPWSTR buf, int n)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) {
-        if (const char *pc = pseudo_class(h)) {
-            if (n < 0) { tt_set_last_error(998); return 0; }
-            if (n == 0) { if (buf) tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-            if (n == 1) {
-                if (!buf || !tt_mem_writable(buf, 2)) { tt_set_last_error(998); return 0; }
-                tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
-                return 0;
-            }
-            int l = (int)strlen(pc); if (l >= n) l = n - 1;
-            if (!buf || !tt_mem_writable(buf, (size_t)(l + 1) * 2)) { tt_set_last_error(998); return 0; }
-            WCHAR tmp[16];
-            if (l > 15) l = 15;
-            for (int i = 0; i < l; i++) tmp[i] = (WCHAR)(unsigned char)pc[i];
-            tmp[l] = 0;
-            if (!tt_poke_copy(buf, tmp, (size_t)(l + 1) * 2)) { tt_set_last_error(998); return 0; }
-            return l;
-        }
-        return foreign_class_name(h, buf, n, false);
-    }
-    if (n < 0) { tt_set_last_error(998); return 0; }
-    if (n == 0) { if (buf) tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    if (n == 1) {
-        if (!buf || !tt_mem_writable(buf, 2)) { tt_set_last_error(998); return 0; }
+    if (__builtin_expect(!w, 0)) return get_class_name_w_missing(h, buf, n);
+    if (__builtin_expect(n < 0, 0)) { tt_set_last_error(998); return 0; }
+    if (__builtin_expect(n == 0, 0)) { if (buf) tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (__builtin_expect(n == 1, 0)) {
+        if (!buf || !class_buf_writable(buf, 2)) { tt_set_last_error(998); return 0; }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
-    int l = (int)tt_wcslen(w->cls->name); if (l >= n) l = n - 1;
-    if (!buf || !tt_mem_writable(buf, (size_t)(l + 1) * 2)) { tt_set_last_error(998); return 0; }
-    if ((l && !tt_poke_copy(buf, w->cls->name, (size_t)l * 2)) || !tt_poke_zero(buf + l, 2)) { tt_set_last_error(998); return 0; }
+    const WCHAR *name = w->cls->name;
+    int l = 0;
+    while (l < n - 1 && name[l]) l++;
+    if (__builtin_expect(!buf || !class_buf_writable(buf, (size_t)(l + 1) * 2), 0)) { tt_set_last_error(998); return 0; }
+    if (__builtin_expect(!name[l], 1)) {
+        if (__builtin_expect(!tt_poke_copy(buf, name, (size_t)(l + 1) * 2), 0)) { tt_set_last_error(998); return 0; }
+    } else {
+        if (__builtin_expect((l && !tt_poke_copy(buf, name, (size_t)l * 2)) || !tt_poke_zero(buf + l, 2), 0)) { tt_set_last_error(998); return 0; }
+    }
     return l;
 }
 /* TITANIA_DEBUG=2: what the program's own GetClassNameA / GetWindowTextA calls got (anti-tamper code looking for
@@ -1451,23 +1470,26 @@ void __attribute__((noinline, cold)) tt_trace_text_a(const char *what, HWND h, c
     tt_code_name(ra, c, sizeof c);
     tt_log("%s(%p) -> %d \"%.*s\" from %s\n", what, (void *)h, r, buf && r > 0 ? (r < 64 ? r : 64) : 0, buf ? buf : "", c);
 }
-WINAPI int tt_user32::tt_GetClassNameA(HWND h, LPSTR buf, int n)
+static WINAPI [[gnu::noinline, gnu::cold]] void trace_class_name_a(HWND h, const char *buf, int r, const void *ra)
 {
-    tt_window *w = tt_window_get(h);
-    if (!w) {
-        if (const char *pc = pseudo_class(h)) {
-            if (n <= 0) return 0;
-            int l = (int)strlen(pc); if (l >= n) l = n - 1;
-            if (!buf || !tt_mem_writable(buf, (size_t)(l + 1))) { tt_set_last_error(buf ? 998 : ERROR_INVALID_PARAMETER); return 0; }
-            if ((l && !tt_poke_copy(buf, pc, (size_t)l)) || !tt_poke_zero(buf + l, 1)) { tt_set_last_error(998); return 0; }
-            if (__builtin_expect(tt_debug >= 2, 0)) tt_trace_text_a("GetClassNameA", h, buf, l, __builtin_return_address(0));
-            return l;
-        }
-        int r = foreign_class_name(h, buf, n, true);
-        if (__builtin_expect(tt_debug >= 2, 0)) tt_trace_text_a("GetClassNameA", h, buf, r, __builtin_return_address(0));
-        return r;
+    tt_trace_text_a("GetClassNameA", h, buf, r, ra);
+}
+static WINAPI [[gnu::noinline, gnu::cold]] int get_class_name_a_missing(HWND h, LPSTR buf, int n, const void *ra)
+{
+    if (const char *pc = pseudo_class(h)) {
+        if (n <= 0) return 0;
+        int l = (int)strlen(pc); if (l >= n) l = n - 1;
+        if (!buf || !tt_mem_writable(buf, (size_t)(l + 1))) { tt_set_last_error(buf ? 998 : ERROR_INVALID_PARAMETER); return 0; }
+        if ((l && !tt_poke_copy(buf, pc, (size_t)l)) || !tt_poke_zero(buf + l, 1)) { tt_set_last_error(998); return 0; }
+        if (__builtin_expect(tt_debug >= 2, 0)) tt_trace_text_a("GetClassNameA", h, buf, l, ra);
+        return l;
     }
-    if (n <= 0) return 0;
+    int r = foreign_class_name(h, buf, n, true);
+    if (__builtin_expect(tt_debug >= 2, 0)) tt_trace_text_a("GetClassNameA", h, buf, r, ra);
+    return r;
+}
+static WINAPI [[gnu::noinline, gnu::cold]] int get_class_name_a_slow(HWND h, const tt_window *w, LPSTR buf, int n, const void *ra)
+{
     int l = tt_utf16_to_acp(w->cls->name, -1, NULL, 0) - 1; if (l < 0) l = 0; if (l >= n) l = n - 1;
     if (!buf || !tt_mem_writable(buf, (size_t)(l + 1))) { tt_set_last_error(buf ? 998 : ERROR_INVALID_PARAMETER); return 0; }
     char *s = tt_w2acp(w->cls->name, -1);
@@ -1475,8 +1497,37 @@ WINAPI int tt_user32::tt_GetClassNameA(HWND h, LPSTR buf, int n)
     bool ok = (!l || tt_poke_copy(buf, s, (size_t)l)) && tt_poke_zero(buf + l, 1);
     free(s);
     if (!ok) { tt_set_last_error(998); return 0; }
-    if (__builtin_expect(tt_debug >= 2, 0)) tt_trace_text_a("GetClassNameA", h, buf, l, __builtin_return_address(0));
+    if (__builtin_expect(tt_debug >= 2, 0)) tt_trace_text_a("GetClassNameA", h, buf, l, ra);
     return l;
+}
+WINAPI TT_NOSP int tt_user32::tt_GetClassNameA(HWND h, LPSTR buf, int n)
+{
+    tt_window *w = tt_window_get(h);
+    if (__builtin_expect(!w, 0)) return get_class_name_a_missing(h, buf, n, __builtin_return_address(0));
+    if (__builtin_expect(n <= 0, 0)) return 0;
+    if (__builtin_expect(!buf, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (__builtin_expect(tt_acp_ascii, 1)) {
+        char tmp[257];
+        const WCHAR *name = w->cls->name;
+        int cap = n - 1;
+        if (cap > 256) cap = 256;
+        int l = 0;
+        bool ascii = true;
+        for (; name[l]; l++) {
+            WCHAR ch = name[l];
+            if (__builtin_expect(ch >= 0x80u || l >= 256, 0)) { ascii = false; break; }
+            if (l < cap) tmp[l] = (char)ch;
+        }
+        if (__builtin_expect(ascii, 1)) {
+            if (l > cap) l = cap;
+            tmp[l] = 0;
+            if (__builtin_expect(!class_buf_writable(buf, (size_t)l + 1), 0)) { tt_set_last_error(998); return 0; }
+            if (__builtin_expect(!tt_poke_copy(buf, tmp, (size_t)l + 1), 0)) { tt_set_last_error(998); return 0; }
+            if (__builtin_expect(tt_debug >= 2, 0)) trace_class_name_a(h, buf, l, __builtin_return_address(0));
+            return l;
+        }
+    }
+    return get_class_name_a_slow(h, w, buf, n, __builtin_return_address(0));
 }
 /* Get/SetClassLong(Ptr): the GCL_/GCLP_ fields and the class extra bytes (bug: the extra bytes and
  * several fields read 0 and writes were dropped; bad handles did not set an error). `size` is

@@ -3100,14 +3100,32 @@ struct placement_extra {
 };
 static pthread_mutex_t placement_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<HWND, placement_extra> placement_map;
+static uint64_t placement_present[MAX_WINDOWS / 64];   /* demand-paged 8 KiB BSS: bit set iff HWND slot has a placement_map entry */
+static inline __attribute__((always_inline)) bool placement_bit_get(HWND h)
+{
+    uint32_t idx = (uint32_t)(uintptr_t)h & 0xFFFFu;
+    return (__atomic_load_n(&placement_present[idx >> 6], __ATOMIC_ACQUIRE) & (1ULL << (idx & 63u))) != 0;
+}
+static inline void placement_bit_set(HWND h)
+{
+    uint32_t idx = (uint32_t)(uintptr_t)h & 0xFFFFu;
+    __atomic_fetch_or(&placement_present[idx >> 6], 1ULL << (idx & 63u), __ATOMIC_RELEASE);
+}
+static inline void placement_bit_clear(HWND h)
+{
+    uint32_t idx = (uint32_t)(uintptr_t)h & 0xFFFFu;
+    __atomic_fetch_and(&placement_present[idx >> 6], ~(1ULL << (idx & 63u)), __ATOMIC_RELEASE);
+}
 void tt_user32::placement_forget(HWND h)
 {
     pthread_mutex_lock(&placement_lock);
     placement_map.erase(h);
+    placement_bit_clear(h);
     pthread_mutex_unlock(&placement_lock);
 }
 bool tt_user32::placement_get_min_pos(HWND h, POINT *pt)
 {
+    if (!placement_bit_get(h)) return false;
     pthread_mutex_lock(&placement_lock);
     auto it = placement_map.find(h);
     bool ok = it != placement_map.end() && it->second.has_min_pos;
@@ -3132,10 +3150,12 @@ static void placement_note_max_pos(tt_window *w, const RECT &wr, const RECT &mr)
         st.max_pos = (POINT){ wr.left, wr.top };
         st.has_max_pos = true;
     }
+    placement_bit_set(w->hwnd);
     pthread_mutex_unlock(&placement_lock);
 }
 bool tt_user32::placement_restore_to_max(HWND h)
 {
+    if (!placement_bit_get(h)) return false;
     pthread_mutex_lock(&placement_lock);
     auto it = placement_map.find(h);
     bool r = it != placement_map.end() && (it->second.flags & 2u /* WPF_RESTORETOMAXIMIZED */) != 0;
@@ -3145,6 +3165,7 @@ bool tt_user32::placement_restore_to_max(HWND h)
 void tt_user32::placement_on_show(tt_window *w, bool was_min, bool was_max, int cmd)
 {
     if (!w) return;
+    if (!w->minimized && !w->maximized && !placement_bit_get(w->hwnd)) return;
     pthread_mutex_lock(&placement_lock);
     if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&placement_lock); return; }
     auto it = placement_map.find(w->hwnd);
@@ -3160,6 +3181,7 @@ void tt_user32::placement_on_show(tt_window *w, bool was_min, bool was_max, int 
             st.has_max_pos = false;
         }
         if (!was_min && !was_max) st.flags &= ~2u;   /* minimizing from normal clears WPF_RESTORETOMAXIMIZED */
+        placement_bit_set(w->hwnd);
     } else if (w->maximized) {
         if (it == placement_map.end()) {
             if (!tt::try_hash_insert_probe(placement_map)) { pthread_mutex_unlock(&placement_lock); return; }
@@ -3174,6 +3196,7 @@ void tt_user32::placement_on_show(tt_window *w, bool was_min, bool was_max, int 
         } else if (!was_max) {
             st.has_max_pos = false;
         }
+        placement_bit_set(w->hwnd);
     } else if (it != placement_map.end()) {
         if (cmd == 4 /* SW_SHOWNOACTIVATE */ || cmd == 0xCC /* SW_NORMALNA */) it->second.flags &= ~2u;
         if (!tt_is_child(w)) it->second.has_max_pos = false;
@@ -3192,57 +3215,73 @@ bool tt_user32::placement_local_query(HWND h, xm_placement *out)
     RECT nr = (w->has_normal_rect && (w->maximized || w->minimized)) ? w->normal_rect : w->rect;
     out->norm_l = (int32_t)nr.left; out->norm_t = (int32_t)nr.top;
     out->norm_r = (int32_t)nr.right; out->norm_b = (int32_t)nr.bottom;
-    pthread_mutex_lock(&placement_lock);
-    auto it = placement_map.find(h);
-    if (it != placement_map.end()) {
-        out->flags = it->second.flags;
-        if (it->second.has_min_pos) { out->min_x = (int32_t)it->second.min_pos.x; out->min_y = (int32_t)it->second.min_pos.y; }
-        if (((w->maximized && !w->minimized) || tt_is_child(w)) && it->second.has_max_pos) {
-            out->max_x = (int32_t)it->second.max_pos.x; out->max_y = (int32_t)it->second.max_pos.y;
+    if (placement_bit_get(h)) {
+        pthread_mutex_lock(&placement_lock);
+        auto it = placement_map.find(h);
+        if (it != placement_map.end()) {
+            out->flags = it->second.flags;
+            if (it->second.has_min_pos) { out->min_x = (int32_t)it->second.min_pos.x; out->min_y = (int32_t)it->second.min_pos.y; }
+            if (((w->maximized && !w->minimized) || tt_is_child(w)) && it->second.has_max_pos) {
+                out->max_x = (int32_t)it->second.max_pos.x; out->max_y = (int32_t)it->second.max_pos.y;
+            }
         }
+        pthread_mutex_unlock(&placement_lock);
     }
-    pthread_mutex_unlock(&placement_lock);
     return true;
 }
-static WINAPI BOOL tt_GetWindowPlacement(HWND h, WINDOWPLACEMENT_ *p)
+static WINAPI [[gnu::noinline, gnu::cold]] BOOL get_window_placement_missing(HWND h, WINDOWPLACEMENT_ *p)
 {
-    tt_window *w = tt_window_get(h);
     tt_xwin_info xi = {};
-    if (!w && !foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!p || !tt_mem_writable(p, sizeof *p)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     WINDOWPLACEMENT_ out = {};
     out.length = sizeof out;
     out.ptMinPosition = (POINT){ -1, -1 }; out.ptMaxPosition = (POINT){ -1, -1 };
-    if (w) {
-        out.showCmd = w->minimized ? 2 /* SW_SHOWMINIMIZED */ : w->maximized ? 3 /* SW_SHOWMAXIMIZED */ : 1 /* SW_SHOWNORMAL */;
-        out.rcNormalPosition = (w->has_normal_rect && (w->maximized || w->minimized)) ? w->normal_rect : w->rect;
-        if (__builtin_expect((w->dpi_ctx & 0x1ff0fu) != (current_dpi_ctx_fast() & 0x1ff0fu), 0))
-            window_dpi_scale_rect(w, &out.rcNormalPosition, !tt_is_child(w));
-        placement_extra pe = {};
-        bool have_pe = false;
-        pthread_mutex_lock(&placement_lock);
-        auto it = placement_map.find(h);
-        if (it != placement_map.end()) { pe = it->second; have_pe = true; }
-        pthread_mutex_unlock(&placement_lock);
-        if (have_pe) {
-            out.flags = pe.flags;
-            if (pe.has_min_pos) out.ptMinPosition = pe.min_pos;
-            if (((w->maximized && !w->minimized) || tt_is_child(w)) && pe.has_max_pos) out.ptMaxPosition = pe.max_pos;
-        }
+    xm_placement xp = {};
+    if (xproc_get_placement(h, &xp)) {
+        out.flags = xp.flags;
+        out.showCmd = xp.showCmd;
+        out.ptMinPosition = (POINT){ (LONG)xp.min_x, (LONG)xp.min_y };
+        out.ptMaxPosition = (POINT){ (LONG)xp.max_x, (LONG)xp.max_y };
+        out.rcNormalPosition = (RECT){ (LONG)xp.norm_l, (LONG)xp.norm_t, (LONG)xp.norm_r, (LONG)xp.norm_b };
     } else {
-        xm_placement xp = {};
-        if (xproc_get_placement(h, &xp)) {
-            out.flags = xp.flags;
-            out.showCmd = xp.showCmd;
-            out.ptMinPosition = (POINT){ (LONG)xp.min_x, (LONG)xp.min_y };
-            out.ptMaxPosition = (POINT){ (LONG)xp.max_x, (LONG)xp.max_y };
-            out.rcNormalPosition = (RECT){ (LONG)xp.norm_l, (LONG)xp.norm_t, (LONG)xp.norm_r, (LONG)xp.norm_b };
-        } else {
-            out.showCmd = xi.iconic ? 2 /* SW_SHOWMINIMIZED */ : xi.zoomed ? 3 /* SW_SHOWMAXIMIZED */ : 1 /* SW_SHOWNORMAL */;
-            if (xi.zoomed) out.flags |= 2u /* WPF_RESTORETOMAXIMIZED */;
-            out.rcNormalPosition = xi.window;
-        }
+        out.showCmd = xi.iconic ? 2 /* SW_SHOWMINIMIZED */ : xi.zoomed ? 3 /* SW_SHOWMAXIMIZED */ : 1 /* SW_SHOWNORMAL */;
+        if (xi.zoomed) out.flags |= 2u /* WPF_RESTORETOMAXIMIZED */;
+        out.rcNormalPosition = xi.window;
     }
+    *p = out;
+    return TRUE;
+}
+static WINAPI [[gnu::noinline, gnu::cold]] void get_window_placement_extra(HWND h, const tt_window *w, WINDOWPLACEMENT_ *out)
+{
+    placement_extra pe = {};
+    bool have_pe = false;
+    pthread_mutex_lock(&placement_lock);
+    auto it = placement_map.find(h);
+    if (it != placement_map.end()) { pe = it->second; have_pe = true; }
+    pthread_mutex_unlock(&placement_lock);
+    if (have_pe) {
+        out->flags = pe.flags;
+        if (pe.has_min_pos) out->ptMinPosition = pe.min_pos;
+        if (((w->maximized && !w->minimized) || geom_is_child(w)) && pe.has_max_pos) out->ptMaxPosition = pe.max_pos;
+    }
+}
+static WINAPI TT_NOSP BOOL tt_GetWindowPlacement(HWND h, WINDOWPLACEMENT_ *p)
+{
+    tt_window *w = tt_window_get(h);
+    if (__builtin_expect(!w, 0)) return get_window_placement_missing(h, p);
+    if (__builtin_expect(!p || !geom_writable_fast(p, sizeof *p), 0)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    WINDOWPLACEMENT_ out;
+    out.length = sizeof out;
+    out.flags = 0;
+    out.showCmd = w->minimized ? 2 /* SW_SHOWMINIMIZED */ : w->maximized ? 3 /* SW_SHOWMAXIMIZED */ : 1 /* SW_SHOWNORMAL */;
+    out.ptMinPosition = (POINT){ -1, -1 };
+    out.ptMaxPosition = (POINT){ -1, -1 };
+    out.rcNormalPosition = (w->has_normal_rect && (w->maximized || w->minimized)) ? geom_rect_load(&w->normal_rect) : geom_rect_load(&w->rect);
+    if (__builtin_expect((w->dpi_ctx & 0x1ff0fu) != (current_dpi_ctx_fast() & 0x1ff0fu), 0))
+        window_dpi_scale_rect_cold(w, &out.rcNormalPosition, !geom_is_child(w));
+    if (__builtin_expect(placement_bit_get(w->hwnd), 0))
+        get_window_placement_extra(h, w, &out);
     *p = out;
     return TRUE;
 }
@@ -3288,6 +3327,7 @@ static WINAPI BOOL tt_SetWindowPlacement(HWND h, const WINDOWPLACEMENT_ *p)
                     st.max_pos = wp.ptMaxPosition;
                     st.has_max_pos = (wp.ptMaxPosition.x != -1 || wp.ptMaxPosition.y != -1);
                 }
+                placement_bit_set(h);
             }
         }
         pthread_mutex_unlock(&placement_lock);
@@ -3317,10 +3357,14 @@ static WINAPI BOOL tt_SetWindowPlacement(HWND h, const WINDOWPLACEMENT_ *p)
 /* idx names size bytes of the window's extra memory that the program may touch. A builtin control keeps its state
  * pointer in front once it has seen the window: ERROR_INVALID_INDEX there, as on Windows (Wine user32:static
  * test_window_extra_data); a program that wrote it made the control's next message crash */
-bool tt_user32::extra_ok(const tt_window *w, int idx, size_t size)
+static inline __attribute__((always_inline)) bool extra_ok_inline(const tt_window *w, int idx, size_t size)
 {
     if (!w->extra || idx < 0 || (int64_t)idx + (int64_t)size > (int64_t)w->wnd_extra) return false;
     return !(__atomic_load_n(&w->ctl_attached, __ATOMIC_ACQUIRE) && (size_t)idx < sizeof(void *));
+}
+bool tt_user32::extra_ok(const tt_window *w, int idx, size_t size)
+{
+    return extra_ok_inline(w, idx, size);
 }
 static bool ptr_only_window_index(int idx)
 {
@@ -3539,7 +3583,7 @@ static bool swl_would_inflate_past_monitor(tt_window *w, const RECT &wr, const R
     return (new_cw > mw && old_cw <= mw) || (new_ch > mh && old_ch <= mh);
 }
 
-WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, unsigned size)
+static WINAPI [[gnu::noinline]] LONG_PTR set_window_long_slow(HWND h, int idx, LONG_PTR v, bool unicode, unsigned size)
 {
     tt_window *w = tt_window_get(h);
     if (!w && tt_xwin_owner(h, NULL)) {
@@ -3787,16 +3831,71 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
     }
     return old;
 }
-static WINAPI LONG_PTR tt_SetWindowLongPtrW(HWND h, int idx, LONG_PTR v) { return set_window_long(h, idx, v, true); }
+WINAPI TT_NOSP LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, unsigned size)
+{
+    tt_window *w = tt_window_get(h);
+    if (__builtin_expect(!w, 0)) return set_window_long_slow(h, idx, v, unicode, size);
+    if (idx >= 0) {
+        if (__builtin_expect(!extra_ok_inline(w, idx, size), 0)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
+        if (__builtin_expect(is_dlgproc_idx(w, idx, size) || w->thread != tt_current(), 0))
+            return set_window_long_slow(h, idx, v, unicode, size);
+        if (size == sizeof(LONG)) {
+            LONG old_l;
+            memcpy(&old_l, w->extra + idx, sizeof old_l);
+            LONG lv = (LONG)v;
+            memcpy(w->extra + idx, &lv, sizeof lv);
+            return (LONG_PTR)old_l;
+        }
+#if TT_64
+        if (__builtin_expect(size == sizeof(LONG_PTR), 1)) {
+            LONG_PTR old_p;
+            memcpy(&old_p, w->extra + idx, sizeof old_p);
+            memcpy(w->extra + idx, &v, sizeof v);
+            return old_p;
+        }
+#endif
+        return set_window_long_slow(h, idx, v, unicode, size);
+    }
+    switch (idx) {
+    case GWLP_USERDATA: {
+        LONG_PTR old = w->userdata;
+        w->userdata = v;
+        return old;
+    }
+    case GWLP_HINSTANCE: {
+        if (__builtin_expect(size < sizeof(LONG_PTR), 0)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
+        if (__builtin_expect(!w->thread, 0)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
+        LONG_PTR old = (LONG_PTR)w->inst;
+        w->inst = (HINSTANCE)v;
+        return old;
+    }
+    case GWL_ID:
+        if (__builtin_expect(!v || geom_is_child(w), 1)) {
+            LONG_PTR old = w->id;
+            w->id = v;
+            return old;
+        }
+        return set_window_long_slow(h, idx, v, unicode, size);
+    case GWL_WNDPROC:
+    case GWLP_HWNDPARENT:
+    case GWL_STYLE:
+    case GWL_EXSTYLE:
+        return set_window_long_slow(h, idx, v, unicode, size);
+    default:
+        tt_set_last_error(ERROR_INVALID_INDEX);
+        return 0;
+    }
+}
+static WINAPI TT_NOSP LONG_PTR tt_SetWindowLongPtrW(HWND h, int idx, LONG_PTR v) { return set_window_long(h, idx, v, true); }
 /* GetWindowLongPtrA/W(GWLP_WNDPROC): a procedure of the other kind comes as a procedure handle that
  * CallWindowProc translates through (bug: the procedure itself, which CallWindowProcA then called with
  * ANSI parameters although it takes UTF-16, and the other way round) */
 static WINAPI LONG_PTR tt_GetWindowLongPtrA(HWND h, int idx) { return get_window_long(h, idx, sizeof(LONG_PTR), false); }
 static WINAPI LONG tt_GetWindowLongA(HWND h, int idx) { return (LONG)get_window_long(h, idx, sizeof(LONG), false); }
-static WINAPI LONG_PTR tt_SetWindowLongPtrA(HWND h, int idx, LONG_PTR v) { return set_window_long(h, idx, v, false); }
+static WINAPI TT_NOSP LONG_PTR tt_SetWindowLongPtrA(HWND h, int idx, LONG_PTR v) { return set_window_long(h, idx, v, false); }
 static WINAPI LONG tt_GetWindowLongW(HWND h, int i) { return (LONG)get_window_long(h, i, sizeof(LONG)); }
-static WINAPI LONG tt_SetWindowLongW(HWND h, int i, LONG v) { return (LONG)set_window_long(h, i, v, true, 4); }
-static WINAPI LONG tt_SetWindowLongA(HWND h, int i, LONG v) { return (LONG)set_window_long(h, i, v, false, 4); }
+static WINAPI TT_NOSP LONG tt_SetWindowLongW(HWND h, int i, LONG v) { return (LONG)set_window_long(h, i, v, true, 4); }
+static WINAPI TT_NOSP LONG tt_SetWindowLongA(HWND h, int i, LONG v) { return (LONG)set_window_long(h, i, v, false, 4); }
 
 TT_EXPORTS("user32", user32_geom, TT_X(ShowOwnedPopups), TT_X(SetWindowTextW), TT_X(SetWindowTextA), TT_X(GetWindowTextW), TT_X(GetWindowTextA), TT_X(GetWindowTextLengthW),
     TT_X(GetWindowTextLengthA), TT_X(GetWindowRect), TT_X(GetClientRect), TT_X(ClientToScreen), TT_X(ScreenToClient), TT_X(MapWindowPoints),

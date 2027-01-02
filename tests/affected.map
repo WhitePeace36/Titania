@@ -31619,3 +31619,7 @@ src/pipe.cpp                           ^test_h90_p1_wsi1_1440\b
 src/imm.cpp                            ^test_h90_p1_wsi1_1440\b
 src/ws2_32_afd.cpp                     ^test_h90_p1_wsi1_1440\b
 tests/test_h90_p1_wsi1_1440.c          ^test_h90_p1_wsi1_1440\b
+# test_h90_p1_perf1_1440: Bug Hunt 90 P1+P2 User32 Perf Batch 1 (H90-PRF-01/05/08)
+src/user32_geom.cpp                    ^test_h90_p1_perf1_1440\b
+src/user32.cpp                         ^test_h90_p1_perf1_1440\b
+tests/test_h90_p1_perf1_1440.c         ^test_h90_p1_perf1_1440\b
