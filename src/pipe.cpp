@@ -1187,6 +1187,7 @@ struct alignas(64) tt_pipe {
     uint32_t xpw_busy = 0;                           /* atomic: non-zero while xpw or xpw_q is active */
     uint64_t xpw_seq = 0;                            /* monotonic id for xpw / cur_d cancel barriers (guarded by fd_lock) */
     pthread_cond_t xpw_cv = PTHREAD_COND_INITIALIZER;/* guarded by fd_lock: xpw_completing & op->ov/cur_d completion barrier */
+    uint32_t xpw_cv_waiters = 0;                     /* waiters blocked on xpw_cv for op->ov/cur_d/xpw barriers (guarded by fd_lock) */
     tt_completing xpw_completing;                    /* xpw_q flush_pipe_done barrier (guarded by fd_lock) */
     tt_object *live_prev = nullptr, *live_next = nullptr; /* intrusive list in g_live_pipes (g_live_pipes_lock) */
     uint64_t live_id = 0;                            /* monotonic id for OOM-safe batched scan */
@@ -2219,25 +2220,49 @@ int64_t long_recv(tt_pipe *p, int fd, bool peek, int *mem, int *told)
     uint32_t hdr = 0, taken = 0;
     struct iovec iov = { &hdr, sizeof hdr };
     int fds[2] = { -1, -1 }, tfds[2] = { -1, -1 }, n;
-    const ssize_t r = tt_recv_fds(fd, &iov, 1, fds, 2, &n, MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC);
+    ssize_t r;
+    {
+        bool reset_retried = false;
+        for (;;) {
+            r = tt_recv_fds(fd, &iov, 1, fds, 2, &n, MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC);
+            if (r < 0 && errno == ECONNRESET && !reset_retried) { reset_retried = true; continue; }
+            break;
+        }
+    }
     if (r < 0) return -1;
     if (!n) { errno = r >= (ssize_t)sizeof hdr && hdr > (size_t)r - sizeof hdr ? EBADMSG : EAGAIN; return -1; }
     if (!peek && !__atomic_load_n(&p->shared, __ATOMIC_ACQUIRE)) {
         ssize_t dr;
-        do dr = recv(fd, &taken, sizeof taken, MSG_DONTWAIT); while (dr < 0 && errno == EINTR);
+        bool reset_retried = false;
+        for (;;) {
+            dr = recv(fd, &taken, sizeof taken, MSG_DONTWAIT);
+            if (dr < 0 && errno == EINTR) continue;
+            if (dr < 0 && errno == ECONNRESET && !reset_retried) { reset_retried = true; continue; }
+            break;
+        }
     }   /* the same one: its descriptors are here */
     else if (!peek) {   /* another process that has this end may have taken that one: what comes now counts */
+        close(fds[0]); if (fds[1] >= 0) close(fds[1]);
+        fds[0] = fds[1] = -1;
         struct iovec tiov[2] = { { &taken, sizeof taken }, { over_buf(p), PIPE_MSG_CHUNK } };
-        const ssize_t t = tiov[1].iov_base ? tt_recv_fds(fd, tiov, 2, tfds, 2, &n, MSG_DONTWAIT) : (errno = ENOMEM, -1);
-        if (t >= 0 || errno != EMFILE) {
-            close(fds[0]); if (fds[1] >= 0) close(fds[1]);
-            if (t <= 0) { errno = EAGAIN; return -1; }   /* (0: the end, an empty message has 4 bytes) */
-            if (!n) {
-                if (!p->left_set(p->over, t > (ssize_t)sizeof taken ? (size_t)t - sizeof taken : 0u)) { errno = ENOMEM; return -1; }
-                return 0;
+        ssize_t t = -1;
+        if (!tiov[1].iov_base) {
+            errno = ENOMEM;
+        } else {
+            bool reset_retried = false;
+            for (;;) {
+                t = tt_recv_fds(fd, tiov, 2, tfds, 2, &n, MSG_DONTWAIT);
+                if (t < 0 && errno == ECONNRESET && !reset_retried) { reset_retried = true; continue; }
+                break;
             }
-            fds[0] = tfds[0]; fds[1] = tfds[1]; hdr = taken;
         }
+        if (t < 0 && (errno == EMFILE || errno == ENOMEM)) return -1;
+        if (t <= 0) { errno = EAGAIN; return -1; }   /* (0: the end, an empty message has 4 bytes) */
+        if (!n) {
+            if (!p->left_set(p->over, t > (ssize_t)sizeof taken ? (size_t)t - sizeof taken : 0u)) { errno = ENOMEM; return -1; }
+            return 0;
+        }
+        fds[0] = tfds[0]; fds[1] = tfds[1]; hdr = taken;
     }
     *mem = fds[0]; *told = fds[1];
     return hdr;
@@ -2428,6 +2453,7 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
             if (len > 0) p->mlen = (uint64_t)len;
             else if (!len) { if (!p->left_size()) return 0; }   /* (an empty message) */
             else if (errno == EMFILE) return *got ? 0 : (NTSTATUS)0xC000009A;   /* (none of the hard limit's descriptors is free) */
+            else if (errno == ENOMEM) return *got ? 0 : (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
             else if (errno == EBADMSG) end_old_peer(fd);
             continue;
         }
@@ -2455,7 +2481,13 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
         }
         if (pkt_pay == 0) {
             ssize_t dr;
-            do dr = recv(fd, &hdr, sizeof hdr, MSG_DONTWAIT); while (dr < 0 && errno == EINTR);
+            bool reset_retried = false;
+            for (;;) {
+                dr = recv(fd, &hdr, sizeof hdr, MSG_DONTWAIT);
+                if (dr < 0 && errno == EINTR) continue;
+                if (dr < 0 && errno == ECONNRESET && !reset_retried) { reset_retried = true; continue; }
+                break;
+            }
             return 0;
         }
         if (pkt_pay <= n - *got) {
@@ -4755,7 +4787,7 @@ void xpw_step_op(xpw_reactor_ctx &ctx, xpw_op *op, uint64_t now_100ns)
             OVERLAPPED_ *pov = op->ov;
             if (pov) tt_overlapped_complete(o, pov, (DWORD)comp_st, comp_bytes, false);
             if (!op->skip_done) tt_pipe_transfer_done(o);
-            if (p) { tt::SysvScopedLock l(p->fd_lock); op->ov = nullptr; pthread_cond_broadcast(&p->xpw_cv); }
+            if (p) { tt::SysvScopedLock l(p->fd_lock); op->ov = nullptr; if (p->xpw_cv_waiters > 0) pthread_cond_broadcast(&p->xpw_cv); }
             else { op->ov = nullptr; }
             op->phase = XPW_PH_DRAIN;
             continue;
@@ -4783,7 +4815,7 @@ void xpw_step_op(xpw_reactor_ctx &ctx, xpw_op *op, uint64_t now_100ns)
                 tt::SysvScopedLock l(p->fd_lock);
                 if (p->xpw_q.empty()) {
                     if (p->xpw == op) p->xpw = nullptr;
-                    pthread_cond_broadcast(&p->xpw_cv);
+                    if (p->xpw_cv_waiters > 0) pthread_cond_broadcast(&p->xpw_cv);
                     xpw_idle(p);
                     op->phase = XPW_PH_DONE;
                     return;
@@ -4809,7 +4841,7 @@ void xpw_step_op(xpw_reactor_ctx &ctx, xpw_op *op, uint64_t now_100ns)
                 if (d->apc && d->ov) pipe_complete_apc(d->ov, dst, dst ? 0 : d->orig_n, d->apc, d->apc_thread, true);
                 else if (d->ov) tt_overlapped_complete(d->o, d->ov, (DWORD)dst, dst ? 0 : d->orig_n, false);
                 if (!d->skip_done && d->ov) tt_pipe_transfer_done(d->o);
-                { tt::SysvScopedLock l(p->fd_lock); if (op->cur_d == d) op->cur_d = nullptr; pthread_cond_broadcast(&p->xpw_cv); }
+                { tt::SysvScopedLock l(p->fd_lock); if (op->cur_d == d) op->cur_d = nullptr; if (p->xpw_cv_waiters > 0) pthread_cond_broadcast(&p->xpw_cv); }
                 tt_object *do_rel = d->o;
                 delete d;
                 if (do_rel) tt_object_release(do_rel);
@@ -5077,6 +5109,12 @@ static void xpw_signal_cancel(tt_pipe *p, void *ovp, tt_thread *only, DWORD stat
     OVERLAPPED_ *wait_ov = nullptr;
     uint64_t wait_cur_d_seq = 0;
     bool completing = false;
+    tt::UnwindUndo cv_wait_undo(nullptr, [](void *arg) {
+        if (!arg) return;
+        tt_pipe *pp = (tt_pipe *)arg;
+        tt::PlainLock l(pp->fd_lock);
+        if (pp->xpw_cv_waiters) pp->xpw_cv_waiters--;
+    }, /*at_end=*/true);
     tt::UnwindUndo wait_undo(nullptr, [](void *arg) {
         if (!arg) return;
         tt_pipe *pp = (tt_pipe *)arg;
@@ -5084,9 +5122,16 @@ static void xpw_signal_cancel(tt_pipe *p, void *ovp, tt_thread *only, DWORD stat
         if (pp->xpw_completing.waiters) pp->xpw_completing.waiters--;
     }, /*at_end=*/true);
     auto wait_barriers_locked = [&]() {
-        while (!tt_process_only_exiter() && wait_op_seq && p->xpw && p->xpw->seq == wait_op_seq &&
-               ((wait_ov && p->xpw->ov == wait_ov) || (wait_cur_d_seq && p->xpw->cur_d && p->xpw->cur_d_seq == wait_cur_d_seq)))
-            tt_cond_wait_look(&p->xpw_cv, &p->fd_lock);
+        if (!tt_process_only_exiter() && wait_op_seq && p->xpw && p->xpw->seq == wait_op_seq &&
+            ((wait_ov && p->xpw->ov == wait_ov) || (wait_cur_d_seq && p->xpw->cur_d && p->xpw->cur_d_seq == wait_cur_d_seq))) {
+            p->xpw_cv_waiters++;
+            cv_wait_undo.held(p);
+            while (!tt_process_only_exiter() && wait_op_seq && p->xpw && p->xpw->seq == wait_op_seq &&
+                   ((wait_ov && p->xpw->ov == wait_ov) || (wait_cur_d_seq && p->xpw->cur_d && p->xpw->cur_d_seq == wait_cur_d_seq)))
+                tt_cond_wait_look(&p->xpw_cv, &p->fd_lock);
+            p->xpw_cv_waiters--;
+            cv_wait_undo.end();
+        }
         if (!tt_process_only_exiter() && p->xpw_completing.under_way) {
             p->xpw_completing.waiters++;
             wait_undo.held(p);
@@ -5202,7 +5247,7 @@ static bool xpw_enqueue_deferred(tt_object *o, tt_pipe *p, xpw_deferred *d)
                     if (qd != d && qd->ov) orphan_comp = true;
                 }
                 if (orphan_comp) p->xpw_completing.begin();
-                if (p->xpw == spawn_op) { p->xpw = nullptr; pthread_cond_broadcast(&p->xpw_cv); }
+                if (p->xpw == spawn_op) { p->xpw = nullptr; if (p->xpw_cv_waiters > 0) pthread_cond_broadcast(&p->xpw_cv); }
                 if (!p->xpw && p->xpw_q.empty()) xpw_idle(p);
             }
             delete spawn_op;
@@ -5600,7 +5645,7 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
                 if (qd->ov) orphan_comp = true;
             }
             if (orphan_comp) p->xpw_completing.begin();
-            if (p->xpw == op) { p->xpw = nullptr; pthread_cond_broadcast(&p->xpw_cv); }
+            if (p->xpw == op) { p->xpw = nullptr; if (p->xpw_cv_waiters > 0) pthread_cond_broadcast(&p->xpw_cv); }
             if (!p->xpw && p->xpw_q.empty()) xpw_idle(p);
         }
         unguard(p->n);
@@ -8516,6 +8561,9 @@ static WINAPI __attribute__((noinline)) BOOL peek_pipe(tt_object *o, tt_pipe *p,
                 mh.msg_iovlen = 2;
                 ssize_t r;
                 do { r = recvmsg(fd, &mh, MSG_PEEK | MSG_DONTWAIT); } while (r < 0 && errno == EINTR);
+                if (r < 0 && errno == ECONNRESET) {
+                    do { r = recvmsg(fd, &mh, MSG_PEEK | MSG_DONTWAIT); } while (r < 0 && errno == EINTR);
+                }
                 got = r > (ssize_t)sizeof dhdr ? (DWORD)((size_t)r - sizeof dhdr) : 0u;
                 if (r < 0 && errno == EFAULT) bad = true;
             }
@@ -8524,6 +8572,9 @@ static WINAPI __attribute__((noinline)) BOOL peek_pipe(tt_object *o, tt_pipe *p,
             tt_vm_cow_materialize(buf, want);
             ssize_t r;
             do { r = recv(fd, buf, want, MSG_PEEK | MSG_DONTWAIT); } while (r < 0 && errno == EINTR);
+            if (r < 0 && errno == ECONNRESET) {
+                do { r = recv(fd, buf, want, MSG_PEEK | MSG_DONTWAIT); } while (r < 0 && errno == EINTR);
+            }
             got = r > 0 ? (DWORD)r : 0;
             if (r < 0 && errno == EFAULT) bad = true;
         }

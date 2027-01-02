@@ -733,8 +733,20 @@ void report_cursor(HWND h)
                 api<BOOL (WINAPI *)(POINT *), "user32", "GetCaretPos">()(ps.get());
             }
         }
-        api<BOOL (WINAPI *)(HWND, POINT *), "user32", "ClientToScreen">()(h, ps.get());
-        sx = ps->x; sy = ps->y;
+        if (tt_window *w = tt_window_get(h)) {
+            LONG ox = 0, oy = 0;
+            tt_window_client_origin(w, &ox, &oy);
+            if (w->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) {
+                RECT wc = tt_rect_load(&w->client);
+                sx = ox + (wc.right - wc.left) - ps->x;
+            } else {
+                sx = ox + ps->x;
+            }
+            sy = oy + ps->y;
+        } else {
+            api<BOOL (WINAPI *)(HWND, POINT *), "user32", "ClientToScreen">()(h, ps.get());
+            sx = ps->x; sy = ps->y;
+        }
     }
     if (HWND eroot = tt_user_embed_root(h)) {
         if (pid_t host = tt_xembed_host(eroot)) {

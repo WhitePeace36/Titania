@@ -31611,3 +31611,11 @@ src/perflib.cpp                        ^test_h90_p0_av1_1440\b
 src/bluetooth_bth.cpp                  ^test_h90_p0_av1_1440\b
 src/uri_handler.cpp                    ^test_h90_p0_av1_1440\b
 tests/test_h90_p0_av1_1440.c           ^test_h90_p0_av1_1440\b
+
+# test_h90_p1_wsi1_1440: Bug Hunt 90 P0 H90-DLK-01 + H90-WSI-01..07 + H90-PRF-15
+src/opengl.cpp                         ^test_h90_p1_wsi1_1440\b
+src/vulkan.cpp                         ^test_h90_p1_wsi1_1440\b
+src/pipe.cpp                           ^test_h90_p1_wsi1_1440\b
+src/imm.cpp                            ^test_h90_p1_wsi1_1440\b
+src/ws2_32_afd.cpp                     ^test_h90_p1_wsi1_1440\b
+tests/test_h90_p1_wsi1_1440.c          ^test_h90_p1_wsi1_1440\b

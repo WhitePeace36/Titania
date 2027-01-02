@@ -586,7 +586,12 @@ static inline void afd_ready_eval_locked(tt_sock *s, uint32_t ev, bool rq_ran, i
      * error/HUP/OOB/state-transition requires kernel probing and no concurrent WSARecv drained the socket. */
     if (ev && s->o->u.file.fd >= 0 && !(ev & (EPOLLERR | EPOLLHUP | EPOLLRDHUP | EPOLLPRI)) &&
         (!rq_ran || !(ev & EPOLLIN))) {
-        if (s->type == SOCK_STREAM) {
+        if (s->state == ST_LISTENING && !s->dead) {
+            f = ((ev & EPOLLIN) || __atomic_load_n(&s->deferred_fd, __ATOMIC_ACQUIRE) >= 0) ? P_ACCEPT : 0;
+            status = 0;
+            rev = (ev & EPOLLIN) ? POLLIN : 0;
+            return;
+        } else if (s->type == SOCK_STREAM) {
             if (s->state == ST_CONNECTED && !s->dead && !s->peek_err &&
                 !__atomic_load_n(&s->reset_err, __ATOMIC_ACQUIRE) && s->emu.empty()) {
                 f = P_CONNECT | ((ev & EPOLLIN) ? P_READ : 0) | ((ev & EPOLLOUT) ? P_WRITE : 0);
@@ -594,11 +599,6 @@ static inline void afd_ready_eval_locked(tt_sock *s, uint32_t ev, bool rq_ran, i
                 rev = ((ev & EPOLLIN) ? POLLIN : 0) | ((ev & EPOLLOUT) ? POLLOUT : 0);
                 return;
             }
-        } else if (s->state == ST_LISTENING) {
-            f = ((ev & EPOLLIN) || __atomic_load_n(&s->deferred_fd, __ATOMIC_ACQUIRE) >= 0) ? P_ACCEPT : 0;
-            status = 0;
-            rev = (ev & EPOLLIN) ? POLLIN : 0;
-            return;
         } else {
             f = (((ev & EPOLLIN) || (is_udp(s) && udp_readable_pending(s))) ? P_READ : 0) |
                 ((ev & EPOLLOUT) ? P_WRITE : 0) |

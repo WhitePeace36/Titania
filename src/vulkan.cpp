@@ -11429,7 +11429,7 @@ static __attribute__((noinline)) VkResult wsi_local_wait_present_sysv(VkDevice d
     };
     if (wi) { timeout = wi->timeout; id = wi->presentId; }
     HWND hwnd = wsi_swapchain_hwnd(s, dev);
-    if (!hwnd || timeout == 0) return call(timeout);
+    if (!hwnd) return call(timeout);
     auto check_win = [&]() -> int {   /* 0 mapped, 1 unmapped or the frame has ended here, -1 destroyed */
         if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&s, 1, dev)) return -1;
         tt_window *w = tt_window_get(hwnd);
@@ -11454,6 +11454,7 @@ static __attribute__((noinline)) VkResult wsi_local_wait_present_sysv(VkDevice d
         VkResult r = call(0);
         return r == VK_TIMEOUT ? VK_SUCCESS : r;
     }
+    if (timeout == 0) return call(0);
     const uint64_t slice_max = 50000000ull;   /* 50 ms */
     uint64_t start = timeout == UINT64_MAX ? 0 : clock_ns(CLOCK_MONOTONIC);
     for (bool first = true; ; first = false) {

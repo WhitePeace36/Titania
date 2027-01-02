@@ -11773,6 +11773,7 @@ with tempfile.TemporaryDirectory(prefix=\"tt-h90-uri-\") as td:
         sys.stderr.write(\"H90-AV-14 FAIL: >32KiB control-char URI not rejected rc=%d err=%r\\n\" % (r2.returncode, r2.stderr[:300]))
         sys.exit(1)
 "'
+run "test_h90_p1_wsi1_1440 (Bug Hunt 90 P0 H90-DLK-01 + H90-WSI-01..07 + H90-PRF-15: OpenGL at_end unwind safety, peer ctx & wglShareLists is_shared, pipe SOCK_SEQPACKET/PeekNamedPipe ECONNRESET & xpw_cv_waiters, mixed-DPI IME cursor, TCP listen AFD_POLL fast path, vkWaitForPresent timeout=0)" "TEST_H90_P1_WSI1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null prlimit --core=1 ../titania test_h90_p1_wsi1_1440.exe
 run "test_bodycam_p33_1440 (Bodycam Pass 33: builtin_view_fill init_block base, mapview_wrap rbx==0, clean Wine DOS stub, tt_sud_unwrap_caller ntdll.so .Lsvc_dispatch, TITANIA_EOS_DIAG=2 read-watchpoint probe)" "TEST_BODYCAM_P33_1440 OK" python3 -I -c '
 import os, re, shutil, signal, subprocess, sys, tempfile
 signal.signal(signal.SIGINT, signal.SIG_DFL)

@@ -42,6 +42,7 @@
 #include "util/sysv_lock.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/retire_drain.h"
 #include "util/io_threads.h"
 #include "util/try_alloc.h"
 #include "util/tid_fast.h"
@@ -69,6 +70,7 @@
 #include <vector>
 
 extern char *program_invocation_name, *program_invocation_short_name;
+extern __thread bool tt_unwind_ending;
 HWND tt_gdi_dc_window(HDC h);
 DWORD tt_gdi_glyph_outline(HDC h, UINT ch, UINT fmt, void *gm, DWORD n, void *buf, const void *mat);
 struct tt_wl_child;
@@ -1430,7 +1432,7 @@ struct glctx {
     egl_attrs attrs;
     EGLenum api;
     int fmt;
-    glctx *share;
+    bool is_shared = false;
     std::shared_ptr<gl_share_group> group;
     bool used;
     bool is_core = false;
@@ -1523,6 +1525,8 @@ struct glsurf {   /* never freed: a pending frame callback may still increment f
     int64_t peer_ns = 0;           /* the last wglMakeCurrent of the context that was current on it already (tt_vblank_now) */
     uint32_t cross_swap_pending = 0;   /* cross-thread SwapBuffers queued while another thread owns surf */
     pid_t bound_tid = 0;               /* thread that currently has surf bound in EGL (0: none) */
+    glsurf *next_retired = nullptr;    /* intrusive list of surfaces deferred from tt_unwind_ending (gl_lock) */
+    bool retired_queued = false;
 };
 static std::unordered_map<HWND, glsurf *> surfaces;
 
@@ -1611,19 +1615,58 @@ static void defer_detach_wayland_locked(glsurf *s)
     }
     s->ww = nullptr;
 }
+static void *g_gl_rgba_retired = nullptr;
+static glsurf *g_glsurf_retired_head = nullptr;
+static uint32_t g_glsurf_retired_pending = 0;
+static void gl_drain_retired_all(void);
+TT_RETIRE_DRAIN_HOOK(g_gl_retire_drain_hook, gl_drain_retired_all)
+static void gl_rgba_repush_retired(void *p)
+{
+    if (!p) return;
+    void *tail = p, *next = nullptr;
+    for (;;) {
+        memcpy(&next, tail, sizeof next);
+        if (!next) break;
+        tail = next;
+    }
+    void *head = __atomic_load_n(&g_gl_rgba_retired, __ATOMIC_RELAXED);
+    do { memcpy(tail, &head, sizeof head); }
+    while (!__atomic_compare_exchange_n(&g_gl_rgba_retired, &head, p, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_gl_retire_drain_hook);
+}
+static void gl_rgba_retire(void *p)
+{
+    if (!p) return;
+    void *head = __atomic_load_n(&g_gl_rgba_retired, __ATOMIC_RELAXED);
+    do { memcpy(p, &head, sizeof head); }
+    while (!__atomic_compare_exchange_n(&g_gl_rgba_retired, &head, p, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_gl_retire_drain_hook);
+}
+static void glsurf_retire_locked(glsurf *s)
+{
+    if (!s || s->retired_queued) return;
+    s->retired_queued = true;
+    s->next_retired = g_glsurf_retired_head;
+    g_glsurf_retired_head = s;
+    __atomic_store_n(&g_glsurf_retired_pending, 1u, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_gl_retire_drain_hook);
+}
 static void finish_swap_locked(glsurf *s)
 {
     if (--s->in_swap != 0) return;
     if (s->detached_role) {
-        struct tt_wl_detached_role *r = s->detached_role;
-        s->detached_role = nullptr;
-        s->detached_wls = tt_wl_finish_deferred_detach(r);
+        if (__builtin_expect(tt_unwind_ending, 0)) {
+            glsurf_retire_locked(s);
+        } else {
+            struct tt_wl_detached_role *r = s->detached_role;
+            s->detached_role = nullptr;
+            s->detached_wls = tt_wl_finish_deferred_detach(r);
+        }
     }
     if (s->destroy_waiters > 0) pthread_cond_broadcast(&gl_cond);
 }
-static void glsurf_unref_locked(glsurf *s)
+static void glsurf_teardown_locked(glsurf *s)
 {
-    if (!s || --s->refs > 0) return;
     EGLDisplay sdpy = s->edpy != EGL_NO_DISPLAY ? s->edpy : dpy;
     if (s->swap_ctx != EGL_NO_CONTEXT) { h_eglDestroyContext(sdpy, s->swap_ctx); s->swap_ctx = EGL_NO_CONTEXT; }
     if (s->gamma) { { tt::NoSuspend ns; tt_gl_gamma_free(s->gamma); } s->gamma = nullptr; }
@@ -1654,6 +1697,61 @@ static void glsurf_unref_locked(glsurf *s)
     free(s->peer_px); s->peer_px = nullptr; s->peer_bytes = 0;
     /* keep s itself allocated so any late Wayland frame callback can safely increment frame_seq */
 }
+static void glsurf_unref_locked(glsurf *s)
+{
+    if (!s || --s->refs > 0) return;
+    if (__builtin_expect(tt_unwind_ending, 0)) {
+        glsurf_retire_locked(s);
+        return;
+    }
+    glsurf_teardown_locked(s);
+}
+static void gl_drain_retired_all(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_gl_rgba_retired, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&g_glsurf_retired_pending, __ATOMIC_ACQUIRE), 1))
+        return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_gl_retire_drain_hook);
+        return;
+    }
+    if (__atomic_load_n(&g_gl_rgba_retired, __ATOMIC_ACQUIRE)) {
+        tt::UnwindUndo repush_u(nullptr, gl_rgba_repush_retired, /*at_end=*/true);
+        void *list = nullptr;
+        {
+            tt::NoStop ns;
+            list = __atomic_exchange_n(&g_gl_rgba_retired, (void *)nullptr, __ATOMIC_ACQ_REL);
+            repush_u.held(list);
+        }
+        while (list) {
+            void *cur = list;
+            {
+                tt::NoStop ns;
+                memcpy(&list, cur, sizeof list);
+                repush_u.held(list);
+            }
+            free(cur);
+        }
+        repush_u.end();
+    }
+    if (__atomic_load_n(&g_glsurf_retired_pending, __ATOMIC_ACQUIRE)) {
+        tt::SysvScopedLock l(gl_lock);
+        while (glsurf *s = g_glsurf_retired_head) {
+            g_glsurf_retired_head = s->next_retired;
+            s->next_retired = nullptr;
+            s->retired_queued = false;
+            if (s->in_swap == 0 && s->detached_role) {
+                struct tt_wl_detached_role *r = s->detached_role;
+                s->detached_role = nullptr;
+                void *wls = tt_wl_finish_deferred_detach(r);
+                if (wls && !s->detached_wls) s->detached_wls = wls;
+                else if (wls) tt_wl_destroy_detached_surface(wls);
+            }
+            if (s->refs == 0) glsurf_teardown_locked(s);
+        }
+        __atomic_store_n(&g_glsurf_retired_pending, 0u, __ATOMIC_RELEASE);
+    }
+}
 static void glsurf_ref_undo(void *p)
 {
     auto *s = static_cast<glsurf *>(p);
@@ -1676,7 +1774,15 @@ static void glsurf_swap_undo(void *p)
     finish_swap_locked(s);
     glsurf_unref_locked(s);
 }
-static void gl_rgba_free_undo(void *p) { free(p); }
+static void gl_rgba_free_undo(void *p)
+{
+    if (!p) return;
+    if (__builtin_expect(tt_unwind_ending || tt_nosuspend != 0, 0)) {
+        gl_rgba_retire(p);
+        return;
+    }
+    free(p);
+}
 
 static bool gl_ctx_has_host_ext(const char *tok)
 {
@@ -2523,7 +2629,8 @@ struct gl_rgba_buf {
         if (w <= 0 || h <= 0) return false;
         size_t px = 0, bytes = 0;
         if (!tt::checked_mul((size_t)w, (size_t)h, &px) || !tt::checked_mul(px, (size_t)4u, &bytes)) return false;
-        p = (uint8_t *)(zero ? calloc(1, bytes) : malloc(bytes));
+        size_t alloc_bytes = bytes < sizeof(void *) ? sizeof(void *) : bytes;
+        p = (uint8_t *)(zero ? calloc(1, alloc_bytes) : malloc(alloc_bytes));
         if (!p) return false;
         n = bytes;
         return true;
@@ -2741,7 +2848,7 @@ static bool gl_has_peer_eligible_ctx_locked(const glctx *self)
 {
     for (const auto &kv : contexts) {
         const glctx *o = kv.second;
-        if (o && o != self && !o->is_bitmap && !o->used && !o->share &&
+        if (o && o != self && !o->is_bitmap && !o->used && !o->is_shared &&
             (!o->group || o->group.use_count() == 1))
             return true;
     }
@@ -3493,7 +3600,7 @@ static void drop_current(bool skip_egl_ops)
         }
         dsurf = rsurf = c->bmp_surf;
     } else {
-        bool can_migrate = !c->is_peer && !c->used && !c->share &&
+        bool can_migrate = !c->is_peer && !c->used && !c->is_shared &&
             (!c->group || (c->group.use_count() == 1 && !__atomic_load_n(&c->group->has_objects, __ATOMIC_ACQUIRE)));
         EGLDisplay want_edpy = (c->is_peer || can_migrate) ? EGL_NO_DISPLAY : c->edpy;
         DWORD err = ERROR_INVALID_HANDLE;
@@ -3592,14 +3699,15 @@ static void drop_current(bool skip_egl_ops)
     bool ok = h_eglMakeCurrent(edpy, dsurf, rsurf, ectx) != 0;
     EGLint e = ok ? 0 : h_eglGetError();
     bool became_peer = false;
-    if (!ok && e == 0x3002 /* EGL_BAD_ACCESS */ && !c->is_bitmap && !c->is_peer && ds && !c->used && !c->share &&
+    if (!ok && e == 0x3002 /* EGL_BAD_ACCESS */ && !c->is_bitmap && !c->is_peer && ds && !c->used && !c->is_shared &&
         (!c->group || c->group.use_count() == 1) && pbuf_dpy != EGL_NO_DISPLAY) {
         /* Another thread currently has ds->surf bound in EGL (EGL 1.5 forbids concurrent bind of one
          * EGLSurface). Recreate this unused context on a peer surfaceless pbuffer and write back on unbind. */
         pthread_mutex_lock(&gl_lock);
         const pixfmt &pf = fmts[dfmt - 1];
         EGLConfig scfg = pf.sl_cfg ? pf.sl_cfg : (pf.pbuf_cfg ? pf.pbuf_cfg : pf.cfg);
-        EGLSurface ps = make_pbuffer_on(pbuf_dpy, scfg, ds->w > 0 ? ds->w : 1, ds->h > 0 ? ds->h : 1);
+        int pw = ds->w > 0 ? ds->w : 1, ph = ds->h > 0 ? ds->h : 1;
+        EGLSurface ps = make_pbuffer_on(pbuf_dpy, scfg, pw, ph);
         EGLConfig ccfg = pbuf_has_no_config ? EGL_NO_CONFIG_KHR : scfg;
         EGLContext pc = (ps != EGL_NO_SURFACE) ? h_eglCreateContext(pbuf_dpy, ccfg, EGL_NO_CONTEXT, c->attrs.data()) : EGL_NO_CONTEXT;
         if (pc != EGL_NO_CONTEXT) {
@@ -3610,10 +3718,15 @@ static void drop_current(bool skip_egl_ops)
             c->is_peer = true;
             __atomic_add_fetch(&peer_ctx_count, 1u, __ATOMIC_RELEASE);
             c->peer_surf = ps;
-            c->peer_w = ds->w; c->peer_h = ds->h;
+            c->peer_w = pw; c->peer_h = ph;
             edpy = pbuf_dpy; ectx = pc; dsurf = rsurf = ps;
             pthread_mutex_unlock(&gl_lock);
             destroy_ectx(c->group.get(), old_edpy, old_ctx);
+            if (!unbound_prev && prev_edpy != EGL_NO_DISPLAY && prev_edpy != edpy) {
+                h_eglBindAPI(prev_api);
+                h_eglMakeCurrent(prev_edpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+                unbound_prev = true;
+            }
             h_eglBindAPI(api);
             ok = h_eglMakeCurrent(edpy, dsurf, rsurf, ectx) != 0;
             if (ok) became_peer = true;
@@ -4798,7 +4911,7 @@ static glctx *create_ctx(void *share_h, const egl_attrs &attrs, EGLenum api, int
     }
     glctx *c = new (std::nothrow) glctx();
     if (!c) { h_eglDestroyContext(edpy, e); if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
-    c->magic = CTX_MAGIC; c->edpy = edpy; c->ctx = e; c->attrs = attrs; c->api = api; c->fmt = fmt; c->share = share;
+    c->magic = CTX_MAGIC; c->edpy = edpy; c->ctx = e; c->attrs = attrs; c->api = api; c->fmt = fmt; c->is_shared = (share != nullptr);
     c->group = std::move(group);
     c->dbg_id = alloc_dbg_id();
     pthread_mutex_lock(&gl_lock);
@@ -5168,7 +5281,7 @@ static WINAPI BOOL tt_wglShareLists(void *ha, void *hb)
     b->edpy = edpy;
     b->ctx = nc;
     b->gen_fbos.clear();
-    b->share = a;
+    b->is_shared = true;
     b->group = a_group;
     b->owner = b_prev_owner;
     if (have_st && !b_cur) { b->pending_state = saved_st; b->has_pending_state = true; }
