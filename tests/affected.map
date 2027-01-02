@@ -31804,3 +31804,11 @@ src/wayland.cpp                        ^test_h91_p1_wsi1_1440\b
 src/wayland_popup.cpp                  ^test_h91_p1_wsi1_1440\b
 src/wayland_surface.cpp                ^test_h91_p1_wsi1_1440\b
 tests/test_h91_p1_wsi1_1440.c          ^test_h91_p1_wsi1_1440\b
+# test_h91_p2_dlk3_1440: Bug Hunt 91 P2 H91-DLK-13 Batch 3 (SEH-unwind stack container leaks)
+src/com_runtime.cpp                    ^test_h91_p2_dlk3_1440\b
+src/activeds.cpp                       ^test_h91_p2_dlk3_1440\b
+src/shell_ext.cpp                      ^test_h91_p2_dlk3_1440\b
+src/wmvcore.cpp                        ^test_h91_p2_dlk3_1440\b
+src/dshow_source.cpp                   ^test_h91_p2_dlk3_1440\b
+src/dplay.cpp                          ^test_h91_p2_dlk3_1440\b
+tests/test_h91_p2_dlk3_1440.c          ^test_h91_p2_dlk3_1440\b

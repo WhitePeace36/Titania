@@ -6805,10 +6805,13 @@ public:
     HRESULT WINAPI Open(const WCHAR *path) override
     {
         if (!path) return E_POINTER;
-        std::u16string pw;
-        bool oom = false;
-        if (!tt_peek_guest_wstr(path, pw, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
-        char *u = tt_mf_unix_url((const WCHAR *)pw.c_str());
+        char *u = nullptr;
+        {
+            std::u16string pw;
+            bool oom = false;
+            if (!tt_peek_guest_wstr(path, pw, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+            u = tt_mf_unix_url((const WCHAR *)pw.c_str());
+        }
         if (!u) return E_OUTOFMEMORY;
         {
             tt::UnwindLock l(core_.lock);
@@ -6854,25 +6857,25 @@ public:
             free(u);
             return ASF_E_INVALIDHEADER;
         }
-        std::vector<BYTE> hdr;
-        if (!tt::try_vec_grow(hdr, (size_t)hdr_sz)) {
+        tt::BoxVec<BYTE> hdr;
+        if (!hdr.v || !tt::try_vec_grow(*hdr.v, (size_t)hdr_sz)) {
             ::close(fd);
             free(u);
             return E_OUTOFMEMORY;
         }
-        hdr.resize((size_t)hdr_sz);
-        bool rd_ok = tt_pread_all(fd, hdr.data(), hdr.size(), 0);
+        hdr.v->resize((size_t)hdr_sz);
+        bool rd_ok = tt_pread_all(fd, hdr.v->data(), hdr.v->size(), 0);
         if (!rd_ok) { ::close(fd); free(u); return NS_E_FILE_READ; }
         /* Validate ASF Header sub-objects, Data Object, and any trailing top-level objects (Win11 26100 parity). */
-        uint32_t nobj = tt_rd32_le(hdr.data() + 24);
+        uint32_t nobj = tt_rd32_le(hdr.v->data() + 24);
         size_t pos = 30;
         bool broadcast = false;
         for (uint32_t oi = 0; oi < nobj; oi++) {
-            if (pos + 24 > hdr.size()) { ::close(fd); free(u); return ASF_E_BUFFERTOOSMALL; }
-            uint64_t osz = tt_rd64_le(hdr.data() + pos + 16);
-            if (osz < 24 || osz > hdr.size() - pos) { ::close(fd); free(u); return ASF_E_BUFFERTOOSMALL; }
-            if (memcmp(hdr.data() + pos, kAsfFPropGuid, 16) == 0 && osz >= 104)
-                broadcast = (tt_rd32_le(hdr.data() + pos + 88) & 1u) != 0;
+            if (pos + 24 > hdr.v->size()) { ::close(fd); free(u); return ASF_E_BUFFERTOOSMALL; }
+            uint64_t osz = tt_rd64_le(hdr.v->data() + pos + 16);
+            if (osz < 24 || osz > hdr.v->size() - pos) { ::close(fd); free(u); return ASF_E_BUFFERTOOSMALL; }
+            if (memcmp(hdr.v->data() + pos, kAsfFPropGuid, 16) == 0 && osz >= 104)
+                broadcast = (tt_rd32_le(hdr.v->data() + pos + 88) & 1u) != 0;
             pos += (size_t)osz;
         }
         if (file_sz - hdr_sz < 50) { ::close(fd); free(u); return ASF_E_INVALIDHEADER; }
@@ -6909,10 +6912,10 @@ public:
         }
         ::close(fd);
         /* Stage FFmpeg core and exact ASF metadata off core_.lock, then publish briefly under io_lock -> lock. */
-        std::string edit_path_copy;
+        tt::Box<std::string> edit_path_copy;
         size_t ulen = strlen(u);
-        if (!tt::try_str_reserve(edit_path_copy, ulen)) { free(u); return E_OUTOFMEMORY; }
-        edit_path_copy.assign(u, ulen);
+        if (!edit_path_copy || !tt::try_str_reserve(*edit_path_copy, ulen)) { free(u); return E_OUTOFMEMORY; }
+        edit_path_copy->assign(u, ulen);
         free(u);
         tt::CallRefs open_refs;
         WmCore *staged = new (std::nothrow) WmCore();
@@ -6922,8 +6925,9 @@ public:
             if (!tt_unwind_ending) c->drain_com_refs();
             delete c;
         });
-        (void)staged->open_staged_body(edit_path_copy.c_str(), nullptr, false, open_refs);
-        asf_parse_header_metadata(hdr.data(), hdr.size(), *staged);
+        (void)staged->open_staged_body(edit_path_copy->c_str(), nullptr, false, open_refs);
+        asf_parse_header_metadata(hdr.v->data(), hdr.v->size(), *staged);
+        std::vector<BYTE>().swap(*hdr.v);
         IMFSourceReader_ *drop_mf = nullptr;
         HRESULT res = S_OK;
         {
@@ -6935,9 +6939,10 @@ public:
             } else {
                 core_.adopt_staged(*staged);
                 core_.editor_open = true;
-                edit_path_.swap(edit_path_copy);
+                edit_path_.swap(*edit_path_copy);
             }
         }
+        std::string().swap(*edit_path_copy);
         if (drop_mf) tt::com_release_safe(drop_mf);
         return res;
     }

@@ -22,6 +22,7 @@
 #include "fingerprint.h"
 #include "util/code_ptr.h"
 #include "util/box_vec.h"
+#include "util/poke_rollback.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_cold.h"
@@ -6317,8 +6318,10 @@ public:
             return tt_probe_poke_copy(pvarID, &v, sizeof v) ? S_FALSE : E_POINTER;
         }
         if (objid_ == OBJID_CLIENT_ && pVis && pVis(hwnd_)) {
-            std::vector<HWND> kids = acc_direct_children(hwnd_);
-            for (HWND c : kids) {
+            tt::BoxVec<HWND> kids;
+            if (!kids.v) return E_OUTOFMEMORY;
+            *kids.v = acc_direct_children(hwnd_);
+            for (HWND c : *kids.v) {
                 RECT crc = {};
                 if (pVis(c) && pGwr(c, &crc) && xLeft >= crc.left && xLeft < crc.right && yTop >= crc.top && yTop < crc.bottom) {
                     void *disp = nullptr;
@@ -6516,36 +6519,50 @@ HRESULT WINAPI AccEnumVariantTearOff::Next(ULONG celt, AccVar_ *rgVar, ULONG *pC
     tt::CallRefs refs;
     owner->AddRef();
     refs.hold(owner);
-    std::vector<HWND> kids = acc_direct_children(owner->hwnd());
-    std::vector<void *> staged;
+    tt::BoxVec<HWND> kids;
+    tt::BoxVec<void *> staged;
+    if (!kids.v || !staged.v) return E_OUTOFMEMORY;
+    *kids.v = acc_direct_children(owner->hwnd());
+    ULONG saved_idx = owner->enum_idx();
     HRESULT out_hr = S_OK;
-    while ((ULONG)staged.size() < celt && owner->enum_idx() < (ULONG)kids.size()) {
-        if (!tt_mem_writable(&rgVar[staged.size()], sizeof(AccVar_))) {
+    while ((ULONG)staged.v->size() < celt && owner->enum_idx() < (ULONG)kids.v->size()) {
+        if (!tt_mem_writable(&rgVar[staged.v->size()], sizeof(AccVar_))) {
             out_hr = E_POINTER;
             break;
         }
-        HWND kid = kids[owner->enum_idx()];
+        HWND kid = (*kids.v)[owner->enum_idx()];
         owner->enum_idx()++;
         void *disp = nullptr;
         HRESULT hr = tt_AccessibleObjectFromWindow(kid, (DWORD)OBJID_WINDOW_, &IID_IDispatch_acc, &disp);
         if (hr < 0 || !disp) continue;
         refs.hold(disp, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
-        staged.push_back(disp);
-    }
-    ULONG fetched = 0;
-    for (size_t i = 0; i < staged.size(); i++) {
-        AccVar_ v = {};
-        v.vt = VT_DISPATCH;
-        v.pdispVal = staged[i];
-        if (!tt_poke_copy(&rgVar[i], &v, sizeof v)) {
-            out_hr = E_POINTER;
+        if (!tt::try_vec_grow(*staged.v, staged.v->size() + 1u)) {
+            out_hr = E_OUTOFMEMORY;
             break;
         }
-        refs.give(staged[i]);
-        fetched++;
+        staged.v->push_back(disp);
     }
-    if (pCeltFetched) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pCeltFetched), fetched);
-    if (out_hr < 0) return out_hr;
+    if (out_hr < 0) {
+        owner->enum_idx() = saved_idx;
+        return out_hr;
+    }
+    ULONG fetched = (ULONG)staged.v->size();
+    for (size_t i = 0; i < staged.v->size(); i++) {
+        AccVar_ v = {};
+        v.vt = VT_DISPATCH;
+        v.pdispVal = (*staged.v)[i];
+        if (!tt_poke_copy(&rgVar[i], &v, sizeof v)) {
+            tt_poke_zero_rollback(rgVar, (i + 1u) * sizeof(AccVar_));
+            owner->enum_idx() = saved_idx;
+            return E_POINTER;
+        }
+    }
+    if (pCeltFetched && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pCeltFetched), fetched)) {
+        if (fetched) tt_poke_zero_rollback(rgVar, (size_t)fetched * sizeof(AccVar_));
+        owner->enum_idx() = saved_idx;
+        return E_POINTER;
+    }
+    for (void *d : *staged.v) refs.give(d);
     return fetched == celt ? S_OK : S_FALSE;
 }
 HRESULT WINAPI AccEnumVariantTearOff::Skip(ULONG celt)

@@ -3670,8 +3670,7 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
             tt::SysvScopedLock l(s->mtx);
             *snap = s->enum_cache;
         }
-        pw_u16.clear();
-        pw_u16.shrink_to_fit();
+        std::vector<uint16_t>().swap(pw_u16);
         size_t name_cap = 0;
         for (const auto &cs : *snap) {
             size_t sz = ansi ? (cs.name_a.size() + 1u)
@@ -3755,8 +3754,8 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
         }
         for (int fd : drop_fds) if (fd >= 0) close(fd);
     }
-    pkt.clear(); pkt.shrink_to_fit();
-    pw_u16.clear(); pw_u16.shrink_to_fit();
+    std::vector<uint8_t>().swap(pkt);
+    std::vector<uint16_t>().swap(pw_u16);
 
     size_t name_cap = 0;
     for (const auto &cs : *found) {

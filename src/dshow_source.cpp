@@ -1250,6 +1250,7 @@ public:
         delete rav;
         if (old_pkt) av.av_packet_free(&old_pkt);
         tt_av_close(&old_fmt, &old_io);
+        std::vector<SplitOut *>().swap(staged_outs);
         if (old_reader) tt::com_release_safe(old_reader);
         return S_OK;
     }

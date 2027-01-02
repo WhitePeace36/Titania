@@ -18,6 +18,7 @@
 #include "util/com_cold.h"
 #include "util/com_publish.h"
 #include "util/unwind_undo.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/wipe.h"
 #include "util/sid.h"
@@ -1137,78 +1138,75 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
         !tt_probe_out_ptr(obj))
         return E_INVALIDARG;
     if (!path) return E_FAIL;
-    std::u16string wpath, wuser, wpass;
-    tt_wipe_on_exit w_pass_guard{ wpass };
-    bool oom = false;
-    if (!tt_peek_guest_wstr(path, wpath, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
-    if (user && !tt_peek_guest_wstr(user, wuser, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
-    if (password && !tt_peek_guest_wstr(password, wpass, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
-    if (wpath.empty()) return E_FAIL;
-    size_t colon = wpath.find(u':');
-    if (colon == std::u16string::npos || !colon) return E_FAIL;
-    const char16_t kAdsPre[] = u"Software\\Microsoft\\ADs\\Providers\\";
-    std::u16string key;
-    if (!tt::try_str_reserve(key, (sizeof(kAdsPre) / sizeof(char16_t) - 1u) + colon)) return E_OUTOFMEMORY;
-    key.append(kAdsPre);
-    key.append(wpath.data(), colon);
-    auto open = TT_API("advapi32", "RegOpenKeyExW", LONG (WINAPI *)(void *, const WCHAR *, DWORD, DWORD, void **));
-    auto query = TT_API("advapi32", "RegQueryValueExW", LONG (WINAPI *)(void *, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *));
-    auto close = TT_API("advapi32", "RegCloseKey", LONG (WINAPI *)(void *));
-    std::vector<WCHAR> progid_buf;
-    WCHAR progid_sbo[128] = {};
-    const WCHAR *progid = progid_sbo;
-    void *k = nullptr;
-    if (open((void *)(LONG_PTR)(LONG)0x80000002 /* HKEY_LOCAL_MACHINE */, (const WCHAR *)key.c_str(), 0, 0x20019 /* KEY_READ */, &k) == 0) {
-        DWORD type = 0, sz = sizeof(progid_sbo) - sizeof(WCHAR);
-        WCHAR *dst = progid_sbo;
-        LONG r = query(k, nullptr, nullptr, &type, (BYTE *)dst, &sz);
-        while (r == 234 /* ERROR_MORE_DATA */ && sz > 0) {
-            uint64_t want_wchars = ((uint64_t)sz + sizeof(WCHAR) - 1u) / sizeof(WCHAR) + 1u;
-            if (want_wchars > (uint64_t)UINT32_MAX / sizeof(WCHAR) || want_wchars > (uint64_t)SIZE_MAX / sizeof(WCHAR) ||
-                !tt::try_vec_grow(progid_buf, (size_t)want_wchars)) {
-                close(k);
-                return E_OUTOFMEMORY;
-            }
-            progid_buf.assign((size_t)want_wchars, 0);
-            dst = progid_buf.data();
-            sz = (DWORD)((want_wchars - 1u) * sizeof(WCHAR));
-            r = query(k, nullptr, nullptr, &type, (BYTE *)dst, &sz);
-        }
-        close(k);
-        if (r || type != 1 /* REG_SZ */) return E_FAIL;
-        dst[sz / sizeof(WCHAR)] = 0;
-        progid = dst;
-    } else if (colon == 4 &&
-               (wpath[0] == 'L' || wpath[0] == 'l') && (wpath[1] == 'D' || wpath[1] == 'd') &&
-               (wpath[2] == 'A' || wpath[2] == 'a') && (wpath[3] == 'P' || wpath[3] == 'p')) {
-        progid = (const WCHAR *)u"LDAPNamespace";
-    } else {
-        return E_FAIL;
-    }
-    GUID clsid;
-    /* a provider whose ProgID is not registered: E_FAIL, as Wine (Windows documents no value for it; review 135 F10/R3) */
-    if (TT_API("ole32", "CLSIDFromProgID", HRESULT (WINAPI *)(const WCHAR *, GUID *))(progid, &clsid) != S_OK) return E_FAIL;
-    std::u16string().swap(key);
-    std::vector<WCHAR>().swap(progid_buf);
     void *disp = nullptr;
     HRESULT hr = S_OK;
     {
         tt::CallRefs open_refs;
-        BSTR_ bp = tt_alloc_bstr(wpath);
-        if (bp) open_refs.hold(bp, [](void *p) { tt_SysFreeString((BSTR_)p); });
-        BSTR_ bu = user ? tt_alloc_bstr(wuser) : nullptr;
-        if (bu) open_refs.hold(bu, [](void *p) { tt_SysFreeString((BSTR_)p); });
-        BSTR_ bw = password ? tt_alloc_bstr(wpass) : nullptr;
-        if (bw) open_refs.hold(bw, [](void *p) {
-            UINT n = *(const DWORD *)((const uint8_t *)p - 4);
-            if (n) explicit_bzero(p, n);
-            tt_SysFreeString((BSTR_)p);
-        });
-        tt_wipe(wpass);
-        std::u16string().swap(wpath);
-        std::u16string().swap(wuser);
-        std::u16string().swap(wpass);
-        if (!bp || (user && !bu) || (password && !bw)) return E_OUTOFMEMORY;
+        GUID clsid;
+        BSTR_ bp = nullptr, bu = nullptr, bw = nullptr;
+        {
+            std::u16string wpath, wuser, wpass;
+            tt_wipe_on_exit w_pass_guard{ wpass };
+            bool oom = false;
+            if (!tt_peek_guest_wstr(path, wpath, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+            if (user && !tt_peek_guest_wstr(user, wuser, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+            if (password && !tt_peek_guest_wstr(password, wpass, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+            if (wpath.empty()) return E_FAIL;
+            size_t colon = wpath.find(u':');
+            if (colon == std::u16string::npos || !colon) return E_FAIL;
+            const char16_t kAdsPre[] = u"Software\\Microsoft\\ADs\\Providers\\";
+            std::u16string key;
+            if (!tt::try_str_reserve(key, (sizeof(kAdsPre) / sizeof(char16_t) - 1u) + colon)) return E_OUTOFMEMORY;
+            key.append(kAdsPre);
+            key.append(wpath.data(), colon);
+            auto open = TT_API("advapi32", "RegOpenKeyExW", LONG (WINAPI *)(void *, const WCHAR *, DWORD, DWORD, void **));
+            auto query = TT_API("advapi32", "RegQueryValueExW", LONG (WINAPI *)(void *, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *));
+            auto close = TT_API("advapi32", "RegCloseKey", LONG (WINAPI *)(void *));
+            std::vector<WCHAR> progid_buf;
+            WCHAR progid_sbo[128] = {};
+            const WCHAR *progid = progid_sbo;
+            void *k = nullptr;
+            if (open((void *)(LONG_PTR)(LONG)0x80000002 /* HKEY_LOCAL_MACHINE */, (const WCHAR *)key.c_str(), 0, 0x20019 /* KEY_READ */, &k) == 0) {
+                DWORD type = 0, sz = sizeof(progid_sbo) - sizeof(WCHAR);
+                WCHAR *dst = progid_sbo;
+                LONG r = query(k, nullptr, nullptr, &type, (BYTE *)dst, &sz);
+                while (r == 234 /* ERROR_MORE_DATA */ && sz > 0) {
+                    uint64_t want_wchars = ((uint64_t)sz + sizeof(WCHAR) - 1u) / sizeof(WCHAR) + 1u;
+                    if (want_wchars > (uint64_t)UINT32_MAX / sizeof(WCHAR) || want_wchars > (uint64_t)SIZE_MAX / sizeof(WCHAR) ||
+                        !tt::try_vec_grow(progid_buf, (size_t)want_wchars)) {
+                        close(k);
+                        return E_OUTOFMEMORY;
+                    }
+                    progid_buf.assign((size_t)want_wchars, 0);
+                    dst = progid_buf.data();
+                    sz = (DWORD)((want_wchars - 1u) * sizeof(WCHAR));
+                    r = query(k, nullptr, nullptr, &type, (BYTE *)dst, &sz);
+                }
+                close(k);
+                if (r || type != 1 /* REG_SZ */) return E_FAIL;
+                dst[sz / sizeof(WCHAR)] = 0;
+                progid = dst;
+            } else if (colon == 4 &&
+                       (wpath[0] == 'L' || wpath[0] == 'l') && (wpath[1] == 'D' || wpath[1] == 'd') &&
+                       (wpath[2] == 'A' || wpath[2] == 'a') && (wpath[3] == 'P' || wpath[3] == 'p')) {
+                progid = (const WCHAR *)u"LDAPNamespace";
+            } else {
+                return E_FAIL;
+            }
+            /* a provider whose ProgID is not registered: E_FAIL, as Wine (Windows documents no value for it; review 135 F10/R3) */
+            if (TT_API("ole32", "CLSIDFromProgID", HRESULT (WINAPI *)(const WCHAR *, GUID *))(progid, &clsid) != S_OK) return E_FAIL;
+            bp = tt_alloc_bstr(wpath);
+            if (bp) open_refs.hold(bp, [](void *p) { tt_SysFreeString((BSTR_)p); });
+            bu = user ? tt_alloc_bstr(wuser) : nullptr;
+            if (bu) open_refs.hold(bu, [](void *p) { tt_SysFreeString((BSTR_)p); });
+            bw = password ? tt_alloc_bstr(wpass) : nullptr;
+            if (bw) open_refs.hold(bw, [](void *p) {
+                UINT n = *(const DWORD *)((const uint8_t *)p - 4);
+                if (n) explicit_bzero(p, n);
+                tt_SysFreeString((BSTR_)p);
+            });
+            if (!bp || (user && !bu) || (password && !bw)) return E_OUTOFMEMORY;
+        }
         struct OpenStage { GUID clsid; GUID iid; void *opener; void *disp; };
         auto *st = static_cast<OpenStage *>(tt_heap_alloc(sizeof(OpenStage), true));
         if (!st) return E_OUTOFMEMORY;
@@ -1263,17 +1261,18 @@ static WINAPI HRESULT tt_ADsGetObject(const WCHAR *path, const GUID *iid, void *
         !tt_probe_out_ptr(obj))
         return E_INVALIDARG;
     if (!path) return E_FAIL;
-    std::u16string wpath;
+    tt::Box<std::u16string> wpath;
+    if (!wpath) return E_OUTOFMEMORY;
     bool oom = false;
-    if (!tt_peek_guest_wstr(path, wpath, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
-    if (wpath.empty()) return E_FAIL;
-    size_t colon = wpath.find(u':');
+    if (!tt_peek_guest_wstr(path, *wpath, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (wpath->empty()) return E_FAIL;
+    size_t colon = wpath->find(u':');
     if (colon == std::u16string::npos || !colon || colon > 64) return E_FAIL;
-    if (colon + 1 < wpath.size() && wpath[colon + 1] == u'\\')
+    if (colon + 1 < wpath->size() && (*wpath)[colon + 1] == u'\\')
         return E_FAIL;
-    HRESULT hr = tt_ADsOpenObject((const WCHAR *)wpath.c_str(), nullptr, nullptr, ADS_SECURE_AUTHENTICATION, &req_iid, obj);
+    HRESULT hr = tt_ADsOpenObject((const WCHAR *)wpath->c_str(), nullptr, nullptr, ADS_SECURE_AUTHENTICATION, &req_iid, obj);
     if (hr != S_OK && hr != E_ADS_BAD_PATHNAME && hr != E_INVALIDARG && hr != E_POINTER && hr != E_FAIL)
-        hr = tt_ADsOpenObject((const WCHAR *)wpath.c_str(), nullptr, nullptr, 0, &req_iid, obj);
+        hr = tt_ADsOpenObject((const WCHAR *)wpath->c_str(), nullptr, nullptr, 0, &req_iid, obj);
     return hr;
 }
 
