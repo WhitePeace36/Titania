@@ -20,6 +20,7 @@
 #include "util/guest_copy.h"
 #include "util/oleaut_decl.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <atomic>
 #include <locale.h>
 #include <math.h>
@@ -274,7 +275,7 @@ static WINAPI TT_NOSP INT tt_SysReAllocString(BSTR *old, const WCHAR *s)
 static WINAPI HRESULT tt_SysAddRefString(BSTR s)
 {
     if (!s) return E_INVALIDARG;
-    tt::ScopedLock l(g_bstr_pin_lock);
+    tt::SysvScopedLock l(g_bstr_pin_lock);
     auto it = g_bstr_pins.find(s);
     if (it == g_bstr_pins.end()) {
         if (!tt::try_hash_insert_probe(g_bstr_pins)) return E_OUTOFMEMORY;
@@ -290,7 +291,7 @@ static WINAPI void tt_SysReleaseString(BSTR s)
     if (!s) return;
     bool free_now = false;
     {
-        tt::ScopedLock l(g_bstr_pin_lock);
+        tt::SysvScopedLock l(g_bstr_pin_lock);
         auto it = g_bstr_pins.find(s);
         if (it == g_bstr_pins.end()) return;   /* not pinned: nothing to release */
         if (--it->second.refs) return;
@@ -1529,7 +1530,7 @@ static WINAPI HRESULT sa_destroy_descriptor(SAFEARRAY *psa, bool probed = false)
     if (psa->cLocks) return DISP_E_ARRAYISLOCKED;
     if (g_sa_pin_count.load(std::memory_order_acquire) != 0) {
         auto &st = sa_ref_state();
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         auto it = st.descs.find(psa);
         if (it != st.descs.end() && it->second.extra_refs > 0) {
             it->second.owner_freed = true;
@@ -1596,7 +1597,7 @@ static void sa_free_data(void *data)
 {
     if (data && g_sa_pin_count.load(std::memory_order_acquire) != 0) {
         auto &st = sa_ref_state();
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         auto it = st.datas.find(data);
         if (it != st.datas.end() && it->second.extra_refs > 0) { it->second.owner_freed = true; return; }
         if (it != st.datas.end()) st.datas.erase(it);
@@ -1671,7 +1672,7 @@ static WINAPI HRESULT tt_SafeArrayAddRef(SAFEARRAY *psa, void **ppDataToRelease)
     void *data = (psa->pvData && !(psa->fFeatures & (FADF_STATIC | FADF_EMBEDDED | FADF_AUTO))) ? psa->pvData : NULL;
     auto &st = sa_ref_state();
     {
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         auto di = st.descs.find(psa);
         auto ai = data ? st.datas.find(data) : st.datas.end();
         size_t need_d = 0, need_a = 0, need = 0;
@@ -1691,7 +1692,7 @@ static WINAPI HRESULT tt_SafeArrayAddRef(SAFEARRAY *psa, void **ppDataToRelease)
     if (data && !tt_poke(ppDataToRelease, data)) {
         bool free_desc = false, free_data = false;
         {
-            tt::ScopedLock l(st.lock);
+            tt::SysvScopedLock l(st.lock);
             auto di = st.descs.find(psa);
             if (di != st.descs.end() && di->second.extra_refs > 0) {
                 g_sa_pin_count.fetch_sub(1u, std::memory_order_release);
@@ -1721,7 +1722,7 @@ static WINAPI void tt_SafeArrayReleaseDescriptor(SAFEARRAY *psa)
     bool do_free = false;
     {
         auto &st = sa_ref_state();
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         auto it = st.descs.find(psa);
         if (it == st.descs.end()) return;
         if (it->second.extra_refs > 0) {
@@ -1741,7 +1742,7 @@ static WINAPI void tt_SafeArrayReleaseData(void *pData)
     bool do_free = false;
     {
         auto &st = sa_ref_state();
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         auto it = st.datas.find(pData);
         if (it == st.datas.end()) return;
         if (it->second.extra_refs > 0) {
@@ -2340,7 +2341,7 @@ static WINAPI HRESULT tt_SafeArrayRedim(SAFEARRAY *psa, SAFEARRAYBOUND *nb)
     }
     if (c.pv && g_sa_pin_count.load(std::memory_order_acquire) != 0) {
         auto &st = sa_ref_state();
-        tt::ScopedLock l(st.lock);
+        tt::SysvScopedLock l(st.lock);
         auto it = st.datas.find(c.pv);
         if (it != st.datas.end() && it->second.extra_refs > 0) fresh = true;
     }

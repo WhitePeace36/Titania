@@ -40,6 +40,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <memory>
 #include <new>
 #include <sys/uio.h>
@@ -1162,7 +1163,7 @@ static const BuiltinAddrIndex *builtin_addr_index_get()
     if (idx && idx->head == head &&
         (!idx->w32_tab || __atomic_load_n(&idx->w32_tab->count, __ATOMIC_ACQUIRE) == idx->w32_count))
         return idx;
-    tt::ScopedLock l(g_builtin_addr_idx_lock);
+    tt::SysvScopedLock l(g_builtin_addr_idx_lock);
     head = __atomic_load_n(&export_tables, __ATOMIC_ACQUIRE);
     idx = __atomic_load_n(&g_builtin_addr_idx, __ATOMIC_RELAXED);
     if (idx && idx->head == head &&
@@ -9221,7 +9222,7 @@ static DllOverride dll_override_mode(const char *lname)
 
     DllOvrKey k = dll_ovr_env_key();
     {
-        tt::ScopedLock l(ovr_lock);
+        tt::SysvScopedLock l(ovr_lock);
         if (ovr_valid && ovr_rules && ovr_key == k) return eval_dll_override_rules(*ovr_rules, lname);
     }
 
@@ -9244,7 +9245,7 @@ static DllOverride dll_override_mode(const char *lname)
     }
     DllOverride res = eval_dll_override_rules(rules, lname);
     if (dll_ovr_env_key() == k) {
-        tt::ScopedLock l(ovr_lock);
+        tt::SysvScopedLock l(ovr_lock);
         if (!ovr_rules) ovr_rules = new (std::nothrow) std::vector<DllOvrRule>();
         if (ovr_rules) {
             ovr_key = k;
@@ -9927,7 +9928,7 @@ static tt_module *map_pe_unlocked(const char *path, DWORD *err)
     *err = 0;
     tt::loader_unlock();
     {
-        tt::ScopedLock l(map_lock);
+        tt::SysvScopedLock l(map_lock);
         if (!::tt_share_image_by_inode(path)) m = map_pe(path, err);
     }
     tt::loader_lock();
@@ -10000,7 +10001,7 @@ static bool check_exe_local_redirect(const char *name, bool known, bool from_api
             }
         }
         {
-            tt::ScopedLock lk(g_exe_local_lock);
+            tt::SysvScopedLock lk(g_exe_local_lock);
             mode = __atomic_load_n(&g_exe_local_mode, __ATOMIC_RELAXED);
             if (mode < 0) {
                 if (m > 0) {
@@ -10898,7 +10899,7 @@ static bool relay_lookup(const void *addr, const char **dll, void **target)
 {
     uintptr_t off;
     if (!in_relay_pool(addr, &off)) return false;
-    tt::ScopedLock l(relay_lock);
+    tt::SysvScopedLock l(relay_lock);
     uintptr_t a = (uintptr_t)addr;
     auto it = std::upper_bound(relay_cache.begin(), relay_cache.end(), a,
         [](uintptr_t k, const relay_entry &e) { return k < (uintptr_t)e.tramp; });
@@ -10947,7 +10948,7 @@ static void *relay_count_wrap(void *target, const char *dll, const char *name, W
 void tt_relay_counts_dump(void)
 {
     if (relay_on != 2) return;
-    tt::ScopedLock l(relay_lock);
+    tt::SysvScopedLock l(relay_lock);
     std::vector<relay_counter *> v = relay_counters;
     std::sort(v.begin(), v.end(), [](relay_counter *a, relay_counter *b) { return a->n > b->n; });
     uint64_t total = 0; for (auto *r : v) total += r->n;
@@ -11032,7 +11033,7 @@ static void *relay_wrap(void *target, const char *dll, const char *name, WORD or
     /* code only: a data export (ntdll's __wine_unix_call_dispatcher, the CRT's variables) is read, not called; a
      * trampoline in its place reads as a garbage pointer (topic 268: winecrt0's jmp through it faulted) */
     if (!relay_enabled() || !tt_code_is_titania(target) || relay_norelay(target, name)) return target;
-    tt::ScopedLock l(relay_lock);
+    tt::SysvScopedLock l(relay_lock);
     /* per DLL: a function ntdll, kernel32 and kernelbase all list (their export directories, built at load under
      * TITANIA_RELAY=1) is named after the DLL the program took it from */
     for (relay_entry &e : relay_cache) if (e.target == target && !strcasecmp(e.dll, dll ? dll : "")) return e.tramp;
@@ -12702,7 +12703,7 @@ static bool unresolved_first(const char *dll, const char *name)
     h = tt_fnv1a_64_update(h, name, strlen(name));
     if (!h) h = 1;
     const size_t n = sizeof seen / sizeof *seen;
-    tt::ScopedLock l(lk);
+    tt::SysvScopedLock l(lk);
     for (size_t i = 0, k = (size_t)(h ^ (h >> 32)) & (n - 1); i < n; i++, k = (k + 1) & (n - 1)) {
         if (seen[k] == h) return false;
         if (!seen[k]) { seen[k] = h; return true; }
@@ -13127,7 +13128,7 @@ bool tt_loader::tls_register(tt_module *m)
     m->tls_raw_end = (uintptr_t)tdir.EndAddressOfRawData;
     m->tls_zero_fill = tdir.SizeOfZeroFill;
     bool exe = !(nt_headers(m->base)->FileHeader.Characteristics & 0x2000 /* IMAGE_FILE_DLL */);
-    tt::ScopedWrLock tlk(tls_lock);
+    tt::SysvScopedWrLock tlk(tls_lock);
     if (!tls_module_count) tls_module_count = 1;   /* slot 0 is the executable's */
     int slot = -1;
     if (exe && m == tt_main_module && (!dyn_tls_cap || !dyn_tls_modules[0])) slot = 0;   /* slot 0 only for the program itself (review 76 F2) */
@@ -13159,7 +13160,7 @@ bool tt_loader::tls_register(tt_module *m)
         need_slot.assign((size_t)nmods, 0);
         size_t total_need = 0;
         {
-            tt::ScopedRdLock rlk(tt_threads_lock);
+            tt::SysvScopedRdLock rlk(tt_threads_lock);
             for (tt_thread *t = tt_threads; t; t = t->next) {
                 if (!t->tls_blocks || t->tls_count < want_cap) {
                     need_arr++;
@@ -13198,7 +13199,7 @@ bool tt_loader::tls_register(tt_module *m)
         if (!oom && !tt::try_vec_grow(retired_batch, spare_arrs.size())) oom = true;
         bool more = false;
         if (!oom) {
-            tt::ScopedRdLock rlk(tt_threads_lock);
+            tt::SysvScopedRdLock rlk(tt_threads_lock);
             for (tt_thread *t = tt_threads; t; t = t->next) {
                 if (!t->tls_blocks || t->tls_count < want_cap) {
                     if (spare_arrs.empty()) { more = true; continue; }
@@ -13249,7 +13250,7 @@ bool tt_loader::tls_register(tt_module *m)
             void *batch[64];
             size_t nb = 0;
             {
-                tt::ScopedRdLock rlk(tt_threads_lock);
+                tt::SysvScopedRdLock rlk(tt_threads_lock);
                 for (tt_thread *t = tt_threads; t && nb < 64; t = t->next) {
                     if (t->tls_blocks && slot < t->tls_count && t->tls_blocks[slot]) {
                         batch[nb++] = t->tls_blocks[slot];
@@ -13295,7 +13296,7 @@ static void tls_alloc_for_thread_locked(tt_thread *t)
 
 void tt_tls_alloc_for_thread(tt_thread *t)
 {
-    tt::ScopedRdLock tlk(tls_lock);
+    tt::SysvScopedRdLock tlk(tls_lock);
     tls_alloc_for_thread_locked(t);
 }
 
@@ -13310,13 +13311,13 @@ void tt_tls_unregister_module(tt_module *m)
         void *batch[64];
         size_t nb = 0;
         {
-            tt::ScopedWrLock tlk(tls_lock);
+            tt::SysvScopedWrLock tlk(tls_lock);
             if (!unregistered) {
                 if (idx >= tls_module_count || !dyn_tls_modules || dyn_tls_modules[idx] != m) return;
                 dyn_tls_modules[idx] = NULL;
                 unregistered = true;
             }
-            tt::ScopedRdLock rlk(tt_threads_lock);
+            tt::SysvScopedRdLock rlk(tt_threads_lock);
             for (tt_thread *t = tt_threads; t && nb < 64; t = t->next) {
                 if (t->tls_blocks && idx < t->tls_count && t->tls_blocks[idx]) {
                     batch[nb++] = t->tls_blocks[idx];
@@ -13337,7 +13338,7 @@ void tt_tls_free_thread(tt_thread *t)
     int count = 0;
     tls_retired_node *retired = NULL;
     {
-        tt::ScopedRdLock tlk(tls_lock);
+        tt::SysvScopedRdLock tlk(tls_lock);
         blocks = t->tls_blocks;
         count = t->tls_count;
         t->tls_blocks = NULL;

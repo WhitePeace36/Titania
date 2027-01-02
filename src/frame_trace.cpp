@@ -39,6 +39,7 @@
 #include <unistd.h>
 #include <unwind.h>
 #include "util/mb_tail.h"
+#include "util/sysv_lock.h"
 #include <vector>
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
@@ -978,7 +979,7 @@ bool look(uint32_t id, uintptr_t frame, uintptr_t again, uint64_t from)   /* fal
         snprintf(text + n, sizeof text - (size_t)n, ", %s", whole ? "titania" : "...");
     }
     if (__atomic_load_n(&presenting.from, __ATOMIC_ACQUIRE) == from) {   /* (else it is over: this was something else) */
-        tt::ScopedLock l(late_mu);
+        tt::SysvScopedLock l(late_mu);
         stuck.from = from;
         memcpy(stuck.text, text, sizeof text);
     }
@@ -1169,11 +1170,11 @@ __attribute__((noinline)) void put_late_part(char *out, size_t size, late_part &
 void write_late_parts(void)
 {
     static pthread_mutex_t writing = PTHREAD_MUTEX_INITIALIZER;
-    tt::ScopedLock l(writing);
+    tt::SysvScopedLock l(writing);
     for (;;) {
         late_part *b;
         {
-            tt::ScopedLock k(late_mu);
+            tt::SysvScopedLock k(late_mu);
             if (!(b = to_write)) return;
             to_write = b->next;
             if (!to_write) to_write_tail = nullptr;
@@ -1253,7 +1254,7 @@ void drain_snap(void)
     for (;;) {
         late_part *b;
         {
-            tt::ScopedLock l(late_mu);
+            tt::SysvScopedLock l(late_mu);
             if (!(b = to_snap)) {
                 if (snap_busy) {
                     snap_busy = false;
@@ -1269,7 +1270,7 @@ void drain_snap(void)
         snap_late_part(*b);
         bool queued = false;
         {
-            tt::ScopedLock l(late_mu);
+            tt::SysvScopedLock l(late_mu);
             const size_t limit = MAX_WRITE_QUEUE + (b->summary[0] ? 8 : 0);
             if (to_write_n < limit) {
                 if (to_write_tail) to_write_tail->next = b;
@@ -1305,7 +1306,7 @@ void *watch(void *)
         }
         bool over = true, pending_line = false, is_usual = false;   /* the late frame, and what is written about it */
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             for (chain &c : chains) {
                 if (!c.key && c.last && !c.line_from && t > c.last && t - c.last >= handoff_max)
                     retire_chain(c);
@@ -1362,7 +1363,7 @@ void *watch(void *)
                 look_again = std::min(done + step, late.at + SAMPLE_FOR);
             }
             if (look_again) next = std::min(next, look_again);
-            tt::ScopedLock l(late_mu);
+            tt::SysvScopedLock l(late_mu);
             if (!to_snap) {
                 timespec ts = { (time_t)(next / 1000000000ull), (long)(next % 1000000000ull) };
                 pthread_cond_clockwait(&watch_cv, &late_mu, CLOCK_MONOTONIC, &ts);
@@ -1377,7 +1378,7 @@ void start_watch(void)
     static pthread_mutex_t start_mu = PTHREAD_MUTEX_INITIALIZER;
     static pthread_once_t sem_once = PTHREAD_ONCE_INIT;
     pthread_once(&sem_once, [] { sem_init(&written, 0, 0); });
-    tt::ScopedLock l(start_mu);
+    tt::SysvScopedLock l(start_mu);
     if (__atomic_load_n(&watch_started, __ATOMIC_RELAXED) && __atomic_load_n(&lines_started, __ATOMIC_RELAXED)) return;
     pthread_t t;
     pthread_attr_t a;
@@ -1546,7 +1547,7 @@ bool presented(uint64_t key, uint64_t from, uint64_t t, const void *vk)
     };
     for (int pass = 0; pass < 2; pass++) {
         if (pass == 1) resolve_new();
-        tt::ScopedLock l(mu);
+        tt::SysvScopedLock l(mu);
         chain *found = find(key);
         if (!found && known && pass == 0) continue;
         const bool d3d = !strncasecmp(caller, "d3d", 3);   /* d3d9.dll, d3d11.dll, d3d12core.dll, ... */
@@ -1638,7 +1639,7 @@ void write_lines(uint64_t t, uint64_t present)
         uint64_t from = 0;
         bool usual = false;
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             if (c.tid != who || (!c.line[0] && !c.summary[0])) continue;
             if (!spare) { c.line[0] = c.summary[0] = 0; c.line_from = 0; continue; }
             b = spare;
@@ -1664,7 +1665,7 @@ void write_lines(uint64_t t, uint64_t present)
         }
         bool queued = false;
         {
-            tt::ScopedLock l(late_mu);
+            tt::SysvScopedLock l(late_mu);
             if (b->line[0] && stuck.from == present) memcpy(b->in, stuck.text, sizeof b->in);
             if (use_watch) {
                 if (to_snap_tail) to_snap_tail->next = b;
@@ -1683,7 +1684,7 @@ void write_lines(uint64_t t, uint64_t present)
                 }
             }
         }
-        if (from) { tt::ScopedLock l(mu); if (c.line_from == from) c.line_from = 0; }
+        if (from) { tt::SysvScopedLock l(mu); if (c.line_from == from) c.line_from = 0; }
         if (!use_watch) {
             if (!queued) delete b;
             else if (__atomic_load_n(&lines_started, __ATOMIC_ACQUIRE)) sem_post(&written);
@@ -1698,7 +1699,7 @@ void destroyed(uint64_t key)
     char summary[1300];
     summary[0] = 0;
     if (__atomic_load_n(&watch_started, __ATOMIC_ACQUIRE)) {
-        tt::ScopedLock l(late_mu);
+        tt::SysvScopedLock l(late_mu);
         uint64_t dl_ns = now() + 2000 * MS;
         timespec dl = { (time_t)(dl_ns / 1000000000ull), (long)(dl_ns % 1000000000ull) };
         while (to_snap || snap_busy) {
@@ -1707,7 +1708,7 @@ void destroyed(uint64_t key)
     }
     write_late_parts();   /* (the program may end now) */
     {
-        tt::ScopedLock l(mu);
+        tt::SysvScopedLock l(mu);
         chain *c = key ? find(key) : nullptr;
         if (!c) return;
         c->key = 0;
@@ -1992,7 +1993,7 @@ __attribute__((noinline, cold)) void frame_count_exception_slow(void)
             if (!o || o == UINT32_MAX || o == id || !bucket_owner_dead(o)) continue;
             if (!__atomic_compare_exchange_n(&b.owner, &o, UINT32_MAX, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
             {
-                tt::ScopedLock l(mu);
+                tt::SysvScopedLock l(mu);
                 uint32_t v = __atomic_load_n(&b.n, __ATOMIC_RELAXED);
                 if (v) __atomic_fetch_add(&tt_frame_call_counts[TT_CALL_EXCEPTION].n, v, __ATOMIC_RELAXED);
                 __atomic_store_n(&b.n, 1u, __ATOMIC_RELAXED);
@@ -2030,7 +2031,7 @@ void tt_frame_thread_exit(void)
     exc_bucket *b = (exc_bucket *)((char *)p - offsetof(exc_bucket, n));
     if (!__atomic_compare_exchange_n(&b->owner, &id, UINT32_MAX, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
     {
-        tt::ScopedLock l(mu);
+        tt::SysvScopedLock l(mu);
         uint32_t v = b->n;
         if (v) {
             __atomic_fetch_add(&tt_frame_call_counts[TT_CALL_EXCEPTION].n, v, __ATOMIC_RELAXED);

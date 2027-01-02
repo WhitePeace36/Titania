@@ -35,6 +35,7 @@
 #include "codepage.h"
 #include "nls.h"
 #include "timezones.h"
+#include "util/sysv_lock.h"
 
 #include <algorithm>
 #include <atomic>
@@ -341,7 +342,7 @@ static bool is_supported_cp(UINT cp)
 static WCHAR *intern_guest_wstr(const std::u16string &s)
 {
     {
-        tt::ScopedLock lk(g_nodes_lock);
+        tt::SysvScopedLock lk(g_nodes_lock);
         auto it = g_cal_strings.find(s);
         if (it != g_cal_strings.end()) return it->second;
     }
@@ -352,7 +353,7 @@ static WCHAR *intern_guest_wstr(const std::u16string &s)
     g[s.size()] = 0;
     WCHAR *res = nullptr;
     {
-        tt::ScopedLock lk(g_nodes_lock);
+        tt::SysvScopedLock lk(g_nodes_lock);
         auto it = g_cal_strings.find(s);
         if (it != g_cal_strings.end()) res = it->second;
         else if (tt::try_hash_insert_probe(g_cal_strings, (s.size() + 1u) * sizeof(char16_t))) {
@@ -399,13 +400,13 @@ static bool is_valid_mui_cache_handle(HANDLE h)
     uintptr_t raw = (uintptr_t)h;
     if (raw < MUI_CACHE_BASE_KB4 || raw > 0x7FFFFFFCu || (raw & 3u) != 0u) return false;
     uint32_t idx = ((uint32_t)raw - MUI_CACHE_BASE_KB4) >> 2;
-    tt::ScopedLock lk(g_mui_cache_lock);
+    tt::SysvScopedLock lk(g_mui_cache_lock);
     return idx < g_mui_handle_count;
 }
 
 static void clear_mui_string_cache()
 {
-    tt::ScopedLock lk(g_mui_cache_lock);
+    tt::SysvScopedLock lk(g_mui_cache_lock);
     g_mui_cache_map.clear();
 }
 
@@ -1701,7 +1702,7 @@ static WINAPI void *tt_GetCPHashNode(UINT CodePage)
         return nullptr;
     }
     {
-        tt::ScopedLock lk(g_nodes_lock);
+        tt::SysvScopedLock lk(g_nodes_lock);
         auto it = g_cp_nodes.find(cp);
         if (it != g_cp_nodes.end()) return it->second;
     }
@@ -1718,7 +1719,7 @@ static WINAPI void *tt_GetCPHashNode(UINT CodePage)
     node->UnicodeDefaultChar = tbl ? tbl->defwc : (WORD)'?';
     CP_HASH_NODE_KB4 *res = nullptr;
     {
-        tt::ScopedLock lk(g_nodes_lock);
+        tt::SysvScopedLock lk(g_nodes_lock);
         auto it = g_cp_nodes.find(cp);
         if (it != g_cp_nodes.end()) res = it->second;
         else if (tt::try_hash_insert_probe(g_cp_nodes)) { g_cp_nodes.emplace(cp, node); res = node; node = nullptr; }
@@ -1844,7 +1845,7 @@ static WINAPI void *tt_GetNamedLocaleHashNode(const WCHAR *lpLocaleName, DWORD d
     std::u16string key = canon ? to_lower_ascii(std::u16string(reinterpret_cast<const char16_t *>(canon))) : u"";
 
     {
-        tt::ScopedLock lk(g_nodes_lock);
+        tt::SysvScopedLock lk(g_nodes_lock);
         auto it = g_loc_nodes.find(key);
         if (it != g_loc_nodes.end()) return it->second;
     }
@@ -1863,7 +1864,7 @@ static WINAPI void *tt_GetNamedLocaleHashNode(const WCHAR *lpLocaleName, DWORD d
     }
     LOC_HASH_NODE_KB4 *res = nullptr;
     {
-        tt::ScopedLock lk(g_nodes_lock);
+        tt::SysvScopedLock lk(g_nodes_lock);
         auto it = g_loc_nodes.find(key);
         if (it != g_loc_nodes.end()) res = it->second;
         else if (tt::try_hash_insert_probe(g_loc_nodes)) { g_loc_nodes.emplace(std::move(key), node); res = node; node = nullptr; }
@@ -1976,7 +1977,7 @@ static WINAPI void *tt_GetCalendar(void *pLocaleHashNode, DWORD CalId)
     uint64_t key = ((uint64_t)lcid << 32) | (uint64_t)CalId;
 
     {
-        tt::ScopedLock lk(g_nodes_lock);
+        tt::SysvScopedLock lk(g_nodes_lock);
         auto it = g_cal_nodes.find(key);
         if (it != g_cal_nodes.end()) return it->second;
     }
@@ -1990,7 +1991,7 @@ static WINAPI void *tt_GetCalendar(void *pLocaleHashNode, DWORD CalId)
     node->Lcid  = lcid;
     CAL_NODE_KB4 *res = nullptr;
     {
-        tt::ScopedLock lk(g_nodes_lock);
+        tt::SysvScopedLock lk(g_nodes_lock);
         auto it = g_cal_nodes.find(key);
         if (it != g_cal_nodes.end()) res = it->second;
         else if (tt::try_hash_insert_probe(g_cal_nodes)) {
@@ -2687,7 +2688,7 @@ static WINAPI BOOL tt__AddMUIStringToCache(HANDLE hCache, const WCHAR *pszKey,
         return FALSE;
     }
     std::u16string klow = to_lower_ascii(key);
-    tt::ScopedLock lk(g_mui_cache_lock);
+    tt::SysvScopedLock lk(g_mui_cache_lock);
     auto it = g_mui_cache_map.find(klow);
     if (it != g_mui_cache_map.end()) {
         it->second = std::move(val);
@@ -2737,7 +2738,7 @@ static WINAPI BOOL tt__GetMUIStringFromCache(HANDLE hCache, const WCHAR *pszKey,
     std::u16string lkey = to_lower_ascii(key);
     std::u16string val;
     {
-        tt::ScopedLock lk(g_mui_cache_lock);
+        tt::SysvScopedLock lk(g_mui_cache_lock);
         auto it = g_mui_cache_map.find(lkey);
         if (it == g_mui_cache_map.end()) {
             tt_set_last_error(ERROR_FILE_NOT_FOUND);
@@ -2778,7 +2779,7 @@ bool tt_get_dtz_override(void *dtzi_out)
 {
     DYNAMIC_TIME_ZONE_INFORMATION_KB4 copy{};
     {
-        tt::ScopedLock lk(g_dtz_lock);
+        tt::SysvScopedLock lk(g_dtz_lock);
         if (!g_dtz_has_override) return false;
         copy = g_dtz_override;
     }
@@ -2791,14 +2792,14 @@ void tt_set_dtz_override(const void *dtzi)
     if (!dtzi) return;
     DYNAMIC_TIME_ZONE_INFORMATION_KB4 copy{};
     memcpy(&copy, dtzi, sizeof copy);
-    tt::ScopedLock lk(g_dtz_lock);
+    tt::SysvScopedLock lk(g_dtz_lock);
     g_dtz_override = copy;
     g_dtz_has_override = true;
 }
 
 void tt_clear_dtz_override(void)
 {
-    tt::ScopedLock lk(g_dtz_lock);
+    tt::SysvScopedLock lk(g_dtz_lock);
     g_dtz_has_override = false;
     memset(&g_dtz_override, 0, sizeof(g_dtz_override));
 }

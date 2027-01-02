@@ -33,6 +33,7 @@
 #include "util/try_shared.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <memory>
 #include <new>
@@ -111,7 +112,7 @@ std::unordered_map<void *, std::shared_ptr<page>> g_pages;
 std::shared_ptr<page> page_of(void *h)
 {
     if (!h) return nullptr;
-    tt::ScopedLock l(g_pages_lock);
+    tt::SysvScopedLock l(g_pages_lock);
     auto it = g_pages.find(h);
     if (it == g_pages.end() || !it->second || it->second->magic != PAGE_MAGIC) return nullptr;
     return it->second;
@@ -374,7 +375,7 @@ std::shared_ptr<page> create_page(const PROPSHEETPAGE_ *src, bool ansi)
     if ((p->dwFlags & PSP_USECALLBACK) && sz > PSP_V1_SIZE_ && p->pfnCallback) call_page_cb(p->pfnCallback, nullptr, PSPCB_ADDREF, p);
     bool tracked = false;
     {
-        tt::ScopedLock l(g_pages_lock);
+        tt::SysvScopedLock l(g_pages_lock);
         if (tt::try_hash_insert_probe(g_pages)) {
             g_pages.emplace(pg, *pg_b.p);
             tracked = true;
@@ -406,7 +407,7 @@ bool destroy_page(page *pg)
     tt::Box<std::shared_ptr<page>> held_b;
     if (!held_b.p) return false;
     {
-        tt::ScopedLock l(g_pages_lock);
+        tt::SysvScopedLock l(g_pages_lock);
         auto it = g_pages.find(pg);
         if (it == g_pages.end() || !it->second || it->second->magic != PAGE_MAGIC) return false;
         *held_b.p = std::move(it->second);
@@ -549,7 +550,7 @@ void unpending_sheet_plain(sheet *s)
 void unpending_sheet(void *p)
 {
     sheet *s = (sheet *)p;
-    tt::ScopedLock l(g_pending_sheets_lock);
+    tt::SysvScopedLock l(g_pending_sheets_lock);
     for (size_t i = 0; i < g_pending_sheets.size(); i++) {
         if (g_pending_sheets[i] == s) {
             g_pending_sheets[i] = g_pending_sheets.back();
@@ -560,7 +561,7 @@ void unpending_sheet(void *p)
 }
 bool claim_pending_sheet(sheet *s)
 {
-    tt::ScopedLock l(g_pending_sheets_lock);
+    tt::SysvScopedLock l(g_pending_sheets_lock);
     for (size_t i = 0; i < g_pending_sheets.size(); i++) {
         if (g_pending_sheets[i] == s) {
             g_pending_sheets[i] = g_pending_sheets.back();
@@ -1305,7 +1306,7 @@ INT_PTR sheet_msg(sheet *s, HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (pages.v) pages.v->swap(s->pages);   /* empty before PSPCB_RELEASE callbacks run */
         s->active = -1;
         {
-            tt::ScopedLock l(g_sheet_busy_lock);
+            tt::SysvScopedLock l(g_sheet_busy_lock);
             s->dead = true;   /* sheet_proc frees a modeless sheet once no frame uses it */
         }
         if (pages.v) for (sheet_page &sp : *pages.v) if (sp.own) destroy_page(sp.pg.get());
@@ -1487,14 +1488,14 @@ INT_PTR WINAPI sheet_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     drain_retired_full_sheets();
     tt::UnwindUndo u_busy(nullptr, undo_sheet_busy, /*at_end=*/true);
     {
-        tt::ScopedLock l(g_sheet_busy_lock);
+        tt::SysvScopedLock l(g_sheet_busy_lock);
         s->busy++;
         u_busy.held(s);
     }
     INT_PTR r = sheet_msg(s, h, m, wp, lp);
     bool gone = false;
     {
-        tt::ScopedLock l(g_sheet_busy_lock);
+        tt::SysvScopedLock l(g_sheet_busy_lock);
         gone = !--s->busy && s->dead && s->modeless;
         u_busy.end();
     }
@@ -1641,7 +1642,7 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
     }
     if (!tmpl_buf) {
         bool gone = false;
-        { tt::ScopedLock l(g_sheet_busy_lock); u_sheet.end(); gone = !--s->busy; }
+        { tt::SysvScopedLock l(g_sheet_busy_lock); u_sheet.end(); gone = !--s->busy; }
         if (gone) cleanup_dead_sheet(s);
         return -1;
     }
@@ -1655,7 +1656,7 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
     UI("user32", CreateDialogIndirectParamW, HWND (WINAPI *)(HINSTANCE, const void *, HWND, DLGPROC_, LPARAM));
     bool pend_ok = false;
     {
-        tt::ScopedLock l(g_pending_sheets_lock);
+        tt::SysvScopedLock l(g_pending_sheets_lock);
         if (tt::try_vec_grow(g_pending_sheets, g_pending_sheets.size() + 1u)) {
             g_pending_sheets.push_back(s);
             pend_ok = true;
@@ -1667,7 +1668,7 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
         u_tmpl.end();
         if (tmpl_buf && heap && HeapFree_) HeapFree_(heap, 0, tmpl_buf);
         bool gone = false;
-        { tt::ScopedLock l(g_sheet_busy_lock); u_sheet.end(); gone = !--s->busy; }
+        { tt::SysvScopedLock l(g_sheet_busy_lock); u_sheet.end(); gone = !--s->busy; }
         if (gone) cleanup_dead_sheet(s);
         return -1;
     }
@@ -1679,7 +1680,7 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
         u_owner.end();
         if (owner) enable(owner, true);
         bool gone = false;
-        { tt::ScopedLock l(g_sheet_busy_lock); u_sheet.end(); gone = !--s->busy; }
+        { tt::SysvScopedLock l(g_sheet_busy_lock); u_sheet.end(); gone = !--s->busy; }
         if (gone) cleanup_dead_sheet(s);
         return -1;
     }
@@ -1691,7 +1692,7 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
         DestroyWindow_(h);
         bool gone = false;
         {
-            tt::ScopedLock l(g_sheet_busy_lock);
+            tt::SysvScopedLock l(g_sheet_busy_lock);
             u_sheet.end();
             gone = !--s->busy;
             if (!gone) s->modeless = true;
@@ -1708,7 +1709,7 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
         u_owner.end();
         bool gone = false;
         {
-            tt::ScopedLock l(g_sheet_busy_lock);
+            tt::SysvScopedLock l(g_sheet_busy_lock);
             u_sheet.end();
             gone = !--s->busy && s->dead;
         }
@@ -1726,7 +1727,7 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
         DestroyWindow_(h);
         bool gone = false;
         {
-            tt::ScopedLock l(g_sheet_busy_lock);
+            tt::SysvScopedLock l(g_sheet_busy_lock);
             u_sheet.end();
             gone = !--s->busy;
             if (!gone) s->modeless = true;
@@ -1747,7 +1748,7 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
     DestroyWindow_(h);
     bool gone = false;
     {
-        tt::ScopedLock l(g_sheet_busy_lock);
+        tt::SysvScopedLock l(g_sheet_busy_lock);
         u_sheet.end();
         gone = !--s->busy;
         if (!gone) s->modeless = true;

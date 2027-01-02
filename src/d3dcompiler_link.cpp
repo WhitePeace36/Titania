@@ -21,6 +21,7 @@
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include "com.h"
+#include "util/sysv_lock.h"
 #include <pthread.h>
 #include <algorithm>
 #include <cctype>
@@ -2380,7 +2381,7 @@ struct ModuleInstance final : tt::LiveCom<ModuleInstance, ID3D11ModuleInstance_>
 
     bool try_snapshot_bindings(SlotBindings &out) const
     {
-        tt::ScopedLock lk(bind_lock);
+        tt::SysvScopedLock lk(bind_lock);
         return try_copy_map(binds.cb_map, out.cb_map) &&
                try_copy_map(binds.srv_map, out.srv_map) &&
                try_copy_map(binds.samp_map, out.samp_map) &&
@@ -2441,7 +2442,7 @@ struct ModuleInstance final : tt::LiveCom<ModuleInstance, ID3D11ModuleInstance_>
     {
         if (src_slot >= 14 || dst_slot >= 14 || dst_offset >= 65536u || (dst_offset & 15u) != 0) return E_FAIL;
         {
-            tt::ScopedLock lk(bind_lock);
+            tt::SysvScopedLock lk(bind_lock);
             if (!binds.cb_map.count(src_slot) && !tt::try_hash_insert_probe(binds.cb_map))
                 return E_OUTOFMEMORY;
             binds.cb_map[src_slot] = { dst_slot, dst_offset };
@@ -2456,7 +2457,7 @@ struct ModuleInstance final : tt::LiveCom<ModuleInstance, ID3D11ModuleInstance_>
         UINT src = 0;
         if (!find_slot_by_name(ncopy.c_str(), 0, src)) return S_FALSE;
         {
-            tt::ScopedLock lk(bind_lock);
+            tt::SysvScopedLock lk(bind_lock);
             if (!binds.cb_map.count(src) && !tt::try_hash_insert_probe(binds.cb_map))
                 return E_OUTOFMEMORY;
             binds.cb_map[src] = { dst_slot, dst_offset };
@@ -2471,7 +2472,7 @@ struct ModuleInstance final : tt::LiveCom<ModuleInstance, ID3D11ModuleInstance_>
             return E_FAIL;
         bool any = false;
         {
-            tt::ScopedLock lk(bind_lock);
+            tt::SysvScopedLock lk(bind_lock);
             bool inserted[128] = {};
             for (UINT i = 0; i < count; i++) {
                 UINT k = src_slot + i;
@@ -2503,7 +2504,7 @@ struct ModuleInstance final : tt::LiveCom<ModuleInstance, ID3D11ModuleInstance_>
         if (!find_slot_by_name(ncopy.c_str(), kind, src)) return S_FALSE;
         if (src >= max_src_slots || count > max_src_slots - src) return E_FAIL;
         {
-            tt::ScopedLock lk(bind_lock);
+            tt::SysvScopedLock lk(bind_lock);
             bool inserted[128] = {};
             for (UINT i = 0; i < count; i++) {
                 UINT k = src + i;
@@ -3601,7 +3602,7 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
     {
         auto mi = ModuleInstance::acquire(instance);
         if (!mi) return E_INVALIDARG;
-        tt::ScopedLock lk(lock);
+        tt::SysvScopedLock lk(lock);
         if (!tt::try_vec_grow(libs, libs.size() + 1u)) return E_OUTOFMEMORY;
         libs.push_back(std::move(mi));
         return S_OK;
@@ -3609,7 +3610,7 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
     HRESULT WINAPI AddClipPlaneFromCBuffer(UINT slot, UINT entry) override
     {
         if (slot >= 14 || entry >= 4096) return E_INVALIDARG;
-        tt::ScopedLock lk(lock);
+        tt::SysvScopedLock lk(lock);
         if (clip_planes.size() >= 6) return E_INVALIDARG;
         if (!tt::try_vec_grow(clip_planes, clip_planes.size() + 1u)) return E_OUTOFMEMORY;
         clip_planes.push_back({ slot, entry });
@@ -3673,7 +3674,7 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
         std::vector<LinkClipPlane> cps;
         std::vector<tt::ComPtr<ModuleInstance>> cur_libs;
         {
-            tt::ScopedLock lk(lock);
+            tt::SysvScopedLock lk(lock);
             if (!tt::try_vec_grow(cps, clip_planes.size()) || !tt::try_vec_grow(cur_libs, libs.size()))
                 return finish(E_OUTOFMEMORY);
             cps.assign(clip_planes.begin(), clip_planes.end());
@@ -4033,7 +4034,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
     ~FunctionLinkingGraph() { pthread_mutex_destroy(&lock); }
 
     HRESULT fail_locked(HRESULT hr, const char *msg) { str_assign(last_error, msg ? msg : ""); return hr; }
-    HRESULT fail(HRESULT hr, const char *msg) { tt::ScopedLock lk(lock); return fail_locked(hr, msg); }
+    HRESULT fail(HRESULT hr, const char *msg) { tt::SysvScopedLock lk(lock); return fail_locked(hr, msg); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID3D11FunctionLinkingGraph_ }); }
 
@@ -4090,7 +4091,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         }
         bool dup = false;
         {
-            tt::ScopedLock lk(lock);
+            tt::SysvScopedLock lk(lock);
             if ((kind == FlgNodeKind::Input && input_node) || (kind == FlgNodeKind::Output && output_node)) {
                 dup = true;
             } else {
@@ -4107,7 +4108,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         ID3D11LinkingNode_ *out_iface = static_cast<ID3D11LinkingNode_ *>(node);
         if (!tt_probe_poke_copy(out_node, &out_iface, sizeof out_iface)) {
             {
-                tt::ScopedLock lk(lock);
+                tt::SysvScopedLock lk(lock);
                 if (kind == FlgNodeKind::Input && input_node == nd) input_node.reset();
                 else if (kind == FlgNodeKind::Output && output_node == nd) output_node.reset();
             }
@@ -4196,7 +4197,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         node->data = nd;
         bool pushed = false;
         {
-            tt::ScopedLock lk(lock);
+            tt::SysvScopedLock lk(lock);
             if (tt::try_vec_grow(call_nodes, call_nodes.size() + 1u)) {
                 nd->node_id = next_node_id++;
                 call_nodes.push_back(nd);
@@ -4212,7 +4213,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         ID3D11LinkingNode_ *out_iface = static_cast<ID3D11LinkingNode_ *>(node);
         if (!tt_poke(out_node, out_iface)) {
             {
-                tt::ScopedLock lk(lock);
+                tt::SysvScopedLock lk(lock);
                 auto it = std::find(call_nodes.begin(), call_nodes.end(), nd);
                 if (it != call_nodes.end()) call_nodes.erase(it);
             }
@@ -4280,7 +4281,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         }
         bool pushed = false;
         {
-            tt::ScopedLock lk(lock);
+            tt::SysvScopedLock lk(lock);
             if (tt::try_vec_grow(edges, edges.size() + 1u)) {
                 edges.push_back({ std::move(sdata), std::move(ddata), src_idx, dst_idx,
                                   std::move(src_sw_str), std::move(dst_sw_str) });
@@ -4297,7 +4298,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         if (!error || !tt_mem_writable(error, sizeof(*error)) || !tt_poke_zero(error, sizeof(*error))) return E_INVALIDARG;
         std::string err_copy;
         {
-            tt::ScopedLock lk(lock);
+            tt::SysvScopedLock lk(lock);
             if (!tt::try_str_reserve(err_copy, last_error.size())) return E_OUTOFMEMORY;
             err_copy = last_error;
         }
@@ -4487,7 +4488,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         std::string hlsl;
         bool oom = false;
         {
-            tt::ScopedLock lk(lock);
+            tt::SysvScopedLock lk(lock);
             if (!build_hlsl("main", false, hlsl, &oom)) return oom ? E_OUTOFMEMORY : E_FAIL;
             last_error.clear();
         }
@@ -4506,7 +4507,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         std::vector<FlgCallRef> calls_snap;
         bool built = false, has_calls = false, has_out = false, oom = false;
         {
-            tt::ScopedLock lk(lock);
+            tt::SysvScopedLock lk(lock);
             built = build_hlsl("%ENTRY%", true, hlsl, &oom);
             if (!built) {
                 if (tt::try_str_reserve(err_copy, last_error.size())) err_copy = last_error;

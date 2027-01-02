@@ -15,6 +15,7 @@
 #include "util/try_alloc.h"
 #include "util/wow64_out.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <errno.h>
 #include <limits.h>
 #include <sys/mman.h>
@@ -129,7 +130,7 @@ static token_snap snap_token(const token *tk)
     token_snap s;
     bool sys = tk == process_token() && tt_caller_is_system_service();   /* (takes the token's lock itself) */
     s.user = token_user_sid(tk);
-    tt::ScopedLock l(const_cast<token *>(tk)->lock);
+    tt::SysvScopedLock l(const_cast<token *>(tk)->lock);
     s.kind = tk->kind;
     s.deny_only = tk->deny_only;
     s.il = token_effective_il_locked(tk);
@@ -949,7 +950,7 @@ static bool caller_is_privileged_admin(bool allow_tcb)
     bool is_sys_svc = tt_caller_is_system_service();
     TokRef cur((HANDLE)(LONG_PTR)-6);
     if (!cur) return false;
-    tt::ScopedLock l(cur->lock);
+    tt::SysvScopedLock l(cur->lock);
     if (cur->kind & IMP_ANONYMOUS) return false;
     if (token_type_imp(cur.t) && (cur->kind & 0xFFu) < 2u /* SecurityImpersonation */) return false;
     if (cur->appcontainer || cur->nrestrict || cur->write_restricted || cur->deny_only || cur->filtered)
@@ -1260,7 +1261,7 @@ static_assert(sizeof(tok_blob) == 124 && offsetof(tok_blob, il) == 32 && offseto
 enum { TB_ELEVATED = 1, TB_FILTERED = 2, TB_OWNER_ADMINS = 4, TB_DACL = 8, TB_SESSION1 = 16, TB_LABEL_EXPLICIT = 32, TB_SRC_ADVAPI = 64, TB_WRITE_RESTRICTED = 128, TB_LUA = 1024, TB_APPCONTAINER = 2048, TB_ACCT_SHIFT = 8, TB_ACCT_MASK = 0x300 };
 static uint32_t token_blob_sd(token *t, const std::vector<BYTE> *sd, uint8_t *buf, uint32_t cap)
 {
-    tt::ScopedLock l(t->lock);
+    tt::SysvScopedLock l(t->lock);
     uint32_t dl = t->dacl ? (uint32_t)t->dacl->size() : 0;
     uint32_t sl = sd ? (uint32_t)sd->size() : 0;
     uint64_t ncaps64 = t->appcontainer ? (uint64_t)t->caps.size() : 0u;
@@ -1348,7 +1349,7 @@ bool token_unblob(token *t, const uint8_t *buf, uint32_t size)
         nd = new (std::nothrow) std::vector<BYTE>(dp, dp + b.dacl_len);
         if (!nd) return false;
     }
-    tt::ScopedLock l(t->lock);
+    tt::SysvScopedLock l(t->lock);
     t->nprivs = (int)b.nprivs;
     for (int i = 0; i < t->nprivs; i++) { memcpy(&t->p[i].luid, p, 4); memcpy(&t->p[i].attrs, p + 4, 4); p += 8; }
     t->restrict_sids = std::move(restrict_tmp);
@@ -1373,7 +1374,7 @@ bool token_unblob(token *t, const uint8_t *buf, uint32_t size)
  * or a session-0 service that disabled SeDebugPrivilege (TKS-3) */
 bool token_restricted(token *t)
 {
-    tt::ScopedLock l(t->lock);
+    tt::SysvScopedLock l(t->lock);
     int k = tt_session0 ? priv_index(t, 20 /* SeDebugPrivilege */) : -1;
     bool s0_dbg_off = tt_session0 && (k < 0 || !(t->p[k].attrs & 2u /* SE_PRIVILEGE_ENABLED */));
     return t->filtered || t->appcontainer || t->il >= 0 || t->nprivs < (t->elevated ? ADMIN_PRIVS : STANDARD_PRIVS) || s0_dbg_off;
@@ -1381,7 +1382,7 @@ bool token_restricted(token *t)
 bool token_needs_blob(token *t)
 {
     if (token_restricted(t)) return true;
-    tt::ScopedLock l(t->lock);
+    tt::SysvScopedLock l(t->lock);
     return t->modified_state || t->dacl != nullptr || t->acct != TOK_ACCT_USER ||
            t->other_session || t->src_advapi || t->deny_only != 0 || t->owner_admins != t->elevated;
 }
@@ -1430,7 +1431,7 @@ bool tt_spawn_session0(void)
 {
     if (tt_spawn_session1) return false;
     if (spawn_token) {
-        tt::ScopedLock l(spawn_token->lock);
+        tt::SysvScopedLock l(spawn_token->lock);
         return token_session(spawn_token) == 0;
     }
     return tt_session0;
@@ -1459,7 +1460,7 @@ DWORD tt_caller_il(void)
 {
     TokRef t((HANDLE)(LONG_PTR)-6);
     if (!t) return 8192;
-    tt::ScopedLock l(t->lock);
+    tt::SysvScopedLock l(t->lock);
     if ((t->kind & IMP_ANONYMOUS) || (token_type_imp(t.t) && (t->kind & 0xFFu) < 2u)) return 0;
     return token_effective_il_locked(t.t);
 }
@@ -1469,7 +1470,7 @@ void tt_token_adopt(const uint8_t *blob, uint32_t size, bool impersonation)
     if (!impersonation) {
         token *t = process_token();
         if (!token_unblob(t, blob, size)) { TT_TRACE("spawn: the creator's token blob is not valid: the default token\n"); return; }
-        tt::ScopedLock l(t->lock);
+        tt::SysvScopedLock l(t->lock);
         t->kind = KIND_PRIMARY;
         t->modified_state = true;
         t->other_session = false;   /* the process is in its session (tt_spawn_session0; bug: a CreateProcessAsUser child's token said 0) */
@@ -1966,7 +1967,7 @@ static WINAPI LONG tt_LsaAddAccountRights(HANDLE pol, void *sid, void *rights, U
     st = lsa_parse_rights_array(rights, n, to_add);
     if (st) return st;
 
-    tt::ScopedLock lk(lsa_rights_lock);
+    tt::SysvScopedLock lk(lsa_rights_lock);
     std::vector<std::u16string> cur;
     bool oom = false;
     bool existed = lsa_reg_read_rights(subkey, cur, &oom);
@@ -2003,7 +2004,7 @@ static WINAPI LONG tt_LsaRemoveAccountRights(HANDLE pol, void *sid, BOOLEAN all,
         if (st) return st;
     }
 
-    tt::ScopedLock lk(lsa_rights_lock);
+    tt::SysvScopedLock lk(lsa_rights_lock);
     std::vector<std::u16string> cur;
     bool oom = false;
     if (!lsa_reg_read_rights(subkey, cur, &oom))
@@ -2045,7 +2046,7 @@ static WINAPI LONG tt_LsaEnumerateAccountRights(HANDLE pol, void *sid, void **ri
 
     std::vector<std::u16string> cur;
     {
-        tt::ScopedLock lk(lsa_rights_lock);
+        tt::SysvScopedLock lk(lsa_rights_lock);
         bool oom = false;
         if (!lsa_reg_read_rights(subkey, cur, &oom) || cur.empty())
             return oom ? ST_LSA_INSUFFICIENT_RESOURCES_ : ST_LSA_OBJECT_NAME_NOT_FOUND_;
@@ -2115,7 +2116,7 @@ HANDLE lsa_alloc_custom_handle(int kind, intptr_t data, void (*destroy)(void *),
 }
 bool lsa_read_rights_for_sid(const std::u16string &subkey, std::vector<std::u16string> &out)
 {
-    tt::ScopedLock lk(lsa_rights_lock);
+    tt::SysvScopedLock lk(lsa_rights_lock);
     return lsa_reg_read_rights(subkey, out);
 }
 }
@@ -2236,7 +2237,7 @@ static WINAPI NTSTATUS_S tt_RtlAdjustPrivilege(ULONG luid, BOOLEAN enable, BOOLE
     if (!k) return (NTSTATUS_S)0xC000007C;   /* STATUS_NO_TOKEN */
     BOOLEAN prev = 0;
     {
-        tt::ScopedLock l(k->lock);
+        tt::SysvScopedLock l(k->lock);
         int i = priv_index(k.t, luid);
         if (i < 0) return (NTSTATUS_S)0xC0000061;   /* STATUS_PRIVILEGE_NOT_HELD */
         prev = (k->p[i].attrs & 2) != 0;
@@ -2487,7 +2488,7 @@ static WINAPI NTSTATUS_S tt_NtAdjustGroupsToken(HANDLE token_h, BOOLEAN reset_to
  * from a root AppContainer (8 subauths) with a subset of src->caps is permitted. */
 static bool lowbox_can_derive(token *src, const sid_buf &pkg, const std::vector<group_def> &caps)
 {
-    tt::ScopedLock l(src->lock);
+    tt::SysvScopedLock l(src->lock);
     if (!src->appcontainer) return true;
     static const BYTE kAppAuth[6] = { 0, 0, 0, 0, 0, 15 };
     const BYTE *pb = src->pkg_sid.b;
@@ -2511,7 +2512,7 @@ static token *lowbox_make(token *src, const sid_buf &pkg, std::vector<group_def>
     DWORD kind = to_primary ? (KIND_PRIMARY | 2u | (src->kind & IMP_ANONYMOUS)) : src->kind;
     token *n = token_copy(src, kind);
     if (!n) return nullptr;
-    if (to_primary) { tt::ScopedLock l(src->lock); n->modified = src->modified; }
+    if (to_primary) { tt::SysvScopedLock l(src->lock); n->modified = src->modified; }
     n->elevated = false;
     n->owner_admins = false;
     n->filtered = true;

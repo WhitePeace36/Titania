@@ -20,6 +20,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include <climits>
 #include <new>
 #include <errno.h>
@@ -192,7 +193,7 @@ static proc_entry *procs = &dos_entry;   /* installed ones go in front */
 static pthread_mutex_t procs_lock = PTHREAD_MUTEX_INITIALIZER;
 static proc_entry *proc_acquire(FOURCC fcc, tt::UnwindUndo *u = nullptr)
 {
-    tt::ScopedLock l(procs_lock);
+    tt::SysvScopedLock l(procs_lock);
     proc_entry *e = procs;
     while (e && e->fcc != fcc) e = e->next;
     if (e && builtin_entry(e)) e = nullptr;   /* mmioOpen's own file and memory paths */
@@ -205,7 +206,7 @@ static proc_entry *proc_acquire(FOURCC fcc, tt::UnwindUndo *u = nullptr)
 static void proc_release(proc_entry *e, tt::UnwindUndo *u = nullptr)
 {
     if (!e) { if (u) u->end(); return; }
-    tt::ScopedLock l(procs_lock);
+    tt::SysvScopedLock l(procs_lock);
     if (u) u->end();
     e->users--;
 }
@@ -376,7 +377,7 @@ static HANDLE publish(mmio *m, tt::UnwindUndo *u = nullptr)
 {
     mmio_drain_retired();
     m->info.hmmio = (HANDLE)m;
-    tt::ScopedLock l(files_lock);
+    tt::SysvScopedLock l(files_lock);
     m->next_open = open_files; open_files = m;
     if (u) u->end();
     return (HANDLE)m;
@@ -399,7 +400,7 @@ struct MmioUse {
     {
         mmio_drain_retired();
         if (!h) return nullptr;
-        tt::ScopedLock l(files_lock);
+        tt::SysvScopedLock l(files_lock);
         for (mmio *x = open_files; x; x = x->next_open)
             if ((HANDLE)x == h) {
                 __atomic_add_fetch(&x->users, 1, __ATOMIC_RELAXED);
@@ -793,7 +794,7 @@ static WINAPI LRESULT closed_ioproc(char *, UINT, LPARAM, LPARAM) { return -1; }
 /* takes the file off the list; false: another mmioClose did */
 static bool unlink_file(mmio *m)
 {
-    tt::ScopedLock l(files_lock);
+    tt::SysvScopedLock l(files_lock);
     mmio **pp = &open_files;
     while (*pp && *pp != m) pp = &(*pp)->next_open;
     if (!*pp) return false;
@@ -811,7 +812,7 @@ static WINAPI UINT tt_mmioClose(HANDLE h, UINT flags)
     if (!m) return MMSYSERR_INVALHANDLE;
     UINT r = 0;
     tt::UnwindUndo io_undo(nullptr, tt_heap_free, false, false);
-    tt::ScopedLock ml(m->mu);
+    tt::SysvScopedLock ml(m->mu);
     if (u.calls && m->proc == closed_ioproc) return MMSYSERR_INVALHANDLE;   /* closed since the lookup */
     if (!u.calls && !m->mem && m->fh == INVALID_HANDLE_VALUE) return MMSYSERR_INVALHANDLE;
     if (!flush_buf(m, io_undo)) return MMIOERR_CANNOTWRITE;   /* Win11 (sweep165): failed flush returns 262 and keeps file open */
@@ -840,7 +841,7 @@ static WINAPI UINT tt_mmioClose(HANDLE h, UINT flags)
     mmio *m = u.get();
     if (!m) return -1;
     tt::UnwindUndo io_undo(nullptr, tt_heap_free, false, false);
-    tt::ScopedLock ml(m->mu);
+    tt::SysvScopedLock ml(m->mu);
     LONG size = 0;
     if (m->mem && origin != SEEK_SET && origin != SEEK_CUR && origin != SEEK_END) {   /* Win11: rewinds, returns 0 */
         m->info.pchNext = m->info.pchBuffer;
@@ -895,11 +896,11 @@ static WINAPI UINT tt_mmioClose(HANDLE h, UINT flags)
     mmio *m = u.get();
     if (!m) return -1;
     if (n > 0 && (!buf || !tt_mem_writable(buf, (size_t)n))) {
-        tt::ScopedLock ml(m->mu);
+        tt::SysvScopedLock ml(m->mu);
         return (m->mem && !m->info.pchBuffer) ? 0 : -1;
     }
     tt::UnwindUndo io_undo(nullptr, tt_heap_free, false, false);
-    tt::ScopedLock ml(m->mu);
+    tt::SysvScopedLock ml(m->mu);
     if (m->mem && (n < 0 || !m->info.pchBuffer)) return 0;   /* Win11: nothing to read, not an error */
     if (n < 0) return -1;
     if (n == 0) return 0;
@@ -946,7 +947,7 @@ static WINAPI UINT tt_mmioClose(HANDLE h, UINT flags)
     mmio *m = u.get();
     if (!m || n < 0 || (n > 0 && (!buf || !tt_mem_readable(buf, (size_t)n)))) return -1;
     tt::UnwindUndo io_undo(nullptr, tt_heap_free, false, false);
-    tt::ScopedLock ml(m->mu);
+    tt::SysvScopedLock ml(m->mu);
     if (!m->mem && (m->info.dwFlags & MMIO_RWMODE) == MMIO_READ) return -1;   /* Win11: a memory file is writable */
     if (m->mem) {
         LONG pos = cur_pos(m);
@@ -992,7 +993,7 @@ static WINAPI UINT tt_mmioGetInfo(HANDLE h, MMIOINFO_ *out, UINT flags)
     if (!out || !tt_mem_writable(out, sizeof(MMIOINFO_))) return MMSYSERR_INVALPARAM;
     MMIOINFO_ snap;
     {
-        tt::ScopedLock ml(m->mu);
+        tt::SysvScopedLock ml(m->mu);
         snap = m->info;
     }
     memcpy(out, &snap, sizeof snap);
@@ -1015,7 +1016,7 @@ static WINAPI UINT tt_mmioSetInfo(HANDLE h, const MMIOINFO_ *in, UINT flags)
     if (!in || !tt_mem_readable(in, sizeof(MMIOINFO_))) return MMSYSERR_INVALPARAM;
     MMIOINFO_ loc;
     memcpy(&loc, in, sizeof loc);
-    tt::ScopedLock ml(m->mu);
+    tt::SysvScopedLock ml(m->mu);
     apply_info(m, &loc);
     return 0;
 }
@@ -1033,7 +1034,7 @@ static WINAPI UINT tt_mmioAdvance(HANDLE h, MMIOINFO_ *io, UINT flags)
     UINT ret = 0;
     {
         tt::UnwindUndo io_undo(nullptr, tt_heap_free, false, false);
-        tt::ScopedLock ml(m->mu);
+        tt::SysvScopedLock ml(m->mu);
         if (!m->info.pchBuffer) return MMIOERR_UNBUFFERED;
         if (io) apply_info(m, &loc);
         if (flags == MMIO_WRITE) {
@@ -1066,7 +1067,7 @@ static WINAPI UINT tt_mmioSetBuffer(HANDLE h, char *buf, LONG size, UINT flags)
     if (size < 0) return MMSYSERR_INVALPARAM;
     if (size > 0 && buf && !tt_mem_writable(buf, (size_t)size)) return MMSYSERR_INVALPARAM;
     tt::UnwindUndo io_undo(nullptr, tt_heap_free, false, false);
-    tt::ScopedLock ml(m->mu);
+    tt::SysvScopedLock ml(m->mu);
     LONG pos = cur_pos(m);
     if (!flush_buf(m, io_undo)) return MMIOERR_CANNOTWRITE;
     bool new_own = false;
@@ -1092,7 +1093,7 @@ static WINAPI UINT tt_mmioFlush(HANDLE h, UINT flags)
     mmio *m = u.get();
     if (!m) return MMSYSERR_INVALHANDLE;
     tt::UnwindUndo io_undo(nullptr, tt_heap_free, false, false);
-    tt::ScopedLock ml(m->mu);
+    tt::SysvScopedLock ml(m->mu);
     if (!flush_buf(m, io_undo)) return MMIOERR_CANNOTWRITE;
     if (m->fh != INVALID_HANDLE_VALUE && !((BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&k32_FlushFileBuffers, "kernel32", "FlushFileBuffers"))(m->fh) &&
         (m->info.dwFlags & MMIO_RWMODE) != MMIO_READ && tt_get_last_error() != 5 /* ERROR_ACCESS_DENIED */ && tt_get_last_error() != 6 /* ERROR_INVALID_HANDLE */) return MMIOERR_CANNOTWRITE;
@@ -1261,7 +1262,7 @@ static WINAPI LRESULT tt_mmioSendMessage(HANDLE h, UINT msg, LPARAM a, LPARAM b)
     MmioUse u(h);
     mmio *m = u.get();
     if (!m || msg < MMIOM_USER) return 0;
-    tt::ScopedLock ml(m->mu);
+    tt::SysvScopedLock ml(m->mu);
     if (!m->proc) return MMSYSERR_NOTSUPPORTED;   /* the built-in DOS and MEM procedures know no user messages */
     return send_locked(m, msg, a, b);
 }

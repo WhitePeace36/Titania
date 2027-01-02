@@ -18,6 +18,7 @@
 #include "util/peek_len.h"
 #include "util/stream_copy.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include <wctype.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -817,7 +818,7 @@ struct Stream final : IStream_ {
             pthread_mutex_destroy(&m);
         }
         size_t len() const { return hg ? hsize : size; }
-        void *handle() { tt::ScopedLock l(m); return hg; }
+        void *handle() { tt::SysvScopedLock l(m); return hg; }
         /* Materialize a real GMEM_MOVEABLE HGLOBAL for a stream created with CreateStreamOnHGlobal(NULL, ...), at the
          * first GetHGlobalFromStream or when it grows big (resize); caller holds m. */
         void *ensure_hglobal()
@@ -919,7 +920,7 @@ struct Stream final : IStream_ {
     void publish()
     {
         LiveShard &sh = live_shards()[live_shard_idx(static_cast<const IStream_ *>(this))];
-        tt::ScopedLock l(sh.m);
+        tt::SysvScopedLock l(sh.m);
         live_prev = nullptr;
         live_next = sh.head;
         if (sh.head) sh.head->live_prev = this;
@@ -930,7 +931,7 @@ struct Stream final : IStream_ {
     {
         if (!published) return;
         LiveShard &sh = live_shards()[live_shard_idx(static_cast<const IStream_ *>(this))];
-        tt::ScopedLock l(sh.m);
+        tt::SysvScopedLock l(sh.m);
         if (!published) return;
         if (live_prev) live_prev->live_next = live_next;
         else sh.head = live_next;
@@ -951,7 +952,7 @@ struct Stream final : IStream_ {
     {
         if (!st) return nullptr;
         LiveShard &sh = live_shards()[live_shard_idx(static_cast<const void *>(st))];
-        tt::ScopedLock l(sh.m);
+        tt::SysvScopedLock l(sh.m);
         for (Stream *cur = sh.head; cur; cur = cur->live_next) {
             if (static_cast<IStream_ *>(cur) == st)
                 return cur->try_addref() ? cur : nullptr;
@@ -1001,7 +1002,7 @@ struct Stream final : IStream_ {
         if (got && !tt_mem_writable(got, sizeof(*got))) return (HRESULT)0x80030009;
         if (!b && n) {
             bool is_hg = false;
-            { tt::ScopedLock l(mb->m); is_hg = mb->is_hglobal; }
+            { tt::SysvScopedLock l(mb->m); is_hg = mb->is_hglobal; }
             if (is_hg) return E_INVALIDARG;   /* HGLOBAL stream leaves *pcbRead untouched (Win11 26100) */
             if (got && !tt_poke(got, (ULONG)0)) return (HRESULT)0x80030009;
             return (HRESULT)0x80030009;
@@ -1013,7 +1014,7 @@ struct Stream final : IStream_ {
         ULONG r = 0;
         bool is_hg = false;
         {
-            tt::ScopedLock l(mb->m);
+            tt::SysvScopedLock l(mb->m);
             is_hg = mb->is_hglobal;
             size_t sz = 0;
             BYTE *p = mb->lock(&sz);
@@ -1048,7 +1049,7 @@ struct Stream final : IStream_ {
         if (put_ && !tt_mem_writable(put_, sizeof(*put_))) return (HRESULT)0x80030009;
         if (put_ && !tt_poke(put_, (ULONG)0)) return (HRESULT)0x80030009;
         if (!n) {
-            tt::ScopedLock l(mb->m);
+            tt::SysvScopedLock l(mb->m);
             return mb->is_hglobal && pos > mb->len() && !mb->resize(pos) ? E_OUTOFMEMORY : S_OK;
         }
         if (!b || !tt_mem_readable(b, n)) return (HRESULT)0x80030009;   /* STG_E_INVALIDPOINTER */
@@ -1057,7 +1058,7 @@ struct Stream final : IStream_ {
         if (!tmp.read(b, n)) return (HRESULT)0x80030009;
         bool is_hg = false;
         {
-            tt::ScopedLock l(mb->m);
+            tt::SysvScopedLock l(mb->m);
             if (n > UINT64_MAX - pos) return E_OUTOFMEMORY;
             is_hg = mb->is_hglobal;
             if (pos + n > mb->len() && !mb->resize(pos + n)) return E_OUTOFMEMORY;
@@ -1078,7 +1079,7 @@ struct Stream final : IStream_ {
         if (put_ && !tt_poke(put_, n)) return (HRESULT)0x80030009;
         return S_OK;
     }
-    uint64_t size() { tt::ScopedLock l(mb->m); return mb->len(); }
+    uint64_t size() { tt::SysvScopedLock l(mb->m); return mb->len(); }
     HRESULT WINAPI TT_NOSP Seek(int64_t off, DWORD origin, uint64_t *newpos) override
     {
         if (newpos && !tt_mem_writable(newpos, sizeof(*newpos))) return (HRESULT)0x80030009;
@@ -1119,7 +1120,7 @@ struct Stream final : IStream_ {
     }
     HRESULT WINAPI SetSize(uint64_t n) override
     {
-        tt::ScopedLock l(mb->m);
+        tt::SysvScopedLock l(mb->m);
         if (mb->is_hglobal) n = (uint32_t)n;   /* HGLOBAL streams ignore HighPart (Windows) */
         return mb->resize(n) ? S_OK : E_OUTOFMEMORY;
     }
@@ -1135,7 +1136,7 @@ struct Stream final : IStream_ {
         {
             bool early = false, past_end = false;
             {
-                tt::ScopedLock l(mb->m);
+                tt::SysvScopedLock l(mb->m);
                 if (mb->is_hglobal && (!n || pos >= mb->len())) {
                     early = true;
                     past_end = pos > mb->len();
@@ -1151,7 +1152,7 @@ struct Stream final : IStream_ {
         if (!dst) return (HRESULT)0x80030009; /* STG_E_INVALIDPOINTER */
         if (dst == this) {   /* moves behind both the bytes read and those written, but changes none (Win11 26100) */
             {
-                tt::ScopedLock l(mb->m);
+                tt::SysvScopedLock l(mb->m);
                 n = std::min<uint64_t>(n, pos < mb->len() ? mb->len() - pos : 0);
                 pos += 2 * n;
             }
@@ -1214,7 +1215,7 @@ struct Stream final : IStream_ {
         if (!out || !tt_mem_writable(out, sizeof *out) || !tt_probe_poke_copy(out, &null_p, sizeof null_p)) return E_INVALIDARG;
         Stream *c = new (std::nothrow) Stream(mb);
         if (!c) return E_OUTOFMEMORY;
-        { tt::ScopedLock l(mb->m); c->pos = pos; }
+        { tt::SysvScopedLock l(mb->m); c->pos = pos; }
         c->name = name;
         __atomic_add_fetch(&mb->refs, 1, __ATOMIC_ACQ_REL);
         c->publish();
@@ -1357,14 +1358,14 @@ static WINAPI LONG tt_GetHGlobalFromStream(IStream_ *st, void **out)
     if (!s) return E_INVALIDARG;
     bool is_hg = false;
     {
-        tt::ScopedLock l(s->mb->m);
+        tt::SysvScopedLock l(s->mb->m);
         is_hg = s->mb->is_hglobal;
     }
     if (!is_hg) { s->Release(); return E_INVALIDARG; }   /* SHCreateMemStream: not an HGLOBAL stream */
     if (!tt_mem_writable(out, sizeof *out)) { s->Release(); return E_POINTER; }
     void *hg = nullptr;
     {
-        tt::ScopedLock l(s->mb->m);
+        tt::SysvScopedLock l(s->mb->m);
         hg = s->mb->ensure_hglobal();
     }
     s->Release();

@@ -31,6 +31,7 @@
 #include "util/k32_alloc.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <new>
 #include <vector>
 #include <string.h>
@@ -400,7 +401,7 @@ LRESULT WINAPI clip_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         ClipBox *box = nullptr;
         FORMATETC_ f = { (WORD)wp, nullptr, 1, -1, tymed_for((UINT)wp) };
         {
-            tt::ScopedLock lk(clip_lock);
+            tt::SysvScopedLock lk(clip_lock);
             box = (clip_wnd == h) ? clip_src : nullptr;
             if (box) box->pin();
             for (const auto &e : clip_fmts) if (e.cfFormat == (WORD)wp) { f = e; break; }
@@ -413,7 +414,7 @@ LRESULT WINAPI clip_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         ClipBox *box = nullptr;
         bool fmts_ok = false;
         {
-            tt::ScopedLock lk(clip_lock);
+            tt::SysvScopedLock lk(clip_lock);
             box = (clip_wnd == h) ? clip_src : nullptr;
             if (box) box->pin();
             if (fmts.v && tt::try_vec_grow(*fmts.v, clip_fmts.size())) {
@@ -436,7 +437,7 @@ LRESULT WINAPI clip_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
     case 0x0307: {                                   /* WM_DESTROYCLIPBOARD: someone else owns it now */
         ClipBox *old = nullptr;
-        { tt::ScopedLock lk(clip_lock); if (clip_wnd == h) release_src_locked(&old); }
+        { tt::SysvScopedLock lk(clip_lock); if (clip_wnd == h) release_src_locked(&old); }
         if (old) old->unpin();
         return 0;
     }
@@ -514,7 +515,7 @@ class ClipData final : public IDataObject_ {
         ClipBox *cand = nullptr;
         HWND ow = nullptr;
         {
-            tt::ScopedLock lk(clip_lock);
+            tt::SysvScopedLock lk(clip_lock);
             if (latched_) {
                 ClipBox *b = latched_;
                 b->pin();
@@ -537,7 +538,7 @@ class ClipData final : public IDataObject_ {
         ClipBox *drop = nullptr;
         ClipBox *ret = nullptr;
         {
-            tt::ScopedLock lk(clip_lock);
+            tt::SysvScopedLock lk(clip_lock);
             if (latched_) {
                 drop = cand;
                 ret = latched_;
@@ -592,7 +593,7 @@ public:
         LONG r = __atomic_sub_fetch(&cd_refs_, 1, __ATOMIC_ACQ_REL);
         if (__builtin_expect(r == 0, 0)) TT_COM_COLD({
             {
-                tt::ScopedLock lk(clip_lock);
+                tt::SysvScopedLock lk(clip_lock);
                 if (cached_clip_data == this) cached_clip_data = nullptr;
             }
             ClipBox *b = latched_;
@@ -783,7 +784,7 @@ public:
         ClipBox *box = nullptr;
         HWND w = nullptr;
         {
-            tt::ScopedLock lk(clip_lock);
+            tt::SysvScopedLock lk(clip_lock);
             box = clip_src;
             if (box) box->pin();
             w = clip_wnd;
@@ -811,7 +812,7 @@ public:
         std::vector<FORMATETC_> v;
         bool oom = false;
         {
-            tt::ScopedLock lk(clip_lock);
+            tt::SysvScopedLock lk(clip_lock);
             if (clip_wnd && owner == clip_wnd && !clip_fmts.empty()) {
                 if (!tt::try_vec_grow(v, clip_fmts.size())) oom = true;
                 else v = clip_fmts;
@@ -894,7 +895,7 @@ static WINAPI HRESULT tt_OleSetClipboard(IDataObject_ *data)
     if (!EmptyClipboard_()) { close_undo.end(); CloseClipboard_(); return CLIPBRD_E_CANT_EMPTY; }   /* our old object goes in WM_DESTROYCLIPBOARD */
     if (!data) {
         ClipBox *old;
-        { tt::ScopedLock lk(clip_lock); release_src_locked(&old); }
+        { tt::SysvScopedLock lk(clip_lock); release_src_locked(&old); }
         close_undo.end();
         BOOL closed = CloseClipboard_();
         if (old) old->unpin();
@@ -976,7 +977,7 @@ static WINAPI HRESULT tt_OleSetClipboard(IDataObject_ *data)
     if (!box) { tt::com_release_safe(data); close_undo.end(); CloseClipboard_(); return E_OUTOFMEMORY; }
     ClipBox *old = nullptr;
     {
-        tt::ScopedLock lk(clip_lock);
+        tt::SysvScopedLock lk(clip_lock);
         old = clip_src;
         clip_src = box; clip_fmts.swap(*fmts.v); clip_wnd = w;
     }
@@ -998,7 +999,7 @@ static WINAPI HRESULT tt_OleFlushClipboard(void)
     HWND w = nullptr;
     bool fmts_ok = false;
     {
-        tt::ScopedLock lk(clip_lock);
+        tt::SysvScopedLock lk(clip_lock);
         box = clip_wnd ? clip_src : nullptr;
         if (box) box->pin();
         if (fmts.v && tt::try_vec_grow(*fmts.v, clip_fmts.size())) {
@@ -1017,7 +1018,7 @@ static WINAPI HRESULT tt_OleFlushClipboard(void)
     for (const auto &f : *fmts.v) render_one(box->p, f);
     ClipBox *old = nullptr;
     {
-        tt::ScopedLock lk(clip_lock);
+        tt::SysvScopedLock lk(clip_lock);
         if (clip_src == box) release_src_locked(&old);
         cached_clip_data = nullptr; /* flush creates a new clipboard snapshot for subsequent OleGetClipboard */
     }
@@ -1033,7 +1034,7 @@ static WINAPI HRESULT tt_OleIsCurrentClipboard(IDataObject_ *data)
     bool cur = false;
     HWND w = nullptr;
     {
-        tt::ScopedLock lk(clip_lock);
+        tt::SysvScopedLock lk(clip_lock);
         cur = clip_src && clip_src->p == data;
         w = clip_wnd;
     }
@@ -1051,7 +1052,7 @@ static WINAPI HRESULT tt_OleGetClipboard(IDataObject_ **out)
     DWORD seq = GetClipboardSequenceNumber_();
     bool known = false;
     {
-        tt::ScopedLock lk(clip_lock);
+        tt::SysvScopedLock lk(clip_lock);
         known = cached_clip_seq_valid && cached_clip_seq == seq;
     }
     if (!known) {
@@ -1061,7 +1062,7 @@ static WINAPI HRESULT tt_OleGetClipboard(IDataObject_ **out)
     }
     ClipData *cd = nullptr;
     {
-        tt::ScopedLock lk(clip_lock);
+        tt::SysvScopedLock lk(clip_lock);
         if (cached_clip_data && cached_clip_seq == seq && cached_clip_data->try_addref()) {
             cd = cached_clip_data;
         } else {
@@ -1084,7 +1085,7 @@ void tt_oleclip_apartment_teardown(long apt)
     /* Win11 26100 (sweep119): keep the clipboard IDataObject reference across OleUninitialize/CoUninitialize
      * while detaching & destroying the STA's hidden clipboard window so future threads never deadlock on it. */
     {
-        tt::ScopedLock lk(clip_lock);
+        tt::SysvScopedLock lk(clip_lock);
         if (clip_wnd == w) { clip_wnd = nullptr; clip_fmts.clear(); }
     }
     if (auto dw = (BOOL (WINAPI *)(HWND))OC_API("user32", "DestroyWindow")) dw(w);

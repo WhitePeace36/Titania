@@ -9,6 +9,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <new>
 #include <unordered_map>
@@ -499,7 +500,7 @@ public:
             if (!seen && nunique < 3) unique[nunique++] = pref;
         }
 
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         std::stable_sort(adapters_.begin(), adapters_.end(), [&unique, nunique](const DXCoreAdapterImpl *a, const DXCoreAdapterImpl *b) {
             const tt_display_adapter &ai = a->info(), &bi = b->info();
             bool ahw = dxcore_is_hardware(ai), bhw = dxcore_is_hardware(bi);
@@ -558,7 +559,7 @@ class DXCoreAdapterFactoryImpl final : public dxcore_ifaces::IDXCoreAdapterFacto
 
     void detach_notifs_locked(tt::IUnknown *obj)
     {
-        tt::ScopedLock nl(notif_lock_);
+        tt::SysvScopedLock nl(notif_lock_);
         auto oit = notifs_by_obj_.find(obj);
         if (oit == notifs_by_obj_.end()) return;
         for (uint32_t c : oit->second) notifs_by_cookie_.erase(c);
@@ -596,7 +597,7 @@ public:
         bool destroy = false;
         ULONG rem = 0;
         {
-            tt::ScopedLock cl(cache_lock_);
+            tt::SysvScopedLock cl(cache_lock_);
             LONG cur = __atomic_load_n(&a->refs_, __ATOMIC_ACQUIRE);
             while (cur > 0) {
                 /* If factory has no external refs and this drops the last non-cache ref (2 -> 1), drop cache ref too. */
@@ -626,7 +627,7 @@ public:
         bool destroy = false;
         ULONG rem = 0;
         {
-            tt::ScopedLock cl(cache_lock_);
+            tt::SysvScopedLock cl(cache_lock_);
             LONG cur = __atomic_load_n(&list->refs_, __ATOMIC_ACQUIRE);
             while (cur > 0) {
                 if (__atomic_compare_exchange_n(&list->refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
@@ -662,7 +663,7 @@ public:
     {
         std::vector<DXCoreAdapterImpl *> doomed;
         {
-            tt::ScopedLock cl(self->cache_lock_);
+            tt::SysvScopedLock cl(self->cache_lock_);
             if (__atomic_load_n(&self->refs_, __ATOMIC_ACQUIRE) == 0) {
                 for (auto it = self->live_adapters_by_luid_.begin(); it != self->live_adapters_by_luid_.end(); ) {
                     DXCoreAdapterImpl *a = it->second;
@@ -721,7 +722,7 @@ public:
             if (!tt::try_vec_grow(list_adapters, sys_adapters.size())) return E_OUTOFMEMORY;
             bool oom = false;
             {
-                tt::ScopedLock cl(cache_lock_);
+                tt::SysvScopedLock cl(cache_lock_);
                 for (const auto &ad : sys_adapters) {
                     DXCoreAdapterImpl *obj = get_or_create_adapter_locked(ad);
                     if (!obj) { oom = true; break; }
@@ -740,7 +741,7 @@ public:
         }
         bool list_inserted = false;
         {
-            tt::ScopedLock cl(cache_lock_);
+            tt::SysvScopedLock cl(cache_lock_);
             if (tt::try_hash_insert_probe(live_lists_)) {
                 live_lists_.insert(static_cast<tt::IUnknown *>(list));
                 list_inserted = true;
@@ -767,7 +768,7 @@ public:
                 if (!iid_ok) return E_NOINTERFACE;
                 DXCoreAdapterImpl *found = nullptr;
                 {
-                    tt::ScopedLock cl(self->cache_lock_);
+                    tt::SysvScopedLock cl(self->cache_lock_);
                     found = self->get_or_create_adapter_locked(ad);
                 }
                 if (!found) return E_OUTOFMEMORY;
@@ -827,14 +828,14 @@ public:
 
         uint32_t cookie = 0;
         {
-            tt::ScopedLock cl(cache_lock_);
+            tt::SysvScopedLock cl(cache_lock_);
             /* AdapterListStale applies to IDXCoreAdapterList; other notifications apply to IDXCoreAdapter. */
             bool owned = (notificationType == DXCoreNotif_AdapterListStale)
                 ? (live_lists_.find(dxCoreObject) != live_lists_.end())
                 : (live_adapter_objs_.find(dxCoreObject) != live_adapter_objs_.end());
             if (!owned) return E_INVALIDARG;
 
-            tt::ScopedLock nl(notif_lock_);
+            tt::SysvScopedLock nl(notif_lock_);
             for (size_t tries = 0; tries <= notifs_by_cookie_.size() + 1; tries++) {
                 uint32_t c = next_cookie_++;
                 if (!c) c = next_cookie_++;
@@ -871,7 +872,7 @@ public:
     HRESULT WINAPI UnregisterEventNotification(uint32_t eventCookie) override
     {
         if (!eventCookie) return E_INVALIDARG;
-        tt::ScopedLock l(notif_lock_);
+        tt::SysvScopedLock l(notif_lock_);
         auto it = notifs_by_cookie_.find(eventCookie);
         if (it == notifs_by_cookie_.end()) return E_INVALIDARG;
         tt::IUnknown *obj = it->second.object;

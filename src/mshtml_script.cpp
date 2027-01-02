@@ -17,6 +17,7 @@
 #include "util/stack_room.h"
 #include "util/try_shared.h"
 #include "util/com_cold.h"
+#include "util/sysv_lock.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -269,7 +270,7 @@ class MshtmlActiveScriptSite final : public IActiveScriptSite_s {
 
     IMshtmlDocumentHost *lock_host()
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (!host_ || !host_->host_try_addref()) return nullptr;
         return host_;
     }
@@ -430,7 +431,7 @@ public:
 
     void detach()
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         host_ = nullptr;
     }
 
@@ -815,7 +816,7 @@ class ScriptHostImpl final : public IScriptHost {
         }
         refs.hold(existing, drop_engine_vec);
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) {
                 l.unlock();
                 refs.undo(existing);
@@ -913,7 +914,7 @@ class ScriptHostImpl final : public IScriptHost {
         std::shared_ptr<EngineEntry> winner;
         bool is_loser = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) {
                 l.unlock();
                 eh_u.end();
@@ -957,7 +958,7 @@ class ScriptHostImpl final : public IScriptHost {
         HRESULT hr = resolve_script_clsid(lang, &clsid);
         if (hr < 0) return hr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) return E_FAIL;
             for (const auto &e : engines_) {
                 if (e && e->clsid == clsid) {
@@ -973,7 +974,7 @@ class ScriptHostImpl final : public IScriptHost {
     {
         if (!e || !e->as || !tt_probe_com_iface(e->as, 11, true)) return;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_ || e->disp_box) return;
         }
         WCHAR kWindow[] = { 'w','i','n','d','o','w',0 };
@@ -1013,7 +1014,7 @@ class ScriptHostImpl final : public IScriptHost {
                     if (sdx) { box->dispex = sdx; refs.give(sdx); }
                     std::shared_ptr<ScriptDispBox> discard;
                     {
-                        tt::ScopedLock l(mu_);
+                        tt::SysvScopedLock l(mu_);
                         if (!closed_ && !e->disp_box) {
                             e->disp_box = std::move(box);
                         } else {
@@ -1176,7 +1177,7 @@ public:
         if (!snap_box.v) return;
         std::vector<std::shared_ptr<EngineEntry>> &snap = *snap_box.v;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) return;
             all_connected_ = true;
             if (!tt::try_vec_grow(snap, engines_.size())) return;
@@ -1228,7 +1229,7 @@ public:
         CloseAllHold &h = hold ? *hold : hold_fb;
         tt::UnwindUndo hold_u(hold, CloseAllHold::drop);
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             closed_ = true;
             h.old.swap(engines_);
             disp_map_.clear();
@@ -1267,7 +1268,7 @@ public:
         if (!snap_box.v) return E_OUTOFMEMORY;
         std::vector<std::shared_ptr<EngineEntry>> &snap = *snap_box.v;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) return kDispEUnknown_s;
             if (!tt::try_vec_grow(snap, engines_.size())) return E_OUTOFMEMORY;
             snap = engines_;
@@ -1301,7 +1302,7 @@ public:
             } else {
                 SpBox<ScriptDispBox> box_h;
                 if (box_h.p) {
-                    { tt::ScopedLock l(mu_); *box_h.p = e->disp_box; }
+                    { tt::SysvScopedLock l(mu_); *box_h.p = e->disp_box; }
                     std::shared_ptr<ScriptDispBox> &box = *box_h.p;
                     if (box && box->disp && tt_probe_com_iface(box->disp, 7, true)) {
                         { tt::AppCall app; box->disp->AddRef(); }
@@ -1353,7 +1354,7 @@ public:
                         if (!name.empty()) memcpy(&canonical[0], name.data(), name.size() * sizeof(char16_t));
                     }
                     if (mb) refs.undo(mb);
-                    tt::ScopedLock l(mu_);
+                    tt::SysvScopedLock l(mu_);
                     if (closed_) return kDispEUnknown_s;
                     for (size_t k = 0; k < disp_map_.size(); k++) {
                         if (disp_map_[k].engine_idx == i && disp_map_[k].inner_id == inner) {
@@ -1388,7 +1389,7 @@ public:
         std::shared_ptr<EngineEntry> &e = *e_box.p;
         DISPID inner = -1;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_ || idx >= disp_map_.size()) return kDispEMember_s;
             size_t eidx = disp_map_[idx].engine_idx;
             if (eidx >= engines_.size()) return kDispEMember_s;
@@ -1412,7 +1413,7 @@ public:
         } else {
             SpBox<ScriptDispBox> box_h;
             if (box_h.p) {
-                { tt::ScopedLock l(mu_); *box_h.p = e->disp_box; }
+                { tt::SysvScopedLock l(mu_); *box_h.p = e->disp_box; }
                 std::shared_ptr<ScriptDispBox> &box = *box_h.p;
                 if (box && box->disp && tt_probe_com_iface(box->disp, 7, true)) {
                     { tt::AppCall app; box->disp->AddRef(); }
@@ -1452,7 +1453,7 @@ public:
         size_t idx = (size_t)(id - kScriptDispidBase);
         std::u16string nm;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_ || idx >= disp_map_.size()) return kDispEMember_s;
             nm = disp_map_[idx].orig_name;
         }
@@ -1465,7 +1466,7 @@ public:
         if (!snap_box.v) return E_OUTOFMEMORY;
         std::vector<std::shared_ptr<EngineEntry>> &snap = *snap_box.v;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) return S_OK;
             if (!tt::try_vec_grow(snap, engines_.size())) return E_OUTOFMEMORY;
             snap = engines_;

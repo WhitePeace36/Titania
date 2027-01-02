@@ -86,6 +86,7 @@ static bool p2s_poke_zero(void *dst, size_t n) { return tt_poke_zero(dst, n); }
 #include "util/com_slots.h"
 #include "util/try_shared.h"
 #include "util/copy_over.h"
+#include "util/sysv_lock.h"
 #include <libxml/parser.h>
 #include <libxml/tree.h>
 #include <unicode/uchar.h>
@@ -9921,17 +9922,17 @@ class ScriptDispatchObj final : public IDispatchEx_ {
         const void *self_key = static_cast<const void *>(static_cast<IDispatchEx_ *>(self));
         {
             LiveSdShard &sh = live_sd_shard(self_key);
-            tt::ScopedWrLock lk(sh.lock);
+            tt::SysvScopedWrLock lk(sh.lock);
             sh.set.erase(self_key);
         }
         if (self->vbs_tracked_ && self->state_) {
             self->vbs_tracked_ = 0;
-            tt::ScopedLock lk(self->state_->mu);
+            tt::SysvScopedLock lk(self->state_->mu);
             self->leave_live_locked(self->state_->vbs_live_instances);
         }
         if (self->js_tracked_ && self->state_) {
             self->js_tracked_ = 0;
-            tt::ScopedLock lk(self->state_->mu);
+            tt::SysvScopedLock lk(self->state_->mu);
             self->leave_live_locked(self->state_->js_live_objects);
         }
         if (self->state_) self->state_->global_scope.clear_if(self);
@@ -10071,7 +10072,7 @@ public:
         const void *self_key = static_cast<const void *>(static_cast<IDispatchEx_ *>(this));
         {
             LiveSdShard &sh = live_sd_shard(self_key);
-            tt::ScopedWrLock lk(sh.lock);
+            tt::SysvScopedWrLock lk(sh.lock);
             if (tt::try_hash_insert_probe(sh.set)) sh.set.insert(self_key);
         }
         if (state_ && !state_->is_vbscript) {
@@ -12147,7 +12148,7 @@ static ScriptDispatchObj *try_acquire_script_dispatch(const void *p)
 {
     if (!p) return nullptr;
     LiveSdShard &sh = live_sd_shard(p);
-    tt::ScopedRdLock lk(sh.lock);
+    tt::SysvScopedRdLock lk(sh.lock);
     ScriptDispatchObj *sd = nullptr;
     if (sh.set.find(p) != sh.set.end()) {
         auto *cand = static_cast<ScriptDispatchObj *>(const_cast<IDispatchEx_ *>(static_cast<const IDispatchEx_ *>(p)));
@@ -19180,7 +19181,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
             return true;
         }
         if (st) {
-            tt::ScopedLock lk(st->mu);
+            tt::SysvScopedLock lk(st->mu);
             if (!tt::try_vec_grow(st->vbs_unit_consts_stack, st->vbs_unit_consts_stack.size() + 1u)) {
                 *hr_out = E_OUTOFMEMORY;
                 return true;
@@ -19189,7 +19190,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         }
         *hr_out = script_eval_expr(scope, st, expr, out, depth + 1);
         if (st) {
-            tt::ScopedLock lk(st->mu);
+            tt::SysvScopedLock lk(st->mu);
             if (!st->vbs_unit_consts_stack.empty()) st->vbs_unit_consts_stack.pop_back();
         }
         return true;
@@ -19220,7 +19221,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         }
         bool saved_oe = false;
         if (st) {
-            tt::ScopedLock lk(st->mu);
+            tt::SysvScopedLock lk(st->mu);
             if (!tt::try_vec_grow(st->vbs_unit_consts_stack, st->vbs_unit_consts_stack.size() + 1u)) {
                 *hr_out = E_OUTOFMEMORY;
                 return true;
@@ -19231,7 +19232,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         }
         *hr_out = script_eval_block(tgt, st, code, false, nullptr, depth + 1);
         if (st) {
-            tt::ScopedLock lk(st->mu);
+            tt::SysvScopedLock lk(st->mu);
             st->option_explicit = saved_oe;
             if (!st->vbs_unit_consts_stack.empty()) st->vbs_unit_consts_stack.pop_back();
         }
@@ -23026,7 +23027,7 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
         bool pushed = false;
         void push(const std::shared_ptr<ScriptRuntimeState> &s, const std::unordered_map<std::u16string, VarBox> *m) {
             if (!s || !m || m->empty()) return;
-            tt::ScopedLock lk(s->mu);
+            tt::SysvScopedLock lk(s->mu);
             if (!tt::try_vec_grow(s->vbs_unit_consts_stack, s->vbs_unit_consts_stack.size() + 1u)) return;
             st = s;
             st->vbs_unit_consts_stack.push_back(m);
@@ -23034,7 +23035,7 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
         }
         ~UnitConstGuard() {
             if (pushed && st) {
-                tt::ScopedLock lk(st->mu);
+                tt::SysvScopedLock lk(st->mu);
                 if (!st->vbs_unit_consts_stack.empty()) st->vbs_unit_consts_stack.pop_back();
             }
         }
@@ -29976,7 +29977,7 @@ public:
             tt::BoxVec<ComBox<ScriptDispatchObj>> live;
             if (live.v) {
                 {
-                    tt::ScopedLock lk(rt_->mu);
+                    tt::SysvScopedLock lk(rt_->mu);
                     if (tt::try_vec_grow(*live.v, rt_->vbs_live_instances.size())) {
                         for (ScriptDispatchObj *inst : rt_->vbs_live_instances) {
                             if (inst && inst->try_addref()) {
@@ -39061,7 +39062,7 @@ public:
             tt::SelfPin<XMLParserObj> self_pin(this);
             tt::ComBoxNode<IUnknown> *node = nullptr;
             {
-                tt::ScopedLock lk(mu_);
+                tt::SysvScopedLock lk(mu_);
                 node = factory_.get();
                 if (node) node->pin();
             }
@@ -39775,7 +39776,7 @@ public:
     {
         std::u16string h, v;
         if (!safe_read_wstr(header, &h, false) || h.empty() || !safe_read_wstr(value, &v, true)) return E_INVALIDARG;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         if (!tt::try_vec_grow(req_headers_, req_headers_.size() + 1u)) return E_OUTOFMEMORY;
         req_headers_.push_back({ std::move(h), std::move(v) });
         return S_OK;
@@ -41217,7 +41218,7 @@ public:
     {
         std::u16string u;
         if (!safe_read_wstr(url, &u, false)) return E_INVALIDARG;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         if (!tt::try_vec_grow(urls_, urls_.size() + 1u)) return E_OUTOFMEMORY;
         urls_.push_back(std::move(u));
         return S_OK;
@@ -42633,7 +42634,7 @@ bool tt_is_script_dispatch(const void *p)
 {
     if (!p) return false;
     LiveSdShard &sh = live_sd_shard(p);
-    tt::ScopedRdLock lk(sh.lock);
+    tt::SysvScopedRdLock lk(sh.lock);
     return sh.set.count(p) != 0;
 }
 

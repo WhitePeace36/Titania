@@ -93,6 +93,7 @@ static bool ds_peek_wlen(const WCHAR *s, size_t *len) { return tt_peek_len(s, le
 #include "com_moniker.h"
 #include "wasapi_com.h"
 #include "oaidl.h"
+#include "util/sysv_lock.h"
 #include <atomic>
 #include <algorithm>
 #include <cmath>
@@ -122,7 +123,7 @@ static HRESULT locked_poke_bstr(pthread_mutex_t &mu, const std::u16string &field
     if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER;
     std::u16string s;
     {
-        tt::ScopedLock l(mu);
+        tt::SysvScopedLock l(mu);
         if (!tt::try_str_reserve(s, field.size())) return E_OUTOFMEMORY;
         s = field;
     }
@@ -3050,7 +3051,7 @@ public:
         if (n == 0) return S_OK;
         size_t start = 0, got = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             start = pos_;
             size_t avail = pos_ < items_.size() ? items_.size() - pos_ : 0;
             got = (size_t)n < avail ? (size_t)n : avail;
@@ -3059,7 +3060,7 @@ public:
         if (got == 0) return S_FALSE;
         std::vector<ttcom::IMoniker *> staged;
         if (!tt::try_vec_grow(staged, got)) {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (pos_ == start + got) pos_ = start;
             return E_OUTOFMEMORY;
         }
@@ -3077,7 +3078,7 @@ public:
         }
         if (!ok) {
             for (auto *m : staged) m->Release();
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (pos_ == start + got) pos_ = start;
             return E_POINTER;
         }
@@ -3101,7 +3102,7 @@ public:
     {
         if (!out || !ds_poke(out, (ttcom::IEnumMoniker *)nullptr)) return E_POINTER;
         size_t p = 0;
-        { tt::ScopedLock l(lock_); p = pos_; }
+        { tt::SysvScopedLock l(lock_); p = pos_; }
         std::vector<DeviceMonikerImpl *> copy;
         if (!tt::try_vec_grow(copy, items_.size())) return E_OUTOFMEMORY;
         for (auto *m : items_) { m->AddRef(); copy.push_back(m); }
@@ -3795,7 +3796,7 @@ struct ColorConvState {
         IMediaSample_ *old_p = nullptr;
         AM_MEDIA_TYPE *old_mt = nullptr;
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             old.swap(out_alloc);
             out_alloc.swap(a);
             if (!out_alloc) {
@@ -3812,7 +3813,7 @@ struct ColorConvState {
         IMediaSample_ *old_p = nullptr;
         AM_MEDIA_TYPE *old_mt = nullptr;
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             old_p = pending; pending = nullptr;
             old_mt = dyn_mt; dyn_mt = nullptr;
         }
@@ -3825,7 +3826,7 @@ struct ColorConvState {
         IMediaSample_ *old_p = nullptr;
         AM_MEDIA_TYPE *old_mt = nullptr;
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             active = false;
             old_a.swap(out_alloc);
             old_p = pending; pending = nullptr;
@@ -6317,7 +6318,7 @@ public:
                     st = color_state_;
                 }
                 if (st) {
-                    tt::ScopedLock l(st->mu);
+                    tt::SysvScopedLock l(st->mu);
                     out_s = st->pending; st->pending = nullptr;
                     pre_dyn = st->dyn_mt; st->dyn_mt = nullptr;
                 }
@@ -7060,7 +7061,7 @@ HRESULT WINAPI ColorConvInAlloc::GetBuffer(IMediaSample_ **s, REFERENCE_TIME *a,
     IMediaSample_ *old_pending = nullptr;
     AM_MEDIA_TYPE *old_mt = nullptr;
     {
-        tt::ScopedLock l(state_->mu);
+        tt::SysvScopedLock l(state_->mu);
         if (!state_->active || !state_->out_alloc) return hr;
         old_pending = state_->pending; state_->pending = nullptr;
         old_mt = state_->dyn_mt; state_->dyn_mt = nullptr;
@@ -7100,7 +7101,7 @@ HRESULT WINAPI ColorConvInAlloc::GetBuffer(IMediaSample_ **s, REFERENCE_TIME *a,
         IMediaSample_ *drop_s = nullptr;
         AM_MEDIA_TYPE *drop_mt = nullptr;
         {
-            tt::ScopedLock l(state_->mu);
+            tt::SysvScopedLock l(state_->mu);
             if (state_->active && state_->out_alloc) {
                 drop_s = state_->pending; state_->pending = out_s;
                 drop_mt = state_->dyn_mt; state_->dyn_mt = dyn;
@@ -8906,7 +8907,7 @@ ULONG WINAPI AllocPresenterImage::Release() { return owner_->Release(); }
 HRESULT WINAPI AllocPresenterWindowless::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
 ULONG WINAPI AllocPresenterWindowless::AddRef() { return owner_->AddRef(); }
 ULONG WINAPI AllocPresenterWindowless::Release() { return owner_->Release(); }
-HRESULT WINAPI AllocPresenterWindowless::GetNativeVideoSize(LONG *w, LONG *h, LONG *arw, LONG *arh)
+[[gnu::noinline]] HRESULT WINAPI AllocPresenterWindowless::GetNativeVideoSize(LONG *w, LONG *h, LONG *arw, LONG *arh)
 {
     if (!w && !h && !arw && !arh) return E_POINTER;
     if ((w && !tt_mem_writable(w, sizeof(*w))) || (h && !tt_mem_writable(h, sizeof(*h))) ||
@@ -9049,7 +9050,7 @@ public:
         if (cFilters == 0) return S_OK;
         size_t start_pos = 0, want = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             start_pos = pos_;
             size_t avail = pos_ < items_.size() ? items_.size() - pos_ : 0;
             want = (size_t)cFilters < avail ? (size_t)cFilters : avail;
@@ -9058,7 +9059,7 @@ public:
         if (want == 0) return S_FALSE;
         std::vector<REGFILTER_ *> staged;
         if (!tt::try_vec_grow(staged, want)) {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (pos_ == start_pos + want) pos_ = start_pos;
             return E_OUTOFMEMORY;
         }
@@ -9071,7 +9072,7 @@ public:
                 buf = (BYTE *)co_zalloc(total);
             if (!buf) {
                 for (auto *p : staged) tt_CoTaskMemFree(p);
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (pos_ == start_pos + want) pos_ = start_pos;
                 return E_OUTOFMEMORY;
             }
@@ -9091,7 +9092,7 @@ public:
         }
         if (!ok) {
             for (auto *p : staged) tt_CoTaskMemFree(p);
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (pos_ == start_pos + want) pos_ = start_pos;
             return E_POINTER;
         }
@@ -9115,7 +9116,7 @@ public:
     {
         if (!ppEnum || !ds_poke(ppEnum, (IEnumRegFilters_ *)nullptr)) return E_POINTER;
         size_t p = 0;
-        { tt::ScopedLock l(lock_); p = pos_; }
+        { tt::SysvScopedLock l(lock_); p = pos_; }
         std::vector<FilterRegEntry> copy;
         if (!tt::try_vec_grow(copy, items_.size())) return E_OUTOFMEMORY;
         for (const auto &e : items_) {
@@ -9321,7 +9322,7 @@ public:
             }
         }
         {
-            tt::ScopedLock lk(g_reg_lock);
+            tt::SysvScopedLock lk(g_reg_lock);
             seed_builtin_filters_locked();
             bool replaced = false;
             for (auto &cur : g_reg_filters) {
@@ -9548,7 +9549,7 @@ HRESULT WINAPI FilterMapper1TearOff::RegisterPin(GUID Filter, const WCHAR *Name,
     if (!Name) return E_POINTER;
     std::u16string s;
     if (!safe_read_wstr(Name, 256, &s)) return E_POINTER;
-    tt::ScopedLock lk(g_reg_lock);
+    tt::SysvScopedLock lk(g_reg_lock);
     seed_builtin_filters_locked();
     for (auto &cur : g_reg_filters) {
         if (cur.clsid == Filter && cur.category == CLSID_LegacyAmFilterCategory) {
@@ -9632,7 +9633,7 @@ HRESULT WINAPI FilterMapper1TearOff::EnumMatchingFilters(IEnumRegFilters_ **ppEn
     if (!zero_out(ppEnum)) return E_POINTER;
     std::vector<FilterRegEntry> matched;
     {
-        tt::ScopedLock lk(g_reg_lock);
+        tt::SysvScopedLock lk(g_reg_lock);
         seed_builtin_filters_locked();
         for (const auto &e : g_reg_filters) {
             if (e.merit < dwMerit) continue;
@@ -10824,7 +10825,7 @@ public:
         if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
         std::shared_ptr<IPin_> peer;
         {
-            tt::ScopedLock l(*lock_);
+            tt::SysvScopedLock l(*lock_);
             peer = peer_;
         }
         if (!peer) return ds_poke(p, (IPin_ *)nullptr) ? VFW_E_NOT_CONNECTED : E_POINTER;
@@ -10846,7 +10847,7 @@ public:
         if (!mt || !tt_poke_zero(mt, sizeof(*mt))) return E_POINTER;
         std::shared_ptr<AM_MEDIA_TYPE> snap;
         {
-            tt::ScopedLock l(*lock_);
+            tt::SysvScopedLock l(*lock_);
             if (!peer_ || !mt_) return VFW_E_NOT_CONNECTED;
             snap = mt_;
         }
@@ -11026,7 +11027,7 @@ HRESULT AMStreamPin::receive_audio(IMediaSample_ *ms)
     tt::UnwindUndo rel_u(rel, drop_sample_vec_unwind);
     bool pushed = false;
     {
-        tt::ScopedLock l(*lock_);
+        tt::SysvScopedLock l(*lock_);
         if (state_ == State_Stopped) hr = VFW_E_WRONG_STATE;
         else if (flushing_) hr = S_FALSE;
         if (hr == S_OK && queue) {
@@ -11159,7 +11160,7 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
     auto checkout_complete_unwound = [](void *arg) {
         auto *qs = static_cast<AMQueuedSample *>(arg);
         if (!qs || !qs->qpin_) return;
-        tt::ScopedLock l(*qs->qpin_->lock_);
+        tt::SysvScopedLock l(*qs->qpin_->lock_);
         if (qs->pending_) qs->qpin_->complete_locked(qs, E_FAIL);
     };
     /* LIFO on SEH unwind: u_complete (off tt_nosuspend) -> u_state -> u_pin (pin_release off tt_nosuspend).
@@ -11364,7 +11365,7 @@ static inline bool am_poke_time(STREAM_TIME_ *p, STREAM_TIME_ v)
     }
     STREAM_TIME_ s_val, e_val;
     {
-        tt::ScopedLock l(*q->qpin_->lock_);
+        tt::SysvScopedLock l(*q->qpin_->lock_);
         s_val = q->start_;
         e_val = q->end_;
     }
@@ -11924,7 +11925,7 @@ public:
         : ds_(ds), ptr_(ptr), size_(sz), has_mt_(expose_mt)
     {
         if (mt) safe_mt_copy(&mt_, mt);
-        tt::ScopedLock l(ddas_live_lock);
+        tt::SysvScopedLock l(ddas_live_lock);
         if (tt::try_hash_insert_probe(live_ddas)) {
             live_ddas.insert(static_cast<IMediaSample_ *>(this));
             reg_ok_ = true;
@@ -11932,7 +11933,7 @@ public:
     }
     void unreg()
     {
-        tt::ScopedLock l(ddas_live_lock);
+        tt::SysvScopedLock l(ddas_live_lock);
         live_ddas.erase(static_cast<IMediaSample_ *>(this));
     }
     static void clear_checkout_state(void *p)
@@ -11996,7 +11997,7 @@ public:
                 unlock_surface_unwind(ds);
             }
             {
-                tt::ScopedLock l(*ds->qpin_->lock_);
+                tt::SysvScopedLock l(*ds->qpin_->lock_);
                 ds->checked_out_ = false;
                 ds->mt_sent_ = true;
                 u_state.end();
@@ -12132,7 +12133,7 @@ public:
 static DDAllocatorSample *acquire_own_ddas(IMediaSample_ *ms)
 {
     if (!ms) return nullptr;
-    tt::ScopedLock l(ddas_live_lock);
+    tt::SysvScopedLock l(ddas_live_lock);
     if (!live_ddas.count(ms)) return nullptr;
     auto *d = static_cast<DDAllocatorSample *>(ms);
     return d->try_addref() ? d : nullptr;
@@ -12240,7 +12241,7 @@ public:
             if (r.cbAlign <= 0) return (HRESULT)0x8004020Eu; /* VFW_E_BADALIGN */
             ALLOCATOR_PROPERTIES p{};
             {
-                tt::ScopedLock l(owner_->lock_);
+                tt::SysvScopedLock l(owner_->lock_);
                 if (committed_) return (HRESULT)0x8004020Fu /* VFW_E_ALREADY_COMMITTED */;
                 props_.cBuffers = r.cBuffers > 0 ? r.cBuffers : 1;
                 props_.cbBuffer = calc_buf_size_locked();
@@ -12255,13 +12256,13 @@ public:
             if (!props || !tt_mem_writable(props, sizeof(*props))) return E_POINTER;
             ALLOCATOR_PROPERTIES p{};
             {
-                tt::ScopedLock l(owner_->lock_);
+                tt::SysvScopedLock l(owner_->lock_);
                 props_.cbBuffer = calc_buf_size_locked();
                 p = props_;
             }
             return tt_probe_poke_copy(props, &p, sizeof(p)) ? S_OK : E_POINTER;
         }
-        HRESULT WINAPI Commit() override
+        [[gnu::noinline]] HRESULT WINAPI Commit() override
         {
             pthread_mutex_lock(&owner_->lock_);
             committed_ = true;
@@ -12269,7 +12270,7 @@ public:
             pthread_mutex_unlock(&owner_->lock_);
             return S_OK;
         }
-        HRESULT WINAPI Decommit() override
+        [[gnu::noinline]] HRESULT WINAPI Decommit() override
         {
             pthread_mutex_lock(&owner_->lock_);
             committed_ = false;
@@ -12293,7 +12294,7 @@ public:
             tt::UnwindUndo u_state(nullptr, DDAllocatorSample::clear_checkout_state, true);
             tt::UnwindUndo u_unlock(nullptr, DDAllocatorSample::unlock_surface_unwind, false);
             {
-                tt::ScopedLock l(owner_->lock_);
+                tt::SysvScopedLock l(owner_->lock_);
                 for (;;) {
                     if (!committed_ || owner_->pin_.flushing_ || tt_process_only_exiter())
                         return (HRESULT)0x80040211u; /* VFW_E_NOT_COMMITTED */
@@ -12316,7 +12317,7 @@ public:
             ds_ref.hold(ds);
             auto abort_checkout = [&](HRESULT err) -> HRESULT {
                 {
-                    tt::ScopedLock l(owner_->lock_);
+                    tt::SysvScopedLock l(owner_->lock_);
                     ds->checked_out_ = false;
                     u_state.end();
                     pthread_cond_broadcast(&owner_->pin_.cv_);
@@ -13052,7 +13053,7 @@ public:
         if (g == IID_IAMFilterMiscFlags) return ds_publish_ref(out, static_cast<IAMFilterMiscFlags_ *>(&misc_));
         if (g == IID_IMediaSeeking) {
             bool en = false;
-            { tt::ScopedLock l(lock_); en = seeking_enabled_; }
+            { tt::SysvScopedLock l(lock_); en = seeking_enabled_; }
             if (en) return ds_publish_ref(out, static_cast<IMediaSeeking_ *>(&seeking_));
         }
         return E_NOINTERFACE;
@@ -13104,7 +13105,7 @@ public:
         {
             std::vector<std::shared_ptr<IAMMediaStream_>> ssnap;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (state_ != State_Stopped) {
                     if (!tt::try_vec_grow(ssnap, streams_.size())) return E_OUTOFMEMORY;
                     ssnap = streams_;
@@ -13141,7 +13142,7 @@ public:
         {
             std::vector<std::shared_ptr<IAMMediaStream_>> ssnap;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (state_ != State_Paused) {
                     if (!tt::try_vec_grow(ssnap, streams_.size())) return E_OUTOFMEMORY;
                     ssnap = streams_;
@@ -13165,7 +13166,7 @@ public:
         {
             std::vector<std::shared_ptr<IAMMediaStream_>> ssnap;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 bool was_running = state_ == State_Running;
                 start_ = start;
                 if (!was_running) {
@@ -13193,7 +13194,7 @@ public:
         std::shared_ptr<IReferenceClock_> next = make_com_shared(c);
         std::shared_ptr<IReferenceClock_> old;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             old.swap(clock_);
             clock_.swap(next);
         }
@@ -13203,7 +13204,7 @@ public:
     {
         if (!zero_out(c)) return E_POINTER;
         std::shared_ptr<IReferenceClock_> clk;
-        { tt::ScopedLock l(lock_); clk = clock_; }
+        { tt::SysvScopedLock l(lock_); clk = clock_; }
         return clk ? ds_publish_ref(c, clk.get()) : S_OK;
     }
     class AMStreamEnumPins final : public tt::Com<AMStreamEnumPins, IEnumPins_> {
@@ -13271,14 +13272,14 @@ public:
             tt::UnwindUndo staged_undo(staged, drop_pin_vec_unwind);
             size_t start = 0, take = 0;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 start = pos_;
                 size_t rem = pos_ < pins_.size() ? pins_.size() - pos_ : 0;
                 take = std::min<size_t>((size_t)n, rem);
                 pos_ = start + take;
             }
             if (take > 0 && !tt::try_vec_grow(*staged, take)) {
-                { tt::ScopedLock l(lock_); if (pos_ == start + take) pos_ = start; }
+                { tt::SysvScopedLock l(lock_); if (pos_ == start + take) pos_ = start; }
                 staged_undo.end();
                 delete staged;
                 return E_OUTOFMEMORY;
@@ -13297,7 +13298,7 @@ public:
             }
             if (!ok) {
                 {
-                    tt::ScopedLock l(lock_);
+                    tt::SysvScopedLock l(lock_);
                     if (pos_ == start + take) pos_ = start;
                 }
                 staged_undo.end();
@@ -13325,7 +13326,7 @@ public:
         {
             if (!out || !ds_poke(out, (IEnumPins_ *)nullptr)) return E_POINTER;
             size_t p = 0;
-            { tt::ScopedLock l(lock_); p = pos_; }
+            { tt::SysvScopedLock l(lock_); p = pos_; }
             std::vector<std::shared_ptr<IPin_>> copy;
             if (!tt::try_vec_grow(copy, pins_.size())) return E_OUTOFMEMORY;
             for (const auto &pin : pins_) copy.push_back(pin);
@@ -13340,7 +13341,7 @@ public:
         if (!zero_out(out)) return E_POINTER;
         std::vector<std::shared_ptr<IAMMediaStream_>> snap;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(snap, streams_.size())) return E_OUTOFMEMORY;
             snap = streams_;
         }
@@ -13363,7 +13364,7 @@ public:
         {
             std::vector<std::shared_ptr<IAMMediaStream_>> snap;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (!tt::try_vec_grow(snap, streams_.size())) return E_OUTOFMEMORY;
                 for (const auto &st : streams_) snap.push_back(st);
             }
@@ -13409,7 +13410,7 @@ public:
         IFilterGraph_ *g = nullptr;
         ds::WeakStripe *st = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             ds::wcopy(nm, 128, name_);
             g = graph_;
             if (g) st = ds::weak_pin_enter(&graph_, u);
@@ -13438,11 +13439,11 @@ public:
         }
         bool had_prev = false, had_prev_sink = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             had_prev = (graph_ != nullptr && graph_ != g);
             graph_ = g;
             {
-                tt::ScopedLock sl(sink_lock_);
+                tt::SysvScopedLock sl(sink_lock_);
                 had_prev_sink = (sink_ != nullptr && sink_ != sink);
                 sink_ = sink;
             }
@@ -13467,7 +13468,7 @@ public:
         tt::CallRefs refs;
         IAMMediaStream_ *raw = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(streams_, streams_.size() + 1u)) return E_OUTOFMEMORY;
             streams_.push_back(sp);
         }
@@ -13486,7 +13487,7 @@ public:
         {
             std::vector<std::shared_ptr<IAMMediaStream_>> snap;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (!tt::try_vec_grow(snap, streams_.size())) return E_OUTOFMEMORY;
                 snap = streams_;
             }
@@ -13520,7 +13521,7 @@ public:
         {
             std::shared_ptr<IAMMediaStream_> s;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if ((size_t)Index >= streams_.size()) return S_FALSE;
                 s = streams_[(size_t)Index];
             }
@@ -13546,7 +13547,7 @@ public:
         {
             std::vector<std::shared_ptr<IAMMediaStream_>> snap;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (seeking_enabled_) return (HRESULT)0x800704DFu; /* HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED) */
                 if (!tt::try_vec_grow(snap, streams_.size())) return E_OUTOFMEMORY;
                 snap = streams_;
@@ -13589,7 +13590,7 @@ public:
         }
         if (!found) return E_NOINTERFACE;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (seeking_enabled_) return (HRESULT)0x800704DFu;
             seeking_stream_ = found;
             seeking_enabled_ = true;
@@ -13618,7 +13619,7 @@ public:
         REFERENCE_TIME st = 0;
         bool running = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             c = clock_;
             st = start_;
             running = state_ == State_Running;
@@ -13647,7 +13648,7 @@ public:
         REFERENCE_TIME offset = 0;
         uint64_t gen = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             c = clock_;
             offset = start_;
             gen = cancel_gen_;
@@ -13696,7 +13697,7 @@ public:
         tt::UnwindUndo u_unadvise(nullptr, wait_unadvise_unwound, false);
         bool raced = false, oom = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (cancel_gen_ != gen) raced = true;
             else if (!tt::try_vec_grow(waiters_, waiters_.size() + 1u)) oom = true;
             else {
@@ -13714,7 +13715,7 @@ public:
         u_unadvise.end();
         bool cancelled = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             waiters_.erase(std::remove_if(waiters_.begin(), waiters_.end(), [wr](const DsRefPtr<Waiter> &x) { return x.get() == wr; }), waiters_.end());
             u_unlink.end();
             cancelled = wr->cancelled;
@@ -13725,7 +13726,7 @@ public:
     {
         std::vector<DsRefPtr<Waiter>> snap;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (cancel_eos) --eos_count_;
             snap = take_waiters_locked();
         }
@@ -13736,7 +13737,7 @@ public:
     {
         bool complete = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             ++eos_count_;
             complete = eos_notify_enabled_ && state_ == State_Running && eos_count_ == (int)streams_.size();
         }
@@ -13758,7 +13759,7 @@ WINAPI IMediaSeeking_ *MediaStreamFilterSeeking::upstream()
         {
             std::shared_ptr<IAMMediaStream_> s;
             {
-                tt::ScopedLock l(owner_->lock_);
+                tt::SysvScopedLock l(owner_->lock_);
                 for (auto &cand : owner_->streams_) {
                     if (cand.get() == owner_->seeking_stream_) { s = cand; break; }
                 }
@@ -18879,7 +18880,7 @@ HRESULT WINAPI AMTimelineGroupTearOff::GetTimeline(IAMTimeline_ **tl)
     IAMTimeline_ *t = nullptr;
     ds::WeakStripe *st = nullptr;
     {
-        tt::ScopedLock l(owner_->lock_);
+        tt::SysvScopedLock l(owner_->lock_);
         t = static_cast<IAMTimeline_ *>(owner_->timeline_);
         if (t) st = ds::weak_pin_enter(&owner_->timeline_, u);
     }
@@ -19136,7 +19137,7 @@ public:
         }
         bool added = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (tt::try_vec_grow(groups_, groups_.size() + 1u)) {
                 groups_.push_back(std::move(*sp_box));
                 added = true;
@@ -19153,7 +19154,7 @@ public:
         if (!group) return E_POINTER;
         std::shared_ptr<IAMTimelineObj_> removed;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (auto it = groups_.begin(); it != groups_.end(); ++it) {
                 if (it->get() == group) { removed = std::move(*it); groups_.erase(it); break; }
             }
@@ -19498,7 +19499,7 @@ public:
         tt::Box<std::shared_ptr<IBaseFilter_>, drop_filter_sp> flt;
         if (!flt) return E_OUTOFMEMORY;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             *flt = filter_;
         }
         IBaseFilter_ *raw = flt->get();
@@ -19626,7 +19627,7 @@ public:
         if (!pVal || !ds_poke(pVal, (BSTR)nullptr)) return E_POINTER;
         std::u16string f;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_str_reserve(f, filename_.size())) return E_OUTOFMEMORY;
             f.assign(filename_);
         }
@@ -19681,7 +19682,7 @@ public:
         std::shared_ptr<IBaseFilter_> old_f;
         std::vector<std::shared_ptr<AM_MEDIA_TYPE>> old_s;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             old_g.swap(graph_); graph_.swap(g);
             old_f.swap(filter_); filter_.swap(src);
             old_s.swap(streams_); streams_.swap(*found.v);
@@ -20075,7 +20076,7 @@ HRESULT WINAPI ResizerPropsTearOff::GetFullCropRegion(LONG *sx, LONG *sy, LONG *
         return E_POINTER;
     LONG v[8];
     {
-        tt::ScopedLock l(owner_->lock_);
+        tt::SysvScopedLock l(owner_->lock_);
         v[0] = owner_->src_x_; v[1] = owner_->src_y_; v[2] = owner_->src_w_; v[3] = owner_->src_h_;
         v[4] = owner_->dst_x_; v[5] = owner_->dst_y_; v[6] = owner_->dst_w_; v[7] = owner_->dst_h_;
     }
@@ -20458,7 +20459,7 @@ public:
         if (idx < 0) return E_INVALIDARG;
         std::u16string k;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             const size_t want = (size_t)idx;
             if (want >= attrs_.size()) return E_INVALIDARG;
             auto it = attrs_.cbegin();
@@ -20503,7 +20504,7 @@ public:
         std::u16string key, val;
         if (!safe_read_wstr(k, 1024, &key)) return E_POINTER;
         if (v && !safe_read_wstr(v, 4096, &val)) return E_POINTER;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         auto it = attrs_.find(key);
         if (it != attrs_.end()) {
             it->second = std::move(val);
@@ -20582,7 +20583,7 @@ public:
         if (idx < 0) return E_INVALIDARG;
         std::u16string k;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             const size_t want = (size_t)idx;
             if (want >= attrs_.size()) return E_INVALIDARG;
             auto it = attrs_.cbegin();
@@ -20637,7 +20638,7 @@ public:
         std::u16string key, val;
         if (!safe_read_wstr(k, 1024, &key)) return E_POINTER;
         if (v && !safe_read_wstr(v, 4096, &val)) return E_POINTER;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         auto it = attrs_.find(key);
         if (it != attrs_.end()) {
             it->second = std::move(val);
@@ -20916,14 +20917,14 @@ public:
         tt::UnwindUndo buf_undo(buf, drop_conn_vec_unwind);
         size_t start = 0, take = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             start = pos_;
             size_t rem = pos_ < items_.size() ? items_.size() - pos_ : 0;
             take = std::min<size_t>((size_t)n, rem);
             pos_ = start + take;
         }
         if (take > 0 && !tt::try_vec_grow(*buf, take)) {
-            { tt::ScopedLock l(lock_); if (pos_ == start + take) pos_ = start; }
+            { tt::SysvScopedLock l(lock_); if (pos_ == start + take) pos_ = start; }
             buf_undo.end();
             delete buf;
             return E_OUTOFMEMORY;
@@ -20945,7 +20946,7 @@ public:
         }
         if (!ok) {
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (pos_ == start + take) pos_ = start;
             }
             buf_undo.end();
@@ -20968,7 +20969,7 @@ public:
     {
         if (!out || !ds_poke(out, (IEnumConnections_wmp *)nullptr)) return E_POINTER;
         size_t p = 0;
-        { tt::ScopedLock l(lock_); p = pos_; }
+        { tt::SysvScopedLock l(lock_); p = pos_; }
         std::vector<std::pair<DWORD, std::shared_ptr<tt::IUnknown>>> copy;
         if (!tt::try_vec_grow(copy, items_.size())) return E_OUTOFMEMORY;
         for (const auto &it : items_) copy.push_back(it);
@@ -21043,14 +21044,14 @@ public:
         });
         size_t start = 0, take = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             start = pos_;
             size_t rem = pos_ < cps_.size() ? cps_.size() - pos_ : 0;
             take = std::min<size_t>((size_t)n, rem);
             pos_ = start + take;
         }
         if (take > 0 && !tt::try_vec_grow(*staged, take)) {
-            { tt::ScopedLock l(lock_); if (pos_ == start + take) pos_ = start; }
+            { tt::SysvScopedLock l(lock_); if (pos_ == start + take) pos_ = start; }
             staged_undo.end();
             delete staged;
             return E_OUTOFMEMORY;
@@ -21075,7 +21076,7 @@ public:
             }
             staged_undo.end();
             delete staged;
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (pos_ == start + take) pos_ = start;
             return E_POINTER;
         }
@@ -21095,7 +21096,7 @@ public:
     {
         if (!out || !ds_poke(out, (IEnumConnectionPoints_wmp *)nullptr)) return E_POINTER;
         size_t p = 0;
-        { tt::ScopedLock l(lock_); p = pos_; }
+        { tt::SysvScopedLock l(lock_); p = pos_; }
         std::vector<IConnectionPoint_wmp *> copy;
         if (!tt::try_vec_grow(copy, cps_.size())) return E_OUTOFMEMORY;
         for (auto *cp : cps_) copy.push_back(cp);
@@ -21731,7 +21732,7 @@ public:
         if (!sinks.v) return;
         for (WmpConnectionPoint &cp : cps_) {
             if (cp.iid_ == IID__WMPOCXEvents_) {
-                tt::ScopedLock l(cp.lock_);
+                tt::SysvScopedLock l(cp.lock_);
                 if (!tt::try_vec_grow(*sinks.v, sinks.v->size() + cp.sinks_.size())) continue;
                 for (const auto &kv : cp.sinks_) sinks.v->push_back(kv.second);
             }
@@ -22595,7 +22596,7 @@ public:
         tt::BoxVec<std::shared_ptr<IWMPPlaylist_>> snap, match;
         if (!snap.v || !match.v) return E_OUTOFMEMORY;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(*snap.v, items_.size())) return E_OUTOFMEMORY;
             *snap.v = items_;
         }
@@ -22652,7 +22653,7 @@ public:
         auto sp = make_com_shared(pItem);
         if (!sp) return E_OUTOFMEMORY;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (items_.size() == SIZE_MAX || !tt::try_vec_grow(items_, items_.size() + 1u))
                 return E_OUTOFMEMORY;
             items_.push_back(std::move(sp));
@@ -23151,14 +23152,14 @@ public:
         });
         size_t start = 0, want = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             start = idx_;
             size_t rem = idx_ < items_.size() ? items_.size() - idx_ : 0;
             want = std::min<size_t>((size_t)celt, rem);
             idx_ = start + want;
         }
         if (want > 0 && !tt::try_vec_grow(*staged, want)) {
-            { tt::ScopedLock l(lock_); if (idx_ == start + want) idx_ = start; }
+            { tt::SysvScopedLock l(lock_); if (idx_ == start + want) idx_ = start; }
             staged_undo.end();
             delete staged;
             return E_OUTOFMEMORY;
@@ -23186,7 +23187,7 @@ public:
             }
             staged_undo.end();
             delete staged;
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (idx_ == start + want) idx_ = start;
             return E_POINTER;
         }
@@ -23207,7 +23208,7 @@ public:
     {
         if (!ppenum || !ds_poke(ppenum, (IEnumSTATDATA_wmp *)nullptr)) return E_POINTER;
         size_t p = 0;
-        { tt::ScopedLock l(lock_); p = idx_; }
+        { tt::SysvScopedLock l(lock_); p = idx_; }
         std::vector<WindowsMediaPlayerImpl::WmpAdviseEntry> copy;
         if (!tt::try_vec_grow(copy, items_.size())) return E_OUTOFMEMORY;
         for (const auto &it : items_) copy.push_back(it);
@@ -23269,7 +23270,7 @@ HRESULT WINAPI WmpOleObjectTearOff::Advise(void *pAdvSink, DWORD *c)
     if (!sp) return E_OUTOFMEMORY;
     DWORD cookie = 0;
     {
-        tt::ScopedLock l(owner_->lock_);
+        tt::SysvScopedLock l(owner_->lock_);
         if (!tt::try_vec_grow(owner_->advises_, owner_->advises_.size() + 1u))
             return E_OUTOFMEMORY;
         cookie = owner_->next_advise_cookie_++;
@@ -23279,7 +23280,7 @@ HRESULT WINAPI WmpOleObjectTearOff::Advise(void *pAdvSink, DWORD *c)
     if (!ds_poke(c, cookie)) {
         std::shared_ptr<tt::IUnknown> removed;
         {
-            tt::ScopedLock l(owner_->lock_);
+            tt::SysvScopedLock l(owner_->lock_);
             for (auto it = owner_->advises_.begin(); it != owner_->advises_.end(); ++it) {
                 if (it->cookie == cookie) {
                     removed = std::move(it->sink);
@@ -23355,7 +23356,7 @@ HRESULT WINAPI WmpOleObjectTearOff::DoVerb(LONG verb, void *, void *active_site,
     auto fn_sw = (sw_t)DS_API("user32", "ShowWindow");
     if (verb == -3 /* OLEIVERB_HIDE */) {
         HWND h = nullptr;
-        { tt::ScopedLock l(owner_->lock_); h = owner_->hwnd_; }
+        { tt::SysvScopedLock l(owner_->lock_); h = owner_->hwnd_; }
         if (h && fn_sw) fn_sw(h, 0 /* SW_HIDE */);
         return S_OK;
     }
@@ -23367,7 +23368,7 @@ HRESULT WINAPI WmpOleObjectTearOff::DoVerb(LONG verb, void *, void *active_site,
         std::shared_ptr<tt::IUnknown> site;
         HWND cur_hwnd = nullptr;
         {
-            tt::ScopedLock l(owner_->lock_);
+            tt::SysvScopedLock l(owner_->lock_);
             site = owner_->client_site_;
             cur_hwnd = owner_->hwnd_;
         }
@@ -23485,7 +23486,7 @@ HRESULT WINAPI WmpOleObjectTearOff::DoVerb(LONG verb, void *, void *active_site,
         HWND h = wmp_create_host_window(parent, pos_rc);
         HWND dup_h = nullptr, show_h = nullptr;
         {
-            tt::ScopedLock l(owner_->lock_);
+            tt::SysvScopedLock l(owner_->lock_);
             if (owner_->hwnd_) {
                 dup_h = h;
                 show_h = owner_->hwnd_;

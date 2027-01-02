@@ -34,6 +34,7 @@
 #include "util/oleaut_decl.h"
 #include "util/stream_copy.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -275,7 +276,7 @@ inline MlState &ml_state()
 void ml_record_add(HMODULE m)
 {
     if (!m) return;
-    tt::ScopedLock g(ml_state().mu);
+    tt::SysvScopedLock g(ml_state().mu);
     auto &refs = ml_state().refs;
     auto it = refs.find((uintptr_t)m);
     if (it != refs.end()) it->second++;
@@ -285,7 +286,7 @@ void ml_record_add(HMODULE m)
 void ml_record_dec(HMODULE m)
 {
     if (!m) return;
-    tt::ScopedLock g(ml_state().mu);
+    tt::SysvScopedLock g(ml_state().mu);
     auto it = ml_state().refs.find((uintptr_t)m);
     if (it != ml_state().refs.end()) {
         if (it->second <= 1) ml_state().refs.erase(it);
@@ -439,7 +440,7 @@ struct WrapperStream final : tt::LiveCom<WrapperStream, IStream_> {
         BYTE *tmp = stack_tmp;
         ULONG take = 0;
         {
-            tt::ScopedLock lk_pos(pos_mu), lk_buf(shared->mu);
+            tt::SysvScopedLock lk_pos(pos_mu), lk_buf(shared->mu);
             if (pos < shared->len) {
                 uint64_t avail = shared->len - pos;
                 take = (ULONG)((uint64_t)cb < avail ? cb : avail);
@@ -477,7 +478,7 @@ struct WrapperStream final : tt::LiveCom<WrapperStream, IStream_> {
             if (!tmp.read(pv, cb)) return STG_E_INVALIDPOINTER_;
         }
         {
-            tt::ScopedLock lk_pos(pos_mu), lk_buf(shared->mu);
+            tt::SysvScopedLock lk_pos(pos_mu), lk_buf(shared->mu);
             uint64_t end = 0;
             if (!tt::checked_add(pos, (uint64_t)cb, &end) || end > SIZE_MAX)
                 return E_OUTOFMEMORY;
@@ -516,7 +517,7 @@ struct WrapperStream final : tt::LiveCom<WrapperStream, IStream_> {
     HRESULT WINAPI SetSize(uint64_t libNewSize) override
     {
         if (libNewSize > SIZE_MAX) return E_OUTOFMEMORY;
-        tt::ScopedLock g(shared->mu);
+        tt::SysvScopedLock g(shared->mu);
         return shared->resize((size_t)libNewSize) ? S_OK : E_OUTOFMEMORY;
     }
 
@@ -553,7 +554,7 @@ struct WrapperStream final : tt::LiveCom<WrapperStream, IStream_> {
             while (rem > 0) {
                 ULONG take = 0;
                 {
-                    tt::ScopedLock lk_pos(pos_mu), lk_buf(shared->mu);
+                    tt::SysvScopedLock lk_pos(pos_mu), lk_buf(shared->mu);
                     if (pos < shared->len) {
                         uint64_t avail = shared->len - pos;
                         uint64_t want = rem < avail ? rem : avail;
@@ -602,7 +603,7 @@ struct WrapperStream final : tt::LiveCom<WrapperStream, IStream_> {
         if (!tt_poke(ppstm, (IStream_ *)nullptr)) return STG_E_INVALIDPOINTER_;
         uint64_t cur = 0;
         {
-            tt::ScopedLock g(pos_mu);
+            tt::SysvScopedLock g(pos_mu);
             cur = pos;
         }
         WrapperStream *c = new (std::nothrow) WrapperStream(shared, cur);
@@ -782,7 +783,7 @@ struct PropertyBag final : IPropertyBag_ {
         }
         VariantBox *box = nullptr;
         {
-            tt::ScopedLock g(mu);
+            tt::SysvScopedLock g(mu);
             auto it = mem.find(wlower(name));
             if (it == mem.end()) return E_FAIL;
             box = it->second;
@@ -866,7 +867,7 @@ struct PropertyBag final : IPropertyBag_ {
         if (in.vt == VT_EMPTY) {
             VariantBox *old = nullptr;
             {
-                tt::ScopedLock g(mu);
+                tt::SysvScopedLock g(mu);
                 auto it = mem.find(key);
                 if (it != mem.end()) {
                     old = it->second;
@@ -889,7 +890,7 @@ struct PropertyBag final : IPropertyBag_ {
         }
         VariantBox *old = nullptr;
         {
-            tt::ScopedLock g(mu);
+            tt::SysvScopedLock g(mu);
             auto it = mem.find(key);
             if (it != mem.end()) {
                 old = it->second;
@@ -1866,7 +1867,7 @@ static WINAPI DWORD tt_StopWatchA(DWORD id, const char *desc, DWORD type, DWORD 
 {
     if (desc) { size_t n = 0; (void)tt_safe_strnlen(desc, 1, 256, &n); }
     auto &st = sw_state();
-    tt::ScopedLock g(st.mu);
+    tt::SysvScopedLock g(st.mu);
     if (st.mode) {
         if (!tt::try_vec_grow(st.entries, st.entries.size() + 1u))
             return ERROR_NOT_ENOUGH_MEMORY;
@@ -1879,7 +1880,7 @@ static WINAPI DWORD tt_StopWatchW(DWORD id, const WCHAR *desc, DWORD type, DWORD
 {
     if (desc) { size_t n = 0; (void)tt_safe_wcsnlen(desc, 256, &n); }
     auto &st = sw_state();
-    tt::ScopedLock g(st.mu);
+    tt::SysvScopedLock g(st.mu);
     if (st.mode) {
         if (!tt::try_vec_grow(st.entries, st.entries.size() + 1u))
             return ERROR_NOT_ENOUGH_MEMORY;

@@ -19,6 +19,7 @@
 #include "util/guid.h"
 #include "util/readdir.h"
 #include "util/str_conv.h"
+#include "util/sysv_lock.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -131,7 +132,7 @@ WINAPI HRESULT tt_gm_RegisterGamingFullScreenExperienceChangeNotification(void *
     if (!cb || !tt_code_callable(cb)) return E_INVALIDARG;
     uintptr_t id = 0;
     {
-        tt::ScopedLock lk(g_gm_lock);
+        tt::SysvScopedLock lk(g_gm_lock);
         if (!tt::try_hash_insert_probe(g_gm_notifs)) return E_OUTOFMEMORY;
         id = g_gm_next_notif;
         g_gm_next_notif += 4;
@@ -140,7 +141,7 @@ WINAPI HRESULT tt_gm_RegisterGamingFullScreenExperienceChangeNotification(void *
     }
     void *out_val = (void *)id;
     if (!tt_probe_poke_copy(reg, &out_val, sizeof(out_val))) {
-        tt::ScopedLock lk(g_gm_lock);
+        tt::SysvScopedLock lk(g_gm_lock);
         g_gm_notifs.erase(id);
         return E_POINTER;
     }
@@ -149,7 +150,7 @@ WINAPI HRESULT tt_gm_RegisterGamingFullScreenExperienceChangeNotification(void *
 WINAPI HRESULT tt_gm_UnregisterGamingFullScreenExperienceChangeNotification(void *reg)
 {
     if (!reg) return E_INVALIDARG;
-    tt::ScopedLock lk(g_gm_lock);
+    tt::SysvScopedLock lk(g_gm_lock);
     return g_gm_notifs.erase((uintptr_t)reg) ? S_OK : E_INVALIDARG;
 }
 WINAPI HRESULT tt_gm_MsixvcAddGameToGCS(const WCHAR *aumid, const WCHAR *path)
@@ -157,7 +158,7 @@ WINAPI HRESULT tt_gm_MsixvcAddGameToGCS(const WCHAR *aumid, const WCHAR *path)
     std::u16string k, v;
     if (!aumid || !tt_read_guest_wstr(aumid, k) || k.empty()) return E_INVALIDARG;
     if (path && !tt_read_guest_wstr(path, v)) return E_INVALIDARG;
-    tt::ScopedLock lk(g_gm_lock);
+    tt::SysvScopedLock lk(g_gm_lock);
     if (g_gm_gcs_games.find(k) == g_gm_gcs_games.end() && !tt::try_hash_insert_probe(g_gm_gcs_games))
         return E_OUTOFMEMORY;
     g_gm_gcs_games[std::move(k)] = std::move(v);
@@ -182,7 +183,7 @@ WINAPI HRESULT tt_gm_MsixvcUpdatePolicyString(const WCHAR *name, const WCHAR *va
     std::u16string k, v;
     if (!name || !tt_read_guest_wstr(name, k) || k.empty()) return E_INVALIDARG;
     if (val && !tt_read_guest_wstr(val, v)) return E_INVALIDARG;
-    tt::ScopedLock lk(g_gm_lock);
+    tt::SysvScopedLock lk(g_gm_lock);
     if (val) {
         if (g_gm_policy_str.find(k) == g_gm_policy_str.end() && !tt::try_hash_insert_probe(g_gm_policy_str))
             return E_OUTOFMEMORY;
@@ -196,7 +197,7 @@ WINAPI HRESULT tt_gm_MsixvcUpdatePolicyUInt64(const WCHAR *name, uint64_t val)
 {
     std::u16string k;
     if (!name || !tt_read_guest_wstr(name, k) || k.empty()) return E_INVALIDARG;
-    tt::ScopedLock lk(g_gm_lock);
+    tt::SysvScopedLock lk(g_gm_lock);
     if (g_gm_policy_u64.find(k) == g_gm_policy_u64.end() && !tt::try_hash_insert_probe(g_gm_policy_u64))
         return E_OUTOFMEMORY;
     g_gm_policy_u64[std::move(k)] = val;
@@ -247,7 +248,7 @@ WINAPI HRESULT tt_mdm_GetDeviceManagementConfigInfo(const WCHAR *prov, DWORD *le
     if (!prov || !tt_read_guest_wstr(prov, k) || k.empty()) return E_INVALIDARG;
     std::u16string val;
     {
-        tt::ScopedLock lk(g_mdm_lock);
+        tt::SysvScopedLock lk(g_mdm_lock);
         auto it = g_mdm_configs.find(k);
         if (it == g_mdm_configs.end()) return kMdmNotReg;
         val = it->second;
@@ -268,7 +269,7 @@ WINAPI HRESULT tt_mdm_SetDeviceManagementConfigInfo(const WCHAR *prov, const WCH
     std::u16string k, v;
     if (!prov || !tt_read_guest_wstr(prov, k) || k.empty()) return E_INVALIDARG;
     if (cfg && !tt_read_guest_wstr(cfg, v)) return E_INVALIDARG;
-    tt::ScopedLock lk(g_mdm_lock);
+    tt::SysvScopedLock lk(g_mdm_lock);
     if (cfg) {
         if (g_mdm_configs.find(k) == g_mdm_configs.end() && !tt::try_hash_insert_probe(g_mdm_configs))
             return E_OUTOFMEMORY;
@@ -358,7 +359,7 @@ uintptr_t g_dp_next = 0x44500001u;
 bool ds_get_sysroot(HANDLE h, std::u16string *out)
 {
     if (!h) return false;
-    tt::ScopedLock l(g_ds_lock);
+    tt::SysvScopedLock l(g_ds_lock);
     auto it = g_ds_handles.find((uintptr_t)h);
     if (it == g_ds_handles.end()) return false;
     if (out) *out = it->second.sysroot;
@@ -453,7 +454,7 @@ WINAPI HANDLE tt_ds_OpenW(const WCHAR *sysroot, const WCHAR *boot, DWORD flags, 
     if (boot && !tt_read_guest_wstr(boot, bt)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     uintptr_t id = 0;
     {
-        tt::ScopedLock l(g_ds_lock);
+        tt::SysvScopedLock l(g_ds_lock);
         if (!tt::try_hash_insert_probe(g_ds_handles)) {
             tt_set_last_error(14u /* ERROR_OUTOFMEMORY */);
             return nullptr;
@@ -470,7 +471,7 @@ WINAPI BOOL tt_ds_Close(HANDLE h)
 {
     if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } /* S145-OPEN-8: 87 not 6 */
     {
-        tt::ScopedLock l(g_ds_lock);
+        tt::SysvScopedLock l(g_ds_lock);
         if (!g_ds_handles.erase((uintptr_t)h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     }
     tt_set_last_error(0); /* S145-OPEN-8 */
@@ -568,7 +569,7 @@ WINAPI HANDLE tt_dp_OpenW(const WCHAR *inf, WORD, const WCHAR *, DWORD, void *)
     }
     DpHandleObj dp;
     dp.inf_path = matched;
-    tt::ScopedLock l(g_ds_lock);
+    tt::SysvScopedLock l(g_ds_lock);
     if (!tt::try_hash_insert_probe(g_dp_handles)) {
         tt_set_last_error(14u /* ERROR_OUTOFMEMORY */);
         return nullptr;
@@ -582,7 +583,7 @@ WINAPI HANDLE tt_dp_OpenW(const WCHAR *inf, WORD, const WCHAR *, DWORD, void *)
 WINAPI BOOL tt_dp_Close(HANDLE h)
 {
     if (!h) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt::ScopedLock l(g_ds_lock);
+    tt::SysvScopedLock l(g_ds_lock);
     if (!g_dp_handles.erase((uintptr_t)h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     return TRUE;
 }
@@ -591,7 +592,7 @@ WINAPI BOOL tt_dp_GetVersionInfoW(HANDLE h, void *out)
     if (!h) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!out || !tt_mem_writable(out, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     {
-        tt::ScopedLock l(g_ds_lock);
+        tt::SysvScopedLock l(g_ds_lock);
         if (g_dp_handles.find((uintptr_t)h) == g_dp_handles.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     }
     DWORD sz = 0;
@@ -733,7 +734,7 @@ struct MfPerfEventDesc_ {
 {
     ULONGLONG reg = __atomic_load_n(&g_mfperf_reg, __ATOMIC_ACQUIRE);
     if (!reg && !__atomic_load_n(&g_mfperf_tried, __ATOMIC_ACQUIRE)) {
-        tt::ScopedLock lk(g_mfperf_lock);
+        tt::SysvScopedLock lk(g_mfperf_lock);
         if (!__atomic_load_n(&g_mfperf_tried, __ATOMIC_RELAXED)) {
             static void *s_ev_reg = nullptr;
             auto pReg = (ULONG (WINAPI *)(const GUID *, void *, void *, ULONGLONG *))tt_cached_builtin(&s_ev_reg, "advapi32", "EventRegister");

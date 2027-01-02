@@ -38,6 +38,7 @@
 #include "util/com_alloc.h"
 #include "util/k32_alloc.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include <atomic>
 #include <cctype>
 #include <cstdint>
@@ -547,7 +548,7 @@ static WINAPI BOOL tt_BeginFileMapEnumeration(DWORD flags, const BYTE *file_map,
     auto *e = new (std::nothrow) sfc_file_map_enum{ flags };
     if (!e) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
     {
-        tt::ScopedLock g(g_sfc_mu);
+        tt::SysvScopedLock g(g_sfc_mu);
         if (!tt::try_alloc_probe(sizeof(decltype(g_sfc_enums)::value_type) + sizeof(void *) * 4u + 64u)) {
             g.unlock();
             delete e;
@@ -560,7 +561,7 @@ static WINAPI BOOL tt_BeginFileMapEnumeration(DWORD flags, const BYTE *file_map,
     if (!tt_probe_poke_copy(enum_out, &out_h, sizeof out_h)) {
         bool owned = false;
         {
-            tt::ScopedLock g(g_sfc_mu);
+            tt::SysvScopedLock g(g_sfc_mu);
             owned = g_sfc_enums.erase(e) != 0;
         }
         if (owned) delete e;
@@ -593,7 +594,7 @@ static WINAPI BOOL tt_CloseFileMapEnumeration(HANDLE enum_h)
 {
     sfc_file_map_enum *e = nullptr;
     {
-        tt::ScopedLock g(g_sfc_mu);
+        tt::SysvScopedLock g(g_sfc_mu);
         auto it = g_sfc_enums.find((sfc_file_map_enum *)enum_h);
         if (it == g_sfc_enums.end()) {
             tt_set_last_error(ERR_INVALID_HANDLE_);
@@ -749,7 +750,7 @@ static WINAPI BOOL tt_SslCrackCertificate(BYTE *pb_cert, DWORD cb_cert, DWORD fl
         return FALSE;
     }
     {
-        tt::ScopedLock g(g_ssl_cert_mu);
+        tt::SysvScopedLock g(g_ssl_cert_mu);
         if (!tt::try_alloc_probe(sizeof(decltype(g_ssl_certs)::value_type) + 64u)) {
             g.unlock();
             if (out->pszSubject) tt_heap_free(out->pszSubject);
@@ -764,7 +765,7 @@ static WINAPI BOOL tt_SslCrackCertificate(BYTE *pb_cert, DWORD cb_cert, DWORD fl
     if (!tt_probe_poke_copy(pp_cert, &out_p, sizeof out_p)) {
         bool owned = false;
         {
-            tt::ScopedLock g(g_ssl_cert_mu);
+            tt::SysvScopedLock g(g_ssl_cert_mu);
             owned = g_ssl_certs.erase(out) != 0;
         }
         if (owned) {
@@ -783,7 +784,7 @@ static WINAPI void tt_SslFreeCertificate(void *p_cert)
     if (!p_cert) return;
     ssl_x509_cert *c = nullptr;
     {
-        tt::ScopedLock g(g_ssl_cert_mu);
+        tt::SysvScopedLock g(g_ssl_cert_mu);
         auto it = g_ssl_certs.find((ssl_x509_cert *)p_cert);
         if (it == g_ssl_certs.end()) return;
         c = *it;
@@ -3648,7 +3649,7 @@ static WINAPI DWORD tt_SubscribeServiceChangeNotifications(HANDLE svc, DWORD ev_
     auto *s = new (std::nothrow) svc_change_sub{ svc, ev_type, cb, ctx };
     if (!s) return ERR_OUTOFMEMORY_;
     {
-        tt::ScopedLock g(g_svc_sub_mu);
+        tt::SysvScopedLock g(g_svc_sub_mu);
         if (!tt::try_alloc_probe(sizeof(decltype(g_svc_subs)::value_type) + sizeof(void *) * 4u + 64u)) {
             g.unlock();
             delete s;
@@ -3660,7 +3661,7 @@ static WINAPI DWORD tt_SubscribeServiceChangeNotifications(HANDLE svc, DWORD ev_
     if (!tt_probe_poke_copy(sub_out, &pub, sizeof pub)) {
         bool owned = false;
         {
-            tt::ScopedLock g(g_svc_sub_mu);
+            tt::SysvScopedLock g(g_svc_sub_mu);
             owned = g_svc_subs.erase(s) != 0;
         }
         if (owned) delete s;
@@ -3674,7 +3675,7 @@ static WINAPI void tt_UnsubscribeServiceChangeNotifications(void *sub)
     if (!sub) return;
     svc_change_sub *s = nullptr;
     {
-        tt::ScopedLock g(g_svc_sub_mu);
+        tt::SysvScopedLock g(g_svc_sub_mu);
         auto it = g_svc_subs.find((svc_change_sub *)sub);
         if (it == g_svc_subs.end()) return;
         s = *it;
@@ -3962,7 +3963,7 @@ static WINAPI DWORD tt_EnumerateIdentityProviders(DWORD flags, void **enum_ctx, 
     void *cur = nullptr;
     if (!tt_poke(info_out, (void *)nullptr) || !tt_peek_copy(&cur, enum_ctx, sizeof(cur)))
         return ERR_INVALID_PARAM_;
-    tt::ScopedLock lk(g_idp_enum_mu);
+    tt::SysvScopedLock lk(g_idp_enum_mu);
     if (cur != nullptr) {
         auto it = g_idp_enum_ctxs.find((uintptr_t)cur);
         if (it == g_idp_enum_ctxs.end()) return ERR_INVALID_HANDLE_;
@@ -3980,7 +3981,7 @@ static WINAPI DWORD tt_EnumerateIdentityProviders(DWORD flags, void **enum_ctx, 
     void *handle = (void *)id;
     lk.unlock();
     if (!tt_poke(enum_ctx, handle)) {
-        tt::ScopedLock lk2(g_idp_enum_mu);
+        tt::SysvScopedLock lk2(g_idp_enum_mu);
         g_idp_enum_ctxs.erase(id);
         return ERR_INVALID_PARAM_;
     }
@@ -4019,7 +4020,7 @@ static WINAPI DWORD tt_GetIdentityProviderInfoByName(const WCHAR *name, void **i
 static WINAPI DWORD tt_ReleaseIdentityProviderEnumContext(void *ctx)
 {
     if (!ctx) return ERR_INVALID_PARAM_;
-    tt::ScopedLock lk(g_idp_enum_mu);
+    tt::SysvScopedLock lk(g_idp_enum_mu);
     auto it = g_idp_enum_ctxs.find((uintptr_t)ctx);
     if (it == g_idp_enum_ctxs.end()) return ERR_INVALID_HANDLE_;
     g_idp_enum_ctxs.erase(it);
@@ -4091,7 +4092,7 @@ static WINAPI DWORD tt_CreateIsolationContainer(const WCHAR *name, const WCHAR *
     DWORD rid = 0;
     bool inserted = false;
     {
-        tt::ScopedLock lk(g_iso_mu);
+        tt::SysvScopedLock lk(g_iso_mu);
         auto it = g_iso_containers.find(nm);
         if (it != g_iso_containers.end()) rid = it->second.rid;
         else {
@@ -4111,7 +4112,7 @@ static WINAPI DWORD tt_CreateIsolationContainer(const WCHAR *name, const WCHAR *
         BYTE *sid = (BYTE *)sechost_local_alloc(16);
         if (!sid) {
             if (inserted) {
-                tt::ScopedLock lk(g_iso_mu);
+                tt::SysvScopedLock lk(g_iso_mu);
                 auto it = g_iso_containers.find(nm);
                 if (it != g_iso_containers.end() && it->second.rid == rid) g_iso_containers.erase(it);
             }
@@ -4125,7 +4126,7 @@ static WINAPI DWORD tt_CreateIsolationContainer(const WCHAR *name, const WCHAR *
         if (!tt_probe_poke_copy(sid_out, &pub, sizeof pub)) {
             sechost_local_free(sid);
             if (inserted) {
-                tt::ScopedLock lk(g_iso_mu);
+                tt::SysvScopedLock lk(g_iso_mu);
                 auto it = g_iso_containers.find(nm);
                 if (it != g_iso_containers.end() && it->second.rid == rid) g_iso_containers.erase(it);
             }
@@ -4141,7 +4142,7 @@ static WINAPI DWORD tt_DeleteIsolationContainer(const WCHAR *name, void *a2, DWO
     (void)a2; (void)flags;
     std::u16string nm;
     if (!read_wstr(name, nm) || nm.empty()) return ERR_INVALID_PARAM_;
-    tt::ScopedLock lk(g_iso_mu);
+    tt::SysvScopedLock lk(g_iso_mu);
     return g_iso_containers.erase(nm) ? ERR_OK_ : ERR_NOT_FOUND_;
 }
 
