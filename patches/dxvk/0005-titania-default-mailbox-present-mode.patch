@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Timon <timon2201@gmail.com>
+Date: Sat, 2 Jan 2027 14:01:14 +0100
+Subject: [PATCH] dxvk: default to MAILBOX -> FIFO when SyncInterval >= 1
+
+For SyncInterval >= 1, prefer VK_PRESENT_MODE_MAILBOX_KHR falling back
+to VK_PRESENT_MODE_FIFO_KHR unless dxvk.tearFree=False explicitly
+requests VK_PRESENT_MODE_FIFO_RELAXED_KHR. SyncInterval == 0 keeps
+IMMEDIATE -> MAILBOX -> FIFO (respecting dxvk.tearFree=True).
+
+diff --git a/src/dxvk/dxvk_presenter.cpp b/src/dxvk/dxvk_presenter.cpp
+index efb0e410..85616785 100644
+--- a/src/dxvk/dxvk_presenter.cpp
++++ b/src/dxvk/dxvk_presenter.cpp
+@@ -1311,6 +1311,8 @@ namespace dxvk {
+     } else {
+       if (tearFree == Tristate::False)
+         desired[numDesired++] = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
++      else
++        desired[numDesired++] = VK_PRESENT_MODE_MAILBOX_KHR;
+     }
+ 
+     // Just pick the first desired and supported mode

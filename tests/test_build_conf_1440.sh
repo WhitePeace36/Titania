@@ -534,4 +534,30 @@ for f in packaging/corelibs.sh packaging/ffmpeg.sh packaging/vkd3d.sh packaging/
     fi
 done
 
+# 11. Default Vulkan present mode patches (SyncInterval >= 1: MAILBOX -> FIFO; == 0: IMMEDIATE -> MAILBOX -> FIFO)
+grep -qx '0005-titania-default-mailbox-present-mode.patch' "$top/patches/dxvk/series" \
+    || fail "DXVK series missing 0005-titania-default-mailbox-present-mode.patch"
+grep -qx '0003-titania-default-mailbox-present-mode.patch' "$top/patches/vkd3d-proton/series" \
+    || fail "vkd3d-proton series missing 0003-titania-default-mailbox-present-mode.patch"
+dxvk_pm_patch="$top/patches/dxvk/0005-titania-default-mailbox-present-mode.patch"
+vkd3d_pm_patch="$top/patches/vkd3d-proton/0003-titania-default-mailbox-present-mode.patch"
+grep -q 'desired\[numDesired++\] = VK_PRESENT_MODE_MAILBOX_KHR;' "$dxvk_pm_patch" \
+    || fail "DXVK present mode patch missing MAILBOX default for SyncInterval >= 1"
+grep -q 'tearFree == Tristate::False' "$dxvk_pm_patch" \
+    || fail "DXVK present mode patch must preserve dxvk.tearFree=False override"
+grep -q 'locked_present_mode = has_mailbox ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR;' "$vkd3d_pm_patch" \
+    || fail "vkd3d-proton present mode patch missing MAILBOX -> FIFO default for SyncInterval >= 1"
+grep -q 'unlocked_present_mode = has_immediate ? VK_PRESENT_MODE_IMMEDIATE_KHR : chain->present.locked_present_mode;' "$vkd3d_pm_patch" \
+    || fail "vkd3d-proton present mode patch missing IMMEDIATE -> MAILBOX -> FIFO default for SyncInterval == 0"
+grep -q 'if (!chain->present.override_present_mode)' "$vkd3d_pm_patch" \
+    || fail "vkd3d-proton present mode patch must preserve VKD3D_SWAPCHAIN_PRESENT_MODE override"
+for pair in "dxvk:$top/deps/.work/dxvk" "vkd3d-proton:$top/deps/.work/vkd3d-proton"; do
+    comp=${pair%%:*}
+    src=${pair#*:}
+    if [ -d "$src/.git" ] && [ ! -f "$src/.titania-patches-applied" ]; then
+        sh "$top/packaging/apply-patches.sh" --check "$top/patches/$comp" "$src" \
+            || fail "apply-patches.sh --check failed for $comp against $src"
+    fi
+done
+
 echo "TEST_BUILD_CONF_1440 OK"

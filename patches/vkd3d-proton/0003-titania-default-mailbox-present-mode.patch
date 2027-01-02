@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Timon <timon2201@gmail.com>
+Date: Sat, 2 Jan 2027 14:01:15 +0100
+Subject: [PATCH] vkd3d: default to MAILBOX -> FIFO when SyncInterval >= 1
+
+For SyncInterval >= 1, prefer VK_PRESENT_MODE_MAILBOX_KHR falling back
+to VK_PRESENT_MODE_FIFO_KHR; for SyncInterval == 0, prefer
+VK_PRESENT_MODE_IMMEDIATE_KHR -> VK_PRESENT_MODE_MAILBOX_KHR ->
+VK_PRESENT_MODE_FIFO_KHR. Respect VKD3D_SWAPCHAIN_PRESENT_MODE overrides
+and check dynamic present-mode compatibility between the selected locked
+and unlocked modes.
+
+diff --git a/libs/vkd3d/swapchain.c b/libs/vkd3d/swapchain.c
+index 5269efd..1664675 100644
+--- a/libs/vkd3d/swapchain.c
++++ b/libs/vkd3d/swapchain.c
+@@ -268,6 +268,7 @@ struct dxgi_vk_swap_chain
+         bool force_swapchain_recreation;
+         bool is_surface_lost;
+ 
++        VkPresentModeKHR locked_present_mode;
+         VkPresentModeKHR unlocked_present_mode;
+         VkPresentModeKHR selected_present_mode;
+         bool compatible_unlocked_present_mode;
+@@ -1809,9 +1810,10 @@ static void dxgi_vk_swap_chain_init_blit_pipeline(struct dxgi_vk_swap_chain *cha
+         ERR("Failed to initialize swapchain pipeline.\n");
+ }
+ 
+-static bool dxgi_vk_swap_chain_find_compatible_unlocked_present_mode(
++static bool dxgi_vk_swap_chain_check_present_mode_compatibility(
+         struct dxgi_vk_swap_chain *chain,
+-        VkPresentModeKHR *vk_present_mode,
++        VkPresentModeKHR locked_mode,
++        VkPresentModeKHR unlocked_mode,
+         uint32_t *vk_min_image_count)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &chain->queue->device->vk_procs;
+@@ -1820,11 +1822,12 @@ static bool dxgi_vk_swap_chain_find_compatible_unlocked_present_mode(
+     VkSurfacePresentModeKHR present_mode;
+     VkPresentModeKHR present_modes[32];
+     VkSurfaceCapabilities2KHR caps2;
++    uint32_t locked_min_image_count;
+     bool has_compatible = false;
+     uint32_t i;
+ 
+     /* swapchain maintenance implies surface maintenance */
+-    if (!chain->swapchain_maintenance1)
++    if (!chain->swapchain_maintenance1 || locked_mode == unlocked_mode)
+         return false;
+ 
+     surface_info2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR;
+@@ -1832,7 +1835,7 @@ static bool dxgi_vk_swap_chain_find_compatible_unlocked_present_mode(
+     surface_info2.surface = chain->vk_surface;
+     present_mode.sType = VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_KHR;
+     present_mode.pNext = NULL;
+-    present_mode.presentMode = VK_PRESENT_MODE_FIFO_KHR;
++    present_mode.presentMode = locked_mode;
+     vk_prepend_struct(&surface_info2, &present_mode);
+ 
+     caps2.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR;
+@@ -1843,40 +1846,31 @@ static bool dxgi_vk_swap_chain_find_compatible_unlocked_present_mode(
+     compat.pPresentModes = present_modes;
+     vk_prepend_struct(&caps2, &compat);
+ 
+-    VK_CALL(vkGetPhysicalDeviceSurfaceCapabilities2KHR(chain->queue->device->vk_physical_device,
+-            &surface_info2, &caps2));
+-
+-    for (i = 0; !has_compatible && i < compat.presentModeCount; i++)
+-    {
+-        if (compat.pPresentModes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR)
+-        {
+-            *vk_present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+-            has_compatible = true;
+-        }
+-    }
++    if (VK_CALL(vkGetPhysicalDeviceSurfaceCapabilities2KHR(chain->queue->device->vk_physical_device,
++            &surface_info2, &caps2)) < 0)
++        return false;
+ 
+-    for (i = 0; !has_compatible && i < compat.presentModeCount; i++)
++    for (i = 0; i < compat.presentModeCount; i++)
+     {
+-        if (compat.pPresentModes[i] == VK_PRESENT_MODE_MAILBOX_KHR)
++        if (compat.pPresentModes[i] == unlocked_mode)
+         {
+-            *vk_present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
+             has_compatible = true;
++            break;
+         }
+     }
+ 
+     if (!has_compatible)
+         return false;
+ 
+-    /* This is the count for FIFO specifically. */
+-    *vk_min_image_count = caps2.surfaceCapabilities.minImageCount;
++    locked_min_image_count = caps2.surfaceCapabilities.minImageCount;
+ 
+     caps2.pNext = NULL;
+-    present_mode.presentMode = *vk_present_mode;
+-    VK_CALL(vkGetPhysicalDeviceSurfaceCapabilities2KHR(chain->queue->device->vk_physical_device,
+-            &surface_info2, &caps2));
++    present_mode.presentMode = unlocked_mode;
++    if (VK_CALL(vkGetPhysicalDeviceSurfaceCapabilities2KHR(chain->queue->device->vk_physical_device,
++            &surface_info2, &caps2)) < 0)
++        return false;
+ 
+-    /* Query for IMMEDIATE/MAILBOX specifically. */
+-    *vk_min_image_count = max(*vk_min_image_count, caps2.surfaceCapabilities.minImageCount);
++    *vk_min_image_count = max(locked_min_image_count, caps2.surfaceCapabilities.minImageCount);
+     return true;
+ }
+ 
+@@ -2138,17 +2132,25 @@ static void dxgi_vk_swap_chain_recreate_swapchain_in_present_task(struct dxgi_vk
+ 
+     if (!chain->present.override_present_mode)
+     {
++        bool has_mailbox = dxgi_vk_swap_chain_check_present_mode_support(chain, VK_PRESENT_MODE_MAILBOX_KHR);
++        bool has_immediate = dxgi_vk_swap_chain_check_present_mode_support(chain, VK_PRESENT_MODE_IMMEDIATE_KHR);
++
++        /* SyncInterval >= 1: MAILBOX -> FIFO.
++         * SyncInterval == 0: IMMEDIATE -> MAILBOX -> FIFO. */
++        chain->present.locked_present_mode = has_mailbox ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR;
++        chain->present.unlocked_present_mode = has_immediate ? VK_PRESENT_MODE_IMMEDIATE_KHR : chain->present.locked_present_mode;
++        chain->present.selected_present_mode = chain->request.swap_interval > 0 ?
++                chain->present.locked_present_mode : chain->present.unlocked_present_mode;
++
+         chain->present.compatible_unlocked_present_mode =
+-                dxgi_vk_swap_chain_find_compatible_unlocked_present_mode(chain,
+-                        &chain->present.unlocked_present_mode,
++                dxgi_vk_swap_chain_check_present_mode_compatibility(chain,
++                        chain->present.locked_present_mode,
++                        chain->present.unlocked_present_mode,
+                         &surface_caps.minImageCount);
+ 
+         if (chain->present.compatible_unlocked_present_mode)
+         {
+-            /* Just start out in FIFO, we will change it at-will later. */
+-            chain->present.selected_present_mode = VK_PRESENT_MODE_FIFO_KHR;
+-
+-            present_mode_group[0] = chain->present.selected_present_mode;
++            present_mode_group[0] = chain->present.locked_present_mode;
+             present_mode_group[1] = chain->present.unlocked_present_mode;
+             present_modes_info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT;
+             present_modes_info.pNext = NULL;
+@@ -2156,20 +2158,6 @@ static void dxgi_vk_swap_chain_recreate_swapchain_in_present_task(struct dxgi_vk
+             present_modes_info.presentModeCount = ARRAY_SIZE(present_mode_group);
+             vk_prepend_struct(&swapchain_create_info, &present_modes_info);
+         }
+-        else
+-        {
+-            chain->present.selected_present_mode = chain->request.swap_interval > 0 ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR;
+-
+-            /* Prefer IMMEDIATE over MAILBOX. FIFO is guaranteed to be supported. */
+-            if (chain->present.selected_present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
+-                    !dxgi_vk_swap_chain_check_present_mode_support(chain, chain->present.selected_present_mode))
+-            {
+-                if (dxgi_vk_swap_chain_check_present_mode_support(chain, VK_PRESENT_MODE_MAILBOX_KHR))
+-                    chain->present.selected_present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
+-                else
+-                    chain->present.selected_present_mode = VK_PRESENT_MODE_FIFO_KHR;
+-            }
+-        }
+     }
+ 
+     swapchain_create_info.surface = chain->vk_surface;
+@@ -2309,7 +2297,8 @@ static bool dxgi_vk_swap_chain_request_needs_swapchain_recreation(
+             request->dxgi_format != last_request->dxgi_format ||
+             ((!!request->swap_interval) != (!!last_request->swap_interval) &&
+                     !chain->present.compatible_unlocked_present_mode &&
+-                    !chain->present.override_present_mode);
++                    !chain->present.override_present_mode &&
++                    chain->present.locked_present_mode != chain->present.unlocked_present_mode);
+ }
+ 
+ static void dxgi_vk_swap_chain_present_signal_blit_semaphore(struct dxgi_vk_swap_chain *chain, uint64_t present_count)
+@@ -3010,7 +2999,7 @@ static void dxgi_vk_swap_chain_present_iteration(struct dxgi_vk_swap_chain *chai
+             present_mode_info.swapchainCount = 1;
+             present_mode_info.pPresentModes = &chain->present.selected_present_mode;
+             chain->present.selected_present_mode = chain->request.swap_interval > 0 ?
+-                    VK_PRESENT_MODE_FIFO_KHR : chain->present.unlocked_present_mode;
++                    chain->present.locked_present_mode : chain->present.unlocked_present_mode;
+             vk_prepend_struct(&present_info, &present_mode_info);
+         }
+     }

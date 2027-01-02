@@ -8,6 +8,7 @@
 
 0001-titania-native-host-abi.patch
 0002-titania-vulkan-wsi-d3dkmt.patch
+0003-titania-default-mailbox-present-mode.patch
 0010-opt-queue-direct-submit-fastpath.patch
 0011-opt-cmdlist-hot-cold-layout.patch
 0012-opt-titania-native-hot-abi.patch
