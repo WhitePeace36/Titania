@@ -3536,7 +3536,8 @@ static WINAPI void tt_NdrMarkNextActivePipe(void *pipes, unsigned int dir)
 }
 static WINAPI void tt_NdrPipePull(char *state, void *buf, ULONG max_cnt, ULONG *act_cnt)
 {
-    if (act_cnt && tt_mem_writable(act_cnt, sizeof(ULONG))) *act_cnt = 0;
+    ULONG zero = 0;
+    if (act_cnt && tt_mem_writable(act_cnt, sizeof(ULONG))) (void)tt_poke_copy(act_cnt, &zero, sizeof(zero));
     if (!state || !max_cnt || !buf || !tt_mem_writable(buf, max_cnt)) return;
     tt::TryBuf out;
     {
@@ -3554,15 +3555,18 @@ static WINAPI void tt_NdrPipePull(char *state, void *buf, ULONG max_cnt, ULONG *
             }
         }
     }
-    if (out.size()) memcpy(buf, out.data(), out.size());
-    if (act_cnt && tt_mem_writable(act_cnt, sizeof(ULONG))) *act_cnt = (ULONG)out.size();
+    if (out.size() && !tt_poke_copy(buf, out.data(), out.size())) return;
+    ULONG got = (ULONG)out.size();
+    if (act_cnt) (void)tt_poke_copy(act_cnt, &got, sizeof(got));
 }
 static WINAPI void tt_NdrPipePush(char *state, void *buf, ULONG cnt)
 {
     if (!state) return;
     if (cnt > 0 && (!buf || !tt_mem_readable(buf, cnt))) return;
     tt::TryBuf chunk;
-    if (cnt > 0 && !chunk.append(buf, cnt)) return;
+    if (cnt > 0) {
+        if (!chunk.resize(cnt) || !tt_peek_copy(chunk.data(), buf, cnt)) return;
+    }
     tt::SysvScopedLock l(g_rpc_ext_lock);
     auto it = g_ndr_pipes.find(state);
     if (it == g_ndr_pipes.end()) return;

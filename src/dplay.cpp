@@ -1329,7 +1329,7 @@ static HRESULT WINAPI dp8net_GetCaps(DP8NetObj *self, DPN_CAPS_ *pcaps, DWORD)
 {
     if (!pcaps || !tt_mem_writable(pcaps, sizeof(DPN_CAPS_))) return E_POINTER;
     DPN_CAPS_ in = {};
-    memcpy(&in, pcaps, sizeof(in));
+    if (!tt_peek_copy(&in, pcaps, sizeof(in))) return E_POINTER;
     DPN_CAPS_ out = {};
     {
         tt::SysvScopedLock l(self->mtx);
@@ -1338,8 +1338,7 @@ static HRESULT WINAPI dp8net_GetCaps(DP8NetObj *self, DPN_CAPS_ *pcaps, DWORD)
         out = self->caps;
     }
     out.dwSize = in.dwSize;
-    memcpy(pcaps, &out, sizeof(out));
-    return DPN_OK_;
+    return tt_poke_copy(pcaps, &out, sizeof(out)) ? DPN_OK_ : E_POINTER;
 }
 static HRESULT WINAPI dp8net_SetCaps(DP8NetObj *self, const DPN_CAPS_ *pcaps, DWORD)
 {

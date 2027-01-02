@@ -17,6 +17,7 @@
 #include "util/file_url.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/guest_scratch.h"
 #include "util/plain_lock.h"
 #include "util/readlink_str.h"
 #include "util/retire_drain.h"
@@ -741,6 +742,27 @@ struct TrampolineCtx {
     uint8_t *user;
 };
 
+/* Stage win_pcap_pkthdr + packet payload in < 2 GiB guest scratch + UnwindUndo before invoking guest callback. */
+static bool invoke_pcap_cb(win_pcap_handler cb, uint8_t *user, const win_pcap_pkthdr &wh, const uint8_t *data)
+{
+    size_t hdr_al = (sizeof(win_pcap_pkthdr) + 15u) & ~(size_t)15u;
+    size_t payload = data ? (size_t)wh.caplen : 0u;
+    size_t total = 0;
+    if (!tt::checked_add(hdr_al, payload, &total)) return false;
+    tt::GuestScratchBuf gb(total);
+    if (!gb) return false;
+    auto *gh = reinterpret_cast<win_pcap_pkthdr *>(gb.get());
+    *gh = wh;
+    const uint8_t *gp = nullptr;
+    if (data) {
+        uint8_t *dst = gb.get() + hdr_al;
+        if (payload) memcpy(dst, data, payload);
+        gp = dst;
+    }
+    { tt::AppCall app; cb(user, gh, gp); }
+    return true;
+}
+
 static void host_to_win_trampoline(uint8_t *ctx_raw, const host_pcap_pkthdr *h, const uint8_t *bytes)
 {
     TrampolineCtx *ctx = (TrampolineCtx *)ctx_raw;
@@ -749,8 +771,7 @@ static void host_to_win_trampoline(uint8_t *ctx_raw, const host_pcap_pkthdr *h, 
     wh.ts.tv_usec = (int32_t)h->ts.tv_usec;
     wh.caplen = h->caplen;
     wh.len = h->len;
-    tt::AppCall app;
-    ctx->cb(ctx->user, &wh, bytes);
+    (void)invoke_pcap_cb(ctx->cb, ctx->user, wh, bytes);
 }
 
 /* ---- Offline .pcap reader helper ---- */
@@ -2151,7 +2172,7 @@ static CDECL int tt_pcap_dispatch(PcapHandle *p, int cnt, win_pcap_handler callb
                 wh.ts.tv_usec = (int32_t)hh->ts.tv_usec;
                 wh.caplen = hh->caplen;
                 wh.len = hh->len;
-                { tt::AppCall app; callback(user, &wh, hd); }
+                if (!invoke_pcap_cb(callback, user, wh, hd)) return PCAP_ERROR;
                 n++;
             }
         }
@@ -2171,7 +2192,7 @@ static CDECL int tt_pcap_dispatch(PcapHandle *p, int cnt, win_pcap_handler callb
             int r = read_offline_packet(p, &hp, &data);
             if (r == -2) break;
             if (r < 0) return r;
-            { tt::AppCall app; callback(user, hp, data); }
+            if (!hp || !invoke_pcap_cb(callback, user, *hp, data)) return PCAP_ERROR;
             n++;
         }
         return n;
@@ -2212,7 +2233,7 @@ static CDECL int tt_pcap_loop(PcapHandle *p, int cnt, win_pcap_handler callback,
                 wh.ts.tv_usec = (int32_t)hh->ts.tv_usec;
                 wh.caplen = hh->caplen;
                 wh.len = hh->len;
-                { tt::AppCall app; callback(user, &wh, hd); }
+                if (!invoke_pcap_cb(callback, user, wh, hd)) return PCAP_ERROR;
                 n++;
             }
         }
@@ -2231,7 +2252,7 @@ static CDECL int tt_pcap_loop(PcapHandle *p, int cnt, win_pcap_handler callback,
             int r = read_offline_packet(p, &hp, &data);
             if (r == -2) return 0;
             if (r < 0) return r;
-            { tt::AppCall app; callback(user, hp, data); }
+            if (!hp || !invoke_pcap_cb(callback, user, *hp, data)) return PCAP_ERROR;
             n++;
         }
         return 0;
@@ -2438,9 +2459,10 @@ static CDECL int tt_bpf_validate(const win_bpf_insn *f, int len)
 {
     if (!f || len < 1 || len > (int)MAX_BPF_INSNS) return 0;
     size_t bytes = (size_t)len * sizeof(win_bpf_insn);
-    if (!tt_mem_readable(f, bytes)) return 0;
-    std::vector<win_bpf_insn> prog((size_t)len);
-    memcpy(prog.data(), f, bytes);
+    std::vector<win_bpf_insn> prog;
+    if (!tt::try_vec_grow(prog, (size_t)len)) return 0;
+    prog.resize((size_t)len);
+    if (!tt_peek_copy(prog.data(), f, bytes)) return 0;
     for (int i = 0; i < len; i++) {
         const win_bpf_insn &p = prog[(size_t)i];
         if ((p.code & 0xFF00u) != 0) return 0;

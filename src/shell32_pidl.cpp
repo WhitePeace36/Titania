@@ -2911,9 +2911,9 @@ static WINAPI HRESULT tt_SHGetFolderPathEx(const GUID *rfid, DWORD dwFlags, HAND
         sh_free_mem(buf);
         return (HRESULT)0x8007007A /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */;
     }
-    memcpy(pszPath, buf, (len + 1) * sizeof(WCHAR));
+    bool ok = tt_poke_copy(pszPath, buf, (len + 1) * sizeof(WCHAR));
     sh_free_mem(buf);
-    return S_OK;
+    return ok ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_SHGetKnownFolderIDList(const GUID *rfid, DWORD dwFlags, HANDLE hToken, void **ppidl)

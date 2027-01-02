@@ -1572,20 +1572,68 @@ static UINT enum_products(DWORD idx, ustr &out)
     out = all[idx].first;
     return ERROR_SUCCESS;
 }
+static UINT poke_sid_w(const ustr &s, WCHAR *buf, DWORD cap, DWORD *len)
+{
+    DWORD n = (DWORD)s.size();
+    UINT r = ERROR_SUCCESS;
+    if (buf) {
+        if (cap > n) {
+            size_t bytes = 0;
+            if (__builtin_mul_overflow((size_t)n + 1u, sizeof(WCHAR), &bytes) ||
+                !tt_poke_copy(buf, s.c_str(), bytes))
+                return ERROR_INVALID_PARAMETER;
+        } else {
+            if (cap) {
+                size_t bytes = 0;
+                if (__builtin_mul_overflow((size_t)cap, sizeof(WCHAR), &bytes))
+                    return ERROR_INVALID_PARAMETER;
+                const WCHAR z = 0;
+                if ((cap > 1u && !tt_poke_copy(buf, s.c_str(), (size_t)(cap - 1u) * sizeof(WCHAR))) ||
+                    !tt_poke_copy(buf + (cap - 1u), &z, sizeof(WCHAR)))
+                    return ERROR_INVALID_PARAMETER;
+            }
+            r = ERROR_MORE_DATA;
+        }
+    }
+    return tt_poke_copy(len, &n, sizeof(n)) ? r : (UINT)ERROR_INVALID_PARAMETER;
+}
+static UINT poke_sid_a(const ustr &s, char *buf, DWORD cap, DWORD *len)
+{
+    std::string a = u16_to_ansi(s);
+    DWORD n = (DWORD)a.size();
+    UINT r = ERROR_SUCCESS;
+    if (buf) {
+        if (cap > n) {
+            if (!tt_poke_copy(buf, a.c_str(), (size_t)n + 1u)) return ERROR_INVALID_PARAMETER;
+        } else {
+            if (cap) {
+                const char z = '\0';
+                if ((cap > 1u && !tt_poke_copy(buf, a.c_str(), (size_t)(cap - 1u))) ||
+                    !tt_poke_copy(buf + (cap - 1u), &z, 1u))
+                    return ERROR_INVALID_PARAMETER;
+            }
+            r = ERROR_MORE_DATA;
+        }
+    }
+    return tt_poke_copy(len, &n, sizeof(n)) ? r : (UINT)ERROR_INVALID_PARAMETER;
+}
 static WINAPI UINT tt_MsiEnumProductsW(DWORD idx, WCHAR *buf)
 {
-    if (!buf) return ERROR_INVALID_PARAMETER;
+    if (!buf || !tt_mem_writable(buf, 39 * sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
     ustr pc;
     UINT r = enum_products(idx, pc);
-    if (!r) memcpy(buf, pc.c_str(), 39 * 2);
+    if (!r && !tt_poke_copy(buf, pc.c_str(), 39 * sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
     return r;
 }
 static WINAPI UINT tt_MsiEnumProductsA(DWORD idx, char *buf)
 {
-    if (!buf) return ERROR_INVALID_PARAMETER;
+    if (!buf || !tt_mem_writable(buf, 39)) return ERROR_INVALID_PARAMETER;
     ustr pc;
     UINT r = enum_products(idx, pc);
-    if (!r) { std::string a = u8(pc); memcpy(buf, a.c_str(), 39); }
+    if (!r) {
+        std::string a = u8(pc);
+        if (!tt_poke_copy(buf, a.c_str(), 39)) return ERROR_INVALID_PARAMETER;
+    }
     return r;
 }
 static WINAPI UINT tt_MsiEnumProductsExW(const WCHAR *code, const WCHAR *sid, DWORD ctx, DWORD idx, WCHAR *out, int *octx, WCHAR *osid, DWORD *sidlen)
@@ -1597,8 +1645,12 @@ static WINAPI UINT tt_MsiEnumProductsExW(const WCHAR *code, const WCHAR *sid, DW
     if (code && !valid_guid(cw)) return ERROR_INVALID_PARAMETER;
     if (out && !tt_mem_writable(out, 39 * sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
     if (octx && !tt_mem_writable(octx, sizeof(int))) return ERROR_INVALID_PARAMETER;
-    if (sidlen && !tt_mem_writable(sidlen, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
-    if (osid && sidlen && *sidlen > 0 && !tt_mem_writable(osid, std::min<size_t>(*sidlen, 256) * sizeof(WCHAR)))
+    DWORD cap_sid = 0;
+    if (sidlen) {
+        if (!tt_mem_writable(sidlen, sizeof(DWORD)) || !tt_peek_copy(&cap_sid, sidlen, sizeof(cap_sid)))
+            return ERROR_INVALID_PARAMETER;
+    }
+    if (osid && sidlen && cap_sid > 0 && !tt_mem_writable(osid, std::min<size_t>(cap_sid, 256) * sizeof(WCHAR)))
         return ERROR_INVALID_PARAMETER;
     bool all_users = ieq(sw, u"S-1-1-0");
     ustr target_sid = (sw.empty() || all_users) ? user_sid() : sw;
@@ -1631,9 +1683,9 @@ static WINAPI UINT tt_MsiEnumProductsExW(const WCHAR *code, const WCHAR *sid, DW
     }
     if (idx >= list.size()) return ERROR_NO_MORE_ITEMS;
     ProdEx item = list[idx];
-    if (out) memcpy(out, item.code.c_str(), 39 * 2);
-    if (octx) *octx = item.ctx;
-    if (sidlen) return copy_out_w(item.sid, osid, sidlen);
+    if (out && !tt_poke_copy(out, item.code.c_str(), 39 * sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
+    if (octx && !tt_poke_copy(octx, &item.ctx, sizeof(int))) return ERROR_INVALID_PARAMETER;
+    if (sidlen) return poke_sid_w(item.sid, osid, cap_sid, sidlen);
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiEnumProductsExA(const char *code, const char *sid, DWORD ctx, DWORD idx, char *out, int *octx, char *osid, DWORD *sidlen)
@@ -1644,15 +1696,22 @@ static WINAPI UINT tt_MsiEnumProductsExA(const char *code, const char *sid, DWOR
     if (osid && !sidlen) return ERROR_INVALID_PARAMETER;
     if (out && !tt_mem_writable(out, 39)) return ERROR_INVALID_PARAMETER;
     if (octx && !tt_mem_writable(octx, sizeof(int))) return ERROR_INVALID_PARAMETER;
-    if (sidlen && !tt_mem_writable(sidlen, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
-    if (osid && sidlen && *sidlen > 0 && !tt_mem_writable(osid, std::min<size_t>(*sidlen, 256)))
+    DWORD cap_sid = 0;
+    if (sidlen) {
+        if (!tt_mem_writable(sidlen, sizeof(DWORD)) || !tt_peek_copy(&cap_sid, sidlen, sizeof(cap_sid)))
+            return ERROR_INVALID_PARAMETER;
+    }
+    if (osid && sidlen && cap_sid > 0 && !tt_mem_writable(osid, std::min<size_t>(cap_sid, 256)))
         return ERROR_INVALID_PARAMETER;
     ustr c = code ? ansi_to_u16(ca.c_str()) : ustr(), s_in = sid ? ansi_to_u16(sa.c_str()) : ustr();
     WCHAR o[39] = {}; WCHAR s[256] = {}; DWORD sl = 256;
     UINT r = tt_MsiEnumProductsExW(code ? wc(c) : nullptr, sid ? wc(s_in) : nullptr, ctx, idx, o, octx, sidlen ? s : nullptr, sidlen ? &sl : nullptr);
     if (r) return r;
-    if (out) { std::string a = u8(wz(o)); memcpy(out, a.c_str(), 39); }
-    if (sidlen) return copy_out_a(wz(s), osid, sidlen);
+    if (out) {
+        std::string a = u8(wz(o));
+        if (!tt_poke_copy(out, a.c_str(), 39)) return ERROR_INVALID_PARAMETER;
+    }
+    if (sidlen) return poke_sid_a(wz(s), osid, cap_sid, sidlen);
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiEnumRelatedProductsW(const WCHAR *up, DWORD reserved, DWORD idx, WCHAR *buf)

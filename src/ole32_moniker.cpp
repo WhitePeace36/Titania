@@ -1188,13 +1188,18 @@ public:
         return S_OK;
     }
     HRESULT WINAPI Save(void *stm, BOOL) override { return put32((IStream *)stm, count); }
-    HRESULT WINAPI GetSizeMax(ULONGLONG *n) override { if (!n) return E_POINTER; *n = 20; return S_OK; }
-    HRESULT WINAPI BindToObject(IBindCtx *, IMoniker *, const GUID &, void **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI BindToStorage(IBindCtx *, IMoniker *, const GUID &, void **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetSizeMax(ULONGLONG *n) override
+    {
+        if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
+        uint32_t *p = reinterpret_cast<uint32_t *>(n);
+        return (mk_poke(p, (uint32_t)20u) && mk_poke(p + 1, (uint32_t)0u)) ? S_OK : E_POINTER;
+    }
+    HRESULT WINAPI BindToObject(IBindCtx *, IMoniker *, const GUID &, void **out) override { if (out && !mk_poke(out, (void *)nullptr)) return E_POINTER; return E_NOTIMPL; }
+    HRESULT WINAPI BindToStorage(IBindCtx *, IMoniker *, const GUID &, void **out) override { if (out && !mk_poke(out, (void *)nullptr)) return E_POINTER; return E_NOTIMPL; }
     HRESULT WINAPI ComposeWith(IMoniker *right, BOOL only_not_generic, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
-        *out = nullptr;
+        if (!mk_poke(out, (IMoniker *)nullptr)) return E_POINTER;
         if (!right) return E_INVALIDARG;
         if (only_not_generic) return MK_E_NEEDGENERIC;
         return make_composite(static_cast<IMoniker *>(this), right, out);
@@ -1202,12 +1207,15 @@ public:
     HRESULT WINAPI CommonPrefixWith(IMoniker *other, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
-        *out = nullptr;
+        if (!mk_poke(out, (IMoniker *)nullptr)) return E_POINTER;
         if (!other) return E_INVALIDARG;
         auto o = ours<AntiMoniker>(other);
         if (!o) return MK_E_NOPREFIX;
-        if (count == o->count) { AddRef(); *out = static_cast<IMoniker *>(this); return MK_S_US; }
-        if (count < o->count) { AddRef(); *out = static_cast<IMoniker *>(this); return MK_S_ME; }
+        if (count <= o->count) {
+            AddRef();
+            if (!mk_poke(out, static_cast<IMoniker *>(this))) { Release(); return E_POINTER; }
+            return count == o->count ? MK_S_US : MK_S_ME;
+        }
         return return_him(other, out);
     }
     HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
@@ -1224,15 +1232,20 @@ public:
         auto o = ours<AntiMoniker>(other);
         return o && o->count == count ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI Hash(DWORD *h) override { if (!h) return E_POINTER; *h = 0x80000000u | count; return S_OK; }
-    HRESULT WINAPI Inverse(IMoniker **out) override { if (out) *out = nullptr; return MK_E_NOINVERSE; }
+    HRESULT WINAPI Hash(DWORD *h) override { if (!h) return E_POINTER; return mk_poke(h, 0x80000000u | count) ? S_OK : E_POINTER; }
+    HRESULT WINAPI Inverse(IMoniker **out) override { if (out && !mk_poke(out, (IMoniker *)nullptr)) return E_POINTER; return MK_E_NOINVERSE; }
     HRESULT WINAPI GetDisplayName(IBindCtx *bc, IMoniker *, WCHAR **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!out || !zero_out(out, sizeof(*out))) return E_POINTER;
         if (!bc) return E_INVALIDARG;
+        size_t chars = 0, n1 = 0, bytes = 0;
+        if (!tt::checked_mul((size_t)count, (size_t)3u, &chars) ||
+            !tt::checked_add(chars, (size_t)1u, &n1) ||
+            !tt::checked_mul(n1, sizeof(WCHAR), &bytes))
+            return E_OUTOFMEMORY;
         ustr d;
-        for (DWORD i = 0; i < count && d.size() < 3000; i++) d += u"\\..";
+        if (chars && !tt::try_str_reserve(d, chars)) return E_OUTOFMEMORY;
+        for (DWORD i = 0; i < count; i++) d += u"\\..";
         WCHAR *res = co_wstr(d);
         if (!res) return E_OUTOFMEMORY;
         if (!mk_poke(out, res)) { tt_CoTaskMemFree(res); return E_POINTER; }
@@ -1240,21 +1253,27 @@ public:
     }
     HRESULT WINAPI ParseDisplayName(IBindCtx *, IMoniker *, WCHAR *, ULONG *eaten, IMoniker **out) override
     {
-        if (out) *out = nullptr;
-        if (eaten) *eaten = 0;
+        if ((out && !tt_mem_writable(out, sizeof(*out))) ||
+            (eaten && !tt_mem_writable(eaten, sizeof(*eaten))))
+            return E_POINTER;
+        if (out && !mk_poke(out, (IMoniker *)nullptr)) return E_POINTER;
+        if (eaten && !mk_poke(eaten, (ULONG)0)) return E_POINTER;
         return E_NOTIMPL;
     }
     HRESULT get_comparison_data(BYTE *data, ULONG max, ULONG *got)
     {
         if (!data || !got) return E_POINTER;
         ULONG need = (ULONG)(sizeof(GUID) + sizeof(DWORD));
-        *got = need;
+        if (!tt_mem_writable(got, sizeof(*got)) || (max >= need && !tt_mem_writable(data, need)))
+            return E_POINTER;
+        if (!mk_poke(got, need)) return E_POINTER;
         if (max < need) return E_OUTOFMEMORY;
-        memcpy(data, &CLSID_AntiMoniker, sizeof(GUID));
-        memcpy(data + sizeof(GUID), &count, sizeof(DWORD));
-        return S_OK;
+        return (mk_poke_copy(data, &CLSID_AntiMoniker, sizeof(GUID)) &&
+                mk_poke(reinterpret_cast<uint32_t *>(data + sizeof(GUID)), (uint32_t)count))
+                   ? S_OK
+                   : E_POINTER;
     }
-    HRESULT WINAPI IsSystemMoniker(DWORD *k) override { if (!k) return E_POINTER; *k = MKSYS_ANTIMONIKER; return S_OK; }
+    HRESULT WINAPI IsSystemMoniker(DWORD *k) override { if (!k) return E_POINTER; return mk_poke(k, (DWORD)MKSYS_ANTIMONIKER) ? S_OK : E_POINTER; }
 };
 
 DWORD anti_count(IMoniker *m) { auto a = ours<AntiMoniker>(m); return a ? a->count : 1; }

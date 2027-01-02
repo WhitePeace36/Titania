@@ -25,6 +25,7 @@
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/com_alloc.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
@@ -625,13 +626,15 @@ public:
     {
         if (!out) return E_POINTER;
         AddRef();
-        *out = this;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IMoniker *>(this))) {
+            Release();
+            return E_POINTER;
+        }
         return MK_S_REDUCED_TO_SELF_;
     }
     HRESULT WINAPI ComposeWith(IMoniker *right, BOOL only_not_generic, IMoniker **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt::com_clear(out)) return E_POINTER;
         if (!right || !tt_probe_com_iface(right, 23, true)) return E_INVALIDARG;
         tt::SelfPin<tt::IUnknown> pin(static_cast<IMoniker *>(this));
         DWORD sys = 0;
@@ -1161,7 +1164,7 @@ public:
         }
         return MK_E_NOPREFIX_;
     }
-    HRESULT WINAPI RelativePathTo(IMoniker *, IMoniker **out) override { if (out) *out = nullptr; return MK_E_NOTBINDABLE_; }
+    HRESULT WINAPI RelativePathTo(IMoniker *, IMoniker **out) override { if (out && !tt::com_clear(out)) return E_POINTER; return MK_E_NOTBINDABLE_; }
     HRESULT WINAPI GetDisplayName(IBindCtx *, IMoniker *, WCHAR **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -2754,7 +2757,7 @@ public:
     /* the cache takes no data advises (Windows: OLE_E_ADVISENOTSUPPORTED), so no connection can be a known one */
     HRESULT WINAPI DAdvise(FORMATETC_ *, DWORD, tt::IUnknown *, DWORD *) override { return (HRESULT)0x80040003; }
     HRESULT WINAPI DUnadvise(DWORD) override { return OLE_E_NOCONNECTION_; }
-    HRESULT WINAPI EnumDAdvise(void **out) override { if (out) *out = nullptr; return (HRESULT)0x80040003; }
+    HRESULT WINAPI EnumDAdvise(void **out) override { if (out && !tt::com_clear(out)) return E_POINTER; return (HRESULT)0x80040003; }
 
     /* IViewObject / IViewObject2 */
     HRESULT WINAPI Draw(DWORD aspect, LONG, void *, void *, HDC, HDC hdc, const RECT_ *bounds, const RECT_ *, BOOL (WINAPI *pfnContinue)(ULONG_PTR), ULONG_PTR dwContinue) override
@@ -2777,7 +2780,7 @@ public:
         found->release();
         return hr;
     }
-    HRESULT WINAPI GetColorSet(DWORD, LONG, void *, void *, HDC, void **out) override { if (out) *out = nullptr; return S_FALSE; }
+    HRESULT WINAPI GetColorSet(DWORD, LONG, void *, void *, HDC, void **out) override { if (out && !tt::com_clear(out)) return E_POINTER; return S_FALSE; }
     HRESULT WINAPI Freeze(DWORD aspect, LONG, void *, DWORD *out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out)) || !probe_poke_val(out, (DWORD)0)) return E_POINTER;
@@ -3788,7 +3791,7 @@ public:
         return S_OK;
     }
     HRESULT WINAPI SetMoniker(DWORD, IMoniker *) override { return S_OK; }
-    HRESULT WINAPI GetMoniker(DWORD, DWORD, IMoniker **out) override { if (!out) return E_INVALIDARG; *out = nullptr; return E_FAIL; }
+    HRESULT WINAPI GetMoniker(DWORD, DWORD, IMoniker **out) override { if (!out) return E_INVALIDARG; if (!tt_poke_zero(out, sizeof(*out))) return E_POINTER; return E_FAIL; }
     HRESULT WINAPI InitFromData(IDataObject_ *d, BOOL, DWORD) override
     {
         if (!IsRunning()) return OLE_E_NOTRUNNING_;

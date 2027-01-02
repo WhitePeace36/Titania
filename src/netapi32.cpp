@@ -1439,6 +1439,59 @@ static WINAPI DWORD tt_NetApiBufferFree(LPVOID Buffer)
     return tt_heap_free_checked(Buffer) ? (DWORD)NERR_Success_ : (DWORD)ERROR_INVALID_PARAMETER;
 }
 
+static __attribute__((always_inline)) inline DWORD publish_flat_buf(LPBYTE *bufptr, LPBYTE base,
+    LPDWORD entriesread = nullptr, DWORD er = 0, LPDWORD totalentries = nullptr, DWORD tot = 0,
+    DWORD ok_ret = NERR_Success_)
+{
+    bool ok = true;
+    if (entriesread && !tt_poke_copy(entriesread, &er, sizeof(er))) ok = false;
+    if (ok && totalentries && !tt_poke_copy(totalentries, &tot, sizeof(tot))) ok = false;
+    if (ok && !tt_poke_copy(bufptr, &base, sizeof(base))) ok = false;
+    if (!ok) {
+        if (base) tt_NetApiBufferFree(base);
+        LPBYTE nil = nullptr;
+        DWORD zero = 0;
+        (void)tt_poke_copy(bufptr, &nil, sizeof(nil));
+        if (entriesread) (void)tt_poke_copy(entriesread, &zero, sizeof(zero));
+        if (totalentries) (void)tt_poke_copy(totalentries, &zero, sizeof(zero));
+        return ERROR_NOACCESS;
+    }
+    return ok_ret;
+}
+
+template <typename RhT>
+static __attribute__((always_inline)) inline DWORD publish_enum_out(uint8_t tag, DWORD r, LPBYTE local_buf, DWORD local_er, DWORD local_tot,
+    DWORD_PTR prev_rh, DWORD pos, const std::u16string *last_key,
+    LPBYTE *bufptr, LPDWORD entriesread, LPDWORD totalentries, RhT *resumehandle)
+{
+    DWORD new_rh = 0;
+    bool saved_rh = false;
+    if (resumehandle && r == ERROR_MORE_DATA && local_er > 0 && last_key) {
+        new_rh = net_resume_save(tag, prev_rh, pos, *last_key);
+        saved_rh = true;
+    }
+    bool ok = true;
+    if (entriesread && !tt_poke_copy(entriesread, &local_er, sizeof(local_er))) ok = false;
+    if (ok && totalentries && !tt_poke_copy(totalentries, &local_tot, sizeof(local_tot))) ok = false;
+    if (ok && !tt_poke_copy(bufptr, &local_buf, sizeof(local_buf))) ok = false;
+    if (ok && resumehandle && (saved_rh || r == NERR_Success_)) {
+        RhT rh_out = saved_rh ? (RhT)new_rh : (RhT)0;
+        if (!tt_poke_copy(resumehandle, &rh_out, sizeof(rh_out))) ok = false;
+    }
+    if (!ok) {
+        if (saved_rh) net_resume_drop(tag, new_rh);
+        if (local_buf) tt_NetApiBufferFree(local_buf);
+        LPBYTE nil = nullptr;
+        DWORD zero = 0;
+        (void)tt_poke_copy(bufptr, &nil, sizeof(nil));
+        if (entriesread) (void)tt_poke_copy(entriesread, &zero, sizeof(zero));
+        if (totalentries) (void)tt_poke_copy(totalentries, &zero, sizeof(zero));
+        return ERROR_NOACCESS;
+    }
+    if (resumehandle && !saved_rh && r == NERR_Success_) net_resume_drop(tag, prev_rh);
+    return r;
+}
+
 static WINAPI DWORD tt_NetApiBufferReallocate(LPVOID OldBuffer, DWORD NewByteCount, LPVOID *NewBuffer)
 {
     if (!NewBuffer) return ERROR_INVALID_PARAMETER;
@@ -1614,8 +1667,7 @@ static WINAPI DWORD tt_NetWkstaGetInfo(LPCWSTR servername, DWORD level, LPBYTE *
         w->wki102_lanroot         = fb.put_str(lanroot);
         w->wki102_logged_on_users = 1;
     }
-    *bufptr = fb.base;
-    return NERR_Success_;
+    return publish_flat_buf(bufptr, fb.base);
 }
 
 static WINAPI DWORD tt_NetWkstaUserGetInfo(LPCWSTR reserved, DWORD level, LPBYTE *bufptr)
@@ -1659,7 +1711,7 @@ static WINAPI DWORD tt_NetWkstaUserGetInfo(LPCWSTR reserved, DWORD level, LPBYTE
         auto *w = (WKSTA_USER_INFO_1101_ *)fb.take_bytes(sizeof(WKSTA_USER_INFO_1101_), 8);
         w->wkui1101_oth_domains = fb.put_str(oth);
     }
-    *bufptr = fb.base;
+    if (!tt_poke_copy(bufptr, &fb.base, sizeof(fb.base))) { tt_NetApiBufferFree(fb.base); return ERROR_NOACCESS; }
     return NERR_Success_;
 }
 
@@ -1712,11 +1764,19 @@ static WINAPI DWORD tt_NetWkstaUserEnum(LPCWSTR servername, DWORD level, LPBYTE 
         w->wkui1_oth_domains  = fb.put_str(empty);
         w->wkui1_logon_server = fb.put_str(comp);
     }
-    *bufptr = fb.base;
-    *entriesread = 1;
-    *totalentries = 1;
-    if (resumehandle) *resumehandle = 0;
-    return NERR_Success_;
+    DWORD r = publish_flat_buf(bufptr, fb.base, entriesread, 1, totalentries, 1);
+    if (r == NERR_Success_ && resumehandle) {
+        DWORD zero = 0;
+        if (!tt_poke_copy(resumehandle, &zero, sizeof(zero))) {
+            LPBYTE nil = nullptr;
+            tt_NetApiBufferFree(fb.base);
+            (void)tt_poke_copy(bufptr, &nil, sizeof(nil));
+            (void)tt_poke_copy(entriesread, &zero, sizeof(zero));
+            (void)tt_poke_copy(totalentries, &zero, sizeof(zero));
+            return ERROR_NOACCESS;
+        }
+    }
+    return r;
 }
 
 static WINAPI DWORD tt_NetWkstaTransportEnum(LPCWSTR servername, DWORD level, LPBYTE *bufptr,
@@ -1791,16 +1851,12 @@ static WINAPI DWORD tt_NetWkstaTransportEnum(LPCWSTR servername, DWORD level, LP
         arr[i].wkti0_transport_address  = fb.put_str(all[start + i].addr);
         arr[i].wkti0_wan_ish            = all[start + i].wan;
     }
-    *bufptr = fb.base;
-    *entriesread = (DWORD)take;
-    if (take < count) {
-        *totalentries = (DWORD)count;
-        if (resumehandle) *resumehandle = net_resume_save(NET_RESUME_WKSTA_XPORT_, prev_rh, (DWORD)(start + take), all[start + take - 1].name);
-        return ERROR_MORE_DATA;
-    }
     /* all of them: the total stays 0 (Win7 and later, Win11 26100; Wine's wksta.c 148 marks it broken) */
-    if (resumehandle) { net_resume_drop(NET_RESUME_WKSTA_XPORT_, prev_rh); *resumehandle = 0; }
-    return NERR_Success_;
+    DWORD r = (take < count) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_;
+    const std::u16string *last_key = (take < count && take > 0) ? &all[start + take - 1].name : nullptr;
+    return publish_enum_out(NET_RESUME_WKSTA_XPORT_, r, fb.base, (DWORD)take, (DWORD)count,
+        prev_rh, (DWORD)(start + take), last_key, bufptr, entriesread,
+        (take < count) ? totalentries : nullptr, resumehandle);
 }
 
 static WINAPI DWORD tt_NetWkstaSetInfo(LPCWSTR servername, DWORD level, LPBYTE buffer, LPDWORD parm_err)
@@ -1948,7 +2004,7 @@ static WINAPI DWORD tt_NetServerGetInfo(LPCWSTR servername, DWORD level, LPBYTE 
         if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
         BYTE *p = fb.take_bytes(level == 502 ? 18 * sizeof(DWORD) : sizeof(SERVER_INFO_503_), 8);
         if (level == 503) ((SERVER_INFO_503_ *)p)->domain = fb.put_str(wg);
-        *bufptr = fb.base;
+        if (!tt_poke_copy(bufptr, &fb.base, sizeof(fb.base))) { tt_NetApiBufferFree(fb.base); return ERROR_NOACCESS; }
         return NERR_Success_;
     }
 
@@ -2006,8 +2062,7 @@ static WINAPI DWORD tt_NetServerGetInfo(LPCWSTR servername, DWORD level, LPBYTE 
         s->sv102_licenses      = 0;
         s->sv102_userpath      = fb.put_str(upath);
     }
-    *bufptr = fb.base;
-    return NERR_Success_;
+    return publish_flat_buf(bufptr, fb.base);
 }
 
 static WINAPI DWORD tt_NetServerDiskEnum(LPCWSTR servername, DWORD level, LPBYTE *bufptr,
@@ -2151,11 +2206,19 @@ static DWORD server_enum_impl(LPCWSTR servername, DWORD level, LPBYTE *bufptr, D
         s->sv101_type          = SV_TYPE_LOCAL_BITS_;
         s->sv101_comment       = fb.put_str(comment);
     }
-    *bufptr = fb.base;
-    *entriesread = 1;
-    *totalentries = 1;
-    if (resumehandle) *resumehandle = 0;
-    return NERR_Success_;
+    DWORD r = publish_flat_buf(bufptr, fb.base, entriesread, 1, totalentries, 1);
+    if (r == NERR_Success_ && resumehandle) {
+        DWORD zero = 0;
+        if (!tt_poke_copy(resumehandle, &zero, sizeof(zero))) {
+            LPBYTE nil = nullptr;
+            tt_NetApiBufferFree(fb.base);
+            (void)tt_poke_copy(bufptr, &nil, sizeof(nil));
+            (void)tt_poke_copy(entriesread, &zero, sizeof(zero));
+            (void)tt_poke_copy(totalentries, &zero, sizeof(zero));
+            return ERROR_NOACCESS;
+        }
+    }
+    return r;
 }
 
 static WINAPI DWORD tt_NetServerEnum(LPCWSTR servername, DWORD level, LPBYTE *bufptr,
@@ -2322,10 +2385,8 @@ static DWORD pack_share_info(const std::vector<ShareRec> &list, DWORD level, DWO
             break;
         }
     }
-    *bufptr = fb.base;
-    if (entriesread) *entriesread = (DWORD)take;
-    if (totalentries) *totalentries = (DWORD)list.size();
-    return (take < list.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_;
+    return publish_flat_buf(bufptr, fb.base, entriesread, (DWORD)take, totalentries, (DWORD)list.size(),
+        (take < list.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_);
 }
 
 static WINAPI __attribute__((noinline)) DWORD tt_NetShareAdd(LPCWSTR servername, DWORD level, LPBYTE buf, LPDWORD parm_err)
@@ -2409,17 +2470,18 @@ static WINAPI DWORD tt_NetShareEnum(LPCWSTR servername, DWORD level, LPBYTE *buf
     }
     auto key_of = [](const ShareRec &s) -> const std::u16string & { return s.netname; };
     std::sort(all.begin(), all.end(), [&](const ShareRec &a, const ShareRec &b) { return iless_u16(a.netname, b.netname); });
-    DWORD_PTR prev_rh = resumehandle ? *resumehandle : 0;
+    DWORD prev_rh_val = 0;
+    if (resumehandle && !tt_peek_copy(&prev_rh_val, resumehandle, sizeof(prev_rh_val))) return ERROR_NOACCESS;
+    DWORD_PTR prev_rh = prev_rh_val;
     size_t start = resumehandle ? net_resume_start(NET_RESUME_SHARE_, prev_rh, all, key_of) : 0;
     std::vector<ShareRec> snap;
     if (start < all.size()) snap.assign(all.begin() + start, all.end());
-    DWORD r = pack_share_info(snap, level, prefmaxlen, bufptr, entriesread, totalentries);
-    if (resumehandle) {
-        if (r == ERROR_MORE_DATA && *entriesread > 0)
-            *resumehandle = net_resume_save(NET_RESUME_SHARE_, prev_rh, (DWORD)(start + *entriesread), snap[*entriesread - 1].netname);
-        else if (r == NERR_Success_) { net_resume_drop(NET_RESUME_SHARE_, prev_rh); *resumehandle = 0; }
-    }
-    return r;
+    LPBYTE local_buf = nullptr;
+    DWORD local_er = 0, local_tot = 0;
+    DWORD r = pack_share_info(snap, level, prefmaxlen, &local_buf, &local_er, &local_tot);
+    const std::u16string *last_key = (local_er > 0 && local_er <= snap.size()) ? &snap[local_er - 1].netname : nullptr;
+    return publish_enum_out(NET_RESUME_SHARE_, r, local_buf, local_er, local_tot, prev_rh, (DWORD)(start + local_er),
+        last_key, bufptr, entriesread, totalentries, resumehandle);
 }
 
 static WINAPI DWORD tt_NetShareGetInfo(LPCWSTR servername, LPCWSTR netname, DWORD level, LPBYTE *bufptr)
@@ -2576,10 +2638,8 @@ static DWORD pack_use_info(const std::vector<UseRec> &list, DWORD level, DWORD p
             d->ui3_flags              = u.flags;
         }
     }
-    *bufptr = fb.base;
-    if (entriesread) *entriesread = (DWORD)take;
-    if (totalentries) *totalentries = (DWORD)list.size();
-    return (take < list.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_;
+    return publish_flat_buf(bufptr, fb.base, entriesread, (DWORD)take, totalentries, (DWORD)list.size(),
+        (take < list.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_);
 }
 
 static WINAPI DWORD tt_NetUseAdd(LPCWSTR servername, DWORD level, LPBYTE buf, LPDWORD parm_err)
@@ -2690,17 +2750,19 @@ static WINAPI DWORD tt_NetUseEnum(LPCWSTR servername, DWORD level, LPBYTE *bufpt
     }
     auto key_of = [](const UseRec &u) { return use_rec_key(u.local, u.remote); };
     std::sort(all.begin(), all.end(), [&](const UseRec &a, const UseRec &b) { return iless_u16(key_of(a), key_of(b)); });
-    DWORD_PTR prev_rh = resumehandle ? *resumehandle : 0;
+    DWORD prev_rh_val = 0;
+    if (resumehandle && !tt_peek_copy(&prev_rh_val, resumehandle, sizeof(prev_rh_val))) return ERROR_NOACCESS;
+    DWORD_PTR prev_rh = prev_rh_val;
     size_t start = resumehandle ? net_resume_start(NET_RESUME_USE_, prev_rh, all, key_of) : 0;
     std::vector<UseRec> snap;
     if (start < all.size()) snap.assign(all.begin() + start, all.end());
-    DWORD r = pack_use_info(snap, level, prefmaxlen, bufptr, entriesread, totalentries);
-    if (resumehandle) {
-        if (r == ERROR_MORE_DATA && *entriesread > 0)
-            *resumehandle = net_resume_save(NET_RESUME_USE_, prev_rh, (DWORD)(start + *entriesread), key_of(snap[*entriesread - 1]));
-        else if (r == NERR_Success_) { net_resume_drop(NET_RESUME_USE_, prev_rh); *resumehandle = 0; }
-    }
-    return r;
+    LPBYTE local_buf = nullptr;
+    DWORD local_er = 0, local_tot = 0;
+    DWORD r = pack_use_info(snap, level, prefmaxlen, &local_buf, &local_er, &local_tot);
+    std::u16string last_k;
+    if (local_er > 0 && local_er <= snap.size()) last_k = key_of(snap[local_er - 1]);
+    return publish_enum_out(NET_RESUME_USE_, r, local_buf, local_er, local_tot, prev_rh, (DWORD)(start + local_er),
+        (local_er > 0 && local_er <= snap.size()) ? &last_k : nullptr, bufptr, entriesread, totalentries, resumehandle);
 }
 
 static WINAPI DWORD tt_NetUseGetInfo(LPCWSTR servername, LPCWSTR usename, DWORD level, LPBYTE *bufptr)
@@ -3013,10 +3075,8 @@ static DWORD pack_user_info(const std::vector<UserRec> &list, DWORD level, DWORD
         }
         }
     }
-    *bufptr = fb.base;
-    if (entriesread) *entriesread = (DWORD)take;
-    if (totalentries) *totalentries = (DWORD)list.size();
-    return (take < list.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_;
+    return publish_flat_buf(bufptr, fb.base, entriesread, (DWORD)take, totalentries, (DWORD)list.size(),
+        (take < list.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_);
 }
 
 static WINAPI DWORD tt_NetUserGetInfo(LPCWSTR server, LPCWSTR user, DWORD level, LPBYTE *buf)
@@ -3291,10 +3351,8 @@ static WINAPI DWORD tt_NetUserGetGroups(LPCWSTR servername, LPCWSTR username, DW
             ((GROUP_USERS_INFO_1_ *)arr)[i].grui1_attributes = matched[i].second;
         }
     }
-    *bufptr = fb.base;
-    *entriesread = (DWORD)take;
-    *totalentries = (DWORD)matched.size();
-    return (take < matched.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_;
+    return publish_flat_buf(bufptr, fb.base, entriesread, (DWORD)take, totalentries, (DWORD)matched.size(),
+        (take < matched.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_);
 }
 
 static WINAPI DWORD tt_NetUserGetLocalGroups(LPCWSTR servername, LPCWSTR username, DWORD level,
@@ -3348,10 +3406,8 @@ static WINAPI DWORD tt_NetUserGetLocalGroups(LPCWSTR servername, LPCWSTR usernam
     size_t arr_bytes = take * sizeof(LOCALGROUP_USERS_INFO_0_);
     auto *arr = (LOCALGROUP_USERS_INFO_0_ *)fb.take_bytes(arr_bytes, 8);
     for (size_t i = 0; i < take; i++) arr[i].lgrui0_name = fb.put_str(matched[i]);
-    *bufptr = fb.base;
-    *entriesread = (DWORD)take;
-    *totalentries = (DWORD)matched.size();
-    return (take < matched.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_;
+    return publish_flat_buf(bufptr, fb.base, entriesread, (DWORD)take, totalentries, (DWORD)matched.size(),
+        (take < matched.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_);
 }
 
 static WINAPI DWORD tt_NetUserModalsGet(LPCWSTR servername, DWORD level, LPBYTE *bufptr)
@@ -3836,9 +3892,8 @@ static WINAPI DWORD tt_NetQueryDisplayInformation(LPCWSTR servername, DWORD leve
             arr[i].usri1_user_id    = u.rid;
             arr[i].usri1_next_index = (DWORD)(index + i + 1);
         }
-        *sorted_buffer = fb.base;
-        *returned_count = (DWORD)take;
-        return (index + take < sorted.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_;
+        return publish_flat_buf(reinterpret_cast<LPBYTE *>(sorted_buffer), fb.base, returned_count, (DWORD)take, nullptr, 0,
+            (index + take < sorted.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_);
     }
 
     /* level == 3: NET_DISPLAY_GROUP */
@@ -3884,9 +3939,8 @@ static WINAPI DWORD tt_NetQueryDisplayInformation(LPCWSTR servername, DWORD leve
         arr[i].grpi3_attributes = g.attributes;
         arr[i].grpi3_next_index = (DWORD)(index + i + 1);
     }
-    *sorted_buffer = fb.base;
-    *returned_count = (DWORD)take;
-    return (index + take < sorted.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_;
+    return publish_flat_buf(reinterpret_cast<LPBYTE *>(sorted_buffer), fb.base, returned_count, (DWORD)take, nullptr, 0,
+        (index + take < sorted.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_);
 }
 
 static WINAPI DWORD tt_NetGetDisplayInformationIndex(LPCWSTR servername, DWORD level, LPCWSTR prefix, LPDWORD index)
@@ -3989,10 +4043,8 @@ static DWORD pack_group_info(const std::vector<GlobalGroupRec> &list, DWORD leve
             d->grpi3_attributes = g.attributes;
         }
     }
-    *bufptr = fb.base;
-    if (entriesread) *entriesread = (DWORD)take;
-    if (totalentries) *totalentries = (DWORD)list.size();
-    return (take < list.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_;
+    return publish_flat_buf(bufptr, fb.base, entriesread, (DWORD)take, totalentries, (DWORD)list.size(),
+        (take < list.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_);
 }
 
 static WINAPI DWORD tt_NetGroupEnum(LPCWSTR servername, DWORD level, LPBYTE *bufptr,
@@ -4020,17 +4072,17 @@ static WINAPI DWORD tt_NetGroupEnum(LPCWSTR servername, DWORD level, LPBYTE *buf
     }
     auto key_of = [](const GlobalGroupRec &g) -> const std::u16string & { return g.name; };
     std::sort(all.begin(), all.end(), [&](const GlobalGroupRec &a, const GlobalGroupRec &b) { return iless_u16(a.name, b.name); });
-    DWORD_PTR prev_rh = resumehandle ? *resumehandle : 0;
+    DWORD_PTR prev_rh = 0;
+    if (resumehandle && !tt_peek_copy(&prev_rh, resumehandle, sizeof(prev_rh))) return ERROR_NOACCESS;
     size_t start = resumehandle ? net_resume_start(NET_RESUME_GROUP_, prev_rh, all, key_of) : 0;
     std::vector<GlobalGroupRec> snap;
     if (start < all.size()) snap.assign(all.begin() + start, all.end());
-    DWORD r = pack_group_info(snap, level, prefmaxlen, bufptr, entriesread, totalentries);
-    if (resumehandle) {
-        if (r == ERROR_MORE_DATA && *entriesread > 0)
-            *resumehandle = net_resume_save(NET_RESUME_GROUP_, prev_rh, (DWORD)(start + *entriesread), snap[*entriesread - 1].name);
-        else if (r == NERR_Success_) { net_resume_drop(NET_RESUME_GROUP_, prev_rh); *resumehandle = 0; }
-    }
-    return r;
+    LPBYTE local_buf = nullptr;
+    DWORD local_er = 0, local_tot = 0;
+    DWORD r = pack_group_info(snap, level, prefmaxlen, &local_buf, &local_er, &local_tot);
+    const std::u16string *last_key = (local_er > 0 && local_er <= snap.size()) ? &snap[local_er - 1].name : nullptr;
+    return publish_enum_out(NET_RESUME_GROUP_, r, local_buf, local_er, local_tot, prev_rh, (DWORD)(start + local_er),
+        last_key, bufptr, entriesread, totalentries, resumehandle);
 }
 
 static WINAPI DWORD tt_NetGroupGetInfo(LPCWSTR servername, LPCWSTR groupname, DWORD level, LPBYTE *bufptr)
@@ -4219,15 +4271,10 @@ static WINAPI DWORD tt_NetGroupGetUsers(LPCWSTR servername, LPCWSTR groupname, D
             ((GROUP_USERS_INFO_1_ *)arr)[i].grui1_attributes = attrs;
         }
     }
-    *bufptr = fb.base;
-    *entriesread = (DWORD)take;
-    *totalentries = (DWORD)snap.size();
-    if (take < snap.size()) {
-        if (resumehandle) *resumehandle = net_resume_save(NET_RESUME_GROUP_USERS_, prev_rh, (DWORD)(start + take), snap[take - 1]);
-        return ERROR_MORE_DATA;
-    }
-    if (resumehandle) { net_resume_drop(NET_RESUME_GROUP_USERS_, prev_rh); *resumehandle = 0; }
-    return NERR_Success_;
+    DWORD r = (take < snap.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_;
+    const std::u16string *last_key = (take < snap.size() && take > 0) ? &snap[take - 1] : nullptr;
+    return publish_enum_out(NET_RESUME_GROUP_USERS_, r, fb.base, (DWORD)take, (DWORD)snap.size(),
+        prev_rh, (DWORD)(start + take), last_key, bufptr, entriesread, totalentries, resumehandle);
 }
 
 static WINAPI DWORD tt_NetGroupSetInfo(LPCWSTR servername, LPCWSTR groupname, DWORD level, LPBYTE buf, LPDWORD parm_err)
@@ -4399,10 +4446,8 @@ static DWORD pack_local_group_info(const std::vector<LocalGroupRec> &list, DWORD
             ((LOCALGROUP_INFO_1_ *)arr)[i].lgrpi1_comment = fb.put_str(list[i].comment);
         }
     }
-    *bufptr = fb.base;
-    if (entriesread) *entriesread = (DWORD)take;
-    if (totalentries) *totalentries = (DWORD)list.size();
-    return (take < list.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_;
+    return publish_flat_buf(bufptr, fb.base, entriesread, (DWORD)take, totalentries, (DWORD)list.size(),
+        (take < list.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_);
 }
 
 static WINAPI DWORD tt_NetLocalGroupEnum(LPCWSTR servername, DWORD level, LPBYTE *bufptr,
@@ -4430,17 +4475,17 @@ static WINAPI DWORD tt_NetLocalGroupEnum(LPCWSTR servername, DWORD level, LPBYTE
     }
     auto key_of = [](const LocalGroupRec &g) -> const std::u16string & { return g.name; };
     std::sort(all.begin(), all.end(), [&](const LocalGroupRec &a, const LocalGroupRec &b) { return iless_u16(a.name, b.name); });
-    DWORD_PTR prev_rh = resumehandle ? *resumehandle : 0;
+    DWORD_PTR prev_rh = 0;
+    if (resumehandle && !tt_peek_copy(&prev_rh, resumehandle, sizeof(prev_rh))) return ERROR_NOACCESS;
     size_t start = resumehandle ? net_resume_start(NET_RESUME_LGROUP_, prev_rh, all, key_of) : 0;
     std::vector<LocalGroupRec> snap;
     if (start < all.size()) snap.assign(all.begin() + start, all.end());
-    DWORD r = pack_local_group_info(snap, level, prefmaxlen, bufptr, entriesread, totalentries);
-    if (resumehandle) {
-        if (r == ERROR_MORE_DATA && *entriesread > 0)
-            *resumehandle = net_resume_save(NET_RESUME_LGROUP_, prev_rh, (DWORD)(start + *entriesread), snap[*entriesread - 1].name);
-        else if (r == NERR_Success_) { net_resume_drop(NET_RESUME_LGROUP_, prev_rh); *resumehandle = 0; }
-    }
-    return r;
+    LPBYTE local_buf = nullptr;
+    DWORD local_er = 0, local_tot = 0;
+    DWORD r = pack_local_group_info(snap, level, prefmaxlen, &local_buf, &local_er, &local_tot);
+    const std::u16string *last_key = (local_er > 0 && local_er <= snap.size()) ? &snap[local_er - 1].name : nullptr;
+    return publish_enum_out(NET_RESUME_LGROUP_, r, local_buf, local_er, local_tot, prev_rh, (DWORD)(start + local_er),
+        last_key, bufptr, entriesread, totalentries, resumehandle);
 }
 
 static WINAPI DWORD tt_NetLocalGroupGetInfo(LPCWSTR servername, LPCWSTR groupname, DWORD level, LPBYTE *bufptr)
@@ -4679,15 +4724,10 @@ static WINAPI DWORD tt_NetLocalGroupGetMembers(LPCWSTR servername, LPCWSTR local
             ((LOCALGROUP_MEMBERS_INFO_3_ *)ep)->lgrmi3_domainandname = fb.put_str(mi.dom_name);
         }
     }
-    *bufptr = fb.base;
-    *entriesread = (DWORD)take;
-    *totalentries = (DWORD)items.size();
-    if (take < items.size()) {
-        if (resumehandle) *resumehandle = net_resume_save(NET_RESUME_LG_MEMBERS_, prev_rh, (DWORD)(start + take), items[take - 1].key);
-        return ERROR_MORE_DATA;
-    }
-    if (resumehandle) { net_resume_drop(NET_RESUME_LG_MEMBERS_, prev_rh); *resumehandle = 0; }
-    return NERR_Success_;
+    DWORD r = (take < items.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_;
+    const std::u16string *last_key = (take < items.size() && take > 0) ? &items[take - 1].key : nullptr;
+    return publish_enum_out(NET_RESUME_LG_MEMBERS_, r, fb.base, (DWORD)take, (DWORD)items.size(),
+        prev_rh, (DWORD)(start + take), last_key, bufptr, entriesread, totalentries, resumehandle);
 }
 
 static WINAPI DWORD tt_NetLocalGroupAddMember(LPCWSTR servername, LPCWSTR groupname, void *membersid)
@@ -5392,15 +5432,12 @@ static WINAPI DWORD tt_NetScheduleJobEnum(LPCWSTR server, LPBYTE *bufptr, DWORD 
         arr[i].Flags       = snap[i].flags;
         arr[i].Command     = fb.put_str(snap[i].command);
     }
-    *bufptr = fb.base;
-    *entriesread = (DWORD)take;
-    *totalentries = (DWORD)snap.size();
-    if (take < snap.size()) {
-        if (resumehandle) *resumehandle = net_resume_save(NET_RESUME_JOB_, prev_rh, (DWORD)(start + take), key_of(snap[take - 1]));
-        return ERROR_MORE_DATA;
-    }
-    if (resumehandle) { net_resume_drop(NET_RESUME_JOB_, prev_rh); *resumehandle = 0; }
-    return NERR_Success_;
+    DWORD r = (take < snap.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_;
+    std::u16string last_k;
+    if (take < snap.size() && take > 0) last_k = key_of(snap[take - 1]);
+    return publish_enum_out(NET_RESUME_JOB_, r, fb.base, (DWORD)take, (DWORD)snap.size(),
+        prev_rh, (DWORD)(start + take), (take < snap.size() && take > 0) ? &last_k : nullptr,
+        bufptr, entriesread, totalentries, resumehandle);
 }
 
 static WINAPI DWORD tt_NetScheduleJobGetInfo(LPCWSTR server, DWORD jobid, LPBYTE *bufptr)
@@ -5433,7 +5470,7 @@ static WINAPI DWORD tt_NetScheduleJobGetInfo(LPCWSTR server, DWORD jobid, LPBYTE
     info->DaysOfWeek  = found.days_of_week;
     info->Flags       = found.flags;
     info->Command     = fb.put_str(found.command);
-    *bufptr = fb.base;
+    if (!tt_poke_copy(bufptr, &fb.base, sizeof(fb.base))) { tt_NetApiBufferFree(fb.base); return ERROR_NOACCESS; }
     return NERR_Success_;
 }
 
@@ -5994,9 +6031,18 @@ static WINAPI DWORD tt_NetServerAliasEnum(LPCWSTR server, DWORD level, LPBYTE *b
         arr[i].srvai0_default  = (i == 0) ? 1 : 0;
         arr[i].srvai0_reserved = 0;
     }
-    *bufptr = fb.base;
-    *entriesread = (DWORD)snap.size();
-    *totalentries = (DWORD)snap.size();
+    DWORD cnt = (DWORD)snap.size();
+    if (!tt_poke_copy(entriesread, &cnt, sizeof(cnt)) ||
+        !tt_poke_copy(totalentries, &cnt, sizeof(cnt)) ||
+        !tt_poke_copy(bufptr, &fb.base, sizeof(fb.base))) {
+        tt_NetApiBufferFree(fb.base);
+        LPBYTE nil = nullptr;
+        DWORD zero = 0;
+        (void)tt_poke_copy(bufptr, &nil, sizeof(nil));
+        (void)tt_poke_copy(entriesread, &zero, sizeof(zero));
+        (void)tt_poke_copy(totalentries, &zero, sizeof(zero));
+        return ERROR_NOACCESS;
+    }
     return NERR_Success_;
 }
 

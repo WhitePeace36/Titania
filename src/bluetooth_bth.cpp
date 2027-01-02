@@ -8,6 +8,7 @@
 #include "util/bluez_dbus.h"
 #include "util/code_ptr.h"
 #include "util/endian.h"
+#include "util/guest_copy.h"
 #include "util/str_conv.h"
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 #include <cstdio>
@@ -298,12 +299,11 @@ static BOOL bth_find_close_kind(HANDLE hFind, BthFindKind kind)
 
 static HANDLE bth_find_first_sdp(const void *pSearchParams, void *pOut)
 {
-    if (!pSearchParams || !tt_mem_readable(pSearchParams, sizeof(DWORD))) {
+    uint32_t dwSize = 0;
+    if (!pSearchParams || !tt_peek_u32(pSearchParams, &dwSize)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    DWORD dwSize = 0;
-    memcpy(&dwSize, pSearchParams, sizeof(dwSize));
     if (dwSize < 24u || dwSize > 4096u) {
         tt_set_last_error(ERR_REVISION_MISMATCH_);
         return nullptr;

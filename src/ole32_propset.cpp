@@ -2571,9 +2571,11 @@ static WINAPI HRESULT tt_StgCreatePropSetStg(IStorage *stg, DWORD reserved, void
     if (!stg) return E_INVALIDARG;
     if (reserved > 1) return cfb::STG_E_INVALIDPARAMETER;
     if (!tt_probe_com_slots(stg, {0}, false)) return E_POINTER;
-    GUID giid = IID_IPropertySetStorage;
-    tt::AppCall app;
-    return stg->QueryInterface(giid, out);
+    void *res = nullptr;
+    HRESULT hr = tt::com_qi_guest(stg, IID_IPropertySetStorage, &res);
+    if (hr < 0) return hr;
+    if (!tt_poke(out, res)) { if (res) tt::com_release_safe(res); return E_POINTER; }
+    return hr;
 }
 
 /* the stream of a set on `unk`: itself (simple) or the "CONTENTS" stream of a storage */
@@ -2583,24 +2585,24 @@ static HRESULT set_stream(tt::IUnknown *unk, DWORD flags, bool create, IStream *
     if (!tt_probe_com_slots(unk, {0}, false)) return E_POINTER;
     if (flags & PROPSETFLAG_NONSIMPLE) {
         IStorage *st = nullptr;
-        HRESULT hr;
-        GUID giid = IID_IStorage;
-        { tt::AppCall app; hr = unk->QueryInterface(giid, (void **)&st); }
+        HRESULT hr = tt::com_qi_guest(unk, IID_IStorage, (void **)&st);
         if (hr < 0 || !st) return hr < 0 ? hr : E_NOINTERFACE;
         if (!tt_probe_com_slots(st, { 1u, 2u, create ? 3u : 4u }, false)) { tt::com_release_safe(st); return E_POINTER; }
         tt::UnwindUndo st_u(st, unwind_release_unk);
-        WCHAR *gcontents = (WCHAR *)tt_heap_alloc(9 * sizeof(WCHAR), false);
-        if (!gcontents) { st_u.end(); tt::com_release_safe(st); return E_OUTOFMEMORY; }
+        struct OpenStage { WCHAR name[9]; IStream *res; };
+        tt::GuestScratch<OpenStage> stage;
+        if (!stage) { st_u.end(); tt::com_release_safe(st); return E_OUTOFMEMORY; }
         static const WCHAR contents[] = { 'C', 'O', 'N', 'T', 'E', 'N', 'T', 'S', 0 };
-        memcpy(gcontents, contents, sizeof(contents));
-        tt::UnwindUndo gc_u(gcontents, tt_heap_free);
+        memcpy(stage->name, contents, sizeof(contents));
+        stage->res = nullptr;
+        tt::UnwindUndo gc_u(stage.heap ? (void *)stage.get() : nullptr, tt_heap_free);
         {
             tt::AppCall app;
-            hr = create ? st->CreateStream(gcontents, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, 0, s)
-                        : st->OpenStream(gcontents, nullptr, STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, s);
+            hr = create ? st->CreateStream(stage->name, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, 0, &stage->res)
+                        : st->OpenStream(stage->name, nullptr, STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, &stage->res);
         }
+        *s = stage->res;
         gc_u.end();
-        tt_heap_free(gcontents);
         if (hr < 0 || !*s) { st_u.end(); tt::com_release_safe(st); return hr < 0 ? hr : (HRESULT)0x8000FFFF; }
         if (!tt_probe_com_slots(*s, {1, 2}, false)) {
             tt::com_release_safe(*s);
@@ -2613,9 +2615,7 @@ static HRESULT set_stream(tt::IUnknown *unk, DWORD flags, bool create, IStream *
         *holder = st;
         return S_OK;
     }
-    HRESULT hr;
-    GUID giid = IID_IStream;
-    { tt::AppCall app; hr = unk->QueryInterface(giid, (void **)s); }
+    HRESULT hr = tt::com_qi_guest(unk, IID_IStream, (void **)s);
     if (hr < 0 || !*s) return hr < 0 ? hr : E_NOINTERFACE;
     if (!tt_probe_com_slots(*s, {1, 2}, false)) {
         tt::com_release_safe(*s);

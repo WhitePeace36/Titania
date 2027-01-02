@@ -2497,8 +2497,7 @@ struct ErrorInfoImpl final : IErrorInfo {
     }
     HRESULT get_bstr(BSTR *slot, BSTR *out)
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = NULL;
+        if (!out || !tt_probe_out_ptr(reinterpret_cast<void **>(out))) return E_POINTER;
         BSTR copy = NULL;
         {
             tt::ScopedLock l(lock);
@@ -2506,17 +2505,27 @@ struct ErrorInfoImpl final : IErrorInfo {
             copy = tt_SysAllocStringLen(*slot, tt_SysStringLen(*slot));
             if (!copy) return E_OUTOFMEMORY;
         }
-        *out = copy;
+        if (!tt_poke(out, copy)) {
+            tt_SysFreeString(copy);
+            return E_POINTER;
+        }
         return S_OK;
     }
 
     HRESULT WINAPI GetGUID(GUID *pguid) override
     {
         if (!pguid || !tt_mem_writable(pguid, sizeof *pguid)) return E_POINTER;
-        GUID g;
-        { tt::ScopedLock l(lock); g = guid; }
-        *pguid = g;
-        return S_OK;
+        uint32_t w0, w1, w2, w3;
+        {
+            tt::ScopedLock l(lock);
+            const uint32_t *src = reinterpret_cast<const uint32_t *>(&guid);
+            w0 = src[0]; w1 = src[1]; w2 = src[2]; w3 = src[3];
+        }
+        uint32_t *dst = reinterpret_cast<uint32_t *>(pguid);
+        return (tt_poke(dst, w0) && tt_poke(dst + 1, w1) &&
+                tt_poke(dst + 2, w2) && tt_poke(dst + 3, w3))
+                   ? S_OK
+                   : E_POINTER;
     }
     HRESULT WINAPI GetSource(BSTR *out) override { return get_bstr(&source, out); }
     HRESULT WINAPI GetDescription(BSTR *out) override { return get_bstr(&desc, out); }
@@ -2526,8 +2535,7 @@ struct ErrorInfoImpl final : IErrorInfo {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         DWORD ctx;
         { tt::ScopedLock l(lock); ctx = help_ctx; }
-        *out = ctx;
-        return S_OK;
+        return tt_poke(out, ctx) ? S_OK : E_POINTER;
     }
 };
 

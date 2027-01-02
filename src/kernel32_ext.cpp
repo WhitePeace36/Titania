@@ -7963,29 +7963,46 @@ static WINAPI LONG tt_DeriveAppContainerSidFromAppContainerName(const WCHAR *nam
     return 0;
 }
 
-static bool userenv_copy_wdir(const WCHAR *src, WCHAR *dst, DWORD *size)
+static WINAPI bool userenv_copy_wdir(const WCHAR *src, WCHAR *dst, DWORD *size)
 {
-    if (!size || !tt_mem_writable(size, sizeof(*size))) return set_error_ret(ERROR_INVALID_PARAMETER, false);
-    if (*size > 0x7FFF0000u) return set_error_ret(ERROR_INVALID_PARAMETER, false);
+    uint32_t cap = 0;
+    if (!size || !tt_mem_writable(size, sizeof(*size)) || !tt_peek_u32(size, &cap))
+        return set_error_ret(ERROR_INVALID_PARAMETER, false);
+    if (cap > 0x7FFF0000u) return set_error_ret(ERROR_INVALID_PARAMETER, false);
     DWORD need = (DWORD)tt_wcslen(src) + 1;
-    if (!dst || *size < need) { *size = need; tt_set_last_nt_error((NTSTATUS)0); return set_error_ret(ERROR_INSUFFICIENT_BUFFER, false); }
+    if (!dst || cap < need) {
+        if (!tt_poke(size, need)) return set_error_ret(ERROR_INVALID_PARAMETER, false);
+        tt_set_last_nt_error((NTSTATUS)0);
+        return set_error_ret(ERROR_INSUFFICIENT_BUFFER, false);
+    }
     if (!tt_mem_writable(dst, need * sizeof(WCHAR))) return set_error_ret(ERROR_INVALID_PARAMETER, false);
-    memcpy(dst, src, need * sizeof(WCHAR));
-    *size = need;
+    if (!tt_poke_copy(dst, src, need * sizeof(WCHAR)) || !tt_poke(size, need))
+        return set_error_ret(ERROR_INVALID_PARAMETER, false);
     return true;
 }
 
-static BOOL userenv_copy_adir(const WCHAR *src, char *dst, DWORD *size)
+static WINAPI BOOL userenv_copy_adir(const WCHAR *src, char *dst, DWORD *size)
 {
-    if (!size || !tt_mem_writable(size, sizeof(*size)) || !dst) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    DWORD cap = *size;
-    if (cap > 0x7FFF0000u) return FALSE;
+    uint32_t cap = 0;
+    if (!size || !tt_mem_writable(size, sizeof(*size)) || !dst || !tt_peek_u32(size, &cap))
+        return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (cap > 0x7FFF0000u) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     int need = tt_utf16_to_acp(src, -1, nullptr, 0);
     if (need <= 0) return set_error_ret(ERROR_INVALID_DATA, FALSE);
-    if (cap < (DWORD)need) { *size = (DWORD)need; tt_set_last_nt_error((NTSTATUS)0); return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
-    if (!tt_mem_writable(dst, (DWORD)need)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    tt_utf16_to_acp(src, -1, dst, need);
-    *size = (DWORD)need;
+    DWORD u_need = (DWORD)need;
+    if (cap < u_need) {
+        if (!tt_poke(size, u_need)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+        tt_set_last_nt_error((NTSTATUS)0);
+        return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
+    }
+    if (!tt_mem_writable(dst, u_need)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    char *tmp = static_cast<char *>(tt_heap_alloc(u_need, false));
+    if (!tmp) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+    int wrote = tt_utf16_to_acp(src, -1, tmp, need);
+    bool ok = wrote > 0 && wrote <= need && tt_poke_copy(dst, tmp, (size_t)wrote) && tt_poke(size, u_need);
+    tt_heap_free(tmp);
+    if (wrote <= 0 || wrote > need) return set_error_ret(ERROR_INVALID_DATA, FALSE);
+    if (!ok) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     /* Win11 ANSI profile-directory APIs return the stored byte count (including NUL), not 1. */
     return (BOOL)need;
 }
@@ -7999,8 +8016,10 @@ static std::u16string userenv_env_or(const WCHAR *var, const char16_t *fallback)
 
 static WINAPI BOOL tt_GetUserProfileDirectoryA(HANDLE token, char *buf, DWORD *size)
 {
-    if (!size || !tt_mem_writable(size, sizeof(*size)) || !buf) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (*size > 0x7FFF0000u) return FALSE;
+    uint32_t cap = 0;
+    if (!size || !tt_mem_writable(size, sizeof(*size)) || !buf || !tt_peek_u32(size, &cap))
+        return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (cap > 0x7FFF0000u) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     WCHAR tmp[MAX_PATH] = {};
     DWORD wlen = MAX_PATH;
     if (tt_GetUserProfileDirectoryW(token, tmp, &wlen)) return userenv_copy_adir(tmp, buf, size);

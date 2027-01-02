@@ -2449,8 +2449,10 @@ public:
     {
         if (!pppidl || !puItems || !tt_mem_writable(pppidl, sizeof(*pppidl)) || !tt_mem_writable(puItems, sizeof(*puItems)))
             return E_POINTER;
-        *pppidl = nullptr;
-        *puItems = 0;
+        const void **nil = nullptr;
+        UINT zero = 0;
+        if (!tt_poke_copy(pppidl, &nil, sizeof(nil)) || !tt_poke_copy(puItems, &zero, sizeof(zero)))
+            return E_POINTER;
         std::vector<std::vector<uint8_t>> sel;
         {
             tt::SysvScopedLock l(view_mtx_);
@@ -2488,8 +2490,13 @@ public:
             tbl[i] = blk + off;
             off += sel[i].size();
         }
-        *pppidl = tbl;
-        *puItems = (UINT)sel.size();
+        UINT cnt = (UINT)sel.size();
+        if (!tt_poke_copy(puItems, &cnt, sizeof(cnt)) || !tt_poke_copy(pppidl, &tbl, sizeof(tbl))) {
+            (void)tt_poke_copy(puItems, &zero, sizeof(zero));
+            (void)tt_poke_copy(pppidl, &nil, sizeof(nil));
+            if (auto lf = TT_BUILTIN_FN("kernel32", LocalFree, void *, void *)) lf(blk);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI IsDropOnSource(tt::IUnknown *) override { return S_FALSE; }

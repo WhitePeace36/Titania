@@ -4414,12 +4414,16 @@ static WINAPI DWORD tt_FwpmGetAppIdFromFileName0(const WCHAR *fileName, FWP_BYTE
 
     if (gfpn) {
         DWORD need = gfpn(fileName, 0, nullptr, nullptr);
-        if (need > 0 && need < 32768) {
+        size_t alloc_chars = 0, alloc_bytes = 0;
+        if (need > 0 && tt::checked_add((size_t)need, (size_t)1u, &alloc_chars) &&
+            alloc_chars <= 0xFFFFFFFFu &&
+            tt::checked_mul(alloc_chars, sizeof(WCHAR), &alloc_bytes)) {
             WCHAR stack_buf[512];
-            WCHAR *gbuf = (need + 1 <= 512) ? stack_buf : (WCHAR *)tt_heap_alloc((need + 1) * sizeof(WCHAR), false);
+            WCHAR *gbuf = (alloc_chars <= 512u) ? stack_buf : (WCHAR *)tt_heap_alloc(alloc_bytes, false);
             if (gbuf) {
-                DWORD got = gfpn(fileName, need + 1, gbuf, nullptr);
-                if (got > 0 && got < need + 1) full.assign((const char16_t *)gbuf, got);
+                DWORD got = gfpn(fileName, (DWORD)alloc_chars, gbuf, nullptr);
+                if (got > 0 && got < (DWORD)alloc_chars && tt::try_str_reserve(full, got))
+                    full.assign((const char16_t *)gbuf, got);
                 if (gbuf != stack_buf) tt_heap_free(gbuf);
             }
         }
@@ -5372,7 +5376,7 @@ static WINAPI DWORD tt_FwpsOpenToken0(HANDLE engineHandle, LUID_W modifiedId, DW
 }
 
 /* ---- IPsec Statistics & SA Contexts: none can exist ---- */
-static WINAPI DWORD tt_IPsecGetStatistics0(HANDLE engineHandle, IPSEC_STATISTICS0_W *ipsecStatistics)
+static WINAPI __attribute__((no_stack_protector)) DWORD tt_IPsecGetStatistics0(HANDLE engineHandle, IPSEC_STATISTICS0_W *ipsecStatistics)
 {
     if (DWORD e = probe_write_out(ipsecStatistics)) return e;
     {

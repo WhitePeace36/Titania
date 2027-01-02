@@ -1842,19 +1842,19 @@ static void index_on_row_delete(TableData &t, uint64_t prev_gen, size_t del_idx)
 struct DbMutLock {
     EseRef<DatabaseData> db;
     bool locked = false;
-    explicit DbMutLock(EseRef<DatabaseData> d = nullptr) { lock(std::move(d)); }
-    void lock(EseRef<DatabaseData> d)
+    __attribute__((always_inline)) explicit DbMutLock(EseRef<DatabaseData> d = nullptr) { lock(std::move(d)); }
+    __attribute__((always_inline)) void lock(EseRef<DatabaseData> d)
     {
         unlock();
         db = std::move(d);
         if (db) { tt::tt_rwlock_wrlock_ns(&db->db_lock); locked = true; }
     }
-    void unlock()
+    __attribute__((always_inline)) void unlock()
     {
         if (locked) { tt::tt_rwlock_unlock_ns(&db->db_lock); locked = false; }
         db.reset();
     }
-    ~DbMutLock() { unlock(); }
+    __attribute__((always_inline)) ~DbMutLock() { unlock(); }
     DbMutLock(const DbMutLock &) = delete;
     DbMutLock &operator=(const DbMutLock &) = delete;
 };
@@ -5042,15 +5042,16 @@ static WINAPI LONG tt_JetGetCurrentIndexW(ULONG_PTR sesid, ULONG_PTR tableid, WC
         auto cit = g_cursors.find(tableid);
         if (cit == g_cursors.end() || cit->second->sesid != sesid) return JET_errInvalidTableId;
         tt::SysvScopedLock clk(cit->second->cur_mu);
+        if (!tt::try_str_reserve(idx_name, cit->second->current_index.size())) return JET_errOutOfMemory;
         idx_name = cit->second->current_index;
     }
     WCHAR *w = tt_a2w(idx_name.c_str(), -1, 65001);
     if (!w) return JET_errOutOfMemory;
     size_t bytes = (tt_wcslen(w) + 1) * sizeof(WCHAR);
     if (bytes > cbMax) { free(w); return JET_errBufferTooSmall; }
-    memcpy(szIndexName, w, bytes);
+    bool ok = tt_poke_copy(szIndexName, w, bytes);
     free(w);
-    return JET_errSuccess;
+    return ok ? JET_errSuccess : JET_errInvalidParameter;
 }
 static WINAPI LONG tt_JetGetCurrentIndexA(ULONG_PTR sesid, ULONG_PTR tableid, char *szIndexName, ULONG cbMax)
 {
@@ -5062,12 +5063,12 @@ static WINAPI LONG tt_JetGetCurrentIndexA(ULONG_PTR sesid, ULONG_PTR tableid, ch
         auto cit = g_cursors.find(tableid);
         if (cit == g_cursors.end() || cit->second->sesid != sesid) return JET_errInvalidTableId;
         tt::SysvScopedLock clk(cit->second->cur_mu);
+        if (!tt::try_str_reserve(idx_name, cit->second->current_index.size())) return JET_errOutOfMemory;
         idx_name = cit->second->current_index;
     }
     std::string acp = tt_u16_to_acp(tt_utf8_to_u16(idx_name));
     if (acp.size() + 1 > cbMax) return JET_errBufferTooSmall;
-    memcpy(szIndexName, acp.c_str(), acp.size() + 1);
-    return JET_errSuccess;
+    return tt_poke_copy(szIndexName, acp.c_str(), acp.size() + 1) ? JET_errSuccess : JET_errInvalidParameter;
 }
 
 /* ---- Cursor, Temp Table, Multi-Column, Bookmark, Key & Position APIs ---- */
@@ -5386,12 +5387,16 @@ static WINAPI LONG tt_JetRetrieveKey(ULONG_PTR sesid, ULONG_PTR tableid, void *p
         auto cit = g_cursors.find(tableid);
         if (cit == g_cursors.end() || cit->second->sesid != sesid) return JET_errInvalidTableId;
         tt::SysvScopedLock clk(cit->second->cur_mu);
-        k = cit->second->key_buf;
+        if (!cit->second->key_buf.empty()) {
+            if (!tt::try_vec_grow(k, cit->second->key_buf.size())) return JET_errOutOfMemory;
+            k.assign(cit->second->key_buf.begin(), cit->second->key_buf.end());
+        }
     }
-    if (pcbActual) *pcbActual = (ULONG)k.size();
+    ULONG actual = (ULONG)k.size();
+    if (pcbActual && !tt_poke_copy(pcbActual, &actual, sizeof(actual))) return JET_errInvalidParameter;
     if (pvData && cbMax) {
         size_t copy = std::min<size_t>(cbMax, k.size());
-        if (copy) memcpy(pvData, k.data(), copy);
+        if (copy && !tt_poke_copy(pvData, k.data(), copy)) return JET_errInvalidParameter;
         if (copy < k.size()) return JET_wrnBufferTruncated;
     }
     return JET_errSuccess;

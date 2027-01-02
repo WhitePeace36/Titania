@@ -11,6 +11,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_cold.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/call_refs.h"
 #include "util/dib.h"
@@ -2727,10 +2728,9 @@ public:
     }
     HRESULT WINAPI GetAttributes(IMFAttributes_ **out) override
     {
-        if (!out) return E_POINTER;
-        *out = attrs_;
-        if (attrs_) attrs_->AddRef();
-        return attrs_ ? S_OK : E_OUTOFMEMORY;
+        if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
+        if (!attrs_) return E_OUTOFMEMORY;
+        return tt::com_publish(out, attrs_);
     }
     HRESULT WINAPI TT_NOSP GetInputStreamAttributes(DWORD id, IMFAttributes_ **out) override
     {

@@ -29,6 +29,7 @@
 #include "util/oleaut_decl.h"
 #include "util/com_box.h"
 #include "util/com_cold.h"
+#include "util/com_publish.h"
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
@@ -806,45 +807,72 @@ public:
     HRESULT WINAPI GetTypeInfo(UINT i, ITypeInfo **out) override
     {
         if (!out) return E_INVALIDARG;
-        *out = nullptr;
+        if (!tt_poke_zero(out, sizeof(*out))) return E_POINTER;
         if (i >= infos.size()) return TYPE_E_ELEMENTNOTFOUND;
-        infos[i]->AddRef(); *out = infos[i];
-        return S_OK;
+        return tt::com_publish(out, infos[i]);
     }
     HRESULT WINAPI GetTypeInfoType(UINT i, int *k) override
     {
         if (!k) return E_INVALIDARG;
         if (i >= infos.size()) return TYPE_E_ELEMENTNOTFOUND;
-        *k = L.types[i].kind;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(k), static_cast<uint32_t>(L.types[i].kind)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetTypeInfoOfGuid(const GUID &g, ITypeInfo **out) override
     {
         if (!out) return E_INVALIDARG;
-        *out = nullptr;
+        if (!tt_poke_zero(out, sizeof(*out))) return E_POINTER;
+        const GUID *pg = tt_refiid_ptr(g);
+        GUID lg{};
+        if (!pg || !tt_probe_peek_copy(&lg, pg, sizeof(lg))) return E_POINTER;
         for (size_t i = 0; i < infos.size(); i++)
-            if (L.types[i].guid == g) { infos[i]->AddRef(); *out = infos[i]; return S_OK; }
+            if (L.types[i].guid == lg) return tt::com_publish(out, infos[i]);
         return TYPE_E_ELEMENTNOTFOUND;
     }
     HRESULT WINAPI GetLibAttr(TLIBATTR **out) override
     {
         if (!out) return E_INVALIDARG;
-        *out = nullptr;
+        if (!tt_poke_zero(out, sizeof(*out))) return E_POINTER;
         TLIBATTR *a = (TLIBATTR *)xalloc(sizeof *a);
         if (!a) return E_OUTOFMEMORY;
         a->guid = L.guid; a->lcid = L.lcid; a->syskind = L.syskind; a->wMajorVerNum = L.major; a->wMinorVerNum = L.minor; a->wLibFlags = L.flags;
-        *out = a;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), a)) {
+            tt_heap_free(a);
+            return E_POINTER;
+        }
         return S_OK;
     }
-    HRESULT WINAPI GetTypeComp(ITypeComp **out) override { if (!out) return E_INVALIDARG; comp.AddRef(); *out = &comp; return S_OK; }
+    HRESULT WINAPI GetTypeComp(ITypeComp **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        return tt::com_publish(out, &comp);
+    }
     HRESULT WINAPI GetDocumentation(INT i, BSTR *name, BSTR *doc, DWORD *ctx, BSTR *file) override
     {
         if (i < -1 || i >= (INT)infos.size()) return TYPE_E_ELEMENTNOTFOUND;
         if (i >= 0) return infos[(size_t)i]->GetDocumentation(MEMBERID_NIL, name, doc, ctx, file);
-        if (name) *name = bstr(L.name);
-        if (doc) *doc = bstr(L.doc);
-        if (ctx) *ctx = L.helpctx;
-        if (file) *file = bstr(L.helpfile);
+        if ((name && !tt_mem_writable(name, sizeof(*name))) ||
+            (doc && !tt_mem_writable(doc, sizeof(*doc))) ||
+            (ctx && !tt_mem_writable(ctx, sizeof(*ctx))) ||
+            (file && !tt_mem_writable(file, sizeof(*file))))
+            return E_POINTER;
+        BSTR bn = name ? bstr(L.name) : nullptr;
+        if (name && L.name && !bn) return E_OUTOFMEMORY;
+        BSTR bd = doc ? bstr(L.doc) : nullptr;
+        if (doc && L.doc && !bd) { if (bn) tt_SysFreeString(bn); return E_OUTOFMEMORY; }
+        BSTR bf = file ? bstr(L.helpfile) : nullptr;
+        if (file && L.helpfile && !bf) { if (bn) tt_SysFreeString(bn); if (bd) tt_SysFreeString(bd); return E_OUTOFMEMORY; }
+        if ((name && !tt::com_poke_ptr_ms(reinterpret_cast<void **>(name), bn)) ||
+            (doc && !tt::com_poke_ptr_ms(reinterpret_cast<void **>(doc), bd)) ||
+            (ctx && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(ctx), L.helpctx)) ||
+            (file && !tt::com_poke_ptr_ms(reinterpret_cast<void **>(file), bf))) {
+            if (name) tt::com_clear(name);
+            if (doc) tt::com_clear(doc);
+            if (file) tt::com_clear(file);
+            if (bn) tt_SysFreeString(bn);
+            if (bd) tt_SysFreeString(bd);
+            if (bf) tt_SysFreeString(bf);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI IsName(WCHAR *name, ULONG hash, BOOL *found) override;
@@ -854,17 +882,34 @@ public:
     HRESULT WINAPI GetLibStatistics(ULONG *names, ULONG *chars) override
     {
         if (!names) return E_INVALIDARG;
-        *names = L.nnames;
-        if (chars) *chars = L.nchars;
+        if (!tt_mem_writable(names, sizeof(*names)) || (chars && !tt_mem_writable(chars, sizeof(*chars))))
+            return E_POINTER;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(names), L.nnames) ||
+            (chars && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(chars), L.nchars)))
+            return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetDocumentation2(INT i, LCID, BSTR *hs, DWORD *ctx, BSTR *dll) override
     {
         if (i < -1 || i >= (INT)infos.size()) return TYPE_E_ELEMENTNOTFOUND;
         if (i >= 0) return infos[(size_t)i]->GetDocumentation2(MEMBERID_NIL, 0, hs, ctx, dll);
-        if (hs) *hs = bstr(L.doc);
-        if (ctx) *ctx = L.helpstrctx;
-        if (dll) *dll = bstr(L.helpdll);
+        if ((hs && !tt_mem_writable(hs, sizeof(*hs))) ||
+            (ctx && !tt_mem_writable(ctx, sizeof(*ctx))) ||
+            (dll && !tt_mem_writable(dll, sizeof(*dll))))
+            return E_POINTER;
+        BSTR bh = hs ? bstr(L.doc) : nullptr;
+        if (hs && L.doc && !bh) return E_OUTOFMEMORY;
+        BSTR bd = dll ? bstr(L.helpdll) : nullptr;
+        if (dll && L.helpdll && !bd) { if (bh) tt_SysFreeString(bh); return E_OUTOFMEMORY; }
+        if ((hs && !tt::com_poke_ptr_ms(reinterpret_cast<void **>(hs), bh)) ||
+            (ctx && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(ctx), L.helpstrctx)) ||
+            (dll && !tt::com_poke_ptr_ms(reinterpret_cast<void **>(dll), bd))) {
+            if (hs) tt::com_clear(hs);
+            if (dll) tt::com_clear(dll);
+            if (bh) tt_SysFreeString(bh);
+            if (bd) tt_SysFreeString(bd);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetAllCustData(CUSTDATA *c) override;

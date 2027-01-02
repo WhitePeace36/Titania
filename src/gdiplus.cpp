@@ -1099,14 +1099,23 @@ static WINAPI TT_NOSP GpStatus tt_GdipImageGetFrameDimensionsList(GpImage *img, 
 static WINAPI GpStatus tt_GdipImageGetFrameCount(GpImage *img, const GUID *dim, UINT *n)
 {
     (void)dim;
-    if (!img || !n) return InvalidParameter;
-    *n = ((GpBitmap *)img)->frames;
-    return Ok;
+    if (!gp_obj_valid(img, GP_KIND_IMAGE) || !n) return InvalidParameter;
+    return tt_poke(n, ((GpBitmap *)img)->frames) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipImageSelectActiveFrame(GpImage *img, const GUID *dim, UINT index)
 {
+    if (!gp_obj_valid(img, GP_KIND_IMAGE)) return InvalidParameter;
+    if (dim) {
+        uint32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+        const uint32_t *dp = reinterpret_cast<const uint32_t *>(dim);
+        if ((uintptr_t)dim + sizeof(GUID) - 1u < (uintptr_t)dim ||
+            !tt_peek_u32(dp, &d0) || !tt_peek_u32(dp + 1, &d1) ||
+            !tt_peek_u32(dp + 2, &d2) || !tt_peek_u32(dp + 3, &d3))
+            return InvalidParameter;
+        const uint32_t *ep = reinterpret_cast<const uint32_t *>(&frame_dimension(img));
+        if (d0 != ep[0] || d1 != ep[1] || d2 != ep[2] || d3 != ep[3]) return InvalidParameter;
+    }
     GpBitmap *b = (GpBitmap *)img;
-    if (!b || (dim && *dim != frame_dimension(img))) return InvalidParameter;
     if (!b->dec && b->raw == ImageFormatMemoryBMP) return Ok;   /* Win11: no-op on memory bitmaps */
     if (index >= b->frames) return InvalidParameter;
     if (b->locked) return WrongState;
@@ -1125,11 +1134,13 @@ static WINAPI GpStatus tt_GdipImageSelectActiveFrame(GpImage *img, const GUID *d
 /* palettes: ColorPalette { UINT Flags, Count; ARGB Entries[] } */
 static WINAPI GpStatus tt_GdipGetImagePaletteSize(GpImage *img, INT *size)
 {
-    if (!img || !size) return InvalidParameter;
-    if (img->type == ImageTypeMetafile) { *size = 0; return GenericError; }
+    if (!gp_obj_valid(img, GP_KIND_IMAGE) || !size) return InvalidParameter;
+    if (img->type == ImageTypeMetafile) {
+        if (!tt_poke(size, (INT)0)) return InvalidParameter;
+        return GenericError;
+    }
     size_t n = ((GpBitmap *)img)->pal.size();
-    *size = (INT)(8 + 4 * (n ? n : 1));
-    return Ok;
+    return tt_poke(size, (INT)(8 + 4 * (n ? n : 1))) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipGetImagePalette(GpImage *img, UINT *pal, INT size)
 {

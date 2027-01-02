@@ -815,7 +815,7 @@ public:
     }
     HRESULT WINAPI DAdvise(FORMATETC_ *, DWORD, void *, DWORD *) override { return OLE_E_ADVISENOTSUPPORTED; }
     HRESULT WINAPI DUnadvise(DWORD) override { return OLE_E_ADVISENOTSUPPORTED; }
-    HRESULT WINAPI EnumDAdvise(void **out) override { if (out) *out = nullptr; return OLE_E_ADVISENOTSUPPORTED; }
+    HRESULT WINAPI EnumDAdvise(void **out) override { if (out && !tt_probe_out_ptr(out)) return E_POINTER; return OLE_E_ADVISENOTSUPPORTED; }
 };
 
 /* ---- drag images (IDragSourceHelper): kept per data object until its DoDragDrop ---- */

@@ -29,6 +29,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
+#include "util/guest_scratch.h"
 #include "util/guid.h"
 #include "util/host_io.h"
 #include "util/mb_tail.h"
@@ -2387,6 +2388,108 @@ static inline UINT call_file_cb(file_cb cb, void *ctx, UINT n, UINT_PTR p1, UINT
     return cb(ctx, n, p1, p2);
 }
 
+/* Stage SPFILENOTIFY_* structs, string payloads, and out-path buffers in < 2 GiB guest scratch + UnwindUndo. */
+static UINT call_file_cb_wstr(file_cb cb, void *ctx, UINT n, const ustr &s)
+{
+    size_t bytes = 0;
+    if (!tt::checked_mul(s.size() + 1u, sizeof(WCHAR), &bytes)) {
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    tt::GuestScratchBuf gb(bytes);
+    if (!gb) { set_error(ERROR_NOT_ENOUGH_MEMORY); return ERROR_NOT_ENOUGH_MEMORY; }
+    memcpy(gb.get(), s.c_str(), bytes);
+    return call_file_cb(cb, ctx, n, (UINT_PTR)gb.get(), 0);
+}
+
+static UINT call_file_cb_filepaths(file_cb cb, void *ctx, UINT n, const ustr &target, const ustr *source,
+                                   UINT win32_err, DWORD flags, UINT_PTR p2,
+                                   ustr *newpath_out = nullptr, bool signerinfo = false, UINT oom_ret = FILEOP_ABORT)
+{
+    size_t head_al = ((signerinfo ? sizeof(FILEPATHS_SIGNERINFO_W_) : sizeof(FILEPATHS_W)) + 15u) & ~(size_t)15u;
+    size_t extra_al = newpath_out ? ((MAX_PATH_ * sizeof(WCHAR) + 15u) & ~(size_t)15u) : 0u;
+    size_t t_bytes = 0, s_bytes = 0, total = 0;
+    if (!tt::checked_mul(target.size() + 1u, sizeof(WCHAR), &t_bytes) ||
+        (source && !tt::checked_mul(source->size() + 1u, sizeof(WCHAR), &s_bytes)) ||
+        !tt::checked_add(head_al, extra_al, &total) ||
+        !tt::checked_add(total, t_bytes, &total) ||
+        !tt::checked_add(total, s_bytes, &total)) {
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+        return oom_ret;
+    }
+    tt::GuestScratchBuf gb(total);
+    if (!gb) { set_error(ERROR_NOT_ENOUGH_MEMORY); return oom_ret; }
+    WCHAR *np = newpath_out ? reinterpret_cast<WCHAR *>(gb.get() + head_al) : nullptr;
+    WCHAR *cur = reinterpret_cast<WCHAR *>(gb.get() + head_al + extra_al);
+    memcpy(cur, target.c_str(), t_bytes);
+    const WCHAR *t_ptr = cur;
+    cur += target.size() + 1u;
+    const WCHAR *s_ptr = nullptr;
+    if (source) {
+        memcpy(cur, source->c_str(), s_bytes);
+        s_ptr = cur;
+    }
+    if (signerinfo) {
+        auto *fp = reinterpret_cast<FILEPATHS_SIGNERINFO_W_ *>(gb.get());
+        *fp = { t_ptr, s_ptr, win32_err, flags, nullptr, nullptr, nullptr };
+    } else {
+        auto *fp = reinterpret_cast<FILEPATHS_W *>(gb.get());
+        *fp = { t_ptr, s_ptr, win32_err, flags };
+    }
+    UINT r = call_file_cb(cb, ctx, n, (UINT_PTR)gb.get(), np ? (UINT_PTR)np : p2);
+    if (np && r == FILEOP_NEWPATH) {
+        np[MAX_PATH_ - 1] = 0;
+        *newpath_out = wz(np);
+    }
+    return r;
+}
+
+static UINT call_file_cb_needmedia(file_cb cb, void *ctx, const ustr &tag, const ustr &desc,
+                                   const ustr &srcp, const ustr &src_file, DWORD flags, ustr &newpath_out)
+{
+    size_t head_al = (sizeof(SOURCE_MEDIA_W) + 15u) & ~(size_t)15u;
+    size_t np_al = (MAX_PATH_ * sizeof(WCHAR) + 15u) & ~(size_t)15u;
+    size_t tag_b = 0, desc_b = 0, srcp_b = 0, file_b = 0, total = 0;
+    if ((!tag.empty() && !tt::checked_mul(tag.size() + 1u, sizeof(WCHAR), &tag_b)) ||
+        (!desc.empty() && !tt::checked_mul(desc.size() + 1u, sizeof(WCHAR), &desc_b)) ||
+        !tt::checked_mul(srcp.size() + 1u, sizeof(WCHAR), &srcp_b) ||
+        !tt::checked_mul(src_file.size() + 1u, sizeof(WCHAR), &file_b) ||
+        !tt::checked_add(head_al, np_al, &total) ||
+        !tt::checked_add(total, tag_b, &total) ||
+        !tt::checked_add(total, desc_b, &total) ||
+        !tt::checked_add(total, srcp_b, &total) ||
+        !tt::checked_add(total, file_b, &total)) {
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FILEOP_ABORT;
+    }
+    tt::GuestScratchBuf gb(total);
+    if (!gb) { set_error(ERROR_NOT_ENOUGH_MEMORY); return FILEOP_ABORT; }
+    WCHAR *np = reinterpret_cast<WCHAR *>(gb.get() + head_al);
+    WCHAR *cur = reinterpret_cast<WCHAR *>(gb.get() + head_al + np_al);
+    auto put = [&](const ustr &s, size_t bytes, bool nullable) -> const WCHAR * {
+        if (nullable && s.empty()) return nullptr;
+        memcpy(cur, s.c_str(), bytes);
+        const WCHAR *p = cur;
+        cur += s.size() + 1u;
+        return p;
+    };
+    auto *sm = reinterpret_cast<SOURCE_MEDIA_W *>(gb.get());
+    *sm = {
+        nullptr,
+        put(tag, tag_b, true),
+        put(desc, desc_b, true),
+        put(srcp, srcp_b, false),
+        put(src_file, file_b, false),
+        flags
+    };
+    UINT r = call_file_cb(cb, ctx, SPFILENOTIFY_NEEDMEDIA, (UINT_PTR)sm, (UINT_PTR)np);
+    if (r == FILEOP_NEWPATH) {
+        np[MAX_PATH_ - 1] = 0;
+        newpath_out = wz(np);
+    }
+    return r;
+}
+
 BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
 {
     struct CommitState {
@@ -2427,8 +2530,9 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
     }
     BOOL result = FALSE;
     DWORD fail_err = 0;
-    FILEPATHS_W paths;
-    auto fill = [&](const ustr &src, const ustr &dst) { st->s = src; st->t = dst; paths = { wc(st->t), src.empty() ? nullptr : wc(st->s), 0, 0 }; };
+    UINT paths_err = 0;
+    auto fill = [&](const ustr &src, const ustr &dst) { st->s = src; st->t = dst; paths_err = 0; };
+    auto src_ptr = [&]() -> const ustr * { return st->s.empty() ? nullptr : &st->s; };
     UINT r;
     if (!st->del_ops.empty()) {
         set_error(0);
@@ -2436,7 +2540,7 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
         for (const Op &op : st->del_ops) {
             fill(ustr(), op_target(op));
             set_error(0);
-            r = call_file_cb(cb, ctx, SPFILENOTIFY_STARTDELETE, (UINT_PTR)&paths, FILEOP_DELETE);
+            r = call_file_cb_filepaths(cb, ctx, SPFILENOTIFY_STARTDELETE, st->t, src_ptr(), paths_err, 0, FILEOP_DELETE);
             if (r == FILEOP_ABORT) goto done;
             while (r == FILEOP_DOIT) {
                 if (guarded_delete(st->t)) break;
@@ -2444,18 +2548,17 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
                 if (is_in_use_err(e) && in_drive_c(st->t, true) && exists(st->t) &&
                     k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("MoveFileExW")(wc(st->t), nullptr, 4 /* MOVEFILE_DELAY_UNTIL_REBOOT */)) {
                     st->q->reboot_flags.fetch_or(SPFILEQ_FILE_IN_USE, std::memory_order_release);
-                    FILEPATHS_W dp = { wc(st->t), nullptr, 0, FILEOP_DELETE };
-                    call_file_cb(cb, ctx, SPFILENOTIFY_FILEOPDELAYED, (UINT_PTR)&dp, 0);
-                    paths.Win32Error = 0;
+                    call_file_cb_filepaths(cb, ctx, SPFILENOTIFY_FILEOPDELAYED, st->t, nullptr, 0, FILEOP_DELETE, 0);
+                    paths_err = 0;
                     set_error(0);
                     break;
                 }
-                paths.Win32Error = e;
+                paths_err = e;
                 set_error(e);
-                r = call_file_cb(cb, ctx, SPFILENOTIFY_DELETEERROR, (UINT_PTR)&paths, 0);
+                r = call_file_cb_filepaths(cb, ctx, SPFILENOTIFY_DELETEERROR, st->t, src_ptr(), paths_err, 0, 0);
                 if (r == FILEOP_ABORT) { fail_err = e; goto done; }
             }
-            call_file_cb(cb, ctx, SPFILENOTIFY_ENDDELETE, (UINT_PTR)&paths, 0);
+            call_file_cb_filepaths(cb, ctx, SPFILENOTIFY_ENDDELETE, st->t, src_ptr(), paths_err, 0, 0);
         }
         call_file_cb(cb, ctx, SPFILENOTIFY_ENDSUBQUEUE, FILEOP_DELETE, 0);
     }
@@ -2465,7 +2568,7 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
         for (const Op &op : st->ren_ops) {
             fill(join(op.src_path, op.src_file), op_target(op));
             set_error(0);
-            r = call_file_cb(cb, ctx, SPFILENOTIFY_STARTRENAME, (UINT_PTR)&paths, FILEOP_RENAME);
+            r = call_file_cb_filepaths(cb, ctx, SPFILENOTIFY_STARTRENAME, st->t, src_ptr(), paths_err, 0, FILEOP_RENAME);
             if (r == FILEOP_ABORT) goto done;
             while (r == FILEOP_DOIT) {
                 if (!in_drive_c(st->s, true) || !in_drive_c(st->t, true)) set_error(ERR_ACCESS_DENIED);
@@ -2481,12 +2584,12 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
                     if (k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *)>("MoveFileW")(wc(st->s), wc(st->t))) break;
                 }
                 DWORD e = last_error();
-                paths.Win32Error = e;
+                paths_err = e;
                 set_error(e);
-                r = call_file_cb(cb, ctx, SPFILENOTIFY_RENAMEERROR, (UINT_PTR)&paths, 0);
+                r = call_file_cb_filepaths(cb, ctx, SPFILENOTIFY_RENAMEERROR, st->t, src_ptr(), paths_err, 0, 0);
                 if (r == FILEOP_ABORT) { fail_err = e; goto done; }
             }
-            call_file_cb(cb, ctx, SPFILENOTIFY_ENDRENAME, (UINT_PTR)&paths, 0);
+            call_file_cb_filepaths(cb, ctx, SPFILENOTIFY_ENDRENAME, st->t, src_ptr(), paths_err, 0, 0);
         }
         call_file_cb(cb, ctx, SPFILENOTIFY_ENDSUBQUEUE, FILEOP_RENAME, 0);
     }
@@ -2498,21 +2601,13 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
             if (!op.media->resolved) {
                 st->cur_srcp = join(op.media->root, op.src_path);
                 for (int tries = 0; tries < 8; tries++) {
-                    WCHAR newpath[MAX_PATH_] = { 0 };
-                    SOURCE_MEDIA_W sm = {
-                        nullptr,
-                        op.media->tag.empty() ? nullptr : wc(op.media->tag),
-                        op.media->desc.empty() ? nullptr : wc(op.media->desc),
-                        wc(st->cur_srcp),
-                        wc(op.src_file),
-                        op.style & 0xC400
-                    };
+                    ustr np;
                     set_error(0);
-                    r = call_file_cb(cb, ctx, SPFILENOTIFY_NEEDMEDIA, (UINT_PTR)&sm, (UINT_PTR)newpath);
+                    r = call_file_cb_needmedia(cb, ctx, op.media->tag, op.media->desc,
+                                               st->cur_srcp, op.src_file, op.style & 0xC400, np);
                     if (r == FILEOP_ABORT) goto done;
                     if (r == FILEOP_SKIP) break;
                     if (r == FILEOP_NEWPATH) {
-                        ustr np = wz(newpath);
                         /* Strip trailing \<src_path> if it matches op.src_path exactly; otherwise np becomes new root and this op's subdir is cleared */
                         ustr new_root = np;
                         if (!op.src_path.empty() && np.size() > op.src_path.size() + 1) {
@@ -2539,7 +2634,7 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
             }
             fill(op_source(op), op_target(op));
             set_error(0);
-            r = call_file_cb(cb, ctx, SPFILENOTIFY_STARTCOPY, (UINT_PTR)&paths, FILEOP_COPY);
+            r = call_file_cb_filepaths(cb, ctx, SPFILENOTIFY_STARTCOPY, st->t, src_ptr(), paths_err, 0, FILEOP_COPY);
             if (r == FILEOP_ABORT) goto done;
             if (r == FILEOP_SKIP) continue;
             while (r == FILEOP_DOIT || r == FILEOP_NEWPATH) {
@@ -2553,23 +2648,22 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
                             st->q->reboot_flags.fetch_or(
                                 SPFILEQ_FILE_IN_USE | ((op.style & SP_COPY_IN_USE_NEEDS_REBOOT) ? SPFILEQ_REBOOT_RECOMMENDED : 0u),
                                 std::memory_order_release);
-                            FILEPATHS_W dp = { wc(st->t), wc(st->delayed_tmp), 0, FILEOP_COPY };
-                            call_file_cb(cb, ctx, SPFILENOTIFY_FILEOPDELAYED, (UINT_PTR)&dp, 0);
+                            call_file_cb_filepaths(cb, ctx, SPFILENOTIFY_FILEOPDELAYED, st->t, &st->delayed_tmp, 0, FILEOP_COPY, 0);
                         }
-                        paths.Win32Error = 0;
+                        paths_err = 0;
                         break;
                     }
                     e = last_error();
                 }
                 if ((e == ERR_FILE_NOT_FOUND || e == ERR_PATH_NOT_FOUND) && from_cabinet(op.media.get(), op.src_path, op.src_file, st->t)) { op.media->cabinet = true; break; }
-                paths.Win32Error = e;
+                paths_err = e;
                 set_error(e);
-                WCHAR newpath[MAX_PATH_] = { 0 };
-                r = call_file_cb(cb, ctx, SPFILENOTIFY_COPYERROR, (UINT_PTR)&paths, (UINT_PTR)newpath);
+                ustr np;
+                r = call_file_cb_filepaths(cb, ctx, SPFILENOTIFY_COPYERROR, st->t, src_ptr(), paths_err, 0, 0, &np);
                 if (r == FILEOP_ABORT) { fail_err = e; goto done; }
-                if (r == FILEOP_NEWPATH) { op.media->root = wz(newpath); op.src_path.clear(); fill(op_source(op), op_target(op)); }
+                if (r == FILEOP_NEWPATH) { op.media->root = np; op.src_path.clear(); fill(op_source(op), op_target(op)); }
             }
-            call_file_cb(cb, ctx, SPFILENOTIFY_ENDCOPY, (UINT_PTR)&paths, 0);
+            call_file_cb_filepaths(cb, ctx, SPFILENOTIFY_ENDCOPY, st->t, src_ptr(), paths_err, 0, 0);
         }
         call_file_cb(cb, ctx, SPFILENOTIFY_ENDSUBQUEUE, FILEOP_COPY, 0);
     }
@@ -4850,29 +4944,38 @@ WINAPI BOOL tt_SetupQueryDrivesInDiskSpaceListW(void *h, WCHAR *buf, DWORD size,
     if (!buf) {
         size_t total = 1;
         for (const auto &d : drives) total += d.size() + 1;
-        if (req) *req = (DWORD)total;
+        DWORD tot32 = (DWORD)total;
+        if (req && !tt_poke_copy(req, &tot32, sizeof(tot32))) { set_error(ERROR_NOACCESS); return FALSE; }
         set_error(0);
         return TRUE;
     }
     size_t pos = 0;
+    const WCHAR nul_w = 0;
     for (const auto &d : drives) {
         size_t need = pos + d.size() + 2;
         if (need > size) {
-            if (req) *req = (DWORD)need;
+            DWORD n32 = (DWORD)need;
+            if (req && !tt_poke_copy(req, &n32, sizeof(n32))) { set_error(ERROR_NOACCESS); return FALSE; }
             set_error(ERR_INSUFFICIENT_BUFFER);
             return FALSE;
         }
-        memcpy(buf + pos, d.data(), d.size() * sizeof(WCHAR));
-        pos += d.size();
-        buf[pos++] = 0;
+        if ((d.size() && !tt_poke_copy(buf + pos, d.data(), d.size() * sizeof(WCHAR))) ||
+            !tt_poke_copy(buf + pos + d.size(), &nul_w, sizeof(WCHAR))) {
+            set_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+        pos += d.size() + 1;
     }
     if (pos + 1 > size) {
-        if (req) *req = (DWORD)(pos + 1);
+        DWORD n32 = (DWORD)(pos + 1);
+        if (req && !tt_poke_copy(req, &n32, sizeof(n32))) { set_error(ERROR_NOACCESS); return FALSE; }
         set_error(ERR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    buf[pos++] = 0;
-    if (req) *req = (DWORD)pos;
+    if (!tt_poke_copy(buf + pos, &nul_w, sizeof(WCHAR))) { set_error(ERROR_NOACCESS); return FALSE; }
+    pos++;
+    DWORD pos32 = (DWORD)pos;
+    if (req && !tt_poke_copy(req, &pos32, sizeof(pos32))) { set_error(ERROR_NOACCESS); return FALSE; }
     set_error(0);
     return TRUE;
 }
@@ -4900,29 +5003,38 @@ WINAPI BOOL tt_SetupQueryDrivesInDiskSpaceListA(void *h, char *buf, DWORD size, 
     if (!buf) {
         size_t total = 1;
         for (const auto &d : drives) total += d.size() + 1;
-        if (req) *req = (DWORD)total;
+        DWORD tot32 = (DWORD)total;
+        if (req && !tt_poke_copy(req, &tot32, sizeof(tot32))) { set_error(ERROR_NOACCESS); return FALSE; }
         set_error(0);
         return TRUE;
     }
     size_t pos = 0;
+    const char nul_a = '\0';
     for (const auto &d : drives) {
         size_t need = pos + d.size() + 2;
         if (need > size) {
-            if (req) *req = (DWORD)need;
+            DWORD n32 = (DWORD)need;
+            if (req && !tt_poke_copy(req, &n32, sizeof(n32))) { set_error(ERROR_NOACCESS); return FALSE; }
             set_error(ERR_INSUFFICIENT_BUFFER);
             return FALSE;
         }
-        memcpy(buf + pos, d.data(), d.size());
-        pos += d.size();
-        buf[pos++] = '\0';
+        if ((d.size() && !tt_poke_copy(buf + pos, d.data(), d.size())) ||
+            !tt_poke_copy(buf + pos + d.size(), &nul_a, 1)) {
+            set_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+        pos += d.size() + 1;
     }
     if (pos + 1 > size) {
-        if (req) *req = (DWORD)(pos + 1);
+        DWORD n32 = (DWORD)(pos + 1);
+        if (req && !tt_poke_copy(req, &n32, sizeof(n32))) { set_error(ERROR_NOACCESS); return FALSE; }
         set_error(ERR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    buf[pos++] = '\0';
-    if (req) *req = (DWORD)pos;
+    if (!tt_poke_copy(buf + pos, &nul_a, 1)) { set_error(ERROR_NOACCESS); return FALSE; }
+    pos++;
+    DWORD pos32 = (DWORD)pos;
+    if (req && !tt_poke_copy(req, &pos32, sizeof(pos32))) { set_error(ERROR_NOACCESS); return FALSE; }
     set_error(0);
     return TRUE;
 }
@@ -6153,13 +6265,22 @@ WINAPI BOOL tt_SetupGetInfFileListW(const WCHAR *dir, DWORD style, WCHAR *buf, D
     std::vector<ustr> files;
     DWORD post_err = 0;
     if (!collect_inf_file_list(dir ? &d : nullptr, style, files, post_err)) return FALSE;
+    size_t total = 1u;
+    for (const ustr &f : files) {
+        if (!tt::checked_add(total, f.size(), &total) || !tt::checked_add(total, (size_t)1u, &total)) {
+            set_error(ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+    }
     ustr msz;
+    if (!tt::try_str_reserve(msz, total)) { set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }
     for (const ustr &f : files) { msz += f; msz.push_back(u'\0'); }
     msz.push_back(u'\0');
-    if (req) *req = (DWORD)msz.size();
+    DWORD req32 = (DWORD)msz.size();
+    if (req && !tt_poke_copy(req, &req32, sizeof(req32))) { set_error(ERROR_NOACCESS); return FALSE; }
     if (!buf) { set_error(post_err); return TRUE; }
     if (size < msz.size()) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; }
-    memcpy(buf, msz.data(), msz.size() * sizeof(WCHAR));
+    if (!tt_poke_copy(buf, msz.data(), msz.size() * sizeof(WCHAR))) { set_error(ERROR_NOACCESS); return FALSE; }
     set_error(post_err);
     return TRUE;
 }
@@ -6173,12 +6294,24 @@ WINAPI BOOL tt_SetupGetInfFileListA(const char *dir, DWORD style, char *buf, DWO
     DWORD post_err = 0;
     if (!collect_inf_file_list(dir ? &d : nullptr, style, files, post_err)) return FALSE;
     std::string msz;
-    for (const ustr &f : files) { msz += u16_to_ansi(f); msz.push_back('\0'); }
+    for (const ustr &f : files) {
+        std::string af = u16_to_ansi(f);
+        size_t need = 0;
+        if (!tt::checked_add(msz.size(), af.size(), &need) || !tt::checked_add(need, (size_t)2u, &need) ||
+            !tt::try_str_reserve(msz, need)) {
+            set_error(ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        msz += af;
+        msz.push_back('\0');
+    }
+    if (!tt::try_str_reserve(msz, msz.size() + 1u)) { set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }
     msz.push_back('\0');
-    if (req) *req = (DWORD)msz.size();
+    DWORD req32 = (DWORD)msz.size();
+    if (req && !tt_poke_copy(req, &req32, sizeof(req32))) { set_error(ERROR_NOACCESS); return FALSE; }
     if (!buf) { set_error(post_err); return TRUE; }
     if (size < msz.size()) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; }
-    memcpy(buf, msz.data(), msz.size());
+    if (!tt_poke_copy(buf, msz.data(), msz.size())) { set_error(ERROR_NOACCESS); return FALSE; }
     set_error(post_err);
     return TRUE;
 }
@@ -7260,7 +7393,10 @@ WINAPI BOOL tt_SetupScanFileQueueW(void *handle, DWORD flags, HANDLE hwnd, file_
         }
     }
     if (st->snap.empty()) {
-        if (flags & (SPQ_SCAN_FILE_PRESENCE | SPQ_SCAN_FILE_VALIDITY)) *result = 1;
+        if (flags & (SPQ_SCAN_FILE_PRESENCE | SPQ_SCAN_FILE_VALIDITY)) {
+            DWORD one = 1;
+            if (!tt_poke_copy(result, &one, sizeof(one))) { set_error(ERROR_NOACCESS); return finish(FALSE); }
+        }
         set_error(0);
         return finish(TRUE);
     }
@@ -7270,16 +7406,31 @@ WINAPI BOOL tt_SetupScanFileQueueW(void *handle, DWORD flags, HANDLE hwnd, file_
         bool there = exists(st->snap[i].dst);
         if (there) present++;
         if (flags & SPQ_SCAN_USE_CALLBACK) {
-            UINT r = call_file_cb(cb, ctx, SPFILENOTIFY_QUEUESCAN, (UINT_PTR)wc(st->snap[i].dst), 0);
-            if (r != 0) { *result = r; set_error(r); return finish(FALSE); }
+            UINT r = call_file_cb_wstr(cb, ctx, SPFILENOTIFY_QUEUESCAN, st->snap[i].dst);
+            if (r != 0) {
+                DWORD rv = r;
+                if (!tt_poke_copy(result, &rv, sizeof(rv))) { set_error(ERROR_NOACCESS); return finish(FALSE); }
+                set_error(r);
+                return finish(FALSE);
+            }
         } else if (flags & SPQ_SCAN_USE_CALLBACKEX) {
-            FILEPATHS_W fp = { wc(st->snap[i].dst), wc(st->snap[i].src), 0, 0 };
-            UINT r = call_file_cb(cb, ctx, SPFILENOTIFY_QUEUESCAN_EX, (UINT_PTR)&fp, 0);
-            if (r != 0) { *result = r; set_error(r); return finish(FALSE); }
+            UINT r = call_file_cb_filepaths(cb, ctx, SPFILENOTIFY_QUEUESCAN_EX, st->snap[i].dst, &st->snap[i].src,
+                                            0, 0, 0, nullptr, false, ERROR_NOT_ENOUGH_MEMORY);
+            if (r != 0) {
+                DWORD rv = r;
+                if (!tt_poke_copy(result, &rv, sizeof(rv))) { set_error(ERROR_NOACCESS); return finish(FALSE); }
+                set_error(r);
+                return finish(FALSE);
+            }
         } else if (flags & SPQ_SCAN_USE_CALLBACK_SIGNERINFO) {
-            FILEPATHS_SIGNERINFO_W_ fp = { wc(st->snap[i].dst), wc(st->snap[i].src), 0, 0, nullptr, nullptr, nullptr };
-            UINT r = call_file_cb(cb, ctx, SPFILENOTIFY_QUEUESCAN_SIGNERINFO, (UINT_PTR)&fp, 0);
-            if (r != 0) { *result = r; set_error(r); return finish(FALSE); }
+            UINT r = call_file_cb_filepaths(cb, ctx, SPFILENOTIFY_QUEUESCAN_SIGNERINFO, st->snap[i].dst, &st->snap[i].src,
+                                            0, 0, 0, nullptr, true, ERROR_NOT_ENOUGH_MEMORY);
+            if (r != 0) {
+                DWORD rv = r;
+                if (!tt_poke_copy(result, &rv, sizeof(rv))) { set_error(ERROR_NOACCESS); return finish(FALSE); }
+                set_error(r);
+                return finish(FALSE);
+            }
         }
         if ((flags & SPQ_SCAN_PRUNE_COPY_QUEUE) && there) st->prune[i] = true;
     }
@@ -7296,13 +7447,12 @@ WINAPI BOOL tt_SetupScanFileQueueW(void *handle, DWORD flags, HANDLE hwnd, file_
             st->q->copies.resize(w);
         }
     }
+    DWORD res_val = 0;
     if (flags & (SPQ_SCAN_FILE_PRESENCE | SPQ_SCAN_FILE_VALIDITY)) {
-        if (present == st->snap.size()) *result = 1;
-        else if (present > 0) *result = 2;
-        else *result = 0;
-    } else {
-        *result = 0;
+        if (present == st->snap.size()) res_val = 1;
+        else if (present > 0) res_val = 2;
     }
+    if (!tt_poke_copy(result, &res_val, sizeof(res_val))) { set_error(ERROR_NOACCESS); return finish(FALSE); }
     set_error(0);
     return finish(TRUE);
 }
@@ -7322,14 +7472,12 @@ WINAPI BOOL tt_SetupSetFileQueueAlternatePlatformW(void *handle, SP_ALTPLATFORM_
     bool has_plat = false;
     if (plat) {
         DWORD sz = 0;
-        if (!tt_mem_readable(plat, sizeof(DWORD))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-        memcpy(&sz, plat, sizeof(DWORD));
+        if (!tt_peek_copy(&sz, plat, sizeof(DWORD))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
         if (sz != sizeof(SP_ALTPLATFORM_INFO_V1_) && sz != sizeof(SP_ALTPLATFORM_INFO_V2_)) {
             set_error(ERR_INVALID_PARAMETER);
             return FALSE;
         }
-        if (!tt_mem_readable(plat, sz)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-        memcpy(&copy, plat, sz);
+        if (!tt_peek_copy(&copy, plat, sz)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
         if (copy.Platform != 1 /* VER_PLATFORM_WIN32_WINDOWS */ && copy.Platform != 2 /* VER_PLATFORM_WIN32_NT */) {
             set_error(ERR_INVALID_PARAMETER);
             return FALSE;
@@ -8366,8 +8514,9 @@ WINAPI LONG tt_DriverStoreFindDriverPackageW(const WCHAR *inf_path, void *unk1, 
     (void)unk1; (void)unk2; (void)unk4;
     ustr path;
     if (!inf_path || !probe_wstr_in(inf_path, path) || path.empty()) return HR_E_INVALIDARG;
-    if (!ret_len || !tt_mem_writable(ret_len, sizeof(DWORD))) return HR_E_INVALIDARG;
-    DWORD cap = *ret_len;
+    DWORD cap = 0;
+    if (!ret_len || !tt_mem_writable(ret_len, sizeof(DWORD)) || !tt_peek_copy(&cap, ret_len, sizeof(cap)))
+        return HR_E_INVALIDARG;
     size_t cap_bytes = 0;
     if (cap < MAX_PATH_ || !ret_path || !tt::checked_mul((size_t)cap, sizeof(WCHAR), &cap_bytes) ||
         !tt_mem_writable(ret_path, cap_bytes))
@@ -8382,14 +8531,16 @@ WINAPI LONG tt_DriverStoreFindDriverPackageW(const WCHAR *inf_path, void *unk1, 
         if (!exists(staged)) { found = false; err = ERR_NOT_FOUND; }
     }
     if (!found) {
-        ret_path[0] = 0;
-        *ret_len = 0;
+        const WCHAR zw = 0;
+        const DWORD zlen = 0;
+        if (!tt_poke_copy(ret_path, &zw, sizeof(zw)) || !tt_poke_copy(ret_len, &zlen, sizeof(zlen)))
+            return HR_E_INVALIDARG;
         return HR_FROM_W32(err);
     }
     DWORD need = (DWORD)staged.size() + 1;
-    *ret_len = need;
+    if (!tt_poke_copy(ret_len, &need, sizeof(need))) return HR_E_INVALIDARG;
     if (need > cap) return HR_FROM_W32(ERR_INSUFFICIENT_BUFFER);
-    memcpy(ret_path, staged.c_str(), (size_t)need * sizeof(WCHAR));
+    if (!tt_poke_copy(ret_path, staged.c_str(), (size_t)need * sizeof(WCHAR))) return HR_E_INVALIDARG;
     return 0;
 }
 
@@ -8398,22 +8549,25 @@ WINAPI LONG tt_DriverStoreFindDriverPackageA(const char *inf_path, void *unk1, v
 {
     ustr path;
     if (!inf_path || !probe_astr_in(inf_path, path) || path.empty()) return HR_E_INVALIDARG;
-    if (!ret_len || !tt_mem_writable(ret_len, sizeof(DWORD))) return HR_E_INVALIDARG;
-    DWORD cap = *ret_len;
+    DWORD cap = 0;
+    if (!ret_len || !tt_mem_writable(ret_len, sizeof(DWORD)) || !tt_peek_copy(&cap, ret_len, sizeof(cap)))
+        return HR_E_INVALIDARG;
     if (cap < MAX_PATH_ || !ret_path || !tt_mem_writable(ret_path, cap)) return HR_E_INVALIDARG;
     WCHAR wbuf[MAX_PATH_ * 2] = {};
     DWORD wlen = MAX_PATH_ * 2;
     LONG hr = tt_DriverStoreFindDriverPackageW(wc(path), unk1, unk2, arch, unk4, wbuf, &wlen);
     if (hr != 0) {
-        ret_path[0] = 0;
-        *ret_len = 0;
+        const char za = 0;
+        const DWORD zlen = 0;
+        if (!tt_poke_copy(ret_path, &za, sizeof(za)) || !tt_poke_copy(ret_len, &zlen, sizeof(zlen)))
+            return HR_E_INVALIDARG;
         return hr;
     }
     std::string a = u16_to_ansi(wz(wbuf));
     DWORD need = (DWORD)a.size() + 1;
-    *ret_len = need;
+    if (!tt_poke_copy(ret_len, &need, sizeof(need))) return HR_E_INVALIDARG;
     if (need > cap) return HR_FROM_W32(ERR_INSUFFICIENT_BUFFER);
-    memcpy(ret_path, a.c_str(), need);
+    if (!tt_poke_copy(ret_path, a.c_str(), need)) return HR_E_INVALIDARG;
     return 0;
 }
 

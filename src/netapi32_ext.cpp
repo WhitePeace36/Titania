@@ -77,6 +77,26 @@ constexpr DWORD SUPPORTS_LOCAL_                 = 0x00000020u;
 constexpr DWORD SUPPORTS_ALL_LOCAL_ = SUPPORTS_REMOTE_ADMIN_PROTOCOL_ | SUPPORTS_RPC_ |
                                       SUPPORTS_SAM_PROTOCOL_ | SUPPORTS_UNICODE_ | SUPPORTS_LOCAL_;
 
+static __attribute__((always_inline)) inline DWORD publish_ext_buf(LPBYTE *bufptr, LPBYTE base,
+    LPDWORD count1 = nullptr, DWORD v1 = 0, LPDWORD count2 = nullptr, DWORD v2 = 0,
+    DWORD ok_ret = NERR_Success_)
+{
+    bool ok = true;
+    if (count1 && !tt_poke_copy(count1, &v1, sizeof(v1))) ok = false;
+    if (ok && count2 && !tt_poke_copy(count2, &v2, sizeof(v2))) ok = false;
+    if (ok && !tt_poke_copy(bufptr, &base, sizeof(base))) ok = false;
+    if (!ok) {
+        if (base) buf_free(base);
+        LPBYTE nil = nullptr;
+        DWORD zero = 0;
+        (void)tt_poke_copy(bufptr, &nil, sizeof(nil));
+        if (count1) (void)tt_poke_copy(count1, &zero, sizeof(zero));
+        if (count2) (void)tt_poke_copy(count2, &zero, sizeof(zero));
+        return ERROR_NOACCESS;
+    }
+    return ok_ret;
+}
+
 static bool has_illegal_net_chars(const std::u16string &s, bool allow_wildcards, bool allow_spaces)
 {
     for (char16_t c : s) {
@@ -1208,9 +1228,8 @@ static DWORD pack_dfs_entries(const std::vector<DfsEntryRec> &list, DWORD level,
             ((DFS_INFO_300_ *)ep)->DfsName = fb.put_str(e.entry_path);
         }
     }
-    *bufptr = fb.base;
-    if (entries_read) *entries_read = (DWORD)take;
-    return (take < list.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_;
+    return publish_ext_buf(bufptr, fb.base, entries_read, (DWORD)take, nullptr, 0,
+        (take < list.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_);
 }
 
 static WINAPI DWORD tt_NetDfsAdd(LPWSTR dfs_entry_path, LPWSTR server_name, LPWSTR share_name,
@@ -1346,7 +1365,7 @@ static WINAPI DWORD tt_NetDfsGetInfo(LPWSTR dfs_entry_path, LPWSTR server_name, 
         if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
         auto *d = (DFS_INFO_100_ *)fb.take_bytes(sizeof(DFS_INFO_100_), 8);
         d->Comment = fb.put_str(copy.comment);
-        *buffer = fb.base;
+        if (!tt_poke_copy(buffer, &fb.base, sizeof(fb.base))) { buf_free(fb.base); return ERROR_NOACCESS; }
         return NERR_Success_;
     }
     std::vector<DfsEntryRec> one = { std::move(copy) };
@@ -1571,7 +1590,8 @@ static WINAPI DWORD tt_NetConfigGet(LPCWSTR server, LPCWSTR component, LPCWSTR p
     if (r != NERR_Success_) return r;
     if (!val.empty()) memcpy(p, val.data(), val.size() * sizeof(WCHAR));
     static_cast<WCHAR *>(p)[val.size()] = 0;
-    *bufptr = (LPBYTE)p;
+    LPBYTE outp = static_cast<LPBYTE>(p);
+    if (!tt_poke_copy(bufptr, &outp, sizeof(outp))) { buf_free(p); return ERROR_NOACCESS; }
     return NERR_Success_;
 }
 
@@ -1616,7 +1636,8 @@ static WINAPI DWORD tt_NetConfigGetAll(LPCWSTR server, LPCWSTR component, LPBYTE
     DWORD r = buf_alloc((DWORD)bytes, &p);
     if (r != NERR_Success_) return r;
     memcpy(p, multi.data(), bytes);
-    *bufptr = (LPBYTE)p;
+    LPBYTE outp = static_cast<LPBYTE>(p);
+    if (!tt_poke_copy(bufptr, &outp, sizeof(outp))) { buf_free(p); return ERROR_NOACCESS; }
     return NERR_Success_;
 }
 
@@ -1951,10 +1972,8 @@ static WINAPI DWORD tt_NetErrorLogRead(LPCWSTR server, LPWSTR reserved1, HLOG_ *
         arr[i].el_data_size = (DWORD)r.data.size();
         arr[i].el_nstrings = (DWORD)r.strings.size();
     }
-    *bufptr = fb.base;
-    *bytesread = (DWORD)fb.total;
-    *totalbytes = total_all;
-    return (take < snap.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_;
+    return publish_ext_buf(bufptr, fb.base, bytesread, (DWORD)fb.total, totalbytes, total_all,
+        (take < snap.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_);
 }
 
 static WINAPI DWORD tt_NetErrorLogClear(LPCWSTR server, LPCWSTR backupfile, LPBYTE reserved)
@@ -2083,15 +2102,21 @@ static WINAPI DWORD tt_NetMessageNameEnum(LPCWSTR servername, DWORD level, LPBYT
             ((MSG_INFO_1_ *)arr)[i].msgi1_forward = fb.put_str(empty);
         }
     }
-    *bufptr = fb.base;
-    *entriesread = (DWORD)take;
-    *totalentries = (DWORD)snap.size();
-    if (take < snap.size()) {
-        if (resume_handle) *resume_handle = start + (DWORD)take;
-        return ERROR_MORE_DATA;
+    DWORD ret = (take < snap.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_;
+    DWORD pr = publish_ext_buf(bufptr, fb.base, entriesread, (DWORD)take, totalentries, (DWORD)snap.size(), ret);
+    if (pr == ret && resume_handle) {
+        DWORD rh = (take < snap.size()) ? (start + (DWORD)take) : 0u;
+        if (!tt_poke_copy(resume_handle, &rh, sizeof(rh))) {
+            LPBYTE nil = nullptr;
+            DWORD zero = 0;
+            buf_free(fb.base);
+            (void)tt_poke_copy(bufptr, &nil, sizeof(nil));
+            (void)tt_poke_copy(entriesread, &zero, sizeof(zero));
+            (void)tt_poke_copy(totalentries, &zero, sizeof(zero));
+            return ERROR_NOACCESS;
+        }
     }
-    if (resume_handle) *resume_handle = 0;
-    return NERR_Success_;
+    return pr;
 }
 
 static WINAPI DWORD tt_NetMessageNameGetInfo(LPCWSTR servername, LPCWSTR msgname, DWORD level, LPBYTE *bufptr)
@@ -2137,7 +2162,7 @@ static WINAPI DWORD tt_NetMessageNameGetInfo(LPCWSTR servername, LPCWSTR msgname
         m1->msgi1_forward_flag = 0;
         m1->msgi1_forward = fb.put_str(empty);
     }
-    *bufptr = fb.base;
+    if (!tt_poke_copy(bufptr, &fb.base, sizeof(fb.base))) { buf_free(fb.base); return ERROR_NOACCESS; }
     return NERR_Success_;
 }
 
@@ -2231,10 +2256,8 @@ static DWORD pack_service_list(const std::vector<LmServiceDesc> &list, DWORD lev
             s->svci2_display_name = fb.put_str(list[i].display);
         }
     }
-    *bufptr = fb.base;
-    if (entriesread) *entriesread = (DWORD)take;
-    if (totalentries) *totalentries = (DWORD)list.size();
-    return (take < list.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_;
+    return publish_ext_buf(bufptr, fb.base, entriesread, (DWORD)take, totalentries, (DWORD)list.size(),
+        (take < list.size()) ? (DWORD)ERROR_MORE_DATA : (DWORD)NERR_Success_);
 }
 
 static WINAPI DWORD tt_NetServiceEnum(LPCWSTR servername, DWORD level, LPBYTE *bufptr,
@@ -2774,8 +2797,7 @@ static WINAPI DWORD tt_I_NetLogonControl2(LPCWSTR server_name, DWORD function_co
     } else {
         return ERR_INVALID_LEVEL_;
     }
-    *buffer = fb.base;
-    return NERR_Success_;
+    return publish_ext_buf(buffer, fb.base);
 }
 
 static WINAPI DWORD tt_I_NetLogonControl(LPCWSTR server_name, DWORD function_code, DWORD query_level, LPBYTE *buffer)
@@ -3209,7 +3231,8 @@ static WINAPI DWORD tt_NetpGetConfigValue(LPVOID config_handle, LPCWSTR keyword,
     if (r != NERR_Success_) return r;
     if (!val.empty()) memcpy(p, val.data(), val.size() * sizeof(WCHAR));
     static_cast<WCHAR *>(p)[val.size()] = 0;
-    *value_buf = static_cast<LPWSTR>(p);
+    LPWSTR outp = static_cast<LPWSTR>(p);
+    if (!tt_poke_copy(value_buf, &outp, sizeof(outp))) { buf_free(p); return ERROR_NOACCESS; }
     return NERR_Success_;
 }
 
@@ -3645,19 +3668,21 @@ static CDECL void tt_NetpDbgPrint(LPCSTR fmt, ...)
 static WINAPI void tt_NetpHexDump(LPBYTE start, DWORD length)
 {
     if (!start || length == 0) return;
-    DWORD clamped = length > 4096u ? 4096u : length;
-    if (!tt_mem_readable(start, clamped)) return;
     char line[128];
-    for (DWORD off = 0; off < clamped; off += 16u) {
+    BYTE chunk[16];
+    for (DWORD off = 0; off < length; ) {
+        DWORD n = (length - off < 16u) ? (length - off) : 16u;
+        if (!tt_peek_copy(chunk, start + off, n)) return;
         int pos = snprintf(line, sizeof(line), "%04lx:", (unsigned long)off);
-        DWORD n = (clamped - off < 16u) ? (clamped - off) : 16u;
         for (DWORD i = 0; i < n && pos > 0 && (size_t)pos < sizeof(line) - 4; i++)
-            pos += snprintf(line + pos, sizeof(line) - (size_t)pos, " %02x", (unsigned)start[off + i]);
+            pos += snprintf(line + pos, sizeof(line) - (size_t)pos, " %02x", (unsigned)chunk[i]);
         if (pos > 0 && (size_t)pos < sizeof(line) - 2) {
             line[pos++] = '\n';
             line[pos] = '\0';
         }
         netp_output_debug(line);
+        if (length - off <= 16u) break;
+        off += 16u;
     }
 }
 
