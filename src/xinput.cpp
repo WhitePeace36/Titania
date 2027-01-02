@@ -192,6 +192,7 @@ static_assert(alignof(Snap) == 64 && sizeof(Snap) == 64, "Snap cache-line padded
 Snap snap[4];
 uint8_t xi_slot_mask, xi_keyq_mask;   /* bit s: slot connected / has queued keystroke or held repeat (published under xi.lock) */
 alignas(8) uint64_t ks_rep_due[4] = { UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX };   /* 0=queued, UINT64_MAX=idle, else next repeat 100ns QPC */
+alignas(8) uint64_t xi_vib_fast[4];   /* atomic: bit32=valid, bits33..63=overlay_gen, bits0..15=strong, bits16..31=weak */
 void *xi_filter_env, *xi_filter_ver;  /* published under xi.lock: fast-path check for PEB env changes */
 uint8_t xi_filter_active;
 uint8_t xi_filter_has_file;            /* 1 if xi.filter->file is non-empty */
@@ -214,6 +215,24 @@ void publish_key_masks()   /* xi.lock held */
     __atomic_store_n(&xi_slot_mask, sm, __ATOMIC_RELEASE);
     __atomic_store_n(&xi_keyq_mask, km, __ATOMIC_RELEASE);
 }
+void publish_vib_fast_locked(int i)   /* xi.lock held */
+{
+    if (i < 0 || i >= 4) return;
+    Pad *p = !xi.xinput_off ? xi.slot[i] : nullptr;
+    uint64_t v = 0;
+    if (p && p->vib_from_xinput && !p->ff_busy && p->ff_sent && !p->ff_pend) {
+        uint32_t ov = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED);
+        bool on = xi.enabled && !(ov & 1u);
+        WORD strong = on ? p->vib.wLeftMotorSpeed : 0;
+        WORD weak = on ? p->vib.wRightMotorSpeed : 0;
+        if (strong == p->ff_s && weak == p->ff_w &&
+            (!xi.overlay_unwatched || (!p->vib.wLeftMotorSpeed && !p->vib.wRightMotorSpeed))) {
+            v = (1ULL << 32) | ((uint64_t)(ov & 0x7FFFFFFFu) << 33)
+              | (uint32_t)p->vib.wLeftMotorSpeed | ((uint64_t)p->vib.wRightMotorSpeed << 16);
+        }
+    }
+    __atomic_store_n(&xi_vib_fast[i], v, __ATOMIC_RELEASE);
+}
 void publish(int i)   /* xi.lock held */
 {
     if (i < 0 || i >= 4) return;
@@ -229,6 +248,7 @@ void publish(int i)   /* xi.lock held */
     if (p && xi.enabled) s.pad = p->cur; else memset(&s.pad, 0, sizeof s.pad);   /* XInputEnable(FALSE): neutral state */
     __atomic_store_n(&s.seq, q + 2, __ATOMIC_RELEASE);
     publish_key_masks();
+    publish_vib_fast_locked(i);
     if (!p) pthread_cond_broadcast(&xi.guide_cond);
 }
 /* xi.lock held: hotplug notifications (TT_JOY_ADDED / -1). High-rate input_thread EV_ABS/EV_KEY/EV_SYN
@@ -623,21 +643,25 @@ void send_rumble_locked(Pad &p, WORD strong, WORD weak, RumbleJobs &jobs)
 {
     if (p.ff_busy) {
         p.ff_pend = true; p.ff_ps = strong; p.ff_pw = weak;
+        publish_vib_fast_locked(p.slot);
         return;
     }
     if (!p.synthetic && p.ff && (strong || weak || p.ff_id >= 0) && !jobs.reserve_one()) {
         p.ff_pend = true; p.ff_ps = strong; p.ff_pw = weak; p.ff_sent_at = now_ms();
+        publish_vib_fast_locked(p.slot);
         return;
     }
     p.ff_sent = true; p.ff_s = strong; p.ff_w = weak; p.ff_sent_at = now_ms(); p.ff_pend = false;
     if (p.synthetic) {
         if (p.fflog) { fprintf(p.fflog, "%srumble %u %u\n", (strong || weak) && take_full_gain(p) ? "gain 65535\n" : "", strong, weak); fflush(p.fflog); }
+        publish_vib_fast_locked(p.slot);
         return;
     }
-    if (!p.ff) return;
-    if (!strong && !weak && p.ff_id < 0) { p.ff_armed_at = 0; return; }
+    if (!p.ff) { publish_vib_fast_locked(p.slot); return; }
+    if (!strong && !weak && p.ff_id < 0) { p.ff_armed_at = 0; publish_vib_fast_locked(p.slot); return; }
     p.ff_busy = true;
     p.ff_pins++;
+    publish_vib_fast_locked(p.slot);
     jobs.push_back({ &p, p.fd, p.ff_id, strong, weak, (strong || weak) && take_full_gain(p) });
 }
 /* execute staged rumble ioctl/write outside xi.lock so slow Bluetooth/HID drivers never stall input */
@@ -695,6 +719,7 @@ void run_one_rumble_job(const RumbleJob &j)
             else if (!ok) p->ff_sent = false;
             else { p->ff_id = new_id; p->ff_armed_at = now_ms(); }
             kick = p->ff_pend && xi.wake >= 0;
+            publish_vib_fast_locked(p->slot);
         }
         wake_fd = kick ? xi.wake : -1;
         dead = (!--p->ff_pins && p->closed) ? p : nullptr;
@@ -757,10 +782,11 @@ void rumble_locked(Pad &p, RumbleJobs &jobs)
         xi.overlay_unwatched = false;
         wake_signal(xi.wake);
     }
-    if (!p.ff_busy && p.ff_sent && strong == p.ff_s && weak == p.ff_w) { p.ff_pend = false; return; }
+    if (!p.ff_busy && p.ff_sent && strong == p.ff_s && weak == p.ff_w) { p.ff_pend = false; publish_vib_fast_locked(p.slot); return; }
     if (p.ff_busy || (p.ff_sent && now_ms() - p.ff_sent_at < RUMBLE_MIN_MS) || (p.ff && !p.synthetic && xi.wake >= 0)) {
         bool kick = !p.ff_pend && !p.ff_busy;
         p.ff_pend = true; p.ff_ps = strong; p.ff_pw = weak;
+        publish_vib_fast_locked(p.slot);
         if (kick) wake_signal(xi.wake);
         return;
     }
@@ -1726,6 +1752,11 @@ static WINAPI __attribute__((no_stack_protector)) DWORD tt_XInputSetState(DWORD 
     if (__builtin_expect(filter_env_stale(), 0)) refresh_filter_slow();
     if (__builtin_expect(!(__atomic_load_n(&xi_slot_mask, __ATOMIC_ACQUIRE) & (1u << i)), 0))
         return ERROR_DEVICE_NOT_CONNECTED;
+    uint32_t ov = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED);
+    uint64_t want = (1ULL << 32) | ((uint64_t)(ov & 0x7FFFFFFFu) << 33)
+                  | (uint32_t)vib.wLeftMotorSpeed | ((uint64_t)vib.wRightMotorSpeed << 16);
+    if (__builtin_expect(__atomic_load_n(&xi_vib_fast[i], __ATOMIC_ACQUIRE) == want, 1))
+        return 0;
     return set_state_slow(i, vib);
 }
 

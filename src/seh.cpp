@@ -681,67 +681,96 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
     return fe;
 }
 
-static WINAPI RUNTIME_FUNCTION *tt_RtlLookupFunctionTable(DWORD64 pc, DWORD64 *base, ULONG *len)
+static WINAPI __attribute__((noinline, cold)) void seh_nosuspend_leave_slow_ms(void)
+{
+    tt_nosuspend_leave_slow();
+}
+struct ModListReadMs {
+    unsigned e;
+    __attribute__((always_inline)) ModListReadMs() { tt_nosuspend_enter(); e = tt_modlist_read_begin(); }
+    __attribute__((always_inline)) ~ModListReadMs() {
+        tt_modlist_read_end(e);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(--tt_nosuspend == 0, 1)) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (__builtin_expect(tt_suspend_pending != 0, 0)) seh_nosuspend_leave_slow_ms();
+        }
+    }
+    ModListReadMs(const ModListReadMs &) = delete;
+    ModListReadMs &operator=(const ModListReadMs &) = delete;
+};
+static WINAPI __attribute__((noinline, cold)) void seh_materialize_pdata_ms(RUNTIME_FUNCTION *tab, ULONG len)
+{
+    tt_lazy_export_dir(tab, len);
+    built_pdata_mark(tab);
+}
+static WINAPI __attribute__((noinline, cold)) RUNTIME_FUNCTION *seh_lookup_dyn_table_ms(DWORD64 pc, DWORD64 *base, ULONG *len, bool *hit_growable)
+{
+    RUNTIME_FUNCTION *tab = NULL;
+    DWORD64 tab_base = 0;
+    ULONG tab_len = 0;
+    {
+        DynReadGuard drg;
+        dyn_snap *s = __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE);
+        dyn_for_each_match(s, pc, [&](dyn_table *d) -> bool {
+            if (d->growable) { *hit_growable = true; return true; }
+            if (d->callback || !d->table) return true;
+            DWORD cnt = __atomic_load_n(&d->count, __ATOMIC_ACQUIRE);
+            if (!cnt) return true;
+            if (pc - d->base <= 0xFFFFFFFFULL && search_dyn_table(d, cnt, (DWORD)(pc - d->base))) {
+                tab = d->table;
+                tab_base = d->base;
+                tab_len = cnt * (ULONG)sizeof(RUNTIME_FUNCTION);
+                return false;
+            }
+            if (!tab) {
+                tab = d->table;
+                tab_base = d->base;
+                tab_len = cnt * (ULONG)sizeof(RUNTIME_FUNCTION);
+            }
+            return true;
+        });
+    }
+    if (tab) {
+        if (base) *base = tab_base;
+        if (len) *len = tab_len;
+    }
+    return tab;
+}
+
+static WINAPI __attribute__((no_stack_protector)) RUNTIME_FUNCTION *tt_RtlLookupFunctionTable(DWORD64 pc, DWORD64 *base, ULONG *len)
 {
     if (len) *len = 0;
     RUNTIME_FUNCTION *mod_tab = NULL;
     DWORD64 mod_base = 0;
     ULONG mod_len = 0;
     bool mod_builtin = false;
-    bool hit = tt::with_module_by_addr((void *)pc, [&](tt_module *m) {
-        if (!m) return false;
-        mod_base = (DWORD64)m->base;
-        mod_builtin = m->builtin;
-        RUNTIME_FUNCTION *tab = NULL;
-        DWORD ntab = 0;
-        if (module_pdata(m, &tab, &ntab)) {
-            mod_len = ntab * (ULONG)sizeof(RUNTIME_FUNCTION);
-            mod_tab = tab;
-            return true;
+    bool hit = false;
+    {
+        ModListReadMs rd;
+        if (tt_module *m = tt::find_module_by_addr_locked((void *)pc)) {
+            mod_base = (DWORD64)m->base;
+            mod_builtin = m->builtin;
+            RUNTIME_FUNCTION *tab = NULL;
+            DWORD ntab = 0;
+            if (module_pdata(m, &tab, &ntab)) {
+                mod_len = ntab * (ULONG)sizeof(RUNTIME_FUNCTION);
+                mod_tab = tab;
+                hit = true;
+            }
         }
-        return false;
-    });
+    }
     if (mod_base && base) *base = mod_base;
-    if (hit) {
-        if (mod_builtin && !built_pdata_known(mod_tab)) {
-            tt_lazy_export_dir(mod_tab, mod_len);
-            built_pdata_mark(mod_tab);
-        }
+    if (__builtin_expect(hit, 1)) {
+        if (__builtin_expect(mod_builtin && !built_pdata_known(mod_tab), 0))
+            seh_materialize_pdata_ms(mod_tab, mod_len);
         if (len) *len = mod_len;
         return mod_tab;
     }
     bool hit_growable = false;
     if (!in_fatal_crash && __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE)) {
-        RUNTIME_FUNCTION *tab = NULL;
-        DWORD64 tab_base = 0;
-        ULONG tab_len = 0;
-        {
-            DynReadGuard drg;
-            dyn_snap *s = __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE);
-            dyn_for_each_match(s, pc, [&](dyn_table *d) -> bool {
-                if (d->growable) { hit_growable = true; return true; }
-                if (d->callback || !d->table) return true;
-                DWORD cnt = __atomic_load_n(&d->count, __ATOMIC_ACQUIRE);
-                if (!cnt) return true;
-                if (pc - d->base <= 0xFFFFFFFFULL && search_dyn_table(d, cnt, (DWORD)(pc - d->base))) {
-                    tab = d->table;
-                    tab_base = d->base;
-                    tab_len = cnt * (ULONG)sizeof(RUNTIME_FUNCTION);
-                    return false;
-                }
-                if (!tab) {
-                    tab = d->table;
-                    tab_base = d->base;
-                    tab_len = cnt * (ULONG)sizeof(RUNTIME_FUNCTION);
-                }
-                return true;
-            });
-        }
-        if (tab) {
-            if (base) *base = tab_base;
-            if (len) *len = tab_len;
+        if (RUNTIME_FUNCTION *tab = seh_lookup_dyn_table_ms(pc, base, len, &hit_growable))
             return tab;
-        }
     }
     if (!mod_base && !hit_growable && base) *base = 0;
     return NULL;

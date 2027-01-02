@@ -31334,3 +31334,18 @@ src/oleaut32.cpp                       ^test_h88_p2_perf2_1440\b
 src/kernel32.cpp                       ^test_h88_p2_perf2_1440\b
 src/vblank.cpp                         ^test_h88_p2_perf2_1440\b
 tests/test_h88_p2_perf2_1440.c         ^test_h88_p2_perf2_1440\b
+
+# test_h88_p2_perf1_1440: Bug Hunt 88 Wave 4 P2 perf1 (H88-PRF-01..08/11)
+src/threadpool.cpp                     ^test_h88_p2_perf1_1440\b
+src/iocp.cpp                           ^test_h88_p2_perf1_1440\b
+src/xinput.cpp                         ^test_h88_p2_perf1_1440\b
+src/user32_hooks.cpp                   ^test_h88_p2_perf1_1440\b
+src/user32_msg.cpp                     ^test_h88_p2_perf1_1440\b
+src/ntdll.cpp                          ^test_h88_p2_perf1_1440\b
+src/msvcrt_str.cpp                     ^test_h88_p2_perf1_1440\b
+src/seh.cpp                            ^test_h88_p2_perf1_1440\b
+src/d3dkmt.cpp                         ^test_h88_p2_perf1_1440\b
+src/display.cpp                        ^test_h88_p2_perf1_1440\b
+src/user32_input.cpp                   ^test_h88_p2_perf1_1440\b
+src/user32_geom.cpp                    ^test_h88_p2_perf1_1440\b
+tests/test_h88_p2_perf1_1440.c         ^test_h88_p2_perf1_1440\b

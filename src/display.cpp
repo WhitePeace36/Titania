@@ -747,62 +747,82 @@ static void pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *
     if (dname && dn) snprintf(dname, dn, "%s", entry.dev);
 }
 
-uint64_t tt_display_vram_used_sysfs(const char *sysfs_dev, uint64_t vram_total)
+struct vram_cache_entry { char dev[256]; uint64_t ts_100ns; uint64_t used; };
+static pthread_mutex_t g_vram_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+static unsigned g_vram_cache_seq = 0;      /* odd while g_vram_cache[] is being modified under g_vram_cache_mu */
+static vram_cache_entry g_vram_cache[8];   /* dev[] is write-once per slot, so seqlock readers never race on strings */
+static int g_vram_cache_count = 0;
+
+static uint64_t vram_used_sysfs_slow(const char *sysfs_dev, uint64_t vram_total, uint64_t now, bool use_cache)
 {
-    if (!sysfs_dev || !sysfs_dev[0]) return 0;
-    const bool use_cache = !drm_root_override();   /* synthetic sysfs tests expect immediate live updates */
-    struct vram_entry { char dev[256]; uint64_t ts_100ns; uint64_t used; };
-    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    static unsigned cache_seq = 0;   /* odd while cache[] is being modified under mu */
-    static vram_entry cache[8];      /* dev[] is write-once per slot, so seqlock readers never race on strings */
-    static int cache_count = 0;
-    uint64_t now = use_cache ? tt_qpc_fast_100ns() : 0;
-    if (use_cache) {
-        for (int tries = 0; tries < 2; tries++) {
-            unsigned s = __atomic_load_n(&cache_seq, __ATOMIC_ACQUIRE);
-            if (s & 1u) break;
-            int cnt = __atomic_load_n(&cache_count, __ATOMIC_ACQUIRE);
-            bool found = false;
-            uint64_t ts = 0, u = 0;
-            for (int i = 0; i < cnt; i++) {
-                if (!strcmp(cache[i].dev, sysfs_dev)) {
-                    ts = __atomic_load_n(&cache[i].ts_100ns, __ATOMIC_RELAXED);
-                    u = __atomic_load_n(&cache[i].used, __ATOMIC_RELAXED);
-                    found = true;
-                    break;
-                }
-            }
-            __atomic_thread_fence(__ATOMIC_ACQUIRE);
-            if (__atomic_load_n(&cache_seq, __ATOMIC_RELAXED) == s) {
-                if (found && now >= ts && now - ts < 500000ULL /* 50 ms */)
-                    return u <= vram_total ? u : vram_total;
-                break;
-            }
-        }
-    }
     char path[256 + 32];
     int n = snprintf(path, sizeof path, "%s/mem_info_vram_used", sysfs_dev);
     if (n <= 0 || (size_t)n >= sizeof path) return 0;
     uint64_t used = read_u64_path(path, 0);
     if (use_cache) {
-        tt::SysvScopedLock l(mu);
+        tt::SysvScopedLock l(g_vram_cache_mu);
         int slot = -1;
-        for (int i = 0; i < cache_count; i++) if (!strcmp(cache[i].dev, sysfs_dev)) { slot = i; break; }
-        if (slot >= 0 || cache_count < 8) {
-            unsigned s = __atomic_load_n(&cache_seq, __ATOMIC_RELAXED);
-            __atomic_store_n(&cache_seq, s + 1u, __ATOMIC_RELAXED);
+        for (int i = 0; i < g_vram_cache_count; i++) if (!strcmp(g_vram_cache[i].dev, sysfs_dev)) { slot = i; break; }
+        if (slot >= 0 || g_vram_cache_count < 8) {
+            unsigned s = __atomic_load_n(&g_vram_cache_seq, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_vram_cache_seq, s + 1u, __ATOMIC_RELAXED);
             __atomic_thread_fence(__ATOMIC_RELEASE);
             if (slot < 0) {
-                slot = cache_count;
-                snprintf(cache[slot].dev, sizeof cache[slot].dev, "%s", sysfs_dev);
-                __atomic_store_n(&cache_count, cache_count + 1, __ATOMIC_RELEASE);
+                slot = g_vram_cache_count;
+                snprintf(g_vram_cache[slot].dev, sizeof g_vram_cache[slot].dev, "%s", sysfs_dev);
+                __atomic_store_n(&g_vram_cache_count, g_vram_cache_count + 1, __ATOMIC_RELEASE);
             }
-            __atomic_store_n(&cache[slot].ts_100ns, now, __ATOMIC_RELAXED);
-            __atomic_store_n(&cache[slot].used, used, __ATOMIC_RELAXED);
-            __atomic_store_n(&cache_seq, s + 2u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_vram_cache[slot].ts_100ns, now, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_vram_cache[slot].used, used, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_vram_cache_seq, s + 2u, __ATOMIC_RELEASE);
         }
     }
     return used <= vram_total ? used : vram_total;
+}
+
+static WINAPI __attribute__((noinline, cold)) uint64_t vram_used_sysfs_slow_ms(const char *sysfs_dev, uint64_t vram_total, uint64_t now, bool use_cache)
+{
+    return vram_used_sysfs_slow(sysfs_dev, vram_total, now, use_cache);
+}
+
+extern "C" WINAPI __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns")))
+uint64_t tt_display_vram_used_sysfs_ms(const char *sysfs_dev, uint64_t vram_total)
+{
+    if (__builtin_expect(!sysfs_dev || !sysfs_dev[0], 0)) return 0;
+    const bool use_cache = !drm_root_override();   /* synthetic sysfs tests expect immediate live updates */
+    uint64_t now = use_cache ? tt_qpc_fast_100ns() : 0;
+    if (__builtin_expect(use_cache, 1)) {
+        for (int tries = 0; tries < 2; tries++) {
+            unsigned s = __atomic_load_n(&g_vram_cache_seq, __ATOMIC_ACQUIRE);
+            if (__builtin_expect(s & 1u, 0)) break;
+            int cnt = __atomic_load_n(&g_vram_cache_count, __ATOMIC_ACQUIRE);
+            bool found = false;
+            uint64_t ts = 0, u = 0;
+            for (int i = 0; i < cnt; i++) {
+                const char *a = g_vram_cache[i].dev, *b = sysfs_dev;
+                size_t k = 0;
+                while (a[k] && a[k] == b[k]) k++;
+                if (a[k] == b[k]) {
+                    ts = __atomic_load_n(&g_vram_cache[i].ts_100ns, __ATOMIC_RELAXED);
+                    u = __atomic_load_n(&g_vram_cache[i].used, __ATOMIC_RELAXED);
+                    found = true;
+                    break;
+                }
+            }
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__builtin_expect(__atomic_load_n(&g_vram_cache_seq, __ATOMIC_RELAXED) == s, 1)) {
+                if (__builtin_expect(found && now >= ts && now - ts < 500000ULL /* 50 ms */, 1))
+                    return u <= vram_total ? u : vram_total;
+                break;
+            }
+        }
+    }
+    return vram_used_sysfs_slow_ms(sysfs_dev, vram_total, now, use_cache);
+}
+
+uint64_t tt_display_vram_used_sysfs(const char *sysfs_dev, uint64_t vram_total)
+{
+    return tt_display_vram_used_sysfs_ms(sysfs_dev, vram_total);
 }
 
 uint64_t tt_display_adapter_vram_used(const tt_display_adapter &a)

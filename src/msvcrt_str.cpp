@@ -256,12 +256,12 @@ template <crt_dll D> static CDECL __attribute__((no_stack_protector, optimize("n
     if (TOK_INVALID(s, d, ctx)) return strtok_refuse_ms<D>();
     return strtok_scan(s, d, ctx);
 }
-static CDECL char *tt__strdup(const char *s)
+static CDECL TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"))) char *tt__strdup(const char *s)
 {
     if (!s) return NULL;
-    size_t l = strlen(s);
+    size_t l = tt_strlen(s);
     char *d = (char *)tt_heap_alloc(l + 1, false);
-    if (d) tt_copy_measured(d, s, l);
+    if (d) { crt_move(d, s, l); d[l] = 0; }
     return d;
 }
 /* _strlwr/_strupr: the letters of the locale (a multibyte character whose other case has as many bytes too: full-width
@@ -1336,7 +1336,14 @@ static CDECL TT_NOSP WCHAR *tt_wcspbrk(const WCHAR *s, const WCHAR *a) { TT_LEAF
 static CDECL TT_NOSP size_t tt_wcsspn(const WCHAR *s, const WCHAR *a) { TT_LEAF(); size_t n = 0; for (; rd16(s + n); n++) { const WCHAR *p = a; while (rd16(p) && rd16(p) != rd16(s + n)) p++; if (!rd16(p)) break; } return n; }
 static CDECL TT_NOSP size_t tt_wcscspn(const WCHAR *s, const WCHAR *a) { TT_LEAF(); size_t n = 0; for (; rd16(s + n); n++) for (const WCHAR *p = a; rd16(p); p++) if (rd16(p) == rd16(s + n)) return n; return n; }
 /* _wcsdup(NULL) is NULL, errno untouched (bug: it read through the null pointer) */
-static CDECL WCHAR *tt__wcsdup(const WCHAR *s) { if (!s) return NULL; size_t l = tt_wcslen_impl(s); WCHAR *d = (WCHAR *)tt_heap_alloc((l + 1) * 2, false); if (d) tt_copy_measured(d, s, l); return d; }
+static CDECL TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"))) WCHAR *tt__wcsdup(const WCHAR *s)
+{
+    if (!s) return NULL;
+    size_t l = tt_crt_wcslen(s);
+    WCHAR *d = (WCHAR *)tt_heap_alloc((l + 1) * 2, false);
+    if (d) { crt_move(d, s, l * 2); wr16(d + l, 0); }
+    return d;
+}
 static __thread WCHAR *wcstok_tls;
 static CDECL __attribute__((noinline, cold)) WCHAR *wcstok_invalid_ms(void) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
 template <crt_dll D> static CDECL __attribute__((noinline, cold)) WCHAR *wcstok_refuse_ms(void) { crt_refuse<D>(); return NULL; }

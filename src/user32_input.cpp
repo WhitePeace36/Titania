@@ -2225,6 +2225,9 @@ static __thread uint32_t tls_cursor_epoch = 0;
 static __thread uint32_t tls_cursor_apply_epoch = 0;   /* non-zero iff this thread applied live/sys tls_cursor */
 static __thread uint64_t tls_cursor_icon_epoch = 0;    /* tt_cursoricon_epoch() snapshot before verifying custom cursor */
 static __thread bool tls_cursor_applied_visible = false;
+static __thread thread_cursor_state *tls_tcs = nullptr;
+static __thread DWORD tls_tcs_tid = 0;
+static __thread uint32_t tls_tcs_epoch = 0;
 
 static inline uint32_t bump_cursor_apply_epoch(void)
 {
@@ -2311,6 +2314,7 @@ void tt_user32::cursor_thread_exit(DWORD tid)
 {
     if (!tid) return;
     if (tls_cursor_tid == tid) { tls_cursor_tid = 0; tls_cursor_apply_epoch = 0; }
+    if (tls_tcs_tid == tid) { tls_tcs = nullptr; tls_tcs_tid = 0; tls_tcs_epoch = 0; }
     tt::SysvScopedLock cl(cursor_state_lock);
     thread_cursors.erase(tid);
 }
@@ -2366,7 +2370,7 @@ static int queue_show_count_for(DWORD tid)
     int total = 0;
     tt::SysvScopedLock cl(cursor_state_lock);
     for (DWORD x : tids) {
-        if (thread_cursor_state *s = find_tcs_locked(x, false)) total += s->show_delta;
+        if (thread_cursor_state *s = find_tcs_locked(x, false)) total += __atomic_load_n(&s->show_delta, __ATOMIC_ACQUIRE);
     }
     return total;
 }
@@ -2471,7 +2475,7 @@ HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply, bool sync_thread)
                     s->cursor = c;
                     s->gen = cg;
                     s->cursor_set = true;
-                    total += s->show_delta;
+                    total += __atomic_load_n(&s->show_delta, __ATOMIC_ACQUIRE);
                 }
             }
             ep = tids.count > 1 ? __atomic_add_fetch(&g_cursor_shared_epoch, 1u, __ATOMIC_RELEASE)
@@ -2578,20 +2582,40 @@ static WINAPI TT_NOSP HCURSOR tt_GetCursor(void)
     }
     return get_cursor_slow();
 }
-static WINAPI int tt_ShowCursor(BOOL show)
+static WINAPI __attribute__((noinline)) void show_cursor_apply_slow(DWORD tid, int total)
 {
+    if (queue_owns_cursor(tid)) {
+        __atomic_store_n(&show_cursor_count, total, __ATOMIC_RELEASE);
+        bump_cursor_apply_epoch();
+        tt_set_cursor_internal(__atomic_load_n(&current_cursor, __ATOMIC_ACQUIRE), true, false);
+    }
+}
+static WINAPI __attribute__((noinline)) int show_cursor_slow(BOOL show)
+{
+    tt_thread *thr = tt_ensure_thread();
     (void)my_queue();
-    DWORD tid = (DWORD)tt_ensure_thread()->tid;
+    DWORD tid = (DWORD)thr->tid;
+    uint32_t ep = __atomic_load_n(&g_cursor_shared_epoch, __ATOMIC_ACQUIRE);
     tid_list_sbo tids(tid);
     int delta = show ? 1 : -1;
     int total = 0;
+    thread_cursor_state *me = nullptr;
     {
         tt::SysvScopedLock cl(cursor_state_lock);
-        if (thread_cursor_state *me = find_tcs_locked(tid, true))
-            me->show_delta += delta;
+        me = find_tcs_locked(tid, true);
+        if (me) __atomic_add_fetch(&me->show_delta, delta, __ATOMIC_ACQ_REL);
         for (DWORD x : tids) {
-            if (thread_cursor_state *s = find_tcs_locked(x, false)) total += s->show_delta;
+            if (thread_cursor_state *s = find_tcs_locked(x, false)) total += __atomic_load_n(&s->show_delta, __ATOMIC_ACQUIRE);
         }
+    }
+    if (tids.count == 1 && me) {
+        tls_tcs = me;
+        tls_tcs_tid = tid;
+        tls_tcs_epoch = ep;
+    } else {
+        tls_tcs = nullptr;
+        tls_tcs_tid = 0;
+        tls_tcs_epoch = 0;
     }
     int prev_total = total - delta;
     bool local_flip = (prev_total < 0) != (total < 0);
@@ -2606,6 +2630,28 @@ static WINAPI int tt_ShowCursor(BOOL show)
         tt_set_cursor_internal(__atomic_load_n(&current_cursor, __ATOMIC_ACQUIRE), true, false);
     }
     return total;
+}
+static WINAPI TT_NOSP int tt_ShowCursor(BOOL show)
+{
+    tt_thread *me = tt_thread_has_teb_ms() ? tt_current() : nullptr;
+    if (__builtin_expect(me != nullptr, 1)) {
+        struct tt_msgq *mq = __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE);
+        DWORD tid = (DWORD)me->tid;
+        if (__builtin_expect(mq != nullptr && mq != &dead_queue &&
+                             tls_tcs != nullptr && tls_tcs_tid == tid &&
+                             tls_tcs_epoch == __atomic_load_n(&g_cursor_shared_epoch, __ATOMIC_ACQUIRE), 1)) {
+            int delta = show ? 1 : -1;
+            int total = __atomic_add_fetch(&tls_tcs->show_delta, delta, __ATOMIC_ACQ_REL);
+            int prev_total = total - delta;
+            bool local_flip = (prev_total < 0) != (total < 0);
+            if (__builtin_expect(local_flip, 0)) tls_cursor_apply_epoch = 0;
+            int cur_show = __atomic_load_n(&show_cursor_count, __ATOMIC_ACQUIRE);
+            if (__builtin_expect(local_flip || (cur_show < 0) != (total < 0), 0))
+                show_cursor_apply_slow(tid, total);
+            return total;
+        }
+    }
+    return show_cursor_slow(show);
 }
 typedef struct { DWORD cbSize, flags; HCURSOR hCursor; POINT ptScreenPos; } CURSORINFO;
 /* cbSize must be sizeof(CURSORINFO) (24, 20 on i386), else ERROR_INVALID_PARAMETER with nothing written.

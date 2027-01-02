@@ -744,9 +744,9 @@ bool close_async(item_owner *o, int *others = nullptr, bool *closed_first = null
  * A pool lives while its handle, a pool object bound to it or a worker holds an atomic reference.
  * Lock order: pools_lock -> p->lock -> o->lock; pools_lock -> wq_lock; t_lock -> p->lock. */
 pthread_mutex_t pools_lock = PTHREAD_MUTEX_INITIALIZER;
+extern "C" WINAPI uint64_t tt_awake_fast_100ns(void);   /* kernel32.cpp: invariant-TSC CLOCK_MONOTONIC (0 XMM spills) */
 constexpr int64_t INJECT_NS = 25000000;
-static inline int64_t pool_now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1000000000LL + ts.tv_nsec; }
-static WINAPI __attribute__((noinline)) int64_t pool_now_ns_ms(void) { return pool_now_ns(); }
+static inline int64_t pool_now_ns(void) { return (int64_t)tt_awake_fast_100ns() * 100; }
 std::vector<tp_pool *> *live_pools;   /* private pools (pools_lock): the injector scans them and the default pool */
 WINAPI tp_pool *default_pool_get(void)
 {
@@ -1219,7 +1219,7 @@ int due_wakes_locked(tp_pool *p, tt_thread *(&out)[WAKES])
     while (p->unwoken && (size_t)p->claimed > p->jobs_size()) { p->unwoken--; p->claimed--; p->idle++; }
     int n = 0;
     while (p->unwoken && p->claimed - p->unwoken < WAKES) { p->unwoken--; out[n++] = pop_idle_locked(p); }
-    if (n) p->wake_ns = ms ? pool_now_ns_ms() : pool_now_ns();
+    if (n) p->wake_ns = pool_now_ns();
     return n;
 }
 static inline __attribute__((always_inline)) void pool_lock(tp_pool *p, bool plain = false)

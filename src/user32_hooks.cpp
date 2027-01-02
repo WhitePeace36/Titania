@@ -1062,7 +1062,15 @@ bool tt_user32::thread_sent_hooked_for(HWND hwnd)
     if (!w || !w->thread) return false;
     return thread_sent_hooked(w->thread);
 }
-WINAPI __attribute__((noinline)) LRESULT tt_user32::call_wndproc_hooked(tt_window *w, UINT m, WPARAM wp, LPARAM lp, uint8_t from, int slot, bool same_thread)
+static WINAPI __attribute__((noinline)) uint32_t thread_sent_mask_slow_ms(void)
+{
+    return thread_mask_for_self(tt_ensure_thread());
+}
+static WINAPI __attribute__((noinline)) LRESULT call_wndproc_from_nohook_xlate_ms(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool from_unicode, int slot)
+{
+    return call_wndproc_from_nohook(w, m, wp, lp, from_unicode, slot);
+}
+static WINAPI __attribute__((noinline)) LRESULT call_wndproc_hooked_slow(tt_window *w, UINT m, WPARAM wp, LPARAM lp, uint8_t from, int slot, bool same_thread)
 {
     if (from && sent_hooked() && thread_sent_hooked(tt_ensure_thread())) {
         LRESULT mr = 0;
@@ -1089,6 +1097,24 @@ WINAPI __attribute__((noinline)) LRESULT tt_user32::call_wndproc_hooked(tt_windo
         }
     }
     return r;
+}
+WINAPI TT_NOSP __attribute__((noinline)) LRESULT tt_user32::call_wndproc_hooked(tt_window *w, UINT m, WPARAM wp, LPARAM lp, uint8_t from, int slot, bool same_thread)
+{
+    constexpr uint32_t sent_bits = HOOK_BIT(WH_CALLWNDPROC_) | HOOK_BIT(WH_CALLWNDPROCRET_);
+    uint32_t gmask = __atomic_load_n(&global_hook_mask, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!(gmask & sent_bits), 1)) {
+        uint32_t tmask = __builtin_expect(tt_thread_has_teb_ms() &&
+                                          tls_hook_gen == __atomic_load_n(&hook_gen, __ATOMIC_ACQUIRE), 1)
+            ? tls_hook_mask
+            : thread_sent_mask_slow_ms();
+        if (__builtin_expect(!(tmask & sent_bits), 1)) {
+            if (__builtin_expect(from && xlate_msg(m), 0))
+                return call_wndproc_from_nohook_xlate_ms(w, m, wp, lp, from == 2, slot);
+            WNDPROC p = w->proc;
+            return __builtin_expect(p != nullptr, 1) ? call_proc_in_ctx(w, p, w->hwnd, m, wp, lp) : 0;
+        }
+    }
+    return call_wndproc_hooked_slow(w, m, wp, lp, from, slot, same_thread);
 }
 /* input about to be retrieved (m: as the program will see it): true when a WH_MOUSE / WH_KEYBOARD hook drops it, which a
  * WH_CBT hook is told */

@@ -12,6 +12,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/retire_drain.h"
+#include "util/sysv_lock.h"
 #include "util/win_id.h"
 #include <linux/futex.h>
 #include <sys/syscall.h>
@@ -229,12 +230,8 @@ static WINAPI TT_NOSP LRESULT tt_SendMessageA(HWND h, UINT m, WPARAM w, LPARAM l
  * other threads' and other processes' windows (bug: ignored, a hung receiver hung the caller, and the
  * result was always TRUE). 0 with ERROR_TIMEOUT when it times out or the receiver is hung; *r untouched
  * then. HWND_BROADCAST: every top-level window, each with the timeout; TRUE. */
-static WINAPI BOOL smto(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r, uint8_t from)
+static WINAPI __attribute__((noinline)) BOOL smto_slow(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r, uint8_t from)
 {
-    if (m > MSG_LAST) return FALSE;   /* no error set (recorded, question 261) */
-    if (f & ~(SMTO_BLOCK_ | SMTO_ABORTIFHUNG_ | SMTO_NOTIMEOUTIFNOTHUNG_ | SMTO_ERRORONEXIT_)) return FALSE;
-    NTSTATUS pst = 0;
-    if (r && !tt_probe_write_range(r, sizeof *r, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     LRESULT x;
     /* Win11: uTimeout == 0 means infinite; negative signed 32-bit values (>= 0x80000000) time out immediately. */
     UINT eff_t = (t == 0) ? XM_NO_TIMEOUT : ((int32_t)t < 0) ? 0u : t;
@@ -248,7 +245,25 @@ static WINAPI BOOL smto(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWOR
     if (r) *r = (DWORD_PTR)x;
     return TRUE;
 }
-static WINAPI LRESULT tt_SendMessageTimeoutW(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r) { return smto(h, m, w, l, f, t, r, 2); }
+static WINAPI TT_NOSP BOOL smto(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r, uint8_t from)
+{
+    if (__builtin_expect(m > MSG_LAST, 0)) return FALSE;   /* no error set (recorded, question 261) */
+    if (__builtin_expect((f & ~(SMTO_BLOCK_ | SMTO_ABORTIFHUNG_ | SMTO_NOTIMEOUTIFNOTHUNG_ | SMTO_ERRORONEXIT_)) != 0, 0)) return FALSE;
+    NTSTATUS pst = 0;
+    if (r && __builtin_expect(!tt_probe_write_range(r, sizeof *r, &pst), 0)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (__builtin_expect(!is_broadcast_hwnd(h) && !sent_hooked(), 1)) {
+        tt_window *win = tt_window_get(h);
+        tt_thread *me = tt_thread_has_teb_ms() ? tt_current() : nullptr;
+        if (__builtin_expect(win != nullptr && me != nullptr && win->thread == me, 1)) {
+            LRESULT x;
+            { tt::KernelCallback kernel; x = send_message_from(h, m, w, l, from ? from : 2); }
+            if (r) *r = (DWORD_PTR)x;
+            return TRUE;
+        }
+    }
+    return smto_slow(h, m, w, l, f, t, r, from);
+}
+static WINAPI TT_NOSP LRESULT tt_SendMessageTimeoutW(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r) { return smto(h, m, w, l, f, t, r, 2); }
 /* waits until h (of process pid, 0: ours) is gone, at most until `deadline`; meanwhile others' SendMessage to this thread runs */
 static bool wait_window_gone(HWND h, pid_t pid, uint64_t deadline)
 {
@@ -316,7 +331,7 @@ static WINAPI BOOL tt_EndTask(HWND h, BOOL shutdown, BOOL force)
     close(p);
     return ok;
 }
-static WINAPI LRESULT tt_SendMessageTimeoutA(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r) { return smto(h, m, w, l, f, t, r, 1); }
+static WINAPI TT_NOSP LRESULT tt_SendMessageTimeoutA(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r) { return smto(h, m, w, l, f, t, r, 1); }
 /* a builtin control's SendMessage: untranslated, and from user mode, as in Windows' user32 and comctl32 */
 LRESULT tt_send_raw(HWND h, UINT m, WPARAM w, LPARAM l)
 {
@@ -375,7 +390,7 @@ struct SentAsyncPool {
     {
         tt_sent *list = nullptr;
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             dead = true;
             list = head;
             head = nullptr;
@@ -387,7 +402,7 @@ struct SentAsyncPool {
     {
         tt_sent *s = nullptr;
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             if (head) { s = head; head = s->next; cnt--; }
         }
         if (s) {
@@ -408,7 +423,7 @@ struct SentAsyncPool {
             return;
         }
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             if (!dead && cnt < CAP) { s->next = head; head = s; cnt++; return; }
         }
         free(s);
@@ -654,7 +669,7 @@ static WINAPI __attribute__((noinline, cold)) BOOL post_thread_message_slow(DWOR
     ::tt_user_ensure_gui_thread();   /* Win11: calling user32 converts the calling thread to a GUI thread */
     tt_thread *t;
     {
-        tt::ScopedRdLock rlk(tt_threads_lock);
+        tt::SysvScopedRdLock rlk(tt_threads_lock);
         t = tt_threads;
         while (t && (DWORD)t->tid != tid) t = t->next;
         if (t) tt_thread_ref(t);   /* it may end and go once the list lock is let go */
@@ -1440,7 +1455,7 @@ static WINAPI int tt_TitaniaDmabufTest(int what, const void *table, UINT size, c
     uint32_t nscan = 0, n = 0;
     int sub = 0;
     {
-        tt::ScopedLock lock(l);
+        tt::SysvScopedLock lock(l);
         f.count = size;
         if (size) memcpy(f.f, tbl.data(), (size_t)size * sizeof f.f[0]);
         if (what == 3) sub = tt_xp_suboptimal(&f, nb, mods_in.data(), na, sw[0], sw[1] != 0) ? 1 : 0;

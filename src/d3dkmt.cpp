@@ -1841,6 +1841,8 @@ struct kmt_fast_adapter {
     bool integrated;
     UINT ven, dev, sven, sdev, rev;
     UINT pci_bus, pci_dev, pci_func, num_sources;
+    DWORD luid_lo;
+    LONG luid_hi;
     ULONGLONG vram_total, shared_mem;
     GUID guid;
 };
@@ -1946,6 +1948,7 @@ static void kmt_fast_adapters_rebuild_locked(kmt_state *st)
             e.handle, e.adapter_idx, e.has_integrated_peer, e.ad.pci, e.ad.integrated,
             e.ad.ven, e.ad.dev, e.ad.sven, e.ad.sdev, e.ad.rev,
             e.ad.pci_bus, e.ad.pci_dev, e.ad.pci_func, e.ad.num_sources,
+            e.ad.luid_low, e.ad.luid_high,
             e.ad.vram_total, e.ad.shared_mem, kmt_adapter_guid(e.ad)
         };
         memcpy(st->fast_adapter_sysfs[n], e.ad.sysfs_dev, sizeof st->fast_adapter_sysfs[n]);
@@ -4189,7 +4192,36 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_video_memory_in
     return tt_poke_copy(p, d, sizeof *d) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
 }
 
-static WINAPI NTSTATUS tt_D3DKMTQueryVideoMemoryInfo(void *p)
+extern "C" WINAPI uint64_t tt_display_vram_used_sysfs_ms(const char *sysfs_dev, uint64_t vram_total);
+
+static WINAPI TT_NOSP __attribute__((noinline, optimize("no-tree-loop-distribute-patterns")))
+ULONGLONG kmt_fast_vram_used_ms(kmt_state *st, UINT hAdapter, ULONGLONG *vram_total_out, bool *found_out)
+{
+    bool found = false, need_vram = false;
+    ULONGLONG vram_total = 0;
+    char sysfs_dev[256];
+    {
+        KmtFastRdGuard l(st->fast_lock);
+        if (const kmt_fast_adapter *a = kmt_fast_find_adapter(st, hAdapter)) {
+            found = true;
+            vram_total = a->vram_total;
+            if (a->pci) {
+                const char *src = st->fast_adapter_sysfs[a - st->fast_adapters];
+                if (src[0]) {
+                    need_vram = true;
+                    size_t n = 0;
+                    while (n + 1 < sizeof sysfs_dev && src[n]) { sysfs_dev[n] = src[n]; n++; }
+                    sysfs_dev[n] = 0;
+                }
+            }
+        }
+    }
+    *found_out = found;
+    *vram_total_out = vram_total;
+    return need_vram ? tt_display_vram_used_sysfs_ms(sysfs_dev, vram_total) : 0;
+}
+
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTQueryVideoMemoryInfo(void *p)
 {
     NTSTATUS pst = 0;
     if (__builtin_expect(!p || !tt_probe_write_range(p, sizeof(KMT_QUERYVIDEOMEMORYINFO), &pst), 0))
@@ -4204,31 +4236,23 @@ static WINAPI NTSTATUS tt_D3DKMTQueryVideoMemoryInfo(void *p)
     }
     kmt_state *st = __atomic_load_n(&g_kmt, __ATOMIC_ACQUIRE);
     if (__builtin_expect(!st, 0)) return kmt_query_video_memory_info_slow(&d, p);
-    bool found = false, need_vram = false;
-    ULONGLONG vram_total = 0, shared_mem = 0;
-    char sysfs_dev[256];
-    {
-        KmtFastRdGuard l(st->fast_lock);
-        if (const kmt_fast_adapter *a = kmt_fast_find_adapter(st, d.hAdapter)) {
-            found = true;
-            vram_total = a->vram_total;
-            shared_mem = a->shared_mem;
-            if (d.MemorySegmentGroup == 0 && a->pci) {
-                const char *src = st->fast_adapter_sysfs[a - st->fast_adapters];
-                if (src[0]) {
-                    need_vram = true;
-                    size_t n = 0;
-                    while (n + 1 < sizeof sysfs_dev && src[n]) { sysfs_dev[n] = src[n]; n++; }
-                    sysfs_dev[n] = 0;
-                }
+    bool found = false;
+    if (d.MemorySegmentGroup == 0) {
+        ULONGLONG vram_total = 0;
+        ULONGLONG used = kmt_fast_vram_used_ms(st, d.hAdapter, &vram_total, &found);
+        if (__builtin_expect(!found, 0)) return kmt_query_video_memory_info_slow(&d, p);
+        d.Budget = vram_total;
+        d.CurrentUsage = used;
+    } else {
+        ULONGLONG shared_mem = 0;
+        {
+            KmtFastRdGuard l(st->fast_lock);
+            if (const kmt_fast_adapter *a = kmt_fast_find_adapter(st, d.hAdapter)) {
+                found = true;
+                shared_mem = a->shared_mem;
             }
         }
-    }
-    if (__builtin_expect(!found, 0)) return kmt_query_video_memory_info_slow(&d, p);
-    if (d.MemorySegmentGroup == 0) {
-        d.Budget = vram_total;
-        d.CurrentUsage = need_vram ? tt_display_vram_used_sysfs(sysfs_dev, vram_total) : 0;
-    } else {
+        if (__builtin_expect(!found, 0)) return kmt_query_video_memory_info_slow(&d, p);
         d.Budget = shared_mem;
         d.CurrentUsage = 0;
     }
@@ -4239,27 +4263,59 @@ static WINAPI NTSTATUS tt_D3DKMTQueryVideoMemoryInfo(void *p)
     return KMT_STATUS_SUCCESS;
 }
 
-struct kmt_stats_ad {
-    bool pci;
-    UINT num_sources;
-    uint64_t vram_total;
-    uint64_t shared_mem;
-    char sysfs_dev[256];
-};
-
-static __attribute__((noinline)) bool kmt_stats_lookup(DWORD lo, LONG hi, kmt_stats_ad *out)
+static __attribute__((noinline, cold)) bool kmt_stats_lookup_sysv(DWORD lo, LONG hi, bool *pci, UINT *num_sources, uint64_t *vram_total, uint64_t *shared_mem)
 {
     tt_display_adapter ad;
     if (tt_display_adapter_by_luid(lo, hi, &ad, false) < 0) return false;
-    out->pci = ad.pci;
-    out->num_sources = ad.num_sources;
-    out->vram_total = ad.vram_total;
-    out->shared_mem = ad.shared_mem;
-    memcpy(out->sysfs_dev, ad.sysfs_dev, sizeof out->sysfs_dev);
+    *pci = ad.pci;
+    *num_sources = ad.num_sources;
+    *vram_total = ad.vram_total;
+    *shared_mem = ad.shared_mem;
     return true;
 }
 
-static WINAPI __attribute__((optimize("no-tree-loop-distribute-patterns"))) NTSTATUS tt_D3DKMTQueryStatistics(void *p)
+static WINAPI __attribute__((noinline, cold)) bool kmt_stats_lookup_ms(DWORD lo, LONG hi, bool *pci, UINT *num_sources, uint64_t *vram_total, uint64_t *shared_mem)
+{
+    return kmt_stats_lookup_sysv(lo, hi, pci, num_sources, vram_total, shared_mem);
+}
+
+static WINAPI __attribute__((noinline, cold)) uint64_t kmt_stats_vram_used_slow_ms(DWORD lo, LONG hi, uint64_t vram_total)
+{
+    tt_display_adapter ad;
+    if (tt_display_adapter_by_luid(lo, hi, &ad, false) < 0) return 0;
+    return (ad.pci && ad.sysfs_dev[0]) ? tt_display_vram_used_sysfs_ms(ad.sysfs_dev, vram_total) : 0;
+}
+
+static WINAPI TT_NOSP __attribute__((noinline, optimize("no-tree-loop-distribute-patterns")))
+uint64_t kmt_fast_vram_used_luid_ms(kmt_state *st, DWORD lo, LONG hi, uint64_t vram_total)
+{
+    char sysfs_dev[256];
+    bool found = false, need_vram = false;
+    if (__builtin_expect(st != nullptr, 1)) {
+        KmtFastRdGuard l(st->fast_lock);
+        uint32_t n = st->fast_adapter_n;
+        for (uint32_t i = 0; i < n; i++) {
+            const kmt_fast_adapter &a = st->fast_adapters[i];
+            if (a.luid_lo == lo && a.luid_hi == hi) {
+                found = true;
+                if (a.pci) {
+                    const char *src = st->fast_adapter_sysfs[i];
+                    if (src[0]) {
+                        need_vram = true;
+                        size_t k = 0;
+                        while (k + 1 < sizeof sysfs_dev && src[k]) { sysfs_dev[k] = src[k]; k++; }
+                        sysfs_dev[k] = 0;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    if (__builtin_expect(!found, 0)) return kmt_stats_vram_used_slow_ms(lo, hi, vram_total);
+    return need_vram ? tt_display_vram_used_sysfs_ms(sysfs_dev, vram_total) : 0;
+}
+
+static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"))) NTSTATUS tt_D3DKMTQueryStatistics(void *p)
 {
     if (__builtin_expect(!p, 0))
         return KMT_STATUS_INVALID_PARAMETER;
@@ -4273,13 +4329,31 @@ static WINAPI __attribute__((optimize("no-tree-loop-distribute-patterns"))) NTST
     memcpy(&luid, hdr + offsetof(KMT_QUERYSTATISTICS, AdapterLuid), sizeof luid);
     memcpy(&hProcess, hdr + offsetof(KMT_QUERYSTATISTICS, hProcess), sizeof hProcess);
 
-    kmt_stats_ad ad;
-    if (__builtin_expect(!kmt_stats_lookup(luid.LowPart, luid.HighPart, &ad), 0))
+    kmt_state *st = __atomic_load_n(&g_kmt, __ATOMIC_ACQUIRE);
+    bool found = false, pci = false;
+    UINT num_sources = 0;
+    uint64_t vram_total = 0, shared_mem = 0;
+    if (__builtin_expect(st != nullptr, 1)) {
+        KmtFastRdGuard l(st->fast_lock);
+        uint32_t n = st->fast_adapter_n;
+        for (uint32_t i = 0; i < n; i++) {
+            const kmt_fast_adapter &a = st->fast_adapters[i];
+            if (a.luid_lo == luid.LowPart && a.luid_hi == luid.HighPart) {
+                found = true;
+                pci = a.pci;
+                num_sources = a.num_sources;
+                vram_total = a.vram_total;
+                shared_mem = a.shared_mem;
+                break;
+            }
+        }
+    }
+    if (__builtin_expect(!found && !kmt_stats_lookup_ms(luid.LowPart, luid.HighPart, &pci, &num_sources, &vram_total, &shared_mem), 0))
         return KMT_STATUS_INVALID_PARAMETER;
 
     bool need_proc = (type == 1 || type == 2 || type == 4 || type == 6 || type == 8);
     if (need_proc && hProcess != nullptr && hProcess != (HANDLE)(LONG_PTR)-1) {
-        if (NTSTATUS st = kmt_validate_process(hProcess, true)) return st;
+        if (NTSTATUS vst = kmt_validate_process_ms(hProcess, true)) return vst;
     }
 
     ULONG sub_id = 0;
@@ -4294,28 +4368,28 @@ static WINAPI __attribute__((optimize("no-tree-loop-distribute-patterns"))) NTST
     case 0: /* D3DKMT_QUERYSTATISTICS_ADAPTER */
         res.AdapterInformation.NbSegments = 2;
         res.AdapterInformation.NodeCount = 1;
-        res.AdapterInformation.VidPnSourceCount = ad.num_sources;
+        res.AdapterInformation.VidPnSourceCount = num_sources;
         res.AdapterInformation.VSyncEnabled = 1;
         break;
     case 1: /* D3DKMT_QUERYSTATISTICS_PROCESS */
         res.ProcessInformation.NodeCount = 1;
-        res.ProcessInformation.VidPnSourceCount = ad.num_sources;
+        res.ProcessInformation.VidPnSourceCount = num_sources;
         break;
     case 2: /* D3DKMT_QUERYSTATISTICS_PROCESS_ADAPTER */
         res.ProcessAdapterInformation.NbSegments = 2;
         res.ProcessAdapterInformation.NodeCount = 1;
-        res.ProcessAdapterInformation.VidPnSourceCount = ad.num_sources;
+        res.ProcessAdapterInformation.VidPnSourceCount = num_sources;
         break;
     case 3: /* D3DKMT_QUERYSTATISTICS_SEGMENT */
         if (sub_id >= 2) return KMT_STATUS_INVALID_PARAMETER;
         if (sub_id == 0) {
-            uint64_t used = (ad.pci && ad.sysfs_dev[0]) ? tt_display_vram_used_sysfs(ad.sysfs_dev, ad.vram_total) : 0;
-            res.SegmentInformation.CommitLimit = ad.vram_total;
+            uint64_t used = pci ? kmt_fast_vram_used_luid_ms(st, luid.LowPart, luid.HighPart, vram_total) : 0;
+            res.SegmentInformation.CommitLimit = vram_total;
             res.SegmentInformation.BytesCommitted = used;
             res.SegmentInformation.BytesResident = used;
             res.SegmentInformation.Aperture = 0;
         } else {
-            res.SegmentInformation.CommitLimit = ad.shared_mem;
+            res.SegmentInformation.CommitLimit = shared_mem;
             res.SegmentInformation.BytesCommitted = 0;
             res.SegmentInformation.BytesResident = 0;
             res.SegmentInformation.Aperture = 1;
@@ -4324,7 +4398,7 @@ static WINAPI __attribute__((optimize("no-tree-loop-distribute-patterns"))) NTST
     case 4: /* D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT */
         if (sub_id >= 2) return KMT_STATUS_INVALID_PARAMETER;
         res.ProcessSegmentInformation.BytesCommitted = 0;
-        res.ProcessSegmentInformation.MaximumWorkingSet = sub_id == 0 ? ad.vram_total : ad.shared_mem;
+        res.ProcessSegmentInformation.MaximumWorkingSet = sub_id == 0 ? vram_total : shared_mem;
         res.ProcessSegmentInformation.MinimumWorkingSet = 0;
         break;
     case 5: /* D3DKMT_QUERYSTATISTICS_NODE */
@@ -4333,7 +4407,7 @@ static WINAPI __attribute__((optimize("no-tree-loop-distribute-patterns"))) NTST
         break;
     case 7: /* D3DKMT_QUERYSTATISTICS_VIDPNSOURCE */
     case 8: /* D3DKMT_QUERYSTATISTICS_PROCESS_VIDPNSOURCE */
-        if (sub_id >= ad.num_sources) return KMT_STATUS_INVALID_PARAMETER;
+        if (sub_id >= num_sources) return KMT_STATUS_INVALID_PARAMETER;
         break;
     default:
         return KMT_STATUS_INVALID_PARAMETER;

@@ -9736,15 +9736,17 @@ static WINAPI TT_NOSP void tt_RtlInitAnsiString(ANSI_STRING_ *s, const char *src
     }
     s->Length = (USHORT)n; s->MaximumLength = (USHORT)(src ? n + 1 : 0); s->Buffer = (char *)src;
 }
-static WINAPI BOOLEAN tt_RtlCreateUnicodeString(UNICODE_STRING *s, const WCHAR *src)
+static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns")))
+BOOLEAN tt_RtlCreateUnicodeString(UNICODE_STRING *s, const WCHAR *src)
 {
     if (!s) return FALSE;
     if (!src) { s->Length = 0; s->MaximumLength = 0; s->Buffer = NULL; return TRUE; }
-    size_t n = tt_wcslen(src);
-    if ((n + 1) * 2 > 0xFFFE) return FALSE;   /* UNICODE_STRING_MAX_BYTES (Windows; bug: Length/MaximumLength wrapped) */
+    size_t n = 0;
+    while (n < 0x7FFEu && src[n]) n++;
+    if (src[n]) return FALSE;   /* UNICODE_STRING_MAX_BYTES (Windows; bug: Length/MaximumLength wrapped) */
     WCHAR *b = (WCHAR *)tt_heap_alloc((n + 1) * 2, false);
     if (!b) return FALSE;
-    memcpy(b, src, (n + 1) * 2);
+    for (size_t i = 0; i <= n; i++) b[i] = src[i];
     s->Length = (USHORT)(n * 2); s->MaximumLength = (USHORT)(n * 2 + 2); s->Buffer = b;
     return TRUE;
 }
@@ -9893,26 +9895,50 @@ void tt_RtlCopyUnicodeString(UNICODE_STRING *dst, const UNICODE_STRING *src)
     dst->Length = n;
     if (dst->Buffer && n + 2u <= dst->MaximumLength) dst->Buffer[n / 2] = 0;
 }
-static WINAPI NTSTATUS_ tt_RtlAppendUnicodeToString(UNICODE_STRING *dst, const WCHAR *src)
+static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns")))
+NTSTATUS_ tt_RtlAppendUnicodeToString(UNICODE_STRING *dst, const WCHAR *src)
 {
+    TT_LEAF();
     if (!dst) return ST_INVALID_PARAMETER;
     if (!src) return ST_SUCCESS;   /* nothing to append: the destination (its Buffer may be NULL) stays untouched */
-    size_t n = tt_wcslen(src) * 2;
-    if (dst->Length + n > dst->MaximumLength) return ST_BUFFER_TOO_SMALL;
+    if (dst->Length > dst->MaximumLength) return ST_BUFFER_TOO_SMALL;
+    size_t room_w = (size_t)(dst->MaximumLength - dst->Length) / 2;
+    size_t nw = 0;
+    while (nw <= room_w && src[nw]) nw++;
+    if (nw > room_w) return ST_BUFFER_TOO_SMALL;
+    size_t n = nw * 2;
     if (n && !dst->Buffer) return ST_BUFFER_TOO_SMALL;
-    if (n) memcpy((uint8_t *)dst->Buffer + dst->Length, src, n);
+    if (n) {
+        uint8_t *d = (uint8_t *)dst->Buffer + dst->Length;
+        const uint8_t *s = (const uint8_t *)src;
+        if (d > s && d < s + n) {
+            for (size_t i = n; i-- > 0;) d[i] = s[i];
+        } else {
+            for (size_t i = 0; i < n; i++) d[i] = s[i];
+        }
+    }
     dst->Length = (USHORT)(dst->Length + n);
     /* terminated when a whole WCHAR fits (never a byte past an odd MaximumLength) */
     if (dst->Buffer && dst->Length + 2u <= dst->MaximumLength) dst->Buffer[dst->Length / 2] = 0;
     return ST_SUCCESS;
 }
-static WINAPI NTSTATUS_ tt_RtlAppendUnicodeStringToString(UNICODE_STRING *dst, const UNICODE_STRING *src)
+static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns")))
+NTSTATUS_ tt_RtlAppendUnicodeStringToString(UNICODE_STRING *dst, const UNICODE_STRING *src)
 {
+    TT_LEAF();
     if (!dst) return ST_INVALID_PARAMETER;
     if (!src || !src->Length) return ST_SUCCESS;   /* nothing to append: the destination (its Buffer may be NULL) stays untouched */
-    if (dst->Length + src->Length > dst->MaximumLength) return ST_BUFFER_TOO_SMALL;
+    USHORT n = src->Length;
+    if (dst->Length + n > dst->MaximumLength) return ST_BUFFER_TOO_SMALL;
     if (!dst->Buffer || !src->Buffer) return ST_BUFFER_TOO_SMALL;
-    memcpy((uint8_t *)dst->Buffer + dst->Length, src->Buffer, src->Length); dst->Length = (USHORT)(dst->Length + src->Length);
+    uint8_t *d = (uint8_t *)dst->Buffer + dst->Length;
+    const uint8_t *s = (const uint8_t *)src->Buffer;
+    if (d > s && d < s + n) {
+        for (USHORT i = n; i-- > 0;) d[i] = s[i];
+    } else {
+        for (USHORT i = 0; i < n; i++) d[i] = s[i];
+    }
+    dst->Length = (USHORT)(dst->Length + n);
     if (dst->Length + 2u <= dst->MaximumLength) dst->Buffer[dst->Length / 2] = 0;
     return ST_SUCCESS;
 }

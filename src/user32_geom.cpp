@@ -6,6 +6,7 @@
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
 #include "util/rwlock.h"
+#include "util/sysv_lock.h"
 #include "util/traced.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -446,7 +447,7 @@ static WINAPI TT_NOSP BOOL tt_ClientToScreen(HWND h, POINT *p)
 /* xwindow.cpp, for another process (a native thread: reads the window table only) */
 bool tt_xwin_local_info(HWND h, tt_xwin_info *i)
 {
-    tt::ScopedLock l(win_lock);
+    tt::SysvScopedLock l(win_lock);
     tt_window *w = tt_window_get(h);
     if (!w) return false;
     memset(i, 0, sizeof *i);
@@ -2187,7 +2188,7 @@ static HWND thread_active_load_raw(DWORD tid)
 {
     if (!tid) return NULL;
     HWND res = NULL;
-    tt::ScopedRdLock rlk(tt_threads_lock);
+    tt::SysvScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
         if ((DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == tid && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
             __atomic_add_fetch(&q_lookups, 1, __ATOMIC_SEQ_CST);
@@ -2216,7 +2217,7 @@ static HWND thread_active_get(DWORD tid)
 static void thread_active_set(DWORD tid, HWND h)
 {
     if (!tid) return;
-    tt::ScopedRdLock rlk(tt_threads_lock);
+    tt::SysvScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
         if ((DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == tid && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
             __atomic_add_fetch(&q_lookups, 1, __ATOMIC_SEQ_CST);
@@ -2757,7 +2758,7 @@ extern WINAPI BOOL tt_kill_timer_ex(HWND h, UINT_PTR id, bool sys);
 static bool flash_end(HWND h)   /* false: its timer did not run */
 {
     {
-        tt::ScopedLock l(flash_lock);
+        tt::SysvScopedLock l(flash_lock);
         if (!std::erase_if(flashings, [h](const flashing &f) { return f.h == h; })) return false;
     }
     tt_kill_timer_ex(h, IDSYS_FLASHWND, true);
@@ -2783,7 +2784,7 @@ static WINAPI __attribute__((noinline)) BOOL flash(HWND h, DWORD flags, UINT cou
     else if (count) count--;
     bool start = ms && flags && (count || (flags & 4 /* FLASHW_TIMER */));
     {
-        tt::ScopedLock l(flash_lock);
+        tt::SysvScopedLock l(flash_lock);
         auto f = std::find_if(flashings.begin(), flashings.end(), [h](const flashing &e) { return e.h == h; });
         if (f != flashings.end()) *f = { h, flags, count };
         else if (tick) return 0;   /* another thread stopped it meanwhile */
@@ -2806,7 +2807,7 @@ void WINAPI tt_user32::flash_timer_proc(HWND h, UINT, UINT_PTR, DWORD)
 {
     flashing f = {};
     {
-        tt::ScopedLock l(flash_lock);
+        tt::SysvScopedLock l(flash_lock);
         for (const flashing &e : flashings) if (e.h == h) f = e;
     }
     tt_test_focus_hold(4);
@@ -2976,15 +2977,24 @@ static void update_now_batched(tt_window *w, UINT f)
     update_now(w, f);
     defer_end_and_flush(nullptr);
 }
-static WINAPI BOOL tt_UpdateWindow(HWND h)
+static WINAPI __attribute__((noinline)) void update_now_batched_ms(tt_window *w, UINT f)
+{
+    update_now_batched(w, f);
+}
+static WINAPI TT_NOSP BOOL tt_UpdateWindow(HWND h)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    update_now_batched(w, RDW_UPDATENOW_ | RDW_ALLCHILDREN_);
+    if (__builtin_expect(!w, 0)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (__builtin_expect(!__atomic_load_n(&w->needs_paint, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&w->ncpaint_dirty, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&w->needs_ncpaint, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&w->first_child, __ATOMIC_ACQUIRE), 1))
+        return TRUE;
+    update_now_batched_ms(w, RDW_UPDATENOW_ | RDW_ALLCHILDREN_);
     return TRUE;
 }
 /* RedrawWindow: rect (client coordinates) or rgn (an HRGN, client coordinates) or the whole window */
-WINAPI BOOL tt_user32::tt_RedrawWindow(HWND h, const RECT *r, void *rgn, UINT f)
+WINAPI __attribute__((noinline)) BOOL tt_user32::tt_RedrawWindow(HWND h, const RECT *r, void *rgn, UINT f)
 {
     if (h == tt_GetDesktopWindow()) return TRUE;   /* Win11: explicit desktop handle succeeds without invalidating top-levels */
     tt_window *w = h ? tt_window_get(h) : nullptr;
@@ -2993,17 +3003,18 @@ WINAPI BOOL tt_user32::tt_RedrawWindow(HWND h, const RECT *r, void *rgn, UINT f)
         return FALSE;
     }
     pixman_region32_t g; bool have = false;
-    pixman_region32_init(&g);
     if (rgn) {
+        pixman_region32_init(&g);
         /* a handle that is no region fails; it does not mean the whole window as NULL does */
         if (!tt_gdi_region_get((HANDLE)rgn, &g)) { pixman_region32_fini(&g); tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         have = true;
     } else if (r) {
-        if (!tt_mem_readable(r, sizeof *r)) { pixman_region32_fini(&g); tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        if (!tt_mem_readable(r, sizeof *r)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         RECT rc = *r;
         if (rc.left > rc.right) std::swap(rc.left, rc.right);
         if (rc.top > rc.bottom) std::swap(rc.top, rc.bottom);
         if (rc.right > rc.left && rc.bottom > rc.top) pixman_region32_init_rect(&g, rc.left, rc.top, (unsigned)(rc.right - rc.left), (unsigned)(rc.bottom - rc.top));
+        else pixman_region32_init(&g);
         have = true;
     }
     if (!h) {
@@ -3054,17 +3065,17 @@ WINAPI BOOL tt_user32::tt_RedrawWindow(HWND h, const RECT *r, void *rgn, UINT f)
             g_undo.end();
             if (gp) { pixman_region32_fini(gp); delete gp; }
         }
-        pixman_region32_fini(&g);
+        if (have) pixman_region32_fini(&g);
         return TRUE;
     }
     if (f & (RDW_INVALIDATE_ | RDW_VALIDATE_ | RDW_INTERNALPAINT_ | RDW_NOINTERNALPAINT_)) {
         if (!have || pixman_region32_not_empty(&g)) redraw_locked(w, have ? &g : nullptr, f);
     }
-    pixman_region32_fini(&g);
+    if (have) pixman_region32_fini(&g);
     if (f & (RDW_UPDATENOW_ | RDW_ERASENOW_)) update_now_batched(w, f);
     return TRUE;
 }
-static WINAPI BOOL tt_InvalidateRect(HWND h, const RECT *r, BOOL e)
+static WINAPI TT_NOSP BOOL tt_InvalidateRect(HWND h, const RECT *r, BOOL e)
 {
     if (!h) return tt_RedrawWindow(NULL, NULL, NULL, RDW_INVALIDATE_ | RDW_ERASE_ | RDW_ALLCHILDREN_ | RDW_ERASENOW_ | RDW_FRAME_);
     if (h != tt_GetDesktopWindow() && !tt_window_get(h)) {
@@ -3073,7 +3084,7 @@ static WINAPI BOOL tt_InvalidateRect(HWND h, const RECT *r, BOOL e)
     }
     return tt_RedrawWindow(h, r, NULL, RDW_INVALIDATE_ | (e ? RDW_ERASE_ : 0));
 }
-static WINAPI BOOL tt_ValidateRect(HWND h, const RECT *r)
+static WINAPI TT_NOSP BOOL tt_ValidateRect(HWND h, const RECT *r)
 {
     if (!h) return TRUE;
     return tt_RedrawWindow(h, r, NULL, RDW_VALIDATE_);
@@ -3570,7 +3581,7 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         { int n = 0; for (tt_window *o = tt_window_get((HWND)v); o; o = tt_window_get(o->owner))
             if (o == w || ++n > 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; } }
         {
-            tt::ScopedLock l(win_lock);
+            tt::SysvScopedLock l(win_lock);
             set_window_owner_locked(w, (HWND)v);
         }
         tt_wlhints_owner_changed(w); break;

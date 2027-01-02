@@ -284,12 +284,17 @@ static uint32_t g_iocp_retired_pending = 0;
 enum : uint8_t { PORT_ENDED = 1, PORT_SHARED = 2 };
 constexpr uint32_t ANN_WAIT = 0x80000000u;   /* bit 31 of port::announced: waiter sleeping in ms_announced_wait */
 static inline bool announced_has(const port *p) { return (__atomic_load_n(&p->announced, __ATOMIC_ACQUIRE) & ~ANN_WAIT) != 0u; }
+WINAPI TT_NOSP __attribute__((noinline, cold)) int ms_futex_wake(uint32_t *a, int n);
 static void announced_wake_sysv(port *p)
 {
     __atomic_and_fetch(&p->announced, ~ANN_WAIT, __ATOMIC_ACQ_REL);
     syscall(SYS_futex, &p->announced, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
 }
-WINAPI __attribute__((noinline, cold)) void ms_announced_wake(port *p) { announced_wake_sysv(p); }
+WINAPI TT_NOSP __attribute__((noinline, cold)) void ms_announced_wake(port *p)
+{
+    __atomic_and_fetch(&p->announced, ~ANN_WAIT, __ATOMIC_ACQ_REL);
+    ms_futex_wake(&p->announced, INT_MAX);
+}
 TT_AI port *port_of(tt_object *o) { return o && o->type == TT_OBJ_IOCP ? (port *)o->u.iocp.port : NULL; }
 static void port_bind_obj(tt_object *o, port *p)
 {
@@ -508,7 +513,15 @@ static __attribute__((noinline, cold)) void wake_sleeper_sysv(tt_thread *t)
     tt_test_io_pause_if_on(12);
     tt_futex_wake(&t->wake_seq, 1);
 }
-WINAPI __attribute__((noinline, cold)) void ms_wake_sleeper(tt_thread *t) { wake_sleeper_sysv(t); }
+static WINAPI __attribute__((noinline, cold)) void ms_test_io_pause(int when)
+{
+    tt_test_io_pause_slow(when);
+}
+WINAPI TT_NOSP __attribute__((noinline, cold)) void ms_wake_sleeper(tt_thread *t)
+{
+    if (__builtin_expect(tt_test_io_pauses_on, 0)) ms_test_io_pause(12);
+    ms_futex_wake(&t->wake_seq, 1);
+}
 /* the waiting thread's wake word (the wake_sleeping protocol of sync.cpp: no syscall while it is awake) */
 template <bool ms_fast = true>
 TT_AI void wake_thread(tt_thread *t)
