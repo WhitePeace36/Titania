@@ -385,6 +385,22 @@ static bool hold_shared(tt::CallRefs &refs, std::shared_ptr<T> sp, T **out_raw =
     return true;
 }
 
+static void drop_sample_vec_unwind(void *p)
+{
+    auto *v = static_cast<std::vector<IMediaSample_ *> *>(p);
+    if (!v) return;
+    if (!tt_unwind_ending) {
+        tt::UnwindUndo retry(v, drop_sample_vec_unwind);
+        while (!v->empty()) {
+            IMediaSample_ *s = v->back();
+            v->pop_back();
+            if (s) tt::com_release_safe(s);
+        }
+        retry.end();
+    }
+    delete v;
+}
+
 static void *co_zalloc(size_t n)
 {
     void *p = tt_CoTaskMemAlloc(n);
@@ -5859,62 +5875,129 @@ public:
     void rec_stop_worker(bool decommit)
     {
         rec_drain_retired_com();
+        tt::CallRefs refs;
         HANDLE th = nullptr;
         RecThreadCtx *ctx = nullptr;
-        std::shared_ptr<IMemAllocator_> a;
-        std::vector<HANDLE> detached;
+        IMemAllocator_ *a_raw = nullptr;
+        tt::BoxVec<HANDLE> detached;
+        std::shared_ptr<IMemAllocator_> a_sp;
         {
             tt::UnwindLock l(lock_);
             th = rec_thread_; rec_thread_ = nullptr;
             ctx = rec_ctx_; rec_ctx_ = nullptr;
             if (decommit) {
-                detached.swap(rec_detached_);
-                if (!outs_.empty()) a = outs_[0]->rec_alloc_ref_;
+                if (detached.v) detached.v->swap(rec_detached_);
+                if (!outs_.empty()) a_sp = outs_[0]->rec_alloc_ref_;
             } else if (th && tt::try_vec_grow(rec_detached_, rec_detached_.size() + 1u)) {
                 rec_detached_.push_back(th);
                 th = nullptr;
             }
         }
-        if (ctx) ds::w32.SetEvent(ctx->stop_ev);
-        if (a) a->Decommit();
-        if (th) ds::thread_join(th);
-        for (HANDLE d : detached) ds::thread_join(d);
-        if (ctx) rec_ctx_release(ctx);
+        if (ctx) {
+            refs.hold(ctx, [](void *x) { rec_ctx_release(static_cast<RecThreadCtx *>(x)); });
+            ds::w32.SetEvent(ctx->stop_ev);
+        }
+        if (th) refs.hold(th, [](void *x) { ds::thread_join(static_cast<HANDLE>(x)); });
+        if (detached.v) {
+            for (HANDLE d : *detached.v)
+                if (d) refs.hold(d, [](void *x) { ds::thread_join(static_cast<HANDLE>(x)); });
+        }
+        if (a_sp && !hold_shared(refs, std::move(a_sp), &a_raw)) a_raw = nullptr;
+        if (a_raw && tt_probe_com_slots(a_raw, { 6 })) {
+            tt::AppCall app;
+            a_raw->Decommit();
+        }
+        if (th) { refs.give(th); ds::thread_join(th); }
+        if (detached.v) {
+            while (!detached.v->empty()) {
+                HANDLE d = detached.v->back();
+                detached.v->pop_back();
+                if (d) { refs.give(d); ds::thread_join(d); }
+            }
+        } else if (decommit) {
+            for (;;) {
+                HANDLE d = nullptr;
+                {
+                    tt::UnwindLock l(lock_);
+                    if (rec_detached_.empty()) break;
+                    d = rec_detached_.back();
+                    rec_detached_.pop_back();
+                }
+                if (d) ds::thread_join(d);
+            }
+        }
+        if (ctx) { refs.give(ctx); rec_ctx_release(ctx); }
         rec_drain_retired_com();
     }
     void rec_release_held()
     {
-        std::vector<IMediaSample_ *> drop;
+        auto *drop = new (std::nothrow) std::vector<IMediaSample_ *>();
+        if (!drop) {
+            for (;;) {
+                IMediaSample_ *s = nullptr;
+                {
+                    tt::UnwindLock l(lock_);
+                    if (rec_held_.empty()) break;
+                    s = rec_held_.back();
+                    rec_held_.pop_back();
+                }
+                if (s) tt::com_release_safe(s);
+            }
+            return;
+        }
+        tt::UnwindUndo drop_u(drop, drop_sample_vec_unwind);
         {
             tt::UnwindLock l(lock_);
-            drop.swap(rec_held_);
+            drop->swap(rec_held_);
         }
-        for (auto *s : drop) if (s) s->Release();
+        while (!drop->empty()) {
+            IMediaSample_ *s = drop->back();
+            drop->pop_back();
+            if (s) tt::com_release_safe(s);
+        }
+        drop_u.end();
+        delete drop;
     }
     void rec_hold_all()
     {
-        std::shared_ptr<IMemAllocator_> a;
+        tt::CallRefs refs;
+        IMemAllocator_ *a_raw = nullptr;
         {
-            tt::UnwindLock l(lock_);
-            if (!outs_.empty()) a = outs_[0]->rec_alloc_ref_;
-        }
-        if (!a) return;
-        std::vector<IMediaSample_ *> held;
-        for (int k = 0; k < 16; ++k) {
-            IMediaSample_ *s = nullptr;
-            if (a->GetBuffer(&s, nullptr, nullptr, 4 /* AM_GBF_NOWAIT */) < 0 || !s) break;
-            held.push_back(s);
-        }
-        if (!held.empty()) {
+            std::shared_ptr<IMemAllocator_> a_sp;
             {
                 tt::UnwindLock l(lock_);
-                if (tt::try_vec_grow(rec_held_, rec_held_.size() + held.size())) {
-                    rec_held_.insert(rec_held_.end(), held.begin(), held.end());
-                    held.clear();
+                if (!outs_.empty()) a_sp = outs_[0]->rec_alloc_ref_;
+            }
+            if (!a_sp || !hold_shared(refs, std::move(a_sp), &a_raw) || !a_raw) return;
+        }
+        if (!tt_probe_com_slots(a_raw, { 7 })) return;
+        auto *held = new (std::nothrow) std::vector<IMediaSample_ *>();
+        if (!held) return;
+        tt::UnwindUndo held_u(held, drop_sample_vec_unwind);
+        for (int k = 0; k < 16; ++k) {
+            if (!tt::try_vec_grow(*held, held->size() + 1u)) break;
+            IMediaSample_ *s = nullptr;
+            HRESULT ghr;
+            { tt::AppCall app; ghr = a_raw->GetBuffer(&s, nullptr, nullptr, 4 /* AM_GBF_NOWAIT */); }
+            if (ghr < 0 || !s) break;
+            held->push_back(s);
+        }
+        if (!held->empty()) {
+            {
+                tt::UnwindLock l(lock_);
+                if (tt::try_vec_grow(rec_held_, rec_held_.size() + held->size())) {
+                    rec_held_.insert(rec_held_.end(), held->begin(), held->end());
+                    held->clear();
                 }
             }
-            for (auto *s : held) if (s) s->Release();
+            while (!held->empty()) {
+                IMediaSample_ *s = held->back();
+                held->pop_back();
+                if (s) tt::com_release_safe(s);
+            }
         }
+        held_u.end();
+        delete held;
     }
 
     TransformFilter(const GUID &clsid, const GUID &in_major, const GUID &out_major, const GUID &out_sub,
@@ -10227,7 +10310,7 @@ public:
             IMediaSample_ *s = recvs_.back().s;
             recvs_.pop_back();
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            if (s) s->Release();
+            if (s) tt::com_release_safe(s);
         }
         if (peer_) { std::shared_ptr<IPin_> p; p.swap(peer_); __atomic_signal_fence(__ATOMIC_SEQ_CST); p.reset(); }
         if (alloc_) { std::shared_ptr<IMemAllocator_> a; a.swap(alloc_); __atomic_signal_fence(__ATOMIC_SEQ_CST); a.reset(); }
@@ -10317,7 +10400,21 @@ public:
             recvs_.pop_front();
         }
     }
-    static void release_all(std::vector<IMediaSample_ *> &rel) { for (auto *m : rel) m->Release(); }
+    [[gnu::always_inline]] static void release_all(std::vector<IMediaSample_ *> *&rel, tt::UnwindUndo &rel_u)
+    {
+        if (rel) {
+            while (!rel->empty()) {
+                IMediaSample_ *m = rel->back();
+                rel->pop_back();
+                if (m) tt::com_release_safe(m);
+            }
+            rel_u.end();
+            delete rel;
+            rel = nullptr;
+        } else {
+            rel_u.end();
+        }
+    }
     WINAPI HRESULT update(AMQueuedSample *s, DWORD flags, HANDLE ev, void *apc, DWORD apc_data = 0)
     {
         BYTE *buf = nullptr;
@@ -10333,7 +10430,8 @@ public:
             apc_th = open_th(0x0010u /* THREAD_SET_CONTEXT */, FALSE, ds::w32.GetCurrentThreadId());
             if (!apc_th) return E_FAIL;
         }
-        std::vector<IMediaSample_ *> rel;
+        auto *rel = new (std::nothrow) std::vector<IMediaSample_ *>();
+        tt::UnwindUndo rel_u(rel, drop_sample_vec_unwind);
         HANDLE old_apc = nullptr;
         pthread_mutex_lock(lock_);
         if (state_ != State_Running) {
@@ -10358,7 +10456,7 @@ public:
             s->apc_data_ = (ULONG_PTR)apc_data;
             updates_.push_back(s);
             pthread_cond_broadcast(&cv_);
-            if (is_audio()) process_audio_locked(rel);
+            if (is_audio() && rel) process_audio_locked(*rel);
             if (s->pending_ && ((flags & 1u /* SSUPDATE_ASYNC */) || ev || apc)) {
                 hr = MS_S_PENDING_;
             } else {
@@ -10369,7 +10467,7 @@ public:
         pthread_mutex_unlock(lock_);
         if (old_apc && ds::w32.CloseHandle) ds::w32.CloseHandle(old_apc);
         if (apc_th && ds::w32.CloseHandle) ds::w32.CloseHandle(apc_th);
-        release_all(rel);
+        release_all(rel, rel_u);
         return hr;
     }
     WINAPI HRESULT completion_status(AMQueuedSample *s, DWORD flags, DWORD ms)
@@ -10406,10 +10504,11 @@ public:
     }
     void set_state(FILTER_STATE st)
     {
-        std::vector<IMediaSample_ *> rel;
+        auto *rel = new (std::nothrow) std::vector<IMediaSample_ *>();
+        tt::UnwindUndo rel_u(rel, drop_sample_vec_unwind);
         pthread_mutex_lock(lock_);
         if (st == State_Stopped) {
-            flush_recvs_locked(rel);
+            if (rel) flush_recvs_locked(*rel);
             eos_notified_ = false;
         }
         if (state_ == State_Stopped) {
@@ -10419,7 +10518,7 @@ public:
         state_ = st;
         pthread_cond_broadcast(&cv_);
         pthread_mutex_unlock(lock_);
-        release_all(rel);
+        release_all(rel, rel_u);
     }
     HRESULT receive_audio(IMediaSample_ *ms);
     HRESULT receive_video(IMediaSample_ *ms);
@@ -10797,46 +10896,70 @@ public:
     HRESULT WINAPI QueryInternalConnections(IPin_ **, ULONG *) override { return E_NOTIMPL; }
     HRESULT WINAPI EndOfStream() override
     {
-        std::vector<IMediaSample_ *> rel;
-        pthread_mutex_lock(lock_);
-        if (eos_ || flushing_) {
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        bool notify_filter = false;
+        {
+            auto *rel = new (std::nothrow) std::vector<IMediaSample_ *>();
+            tt::UnwindUndo rel_u(rel, drop_sample_vec_unwind);
+            pthread_mutex_lock(lock_);
+            if (eos_ || flushing_) {
+                pthread_mutex_unlock(lock_);
+                release_all(rel, rel_u);
+                return E_FAIL;
+            }
+            eos_ = true;
+            notify_filter = (state_ != State_Stopped);
+            if (notify_filter) eos_notified_ = true;
+            if (is_audio()) {
+                if (rel) {
+                    process_audio_locked(*rel);
+                } else {
+                    while (!updates_.empty()) {
+                        AMQueuedSample *s = updates_.front();
+                        complete_locked(s, s->pos_ ? S_OK : MS_S_ENDOFSTREAM_);
+                    }
+                }
+            } else {
+                while (!updates_.empty()) complete_locked(updates_.front(), MS_S_ENDOFSTREAM_);
+            }
             pthread_mutex_unlock(lock_);
-            return E_FAIL;
+            release_all(rel, rel_u);
         }
-        eos_ = true;
-        bool notify_filter = (state_ != State_Stopped);
-        if (notify_filter) eos_notified_ = true;
-        if (is_audio()) {
-            process_audio_locked(rel);
-        } else {
-            while (!updates_.empty()) complete_locked(updates_.front(), MS_S_ENDOFSTREAM_);
-        }
-        pthread_mutex_unlock(lock_);
-        release_all(rel);
         /* outside lock_: the filter takes its lock and then the streams' (SetState) */
         if (notify_filter) {
             if (IMediaStreamFilter_ *f = filter()) {
-                f->EndOfStream();
-                f->Release();
+                refs.hold(f, [](void *x) { tt::com_release_safe(static_cast<IMediaStreamFilter_ *>(x)); });
+                if (tt_probe_com_slots(f, { 23 })) { tt::AppCall app; f->EndOfStream(); }
+                refs.undo(f);
             }
         }
         return S_OK;
     }
     HRESULT WINAPI BeginFlush() override
     {
-        std::vector<IMediaSample_ *> rel;
-        pthread_mutex_lock(lock_);
-        bool cancel_eos = eos_notified_;
-        flushing_ = true;
-        eos_ = false;
-        eos_notified_ = false;
-        flush_recvs_locked(rel);
-        pthread_cond_broadcast(&cv_);
-        pthread_mutex_unlock(lock_);
-        release_all(rel);
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        bool cancel_eos = false;
+        {
+            auto *rel = new (std::nothrow) std::vector<IMediaSample_ *>();
+            tt::UnwindUndo rel_u(rel, drop_sample_vec_unwind);
+            pthread_mutex_lock(lock_);
+            cancel_eos = eos_notified_;
+            flushing_ = true;
+            eos_ = false;
+            eos_notified_ = false;
+            if (rel) flush_recvs_locked(*rel);
+            pthread_cond_broadcast(&cv_);
+            pthread_mutex_unlock(lock_);
+            release_all(rel, rel_u);
+        }
         if (IMediaStreamFilter_ *f = filter()) {
-            f->Flush(cancel_eos);
-            f->Release();
+            refs.hold(f, [](void *x) { tt::com_release_safe(static_cast<IMediaStreamFilter_ *>(x)); });
+            if (tt_probe_com_slots(f, { 22 })) { tt::AppCall app; f->Flush(cancel_eos); }
+            refs.undo(f);
         }
         return S_OK;
     }
@@ -10895,8 +11018,13 @@ HRESULT AMStreamPin::receive_audio(IMediaSample_ *ms)
     if (len > size) len = size;
     if (len > 0 && (!p || !tt_mem_readable(p, (size_t)len))) return E_POINTER;
     bool queue = len > 0 && p;
-    if (queue && !tt::com_addref_safe(ms)) return E_POINTER;
-    std::vector<IMediaSample_ *> rel;
+    if (queue) {
+        if (!tt::com_addref_safe(ms)) return E_POINTER;
+        self_pin.hold(ms, [](void *x) { tt::com_release_safe(static_cast<IMediaSample_ *>(x)); });
+    }
+    auto *rel = new (std::nothrow) std::vector<IMediaSample_ *>();
+    tt::UnwindUndo rel_u(rel, drop_sample_vec_unwind);
+    bool pushed = false;
     {
         tt::ScopedLock l(*lock_);
         if (state_ == State_Stopped) hr = VFW_E_WRONG_STATE;
@@ -10906,13 +11034,13 @@ HRESULT AMStreamPin::receive_audio(IMediaSample_ *ms)
                 hr = E_OUTOFMEMORY;
             } else {
                 recvs_.push_back({ ms, p, (DWORD)len, 0, st + seg_start_ });
-                queue = false;
-                process_audio_locked(rel);
+                pushed = true;
+                if (rel) process_audio_locked(*rel);
             }
         }
     }
-    release_all(rel);
-    if (queue) tt::com_release_safe(ms);
+    if (pushed) self_pin.give(ms);
+    release_all(rel, rel_u);
     return hr;
 }
 

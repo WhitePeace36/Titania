@@ -30975,3 +30975,7 @@ src/msvfw32.cpp                        ^test_h86_p3_perf3_1440\b
 src/kernel32_console_vdm_ext.cpp       ^test_h86_p3_perf3_1440\b
 src/combase_winrt_co_ext.cpp           ^test_h86_p3_perf3_1440\b
 tests/test_h86_p3_perf3_1440.c         ^test_h86_p3_perf3_1440\b
+src/quartz.cpp                         ^test_h86_p2_dlk2_1440\b
+src/dshow_classes.cpp                  ^test_h86_p2_dlk2_1440\b
+src/wmvcore.cpp                        ^test_h86_p2_dlk2_1440\b
+tests/test_h86_p2_dlk2_1440.c          ^test_h86_p2_dlk2_1440\b

@@ -805,6 +805,23 @@ struct AllocBox {
             if (raw) tt::com_release_safe(raw);
         }
     }
+    static void drain_list(void *p)
+    {
+        auto *head = static_cast<AllocBox *>(p);
+        if (!head || tt_unwind_ending) return;
+        while (head) {
+            AllocBox *b = head;
+            head = b->drop_next;
+            b->drop_next = nullptr;
+            if (head) {
+                tt::UnwindUndo rest(head, drain_list);
+                b->release();
+                rest.end();
+            } else {
+                b->release();
+            }
+        }
+    }
 };
 
 struct WmStream {
@@ -4443,8 +4460,14 @@ public:
             }
             old_mf = core_.close_detach();
         }
-        if (old_mf) tt::com_release_safe(old_mf);
-        while (old_allocs) { AllocBox *b = old_allocs; old_allocs = b->drop_next; b->drop_next = nullptr; b->release(); }
+        if (old_allocs) {
+            tt::UnwindUndo alloc_u(old_allocs, AllocBox::drain_list);
+            if (old_mf) tt::com_release_safe(old_mf);
+            alloc_u.end();
+            AllocBox::drain_list(old_allocs);
+        } else if (old_mf) {
+            tt::com_release_safe(old_mf);
+        }
         return S_OK;
     }
     HRESULT WINAPI SetRange(QWORD start, LONGLONG duration) override
@@ -6937,8 +6960,14 @@ public:
             old_mf = core_.close_detach();
             edit_path_.clear();
         }
-        if (old_mf) tt::com_release_safe(old_mf);
-        while (old_allocs) { AllocBox *b = old_allocs; old_allocs = b->drop_next; b->drop_next = nullptr; b->release(); }
+        if (old_allocs) {
+            tt::UnwindUndo alloc_u(old_allocs, AllocBox::drain_list);
+            if (old_mf) tt::com_release_safe(old_mf);
+            alloc_u.end();
+            AllocBox::drain_list(old_allocs);
+        } else if (old_mf) {
+            tt::com_release_safe(old_mf);
+        }
         return S_OK;
     }
     HRESULT WINAPI Flush() override

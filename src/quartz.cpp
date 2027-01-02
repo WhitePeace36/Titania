@@ -650,6 +650,21 @@ public:
 static void release_com_safe_undo(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
 static void unpin_filter_box_undo(void *p) { static_cast<FilterBox *>(p)->unpin(); }
 static void unpin_com_box_q_undo(void *p) { static_cast<ComBoxQ *>(p)->unpin(); }
+static void drop_filter_boxes(void *p)
+{
+    auto *vec = static_cast<std::vector<FilterBox *> *>(p);
+    if (!vec) return;
+    if (!tt_unwind_ending) {
+        tt::UnwindUndo retry(vec, drop_filter_boxes);
+        while (!vec->empty()) {
+            FilterBox *b = vec->back();
+            vec->pop_back();
+            if (b) b->unpin();
+        }
+        retry.end();
+    }
+    delete vec;
+}
 
 void filter_pins(IBaseFilter_ *f, int dir /* -1: all */, std::vector<IPin_ *> &out, tt::CallRefs &refs)
 {
@@ -681,16 +696,6 @@ void filter_pins(IBaseFilter_ *f, int dir /* -1: all */, std::vector<IPin_ *> &o
         p = nullptr;
     }
 }
-std::vector<IPin_ *> filter_pins(IBaseFilter_ *f, int dir /* -1: all */)
-{
-    tt::BoxVec<IPin_ *> bv;
-    if (!bv.v) return {};
-    tt::CallRefs refs;
-    filter_pins(f, dir, *bv.v, refs);
-    for (auto *kp : *bv.v) refs.give(kp);
-    return std::move(*bv.v);
-}
-void release_all(std::vector<IPin_ *> &v) { for (auto *p : v) tt::com_release_safe(p); v.clear(); }
 IBaseFilter_ *pin_filter(IPin_ *p)
 {
     if (!p || !tt_probe_com_slots(p, { 8 })) return nullptr;
@@ -1279,12 +1284,10 @@ public:
                 }
                 set_clk = (clock_chosen_ || clock_);
                 clk = clock_;
-                if (clk) {
-                    clk->pin();
-                    refs.hold(clk, unpin_com_box_q_undo);
-                }
+                if (clk) clk->pin();
             }
         }
+        if (clk) refs.hold(clk, unpin_com_box_q_undo);
         if (already) {
             /* already in this graph: Win11 26100 takes it again (S_OK) under the new name, FindFilterByName finds
              * it by that; one entry still (a single RemoveFilter takes it out) */
@@ -1308,6 +1311,7 @@ public:
                     filter->SetSyncSource(clk ? static_cast<IReferenceClock_ *>(clk->p) : nullptr);
                 }
                 bool oom = false;
+                bool adopted = false;
                 {
                     tt::CallLock l(&lock_);
                     if (Entry *cur = find(filter)) {
@@ -1321,9 +1325,10 @@ public:
                         wcopy(e.name, 128, chosen);
                         filters_.push_back(e);
                         __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE);
-                        refs.give(box);
+                        adopted = true;
                     }
                 }
+                if (adopted) refs.give(box);
                 if (oom) {
                     if (tt_probe_com_slots(filter, { 13 })) {
                         tt::AppCall app;
@@ -1501,15 +1506,15 @@ public:
                 hr = in->QueryInternalConnections(nullptr, &n);
             }
             if (hr < 0) {
-                *outs_box.v = filter_pins(f, PINDIR_OUTPUT);
+                filter_pins(f, PINDIR_OUTPUT, *outs_box.v, refs);
             } else if (n && tt::try_vec_grow(*outs_box.v, n)) {
                 outs_box.v->assign(n, nullptr);
                 HRESULT hr2;
                 { tt::AppCall app; hr2 = in->QueryInternalConnections(outs_box.v->data(), &n); }
                 if (hr2 != S_OK) n = 0;
                 outs_box.v->resize(n < outs_box.v->size() ? n : outs_box.v->size());
+                for (auto *o : *outs_box.v) if (o) refs.hold(o, release_com_safe_undo);
             }
-            for (auto *o : *outs_box.v) if (o) refs.hold(o, release_com_safe_undo);
             for (auto *o : *outs_box.v) {
                 if (!o) continue;
                 if (o == target) return true;
@@ -1567,49 +1572,55 @@ public:
         IReferenceClock_ *c = nullptr;
         {
             BoxList boxes;
+            if (!boxes.v) return E_OUTOFMEMORY;
             LONG ver = 0;
-            snapshot_filter_boxes(boxes.v, &ver);
-            for (size_t i = boxes.v.size(); i-- > 0; ) {
-                HRESULT qhr = q_qi(boxes.v[i]->f, IID_IReferenceClock, (void **)&c);
+            snapshot_filter_boxes(*boxes.v, &ver);
+            for (size_t i = boxes.v->size(); i-- > 0; ) {
+                HRESULT qhr = q_qi((*boxes.v)[i]->f, IID_IReferenceClock, (void **)&c);
                 if (qhr == E_OUTOFMEMORY) return E_OUTOFMEMORY;
-                if (qhr >= 0 && c) break;
+                if (qhr >= 0 && c) { refs.hold(c, release_com_safe_undo); break; }
                 c = nullptr;
             }
         }
         HRESULT hr = S_OK;
-        if (!c) hr = create_system_clock(IID_IReferenceClock, (void **)&c);
+        if (!c) {
+            hr = create_system_clock(IID_IReferenceClock, (void **)&c);
+            if (hr >= 0 && c) refs.hold(c, release_com_safe_undo);
+        }
         if (hr < 0 || !c) return hr < 0 ? hr : E_FAIL;
         ComBoxQ *nb = new (std::nothrow) ComBoxQ(c);
-        if (!nb) { tt::com_release_safe(c); return E_OUTOFMEMORY; }
+        if (!nb) return E_OUTOFMEMORY;
         refs.hold(nb, unpin_com_box_q_undo);
+        refs.give(c);
         ComBoxQ *old = nullptr;
         bool changed = false;
-        tt::BoxVec<FilterBox *> snap;
+        bool adopted = false;
+        BoxList snap;
         {
             tt::UnwindLock l(lock_);   /* calls the program's filters */
             if (state_ != State_Stopped) { hr = VFW_E_NOT_STOPPED; }   /* Win11 26100 */
             else {
-                hr = set_clock_locked(nb, &old, refs, snap, &changed);
-                if (hr >= 0) refs.give(nb);
+                hr = snap.v ? set_clock_locked(nb, &old, *snap.v, &changed) : E_OUTOFMEMORY;
+                adopted = (hr >= 0);
             }
         }
+        if (adopted) refs.give(nb);
         if (old) old->unpin();
         if (changed) post(EC_CLOCK_CHANGED, 0, 0);
         return hr;
     }
-    HRESULT set_clock_locked(ComBoxQ *nb, ComBoxQ **old_out, tt::CallRefs &refs, tt::BoxVec<FilterBox *> &snap, bool *changed_out = nullptr)
+    HRESULT set_clock_locked(ComBoxQ *nb, ComBoxQ **old_out, std::vector<FilterBox *> &snap, bool *changed_out = nullptr)
     {
         IReferenceClock_ *c = nb ? static_cast<IReferenceClock_ *>(nb->p) : nullptr;
         bool changed = (clock_ ? clock_->p : nullptr) != (nb ? nb->p : nullptr);
-        if (!snap.v || !tt::try_vec_grow(*snap.v, filters_.size())) return E_OUTOFMEMORY;
+        if (!tt::try_vec_grow(snap, filters_.size())) return E_OUTOFMEMORY;
         for (auto &e : filters_) {
             if (e.box) {
                 e.box->pin();
-                refs.hold(e.box, unpin_filter_box_undo);
-                snap.v->push_back(e.box);
+                snap.push_back(e.box);
             }
         }
-        for (auto *b : *snap.v) {
+        for (auto *b : snap) {
             if (b->f && tt_probe_com_slots(b->f, { 8 })) { tt::AppCall app; b->f->SetSyncSource(c); }
         }
         *old_out = clock_;
@@ -2213,15 +2224,14 @@ public:
                     if (!outs_box.v) {
                         res = E_OUTOFMEMORY;
                     } else {
-                        *outs_box.v = filter_pins(f, PINDIR_OUTPUT);
-                        for (auto *o : *outs_box.v) refs.hold(o, release_com_safe_undo);
+                        tt::CallRefs pin_refs;
+                        filter_pins(f, PINDIR_OUTPUT, *outs_box.v, pin_refs);
                         for (auto *o : *outs_box.v) {
                             if (!tt_probe_com_slots(o, { 3 })) continue;
                             HRESULT ohr;
                             { tt::AppCall app; ohr = o->Connect(in, nullptr); }
                             if (ohr >= 0) { res = linked_hr(f); break; }
                         }
-                        for (auto *o : *outs_box.v) refs.undo(o);
                     }
                 }
                 if (res < 0) {
@@ -2585,42 +2595,85 @@ public:
     }
 
     /* ---- state ---- */
-    /* downstream filters first */
+    /* downstream filters first; heap-boxed under re-arming UnwindUndo so guest SEH/longjmp never leaks FilterBox pins */
     struct BoxList {
-        std::vector<FilterBox *> v;
-        ~BoxList() { for (auto *b : v) if (b) b->unpin(); }
+        std::vector<FilterBox *> *v;
+        tt::UnwindUndo u;
+        [[gnu::always_inline]] BoxList()
+            : v(new (std::nothrow) std::vector<FilterBox *>()), u(v, drop_filter_boxes) {}
+        [[gnu::always_inline]] ~BoxList()
+        {
+            if (v) {
+                while (!v->empty()) {
+                    FilterBox *b = v->back();
+                    v->pop_back();
+                    if (b) b->unpin();
+                }
+                u.end();
+                delete v;
+            } else {
+                u.end();
+            }
+        }
+        BoxList(const BoxList &) = delete;
+        BoxList &operator=(const BoxList &) = delete;
     };
     /* downstream first, pinned via FilterBox outside lock_ so guest COM calls never run under lock_ */
-    std::vector<FilterBox *> snapshot_ordered_boxes()
+    void snapshot_ordered_boxes(std::vector<FilterBox *> &dst)
     {
-        std::vector<FilterBox *> all;
+        BoxList all;
+        if (!all.v) {
+            LONG ver = 0;
+            snapshot_filter_boxes(dst, &ver);
+            for (size_t i = 0, j = dst.size(); i + 1 < j; i++, j--) std::swap(dst[i], dst[j - 1]);
+            return;
+        }
         LONG ver = 0;
-        snapshot_filter_boxes(all, &ver);
-        for (size_t i = 0, j = all.size(); i + 1 < j; i++, j--) std::swap(all[i], all[j - 1]);
-        std::vector<FilterBox *> out;
-        std::vector<IBaseFilter_ *> seen;
+        snapshot_filter_boxes(*all.v, &ver);
+        for (size_t i = 0, j = all.v->size(); i + 1 < j; i++, j--) std::swap((*all.v)[i], (*all.v)[j - 1]);
+        tt::BoxVec<FilterBox *> out;
+        tt::BoxVec<IBaseFilter_ *> seen;
+        if (!out.v || !seen.v || !tt::try_vec_grow(*out.v, all.v->size()) || !tt::try_vec_grow(*seen.v, all.v->size())) {
+            dst.swap(*all.v);
+            return;
+        }
         struct V {
             static void visit(FilterBox *b, std::vector<FilterBox *> &all,
                               std::vector<IBaseFilter_ *> &seen, std::vector<FilterBox *> &out)
             {
+                if (!b || !b->f) return;
                 for (auto *s : seen) if (s == b->f) return;
                 seen.push_back(b->f);
-                std::vector<IPin_ *> outs = filter_pins(b->f, PINDIR_OUTPUT);
-                for (auto *o : outs) {
-                    IPin_ *peer = nullptr;
-                    if (o->ConnectedTo(&peer) < 0 || !peer) continue;
-                    IBaseFilter_ *d = pin_filter(peer);
-                    peer->Release();
-                    if (d) {
-                        for (auto *db : all) if (db->f == d) { visit(db, all, seen, out); break; }
+                {
+                    tt::BoxVec<IPin_ *> outs;
+                    tt::CallRefs pin_refs;
+                    if (outs.v) {
+                        filter_pins(b->f, PINDIR_OUTPUT, *outs.v, pin_refs);
+                        for (auto *o : *outs.v) {
+                            if (!o || !tt_probe_com_slots(o, { 6 })) continue;
+                            IPin_ *peer = nullptr;
+                            HRESULT chr;
+                            { tt::AppCall app; chr = o->ConnectedTo(&peer); }
+                            if (chr < 0 || !peer) continue;
+                            pin_refs.hold(peer, release_com_safe_undo);
+                            IBaseFilter_ *d = pin_filter(peer);
+                            pin_refs.undo(peer);
+                            if (d) {
+                                for (auto *db : all) if (db && db->f == d) { visit(db, all, seen, out); break; }
+                            }
+                        }
                     }
                 }
-                release_all(outs);
                 out.push_back(b);
             }
         };
-        for (auto *b : all) V::visit(b, all, seen, out);
-        return out;
+        for (auto *b : *all.v) V::visit(b, *all.v, *seen.v, *out.v);
+        if (out.v->size() == all.v->size()) {
+            dst.swap(*out.v);
+            all.v->clear();
+        } else {
+            dst.swap(*all.v);
+        }
     }
     /* the filter's IMediaSeeking, if it supports media time: queried when first needed, then kept (Windows).
      * Runs strictly outside lock_ so guest COM calls never happen under lock_. */
@@ -2637,13 +2690,17 @@ public:
         if (cached) return cached;
         IMediaSeeking_ *s = nullptr;
         if (q_qi(f, IID_IMediaSeeking, (void **)&s) < 0 || !s) return nullptr;
+        tt::CallRefs refs;
+        refs.hold(s, release_com_safe_undo);
+        if (!tt_probe_com_slots(s, { 5 })) return nullptr;
         tt::StackGuid fmt_mt(TIME_FORMAT_MEDIA_TIME);
-        if (!fmt_mt) { tt::com_release_safe(s); return nullptr; }
+        if (!fmt_mt) return nullptr;
         HRESULT fhr;
         { tt::AppCall ac; fhr = s->IsFormatSupported(fmt_mt.ptr()); }
-        if (fhr != S_OK) { tt::com_release_safe(s); return nullptr; }
+        if (fhr != S_OK) return nullptr;
         ComBoxQ *nb = new (std::nothrow) ComBoxQ(s);
-        if (!nb) { s->Release(); return nullptr; }
+        if (!nb) return nullptr;
+        refs.give(s);
         ComBoxQ *ret = nb;
         bool drop_nb = false;
         {
@@ -2669,9 +2726,10 @@ public:
         if (!out.v) return;
         out.v->clear();
         BoxList boxes;
+        if (!boxes.v) return;
         LONG ver = 0;
-        snapshot_filter_boxes(boxes.v, &ver);
-        for (auto *b : boxes.v) {
+        snapshot_filter_boxes(*boxes.v, &ver);
+        for (auto *b : *boxes.v) {
             if (!is_renderer_filter(b->f)) continue;
             ComBoxQ *sb = filter_seek_box(b->f);
             if (!sb) continue;
@@ -2695,17 +2753,24 @@ public:
     {
         IAMFilterMiscFlags_ *m = nullptr;
         if (q_qi(f, IID_IAMFilterMiscFlags, (void **)&m) >= 0 && m) {
-            ULONG fl;
-            { tt::AppCall ac; fl = m->GetMiscFlags(); }
-            tt::com_release_safe(m);
+            tt::CallRefs refs;
+            refs.hold(m, release_com_safe_undo);
+            ULONG fl = 0;
+            if (tt_probe_com_slots(m, { 3 })) { tt::AppCall ac; fl = m->GetMiscFlags(); }
             return (fl & 1) != 0;
         }
         ComBoxQ *sb = filter_seek_box(f);
         bool seeks = sb != nullptr;
         if (sb) sb->unpin();
-        std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
-        bool has_out = !outs.empty();
-        release_all(outs);
+        bool has_out = false;
+        {
+            tt::BoxVec<IPin_ *> outs;
+            tt::CallRefs pin_refs;
+            if (outs.v) {
+                filter_pins(f, PINDIR_OUTPUT, *outs.v, pin_refs);
+                has_out = !outs.v->empty();
+            }
+        }
         if (has_out) return false;
         if (seeks) return true;
         IMediaPosition_ *mp = nullptr;
@@ -2718,17 +2783,25 @@ public:
     void reset_completion()
     {
         BoxList boxes;
-        LONG ver = 0;
-        snapshot_filter_boxes(boxes.v, &ver);
-        for (size_t i = 0, j = boxes.v.size(); i + 1 < j; i++, j--) std::swap(boxes.v[i], boxes.v[j - 1]);
-        std::vector<IBaseFilter_ *> rends;
-        for (auto *b : boxes.v) {
-            if (is_renderer_filter(b->f)) rends.push_back(b->f);
+        tt::BoxVec<IBaseFilter_ *> rends;
+        if (boxes.v && rends.v) {
+            LONG ver = 0;
+            snapshot_filter_boxes(*boxes.v, &ver);
+            for (size_t i = 0, j = boxes.v->size(); i + 1 < j; i++, j--) std::swap((*boxes.v)[i], (*boxes.v)[j - 1]);
+            for (auto *b : *boxes.v) {
+                if (is_renderer_filter(b->f) && tt::try_vec_grow(*rends.v, rends.v->size() + 1u))
+                    rends.v->push_back(b->f);
+            }
         }
         tt::ScopedLock l(ev_lock_);
         completed_ = 0; complete_ = false; completion_ = 0; completion_consumed_ = false;
-        renderers_ = (int)rends.size();
-        pending_ = std::move(rends);
+        if (rends.v) {
+            renderers_ = (int)rends.v->size();
+            pending_ = std::move(*rends.v);
+        } else {
+            renderers_ = 0;
+            pending_.clear();
+        }
     }
     /* entering the running state: Windows drops the EC_COMPLETE still queued from before, also with default
      * handling cancelled; with notification off the handle is reset */
@@ -2816,9 +2889,13 @@ public:
         reset_completion();
         HRESULT ret = S_OK;
         {
-            BoxList fs{ snapshot_ordered_boxes() };
-            for (auto *b : fs.v) {
-                HRESULT hr = b->f->Pause();
+            BoxList fs;
+            if (!fs.v) return E_OUTOFMEMORY;
+            snapshot_ordered_boxes(*fs.v);
+            for (auto *b : *fs.v) {
+                if (!b || !b->f || !tt_probe_com_slots(b->f, { 5 })) continue;
+                HRESULT hr;
+                { tt::AppCall app; hr = b->f->Pause(); }
                 if (hr < 0) { stop_filters(); tt::CallLock l(&lock_); __atomic_store_n(&settled_, false, __ATOMIC_RELEASE); return hr; }
                 if (hr == S_FALSE) ret = S_FALSE;
             }
@@ -2984,8 +3061,8 @@ public:
             if (gen == run_gen_) return false;
             want = want_;
         }
-        if (f && want == State_Stopped) f->Stop();
-        else if (f && want == State_Paused) f->Pause();
+        if (f && want == State_Stopped && tt_probe_com_slots(f, { 4 })) { tt::AppCall app; f->Stop(); }
+        else if (f && want == State_Paused && tt_probe_com_slots(f, { 5 })) { tt::AppCall app; f->Pause(); }
         return true;
     }
     /* the filters run with stream time 0 at `start`, passed as given (IMediaFilter::Run(0) means 0); `gen` from
@@ -3041,7 +3118,10 @@ public:
     HRESULT run_filters(REFERENCE_TIME start, unsigned gen)
     {
         HRESULT ret = S_OK;
-        std::vector<FilterBox *> fs = snapshot_ordered_boxes();
+        BoxList fs;
+        if (!fs.v) return E_OUTOFMEMORY;
+        snapshot_ordered_boxes(*fs.v);
+        tt::BoxVec<FilterBox *> worker_iter;
         bool on_worker = false;
         bool oom = false;
         size_t base = 0;
@@ -3050,18 +3130,16 @@ public:
             on_worker = async_tid_set_ && async_tid_ == tt_fiber_id();
             if (on_worker) {
                 base = worker_boxes_.size();
-                if (!tt::try_vec_grow(worker_boxes_, base + fs.size())) oom = true;
-                else worker_boxes_.insert(worker_boxes_.end(), fs.begin(), fs.end());
+                if (!worker_iter.v || !tt::try_vec_grow(*worker_iter.v, fs.v->size()) ||
+                    !tt::try_vec_grow(worker_boxes_, base + fs.v->size())) {
+                    oom = true;
+                } else {
+                    worker_boxes_.insert(worker_boxes_.end(), fs.v->begin(), fs.v->end());
+                    worker_iter.v->swap(*fs.v);
+                }
             }
         }
-        if (oom) {
-            for (auto *b : fs) b->unpin();
-            return E_OUTOFMEMORY;
-        }
-        tt::CallRefs app_refs;
-        if (!on_worker) {
-            for (auto *b : fs) app_refs.hold(b, unpin_filter_box_undo);
-        }
+        if (oom) return E_OUTOFMEMORY;
         auto drop_worker = [&] {
             if (!on_worker) return;
             for (;;) {
@@ -3075,10 +3153,12 @@ public:
                 b->unpin();
             }
         };
-        for (auto *b : fs) {
+        const auto &iter = on_worker ? *worker_iter.v : *fs.v;
+        for (auto *b : iter) {
             if (start_cancelled(gen, nullptr)) { drop_worker(); return S_OK; }
-            HRESULT hr = b->f->Run(start);
-            if (start_cancelled(gen, b->f)) { drop_worker(); return S_OK; }
+            HRESULT hr = S_OK;
+            if (b && b->f && tt_probe_com_slots(b->f, { 6 })) { tt::AppCall app; hr = b->f->Run(start); }
+            if (start_cancelled(gen, b ? b->f : nullptr)) { drop_worker(); return S_OK; }
             if (hr < 0) {
                 drop_worker();
                 stop_filters();
@@ -3096,8 +3176,10 @@ public:
     {
         bool waiting = false;
         for (auto *f : fs) {
+            if (!f || !tt_probe_com_slots(f, { 7 })) continue;
             FILTER_STATE s;
-            HRESULT hr = f->GetState(ms, &s);
+            HRESULT hr;
+            { tt::AppCall app; hr = f->GetState(ms, &s); }
             if (hr == VFW_S_CANT_CUE_) return true;
             if (hr == VFW_S_STATE_INTERMEDIATE) waiting = true;
         }
@@ -3195,19 +3277,19 @@ public:
                 g->snapshot_filter_boxes(boxes, &ver);
             }
             /* GetState can block until a renderer gets its sample: not under the graph lock */
-            std::vector<IBaseFilter_ *> fs;
-            bool fs_ok = tt::try_vec_grow(fs, boxes.size());
-            if (fs_ok) for (auto *b : boxes) fs.push_back(b->f);
+            tt::BoxVec<IBaseFilter_ *> fs;
+            bool fs_ok = fs.v && tt::try_vec_grow(*fs.v, boxes.size());
+            if (fs_ok) for (auto *b : boxes) fs.v->push_back(b->f);
             {
                 tt::ScopedLock al(g->async_lock_);
                 g->worker_boxes_.swap(boxes);
             }
-            bool cued = fs_ok && all_cued(fs, 10), ref = false;
+            bool cued = fs_ok && all_cued(*fs.v, 10), ref = false;
             if (cued) {
                 /* after another thread's seek or IMediaFilter::Run (bug: in the middle of it, so a filter was told to run
                  * twice at once); after a seek the filters cue again */
                 Changing here(g);
-                cued = all_cued(fs, 0);
+                cued = all_cued(*fs.v, 0);
                 if (cued) {
                     {
                         tt::ScopedLock al(g->async_lock_);
@@ -3428,10 +3510,10 @@ public:
         bool cued = false;
         {
             BoxList boxes;
+            tt::BoxVec<IBaseFilter_ *> fs;
             LONG ver = 0;
-            snapshot_filter_boxes(boxes.v, &ver);
-            std::vector<IBaseFilter_ *> fs;
-            if (!tt::try_vec_grow(fs, boxes.v.size())) {
+            if (boxes.v) snapshot_filter_boxes(*boxes.v, &ver);
+            if (!boxes.v || !fs.v || !tt::try_vec_grow(*fs.v, boxes.v->size())) {
                 tt::CallLock l(&lock_);
                 if (state_ == State_Running && !started_) {
                     set_state(State_Paused);
@@ -3440,8 +3522,8 @@ public:
                 }
                 return E_OUTOFMEMORY;
             }
-            for (auto *b : boxes.v) fs.push_back(b->f);
-            cued = all_cued(fs, 0);
+            for (auto *b : *boxes.v) fs.v->push_back(b->f);
+            cued = all_cued(*fs.v, 0);
         }
         if (!cued) return schedule_run(gen);
         HRESULT hr = start_filters(default_start(), gen);
@@ -3473,9 +3555,13 @@ public:
     HRESULT stop_filters()
     {
         HRESULT res = S_OK;
-        BoxList fs{ snapshot_ordered_boxes() };
-        for (auto *b : fs.v) {
-            HRESULT hr = b->f->Stop();
+        BoxList fs;
+        if (!fs.v) return E_OUTOFMEMORY;
+        snapshot_ordered_boxes(*fs.v);
+        for (auto *b : *fs.v) {
+            if (!b || !b->f || !tt_probe_com_slots(b->f, { 4 })) continue;
+            HRESULT hr;
+            { tt::AppCall app; hr = b->f->Stop(); }
             if (hr < 0 && res >= 0) res = hr;
             else if (hr == S_FALSE && res == S_OK) res = S_FALSE;
         }
@@ -3506,8 +3592,13 @@ public:
         LONGLONG pos = 0;
         ms_.GetCurrentPosition(&pos);
         if (ran) {
-            BoxList fs{ snapshot_ordered_boxes() };
-            for (auto *b : fs.v) b->f->Pause();
+            BoxList fs;
+            if (fs.v) {
+                snapshot_ordered_boxes(*fs.v);
+                for (auto *b : *fs.v) {
+                    if (b && b->f && tt_probe_com_slots(b->f, { 5 })) { tt::AppCall app; b->f->Pause(); }
+                }
+            }
         }
         HRESULT hr = stop_filters();
         {
@@ -3543,20 +3634,23 @@ public:
         }
         FILTER_STATE cur_state;
         BoxList boxes;
+        if (!boxes.v) return E_OUTOFMEMORY;
         LONG ver = 0;
         {
             tt::CallLock l(&lock_);
             cur_state = state_;
-            snapshot_filter_boxes(boxes.v, &ver);
+            snapshot_filter_boxes(*boxes.v, &ver);
         }
-        for (size_t i = 0, j = boxes.v.size(); i + 1 < j; i++, j--) std::swap(boxes.v[i], boxes.v[j - 1]);
+        for (size_t i = 0, j = boxes.v->size(); i + 1 < j; i++, j--) std::swap((*boxes.v)[i], (*boxes.v)[j - 1]);
         *st = cur_state;
         HRESULT ret = S_OK;
-        for (auto *b : boxes.v) {
+        for (auto *b : *boxes.v) {
+            if (!b || !b->f || !tt_probe_com_slots(b->f, { 7 })) continue;
             uint64_t n = tt_monotonic_100ns();
             uint64_t left = deadline > n ? (deadline - n) / 10000 : 0;
             FILTER_STATE fs;
-            HRESULT hr = b->f->GetState(ms == 0xFFFFFFFF ? 0xFFFFFFFF : (DWORD)left, &fs);
+            HRESULT hr;
+            { tt::AppCall app; hr = b->f->GetState(ms == 0xFFFFFFFF ? 0xFFFFFFFF : (DWORD)left, &fs); }
             if (hr < 0) return hr;
             if (hr == VFW_S_CANT_CUE_) ret = hr;   /* wins over VFW_S_STATE_INTERMEDIATE (Windows) */
             else if (hr == VFW_S_STATE_INTERMEDIATE && ret == S_OK) ret = hr;
@@ -3628,32 +3722,35 @@ template <class I> I *find_iface(Graph *g, const GUID &iid)
     I *found = nullptr;
     I *first = nullptr;
     tt::CallRefs refs;
-    Graph::BoxList boxes;
-    LONG ver = 0;
-    g->snapshot_filter_boxes(boxes.v, &ver);
-    for (size_t i = 0, j = boxes.v.size(); i + 1 < j; i++, j--) std::swap(boxes.v[i], boxes.v[j - 1]);
-    for (auto *b : boxes.v) {
-        if (!b || !b->f) continue;
-        I *i = nullptr;
-        if (q_qi(b->f, iid, (void **)&i) < 0 || !i) continue;
-        if (!tt_probe_com_iface(i, 3, true)) { tt::com_release_safe(i); continue; }
-        refs.hold(i, release_com_safe_undo);
-        bool conn = false;
-        {
-            tt::BoxVec<IPin_ *> ins;
-            tt::CallRefs pin_refs;
-            if (ins.v) {
-                filter_pins(b->f, PINDIR_INPUT, *ins.v, pin_refs);
-                for (auto *p : *ins.v) conn = conn || is_connected(p);
+    {
+        Graph::BoxList boxes;
+        if (!boxes.v) return nullptr;
+        LONG ver = 0;
+        g->snapshot_filter_boxes(*boxes.v, &ver);
+        for (size_t i = 0, j = boxes.v->size(); i + 1 < j; i++, j--) std::swap((*boxes.v)[i], (*boxes.v)[j - 1]);
+        for (auto *b : *boxes.v) {
+            if (!b || !b->f) continue;
+            I *i = nullptr;
+            if (q_qi(b->f, iid, (void **)&i) < 0 || !i) continue;
+            if (!tt_probe_com_iface(i, 3, true)) { tt::com_release_safe(i); continue; }
+            refs.hold(i, release_com_safe_undo);
+            bool conn = false;
+            {
+                tt::BoxVec<IPin_ *> ins;
+                tt::CallRefs pin_refs;
+                if (ins.v) {
+                    filter_pins(b->f, PINDIR_INPUT, *ins.v, pin_refs);
+                    for (auto *p : *ins.v) conn = conn || is_connected(p);
+                }
             }
+            if (conn) {
+                if (first) { refs.undo(first); first = nullptr; }
+                found = i;
+                break;
+            }
+            if (!first) first = i;
+            else refs.undo(i);
         }
-        if (conn) {
-            if (first) { refs.undo(first); first = nullptr; }
-            found = i;
-            break;
-        }
-        if (!first) first = i;
-        else refs.undo(i);
     }
     if (!found) found = first;
     if (found) refs.give(found);
@@ -3811,16 +3908,18 @@ HRESULT GraphMediaFilter::SetSyncSource(IReferenceClock_ *clock)
     ComBoxQ *old = nullptr;
     HRESULT hr = S_OK;
     bool changed = false;
-    tt::BoxVec<FilterBox *> snap;
+    bool adopted = false;
+    Graph::BoxList snap;
     {
         tt::UnwindLock l(g->lock_);   /* calls the program's filters */
         IReferenceClock_ *cur = g->clock_ ? static_cast<IReferenceClock_ *>(g->clock_->p) : nullptr;
         if (g->state_ != State_Stopped) { hr = clock && clock == cur ? S_OK : VFW_E_NOT_STOPPED; }   /* the same clock: S_OK (Win11 26100) */
         else {
-            hr = g->set_clock_locked(nb, &old, refs, snap, &changed);
-            if (hr >= 0 && nb) refs.give(nb);
+            hr = snap.v ? g->set_clock_locked(nb, &old, *snap.v, &changed) : E_OUTOFMEMORY;
+            adopted = (hr >= 0 && nb != nullptr);
         }
     }
+    if (adopted) refs.give(nb);
     if (old) old->unpin();
     if (hr >= 0) g->post(EC_CLOCK_CHANGED, 0, 0);   /* on every call, the same clock too (Win11 26100) */
     return hr;
