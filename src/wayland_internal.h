@@ -525,6 +525,7 @@ bool focus_request(struct tt_wl_window *ww);
 void reset_pointer_frame(void);
 void pres_request(struct tt_wl_window *ww, bool content);
 void pres_defer_remove(struct tt_wl_window *ww);
+bool pres_rearm_vrr_locked(struct tt_wl_window *ww);
 void ptr_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t button, uint32_t state);
 extern const struct zwp_relative_pointer_v1_listener relptr_listener;
 void stop_repeat(void);
@@ -539,6 +540,8 @@ bool deco_send(struct tt_wl_window *ww);
 void deco_run_due(void);
 int64_t deco_next_due(void);
 bool size_limits(struct tt_wl_window *ww);   /* the toplevel's min/max size: fixed (no WS_THICKFRAME, floating) or none */
+bool has_content_surface(const struct tt_wl_window *ww);
+struct wl_surface *top_vk_content(struct tt_wl_window *ww);
 struct wl_surface *top_content(struct tt_wl_window *ww);
 void attach_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra *x);
 bool sync_gl_children(struct tt_wl_window *ww, bool commit_parent);

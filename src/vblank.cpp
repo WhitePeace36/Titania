@@ -70,6 +70,7 @@ struct slot {
     uint8_t vrr_active;            /* 1: VRR active on this output, 0: fixed refresh (read lock-free) */
     uint8_t vrr_fb_seen;           /* 1: wp_presentation_feedback has reported refresh for this output */
     uint8_t vrr_drm_probed;        /* 1: initial DRM CRTC VRR_ENABLED probe has run for this output */
+    uint32_t gen;                  /* bumped on claim/remove so cold DRM probes never ABA a recycled slot */
 };
 
 struct slot_block {
@@ -78,6 +79,7 @@ struct slot_block {
 };
 slot_block first_slots;
 pthread_mutex_t write_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t vrr_probe_lock = PTHREAD_MUTEX_INITIALIZER;   /* serializes cold DRM VRR probes (order: vrr_probe_lock -> write_lock) */
 uint32_t wake_word;                /* bumped (and futex-woken) by every feedback event and mode change */
 uint32_t vblank_waiters;           /* threads currently blocked in tt_vblank_wait (Dekker-ordered with wake_word) */
 pthread_mutex_t ev_wait_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -113,8 +115,15 @@ int64_t mhz_period(int mhz) { return (1000000000000LL + mhz / 2) / mhz; }
 slot *find_slot(void *output)
 {
     for (slot_block *b = &first_slots; b; b = __atomic_load_n(&b->next, __ATOMIC_ACQUIRE))
-        for (auto &s : b->items)
-            if (__atomic_load_n(&s.used, __ATOMIC_ACQUIRE) && __atomic_load_n(&s.output, __ATOMIC_RELAXED) == output) return &s;
+        for (auto &s : b->items) {
+            uint32_t sq = __atomic_load_n(&s.seq, __ATOMIC_ACQUIRE);
+            if (sq & 1u) continue;
+            if (__atomic_load_n(&s.used, __ATOMIC_ACQUIRE) &&
+                __atomic_load_n(&s.output, __ATOMIC_RELAXED) == output) {
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                if (__atomic_load_n(&s.seq, __ATOMIC_RELAXED) == sq) return &s;
+            }
+        }
     return nullptr;
 }
 void write_begin(slot *s) { __atomic_store_n(&s->seq, s->seq + 1, __ATOMIC_RELAXED); __atomic_thread_fence(__ATOMIC_RELEASE); }
@@ -133,6 +142,7 @@ slot *claim_slot(void *output, int mhz)
             s.anchor_ns = 0; s.anchor_count = s.floor_count = s.anchor_msc = 0;
             s.frac_ns = 0; s.present_ns = 0; s.presents = 0;
             s.vrr_active = 0; s.vrr_fb_seen = 0; s.vrr_drm_probed = 0;
+            s.gen++;
             s.period_ns = mhz_period(mhz); s.mode_mhz = mhz;
             __atomic_store_n(&s.used, true, __ATOMIC_RELEASE);
             write_end(&s);
@@ -143,6 +153,7 @@ slot *claim_slot(void *output, int mhz)
     if (!blk) return nullptr;
     slot &s = blk->items[0];
     s.output = output;
+    s.gen = 1;
     s.period_ns = mhz_period(mhz); s.mode_mhz = mhz;
     s.used = true;
     __atomic_store_n(&tail->next, blk, __ATOMIC_RELEASE);
@@ -234,6 +245,7 @@ void tt_vblank_remove(void *output)
         tt::SysvScopedLock l(write_lock);
         if (slot *s = find_slot(output)) {
             write_begin(s);
+            __atomic_store_n(&s->used, false, __ATOMIC_RELEASE);   /* clear used before output so concurrent output==NULL readers cannot match */
             __atomic_store_n(&s->output, (void *)nullptr, __ATOMIC_RELAXED);
             s->anchored = s->vsync_seen = false;
             s->anchor_ns = 0; s->anchor_count = s->floor_count = s->anchor_msc = 0;
@@ -241,9 +253,9 @@ void tt_vblank_remove(void *output)
             __atomic_store_n(&s->vrr_active, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&s->vrr_fb_seen, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&s->vrr_drm_probed, 0u, __ATOMIC_RELEASE);
+            s->gen++;
             s->period_ns = mhz_period(60000);
             s->mode_mhz = 60000;
-            __atomic_store_n(&s->used, false, __ATOMIC_RELEASE);
             write_end(s);
             removed = true;
         }
@@ -679,19 +691,36 @@ WINAPI __attribute__((no_stack_protector)) bool tt_vblank_scanline_ms(int mon, u
 
 void tt_vblank_vrr_invalidate_drm(void *output)
 {
+    tt::SysvScopedLock l(write_lock);
     if (slot *s = find_slot(output)) {
-        if (!__atomic_load_n(&s->vrr_fb_seen, __ATOMIC_ACQUIRE))
+        if (!__atomic_load_n(&s->vrr_fb_seen, __ATOMIC_ACQUIRE)) {
+            s->gen++;
             __atomic_store_n(&s->vrr_drm_probed, 0u, __ATOMIC_RELEASE);
+        }
     }
 }
 
 static WINAPI __attribute__((noinline, cold)) uint32_t vblank_vrr_probe_slow_ms(void *output, const char *output_name)
 {
+    tt::SysvScopedLock pl(vrr_probe_lock);
+    uint32_t slot_gen = 0;
+    {
+        tt::SysvScopedLock l(write_lock);
+        slot *s = find_slot(output);
+        if (!s) {
+            if (output != nullptr) return 0u;   /* removed/unknown wl_output*: never resurrect a dead slot */
+            s = claim_slot(nullptr, 60000);
+            if (!s) return 0u;
+        }
+        if (__atomic_load_n(&s->vrr_fb_seen, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&s->vrr_drm_probed, __ATOMIC_ACQUIRE))
+            return __atomic_load_n(&s->vrr_active, __ATOMIC_RELAXED) ? 1u : 0u;
+        slot_gen = s->gen;
+    }
     int vrr = (output_name && *output_name) ? tt_display_connector_vrr_enabled(output_name) : -1;
     tt::SysvScopedLock l(write_lock);
     slot *s = find_slot(output);
-    if (!s) s = claim_slot(output, 60000);
-    if (!s) return vrr > 0 ? 1u : 0u;
+    if (!s || s->gen != slot_gen) return vrr > 0 ? 1u : 0u;
     if (!__atomic_load_n(&s->vrr_fb_seen, __ATOMIC_ACQUIRE))
         __atomic_store_n(&s->vrr_active, vrr > 0 ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&s->vrr_drm_probed, 1u, __ATOMIC_RELEASE);
@@ -704,11 +733,18 @@ WINAPI __attribute__((no_stack_protector)) uint32_t tt_vblank_vrr_active_ms(void
 {
     for (slot_block *b = &first_slots; b; b = __atomic_load_n(&b->next, __ATOMIC_ACQUIRE)) {
         for (const auto &s : b->items) {
+            uint32_t sq = __atomic_load_n(&s.seq, __ATOMIC_ACQUIRE);
+            if (__builtin_expect(sq & 1u, 0)) continue;
             if (__atomic_load_n(&s.used, __ATOMIC_ACQUIRE) &&
                 __atomic_load_n(&s.output, __ATOMIC_RELAXED) == output) {
-                if (__builtin_expect(__atomic_load_n(&s.vrr_fb_seen, __ATOMIC_ACQUIRE) ||
-                                     __atomic_load_n(&s.vrr_drm_probed, __ATOMIC_ACQUIRE), 1))
-                    return __atomic_load_n(&s.vrr_active, __ATOMIC_RELAXED) ? 1u : 0u;
+                uint8_t fb = __atomic_load_n(&s.vrr_fb_seen, __ATOMIC_ACQUIRE);
+                uint8_t dp = __atomic_load_n(&s.vrr_drm_probed, __ATOMIC_ACQUIRE);
+                uint8_t act = __atomic_load_n(&s.vrr_active, __ATOMIC_RELAXED);
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                if (__builtin_expect(__atomic_load_n(&s.seq, __ATOMIC_RELAXED) != sq, 0))
+                    return vblank_vrr_probe_slow_ms(output, output_name);
+                if (__builtin_expect(fb || dp, 1))
+                    return act ? 1u : 0u;
                 return vblank_vrr_probe_slow_ms(output, output_name);
             }
         }

@@ -605,20 +605,33 @@ WINAPI __attribute__((no_stack_protector)) tt_monitor *tt_wl_monitor_fast_ms(uin
     if (mon_idx >= 0 && mon_idx < l.n) return &l.m[mon_idx];
     return &l.m[0];
 }
+extern void tt_wl_pres_rearm_now(bool force);
+extern void tt_vblank_vrr_invalidate_drm(void *wl_output);
+/* under tt_wl_lock: re-arm VRR feedback polling after fullscreen/output/swapchain change.
+ * Returns true if pres_request() queued protocol data (caller flushes after unlock). */
+bool tt_wl::pres_rearm_vrr_locked(struct tt_wl_window *ww)
+{
+    if (!ww) return false;
+    ww->vrr_rearm_left = 2;
+    if (!wl.presentation) {
+        tt_vblank_vrr_invalidate_drm(ww->out_last);
+        return false;
+    }
+    bool sent = false;
+    if (ww->win && ww->shown && !ww->fb_content && !ww->pres_queued && has_content_surface(ww)) {
+        pres_request(ww, true);
+        sent = ww->fb_content != NULL;
+    }
+    tt_wl_pres_rearm_now(true);
+    return sent;
+}
 void tt_wl_vrr_rearm_window(struct tt_wl_window *ww)
 {
     if (!ww || !wl.ok) return;
-    extern void tt_wl_pres_rearm_now(bool force);
-    extern void tt_vblank_vrr_invalidate_drm(void *wl_output);
-    bool has_pres = false;
-    void *out = NULL;
     tt_wl_lock();
-    ww->vrr_rearm_left = 2;
-    has_pres = wl.presentation != NULL;
-    out = ww->out_last;
+    bool sent = pres_rearm_vrr_locked(ww);
     tt_wl_unlock();
-    if (has_pres) tt_wl_pres_rearm_now(true);
-    else tt_vblank_vrr_invalidate_drm(out);
+    if (sent) flush();
 }
 
 /* ------------------------------------------------------------------ vblank timing (vblank.cpp) */
@@ -696,7 +709,7 @@ static void pres_rearm_due(int64_t *now_out)
     tt_wl_lock();
     for (struct tt_wl_window *ww = pres_deferred_head, *next; ww; ww = next) {
         next = ww->pres_next;
-        if ((!ww->vk_surface && !ww->vk_extras) || !ww->shown || ww->fb_content || ww->pres_next_ns <= 0) {
+        if (!has_content_surface(ww) || !ww->shown || ww->fb_content || ww->pres_next_ns <= 0) {
             pres_defer_unlink_locked(ww);
             continue;
         }
@@ -736,7 +749,7 @@ static void fb_finish(pres_req *r, struct wp_presentation_feedback *f, bool pres
         if (ww->fb_content == r) {
             ww->fb_content = NULL;
             if (presented) ww->pres_anchored = true;
-            if ((ww->vk_surface || ww->vk_extras) && ww->shown) {
+            if (has_content_surface(ww) && ww->shown) {
                 /* Keep 50 ms backoff while unanchored and 4 Hz (250 ms) while vblank waiters are
                  * active; once anchored with no vblank waiters, back off to 4 s so event_thread
                  * stops waking and flushing shared wl.display unnecessarily. */
@@ -1134,8 +1147,6 @@ static void surf_enter(void *d, struct wl_surface *s, struct wl_output *o)
 {
     struct tt_wl_window *ww = (tt_wl_window *)d;
     bool need_flush = false;
-    bool rearm_vrr = false, vrr_has_pres = false;
-    void *vrr_out = NULL;
     tt_window *notify_win = NULL;
     uint32_t notify_dpi = 0;
     tt_wl_lock();
@@ -1151,20 +1162,11 @@ static void surf_enter(void *d, struct wl_surface *s, struct wl_output *o)
         if (prev_out != o) {
             output_scale_changed_locked(ww, oi, &need_flush, &notify_win, &notify_dpi);
             if (wl.pointer_focus == ww) cursor_scale_changed();
-            if (ww->vk_surface || ww->vk_extras) {
-                ww->vrr_rearm_left = 2;
-                rearm_vrr = true;
-                vrr_has_pres = wl.presentation != NULL;
-                vrr_out = ww->out_last;
-            }
+            if (has_content_surface(ww))
+                need_flush |= pres_rearm_vrr_locked(ww);
         }
     }
     tt_wl_unlock();
-    if (rearm_vrr) {
-        extern void tt_vblank_vrr_invalidate_drm(void *wl_output);
-        if (vrr_has_pres) tt_wl_pres_rearm_now(true);
-        else tt_vblank_vrr_invalidate_drm(vrr_out);
-    }
     if (need_flush) wl_mark_flush();
     if (notify_win && notify_dpi) tt_user_on_dpi_changed(notify_win, notify_dpi);
 }
@@ -1172,8 +1174,6 @@ static void surf_leave(void *d, struct wl_surface *s, struct wl_output *o)
 {
     struct tt_wl_window *ww = (tt_wl_window *)d;
     bool need_flush = false;
-    bool rearm_vrr = false, vrr_has_pres = false;
-    void *vrr_out = NULL;
     tt_window *notify_win = NULL;
     uint32_t notify_dpi = 0;
     tt_wl_lock();
@@ -1191,19 +1191,10 @@ static void surf_leave(void *d, struct wl_surface *s, struct wl_output *o)
     if (ww->out_last != prev_out) {
         if (oi >= 0) output_scale_changed_locked(ww, oi, &need_flush, &notify_win, &notify_dpi);
         if (wl.pointer_focus == ww) cursor_scale_changed();
-        if (ww->vk_surface || ww->vk_extras) {
-            ww->vrr_rearm_left = 2;
-            rearm_vrr = true;
-            vrr_has_pres = wl.presentation != NULL;
-            vrr_out = ww->out_last;
-        }
+        if (has_content_surface(ww))
+            need_flush |= pres_rearm_vrr_locked(ww);
     }
     tt_wl_unlock();
-    if (rearm_vrr) {
-        extern void tt_vblank_vrr_invalidate_drm(void *wl_output);
-        if (vrr_has_pres) tt_wl_pres_rearm_now(true);
-        else tt_vblank_vrr_invalidate_drm(vrr_out);
-    }
     if (need_flush) wl_mark_flush();
     if (notify_win && notify_dpi) tt_user_on_dpi_changed(notify_win, notify_dpi);
 }
@@ -1531,6 +1522,8 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t name)
                             dpi_notes.push_back({ notify_win, notify_dpi });
                     }
                     if (wl.pointer_focus == ww) cursor_scale_changed();
+                    if (has_content_surface(ww))
+                        need_flush |= pres_rearm_vrr_locked(ww);
                 }
             }
             tt_vblank_remove(o);

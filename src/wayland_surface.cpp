@@ -810,7 +810,7 @@ bool tt_wl::content_covers_parent_opaque(const struct tt_wl_window *ww)
     if (ww->surf_w <= 0 || ww->surf_h <= 0) return false;
     if (ww->attached_surf_w != ww->surf_w || ww->attached_surf_h != ww->surf_h) return false;
     if (ww->vk_x != 0 || ww->vk_y != 0 || ww->vk_w != ww->surf_w || ww->vk_h != ww->surf_h) return false;
-    struct wl_surface *top = top_content((struct tt_wl_window *)ww);
+    struct wl_surface *top = top_vk_content((struct tt_wl_window *)ww);
     if (!top) return false;
     if (top == ww->vk_surface) return ww->vk_opaque_state == 1 && (ww->vk_presented || (!ww->local_presenters && ww->remote_content));
     for (auto *x = ww->vk_extras; x; x = x->next)
@@ -3040,7 +3040,7 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     attach_background_impl(ww, true);
     if (!configure_current(ww, x)) { tt_wl_unlock(); return; }
     pres_request(ww, false);
-    if ((ww->vk_surface || ww->vk_extras) && !ww->fb_content && !ww->pres_next_ns) pres_request(ww, true);
+    if (has_content_surface(ww) && !ww->fb_content && !ww->pres_next_ns) pres_request(ww, true);
     update_constraint(ww);   /* clip region in surface units follows the new size/scale; committed right below */
     bool mapped_now = !ww->configured;
     bool activated_now = false, suspended_changed = false;
@@ -3079,18 +3079,10 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
                    w ? w->hwnd : NULL, ww->pending_w, ww->pending_h, (int)ww->pending_fs, (int)ww->pending_max,
                    ww->surf_w, ww->surf_h, ww->app_w, ww->app_h, (int)ww->fullscreen, settled);
     }
-    bool vrr_rearm = fs_changed && (ww->vk_surface || ww->vk_extras);
-    bool vrr_has_pres = wl.presentation != NULL;
-    void *vrr_out = ww->out_last;
-    if (vrr_rearm) ww->vrr_rearm_left = 2;
+    if (fs_changed && has_content_surface(ww))
+        pres_rearm_vrr_locked(ww);
     bool inhibit_changed = update_inhibit_locked(ww);
     tt_wl_unlock();
-    if (vrr_rearm) {
-        extern void tt_wl_pres_rearm_now(bool force);
-        extern void tt_vblank_vrr_invalidate_drm(void *wl_output);
-        if (vrr_has_pres) tt_wl_pres_rearm_now(true);
-        else tt_vblank_vrr_invalidate_drm(vrr_out);
-    }
     wl_mark_flush();
     if (inhibit_changed || activated_now || suspended_changed) flush();
     if (suspended_changed) tt_xembed_relayout();

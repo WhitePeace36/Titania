@@ -457,13 +457,18 @@ int tt_display_connector_vrr_enabled(const char *output_name)
     snprintf(devnode, sizeof devnode, "/dev/dri/%.*s", (int)(dash - conn.c_str()), conn.c_str());
     int fd = tt_open_eintr(devnode, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
+    drm_set_client_cap cap = { DRM_CLIENT_CAP_ATOMIC, 1 };
+    tt_drm_ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap);
     uint32_t crtc_id = 0;
     uint64_t prop_val = 0;
     if (drm_find_prop_u64(fd, cid, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID", &prop_val)) {
         crtc_id = (uint32_t)prop_val;
     } else {
+        drm_mode_modeinfo dummy = {};
         drm_mode_get_connector gc = {};
         gc.connector_id = cid;
+        gc.count_modes = 1;   /* drmModeGetConnectorCurrent idiom: avoid 50-300 ms fill_modes() reprobe */
+        gc.modes_ptr = (uint64_t)(uintptr_t)&dummy;
         if (!tt_drm_ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &gc) && gc.encoder_id) {
             drm_mode_get_encoder ge = {};
             ge.encoder_id = gc.encoder_id;

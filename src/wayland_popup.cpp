@@ -2382,7 +2382,7 @@ void tt_wl::ensure_vk_surface(struct tt_wl_window *ww)
         wl_surface_set_user_data(ww->vk_surface, ww);
         wl_subsurface_set_position(ww->vk_sub, 0, 0);
         wl_subsurface_set_desync(ww->vk_sub);
-        restack_gl_children_above_locked(ww, top_content(ww));
+        restack_gl_children_above_locked(ww, top_vk_content(ww));
         restack_child_subsurfaces_locked(ww);
         if (ww->is_popup) apply_popup_input_region(ww);   /* empty region (click-through / tooltip) goes onto vs too */
         else if (ww->in_on) send_input_region(ww);
@@ -2518,14 +2518,51 @@ int tt_wl_test_content_type(struct tt_wl_window *ww)
  * placement and no input (pointer events stay on vk_surface below). Windows' blt model shows the
  * latest Present of either swapchain; here the subsurface that presents is raised above the others. */
 int tt_wl_wsi_extras;   /* live siblings in the process: vulkan.cpp's present path asks nothing while 0 */
-/* under the lock: the content surface stacked highest */
-struct wl_surface *tt_wl::top_content(struct tt_wl_window *ww)
+/* under the lock: whether ww has any active content surface (main, extra, or mapped child) */
+bool tt_wl::has_content_surface(const struct tt_wl_window *ww)
+{
+    if (!ww) return false;
+    if (ww->vk_surface || ww->vk_extras) return true;
+    for (auto *c = ww->gl_children; c; c = c->next) if (c->sub && c->s) return true;
+    return false;
+}
+/* under the lock: highest primary/extra Vulkan/GL content surface (excludes gl_children) */
+struct wl_surface *tt_wl::top_vk_content(struct tt_wl_window *ww)
 {
     bool use_vk = ww->vk_surface && (!ww->vk_extras || vk_primary_active(ww) || ww->remote_content || ww->vk_stale);
     struct wl_surface *top = use_vk ? ww->vk_surface : NULL;
     uint32_t z = use_vk ? ww->vk_z : 0;
     for (auto *x = ww->vk_extras; x; x = x->next) if (!top || x->z > z) { z = x->z; top = x->s; }
     return top;
+}
+/* under the lock: the content surface stacked highest (includes active gl_children when none above) */
+struct wl_surface *tt_wl::top_content(struct tt_wl_window *ww)
+{
+    bool has_gl = false;
+    for (auto *c = ww->gl_children; c; c = c->next) if (c->sub && c->s) { has_gl = true; break; }
+    bool use_vk = ww->vk_surface && (vk_primary_active(ww) || ww->remote_content || (!ww->vk_extras && !has_gl));
+    struct wl_surface *top = use_vk ? ww->vk_surface : NULL;
+    uint32_t z = use_vk ? ww->vk_z : 0;
+    for (auto *x = ww->vk_extras; x; x = x->next) if (!top || x->z > z) { z = x->z; top = x->s; }
+    for (auto *c = ww->gl_children; c; c = c->next) if (c->sub && c->s && (!top || c->z > z)) { z = c->z; top = c->s; }
+    return top;
+}
+/* under the lock: drop fb_content targeting removed surface s and re-arm on remaining content surface */
+static bool content_surface_removed_locked(struct tt_wl_window *ww, struct wl_surface *s)
+{
+    if (!ww) return false;
+    bool had_fb = (ww->fb_content && (!s || ww->fb_content->s == s));
+    if (had_fb) ww->fb_content = NULL;
+    if (!has_content_surface(ww)) {
+        pres_defer_remove(ww);
+        ww->pres_anchored = false;
+        return false;
+    }
+    if (had_fb && ww->win && ww->shown) {
+        pres_request(ww, true);
+        return ww->fb_content != NULL;
+    }
+    return false;
 }
 /* under the lock: x's subsurface role on the toplevel's surface, above the other content surfaces */
 void tt_wl::attach_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra *x)
@@ -2546,7 +2583,7 @@ static struct wl_surface *create_extra(struct tt_wl_window *ww, bool wsi)
         sub = wl_subcompositor_get_subsurface(wl.subcompositor, s, ww->surface);
         if (!sub) { wl_surface_destroy(s); return NULL; }
     }
-    struct wl_surface *below = top_content(ww);
+    struct wl_surface *below = top_vk_content(ww);
     auto *x = new (std::nothrow) tt_wl_window::vk_extra{ s, sub, NULL, NULL, NULL, ++ww->vk_z_next, -1, false, wsi, false, ww->vk_extras };
     if (!x) {
         if (sub) wl_subsurface_destroy(sub);
@@ -2627,6 +2664,8 @@ static bool reap_dead_wsi_locked(void *wls, bool destroy_surface = true)
 static void destroy_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra *x, bool keep)
 {
     for (auto **p = &ww->vk_extras; *p; p = &(*p)->next) if (*p == x) { *p = x->next; break; }
+    if (ww->local_presenters > 0) ww->local_presenters--;
+    content_surface_removed_locked(ww, x->s);
     if (x->tearing) wp_tearing_control_v1_destroy(x->tearing);
     if (x->ctype) wp_content_type_v1_destroy(x->ctype);
     if (x->vp) wp_viewport_destroy(x->vp);
@@ -2641,7 +2680,6 @@ static void destroy_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra
         wl_surface_destroy(x->s);
         delete x;
     }
-    if (ww->local_presenters > 0) ww->local_presenters--;
     __atomic_sub_fetch(&tt_wl_wsi_extras, 1, __ATOMIC_RELAXED);
 }
 
@@ -2723,13 +2761,17 @@ static bool vulkan_surface_gone_locked(struct tt_wl_window *ww, void *wls)
                 wl_surface_attach(ww->vk_surface, NULL, 0, 0);
                 wl_surface_commit(ww->vk_surface);
                 ww->vk_stale = false;
-                if (ww->fb_content && ww->fb_content->s == ww->vk_surface) {
-                    ww->fb_content = NULL;
-                    pres_request(ww, true);
-                }
+                content_surface_removed_locked(ww, ww->vk_surface);
                 gdi_flush_deferred_locked(ww);
             } else {
                 ww->vk_stale = true;
+                if (ww->fb_content && ww->fb_content->s == ww->vk_surface) {
+                    struct wl_surface *top = top_content(ww);
+                    if (top && top != ww->vk_surface) {
+                        ww->fb_content = NULL;
+                        if (ww->win && ww->shown) pres_request(ww, true);
+                    }
+                }
             }
             update_constraint();
             changed = true;
@@ -2753,7 +2795,7 @@ void tt_wl_vulkan_presented(struct tt_wl_window *ww, void *wls)
 {
     if (!ww || !wls) return;
     tt_wl_lock();
-    struct wl_surface *top = ww->vk_extras ? top_content(ww) : (struct wl_surface *)wls;
+    struct wl_surface *top = ww->vk_extras ? top_vk_content(ww) : (struct wl_surface *)wls;
     bool raised = false;
     if (top != wls && (ww->vk_surface || ww->vk_extras)) {   /* (not on a destroyed window) */
         struct wl_subsurface *sub = NULL;
@@ -2837,7 +2879,7 @@ void tt_wl_vulkan_set_presented(struct tt_wl_window *ww, void *wls, bool present
 void *tt_wl_test_top_content(struct tt_wl_window *ww)
 {
     tt_wl_lock();
-    void *s = ww && (ww->vk_surface || ww->vk_extras) ? top_content(ww) : NULL;
+    void *s = has_content_surface(ww) ? top_content(ww) : NULL;
     tt_wl_unlock();
     return s;
 }
@@ -2872,19 +2914,19 @@ void *tt_wl_detach_content_surface(struct tt_wl_window *ww, void *wls)
             if ((*p)->s == wls) {
                 tt_wl_window::vk_extra *x = *p;
                 *p = x->next;
+                if (ww->local_presenters > 0) ww->local_presenters--;
                 s = x->s;
                 had_sub = x->sub != NULL;
                 if (x->tearing) wp_tearing_control_v1_destroy(x->tearing);
                 if (x->ctype) wp_content_type_v1_destroy(x->ctype);
                 if (x->vp) wp_viewport_destroy(x->vp);
                 if (x->sub) wl_subsurface_destroy(x->sub);
-                if (ww->fb_content && ww->fb_content->s == s) ww->fb_content = NULL;
+                content_surface_removed_locked(ww, s);
                 if (wl.confined && wl.confined_surface == s) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; dropped_constraint = true; }
                 if (wl.idle_inhibitor && wl.inhibit_surface == s) { zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor); wl.idle_inhibitor = NULL; wl.inhibit_surface = NULL; dropped_inhibit = true; }
                 if (wl.locked && wl.locked_surface == s) { drop_lock(false); wl.locked_surface = NULL; dropped_constraint = true; }
                 wl_surface_set_user_data(s, NULL);
                 delete x;
-                if (ww->local_presenters > 0) ww->local_presenters--;
                 __atomic_sub_fetch(&tt_wl_wsi_extras, 1, __ATOMIC_RELAXED);
                 break;
             }
@@ -2897,11 +2939,6 @@ void *tt_wl_detach_content_surface(struct tt_wl_window *ww, void *wls)
         if (ww->tearing) { wp_tearing_control_v1_destroy(ww->tearing); ww->tearing = NULL; ww->tearing_async = false; }
         if (ww->vk_ctype) { wp_content_type_v1_destroy(ww->vk_ctype); ww->vk_ctype = NULL; }
         if (ww->syncobj) { wp_linux_drm_syncobj_surface_v1_destroy(ww->syncobj); ww->syncobj = NULL; }
-        if (!ww->vk_extras) {
-            pres_defer_remove(ww);
-            ww->pres_anchored = false;
-        }
-        if (ww->fb_content && ww->fb_content->s == s) ww->fb_content = NULL;
         if (ww->vk_viewport) { wp_viewport_destroy(ww->vk_viewport); ww->vk_viewport = NULL; }
         if (ww->vk_sub) { wl_subsurface_destroy(ww->vk_sub); ww->vk_sub = NULL; }
         if (wl.confined && wl.confined_surface == s) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; dropped_constraint = true; }
@@ -2913,6 +2950,7 @@ void *tt_wl_detach_content_surface(struct tt_wl_window *ww, void *wls)
         ww->vk_presented = false;
         ww->vk_stale = false;
         if (vk_primary_active(ww)) ww->local_presenters--;
+        content_surface_removed_locked(ww, s);
     }
     bool flushed = gdi_flush_deferred_locked(ww);
     if (!flushed && had_sub && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);   /* the subsurface's removal is the parent's state */
@@ -3009,6 +3047,7 @@ static bool sync_gl_child_locked(struct tt_wl_window *ww, struct tt_wl_child *c,
             wl_subsurface_destroy(c->sub);
             c->sub = NULL;
             c->px = c->py = INT_MIN;
+            content_surface_removed_locked(ww, c->s);
             if (commit_parent && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
             return true;
         }
@@ -3034,7 +3073,8 @@ static bool sync_gl_child_locked(struct tt_wl_window *ww, struct tt_wl_child *c,
         c->sub = wl.subcompositor ? wl_subcompositor_get_subsurface(wl.subcompositor, c->s, ww->surface) : NULL;
         if (!c->sub) return false;
         wl_subsurface_set_desync(c->sub);
-        struct wl_surface *above = (ww->vk_surface || ww->vk_extras) ? top_content(ww) : ww->surface;
+        struct wl_surface *above = top_vk_content(ww);
+        if (!above) above = ww->surface;
         uint32_t max_z = 0;
         for (auto *o = ww->gl_children; o; o = o->next)
             if (o != c && o->sub && o->z < c->z && o->z >= max_z) { max_z = o->z; above = o->s; }
@@ -3042,6 +3082,8 @@ static bool sync_gl_child_locked(struct tt_wl_window *ww, struct tt_wl_child *c,
         restack_child_subsurfaces_locked(ww);
         c->px = c->py = INT_MIN;
         parent_dirty = true;
+        if (ww->win && ww->shown && !ww->fb_content && !ww->pres_queued)
+            pres_request(ww, true);
     }
     if (px != c->px || py != c->py) {
         wl_subsurface_set_position(c->sub, px, py);
@@ -3092,6 +3134,7 @@ void tt_wl::detach_gl_children(struct tt_wl_window *ww)
         ww->gl_children = c->next;
         c->next = NULL;
         gl_child_teardown_role_locked(c);
+        if (ww->fb_content && ww->fb_content->s == c->s) ww->fb_content = NULL;
         if (c->wsi) {
             if (!c->dead && c->s) {
                 c->dead = true;
@@ -3125,6 +3168,7 @@ static bool gl_child_reparent_locked(struct tt_wl_child *c, struct tt_wl_window 
             if (old->configured && old->shown && old->surface) wl_surface_commit(old->surface);
             flushed = true;
         }
+        flushed |= content_surface_removed_locked(old, c->s);
     }
     c->owner = new_ww;
     if (c->wsi) __atomic_add_fetch(&tt_wl_child_reparent_gen, 1, __ATOMIC_RELEASE);
@@ -3209,6 +3253,7 @@ static struct tt_wl_child *child_create(struct tt_wl_window *ww, HWND hwnd, void
         (ww->surf_w - ww->vk_w > 1 || ww->surf_h - ww->vk_h > 1);
     if (bars) attach_background(ww);
     if (!sync_gl_child_locked(ww, c, true) && bars) wl_surface_commit(ww->surface);
+    if (c->sub && !ww->fb_content && !ww->pres_queued) pres_request(ww, true);
     if (display) *display = tt_wl_display();
     tt_wl_unlock();
     flush();
@@ -3236,6 +3281,7 @@ void tt_wl_child_presented(struct tt_wl_child *c, struct tt_wl_window *ww)
     tt_wl_lock();
     if (c->dead || !c->s) { tt_wl_unlock(); return; }
     bool dirty = gl_child_reparent_locked(c, ww);
+    bool pres = false;
     if (c->owner) {
         dirty |= sync_gl_child_locked(c->owner, c, false);
         if (c->sub) {
@@ -3248,12 +3294,18 @@ void tt_wl_child_presented(struct tt_wl_child *c, struct tt_wl_window *ww)
                 c->z = ++c->owner->vk_z_next;
                 dirty = true;
             }
+            if (top_sib && c->owner->fb_content && c->owner->fb_content->s != c->s)
+                c->owner->fb_content = NULL;
+            if (!c->owner->fb_content && !c->owner->pres_queued) {
+                pres_request(c->owner, true);
+                pres = c->owner->fb_content != NULL;
+            }
         }
         if (dirty && c->owner->configured && c->owner->shown && c->owner->surface)
             wl_surface_commit(c->owner->surface);
     }
     tt_wl_unlock();
-    if (dirty) flush();
+    if (dirty || pres) flush();
 }
 bool tt_wl_child_kill_wsi(struct tt_wl_child *c)
 {
@@ -3268,6 +3320,7 @@ bool tt_wl_child_kill_wsi(struct tt_wl_child *c)
     if (wl.ok) {
         bool had_sub = c->sub != NULL;
         gl_child_teardown_role_locked(c);
+        if (ww) changed |= content_surface_removed_locked(ww, c->s);
         if (had_sub && ww && ww->configured && ww->shown && ww->surface) {
             wl_surface_commit(ww->surface);
             changed = true;
@@ -3319,13 +3372,14 @@ void *tt_wl_child_detach(struct tt_wl_child *c)
     }
     bool had_sub = c->sub != NULL;
     gl_child_teardown_role_locked(c);
+    bool pres_rearmed = ww && content_surface_removed_locked(ww, c->s);
     bool flushed = ww && gdi_flush_deferred_locked(ww);
     if (!flushed && had_sub && ww && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
     struct wl_surface *s = c->s;
     if (s) wl_surface_set_user_data(s, NULL);
     delete c;
     tt_wl_unlock();
-    if (s || had_sub) flush();
+    if (s || had_sub || pres_rearmed) flush();
     return s;
 }
 struct tt_wl_detached_role {
@@ -3346,24 +3400,24 @@ struct tt_wl_detached_role *tt_wl_defer_detach_content_surface(struct tt_wl_wind
     auto *r = new (std::nothrow) tt_wl_detached_role{};
     if (!r) return NULL;
     tt_wl_lock();
-    bool dropped_constraint = false, dropped_inhibit = false;
+    bool dropped_constraint = false, dropped_inhibit = false, pres_rearmed = false;
     if (wls) {
         for (auto **p = &ww->vk_extras; *p; p = &(*p)->next) {
             if ((*p)->s == wls) {
                 tt_wl_window::vk_extra *x = *p;
                 *p = x->next;
+                if (ww->local_presenters > 0) ww->local_presenters--;
                 r->ww = ww;
                 r->s = x->s;
                 r->sub = x->sub;
                 r->vp = x->vp;
                 r->tearing = x->tearing;
                 r->ctype = x->ctype;
-                if (ww->fb_content && ww->fb_content->s == r->s) ww->fb_content = NULL;
+                pres_rearmed |= content_surface_removed_locked(ww, r->s);
                 if (wl.confined && wl.confined_surface == r->s) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; dropped_constraint = true; }
                 if (wl.idle_inhibitor && wl.inhibit_surface == r->s) { zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor); wl.idle_inhibitor = NULL; wl.inhibit_surface = NULL; dropped_inhibit = true; }
                 if (wl.locked && wl.locked_surface == r->s) { drop_lock(false); wl.locked_surface = NULL; dropped_constraint = true; }
                 delete x;
-                if (ww->local_presenters > 0) ww->local_presenters--;
                 __atomic_sub_fetch(&tt_wl_wsi_extras, 1, __ATOMIC_RELAXED);
                 break;
             }
@@ -3388,21 +3442,17 @@ struct tt_wl_detached_role *tt_wl_defer_detach_content_surface(struct tt_wl_wind
         ww->vk_presented = false;
         ww->vk_stale = false;
         dmabuf_fb_end(ww->content_fb);
-        if (!ww->vk_extras) {
-            pres_defer_remove(ww);
-            ww->pres_anchored = false;
-        }
-        if (ww->fb_content && ww->fb_content->s == r->s) ww->fb_content = NULL;
         if (wl.confined && wl.confined_surface == r->s) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; dropped_constraint = true; }
         if (wl.idle_inhibitor && wl.inhibit_surface == r->s) { zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor); wl.idle_inhibitor = NULL; wl.inhibit_surface = NULL; dropped_inhibit = true; }
         if (wl.locked && wl.locked_surface == r->s) { drop_lock(false); wl.locked_surface = NULL; dropped_constraint = true; }
         if (vk_primary_active(ww)) ww->local_presenters--;
+        pres_rearmed |= content_surface_removed_locked(ww, r->s);
     }
     if (r->s && (dropped_constraint || (!ww->local_presenters && !ww->remote_content))) update_constraint();
     if (dropped_inhibit) sync_idle_inhibit_locked();
     tt_wl_unlock();
     if (!r->s) { delete r; return NULL; }
-    if (dropped_constraint || dropped_inhibit) flush();
+    if (dropped_constraint || dropped_inhibit || pres_rearmed) flush();
     return r;
 }
 struct tt_wl_detached_role *tt_wl_defer_detach_child(struct tt_wl_child *c)
@@ -3413,11 +3463,14 @@ struct tt_wl_detached_role *tt_wl_defer_detach_child(struct tt_wl_child *c)
     tt_wl_lock();
     r->ww = c->owner;
     r->child = c;
+    bool pres_rearmed = false;
     if (c->owner) {
         unlink_gl_child_locked(c->owner, c);
         c->owner = NULL;
+        pres_rearmed = content_surface_removed_locked(r->ww, c->s);
     }
     tt_wl_unlock();
+    if (pres_rearmed) flush();
     return r;
 }
 void *tt_wl_finish_deferred_detach(struct tt_wl_detached_role *r)
@@ -3492,6 +3545,7 @@ void tt_wl_child_destroy(struct tt_wl_child *c)
     }
     bool had_sub = c->sub != NULL;
     gl_child_teardown_role_locked(c);
+    if (ww) content_surface_removed_locked(ww, c->s);
     if (c->s) {
         if (c->dead) {
             if (!reap_dead_wsi_locked(c->s)) {
