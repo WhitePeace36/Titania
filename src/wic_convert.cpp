@@ -19,6 +19,7 @@
  */
 #include "wic.h"
 #include "util/endian.h"
+#include "util/guest_probe.h"
 #include <math.h>
 #include <pthread.h>
 #include <emmintrin.h>
@@ -105,7 +106,9 @@ static const wic_pf pfs[] = {
 
 WINAPI TT_NOSP const wic_pf *wic_pf_find(const GUID &g)
 {
-    for (const wic_pf &p : pfs) if (*p.guid == g) return &p;
+    GUID gv{};
+    if (!tt_probe_guid_ref(g, &gv)) return nullptr;
+    for (const wic_pf &p : pfs) if (*p.guid == gv) return &p;
     return nullptr;
 }
 const wic_pf *wic_pf_by_id(int id)
@@ -113,7 +116,7 @@ const wic_pf *wic_pf_by_id(int id)
     for (const wic_pf &p : pfs) if (p.id == id && id) return &p;
     return nullptr;
 }
-const wic_pf *wic_pf_list(size_t *n) { *n = sizeof pfs / sizeof pfs[0]; return pfs; }
+const wic_pf *wic_pf_list(size_t *n) { if (n) *n = sizeof pfs / sizeof pfs[0]; return pfs; }
 
 bool wic_can_convert(const wic_pf *s, const wic_pf *d)
 {

@@ -13,6 +13,8 @@
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/fiber_tls.h"
 #include "util/guest_copy.h"
@@ -506,10 +508,12 @@ WINAPI __attribute__((noinline, cold, no_stack_protector)) HRESULT null_arg_faul
 }
 void mt_free(AM_MEDIA_TYPE *mt)
 {
-    if (!mt || !tt_mem_writable(mt, sizeof *mt)) return;
-    BYTE *fmt = mt->pbFormat;
-    tt::IUnknown *unk = mt->pUnk;
-    mt->pbFormat = nullptr; mt->cbFormat = 0; mt->pUnk = nullptr;
+    AM_MEDIA_TYPE snap{};
+    if (!mt || !tt_mem_writable(mt, sizeof *mt) || !tt_probe_peek_copy(&snap, mt, sizeof snap)) return;
+    BYTE *fmt = snap.pbFormat;
+    tt::IUnknown *unk = snap.pUnk;
+    snap.pbFormat = nullptr; snap.cbFormat = 0; snap.pUnk = nullptr;
+    (void)tt_probe_poke_copy(mt, &snap, sizeof snap);
     if (fmt) {
         if (unk) {
             tt::UnwindUndo unk_u(unk, [](void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
@@ -601,6 +605,8 @@ bool mt_match(const AM_MEDIA_TYPE *p, const AM_MEDIA_TYPE *f)
 }
 HRESULT mt_set_format(AM_MEDIA_TYPE *mt, const GUID &fmt, const void *data, ULONG size)
 {
+    if (!mt) return E_POINTER;
+    if (size && !data) return E_INVALIDARG;
     if (mt->pbFormat) tt_CoTaskMemFree(mt->pbFormat);
     mt->formattype = fmt;
     mt->pbFormat = size ? (BYTE *)co_alloc(size) : nullptr;
@@ -657,32 +663,37 @@ public:
     AM_MEDIA_TYPE *mt_ = nullptr;
     Sample(Allocator *a, BYTE *b, LONG n) : alloc_(a), buf_(b), size_(n), actual_(n) {}
     ~Sample() { AM_MEDIA_TYPE *old = mt_; mt_ = nullptr; mt_delete(old); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        if (*piid == IID_IUnknown || *piid == IID_IMediaSample || *piid == IID_IMediaSample2) { AddRef(); *out = this; return S_OK; }
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IMediaSample || g == IID_IMediaSample2)
+            return tt::com_publish(out, static_cast<IMediaSample2_ *>(this), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override;
-    HRESULT WINAPI GetPointer(BYTE **p) override { if (!p) return E_POINTER; *p = buf_; return S_OK; }
+    HRESULT WINAPI GetPointer(BYTE **p) override { return tt::com_poke_ptr_ms(reinterpret_cast<void **>(p), buf_) ? S_OK : E_POINTER; }
     LONG WINAPI GetSize() override { return size_; }
-    HRESULT WINAPI GetTime(REFERENCE_TIME *s, REFERENCE_TIME *e) override
+    HRESULT WINAPI TT_NOSP GetTime(REFERENCE_TIME *s, REFERENCE_TIME *e) override
     {
-        if (!s || !e) return E_POINTER;
+        if (!s || !e || !tt_mem_writable(s, sizeof(*s)) || !tt_mem_writable(e, sizeof(*e))) return E_POINTER;
         if (!(flags_ & AM_SAMPLE_TIMEVALID)) return (HRESULT)0x80040249;   /* VFW_E_SAMPLE_TIME_NOT_SET */
-        *s = start_;
-        if (flags_ & AM_SAMPLE_STOPVALID) { *e = end_; return S_OK; }
-        *e = start_ + 1;
-        return (HRESULT)0x00040270;   /* VFW_S_NO_STOP_TIME */
+        REFERENCE_TIME sv = start_;
+        REFERENCE_TIME ev = (flags_ & AM_SAMPLE_STOPVALID) ? end_ : start_ + 1;
+        if (!tt_probe_poke_copy(s, &sv, sizeof(sv)) || !tt_probe_poke_copy(e, &ev, sizeof(ev))) return E_POINTER;
+        return (flags_ & AM_SAMPLE_STOPVALID) ? S_OK : (HRESULT)0x00040270;   /* VFW_S_NO_STOP_TIME */
     }
-    HRESULT WINAPI SetTime(REFERENCE_TIME *s, REFERENCE_TIME *e) override
+    HRESULT WINAPI TT_NOSP SetTime(REFERENCE_TIME *s, REFERENCE_TIME *e) override
     {
+        REFERENCE_TIME sv = 0, ev = 0;
+        if (s) {
+            if (!tt_probe_peek_copy(&sv, s, sizeof(sv))) return E_POINTER;
+            if (e && !tt_probe_peek_copy(&ev, e, sizeof(ev))) return E_POINTER;
+        }
         flags_ &= ~(AM_SAMPLE_TIMEVALID | AM_SAMPLE_STOPVALID);
-        if (s) { start_ = *s; flags_ |= AM_SAMPLE_TIMEVALID; if (e) { end_ = *e; flags_ |= AM_SAMPLE_STOPVALID; } }
+        if (s) { start_ = sv; flags_ |= AM_SAMPLE_TIMEVALID; if (e) { end_ = ev; flags_ |= AM_SAMPLE_STOPVALID; } }
         return S_OK;
     }
     HRESULT WINAPI IsSyncPoint() override { return flags_ & AM_SAMPLE_SPLICEPOINT ? S_OK : S_FALSE; }
@@ -698,11 +709,11 @@ public:
     }
     HRESULT WINAPI GetMediaType(AM_MEDIA_TYPE **mt) override
     {
-        if (!tt_probe_out_ptr(reinterpret_cast<void **>(mt))) return E_POINTER;
+        if (!tt::com_clear(mt)) return E_POINTER;
         if (!mt_) return S_FALSE;
         AM_MEDIA_TYPE *dup = mt_dup(mt_);
         if (!dup) return E_OUTOFMEMORY;
-        if (!tt_probe_poke_copy(mt, &dup, sizeof(dup))) {
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(mt), dup)) {
             mt_delete(dup);
             return E_POINTER;
         }
@@ -729,18 +740,21 @@ public:
     }
     HRESULT WINAPI IsDiscontinuity() override { return flags_ & AM_SAMPLE_DATADISCONTINUITY ? S_OK : S_FALSE; }
     HRESULT WINAPI SetDiscontinuity(BOOL v) override { flags_ = v ? flags_ | AM_SAMPLE_DATADISCONTINUITY : flags_ & ~AM_SAMPLE_DATADISCONTINUITY; return S_OK; }
-    HRESULT WINAPI GetMediaTime(LONGLONG *s, LONGLONG *e) override
+    HRESULT WINAPI TT_NOSP GetMediaTime(LONGLONG *s, LONGLONG *e) override
     {
-        if (!s || !e) return E_POINTER;
+        if (!s || !e || !tt_mem_writable(s, sizeof(*s)) || !tt_mem_writable(e, sizeof(*e))) return E_POINTER;
         if (!mtime_) return (HRESULT)0x80040251;   /* VFW_E_MEDIA_TIME_NOT_SET */
-        *s = mstart_; *e = mend_;
+        LONGLONG sv = mstart_, ev = mend_;
+        if (!tt_probe_poke_copy(s, &sv, sizeof(sv)) || !tt_probe_poke_copy(e, &ev, sizeof(ev))) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI SetMediaTime(LONGLONG *s, LONGLONG *e) override
+    HRESULT WINAPI TT_NOSP SetMediaTime(LONGLONG *s, LONGLONG *e) override
     {
         if (!s) { mtime_ = false; return S_OK; }
         if (!e) return E_POINTER;
-        mstart_ = *s; mend_ = *e; mtime_ = true;
+        LONGLONG sv = 0, ev = 0;
+        if (!tt_probe_peek_copy(&sv, s, sizeof(sv)) || !tt_probe_peek_copy(&ev, e, sizeof(ev))) return E_POINTER;
+        mstart_ = sv; mend_ = ev; mtime_ = true;
         return S_OK;
     }
     HRESULT WINAPI TT_NOSP GetProperties(DWORD size, BYTE *p) override
@@ -749,7 +763,8 @@ public:
         AM_SAMPLE2_PROPERTIES pr = {};
         pr.cbData = (DWORD)sizeof pr; pr.dwSampleFlags = flags_; pr.lActual = actual_; pr.tStart = start_; pr.tStop = end_;
         pr.pMediaType = mt_; pr.pbBuffer = buf_; pr.cbBuffer = size_;
-        memcpy(p, &pr, size < sizeof pr ? size : sizeof pr);
+        size_t n = size < sizeof pr ? size : sizeof pr;
+        if (n && !tt_probe_poke_copy(p, &pr, n)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI TT_NOSP SetProperties(DWORD size, const BYTE *p) override
@@ -757,7 +772,8 @@ public:
         if (!p) return E_POINTER;
         if (size < offsetof(AM_SAMPLE2_PROPERTIES, tStart)) return E_INVALIDARG;
         AM_SAMPLE2_PROPERTIES pr = {};
-        memcpy(&pr, p, size < sizeof pr ? size : sizeof pr);
+        size_t n = size < sizeof pr ? size : sizeof pr;
+        if (!tt_probe_peek_copy(&pr, p, n)) return E_POINTER;
         if (pr.lActual < 0 || pr.lActual > size_) return VFW_E_BUFFER_OVERFLOW;
         flags_ = pr.dwSampleFlags & ~AM_SAMPLE_TYPECHANGED; actual_ = pr.lActual;
         if (size >= offsetof(AM_SAMPLE2_PROPERTIES, dwStreamId)) { start_ = pr.tStart; end_ = pr.tStop; }
@@ -802,14 +818,16 @@ public:
         for (BYTE *m : old_mem) free(m);
         old_all.clear(); old_mem.clear();
     }
-    HRESULT WINAPI SetProperties(ALLOCATOR_PROPERTIES *req, ALLOCATOR_PROPERTIES *actual) override
+    HRESULT WINAPI TT_NOSP SetProperties(ALLOCATOR_PROPERTIES *req, ALLOCATOR_PROPERTIES *actual) override
     {
         /* Win11 quartz: NULL actual is E_POINTER, a NULL request is dereferenced (access violation), and
          * actual is zeroed before any check fails */
-        if (!actual) return E_POINTER;
+        if (!actual || !tt_mem_writable(actual, sizeof(*actual))) return E_POINTER;
         if (!req) return null_arg_fault(0);
-        memset(actual, 0, sizeof(*actual));
-        ALLOCATOR_PROPERTIES rv = *req;
+        ALLOCATOR_PROPERTIES zero = {};
+        if (!tt_probe_poke_copy(actual, &zero, sizeof(zero))) return E_POINTER;
+        ALLOCATOR_PROPERTIES rv = {};
+        if (!tt_probe_peek_copy(&rv, req, sizeof(rv))) return E_POINTER;
         ALLOCATOR_PROPERTIES out = {};
         {
             tt::ScopedLock l(lock_);
@@ -830,16 +848,15 @@ public:
             props_.cbBuffer = (LONG)(aligned - (uint64_t)rv.cbPrefix);   /* the prefix + buffer is aligned */
             out = props_;
         }
-        *actual = out;
+        if (!tt_probe_poke_copy(actual, &out, sizeof(out))) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI GetProperties(ALLOCATOR_PROPERTIES *p) override
+    HRESULT WINAPI TT_NOSP GetProperties(ALLOCATOR_PROPERTIES *p) override
     {
-        if (!p) return E_POINTER;
+        if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
         ALLOCATOR_PROPERTIES snap = {};
         { tt::ScopedLock l(lock_); snap = props_; }
-        *p = snap;
-        return S_OK;
+        return tt_probe_poke_copy(p, &snap, sizeof(snap)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI Commit() override
     {
@@ -892,8 +909,7 @@ public:
     }
     HRESULT WINAPI GetBuffer(IMediaSample_ **out, REFERENCE_TIME *, REFERENCE_TIME *, DWORD flags) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         /* Take allocator reference off-lock: when aggregated, AddRef invokes guest outer_->AddRef(). */
         AddRef();
         Sample *s = nullptr;
@@ -920,7 +936,10 @@ public:
             mt_delete(old_mt);
             refs.give(s);
         }
-        *out = s;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IMediaSample_ *>(s))) {
+            s->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI ReleaseBuffer(IMediaSample_ *smp) override
@@ -963,11 +982,8 @@ ULONG Sample::Release()
 
 HRESULT create_mem_allocator(IMemAllocator_ **out)
 {
-    if (!out) return E_POINTER;
-    IMemAllocator_ *a = new (std::nothrow) Allocator();
-    if (!a) { IMemAllocator_ *z = nullptr; (void)tt_probe_poke_copy(out, &z, sizeof(z)); return E_OUTOFMEMORY; }
-    if (!tt_probe_poke_copy(out, &a, sizeof(a))) { a->Release(); return E_POINTER; }
-    return S_OK;
+    if (!tt::com_clear(out)) return E_POINTER;
+    return tt::com_publish_owned(out, new (std::nothrow) Allocator());
 }
 
 namespace {
@@ -975,23 +991,19 @@ class DsDispatchTypeInfo final : public tt::Com<DsDispatchTypeInfo, ITypeInfo> {
     GUID iid_;
 public:
     explicit DsDispatchTypeInfo(const GUID &iid) : iid_(iid) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
         static constexpr GUID kIID_ITypeInfo = { 0x00020401, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
-        if (*piid == IID_IUnknown || *piid == kIID_ITypeInfo) {
-            AddRef();
-            *out = static_cast<ITypeInfo *>(this);
-            return S_OK;
-        }
+        if (g == IID_IUnknown || g == kIID_ITypeInfo)
+            return tt::com_publish(out, static_cast<ITypeInfo *>(this), this);
         return E_NOINTERFACE;
     }
     HRESULT WINAPI GetTypeAttr(TYPEATTR **pp) override
     {
-        if (!pp || !tt_poke_zero(pp, sizeof(*pp))) return E_POINTER;
+        if (!tt::com_clear(pp)) return E_POINTER;
         auto *ta = (TYPEATTR *)tt_heap_alloc(sizeof(TYPEATTR), true);
         if (!ta) return E_OUTOFMEMORY;
         ta->guid = iid_;
@@ -999,21 +1011,22 @@ public:
         ta->memidConstructor = -1;
         ta->memidDestructor = -1;
         ta->cbAlignment = 4;
-        if (!tt_poke_copy(pp, &ta, sizeof ta)) { tt_heap_free(ta); return E_POINTER; }
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(pp), ta)) { tt_heap_free(ta); return E_POINTER; }
         return S_OK;
     }
-    HRESULT WINAPI GetTypeComp(ITypeComp **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetFuncDesc(UINT, FUNCDESC **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER; *pp = nullptr; return (HRESULT)0x8002802Bu /* TYPE_E_ELEMENTNOTFOUND */; }
-    HRESULT WINAPI GetVarDesc(UINT, VARDESC **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER; *pp = nullptr; return (HRESULT)0x8002802Bu; }
-    HRESULT WINAPI GetNames(MEMBERID, BSTR *, UINT, UINT *pc) override { if (!pc || !tt_mem_writable(pc, sizeof(*pc))) return E_POINTER; *pc = 0; return (HRESULT)0x8002802Bu; }
-    HRESULT WINAPI GetRefTypeOfImplType(UINT, HREFTYPE *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return (HRESULT)0x8002802Bu; }
-    HRESULT WINAPI GetImplTypeFlags(UINT, INT *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return (HRESULT)0x8002802Bu; }
+    HRESULT WINAPI GetTypeComp(ITypeComp **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
+    HRESULT WINAPI GetFuncDesc(UINT, FUNCDESC **pp) override { if (!tt::com_clear(pp)) return E_POINTER; return (HRESULT)0x8002802Bu /* TYPE_E_ELEMENTNOTFOUND */; }
+    HRESULT WINAPI GetVarDesc(UINT, VARDESC **pp) override { if (!tt::com_clear(pp)) return E_POINTER; return (HRESULT)0x8002802Bu; }
+    HRESULT WINAPI GetNames(MEMBERID, BSTR *, UINT, UINT *pc) override { if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pc), 0u)) return E_POINTER; return (HRESULT)0x8002802Bu; }
+    HRESULT WINAPI GetRefTypeOfImplType(UINT, HREFTYPE *p) override { if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(p), 0u)) return E_POINTER; return (HRESULT)0x8002802Bu; }
+    HRESULT WINAPI GetImplTypeFlags(UINT, INT *p) override { if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(p), 0u)) return E_POINTER; return (HRESULT)0x8002802Bu; }
     HRESULT WINAPI GetIDsOfNames(WCHAR **names, UINT cNames, MEMBERID *ids) override
     {
         if (!names || !ids) return E_POINTER;
         if (cNames == 0) return E_INVALIDARG;
-        if (cNames > SIZE_MAX / sizeof(*ids) || !tt_mem_writable(ids, (size_t)cNames * sizeof(*ids))) return E_POINTER;
-        for (UINT i = 0; i < cNames; ++i) ids[i] = -1 /* DISPID_UNKNOWN */;
+        if (!tt_probe_read_array(names, cNames, sizeof(*names)) || !tt_probe_write_array(ids, cNames, sizeof(*ids))) return E_POINTER;
+        for (UINT i = 0; i < cNames; ++i)
+            if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(ids + i), (uint32_t)-1 /* DISPID_UNKNOWN */)) return E_POINTER;
         return (HRESULT)0x80020006u /* DISP_E_UNKNOWNNAME */;
     }
     HRESULT WINAPI Invoke(void *, MEMBERID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return (HRESULT)0x80020003u /* DISP_E_MEMBERNOTFOUND */; }
@@ -1023,10 +1036,10 @@ public:
         if (doc && !tt_mem_writable(doc, sizeof(*doc))) return E_POINTER;
         if (help_ctx && !tt_mem_writable(help_ctx, sizeof(*help_ctx))) return E_POINTER;
         if (help_file && !tt_mem_writable(help_file, sizeof(*help_file))) return E_POINTER;
-        if (name) *name = nullptr;
-        if (doc) *doc = nullptr;
-        if (help_ctx) *help_ctx = 0;
-        if (help_file) *help_file = nullptr;
+        if (name && !tt::com_clear(name)) return E_POINTER;
+        if (doc && !tt::com_clear(doc)) return E_POINTER;
+        if (help_ctx && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(help_ctx), 0u)) return E_POINTER;
+        if (help_file && !tt::com_clear(help_file)) return E_POINTER;
         if (memid != -1 /* MEMBERID_NIL */) return (HRESULT)0x8002802Bu;
         if (name) {
             const WCHAR *nm = DSW("IDispatch");
@@ -1038,30 +1051,29 @@ public:
             else if (iid_ == IID_IVideoWindow) nm = DSW("IVideoWindow");
             BSTR b = tt_SysAllocString(nm);
             if (!b) return E_OUTOFMEMORY;
-            if (!tt_probe_poke_copy(name, &b, sizeof(b))) { tt_SysFreeString(b); return E_POINTER; }
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(name), b)) { tt_SysFreeString(b); return E_POINTER; }
         }
         return S_OK;
     }
-    HRESULT WINAPI GetDllEntry(MEMBERID, int, BSTR *dll, BSTR *nm, WORD *ord) override
+    HRESULT WINAPI TT_NOSP GetDllEntry(MEMBERID, int, BSTR *dll, BSTR *nm, WORD *ord) override
     {
-        if (dll && tt_mem_writable(dll, sizeof(*dll))) *dll = nullptr;
-        if (nm && tt_mem_writable(nm, sizeof(*nm))) *nm = nullptr;
-        if (ord && tt_mem_writable(ord, sizeof(*ord))) *ord = 0;
+        if (dll) (void)tt::com_clear(dll);
+        if (nm) (void)tt::com_clear(nm);
+        if (ord) { WORD z = 0; (void)tt_probe_poke_copy(ord, &z, sizeof(z)); }
         return (HRESULT)0x800288BDu /* TYPE_E_BADMODULEKIND */;
     }
-    HRESULT WINAPI GetRefTypeInfo(HREFTYPE, ITypeInfo **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER; *pp = nullptr; return (HRESULT)0x8002802Bu; }
-    HRESULT WINAPI AddressOfMember(MEMBERID, int, void **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER; *pp = nullptr; return (HRESULT)0x800288BDu; }
-    HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER; *pp = nullptr; return (HRESULT)0x800288BDu; }
+    HRESULT WINAPI GetRefTypeInfo(HREFTYPE, ITypeInfo **pp) override { if (!tt::com_clear(pp)) return E_POINTER; return (HRESULT)0x8002802Bu; }
+    HRESULT WINAPI AddressOfMember(MEMBERID, int, void **pp) override { if (!tt::com_clear(pp)) return E_POINTER; return (HRESULT)0x800288BDu; }
+    HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **pp) override { if (!tt::com_clear(pp)) return E_POINTER; return (HRESULT)0x800288BDu; }
     HRESULT WINAPI GetMops(MEMBERID memid, BSTR *pb) override
     {
-        if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER;
-        *pb = nullptr;
+        if (!tt::com_clear(pb)) return E_POINTER;
         return memid == -1 ? E_NOTIMPL : (HRESULT)0x8002802Bu;
     }
     HRESULT WINAPI GetContainingTypeLib(ITypeLib **pp, UINT *idx) override
     {
-        if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr;
-        if (idx && tt_mem_writable(idx, sizeof(*idx))) *idx = 0;
+        if (pp) (void)tt::com_clear(pp);
+        if (idx) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(idx), 0u);
         return E_NOTIMPL;
     }
     void WINAPI ReleaseTypeAttr(TYPEATTR *ta) override { if (ta) tt_heap_free(ta); }
@@ -1072,20 +1084,16 @@ public:
 
 HRESULT create_dispatch_typeinfo(const GUID &iid, ITypeInfo **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    ITypeInfo *ti = new (std::nothrow) DsDispatchTypeInfo(iid);
-    if (!ti) { ITypeInfo *z = nullptr; (void)tt_probe_poke_copy(out, &z, sizeof(z)); return E_OUTOFMEMORY; }
-    if (!tt_probe_poke_copy(out, &ti, sizeof(ti))) { ti->Release(); return E_POINTER; }
-    return S_OK;
+    if (!tt::com_clear(out)) return E_POINTER;
+    return tt::com_publish_owned(out, new (std::nothrow) DsDispatchTypeInfo(iid));
 }
 static HRESULT create_allocator_com(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-    if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
-    return tt::finish_agg(new (std::nothrow) Allocator(), outer, *piid, out);
+    if (!tt::com_clear(out)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
+    if (outer && !(g == IID_IUnknown)) return E_NOINTERFACE;
+    return tt::finish_agg(new (std::nothrow) Allocator(), outer, g, out);
 }
 
 /* ================================================================== enumerators */
@@ -1106,17 +1114,35 @@ public:
     EnumPins(BaseFilter *owner, const std::vector<IPin_ *> &p, size_t pos) : owner_(owner), pins_(p), pos_(pos) { if (owner_) owner_->AddRef(); }
     ~EnumPins() { if (owner_) owner_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumPins }); }
-    HRESULT WINAPI Next(ULONG n, IPin_ **out, ULONG *got) override
+    [[gnu::noinline, gnu::cold]] static WINAPI HRESULT next_rollback_ms(IPin_ *const *base, IPin_ **out, ULONG count, IPin_ *extra)
     {
-        if (!out) return E_POINTER;
-        if (n > 1 && !got) return E_INVALIDARG;
-        ULONG i = 0;
-        for (; i < n && pos_ < pins_.size(); i++) {
-            out[i] = pins_[pos_++];
-            out[i]->AddRef();
+        if (extra) extra->Release();
+        for (ULONG j = 0; j < count; j++) {
+            base[j]->Release();
+            (void)tt::com_clear(out + j);
         }
-        if (got) *got = i;
-        return i == n ? S_OK : S_FALSE;
+        return E_POINTER;
+    }
+    HRESULT WINAPI TT_NOSP Next(ULONG n, IPin_ **out, ULONG *got) override
+    {
+        if (__builtin_expect(!out, 0)) return E_POINTER;
+        if (n > 1 && !got) return E_INVALIDARG;
+        if (got && !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
+        size_t sz = pins_.size();
+        size_t avail = pos_ < sz ? sz - pos_ : 0;
+        ULONG take = (ULONG)(n < avail ? n : avail);
+        if (n && !tt_probe_write_array(out, take ? take : 1u, sizeof(*out))) return E_POINTER;
+        IPin_ *const *base = pins_.data() + pos_;
+        for (ULONG i = 0; i < take; i++) {
+            IPin_ *p = base[i];
+            p->AddRef();
+            if (__builtin_expect(!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out + i), p), 0))
+                return next_rollback_ms(base, out, i, p);
+        }
+        if (got && __builtin_expect(!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(got), take), 0))
+            return next_rollback_ms(base, out, take, nullptr);
+        pos_ += take;
+        return take == n ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG n) override
     {
@@ -1127,11 +1153,8 @@ public:
     HRESULT WINAPI Reset() override { pos_ = 0; snapshot(); return S_OK; }
     HRESULT WINAPI Clone(IEnumPins_ **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        IEnumPins_ *e = new (std::nothrow) EnumPins(owner_, pins_, pos_);
-        if (!e) { IEnumPins_ *z = nullptr; (void)tt_probe_poke_copy(out, &z, sizeof(z)); return E_OUTOFMEMORY; }
-        if (!tt_probe_poke_copy(out, &e, sizeof(e))) { e->Release(); return E_POINTER; }
-        return S_OK;
+        if (!tt::com_clear(out)) return E_POINTER;
+        return tt::com_publish_owned(out, new (std::nothrow) EnumPins(owner_, pins_, pos_));
     }
 };
 class EnumTypes final : public tt::Com<EnumTypes, IEnumMediaTypes_> {
@@ -1140,13 +1163,18 @@ class EnumTypes final : public tt::Com<EnumTypes, IEnumMediaTypes_> {
 public:
     EnumTypes(const std::vector<AM_MEDIA_TYPE> &t, size_t pos) : pos_(pos)
     {
-        for (auto &m : t) { AM_MEDIA_TYPE c; mt_copy(&c, &m); types_.push_back(c); }
+        for (auto &m : t) {
+            AM_MEDIA_TYPE c = {};
+            if (mt_copy(&c, &m) == S_OK && tt::try_vec_grow(types_, types_.size() + 1u)) types_.push_back(c);
+            else mt_free(&c);
+        }
     }
     explicit EnumTypes(BasePin *p)
     {
         for (int i = 0;; i++) {
             AM_MEDIA_TYPE m = {};
             if (p->get_type(i, &m) != S_OK) { mt_free(&m); break; }
+            if (!tt::try_vec_grow(types_, types_.size() + 1u)) { mt_free(&m); break; }
             types_.push_back(m);
         }
     }
@@ -1156,17 +1184,38 @@ public:
     {
         if (!out) return E_POINTER;
         if (n > 1 && !got) return E_INVALIDARG;
-        ULONG i = 0;
-        for (; i < n && pos_ < types_.size(); i++) {
-            if (!(out[i] = mt_dup(&types_[pos_]))) {
-                while (i) mt_delete(out[--i]);
-                if (got) *got = 0;
+        if (got && !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
+        size_t avail = pos_ < types_.size() ? types_.size() - pos_ : 0;
+        ULONG take = (ULONG)std::min<size_t>(n, avail);
+        if (n && !tt_probe_write_array(out, take ? take : 1u, sizeof(*out))) return E_POINTER;
+        std::vector<AM_MEDIA_TYPE *> dups;
+        if (take && !tt::try_vec_grow(dups, take)) {
+            if (got) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(got), 0u);
+            return E_OUTOFMEMORY;
+        }
+        for (ULONG i = 0; i < take; i++) {
+            AM_MEDIA_TYPE *m = mt_dup(&types_[pos_ + i]);
+            if (!m) {
+                for (AM_MEDIA_TYPE *d : dups) mt_delete(d);
+                if (got) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(got), 0u);
                 return E_OUTOFMEMORY;
             }
-            pos_++;
+            dups.push_back(m);
         }
-        if (got) *got = i;
-        return i == n ? S_OK : S_FALSE;
+        for (ULONG i = 0; i < take; i++) {
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out + i), dups[i])) {
+                for (ULONG j = 0; j < i; j++) (void)tt::com_clear(out + j);
+                for (AM_MEDIA_TYPE *d : dups) mt_delete(d);
+                return E_POINTER;
+            }
+        }
+        if (got && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(got), take)) {
+            for (ULONG j = 0; j < take; j++) (void)tt::com_clear(out + j);
+            for (AM_MEDIA_TYPE *d : dups) mt_delete(d);
+            return E_POINTER;
+        }
+        pos_ += take;
+        return take == n ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG n) override
     {
@@ -1177,11 +1226,8 @@ public:
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumMediaTypes_ **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        IEnumMediaTypes_ *e = new (std::nothrow) EnumTypes(types_, pos_);
-        if (!e) { IEnumMediaTypes_ *z = nullptr; (void)tt_probe_poke_copy(out, &z, sizeof(z)); return E_OUTOFMEMORY; }
-        if (!tt_probe_poke_copy(out, &e, sizeof(e))) { e->Release(); return E_POINTER; }
-        return S_OK;
+        if (!tt::com_clear(out)) return E_POINTER;
+        return tt::com_publish_owned(out, new (std::nothrow) EnumTypes(types_, pos_));
     }
 };
 } // namespace
@@ -1256,14 +1302,14 @@ BasePin::~BasePin()
     old.reset();
     mt_free(&mt_);
 }
-HRESULT BasePin::QueryInterface(const GUID &iid, void **out)
+HRESULT TT_NOSP BasePin::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-    if (*piid == IID_IUnknown || *piid == IID_IPin) { AddRef(); *out = static_cast<IPin_ *>(this); return S_OK; }
-    if (*piid == IID_IQualityControl) { AddRef(); *out = static_cast<IQualityControl_ *>(&qc_); return S_OK; }
-    return query_extra(*piid, out);
+    if (__builtin_expect(!out, 0) || !tt::com_clear(out)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+    if (g == IID_IUnknown || g == IID_IPin) return tt::com_publish(out, static_cast<IPin_ *>(this), this);
+    if (g == IID_IQualityControl) return tt::com_publish(out, static_cast<IQualityControl_ *>(&qc_), this);
+    return query_extra(g, out);
 }
 ULONG BasePin::AddRef() { return filter_->AddRef(); }
 ULONG BasePin::Release() { return filter_->Release(); }
@@ -1288,10 +1334,11 @@ HRESULT BasePin::Disconnect()
 }
 HRESULT BasePin::ConnectedTo(IPin_ **pin)
 {
-    if (!pin) return E_POINTER;
+    if (__builtin_expect(!pin, 0)) return E_POINTER;
+    if (!tt::com_clear(pin)) return E_POINTER;
     IPin_ *p = static_cast<IPin_ *>(slot_addref(&peer_));
-    *pin = p;
-    return p ? S_OK : VFW_E_NOT_CONNECTED;
+    if (!p) return VFW_E_NOT_CONNECTED;
+    return tt::com_publish_guest_owned(pin, p);
 }
 HRESULT BasePin::ConnectionMediaType(AM_MEDIA_TYPE *mt)
 {
@@ -1350,32 +1397,63 @@ HRESULT BasePin::ConnectionMediaType(AM_MEDIA_TYPE *mt)
     if (snap.pbFormat) refs.give(snap.pbFormat);
     return S_OK;
 }
-HRESULT BasePin::QueryPinInfo(PIN_INFO *info)
+[[gnu::noinline, gnu::cold]] static WINAPI HRESULT pin_info_rollback_ms(BaseFilter *f)
 {
-    if (!info) return E_POINTER;
-    info->pFilter = filter_; filter_->AddRef();
-    info->dir = dir_;
-    wcopy(info->achName, 128, name_);
+    f->Release();
+    return E_POINTER;
+}
+HRESULT TT_NOSP BasePin::QueryPinInfo(PIN_INFO *info)
+{
+    if (__builtin_expect(!info, 0)) return E_POINTER;
+    PIN_INFO out;
+    out.pFilter = filter_;
+    out.dir = dir_;
+    size_t i = 0;
+    for (; i < 127 && name_[i]; i++) out.achName[i] = name_[i];
+    for (; i < 128; i++) { out.achName[i] = 0; asm volatile("" : "+r"(i)); }
+    constexpr size_t tail_off = offsetof(PIN_INFO, achName) + sizeof(out.achName);
+    if constexpr (tail_off < sizeof(PIN_INFO)) {
+        for (size_t k = tail_off; k < sizeof(PIN_INFO); k++)
+            reinterpret_cast<unsigned char *>(&out)[k] = 0;
+    }
+    static_cast<IBaseFilter_ *>(filter_)->AddRef();
+    if (__builtin_expect(!tt_probe_poke_copy(info, &out, sizeof(out)), 0))
+        return pin_info_rollback_ms(filter_);
     return S_OK;
 }
-HRESULT BasePin::QueryDirection(PIN_DIRECTION *dir) { if (!dir) return E_POINTER; *dir = dir_; return S_OK; }
-HRESULT BasePin::QueryId(WCHAR **id) { if (!id) return E_POINTER; *id = co_wcsdup(id_); return S_OK; }
-HRESULT BasePin::QueryAccept(const AM_MEDIA_TYPE *mt) { if (!mt) return E_POINTER; return check_type(mt) == S_OK ? S_OK : S_FALSE; }
+HRESULT BasePin::QueryDirection(PIN_DIRECTION *dir) { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(dir), static_cast<uint32_t>(dir_)) ? S_OK : E_POINTER; }
+HRESULT BasePin::QueryId(WCHAR **id)
+{
+    if (__builtin_expect(!id, 0)) return E_POINTER;
+    if (!tt::com_clear(id)) return E_POINTER;
+    WCHAR *dup = co_wcsdup(id_);
+    if (!dup) return E_OUTOFMEMORY;
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(id), dup)) {
+        tt_CoTaskMemFree(dup);
+        return E_POINTER;
+    }
+    return S_OK;
+}
+HRESULT BasePin::QueryAccept(const AM_MEDIA_TYPE *mt)
+{
+    if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
+    return check_type(mt) == S_OK ? S_OK : S_FALSE;
+}
 HRESULT BasePin::EnumMediaTypes(IEnumMediaTypes_ **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    IEnumMediaTypes_ *z = nullptr;
-    if (!tt_probe_poke_copy(out, &z, sizeof(z))) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     IEnumMediaTypes_ *e = nullptr;
     {
         tt::UnwindLock l(filter_->lock_);
         e = new (std::nothrow) EnumTypes(this);
     }
-    if (!e) return E_OUTOFMEMORY;
-    if (!tt_probe_poke_copy(out, &e, sizeof(e))) { e->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, e);
 }
-HRESULT BasePin::QueryInternalConnections(IPin_ **, ULONG *n) { if (n) *n = 0; return E_NOTIMPL; }
+HRESULT BasePin::QueryInternalConnections(IPin_ **, ULONG *n)
+{
+    if (n && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), 0u)) return E_POINTER;
+    return E_NOTIMPL;
+}
 
 /* the peer raised in the middle of the connection: the pin is not connected */
 static void connect_unwound(void *self)
@@ -1498,7 +1576,8 @@ HRESULT OutputPin::try_connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
 HRESULT OutputPin::Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
 {
     if (!receiver || !tt_probe_com_slots(receiver, { 9 })) return E_POINTER;
-    if (mt && !tt_mem_readable(mt, sizeof *mt)) return E_POINTER;
+    AM_MEDIA_TYPE mt_snap{};
+    if (mt && !tt_probe_peek_copy(&mt_snap, mt, sizeof(mt_snap))) return E_POINTER;
     FilterPin self_pin(filter_);
     {
         tt::UnwindLock l(filter_->lock_);
@@ -1510,8 +1589,8 @@ HRESULT OutputPin::Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
     { tt::AppCall app; dhr = receiver->QueryDirection(&d); }
     if (dhr >= 0 && d != PINDIR_INPUT) return VFW_E_INVALID_DIRECTION;
     /* CBasePin::Connect: only majortype==GUID_NULL or formattype==GUID_NULL is partial; subtype==GUID_NULL can be complete */
-    if (mt && !(mt->majortype == GUID_NULL_) && !(mt->formattype == GUID_NULL_))
-        return try_connect(receiver, mt);
+    if (mt && !(mt_snap.majortype == GUID_NULL_) && !(mt_snap.formattype == GUID_NULL_))
+        return try_connect(receiver, &mt_snap);
     HRESULT res = VFW_E_NO_ACCEPTABLE_TYPES;
     IEnumMediaTypes_ *e = nullptr;
     HRESULT ehr = E_NOTIMPL;
@@ -1670,19 +1749,16 @@ ULONG MemInput::Release() { return pin_->Release(); }
 HRESULT InputPin::create_pin_allocator(IMemAllocator_ **out) { return create_mem_allocator(out); }
 HRESULT MemInput::GetAllocator(IMemAllocator_ **alloc)
 {
-    if (!alloc || !tt_mem_writable(alloc, sizeof(*alloc))) return E_POINTER;
-    if (pin_->no_allocator_) { *alloc = nullptr; return E_INVALIDARG; }
+    if (!tt::com_clear(alloc)) return E_POINTER;
+    if (pin_->no_allocator_) return E_INVALIDARG;
     FilterPin self_pin(pin_->filter_);
     IMemAllocator_ *cur = static_cast<IMemAllocator_ *>(slot_addref(&pin_->alloc_));
-    if (cur) {
-        if (!tt_poke(alloc, cur)) { tt::com_release_safe(cur); return E_POINTER; }
-        return S_OK;
-    }
+    if (cur) return tt::com_publish_guest_owned(alloc, cur);
     IMemAllocator_ *fresh = nullptr;
     HRESULT hr = pin_->create_pin_allocator(&fresh);
-    if (hr < 0 || !fresh) { tt_poke(alloc, (IMemAllocator_ *)nullptr); return hr < 0 ? hr : E_OUTOFMEMORY; }
+    if (hr < 0 || !fresh) { (void)tt::com_clear(alloc); return hr < 0 ? hr : E_OUTOFMEMORY; }
     auto fbox = slot_make(fresh);
-    if (!fbox) { tt::com_release_safe(fresh); tt_poke(alloc, (IMemAllocator_ *)nullptr); return E_OUTOFMEMORY; }
+    if (!fbox) { tt::com_release_safe(fresh); (void)tt::com_clear(alloc); return E_OUTOFMEMORY; }
     DShowRef drop, keep;
     {
         tt::UnwindLock l(pin_->filter_->lock_);
@@ -1696,10 +1772,9 @@ HRESULT MemInput::GetAllocator(IMemAllocator_ **alloc)
         }
     }
     drop.reset();
-    if (!keep || !keep.get()) { tt_poke(alloc, (IMemAllocator_ *)nullptr); return E_OUTOFMEMORY; }
-    if (!tt::com_addref_safe(keep.get())) { tt_poke(alloc, (IMemAllocator_ *)nullptr); return E_FAIL; }
-    if (!tt_poke(alloc, static_cast<IMemAllocator_ *>(keep.get()))) { tt::com_release_safe(keep.get()); return E_POINTER; }
-    return S_OK;
+    if (!keep || !keep.get()) { (void)tt::com_clear(alloc); return E_OUTOFMEMORY; }
+    if (!tt::com_addref_safe(keep.get())) { (void)tt::com_clear(alloc); return E_FAIL; }
+    return tt::com_publish_guest_owned(alloc, static_cast<IMemAllocator_ *>(keep.get()));
 }
 HRESULT InputPin::notify_allocator(IMemAllocator_ *alloc, BOOL readonly)
 {
@@ -1724,7 +1799,7 @@ HRESULT MemInput::NotifyAllocator(IMemAllocator_ *alloc, BOOL readonly)
 }
 HRESULT MemInput::GetAllocatorRequirements(ALLOCATOR_PROPERTIES *props)
 {
-    if (!props) return E_POINTER;
+    if (!props || !tt_mem_writable(props, sizeof(*props))) return E_POINTER;
     return pin_->allocator_requirements(props);
 }
 HRESULT MemInput::Receive(IMediaSample_ *s)
@@ -1740,12 +1815,18 @@ HRESULT MemInput::ReceiveMultiple(IMediaSample_ **s, LONG n, LONG *done)
     size_t bytes = 0;
     if (!s || (n > 0 && (__builtin_mul_overflow((size_t)n, sizeof(*s), &bytes) || !tt_mem_readable(s, bytes))))
         return E_POINTER;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(done), 0u)) return E_POINTER;
     FilterPin self_pin(pin_->filter_);
     HRESULT hr = S_OK;
-    *done = 0;
+    LONG cnt = 0;
     for (LONG i = 0; i < n && hr == S_OK; i++) {
-        hr = Receive(s[i]);
-        if (hr == S_OK) (*done)++;
+        IMediaSample_ *smp = nullptr;
+        if (!tt_probe_peek_copy(&smp, s + i, sizeof(smp))) return E_POINTER;
+        hr = Receive(smp);
+        if (hr == S_OK) {
+            cnt++;
+            if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(done), static_cast<uint32_t>(cnt))) return E_POINTER;
+        }
     }
     return hr;
 }
@@ -1754,8 +1835,8 @@ HRESULT MemInput::ReceiveCanBlock() { return pin_->receive_can_block(); }
 InputPin::~InputPin() { auto old = slot_take(&alloc_); alloc_ = nullptr; old.reset(); }
 HRESULT InputPin::query_extra(const GUID &iid, void **out)
 {
-    if (iid == IID_IMemInputPin && uses_memory()) { AddRef(); *out = &mem_; return S_OK; }
-    *out = nullptr;
+    if (iid == IID_IMemInputPin && uses_memory()) return tt::com_publish(out, &mem_, this);
+    (void)tt::com_clear(out);
     return E_NOINTERFACE;
 }
 HRESULT InputPin::ReceiveConnection(IPin_ *connector, const AM_MEDIA_TYPE *mt)
@@ -1930,46 +2011,47 @@ static void base_filter_teardown(void *p)
     retry.end();
     delete f;
 }
-ULONG WINAPI BaseFilter::inner_release()
+[[gnu::noinline, gnu::cold]] static void base_filter_destroy_cold(void *p)
+{
+    auto *self = static_cast<BaseFilter *>(p);
+    if (!self || tt_unwind_ending) return;
+    tt::UnwindUndo retry(self, base_filter_teardown);
+    self->destroy();
+    retry.end();
+    base_filter_teardown(self);
+}
+[[gnu::noinline]] ULONG WINAPI TT_NOSP BaseFilter::inner_release()
 {
     LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-    if (!r) {
+    if (__builtin_expect(!r, 0)) {
         /* Guard against re-entrant AddRef/Release during teardown (e.g., releasing an aggregated DMO). */
         __atomic_store_n(&refs_, 1, __ATOMIC_RELEASE);
-        if (!tt_unwind_ending) {
-            tt::UnwindUndo retry(this, base_filter_teardown);
-            destroy();
-            retry.end();
-            base_filter_teardown(this);
-        }
+        if (!tt_unwind_ending) TT_COM_COLD(base_filter_destroy_cold(this));
     }
     return (ULONG)r;
 }
-HRESULT BaseFilter::inner_qi(const GUID &iid, void **out)
+HRESULT TT_NOSP BaseFilter::inner_qi(const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    if (__builtin_expect(!out, 0) || !tt::com_clear(out)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
     bool outer_ok = !outer_ || tt::com_outer_slot_ok(outer_, 1);
-    if ((!outer_ && *piid == IID_IUnknown) || *piid == IID_IPersist || *piid == IID_IMediaFilter || *piid == IID_IBaseFilter) {
+    if ((!outer_ && g == IID_IUnknown) || g == IID_IPersist || g == IID_IMediaFilter || g == IID_IBaseFilter) {
         if (!outer_ok) return E_FAIL;
-        AddRef();
-        *out = static_cast<IBaseFilter_ *>(this);
-        return S_OK;
+        return tt::com_publish(out, static_cast<IBaseFilter_ *>(this), this);
     }
-    HRESULT hr = query_extra(*piid, out);
+    HRESULT hr = query_extra(g, out);
     if (hr == S_OK && !outer_ok) {
-        *out = nullptr;
+        (void)tt::com_clear(out);
         return E_FAIL;
     }
     return hr;
 }
-HRESULT BaseFilter::QueryInterface(const GUID &iid, void **out)
+[[gnu::noinline]] HRESULT BaseFilter::QueryInterface(const GUID &iid, void **out)
 {
     if (outer_) {
         if (!tt::com_outer_slot_ok(outer_, 0)) {
-            if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+            if (out) (void)tt::com_clear(out);
             return E_FAIL;
         }
         tt::AppCall app;
@@ -2096,7 +2178,7 @@ HRESULT BaseFilter::GetState(DWORD ms, FILTER_STATE *state)
         }
         st = state_;
     }
-    *state = st;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(state), static_cast<uint32_t>(st))) return E_POINTER;
     return st != State_Stopped ? hr : S_OK;
 }
 HRESULT BaseFilter::SetSyncSource(IReferenceClock_ *clock)
@@ -2121,33 +2203,27 @@ HRESULT BaseFilter::SetSyncSource(IReferenceClock_ *clock)
 }
 HRESULT BaseFilter::GetSyncSource(IReferenceClock_ **clock)
 {
-    if (!clock || !tt_mem_writable(clock, sizeof(*clock))) return E_POINTER;
-    *clock = nullptr;
+    if (__builtin_expect(!clock, 0)) return E_POINTER;
+    if (!tt::com_clear(clock)) return E_POINTER;
     auto *c = static_cast<IReferenceClock_ *>(slot_addref(&clock_));
-    if (!tt_poke(clock, c)) { tt::com_release_safe(c); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_guest_owned(clock, c);
 }
 HRESULT BaseFilter::EnumPins(IEnumPins_ **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    IEnumPins_ *e = new (std::nothrow) class EnumPins(this, 0);
-    if (!e) { IEnumPins_ *z = nullptr; (void)tt_probe_poke_copy(out, &z, sizeof(z)); return E_OUTOFMEMORY; }
-    if (!tt_probe_poke_copy(out, &e, sizeof(e))) { e->Release(); return E_POINTER; }
-    return S_OK;
+    if (!tt::com_clear(out)) return E_POINTER;
+    return tt::com_publish_owned(out, new (std::nothrow) class EnumPins(this, 0));
 }
 HRESULT BaseFilter::FindPin(const WCHAR *id, IPin_ **pin)
 {
-    if (!id || !pin) return E_POINTER;
+    if (!id || !tt::com_clear(pin)) return E_POINTER;
     BasePin *found = nullptr;
     {
         tt::UnwindLock l(lock_);
         for (BasePin *p : pins_)
             if (weq(p->id_, id)) { found = p; break; }
     }
-    *pin = found;
     if (!found) return VFW_E_NOT_FOUND;
-    found->AddRef();
-    return S_OK;
+    return tt::com_publish(pin, static_cast<IPin_ *>(found), found);
 }
 HRESULT BaseFilter::QueryFilterInfo(FILTER_INFO *info)
 {
@@ -2163,13 +2239,18 @@ HRESULT BaseFilter::QueryFilterInfo(FILTER_INFO *info)
         g = graph_;
         if (g) st = weak_pin_enter(&graph_, u);
     }
-    if (g && !st) { info->achName[0] = 0; info->pGraph = nullptr; return E_OUTOFMEMORY; }
+    if (g && !st) { FILTER_INFO z{}; (void)tt_probe_poke_copy(info, &z, sizeof(z)); return E_OUTOFMEMORY; }
     if (g) {
         { tt::AppCall app; g->AddRef(); }
         weak_pin_leave(st, u);
     }
-    wcopy(info->achName, 128, nm);
-    info->pGraph = g;
+    FILTER_INFO out{};
+    wcopy(out.achName, 128, nm);
+    out.pGraph = g;
+    if (!tt_probe_poke_copy(info, &out, sizeof(out))) {
+        if (g) tt::com_release_safe(g);
+        return E_POINTER;
+    }
     return S_OK;
 }
 HRESULT BaseFilter::JoinFilterGraph(IFilterGraph_ *graph, const WCHAR *name)
@@ -2302,7 +2383,11 @@ HRESULT PassThruPosition::get_PrerollTime(REFTIME *t)
 }
 HRESULT PassThruPosition::put_PrerollTime(REFTIME) { return E_NOTIMPL; }
 HRESULT PassThruPosition::put_Rate(double r) { return seeking_->SetRate(r); }
-HRESULT PassThruPosition::get_Rate(double *r) { return seeking_->GetRate(r); }
+HRESULT PassThruPosition::get_Rate(double *r)
+{
+    if (!r || !tt_mem_writable(r, sizeof(*r))) return E_POINTER;
+    return seeking_->GetRate(r);
+}
 HRESULT PassThruPosition::CanSeekForward(LONG *v)
 {
     if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
@@ -2417,11 +2502,11 @@ void Renderer::eos_thread_proc(void *arg)
 }
 HRESULT Renderer::query_extra(const GUID &iid, void **out)
 {
-    if (iid == IID_IMediaSeeking) { AddRef(); *out = &seeking_; return S_OK; }
-    if (iid == IID_IMediaPosition) { AddRef(); *out = &position_; return S_OK; }
-    if (iid == IID_IQualityControl) { AddRef(); *out = &qc_; return S_OK; }
-    if (iid == IID_IAMFilterMiscFlags) { AddRef(); *out = &misc_; return S_OK; }
-    *out = nullptr;
+    if (iid == IID_IMediaSeeking) return tt::com_publish(out, &seeking_, this);
+    if (iid == IID_IMediaPosition) return tt::com_publish(out, &position_, this);
+    if (iid == IID_IQualityControl) return tt::com_publish(out, &qc_, this);
+    if (iid == IID_IAMFilterMiscFlags) return tt::com_publish(out, &misc_, this);
+    (void)tt::com_clear(out);
     return E_NOINTERFACE;
 }
 /* lock_ held once: waits until a frame or buffer being rendered outside the lock is done (bug: Stop and
@@ -2791,11 +2876,10 @@ class SystemClock final : public tt::AggCom<SystemClock, IReferenceClock_> {
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return owner_->AddRef(); }
         ULONG WINAPI Release() override { return owner_->Release(); }
-        HRESULT WINAPI GetClassID(GUID *clsid) override
+        HRESULT WINAPI TT_NOSP GetClassID(GUID *clsid) override
         {
-            if (!clsid || !tt_mem_writable(clsid, sizeof(GUID))) return E_POINTER;
-            *clsid = CLSID_SystemClock;
-            return S_OK;
+            GUID g = CLSID_SystemClock;
+            return (clsid && tt_probe_poke_copy(clsid, &g, sizeof(g))) ? S_OK : E_POINTER;
         }
     };
     PersistTearOff persist_{ this };
@@ -2886,20 +2970,16 @@ public:
     }
     HRESULT inner_qi(const GUID &iid, void **out)
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IPersist) {
-            AddRef();
-            *out = static_cast<IPersist_ *>(&persist_);
-            return S_OK;
-        }
-        return qi(*piid, out, { &IID_IReferenceClock });
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IPersist)
+            return tt::com_publish(out, static_cast<IPersist_ *>(&persist_), this);
+        return qi(g, out, { &IID_IReferenceClock });
     }
-    HRESULT WINAPI GetTime(REFERENCE_TIME *t) override
+    HRESULT WINAPI TT_NOSP GetTime(REFERENCE_TIME *t) override
     {
-        if (!t) return E_POINTER;
+        if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER;
         REFERENCE_TIME n = 0;
         HRESULT hr = S_OK;
         {
@@ -2909,7 +2989,7 @@ public:
             if (n < last_) n = last_;
             last_ = n;
         }
-        *t = n;
+        if (!tt_probe_poke_copy(t, &n, sizeof(n))) return E_POINTER;
         return hr;
     }
     HRESULT WINAPI AdviseTime(REFERENCE_TIME base, REFERENCE_TIME offset, HANDLE ev, DWORD_PTR *cookie) override
@@ -2939,12 +3019,11 @@ public:
 
 static HRESULT create_system_clock_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-    if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
-    return tt::finish_agg(new (std::nothrow) SystemClock(), outer, *piid, out);
+    if (!tt::com_clear(out)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
+    if (outer && !(g == IID_IUnknown)) return E_NOINTERFACE;
+    return tt::finish_agg(new (std::nothrow) SystemClock(), outer, g, out);
 }
 HRESULT create_system_clock(const GUID &iid, void **out)
 {

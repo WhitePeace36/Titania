@@ -31391,3 +31391,9 @@ src/ole32_oleobj.cpp                   ^test_h88_p3_com29_1440\b
 src/ole32_ole1.cpp                     ^test_h88_p3_com29_1440\b
 src/ole32_comcat.cpp                   ^test_h88_p3_com29_1440\b
 tests/test_h88_p3_com29_1440.c         ^test_h88_p3_com29_1440\b
+src/wic_formats.cpp                    ^test_h88_p3_com30_1440\b
+src/wic_convert.cpp                    ^test_h88_p3_com30_1440\b
+src/wic_proxy.cpp                      ^test_h88_p3_com30_1440\b
+src/dwrite_tables.cpp                  ^test_h88_p3_com30_1440\b
+src/dshow_base.cpp                     ^test_h88_p3_com30_1440\b
+tests/test_h88_p3_com30_1440.c         ^test_h88_p3_com30_1440\b

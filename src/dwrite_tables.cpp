@@ -14,6 +14,7 @@
 #include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/com_cold.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -89,6 +90,12 @@ public:
         if (n) memcpy(p_, src, n * sizeof(T));
         return true;
     }
+    void swap(TryVec &o)
+    {
+        std::swap(p_, o.p_);
+        std::swap(n_, o.n_);
+        std::swap(cap_, o.cap_);
+    }
 };
 }
 
@@ -116,7 +123,8 @@ TT_OS2 *os2_of(FT_Face f)
 
 void dwrite_metrics1(FaceData *d, DWRITE_FONT_METRICS1_ *m)
 {
-    DWRITE_FONT_METRICS1_ out = *m;
+    DWRITE_FONT_METRICS1_ out{};
+    if (!m || !tt_probe_peek_copy(&out, m, sizeof(out))) return;
     {
         tt::SysvScopedLock l(d->lock);
         FT_Face f = d->face;
@@ -137,11 +145,12 @@ void dwrite_metrics1(FaceData *d, DWRITE_FONT_METRICS1_ *m)
         out.superscriptSizeX = o->ySuperscriptXSize; out.superscriptSizeY = o->ySuperscriptYSize;
         out.hasTypographicMetrics = (o->fsSelection & 0x80) != 0;   /* USE_TYPO_METRICS */
     }
-    *m = out;
+    (void)tt_probe_poke_copy(m, &out, sizeof(out));
 }
 
 void dwrite_caret_metrics(FaceData *d, int sims, DWRITE_CARET_METRICS_ *m)
 {
+    if (!m || !tt_mem_writable(m, sizeof(*m))) return;
     DWRITE_CARET_METRICS_ out = { 1, 0, 0 };
     {
         tt::SysvScopedLock l(d->lock);
@@ -153,17 +162,18 @@ void dwrite_caret_metrics(FaceData *d, int sims, DWRITE_CARET_METRICS_ *m)
             out.slopeRun = (INT16)((int64_t)out.slopeRise * DWRITE_OBLIQUE_SLANT / 65536);
         }
     }
-    *m = out;
+    (void)tt_probe_poke_copy(m, &out, sizeof(out));
 }
 
 void dwrite_panose(FaceData *d, DWRITE_PANOSE_ *p)
 {
+    if (!p || !tt_mem_writable(p, sizeof(*p))) return;
     DWRITE_PANOSE_ out = {};
     {
         tt::SysvScopedLock l(d->lock);
         if (const TT_OS2 *o = os2_of(d->face)) memcpy(out.values, o->panose, sizeof out.values);
     }
-    *p = out;
+    (void)tt_probe_poke_copy(p, &out, sizeof(out));
 }
 
 BOOL dwrite_is_monospaced(FaceData *d)
@@ -280,14 +290,14 @@ BOOL dwrite_has_kerning(FaceData *d) { tt::SysvScopedLock l(d->lock); return FT_
 
 void dwrite_kerning(FaceData *d, const UINT16 *glyphs, UINT32 n, INT32 *adjustments)
 {
-    if (!n) return;
+    if (!n || !glyphs || !adjustments) return;
     constexpr UINT32 CHUNK = 256;
     UINT16 gin[CHUNK + 1];
     INT32 aout[CHUNK];
     for (UINT32 off = 0, k = 0; off < n; off += k) {
         k = std::min(CHUNK, n - off);
         UINT32 copy_n = off + k < n ? k + 1 : k;
-        memcpy(gin, glyphs + off, (size_t)copy_n * sizeof(UINT16));
+        if (!tt_probe_peek_copy(gin, glyphs + off, (size_t)copy_n * sizeof(UINT16))) return;
         {
             tt::SysvScopedLock l(d->lock);
             bool kern = FT_HAS_KERNING(d->face);
@@ -300,7 +310,7 @@ void dwrite_kerning(FaceData *d, const UINT16 *glyphs, UINT32 n, INT32 *adjustme
                 }
             }
         }
-        memcpy(adjustments + off, aout, (size_t)k * sizeof(INT32));
+        if (!tt_probe_poke_copy(adjustments + off, aout, (size_t)k * sizeof(INT32))) return;
     }
 }
 
@@ -403,12 +413,12 @@ const std::unordered_map<UINT16, UINT16> &vertical_locked(FaceData *d)
 BOOL dwrite_has_vertical_glyphs(FaceData *d) { tt::SysvScopedLock l(d->lock); return !vertical_locked(d).empty(); }
 void dwrite_vertical_glyphs(FaceData *d, const UINT16 *nominal, UINT32 n, UINT16 *vertical)
 {
-    if (!n) return;
+    if (!n || !nominal || !vertical) return;
     constexpr UINT32 CHUNK = 256;
     UINT16 nin[CHUNK], vout[CHUNK];
     for (UINT32 off = 0, k = 0; off < n; off += k) {
         k = std::min(CHUNK, n - off);
-        memcpy(nin, nominal + off, (size_t)k * sizeof(UINT16));
+        if (!tt_probe_peek_copy(nin, nominal + off, (size_t)k * sizeof(UINT16))) return;
         {
             tt::SysvScopedLock l(d->lock);
             const auto &map = vertical_locked(d);
@@ -417,7 +427,7 @@ void dwrite_vertical_glyphs(FaceData *d, const UINT16 *nominal, UINT32 n, UINT16
                 vout[i] = it == map.end() ? nin[i] : it->second;
             }
         }
-        memcpy(vertical + off, vout, (size_t)k * sizeof(UINT16));
+        if (!tt_probe_poke_copy(vertical + off, vout, (size_t)k * sizeof(UINT16))) return;
     }
 }
 
@@ -425,6 +435,10 @@ void dwrite_vertical_glyphs(FaceData *d, const UINT16 *nominal, UINT32 n, UINT16
 
 void dwrite_recommended_mode(FaceData *d, double ppem, bool aliased_threshold, int measuring, int *mode, int *grid_fit)
 {
+    int m = 0, gf = 0;
+    if (!mode || !grid_fit || !tt_mem_writable(mode, sizeof(*mode)) || !tt_mem_writable(grid_fit, sizeof(*grid_fit)) ||
+        !tt_probe_peek_copy(&m, mode, sizeof(m)) || !tt_probe_peek_copy(&gf, grid_fit, sizeof(gf)))
+        return;
     bool outline = ppem >= (aliased_threshold ? 350.0 : 100.0);
     int gasp = 0;
     bool no_gasp = false;
@@ -433,15 +447,17 @@ void dwrite_recommended_mode(FaceData *d, double ppem, bool aliased_threshold, i
         gasp = FT_Get_Gasp(d->face, (FT_UInt)ceil(std::max(0.0, ppem)) /* NaN: 0 */);
         if (gasp == FT_GASP_NO_TABLE) { no_gasp = true; gasp = 0; }
     }
-    if (!*mode) {
-        if (outline) *mode = 6;                                    /* OUTLINE */
-        else if (measuring) *mode = measuring == 1 ? 2 : 3;        /* GDI_CLASSIC, GDI_NATURAL */
-        else *mode = !(gasp & FT_GASP_SYMMETRIC_SMOOTHING) && ppem <= 20 ? 4 : 5;   /* NATURAL, NATURAL_SYMMETRIC */
+    if (!m) {
+        if (outline) m = 6;                                    /* OUTLINE */
+        else if (measuring) m = measuring == 1 ? 2 : 3;        /* GDI_CLASSIC, GDI_NATURAL */
+        else m = !(gasp & FT_GASP_SYMMETRIC_SMOOTHING) && ppem <= 20 ? 4 : 5;   /* NATURAL, NATURAL_SYMMETRIC */
     }
-    if (!*grid_fit) {
-        if (outline) *grid_fit = 1;                                /* DISABLED */
-        else *grid_fit = measuring || no_gasp || (gasp & (FT_GASP_DO_GRIDFIT | FT_GASP_SYMMETRIC_GRIDFIT)) ? 2 : 1;
+    if (!gf) {
+        if (outline) gf = 1;                                   /* DISABLED */
+        else gf = measuring || no_gasp || (gasp & (FT_GASP_DO_GRIDFIT | FT_GASP_SYMMETRIC_GRIDFIT)) ? 2 : 1;
     }
+    (void)tt_probe_poke_copy(mode, &m, sizeof(m));
+    (void)tt_probe_poke_copy(grid_fit, &gf, sizeof(gf));
 }
 
 /* ================================================================== color */
@@ -469,7 +485,8 @@ void dwrite_palette_size(FaceData *d, UINT32 *palettes, UINT32 *entries)
         tt::SysvScopedLock l(d->lock);
         p = palettes_locked(d);
     }
-    *palettes = p.num_palettes; *entries = p.num_palette_entries;
+    if (palettes) *palettes = p.num_palettes;
+    if (entries) *entries = p.num_palette_entries;
 }
 HRESULT dwrite_palette_entries(FaceData *d, UINT32 palette, UINT32 first, UINT32 n, DWRITE_COLOR_F_ *entries)
 {
@@ -497,6 +514,7 @@ static HRESULT dwrite_run_advances_into(const DWRITE_GLYPH_RUN_ *app_run, int me
 {
     DWRITE_GLYPH_RUN_ own{};
     if (!app_run || !tt_probe_peek_copy(&own, app_run, sizeof own)) return E_INVALIDARG;
+    if (t && !tt_mem_readable(t, sizeof(*t))) return E_INVALIDARG;
     const DWRITE_GLYPH_RUN_ *run = &own;
     if (!tt_probe_com_iface(run->fontFace, 3, true)) return E_INVALIDARG;
     void *p = nullptr;
@@ -1086,10 +1104,16 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
     HRESULT WINAPI SetCurrentGlyph(UINT32 glyph_index, DWRITE_PAINT_ELEMENT_ *paint_element, UINT32 struct_size,
         DWRITE_RECT_F_ *clip_box, DWRITE_PAINT_ATTRIBUTES_ *glyph_attributes) override
     {
-        if (clip_box) *clip_box = { 0, 0, 0, 0 };
-        if (glyph_attributes) *glyph_attributes = DWRITE_PAINT_ATTRIBUTES_NONE_;
-        if (!paint_element || struct_size < sizeof(DWRITE_PAINT_ELEMENT_)) return E_INVALIDARG;
-        memset(paint_element, 0, sizeof *paint_element);
+        if (!paint_element || struct_size < sizeof(DWRITE_PAINT_ELEMENT_) || !tt_mem_writable(paint_element, sizeof(*paint_element)))
+            return E_INVALIDARG;
+        if (clip_box && !tt_mem_writable(clip_box, sizeof(*clip_box))) return E_INVALIDARG;
+        if (glyph_attributes && !tt_mem_writable(glyph_attributes, sizeof(*glyph_attributes))) return E_INVALIDARG;
+        DWRITE_PAINT_ELEMENT_ el_out{};
+        DWRITE_RECT_F_ cb_out = { 0, 0, 0, 0 };
+        DWRITE_PAINT_ATTRIBUTES_ attr_out = DWRITE_PAINT_ATTRIBUTES_NONE_;
+        if (clip_box && !tt_probe_poke_copy(clip_box, &cb_out, sizeof(cb_out))) return E_INVALIDARG;
+        if (glyph_attributes && !tt_probe_poke_copy(glyph_attributes, &attr_out, sizeof(attr_out))) return E_INVALIDARG;
+        if (!tt_probe_poke_copy(paint_element, &el_out, sizeof(el_out))) return E_INVALIDARG;
         cur_layers.clear();
         stack.clear();
         has_glyph = false;
@@ -1119,36 +1143,41 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
         if (found_v1) {
             V1Frame root;
             int attrs = DWRITE_PAINT_ATTRIBUTES_NONE_;
-            if (!decode_v1_paint(v1_root, root, paint_element, &attrs)) {
-                paint_element->paintType = DWRITE_PAINT_TYPE_NONE_;
-                return S_OK;
+            if (!decode_v1_paint(v1_root, root, &el_out, &attrs)) {
+                el_out.paintType = DWRITE_PAINT_TYPE_NONE_;
+                return tt_probe_poke_copy(paint_element, &el_out, sizeof(el_out)) ? S_OK : E_INVALIDARG;
             }
             if (!tt::try_vec_grow(stack, stack.size() + 1)) return E_OUTOFMEMORY;
+            attr_out = (DWRITE_PAINT_ATTRIBUTES_)(attrs | collect_v1_attrs(v1_root));
+            if (!tt_probe_poke_copy(paint_element, &el_out, sizeof(el_out))) return E_INVALIDARG;
+            if (glyph_attributes && !tt_probe_poke_copy(glyph_attributes, &attr_out, sizeof(attr_out))) return E_INVALIDARG;
             stack.push_back(std::move(root));
             has_glyph = true;
             is_v1 = true;
-            if (glyph_attributes) *glyph_attributes = (DWRITE_PAINT_ATTRIBUTES_)(attrs | collect_v1_attrs(v1_root));
             return S_OK;
         }
         if (cur_layers.empty()) {
-            paint_element->paintType = DWRITE_PAINT_TYPE_NONE_;
-            return S_OK;
+            el_out.paintType = DWRITE_PAINT_TYPE_NONE_;
+            return tt_probe_poke_copy(paint_element, &el_out, sizeof(el_out)) ? S_OK : E_INVALIDARG;
         }
-        has_glyph = true;
-        paint_element->paintType = DWRITE_PAINT_TYPE_LAYERS_;
-        paint_element->paint.layers.childCount = (UINT32)cur_layers.size();
+        el_out.paintType = DWRITE_PAINT_TYPE_LAYERS_;
+        el_out.paint.layers.childCount = (UINT32)cur_layers.size();
         if (glyph_attributes) {
             int attrs = DWRITE_PAINT_ATTRIBUTES_NONE_;
             for (const Layer &ly : cur_layers)
                 attrs |= (ly.color == 0xFFFF) ? (int)DWRITE_PAINT_ATTRIBUTES_USES_TEXT_COLOR_ : (int)DWRITE_PAINT_ATTRIBUTES_USES_PALETTE_;
-            *glyph_attributes = (DWRITE_PAINT_ATTRIBUTES_)attrs;
+            attr_out = (DWRITE_PAINT_ATTRIBUTES_)attrs;
         }
+        if (!tt_probe_poke_copy(paint_element, &el_out, sizeof(el_out))) return E_INVALIDARG;
+        if (glyph_attributes && !tt_probe_poke_copy(glyph_attributes, &attr_out, sizeof(attr_out))) return E_INVALIDARG;
+        has_glyph = true;
         return S_OK;
     }
-    HRESULT WINAPI SetTextColor(const DWRITE_COLOR_F_ *tc) override
+    HRESULT WINAPI TT_NOSP SetTextColor(const DWRITE_COLOR_F_ *tc) override
     {
-        if (!tc) return E_INVALIDARG;
-        text_color = *tc;
+        DWRITE_COLOR_F_ c{};
+        if (!tc || !tt_probe_peek_copy(&c, tc, sizeof(c))) return E_INVALIDARG;
+        text_color = c;
         return S_OK;
     }
     HRESULT WINAPI SetColorPaletteIndex(UINT32 idx) override
@@ -1163,53 +1192,76 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
         size_t cb = 0;
         if (count && (!entries || !tt::checked_mul((size_t)count, sizeof(DWRITE_COLOR_F_), &cb) || !tt_mem_readable(entries, cb)))
             return E_INVALIDARG;
-        if (!palette.try_assign(entries, count)) return E_OUTOFMEMORY;
+        TryVec<DWRITE_COLOR_F_> next;
+        if (count) {
+            if (!next.try_resize(count)) return E_OUTOFMEMORY;
+            if (!tt_probe_peek_copy(next.data(), entries, cb)) return E_INVALIDARG;
+        }
+        palette.swap(next);
         custom_palette = true;
         return S_OK;
     }
     HRESULT WINAPI MoveToFirstChild(DWRITE_PAINT_ELEMENT_ *el, UINT32 struct_size) override
     {
-        if (!el || struct_size < sizeof(DWRITE_PAINT_ELEMENT_)) return E_INVALIDARG;
-        memset(el, 0, sizeof *el);
-        if (!has_glyph) return DWRITE_E_NOFONT;
+        if (!el || struct_size < sizeof(DWRITE_PAINT_ELEMENT_) || !tt_mem_writable(el, sizeof(*el))) return E_INVALIDARG;
+        DWRITE_PAINT_ELEMENT_ local_el{};
+        if (!has_glyph) { (void)tt_probe_poke_copy(el, &local_el, sizeof(local_el)); return DWRITE_E_NOFONT; }
         if (is_v1) {
-            if (stack.empty()) return DWRITE_E_NOFONT;
+            if (stack.empty()) { (void)tt_probe_poke_copy(el, &local_el, sizeof(local_el)); return DWRITE_E_NOFONT; }
             V1Frame &parent = stack[stack.size() - 1];
             uint32_t coff = 0;
-            if (!child_offset_of(parent, 0, &coff) || on_stack(coff, stack.size())) return DWRITE_E_NOFONT;
+            if (!child_offset_of(parent, 0, &coff) || on_stack(coff, stack.size())) {
+                (void)tt_probe_poke_copy(el, &local_el, sizeof(local_el));
+                return DWRITE_E_NOFONT;
+            }
             V1Frame child;
-            if (!decode_v1_paint(coff, child, el, nullptr)) return DWRITE_E_NOFONT;
-            parent.child_index = 0;
+            if (!decode_v1_paint(coff, child, &local_el, nullptr)) {
+                DWRITE_PAINT_ELEMENT_ z{};
+                (void)tt_probe_poke_copy(el, &z, sizeof(z));
+                return DWRITE_E_NOFONT;
+            }
             if (!tt::try_vec_grow(stack, stack.size() + 1)) return E_OUTOFMEMORY;
+            if (!tt_probe_poke_copy(el, &local_el, sizeof(local_el))) return E_INVALIDARG;
+            stack[stack.size() - 1].child_index = 0;
             stack.push_back(std::move(child));
             return S_OK;
         }
-        if (depth != 0 || cur_layers.empty()) return DWRITE_E_NOFONT;
+        if (depth != 0 || cur_layers.empty()) { (void)tt_probe_poke_copy(el, &local_el, sizeof(local_el)); return DWRITE_E_NOFONT; }
+        fill_child(0, &local_el);
+        if (!tt_probe_poke_copy(el, &local_el, sizeof(local_el))) return E_INVALIDARG;
         depth = 1;
         child_idx = 0;
-        fill_child(0, el);
         return S_OK;
     }
     HRESULT WINAPI MoveToNextSibling(DWRITE_PAINT_ELEMENT_ *el, UINT32 struct_size) override
     {
-        if (!el || struct_size < sizeof(DWRITE_PAINT_ELEMENT_)) return E_INVALIDARG;
-        memset(el, 0, sizeof *el);
-        if (!has_glyph) return DWRITE_E_NOFONT;
+        if (!el || struct_size < sizeof(DWRITE_PAINT_ELEMENT_) || !tt_mem_writable(el, sizeof(*el))) return E_INVALIDARG;
+        DWRITE_PAINT_ELEMENT_ local_el{};
+        if (!has_glyph) { (void)tt_probe_poke_copy(el, &local_el, sizeof(local_el)); return DWRITE_E_NOFONT; }
         if (is_v1) {
-            if (stack.size() < 2) return DWRITE_E_NOFONT;
+            if (stack.size() < 2) { (void)tt_probe_poke_copy(el, &local_el, sizeof(local_el)); return DWRITE_E_NOFONT; }
             V1Frame &parent = stack[stack.size() - 2];
             uint32_t next_i = parent.child_index + 1;
             uint32_t coff = 0;
-            if (!child_offset_of(parent, next_i, &coff) || on_stack(coff, stack.size() - 1)) return DWRITE_E_NOFONT;
+            if (!child_offset_of(parent, next_i, &coff) || on_stack(coff, stack.size() - 1)) {
+                (void)tt_probe_poke_copy(el, &local_el, sizeof(local_el));
+                return DWRITE_E_NOFONT;
+            }
             V1Frame sib;
-            if (!decode_v1_paint(coff, sib, el, nullptr)) return DWRITE_E_NOFONT;
+            if (!decode_v1_paint(coff, sib, &local_el, nullptr)) {
+                DWRITE_PAINT_ELEMENT_ z{};
+                (void)tt_probe_poke_copy(el, &z, sizeof(z));
+                return DWRITE_E_NOFONT;
+            }
+            if (!tt_probe_poke_copy(el, &local_el, sizeof(local_el))) return E_INVALIDARG;
             parent.child_index = next_i;
             stack[stack.size() - 1] = std::move(sib);
             return S_OK;
         }
-        if (depth != 1 || child_idx + 1 >= cur_layers.size()) return DWRITE_E_NOFONT;
+        if (depth != 1 || child_idx + 1 >= cur_layers.size()) { (void)tt_probe_poke_copy(el, &local_el, sizeof(local_el)); return DWRITE_E_NOFONT; }
+        fill_child(child_idx + 1, &local_el);
+        if (!tt_probe_poke_copy(el, &local_el, sizeof(local_el))) return E_INVALIDARG;
         child_idx++;
-        fill_child(child_idx, el);
         return S_OK;
     }
     HRESULT WINAPI MoveToParent() override
@@ -1223,9 +1275,8 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
         depth--;
         return S_OK;
     }
-    HRESULT WINAPI GetGradientStops(UINT32 first, UINT32 count, DWRITE_GRADIENT_STOP_ *stops) override
+    [[gnu::noinline]] HRESULT copy_gradient_stops_sysv(UINT32 first, UINT32 count, DWRITE_GRADIENT_STOP_ *stops)
     {
-        if (count == 0) return S_OK;
         size_t cb = 0;
         if (!stops || !tt::checked_mul((size_t)count, sizeof(*stops), &cb) || !tt_mem_writable(stops, cb))
             return E_INVALIDARG;
@@ -1233,16 +1284,26 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
         const V1Frame &cur = stack[stack.size() - 1];
         size_t end = 0;
         if (!tt::checked_add((size_t)first, (size_t)count, &end) || end > cur.stops.size()) return E_INVALIDARG;
-        for (UINT32 i = 0; i < count; i++) {
-            const RawStop &rs = cur.stops[first + i];
-            stops[i].position = rs.pos;
-            stops[i].color = resolve_color(rs.pal_idx, rs.alpha).value;
+        constexpr UINT32 CHUNK = 64;
+        DWRITE_GRADIENT_STOP_ buf[CHUNK];
+        for (UINT32 off = 0, k = 0; off < count; off += k) {
+            k = std::min(CHUNK, count - off);
+            for (UINT32 i = 0; i < k; i++) {
+                const RawStop &rs = cur.stops[first + off + i];
+                buf[i].position = rs.pos;
+                buf[i].color = resolve_color(rs.pal_idx, rs.alpha).value;
+            }
+            if (!tt_probe_poke_copy(stops + off, buf, (size_t)k * sizeof(*stops))) return E_INVALIDARG;
         }
         return S_OK;
     }
-    HRESULT WINAPI GetGradientStopColors(UINT32 first, UINT32 count, DWRITE_PAINT_COLOR_ *colors) override
+    HRESULT WINAPI TT_NOSP GetGradientStops(UINT32 first, UINT32 count, DWRITE_GRADIENT_STOP_ *stops) override
     {
         if (count == 0) return S_OK;
+        return copy_gradient_stops_sysv(first, count, stops);
+    }
+    [[gnu::noinline]] HRESULT copy_gradient_stop_colors_sysv(UINT32 first, UINT32 count, DWRITE_PAINT_COLOR_ *colors)
+    {
         size_t cb = 0;
         if (!colors || !tt::checked_mul((size_t)count, sizeof(*colors), &cb) || !tt_mem_writable(colors, cb))
             return E_INVALIDARG;
@@ -1250,11 +1311,22 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
         const V1Frame &cur = stack[stack.size() - 1];
         size_t end = 0;
         if (!tt::checked_add((size_t)first, (size_t)count, &end) || end > cur.stops.size()) return E_INVALIDARG;
-        for (UINT32 i = 0; i < count; i++) {
-            const RawStop &rs = cur.stops[first + i];
-            colors[i] = resolve_color(rs.pal_idx, rs.alpha);
+        constexpr UINT32 CHUNK = 64;
+        DWRITE_PAINT_COLOR_ buf[CHUNK] = {};
+        for (UINT32 off = 0, k = 0; off < count; off += k) {
+            k = std::min(CHUNK, count - off);
+            for (UINT32 i = 0; i < k; i++) {
+                const RawStop &rs = cur.stops[first + off + i];
+                buf[i] = resolve_color(rs.pal_idx, rs.alpha);
+            }
+            if (!tt_probe_poke_copy(colors + off, buf, (size_t)k * sizeof(*colors))) return E_INVALIDARG;
         }
         return S_OK;
+    }
+    HRESULT WINAPI TT_NOSP GetGradientStopColors(UINT32 first, UINT32 count, DWRITE_PAINT_COLOR_ *colors) override
+    {
+        if (count == 0) return S_OK;
+        return copy_gradient_stop_colors_sysv(first, count, colors);
     }
 };
 } // namespace tt_dwrite_tables
@@ -1262,9 +1334,8 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
 HRESULT dwrite_translate_color_run1(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *app_run, DWRITE_GLYPH_IMAGE_FORMATS_ desired_formats,
     DWRITE_PAINT_FEATURE_LEVEL_ feature_level, int measuring, const DWRITE_MATRIX_ *t, UINT32 palette, IDWriteColorGlyphRunEnumerator1 **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    IDWriteColorGlyphRunEnumerator1 *null_out = nullptr;
-    if (!tt_poke_copy(out, &null_out, sizeof null_out)) return E_INVALIDARG;
+    if (!tt::com_clear(out)) return E_INVALIDARG;
+    if (t && !tt_mem_readable(t, sizeof(*t))) return E_INVALIDARG;
     DWRITE_GLYPH_RUN_ own;
     if (!app_run || !tt_peek_copy(&own, app_run, sizeof own)) return E_INVALIDARG;
     const DWRITE_GLYPH_RUN_ *run = &own;
@@ -1384,8 +1455,7 @@ HRESULT dwrite_translate_color_run1(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *a
     { tt::AppCall app; run->fontFace->AddRef(); }
     raw->face = run->fontFace;
     raw->AddRef();
-    IDWriteColorGlyphRunEnumerator1 *out_p = raw;
-    if (!tt_poke_copy(out, &out_p, sizeof out_p)) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IDWriteColorGlyphRunEnumerator1 *>(raw))) {
         raw->Release();
         return E_INVALIDARG;
     }
@@ -1395,14 +1465,11 @@ HRESULT dwrite_translate_color_run1(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *a
 
 HRESULT dwrite_translate_color_run(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *run, int measuring, const DWRITE_MATRIX_ *t, UINT32 palette, IDWriteColorGlyphRunEnumerator **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    IDWriteColorGlyphRunEnumerator *out_p = nullptr;
-    if (!tt_poke_copy(out, &out_p, sizeof out_p)) return E_INVALIDARG;
+    if (!tt::com_clear(out)) return E_INVALIDARG;
     IDWriteColorGlyphRunEnumerator1 *e1 = nullptr;
     HRESULT hr = dwrite_translate_color_run1(x, y, run, DWRITE_GLYPH_IMAGE_FORMATS_COLR_, DWRITE_PAINT_FEATURE_LEVEL_NONE_, measuring, t, palette, &e1);
     if (e1) {
-        out_p = e1;
-        if (!tt_poke_copy(out, &out_p, sizeof out_p)) {
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IDWriteColorGlyphRunEnumerator *>(e1))) {
             e1->Release();
             return E_INVALIDARG;
         }
@@ -1492,14 +1559,16 @@ DWRITE_PAINT_FEATURE_LEVEL_ dwrite_face_paint_feature_level(FaceData *d)
 
 HRESULT dwrite_create_paint_reader(std::shared_ptr<FaceData> d, DWRITE_PAINT_FEATURE_LEVEL_ level, IDWritePaintReader **out)
 {
-    if (!out || !tt_poke_zero(out, sizeof(*out))) return E_INVALIDARG;
+    if (!tt::com_clear(out)) return E_INVALIDARG;
     if (!d) return E_INVALIDARG;
     auto *r = new (std::nothrow) tt_dwrite_tables::PaintReader();
     if (!r) return E_OUTOFMEMORY;
     r->data = std::move(d);
     r->level = level;
-    IDWritePaintReader *iface = r;
-    if (!tt_poke_copy(out, &iface, sizeof(iface))) { r->Release(); return E_INVALIDARG; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IDWritePaintReader *>(r))) {
+        r->Release();
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -1526,6 +1595,7 @@ void dwrite_face_style_props(FaceData *d, int *weight, int *stretch, int *style)
 
 void dwrite_face_font_signature(FaceData *d, FONTSIGNATURE_ *sig)
 {
+    if (!sig || !tt_mem_writable(sig, sizeof(*sig))) return;
     FONTSIGNATURE_ out = {};
     {
         tt::SysvScopedLock l(d->lock);
@@ -1541,7 +1611,7 @@ void dwrite_face_font_signature(FaceData *d, FONTSIGNATURE_ *sig)
             }
         }
     }
-    *sig = out;
+    (void)tt_probe_poke_copy(sig, &out, sizeof(out));
 }
 
 namespace {
@@ -1808,25 +1878,31 @@ void dwrite_axes_to_wss(const DWRITE_FONT_AXIS_VALUE_ *vals, UINT32 n, int *weig
     int st = stretch ? *stretch : 5;
     int sl = style ? *style : 0;
     bool ital_on = false;
-    for (UINT32 i = 0; vals && i < n; i++) {
-        FLOAT v = vals[i].value;
-        if (!isfinite(v)) continue;
-        switch (vals[i].axisTag) {
-        case DWRITE_FONT_AXIS_TAG_WEIGHT_:
-            w = (int)std::clamp<FLOAT>(roundf(v), 1.0f, 999.0f);
-            break;
-        case DWRITE_FONT_AXIS_TAG_WIDTH_:
-            st = dwrite_width_to_stretch(v);
-            break;
-        case DWRITE_FONT_AXIS_TAG_ITALIC_:
-            if (v >= 0.5f) { sl = 2; ital_on = true; }
-            else if (sl == 2) sl = 0;
-            break;
-        case DWRITE_FONT_AXIS_TAG_SLANT_:
-            if (fabsf(v) >= 1.0f) { if (!ital_on && sl != 2) sl = 1; }
-            else if (!ital_on && sl == 1) sl = 0;
-            break;
-        default: break;
+    constexpr UINT32 CHUNK = 64;
+    DWRITE_FONT_AXIS_VALUE_ buf[CHUNK];
+    for (UINT32 off = 0, k = 0; vals && off < n; off += k) {
+        k = std::min(CHUNK, n - off);
+        if (!tt_probe_peek_copy(buf, vals + off, (size_t)k * sizeof(*vals))) break;
+        for (UINT32 i = 0; i < k; i++) {
+            FLOAT v = buf[i].value;
+            if (!isfinite(v)) continue;
+            switch (buf[i].axisTag) {
+            case DWRITE_FONT_AXIS_TAG_WEIGHT_:
+                w = (int)std::clamp<FLOAT>(roundf(v), 1.0f, 999.0f);
+                break;
+            case DWRITE_FONT_AXIS_TAG_WIDTH_:
+                st = dwrite_width_to_stretch(v);
+                break;
+            case DWRITE_FONT_AXIS_TAG_ITALIC_:
+                if (v >= 0.5f) { sl = 2; ital_on = true; }
+                else if (sl == 2) sl = 0;
+                break;
+            case DWRITE_FONT_AXIS_TAG_SLANT_:
+                if (fabsf(v) >= 1.0f) { if (!ital_on && sl != 2) sl = 1; }
+                else if (!ital_on && sl == 1) sl = 0;
+                break;
+            default: break;
+            }
         }
     }
     if (weight) *weight = w;
@@ -1839,17 +1915,30 @@ UINT32 dwrite_wss_to_axes(const DWRITE_FONT_AXIS_VALUE_ *in_vals, UINT32 in_coun
     size_t cb = 0;
     if (in_count && (!in_vals || !tt::checked_mul((size_t)in_count, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(in_vals, cb)))
         return 0;
-    auto has_tag = [&](UINT32 tag) {
-        for (UINT32 i = 0; in_vals && i < in_count; i++) if (in_vals[i].axisTag == tag) return true;
-        return false;
-    };
+    bool has_w = false, has_wd = false, has_sl = false, has_it = false, has_op = false;
+    constexpr UINT32 CHUNK = 64;
+    DWRITE_FONT_AXIS_VALUE_ snap[CHUNK];
+    for (UINT32 off = 0, k = 0; in_vals && off < in_count; off += k) {
+        k = std::min(CHUNK, in_count - off);
+        if (!tt_probe_peek_copy(snap, in_vals + off, (size_t)k * sizeof(*in_vals))) return 0;
+        for (UINT32 i = 0; i < k; i++) {
+            switch (snap[i].axisTag) {
+            case DWRITE_FONT_AXIS_TAG_WEIGHT_: has_w = true; break;
+            case DWRITE_FONT_AXIS_TAG_WIDTH_: has_wd = true; break;
+            case DWRITE_FONT_AXIS_TAG_SLANT_: has_sl = true; break;
+            case DWRITE_FONT_AXIS_TAG_ITALIC_: has_it = true; break;
+            case DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE_: has_op = true; break;
+            default: break;
+            }
+        }
+    }
     DWRITE_FONT_AXIS_VALUE_ buf[5];
     UINT32 n = 0;
-    if (!has_tag(DWRITE_FONT_AXIS_TAG_WEIGHT_) && weight > 0)
+    if (!has_w && weight > 0)
         buf[n++] = { DWRITE_FONT_AXIS_TAG_WEIGHT_, (FLOAT)weight };
-    if (!has_tag(DWRITE_FONT_AXIS_TAG_WIDTH_) && stretch >= 1 && stretch <= 9)
+    if (!has_wd && stretch >= 1 && stretch <= 9)
         buf[n++] = { DWRITE_FONT_AXIS_TAG_WIDTH_, dwrite_stretch_to_width(stretch) };
-    if (!has_tag(DWRITE_FONT_AXIS_TAG_SLANT_) && !has_tag(DWRITE_FONT_AXIS_TAG_ITALIC_)) {
+    if (!has_sl && !has_it) {
         if (style == 2 /* ITALIC */) {
             buf[n++] = { DWRITE_FONT_AXIS_TAG_ITALIC_, 1.0f };
         } else if (style == 1 /* OBLIQUE */) {
@@ -1859,11 +1948,10 @@ UINT32 dwrite_wss_to_axes(const DWRITE_FONT_AXIS_VALUE_ *in_vals, UINT32 in_coun
             buf[n++] = { DWRITE_FONT_AXIS_TAG_SLANT_, 0.0f };
         }
     }
-    if (size > 0.0f && !has_tag(DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE_))
+    if (size > 0.0f && !has_op)
         buf[n++] = { DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE_, size };
     if (out_vals && n) {
-        if (!tt_mem_writable(out_vals, (size_t)n * sizeof(DWRITE_FONT_AXIS_VALUE_))) return 0;
-        memcpy(out_vals, buf, (size_t)n * sizeof(DWRITE_FONT_AXIS_VALUE_));
+        if (!tt_probe_poke_copy(out_vals, buf, (size_t)n * sizeof(DWRITE_FONT_AXIS_VALUE_))) return 0;
     }
     return n;
 }

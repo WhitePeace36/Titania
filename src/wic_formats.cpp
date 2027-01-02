@@ -173,8 +173,14 @@ public:
             static const int start[4] = { 0, 4, 2, 1 }, step[4] = { 8, 8, 4, 2 };
             UINT src = 0;
             for (int pass = 0; pass < 4; pass++)
-                for (UINT y = start[pass]; y < f.h; y += step[pass], src++) memcpy(dst + (size_t)y * stride, out.p + (size_t)src * f.w, f.w);
-        } else for (UINT y = 0; y < f.h; y++) memcpy(dst + (size_t)y * stride, out.p + (size_t)y * f.w, f.w);
+                for (UINT y = start[pass]; y < f.h; y += step[pass], src++)
+                    if (!tt_probe_poke_copy(dst + (size_t)y * stride, out.p + (size_t)src * f.w, f.w))
+                        return E_INVALIDARG;
+        } else {
+            for (UINT y = 0; y < f.h; y++)
+                if (!tt_probe_poke_copy(dst + (size_t)y * stride, out.p + (size_t)y * f.w, f.w))
+                    return E_INVALIDARG;
+        }
         return S_OK;
     }
     IWICMetadataReader_ *ext_reader(size_t o)
@@ -344,7 +350,10 @@ public:
             wic_buf px; UINT w, h;
             HRESULT hr = wic_png_to_bgra(d, n, px, w, h);
             if (FAILED(hr)) return hr;
-            for (UINT y = 0; y < std::min(h, f.h); y++) memcpy(dst + (size_t)y * stride, px.p + (size_t)y * w * 4, (size_t)std::min(w, f.w) * 4);
+            size_t cw = (size_t)std::min(w, f.w) * 4;
+            for (UINT y = 0; y < std::min(h, f.h); y++)
+                if (!tt_probe_poke_copy(dst + (size_t)y * stride, px.p + (size_t)y * w * 4, cw))
+                    return E_INVALIDARG;
             return S_OK;
         }
         if (n < 40) return WINCODEC_ERR_BADIMAGE;
@@ -360,11 +369,23 @@ public:
         if (xstride && h > (UINT64_MAX - xo) / xstride) return WINCODEC_ERR_BADIMAGE;
         uint64_t ao = xo + xstride * h;
         bool has_alpha = false;
+        if (bpp == 32) {
+            for (UINT y = 0; y < h && !has_alpha; y++) {
+                uint64_t so = xo + (uint64_t)(h - 1 - y) * xstride;
+                if (so <= n && xstride <= n - so) {
+                    const BYTE *src = d + so;
+                    for (UINT x = 0; x < w; x++) if (src[4 * x + 3]) { has_alpha = true; break; }
+                }
+            }
+        }
+        size_t row_bytes = 0;
+        wic_buf row;
+        if (!wic_alloc_size(w, 1, 4, &row_bytes) || !row.alloc(row_bytes)) return E_OUTOFMEMORY;
         for (UINT y = 0; y < h; y++) {
             uint64_t so = xo + (uint64_t)(h - 1 - y) * xstride;
             bool in = so <= n && xstride <= n - so;
             const BYTE *src = in ? d + so : d;
-            BYTE *o = dst + (size_t)y * stride;
+            BYTE *o = row.p;
             for (UINT x = 0; x < w; x++) {
                 BYTE b = 0, g = 0, r = 0, a = 255;
                 if (!in) { b = g = r = 0; }
@@ -373,24 +394,23 @@ public:
                     if (idx < ncol && po <= n && (uint64_t)idx * 4 + 3 <= n - po) { b = d[po + 4 * idx]; g = d[po + 4 * idx + 1]; r = d[po + 4 * idx + 2]; }
                 } else if (bpp == 16) { unsigned v = le16(src + 2 * x); b = (BYTE)((v & 31) << 3 | (v & 31) >> 2); g = (BYTE)(((v >> 5) & 31) << 3 | ((v >> 5) & 31) >> 2); r = (BYTE)(((v >> 10) & 31) << 3 | ((v >> 10) & 31) >> 2); }
                 else if (bpp == 24) { b = src[3 * x]; g = src[3 * x + 1]; r = src[3 * x + 2]; }
-                else if (bpp == 32) { b = src[4 * x]; g = src[4 * x + 1]; r = src[4 * x + 2]; a = src[4 * x + 3]; if (a) has_alpha = true; }
+                else if (bpp == 32) { b = src[4 * x]; g = src[4 * x + 1]; r = src[4 * x + 2]; a = src[4 * x + 3]; }
                 o[4 * x] = b; o[4 * x + 1] = g; o[4 * x + 2] = r; o[4 * x + 3] = a;
             }
-        }
-        if (!has_alpha)   /* the AND mask: set bits are transparent */
-            for (UINT y = 0; y < h; y++) {
-                BYTE *o = dst + (size_t)y * stride;
+            if (!has_alpha) {   /* the AND mask: set bits are transparent */
                 if (astride && (uint64_t)(h - 1 - y) > (UINT64_MAX - ao) / astride) {
                     for (UINT x = 0; x < w; x++) o[4 * x + 3] = 255;
-                    continue;
-                }
-                uint64_t ro = ao + (uint64_t)(h - 1 - y) * astride;
-                for (UINT x = 0; x < w; x++) {
-                    bool t = ro < n && (uint64_t)(x / 8) < n - ro && ((d[ro + x / 8] >> (7 - (x & 7))) & 1);
-                    if (t) { o[4 * x] = o[4 * x + 1] = o[4 * x + 2] = 0; o[4 * x + 3] = 0; }
-                    else o[4 * x + 3] = 255;
+                } else {
+                    uint64_t ro = ao + (uint64_t)(h - 1 - y) * astride;
+                    for (UINT x = 0; x < w; x++) {
+                        bool t = ro < n && (uint64_t)(x / 8) < n - ro && ((d[ro + x / 8] >> (7 - (x & 7))) & 1);
+                        if (t) { o[4 * x] = o[4 * x + 1] = o[4 * x + 2] = 0; o[4 * x + 3] = 0; }
+                        else o[4 * x + 3] = 255;
+                    }
                 }
             }
+            if (!tt_probe_poke_copy(dst + (size_t)y * stride, o, row_bytes)) return E_INVALIDARG;
+        }
         return S_OK;
     }
     bool frame_thumbnail_is_self() override { return true; }
@@ -776,9 +796,15 @@ public:
             if (__builtin_mul_overflow((uint64_t)f.w * (d.bps / 8), (uint64_t)d.spp, &need_srb) || need_srb > srb)
                 return WINCODEC_ERR_BADIMAGE;
         }
+        BYTE stack_out[4096];
+        wic_buf dyn_out;
+        BYTE *o = stack_out;
+        if (drb > sizeof(stack_out)) {
+            if (!dyn_out.alloc(drb)) return E_OUTOFMEMORY;
+            o = dyn_out.p;
+        }
         for (UINT y = 0; y < f.h; y++) {
             const BYTE *s = raw.p + (size_t)y * srb;
-            BYTE *o = dst + (size_t)y * stride;
             if (d.photo == 2 && (d.bps == 1 || d.bps == 2 || d.bps == 4)) {
                 auto sample_at = [&](uint64_t idx) -> BYTE {
                     if (d.bps == 1) return ((s[(size_t)(idx >> 3)] >> (7 - (idx & 7))) & 1) ? 255 : 0;
@@ -814,13 +840,16 @@ public:
             } else if (d.photo == 5 && d.spp > 4) {
                 for (UINT x = 0; x < f.w; x++) memcpy(o + (size_t)4 * x, s + (size_t)x * d.spp, 4);
             } else {
-                memcpy(o, s, std::min(drb, srb));
+                UINT cp = std::min(drb, srb);
+                memcpy(o, s, cp);
+                if (cp < drb) memset(o + cp, 0, drb - cp);
                 if (d.photo == 0) {   /* WhiteIsZero */
                     if (d.bps == 32) for (UINT x = 0; x < f.w; x++) { float v; memcpy(&v, o + (size_t)4 * x, 4); v = 1.0f - v; memcpy(o + (size_t)4 * x, &v, 4); }
                     else if (d.bps == 16) for (UINT x = 0; x < f.w; x++) { uint16_t v; memcpy(&v, o + (size_t)2 * x, 2); v = (uint16_t)~v; memcpy(o + (size_t)2 * x, &v, 2); }
                     else for (UINT x = 0; x < drb; x++) o[x] = (BYTE)~o[x];
                 }
             }
+            if (!tt_probe_poke_copy(dst + (size_t)y * stride, o, drb)) return E_INVALIDARG;
         }
         return S_OK;
     }
@@ -954,12 +983,18 @@ public:
         const BYTE *p = data->p + f.off;
         if (block_w == 1) {
             UINT rb = f.w * block_bytes;
-            for (UINT y = 0; y < f.h; y++) memcpy(dst + (size_t)y * stride, p + (size_t)y * rb, rb);
+            for (UINT y = 0; y < f.h; y++)
+                if (!tt_probe_poke_copy(dst + (size_t)y * stride, p + (size_t)y * rb, rb))
+                    return E_INVALIDARG;
             return S_OK;
         }
         UINT bw = (f.w + 3) / 4, bh = (f.h + 3) / 4;
+        size_t row_bytes = 0, strip_bytes = 0;
+        wic_buf strip;
+        if (!wic_alloc_size(f.w, 1, 4, &row_bytes) || !wic_alloc_size(f.w, 4, 4, &strip_bytes) || !strip.alloc(strip_bytes))
+            return E_OUTOFMEMORY;
         bool bc1 = block_bytes == 8, bc2 = dxgi == DXGI_BC2 || dxgi == DXGI_BC2_SRGB;
-        for (UINT by = 0; by < bh; by++)
+        for (UINT by = 0; by < bh; by++) {
             for (UINT bx = 0; bx < bw; bx++) {
                 const BYTE *b = p + ((size_t)by * bw + bx) * block_bytes;
                 BYTE px[16][4];
@@ -974,38 +1009,58 @@ public:
                     for (int k = 0; k < 16; k++) px[k][3] = ap[(bits >> (3 * k)) & 7];
                 }
                 for (int k = 0; k < 16; k++) {
-                    UINT x = bx * 4 + (k & 3), y = by * 4 + k / 4;
+                    UINT x = bx * 4 + (k & 3), ry = (UINT)(k / 4), y = by * 4 + ry;
                     if (x >= f.w || y >= f.h) continue;
-                    BYTE *o = dst + (size_t)y * stride + 4 * x;
+                    BYTE *o = strip.p + (size_t)ry * row_bytes + 4 * x;
                     BYTE a = px[k][3];
                     if (*f.fmt == GUID_WICPixelFormat32bppBGRA || premul_src || a == 255) { o[0] = px[k][0]; o[1] = px[k][1]; o[2] = px[k][2]; }
                     else { o[0] = (BYTE)div255(px[k][0] * a); o[1] = (BYTE)div255(px[k][1] * a); o[2] = (BYTE)div255(px[k][2] * a); }
                     o[3] = a;
                 }
             }
+            UINT rows = std::min<UINT>(4, f.h - by * 4);
+            for (UINT ry = 0; ry < rows; ry++)
+                if (!tt_probe_poke_copy(dst + (size_t)(by * 4 + ry) * stride, strip.p + (size_t)ry * row_bytes, row_bytes))
+                    return E_INVALIDARG;
+        }
         return S_OK;
     }
     bool is_dds() override { return true; }
     bool decoder_meta(std::vector<IWICMetadataReader_ *> &) override { return true; }
     HRESULT dds_params(WICDdsParameters *p) override
     {
-        p->Width = width; p->Height = height; p->Depth = depth; p->MipLevels = mips; p->ArraySize = array;
-        p->DxgiFormat = dxgi == DXGI_FAKE_BGR24 ? 0 : dxgi; p->Dimension = dim; p->AlphaMode = alpha_mode;
-        return S_OK;
+        if (!p) return E_INVALIDARG;
+        WICDdsParameters out{};
+        out.Width = width; out.Height = height; out.Depth = depth; out.MipLevels = mips; out.ArraySize = array;
+        out.DxgiFormat = dxgi == DXGI_FAKE_BGR24 ? 0 : dxgi; out.Dimension = dim; out.AlphaMode = alpha_mode;
+        return tt_probe_poke_copy(p, &out, sizeof(out)) ? S_OK : E_INVALIDARG;
     }
     HRESULT dds_index(UINT a, UINT m, UINT s, UINT *idx) override
     {
-        for (size_t k = 0; k < subs.size(); k++) if (subs[k].a == a && subs[k].m == m && subs[k].s == s) { *idx = (UINT)k; return S_OK; }
+        if (!idx) return E_INVALIDARG;
+        for (size_t k = 0; k < subs.size(); k++) if (subs[k].a == a && subs[k].m == m && subs[k].s == s) {
+            UINT v = (UINT)k;
+            return tt_probe_poke_copy(idx, &v, sizeof(v)) ? S_OK : E_INVALIDARG;
+        }
         return E_INVALIDARG;
     }
     HRESULT dds_format(UINT i, WICDdsFormatInfo *info, UINT *bw, UINT *bh) override
     {
-        info->DxgiFormat = dxgi == DXGI_FAKE_BGR24 ? 0 : dxgi; info->BytesPerBlock = block_bytes; info->BlockWidth = info->BlockHeight = block_w;
-        *bw = (frames[i].w + block_w - 1) / block_w; *bh = (frames[i].h + block_w - 1) / block_w;
+        if (!info || !bw || !bh || i >= frames.size()) return E_INVALIDARG;
+        if (!tt_mem_writable(info, sizeof(*info)) || !tt_mem_writable(bw, sizeof(*bw)) || !tt_mem_writable(bh, sizeof(*bh)))
+            return E_INVALIDARG;
+        WICDdsFormatInfo out{};
+        out.DxgiFormat = dxgi == DXGI_FAKE_BGR24 ? 0 : dxgi; out.BytesPerBlock = block_bytes; out.BlockWidth = out.BlockHeight = block_w;
+        UINT w = (frames[i].w + block_w - 1) / block_w, h = (frames[i].h + block_w - 1) / block_w;
+        if (!tt_probe_poke_copy(info, &out, sizeof(out)) ||
+            !tt_probe_poke_copy(bw, &w, sizeof(w)) ||
+            !tt_probe_poke_copy(bh, &h, sizeof(h)))
+            return E_INVALIDARG;
         return S_OK;
     }
     HRESULT dds_blocks(UINT i, const WICRect *rc, UINT stride, UINT size, BYTE *buf) override
     {
+        if (i >= frames.size()) return E_INVALIDARG;
         WICRect local_rc{};
         if (rc) {
             if (!tt_probe_peek_copy(&local_rc, rc, sizeof(local_rc))) return E_INVALIDARG;

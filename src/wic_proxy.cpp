@@ -7,6 +7,7 @@
  */
 #include "wic.h"
 #include "com_server.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include <new>
 
@@ -57,7 +58,7 @@ inline bool wic_probe_opt_wstr(const WCHAR *s)
 {
     if (!s) return true;
     size_t len = 0;
-    return tt_safe_cwcsnlen(s, 32768, &len);
+    return tt_safe_cwcsnlen(s, SIZE_MAX / sizeof(WCHAR), &len);
 }
 
 } // namespace
@@ -1067,9 +1068,8 @@ static WINAPI HRESULT tt_IWICColorTransform_Initialize_Proxy(IWICColorTransform_
 
 static WINAPI HRESULT tt_wcext_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
-    if (!wic_probe_guid_r(rclsid) || !wic_probe_guid_r(riid) || !wic_probe_out(ppv, sizeof(*ppv)))
+    if (!wic_probe_guid_r(rclsid) || !wic_probe_guid_r(riid) || !tt::com_clear(ppv))
         return E_INVALIDARG;
-    *ppv = nullptr;
     /* Win11 26100: CLSID_WICImagingFactory is hosted by windowscodecs.dll, not windowscodecsext.dll. */
     return CLASS_E_CLASSNOTAVAILABLE;
 }
