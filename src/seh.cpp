@@ -681,24 +681,6 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
     return fe;
 }
 
-static WINAPI __attribute__((noinline, cold)) void seh_nosuspend_leave_slow_ms(void)
-{
-    tt_nosuspend_leave_slow();
-}
-struct ModListReadMs {
-    unsigned e;
-    __attribute__((always_inline)) ModListReadMs() { tt_nosuspend_enter(); e = tt_modlist_read_begin(); }
-    __attribute__((always_inline)) ~ModListReadMs() {
-        tt_modlist_read_end(e);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        if (__builtin_expect(--tt_nosuspend == 0, 1)) {
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            if (__builtin_expect(tt_suspend_pending != 0, 0)) seh_nosuspend_leave_slow_ms();
-        }
-    }
-    ModListReadMs(const ModListReadMs &) = delete;
-    ModListReadMs &operator=(const ModListReadMs &) = delete;
-};
 static WINAPI __attribute__((noinline, cold)) void seh_materialize_pdata_ms(RUNTIME_FUNCTION *tab, ULONG len)
 {
     tt_lazy_export_dir(tab, len);
@@ -747,7 +729,7 @@ static WINAPI __attribute__((no_stack_protector)) RUNTIME_FUNCTION *tt_RtlLookup
     bool mod_builtin = false;
     bool hit = false;
     {
-        ModListReadMs rd;
+        tt::ModListRead rd;
         if (tt_module *m = tt::find_module_by_addr_locked((void *)pc)) {
             mod_base = (DWORD64)m->base;
             mod_builtin = m->builtin;

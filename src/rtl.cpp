@@ -1335,6 +1335,22 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlMultiByteToUnicodeN(WCHAR *dst, ULONG dlen,
 
 /* ================================================================== CRC32, GUIDs */
 
+static constexpr uint32_t crc32_entry(uint32_t i)
+{
+    uint32_t c = i;
+    for (int k = 0; k < 8; k++) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+    return c;
+}
+#define TT_CRC32_R8(b)  crc32_entry((b)+0), crc32_entry((b)+1), crc32_entry((b)+2), crc32_entry((b)+3), \
+                        crc32_entry((b)+4), crc32_entry((b)+5), crc32_entry((b)+6), crc32_entry((b)+7)
+#define TT_CRC32_R64(b) TT_CRC32_R8((b)+0),  TT_CRC32_R8((b)+8),  TT_CRC32_R8((b)+16), TT_CRC32_R8((b)+24), \
+                        TT_CRC32_R8((b)+32), TT_CRC32_R8((b)+40), TT_CRC32_R8((b)+48), TT_CRC32_R8((b)+56)
+extern const uint32_t tt_crc32_table[256] = {
+    TT_CRC32_R64(0), TT_CRC32_R64(64), TT_CRC32_R64(128), TT_CRC32_R64(192),
+};
+#undef TT_CRC32_R64
+#undef TT_CRC32_R8
+
 static WINAPI DWORD tt_RtlComputeCrc32(DWORD initial, const BYTE *data, LONG len)
 {
     if (!data) return 0;   /* no buffer: 0 whatever the initial value (Win11 26100) */

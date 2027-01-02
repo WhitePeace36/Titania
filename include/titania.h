@@ -1319,7 +1319,7 @@ static inline __attribute__((always_inline)) unsigned tt_modlist_stripe_idx(void
     }
     return s - 1u;
 }
-static inline unsigned tt_modlist_read_begin(void)
+static inline __attribute__((always_inline)) unsigned tt_modlist_read_begin(void)
 {
     unsigned s = tt_modlist_stripe_idx();
     for (;;) {
@@ -1330,7 +1330,7 @@ static inline unsigned tt_modlist_read_begin(void)
         __atomic_fetch_sub(&tt_modlist_readers[e][s].n, 1, __ATOMIC_RELEASE);   /* a writer flipped: retry */
     }
 }
-static inline void tt_modlist_read_end(unsigned tok)
+static inline __attribute__((always_inline)) void tt_modlist_read_end(unsigned tok)
 {
     __atomic_fetch_sub(&tt_modlist_readers[(tok >> 4) & 1u][tok & (TT_MODLIST_STRIPES - 1u)].n, 1, __ATOMIC_RELEASE);
 }
@@ -1346,7 +1346,7 @@ struct tt_modrange { uintptr_t base, end; tt_module *mod; };
 struct tt_modtab { unsigned cap, n; tt_modrange r[]; };
 #ifdef __cplusplus
 /* (a no-suspend region: FreeLibrary waits for the readers, and a reader stopped for good held it up for good) */
-namespace tt { struct ModListRead { unsigned e; ModListRead() : e((tt_nosuspend_enter(), tt_modlist_read_begin())) {} ~ModListRead() { tt_modlist_read_end(e); tt_nosuspend_leave(); }
+namespace tt { struct ModListRead { unsigned e; __attribute__((always_inline)) ModListRead() : e((tt_nosuspend_enter(), tt_modlist_read_begin())) {} __attribute__((always_inline)) ~ModListRead() { tt_modlist_read_end(e); tt_nosuspend_leave(); }
                                     ModListRead(const ModListRead &) = delete; ModListRead &operator=(const ModListRead &) = delete; }; }
 #endif
 tt_module *tt_load_library(const char *name, DWORD *err);  /* name: win or unix path or bare name */
@@ -1482,7 +1482,7 @@ extern bool tt_list_imports;   /* --imports: report unresolved imports and exit 
 tt_thread *tt_thread_setup(void *stack_base, void *stack_limit);  /* alloc TEB and set GS for the calling host thread */
 #ifdef __cplusplus
 WINAPI tt_thread *tt_ensure_thread_slow(void) __attribute__((noinline, cold));
-inline WINAPI tt_thread *tt_ensure_thread(void)
+static inline __attribute__((always_inline)) tt_thread *tt_ensure_thread(void)
 {
     return __builtin_expect(tt_thread_has_teb(), 1) ? tt_current() : tt_ensure_thread_slow();
 }
