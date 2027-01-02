@@ -6408,7 +6408,7 @@ static bool load_installer_entry(const std::string &spec, const char *default_en
 }
 static void free_installer_mod_undo(void *p)
 {
-    if (!p) return;
+    if (!p || tt_unwind_ending) return;
     if (auto fl = (BOOL (WINAPI *)(HMODULE))DEVENUM_CACHED_BUILTIN("kernel32", "FreeLibrary"))
         fl((HMODULE)p);
 }
@@ -6433,7 +6433,23 @@ struct InstallerSpecs {
     std::string ci;
     std::vector<std::string> co;
 };
+struct LoadedCo { HMODULE mod; coinst_fn fn; COINSTALLER_CTX_ ctx; bool want_post; };
 static void delete_installer_specs(void *p) { delete static_cast<InstallerSpecs *>(p); }
+static void drain_loaded_cos(void *p)
+{
+    auto *v = static_cast<std::vector<LoadedCo> *>(p);
+    if (!v || tt_unwind_ending) return;
+    auto fl_fn = (BOOL (WINAPI *)(HMODULE))DEVENUM_CACHED_BUILTIN("kernel32", "FreeLibrary");
+    tt::UnwindUndo retry(v, drain_loaded_cos);
+    while (!v->empty()) {
+        HMODULE mod = v->back().mod;
+        v->pop_back();
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (mod && fl_fn) fl_fn(mod);
+    }
+    retry.end();
+    delete v;
+}
 static void invoke_destroy_private_data(HANDLE h, bool has_cls, const GUID &cls)
 {
     if (!has_cls) return;
@@ -6491,18 +6507,9 @@ static WINAPI BOOL tt_SetupDiCallClassInstaller(DWORD dif, HANDLE h, SP_DEVINFO_
 
     typedef BOOL (WINAPI *fl_t)(HMODULE);
     auto fl = (fl_t)DEVENUM_CACHED_BUILTIN("kernel32", "FreeLibrary");
-    struct LoadedCo { HMODULE mod; coinst_fn fn; COINSTALLER_CTX_ ctx; bool want_post; };
     auto *cos = new (std::nothrow) std::vector<LoadedCo>();
     if (!cos) { specs_undo.end(); delete specs; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    tt::UnwindUndo cos_undo(cos, [](void *p) {
-        auto *v = static_cast<std::vector<LoadedCo> *>(p);
-        if (!v) return;
-        auto fl_fn = (fl_t)DEVENUM_CACHED_BUILTIN("kernel32", "FreeLibrary");
-        for (auto it = v->rbegin(); it != v->rend(); ++it) {
-            if (it->mod && fl_fn) fl_fn(it->mod);
-        }
-        delete v;
-    });
+    tt::UnwindUndo cos_undo(cos, drain_loaded_cos);
     DWORD res = 0;
     bool aborted = false;
     for (const std::string &cs : specs->co) {
@@ -6514,6 +6521,12 @@ static WINAPI BOOL tt_SetupDiCallClassInstaller(DWORD dif, HANDLE h, SP_DEVINFO_
         if (tt_code_callable(fn)) { tt::AppCall app; rc = ((coinst_fn)fn)(dif, h, dev, &ctx); }
         m_undo.end();
         if (rc == 0xE0000226u /* ERROR_DI_POSTPROCESSING_REQUIRED */) {
+            if (!tt::try_vec_grow(*cos, cos->size() + 1u)) {
+                if (fl) fl(m);
+                res = ERROR_NOT_ENOUGH_MEMORY;
+                aborted = true;
+                break;
+            }
             cos->push_back({ m, (coinst_fn)fn, ctx, true });
         } else if (rc == 0) {
             if (fl) fl(m);
@@ -6583,18 +6596,20 @@ static WINAPI BOOL tt_SetupDiCallClassInstaller(DWORD dif, HANDLE h, SP_DEVINFO_
         }
     }
 
-    for (auto it = cos->rbegin(); it != cos->rend(); ++it) {
-        if (it->want_post && tt_code_callable((const void *)it->fn)) {
-            COINSTALLER_CTX_ pctx = it->ctx;
+    while (!cos->empty()) {
+        auto &cur = cos->back();
+        if (cur.want_post && tt_code_callable((const void *)cur.fn)) {
+            COINSTALLER_CTX_ pctx = cur.ctx;
             pctx.PostProcessing = TRUE;
             pctx.InstallResult = res;
             DWORD prc = 0;
-            { tt::AppCall app; prc = it->fn(dif, h, dev, &pctx); }
-            it->ctx = pctx;
+            { tt::AppCall app; prc = cur.fn(dif, h, dev, &pctx); }
+            cur.ctx = pctx;
             if (prc != 0 && res == 0) res = prc;
         }
-        HMODULE mod = it->mod;
-        it->mod = NULL;
+        HMODULE mod = cur.mod;
+        cos->pop_back();
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (mod && fl) fl(mod);
     }
     cos_undo.end();

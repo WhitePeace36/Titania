@@ -7,6 +7,7 @@
 #include "com.h"
 #include "oleauto.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/try_alloc.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
@@ -170,20 +171,37 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumVARIANT_ }); }
     HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *fetched) override
     {
-        if (fetched) {
-            if (!tt_probe_write_obj(fetched)) return E_POINTER;
-            *fetched = 0;
-        }
+        if (celt > 1 && !fetched) return E_INVALIDARG;
+        if (fetched && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(fetched), 0)) return E_POINTER;
         if (celt > 0 && (!rgVar || !tt_probe_write_array(rgVar, celt, sizeof(VARIANT)))) return E_POINTER;
-        ULONG n = 0;
-        while (n < celt && pos_ < items_.size()) {
-            tt_VariantInit(&rgVar[n]);
-            rgVar[n].vt = VT_DISPATCH;
-            rgVar[n].pdispVal = (IDispatch *)items_[pos_++];
-            items_[pos_ - 1]->AddRef();
-            n++;
+        size_t avail = pos_ < items_.size() ? items_.size() - pos_ : 0;
+        ULONG n = (ULONG)(avail < (size_t)celt ? avail : (size_t)celt);
+        if (!n) return celt == 0 ? S_OK : S_FALSE;
+        std::vector<VARIANT> staged;
+        if (!tt::try_vec_grow(staged, n)) return E_OUTOFMEMORY;
+        for (ULONG i = 0; i < n; i++) {
+            VARIANT v{};
+            tt_VariantInit(&v);
+            v.vt = VT_DISPATCH;
+            v.pdispVal = (IDispatch *)items_[pos_ + i];
+            items_[pos_ + i]->AddRef();
+            staged.push_back(v);
         }
-        if (fetched) *fetched = n;
+        if (fetched && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(fetched), n)) {
+            for (ULONG i = 0; i < n; i++) items_[pos_ + i]->Release();
+            return E_POINTER;
+        }
+        size_t done = 0;
+        if (!tt_poke_copy(rgVar, staged.data(), (size_t)n * sizeof(VARIANT), &done)) {
+            if (done) {
+                size_t wiped = 0;
+                tt_poke_zero(rgVar, done, &wiped);
+            }
+            if (fetched) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(fetched), 0);
+            for (ULONG i = 0; i < n; i++) items_[pos_ + i]->Release();
+            return E_POINTER;
+        }
+        pos_ += n;
         return n == celt ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
@@ -196,15 +214,14 @@ public:
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumVARIANT_ **ppEnum) override
     {
-        if (!tt_probe_out_ptr((void **)ppEnum)) return E_POINTER;
+        if (!tt::com_clear(ppEnum)) return E_POINTER;
         std::vector<IDispatch_ *> copy;
-        copy.reserve(items_.size());
+        if (!tt::try_vec_grow(copy, items_.size())) return E_OUTOFMEMORY;
         for (auto *p : items_) { p->AddRef(); copy.push_back(p); }
         auto *e = new (std::nothrow) UpnpVariantEnum(std::move(copy));
         if (!e) { for (auto *p : copy) p->Release(); return E_OUTOFMEMORY; }
         e->pos_ = pos_;
-        *ppEnum = e;
-        return S_OK;
+        return tt::com_publish_owned(ppEnum, e);
     }
 };
 

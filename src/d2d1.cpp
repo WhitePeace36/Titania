@@ -212,22 +212,37 @@ struct FaceDrain {
 static void face_drain_run(void *p)
 {
     auto *dr = static_cast<FaceDrain *>(p);
+    if (!dr || tt_unwind_ending) return;
     if (dr->i < dr->v.size()) {
         tt::UnwindUndo u(dr, face_drain_run);
         while (dr->i < dr->v.size()) {
             tt::IUnknown *f = dr->v[dr->i++];
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
             tt::com_release_safe(f);
         }
         u.end();
     }
     delete dr;
 }
+static void face_drain_oom(void *p)
+{
+    auto *v = static_cast<std::vector<tt::IUnknown *> *>(p);
+    if (!v || tt_unwind_ending) return;
+    tt::UnwindUndo retry(v, face_drain_oom);
+    while (!v->empty()) {
+        tt::IUnknown *f = v->back();
+        v->pop_back();
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt::com_release_safe(f);
+    }
+    retry.end();
+    std::vector<tt::IUnknown *>().swap(*v);
+}
 void __attribute__((noinline, cold)) release_dropped_faces(std::vector<tt::IUnknown *> &src)
 {
     auto *d = new (std::nothrow) FaceDrain();
     if (!d) {
-        for (size_t i = 0; i < src.size(); i++) tt::com_release_safe(src[i]);
-        std::vector<tt::IUnknown *>().swap(src);
+        face_drain_oom(&src);
         return;
     }
     d->v.swap(src);

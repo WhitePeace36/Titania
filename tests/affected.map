@@ -31655,3 +31655,10 @@ tests/test_h90_p1_av2_1440.c           ^test_h90_p1_av2_1440\b
 src/p4_com_classes.cpp                 ^test_h90_p1_av3_1440\b
 src/oleaut32_typelib.cpp               ^test_h90_p1_av3_1440\b
 tests/test_h90_p1_av3_1440.c           ^test_h90_p1_av3_1440\b
+# test_h90_p1_dlk1_1440: Bug Hunt 90 P1 SEH-Unwind & COM Fault-Safety Batch 1 (H90-DLK-02/03/04/12, H90-AV-07 ole32_ext & upnp)
+src/devenum.cpp                        ^test_h90_p1_dlk1_1440\b
+src/ole32_ext.cpp                      ^test_h90_p1_dlk1_1440\b
+src/shell32_pidl.cpp                   ^test_h90_p1_dlk1_1440\b
+src/upnp.cpp                           ^test_h90_p1_dlk1_1440\b
+src/d2d1.cpp                           ^test_h90_p1_dlk1_1440\b
+tests/test_h90_p1_dlk1_1440.c          ^test_h90_p1_dlk1_1440\b

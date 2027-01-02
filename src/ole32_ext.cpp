@@ -442,13 +442,13 @@ class ClassMoniker final : public IMoniker, public IROTData {
         ULONG WINAPI AddRef() override { return owner_->AddRef(); }
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI GetUnmarshalClass(const GUID &, void *, DWORD, void *, DWORD, GUID *clsid) override { return owner_->GetClassID(clsid); }
-        HRESULT WINAPI GetMarshalSizeMax(const GUID &, void *, DWORD, void *, DWORD, DWORD *size) override
+        HRESULT WINAPI TT_NOSP GetMarshalSizeMax(const GUID &, void *, DWORD, void *, DWORD, DWORD *size) override
         {
             if (!size || !tt_mem_writable(size, sizeof *size)) return E_POINTER;
             ULONGLONG s = 0;
             HRESULT hr = owner_->GetSizeMax(&s);
-            if (hr >= 0) *size = (DWORD)s;
-            return hr;
+            if (hr < 0) return hr;
+            return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(size), (DWORD)s) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI MarshalInterface(void *pstm, const GUID &, void *, DWORD, void *, DWORD) override { return owner_->Save(pstm, FALSE); }
         HRESULT WINAPI TT_NOSP UnmarshalInterface(void *pstm, const GUID &iid, void **out) override
@@ -493,14 +493,15 @@ public:
         data_wlen_ = n;
         return true;
     }
-    HRESULT WINAPI GetComparisonData(BYTE *data, ULONG max, ULONG *got) override
+    HRESULT WINAPI TT_NOSP __attribute__((noinline)) GetComparisonData(BYTE *data, ULONG max, ULONG *got) override
     {
         if (!data || !got) return E_POINTER;
-        *got = 2 * sizeof(GUID);
-        if (max < *got) return E_OUTOFMEMORY;
-        memcpy(data, &CLSID_ClassMoniker_, sizeof(GUID));
-        memcpy(data + sizeof(GUID), &clsid_, sizeof(GUID));
-        return S_OK;
+        constexpr uint32_t need = (uint32_t)(2 * sizeof(GUID));
+        if (max < need) return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(got), need) ? E_OUTOFMEMORY : E_POINTER;
+        if (!tt_mem_writable(got, sizeof(*got))) return E_POINTER;
+        GUID buf[2] = { CLSID_ClassMoniker_, clsid_ };
+        if (!tt_probe_poke_copy(data, buf, sizeof(buf))) return E_POINTER;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(got), need) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -524,9 +525,7 @@ public:
     }
     HRESULT WINAPI GetClassID(GUID *out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = CLSID_ClassMoniker_;
-        return S_OK;
+        return (out && tt_probe_poke_copy(out, &CLSID_ClassMoniker_, sizeof(CLSID_ClassMoniker_))) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI IsDirty() override { return S_FALSE; }
     HRESULT WINAPI Load(void *pstm) override
@@ -588,7 +587,11 @@ public:
         if (snap) tt_heap_free(snap);
         return hr >= 0 ? S_OK : (hr == E_OUTOFMEMORY ? E_OUTOFMEMORY : E_FAIL);
     }
-    HRESULT WINAPI GetSizeMax(ULONGLONG *sz) override { if (!sz) return E_POINTER; *sz = sizeof(GUID) + 4 + data_bytes(); return S_OK; }
+    HRESULT WINAPI TT_NOSP GetSizeMax(ULONGLONG *sz) override
+    {
+        ULONGLONG v = sizeof(GUID) + 4 + data_bytes();
+        return (sz && tt_probe_poke_copy(sz, &v, sizeof(v))) ? S_OK : E_POINTER;
+    }
     HRESULT WINAPI TT_NOSP BindToObject(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -680,9 +683,7 @@ public:
     }
     HRESULT WINAPI Hash(DWORD *out) override
     {
-        if (!out) return E_POINTER;
-        *out = clsid_.d1;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(out), clsid_.d1) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI IsRunning(IBindCtx *, IMoniker *, IMoniker *) override
     {
@@ -725,23 +726,25 @@ public:
     }
     HRESULT WINAPI GetDisplayName(IBindCtx *, IMoniker *, WCHAR **out) override
     {
-        if (!out) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         char b[64], g[40];
         tt_guid_format_a(clsid_, g, sizeof g, true, false);
         snprintf(b, sizeof b, "clsid:%s", g);
         size_t n = strlen(b), total_w = 0, total_b = 0;
         if (!tt::checked_add(n, data_wlen_, &total_w) || !tt::checked_add(total_w, (size_t)2u, &total_w) ||
             !tt::checked_mul(total_w, sizeof(WCHAR), &total_b) || total_b > UINT32_MAX) {
-            *out = nullptr;
             return E_OUTOFMEMORY;
         }
         WCHAR *s = (WCHAR *)co_alloc((ULONG)total_b);
-        *out = s;
         if (!s) return E_OUTOFMEMORY;
         for (size_t k = 0; k < n; k++) s[k] = (WCHAR)b[k];
         if (data_wlen_) memcpy(s + n, data_buf_.data(), data_wlen_ * sizeof(WCHAR));
         s[n + data_wlen_] = ':';
         s[n + data_wlen_ + 1] = 0;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), s)) {
+            co_free(s);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI ParseDisplayName(IBindCtx *bc, IMoniker *left, WCHAR *name, ULONG *eaten, IMoniker **out) override
@@ -750,9 +753,7 @@ public:
     }
     HRESULT WINAPI IsSystemMoniker(DWORD *out) override
     {
-        if (!out) return E_POINTER;
-        *out = 7; /* MKSYS_CLASSMONIKER */
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(out), 7u /* MKSYS_CLASSMONIKER */) ? S_OK : E_POINTER;
     }
 };
 
@@ -945,7 +946,10 @@ public:
         if (!r) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
-    HRESULT WINAPI GetClassID(GUID *out) override { if (!out) return E_POINTER; *out = CLSID_ObjrefMoniker_; return S_OK; }
+    HRESULT WINAPI GetClassID(GUID *out) override
+    {
+        return (out && tt_probe_poke_copy(out, &CLSID_ObjrefMoniker_, sizeof(CLSID_ObjrefMoniker_))) ? S_OK : E_POINTER;
+    }
     HRESULT WINAPI IsDirty() override { return S_FALSE; }
     HRESULT WINAPI Load(void *pstm) override
     {
@@ -1142,7 +1146,10 @@ public:
         }
         return eq ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI Hash(DWORD *out) override { if (!out) return E_POINTER; *out = (DWORD)(uintptr_t)obj_; return S_OK; }
+    HRESULT WINAPI Hash(DWORD *out) override
+    {
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(out), (DWORD)(uintptr_t)obj_) ? S_OK : E_POINTER;
+    }
     HRESULT WINAPI IsRunning(IBindCtx *, IMoniker *, IMoniker *) override { return obj_ ? S_OK : S_FALSE; }
     HRESULT WINAPI GetTimeOfLastChange(IBindCtx *, IMoniker *, void *) override { return MK_E_UNAVAILABLE_; }
     HRESULT WINAPI Inverse(IMoniker **out) override
@@ -1219,9 +1226,7 @@ public:
     }
     HRESULT WINAPI IsSystemMoniker(DWORD *out) override
     {
-        if (!out) return E_POINTER;
-        *out = 8; /* MKSYS_OBJREFMONIKER */
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(out), 8u /* MKSYS_OBJREFMONIKER */) ? S_OK : E_POINTER;
     }
 };
 
@@ -2734,10 +2739,11 @@ public:
         release_med_full(tmp);
         return S_OK;
     }
-    HRESULT WINAPI QueryGetData(FORMATETC_ *fmt) override
+    HRESULT WINAPI TT_NOSP __attribute__((noinline)) QueryGetData(FORMATETC_ *fmt) override
     {
         if (!fmt) return E_INVALIDARG;
-        FORMATETC_ flocal = *fmt;
+        FORMATETC_ flocal{};
+        if (!tt_probe_peek_copy(&flocal, fmt, sizeof(flocal))) return E_POINTER;
         tt::ScopedLock l(lock_);
         for (const auto &s : slots_)
             if ((s.box || (stg_ && !s.stream_name.empty())) &&
@@ -2746,28 +2752,26 @@ public:
                 return S_OK;
         return DV_E_FORMATETC_;
     }
-    HRESULT WINAPI GetCanonicalFormatEtc(FORMATETC_ *in, FORMATETC_ *out) override
+    HRESULT WINAPI TT_NOSP __attribute__((noinline)) GetCanonicalFormatEtc(FORMATETC_ *in, FORMATETC_ *out) override
     {
         if (!out) return E_POINTER;
-        if (in) *out = *in; else memset(out, 0, sizeof *out);
-        out->ptd = nullptr;
+        FORMATETC_ tmp{};
+        if (in && !tt_probe_peek_copy(&tmp, in, sizeof(tmp))) return E_POINTER;
+        tmp.ptd = nullptr;
+        if (!tt_probe_poke_copy(out, &tmp, sizeof(tmp))) return E_POINTER;
         return (HRESULT)0x00040130; /* DATA_S_SAMEFORMATETC */
     }
     HRESULT WINAPI EnumFormatEtc(DWORD dir, IEnumFORMATETC_ **out) override
     {
-        if (!out) return E_POINTER;
-        if (dir != 1 /* DATADIR_GET */) { *out = nullptr; return E_NOTIMPL; }
+        if (!tt::com_clear(out)) return E_POINTER;
+        if (dir != 1 /* DATADIR_GET */) return E_NOTIMPL;
         std::vector<FORMATETC_> v;
         {
             tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(v, slots_.size())) return E_OUTOFMEMORY;
             for (const auto &s : slots_) v.push_back(s.fmt);
         }
-        auto *en = new (std::nothrow) FormatEtcEnum(std::move(v));
-        if (!en) return E_OUTOFMEMORY;
-        IEnumFORMATETC_ *iface = en;
-        if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { en->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, new (std::nothrow) FormatEtcEnum(std::move(v)));
     }
     /* the cache takes no data advises (Windows: OLE_E_ADVISENOTSUPPORTED), so no connection can be a known one */
     HRESULT WINAPI DAdvise(FORMATETC_ *, DWORD, tt::IUnknown *, DWORD *) override { return (HRESULT)0x80040003; }
@@ -2880,7 +2884,10 @@ public:
     }
 
     /* IPersistStorage */
-    HRESULT WINAPI GetClassID(GUID *out) override { if (!out) return E_POINTER; *out = clsid_; return S_OK; }
+    HRESULT WINAPI GetClassID(GUID *out) override
+    {
+        return (out && tt_probe_poke_copy(out, &clsid_, sizeof(clsid_))) ? S_OK : E_POINTER;
+    }
     HRESULT WINAPI IsDirty() override { return dirty_ ? S_OK : S_FALSE; }
     HRESULT WINAPI InitNew(IStorage *stg) override
     {
@@ -3894,22 +3901,38 @@ public:
         return S_OK;
     }
     HRESULT WINAPI IsUpToDate() override { return IsRunning() ? S_OK : OLE_E_NOTRUNNING_; }
-    HRESULT WINAPI GetUserClassID(GUID *out) override { if (!out) return E_POINTER; *out = clsid_; return S_OK; }
-    HRESULT WINAPI GetUserType(DWORD form, WCHAR **out) override
+    HRESULT WINAPI GetUserClassID(GUID *out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        HRESULT hr = api<HRESULT (WINAPI *)(const GUID *, DWORD, WCHAR **)>("ole32", "OleRegGetUserType")(&clsid_, form, out);
-        if (hr >= 0) return hr;
-        static const WCHAR wunk[] = { 'U','n','k','n','o','w','n',0 };
-        *out = co_dup_w(wunk);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        return (out && tt_probe_poke_copy(out, &clsid_, sizeof(clsid_))) ? S_OK : E_POINTER;
     }
-    HRESULT WINAPI SetExtent(DWORD, SIZE_ *sz) override
+    HRESULT WINAPI TT_NOSP GetUserType(DWORD form, WCHAR **out) override
+    {
+        if (!tt::com_clear(out)) return E_POINTER;
+        WCHAR *tmp = nullptr;
+        HRESULT hr = api<HRESULT (WINAPI *)(const GUID *, DWORD, WCHAR **)>("ole32", "OleRegGetUserType")(&clsid_, form, &tmp);
+        if (hr >= 0) {
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), tmp)) {
+                co_free(tmp);
+                return E_POINTER;
+            }
+            return hr;
+        }
+        static const WCHAR wunk[] = { 'U','n','k','n','o','w','n',0 };
+        WCHAR *s = (WCHAR *)co_alloc(sizeof(wunk));
+        if (!s) return E_OUTOFMEMORY;
+        memcpy(s, wunk, sizeof(wunk));
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), s)) {
+            co_free(s);
+            return E_POINTER;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI TT_NOSP SetExtent(DWORD, SIZE_ *sz) override
     {
         if (!sz) return E_INVALIDARG;
         if (!IsRunning()) return OLE_E_NOTRUNNING_;
-        SIZE_ s = *sz;
+        SIZE_ s{};
+        if (!tt_probe_peek_copy(&s, sz, sizeof(s))) return E_POINTER;
         tt::ScopedLock l(lock_);
         extent_ = s;
         return S_OK;
@@ -3917,15 +3940,17 @@ public:
     HRESULT WINAPI GetExtent(DWORD aspect, SIZE_ *sz) override
     {
         if (!sz) return E_POINTER;
-        if (cache_->GetExtent(aspect, -1, nullptr, sz) == S_OK) return S_OK;
+        HRESULT chr = cache_->GetExtent(aspect, -1, nullptr, sz);
+        if (chr == S_OK || chr == E_POINTER) return chr;
         SIZE_ s = {};
+        bool blank = false;
         {
             tt::SysvScopedLock l(lock_);
-            if (!delegate_) { l.unlock(); sz->cx = 0; sz->cy = 0; return OLE_E_BLANK_; }
-            s = extent_;
+            if (!delegate_) blank = true;
+            else s = extent_;
         }
-        *sz = s;
-        return S_OK;
+        if (!tt_probe_poke_copy(sz, &s, sizeof(s))) return E_POINTER;
+        return blank ? OLE_E_BLANK_ : S_OK;
     }
     HRESULT WINAPI Advise(tt::IUnknown *sink, DWORD *conn) override
     {
@@ -3958,9 +3983,9 @@ public:
     }
     HRESULT WINAPI EnumAdvise(void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         UnkBox *ah = snap_box(advise_holder_);
-        if (!ah) { *out = nullptr; return S_OK; }
+        if (!ah) return S_OK;
         HRESULT hr = ((IOleAdviseHolder_ *)ah->ptr)->EnumAdvise(out);
         ah->release();
         return hr;
@@ -3972,7 +3997,10 @@ public:
     HRESULT WINAPI SetColorScheme(void *) override { return IsRunning() ? S_OK : OLE_E_NOTRUNNING_; }
 
     /* IRunnableObject */
-    HRESULT WINAPI GetRunningClass(GUID *out) override { if (!out) return E_POINTER; *out = clsid_; return S_OK; }
+    HRESULT WINAPI GetRunningClass(GUID *out) override
+    {
+        return (out && tt_probe_poke_copy(out, &clsid_, sizeof(clsid_))) ? S_OK : E_POINTER;
+    }
     HRESULT WINAPI Run(IBindCtx *) override
     {
         tt::SelfPin<tt::IUnknown> pin(static_cast<IOleObject_ *>(this));
@@ -4063,13 +4091,13 @@ public:
     /* IDataObject / IViewObject2 / IOleCache2 (delegate to cache_) */
     HRESULT WINAPI GetData(FORMATETC_ *f, STGMEDIUM_ *m) override { return cache_->GetData(f, m); }
     HRESULT WINAPI GetDataHere(FORMATETC_ *f, STGMEDIUM_ *m) override { return cache_->GetDataHere(f, m); }
-    HRESULT WINAPI QueryGetData(FORMATETC_ *f) override
+    HRESULT WINAPI TT_NOSP __attribute__((noinline)) QueryGetData(FORMATETC_ *f) override
     {
         HRESULT hr = cache_->QueryGetData(f);
         if (hr < 0 && !IsRunning()) return OLE_E_NOTRUNNING_;
         return hr;
     }
-    HRESULT WINAPI GetCanonicalFormatEtc(FORMATETC_ *i, FORMATETC_ *o) override { return cache_->GetCanonicalFormatEtc(i, o); }
+    HRESULT WINAPI TT_NOSP __attribute__((noinline)) GetCanonicalFormatEtc(FORMATETC_ *i, FORMATETC_ *o) override { return cache_->GetCanonicalFormatEtc(i, o); }
     HRESULT WINAPI SetData(FORMATETC_ *f, STGMEDIUM_ *m, BOOL r) override { return cache_->SetData(f, m, r); }
     HRESULT WINAPI EnumFormatEtc(DWORD d, IEnumFORMATETC_ **o) override { return cache_->EnumFormatEtc(d, o); }
     /* The handler keeps the data advises itself (a data advise holder; the cache has none), so they outlive a
@@ -5752,22 +5780,34 @@ struct PropVecGuard {
 static void prop_vec_free_guard(void *p)
 {
     PropVecGuard *g = static_cast<PropVecGuard *>(p);
+    if (!g || tt_unwind_ending) return;
+    tt::UnwindUndo retry(g, prop_vec_free_guard);
     BYTE *out = g->out;
-    DWORD i = g->done;
     PMemoryAllocator_ *pma = g->pma;
     USHORT base = g->base;
     size_t mem = g->mem;
     bool string = g->string;
-    delete g;
-    if (!out) return;
-    while (i--) {
-        PV_ e = {};
-        if (string) { e.vt = base; memcpy(&e.ptr, out + i * mem, sizeof e.ptr); } else memcpy(&e, out + i * mem, sizeof e);
-        if (e.vt == VT_BSTR) tt_SysFreeString(e.pwszVal);
-        else if (e.vt == VT_BLOB) pma_free(pma, e.blob.p);
-        else if (e.vt == VT_LPSTR || e.vt == VT_LPWSTR || e.vt == VT_CLSID) pma_free(pma, e.ptr);
+    if (out) {
+        while (g->done) {
+            DWORD i = --g->done;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            PV_ e = {};
+            if (string) {
+                e.vt = base;
+                if (!tt_peek_copy(&e.ptr, out + i * mem, sizeof e.ptr)) continue;
+            } else {
+                if (!tt_peek_copy(&e, out + i * mem, sizeof e)) continue;
+            }
+            if (e.vt == VT_BSTR) tt_SysFreeString(e.pwszVal);
+            else if (e.vt == VT_BLOB) pma_free(pma, e.blob.p);
+            else if (e.vt == VT_LPSTR || e.vt == VT_LPWSTR || e.vt == VT_CLSID) pma_free(pma, e.ptr);
+        }
+        g->out = nullptr;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        pma_free(pma, out);
     }
-    pma_free(pma, out);
+    retry.end();
+    delete g;
 }
 /* VT_VECTOR: a count, then the elements: packed when of a fixed size, else each padded to 4; a VT_VARIANT's with its type */
 static bool prop_vector(USHORT vt, const BYTE *d, USHORT codepage, PV_ *pvar, PMemoryAllocator_ *pma)
@@ -5811,6 +5851,7 @@ static bool prop_vector(USHORT vt, const BYTE *d, USHORT codepage, PV_ *pvar, PM
             }
             if (string) memcpy(out + i * mem, &v.ptr, sizeof v.ptr);
             else memcpy(out + i * mem, &v, sizeof v);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
             g->done = i + 1;
             d += elem_wire;
         }

@@ -16,6 +16,7 @@
 #include "util/com_slots.h"
 #include "util/istream_read.h"
 #include "util/unwind_undo.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/k32_alloc.h"
 #include "util/copy_over.h"
@@ -3819,6 +3820,17 @@ static WINAPI HRESULT tt_SHCreateShellItemArrayFromIDLists(UINT cidl, const void
     return hr;
 }
 
+static void drop_shell_items(std::vector<IShellItem_s32 *> *v)
+{
+    if (!v || tt_unwind_ending) return;
+    while (!v->empty()) {
+        IShellItem_s32 *it = v->back();
+        v->pop_back();
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (it) tt::com_release_safe(it);
+    }
+}
+
 /* CF_HDROP only (Wayland file drops, Win32/Electron drag sources): one item per path of the DROPFILES list */
 static HRESULT items_from_hdrop(IDataObject_s32 *pdo, std::vector<IShellItem_s32 *> &items)
 {
@@ -3831,23 +3843,22 @@ static HRESULT items_from_hdrop(IDataObject_s32 *pdo, std::vector<IShellItem_s32
     auto query = TT_BUILTIN_FN("shell32", DragQueryFileW, UINT, HANDLE, UINT, WCHAR *, UINT);
     UINT n = med.tymed == 1 && med.hGlobal && query ? query(med.hGlobal, ~0u, nullptr, 0) : 0;
     hr = n ? S_OK : E_FAIL;
-    wstr path;
-    for (UINT i = 0; i < n; i++) {
-        UINT len = query(med.hGlobal, i, nullptr, 0);
-        if (!len || !tt::try_str_reserve(path, len)) { hr = len ? E_OUTOFMEMORY : E_FAIL; break; }
-        path.assign(len, 0);
-        query(med.hGlobal, i, path.data(), len + 1);
-        IShellItem_s32 *it = nullptr;
-        hr = create_item_from_parsing_name_host(path, nullptr, IID_IShellItem_s32, (void **)&it);
-        if (hr < 0 || !it) { if (hr >= 0) hr = E_FAIL; break; }
-        if (!tt::try_vec_grow(items, items.size() + 1)) { it->Release(); hr = E_OUTOFMEMORY; break; }
-        items.push_back(it);
+    {
+        wstr path;
+        for (UINT i = 0; i < n; i++) {
+            UINT len = query(med.hGlobal, i, nullptr, 0);
+            if (!len || !tt::try_str_reserve(path, len)) { hr = len ? E_OUTOFMEMORY : E_FAIL; break; }
+            path.assign(len, 0);
+            query(med.hGlobal, i, path.data(), len + 1);
+            IShellItem_s32 *it = nullptr;
+            hr = create_item_from_parsing_name_host(path, nullptr, IID_IShellItem_s32, (void **)&it);
+            if (hr < 0 || !it) { if (hr >= 0) hr = E_FAIL; break; }
+            if (!tt::try_vec_grow(items, items.size() + 1)) { it->Release(); hr = E_OUTOFMEMORY; break; }
+            items.push_back(it);
+        }
     }
     if (rel_med) rel_med(&med);
-    if (hr < 0) {
-        for (auto *it : items) it->Release();
-        items.clear();
-    }
+    if (hr < 0) drop_shell_items(&items);
     return hr;
 }
 
@@ -3902,10 +3913,7 @@ static HRESULT items_from_data_object(IDataObject_s32 *pdo, std::vector<IShellIt
     }
     tt_GlobalUnlock(med.hGlobal);
     if (rel_med) rel_med(&med);
-    if (hr < 0) {
-        for (auto *it : items) it->Release();
-        items.clear();
-    }
+    if (hr < 0) drop_shell_items(&items);
     return hr;
 }
 
@@ -3914,11 +3922,11 @@ static WINAPI HRESULT tt_SHCreateShellItemArrayFromDataObject(IDataObject_s32 *p
     if (!tt::com_clear(ppv)) return E_POINTER;
     GUID gr{};
     if (!riid || !tt_probe_com_iface(pdo, 4, true) || !tt_probe_read_guid(riid, &gr)) return E_INVALIDARG;
-    std::vector<IShellItem_s32 *> items;
-    HRESULT hr = items_from_data_object(pdo, items);
+    tt::Box<std::vector<IShellItem_s32 *>, drop_shell_items> items;
+    if (!items) return E_OUTOFMEMORY;
+    HRESULT hr = items_from_data_object(pdo, *items);
     if (hr < 0) return hr;
-    auto *arr = new (std::nothrow) ShellItemArrayImpl(std::move(items));
-    for (auto *it : items) it->Release();
+    auto *arr = new (std::nothrow) ShellItemArrayImpl(std::move(*items));
     if (!arr) return E_OUTOFMEMORY;
     hr = arr->QueryInterface(gr, ppv);
     arr->Release();
@@ -3930,16 +3938,12 @@ static WINAPI HRESULT tt_SHGetItemFromDataObject(IDataObject_s32 *pdtobj, DWORD 
     if (!tt::com_clear(ppv)) return E_POINTER;
     GUID gr{};
     if (!riid || !tt_probe_com_iface(pdtobj, 4, true) || !tt_probe_read_guid(riid, &gr)) return E_INVALIDARG;
-    std::vector<IShellItem_s32 *> items;
-    HRESULT hr = items_from_data_object(pdtobj, items);
-    if (hr < 0 || items.empty()) return hr < 0 ? hr : E_FAIL;
-    if ((dwFlags & 0x0008 /* DOGIF_ONLY_IF_ONE */) && items.size() != 1) {
-        for (auto *it : items) it->Release();
-        return E_FAIL;
-    }
-    hr = items[0]->QueryInterface(gr, ppv);
-    for (auto *it : items) it->Release();
-    return hr;
+    tt::Box<std::vector<IShellItem_s32 *>, drop_shell_items> items;
+    if (!items) return E_OUTOFMEMORY;
+    HRESULT hr = items_from_data_object(pdtobj, *items);
+    if (hr < 0 || items->empty()) return hr < 0 ? hr : E_FAIL;
+    if ((dwFlags & 0x0008 /* DOGIF_ONLY_IF_ONE */) && items->size() != 1) return E_FAIL;
+    return (*items)[0]->QueryInterface(gr, ppv);
 }
 
 static WINAPI HRESULT tt_SHGetPropertyStoreFromParsingName(const WCHAR *pszPath, void *pbc, DWORD flags, const GUID *riid, void **ppv)
