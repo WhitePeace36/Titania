@@ -44,6 +44,7 @@
 #include "util/box_vec.h"
 #include "util/unwind_undo.h"
 #include "util/sysv_lock.h"
+#include "util/com_publish.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -74,6 +75,28 @@
 
 template <class T>
 [[gnu::noinline, gnu::cold]] static void WINAPI tt_com_delete_ms(T *p) { delete p; }
+
+#define P4_NOSP __attribute__((no_stack_protector))
+template <class T>
+[[gnu::always_inline]] static inline bool p4_poke_ptr(T **dst, void *v)
+{
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(dst), v);
+}
+template <class T>
+[[gnu::always_inline]] static inline bool p4_poke_u32(T *dst, uint32_t v)
+{
+    static_assert(sizeof(T) == 4);
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(dst), v);
+}
+[[gnu::always_inline]] static inline bool p4_poke_u64(void *dst, uint64_t v)
+{
+    return tt_probe_poke_u64(dst, v);
+}
+template <class T>
+[[gnu::always_inline]] static inline bool zero_out(T **dst)
+{
+    return tt::com_clear(dst);
+}
 
 #define P4_CACHED_BUILTIN(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 
@@ -220,9 +243,9 @@ struct IStream_sat : tt::IUnknown {
 
 static inline const GUID *sat_probe_qi(const GUID &riid, void **ppv, HRESULT *err)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) { *err = E_POINTER; return nullptr; }
+    if (!ppv || !tt::com_clear(ppv)) { *err = E_POINTER; return nullptr; }
     const GUID *piid = tt_refiid_ptr(riid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *ppv = nullptr; *err = E_POINTER; return nullptr; }
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *err = E_POINTER; return nullptr; }
     return piid;
 }
 
@@ -308,10 +331,9 @@ struct VirtualStreamImpl final : IStream_sat {
         HRESULT err = E_POINTER;
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
         if (!piid) return err;
-        if (*piid == IID_IUnknown || *piid == IID_ISequentialStream_ || *piid == IID_IStream_) {
-            AddRef(); *ppv = static_cast<IStream_sat *>(this); return S_OK;
-        }
-        *ppv = nullptr; return E_NOINTERFACE;
+        if (*piid == IID_IUnknown || *piid == IID_ISequentialStream_ || *piid == IID_IStream_)
+            return tt::com_publish(ppv, static_cast<IStream_sat *>(this), this);
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override {
@@ -321,8 +343,8 @@ struct VirtualStreamImpl final : IStream_sat {
     }
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override {
         if (pcbRead && !tt_mem_writable(pcbRead, sizeof(ULONG))) return E_POINTER;
-        if (pcbRead) *pcbRead = 0;
         if (cb && (!pv || !tt_mem_writable(pv, cb))) return E_POINTER;
+        if (pcbRead && !p4_poke_u32(pcbRead, 0u)) return E_POINTER;
         size_t done = 0;
         uint8_t tmp[4096];
         while (done < cb) {
@@ -344,14 +366,13 @@ struct VirtualStreamImpl final : IStream_sat {
             }
             done += n;
         }
-        ULONG out_n = (ULONG)done;
-        if (pcbRead && !tt_probe_poke_copy(pcbRead, &out_n, sizeof(out_n))) return E_POINTER;
+        if (pcbRead && !p4_poke_u32(pcbRead, (ULONG)done)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override {
         if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof(ULONG))) return E_POINTER;
-        if (pcbWritten) *pcbWritten = 0;
         if (cb && (!pv || !tt_mem_readable(pv, cb))) return E_POINTER;
+        if (pcbWritten && !p4_poke_u32(pcbWritten, 0u)) return E_POINTER;
         uint8_t sbo[4096];
         tt::TryBuf staged;
         const uint8_t *src = nullptr;
@@ -374,7 +395,7 @@ struct VirtualStreamImpl final : IStream_sat {
             if (cb) memcpy(buf_.data() + pos_, src, cb);
             pos_ = end_pos;
         }
-        if (pcbWritten && !tt_probe_poke_copy(pcbWritten, &cb, sizeof(cb))) return E_POINTER;
+        if (pcbWritten && !p4_poke_u32(pcbWritten, cb)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI Seek(LONGLONG dlibMove, DWORD dwOrigin, ULONGLONG *plibNewPos) override {
@@ -390,7 +411,7 @@ struct VirtualStreamImpl final : IStream_sat {
         pos_ = (size_t)target;
         ULONGLONG out_pos = pos_;
         lk2.unlock();
-        if (plibNewPos) *plibNewPos = out_pos;
+        if (plibNewPos && !p4_poke_u64(plibNewPos, out_pos)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI SetSize(ULONGLONG sz) override {
@@ -416,8 +437,8 @@ struct VirtualStreamImpl final : IStream_sat {
             pos_ = next_pos;
             lk2.unlock();
             bool out_ok = true;
-            if (pcbR && !tt_probe_poke_copy(pcbR, &cb, sizeof(cb))) out_ok = false;
-            if (pcbW && !tt_probe_poke_copy(pcbW, &cb, sizeof(cb))) out_ok = false;
+            if (pcbR && !p4_poke_u64(pcbR, cb)) out_ok = false;
+            if (pcbW && !p4_poke_u64(pcbW, cb)) out_ok = false;
             return out_ok ? S_OK : E_POINTER;
         }
         uint8_t tmp[2048];
@@ -436,8 +457,8 @@ struct VirtualStreamImpl final : IStream_sat {
             if (FAILED(hr)) break;
         }
         bool out_ok = true;
-        if (pcbR && !tt_probe_poke_copy(pcbR, &tr, sizeof(tr))) out_ok = false;
-        if (pcbW && !tt_probe_poke_copy(pcbW, &tw, sizeof(tw))) out_ok = false;
+        if (pcbR && !p4_poke_u64(pcbR, tr)) out_ok = false;
+        if (pcbW && !p4_poke_u64(pcbW, tw)) out_ok = false;
         if (FAILED(hr)) return hr;
         return out_ok ? S_OK : E_POINTER;
     }
@@ -455,18 +476,17 @@ struct VirtualStreamImpl final : IStream_sat {
         return tt_poke_copy(st, &out, sizeof(out)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI Clone(IStream_sat **ppstm) override {
-        if (!ppstm || !tt_mem_writable(ppstm, sizeof(void *))) return E_POINTER;
-        if (!body_) { *ppstm = nullptr; return E_NOTIMPL; }   /* Win11 26100, sweep218 stream2.MimeOleCreateVirtualStream.clone.* */
+        if (!ppstm || !tt::com_clear(ppstm)) return E_POINTER;
+        if (!body_) return E_NOTIMPL;   /* Win11 26100, sweep218 stream2.MimeOleCreateVirtualStream.clone.* */
         VirtualStreamImpl *c = new (std::nothrow) VirtualStreamImpl();
-        if (!c) { *ppstm = nullptr; return E_OUTOFMEMORY; }
+        if (!c) return E_OUTOFMEMORY;
         tt::ScopedLock lk2(mu_);
         bool ok = c->buf_.copy_from(buf_);
         c->pos_ = pos_;
         c->body_ = true;
         lk2.unlock();
-        if (!ok) { delete c; *ppstm = nullptr; return E_OUTOFMEMORY; }
-        *ppstm = c;
-        return S_OK;
+        if (!ok) { delete c; return E_OUTOFMEMORY; }
+        return tt::com_publish_owned(ppstm, static_cast<IStream_sat *>(c), c);
     }
 };
 
@@ -687,10 +707,9 @@ struct MimeAllocatorImpl final : IMimeAllocator_sat {
         HRESULT err = E_POINTER;
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
         if (!piid) return err;
-        if (*piid == IID_IUnknown || *piid == IID_IMalloc_ || *piid == IID_IMimeAllocator_) {
-            AddRef(); *ppv = static_cast<IMimeAllocator_sat *>(this); return S_OK;
-        }
-        *ppv = nullptr; return E_NOINTERFACE;
+        if (*piid == IID_IUnknown || *piid == IID_IMalloc_ || *piid == IID_IMimeAllocator_)
+            return tt::com_publish(ppv, static_cast<IMimeAllocator_sat *>(this), this);
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
@@ -1029,17 +1048,16 @@ struct MimeSubStreamImpl final : IStream_sat {
         HRESULT err = E_POINTER;
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
         if (!piid) return err;
-        if (*piid == IID_IUnknown || *piid == IID_ISequentialStream_ || *piid == IID_IStream_) {
-            AddRef(); *ppv = static_cast<IStream_sat *>(this); return S_OK;
-        }
-        *ppv = nullptr; return E_NOINTERFACE;
+        if (*piid == IID_IUnknown || *piid == IID_ISequentialStream_ || *piid == IID_IStream_)
+            return tt::com_publish(ppv, static_cast<IStream_sat *>(this), this);
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) destroy_ms(this); return r; }
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override {
         if (pcbRead && !tt_mem_writable(pcbRead, sizeof(ULONG))) return E_POINTER;
-        if (pcbRead) *pcbRead = 0;
         if (cb > 0 && (!pv || !tt_mem_writable(pv, cb))) return (HRESULT)0x80030009;
+        if (pcbRead && !p4_poke_u32(pcbRead, 0u)) return E_POINTER;
         tt::SysvScopedLock lk2(mu_);
         uint64_t cur = pos_;
         uint64_t rem = cur < size_ ? (size_ - cur) : 0;
@@ -1054,12 +1072,12 @@ struct MimeSubStreamImpl final : IStream_sat {
         ULONG got = (ULONG)got_sz;
         if (SUCCEEDED(hr)) {
             { tt::SysvScopedLock lk3(mu_); pos_ = cur + got; }
-            if (pcbRead && !tt_probe_poke_copy(pcbRead, &got, sizeof(got))) return E_POINTER;
+            if (pcbRead && !p4_poke_u32(pcbRead, got)) return E_POINTER;
         }
         return hr;
     }
     HRESULT WINAPI Write(const void *, ULONG, ULONG *pcb) override {
-        if (pcb && tt_mem_writable(pcb, sizeof(ULONG))) *pcb = 0;
+        if (pcb) (void)p4_poke_u32(pcb, 0u);
         return (HRESULT)0x80030005;
     }
     HRESULT WINAPI Seek(LONGLONG dlibMove, DWORD dwOrigin, ULONGLONG *plibNew) override {
@@ -1074,15 +1092,15 @@ struct MimeSubStreamImpl final : IStream_sat {
         pos_ = (uint64_t)next;
         ULONGLONG out_pos = pos_;
         lk2.unlock();
-        if (plibNew) *plibNew = out_pos;
+        if (plibNew && !p4_poke_u64(plibNew, out_pos)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI SetSize(ULONGLONG) override { return (HRESULT)0x80030005; }
     HRESULT WINAPI CopyTo(IStream_sat *pstm, ULONGLONG cb, ULONGLONG *pcbRead, ULONGLONG *pcbWritten) override {
         if (pcbRead && !tt_mem_writable(pcbRead, sizeof(ULONGLONG))) return E_POINTER;
         if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof(ULONGLONG))) return E_POINTER;
-        if (pcbRead) *pcbRead = 0;
-        if (pcbWritten) *pcbWritten = 0;
+        if (pcbRead && !p4_poke_u64(pcbRead, 0)) return E_POINTER;
+        if (pcbWritten && !p4_poke_u64(pcbWritten, 0)) return E_POINTER;
         if (!sat_stream_vtable_ok(pstm, 4)) return E_INVALIDARG;
         tt::CallRefs refs; AddRef(); refs.hold(this);
         ULONGLONG total_r = 0, total_w = 0;
@@ -1092,8 +1110,8 @@ struct MimeSubStreamImpl final : IStream_sat {
             ULONG got = 0;
             HRESULT hr = Read(buf, chunk, &got);
             if (FAILED(hr)) {
-                if (pcbRead) (void)tt_probe_poke_copy(pcbRead, &total_r, sizeof(total_r));
-                if (pcbWritten) (void)tt_probe_poke_copy(pcbWritten, &total_w, sizeof(total_w));
+                if (pcbRead) (void)p4_poke_u64(pcbRead, total_r);
+                if (pcbWritten) (void)p4_poke_u64(pcbWritten, total_w);
                 return hr;
             }
             if (got == 0) break;
@@ -1102,14 +1120,14 @@ struct MimeSubStreamImpl final : IStream_sat {
             hr = tt_istream_write_exact(pstm, buf, got, &wr, (HRESULT)0x80030070 /* STG_E_MEDIUMFULL */);
             total_w += wr;
             if (FAILED(hr)) {
-                if (pcbRead) (void)tt_probe_poke_copy(pcbRead, &total_r, sizeof(total_r));
-                if (pcbWritten) (void)tt_probe_poke_copy(pcbWritten, &total_w, sizeof(total_w));
+                if (pcbRead) (void)p4_poke_u64(pcbRead, total_r);
+                if (pcbWritten) (void)p4_poke_u64(pcbWritten, total_w);
                 return hr;
             }
         }
         bool out_ok = true;
-        if (pcbRead && !tt_probe_poke_copy(pcbRead, &total_r, sizeof(total_r))) out_ok = false;
-        if (pcbWritten && !tt_probe_poke_copy(pcbWritten, &total_w, sizeof(total_w))) out_ok = false;
+        if (pcbRead && !p4_poke_u64(pcbRead, total_r)) out_ok = false;
+        if (pcbWritten && !p4_poke_u64(pcbWritten, total_w)) out_ok = false;
         return out_ok ? S_OK : E_POINTER;
     }
     HRESULT WINAPI Commit(DWORD) override { return S_OK; }
@@ -1123,15 +1141,12 @@ struct MimeSubStreamImpl final : IStream_sat {
         return tt_poke_copy(st, &out, sizeof(out)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI Clone(IStream_sat **ppstm) override {
-        if (!ppstm || !tt_mem_writable(ppstm, sizeof(void *))) return E_POINTER;
-        *ppstm = nullptr;
+        if (!ppstm || !tt::com_clear(ppstm)) return E_POINTER;
         tt::CallRefs refs; AddRef(); refs.hold(this);
         auto *c = MimeSubStreamImpl::create(base_, size_);
         if (!c) return E_OUTOFMEMORY;
         { tt::SysvScopedLock lk2(mu_); c->pos_ = pos_; }
-        IStream_sat *out_p = c;
-        if (!tt_probe_poke_copy(ppstm, &out_p, sizeof(out_p))) { c->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(ppstm, static_cast<IStream_sat *>(c), c);
     }
 };
 
@@ -1227,10 +1242,9 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
         HRESULT err = E_POINTER;
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
         if (!piid) return err;
-        if (*piid == IID_IUnknown || *piid == IID_IMimeInternational_) {
-            AddRef(); *ppv = static_cast<IMimeInternational_sat *>(this); return S_OK;
-        }
-        *ppv = nullptr; return E_NOINTERFACE;
+        if (*piid == IID_IUnknown || *piid == IID_IMimeInternational_)
+            return tt::com_publish(ppv, static_cast<IMimeInternational_sat *>(this), this);
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
@@ -1241,27 +1255,24 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
         return S_OK;
     }
     HRESULT WINAPI GetDefaultCharset(HANDLE *phCharset) override {
-        if (!phCharset || !tt_mem_writable(phCharset, sizeof(HANDLE))) return E_INVALIDARG;
-        *phCharset = (HANDLE)(uintptr_t)g_default_charset_handle.load();
+        if (!phCharset || !p4_poke_ptr(phCharset, (HANDLE)(uintptr_t)g_default_charset_handle.load()))
+            return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI GetCodePageCharset(UINT cpiCodePage, DWORD, HANDLE *phCharset) override {
-        if (!phCharset || !tt_mem_writable(phCharset, sizeof(HANDLE))) return E_INVALIDARG;
+        if (!phCharset || !tt::com_clear(phCharset)) return E_INVALIDARG;
         const CharsetEntry *c = find_charset_by_cp(cpiCodePage);
-        if (!c) { *phCharset = nullptr; return MIME_E_NOT_FOUND_; }
-        *phCharset = (HANDLE)(uintptr_t)c->handle;
-        return S_OK;
+        if (!c) return MIME_E_NOT_FOUND_;
+        return p4_poke_ptr(phCharset, (HANDLE)(uintptr_t)c->handle) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI FindCharset(LPCSTR pszCharset, HANDLE *phCharset) override {
-        if (!pszCharset || !phCharset || !tt_mem_writable(phCharset, sizeof(HANDLE))) return E_INVALIDARG;
-        *phCharset = nullptr;
+        if (!pszCharset || !phCharset || !tt::com_clear(phCharset)) return E_INVALIDARG;
         std::string cs;
         bool oom = false;
         if (!tt_peek_guest_astr(pszCharset, cs, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         const CharsetEntry *c = find_charset_by_name(cs.c_str());
         if (!c) return MIME_E_NOT_FOUND_;
-        *phCharset = (HANDLE)(uintptr_t)c->handle;
-        return S_OK;
+        return p4_poke_ptr(phCharset, (HANDLE)(uintptr_t)c->handle) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI GetCharsetInfo(HANDLE hCharset, INETCSETINFO_ *pCsetInfo) override {
         if (!pCsetInfo || !tt_mem_writable(pCsetInfo, sizeof(INETCSETINFO_))) return E_INVALIDARG;
@@ -1319,17 +1330,22 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
             if (!ap) return E_OUTOFMEMORY;
             out.vt = 30; out.pszVal = ap;
         }
-        if (!tt_poke_copy(pDecoded, &out, sizeof(out))) {
+        RFC1522INFO_ ri{};
+        if (pRfc1522Info) {
+            if (!tt_peek_copy(&ri, pRfc1522Info, sizeof(ri))) {
+                if (out.vt == 31 && out.pwszVal) tt_CoTaskMemFree(out.pwszVal);
+                else if (out.vt == 30 && out.pszVal) tt_CoTaskMemFree(out.pszVal);
+                return E_INVALIDARG;
+            }
+            ri.fRfc1522Used = used ? TRUE : FALSE;
+            if (cs) ri.hRfc1522Cset = (HANDLE)(uintptr_t)cs->handle;
+        }
+        if (!tt_poke_copy(pDecoded, &out, sizeof(out)) ||
+            (pRfc1522Info && !tt_poke_copy(pRfc1522Info, &ri, sizeof(ri)))) {
+            (void)tt_poke_copy(pDecoded, &req, sizeof(req));
             if (out.vt == 31 && out.pwszVal) tt_CoTaskMemFree(out.pwszVal);
             else if (out.vt == 30 && out.pszVal) tt_CoTaskMemFree(out.pszVal);
             return E_INVALIDARG;
-        }
-        if (pRfc1522Info) {
-            RFC1522INFO_ ri{};
-            if (!tt_peek_copy(&ri, pRfc1522Info, sizeof(ri))) return E_INVALIDARG;
-            ri.fRfc1522Used = used ? TRUE : FALSE;
-            if (cs) ri.hRfc1522Cset = (HANDLE)(uintptr_t)cs->handle;
-            if (!tt_poke_copy(pRfc1522Info, &ri, sizeof(ri))) return E_INVALIDARG;
         }
         return S_OK;
     }
@@ -1337,8 +1353,7 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
         if (!pData || !ppszEncoded || !tt_mem_readable(pData, sizeof(MIME_PROPVARIANT_)) ||
             !tt_mem_writable(ppszEncoded, sizeof(LPSTR))) return E_INVALIDARG;
         if (pRfc1522Info && !tt_mem_writable(pRfc1522Info, sizeof(RFC1522INFO_))) return E_INVALIDARG;
-        LPSTR nul_enc = nullptr;
-        if (!tt_poke_copy(ppszEncoded, &nul_enc, sizeof(nul_enc))) return E_INVALIDARG;
+        if (!tt::com_clear(ppszEncoded)) return E_INVALIDARG;
         MIME_PROPVARIANT_ pv{};
         if (!tt_peek_copy(&pv, pData, sizeof(pv))) return E_INVALIDARG;
         const CharsetEntry *cs = find_charset_by_handle(hCharset);
@@ -1368,18 +1383,22 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
             enc = std::string("=?") + cs_name + "?B?" + tt_base64_encode((const uint8_t *)raw.data(), raw.size()) + "?=";
             used = true;
         }
-        char *dup = mime_dup_str(enc);
-        if (!dup) return E_OUTOFMEMORY;
-        if (!tt_poke_copy(ppszEncoded, &dup, sizeof(dup))) {
-            tt_CoTaskMemFree(dup);
-            return E_INVALIDARG;
-        }
+        RFC1522INFO_ ri{};
         if (pRfc1522Info) {
-            RFC1522INFO_ ri{};
             if (!tt_peek_copy(&ri, pRfc1522Info, sizeof(ri))) return E_INVALIDARG;
             ri.fRfc1522Used = used ? TRUE : FALSE;
             if (cs) ri.hRfc1522Cset = (HANDLE)(uintptr_t)cs->handle;
-            if (!tt_poke_copy(pRfc1522Info, &ri, sizeof(ri))) return E_INVALIDARG;
+        }
+        char *dup = mime_dup_str(enc);
+        if (!dup) return E_OUTOFMEMORY;
+        if (!p4_poke_ptr(ppszEncoded, dup)) {
+            tt_CoTaskMemFree(dup);
+            return E_INVALIDARG;
+        }
+        if (pRfc1522Info && !tt_poke_copy(pRfc1522Info, &ri, sizeof(ri))) {
+            (void)tt::com_clear(ppszEncoded);
+            tt_CoTaskMemFree(dup);
+            return E_INVALIDARG;
         }
         return S_OK;
     }
@@ -1401,7 +1420,13 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
         if (!buf) return E_OUTOFMEMORY;
         if (!out.empty()) memcpy(buf, out.data(), out.size());
         MIME_BLOB_ res{ (ULONG)out.size(), buf };
-        if (!tt_poke_copy(pOut, &res, sizeof(res)) || !tt_poke_copy(pcbRead, &in.cbSize, sizeof(in.cbSize))) {
+        if (!tt_poke_copy(pOut, &res, sizeof(res))) {
+            tt_CoTaskMemFree(buf);
+            return E_INVALIDARG;
+        }
+        if (!p4_poke_u32(pcbRead, in.cbSize)) {
+            MIME_BLOB_ zero{};
+            (void)tt_poke_copy(pOut, &zero, sizeof(zero));
             tt_CoTaskMemFree(buf);
             return E_INVALIDARG;
         }
@@ -1494,23 +1519,28 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
     }
     HRESULT WINAPI Rfc1522Decode(LPCSTR pszValue, LPSTR pszCharset, ULONG cchmax, LPSTR *ppszDecoded) override {
         if (!pszValue || !ppszDecoded || !tt_mem_writable(ppszDecoded, sizeof(LPSTR))) return E_INVALIDARG;
-        *ppszDecoded = nullptr;
+        if (pszCharset && cchmax > 0 && !tt_mem_writable(pszCharset, cchmax)) return E_INVALIDARG;
+        if (!tt::com_clear(ppszDecoded)) return E_INVALIDARG;
         std::string src, dec, cs;
         tt_probe_str_status st = tt_peek_cstr_u8(pszValue, src, SIZE_MAX, false);
         if (st != TT_PROBE_STR_OK) return st == TT_PROBE_STR_OOM ? E_OUTOFMEMORY : E_INVALIDARG;
         if (!mime_rfc1522_decode_str(src, dec, cs)) return S_FALSE;
         if (pszCharset && cchmax > 0) {
-            if (!tt_mem_writable(pszCharset, cchmax)) return E_INVALIDARG;
-            snprintf(pszCharset, cchmax, "%s", cs.c_str());
+            size_t copy = std::min<size_t>(cs.size(), (size_t)cchmax - 1u);
+            if ((copy && !tt_poke_copy(pszCharset, cs.data(), copy)) ||
+                !tt_probe_poke_u8(pszCharset + copy, 0u))
+                return E_INVALIDARG;
         }
         char *dup = mime_dup_str(dec);
         if (!dup) return E_OUTOFMEMORY;
-        *ppszDecoded = dup;
+        if (!p4_poke_ptr(ppszDecoded, dup)) {
+            tt_CoTaskMemFree(dup);
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI Rfc1522Encode(LPCSTR pszValue, HANDLE hCharset, LPSTR *ppszEncoded) override {
-        if (!pszValue || !ppszEncoded || !tt_mem_writable(ppszEncoded, sizeof(LPSTR))) return E_INVALIDARG;
-        *ppszEncoded = nullptr;
+        if (!pszValue || !ppszEncoded || !tt::com_clear(ppszEncoded)) return E_INVALIDARG;
         std::string raw;
         tt_probe_str_status st = tt_peek_cstr_u8(pszValue, raw, SIZE_MAX, false);
         if (st != TT_PROBE_STR_OK) return st == TT_PROBE_STR_OOM ? E_OUTOFMEMORY : E_INVALIDARG;
@@ -1522,7 +1552,10 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
                           tt_base64_encode((const uint8_t *)raw.data(), raw.size()) + "?=";
         char *dup = mime_dup_str(enc);
         if (!dup) return E_OUTOFMEMORY;
-        *ppszEncoded = dup;
+        if (!p4_poke_ptr(ppszEncoded, dup)) {
+            tt_CoTaskMemFree(dup);
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
 };
@@ -1541,28 +1574,27 @@ struct MimePropertySchemaImpl final : IMimePropertySchema_sat {
         HRESULT err = E_POINTER;
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
         if (!piid) return err;
-        if (*piid == IID_IUnknown || *piid == IID_IMimePropertySchema_) {
-            AddRef(); *ppv = static_cast<IMimePropertySchema_sat *>(this); return S_OK;
-        }
-        *ppv = nullptr; return E_NOINTERFACE;
+        if (*piid == IID_IUnknown || *piid == IID_IMimePropertySchema_)
+            return tt::com_publish(ppv, static_cast<IMimePropertySchema_sat *>(this), this);
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI RegisterProperty(const char *, DWORD, DWORD, WORD, DWORD *id) override {
-        if (id) { if (!tt_mem_writable(id, sizeof(DWORD))) return E_POINTER; *id = 0x100; }
+        if (id && !p4_poke_u32(id, 0x100u)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI ModifyProperty(const char *, DWORD, DWORD, WORD) override { return S_OK; }
     HRESULT WINAPI GetPropertyId(const char *, DWORD *id) override {
-        if (id) { if (!tt_mem_writable(id, sizeof(DWORD))) return E_POINTER; *id = 0; }
+        if (id && !p4_poke_u32(id, 0u)) return E_POINTER;
         return MIME_E_NOT_FOUND_;
     }
     HRESULT WINAPI GetPropertyName(DWORD, char **name) override {
-        if (name) { if (!tt_mem_writable(name, sizeof(char *))) return E_POINTER; *name = nullptr; }
+        if (name && !tt::com_clear(name)) return E_POINTER;
         return MIME_E_NOT_FOUND_;
     }
     HRESULT WINAPI RegisterAddressType(const char *, DWORD *t) override {
-        if (t) { if (!tt_mem_writable(t, sizeof(DWORD))) return E_POINTER; *t = 1; }
+        if (t && !p4_poke_u32(t, 1u)) return E_POINTER;
         return S_OK;
     }
 };
@@ -1586,10 +1618,9 @@ struct MimeSecurityImpl final : IMimeSecurity_sat {
         HRESULT err = E_POINTER;
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
         if (!piid) return err;
-        if (*piid == IID_IUnknown || *piid == IID_IMimeSecurity_) {
-            AddRef(); *ppv = static_cast<IMimeSecurity_sat *>(this); return S_OK;
-        }
-        *ppv = nullptr; return E_NOINTERFACE;
+        if (*piid == IID_IUnknown || *piid == IID_IMimeSecurity_)
+            return tt::com_publish(ppv, static_cast<IMimeSecurity_sat *>(this), this);
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
@@ -1612,12 +1643,11 @@ struct MimeSecurityImpl final : IMimeSecurity_sat {
         return (HRESULT)0x800C0159u; /* MIME_E_SECURITY_NOOP */
     }
     HRESULT WINAPI EnumCertificates(void *, DWORD, void *, void **p) override {
-        if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
+        if (p && !tt::com_clear(p)) return E_POINTER;
         return S_FALSE;
     }
     HRESULT WINAPI GetCertificateName(const void *pCert, DWORD dwFlags, LPSTR *p) override {
-        if (!p || !tt_mem_writable(p, sizeof(LPSTR))) return E_INVALIDARG;
-        *p = nullptr;
+        if (!p || !tt::com_clear(p)) return E_INVALIDARG;
         if (!pCert || !tt_mem_readable(pCert, sizeof(void *) * 3)) return E_INVALIDARG;
         using fn_t = DWORD (WINAPI *)(const void *, DWORD, DWORD, void *, LPSTR, DWORD);
         static void *slot = nullptr;
@@ -1629,11 +1659,14 @@ struct MimeSecurityImpl final : IMimeSecurity_sat {
         if (n <= 1) return (HRESULT)0x800C0164u;
         char *dup = mime_dup_str(buf);
         if (!dup) return E_OUTOFMEMORY;
-        *p = dup;
+        if (!p4_poke_ptr(p, dup)) {
+            tt_CoTaskMemFree(dup);
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetMessageType(HWND, void *, DWORD *p) override {
-        if (p && tt_mem_writable(p, sizeof(DWORD))) *p = 0;
+        if (p && !p4_poke_u32(p, 0u)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetCertData(const void *pCert, DWORD dataid, void *pValue) override {
@@ -1675,16 +1708,16 @@ struct MimeEnumPropertiesImpl final : IMimeEnumProperties_sat {
         HRESULT err = E_POINTER;
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
         if (!piid) return err;
-        if (*piid == IID_IUnknown || *piid == IID_IMimeEnumProperties_) {
-            AddRef(); *ppv = static_cast<IMimeEnumProperties_sat *>(this); return S_OK;
-        }
-        *ppv = nullptr; return E_NOINTERFACE;
+        if (*piid == IID_IUnknown || *piid == IID_IMimeEnumProperties_)
+            return tt::com_publish(ppv, static_cast<IMimeEnumProperties_sat *>(this), this);
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI Next(ULONG cFetch, ENUMPROPERTY_ *prgProp, ULONG *pcFetched) override {
         if (pcFetched && !tt_mem_writable(pcFetched, sizeof(ULONG))) return E_INVALIDARG;
         if (cFetch > 0 && (!prgProp || !tt_probe_write_array(prgProp, cFetch, sizeof(ENUMPROPERTY_)))) return E_INVALIDARG;
+        if (pcFetched && !p4_poke_u32(pcFetched, 0u)) return E_INVALIDARG;
         std::vector<std::pair<std::string, DWORD>> batch;
         size_t start = 0;
         tt::SysvScopedLock lk2(mu_);
@@ -1710,8 +1743,12 @@ struct MimeEnumPropertiesImpl final : IMimeEnumProperties_sat {
             built.push_back(ep);
         }
         ULONG fetched = (ULONG)built.size();
-        if ((!built.empty() && !tt_poke_copy(prgProp, built.data(), built.size() * sizeof(ENUMPROPERTY_))) ||
-            (pcFetched && !tt_poke_copy(pcFetched, &fetched, sizeof(fetched)))) {
+        if (pcFetched && !p4_poke_u32(pcFetched, fetched)) {
+            for (const auto &ep : built) if (ep.pszName) tt_CoTaskMemFree(ep.pszName);
+            return E_INVALIDARG;
+        }
+        if (!built.empty() && !tt_poke_copy(prgProp, built.data(), built.size() * sizeof(ENUMPROPERTY_))) {
+            if (pcFetched) (void)p4_poke_u32(pcFetched, 0u);
             for (const auto &ep : built) if (ep.pszName) tt_CoTaskMemFree(ep.pszName);
             return E_INVALIDARG;
         }
@@ -1727,8 +1764,7 @@ struct MimeEnumPropertiesImpl final : IMimeEnumProperties_sat {
     }
     HRESULT WINAPI Reset() override { tt::ScopedLock lk2(mu_); idx_ = 0; lk2.unlock(); return S_OK; }
     HRESULT WINAPI Clone(IMimeEnumProperties_sat **ppEnum) override {
-        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
-        *ppEnum = nullptr;
+        if (!ppEnum || !tt::com_clear(ppEnum)) return E_INVALIDARG;
         std::vector<std::pair<std::string, DWORD>> items;
         size_t cur = 0;
         {
@@ -1745,14 +1781,16 @@ struct MimeEnumPropertiesImpl final : IMimeEnumProperties_sat {
         auto *c = new (std::nothrow) MimeEnumPropertiesImpl(std::move(items));
         if (!c) return E_OUTOFMEMORY;
         c->idx_ = cur;
-        *ppEnum = c;
+        if (!p4_poke_ptr(ppEnum, static_cast<IMimeEnumProperties_sat *>(c))) {
+            c->Release();
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI Count(ULONG *pcItems) override {
         if (!pcItems || !tt_mem_writable(pcItems, sizeof(ULONG))) return E_INVALIDARG;
         tt::ScopedLock lk2(mu_); ULONG n = (ULONG)items_.size(); lk2.unlock();
-        *pcItems = n;
-        return S_OK;
+        return p4_poke_u32(pcItems, n) ? S_OK : E_INVALIDARG;
     }
 };
 
@@ -1969,16 +2007,14 @@ struct MimeBodyImpl final : IMimeBody_sat {
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
         if (!piid) return err;
         if (*piid == IID_IUnknown || *piid == IID_IPersist_ || *piid == IID_IPersistStreamInit_ ||
-            *piid == IID_IMimePropertySet_ || *piid == IID_IMimeBody_) {
-            AddRef(); *ppv = static_cast<IMimeBody_sat *>(this); return S_OK;
-        }
-        *ppv = nullptr; return E_NOINTERFACE;
+            *piid == IID_IMimePropertySet_ || *piid == IID_IMimeBody_)
+            return tt::com_publish(ppv, static_cast<IMimeBody_sat *>(this), this);
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) destroy_ms(this); return r; }
     HRESULT WINAPI GetClassID(GUID *p) override {
-        if (!p || !tt_mem_writable(p, sizeof(GUID))) return E_INVALIDARG;
-        *p = IID_IMimeBody_;
+        if (!p || !tt_poke_copy(p, &IID_IMimeBody_, sizeof(GUID))) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI IsDirty() override {
@@ -2019,8 +2055,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
     HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) override {
         if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(ULONGLONG))) return E_POINTER;
         tt::ScopedLock lk2(mu_); ULONGLONG sz = data_.size(); lk2.unlock();
-        *pcbSize = sz;
-        return S_OK;
+        return p4_poke_u64(pcbSize, sz) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI InitNew() override {
         tt::ComBox<IStream_sat> old;
@@ -2375,18 +2410,17 @@ struct MimeBodyImpl final : IMimeBody_sat {
         tt::ScopedLock lk2(mu_);
         HANDLE h = charset_ ? charset_ : (HANDLE)(uintptr_t)g_default_charset_handle.load();
         lk2.unlock();
-        *ph = h;
-        return S_OK;
+        return p4_poke_ptr(ph, h) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI SetCharset(HANDLE h, DWORD) override {
         tt::ScopedLock lk2(mu_); charset_ = h; lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI GetParameters(LPCSTR pszName, ULONG *pcParams, MIMEPARAMINFO_ **pprgParam) override {
-        if (pcParams && !tt_mem_writable(pcParams, sizeof(ULONG))) return E_INVALIDARG;
-        if (pprgParam && !tt_mem_writable(pprgParam, sizeof(void *))) return E_INVALIDARG;
-        if (pcParams) *pcParams = 0;
-        if (pprgParam) *pprgParam = nullptr;
+        if ((pcParams && !tt_mem_writable(pcParams, sizeof(ULONG))) ||
+            (pprgParam && !tt_mem_writable(pprgParam, sizeof(void *)))) return E_INVALIDARG;
+        if (pprgParam && !zero_out(pprgParam)) return E_INVALIDARG;
+        if (pcParams && !p4_poke_u32(pcParams, 0u)) return E_INVALIDARG;
         if (!pszName) return E_INVALIDARG;
         std::string name;
         bool oom = false;
@@ -2419,7 +2453,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         if (params.empty()) return S_OK;
         ULONG cnt = (ULONG)params.size();
         if (!pprgParam) {
-            if (pcParams && !tt_poke_copy(pcParams, &cnt, sizeof(cnt))) return E_INVALIDARG;
+            if (pcParams && !p4_poke_u32(pcParams, cnt)) return E_INVALIDARG;
             return S_OK;
         } /* count-only: no allocation */
         size_t arr_sz = sizeof(MIMEPARAMINFO_) * params.size();
@@ -2438,10 +2472,9 @@ struct MimeBodyImpl final : IMimeBody_sat {
                 return E_OUTOFMEMORY;
             }
         }
-        if ((pcParams && !tt_poke_copy(pcParams, &cnt, sizeof(cnt))) ||
-            !tt_poke_copy(pprgParam, &arr, sizeof(arr))) {
-            ULONG zero = 0;
-            if (pcParams) (void)tt_poke_copy(pcParams, &zero, sizeof(zero));
+        if ((pcParams && !p4_poke_u32(pcParams, cnt)) ||
+            !p4_poke_ptr(pprgParam, arr)) {
+            if (pcParams) (void)p4_poke_u32(pcParams, 0u);
             for (size_t j = 0; j < params.size(); j++) {
                 if (arr[j].pszName) tt_CoTaskMemFree(arr[j].pszName);
                 if (arr[j].pszData) tt_CoTaskMemFree(arr[j].pszData);
@@ -2473,8 +2506,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
     }
     HRESULT WINAPI BindToObject(const GUID &riid, void **ppv) override { return QueryInterface(riid, ppv); }
     HRESULT WINAPI Clone(void **pp) override {
-        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
-        *pp = nullptr;
+        if (!pp || !tt::com_clear(pp)) return E_INVALIDARG;
         auto *c = new (std::nothrow) MimeBodyImpl();
         if (!c) return E_OUTOFMEMORY;
         bool oom = false;
@@ -2530,7 +2562,10 @@ struct MimeBodyImpl final : IMimeBody_sat {
             }
         }
         if (oom) { c->Release(); return E_OUTOFMEMORY; }
-        *pp = static_cast<IMimePropertySet_sat *>(c);
+        if (!p4_poke_ptr(pp, static_cast<IMimePropertySet_sat *>(c))) {
+            c->Release();
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI SetOption(DWORD oid, const void *pValue) override {
@@ -2540,8 +2575,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         return mime_get_option(mu_, options_, oid, pValue);
     }
     HRESULT WINAPI EnumProps(DWORD, void **pp) override {
-        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
-        *pp = nullptr;
+        if (!pp || !tt::com_clear(pp)) return E_INVALIDARG;
         std::vector<std::pair<std::string, DWORD>> snap;
         {
             tt::SysvScopedLock lk2(mu_);
@@ -2555,7 +2589,10 @@ struct MimeBodyImpl final : IMimeBody_sat {
         }
         auto *en = new (std::nothrow) MimeEnumPropertiesImpl(std::move(snap));
         if (!en) return E_OUTOFMEMORY;
-        *pp = static_cast<IMimeEnumProperties_sat *>(en);
+        if (!p4_poke_ptr(pp, static_cast<IMimeEnumProperties_sat *>(en))) {
+            en->Release();
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     /* IMimeBody */
@@ -2570,7 +2607,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
     }
     HRESULT WINAPI SetDisplayName(LPCSTR) override { return S_OK; }
     HRESULT WINAPI GetDisplayName(LPSTR *p) override {
-        if (p) { if (!tt_mem_writable(p, sizeof(LPSTR))) return E_POINTER; *p = nullptr; }
+        if (p && !tt::com_clear(p)) return E_POINTER;
         return MIME_E_NO_DATA_;
     }
     HRESULT WINAPI GetOffsets(BODYOFFSETS_ *pOffsets) override {
@@ -2585,8 +2622,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
     HRESULT WINAPI GetCurrentEncoding(DWORD *piet) override {
         if (!piet || !tt_mem_writable(piet, sizeof(DWORD))) return E_INVALIDARG;
         tt::ScopedLock lk2(mu_); DWORD enc = encoding_; lk2.unlock();
-        *piet = enc;
-        return S_OK;
+        return p4_poke_u32(piet, enc) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI SetCurrentEncoding(DWORD iet) override {
         tt::ScopedLock lk2(mu_); encoding_ = iet; lk2.unlock();
@@ -2595,13 +2631,11 @@ struct MimeBodyImpl final : IMimeBody_sat {
     HRESULT WINAPI GetEstimatedSize(DWORD, ULONG *pcb) override {
         if (!pcb || !tt_mem_writable(pcb, sizeof(ULONG))) return E_INVALIDARG;
         tt::ScopedLock lk2(mu_); ULONG sz = (ULONG)data_.size(); lk2.unlock();
-        *pcb = sz;
-        return S_OK;
+        return p4_poke_u32(pcb, sz) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI GetDataHere(DWORD, IStream_sat *) override { return MIME_E_NO_DATA_; }
     HRESULT WINAPI GetData(DWORD ietEncoding, IStream_sat **pp) override {
-        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
-        *pp = nullptr;
+        if (!tt::com_clear(pp)) return E_INVALIDARG;
         tt::CallRefs refs;
         auto *raw = new (std::nothrow) tt::TryBuf();
         if (!raw) return E_OUTOFMEMORY;
@@ -2633,8 +2667,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
             }
             auto *sub = MimeSubStreamImpl::create(src, sz);
             if (!sub) return E_OUTOFMEMORY;
-            IStream_sat *out_p = sub;
-            if (!tt_probe_poke_copy(pp, &out_p, sizeof(out_p))) { sub->Release(); return E_INVALIDARG; }
+            if (!p4_poke_ptr(pp, static_cast<IStream_sat *>(sub))) { sub->Release(); return E_INVALIDARG; }
             return S_OK;
         }
         if (src) {
@@ -2669,8 +2702,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
             }
         }
         vs->body_ = true;
-        IStream_sat *out_p = vs;
-        if (!tt_probe_poke_copy(pp, &out_p, sizeof(out_p))) { vs->Release(); return E_INVALIDARG; }
+        if (!p4_poke_ptr(pp, static_cast<IStream_sat *>(vs))) { vs->Release(); return E_INVALIDARG; }
         return S_OK;
     }
     HRESULT WINAPI SetData(DWORD ietEncoding, LPCSTR pszPriType, LPCSTR pszSubType, const GUID &riid, LPVOID pvObject) override {
@@ -2912,7 +2944,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         tt::ScopedLock lk2(mu_);
         HANDLE h = handle_;
         lk2.unlock();
-        *phBody = h;
+        if (!p4_poke_ptr(phBody, h)) return E_INVALIDARG;
         return h ? S_OK : MIME_E_NO_DATA_;
     }
 };
@@ -3017,10 +3049,9 @@ struct MimeEnumAddressTypesImpl final : IMimeEnumAddressTypes_sat {
         HRESULT err = E_POINTER;
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
         if (!piid) return err;
-        if (*piid == IID_IUnknown || *piid == IID_IMimeEnumAddressTypes_) {
-            AddRef(); *ppv = static_cast<IMimeEnumAddressTypes_sat *>(this); return S_OK;
-        }
-        *ppv = nullptr; return E_NOINTERFACE;
+        if (*piid == IID_IUnknown || *piid == IID_IMimeEnumAddressTypes_)
+            return tt::com_publish(ppv, static_cast<IMimeEnumAddressTypes_sat *>(this), this);
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
@@ -3037,9 +3068,9 @@ struct MimeEnumAddressTypesImpl final : IMimeEnumAddressTypes_sat {
     }
     HRESULT WINAPI Next(ULONG cFetch, ADDRESSPROPS_SAT *prgAdr, ULONG *pcFetched) override {
         if (pcFetched && !tt_mem_writable(pcFetched, sizeof(ULONG))) return E_INVALIDARG;
-        if (pcFetched) *pcFetched = 0;
         if (cFetch > 0 && (!prgAdr || !tt_probe_write_array(prgAdr, cFetch, sizeof(ADDRESSPROPS_SAT))))
             return E_INVALIDARG;
+        if (pcFetched && !p4_poke_u32(pcFetched, 0u)) return E_INVALIDARG;
         std::vector<MimeAddressEntry> batch;
         {
             tt::SysvScopedLock lk2(mu_);
@@ -3062,8 +3093,12 @@ struct MimeEnumAddressTypesImpl final : IMimeEnumAddressTypes_sat {
             }
         }
         ULONG fetched = (ULONG)built.size();
-        if ((!built.empty() && !tt_poke_copy(prgAdr, built.data(), built.size() * sizeof(ADDRESSPROPS_SAT))) ||
-            (pcFetched && !tt_poke_copy(pcFetched, &fetched, sizeof(fetched)))) {
+        if (pcFetched && !p4_poke_u32(pcFetched, fetched)) {
+            for (auto &a : built) mime_free_addr_props(a);
+            return E_INVALIDARG;
+        }
+        if (!built.empty() && !tt_poke_copy(prgAdr, built.data(), built.size() * sizeof(ADDRESSPROPS_SAT))) {
+            if (pcFetched) (void)p4_poke_u32(pcFetched, 0u);
             for (auto &a : built) mime_free_addr_props(a);
             return E_INVALIDARG;
         }
@@ -3079,8 +3114,7 @@ struct MimeEnumAddressTypesImpl final : IMimeEnumAddressTypes_sat {
     }
     HRESULT WINAPI Reset() override { tt::ScopedLock lk2(mu_); idx_ = 0; lk2.unlock(); return S_OK; }
     HRESULT WINAPI Clone(IMimeEnumAddressTypes_sat **ppEnum) override {
-        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
-        *ppEnum = nullptr;
+        if (!ppEnum || !tt::com_clear(ppEnum)) return E_INVALIDARG;
         std::vector<MimeAddressEntry> copy;
         size_t cur = 0;
         DWORD wp = 0;
@@ -3098,14 +3132,16 @@ struct MimeEnumAddressTypesImpl final : IMimeEnumAddressTypes_sat {
         auto *c = new (std::nothrow) MimeEnumAddressTypesImpl(std::move(copy), wp);
         if (!c) return E_OUTOFMEMORY;
         c->idx_ = cur;
-        *ppEnum = c;
+        if (!p4_poke_ptr(ppEnum, static_cast<IMimeEnumAddressTypes_sat *>(c))) {
+            c->Release();
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI Count(ULONG *pcItems) override {
         if (!pcItems || !tt_mem_writable(pcItems, sizeof(ULONG))) return E_INVALIDARG;
         tt::ScopedLock lk2(mu_); ULONG n = (ULONG)items_.size(); lk2.unlock();
-        *pcItems = n;
-        return S_OK;
+        return p4_poke_u32(pcItems, n) ? S_OK : E_INVALIDARG;
     }
 };
 
@@ -3137,10 +3173,9 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         HRESULT err = E_POINTER;
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
         if (!piid) return err;
-        if (*piid == IID_IUnknown || *piid == IID_IMimeAddressTable_) {
-            AddRef(); *ppv = static_cast<IMimeAddressTable_sat *>(this); return S_OK;
-        }
-        *ppv = nullptr; return E_NOINTERFACE;
+        if (*piid == IID_IUnknown || *piid == IID_IMimeAddressTable_)
+            return tt::com_publish(ppv, static_cast<IMimeAddressTable_sat *>(this), this);
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
@@ -3156,7 +3191,7 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         HANDLE h = (HANDLE)(next_h_++);
         entries_.push_back({ h, addrtype, encoding, std::move(sf), std::move(se) });
         lk2.unlock();
-        if (address) (void)tt_probe_poke_copy(address, &h, sizeof(h));
+        if (address && !p4_poke_ptr(address, h)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI Insert(ADDRESSPROPS_SAT *p, HANDLE *address) override {
@@ -3176,7 +3211,7 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         HANDLE h = (HANDLE)(next_h_++);
         entries_.push_back({ h, at, enc, std::move(sf), std::move(se) });
         lk2.unlock();
-        if (address) (void)tt_probe_poke_copy(address, &h, sizeof(h));
+        if (address && !p4_poke_ptr(address, h)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI SetProps(HANDLE h, ADDRESSPROPS_SAT *p) override {
@@ -3257,13 +3292,11 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         tt::ScopedLock lk2(mu_);
         for (const auto &e : entries_) if (addrtype == 0xFFFFFFFFu || (e.addrtype & addrtype)) n++;
         lk2.unlock();
-        *count = n;
-        return S_OK;
+        return p4_poke_u32(count, n) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI GetTypes(DWORD addrtype, DWORD dwProps, ADDRESSLIST_SAT *list) override {
-        if (!list || !tt_mem_writable(list, sizeof(ADDRESSLIST_SAT))) return E_INVALIDARG;
-        list->cAdrs = 0;
-        list->prgAdr = nullptr;
+        ADDRESSLIST_SAT zero{};
+        if (!list || !tt_poke_copy(list, &zero, sizeof(zero))) return E_INVALIDARG;
         std::vector<MimeAddressEntry> matched;
         {
             tt::SysvScopedLock lk2(mu_);
@@ -3291,13 +3324,16 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
                 return hr;
             }
         }
-        list->cAdrs = (ULONG)matched.size();
-        list->prgAdr = arr;
+        ADDRESSLIST_SAT res{ (ULONG)matched.size(), arr };
+        if (!tt_poke_copy(list, &res, sizeof(res))) {
+            for (size_t j = 0; j < matched.size(); j++) mime_free_addr_props(arr[j]);
+            tt_CoTaskMemFree(arr);
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI EnumTypes(DWORD addrtype, DWORD props, void **types) override {
-        if (!types || !tt_mem_writable(types, sizeof(void *))) return E_INVALIDARG;
-        *types = nullptr;
+        if (!types || !tt::com_clear(types)) return E_INVALIDARG;
         std::vector<MimeAddressEntry> matched;
         {
             tt::SysvScopedLock lk2(mu_);
@@ -3313,7 +3349,10 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         }
         auto *en = new (std::nothrow) MimeEnumAddressTypesImpl(std::move(matched), props);
         if (!en) return E_OUTOFMEMORY;
-        *types = static_cast<IMimeEnumAddressTypes_sat *>(en);
+        if (!p4_poke_ptr(types, static_cast<IMimeEnumAddressTypes_sat *>(en))) {
+            en->Release();
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI Delete(HANDLE h) override {
@@ -3334,8 +3373,7 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         return S_OK;
     }
     HRESULT WINAPI GetFormat(DWORD addrtype, DWORD, LPSTR *format) override {
-        if (!format || !tt_mem_writable(format, sizeof(LPSTR))) return E_INVALIDARG;
-        *format = nullptr;
+        if (!format || !tt::com_clear(format)) return E_INVALIDARG;
         std::string out;
         {
             tt::SysvScopedLock lk2(mu_);
@@ -3366,7 +3404,10 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         if (out.empty()) return MIME_E_NO_DATA_;
         char *dup = mime_dup_str(out);
         if (!dup) return E_OUTOFMEMORY;
-        *format = dup;
+        if (!p4_poke_ptr(format, dup)) {
+            tt_CoTaskMemFree(dup);
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI AppendRfc822(DWORD addrtype, DWORD encoding, LPCSTR rfcaddr) override {
@@ -3379,9 +3420,8 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         return Append(addrtype, encoding, friendly.empty() ? nullptr : friendly.c_str(), email.c_str(), nullptr);
     }
     HRESULT WINAPI ParseRfc822(DWORD addrtype, DWORD encoding, LPCSTR rfcaddr, ADDRESSLIST_SAT *list) override {
-        if (!list || !tt_mem_writable(list, sizeof(ADDRESSLIST_SAT))) return E_INVALIDARG;
-        list->cAdrs = 0;
-        list->prgAdr = nullptr;
+        ADDRESSLIST_SAT zero{};
+        if (!list || !tt_poke_copy(list, &zero, sizeof(zero))) return E_INVALIDARG;
         std::string raw;
         bool oom = false;
         if (!rfcaddr || !tt_peek_guest_astr(rfcaddr, raw, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
@@ -3394,20 +3434,26 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         if (!arr) return E_OUTOFMEMORY;
         HRESULT hr = mime_fill_addr_props(e, 0xFFFFFFFFu, arr);
         if (FAILED(hr)) { tt_CoTaskMemFree(arr); return hr; }
-        list->cAdrs = 1;
-        list->prgAdr = arr;
+        ADDRESSLIST_SAT res{ 1, arr };
+        if (!tt_poke_copy(list, &res, sizeof(res))) {
+            mime_free_addr_props(arr[0]);
+            tt_CoTaskMemFree(arr);
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI Clone(void **table) override {
-        if (!table || !tt_mem_writable(table, sizeof(void *))) return E_INVALIDARG;
-        *table = nullptr;
+        if (!table || !tt::com_clear(table)) return E_INVALIDARG;
         auto *c = new (std::nothrow) MimeAddressTableImpl();
         if (!c) return E_OUTOFMEMORY;
         tt::SysvScopedLock lk2(mu_);
         c->entries_ = entries_;
         c->next_h_ = next_h_;
         lk2.unlock();
-        *table = static_cast<IMimeAddressTable_sat *>(c);
+        if (!p4_poke_ptr(table, static_cast<IMimeAddressTable_sat *>(c))) {
+            c->Release();
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI BindToObject(const GUID &riid, void **obj) override { return QueryInterface(riid, obj); }
@@ -3449,18 +3495,17 @@ struct MimeEnumMessagePartsImpl final : IMimeEnumMessageParts_sat {
         HRESULT err = E_POINTER;
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
         if (!piid) return err;
-        if (*piid == IID_IUnknown || *piid == IID_IMimeEnumMessageParts_) {
-            AddRef(); *ppv = static_cast<IMimeEnumMessageParts_sat *>(this); return S_OK;
-        }
-        *ppv = nullptr; return E_NOINTERFACE;
+        if (*piid == IID_IUnknown || *piid == IID_IMimeEnumMessageParts_)
+            return tt::com_publish(ppv, static_cast<IMimeEnumMessageParts_sat *>(this), this);
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) destroy_ms(this); return r; }
     HRESULT WINAPI Next(ULONG cParts, tt::IUnknown **prgpMessage, ULONG *pcFetched) override {
         if (pcFetched && !tt_mem_writable(pcFetched, sizeof(ULONG))) return E_INVALIDARG;
-        if (pcFetched) *pcFetched = 0;
         if (cParts > 0 && (!prgpMessage || !tt_probe_write_array(prgpMessage, cParts, sizeof(tt::IUnknown *))))
             return E_INVALIDARG;
+        if (pcFetched && !p4_poke_u32(pcFetched, 0u)) return E_INVALIDARG;
         tt::SelfPin<MimeEnumMessagePartsImpl> self_pin(this);
         tt::BoxVec<tt::ComBox<tt::IUnknown>> batch;
         tt::BoxVec<tt::IUnknown *> out_ptrs;
@@ -3492,10 +3537,9 @@ struct MimeEnumMessagePartsImpl final : IMimeEnumMessageParts_sat {
         }
         tt::BoxVec<tt::ComBox<tt::IUnknown>>::drain(batch.v);
         ULONG fetched = (ULONG)out_ptrs.v->size();
-        if (pcFetched && !tt_probe_poke_copy(pcFetched, &fetched, sizeof(fetched))) return E_INVALIDARG;
+        if (pcFetched && !p4_poke_u32(pcFetched, fetched)) return E_INVALIDARG;
         if (!out_ptrs.v->empty() && !tt_probe_poke_copy(prgpMessage, out_ptrs.v->data(), out_ptrs.v->size() * sizeof(tt::IUnknown *))) {
-            ULONG z = 0;
-            if (pcFetched) (void)tt_probe_poke_copy(pcFetched, &z, sizeof(z));
+            if (pcFetched) (void)p4_poke_u32(pcFetched, 0u);
             return E_INVALIDARG;
         }
         for (tt::IUnknown *u : *out_ptrs.v) {
@@ -3513,8 +3557,7 @@ struct MimeEnumMessagePartsImpl final : IMimeEnumMessageParts_sat {
     }
     HRESULT WINAPI Reset() override { tt::ScopedLock lk2(mu_); idx_ = 0; lk2.unlock(); return S_OK; }
     HRESULT WINAPI Clone(IMimeEnumMessageParts_sat **ppEnum) override {
-        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
-        *ppEnum = nullptr;
+        if (!ppEnum || !tt::com_clear(ppEnum)) return E_INVALIDARG;
         tt::SelfPin<MimeEnumMessagePartsImpl> self_pin(this);
         tt::BoxVec<tt::ComBox<tt::IUnknown>> snap;
         if (!snap.v) return E_OUTOFMEMORY;
@@ -3551,8 +3594,7 @@ struct MimeEnumMessagePartsImpl final : IMimeEnumMessageParts_sat {
         for (auto &box : *copy.v) c->items_.push_back(box.detach());
         copy.v->clear();
         c->idx_ = cur;
-        IMimeEnumMessageParts_sat *out_e = c;
-        if (!tt_probe_poke_copy(ppEnum, &out_e, sizeof(out_e))) {
+        if (!p4_poke_ptr(ppEnum, static_cast<IMimeEnumMessageParts_sat *>(c))) {
             c->Release();
             return E_INVALIDARG;
         }
@@ -3561,8 +3603,7 @@ struct MimeEnumMessagePartsImpl final : IMimeEnumMessageParts_sat {
     HRESULT WINAPI Count(ULONG *pcParts) override {
         if (!pcParts || !tt_mem_writable(pcParts, sizeof(ULONG))) return E_INVALIDARG;
         tt::ScopedLock lk2(mu_); ULONG n = (ULONG)items_.size(); lk2.unlock();
-        *pcParts = n;
-        return S_OK;
+        return p4_poke_u32(pcParts, n) ? S_OK : E_INVALIDARG;
     }
 };
 
@@ -3601,16 +3642,14 @@ struct MimeMessagePartsImpl final : IMimeMessageParts_sat {
         HRESULT err = E_POINTER;
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
         if (!piid) return err;
-        if (*piid == IID_IUnknown || *piid == IID_IMimeMessageParts_) {
-            AddRef(); *ppv = static_cast<IMimeMessageParts_sat *>(this); return S_OK;
-        }
-        *ppv = nullptr; return E_NOINTERFACE;
+        if (*piid == IID_IUnknown || *piid == IID_IMimeMessageParts_)
+            return tt::com_publish(ppv, static_cast<IMimeMessageParts_sat *>(this), this);
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) destroy_ms(this); return r; }
     HRESULT WINAPI CombineParts(void **ppMessage) override {
-        if (!ppMessage || !tt_mem_writable(ppMessage, sizeof(void *))) return E_INVALIDARG;
-        *ppMessage = nullptr;
+        if (!ppMessage || !tt::com_clear(ppMessage)) return E_INVALIDARG;
         tt::SelfPin<MimeMessagePartsImpl> self_pin(this);
         tt::ComBoxPin<tt::IUnknown> first_pin;
         {
@@ -3626,8 +3665,7 @@ struct MimeMessagePartsImpl final : IMimeMessageParts_sat {
         if (!tt::com_addref_safe(first)) return E_FAIL;
         refs.hold(first, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
         first_pin.reset();
-        void *out_p = first;
-        if (!tt_probe_poke_copy(ppMessage, &out_p, sizeof(out_p))) return E_INVALIDARG;
+        if (!p4_poke_ptr(ppMessage, first)) return E_INVALIDARG;
         refs.give(first);
         return S_OK;
     }
@@ -3657,12 +3695,10 @@ struct MimeMessagePartsImpl final : IMimeMessageParts_sat {
     HRESULT WINAPI CountParts(ULONG *pcParts) override {
         if (!pcParts || !tt_mem_writable(pcParts, sizeof(ULONG))) return E_INVALIDARG;
         tt::ScopedLock lk2(mu_); ULONG n = (ULONG)parts_.size(); lk2.unlock();
-        *pcParts = n;
-        return S_OK;
+        return p4_poke_u32(pcParts, n) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI EnumParts(void **ppEnum) override {
-        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
-        *ppEnum = nullptr;
+        if (!ppEnum || !tt::com_clear(ppEnum)) return E_INVALIDARG;
         tt::SelfPin<MimeMessagePartsImpl> self_pin(this);
         tt::BoxVec<tt::ComBox<tt::IUnknown>> snap;
         if (!snap.v) return E_OUTOFMEMORY;
@@ -3696,8 +3732,7 @@ struct MimeMessagePartsImpl final : IMimeMessageParts_sat {
         if (!tt::try_vec_grow(en->items_, copy.v->size())) { en->Release(); return E_OUTOFMEMORY; }
         for (auto &box : *copy.v) en->items_.push_back(box.detach());
         copy.v->clear();
-        void *out_e = static_cast<IMimeEnumMessageParts_sat *>(en);
-        if (!tt_probe_poke_copy(ppEnum, &out_e, sizeof(out_e))) {
+        if (!p4_poke_ptr(ppEnum, static_cast<IMimeEnumMessageParts_sat *>(en))) {
             en->Release();
             return E_INVALIDARG;
         }
@@ -3707,8 +3742,7 @@ struct MimeMessagePartsImpl final : IMimeMessageParts_sat {
 
 static HRESULT mime_create_root_moniker(void **ppMoniker)
 {
-    if (!ppMoniker || !tt_mem_writable(ppMoniker, sizeof(void *))) return E_INVALIDARG;
-    *ppMoniker = nullptr;
+    if (!ppMoniker || !tt::com_clear(ppMoniker)) return E_INVALIDARG;
     using cum_t = HRESULT (WINAPI *)(void *, const WCHAR *, void **);
     static void *slot = nullptr;
     auto fn = (cum_t)tt_cached_builtin(&slot, "urlmon", "CreateURLMoniker");
@@ -3885,16 +3919,14 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
         if (!piid) return err;
         if (*piid == IID_IUnknown || *piid == IID_IPersist_ || *piid == IID_IPersistStreamInit_ ||
-            *piid == IID_IMimeMessage_ || *piid == IID_IMimeMessageTree_) {
-            AddRef(); *ppv = static_cast<IMimeMessage_sat *>(this); return S_OK;
-        }
-        *ppv = nullptr; return E_NOINTERFACE;
+            *piid == IID_IMimeMessage_ || *piid == IID_IMimeMessageTree_)
+            return tt::com_publish(ppv, static_cast<IMimeMessage_sat *>(this), this);
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI GetClassID(GUID *p) override {
-        if (!p || !tt_mem_writable(p, sizeof(GUID))) return E_INVALIDARG;
-        *p = CLSID_IMimeMessage_;
+        if (!p || !tt_poke_copy(p, &CLSID_IMimeMessage_, sizeof(GUID))) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI IsDirty() override {
@@ -3941,8 +3973,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
     HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) override {
         if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(ULONGLONG))) return E_POINTER;
         tt::ScopedLock lk2(mu_); ULONGLONG sz = raw_.size(); lk2.unlock();
-        *pcbSize = sz;
-        return S_OK;
+        return p4_poke_u64(pcbSize, sz) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI InitNew() override {
         std::vector<BodyHold> old_bodies, next_bodies;
@@ -3964,14 +3995,13 @@ struct MimeMessageImpl final : IMimeMessage_sat {
     }
     /* IMimeMessageTree */
     HRESULT WINAPI GetMessageSource(IStream_sat **pp, DWORD) override {
-        if (pp) { if (!tt_mem_writable(pp, sizeof(void *))) return E_POINTER; *pp = nullptr; }
+        if (pp && !tt::com_clear(pp)) return E_POINTER;
         return MIME_E_NO_DATA_;
     }
     HRESULT WINAPI GetMessageSize(ULONG *p, DWORD) override {
         if (!p || !tt_mem_writable(p, sizeof(ULONG))) return E_INVALIDARG;
         tt::ScopedLock lk2(mu_); ULONG sz = (ULONG)raw_.size(); lk2.unlock();
-        *p = sz;
-        return S_OK;
+        return p4_poke_u32(p, sz) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI LoadOffsetTable(IStream_sat *pStm) override {
         if (!sat_stream_vtable_ok(pStm, 3)) return E_INVALIDARG;
@@ -4017,7 +4047,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         return S_OK;
     }
     HRESULT WINAPI GetFlags(DWORD *p) override {
-        if (p) { if (!tt_mem_writable(p, sizeof(DWORD))) return E_POINTER; *p = 0; }
+        if (p && !p4_poke_u32(p, 0u)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI Commit(DWORD) override { return S_OK; }
@@ -4026,7 +4056,6 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         HRESULT err = E_POINTER;
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
         if (!piid) return err;
-        *ppv = nullptr;
         BodyHold b;
         tt::SysvScopedLock lk2(mu_);
         if (bodies_.empty()) {
@@ -4101,8 +4130,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         return S_OK;
     }
     HRESULT WINAPI InsertBody(DWORD location, HANDLE hPivot, HANDLE *ph) override {
-        HANDLE null_h = nullptr;
-        if (!ph || !tt_probe_poke_copy(ph, &null_h, sizeof null_h)) return E_INVALIDARG;
+        if (!ph || !tt::com_clear(ph)) return E_INVALIDARG;
         auto *nb = new (std::nothrow) MimeBodyImpl();
         if (!nb) return E_OUTOFMEMORY;
         tt::SysvScopedLock lk2(mu_);
@@ -4128,7 +4156,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         bodies_.insert(bodies_.begin() + (ptrdiff_t)pos, adopt_body(nb));
         dirty_ = true;
         lk2.unlock();
-        if (!tt_probe_poke_copy(ph, &h, sizeof h)) {
+        if (!p4_poke_ptr(ph, h)) {
             BodyHold dropped;
             {
                 tt::SysvScopedLock lk3(mu_);
@@ -4145,8 +4173,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         return S_OK;
     }
     HRESULT WINAPI GetBody(DWORD location, HANDLE hPivot, HANDLE *ph) override {
-        if (!ph || !tt_mem_writable(ph, sizeof(HANDLE))) return E_INVALIDARG;
-        *ph = nullptr;
+        if (!ph || !tt::com_clear(ph)) return E_INVALIDARG;
         HANDLE out_h = nullptr;
         tt::ScopedLock lk2(mu_);
         HRESULT hr = MIME_E_NOT_FOUND_;
@@ -4165,7 +4192,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
             }
         }
         lk2.unlock();
-        if (SUCCEEDED(hr)) *ph = out_h;
+        if (SUCCEEDED(hr) && !p4_poke_ptr(ph, out_h)) return E_INVALIDARG;
         return hr;
     }
     HRESULT WINAPI DeleteBody(HANDLE hBody, DWORD) override {
@@ -4207,14 +4234,12 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         tt::ScopedLock lk2(mu_);
         ULONG n = (hBody == (HANDLE)(intptr_t)-1 || (!bodies_.empty() && hBody == bodies_[0]->handle_)) ? (ULONG)bodies_.size() : (find_body_locked(hBody) ? 1u : 0u);
         lk2.unlock();
-        *pc = n;
-        return S_OK;
+        return p4_poke_u32(pc, n) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI FindFirst(void *pFind, HANDLE *ph) override {
-        if (!pFind || !ph || !tt_mem_readable(pFind, sizeof(MIME_FINDBODY_)) || !tt_mem_writable(ph, sizeof(HANDLE)))
+        if (!pFind || !ph || !tt_mem_writable(pFind, sizeof(MIME_FINDBODY_)) || !tt_mem_writable(ph, sizeof(HANDLE)))
             return E_INVALIDARG;
-        HANDLE nul_h = nullptr;
-        if (!tt_poke_copy(ph, &nul_h, sizeof(nul_h))) return E_INVALIDARG;
+        if (!tt::com_clear(ph)) return E_INVALIDARG;
         MIME_FINDBODY_ fb{};
         if (!tt_peek_copy(&fb, pFind, sizeof(fb))) return E_INVALIDARG;
         fb.dwReserved = 0;
@@ -4224,8 +4249,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
     HRESULT WINAPI FindNext(void *pFind, HANDLE *ph) override {
         if (!pFind || !ph || !tt_mem_writable(pFind, sizeof(MIME_FINDBODY_)) || !tt_mem_writable(ph, sizeof(HANDLE)))
             return E_INVALIDARG;
-        HANDLE nul_h = nullptr;
-        if (!tt_poke_copy(ph, &nul_h, sizeof(nul_h))) return E_INVALIDARG;
+        if (!tt::com_clear(ph)) return E_INVALIDARG;
         MIME_FINDBODY_ fb{};
         if (!tt_peek_copy(&fb, pFind, sizeof(fb))) return E_INVALIDARG;
         std::vector<BodyHold> snap;
@@ -4241,7 +4265,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
             if (snap[j]->IsContentType(fb.pszPriType, fb.pszSubType) == S_OK) {
                 HANDLE h_out = snap[j]->handle_;
                 fb.dwReserved += (DWORD)(j + 1);
-                if (!tt_poke_copy(ph, &h_out, sizeof(h_out)) || !tt_poke_copy(pFind, &fb, sizeof(fb)))
+                if (!p4_poke_ptr(ph, h_out) || !tt_poke_copy(pFind, &fb, sizeof(fb)))
                     return E_INVALIDARG;
                 hr = S_OK;
                 break;
@@ -4250,12 +4274,11 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         return hr;
     }
     HRESULT WINAPI ResolveURL(HANDLE, LPCSTR, LPCSTR, DWORD, HANDLE *ph) override {
-        if (ph) { if (!tt_mem_writable(ph, sizeof(HANDLE))) return E_POINTER; *ph = nullptr; }
+        if (ph && !tt::com_clear(ph)) return E_POINTER;
         return MIME_E_NOT_FOUND_;
     }
     HRESULT WINAPI ToMultipart(HANDLE hBody, LPCSTR pszSubType, HANDLE *ph) override {
-        if (ph && !tt_mem_writable(ph, sizeof(HANDLE))) return E_INVALIDARG;
-        if (ph) *ph = nullptr;
+        if (ph && !tt::com_clear(ph)) return E_INVALIDARG;
         std::string sub = "mixed";
         if (pszSubType) {
             std::string tmp;
@@ -4275,7 +4298,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         b->dirty_ = true;
         HANDLE rh = b->handle_;
         lk3.unlock();
-        if (ph) *ph = rh;
+        if (ph && !p4_poke_ptr(ph, rh)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI GetBodyOffsets(HANDLE hBody, BODYOFFSETS_ *p) override {
@@ -4288,8 +4311,8 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         return b->GetOffsets(p);
     }
     HRESULT WINAPI GetCharset(HANDLE *ph) override {
-        if (!ph || !tt_mem_writable(ph, sizeof(HANDLE))) return E_INVALIDARG;
-        *ph = (HANDLE)(uintptr_t)g_default_charset_handle.load();
+        if (!ph || !p4_poke_ptr(ph, (HANDLE)(uintptr_t)g_default_charset_handle.load()))
+            return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI SetCharset(HANDLE, DWORD) override { return S_OK; }
@@ -4342,14 +4365,10 @@ struct MimeMessageImpl final : IMimeMessage_sat {
     HRESULT WINAPI DeleteProp(LPCSTR pszName) override { return DeleteBodyProp((HANDLE)(intptr_t)-1, pszName); }
     HRESULT WINAPI QueryProp(LPCSTR, LPCSTR, BYTE, BYTE) override { return S_FALSE; }
     HRESULT WINAPI GetTextBody(DWORD dwTxtType, DWORD ietEncoding, IStream_sat **ps, HANDLE *ph) override {
-        if (ps) {
-            if (!tt_mem_writable(ps, sizeof(void *))) return E_INVALIDARG;
-            *ps = nullptr;
-        }
-        if (ph) {
-            if (!tt_mem_writable(ph, sizeof(HANDLE))) return E_INVALIDARG;
-            *ph = nullptr;
-        }
+        if ((ps && !tt_mem_writable(ps, sizeof(void *))) ||
+            (ph && !tt_mem_writable(ph, sizeof(HANDLE)))) return E_INVALIDARG;
+        if (ps && !zero_out(ps)) return E_INVALIDARG;
+        if (ph && !zero_out(ph)) return E_INVALIDARG;
         const char *want_sub = (dwTxtType == 1 /* TXT_HTML */) ? "html" : "plain";
         BodyHold found;
         tt::SysvScopedLock lk2(mu_);
@@ -4358,13 +4377,24 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         }
         lk2.unlock();
         if (!found) return MIME_E_NO_DATA_;
-        if (ph) *ph = found->handle_;
-        if (ps) return found->GetData(ietEncoding, ps);
+        IStream_sat *stm = nullptr;
+        if (ps) {
+            HRESULT hr = found->GetData(ietEncoding, &stm);
+            if (FAILED(hr)) return hr;
+        }
+        if (ph && !p4_poke_ptr(ph, found->handle_)) {
+            if (stm) stm->Release();
+            return E_INVALIDARG;
+        }
+        if (ps && !p4_poke_ptr(ps, stm)) {
+            if (ph) (void)tt::com_clear(ph);
+            if (stm) stm->Release();
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI SetTextBody(DWORD dwTxtType, DWORD ietEncoding, HANDLE, IStream_sat *pStream, HANDLE *ph) override {
-        if (ph && !tt_mem_writable(ph, sizeof(HANDLE))) return E_INVALIDARG;
-        if (ph) *ph = nullptr;
+        if (ph && !tt::com_clear(ph)) return E_INVALIDARG;
         if (!tt_probe_com_slots(pStream, {3, 5, 12}, true)) return E_INVALIDARG;
         const char *sub = (dwTxtType == 1 /* TXT_HTML */) ? "html" : "plain";
         HANDLE bh = nullptr;
@@ -4377,12 +4407,11 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         if (!b) { DeleteBody(bh, 0); return E_FAIL; }
         hr = b->SetData(ietEncoding, "text", sub, IID_IStream_, pStream);
         if (FAILED(hr)) { DeleteBody(bh, 0); return hr; }
-        if (ph) *ph = bh;
+        if (ph && !p4_poke_ptr(ph, bh)) { DeleteBody(bh, 0); return E_INVALIDARG; }
         return S_OK;
     }
     HRESULT WINAPI AttachObject(const GUID &riid, void *pvObject, HANDLE *ph) override {
-        if (ph && !tt_mem_writable(ph, sizeof(HANDLE))) return E_INVALIDARG;
-        if (ph) *ph = nullptr;
+        if (ph && !tt::com_clear(ph)) return E_INVALIDARG;
         if (!pvObject) return E_INVALIDARG;
         HANDLE bh = nullptr;
         HRESULT hr = InsertBody(3 /* IBL_LAST */, (HANDLE)(intptr_t)-1, &bh);
@@ -4395,12 +4424,11 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         hr = b->SetData(0 /* IET_BINARY */, "application", "octet-stream", riid, pvObject);
         if (FAILED(hr)) { DeleteBody(bh, 0); return hr; }
         tt::SysvScopedLock lk3(b->mu_); b->is_attachment_ = true; lk3.unlock();
-        if (ph) *ph = bh;
+        if (ph && !p4_poke_ptr(ph, bh)) { DeleteBody(bh, 0); return E_INVALIDARG; }
         return S_OK;
     }
     HRESULT WINAPI AttachFile(LPCSTR pszFilePath, IStream_sat *pstmFile, HANDLE *ph) override {
-        if (ph && !tt_mem_writable(ph, sizeof(HANDLE))) return E_INVALIDARG;
-        if (ph) *ph = nullptr;
+        if (ph && !tt::com_clear(ph)) return E_INVALIDARG;
         std::string fpath;
         bool oom = false;
         if (pszFilePath && !tt_peek_guest_astr(pszFilePath, fpath, false, &oom))
@@ -4452,14 +4480,14 @@ struct MimeMessageImpl final : IMimeMessage_sat {
                 lk3.unlock();
             }
         }
-        if (ph) *ph = bh;
+        if (ph && !p4_poke_ptr(ph, bh)) { DeleteBody(bh, 0); return E_INVALIDARG; }
         return S_OK;
     }
     HRESULT WINAPI AttachURL(LPCSTR, LPCSTR pszURL, DWORD, IStream_sat *pstmURL, LPSTR *pc, HANDLE *ph) override {
         if (pc && !tt_mem_writable(pc, sizeof(LPSTR))) return E_INVALIDARG;
         if (ph && !tt_mem_writable(ph, sizeof(HANDLE))) return E_INVALIDARG;
-        if (pc) *pc = nullptr;
-        if (ph) *ph = nullptr;
+        if (pc && !tt::com_clear(pc)) return E_INVALIDARG;
+        if (ph && !tt::com_clear(ph)) return E_INVALIDARG;
         std::string url;
         bool oom = false;
         if (!pszURL || !tt_peek_guest_astr(pszURL, url, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
@@ -4490,19 +4518,24 @@ struct MimeMessageImpl final : IMimeMessage_sat {
             b->headers_.emplace_back(std::move(cid_name), std::move(cid_val));
             b->is_attachment_ = true;
         }
+        char *dup = nullptr;
         if (pc) {
-            char *dup = mime_dup_str(cid);
+            dup = mime_dup_str(cid);
             if (!dup) { DeleteBody(bh, 0); return E_OUTOFMEMORY; }
-            *pc = dup;
+            if (!p4_poke_ptr(pc, dup)) { tt_CoTaskMemFree(dup); DeleteBody(bh, 0); return E_INVALIDARG; }
         }
-        if (ph) *ph = bh;
+        if (ph && !p4_poke_ptr(ph, bh)) {
+            if (pc) { (void)tt::com_clear(pc); tt_CoTaskMemFree(dup); }
+            DeleteBody(bh, 0);
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetAttachments(ULONG *pc, HANDLE **pp) override {
-        if (pc && !tt_mem_writable(pc, sizeof(ULONG))) return E_INVALIDARG;
-        if (pp && !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
-        if (pc) *pc = 0;
-        if (pp) *pp = nullptr;
+        if ((pc && !tt_mem_writable(pc, sizeof(ULONG))) ||
+            (pp && !tt_mem_writable(pp, sizeof(void *)))) return E_INVALIDARG;
+        if (pp && !zero_out(pp)) return E_INVALIDARG;
+        if (pc && !p4_poke_u32(pc, 0u)) return E_INVALIDARG;
         std::vector<HANDLE> att;
         {
             tt::SysvScopedLock lk2(mu_);
@@ -4514,24 +4547,22 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         if (att.empty()) return S_OK;
         ULONG cnt = (ULONG)att.size();
         if (!pp) {
-            if (pc && !tt_poke_copy(pc, &cnt, sizeof(cnt))) return E_INVALIDARG;
+            if (pc && !p4_poke_u32(pc, cnt)) return E_INVALIDARG;
             return S_OK;
         } /* count-only: no allocation */
         HANDLE *arr = (HANDLE *)tt_CoTaskMemAlloc(sizeof(HANDLE) * att.size());
         if (!arr) return E_OUTOFMEMORY;
         memcpy(arr, att.data(), sizeof(HANDLE) * att.size());
-        if ((pc && !tt_poke_copy(pc, &cnt, sizeof(cnt))) ||
-            !tt_poke_copy(pp, &arr, sizeof(arr))) {
-            ULONG zero = 0;
-            if (pc) (void)tt_poke_copy(pc, &zero, sizeof(zero));
+        if ((pc && !p4_poke_u32(pc, cnt)) ||
+            !p4_poke_ptr(pp, arr)) {
+            if (pc) (void)p4_poke_u32(pc, 0u);
             tt_CoTaskMemFree(arr);
             return E_INVALIDARG;
         }
         return S_OK;
     }
     HRESULT WINAPI GetAddressTable(void **pp) override {
-        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
-        *pp = nullptr;
+        if (!tt::com_clear(pp)) return E_INVALIDARG;
         auto *tbl = new (std::nothrow) MimeAddressTableImpl();
         if (!tbl) return E_OUTOFMEMORY;
         std::vector<std::pair<std::string, std::string>> hdrs;
@@ -4566,7 +4597,10 @@ struct MimeMessageImpl final : IMimeMessage_sat {
             else if (!strcasecmp(kv.first.c_str(), "Bcc")) at = 0x10;
             if (at && !kv.second.empty()) tbl->AppendRfc822(at, 4, kv.second.c_str());
         }
-        *pp = static_cast<IMimeAddressTable_sat *>(tbl);
+        if (!p4_poke_ptr(pp, static_cast<IMimeAddressTable_sat *>(tbl))) {
+            tbl->Release();
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetSender(void *) override { return MIME_E_NOT_FOUND_; }
@@ -4581,12 +4615,11 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         return hr;
     }
     HRESULT WINAPI GetAddressFormat(DWORD, DWORD, LPSTR *p) override {
-        if (p) { if (!tt_mem_writable(p, sizeof(LPSTR))) return E_POINTER; *p = nullptr; }
+        if (p && !tt::com_clear(p)) return E_POINTER;
         return MIME_E_NO_DATA_;
     }
     HRESULT WINAPI EnumAddressTypes(DWORD dwAdrTypes, DWORD dwProps, void **pp) override {
-        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
-        *pp = nullptr;
+        if (!pp || !tt::com_clear(pp)) return E_INVALIDARG;
         void *tbl_v = nullptr;
         HRESULT hr = GetAddressTable(&tbl_v);
         if (FAILED(hr)) return hr;
@@ -4596,13 +4629,15 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         return hr;
     }
     HRESULT WINAPI SplitMessage(ULONG cbMaxPart, void **pp) override {
-        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
-        *pp = nullptr;
+        if (!pp || !tt::com_clear(pp)) return E_INVALIDARG;
         if (cbMaxPart == 0) return E_INVALIDARG;
         auto *parts = new (std::nothrow) MimeMessagePartsImpl();
         if (!parts) return E_OUTOFMEMORY;
         parts->AddPart(static_cast<tt::IUnknown *>(this));
-        *pp = static_cast<IMimeMessageParts_sat *>(parts);
+        if (!p4_poke_ptr(pp, static_cast<IMimeMessageParts_sat *>(parts))) {
+            parts->Release();
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetRootMoniker(void **pp) override { return mime_create_root_moniker(pp); }
@@ -4616,10 +4651,9 @@ struct InetCommObject final : tt::IUnknown {
         HRESULT err = E_POINTER;
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
         if (!piid) return err;
-        if (*piid == IID_IUnknown || *piid == iid_) {
-            AddRef(); *ppv = static_cast<tt::IUnknown *>(this); return S_OK;
-        }
-        *ppv = nullptr; return E_NOINTERFACE;
+        if (*piid == IID_IUnknown || *piid == iid_)
+            return tt::com_publish(ppv, static_cast<tt::IUnknown *>(this), this);
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
@@ -4639,8 +4673,7 @@ static bool is_known_inetcomm_clsid(const GUID &clsid)
 
 static HRESULT create_inetcomm_service(const GUID &iid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!ppv || !tt::com_clear(ppv)) return E_POINTER;
     if (iid == IID_IMimeInternational_) {
         MimeInternationalImpl *o = new (std::nothrow) MimeInternationalImpl();
         if (!o) return E_OUTOFMEMORY;
@@ -4745,7 +4778,7 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
                         inner = u"file://" + tail;
                 }
                 DWORD out_len = (DWORD)(inner.size() + 1u);
-                if (pcchResult && !tt_probe_poke_copy(pcchResult, &out_len, sizeof(out_len))) return E_POINTER;
+                if (pcchResult && !p4_poke_u32(pcchResult, out_len)) return E_POINTER;
                 if (!pwzResult || cchResult <= inner.size()) return S_FALSE;
                 size_t bytes = 0;
                 if (!tt::checked_mul(inner.size() + 1u, sizeof(WCHAR), &bytes) || !tt_probe_poke_copy(pwzResult, inner.c_str(), bytes)) return E_POINTER;
@@ -4758,8 +4791,7 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
             std::u16string base, rel;
             if (!sat_read_u16(pwzBaseUrl, base) || !sat_read_u16(pwzRelativeUrl, rel)) return E_INVALIDARG;
             if (!u16_starts_with_ci(base, "mhtml:")) {
-                DWORD zero = 0;
-                if (pcchResult && !tt_probe_poke_copy(pcchResult, &zero, sizeof(zero))) return E_POINTER;
+                if (pcchResult && !p4_poke_u32(pcchResult, 0u)) return E_POINTER;
                 return E_FAIL;
             }
             std::u16string base_doc = u"mhtml:" + base.substr(6);
@@ -4776,14 +4808,12 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
                 res = base_doc + u"!x-usc:" + rel;
             }
             if (!pwzResult || cchResult <= res.size()) {
-                DWORD zero = 0;
-                if (pcchResult && !tt_probe_poke_copy(pcchResult, &zero, sizeof(zero))) return E_POINTER;
+                if (pcchResult && !p4_poke_u32(pcchResult, 0u)) return E_POINTER;
                 return E_FAIL;
             }
             size_t bytes = 0;
             if (!tt::checked_mul(res.size() + 1u, sizeof(WCHAR), &bytes) || !tt_probe_poke_copy(pwzResult, res.c_str(), bytes)) return E_POINTER;
-            DWORD out_len = (DWORD)res.size();
-            if (pcchResult && !tt_probe_poke_copy(pcchResult, &out_len, sizeof(out_len))) return E_POINTER;
+            if (pcchResult && !p4_poke_u32(pcchResult, (DWORD)res.size())) return E_POINTER;
             return S_OK;
         }
         HRESULT WINAPI CompareUrl(LPCWSTR, LPCWSTR, DWORD) override { return INET_E_USE_DEFAULT_PROTOCOLHANDLER_; }
@@ -4800,10 +4830,8 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
         if (!piid) return err;
         if (*piid == IID_IInternetProtocolInfo_) {
-            if (outer() && !tt::com_outer_slot_ok(outer(), 1)) { *ppv = nullptr; return E_FAIL; }
-            AddRef();
-            *ppv = static_cast<IInternetProtocolInfo_sat *>(&info_);
-            return S_OK;
+            if (outer() && !tt::com_outer_slot_ok(outer(), 1)) return E_FAIL;
+            return tt::com_publish(ppv, static_cast<IInternetProtocolInfo_sat *>(&info_), this);
         }
         return qi(*piid, ppv, { &IID_IInternetProtocolRoot_, &IID_IInternetProtocol_ });
     }
@@ -4948,8 +4976,8 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
     HRESULT WINAPI Resume() override { return E_NOTIMPL; }
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override {
         if (pcbRead && !tt_mem_writable(pcbRead, sizeof(ULONG))) return E_POINTER;
-        if (pcbRead) *pcbRead = 0;
         if (cb > 0 && (!pv || !tt_mem_writable(pv, cb))) return E_POINTER;
+        if (pcbRead && !p4_poke_u32(pcbRead, 0u)) return E_POINTER;
         size_t done = 0;
         uint8_t tmp[4096];
         while (done < cb) {
@@ -4971,8 +4999,7 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
             }
             done += n;
         }
-        ULONG out_n = (ULONG)done;
-        if (pcbRead && !tt_probe_poke_copy(pcbRead, &out_n, sizeof(out_n))) return E_POINTER;
+        if (pcbRead && !p4_poke_u32(pcbRead, (ULONG)done)) return E_POINTER;
         return done > 0 ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Seek(int64_t dlibMove, DWORD dwOrigin, uint64_t *plibNewPosition) override {
@@ -4987,7 +5014,7 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
         read_pos_ = std::min<size_t>((size_t)next, read_buf_.size());
         uint64_t pos = read_pos_;
         lk2.unlock();
-        if (plibNewPosition) *plibNewPosition = pos;
+        if (plibNewPosition && !p4_poke_u64(plibNewPosition, pos)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI LockRequest(DWORD) override { return S_OK; }
@@ -4999,7 +5026,6 @@ static HRESULT create_mime_html_protocol_agg(tt::IUnknown *pOuter, const GUID &r
     HRESULT err = E_POINTER;
     const GUID *piid = sat_probe_qi(riid, ppv, &err);
     if (!piid) return err;
-    *ppv = nullptr;
     if (pOuter) {
         if (!(*piid == IID_IUnknown)) return (HRESULT)0x80040110; /* CLASS_E_NOAGGREGATION */
         if (!sat_unk_vtable_ok(pOuter)) return E_INVALIDARG;
@@ -5012,7 +5038,6 @@ static HRESULT create_inetcomm_object(const GUID &clsid, const GUID &riid, void 
     HRESULT err = E_POINTER;
     const GUID *piid = sat_probe_qi(riid, ppv, &err);
     if (!piid) return err;
-    *ppv = nullptr;
     if (!is_known_inetcomm_clsid(clsid)) return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
     if (clsid == CLSID_MimeHtmlProtocol_) {
         return create_mime_html_protocol_agg(nullptr, *piid, ppv);
@@ -5088,23 +5113,31 @@ struct GenericClassFactory final : IClassFactory_sat {
         HRESULT err = E_POINTER;
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
         if (!piid) return err;
-        if (*piid == IID_IUnknown || *piid == IID_IClassFactory_) {
-            AddRef(); *ppv = static_cast<IClassFactory_sat *>(this); return S_OK;
-        }
-        *ppv = nullptr; return E_NOINTERFACE;
+        if (*piid == IID_IUnknown || *piid == IID_IClassFactory_)
+            return tt::com_publish(ppv, static_cast<IClassFactory_sat *>(this), this);
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI CreateInstance(tt::IUnknown *pOuter, const GUID &riid, void **ppv) override {
         if (clsid_ == CLSID_MimeHtmlProtocol_) return create_mime_html_protocol_agg(pOuter, riid, ppv);
         if (clsid_ == CLSID_StillImage_) return create_still_image_agg(pOuter, riid, ppv);
-        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-        *ppv = nullptr;
+        if (!tt::com_clear(ppv)) return E_POINTER;
         if (pOuter) return (HRESULT)0x80040110; /* CLASS_E_NOAGGREGATION */
         return fn_(clsid_, riid, ppv);
     }
     HRESULT WINAPI LockServer(BOOL) override { return S_OK; }
 };
+
+[[gnu::noinline]] static WINAPI HRESULT create_generic_cf_ms(const GUID &rclsid, const GUID &riid, void **ppv,
+                                                             HRESULT (*fn)(const GUID &, const GUID &, void **))
+{
+    GenericClassFactory *cf = new (std::nothrow) GenericClassFactory(rclsid, fn);
+    if (!cf) return E_OUTOFMEMORY;
+    HRESULT hr = cf->QueryInterface(riid, ppv);
+    cf->Release();
+    return hr;
+}
 
 static std::atomic<DWORD> g_mime_compat_mode{0};
 
@@ -5144,16 +5177,16 @@ struct StillImageImpl final : tt::AggCom<StillImageImpl, IStillImage_sat> {
     HRESULT WINAPI GetDeviceList(DWORD, DWORD, DWORD *pdwItems, LPVOID *ppBuf) override {
         if (pdwItems && !tt_mem_writable(pdwItems, sizeof(DWORD))) return E_POINTER;
         if (ppBuf && !tt_mem_writable(ppBuf, sizeof(LPVOID))) return E_POINTER;
-        if (pdwItems) *pdwItems = 0;
-        if (ppBuf) *ppBuf = nullptr;
+        if (pdwItems && !p4_poke_u32(pdwItems, 0u)) return E_POINTER;
+        if (ppBuf && !tt::com_clear(ppBuf)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetDeviceInfo(void *, LPVOID *ppBuf) override {
-        if (ppBuf) { if (!tt_mem_writable(ppBuf, sizeof(LPVOID))) return E_POINTER; *ppBuf = nullptr; }
+        if (ppBuf && !tt::com_clear(ppBuf)) return E_POINTER;
         return (HRESULT)0x80070002;
     }
     HRESULT WINAPI CreateDevice(void *, DWORD, void **pDev, tt::IUnknown *) override {
-        if (pDev) { if (!tt_mem_writable(pDev, sizeof(void *))) return E_POINTER; *pDev = nullptr; }
+        if (pDev && !tt::com_clear(pDev)) return E_POINTER;
         return (HRESULT)0x80070002;
     }
     HRESULT WINAPI GetDeviceValue(void *, void *, DWORD *, BYTE *, DWORD *) override { return (HRESULT)0x80070002; }
@@ -5163,7 +5196,7 @@ struct StillImageImpl final : tt::AggCom<StillImageImpl, IStillImage_sat> {
     HRESULT WINAPI UnregisterLaunchApplication(void *) override { return S_OK; }
     HRESULT WINAPI EnableHwNotifications(const void *, BOOL) override { return S_OK; }
     HRESULT WINAPI GetHwNotificationState(const void *, BOOL *pb) override {
-        if (pb) { if (!tt_mem_writable(pb, sizeof(BOOL))) return E_POINTER; *pb = FALSE; }
+        if (pb && !p4_poke_u32(pb, 0u)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI RefreshDeviceBus(const void *) override { return S_OK; }
@@ -5177,7 +5210,6 @@ static HRESULT create_still_image_agg(tt::IUnknown *pOuter, const GUID &riid, vo
     HRESULT err = E_POINTER;
     const GUID *piid = sat_probe_qi(riid, ppv, &err);
     if (!piid) return err;
-    *ppv = nullptr;
     if (pOuter) {
         if (!(*piid == IID_IUnknown)) return (HRESULT)0x80040110; /* CLASS_E_NOAGGREGATION */
         if (!sat_unk_vtable_ok(pOuter)) return E_INVALIDARG;
@@ -5213,10 +5245,9 @@ struct EnumWiaDevInfoImpl final : IEnumWIA_DEV_INFO_sat {
         HRESULT err = E_POINTER;
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
         if (!piid) return err;
-        if (*piid == IID_IUnknown || *piid == IID_IEnumWIA_DEV_INFO_) {
-            AddRef(); *ppv = static_cast<IEnumWIA_DEV_INFO_sat *>(this); return S_OK;
-        }
-        *ppv = nullptr; return E_NOINTERFACE;
+        if (*piid == IID_IUnknown || *piid == IID_IEnumWIA_DEV_INFO_)
+            return tt::com_publish(ppv, static_cast<IEnumWIA_DEV_INFO_sat *>(this), this);
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
@@ -5228,21 +5259,18 @@ struct EnumWiaDevInfoImpl final : IEnumWIA_DEV_INFO_sat {
                 return E_POINTER;
         }
         if (celt > 1 && !pceltFetched) return E_INVALIDARG;
-        if (pceltFetched) *pceltFetched = 0;
+        if (pceltFetched && !p4_poke_u32(pceltFetched, 0u)) return E_POINTER;
         return celt == 0 ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override { return celt == 0 ? S_OK : S_FALSE; }
     HRESULT WINAPI Reset() override { return S_OK; }
     HRESULT WINAPI Clone(void **ppIEnum) override {
-        if (!ppIEnum || !tt_mem_writable(ppIEnum, sizeof(void *))) return E_POINTER;
+        if (!ppIEnum || !tt::com_clear(ppIEnum)) return E_POINTER;
         auto *e = new (std::nothrow) EnumWiaDevInfoImpl();
-        if (!e) { *ppIEnum = nullptr; return E_OUTOFMEMORY; }
-        *ppIEnum = static_cast<IEnumWIA_DEV_INFO_sat *>(e);
-        return S_OK;
+        return tt::com_publish_owned(ppIEnum, static_cast<IEnumWIA_DEV_INFO_sat *>(e), e);
     }
     HRESULT WINAPI GetCount(ULONG *celt) override {
-        if (!celt || !tt_mem_writable(celt, sizeof(ULONG))) return E_POINTER;
-        *celt = 0;
+        if (!celt || !p4_poke_u32(celt, 0u)) return E_POINTER;
         return S_OK;
     }
 };
@@ -5265,36 +5293,31 @@ struct WiaDevMgrImpl final : IWiaDevMgr_sat {
         HRESULT err = E_POINTER;
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
         if (!piid) return err;
-        if (*piid == IID_IUnknown || *piid == IID_IWiaDevMgr_) {
-            AddRef(); *ppv = static_cast<IWiaDevMgr_sat *>(this); return S_OK;
-        }
-        *ppv = nullptr; return *piid == orpc::IID_TitaniaInprocProxy ? E_INVALIDARG : E_NOINTERFACE;   /* as WiaDevMgr2 */
+        if (*piid == IID_IUnknown || *piid == IID_IWiaDevMgr_)
+            return tt::com_publish(ppv, static_cast<IWiaDevMgr_sat *>(this), this);
+        return *piid == orpc::IID_TitaniaInprocProxy ? E_INVALIDARG : E_NOINTERFACE;   /* as WiaDevMgr2 */
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI EnumDeviceInfo(LONG, void **pp) override {
-        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        if (!pp || !tt::com_clear(pp)) return E_POINTER;
         auto *e = new (std::nothrow) EnumWiaDevInfoImpl();
-        if (!e) { *pp = nullptr; return E_OUTOFMEMORY; }
-        *pp = static_cast<IEnumWIA_DEV_INFO_sat *>(e);
-        return S_OK;
+        return tt::com_publish_owned(pp, static_cast<IEnumWIA_DEV_INFO_sat *>(e), e);
     }
     HRESULT WINAPI CreateDevice(BSTR id, void **pp) override {
-        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-        *pp = nullptr;
+        if (!tt::com_clear(pp)) return E_POINTER;
         if (!id) return E_INVALIDARG;
         return WIA_ERROR_OFFLINE_;
     }
     HRESULT WINAPI SelectDeviceDlg(HWND, LONG, LONG, BSTR *id, void **pp) override {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
         if (id && !tt_mem_writable(id, sizeof(BSTR))) return E_POINTER;
-        if (id) *id = nullptr;
-        *pp = nullptr;
+        if (id && !tt::com_clear(id)) return E_POINTER;
+        if (!tt::com_clear(pp)) return E_POINTER;
         return WIA_S_NO_DEVICE_AVAILABLE_;
     }
     HRESULT WINAPI SelectDeviceDlgID(HWND, LONG, LONG, BSTR *id) override {
-        if (!id || !tt_mem_writable(id, sizeof(BSTR))) return E_POINTER;
-        *id = nullptr;
+        if (!id || !tt::com_clear(id)) return E_POINTER;
         return WIA_S_NO_DEVICE_AVAILABLE_;
     }
     HRESULT WINAPI GetImageDlg(HWND, LONG, LONG, LONG, void *, BSTR, GUID *fmt) override {
@@ -5306,10 +5329,7 @@ struct WiaDevMgrImpl final : IWiaDevMgr_sat {
         return S_OK;
     }
     HRESULT WINAPI RegisterEventCallbackInterface(LONG, BSTR, const GUID *ev, tt::IUnknown *cb, tt::IUnknown **pp) override {
-        if (pp) {
-            if (!tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-            *pp = nullptr;
-        }
+        if (pp && !tt::com_clear(pp)) return E_POINTER;
         if (!ev || !tt_mem_readable(ev, sizeof(GUID)) || !tt_probe_com_iface(cb, 4, true)) return E_INVALIDARG;
         return WIA_ERROR_OFFLINE_;
     }
@@ -5337,43 +5357,35 @@ struct WiaDevMgr2Impl final : IWiaDevMgr2_sat {
         HRESULT err = E_POINTER;
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
         if (!piid) return err;
-        if (*piid == IID_IUnknown || *piid == IID_IWiaDevMgr2_) {
-            AddRef(); *ppv = static_cast<IWiaDevMgr2_sat *>(this); return S_OK;
-        }
-        *ppv = nullptr; return *piid == orpc::IID_TitaniaInprocProxy ? E_INVALIDARG : E_NOINTERFACE;   /* a service's proxy refuses CoAllowSetForegroundWindow (sweep183 q1440.front.*) */
+        if (*piid == IID_IUnknown || *piid == IID_IWiaDevMgr2_)
+            return tt::com_publish(ppv, static_cast<IWiaDevMgr2_sat *>(this), this);
+        return *piid == orpc::IID_TitaniaInprocProxy ? E_INVALIDARG : E_NOINTERFACE;   /* a service's proxy refuses CoAllowSetForegroundWindow (sweep183 q1440.front.*) */
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI EnumDeviceInfo(LONG, void **pp) override {
-        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        if (!pp || !tt::com_clear(pp)) return E_POINTER;
         auto *e = new (std::nothrow) EnumWiaDevInfoImpl();
-        if (!e) { *pp = nullptr; return E_OUTOFMEMORY; }
-        *pp = static_cast<IEnumWIA_DEV_INFO_sat *>(e);
-        return S_OK;
+        return tt::com_publish_owned(pp, static_cast<IEnumWIA_DEV_INFO_sat *>(e), e);
     }
     HRESULT WINAPI CreateDevice(LONG, BSTR id, void **pp) override {
-        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-        *pp = nullptr;
+        if (!tt::com_clear(pp)) return E_POINTER;
         if (!id) return E_INVALIDARG;
         return WIA_ERROR_OFFLINE_;
     }
     HRESULT WINAPI SelectDeviceDlg(HWND, LONG, LONG, BSTR *id, void **pp) override {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
         if (id && !tt_mem_writable(id, sizeof(BSTR))) return E_POINTER;
-        if (id) *id = nullptr;
-        *pp = nullptr;
+        if (id && !tt::com_clear(id)) return E_POINTER;
+        if (!tt::com_clear(pp)) return E_POINTER;
         return WIA_S_NO_DEVICE_AVAILABLE_;
     }
     HRESULT WINAPI SelectDeviceDlgID(HWND, LONG, LONG, BSTR *id) override {
-        if (!id || !tt_mem_writable(id, sizeof(BSTR))) return E_POINTER;
-        *id = nullptr;
+        if (!id || !tt::com_clear(id)) return E_POINTER;
         return WIA_S_NO_DEVICE_AVAILABLE_;
     }
     HRESULT WINAPI RegisterEventCallbackInterface(LONG, BSTR, const GUID *ev, tt::IUnknown *cb, tt::IUnknown **pp) override {
-        if (pp) {
-            if (!tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-            *pp = nullptr;
-        }
+        if (pp && !tt::com_clear(pp)) return E_POINTER;
         if (!ev || !tt_mem_readable(ev, sizeof(GUID)) || !tt_probe_com_iface(cb, 4, true)) return E_INVALIDARG;
         return WIA_ERROR_OFFLINE_;
     }
@@ -5389,9 +5401,9 @@ struct WiaDevMgr2Impl final : IWiaDevMgr2_sat {
         if (nfiles && !tt_mem_writable(nfiles, sizeof(LONG))) return E_POINTER;
         if (paths && !tt_mem_writable(paths, sizeof(BSTR *))) return E_POINTER;
         if (item && !tt_mem_writable(item, sizeof(void *))) return E_POINTER;
-        if (nfiles) *nfiles = 0;
-        if (paths) *paths = nullptr;
-        if (item) *item = nullptr;
+        if (nfiles && !p4_poke_u32(nfiles, 0u)) return E_POINTER;
+        if (paths && !tt::com_clear(paths)) return E_POINTER;
+        if (item && !tt::com_clear(item)) return E_POINTER;
         return WIA_S_NO_DEVICE_AVAILABLE_;
     }
 };
@@ -5401,7 +5413,6 @@ static HRESULT create_wia_devmgr(const GUID &riid, void **ppv)
     HRESULT err = E_POINTER;
     const GUID *piid = sat_probe_qi(riid, ppv, &err);
     if (!piid) return err;
-    *ppv = nullptr;
     WiaDevMgrImpl *w = new (std::nothrow) WiaDevMgrImpl();
     if (!w) return E_OUTOFMEMORY;
     HRESULT hr = w->QueryInterface(*piid, ppv);
@@ -5414,7 +5425,6 @@ static HRESULT create_wia_devmgr2(const GUID &riid, void **ppv)
     HRESULT err = E_POINTER;
     const GUID *piid = sat_probe_qi(riid, ppv, &err);
     if (!piid) return err;
-    *ppv = nullptr;
     WiaDevMgr2Impl *w = new (std::nothrow) WiaDevMgr2Impl();
     if (!w) return E_OUTOFMEMORY;
     HRESULT hr = w->QueryInterface(*piid, ppv);
@@ -5483,16 +5493,14 @@ struct PStoreImpl final : IPStore_sat {
         HRESULT err = E_POINTER;
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
         if (!piid) return err;
-        if (*piid == IID_IUnknown || *piid == IID_IPStore_) {
-            AddRef(); *ppv = static_cast<IPStore_sat *>(this); return S_OK;
-        }
-        *ppv = nullptr; return E_NOINTERFACE;
+        if (*piid == IID_IUnknown || *piid == IID_IPStore_)
+            return tt::com_publish(ppv, static_cast<IPStore_sat *>(this), this);
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI GetInfo(PST_PROVIDERINFO_ **pp) override {
-        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-        *pp = nullptr;
+        if (!tt::com_clear(pp)) return E_POINTER;
         static const WCHAR pname[] = { 'B','a','s','e',' ','P','r','o','v','i','d','e','r',0 };
         size_t sz = sizeof(PST_PROVIDERINFO_) + sizeof(pname);
         PST_PROVIDERINFO_ *info = (PST_PROVIDERINFO_ *)tt_CoTaskMemAlloc(sz);
@@ -5502,12 +5510,17 @@ struct PStoreImpl final : IPStore_sat {
         info->Capabilities = 0;
         info->szProviderName = (LPWSTR)(info + 1);
         memcpy(info->szProviderName, pname, sizeof(pname));
-        *pp = info;
+        if (!p4_poke_ptr(pp, info)) {
+            tt_CoTaskMemFree(info);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetProvParam(DWORD, DWORD *pcb, BYTE **ppb, DWORD) override {
-        if (pcb && tt_mem_writable(pcb, sizeof(DWORD))) *pcb = 0;
-        if (ppb && tt_mem_writable(ppb, sizeof(BYTE *))) *ppb = nullptr;
+        if (pcb && !tt_mem_writable(pcb, sizeof(DWORD))) return E_POINTER;
+        if (ppb && !tt_mem_writable(ppb, sizeof(BYTE *))) return E_POINTER;
+        if (pcb && !p4_poke_u32(pcb, 0u)) return E_POINTER;
+        if (ppb && !zero_out(ppb)) return E_POINTER;
         return (HRESULT)0x800C0005;
     }
     HRESULT WINAPI SetProvParam(DWORD, DWORD, BYTE *, DWORD) override { return S_OK; }
@@ -5515,7 +5528,7 @@ struct PStoreImpl final : IPStore_sat {
         return (t && tt_mem_readable(t, sizeof(GUID))) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI GetTypeInfo(DWORD, const GUID *, PST_TYPEINFO_ **pp, DWORD) override {
-        if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
+        if (pp && !tt::com_clear(pp)) return E_POINTER;
         return (HRESULT)0x800C0005;
     }
     HRESULT WINAPI DeleteType(DWORD, const GUID *t, DWORD) override {
@@ -5525,23 +5538,23 @@ struct PStoreImpl final : IPStore_sat {
         return (t && st && tt_mem_readable(t, sizeof(GUID)) && tt_mem_readable(st, sizeof(GUID))) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI GetSubtypeInfo(DWORD, const GUID *, const GUID *, PST_TYPEINFO_ **pp, DWORD) override {
-        if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
+        if (pp && !tt::com_clear(pp)) return E_POINTER;
         return (HRESULT)0x800C0005;
     }
     HRESULT WINAPI DeleteSubtype(DWORD, const GUID *t, const GUID *st, DWORD) override {
         return (t && st && tt_mem_readable(t, sizeof(GUID)) && tt_mem_readable(st, sizeof(GUID))) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI ReadAccessRuleset(DWORD, const GUID *, const GUID *, void **pp, DWORD) override {
-        if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
+        if (pp && !tt::com_clear(pp)) return E_POINTER;
         return (HRESULT)0x800C0005; /* PST_E_TYPE_NO_EXISTS */
     }
     HRESULT WINAPI WriteAccessRuleset(DWORD, const GUID *, const GUID *, void *, DWORD) override { return S_OK; }
     HRESULT WINAPI EnumTypes(DWORD, DWORD, void **pp) override {
-        if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
+        if (pp && !tt::com_clear(pp)) return E_POINTER;
         return S_FALSE;
     }
     HRESULT WINAPI EnumSubtypes(DWORD, const GUID *, DWORD, void **pp) override {
-        if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
+        if (pp && !tt::com_clear(pp)) return E_POINTER;
         return S_FALSE;
     }
     HRESULT WINAPI DeleteItem(DWORD key, const GUID *t, const GUID *st, LPCWSTR name, void *, DWORD) override {
@@ -5558,9 +5571,7 @@ struct PStoreImpl final : IPStore_sat {
             !tt_mem_readable(t, sizeof(GUID)) || !tt_mem_readable(st, sizeof(GUID)) ||
             !tt_mem_writable(pcb, sizeof(DWORD)) || !tt_mem_writable(ppb, sizeof(BYTE *)))
             return E_INVALIDARG;
-        DWORD zcb = 0;
-        BYTE *zpb = nullptr;
-        if (!tt_poke_copy(pcb, &zcb, sizeof zcb) || !tt_poke_copy(ppb, &zpb, sizeof zpb))
+        if (!p4_poke_u32(pcb, 0u) || !tt::com_clear(ppb))
             return E_INVALIDARG;
         std::string k = pstore_key_str(key, t, st, name);
         tt::SysvScopedLock lk2(g_pstore_mu);
@@ -5574,9 +5585,9 @@ struct PStoreImpl final : IPStore_sat {
         if (!out) return E_OUTOFMEMORY;
         if (!data.empty()) memcpy(out, data.data(), data.size());
         DWORD sz = (DWORD)data.size();
-        if (!tt_poke_copy(pcb, &sz, sizeof sz)) { tt_CoTaskMemFree(out); return E_INVALIDARG; }
-        if (!tt_poke_copy(ppb, &out, sizeof out)) {
-            (void)tt_poke_copy(pcb, &zcb, sizeof zcb);
+        if (!p4_poke_u32(pcb, sz)) { tt_CoTaskMemFree(out); return E_INVALIDARG; }
+        if (!p4_poke_ptr(ppb, out)) {
+            (void)p4_poke_u32(pcb, 0u);
             tt_CoTaskMemFree(out);
             return E_INVALIDARG;
         }
@@ -5616,7 +5627,7 @@ struct PStoreImpl final : IPStore_sat {
     }
     HRESULT WINAPI CloseItem(DWORD, const GUID *, const GUID *, LPCWSTR, DWORD) override { return S_OK; }
     HRESULT WINAPI EnumItems(DWORD, const GUID *, const GUID *, DWORD, void **pp) override {
-        if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
+        if (pp && !tt::com_clear(pp)) return E_POINTER;
         return S_FALSE;
     }
 };
@@ -5651,22 +5662,24 @@ struct EnumPStoreProvidersImpl final : IEnumPStoreProviders_sat {
         HRESULT err = E_POINTER;
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
         if (!piid) return err;
-        if (*piid == IID_IUnknown || *piid == IID_IEnumPStoreProviders_) {
-            AddRef(); *ppv = static_cast<IEnumPStoreProviders_sat *>(this); return S_OK;
-        }
-        *ppv = nullptr; return E_NOINTERFACE;
+        if (*piid == IID_IUnknown || *piid == IID_IEnumPStoreProviders_)
+            return tt::com_publish(ppv, static_cast<IEnumPStoreProviders_sat *>(this), this);
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI Next(DWORD celt, PST_PROVIDERINFO_ **rgelt, DWORD *pceltFetched) override {
         if (pceltFetched && !tt_mem_writable(pceltFetched, sizeof(DWORD))) return E_POINTER;
-        if (pceltFetched) *pceltFetched = 0;
-        if (celt == 0) return S_OK;
+        if (celt == 0) {
+            if (pceltFetched && !p4_poke_u32(pceltFetched, 0u)) return E_POINTER;
+            return S_OK;
+        }
         if (celt > 1 && !pceltFetched) return E_INVALIDARG;
         size_t bytes = 0;
         if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(PST_PROVIDERINFO_ *), &bytes) ||
             !tt_mem_writable(rgelt, bytes))
             return E_POINTER;
+        if (pceltFetched && !p4_poke_u32(pceltFetched, 0u)) return E_POINTER;
         bool take = false;
         {
             tt::ScopedLock lk(mu_);
@@ -5679,8 +5692,19 @@ struct EnumPStoreProvidersImpl final : IEnumPStoreProviders_sat {
             pos_ = 0;
             return E_OUTOFMEMORY;
         }
-        rgelt[0] = info;
-        if (pceltFetched) *pceltFetched = 1;
+        if (!p4_poke_ptr(&rgelt[0], info)) {
+            tt_CoTaskMemFree(info);
+            tt::ScopedLock lk(mu_);
+            pos_ = 0;
+            return E_POINTER;
+        }
+        if (pceltFetched && !p4_poke_u32(pceltFetched, 1u)) {
+            (void)tt::com_clear(&rgelt[0]);
+            tt_CoTaskMemFree(info);
+            tt::ScopedLock lk(mu_);
+            pos_ = 0;
+            return E_POINTER;
+        }
         return celt == 1 ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(DWORD celt) override {
@@ -5695,16 +5719,14 @@ struct EnumPStoreProvidersImpl final : IEnumPStoreProviders_sat {
         return S_OK;
     }
     HRESULT WINAPI Clone(IEnumPStoreProviders_sat **ppenum) override {
-        if (!ppenum || !tt_mem_writable(ppenum, sizeof(void *))) return E_POINTER;
-        *ppenum = nullptr;
+        if (!ppenum || !tt::com_clear(ppenum)) return E_POINTER;
         auto *c = new (std::nothrow) EnumPStoreProvidersImpl();
         if (!c) return E_OUTOFMEMORY;
         {
             tt::ScopedLock lk(mu_);
             c->pos_ = pos_;
         }
-        *ppenum = c;
-        return S_OK;
+        return tt::com_publish_owned(ppenum, static_cast<IEnumPStoreProviders_sat *>(c), c);
     }
 };
 
@@ -5838,10 +5860,11 @@ static KrbCtxPtr krb_ctx_get(void *p, KrbCtxKind k)
     auto it = g_krb_ctxs.find(p);
     return it != g_krb_ctxs.end() && it->second->kind == k ? it->second : nullptr;
 }
-template <KrbCtxKind K> static WINAPI NTSTATUS krb_finish(void **ctx)
+template <KrbCtxKind K> P4_NOSP static WINAPI NTSTATUS krb_finish(void **ctx)
 {
-    if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
-    void *p = *ctx;
+    if (!ctx) return STATUS_INVALID_PARAMETER;
+    void *p = nullptr;
+    if (!tt_mem_writable(ctx, sizeof(void *)) || !tt_peek_copy(&p, ctx, sizeof(p))) return STATUS_INVALID_PARAMETER;
     if (!p) return STATUS_SUCCESS;
     {
         KrbCtxPtr gone;   /* (freed after the lock) */
@@ -5851,8 +5874,7 @@ template <KrbCtxKind K> static WINAPI NTSTATUS krb_finish(void **ctx)
         gone = std::move(it->second);
         g_krb_ctxs.erase(it);
     }
-    *ctx = nullptr;
-    return STATUS_SUCCESS;
+    return tt::com_clear(ctx) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
 /* a checksum over the program's data, copied piece by piece: nothing under the lock may fault */
 template <KrbCtxKind K> static WINAPI NTSTATUS krb_sum(void *ctx, ULONG cb, const BYTE *data)
@@ -6605,8 +6627,7 @@ static WINAPI HRESULT tt_wminet_ConnectServerWmi(BSTR strRes, BSTR strUser, BSTR
                                                  IWbemServices **ppNs, DWORD impLevel, DWORD authLevel)
 {
     (void)impLevel; (void)authLevel;
-    if (!ppNs || !tt_mem_writable(ppNs, sizeof(void *))) return E_POINTER;
-    *ppNs = nullptr;
+    if (!ppNs || !tt::com_clear(ppNs)) return E_POINTER;
     IWbemLocator *loc = nullptr;
     HRESULT hr = tt_com_create(CLSID_WbemLocator, IID_IWbemLocator, (void **)&loc);
     if (FAILED(hr) || !loc) return hr;
@@ -6621,8 +6642,7 @@ static WINAPI HRESULT tt_wminet_CreateInstanceEnumWmi(BSTR strFilter, LONG lFlag
                                                       IWbemServices *pNs, BSTR strUser, BSTR strPass, BSTR strAuth)
 {
     (void)authLevel; (void)impLevel; (void)strUser; (void)strPass; (void)strAuth;
-    if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
-    *ppEnum = nullptr;
+    if (!ppEnum || !tt::com_clear(ppEnum)) return E_POINTER;
     if (!tt_probe_com_slots(pNs, {18}, false)) return E_INVALIDARG;
     tt::AppCall app;
     return pNs->CreateInstanceEnum(strFilter, lFlags, pCtx, ppEnum);
@@ -6633,8 +6653,7 @@ static WINAPI HRESULT tt_wminet_ExecQueryWmi(BSTR strLang, BSTR strQuery, LONG l
                                              IWbemServices *pNs, BSTR strUser, BSTR strPass, BSTR strAuth)
 {
     (void)authLevel; (void)impLevel; (void)strUser; (void)strPass; (void)strAuth;
-    if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
-    *ppEnum = nullptr;
+    if (!ppEnum || !tt::com_clear(ppEnum)) return E_POINTER;
     if (!tt_probe_com_slots(pNs, {20}, false)) return E_INVALIDARG;
     tt::AppCall app;
     return pNs->ExecQuery(strLang, strQuery, lFlags, pCtx, ppEnum);
@@ -6644,8 +6663,7 @@ static WINAPI HRESULT tt_wminet_CloneEnumWbemClassObject(IEnumWbemClassObject **
                                                          IEnumWbemClassObject *pCur, BSTR strUser, BSTR strPass, BSTR strAuth)
 {
     (void)authLevel; (void)impLevel; (void)strUser; (void)strPass; (void)strAuth;
-    if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
-    *ppEnum = nullptr;
+    if (!ppEnum || !tt::com_clear(ppEnum)) return E_POINTER;
     if (!tt_probe_com_slots(pCur, {6}, false)) return E_INVALIDARG;
     tt::AppCall app;
     return pCur->Clone(ppEnum);
@@ -6692,8 +6710,7 @@ static WINAPI HRESULT tt_wminet_GetCurrentApartmentType(int vFunc, IComThreading
         tt::AppCall app;
         return ptr->GetCurrentApartmentType(aptType);
     }
-    *aptType = 1; /* APTTYPE_MTA */
-    return S_OK;
+    return p4_poke_u32(aptType, 1u /* APTTYPE_MTA */) ? S_OK : E_POINTER;
 }
 
 static WINAPI HRESULT tt_wminet_GetNames(int vFunc, IWbemClassObject *ptr, LPCWSTR wszQual, LONG lFlags, VARIANT *pQualVal, SAFEARRAY **pNames)
@@ -6782,17 +6799,19 @@ static WINAPI HRESULT tt_wminet_QualifierSet_Get(int vFunc, IWbemQualifierSet *p
 
 static WINAPI HRESULT tt_MimeOleCreateVirtualStream(IStream_sat **ppStream)
 {
-    if (!ppStream || !tt_mem_writable(ppStream, sizeof(void *))) return E_INVALIDARG;
+    if (!ppStream || !tt::com_clear(ppStream)) return E_INVALIDARG;
     VirtualStreamImpl *s = new (std::nothrow) VirtualStreamImpl();
-    if (!s) { *ppStream = nullptr; return E_OUTOFMEMORY; }
-    *ppStream = s;
+    if (!s) return E_OUTOFMEMORY;
+    if (!p4_poke_ptr(ppStream, static_cast<IStream_sat *>(s))) {
+        s->Release();
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
 static WINAPI HRESULT tt_MimeOleCreateMessage(tt::IUnknown *pUnkOuter, void **ppMessage)
 {
-    if (!ppMessage || !tt_mem_writable(ppMessage, sizeof(void *))) return E_INVALIDARG;
-    *ppMessage = nullptr;
+    if (!ppMessage || !tt::com_clear(ppMessage)) return E_INVALIDARG;
     if (pUnkOuter) return (HRESULT)0x80040110;
     return create_inetcomm_object(CLSID_IMimeMessage_, IID_IMimeMessage_, ppMessage);
 }
@@ -6829,21 +6848,19 @@ static WINAPI HRESULT tt_MimeOleSetCompatMode(DWORD dwMode)
 
 static WINAPI HRESULT tt_MimeOleFindCharset(LPCSTR pszCharset, HANDLE *phCharset)
 {
-    if (!pszCharset || !phCharset || !tt_mem_writable(phCharset, sizeof(HANDLE))) return E_INVALIDARG;
-    *phCharset = nullptr;
+    if (!pszCharset || !phCharset || !tt::com_clear(phCharset)) return E_INVALIDARG;
     std::string cs;
     bool oom = false;
     if (!tt_peek_guest_astr(pszCharset, cs, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     const CharsetEntry *c = find_charset_by_name(cs.c_str());
     if (!c) return MIME_E_NOT_FOUND_;
-    *phCharset = (HANDLE)(uintptr_t)c->handle;
-    return S_OK;
+    return p4_poke_ptr(phCharset, (HANDLE)(uintptr_t)c->handle) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_MimeOleGetDefaultCharset(HANDLE *phCharset)
 {
-    if (!phCharset || !tt_mem_writable(phCharset, sizeof(HANDLE))) return E_INVALIDARG;
-    *phCharset = (HANDLE)(uintptr_t)g_default_charset_handle.load();
+    if (!phCharset || !p4_poke_ptr(phCharset, (HANDLE)(uintptr_t)g_default_charset_handle.load()))
+        return E_INVALIDARG;
     return S_OK;
 }
 
@@ -6863,17 +6880,17 @@ static WINAPI HRESULT tt_MimeOleGetCharsetInfo(HANDLE hCharset, INETCSETINFO_ *p
 static WINAPI HRESULT tt_MimeGetAddressFormatW(void *pAdrTable, void *hAddress, DWORD addrtype, DWORD format, LPWSTR *ppszFormat)
 {
     (void)pAdrTable; (void)hAddress; (void)addrtype; (void)format;
-    if (!ppszFormat || !tt_mem_writable(ppszFormat, sizeof(LPWSTR))) return E_INVALIDARG;
-    *ppszFormat = nullptr;
+    if (!ppszFormat || !tt::com_clear(ppszFormat)) return E_INVALIDARG;
     return E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_MimeOleObjectFromMoniker(DWORD dwBindCtx, void *pmkOriginal, void *pBindCtx, const GUID *riid, void **ppvObject, void **ppmkNew)
 {
     (void)dwBindCtx;
-    void *nul_p = nullptr;
-    if (ppmkNew && !tt_poke_copy(ppmkNew, &nul_p, sizeof(nul_p))) return E_POINTER;
-    if (!ppvObject || !tt_poke_copy(ppvObject, &nul_p, sizeof(nul_p))) return E_POINTER;
+    if (!ppvObject || !tt_mem_writable(ppvObject, sizeof(void *))) return E_POINTER;
+    if (ppmkNew && !tt_mem_writable(ppmkNew, sizeof(void *))) return E_POINTER;
+    if (!tt::com_clear(ppvObject)) return E_POINTER;
+    if (ppmkNew && !tt::com_clear(ppmkNew)) return E_POINTER;
     if (!pmkOriginal || !riid) return E_INVALIDARG;
     GUID iid{};
     if (!tt_peek_copy(&iid, riid, sizeof(iid))) return E_INVALIDARG;
@@ -6914,10 +6931,9 @@ static WINAPI HRESULT tt_MimeOleObjectFromMoniker(DWORD dwBindCtx, void *pmkOrig
     hr = create_inetcomm_object(CLSID_IMimeMessage_, iid, &out_obj);
     if (FAILED(hr)) return hr;
     refs.hold(out_obj, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
-    if (!tt_poke_copy(ppvObject, &out_obj, sizeof(out_obj))) return E_POINTER;
-    if (ppmkNew && !tt_poke_copy(ppmkNew, &new_mk, sizeof(new_mk))) {
-        void *z = nullptr;
-        (void)tt_poke_copy(ppvObject, &z, sizeof(z));
+    if (!p4_poke_ptr(ppvObject, out_obj)) return E_POINTER;
+    if (ppmkNew && !p4_poke_ptr(ppmkNew, new_mk)) {
+        (void)tt::com_clear(ppvObject);
         return E_POINTER;
     }
     refs.give(out_obj);
@@ -6927,16 +6943,11 @@ static WINAPI HRESULT tt_MimeOleObjectFromMoniker(DWORD dwBindCtx, void *pmkOrig
 
 static WINAPI HRESULT tt_inetcomm_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!ppv || !tt::com_clear(ppv)) return E_POINTER;
     if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
         return E_INVALIDARG;
     if (!is_known_inetcomm_clsid(*rclsid)) return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
-    GenericClassFactory *cf = new (std::nothrow) GenericClassFactory(*rclsid, create_inetcomm_object);
-    if (!cf) return E_OUTOFMEMORY;
-    HRESULT hr = cf->QueryInterface(*riid, ppv);
-    cf->Release();
-    return hr;
+    return create_generic_cf_ms(*rclsid, *riid, ppv, create_inetcomm_object);
 }
 static WINAPI HRESULT tt_inetcomm_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_inetcomm_DllRegisterServer(void) { return S_OK; }
@@ -6996,7 +7007,7 @@ static WINAPI DWORD tt_CAPI_PUT_MESSAGE(DWORD applID, void *pMsg)
 
 static WINAPI DWORD tt_CAPI_GET_MESSAGE(DWORD applID, void **ppMsg)
 {
-    if (ppMsg && tt_mem_writable(ppMsg, sizeof(void *))) *ppMsg = nullptr;
+    if (ppMsg) (void)tt::com_clear(ppMsg);
     tt::ScopedLock lk2(g_misc_mu);
     bool ok = g_capi_apps.count(applID) != 0;
     lk2.unlock();
@@ -7018,10 +7029,10 @@ static WINAPI void tt_CAPI_GET_MANUFACTURER(char *szBuffer)
 
 static WINAPI DWORD tt_CAPI_GET_VERSION(DWORD *pCapiMajor, DWORD *pCapiMinor, DWORD *pManufMajor, DWORD *pManufMinor)
 {
-    if (pCapiMajor  && tt_mem_writable(pCapiMajor, 4))  *pCapiMajor = 2;
-    if (pCapiMinor  && tt_mem_writable(pCapiMinor, 4))  *pCapiMinor = 0;
-    if (pManufMajor && tt_mem_writable(pManufMajor, 4)) *pManufMajor = 1;
-    if (pManufMinor && tt_mem_writable(pManufMinor, 4)) *pManufMinor = 0;
+    if (pCapiMajor)  (void)p4_poke_u32(pCapiMajor, 2u);
+    if (pCapiMinor)  (void)p4_poke_u32(pCapiMinor, 0u);
+    if (pManufMajor) (void)p4_poke_u32(pManufMajor, 1u);
+    if (pManufMinor) (void)p4_poke_u32(pManufMinor, 0u);
     return CAPI_NO_ERROR;
 }
 
@@ -7343,8 +7354,8 @@ static WINAPI BOOL tt_cdtInit(INT *dx, INT *dy)
 {
     if (!dx || !dy || !tt_mem_writable(dx, sizeof(INT)) || !tt_mem_writable(dy, sizeof(INT)))
         return FALSE;
-    *dx = 71;
-    *dy = 96;
+    if (!p4_poke_u32(dx, 71u) || !p4_poke_u32(dy, 96u))
+        return FALSE;
     g_cards_inited.store(true, std::memory_order_relaxed);
     return TRUE;
 }
@@ -7464,16 +7475,11 @@ static WINAPI HRESULT tt_StiCreateInstanceA(HINSTANCE hinst, DWORD dwVer, void *
 
 static WINAPI HRESULT tt_sti_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!ppv || !tt::com_clear(ppv)) return E_POINTER;
     if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
         return E_INVALIDARG;
     if (!(*rclsid == CLSID_StillImage_)) return (HRESULT)0x80040111;
-    GenericClassFactory *cf = new (std::nothrow) GenericClassFactory(*rclsid, create_still_image);
-    if (!cf) return E_OUTOFMEMORY;
-    HRESULT hr = cf->QueryInterface(*riid, ppv);
-    cf->Release();
-    return hr;
+    return create_generic_cf_ms(*rclsid, *riid, ppv, create_still_image);
 }
 
 /* ==================================================================
@@ -7650,7 +7656,7 @@ static WINAPI NTSTATUS tt_CDLocateCSystem(ULONG type, CRYPTO_SYSTEM_ **ppCSys)
         tt::ScopedLock l(g_krb_ctx_lock);
         found = krb_find_csys_locked(type);
     }
-    *ppCSys = found;
+    if (!p4_poke_ptr(ppCSys, found)) return STATUS_INVALID_PARAMETER;
     return found ? STATUS_SUCCESS : (NTSTATUS)0x80090331 /* SEC_E_ALGORITHM_MISMATCH */;
 }
 
@@ -7662,7 +7668,7 @@ static WINAPI NTSTATUS tt_CDLocateCheckSum(ULONG type, CHECKSUM_FUNCTION_ **ppCS
         tt::ScopedLock l(g_krb_ctx_lock);
         found = krb_find_csum_locked(type);
     }
-    *ppCSum = found;
+    if (!p4_poke_ptr(ppCSum, found)) return STATUS_INVALID_PARAMETER;
     return found ? STATUS_SUCCESS : (NTSTATUS)0x80090331;
 }
 
@@ -7676,7 +7682,7 @@ static WINAPI NTSTATUS tt_CDLocateRng(ULONG type, RANDOM_NUMBER_GENERATOR_ **ppR
         if (it != g_krb_reg_rng.end()) found = it->second;
         else if (type == 0) found = &g_krb_rng;
     }
-    *ppRng = found;
+    if (!p4_poke_ptr(ppRng, found)) return STATUS_INVALID_PARAMETER;
     return found ? STATUS_SUCCESS : (NTSTATUS)0x80090331;
 }
 
@@ -7737,7 +7743,8 @@ static WINAPI NTSTATUS tt_CDRegisterRng(const RANDOM_NUMBER_GENERATOR_ *pRng)
 static WINAPI NTSTATUS tt_CDBuildVect(ULONG *pCount, ULONG *pEtypes)
 {
     if (!pCount || !tt_mem_writable(pCount, sizeof(ULONG))) return STATUS_INVALID_PARAMETER;
-    ULONG cap = *pCount;
+    ULONG cap = 0;
+    if (!tt_peek_copy(&cap, pCount, sizeof(cap))) return STATUS_INVALID_PARAMETER;
     std::vector<ULONG> types = { 18u, 17u, 23u };
     {
         tt::SysvScopedLock l(g_krb_ctx_lock);
@@ -7752,16 +7759,15 @@ static WINAPI NTSTATUS tt_CDBuildVect(ULONG *pCount, ULONG *pEtypes)
     }
     ULONG needed = (ULONG)types.size();
     if (!pEtypes) {
-        *pCount = needed;
-        return STATUS_SUCCESS;
+        return p4_poke_u32(pCount, needed) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
     }
     if (cap < needed) {
-        *pCount = needed;
+        if (!p4_poke_u32(pCount, needed)) return STATUS_INVALID_PARAMETER;
         return (NTSTATUS)0xC0000023u /* STATUS_BUFFER_TOO_SMALL */;
     }
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)needed, sizeof(ULONG), &bytes) || !tt_poke_copy(pEtypes, types.data(), bytes) ||
-        !tt_poke_copy(pCount, &needed, sizeof(needed)))
+        !p4_poke_u32(pCount, needed))
         return STATUS_INVALID_PARAMETER;
     return STATUS_SUCCESS;
 }
@@ -7769,7 +7775,8 @@ static WINAPI NTSTATUS tt_CDBuildVect(ULONG *pCount, ULONG *pEtypes)
 static WINAPI NTSTATUS tt_CDBuildIntegrityVect(ULONG *pCount, ULONG *pCheckSums)
 {
     if (!pCount || !tt_mem_writable(pCount, sizeof(ULONG))) return STATUS_INVALID_PARAMETER;
-    ULONG cap = *pCount;
+    ULONG cap = 0;
+    if (!tt_peek_copy(&cap, pCount, sizeof(cap))) return STATUS_INVALID_PARAMETER;
     std::vector<ULONG> types = { 16u, 15u, 7u, 1u };
     {
         tt::SysvScopedLock l(g_krb_ctx_lock);
@@ -7784,16 +7791,15 @@ static WINAPI NTSTATUS tt_CDBuildIntegrityVect(ULONG *pCount, ULONG *pCheckSums)
     }
     ULONG needed = (ULONG)types.size();
     if (!pCheckSums) {
-        *pCount = needed;
-        return STATUS_SUCCESS;
+        return p4_poke_u32(pCount, needed) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
     }
     if (cap < needed) {
-        *pCount = needed;
+        if (!p4_poke_u32(pCount, needed)) return STATUS_INVALID_PARAMETER;
         return (NTSTATUS)0xC0000023u /* STATUS_BUFFER_TOO_SMALL */;
     }
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)needed, sizeof(ULONG), &bytes) || !tt_poke_copy(pCheckSums, types.data(), bytes) ||
-        !tt_poke_copy(pCount, &needed, sizeof(needed)))
+        !p4_poke_u32(pCount, needed))
         return STATUS_INVALID_PARAMETER;
     return STATUS_SUCCESS;
 }
@@ -8122,8 +8128,7 @@ static WINAPI DWORD tt_TracePutsExA(DWORD dwTraceID, DWORD dwTracingFlags, LPCST
 
 static WINAPI DWORD tt_RouterGetErrorStringW(DWORD dwError, LPWSTR *lplpErrorString)
 {
-    if (!lplpErrorString || !tt_mem_writable(lplpErrorString, sizeof(LPWSTR))) return ERROR_INVALID_PARAMETER;
-    *lplpErrorString = NULL;
+    if (!lplpErrorString || !tt::com_clear(lplpErrorString)) return ERROR_INVALID_PARAMETER;
     typedef DWORD (WINAPI *ras_err_w_t)(UINT, WCHAR *, DWORD);
     auto ras_err = (ras_err_w_t)P4_CACHED_BUILTIN("rasapi32", "RasGetErrorStringW");
     if (!ras_err) return 317u /* ERROR_MR_MID_NOT_FOUND */;
@@ -8133,14 +8138,16 @@ static WINAPI DWORD tt_RouterGetErrorStringW(DWORD dwError, LPWSTR *lplpErrorStr
     WCHAR *out = (WCHAR *)tt_LocalAlloc(0x0040u /* LPTR */, (len + 1) * sizeof(WCHAR));
     if (!out) return ERROR_NOT_ENOUGH_MEMORY;
     memcpy(out, buf, (len + 1) * sizeof(WCHAR));
-    *lplpErrorString = out;
+    if (!p4_poke_ptr(lplpErrorString, out)) {
+        tt_LocalFree(out);
+        return ERROR_INVALID_PARAMETER;
+    }
     return 0;
 }
 
 static WINAPI DWORD tt_RouterGetErrorStringA(DWORD dwError, LPSTR *lplpErrorString)
 {
-    if (!lplpErrorString || !tt_mem_writable(lplpErrorString, sizeof(LPSTR))) return ERROR_INVALID_PARAMETER;
-    *lplpErrorString = NULL;
+    if (!lplpErrorString || !tt::com_clear(lplpErrorString)) return ERROR_INVALID_PARAMETER;
     typedef DWORD (WINAPI *ras_err_a_t)(UINT, char *, DWORD);
     auto ras_err = (ras_err_a_t)P4_CACHED_BUILTIN("rasapi32", "RasGetErrorStringA");
     if (!ras_err) return 317u /* ERROR_MR_MID_NOT_FOUND */;
@@ -8150,7 +8157,10 @@ static WINAPI DWORD tt_RouterGetErrorStringA(DWORD dwError, LPSTR *lplpErrorStri
     char *out = (char *)tt_LocalAlloc(0x0040u /* LPTR */, len + 1);
     if (!out) return ERROR_NOT_ENOUGH_MEMORY;
     memcpy(out, buf, len + 1);
-    *lplpErrorString = out;
+    if (!p4_poke_ptr(lplpErrorString, out)) {
+        tt_LocalFree(out);
+        return ERROR_INVALID_PARAMETER;
+    }
     return 0;
 }
 
@@ -8538,19 +8548,16 @@ static WINAPI uint16_t tt_DSM_Entry(TW_IDENTITY_ *pOrigin, TW_IDENTITY_ *pDest, 
 static WINAPI HRESULT tt_PStoreCreateInstance(void **ppProvider, const GUID *pProviderID, void *pReserved, DWORD dwFlags)
 {
     (void)dwFlags;
-    if (!ppProvider || !tt_mem_writable(ppProvider, sizeof(void *))) return E_POINTER;
-    *ppProvider = nullptr;
+    if (!ppProvider || !tt::com_clear(ppProvider)) return E_POINTER;
     if (pReserved != nullptr) return E_INVALIDARG;
     if (pProviderID != nullptr) {
-        if (!tt_mem_readable(pProviderID, sizeof(GUID))) return E_INVALIDARG;
-        GUID id = *pProviderID;
+        GUID id{};
+        if (!tt_peek_copy(&id, pProviderID, sizeof(GUID))) return E_INVALIDARG;
         GUID zero{};
         if (!(id == zero) && !(id == CLSID_PStoreBase_)) return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
     }
     PStoreImpl *ps = new (std::nothrow) PStoreImpl();
-    if (!ps) return E_OUTOFMEMORY;
-    *ppProvider = static_cast<IPStore_sat *>(ps);
-    return S_OK;
+    return tt::com_publish_owned(ppProvider, static_cast<IPStore_sat *>(ps), ps);
 }
 
 static WINAPI HRESULT tt_GetPStoreProvider(const GUID *pProviderID, void *pReserved, DWORD dwFlags, void **ppProvider)
@@ -8560,13 +8567,10 @@ static WINAPI HRESULT tt_GetPStoreProvider(const GUID *pProviderID, void *pReser
 
 static WINAPI HRESULT tt_PStoreEnumProviders(DWORD dwFlags, void **ppenum)
 {
-    if (!ppenum || !tt_mem_writable(ppenum, sizeof(void *))) return E_POINTER;
-    *ppenum = nullptr;
+    if (!ppenum || !tt::com_clear(ppenum)) return E_POINTER;
     if (dwFlags != 0) return E_INVALIDARG;
     auto *en = new (std::nothrow) EnumPStoreProvidersImpl();
-    if (!en) return E_OUTOFMEMORY;
-    *ppenum = static_cast<IEnumPStoreProviders_sat *>(en);
-    return S_OK;
+    return tt::com_publish_owned(ppenum, static_cast<IEnumPStoreProviders_sat *>(en), en);
 }
 
 static HRESULT create_pstore_com(const GUID &, const GUID &riid, void **ppv)
@@ -8580,16 +8584,11 @@ static HRESULT create_pstore_com(const GUID &, const GUID &riid, void **ppv)
 
 static WINAPI HRESULT tt_pstorec_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!ppv || !tt::com_clear(ppv)) return E_POINTER;
     if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
         return E_INVALIDARG;
     if (!(*rclsid == CLSID_PStoreBase_)) return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
-    GenericClassFactory *cf = new (std::nothrow) GenericClassFactory(*rclsid, create_pstore_com);
-    if (!cf) return E_OUTOFMEMORY;
-    HRESULT hr = cf->QueryInterface(*riid, ppv);
-    cf->Release();
-    return hr;
+    return create_generic_cf_ms(*rclsid, *riid, ppv, create_pstore_com);
 }
 
 /* connect (1 + DllCanUnloadNow) */
@@ -8640,12 +8639,9 @@ static WINAPI BOOL tt_EditSecurity(HWND hwndOwner, ISecurityInformation_sat *psi
 
 HRESULT tt_inetcomm_create_message_parts(void **ppParts)
 {
-    if (!ppParts || !tt_mem_writable(ppParts, sizeof(void *))) return E_POINTER;
-    *ppParts = nullptr;
+    if (!ppParts || !tt::com_clear(ppParts)) return E_POINTER;
     auto *mp = new (std::nothrow) MimeMessagePartsImpl();
-    if (!mp) return E_OUTOFMEMORY;
-    *ppParts = static_cast<IMimeMessageParts_sat *>(mp);
-    return S_OK;
+    return tt::com_publish_owned(ppParts, static_cast<IMimeMessageParts_sat *>(mp), mp);
 }
 
 /* acledit (1) */
@@ -8911,36 +8907,32 @@ struct LocationImpl final : tt::Com<LocationImpl, ILocation_sat> {
     DWORD accuracy_ = 0;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p || !tt_mem_readable(p, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
         return qi(*p, out, { &IID_ILocation_ });
     }
     HRESULT WINAPI RegisterForReport(void *ev, const GUID &, DWORD) override { return ev ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI UnregisterForReport(const GUID &) override { return S_OK; }
     HRESULT WINAPI GetReport(const GUID &, void **pp) override
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
-        *pp = nullptr;
+        if (!tt::com_clear(pp)) return E_POINTER;
         return (HRESULT)0x80070490; /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
     }
     HRESULT WINAPI GetReportStatus(const GUID &, DWORD *st) override
     {
-        if (!st || !tt_mem_writable(st, sizeof(*st))) return E_POINTER;
-        *st = 0; /* REPORT_NOT_SUPPORTED */
+        if (!st || !p4_poke_u32(st, 0u)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetReportInterval(const GUID &, DWORD *ms) override
     {
-        if (!ms || !tt_mem_writable(ms, sizeof(*ms))) return E_POINTER;
-        *ms = interval_;
+        if (!ms || !p4_poke_u32(ms, interval_)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI SetReportInterval(const GUID &, DWORD ms) override { interval_ = ms; return S_OK; }
     HRESULT WINAPI GetDesiredAccuracy(const GUID &, DWORD *acc) override
     {
-        if (!acc || !tt_mem_writable(acc, sizeof(*acc))) return E_POINTER;
-        *acc = accuracy_;
+        if (!acc || !p4_poke_u32(acc, accuracy_)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI SetDesiredAccuracy(const GUID &, DWORD acc) override { accuracy_ = acc; return S_OK; }
@@ -8960,15 +8952,14 @@ struct IPortableDeviceManager_sat : IUnknown {
 struct PortableDeviceMgrImpl final : tt::Com<PortableDeviceMgrImpl, IPortableDeviceManager_sat> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p || !tt_mem_readable(p, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
         return qi(*p, out, { &IID_IPortableDeviceMgr_ });
     }
     HRESULT WINAPI GetDevices(LPWSTR *, DWORD *pc) override
     {
-        if (!pc || !tt_mem_writable(pc, sizeof(*pc))) return E_POINTER;
-        *pc = 0;
+        if (!pc || !p4_poke_u32(pc, 0u)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI RefreshDeviceList() override { return S_OK; }
@@ -8978,16 +8969,14 @@ struct PortableDeviceMgrImpl final : tt::Com<PortableDeviceMgrImpl, IPortableDev
     HRESULT WINAPI GetDeviceProperty(LPCWSTR, LPCWSTR, BYTE *, DWORD *, DWORD *) override { return (HRESULT)0x80070490; }
     HRESULT WINAPI GetPrivateDevices(LPWSTR *, DWORD *pc) override
     {
-        if (!pc || !tt_mem_writable(pc, sizeof(*pc))) return E_POINTER;
-        *pc = 0;
+        if (!pc || !p4_poke_u32(pc, 0u)) return E_POINTER;
         return S_OK;
     }
 };
 
 static HRESULT create_location_obj(const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!out || !tt::com_clear(out)) return E_POINTER;
     auto *o = new (std::nothrow) LocationImpl();
     if (!o) return E_OUTOFMEMORY;
     HRESULT hr = o->QueryInterface(iid, out);
@@ -8997,8 +8986,7 @@ static HRESULT create_location_obj(const GUID &iid, void **out)
 
 static HRESULT create_pda_mgr_obj(const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!out || !tt::com_clear(out)) return E_POINTER;
     auto *o = new (std::nothrow) PortableDeviceMgrImpl();
     if (!o) return E_OUTOFMEMORY;
     HRESULT hr = o->QueryInterface(iid, out);
@@ -9019,8 +9007,7 @@ extern WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID 
 
 static WINAPI HRESULT tt_locationapi_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!ppv || !tt::com_clear(ppv)) return E_POINTER;
     if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
         return E_INVALIDARG;
     if (*rclsid == tt_w21_sat::CLSID_Location_) return tt_com_builtin_class_object(*rclsid, *riid, ppv);
@@ -9029,8 +9016,7 @@ static WINAPI HRESULT tt_locationapi_DllGetClassObject(const GUID *rclsid, const
 
 static WINAPI HRESULT tt_pda_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!ppv || !tt::com_clear(ppv)) return E_POINTER;
     if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
         return E_INVALIDARG;
     if (*rclsid == tt_w21_sat::CLSID_PortableDeviceMgr_) return tt_com_builtin_class_object(*rclsid, *riid, ppv);
