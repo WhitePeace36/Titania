@@ -11,6 +11,8 @@
 #include "titania.h"
 #include "crt_locale.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/unwind_undo.h"
 #ifdef __x86_64__
 #include "cxx_throw.h"
@@ -609,14 +611,14 @@ struct ScopedIstreamPfx {
 
 static inline const void *resolve_sb_slot(streambuf *sb, size_t slot)
 {
-    if (!sb || !tt_mem_readable(sb, sizeof(void *))) return nullptr;
-    const void *const *vtbl = sb->vtable;
-    if (!vtbl) return nullptr;
+    void *vtbl_raw = nullptr;
+    if (!sb || !tt_peek_ptr(&sb->vtable, &vtbl_raw) || !vtbl_raw) return nullptr;
+    const void *const *vtbl = (const void *const *)vtbl_raw;
     if (vtbl == &streambuf_vtbl[1] || vtbl == &filebuf_vtbl[1] ||
         vtbl == &strstreambuf_vtbl[1] || vtbl == &stdiobuf_vtbl[1])
         return vtbl[slot];
-    if (!tt_mem_readable(vtbl + slot, sizeof(void *))) return nullptr;
-    const void *fn = vtbl[slot];
+    void *fn = nullptr;
+    if (!tt_peek_ptr(vtbl + slot, &fn)) return nullptr;
     return tt_code_callable(fn) ? fn : nullptr;
 }
 
@@ -723,10 +725,22 @@ static void exc_init(exc_obj *e, const void *const *vtbl, const char *name, bool
     }
 }
 
+static inline bool irt_peek_count(const INT_PTR *ptr, INT_PTR *out)
+{
+    void *raw = nullptr;
+    if (!tt_peek_ptr(ptr, &raw)) return false;
+    INT_PTR n = (INT_PTR)(uintptr_t)raw;
+    if (n < 0) return false;
+    *out = n;
+    return true;
+}
+
 static IRT_MEMBER exc_obj *MSVCP_exception_ctor(exc_obj *self, const char *const *name)
 {
     if (!self) return nullptr;
-    exc_init(self, &exception_vtbl[1], name ? *name : nullptr, true);
+    void *msg = nullptr;
+    if (name) tt_peek_ptr(name, &msg);
+    exc_init(self, &exception_vtbl[1], (const char *)msg, true);
     return self;
 }
 
@@ -774,7 +788,9 @@ static IRT_MEMBER void *MSVCP_exception_vector_dtor(exc_obj *self, unsigned flag
     if (!self) return nullptr;
     if (flags & 2) {
         INT_PTR *count = (INT_PTR *)self - 1;
-        for (INT_PTR i = *count; i-- > 0;) MSVCP_exception_dtor(self + i);
+        INT_PTR n = 0;
+        if (!irt_peek_count(count, &n)) return nullptr;
+        for (INT_PTR i = n; i-- > 0;) MSVCP_exception_dtor(self + i);
         if (flags & 1) irt_free(count);
         return count;
     }
@@ -796,7 +812,9 @@ static IRT_MEMBER void *MSVCP_exception_scalar_dtor(exc_obj *self, unsigned flag
 static IRT_MEMBER exc_obj *MSVCP_logic_error_ctor(exc_obj *self, const char *const *name)
 {
     if (!self) return nullptr;
-    exc_init(self, &logic_error_vtbl[1], name ? *name : nullptr, true);
+    void *msg = nullptr;
+    if (name) tt_peek_ptr(name, &msg);
+    exc_init(self, &logic_error_vtbl[1], (const char *)msg, true);
     return self;
 }
 
@@ -823,7 +841,9 @@ static IRT_MEMBER void *MSVCP_logic_error_vector_dtor(exc_obj *self, unsigned fl
     if (!self) return nullptr;
     if (flags & 2) {
         INT_PTR *count = (INT_PTR *)self - 1;
-        for (INT_PTR i = *count; i-- > 0;) MSVCP_logic_error_dtor(self + i);
+        INT_PTR n = 0;
+        if (!irt_peek_count(count, &n)) return nullptr;
+        for (INT_PTR i = n; i-- > 0;) MSVCP_logic_error_dtor(self + i);
         if (flags & 1) irt_free(count);
         return count;
     }
@@ -902,7 +922,9 @@ static IRT_MEMBER streambuf *streambuf_vector_dtor(streambuf *self, unsigned fla
     if (!self) return nullptr;
     if (flags & 2) {
         INT_PTR *ptr = (INT_PTR *)self - 1;
-        for (INT_PTR i = *ptr; i-- > 0;) streambuf_dtor(self + i);
+        INT_PTR n = 0;
+        if (!irt_peek_count(ptr, &n)) return nullptr;
+        for (INT_PTR i = n; i-- > 0;) streambuf_dtor(self + i);
         if (flags & 1) irt_free(ptr);
         return (streambuf *)ptr;
     }
@@ -989,7 +1011,8 @@ static IRT_MEMBER int streambuf_in_avail(const streambuf *self)
 static IRT_MEMBER int streambuf_out_waiting(const streambuf *self)
 {
     if (!self || (uintptr_t)self->pptr <= (uintptr_t)self->pbase) return 0;
-    return (int)(self->pptr - self->pbase);
+    uintptr_t d = (uintptr_t)self->pptr - (uintptr_t)self->pbase;
+    return d > (uintptr_t)INT_MAX ? INT_MAX : (int)d;
 }
 
 static IRT_MEMBER int streambuf_overflow(streambuf *self, int c)
@@ -1041,7 +1064,7 @@ static IRT_MEMBER void streambuf_setb(streambuf *self, char *ba, char *eb, int d
 static IRT_MEMBER streambuf *streambuf_setbuf(streambuf *self, char *buffer, int length)
 {
     if (!self || self->base != nullptr) return nullptr;
-    if (buffer == nullptr || length <= 0) {
+    if (buffer == nullptr || length <= 0 || (uintptr_t)buffer + (uintptr_t)length < (uintptr_t)buffer) {
         self->unbuffered = 1;
         self->base = self->ebuf = nullptr;
     } else {
@@ -1306,7 +1329,9 @@ static IRT_MEMBER filebuf *filebuf_vector_dtor(filebuf *self, unsigned flags)
     if (!self) return nullptr;
     if (flags & 2) {
         INT_PTR *ptr = (INT_PTR *)self - 1;
-        for (INT_PTR i = *ptr; i-- > 0;) filebuf_dtor(self + i);
+        INT_PTR n = 0;
+        if (!irt_peek_count(ptr, &n)) return nullptr;
+        for (INT_PTR i = n; i-- > 0;) filebuf_dtor(self + i);
         if (flags & 1) irt_free(ptr);
         return (filebuf *)ptr;
     }
@@ -1415,7 +1440,7 @@ static IRT_MEMBER streambuf *filebuf_setbuf(filebuf *self, char *buffer, int len
     if (!self) return nullptr;
     if (filebuf_is_open(self) && self->base.base != nullptr) return nullptr;
     ScopedCsLock lk(sb_cs(&self->base));
-    if (buffer == nullptr || length <= 0) {
+    if (buffer == nullptr || length <= 0 || (uintptr_t)buffer + (uintptr_t)length < (uintptr_t)buffer) {
         self->base.unbuffered = 1;
     } else {
         streambuf_setb(&self->base, buffer, buffer + length, 0);
@@ -1435,23 +1460,34 @@ static IRT_MEMBER int filebuf_sync(filebuf *self)
     if (!self || self->fd == -1) return IRT_EOF;
     if (self->base.unbuffered) return 0;
 
-    if (self->base.pptr != nullptr) {
-        int count = (int)(self->base.pptr - self->base.pbase);
-        if (count > 0 && crt_write(self->fd, self->base.pbase, (unsigned)count) != count)
-            return IRT_EOF;
+    if (self->base.pptr != nullptr && self->base.pbase != nullptr &&
+        (uintptr_t)self->base.pptr > (uintptr_t)self->base.pbase) {
+        uintptr_t diff = (uintptr_t)self->base.pptr - (uintptr_t)self->base.pbase;
+        const char *p = self->base.pbase;
+        while (diff > 0) {
+            int count = diff > (uintptr_t)INT_MAX ? INT_MAX : (int)diff;
+            if (crt_write(self->fd, p, (unsigned)count) != count)
+                return IRT_EOF;
+            p += count;
+            diff -= (uintptr_t)count;
+        }
     }
     self->base.pbase = self->base.pptr = self->base.epptr = nullptr;
 
-    if (self->base.egptr != nullptr) {
-        LONG offset = (LONG)(self->base.egptr - self->base.gptr);
-        if (offset > 0) {
-            if (crt_fd_is_text(self->fd)) {
-                for (char *ptr = self->base.gptr; ptr < self->base.egptr; ptr++)
-                    if (*ptr == '\n') offset++;
-            }
-            if (crt_lseek(self->fd, -offset, SEEK_CUR) < 0)
-                return IRT_EOF;
+    if (self->base.egptr != nullptr && self->base.gptr != nullptr &&
+        (uintptr_t)self->base.egptr > (uintptr_t)self->base.gptr) {
+        uintptr_t diff = (uintptr_t)self->base.egptr - (uintptr_t)self->base.gptr;
+        if (diff > (uintptr_t)INT32_MAX) return IRT_EOF;
+        LONG offset = (LONG)diff;
+        if (crt_fd_is_text(self->fd)) {
+            for (char *ptr = self->base.gptr; ptr < self->base.egptr; ptr++)
+                if (*ptr == '\n') {
+                    if (offset == INT32_MAX) return IRT_EOF;
+                    offset++;
+                }
         }
+        if (crt_lseek(self->fd, -offset, SEEK_CUR) < 0)
+            return IRT_EOF;
     }
     self->base.eback = self->base.gptr = self->base.egptr = nullptr;
     return 0;
@@ -1464,11 +1500,12 @@ static IRT_MEMBER int filebuf_underflow(filebuf *self)
         unsigned char c = 0;
         return crt_read(self->fd, &c, 1) < 1 ? IRT_EOF : (int)c;
     }
-    if (self->base.gptr >= self->base.egptr) {
+    if ((uintptr_t)self->base.gptr >= (uintptr_t)self->base.egptr) {
         if (call_sb_sync(&self->base) == IRT_EOF) return IRT_EOF;
         if (!self->base.base && streambuf_allocate(&self->base) == IRT_EOF) return IRT_EOF;
-        int buffer_size = (int)(self->base.ebuf - self->base.base);
-        if (buffer_size <= 0) return IRT_EOF;
+        if (!self->base.ebuf || (uintptr_t)self->base.ebuf <= (uintptr_t)self->base.base) return IRT_EOF;
+        uintptr_t diff = (uintptr_t)self->base.ebuf - (uintptr_t)self->base.base;
+        int buffer_size = diff > (uintptr_t)INT_MAX ? INT_MAX : (int)diff;
         int read_bytes = crt_read(self->fd, self->base.base, (unsigned)buffer_size);
         if (read_bytes <= 0) return IRT_EOF;
         self->base.eback = self->base.gptr = self->base.base;
@@ -1581,7 +1618,9 @@ static IRT_MEMBER strstreambuf *strstreambuf_vector_dtor(strstreambuf *self, uns
     if (!self) return nullptr;
     if (flags & 2) {
         INT_PTR *ptr = (INT_PTR *)self - 1;
-        for (INT_PTR i = *ptr; i-- > 0;) strstreambuf_dtor(self + i);
+        INT_PTR n = 0;
+        if (!irt_peek_count(ptr, &n)) return nullptr;
+        for (INT_PTR i = n; i-- > 0;) strstreambuf_dtor(self + i);
         if (flags & 1) irt_free(ptr);
         return (strstreambuf *)ptr;
     }
@@ -1627,7 +1666,17 @@ static IRT_MEMBER int strstreambuf_doallocate(strstreambuf *self)
         size_t pbase_off = self->base.epptr ? (size_t)((uintptr_t)self->base.pbase - (uintptr_t)prev_buffer) : 0;
         size_t pptr_off  = self->base.epptr ? (size_t)((uintptr_t)self->base.pptr  - (uintptr_t)prev_buffer) : 0;
         size_t epptr_off = self->base.epptr ? (size_t)((uintptr_t)self->base.epptr - (uintptr_t)prev_buffer) : 0;
-        if (prev_size > 0) memcpy(new_buffer, prev_buffer, prev_size);
+        if (prev_size > 0 && !tt_copy_guest(new_buffer, prev_buffer, prev_size)) {
+            if (self->f_free) {
+                if (tt_code_callable((const void *)self->f_free)) {
+                    if (tt_code_is_titania((const void *)self->f_free)) self->f_free(new_buffer);
+                    else { tt::AppCall ac; self->f_free(new_buffer); }
+                }
+            } else if (!self->f_alloc) {
+                irt_free(new_buffer);
+            }
+            return IRT_EOF;
+        }
         if (self->base.egptr) {
             self->base.eback = new_buffer + eback_off;
             self->base.gptr  = new_buffer + gptr_off;
@@ -1816,7 +1865,9 @@ static IRT_MEMBER stdiobuf *stdiobuf_vector_dtor(stdiobuf *self, unsigned flags)
     if (!self) return nullptr;
     if (flags & 2) {
         INT_PTR *ptr = (INT_PTR *)self - 1;
-        for (INT_PTR i = *ptr; i-- > 0;) stdiobuf_dtor(self + i);
+        INT_PTR n = 0;
+        if (!irt_peek_count(ptr, &n)) return nullptr;
+        for (INT_PTR i = n; i-- > 0;) stdiobuf_dtor(self + i);
         if (flags & 1) irt_free(ptr);
         return (stdiobuf *)ptr;
     }
@@ -1842,15 +1893,16 @@ static IRT_MEMBER int stdiobuf_overflow(stdiobuf *self, int c)
         return (c == IRT_EOF) ? 1 : crt_fputc(c, self->file);
     if (streambuf_allocate(&self->base) == IRT_EOF) return IRT_EOF;
     if (!self->base.epptr) {
+        if ((uintptr_t)self->base.ebuf < (uintptr_t)self->base.base) return IRT_EOF;
         streambuf_setp(&self->base,
-            self->base.base + (self->base.ebuf - self->base.base) / 2, self->base.ebuf);
-    } else if (self->base.pptr > self->base.pbase) {
-        size_t count = (size_t)(self->base.pptr - self->base.pbase);
+            self->base.base + ((uintptr_t)self->base.ebuf - (uintptr_t)self->base.base) / 2, self->base.ebuf);
+    } else if ((uintptr_t)self->base.pptr > (uintptr_t)self->base.pbase) {
+        size_t count = (size_t)((uintptr_t)self->base.pptr - (uintptr_t)self->base.pbase);
         if (crt_fwrite(self->base.pbase, 1, count, self->file) != count) return IRT_EOF;
         self->base.pptr = self->base.pbase;
     }
     if (c != IRT_EOF) {
-        if (self->base.pbase >= self->base.epptr) return crt_fputc(c, self->file);
+        if ((uintptr_t)self->base.pbase >= (uintptr_t)self->base.epptr) return crt_fputc(c, self->file);
         *self->base.pptr++ = (char)c;
         return 1;
     }
@@ -1902,13 +1954,18 @@ static IRT_MEMBER int stdiobuf_sync(stdiobuf *self)
     if (!self || !self->file) return IRT_EOF;
     if (self->base.unbuffered) return 0;
     if (call_sb_overflow(&self->base, IRT_EOF) == IRT_EOF) return IRT_EOF;
-    if (self->base.gptr < self->base.egptr) {
+    if ((uintptr_t)self->base.gptr < (uintptr_t)self->base.egptr) {
         int fd = crt_fileno(self->file);
         if (fd < 0) return IRT_EOF;
-        LONG offset = (LONG)(self->base.egptr - self->base.gptr);
+        uintptr_t diff = (uintptr_t)self->base.egptr - (uintptr_t)self->base.gptr;
+        if (diff > (uintptr_t)INT32_MAX) return IRT_EOF;
+        LONG offset = (LONG)diff;
         if (crt_fd_is_text(fd)) {
             for (char *ptr = self->base.gptr; ptr < self->base.egptr; ptr++)
-                if (*ptr == '\n') offset++;
+                if (*ptr == '\n') {
+                    if (offset == INT32_MAX) return IRT_EOF;
+                    offset++;
+                }
         }
         if (crt_fseek(self->file, -offset, SEEK_CUR)) return IRT_EOF;
         self->base.gptr = self->base.egptr;
@@ -1922,13 +1979,14 @@ static IRT_MEMBER int stdiobuf_underflow(stdiobuf *self)
     if (self->base.unbuffered) return crt_fgetc(self->file);
     if (streambuf_allocate(&self->base) == IRT_EOF) return IRT_EOF;
     if (!self->base.egptr) {
-        char *middle = self->base.base + (self->base.ebuf - self->base.base) / 2;
+        if ((uintptr_t)self->base.ebuf < (uintptr_t)self->base.base) return IRT_EOF;
+        char *middle = self->base.base + ((uintptr_t)self->base.ebuf - (uintptr_t)self->base.base) / 2;
         streambuf_setg(&self->base, self->base.base, middle, middle);
     }
-    if (self->base.gptr >= self->base.egptr) {
-        ptrdiff_t buffer_size = self->base.egptr - self->base.eback;
-        if (!self->base.eback || buffer_size <= 0) return IRT_EOF;
-        size_t read_bytes = crt_fread(self->base.eback, 1, (size_t)buffer_size, self->file);
+    if ((uintptr_t)self->base.gptr >= (uintptr_t)self->base.egptr) {
+        if (!self->base.eback || (uintptr_t)self->base.egptr <= (uintptr_t)self->base.eback) return IRT_EOF;
+        size_t buffer_size = (size_t)((uintptr_t)self->base.egptr - (uintptr_t)self->base.eback);
+        size_t read_bytes = crt_fread(self->base.eback, 1, buffer_size, self->file);
         if (read_bytes == 0) return IRT_EOF;
         memmove(self->base.egptr - read_bytes, self->base.eback, read_bytes);
         self->base.gptr = self->base.egptr - read_bytes;
@@ -2002,7 +2060,9 @@ static IRT_MEMBER ios *ios_vector_dtor(ios *self, unsigned flags)
     if (!self) return nullptr;
     if (flags & 2) {
         INT_PTR *ptr = (INT_PTR *)self - 1;
-        for (INT_PTR i = *ptr; i-- > 0;) ios_dtor(self + i);
+        INT_PTR n = 0;
+        if (!irt_peek_count(ptr, &n)) return nullptr;
+        for (INT_PTR i = n; i-- > 0;) ios_dtor(self + i);
         if (flags & 1) irt_free(ptr);
         return (ios *)ptr;
     }
@@ -2309,8 +2369,10 @@ static IRT_MEMBER ostream *ostream_vector_dtor(ios *base, unsigned flags)
     ostream *self = ios_to_ostream(base);
     if (flags & 2) {
         INT_PTR *ptr = (INT_PTR *)self - 1;
+        INT_PTR n = 0;
+        if (!irt_peek_count(ptr, &n)) return nullptr;
         size_t stride = (size_t)ostream_vbtable[1] + sizeof(ios);
-        for (INT_PTR i = *ptr; i-- > 0;)
+        for (INT_PTR i = n; i-- > 0;)
             ostream_vbase_dtor((ostream *)((char *)self + (size_t)i * stride));
         if (flags & 1) irt_free(ptr);
         return (ostream *)ptr;
@@ -2955,8 +3017,10 @@ static IRT_MEMBER istream *istream_vector_dtor(ios *base, unsigned flags)
     istream *self = ios_to_istream(base);
     if (flags & 2) {
         INT_PTR *ptr = (INT_PTR *)self - 1;
+        INT_PTR n = 0;
+        if (!irt_peek_count(ptr, &n)) return nullptr;
         size_t stride = (size_t)istream_vbtable[1] + sizeof(ios);
-        for (INT_PTR i = *ptr; i-- > 0;)
+        for (INT_PTR i = n; i-- > 0;)
             istream_vbase_dtor((istream *)((char *)self + (size_t)i * stride));
         if (flags & 1) irt_free(ptr);
         return (istream *)ptr;
@@ -3779,8 +3843,10 @@ static IRT_MEMBER iostream *iostream_vector_dtor(ios *base, unsigned flags)
     iostream *self = ios_to_iostream(base);
     if (flags & 2) {
         INT_PTR *ptr = (INT_PTR *)self - 1;
+        INT_PTR n = 0;
+        if (!irt_peek_count(ptr, &n)) return nullptr;
         size_t stride = (size_t)iostream_vbtable_istream[1] + sizeof(ios);
-        for (INT_PTR i = *ptr; i-- > 0;)
+        for (INT_PTR i = n; i-- > 0;)
             iostream_vbase_dtor((iostream *)((char *)self + (size_t)i * stride));
         if (flags & 1) irt_free(ptr);
         return (iostream *)ptr;
@@ -4012,8 +4078,9 @@ static IRT_MEMBER void *Iostream_init_vector_dtor(void *self, unsigned flags)
     if (!self) return nullptr;
     if (flags & 2) {
         INT_PTR *ptr = (INT_PTR *)self - 1;
-        if (!tt_mem_readable(ptr, sizeof(INT_PTR))) return nullptr;
-        for (INT_PTR i = *ptr; i-- > 0;) Iostream_init_dtor((char *)self + i);
+        INT_PTR n = 0;
+        if (!irt_peek_count(ptr, &n)) return nullptr;
+        for (INT_PTR i = n; i-- > 0;) Iostream_init_dtor((char *)self + i);
         if (flags & 1) irt_free(ptr);
         return ptr;
     }
