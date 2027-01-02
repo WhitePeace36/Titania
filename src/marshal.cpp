@@ -1201,23 +1201,32 @@ static void marshal_drain_teardowns_unwind(void *p)
 
 struct StubPinUndo { StubMgr *sm; pid_t tid; StubPinUndo *next_retired = nullptr; };
 static StubPinUndo *retired_stub_pins = nullptr;
-struct StubSnap { std::vector<StubMgr *> v; size_t idx = 0; StubSnap *next_retired = nullptr; };
-static StubSnap *retired_stub_snaps = nullptr;
-static void drop_stub_snap_unwind(void *p)
+struct RevokeAptState {
+    long apt = 0;
+    std::vector<StubMgr *> clients;
+    size_t client_idx = 0;
+    std::vector<StubMgr *> targets;
+    size_t target_idx = 0;
+    bool targets_collected = false;
+    RevokeAptState *next_retired = nullptr;
+};
+static RevokeAptState *retired_revoke_states = nullptr;
+static void revoke_apt_retire(RevokeAptState *s)
 {
-    auto *s = static_cast<StubSnap *>(p);
-    if (!s) return;
-    for (size_t i = s->idx; i < s->v.size(); i++) s->v[i]->release_cpp_deferred();
-    StubSnap *h = __atomic_load_n(&retired_stub_snaps, __ATOMIC_RELAXED);
+    for (size_t i = s->client_idx; i < s->clients.size(); i++) s->clients[i]->release_cpp_deferred();
+    s->client_idx = s->clients.size();
+    for (size_t i = s->target_idx; i < s->targets.size(); i++) s->targets[i]->release_cpp_deferred();
+    s->target_idx = s->targets.size();
+    RevokeAptState *h = __atomic_load_n(&retired_revoke_states, __ATOMIC_RELAXED);
     do { s->next_retired = h; }
-    while (!__atomic_compare_exchange_n(&retired_stub_snaps, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    while (!__atomic_compare_exchange_n(&retired_revoke_states, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
     tt_retire_drain_mark(&marshal_retire_hook);
 }
 static void marshal_drain_retired()
 {
     StubMgr::drain_retired();
     marshal_drain_retired_list<StubPinUndo, retired_stub_pins>();
-    marshal_drain_retired_list<StubSnap, retired_stub_snaps>();
+    marshal_drain_retired_list<RevokeAptState, retired_revoke_states>();
 }
 static void stub_unpin_undo_cb(void *p)
 {
@@ -3226,15 +3235,121 @@ void disconnect(tt::IUnknown *identity)
 }
 }   /* namespace */
 
+static void revoke_apt_retire_at_end(void *p)
+{
+    if (p && tt_unwind_ending) revoke_apt_retire(static_cast<RevokeAptState *>(p));
+}
+static void revoke_apt_drain_unwind(void *p);
+static void revoke_apt_drain_body(RevokeAptState *s, tt::UnwindUndo &drain_guard, tt::UnwindUndo &retire_guard)
+{
+    /* 1. Release strong refs held by client proxies in this apartment. */
+    while (s->client_idx < s->clients.size()) {
+        tt::UnwindUndo sm_u(nullptr, stub_release_cpp_unwind, true);
+        StubMgr *sm = nullptr;
+        {
+            tt::NoStop ns;
+            sm = s->clients[s->client_idx++];
+            sm_u.held(sm);
+        }
+        stub_release_strong(sm, true);
+        release_cpp_disarm(sm, sm_u);
+    }
+    /* 2. Collect and disconnect all server stubs hosted in this apartment (calls ReleaseConnection(..., FALSE) then drops identity). */
+    if (!s->targets_collected) {
+        marshal_drain_retired();
+        tt::SysvScopedLock l(table_lock);
+        for (auto &it : stubs_by_oid) {
+            if (it.second->apt == s->apt && tt::try_vec_grow(s->targets, s->targets.size() + 1)) {
+                it.second->addref_cpp();
+                s->targets.push_back(it.second);
+            }
+        }
+        std::sort(s->targets.begin(), s->targets.end(), [](const StubMgr *a, const StubMgr *b) { return a->oid < b->oid; });
+        s->targets_collected = true;
+    }
+    while (s->target_idx < s->targets.size()) {
+        tt::UnwindUndo tgt_u(nullptr, stub_release_cpp_unwind, true);
+        StubMgr *target = nullptr;
+        {
+            tt::NoStop ns;
+            target = s->targets[s->target_idx++];
+            tgt_u.held(target);
+        }
+        StubPinUndo *pu = nullptr;
+        int rem_strong = 0;
+        bool has_ec = false;
+        bool pinned = false;
+        bool queued_td = false;
+        tt::IUnknown *id = nullptr;
+        void *vtbl = nullptr;
+        tt::UnwindUndo td_drain_u(nullptr, marshal_drain_teardowns_unwind);
+        tt::UnwindUndo pin_u(nullptr, stub_unpin_undo_cb, true);
+        {
+            tt::SysvScopedLock l(table_lock);
+            if (!target->disconnected) {
+                rem_strong = target->ext_strong_refs;
+                has_ec = target->has_ec;
+                id = target->identity;
+                vtbl = target->orig_vtbl;
+                if (has_ec && rem_strong > 0 &&
+                    tt::try_vec_grow(target->pinners.tids, target->pinners.tids.size() + 1) &&
+                    (pu = new (std::nothrow) StubPinUndo{ target, tt_current()->tid }) != nullptr) {
+                    target->addref_cpp();
+                    target->pinners.enter();
+                    td_drain_u.held((void *)1);
+                    pin_u.held(pu);
+                    pinned = true;
+                } else if (has_ec && rem_strong > 0) {
+                    has_ec = false;
+                }
+                queued_td = stub_detach_or_defer_and_queue_locked(target); /* removes target from stubs_by_oid */
+            }
+        }
+        if (has_ec && rem_strong > 0) {
+            for (int k = 0; k < rem_strong; k++)
+                invoke_extconn(id, vtbl, false, false);
+        }
+        if (pinned) {
+            bool queued_unpin = false;
+            {
+                tt::SysvScopedLock l(table_lock);
+                pin_u.end();
+                td_drain_u.end();
+                queued_unpin = stub_unpin_and_queue_locked(target);
+            }
+            delete pu;
+            if (queued_unpin) marshal_drain_teardown_for(target, false);
+        } else if (queued_td) {
+            marshal_drain_teardown_for(target, false);
+        }
+        release_cpp_disarm(target, tgt_u);
+    }
+    marshal_drain_teardowns();
+    ::tt_marshal_clear_registered_ps(s->apt);
+    { tt::NoStop ns; retire_guard.end(); drain_guard.end(); }
+    delete s;
+    marshal_drain_retired();
+}
+static void revoke_apt_drain_unwind(void *p)
+{
+    auto *s = static_cast<RevokeAptState *>(p);
+    if (!s || tt_unwind_ending) return;
+    tt::UnwindUndo drain_retry(s, revoke_apt_drain_unwind, false);
+    tt::UnwindUndo retire_retry(s, revoke_apt_retire_at_end, true);
+    revoke_apt_drain_body(s, drain_retry, retire_retry);
+}
+
 void tt_marshal_revoke_apartment(long apt)
 {
     /* 1. Disconnect all client proxies belonging to this apartment (releases strong ref with fLastReleaseCloses=TRUE). */
     marshal_drain_retired();
-    StubSnap *client_snap = nullptr;
-    tt::UnwindUndo client_u(nullptr, drop_stub_snap_unwind, true);
+    RevokeAptState *s = nullptr;
+    tt::UnwindUndo drain_u(nullptr, revoke_apt_drain_unwind, false);
+    tt::UnwindUndo retire_u(nullptr, revoke_apt_retire_at_end, true);
     {
         tt::SysvScopedLock l(table_lock);
-        client_snap = new (std::nothrow) StubSnap();
+        s = new (std::nothrow) RevokeAptState();
+        if (s) s->apt = apt;
         for (InprocProxyManager *pm : active_proxies) {
             if (pm->dst_apt == apt) {
                 __atomic_store_n(&pm->disconnected, true, __ATOMIC_RELEASE);
@@ -3243,104 +3358,35 @@ void tt_marshal_revoke_apartment(long apt)
                 pthread_mutex_unlock(&pm->lock);
                 if (pm->stub_strong_held && pm->stub) {
                     pm->stub_strong_held = false;
-                    if (client_snap && tt::try_vec_grow(client_snap->v, client_snap->v.size() + 1)) {
+                    if (s && tt::try_vec_grow(s->clients, s->clients.size() + 1)) {
                         pm->stub->addref_cpp();
-                        client_snap->v.push_back(pm->stub);
+                        s->clients.push_back(pm->stub);
                     }
                 }
             }
         }
-        if (client_snap) client_u.held(client_snap);
-    }
-    if (client_snap) {
-        for (size_t i = 0; i < client_snap->v.size(); i++) {
-            StubMgr *sm = client_snap->v[i];
-            stub_release_strong(sm, true);
-            bool del_sm = false;
-            { tt::NoStop ns; client_snap->idx = i + 1; del_sm = sm->dec_cpp(); }
-            if (del_sm) delete sm;
+        if (s) {
+            drain_u.held(s);
+            retire_u.held(s);
+        } else {
+            for (auto it = stubs_by_oid.begin(); it != stubs_by_oid.end(); ) {
+                StubMgr *sm = it->second;
+                ++it;
+                if (sm->apt == apt) (void)stub_detach_or_defer_and_queue_locked(sm);
+            }
         }
-        { tt::NoStop ns; client_u.end(); }
-        delete client_snap;
     }
-    /* 2. Disconnect all server stubs hosted in this apartment (calls ReleaseConnection(..., FALSE) then drops identity). */
-    marshal_drain_retired();
-    StubSnap *targets_snap = nullptr;
-    tt::UnwindUndo targets_u(nullptr, drop_stub_snap_unwind, true);
+    if (s) {
+        revoke_apt_drain_body(s, drain_u, retire_u);
+        return;
+    }
     {
-        tt::SysvScopedLock l(table_lock);
-        targets_snap = new (std::nothrow) StubSnap();
-        if (targets_snap) {
-            for (auto &it : stubs_by_oid) {
-                if (it.second->apt == apt && tt::try_vec_grow(targets_snap->v, targets_snap->v.size() + 1)) {
-                    it.second->addref_cpp();
-                    targets_snap->v.push_back(it.second);
-                }
-            }
-            std::sort(targets_snap->v.begin(), targets_snap->v.end(), [](const StubMgr *a, const StubMgr *b) { return a->oid < b->oid; });
-            targets_u.held(targets_snap);
-        }
+        tt::UnwindUndo td_u((void *)1, marshal_drain_teardowns_unwind);
+        marshal_drain_teardowns();
+        td_u.end();
     }
-    if (targets_snap) {
-        for (size_t i = 0; i < targets_snap->v.size(); i++) {
-            StubMgr *target = targets_snap->v[i];
-            StubPinUndo *pu = nullptr;
-            int rem_strong = 0;
-            bool has_ec = false;
-            bool pinned = false;
-            bool queued_td = false;
-            tt::IUnknown *id = nullptr;
-            void *vtbl = nullptr;
-            tt::UnwindUndo td_drain_u(nullptr, marshal_drain_teardowns_unwind);
-            tt::UnwindUndo pin_u(nullptr, stub_unpin_undo_cb, true);
-            {
-                tt::SysvScopedLock l(table_lock);
-                if (!target->disconnected) {
-                    rem_strong = target->ext_strong_refs;
-                    has_ec = target->has_ec;
-                    id = target->identity;
-                    vtbl = target->orig_vtbl;
-                    if (has_ec && rem_strong > 0 &&
-                        tt::try_vec_grow(target->pinners.tids, target->pinners.tids.size() + 1) &&
-                        (pu = new (std::nothrow) StubPinUndo{ target, tt_current()->tid }) != nullptr) {
-                        target->addref_cpp();
-                        target->pinners.enter();
-                        td_drain_u.held((void *)1);
-                        pin_u.held(pu);
-                        pinned = true;
-                    } else if (has_ec && rem_strong > 0) {
-                        has_ec = false;
-                    }
-                    queued_td = stub_detach_or_defer_and_queue_locked(target); /* removes target from stubs_by_oid */
-                }
-            }
-            if (has_ec && rem_strong > 0) {
-                for (int k = 0; k < rem_strong; k++)
-                    invoke_extconn(id, vtbl, false, false);
-            }
-            if (pinned) {
-                bool queued_unpin = false;
-                {
-                    tt::SysvScopedLock l(table_lock);
-                    pin_u.end();
-                    td_drain_u.end();
-                    queued_unpin = stub_unpin_and_queue_locked(target);
-                }
-                delete pu;
-                if (queued_unpin) marshal_drain_teardown_for(target, false);
-            } else if (queued_td) {
-                marshal_drain_teardown_for(target, false);
-            }
-            bool del_t = false;
-            { tt::NoStop ns; targets_snap->idx = i + 1; del_t = target->dec_cpp(); }
-            if (del_t) delete target;
-        }
-        { tt::NoStop ns; targets_u.end(); }
-        delete targets_snap;
-    }
-    StubMgr::drain_retired();
-    marshal_drain_teardowns();
     ::tt_marshal_clear_registered_ps(apt);
+    marshal_drain_retired();
 }
 namespace {
 HRESULT WINAPI StdMarshal::DisconnectObject(DWORD)

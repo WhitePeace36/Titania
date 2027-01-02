@@ -30,6 +30,7 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/guest_raise.h"
 #include "util/guid.h"
 #include "util/locked_copy.h"
 #include "util/sent_messages.h"
@@ -1431,10 +1432,16 @@ public:
     HRESULT WINAPI FindFilterByName(const WCHAR *name, IBaseFilter_ **filter) override
     {
         if (!name || !tt::com_clear(filter)) return E_POINTER;
-        std::u16string name_snap;
-        if (!tt_peek_guest_wstr(name, name_snap)) return E_POINTER;
         FilterBox *found = nullptr;
         {
+            std::u16string name_snap;
+            for (;;) {
+                bool oom = false;
+                if (tt_peek_guest_wstr(name, name_snap, false, &oom)) break;
+                if (oom) return E_OUTOFMEMORY;
+                std::u16string().swap(name_snap);
+                tt_raise_guest_fault(false);
+            }
             tt::UnwindLock l(lock_);
             for (auto &e : filters_) if (weq(e.name, (const WCHAR *)name_snap.c_str())) { found = e.box; if (found) found->pin(); break; }
         }

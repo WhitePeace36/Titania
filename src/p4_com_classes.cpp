@@ -6908,20 +6908,29 @@ class ADORecordsetObj final : public _Recordset_ {
         ULONG_PTR hacc;
         int refs_to_drop;
     };
+    static void drain_acc_refs(void *p)
+    {
+        auto *aa = static_cast<AccRefHold *>(p);
+        if (!aa) return;
+        if (aa->refs_to_drop > 0 && !tt_unwind_ending) {
+            tt::UnwindUndo retry(aa, drain_acc_refs);
+            while (aa->refs_to_drop > 0) {
+                aa->refs_to_drop--;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                DWORD rc = 0;
+                tt::AppCall app;
+                aa->ia->ReleaseAccessor(aa->hacc, &rc);
+            }
+            retry.end();
+        }
+        delete aa;
+    }
     static AccRefHold *hold_acc_refs(tt::CallRefs &refs, IAccessor_ *ia, ULONG_PTR hacc, int n)
     {
         if (!ia || !hacc || n <= 0) return nullptr;
         auto *a = new (std::nothrow) AccRefHold{ ia, hacc, n };
         if (!a) return nullptr;
-        refs.hold(a, [](void *p) {
-            auto *aa = static_cast<AccRefHold *>(p);
-            DWORD rc = 0;
-            for (int i = 0; i < aa->refs_to_drop; i++) {
-                tt::AppCall app;
-                aa->ia->ReleaseAccessor(aa->hacc, &rc);
-            }
-            delete aa;
-        });
+        refs.hold(a, drain_acc_refs);
         return a;
     }
 
