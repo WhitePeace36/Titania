@@ -14,6 +14,7 @@
 #include "util/guid.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include "com.h"
 #include "etw_int.h"
 #include <errno.h>
@@ -467,7 +468,7 @@ static bool tdh_collect_provider_fields(const GUID &guid, ULONG field_type, std:
     /* 1. Check manifests loaded via TdhLoadManifestFromMemory (O(1) refcount snapshot under lock) */
     std::vector<ManifestBlob *> blobs;
     {
-        tt::ScopedLock lock(tdh_lock);
+        tt::SysvScopedLock lock(tdh_lock);
         if (tt::try_vec_grow(blobs, mem_manifest_blobs.size())) {
             for (const auto &kv : mem_manifest_blobs) {
                 kv.second->addref();
@@ -683,7 +684,7 @@ static bool tdh_find_provider(const GUID &guid, tt_etw_provider_info *out)
         }
     }
     {
-        tt::ScopedLock lock(tdh_lock);
+        tt::SysvScopedLock lock(tdh_lock);
         for (const auto &kv : mem_manifest_blobs) {
             const auto &b = kv.second->data;
             if (b.size() < 16 || memcmp(b.data(), "CRIM", 4) != 0) continue;
@@ -1264,7 +1265,7 @@ static WINAPI ULONG tt_TdhLoadManifest(WCHAR *manifest)
     }
     free(up);
     if (!S_ISREG(st.st_mode)) return ERROR_ACCESS_DENIED;
-    tt::ScopedLock lock(tdh_lock);
+    tt::SysvScopedLock lock(tdh_lock);
     for (const std::string &existing : loaded_manifests) {
         if (!strcasecmp(existing.c_str(), key.c_str())) return ERROR_SUCCESS;
     }
@@ -1288,7 +1289,7 @@ static WINAPI ULONG tt_TdhUnloadManifest(WCHAR *manifest)
     if (key_ok && klen) memcpy(&key[0], w8, klen);
     free(w8);
     if (!key_ok) return ERROR_NOT_ENOUGH_MEMORY;
-    tt::ScopedLock lock(tdh_lock);
+    tt::SysvScopedLock lock(tdh_lock);
     for (auto it = loaded_manifests.begin(); it != loaded_manifests.end(); ++it) {
         if (!strcasecmp(it->c_str(), key.c_str())) {
             loaded_manifests.erase(it);
@@ -1352,7 +1353,7 @@ static WINAPI ULONG tt_TdhLoadManifestFromMemory(const void *data, ULONG cb)
     key_copy = key;
     bool dup = false, oom = false;
     {
-        tt::ScopedLock lock(tdh_lock);
+        tt::SysvScopedLock lock(tdh_lock);
         for (const std::string &existing : loaded_manifests)
             if (existing == key) { dup = true; break; }
         if (!dup) {
@@ -1379,7 +1380,7 @@ static WINAPI ULONG tt_TdhUnloadManifestFromMemory(const void *data, ULONG cb)
     if (cb >= 4 && !memcmp(data, "CRIM", 4) && !crim_valid((const BYTE *)data, cb)) return 1465 /* ERROR_XML_PARSE_ERROR */;
     ManifestBlob *drop = nullptr;
     {
-        tt::ScopedLock lock(tdh_lock);
+        tt::SysvScopedLock lock(tdh_lock);
         auto mit = mem_manifest_blobs.find(key);
         if (mit != mem_manifest_blobs.end()) {
             drop = mit->second;
@@ -1432,7 +1433,7 @@ static WINAPI ULONG tt_TdhCreatePayloadFilter(const GUID *provider, const tdh_ev
     f->preds = std::move(saved);
     bool inserted = false;
     {
-        tt::ScopedLock lock(tdh_lock);
+        tt::SysvScopedLock lock(tdh_lock);
         if (tt::try_hash_insert_probe(active_filters)) {
             active_filters.insert(f);
             inserted = true;
@@ -1446,7 +1447,7 @@ static WINAPI ULONG tt_TdhCreatePayloadFilter(const GUID *provider, const tdh_ev
     if (!tt_poke(out_filter, (void *)f)) {
         bool owned = false;
         {
-            tt::ScopedLock lock(tdh_lock);
+            tt::SysvScopedLock lock(tdh_lock);
             if (active_filters.erase(f)) {
                 tt::kill_magic(f->magic);
                 owned = true;
@@ -1465,7 +1466,7 @@ static WINAPI ULONG tt_TdhDeletePayloadFilter(void **filter)
     if (!target) return ERROR_INVALID_PARAMETER;
     TdhPayloadFilter *dead = nullptr;
     {
-        tt::ScopedLock lock(tdh_lock);
+        tt::SysvScopedLock lock(tdh_lock);
         auto it = active_filters.find(static_cast<TdhPayloadFilter *>(target));
         if (it != active_filters.end()) {
             dead = *it;
@@ -1498,7 +1499,7 @@ static WINAPI ULONG tt_TdhAggregatePayloadFilters(ULONG count, void **filters, B
     tdh_event_filter_descriptor d = {};
     BYTE *blob = nullptr;
     {
-        tt::ScopedLock lock(tdh_lock);
+        tt::SysvScopedLock lock(tdh_lock);
         GUID prov = {};
         for (ULONG i = 0; i < count; i++) {
             void *fp = fps[i];
@@ -1524,7 +1525,7 @@ static WINAPI ULONG tt_TdhAggregatePayloadFilters(ULONG count, void **filters, B
     if (!tt_poke_copy(out_desc, &d, sizeof d)) {
         bool owned = false;
         {
-            tt::ScopedLock lock(tdh_lock);
+            tt::SysvScopedLock lock(tdh_lock);
             owned = active_aggregates.erase(blob) != 0;
         }
         if (owned) free(blob);
@@ -1539,7 +1540,7 @@ static WINAPI ULONG tt_TdhCleanupPayloadEventFilterDescriptor(tdh_event_filter_d
     void *ptr = (void *)(uintptr_t)desc->Ptr;
     bool owned = false;
     if (ptr) {
-        tt::ScopedLock lock(tdh_lock);
+        tt::SysvScopedLock lock(tdh_lock);
         owned = active_aggregates.erase(ptr) != 0;
     }
     if (owned) free(ptr);
@@ -1563,7 +1564,7 @@ static WINAPI ULONG tt_TdhOpenDecodingHandle(HANDLE *handle)
     ctx->magic = DECODING_CTX_MAGIC;
     bool inserted = false;
     {
-        tt::ScopedLock lock(tdh_lock);
+        tt::SysvScopedLock lock(tdh_lock);
         if (tt::try_hash_insert_probe(active_decoding)) {
             active_decoding.insert(ctx);
             inserted = true;
@@ -1577,7 +1578,7 @@ static WINAPI ULONG tt_TdhOpenDecodingHandle(HANDLE *handle)
     if (!tt_poke(handle, (HANDLE)ctx)) {
         bool owned = false;
         {
-            tt::ScopedLock lock(tdh_lock);
+            tt::SysvScopedLock lock(tdh_lock);
             if (active_decoding.erase(ctx)) {
                 tt::kill_magic(ctx->magic);
                 owned = true;
@@ -1594,7 +1595,7 @@ static WINAPI ULONG tt_TdhCloseDecodingHandle(HANDLE handle)
     if (!handle) return ERROR_INVALID_HANDLE;
     TdhDecodingCtx *dead = nullptr;
     {
-        tt::ScopedLock lock(tdh_lock);
+        tt::SysvScopedLock lock(tdh_lock);
         auto it = active_decoding.find(static_cast<TdhDecodingCtx *>(handle));
         if (it != active_decoding.end()) {
             dead = *it;
@@ -1612,7 +1613,7 @@ static WINAPI ULONG tt_TdhSetDecodingParameter(HANDLE handle, const tdh_context_
     if (!handle || !ctx_param || !tt_mem_readable(ctx_param, sizeof(*ctx_param))) return ERROR_INVALID_PARAMETER;
     tdh_context_param p{};
     memcpy(&p, ctx_param, sizeof(p));
-    tt::ScopedLock lock(tdh_lock);
+    tt::SysvScopedLock lock(tdh_lock);
     if (!decoding_valid_locked(handle)) return ERROR_INVALID_HANDLE;
     auto *ctx = (TdhDecodingCtx *)handle;
     auto it = ctx->params.find(p.ParameterType);
@@ -1631,7 +1632,7 @@ static WINAPI ULONG tt_TdhGetDecodingParameter(HANDLE handle, tdh_context_param 
     tdh_context_param p{};
     if (!tt_peek_copy(&p, ctx_param, sizeof(p))) return ERROR_NOACCESS;
     {
-        tt::ScopedLock lock(tdh_lock);
+        tt::SysvScopedLock lock(tdh_lock);
         if (!decoding_valid_locked(handle)) return ERROR_INVALID_HANDLE;
         auto *ctx = (TdhDecodingCtx *)handle;
         auto it = ctx->params.find(p.ParameterType);

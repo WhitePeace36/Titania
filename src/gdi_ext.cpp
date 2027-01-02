@@ -21,6 +21,7 @@
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 
 namespace {
 
@@ -212,7 +213,7 @@ static WINAPI HANDLE tt_CreateColorSpaceW(const LOGCOLORSPACEW_ *lplcs)
     cs->lcs = lcs;
     bool tracked = false;
     {
-        tt::ScopedLock l(gdi_ext_lock);
+        tt::SysvScopedLock l(gdi_ext_lock);
         if (tt::try_hash_insert_probe(cs_table)) {
             cs_table.emplace((HANDLE)cs, cs);
             tracked = true;
@@ -246,7 +247,7 @@ static WINAPI BOOL tt_DeleteColorSpace(HANDLE hcs)
     if (!hcs || hcs == (HANDLE)&stock_srgb_cs) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     color_space_obj *obj = nullptr;
     {
-        tt::ScopedLock l(gdi_ext_lock);
+        tt::SysvScopedLock l(gdi_ext_lock);
         auto it = cs_table.find(hcs);
         if (it == cs_table.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         obj = it->second;
@@ -273,7 +274,7 @@ static WINAPI HANDLE tt_GetColorSpace(HDC hdc)
 static WINAPI HANDLE tt_SetColorSpace(HDC hdc, HANDLE hcs)
 {
     if (!valid_dc(hdc) || !hcs) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
-    tt::ScopedLock l(gdi_ext_lock);
+    tt::SysvScopedLock l(gdi_ext_lock);
     if (hcs != (HANDLE)&stock_srgb_cs && !cs_table.count(hcs)) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return nullptr;
@@ -297,7 +298,7 @@ static WINAPI HANDLE tt_SetColorSpace(HDC hdc, HANDLE hcs)
 extern "C" HANDLE tt_gdi_get_colorspace(HDC hdc)
 {
     if (!__atomic_load_n(&g_gdi_ext_has_dc, __ATOMIC_ACQUIRE)) return (HANDLE)&stock_srgb_cs;
-    tt::ScopedLock l(gdi_ext_lock);
+    tt::SysvScopedLock l(gdi_ext_lock);
     auto it = dc_cs_map.find(norm_dc(hdc));
     return (it != dc_cs_map.end() && it->second) ? it->second : (HANDLE)&stock_srgb_cs;
 }
@@ -305,7 +306,7 @@ extern "C" HANDLE tt_gdi_get_colorspace(HDC hdc)
 extern "C" HANDLE tt_gdi_select_colorspace_if_valid(HDC hdc, HANDLE hcs)
 {
     if (!hcs) return nullptr;
-    tt::ScopedLock l(gdi_ext_lock);
+    tt::SysvScopedLock l(gdi_ext_lock);
     if (hcs != (HANDLE)&stock_srgb_cs && !cs_table.count(hcs)) return nullptr;
     HDC key = norm_dc(hdc);
     auto it = dc_cs_map.find(key);
@@ -326,7 +327,7 @@ extern "C" void tt_gdi_ext_dc_erase(HDC hdc)
         !__atomic_load_n(&g_gdi_ext_has_obj, __ATOMIC_ACQUIRE))
         return;
     HDC key = norm_dc(hdc);
-    tt::ScopedLock l(gdi_ext_lock);
+    tt::SysvScopedLock l(gdi_ext_lock);
     dc_cs_map.erase(key);
     dc_icm_profile.erase(key);
     dc_virt_res.erase(key);
@@ -341,7 +342,7 @@ extern "C" void tt_gdi_ext_dc_erase(HDC hdc)
 extern "C" void tt_gdi_ext_obj_erase(HGDIOBJ obj)
 {
     if (!obj || !__atomic_load_n(&g_gdi_ext_has_obj, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock l(gdi_ext_lock);
+    tt::SysvScopedLock l(gdi_ext_lock);
     g_obj_owners.erase(obj);
     if (g_obj_owners.empty())
         __atomic_store_n(&g_gdi_ext_has_obj, 0u, __ATOMIC_RELEASE);
@@ -359,7 +360,7 @@ static WINAPI BOOL tt_GetLogColorSpaceW(HANDLE hcs, LOGCOLORSPACEW_ *lpBuffer, D
     }
     LOGCOLORSPACEW_ lcs = stock_srgb_cs.lcs;
     if (hcs != (HANDLE)&stock_srgb_cs) {
-        tt::ScopedLock l(gdi_ext_lock);
+        tt::SysvScopedLock l(gdi_ext_lock);
         auto it = cs_table.find(hcs);
         if (it == cs_table.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         lcs = it->second->lcs;
@@ -399,7 +400,7 @@ static WINAPI BOOL tt_SetICMProfileW(HDC hdc, LPWSTR lpFileName)
     }
     if (name.empty() || name.size() >= (size_t)UINT32_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!valid_dc(hdc)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt::ScopedLock l(gdi_ext_lock);
+    tt::SysvScopedLock l(gdi_ext_lock);
     HDC key = norm_dc(hdc);
     auto it = dc_icm_profile.find(key);
     if (it != dc_icm_profile.end()) {
@@ -433,7 +434,7 @@ static WINAPI int tt_EnumICMProfilesW(HDC hdc, ICMENUMPROCW_ proc, LPARAM param)
     {
         std::u16string prof;
         {
-            tt::ScopedLock l(gdi_ext_lock);
+            tt::SysvScopedLock l(gdi_ext_lock);
             auto it = dc_icm_profile.find(norm_dc(hdc));
             if (it != dc_icm_profile.end()) prof = it->second;
         }
@@ -458,7 +459,7 @@ static WINAPI int tt_EnumICMProfilesA(HDC hdc, ICMENUMPROCA_ proc, LPARAM param)
     {
         std::u16string prof;
         {
-            tt::ScopedLock l(gdi_ext_lock);
+            tt::SysvScopedLock l(gdi_ext_lock);
             auto it = dc_icm_profile.find(norm_dc(hdc));
             if (it != dc_icm_profile.end()) prof = it->second;
         }
@@ -761,7 +762,7 @@ static WINAPI HANDLE tt_GdiGetSpoolFileHandle(LPWSTR pwszPrinterName, void *pDev
         }
     }
     {
-        tt::ScopedLock l(gdi_ext_lock);
+        tt::SysvScopedLock l(gdi_ext_lock);
         if (!tt::try_hash_insert_probe(spool_table)) {
             l.unlock();
             delete s;
@@ -778,7 +779,7 @@ static WINAPI BOOL tt_GdiDeleteSpoolFileHandle(HANDLE SpoolFileHandle)
     if (!SpoolFileHandle) return FALSE;
     spool_handle_obj *s = nullptr;
     {
-        tt::ScopedLock l(gdi_ext_lock);
+        tt::SysvScopedLock l(gdi_ext_lock);
         auto it = spool_table.find(SpoolFileHandle);
         if (it == spool_table.end()) return FALSE;
         s = it->second;
@@ -1057,7 +1058,7 @@ static WINAPI void tt_SetObjectOwner(HGDIOBJ obj, HANDLE owner)
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return;
     }
-    tt::ScopedLock l(gdi_ext_lock);
+    tt::SysvScopedLock l(gdi_ext_lock);
     if (owner) {
         g_obj_owners.put(obj, owner, 4096);
         __atomic_store_n(&g_gdi_ext_has_obj, 1u, __ATOMIC_RELEASE);
@@ -1073,7 +1074,7 @@ static WINAPI BOOL tt_SetVirtualResolution(HDC hdc, DWORD horz_res, DWORD vert_r
     bool any_zero = !horz_res || !vert_res || !horz_size || !vert_size;
     if (!all_zero && any_zero) return FALSE;
     HDC key = norm_dc(hdc);
-    tt::ScopedLock l(gdi_ext_lock);
+    tt::SysvScopedLock l(gdi_ext_lock);
     if (all_zero) dc_virt_res.erase(key);
     else {
         auto it = dc_virt_res.find(key);
@@ -1094,7 +1095,7 @@ extern "C" bool tt_gdi_get_virtual_resolution(HDC hdc, DWORD *horz_res, DWORD *v
 {
     if (!__atomic_load_n(&g_gdi_ext_has_dc, __ATOMIC_ACQUIRE)) return false;
     HDC key = norm_dc(hdc);
-    tt::ScopedLock l(gdi_ext_lock);
+    tt::SysvScopedLock l(gdi_ext_lock);
     auto it = dc_virt_res.find(key);
     if (it == dc_virt_res.end()) return false;
     if (horz_res) *horz_res = it->second.horz_res;
@@ -1187,7 +1188,7 @@ static WINAPI HDC tt_bCreateDCW(const WCHAR *pwszDriver, const WCHAR *pwszDevice
 static WINAPI BOOL tt_InternalDeleteDC(HDC hdc)
 {
     if (hdc) {
-        tt::ScopedLock l(gdi_ext_lock);
+        tt::SysvScopedLock l(gdi_ext_lock);
         g_dc_pldc.erase(hdc);
     }
     typedef BOOL (WINAPI *ddc_t)(HDC);
@@ -1226,7 +1227,7 @@ static WINAPI void *tt_pldcGet(HDC hdc)
 static WINAPI void tt_vSetPldc(HDC hdc, void *pldc)
 {
     if (!hdc) return;
-    tt::ScopedLock l(gdi_ext_lock);
+    tt::SysvScopedLock l(gdi_ext_lock);
     if (pldc) {
         if (!g_dc_pldc.count(hdc) && !tt::try_hash_insert_probe(g_dc_pldc)) return;
         g_dc_pldc[hdc] = pldc;

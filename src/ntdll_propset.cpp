@@ -21,6 +21,7 @@
 #include "util/oleaut_decl.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <limits.h>
 #include <map>
@@ -971,7 +972,7 @@ static WINAPI NTSTATUS tt_RtlCreatePropertySet(void *ms, USHORT Flags, const GUI
 
     bool inserted = false;
     {
-        tt::ScopedLock l(g_propset_lock);
+        tt::SysvScopedLock l(g_propset_lock);
         if (tt::try_hash_insert_probe(g_propsets)) {
             g_propsets.insert(obj);
             inserted = true;
@@ -985,7 +986,7 @@ static WINAPI NTSTATUS tt_RtlCreatePropertySet(void *ms, USHORT Flags, const GUI
     if (!tt_poke_copy(pnp, &out, sizeof(out))) {
         bool erased = false;
         {
-            tt::ScopedLock l(g_propset_lock);
+            tt::SysvScopedLock l(g_propset_lock);
             erased = (g_propsets.erase(obj) != 0);
         }
         if (erased) delete obj;
@@ -998,7 +999,7 @@ static WINAPI NTSTATUS tt_RtlClosePropertySet(void *np)
 {
     NtPropSetObj *obj = nullptr;
     {
-        tt::ScopedLock l(g_propset_lock);
+        tt::SysvScopedLock l(g_propset_lock);
         obj = lookup_propset_locked(np);
         if (!obj) return ST_INVALID_HANDLE;
         g_propsets.erase(obj);
@@ -1009,7 +1010,7 @@ static WINAPI NTSTATUS tt_RtlClosePropertySet(void *np)
 
 static WINAPI NTSTATUS tt_RtlFlushPropertySet(void *np)
 {
-    tt::ScopedLock l(g_propset_lock);
+    tt::SysvScopedLock l(g_propset_lock);
     if (!lookup_propset_locked(np)) return ST_INVALID_HANDLE;
     return ST_SUCCESS;
 }
@@ -1022,7 +1023,7 @@ static WINAPI NTSTATUS tt_RtlQueryPropertySet(void *np, STATPROPSETSTG_ *pstatps
 
     STATPROPSETSTG_ st = {};
     {
-        tt::ScopedLock l(g_propset_lock);
+        tt::SysvScopedLock l(g_propset_lock);
         NtPropSetObj *obj = lookup_propset_locked(np);
         if (!obj) return ST_INVALID_HANDLE;
         st.fmtid = obj->fmtid;
@@ -1044,7 +1045,7 @@ static WINAPI NTSTATUS tt_RtlSetPropertySetClassId(void *np, const GUID *pclsid)
     GUID g = {};
     if (!tt_probe_read_val(pclsid, &g, &pst)) return pst;
 
-    tt::ScopedLock l(g_propset_lock);
+    tt::SysvScopedLock l(g_propset_lock);
     NtPropSetObj *obj = lookup_propset_locked(np);
     if (!obj) return ST_INVALID_HANDLE;
     obj->clsid = g;
@@ -1118,7 +1119,7 @@ static WINAPI NTSTATUS tt_RtlSetProperties(void *np, ULONG cprop, const PROPSPEC
     size_t n_out_ids = 0;
     NTSTATUS res = ST_SUCCESS;
     {
-        tt::ScopedLock l(g_propset_lock);
+        tt::SysvScopedLock l(g_propset_lock);
         NtPropSetObj *obj = lookup_propset_locked(np);
         if (!obj) {
             res = ST_INVALID_HANDLE;
@@ -1247,7 +1248,7 @@ static WINAPI NTSTATUS tt_RtlQueryProperties(void *np, ULONG cprop, const PROPSP
     size_t n_snaps = 0;
     NTSTATUS res = ST_SUCCESS;
     {
-        tt::ScopedLock l(g_propset_lock);
+        tt::SysvScopedLock l(g_propset_lock);
         NtPropSetObj *obj = lookup_propset_locked(np);
         if (!obj) return ST_INVALID_HANDLE;
 
@@ -1426,7 +1427,7 @@ static WINAPI NTSTATUS tt_RtlEnumerateProperties(void *np, ULONG Flags, ULONG *p
     ULONG got = 0;
     NTSTATUS enum_err = ST_SUCCESS;
     {
-        tt::ScopedLock l(g_propset_lock);
+        tt::SysvScopedLock l(g_propset_lock);
         NtPropSetObj *obj = lookup_propset_locked(np);
         if (!obj) return ST_INVALID_HANDLE;
 
@@ -1552,7 +1553,7 @@ static WINAPI NTSTATUS tt_RtlSetPropertyNames(void *np, ULONG cprop, const ULONG
         }
     }
 
-    tt::ScopedLock l(g_propset_lock);
+    tt::SysvScopedLock l(g_propset_lock);
     NtPropSetObj *obj = lookup_propset_locked(np);
     if (!obj) return ST_INVALID_HANDLE;
 
@@ -1595,7 +1596,7 @@ static WINAPI NTSTATUS tt_RtlQueryPropertyNames(void *np, ULONG cprop, const ULO
     if (!found_names.alloc(cprop)) return ST_NO_MEMORY;
     NTSTATUS qn_err = ST_SUCCESS;
     {
-        tt::ScopedLock l(g_propset_lock);
+        tt::SysvScopedLock l(g_propset_lock);
         NtPropSetObj *obj = lookup_propset_locked(np);
         if (!obj) return ST_INVALID_HANDLE;
         for (ULONG i = 0; i < cprop; i++) {
@@ -1698,7 +1699,7 @@ static WINAPI NTSTATUS tt_RtlStartRXact(RTL_RXACT_CONTEXT_ *Context)
     if (!tt_peek_copy(&snap, Context, sizeof(snap))) return ST_ACCESS_VIOLATION;
     if (!snap.HandlesValid || !snap.RXactKey) return ST_INVALID_PARAMETER;
     {
-        tt::ScopedLock l(g_rxact_lock);
+        tt::SysvScopedLock l(g_rxact_lock);
         if (g_rxacts.count(Context)) return ST_RXACT_INVALID_STATE;
     }
     RTL_RXACT_LOG_ *log = static_cast<RTL_RXACT_LOG_ *>(tt_heap_alloc(sizeof(RTL_RXACT_LOG_), true));
@@ -1708,7 +1709,7 @@ static WINAPI NTSTATUS tt_RtlStartRXact(RTL_RXACT_CONTEXT_ *Context)
     log->LogSizeInUse = sizeof(RTL_RXACT_LOG_);
     NTSTATUS st = ST_SUCCESS;
     {
-        tt::ScopedLock l(g_rxact_lock);
+        tt::SysvScopedLock l(g_rxact_lock);
         if (g_rxacts.count(Context)) st = ST_RXACT_INVALID_STATE;
         else if (!tt::try_hash_insert_probe(g_rxacts)) st = ST_NO_MEMORY;
         else g_rxacts.emplace(Context, RxactState{ Context, true, log, {} });
@@ -1721,7 +1722,7 @@ static WINAPI NTSTATUS tt_RtlStartRXact(RTL_RXACT_CONTEXT_ *Context)
         RxactState dropped;
         bool owned = false;
         {
-            tt::ScopedLock l(g_rxact_lock);
+            tt::SysvScopedLock l(g_rxact_lock);
             auto it = g_rxacts.find(Context);
             if (it != g_rxacts.end() && it->second.owned_log == log) {
                 dropped = std::move(it->second);
@@ -1778,7 +1779,7 @@ static NTSTATUS rxact_add_common(RTL_RXACT_CONTEXT_ *Context, ULONG Operation,
     RTL_RXACT_CONTEXT_ snap = {};
     if (!tt_probe_read_val(Context, &snap, &pst)) return pst;
 
-    tt::ScopedLock l(g_rxact_lock);
+    tt::SysvScopedLock l(g_rxact_lock);
     auto it = g_rxacts.find(Context);
     if (it == g_rxacts.end())
         return (snap.HandlesValid && snap.RXactKey) ? ST_RXACT_INVALID_STATE : ST_INVALID_PARAMETER;
@@ -1822,7 +1823,7 @@ static WINAPI NTSTATUS tt_RtlAddActionToRXact(RTL_RXACT_CONTEXT_ *Context, ULONG
     if (!tt_probe_read_val(Context, &snap, &pst)) return pst;
     bool started;
     {
-        tt::ScopedLock l(g_rxact_lock);
+        tt::SysvScopedLock l(g_rxact_lock);
         started = g_rxacts.count(Context);
     }
     if (!started && snap.HandlesValid && snap.RXactKey) {   /* as rxact_apply_impl (CONST-175) */
@@ -1853,7 +1854,7 @@ static NTSTATUS rxact_apply_impl(RTL_RXACT_CONTEXT_ *Context, bool flush)
     RTL_RXACT_LOG_ *old_log = nullptr;
     bool started = false;
     {
-        tt::ScopedLock l(g_rxact_lock);
+        tt::SysvScopedLock l(g_rxact_lock);
         auto it = g_rxacts.find(Context);
         if (it == g_rxacts.end() && !(snap.HandlesValid && snap.RXactKey)) return ST_INVALID_PARAMETER;
         started = it != g_rxacts.end() && it->second.in_tx;
@@ -1960,7 +1961,7 @@ static WINAPI NTSTATUS tt_RtlAbortRXact(RTL_RXACT_CONTEXT_ *Context)
     if (!tt_peek_copy(&snap, Context, sizeof(snap))) return ST_ACCESS_VIOLATION;
     RTL_RXACT_LOG_ *old_log = nullptr;
     {
-        tt::ScopedLock l(g_rxact_lock);
+        tt::SysvScopedLock l(g_rxact_lock);
         auto it = g_rxacts.find(Context);
         if (it == g_rxacts.end())
             return (snap.HandlesValid && snap.RXactKey) ? ST_RXACT_INVALID_STATE : ST_INVALID_PARAMETER;

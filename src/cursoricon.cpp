@@ -26,6 +26,7 @@
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include "util/unflocked_mmap.h"
+#include "util/sysv_lock.h"
 #include <png.h>
 #include <algorithm>
 #include <atomic>
@@ -747,7 +748,7 @@ void icon_unref(icon_obj *o)
     std::vector<icon_obj *> del_frames;
     std::vector<std::pair<uintptr_t, uint64_t>> inval;
     if (!o->frame_handles.empty()) {
-        tt::ScopedWrLock lk(icons_lock);
+        tt::SysvScopedWrLock lk(icons_lock);
         detach_frames_locked(o, del_frames, inval);
     }
     for (icon_obj *fo : del_frames) delete fo;
@@ -772,7 +773,7 @@ icon_ref get_icon(HICON h)
 {
     size_t i = 0;
     if (!icon_index(h, &i)) return {};
-    tt::ScopedRdLock lk(icons_lock);
+    tt::SysvScopedRdLock lk(icons_lock);
     icon_obj *o = i < icons.size() ? icons[i] : nullptr;
     if (o) __atomic_add_fetch(&o->refs, 1, __ATOMIC_RELAXED);
     return icon_ref(o);
@@ -801,7 +802,7 @@ bool free_orphans_locked(std::vector<icon_ref> &gone)
 HICON add_icon(icon_obj *o)
 {
     shm_cur_get();
-    tt::ScopedWrLock lk(icons_lock);
+    tt::SysvScopedWrLock lk(icons_lock);
     size_t i = 0;
     std::vector<icon_ref> gone;   /* freed after the lock */
     if (!icon_alloc_slot_locked(o, &i) && (!free_orphans_locked(gone) || !icon_alloc_slot_locked(o, &i))) {
@@ -1108,7 +1109,7 @@ static WINAPI HICON tt_CreateIconFromResourceEx(const BYTE *bits, DWORD size, BO
     }
     HICON h = from_resource_bits(bits, size, icon, cx, cy, flags);
     /* LR_SHARED: DestroyIcon leaves it (TRUE), with no module or name nothing finds it again (Windows; bug: dropped) */
-    if (flags & LR_SHARED) if (icon_ref o = get_icon(h)) { tt::ScopedWrLock lk(icons_lock); o->shared = true; }
+    if (flags & LR_SHARED) if (icon_ref o = get_icon(h)) { tt::SysvScopedWrLock lk(icons_lock); o->shared = true; }
     if (__builtin_expect(tt_debug, 0)) {
         icon_ref made = get_icon(h);
         if (h) {
@@ -1155,7 +1156,7 @@ bool same_image(const icon_obj &a, const icon_obj &b)
 }
 HICON find_shared(HMODULE m, LPCWSTR name, bool icon, int cx, int cy)
 {
-    tt::ScopedRdLock lk(icons_lock);
+    tt::SysvScopedRdLock lk(icons_lock);
     for (size_t i = 0; i < icons.size(); i++) {
         icon_obj *o = icons[i];
         if (o && o->shared && o->is_icon == icon && same_name(o, m, name) && (!cx || o->w == cx) && (!cy || o->h == cy)) {
@@ -1212,7 +1213,7 @@ void drop_temp(HICON h)
     if (!icon_index(h, &i)) return;
     icon_obj *del = nullptr;
     {
-        tt::ScopedWrLock lk(icons_lock);
+        tt::SysvScopedWrLock lk(icons_lock);
         icon_obj *o = i < icons.size() ? icons[i] : nullptr;
         if (o) {
             shm_unpublish(o->shm_slot, h);
@@ -1329,7 +1330,7 @@ HICON from_file_data(const BYTE *d, size_t n, bool icon, int cx, int cy, UINT fl
 void tt_cursoricon_module_gone(HMODULE m)
 {
     auto base = [](HMODULE h) { return (uintptr_t)h & ~(uintptr_t)3; };   /* (the low bits mark a data file) */
-    tt::ScopedWrLock lk(icons_lock);
+    tt::SysvScopedWrLock lk(icons_lock);
     for (icon_obj *o : icons) if (o && o->module && base(o->module) == base(m)) o->orphan = true;
 }
 
@@ -1343,7 +1344,7 @@ static HICON stock_icon(WORD id, int cx, int cy, UINT flags)
     std::vector<BYTE> img = tt_stock_icon(id, cx, cy);
     HICON h = from_resource_bits(img.data(), (DWORD)img.size(), TRUE, cx, cy, flags);
     if (icon_ref o = get_icon(h)) {
-        tt::ScopedWrLock lk(icons_lock);
+        tt::SysvScopedWrLock lk(icons_lock);
         o->res_id = id;
         o->shared = flags & LR_SHARED;
     }
@@ -1477,7 +1478,7 @@ HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int c
     } else { return nullptr; }
     if (icon_ref o = get_icon(h)) {
         icon_ref drop;   /* freed after the lock */
-        tt::ScopedWrLock lk(icons_lock);
+        tt::SysvScopedWrLock lk(icons_lock);
         if ((uintptr_t)name < 0x10000) o->res_id = (WORD)(uintptr_t)name; else o->res_name = std::move(name_snap);
         /* the module was loaded before: its image from then takes the name again (bug: one more image with every load of a DLL) */
         size_t mine = 0;
@@ -1698,7 +1699,7 @@ static HICON copy_icon(HICON h, int cx, int cy, UINT flags)
     if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     bool cloned = false;
     {
-        tt::ScopedRdLock lk(icons_lock);
+        tt::SysvScopedRdLock lk(icons_lock);
         cloned = clone_icon_obj(*src.get(), o, true);
     }
     if (!cloned) { delete o; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
@@ -1729,7 +1730,7 @@ HANDLE tt_cursoricon_copy(HANDLE h, UINT type, int cx, int cy, UINT flags)
             uint64_t gone_gen = 0;
             size_t gone_frames = 0;
             {
-                tt::ScopedWrLock lk(icons_lock);
+                tt::SysvScopedWrLock lk(icons_lock);
                 if (idx < icons.size() && icons[idx] && !icons[idx]->shared) {
                     icon_obj *o = icons[idx];
                     gone_gen = o->gen;
@@ -1771,7 +1772,7 @@ static WINAPI BOOL destroy(HICON h)
     uint64_t gone_gen = 0;
     size_t gone_frames = 0;
     {
-        tt::ScopedWrLock lk(icons_lock);
+        tt::SysvScopedWrLock lk(icons_lock);
         if (idx >= icons.size() || !icons[idx]) {
             lk.unlock();
             tt_set_last_error(ERROR_INVALID_CURSOR_HANDLE_);
@@ -2187,7 +2188,7 @@ bool tt_cursoricon_pixels(HICON h, std::vector<uint32_t> &premul, int *w, int *h
     if (!icon_index(h, &i)) return false;
     bool ok = false;
     {
-        tt::ScopedRdLock lk(icons_lock);
+        tt::SysvScopedRdLock lk(icons_lock);
         icon_obj *o = i < icons.size() ? icons[i] : nullptr;
         if (o && o->w > 0 && o->h > 0 && o->argb.size() == (size_t)o->w * o->h && o->and_mask.size() >= o->argb.size()) {
             premul = premultiplied(o); *w = o->w; *hh = o->h; ok = true;
@@ -2202,7 +2203,7 @@ bool tt_cursoricon_is_application(HICON h)
     if ((uintptr_t)h == 32512) return true;
     size_t i = 0;
     if (!icon_index(h, &i)) return false;
-    tt::ScopedRdLock lk(icons_lock);
+    tt::SysvScopedRdLock lk(icons_lock);
     icon_obj *o = i < icons.size() ? icons[i] : nullptr;
     return o && o->is_icon && !o->module && o->res_id == 32512;
 }
@@ -2276,7 +2277,7 @@ uint64_t tt_cursoricon_gen(HCURSOR c)
 {
     size_t i = 0;
     if (!icon_index((HICON)c, &i)) return 0;
-    tt::ScopedRdLock lk(icons_lock);
+    tt::SysvScopedRdLock lk(icons_lock);
     return (i < icons.size() && icons[i]) ? icons[i]->gen : 0;
 }
 void tt_cursoricon_set_shape(int idc)
@@ -2301,7 +2302,7 @@ bool tt_cursoricon_show(HCURSOR c, bool *blank, uint64_t *out_gen, int *out_w, i
     bool animated = false;
     icon_ref ref;   /* declared outside anim_lock so ~icon_ref() never nests icons_lock inside anim_lock */
     {
-        tt::ScopedRdLock lk(icons_lock);
+        tt::SysvScopedRdLock lk(icons_lock);
         icon_obj *o = idx < icons.size() ? icons[idx] : nullptr;
         if (o && o->w > 0 && o->h > 0 && o->argb.size() == (size_t)o->w * o->h && o->and_mask.size() >= o->argb.size()) {
             w = o->w; h = o->h; hx = o->hx; hy = o->hy;
@@ -2376,7 +2377,7 @@ static WINAPI HCURSOR tt_GetCursorFrameInfo(HCURSOR c, DWORD reserved, DWORD ste
     HICON fh = nullptr;
     if (fi >= 0 && (size_t)fi < o->frames.size()) {
         {
-            tt::ScopedRdLock lk(icons_lock);
+            tt::SysvScopedRdLock lk(icons_lock);
             if ((size_t)fi < o->frame_handles.size())
                 fh = o->frame_handles[fi];
         }
@@ -2394,7 +2395,7 @@ static WINAPI HCURSOR tt_GetCursorFrameInfo(HCURSOR c, DWORD reserved, DWORD ste
                     tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                     return nullptr;
                 }
-                tt::ScopedWrLock lk(icons_lock);
+                tt::SysvScopedWrLock lk(icons_lock);
                 if (o->frame_handles.size() < o->frames.size()) {
                     if (!tt::try_vec_grow(o->frame_handles, o->frames.size())) {
                         lk.unlock();

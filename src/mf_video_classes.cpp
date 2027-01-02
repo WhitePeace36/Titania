@@ -27,6 +27,7 @@
 #include "util/guest_probe.h"
 #include "util/file_save.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include "mf_ext.h"
 #include "com_server.h"
 #include <ctype.h>
@@ -249,7 +250,7 @@ class SchemeHandler final : public tt::Com<SchemeHandler, IMFSchemeHandler_> {
     {
         IMFSourceResolver_ *r = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             r = resolver_;   /* write-once until ~SchemeHandler */
         }
         if (r) { r->AddRef(); return r; }
@@ -260,7 +261,7 @@ class SchemeHandler final : public tt::Com<SchemeHandler, IMFSchemeHandler_> {
         if (create_sr(&fresh) < 0 || !fresh) return nullptr;
         IMFSourceResolver_ *drop = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!resolver_) {
                 resolver_ = fresh;
                 r = resolver_;
@@ -379,7 +380,7 @@ class ByteStreamHandler final : public tt::Com<ByteStreamHandler, IMFByteStreamH
     {
         IMFSourceResolver_ *r = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             r = resolver_;   /* write-once until ~SchemeHandler */
         }
         if (r) { r->AddRef(); return r; }
@@ -390,7 +391,7 @@ class ByteStreamHandler final : public tt::Com<ByteStreamHandler, IMFByteStreamH
         if (create_sr(&fresh) < 0 || !fresh) return nullptr;
         IMFSourceResolver_ *drop = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!resolver_) {
                 resolver_ = fresh;
                 r = resolver_;
@@ -1200,7 +1201,7 @@ public:
         }
         MtBox *old = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             old = in_type_;
             in_type_ = next;
         }
@@ -1243,7 +1244,7 @@ public:
         }
         MtBox *old = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             old = out_type_;
             out_type_ = next;
         }
@@ -1258,7 +1259,7 @@ public:
         if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
         MtBox *cur = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             cur = in_type_;
             if (cur) cur->pin();
         }
@@ -1281,7 +1282,7 @@ public:
         if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
         MtBox *cur = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             cur = out_type_;
             if (cur) cur->pin();
         }
@@ -1303,7 +1304,7 @@ public:
         if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
         DWORD f;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!in_type_ || !out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
             f = pending_sample_ ? 0 : 1u /* MFT_INPUT_STATUS_ACCEPT_DATA */;
         }
@@ -1316,7 +1317,7 @@ public:
         if (!flags || !tt_mem_writable(flags, sizeof(*flags))) return E_POINTER;
         DWORD f;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!in_type_ || !out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
             f = (pending_sample_
 #ifdef TT_HAVE_FFMPEG
@@ -1356,14 +1357,14 @@ public:
                 if (qhr < 0 || !next_mgr) return E_NOINTERFACE;
             }
             IMFDXGIDeviceManager_ *old_mgr = nullptr;
-            { tt::ScopedLock l(lock_); old_mgr = d3d_mgr_; d3d_mgr_ = next_mgr; }
+            { tt::SysvScopedLock l(lock_); old_mgr = d3d_mgr_; d3d_mgr_ = next_mgr; }
             if (old_mgr) tt::com_release_safe(old_mgr);
             return S_OK;
         }
         if (msg == 0 /* MFT_MESSAGE_COMMAND_FLUSH */) {
             IMFSample_ *drop = nullptr;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 drop = pending_sample_;
                 pending_sample_ = nullptr;
 #ifdef TT_HAVE_FFMPEG
@@ -1375,7 +1376,7 @@ public:
         }
         if (msg == 1 /* MFT_MESSAGE_COMMAND_DRAIN */) {
 #ifdef TT_HAVE_FFMPEG
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (enc_ && enc_pkt_) {
                 av.avcodec_send_frame(enc_, nullptr);
                 while (av.avcodec_receive_packet(enc_, enc_pkt_) == 0) {
@@ -1410,7 +1411,7 @@ public:
         if (!tt::com_addref_safe(sample)) return E_POINTER;
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!in_type_ || !out_type_) {
                 hr = MF_E_TRANSFORM_TYPE_NOT_SET;
             } else if (pending_sample_) {
@@ -1475,7 +1476,7 @@ public:
         bool has_ts = false, has_dur = false;
         HRESULT lock_hr = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!in_type_ || !out_type_) {
                 lock_hr = MF_E_TRANSFORM_TYPE_NOT_SET;
             } else {
@@ -1553,7 +1554,7 @@ public:
                 if (in_slen > 0) {
                     EncResult enc_res = ENC_FALLBACK;
                     {
-                        tt::ScopedLock l(lock_);
+                        tt::SysvScopedLock l(lock_);
                         enc_res = encode_sample_locked((const BYTE *)in_copy->data(), in_slen, in_sub, w, h, fps_n, fps_d, (int)br, out_ts, out_dur, has_ts, has_dur);
                         if (enc_res == ENC_HAVE_PKT && !encoded_empty_locked())
                             encoded_pop_front_locked(*payload, &out_ts, &out_dur, &has_ts, &has_dur);
@@ -1579,7 +1580,7 @@ public:
             if (bhr < 0 || max_len < payload->size()) {
 #ifdef TT_HAVE_FFMPEG
                 if (bhr >= 0 && max_len < payload->size()) {
-                    tt::ScopedLock l(lock_);
+                    tt::SysvScopedLock l(lock_);
                     if (!encoded_push_front_locked(std::move(*payload), (int64_t)out_ts, (int64_t)out_dur, has_ts, has_dur))
                         return E_OUTOFMEMORY;
                 }

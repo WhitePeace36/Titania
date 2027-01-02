@@ -19,6 +19,7 @@
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <limits.h>
 #include <math.h>
 #include <unordered_map>
@@ -59,7 +60,7 @@ WINAPI void gp_obj_reg(const void *p, uint8_t kind)
     unsigned h = gp_live_hash(p);
     GpLiveStripe &st = g_gp_live[h & (GP_LIVE_STRIPES - 1u)];
     GpLiveCacheSlot &cs = st.cache[(h >> 6) & (GP_LIVE_CACHE_SLOTS - 1u)];
-    tt::ScopedWrLock l(st.lock);
+    tt::SysvScopedWrLock l(st.lock);
     if (!st.map) st.map = new (std::nothrow) std::unordered_map<const void *, uint8_t>();
     if (!st.map || !tt::try_hash_insert_probe(*st.map)) return;
     (*st.map)[p] = kind;
@@ -76,7 +77,7 @@ WINAPI bool gp_obj_unreg(const void *p, uint8_t kind)
     unsigned h = gp_live_hash(p);
     GpLiveStripe &st = g_gp_live[h & (GP_LIVE_STRIPES - 1u)];
     GpLiveCacheSlot &cs = st.cache[(h >> 6) & (GP_LIVE_CACHE_SLOTS - 1u)];
-    tt::ScopedWrLock l(st.lock);
+    tt::SysvScopedWrLock l(st.lock);
     if (!st.map) return false;
     auto it = st.map->find(p);
     if (it == st.map->end() || it->second != kind) return false;
@@ -214,7 +215,7 @@ static std::unordered_set<GpImage *> *g_live_imgs;
 GpImage::GpImage()
 {
     {
-        tt::ScopedWrLock l(g_live_img_mu);
+        tt::SysvScopedWrLock l(g_live_img_mu);
         if (!g_live_imgs) g_live_imgs = new (std::nothrow) std::unordered_set<GpImage *>();
         if (g_live_imgs && tt::try_hash_insert_probe(*g_live_imgs)) g_live_imgs->insert(this);
     }
@@ -223,7 +224,7 @@ GpImage::GpImage()
 GpImage::~GpImage()
 {
     gp_obj_unreg(this, GP_KIND_IMAGE);
-    tt::ScopedWrLock l(g_live_img_mu);
+    tt::SysvScopedWrLock l(g_live_img_mu);
     if (g_live_imgs) g_live_imgs->erase(this);
 }
 
@@ -368,7 +369,7 @@ GpStatus gp_bitmap_write(GpBitmap *b, const GpRect &rc, const wic_pf *src, const
 GpPxSnap GpBitmap::source_pbgra()
 {
     GpPxSnap snap;
-    tt::ScopedLock lk(pbgra_mu);
+    tt::SysvScopedLock lk(pbgra_mu);
     if (fmt == PF_32bppPARGB) {
         if (own_buf) own_buf->addref();
         snap.keep = own_buf; snap.p = bits; snap.stride = stride; snap.w = w; snap.h = h;
@@ -577,7 +578,7 @@ static GpStatus decode_animated_gif(IWICBitmapDecoder_ *dec, UINT index, GpBitma
     if (!new_own) return OutOfMemory;
     GpPxBuf *old_own = nullptr, *old_pbgra = nullptr;
     {
-        tt::ScopedLock lk(b->pbgra_mu);
+        tt::SysvScopedLock lk(b->pbgra_mu);
         old_own = b->own_buf; old_pbgra = b->pbgra_buf;
         b->pbgra_buf = nullptr;
         __atomic_store_n(&b->pbgra_valid, false, __ATOMIC_RELEASE);
@@ -657,7 +658,7 @@ GpStatus gp_decode_frame(IWICBitmapDecoder_ *dec, UINT index, GpBitmap *b)
     buf.p = nullptr;
     GpPxBuf *old_own = nullptr, *old_pbgra = nullptr;
     {
-        tt::ScopedLock lk(b->pbgra_mu);
+        tt::SysvScopedLock lk(b->pbgra_mu);
         old_own = b->own_buf; old_pbgra = b->pbgra_buf;
         b->pbgra_buf = nullptr;
         __atomic_store_n(&b->pbgra_valid, false, __ATOMIC_RELEASE);
@@ -809,7 +810,7 @@ static WINAPI GpStatus tt_GdiplusStartup(ULONG_PTR *token, const StartupInput *i
     }
     ULONG_PTR tok = 0;
     {
-        tt::ScopedLock l(startup_lock);
+        tt::SysvScopedLock l(startup_lock);
         do {
             tok = __atomic_add_fetch(&startup_tokens, 1, __ATOMIC_RELAXED);
         } while (!tok || active_startup_token_has(tok));
@@ -817,7 +818,7 @@ static WINAPI GpStatus tt_GdiplusStartup(ULONG_PTR *token, const StartupInput *i
         __atomic_add_fetch(&g_gp_startup_refs, 1, __ATOMIC_RELEASE);
     }
     if (!tt_poke(token, tok)) {
-        tt::ScopedLock l(startup_lock);
+        tt::SysvScopedLock l(startup_lock);
         if (active_startup_token_erase(tok))
             __atomic_sub_fetch(&g_gp_startup_refs, 1, __ATOMIC_RELEASE);
         return InvalidParameter;
@@ -828,7 +829,7 @@ static WINAPI GpStatus tt_GdiplusStartup(ULONG_PTR *token, const StartupInput *i
 static WINAPI void tt_GdiplusShutdown(ULONG_PTR token)
 {
     if (!token) return;
-    tt::ScopedLock l(startup_lock);
+    tt::SysvScopedLock l(startup_lock);
     if (active_startup_token_erase(token))
         __atomic_sub_fetch(&g_gp_startup_refs, 1, __ATOMIC_RELEASE);
 }
@@ -1004,7 +1005,7 @@ static WINAPI GpStatus tt_GdipDisposeImage(GpImage *img)
 {
     if (!img) return InvalidParameter;
     {
-        tt::ScopedWrLock l(g_live_img_mu);
+        tt::SysvScopedWrLock l(g_live_img_mu);
         if (!g_live_imgs || g_live_imgs->find(img) == g_live_imgs->end()) return ObjectBusy;
         if (__atomic_load_n(&((GpBitmap *)img)->busy, __ATOMIC_ACQUIRE)) return ObjectBusy;
         g_live_imgs->erase(img);
@@ -1654,13 +1655,13 @@ struct GpImgBusyPin {
     {
         auto *bmp = static_cast<GpBitmap *>(p);
         if (!bmp) return;
-        tt::ScopedRdLock l(g_live_img_mu);
+        tt::SysvScopedRdLock l(g_live_img_mu);
         __atomic_sub_fetch(&bmp->busy, 1, __ATOMIC_ACQ_REL);
     }
     static GpBitmap *acquire(GpBitmap *img)
     {
         if (!img) return nullptr;
-        tt::ScopedRdLock l(g_live_img_mu);
+        tt::SysvScopedRdLock l(g_live_img_mu);
         if (!g_live_imgs || g_live_imgs->find(img) == g_live_imgs->end()) return nullptr;
         __atomic_add_fetch(&img->busy, 1, __ATOMIC_ACQ_REL);
         return img;
@@ -1681,7 +1682,7 @@ void close_enc(GpBitmap *b)
     if (!__atomic_load_n(&b->enc_hold, __ATOMIC_ACQUIRE)) return;
     GpEncHold *h = nullptr;
     {
-        tt::ScopedWrLock l(g_live_img_mu);
+        tt::SysvScopedWrLock l(g_live_img_mu);
         h = b->enc_hold;
         __atomic_store_n(&b->enc_hold, (GpEncHold *)nullptr, __ATOMIC_RELEASE);
     }
@@ -1804,7 +1805,7 @@ GpStatus encode(GpBitmap *b, IStream_ *s, const GUID *clsid, const EncoderParame
         if (!h) { tt::com_release_safe(s); return OutOfMemory; }
         GpEncHold *old_h = nullptr;
         {
-            tt::ScopedWrLock l(g_live_img_mu);
+            tt::SysvScopedWrLock l(g_live_img_mu);
             old_h = b->enc_hold;
             __atomic_store_n(&b->enc_hold, h, __ATOMIC_RELEASE);
         }
@@ -1835,7 +1836,7 @@ GpStatus gp_save_add(GpBitmap *b, GpBitmap *add, const void *params)
     if (sf == EncValFlush) {
         GpEncHold *h = nullptr;
         {
-            tt::ScopedWrLock l(g_live_img_mu);
+            tt::SysvScopedWrLock l(g_live_img_mu);
             h = b->enc_hold;
             __atomic_store_n(&b->enc_hold, (GpEncHold *)nullptr, __ATOMIC_RELEASE);
         }
@@ -1848,7 +1849,7 @@ GpStatus gp_save_add(GpBitmap *b, GpBitmap *add, const void *params)
     if (sf == EncValFrameDimPage || sf == EncValFrameDimTime || sf == EncValFrameDimRes) {
         GpEncHold *h = nullptr;
         {
-            tt::ScopedRdLock l(g_live_img_mu);
+            tt::SysvScopedRdLock l(g_live_img_mu);
             h = __atomic_load_n(&b->enc_hold, __ATOMIC_RELAXED);
             if (h) h->addref();
         }

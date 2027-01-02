@@ -22,6 +22,7 @@
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include "com.h"
 #include "fingerprint.h"
 #include <ctype.h>
@@ -493,7 +494,7 @@ static WINAPI ULONG tt_PerfStartProviderEx(GUID *guid, PerfProviderContext *ctx,
     p->magic = PROVIDER_MAGIC;
     p->guid = g;
     {
-        tt::ScopedLock l(perf_lock);
+        tt::SysvScopedLock l(perf_lock);
         if (!tt::try_vec_grow(providers, providers.size() + 1)) {
             l.unlock();
             tt::kill_magic(p->magic);
@@ -506,7 +507,7 @@ static WINAPI ULONG tt_PerfStartProviderEx(GUID *guid, PerfProviderContext *ctx,
     if (!tt_probe_poke_copy(out, &hp, sizeof hp)) {
         bool owned = false;
         {
-            tt::ScopedLock l(perf_lock);
+            tt::SysvScopedLock l(perf_lock);
             for (size_t i = 0; i < providers.size(); i++) {
                 if (providers[i] == p) {
                     providers.erase(providers.begin() + i);
@@ -531,7 +532,7 @@ static WINAPI ULONG tt_PerfStartProvider(GUID *guid, void *callback, HANDLE *out
 static WINAPI ULONG tt_PerfStopProvider(HANDLE h)
 {
     if (!h) return ERR_INVALID_PARAMETER;
-    tt::ScopedLock l(perf_lock);
+    tt::SysvScopedLock l(perf_lock);
     Provider *p = provider_locked(h);
     if (!p) return ERR_INVALID_HANDLE;
     for (size_t i = 0; i < providers.size(); i++) if (providers[i] == p) { providers.erase(providers.begin() + i); break; }
@@ -569,7 +570,7 @@ static WINAPI ULONG tt_PerfSetCounterSetInfo(HANDLE h, PerfCountersetInfo *tmpl,
         parsed[i].Size = wide ? 8 : 4;
         parsed[i].Offset = i * 8;
     }
-    tt::ScopedLock l(perf_lock);
+    tt::SysvScopedLock l(perf_lock);
     Provider *p = provider_locked(h);
     if (!p) return ERR_INVALID_PARAMETER;
     if (set_locked(p, hdr.CounterSetGuid)) return ERR_ALREADY_EXISTS;
@@ -599,7 +600,7 @@ static WINAPI PerfCountersetInstance *tt_PerfCreateInstance(HANDLE h, const GUID
         return nullptr;
     }
     const size_t nl = name_copy.size();
-    tt::ScopedLock l(perf_lock);
+    tt::SysvScopedLock l(perf_lock);
     Provider *p = provider_locked(h);
     if (!p) { tt_set_last_error(ERR_INVALID_PARAMETER); return nullptr; }
     Counterset *s = set_locked(p, set_g);
@@ -672,7 +673,7 @@ static WINAPI PerfCountersetInstance *tt_PerfCreateInstance(HANDLE h, const GUID
 static WINAPI ULONG tt_PerfDeleteInstance(HANDLE h, PerfCountersetInstance *inst)
 {
     if (!h || !inst) return ERR_INVALID_PARAMETER;
-    tt::ScopedLock l(perf_lock);
+    tt::SysvScopedLock l(perf_lock);
     Provider *p = provider_locked(h);
     if (!p) return ERR_INVALID_PARAMETER;
     auto it = p->inst_by_ptr.find(inst);
@@ -708,7 +709,7 @@ static WINAPI PerfCountersetInstance *tt_PerfQueryInstance(HANDLE h, const GUID 
         tt_set_last_error(oom ? ERR_OUTOFMEMORY : ERR_NOACCESS);
         return nullptr;
     }
-    tt::ScopedLock l(perf_lock);
+    tt::SysvScopedLock l(perf_lock);
     Provider *p = provider_locked(h);
     if (!p) { tt_set_last_error(ERR_INVALID_PARAMETER); return nullptr; }
     auto it = p->inst_by_key.find(InstKeyView{ set_g, id, name_copy.data(), name_copy.size() });
@@ -719,7 +720,7 @@ static WINAPI PerfCountersetInstance *tt_PerfQueryInstance(HANDLE h, const GUID 
 static WINAPI ULONG tt_PerfSetCounterRefValue(HANDLE h, PerfCountersetInstance *inst, ULONG id, void *addr)
 {
     if (!h || !inst) return ERR_INVALID_PARAMETER;
-    tt::ScopedLock l(perf_lock);
+    tt::SysvScopedLock l(perf_lock);
     Provider *p = provider_locked(h);
     if (!p) return ERR_INVALID_PARAMETER;
     ULONG size = 0, err = 0;
@@ -773,7 +774,7 @@ static WINAPI ULONG tt_PerfOpenQueryHandle(const WCHAR *szMachine, HANDLE *phQue
     if (!q) return ERR_OUTOFMEMORY;
     q->magic = QUERY_MAGIC;
     {
-        tt::ScopedLock l(perf_lock);
+        tt::SysvScopedLock l(perf_lock);
         if (!tt::try_vec_grow(queries, queries.size() + 1)) {
             l.unlock();
             tt::kill_magic(q->magic);
@@ -786,7 +787,7 @@ static WINAPI ULONG tt_PerfOpenQueryHandle(const WCHAR *szMachine, HANDLE *phQue
     if (!tt_probe_poke_copy(phQuery, &hq, sizeof hq)) {
         bool owned = false;
         {
-            tt::ScopedLock l(perf_lock);
+            tt::SysvScopedLock l(perf_lock);
             for (size_t i = 0; i < queries.size(); i++) {
                 if (queries[i] == q) {
                     queries.erase(queries.begin() + i);
@@ -806,7 +807,7 @@ static WINAPI ULONG tt_PerfOpenQueryHandle(const WCHAR *szMachine, HANDLE *phQue
 
 static WINAPI ULONG tt_PerfCloseQueryHandle(HANDLE hQuery)
 {
-    tt::ScopedLock l(perf_lock);
+    tt::SysvScopedLock l(perf_lock);
     Query *q = query_locked(hQuery);
     if (!q) return ERR_INVALID_HANDLE;
     for (size_t i = 0; i < queries.size(); i++) {
@@ -829,7 +830,7 @@ static WINAPI ULONG tt_PerfAddCounters(HANDLE hQuery, PerfCounterIdentifier *pCo
     if (!validate_ident_buffer(local.data(), cbCounters)) return ERR_INVALID_PARAMETER;
 
     {
-        tt::ScopedLock l(perf_lock);
+        tt::SysvScopedLock l(perf_lock);
         Query *q = query_locked(hQuery);
         if (!q) return ERR_INVALID_HANDLE;
 
@@ -915,7 +916,7 @@ static WINAPI ULONG tt_PerfDeleteCounters(HANDLE hQuery, PerfCounterIdentifier *
     if (!validate_ident_buffer(local.data(), cbCounters)) return ERR_INVALID_PARAMETER;
 
     {
-        tt::ScopedLock l(perf_lock);
+        tt::SysvScopedLock l(perf_lock);
         Query *q = query_locked(hQuery);
         if (!q) return ERR_INVALID_HANDLE;
 
@@ -984,7 +985,7 @@ static WINAPI ULONG tt_PerfQueryCounterInfo(HANDLE hQuery, PerfCounterIdentifier
     {
         std::vector<BYTE> out;
         {
-            tt::ScopedLock l(perf_lock);
+            tt::SysvScopedLock l(perf_lock);
             Query *q = query_locked(hQuery);
             if (!q) return ERR_INVALID_HANDLE;
 
@@ -1023,7 +1024,7 @@ static WINAPI ULONG tt_PerfQueryCounterData(HANDLE hQuery, PerfDataHeader *pData
         ULONG num_counters = 0;
 
         {
-            tt::ScopedLock l(perf_lock);
+            tt::SysvScopedLock l(perf_lock);
             Query *q = query_locked(hQuery);
             if (!q) return ERR_INVALID_HANDLE;
             num_counters = (ULONG)q->items.size();
@@ -1189,7 +1190,7 @@ static WINAPI ULONG tt_PerfEnumerateCounterSet(const WCHAR *szMachine, GUID *pCo
     {
         std::vector<GUID> guids;
         {
-            tt::ScopedLock l(perf_lock);
+            tt::SysvScopedLock l(perf_lock);
             for (Provider *p : providers) {
                 for (Counterset *s : p->sets) {
                     bool dup = false;
@@ -1225,7 +1226,7 @@ static WINAPI ULONG tt_PerfEnumerateCounterSetInstances(const WCHAR *szMachine, 
     {
         std::vector<BYTE> out;
         {
-            tt::ScopedLock l(perf_lock);
+            tt::SysvScopedLock l(perf_lock);
             if (!find_any_set_locked(set_guid)) return ERR_WMI_GUID_NOT_FOUND;
 
             for (Provider *p : providers) {
@@ -1260,7 +1261,7 @@ static WINAPI ULONG tt_PerfQueryCounterSetRegistrationInfo(const WCHAR *szMachin
     {
         std::vector<BYTE> out;
     {
-        tt::ScopedLock l(perf_lock);
+        tt::SysvScopedLock l(perf_lock);
         Counterset *cs = find_any_set_locked(set_guid);
         if (!cs) return ERR_WMI_GUID_NOT_FOUND;
 

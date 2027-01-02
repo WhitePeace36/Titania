@@ -22,6 +22,7 @@
 #include "util/read_once.h"
 #include "util/svc_main.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <algorithm>
@@ -191,7 +192,7 @@ static WINAPI BOOL tt_QOSCreateHandle(QOS_VERSION *v, HANDLE *out)
     if (!q) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     HANDLE h;
     {
-        tt::ScopedLock g(lock);
+        tt::SysvScopedLock g(lock);
         if (!tt::try_vec_grow(handles, handles.size() + 1)) {
             delete q;
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -214,7 +215,7 @@ static WINAPI BOOL tt_QOSCloseHandle(HANDLE h)
     qos *q;
     std::vector<pending_notify> pend;
     {
-        tt::ScopedLock g(lock);
+        tt::SysvScopedLock g(lock);
         q = find(h);
         if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         handles.erase(std::find(handles.begin(), handles.end(), q));
@@ -225,7 +226,7 @@ static WINAPI BOOL tt_QOSCloseHandle(HANDLE h)
     if (!pend.empty()) {
         for (pending_notify &pn : pend)
             tt_overlapped_complete(nullptr, pn.ov, 0xC0000120u /* STATUS_CANCELLED */, 0, false);
-        tt::ScopedLock g(lock);
+        tt::SysvScopedLock g(lock);
         __atomic_sub_fetch(&pending_active, (uint32_t)pend.size(), __ATOMIC_SEQ_CST);
         completing.end(&cv);
         completing.wait(&cv, &lock);
@@ -243,7 +244,7 @@ static WINAPI BOOL tt_QOSAddSocketToFlow(HANDLE h, SOCKET s, void *dest, int typ
     DWORD out_id = 0;
     uint64_t serial = 0;
     {
-        tt::ScopedLock g(lock);
+        tt::SysvScopedLock g(lock);
         qos *q = find(h);
         if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         if (!flow_id || type < 0 || type >= TYPES || (flags & ~(DWORD)NON_ADAPTIVE)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -280,7 +281,7 @@ static WINAPI BOOL tt_QOSAddSocketToFlow(HANDLE h, SOCKET s, void *dest, int typ
         out_id = f->id;
     }
     if (!tt_poke(flow_id, out_id)) {
-        tt::ScopedLock g(lock);
+        tt::SysvScopedLock g(lock);
         if (qos *q = find(h)) {
             for (size_t i = 0; i < q->flows.size(); i++) {
                 flow &fl = q->flows[i];
@@ -310,7 +311,7 @@ static WINAPI BOOL tt_QOSRemoveSocketFromFlow(HANDLE h, SOCKET s, DWORD flow_id,
     std::vector<void *> cancel_ovs;
     bool removed = false;
     {
-        tt::ScopedLock g(lock);
+        tt::SysvScopedLock g(lock);
         qos *q = find(h);
         if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         if (flags || (!s && !flow_id)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -373,7 +374,7 @@ static WINAPI BOOL tt_QOSRemoveSocketFromFlow(HANDLE h, SOCKET s, DWORD flow_id,
     if (!cancel_ovs.empty()) {
         for (void *ov : cancel_ovs)
             tt_overlapped_complete(nullptr, ov, 0xC0000120u /* STATUS_CANCELLED */, 0, false);
-        tt::ScopedLock g(lock);
+        tt::SysvScopedLock g(lock);
         __atomic_sub_fetch(&pending_active, (uint32_t)cancel_ovs.size(), __ATOMIC_SEQ_CST);
         completing.end(&cv);
         completing.wait(&cv, &lock);
@@ -399,7 +400,7 @@ static WINAPI BOOL tt_QOSSetFlow(HANDLE h, DWORD flow_id, int op, ULONG size, vo
         if (buf_ok) memcpy(&v, buf, sizeof v);
     }
     {
-        tt::ScopedLock g(lock);
+        tt::SysvScopedLock g(lock);
         qos *q = find(h);
         if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         flow *f = find_flow(q, flow_id);
@@ -441,7 +442,7 @@ static WINAPI BOOL tt_QOSEnumerateFlows(HANDLE h, ULONG *size, void *buf)
     bool sz_ok = size && tt_peek_copy(&cap, size, sizeof cap) && tt_mem_writable(size, sizeof *size);
     std::vector<DWORD> ids;
     {
-        tt::ScopedLock g(lock);
+        tt::SysvScopedLock g(lock);
         qos *q = find(h);
         if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -480,7 +481,7 @@ static WINAPI BOOL tt_QOSQueryFlow(HANDLE h, DWORD flow_id, int op, ULONG *size,
     SOCKET probe_sock = 0;
     uint64_t probe_serial = 0;
     {
-        tt::ScopedLock g(lock);
+        tt::SysvScopedLock g(lock);
         qos *q = find(h);
         if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         flow *f = find_flow(q, flow_id);
@@ -545,7 +546,7 @@ static WINAPI BOOL tt_QOSNotifyFlow(HANDLE h, DWORD flow_id, int op, ULONG *size
     if (sz_ok) tt_read_once(cap, size);
     bool insuff = false;
     {
-        tt::ScopedLock g(lock);
+        tt::SysvScopedLock g(lock);
         qos *q = find(h);
         if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         if (!find_flow(q, flow_id)) { tt_set_last_error(ERROR_NOT_FOUND); return FALSE; }
@@ -591,7 +592,7 @@ static WINAPI BOOL tt_QOSStartTrackingClient(HANDLE h, void *dest, DWORD flags)
     tracked_addr ta = {};
     DWORD perr = 0;
     bool ok_addr = parse_sockaddr(dest, ta, perr);
-    tt::ScopedLock g(lock);
+    tt::SysvScopedLock g(lock);
     qos *q = find(h);
     if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (flags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -613,7 +614,7 @@ static WINAPI BOOL tt_QOSStopTrackingClient(HANDLE h, void *dest, DWORD flags)
     tracked_addr ta = {};
     DWORD perr = 0;
     bool ok_addr = parse_sockaddr(dest, ta, perr);
-    tt::ScopedLock g(lock);
+    tt::SysvScopedLock g(lock);
     qos *q = find(h);
     if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (flags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -630,7 +631,7 @@ static WINAPI BOOL tt_QOSCancel(HANDLE h, void *ov)
 {
     bool found = false;
     {
-        tt::ScopedLock g(lock);
+        tt::SysvScopedLock g(lock);
         qos *q = find(h);
         if (!q) {
             if (ov) completing.wait(&cv, &lock);
@@ -651,7 +652,7 @@ static WINAPI BOOL tt_QOSCancel(HANDLE h, void *ov)
     if (!found) { tt_set_last_error(ERROR_NOT_FOUND); return FALSE; }
     tt_overlapped_complete(nullptr, ov, 0xC0000120u /* STATUS_CANCELLED */, 0, false);
     {
-        tt::ScopedLock g(lock);
+        tt::SysvScopedLock g(lock);
         __atomic_sub_fetch(&pending_active, 1u, __ATOMIC_SEQ_CST);
         completing.end(&cv);
         completing.wait(&cv, &lock);
@@ -669,7 +670,7 @@ void tt_qwave_thread_gone(uint64_t serial)
         size_t count = 0;
         bool more = false;
         {
-            tt::ScopedLock g(lock);
+            tt::SysvScopedLock g(lock);
             for (qos *q : handles) {
                 size_t w = 0;
                 for (size_t i = 0; i < q->pending.size(); i++) {
@@ -695,7 +696,7 @@ void tt_qwave_thread_gone(uint64_t serial)
         for (size_t i = 0; i < count; i++)
             tt_overlapped_complete(nullptr, batch[i], 0xC0000120u /* STATUS_CANCELLED */, 0, false);
         {
-            tt::ScopedLock g(lock);
+            tt::SysvScopedLock g(lock);
             __atomic_sub_fetch(&pending_active, (uint32_t)count, __ATOMIC_SEQ_CST);
             completing.end(&cv);
             completing.wait(&cv, &lock);

@@ -26,6 +26,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <atomic>
 #include <new>
@@ -410,7 +411,7 @@ struct MesRef {
         : undo((void *)nullptr, mes_release)
     {
         if (!handle) return;
-        tt::ScopedLock l(g_ndr_handles_lock);
+        tt::SysvScopedLock l(g_ndr_handles_lock);
         if (g_live_mes.find(handle) == g_live_mes.end()) return;
         auto *m = (MesHandle *)handle;
         if (m->magic != MES_MAGIC) return;
@@ -434,7 +435,7 @@ bool register_mes(MesHandle *h)
 {
     h->refs.store(1, std::memory_order_relaxed);
     h->closed.store(false, std::memory_order_relaxed);
-    tt::ScopedLock l(g_ndr_handles_lock);
+    tt::SysvScopedLock l(g_ndr_handles_lock);
     if (!tt::try_hash_insert_probe(g_live_mes)) return false;
     g_live_mes.insert(h);
     return true;
@@ -1385,7 +1386,7 @@ static WINAPI void *tt_NdrFullPointerXlatInit(ULONG num_ptrs, ULONG xlat_side)
     t->magic = FPXLAT_MAGIC;
     bool ok;
     {
-        tt::ScopedLock l(g_ndr_handles_lock);
+        tt::SysvScopedLock l(g_ndr_handles_lock);
         if ((ok = tt::try_hash_insert_probe(g_live_fpxlat))) g_live_fpxlat.insert(t);
     }
     if (!ok) { delete t; return nullptr; }
@@ -1396,7 +1397,7 @@ static WINAPI void tt_NdrFullPointerXlatFree(void *tables)
     if (!tables) return;
     FullPtrXlatImpl *t = nullptr;
     {
-        tt::ScopedLock l(g_ndr_handles_lock);
+        tt::SysvScopedLock l(g_ndr_handles_lock);
         auto it = g_live_fpxlat.find(tables);
         if (it == g_live_fpxlat.end()) return;
         g_live_fpxlat.erase(it);
@@ -1412,7 +1413,7 @@ static WINAPI int tt_NdrFullPointerQueryPointer(void *tables, void *ptr, unsigne
     int ret = 1;
     bool oom = false;
     {
-        tt::ScopedLock l(g_ndr_handles_lock);
+        tt::SysvScopedLock l(g_ndr_handles_lock);
         FullPtrXlatImpl *t = fpxlat_locked(tables);
         if (t && ptr) {
             auto it = t->by_ptr.find(ptr);
@@ -1450,7 +1451,7 @@ static WINAPI int tt_NdrFullPointerQueryRefId(void *tables, ULONG ref_id, unsign
     int ret = 1;
     bool oom = false;
     {
-        tt::ScopedLock l(g_ndr_handles_lock);
+        tt::SysvScopedLock l(g_ndr_handles_lock);
         FullPtrXlatImpl *t = fpxlat_locked(tables);
         if (t && ref_id) {
             auto it = t->by_id.find(ref_id);
@@ -1477,7 +1478,7 @@ static WINAPI int tt_NdrFullPointerQueryRefId(void *tables, ULONG ref_id, unsign
 static WINAPI void tt_NdrFullPointerInsertRefId(void *tables, ULONG ref_id, void *ptr)
 {
     {
-        tt::ScopedLock l(g_ndr_handles_lock);
+        tt::SysvScopedLock l(g_ndr_handles_lock);
         FullPtrXlatImpl *t = fpxlat_locked(tables);
         if (!t || !ref_id) return;
         uint8_t st = 0;
@@ -1686,7 +1687,7 @@ static WINAPI LONG tt_MesIncrementalHandleReset(void *handle, void *state, MIDL_
     if (opcode > MES_ENCODE_NDR64_) return RPC_S_INVALID_ARG;
     MesRef h(handle);
     if (!h) return RPC_S_INVALID_ARG;
-    tt::ScopedLock l(g_ndr_handles_lock);
+    tt::SysvScopedLock l(g_ndr_handles_lock);
     if (h->closed.load(std::memory_order_acquire) || h->style != MES_INCREMENTAL_HANDLE_) return RPC_S_INVALID_ARG;
     h->user_state = state;
     if (alloc_fn) h->alloc_fn = alloc_fn;
@@ -1758,7 +1759,7 @@ static WINAPI LONG tt_MesBufferHandleReset(void *handle, ULONG style, ULONG opco
     MesRef h(handle);
     if (!h) return RPC_S_INVALID_ARG;
     {
-        tt::ScopedLock l(g_ndr_handles_lock);
+        tt::SysvScopedLock l(g_ndr_handles_lock);
         if (h->closed.load(std::memory_order_acquire)) return RPC_S_INVALID_ARG;
         h->style = style;
         h->opcode = opcode;
@@ -1785,7 +1786,7 @@ static WINAPI LONG tt_MesHandleFree(void *handle)
     if (!handle) return RPC_S_OK;
     MesHandle *h = nullptr;
     {
-        tt::ScopedLock l(g_ndr_handles_lock);
+        tt::SysvScopedLock l(g_ndr_handles_lock);
         auto it = g_live_mes.find(handle);
         if (it == g_live_mes.end()) return RPC_S_OK;
         g_live_mes.erase(it);
@@ -1844,7 +1845,7 @@ static WINAPI DWORD mes_encode_one(MesHandle *h, const MIDL_STUB_DESC_ *desc, co
     MIDL_ES_ALLOC_ alloc_fn = nullptr;
     MIDL_ES_WRITE_ write_fn = nullptr;
     {
-        tt::ScopedLock l(g_ndr_handles_lock);
+        tt::SysvScopedLock l(g_ndr_handles_lock);
         if (h->closed.load(std::memory_order_acquire)) return RPC_S_INVALID_ARG;
         style = h->style;
         header_done = h->header_done;
@@ -1939,7 +1940,7 @@ static WINAPI DWORD mes_encode_one(MesHandle *h, const MIDL_STUB_DESC_ *desc, co
     }
     /* Commit state only after marshal succeeded; publish new_dyn before freeing old_dyn */
     {
-        tt::ScopedLock l(g_ndr_handles_lock);
+        tt::SysvScopedLock l(g_ndr_handles_lock);
         if (h->closed.load(std::memory_order_acquire)) {
             l.unlock();
             free_mes_dyn(new_dyn, sm.pfnFree);
@@ -1977,14 +1978,14 @@ static WINAPI DWORD mes_encode_one(MesHandle *h, const MIDL_STUB_DESC_ *desc, co
             return RPC_S_INVALID_ARG;
         }
         {
-            tt::ScopedLock l(g_ndr_handles_lock);
+            tt::SysvScopedLock l(g_ndr_handles_lock);
             if (!h->closed.load(std::memory_order_acquire)) h->header_done = true;
         }
         if (old_dyn_p && old_dyn_p != new_dyn) free_mes_dyn((char *)old_dyn_p, sm.pfnFree);
     } else if (style == MES_INCREMENTAL_HANDLE_) {
         if (!write_fn || !tt_code_callable((const void *)write_fn)) return RPC_S_INVALID_ARG;
         {
-            tt::ScopedLock l(g_ndr_handles_lock);
+            tt::SysvScopedLock l(g_ndr_handles_lock);
             if (h->closed.load(std::memory_order_acquire)) return RPC_S_INVALID_ARG;
             h->header_done = true;
         }
@@ -1997,7 +1998,7 @@ static WINAPI DWORD mes_encode_one(MesHandle *h, const MIDL_STUB_DESC_ *desc, co
             ULONG next_sz = cur_used + total;
             if (!tt_poke(encoded_size, next_sz)) return RPC_S_INVALID_ARG;
         }
-        tt::ScopedLock l(g_ndr_handles_lock);
+        tt::SysvScopedLock l(g_ndr_handles_lock);
         if (!h->closed.load(std::memory_order_acquire)) h->header_done = true;
     }
     return 0;
@@ -2016,7 +2017,7 @@ static WINAPI DWORD mes_decode_one(MesHandle *h, const MIDL_STUB_DESC_ *desc, co
     char *fixed_buf = nullptr;
     ULONG buf_size = 0;
     {
-        tt::ScopedLock l(g_ndr_handles_lock);
+        tt::SysvScopedLock l(g_ndr_handles_lock);
         if (h->closed.load(std::memory_order_acquire)) return RPC_S_INVALID_ARG;
         style = h->style;
         header_done = h->header_done;
@@ -2085,7 +2086,7 @@ static WINAPI DWORD mes_decode_one(MesHandle *h, const MIDL_STUB_DESC_ *desc, co
     DWORD err = eng_unmarshal_err(&sm, &dst, fmt, 0, false, false);
     if (err) return err;
     /* Commit state only after unmarshal succeeded */
-    tt::ScopedLock l(g_ndr_handles_lock);
+    tt::SysvScopedLock l(g_ndr_handles_lock);
     if (h->closed.load(std::memory_order_acquire)) return RPC_S_INVALID_ARG;
     h->header_done = new_header_done;
     h->decode_pos = new_pos;
@@ -2142,7 +2143,7 @@ static WINAPI SIZE_T tt_NdrMesSimpleTypeAlignSize(void *handle)
     {
         MesRef h(handle);
         if (h) {
-            tt::ScopedLock l(g_ndr_handles_lock);
+            tt::SysvScopedLock l(g_ndr_handles_lock);
             ok = !h->closed.load(std::memory_order_acquire);
             hdr_done = h->header_done;
         }
@@ -2199,7 +2200,7 @@ static WINAPI SIZE_T tt_NdrMesTypeAlignSize2(void *handle, const void *pickling_
             init_mes_stub_msg(sm, rm, desc, true);
             err = eng_buffersize_err(&sm, (unsigned char *)obj, fmt, false, false);
             if (!err) {
-                tt::ScopedLock l(g_ndr_handles_lock);
+                tt::SysvScopedLock l(g_ndr_handles_lock);
                 if (h->closed.load(std::memory_order_acquire)) {
                     err = RPC_S_INVALID_ARG;
                 } else {
@@ -2262,7 +2263,7 @@ static WINAPI DWORD mes_proc_encode_decode(void *handle, const MIDL_STUB_DESC_ *
     if (!h || !desc || !fmt || !frame) return RPC_S_INVALID_ARG;
     DWORD opcode = 0;
     {
-        tt::ScopedLock l(g_ndr_handles_lock);
+        tt::SysvScopedLock l(g_ndr_handles_lock);
         if (h->closed.load(std::memory_order_acquire)) return RPC_S_INVALID_ARG;
         opcode = h->opcode;
     }

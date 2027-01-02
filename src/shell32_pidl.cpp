@@ -18,6 +18,7 @@
 #include "util/call_refs.h"
 #include "util/k32_alloc.h"
 #include "util/copy_over.h"
+#include "util/sysv_lock.h"
 
 #include <ctype.h>
 #include <limits.h>
@@ -270,7 +271,7 @@ TempPropBox *acquire_temp_prop_box(const wstr &path, bool create, std::string *o
     std::string key = temp_prop_key(path);
     TempPropBox *hit = nullptr;
     {
-        tt::ScopedLock l(temp_props_lock);
+        tt::SysvScopedLock l(temp_props_lock);
         auto it = temp_props_by_path.find(key);
         if (it != temp_props_by_path.end()) {
             hit = it->second;
@@ -291,7 +292,7 @@ TempPropBox *acquire_temp_prop_box(const wstr &path, bool create, std::string *o
     if (!nb) { ps->Release(); return nullptr; }
     TempPropBox *win = nullptr;
     {
-        tt::ScopedLock l(temp_props_lock);
+        tt::SysvScopedLock l(temp_props_lock);
         auto it = temp_props_by_path.find(key);
         if (it != temp_props_by_path.end()) {
             win = it->second;
@@ -335,7 +336,7 @@ void prune_temp_prop_box_if_empty(const std::string &key, TempPropBox *box)
     if (!box) return;
     uint64_t gen = 0;
     {
-        tt::ScopedLock l(temp_props_lock);
+        tt::SysvScopedLock l(temp_props_lock);
         auto it = temp_props_by_path.find(key);
         if (it == temp_props_by_path.end() || it->second != box ||
             __atomic_load_n(&box->refs, __ATOMIC_ACQUIRE) != 2)
@@ -345,7 +346,7 @@ void prune_temp_prop_box_if_empty(const std::string &key, TempPropBox *box)
     if (!temp_prop_store_is_empty(box->p)) return;
     TempPropBox *evicted = nullptr;
     {
-        tt::ScopedLock l(temp_props_lock);
+        tt::SysvScopedLock l(temp_props_lock);
         auto it = temp_props_by_path.find(key);
         if (it != temp_props_by_path.end() && it->second == box &&
             box->write_gen == gen && __atomic_load_n(&box->refs, __ATOMIC_ACQUIRE) == 2) {
@@ -638,7 +639,7 @@ class TransferStub_s32 final : public ITransferSource_s32, public ITransferDesti
     std::vector<SinkBox *> snap_sinks()
     {
         std::vector<SinkBox *> out;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         size_t n = 0;
         for (auto &kv : sinks_) if (kv.second) n++;
         if (!n || !tt::try_vec_grow(out, n)) return out;
@@ -796,7 +797,7 @@ public:
         DWORD c = 0;
         bool oom = false;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!tt::try_vec_grow(sinks_, sinks_.size() + 1)) {
                 oom = true;
             } else {
@@ -808,7 +809,7 @@ public:
         if (!tt_mem_writable(pdwCookie, sizeof(*pdwCookie)) || !tt_probe_poke_copy(pdwCookie, &c, sizeof(c))) {
             SinkBox *drop = nullptr;
             {
-                tt::ScopedLock lk(mu_);
+                tt::SysvScopedLock lk(mu_);
                 for (size_t i = 0; i < sinks_.size(); i++) {
                     if (sinks_[i].first == c && sinks_[i].second == box) {
                         drop = sinks_[i].second;
@@ -850,7 +851,7 @@ public:
         }
         UnkBox *old = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             old = props_;
             props_ = nbox;
         }
@@ -1008,7 +1009,7 @@ public:
         SelfPin pin(this);
         tt::ComBoxPin<tt::IUnknown> pr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (props_) { props_->pin(); pr.set(props_); }
         }
         GUID iid_ps = IID_IPropertyStore_s32;
@@ -1114,7 +1115,7 @@ public:
         SelfPin pin(this);
         wstr dir;
         if (psiChildFolderDest && item_display_name(psiChildFolderDest, 0x80058000u, dir) >= 0 && !dir.empty()) {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!tt::try_vec_grow(folder_stack_, folder_stack_.size() + 1)) return E_OUTOFMEMORY;
             folder_stack_.push_back(std::move(dir));
         }
@@ -1125,7 +1126,7 @@ public:
     {
         SelfPin pin(this);
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (folder_stack_.size() > 1) folder_stack_.pop_back();
         }
         notify_sinks(0 /* TS_NONE */);
@@ -1149,7 +1150,7 @@ public:
             return E_INVALIDARG;
         wstr dir;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!folder_stack_.empty()) dir = folder_stack_.back();
         }
         if (dir.empty()) {
@@ -2170,7 +2171,7 @@ public:
             Extra snap;
             bool found = false, oom = false;
             {
-                tt::ScopedLock g(lock_);
+                tt::SysvScopedLock g(lock_);
                 for (const Extra &e : extra_) {
                     if (e.cf == fcopy.cfFormat && (fcopy.tymed & e.tymed)) {
                         snap.cf = e.cf;
@@ -2255,7 +2256,7 @@ public:
         std::vector<uint8_t> out;
         bool found = false, oom = false;
         {
-            tt::ScopedLock g(lock_);
+            tt::SysvScopedLock g(lock_);
             for (const Extra &e : extra_) if (e.cf == fcopy.cfFormat && e.tymed == 1u) {
                 if (!tt::try_vec_grow(out, e.data.size())) { oom = true; break; }
                 out.assign(e.data.begin(), e.data.end());
@@ -2291,7 +2292,7 @@ public:
         if (!fmt || !tt_shell::can_read(fmt, sizeof(*fmt))) return E_INVALIDARG;
         FORMATETC_s32 fcopy = *fmt;
         if ((fcopy.tymed & 1 /* TYMED_HGLOBAL */) && has(fcopy.cfFormat)) return S_OK;
-        tt::ScopedLock g(lock_);
+        tt::SysvScopedLock g(lock_);
         for (const Extra &e : extra_) if (e.cf == fcopy.cfFormat && (fcopy.tymed & e.tymed)) return S_OK;
         return S_FALSE;
     }
@@ -2356,7 +2357,7 @@ public:
         Extra old_slot;
         bool has_old = false, oom = false;
         {
-            tt::ScopedLock g(lock_);
+            tt::SysvScopedLock g(lock_);
             Extra *slot = nullptr;
             for (Extra &e : extra_) if (e.cf == fcopy.cfFormat) { slot = &e; break; }
             if (slot) {
@@ -2390,7 +2391,7 @@ public:
             f.cfFormat = cf; all.push_back(f);
         }
         {
-            tt::ScopedLock g(lock_);
+            tt::SysvScopedLock g(lock_);
             for (const Extra &e : extra_)
                 if (std::find(own.begin(), own.end(), e.cf) == own.end()) {
                     if (!tt::try_vec_grow(all, all.size() + 1)) return E_OUTOFMEMORY;

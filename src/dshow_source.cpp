@@ -34,6 +34,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <deque>
 
@@ -274,7 +275,7 @@ public:
     }
     LONGLONG file_size()
     {
-        tt::ScopedLock l(io_lock_);
+        tt::SysvScopedLock l(io_lock_);
         if (!file_) return 0;
         LONGLONG n = 0;
         w32.GetFileSizeEx(file_, &n);
@@ -288,7 +289,7 @@ public:
     }
     HRESULT read(LONGLONG pos, LONG len, BYTE *buf, LONG *got)
     {
-        tt::ScopedLock l(io_lock_);
+        tt::SysvScopedLock l(io_lock_);
         *got = 0;
         if (!file_) return E_UNEXPECTED;
         if (pos < 0 || len < 0) return E_INVALIDARG;
@@ -479,7 +480,7 @@ HRESULT AsyncReader::Request(IMediaSample_ *s, DWORD_PTR user)
     HRESULT hr = sample_range(s, &pos, &len);
     if (hr < 0) return hr;
     {
-        tt::ScopedLock l(f->io_lock_);
+        tt::SysvScopedLock l(f->io_lock_);
         if (f->flushing_) return VFW_E_WRONG_STATE;
     }
     if (pos >= f->file_size()) return (HRESULT)0x80070026 /* HRESULT_FROM_WIN32(ERROR_HANDLE_EOF) */;
@@ -491,7 +492,7 @@ HRESULT AsyncReader::Request(IMediaSample_ *s, DWORD_PTR user)
     { tt::AppCall app; s->SetActualDataLength(got); s->AddRef(); }
     bool queued = false;
     {
-        tt::ScopedLock l(f->io_lock_);
+        tt::SysvScopedLock l(f->io_lock_);
         if (f->done_head_ >= f->done_.size()) {
             f->done_.clear();
             f->done_head_ = 0;
@@ -525,7 +526,7 @@ HRESULT AsyncReader::WaitForNext(DWORD timeout, IMediaSample_ **s, DWORD_PTR *us
     std::pair<IMediaSample_ *, DWORD_PTR> d{ nullptr, 0 };
     HRESULT hr = VFW_E_TIMEOUT;
     {
-        tt::ScopedLock l(f->io_lock_);
+        tt::SysvScopedLock l(f->io_lock_);
         int64_t deadline_ns = -1;
         if (timeout != 0xFFFFFFFF) {
             struct timespec ts;
@@ -588,7 +589,7 @@ HRESULT AsyncReader::Length(LONGLONG *total, LONGLONG *avail)
     AsyncReaderFilter *f = (AsyncReaderFilter *)pin_->filter_;
     LONGLONG n = 0;
     {
-        tt::ScopedLock l(f->io_lock_);
+        tt::SysvScopedLock l(f->io_lock_);
         if (!f->file_) return E_UNEXPECTED;
         w32.GetFileSizeEx(f->file_, &n);
     }
@@ -1291,7 +1292,7 @@ public:
         for (;;) {
             bool done = false;
             {
-                tt::ScopedLock ql(s->q_lock_);
+                tt::SysvScopedLock ql(s->q_lock_);
                 bool any_open = false;
                 for (;;) {
                     if (s->quit_ || tt_process_only_exiter()) break;
@@ -1315,13 +1316,13 @@ public:
             if (done) break;
             AVPacket *pkt = av.av_packet_alloc();
             {
-                tt::ScopedLock ql(s->q_lock_);
+                tt::SysvScopedLock ql(s->q_lock_);
                 s->demux_pkt_ = pkt;
             }
             int r = pkt ? av.av_read_frame(s->fmt_, pkt) : AVERROR(ENOMEM);   /* out of memory ends the stream */
             bool stop = false;
             {
-                tt::ScopedLock ql(s->q_lock_);
+                tt::SysvScopedLock ql(s->q_lock_);
                 s->demux_pkt_ = nullptr;
                 if (r < 0) {
                     for (auto *o : act) o->eof_ = true;
@@ -1393,7 +1394,7 @@ public:
             LONGLONG target = start_ + t0_;
             av.av_seek_frame(fmt_, -1, target / 10, AVSEEK_FLAG_BACKWARD);
             {
-                tt::ScopedLock ql(q_lock_);
+                tt::SysvScopedLock ql(q_lock_);
                 if (demux_pkt_) av.av_packet_free(&demux_pkt_);
                 for (auto *o : outs_) {
                     if (o->cur_pkt_) av.av_packet_free(&o->cur_pkt_);
@@ -1477,7 +1478,7 @@ public:
                 }
             }
             if (spawn_failed) {
-                tt::ScopedLock ql(q_lock_);
+                tt::SysvScopedLock ql(q_lock_);
                 quit_ = true;
                 for (auto *o : streams_) o->eof_ = true;
                 pthread_cond_broadcast(&q_cond_);
@@ -1539,7 +1540,7 @@ public:
                 undo.held(this);
             }
             {
-                tt::ScopedLock ql(q_lock_);
+                tt::SysvScopedLock ql(q_lock_);
                 quit_ = true;
                 pthread_cond_broadcast(&q_cond_);
             }
@@ -2111,7 +2112,7 @@ void SplitOut::thread(void *p)
     auto finish_q = [&]() {
         std::vector<AVPacket *> drop;
         {
-            tt::ScopedLock ql(s->q_lock_);
+            tt::SysvScopedLock ql(s->q_lock_);
             o->cur_pkt_ = nullptr;
             o->eof_ = true;
             while (!o->q_.empty() && tt::try_vec_grow(drop, drop.size() + 1u)) {
@@ -2126,7 +2127,7 @@ void SplitOut::thread(void *p)
         for (;;) {
             AVPacket *pkt = nullptr;
             {
-                tt::ScopedLock ql(s->q_lock_);
+                tt::SysvScopedLock ql(s->q_lock_);
                 if (o->q_.empty()) break;
                 pkt = o->q_.front();
                 o->q_.pop_front();
@@ -2144,7 +2145,7 @@ void SplitOut::thread(void *p)
         AVPacket *pkt = nullptr;
         bool stop = false;
         {
-            tt::ScopedLock ql(s->q_lock_);
+            tt::SysvScopedLock ql(s->q_lock_);
             while (!s->quit_ && o->q_.empty() && !o->eof_ && !tt_process_only_exiter())
                 tt_cond_wait_look(&s->q_cond_, &s->q_lock_);
             if (s->quit_ || tt_process_only_exiter()) stop = true;
@@ -2165,7 +2166,7 @@ void SplitOut::thread(void *p)
             }
         }
         if (pkt) {
-            { tt::ScopedLock ql(s->q_lock_); o->cur_pkt_ = nullptr; }
+            { tt::SysvScopedLock ql(s->q_lock_); o->cur_pkt_ = nullptr; }
             av.av_packet_free(&pkt);   /* (sets pkt to nullptr) */
         }
         if (res == 1) break;           /* downstream stopped taking samples */

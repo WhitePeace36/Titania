@@ -33,6 +33,7 @@
 #include "util/retire_drain.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -892,7 +893,7 @@ HANDLE tt_comm_open(const char *wpath, DWORD access, DWORD flags)
     if (!c->th_started) { comm_ioctl(fd, TIOCNXCL); tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     bool listed = false;
     {
-        tt::ScopedLock lk(g_comm_list_lock);
+        tt::SysvScopedLock lk(g_comm_list_lock);
         if (tt::try_vec_grow(g_comm_list, g_comm_list.size() + 1u)) {
             c->list_id = ++g_comm_next_id;
             g_comm_list.push_back(c);
@@ -914,7 +915,7 @@ void tt_comm_release(tt_object *o)
     if (!c) return;
     tt::KeepErrno keep_errno;
     {
-        tt::ScopedLock lk(g_comm_list_lock);
+        tt::SysvScopedLock lk(g_comm_list_lock);
         for (size_t i = 0; i < g_comm_list.size(); i++)
             if (g_comm_list[i] == c) { g_comm_list.erase(g_comm_list.begin() + (long)i); __atomic_sub_fetch(&g_comm_count, 1u, __ATOMIC_RELEASE); break; }
     }
@@ -994,7 +995,7 @@ bool tt_comm_cancel_sync(uint64_t serial)
         !__atomic_load_n(&g_comm_issuer_ops[comm_issuer_slot(serial)], __ATOMIC_ACQUIRE))
         return false;
     bool any = false;
-    tt::ScopedLock lk(g_comm_list_lock);
+    tt::SysvScopedLock lk(g_comm_list_lock);
     for (tt_comm *c : g_comm_list) {
         pthread_mutex_lock(&c->m);
         bool had_writes = !c->writes.empty();
@@ -1022,7 +1023,7 @@ void tt_comm_thread_gone(tt_thread *t)
     std::vector<tt_object *> snap;
     bool snapped = false;
     {
-        tt::ScopedLock lk(g_comm_list_lock);
+        tt::SysvScopedLock lk(g_comm_list_lock);
         if (tt::try_vec_grow(snap, g_comm_list.size())) {
             for (tt_comm *c : g_comm_list)
                 if (c->obj && tt_object_try_ref(c->obj)) snap.push_back(c->obj);
@@ -1041,7 +1042,7 @@ void tt_comm_thread_gone(tt_thread *t)
         tt_object *batch[64];
         size_t bn = 0;
         {
-            tt::ScopedLock lk(g_comm_list_lock);
+            tt::SysvScopedLock lk(g_comm_list_lock);
             for (tt_comm *c : g_comm_list) {
                 if (bn >= 64) break;
                 if (c->list_id <= after_id) continue;
@@ -1138,7 +1139,7 @@ BOOL tt_comm_flush(tt_object *o)
     tt::KeepErrno keep_errno;
     tt_comm *c = o->u.file.comm;
     {
-        tt::ScopedLock l(c->m);
+        tt::SysvScopedLock l(c->m);
         while (!c->writes.empty() && !c->stop && !tt_process_only_exiter())
             tt_cond_wait_look(&c->c, &c->m);
     }
@@ -1158,7 +1159,7 @@ static WINAPI BOOL tt_GetCommState(HANDLE h, DCB_ *d)
     int err = 0;
     if (!get_tio(c, &t, &err)) { tt_set_last_error(tt_errno_to_win(err)); return FALSE; }
     DCB_ out{};
-    { tt::ScopedLock l(c->m); fill_dcb(c, t, &out); }
+    { tt::SysvScopedLock l(c->m); fill_dcb(c, t, &out); }
     if (!tt_poke_copy(d, &out, sizeof out)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
@@ -1193,7 +1194,7 @@ static WINAPI BOOL tt_SetCommState(HANDLE h, const DCB_ *d)
     if (dcb.fOutxCtsFlow || dcb.fRtsControl == 2) t.c_cflag |= CRTSCTS;
     t.c_cc[K_VSTART] = (cc_t)dcb.XonChar; t.c_cc[K_VSTOP] = (cc_t)dcb.XoffChar;
     if (comm_ioctl(c->fd, TCSETS2_, &t, &err) < 0) { tt_set_last_error(err == EINVAL ? ERROR_INVALID_PARAMETER : tt_errno_to_win(err)); return FALSE; }
-    tt::ScopedLock l(c->m);
+    tt::SysvScopedLock l(c->m);
     c->kept = dcb;
     set_lines(c, (dcb.fDtrControl ? TIOCM_DTR : 0) | (dcb.fRtsControl ? TIOCM_RTS : 0), (dcb.fDtrControl ? 0 : TIOCM_DTR) | (dcb.fRtsControl ? 0 : TIOCM_RTS));
     return TRUE;
@@ -1205,7 +1206,7 @@ static WINAPI BOOL tt_GetCommTimeouts(HANDLE h, COMMTIMEOUTS_ *to)
     if (!c) return FALSE;
     if (!to || !tt_mem_writable(to, sizeof *to)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     COMMTIMEOUTS_ out;
-    { tt::ScopedLock l(c->m); out = c->to; }
+    { tt::SysvScopedLock l(c->m); out = c->to; }
     if (!tt_poke_copy(to, &out, sizeof out)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
@@ -1219,7 +1220,7 @@ static WINAPI BOOL tt_SetCommTimeouts(HANDLE h, const COMMTIMEOUTS_ *to)
     if (in.ReadIntervalTimeout == 0xFFFFFFFF && in.ReadTotalTimeoutMultiplier == 0xFFFFFFFF && in.ReadTotalTimeoutConstant == 0xFFFFFFFF) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
-    tt::ScopedLock l(c->m);
+    tt::SysvScopedLock l(c->m);
     c->to = in;
     return TRUE;
 }
@@ -1230,7 +1231,7 @@ static WINAPI BOOL tt_SetupComm(HANDLE h, DWORD in, DWORD out)
     if (!c) return FALSE;
     bool need_grow = false;
     {
-        tt::ScopedLock l(c->m);
+        tt::SysvScopedLock l(c->m);
         need_grow = (in > c->ring_cap);
     }
     uint8_t *nbuf = nullptr;
@@ -1241,7 +1242,7 @@ static WINAPI BOOL tt_SetupComm(HANDLE h, DWORD in, DWORD out)
     bool grew = false;
     uint8_t *old_ring = nullptr;
     {
-        tt::ScopedLock l(c->m);
+        tt::SysvScopedLock l(c->m);
         if (in > c->ring_cap && nbuf) {   /* the queue only grows; its contents stay */
             size_t k = c->count;
             ring_take(c, nbuf, k);
@@ -1291,7 +1292,7 @@ static WINAPI BOOL tt_PurgeComm(HANDLE h, DWORD flags)
     if (!c) return FALSE;
     if (!flags || (flags & ~0xFu)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     {
-        tt::ScopedLock l(c->m);
+        tt::SysvScopedLock l(c->m);
         cancel_ops(c, nullptr, nullptr, ((flags & 1) ? 1 << OP_WRITE : 0) | ((flags & 2) ? 1 << OP_READ : 0));
         if (flags & 4) tcflush(c->fd, TCOFLUSH);
         if (flags & 8) { tcflush(c->fd, TCIFLUSH); c->head = c->count = 0; c->rx80 = false; }
@@ -1313,7 +1314,7 @@ static WINAPI BOOL tt_ClearCommError(HANDLE h, DWORD *errors, COMSTAT_ *st)
     DWORD err_out = 0;
     COMSTAT_ st_out = {};
     {
-        tt::ScopedLock l(c->m);
+        tt::SysvScopedLock l(c->m);
         service(c);
         err_out = c->errors;
         c->errors = 0;
@@ -1340,7 +1341,7 @@ static WINAPI BOOL tt_EscapeCommFunction(HANDLE h, DWORD fn)
     tt::Ref r; tt_comm *c = comm_of(h, r);
     if (!c) return FALSE;
     tt::KeepErrno keep_errno;
-    tt::ScopedLock l(c->m);
+    tt::SysvScopedLock l(c->m);
     switch (fn) {
     case 1: tcflow(c->fd, TCOOFF); return TRUE;    /* SETXOFF: transmit as if XOFF was received */
     case 2: tcflow(c->fd, TCOON); return TRUE;     /* SETXON */
@@ -1364,7 +1365,7 @@ static WINAPI BOOL tt_GetCommModemStatus(HANDLE h, DWORD *st)
     if (!c) return FALSE;
     if (!st || !tt_mem_writable(st, sizeof *st)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     int b = 0;
-    { tt::ScopedLock l(c->m); b = modem_bits(c); }
+    { tt::SysvScopedLock l(c->m); b = modem_bits(c); }
     DWORD val = ((b & TIOCM_CTS) ? MS_CTS_ON : 0) | ((b & TIOCM_DSR) ? MS_DSR_ON : 0) | ((b & TIOCM_RNG) ? MS_RING_ON : 0) | ((b & TIOCM_CD) ? MS_RLSD_ON : 0);
     if (!tt_poke_copy(st, &val, sizeof val)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
@@ -1376,7 +1377,7 @@ static WINAPI BOOL tt_GetCommMask(HANDLE h, DWORD *mask)
     if (!c) return FALSE;
     if (!mask || !tt_mem_writable(mask, sizeof *mask)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     DWORD out = 0;
-    { tt::ScopedLock l(c->m); out = c->mask; }
+    { tt::SysvScopedLock l(c->m); out = c->mask; }
     if (!tt_poke_copy(mask, &out, sizeof out)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
@@ -1419,7 +1420,7 @@ static WINAPI BOOL tt_WaitCommEvent(HANDLE h, DWORD *mask, OVL *ov)
     if (!mask || !tt_mem_writable(mask, sizeof(*mask))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (ov && !tt_is_nt_req(ov) && !tt_mem_writable(ov, sizeof(OVL))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     {
-        tt::ScopedLock l(c->m);
+        tt::SysvScopedLock l(c->m);
         /* no events asked for, or another wait still pending: STATUS_INVALID_PARAMETER */
         if (!c->mask || c->wait) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
@@ -1455,7 +1456,7 @@ static WINAPI BOOL tt_TransmitCommChar(HANDLE h, char ch)
     uint64_t end = now_ms() + 1000;
     for (;;) {
         ssize_t w = write(c->fd, &ch, 1);
-        if (w == 1) { tt::ScopedLock l(c->m); c->tx_pending = true; wake_engine(c); return TRUE; }
+        if (w == 1) { tt::SysvScopedLock l(c->m); c->tx_pending = true; wake_engine(c); return TRUE; }
         if (w < 0 && errno != EAGAIN && errno != EINTR) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
         if (now_ms() >= end) { tt_set_last_error(ERROR_TIMEOUT); return FALSE; }
         tt_poll_fd_eintr(c->fd, POLLOUT, 10);

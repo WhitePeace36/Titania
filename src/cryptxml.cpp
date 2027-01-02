@@ -31,6 +31,7 @@
 #include "util/unwind_undo.h"
 #include "util/xml_esc.h"
 #include "util/code_ptr.h"
+#include "util/sysv_lock.h"
 
 #include <libxml/c14n.h>
 #include <libxml/parser.h>
@@ -1339,7 +1340,7 @@ HCRYPTXML_ alloc_handle_locked(const HandleEntry &entry)
 bool lookup_handle(HCRYPTXML_ h, HandleEntry &out)
 {
     if (!h) return false;
-    tt::ScopedLock lk(g_handle_lock);
+    tt::SysvScopedLock lk(g_handle_lock);
     auto it = g_handles.find((uintptr_t)h);
     if (it == g_handles.end()) return false;
     out = it->second;
@@ -2040,7 +2041,7 @@ static CRYPT_XML_TRANSFORM_CHAIN_CONFIG_ *g_guest_xform_cfg = nullptr;
 static const CRYPT_XML_ALGORITHM_INFO_ *guest_alg_info_table()
 {
     if (auto *p = __atomic_load_n(&g_guest_alg_tbl, __ATOMIC_ACQUIRE)) return p;
-    tt::ScopedLock lk(g_static_guest_lock);
+    tt::SysvScopedLock lk(g_static_guest_lock);
     if (g_guest_alg_tbl) return g_guest_alg_tbl;
     constexpr size_t count = sizeof(kAlgorithmInfoTable) / sizeof(kAlgorithmInfoTable[0]);
     auto wbytes = [](const WCHAR *s) -> size_t { return s ? (tt_wcslen(s) + 1) * sizeof(WCHAR) : 0; };
@@ -2075,7 +2076,7 @@ static const CRYPT_XML_ALGORITHM_INFO_ *guest_alg_info_table()
 static const CRYPT_XML_TRANSFORM_CHAIN_CONFIG_ *guest_transforms_config()
 {
     if (auto *p = __atomic_load_n(&g_guest_xform_cfg, __ATOMIC_ACQUIRE)) return p;
-    tt::ScopedLock lk(g_static_guest_lock);
+    tt::SysvScopedLock lk(g_static_guest_lock);
     if (g_guest_xform_cfg) return g_guest_xform_cfg;
     constexpr size_t count = sizeof(kTransformInfos) / sizeof(kTransformInfos[0]);
     size_t cfg_sz  = (sizeof(CRYPT_XML_TRANSFORM_CHAIN_CONFIG_) + 15u) & ~(size_t)15u;
@@ -2400,7 +2401,7 @@ static WINAPI HRESULT tt_CryptXmlOpenToDecode(
     /* Register document handle and child signature/reference handles atomically */
     bool reg_ok = true;
     {
-        tt::ScopedLock lk(g_handle_lock);
+        tt::SysvScopedLock lk(g_handle_lock);
         auto rollback_handles = [&]() {
             if (state->handle) { g_handles.erase((uintptr_t)state->handle); state->handle = nullptr; state->pub->hDocCtxt = nullptr; }
             for (auto &sp : state->sigs) {
@@ -2470,7 +2471,7 @@ static WINAPI HRESULT tt_CryptXmlGetSignature(HCRYPTXML_ hCryptXml, const CRYPT_
     }
     const CRYPT_XML_SIGNATURE_ *pub = nullptr;
     {
-        tt::ScopedLock dlk(e.doc->mtx);
+        tt::SysvScopedLock dlk(e.doc->mtx);
         if (e.sig_idx < e.doc->sigs.size())
             pub = e.doc->sigs[e.sig_idx]->pub.get();
     }
@@ -2490,7 +2491,7 @@ static WINAPI HRESULT tt_CryptXmlGetStatus(HCRYPTXML_ hCryptXml, CRYPT_XML_STATU
     CRYPT_XML_STATUS_ st{};
     bool ok = false;
     {
-        tt::ScopedLock dlk(e.doc->mtx);
+        tt::SysvScopedLock dlk(e.doc->mtx);
         if (e.kind == HandleKind::Doc) {
             st = e.doc->status;
             ok = true;
@@ -2517,7 +2518,7 @@ static WINAPI HRESULT tt_CryptXmlVerifySignature(HCRYPTXML_ hSignature, BCRYPT_K
     if (!lookup_handle(hSignature, e) || e.kind != HandleKind::Sig)
         return HR_CRYPT_XML_E_HANDLE;
 
-    tt::ScopedLock dlk(e.doc->mtx);
+    tt::SysvScopedLock dlk(e.doc->mtx);
     if (e.doc->closed || e.sig_idx >= e.doc->sigs.size())
         return HR_CRYPT_XML_E_HANDLE;
     SigState &ss = *e.doc->sigs[e.sig_idx];
@@ -2657,7 +2658,7 @@ static WINAPI HRESULT tt_CryptXmlClose(HCRYPTXML_ hCryptXml)
 
     std::shared_ptr<DocState> to_free;
     {
-        tt::ScopedLock lk(g_handle_lock);
+        tt::SysvScopedLock lk(g_handle_lock);
         auto it = g_handles.find((uintptr_t)hCryptXml);
         if (it == g_handles.end()) return HR_CRYPT_XML_E_HANDLE;
         bool is_encode_root = (it->second.kind == HandleKind::Sig && it->second.doc && it->second.doc->opened_to_encode);
@@ -2669,10 +2670,10 @@ static WINAPI HRESULT tt_CryptXmlClose(HCRYPTXML_ hCryptXml)
     }
     if (to_free) {
         /* Preserve lock order doc->mtx -> g_handle_lock: mark closed and erase child handles directly with zero allocations. */
-        tt::ScopedLock dlk(to_free->mtx);
+        tt::SysvScopedLock dlk(to_free->mtx);
         if (to_free->closed) return HR_CRYPT_XML_E_HANDLE;
         to_free->closed = true;
-        tt::ScopedLock lk(g_handle_lock);
+        tt::SysvScopedLock lk(g_handle_lock);
         if (to_free->handle) g_handles.erase((uintptr_t)to_free->handle);
         for (const auto &sp : to_free->sigs) {
             if (sp->handle) g_handles.erase((uintptr_t)sp->handle);
@@ -2697,7 +2698,7 @@ static WINAPI HRESULT tt_CryptXmlGetReference(HCRYPTXML_ hCryptXml, const CRYPT_
     }
     const CRYPT_XML_REFERENCE_ *pub = nullptr;
     {
-        tt::ScopedLock dlk(e.doc->mtx);
+        tt::SysvScopedLock dlk(e.doc->mtx);
         if (e.sig_idx < e.doc->sigs.size() && e.ref_idx < e.doc->sigs[e.sig_idx]->refs.size())
             pub = e.doc->sigs[e.sig_idx]->refs[e.ref_idx]->pub.get();
     }
@@ -2935,7 +2936,7 @@ static WINAPI HRESULT tt_CryptXmlOpenToEncode(const CRYPT_XML_TRANSFORM_CHAIN_CO
 
     HCRYPTXML_ hsig = nullptr;
     {
-        tt::ScopedLock lk(g_handle_lock);
+        tt::SysvScopedLock lk(g_handle_lock);
         state->handle = alloc_handle_locked({ HandleKind::Doc, state, 0, 0 });
         if (state->handle) {
             state->pub->hDocCtxt = state->handle;
@@ -3023,7 +3024,7 @@ static WINAPI HRESULT tt_CryptXmlAddObject(HCRYPTXML_ hSignatureOrObject, DWORD 
 
     const CRYPT_XML_OBJECT_ *ret_ptr = nullptr;
     {
-        tt::ScopedLock dlk(e.doc->mtx);
+        tt::SysvScopedLock dlk(e.doc->mtx);
         if (e.doc->closed || e.sig_idx >= e.doc->sigs.size()) return HR_CRYPT_XML_E_HANDLE;
         SigState &ss = *e.doc->sigs[e.sig_idx];
         auto ob = guest_new_zero<CRYPT_XML_OBJECT_>();
@@ -3047,7 +3048,7 @@ static WINAPI HRESULT tt_CryptXmlAddObject(HCRYPTXML_ hSignatureOrObject, DWORD 
         ss.pub->rgpObject = ss.pub_obj_ptrs.data();
     }
     if (ppObject && !tt_poke(ppObject, ret_ptr)) {
-        tt::ScopedLock dlk(e.doc->mtx);
+        tt::SysvScopedLock dlk(e.doc->mtx);
         if (!e.doc->closed && e.sig_idx < e.doc->sigs.size()) {
             SigState &ss = *e.doc->sigs[e.sig_idx];
             for (size_t i = ss.pub_objects.size(); i > 0; i--) {
@@ -3114,7 +3115,7 @@ static WINAPI HRESULT tt_CryptXmlCreateReference(HCRYPTXML_ hCryptXml, DWORD dwF
 
     HCRYPTXML_ href = nullptr;
     {
-        tt::ScopedLock dlk(e.doc->mtx);
+        tt::SysvScopedLock dlk(e.doc->mtx);
         if (e.doc->closed || e.sig_idx >= e.doc->sigs.size())
             return HR_CRYPT_XML_E_HANDLE;
         SigState &ss = *e.doc->sigs[e.sig_idx];
@@ -3154,7 +3155,7 @@ static WINAPI HRESULT tt_CryptXmlCreateReference(HCRYPTXML_ hCryptXml, DWORD dwF
         if (!ss.pub_ref_ptrs.empty()) ss.pub->SignedInfo.rgpReference = ss.pub_ref_ptrs.data();
         size_t ref_idx = ss.refs.size();
         {
-            tt::ScopedLock hlk(g_handle_lock);
+            tt::SysvScopedLock hlk(g_handle_lock);
             href = alloc_handle_locked({ HandleKind::Ref, e.doc, e.sig_idx, ref_idx });
         }
         if (!href) return HR_E_OUTOFMEMORY;
@@ -3167,8 +3168,8 @@ static WINAPI HRESULT tt_CryptXmlCreateReference(HCRYPTXML_ hCryptXml, DWORD dwF
     }
 
     if (!tt_poke(phReference, href)) {
-        tt::ScopedLock dlk(e.doc->mtx);
-        tt::ScopedLock hlk(g_handle_lock);
+        tt::SysvScopedLock dlk(e.doc->mtx);
+        tt::SysvScopedLock hlk(g_handle_lock);
         g_handles.erase((uintptr_t)href);
         if (!e.doc->closed && e.sig_idx < e.doc->sigs.size()) {
             SigState &ss = *e.doc->sigs[e.sig_idx];
@@ -3214,7 +3215,7 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
             return HR_CRYPT_XML_E_HANDLE;
         std::string digest_uri;
         {
-            tt::ScopedLock dlk(e.doc->mtx);
+            tt::SysvScopedLock dlk(e.doc->mtx);
             if (e.doc->closed || e.sig_idx >= e.doc->sigs.size() || e.ref_idx >= e.doc->sigs[e.sig_idx]->refs.size())
                 return HR_CRYPT_XML_E_HANDLE;
             const RefState &rs = *e.doc->sigs[e.sig_idx]->refs[e.ref_idx];
@@ -3340,7 +3341,7 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
                 EVP_MD_CTX_free(ctx);
                 return HR_CRYPT_XML_E_HANDLE;
             }
-            tt::ScopedLock dlk(e2.doc->mtx);
+            tt::SysvScopedLock dlk(e2.doc->mtx);
             if (e2.doc->closed || e2.sig_idx >= e2.doc->sigs.size() || e2.ref_idx >= e2.doc->sigs[e2.sig_idx]->refs.size()) {
                 xmlFreeDoc(xdoc);
                 ctx_undo.end();
@@ -3404,7 +3405,7 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
     HandleEntry e;
     if (!lookup_handle(hReference, e) || e.kind != HandleKind::Ref)
         return HR_CRYPT_XML_E_HANDLE;
-    tt::ScopedLock dlk(e.doc->mtx);
+    tt::SysvScopedLock dlk(e.doc->mtx);
     if (e.doc->closed || e.sig_idx >= e.doc->sigs.size() || e.ref_idx >= e.doc->sigs[e.sig_idx]->refs.size())
         return HR_CRYPT_XML_E_HANDLE;
     RefState &rs = *e.doc->sigs[e.sig_idx]->refs[e.ref_idx];
@@ -3451,7 +3452,7 @@ static WINAPI HRESULT tt_CryptXmlSetHMACSecret(HCRYPTXML_ hSignature, const BYTE
     }
     bool stored = false;
     {
-        tt::ScopedLock dlk(e.doc->mtx);
+        tt::SysvScopedLock dlk(e.doc->mtx);
         if (!e.doc->closed && e.sig_idx < e.doc->sigs.size()) {
             SigState &ss = *e.doc->sigs[e.sig_idx];
             ss.hmac_secret = std::move(secret);
@@ -3568,7 +3569,7 @@ static WINAPI HRESULT tt_CryptXmlSign(HCRYPTXML_ hSignature, ULONG_PTR hKey, DWO
     if (!lookup_handle(hSignature, e) || e.kind != HandleKind::Sig)
         return HR_CRYPT_XML_E_HANDLE;
 
-    tt::ScopedLock dlk(e.doc->mtx);
+    tt::SysvScopedLock dlk(e.doc->mtx);
     if (e.doc->closed || e.sig_idx >= e.doc->sigs.size())
         return HR_CRYPT_XML_E_HANDLE;
     SigState &ss = *e.doc->sigs[e.sig_idx];
@@ -3894,7 +3895,7 @@ static WINAPI HRESULT tt_CryptXmlEncode(HCRYPTXML_ hCryptXml, CRYPT_XML_CHARSET_
                 }
                 return true;
             };
-            tt::ScopedLock dlk(e.doc->mtx);
+            tt::SysvScopedLock dlk(e.doc->mtx);
             decl = e.doc->emit_doc_decl;
             if (cs == CHARSET_AUTO) cs = e.doc->output_charset != CHARSET_AUTO ? e.doc->output_charset : CHARSET_UTF8;
             if (e.kind == HandleKind::Sig && e.sig_idx < e.doc->sigs.size()) {

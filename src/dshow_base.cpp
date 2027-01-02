@@ -25,6 +25,7 @@
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
+#include "util/sysv_lock.h"
 #include <sched.h>
 #include <time.h>
 #include <cmath>
@@ -85,7 +86,7 @@ static DShowRef slot_swap(const void *key, DShowRef next)
     DShowBox *old = nullptr;
     DShowBox *nb = next.detach();
     {
-        tt::ScopedWrLock l(g_slot_mu);
+        tt::SysvScopedWrLock l(g_slot_mu);
         auto *m = slots_map_locked();
         if (m) {
             auto it = m->find(key);
@@ -123,7 +124,7 @@ static DShowRef slot_pin(const void *key)
 {
     DShowBox *b = nullptr;
     {
-        tt::ScopedRdLock l(g_slot_mu);
+        tt::SysvScopedRdLock l(g_slot_mu);
         if (g_slots) {
             auto it = g_slots->find(key);
             if (it != g_slots->end() && it->second) {
@@ -171,7 +172,7 @@ void weak_pin_undo(void *arg)
 WeakStripe *weak_pin_enter(const void *key, tt::UnwindUndo &u)
 {
     WeakStripe *st = weak_stripe(key);
-    tt::ScopedLock l(st->mu);
+    tt::SysvScopedLock l(st->mu);
     if (!tt_pin_add(st)) return nullptr;
     st->count++;
     u.held(st);
@@ -179,7 +180,7 @@ WeakStripe *weak_pin_enter(const void *key, tt::UnwindUndo &u)
 }
 void weak_pin_leave(WeakStripe *st, tt::UnwindUndo &u)
 {
-    tt::ScopedLock l(st->mu);
+    tt::SysvScopedLock l(st->mu);
     tt_pin_drop(st);
     --st->count;
     if (st->waiters) pthread_cond_broadcast(&st->cv);
@@ -196,7 +197,7 @@ void weak_pin_leave(WeakStripe *st, tt::UnwindUndo &u)
         if (s->waiters) s->waiters--;
     }, /*at_end=*/true);
     {
-        tt::ScopedLock l(st->mu);
+        tt::SysvScopedLock l(st->mu);
         uint32_t own = tt_pin_count(st);
         st->waiters++;
         wait_undo.held(st);
@@ -296,7 +297,7 @@ void ds_worker_drain_retired(void)
     tt::UnwindUndo repush(nullptr, ds_worker_repush_retired, /*at_end=*/true);
     DsWorker *list = nullptr;
     {
-        tt::ScopedLock l(g_ds_workers_mu);
+        tt::SysvScopedLock l(g_ds_workers_mu);
         list = g_ds_workers_retired;
         __atomic_store_n(&g_ds_workers_retired, (DsWorker *)nullptr, __ATOMIC_RELEASE);
         repush.held(list);
@@ -350,7 +351,7 @@ static DWORD WINAPI thread_thunk(void *p)
     const uint64_t fid = tt_fiber_id();
     tt_thread *me = tt_current();
     {
-        tt::ScopedLock l(g_ds_workers_mu);
+        tt::SysvScopedLock l(g_ds_workers_mu);
         w->fid = fid;
         if (!w->linked) {
             w->thread = me;
@@ -386,7 +387,7 @@ HANDLE thread_start(void (*fn)(void *), void *ctx)
     tt_thread *th = tr ? tr->u.thread.t : nullptr;
     bool free_now = false;
     {
-        tt::ScopedLock l(g_ds_workers_mu);
+        tt::SysvScopedLock l(g_ds_workers_mu);
         if (!w->done && !w->linked && th) {
             w->thread = th;
             w->linked = true;
@@ -441,7 +442,7 @@ void thread_wait(HANDLE h)
         bool wait_cv = false;
         bool wait_handle = false;
         {
-            tt::ScopedLock l(g_ds_workers_mu);
+            tt::SysvScopedLock l(g_ds_workers_mu);
             DsWorker *w = nullptr;
             for (DsWorker *cur = g_ds_workers; cur; cur = cur->next) {
                 if (cur->thread == target) { w = cur; break; }
@@ -846,7 +847,7 @@ public:
         std::vector<BYTE *> old_mem;
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (committed_) return S_OK;
             if (props_.cBuffers <= 0 || props_.cbBuffer <= 0) return VFW_E_SIZENOTSET;
             if (decommit_pending_ && all_.size() != free_.size()) { committed_ = true; decommit_pending_ = false; return S_OK; }
@@ -879,7 +880,7 @@ public:
         std::vector<Sample *> old_all;
         std::vector<BYTE *> old_mem;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!committed_) return S_OK;
             committed_ = false;
             if (all_.size() == free_.size()) detach_buffers_locked(old_all, old_mem);
@@ -899,7 +900,7 @@ public:
         AM_MEDIA_TYPE *old_mt = nullptr;
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             while (committed_ && free_.empty() && !tt_process_only_exiter()) {
                 if (flags & 4 /* AM_GBF_NOWAIT */) { hr = VFW_E_TIMEOUT; break; }
                 tt_cond_wait_look(&cond_, &lock_);
@@ -929,7 +930,7 @@ public:
         std::vector<Sample *> old_all;
         std::vector<BYTE *> old_mem;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             bool owned = false;
             for (Sample *a : all_) if (a == s) { owned = true; break; }
             if (!owned) return E_INVALIDARG;
@@ -2861,7 +2862,7 @@ class SystemClock final : public tt::AggCom<SystemClock, IReferenceClock_> {
     {
         DWORD_PTR id = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(advises_, advises_.size() + 1u)) return E_OUTOFMEMORY;
             if (!thread_) { thread_ = thread_start(timer, this); if (!thread_) return E_OUTOFMEMORY; }
             id = next_id_++;
@@ -2928,7 +2929,7 @@ public:
     }
     HRESULT WINAPI Unadvise(DWORD_PTR cookie) override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         for (size_t i = 0; i < advises_.size(); i++)
             if (advises_[i].id == cookie) { advises_[i] = advises_.back(); advises_.pop_back(); return S_OK; }
         return S_FALSE;

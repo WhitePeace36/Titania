@@ -23,6 +23,7 @@
 #include "util/k32_alloc.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 
 #include <atomic>
 #include <cstdio>
@@ -681,7 +682,7 @@ static WINAPI HANDLE tt_RouterLogRegisterA(LPCSTR lpszSource)
     std::string u8 = tt_u16_to_utf8(tt_acp_to_u16(src));
     uintptr_t h = 0;
     {
-        tt::ScopedLock lk(g_rt_mu);
+        tt::SysvScopedLock lk(g_rt_mu);
         if (tt::try_hash_insert_probe(g_rlog_clients)) {
             h = g_next_rlog_id++;
             g_rlog_clients.emplace(h, RouterLogClient_{ std::move(u8), 0 });
@@ -702,7 +703,7 @@ static WINAPI HANDLE tt_RouterLogRegisterW(LPCWSTR lpszSource)
     std::string src = tt_u16_to_utf8(w);
     uintptr_t h = 0;
     {
-        tt::ScopedLock lk(g_rt_mu);
+        tt::SysvScopedLock lk(g_rt_mu);
         if (tt::try_hash_insert_probe(g_rlog_clients)) {
             h = g_next_rlog_id++;
             g_rlog_clients.emplace(h, RouterLogClient_{ std::move(src), 0 });
@@ -727,7 +728,7 @@ static WINAPI void tt_RouterLogDeregisterW(HANDLE hLogHandle)
 static void rlog_bump_event(HANDLE hLogHandle)
 {
     if (!hLogHandle) return;
-    tt::ScopedLock lk(g_rt_mu);
+    tt::SysvScopedLock lk(g_rt_mu);
     auto it = g_rlog_clients.find((uintptr_t)hLogHandle);
     if (it != g_rlog_clients.end()) it->second.event_count++;
 }
@@ -889,7 +890,7 @@ static WINAPI DWORD tt_MprSetupProtocolEnum(DWORD dwTransportId, BYTE **lplpBuff
     memcpy(arr[1].wszProtocol, p1, 8u * sizeof(WCHAR));
     memcpy(arr[1].wszDLLName, d1, 12u * sizeof(WCHAR));
     {
-        tt::ScopedLock lk(g_rt_mu);
+        tt::SysvScopedLock lk(g_rt_mu);
         if (!tt::try_hash_insert_probe(g_mpr_proto_allocs)) {
             lk.unlock();
             tt_LocalFree(arr);
@@ -902,7 +903,7 @@ static WINAPI DWORD tt_MprSetupProtocolEnum(DWORD dwTransportId, BYTE **lplpBuff
     if (!tt_probe_poke_copy(lplpBuffer, &pub, sizeof pub) || !tt_probe_poke_copy(lpdwEntriesRead, &cnt, sizeof cnt)) {
         bool owned = false;
         {
-            tt::ScopedLock lk(g_rt_mu);
+            tt::SysvScopedLock lk(g_rt_mu);
             owned = g_mpr_proto_allocs.erase(arr) > 0;
         }
         if (owned) tt_LocalFree(arr);
@@ -1060,7 +1061,7 @@ static WINAPI WT_EVENT_ENTRY_ *tt_CreateWaitEvent(HANDLE pEvent, void *lpEventAt
     DWORD ev_id = 0;
     bool oom = false;
     {
-        tt::ScopedLock lk(g_rt_mu);
+        tt::SysvScopedLock lk(g_rt_mu);
         size_t need = 0, need_bi = 0;
         if (!tt::hash_insert_probe_bytes(g_wt_events, &need) ||
             (wi && (!tt::hash_insert_probe_bytes(g_wt_bindings, &need_bi) ||
@@ -1100,7 +1101,7 @@ static WINAPI WT_WORK_ITEM_ *tt_CreateWaitEventBinding(WT_EVENT_ENTRY_ *pee, RT_
         return nullptr;
     }
     {
-        tt::ScopedLock lk(g_rt_mu);
+        tt::SysvScopedLock lk(g_rt_mu);
         if (!g_wt_events.count(pee)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return nullptr;
@@ -1130,7 +1131,7 @@ static WINAPI WT_WORK_ITEM_ *tt_CreateWaitEventBinding(WT_EVENT_ENTRY_ *pee, RT_
     bool attached = false;
     bool oom = false;
     {
-        tt::ScopedLock lk(g_rt_mu);
+        tt::SysvScopedLock lk(g_rt_mu);
         if (g_wt_events.count(pee)) {
             if (!tt::try_hash_insert_probe(g_wt_bindings)) {
                 oom = true;
@@ -1197,7 +1198,7 @@ static WINAPI WT_TIMER_ENTRY_ *tt_CreateWaitTimer(RT_WORKERFUNCTION_ pFunction, 
     DWORD tm_id = 0;
     bool oom = false;
     {
-        tt::ScopedLock lk(g_rt_mu);
+        tt::SysvScopedLock lk(g_rt_mu);
         if (!tt::try_hash_insert_probe(g_wt_timers)) {
             oom = true;
         } else {
@@ -1232,7 +1233,7 @@ static WINAPI DWORD tt_DeRegisterWaitEventBinding(WT_WORK_ITEM_ *pwiWorkItem)
     bool owned = false;
     void *owned_ctx = nullptr;
     {
-        tt::ScopedLock lk(g_rt_mu);
+        tt::SysvScopedLock lk(g_rt_mu);
         auto it = g_wt_bindings.find(pwiWorkItem);
         if (it != g_wt_bindings.end()) {
             RT_LIST_ENTRY_ links{};
@@ -1291,7 +1292,7 @@ static WINAPI DWORD tt_RegisterWaitEventsTimers(RT_LIST_ENTRY_ *pLEventsToAdd, R
             cur = cur->Flink;
         }
     }
-    tt::ScopedLock lk(g_rt_mu);
+    tt::SysvScopedLock lk(g_rt_mu);
     size_t added = 0;
     for (size_t i = 0; i < evs.size(); ++i) {
         auto *ee = evs[i];
@@ -1334,7 +1335,7 @@ static WINAPI DWORD tt_DeRegisterWaitEventsTimers(RT_LIST_ENTRY_ *pLEvents, RT_L
         }
     }
     {
-        tt::ScopedLock lk(g_rt_mu);
+        tt::SysvScopedLock lk(g_rt_mu);
         for (auto *ee : evs) g_wt_reg_events.erase(ee);
         for (auto *te : tms) {
             auto it = g_wt_timers.find(te);
@@ -1361,7 +1362,7 @@ static WINAPI DWORD tt_UpdateWaitTimer(WT_TIMER_ENTRY_ *pte, int64_t *time)
     int64_t tval = 0;
     memcpy(&tval, time, sizeof(int64_t));
     {
-        tt::ScopedLock lk(g_rt_mu);
+        tt::SysvScopedLock lk(g_rt_mu);
         if (!g_wt_timers.count(pte)) return ERROR_INVALID_PARAMETER;
         DWORD st = RT_TIMER_ACTIVE;
         if (!tt_poke_copy(&pte->te_Timeout, &tval, sizeof(tval)) ||
@@ -1380,7 +1381,7 @@ static WINAPI void tt_WTFreeEvent(WT_EVENT_ENTRY_ *peeEvent)
         std::pair<WT_WORK_ITEM_ *, void *> batch[32];
         size_t n = 0;
         {
-            tt::ScopedLock lk(g_rt_mu);
+            tt::SysvScopedLock lk(g_rt_mu);
             if (first) {
                 g_wt_reg_events.erase(peeEvent);
                 auto eit = g_wt_events.find(peeEvent);
@@ -1416,7 +1417,7 @@ static WINAPI void tt_WTFreeTimer(WT_TIMER_ENTRY_ *pteTimer)
     if (!pteTimer) return;
     void *owned_ctx = nullptr;
     {
-        tt::ScopedLock lk(g_rt_mu);
+        tt::SysvScopedLock lk(g_rt_mu);
         auto it = g_wt_timers.find(pteTimer);
         if (it == g_wt_timers.end()) return;
         owned_ctx = it->second.owned_ctx;

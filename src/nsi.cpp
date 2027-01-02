@@ -16,6 +16,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
+#include "util/sysv_lock.h"
 #include <arpa/inet.h>
 #include <net/if.h>
 #include <linux/rtnetlink.h>
@@ -1272,7 +1273,7 @@ void *nsi_persist_alloc(SIZE_T n)
     void *p = nsi_heap_alloc(n);
     if (!p) return nullptr;
     {
-        tt::ScopedLock l(g_nsi_alloc_lock);
+        tt::SysvScopedLock l(g_nsi_alloc_lock);
         if (!tt::try_hash_insert_probe(g_nsi_persist_allocs)) {
             l.unlock();
             nsi_heap_free(p);
@@ -1288,7 +1289,7 @@ void nsi_persist_free(void *p)
     if (!p) return;
     bool owned = false;
     {
-        tt::ScopedLock l(g_nsi_alloc_lock);
+        tt::SysvScopedLock l(g_nsi_alloc_lock);
         auto it = g_nsi_persist_allocs.find(p);
         if (it != g_nsi_persist_allocs.end()) {
             g_nsi_persist_allocs.erase(it);
@@ -1352,7 +1353,7 @@ rw_override_res apply_active_rw_override(uint32_t mod, UINT table, const void *k
     nsi_obj_key k = make_obj_key(mod, table, key, key_sz);
     std::vector<BYTE> ov;
     {
-        tt::ScopedLock l(g_nsi_store_lock);
+        tt::SysvScopedLock l(g_nsi_store_lock);
         auto it = g_active_rw_store.find(k);
         if (it == g_active_rw_store.end() || it->second.empty()) return RW_OV_NONE;
         ov = it->second;
@@ -1373,7 +1374,7 @@ void notify_nsi_callbacks(uint32_t mod, UINT table, const std::vector<BYTE> &key
     auto *snap = new (std::nothrow) NotifSnap();
     if (!snap) return;
     {
-        tt::ScopedLock l(g_nsi_notif_lock);
+        tt::SysvScopedLock l(g_nsi_notif_lock);
         size_t n = 0;
         for (const nsi_cb_reg &r : g_nsi_notifs)
             if (r.mod == mod && r.table == table) n++;
@@ -1419,7 +1420,7 @@ DWORD do_set_all(uint32_t mod, UINT table, const table_spec &sp,
     if (action == NSI_SET_DELETE) {
         bool erased = false;
         {
-            tt::ScopedLock l(g_nsi_store_lock);
+            tt::SysvScopedLock l(g_nsi_store_lock);
             if (store != 0) erased |= (g_active_rw_store.erase(ok) > 0);
             if (store != 1) erased |= (g_persist_store.erase(ok) > 0);
         }
@@ -1444,7 +1445,7 @@ DWORD do_set_all(uint32_t mod, UINT table, const table_spec &sp,
     }
 
     {
-        tt::ScopedLock l(g_nsi_store_lock);
+        tt::SysvScopedLock l(g_nsi_store_lock);
         bool has_act = (store != 0 && g_active_rw_store.count(ok));
         bool has_per = (store != 1 && g_persist_store.count(ok));
         if (action == NSI_SET_CREATE_ONLY && (has_act || has_per))
@@ -1482,7 +1483,7 @@ DWORD do_set_param(uint32_t mod, UINT table, const table_spec &sp,
     if (action == NSI_SET_DELETE) {
         bool erased = false;
         {
-            tt::ScopedLock l(g_nsi_store_lock);
+            tt::SysvScopedLock l(g_nsi_store_lock);
             if (store != 0) erased |= (g_active_rw_store.erase(ok) > 0);
             if (store != 1) erased |= (g_persist_store.erase(ok) > 0);
         }
@@ -1514,7 +1515,7 @@ DWORD do_set_param(uint32_t mod, UINT table, const table_spec &sp,
     if (store != 0 && sp.has_get_all) {
         bool already_cached = false;
         {
-            tt::ScopedLock l(g_nsi_store_lock);
+            tt::SysvScopedLock l(g_nsi_store_lock);
             auto it = g_active_rw_store.find(ok);
             already_cached = (it != g_active_rw_store.end() && it->second.size() == sp.rw_sz);
         }
@@ -1523,7 +1524,7 @@ DWORD do_set_param(uint32_t mod, UINT table, const table_spec &sp,
     }
 
     {
-        tt::ScopedLock l(g_nsi_store_lock);
+        tt::SysvScopedLock l(g_nsi_store_lock);
         auto ait = g_active_rw_store.find(ok);
         auto pit = g_persist_store.find(ok);
         if (action == NSI_SET_CREATE_ONLY) {
@@ -1710,7 +1711,7 @@ static WINAPI DWORD tt_NsiAllocateAndGetTable(
     return NSI_ERR_NOT_ENOUGH_MEM;
 }
 
-static WINAPI DWORD tt_NsiGetAllParametersEx(NSI_GET_ALL_EX *params)
+static WINAPI __attribute__((noinline)) DWORD tt_NsiGetAllParametersEx(NSI_GET_ALL_EX *params)
 {
     tt_set_last_error(0);
     if (!params) return NSI_ERR_INVALID_PARAM;
@@ -1884,7 +1885,7 @@ static WINAPI DWORD tt_NsiEnumerateObjectsAllPersistentParametersWithMask(
 
     std::vector<std::pair<std::vector<BYTE>, nsi_persist_val>> rows;
     {
-        tt::ScopedLock l(g_nsi_store_lock);
+        tt::SysvScopedLock l(g_nsi_store_lock);
         size_t cnt = 0;
         for (const auto &kv : g_persist_store)
             if (kv.first.mod == mod && kv.first.table == table) cnt++;
@@ -2050,7 +2051,7 @@ static WINAPI DWORD tt_NsiGetAllPersistentParametersWithMask(
     nsi_obj_key ok = make_obj_key(mod, table, key, key_size);
     nsi_persist_val pv;
     {
-        tt::ScopedLock l(g_nsi_store_lock);
+        tt::SysvScopedLock l(g_nsi_store_lock);
         auto it = g_persist_store.find(ok);
         if (it == g_persist_store.end()) return NSI_ERR_NOT_FOUND;
         pv = it->second;
@@ -2082,7 +2083,7 @@ static WINAPI DWORD tt_NsiSetAllPersistentParametersWithMask(
     if (action == NSI_SET_DELETE) {
         bool erased = false;
         {
-            tt::ScopedLock l(g_nsi_store_lock);
+            tt::SysvScopedLock l(g_nsi_store_lock);
             erased = (g_persist_store.erase(ok) > 0);
         }
         if (!erased) return NSI_ERR_NOT_FOUND;
@@ -2109,7 +2110,7 @@ static WINAPI DWORD tt_NsiSetAllPersistentParametersWithMask(
     }
 
     {
-        tt::ScopedLock l(g_nsi_store_lock);
+        tt::SysvScopedLock l(g_nsi_store_lock);
         auto it = g_persist_store.find(ok);
         if (action == NSI_SET_CREATE_ONLY && it != g_persist_store.end())
             return NSI_ERR_ALREADY_EXISTS;
@@ -2147,14 +2148,14 @@ static WINAPI DWORD tt_NsiRegisterChangeNotificationEx(NSI_REG_NOTIF_EX *params)
 
     HANDLE h;
     {
-        tt::ScopedLock l(g_nsi_notif_lock);
+        tt::SysvScopedLock l(g_nsi_notif_lock);
         if (!tt::try_vec_grow(g_nsi_notifs, g_nsi_notifs.size() + 1))
             return NSI_ERR_NOT_ENOUGH_MEM;
         h = (HANDLE)(g_nsi_next_handle += 2);
         g_nsi_notifs.push_back({ h, mod, (UINT)p.table, p.callback, p.context });
     }
     if (!tt_poke(p.handle, h)) {
-        tt::ScopedLock l(g_nsi_notif_lock);
+        tt::SysvScopedLock l(g_nsi_notif_lock);
         for (size_t i = 0; i < g_nsi_notifs.size(); i++) {
             if (g_nsi_notifs[i].handle == h) {
                 g_nsi_notifs.erase(g_nsi_notifs.begin() + (ptrdiff_t)i);
@@ -2203,7 +2204,7 @@ static WINAPI DWORD tt_NsiDeregisterChangeNotificationEx(NSI_DEREG_NOTIF_EX *par
         if (!mod || params->table > 0xFFFFFFFFu) return NSI_ERR_INVALID_PARAM;
     }
 
-    tt::ScopedLock l(g_nsi_notif_lock);
+    tt::SysvScopedLock l(g_nsi_notif_lock);
     for (auto it = g_nsi_notifs.begin(); it != g_nsi_notifs.end(); ++it) {
         if (it->handle != params->handle) continue;
         if (mod && (it->mod != mod || it->table != (UINT)params->table))
@@ -2313,7 +2314,7 @@ static WINAPI DWORD tt_NsiObjectSecurity(NSI_OBJECT_SECURITY_PARAMS *params)
     const BYTE *src = k_default_sd;
     size_t src_len = sizeof(k_default_sd);
     {
-        tt::ScopedLock l(g_nsi_store_lock);
+        tt::SysvScopedLock l(g_nsi_store_lock);
         auto it = g_obj_security.find({ mod, (UINT)own.table });
         if (it != g_obj_security.end()) {
             if (!tt::try_vec_grow(sd, it->second.size()))
@@ -2356,7 +2357,7 @@ static WINAPI DWORD tt_NsiSetObjectSecurity(NSI_OBJECT_SECURITY_PARAMS *params)
     copy.resize(params->sec_desc_len);
     if (!tt_peek_copy(copy.data(), params->sec_desc, params->sec_desc_len)) return NSI_ERR_INVALID_PARAM;
     if (copy[0] != 1 /* SECURITY_DESCRIPTOR_REVISION */) return NSI_ERR_INVALID_PARAM;
-    tt::ScopedLock l(g_nsi_store_lock);
+    tt::SysvScopedLock l(g_nsi_store_lock);
     auto key = std::make_pair(mod, (UINT)params->table);
     if (g_obj_security.find(key) == g_obj_security.end() && !nsi_map_node_oom_ok(g_obj_security))
         return NSI_ERR_NOT_ENOUGH_MEM;

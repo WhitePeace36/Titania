@@ -31,6 +31,7 @@
 #include "util/pe_view.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
+#include "util/sysv_lock.h"
 #include "nt_hook_call.h"
 #include "codepage.h"
 #include "fingerprint.h"
@@ -208,7 +209,7 @@ static WINAPI BOOL tt_GetSystemFileCacheSize(SIZE_T *min_size, SIZE_T *max_size,
     SIZE_T min_v, max_v;
     DWORD flags_v;
     {
-        tt::ScopedLock lk(g_cache_lock);
+        tt::SysvScopedLock lk(g_cache_lock);
         min_v = g_cache_min;
         max_v = g_cache_max;
         flags_v = g_cache_flags;
@@ -1111,7 +1112,7 @@ static WINAPI NTSTATUS tt_RemapPredefinedHandleInternal(HKEY hkey, HKEY override
     HKEY old_h = nullptr;
     tt_object *old_obj = nullptr;
     {
-        tt::ScopedLock lk(g_predef_lock);
+        tt::SysvScopedLock lk(g_predef_lock);
         old_h = g_predef_remap[idx];
         old_obj = g_predef_remap_obj[idx];
         g_predef_remap[idx] = dup;
@@ -1890,7 +1891,7 @@ static HANDLE begin_update_resource_impl(const std::u16string &wpath, BOOL delet
         return nullptr;
     }
     {
-        tt::ScopedLock lk(g_resupd_lock);
+        tt::SysvScopedLock lk(g_resupd_lock);
         if (g_resupd_active.find(ctx->hglobal) == g_resupd_active.end() &&
             !tt::try_hash_insert_probe(g_resupd_active)) {
             lk.unlock();
@@ -1945,7 +1946,7 @@ static BOOL update_resource_impl(HANDLE hupd, ResIdKey tk, ResIdKey nk, WORD lan
         }
     }
 
-    tt::ScopedLock lk(g_resupd_lock);
+    tt::SysvScopedLock lk(g_resupd_lock);
     auto found = g_resupd_active.find(hupd);
     if (found == g_resupd_active.end()) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -2101,7 +2102,7 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
     if (!hupd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     ResUpdateCtx *ctx = nullptr;
     {
-        tt::ScopedLock lk(g_resupd_lock);
+        tt::SysvScopedLock lk(g_resupd_lock);
         auto it = g_resupd_active.find(hupd);
         if (it == g_resupd_active.end()) {
             if (discard) { tt_set_last_error(0); return TRUE; }
@@ -2424,7 +2425,7 @@ static std::unordered_map<DWORD, NLS_LOCALE_DESC_ *> g_nls_descs;
 static const NLS_LOCALE_DESC_ *get_nls_desc(DWORD lcid)
 {
     {
-        tt::ScopedLock lk(g_nls_desc_lock);
+        tt::SysvScopedLock lk(g_nls_desc_lock);
         auto it = g_nls_descs.find(lcid);
         if (it != g_nls_descs.end()) return it->second;
     }
@@ -2434,7 +2435,7 @@ static const NLS_LOCALE_DESC_ *get_nls_desc(DWORD lcid)
     d->lcid = lcid;
     NLS_LOCALE_DESC_ *res = nullptr;
     {
-        tt::ScopedLock lk(g_nls_desc_lock);
+        tt::SysvScopedLock lk(g_nls_desc_lock);
         auto it = g_nls_descs.find(lcid);
         if (it != g_nls_descs.end()) res = it->second;
         else if (tt::try_hash_insert_probe(g_nls_descs)) { g_nls_descs[lcid] = d; res = d; }
@@ -3075,7 +3076,7 @@ static void load_intl_reg_overrides_once(void)
         }
     }
     {
-        tt::ScopedLock lk(g_locale_ov_lock);
+        tt::SysvScopedLock lk(g_locale_ov_lock);
         uint64_t mask = 0;
         size_t missing = 0;
         for (const auto &kv : found) {
@@ -3129,7 +3130,7 @@ extern "C" int tt_nls_get_locale_override(DWORD lcid, DWORD user_lcid, DWORD lct
     }
     if (st < 2) return -1;
     if (!(__atomic_load_n(&g_override_lctype_mask, __ATOMIC_ACQUIRE) & (1ULL << idx))) return -1;
-    tt::ScopedLock lk(g_locale_ov_lock);
+    tt::SysvScopedLock lk(g_locale_ov_lock);
     auto it = g_locale_overrides.find(((uint64_t)lcid << 32) | (uint64_t)(lctype & 0xFFFFu));
     if (it == g_locale_overrides.end() && lcid == user_lcid)
         it = g_locale_overrides.find(((uint64_t)0x0400u << 32) | (uint64_t)(lctype & 0xFFFFu));
@@ -3214,7 +3215,7 @@ static BOOL set_locale_info_impl(DWORD lcid, DWORD lctype, std::u16string wdata)
         vals[i] = wdata;
     }
     {
-        tt::ScopedLock lk(g_locale_ov_lock);
+        tt::SysvScopedLock lk(g_locale_ov_lock);
         size_t missing = 0;
         for (int i = 0; i < nkeys; i++) {
             if (g_locale_overrides.find(keys[i]) == g_locale_overrides.end()) missing++;
@@ -3280,7 +3281,7 @@ static WINAPI BOOL tt_SetLocaleInfoA(DWORD lcid, DWORD lctype, const char *data)
 static int set_calendar_info_impl(DWORD lcid, DWORD calid, DWORD caltype, std::u16string wdata)
 {
     if (!calid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    tt::ScopedLock lk(g_locale_ov_lock);
+    tt::SysvScopedLock lk(g_locale_ov_lock);
     uint64_t key = ((uint64_t)lcid << 32) | ((uint64_t)(calid & 0xFFu) << 24) | (uint64_t)(caltype & 0xFFFFu);
     auto it = g_calendar_overrides.find(key);
     if (it != g_calendar_overrides.end()) {
@@ -3540,7 +3541,7 @@ static WINAPI BOOLEAN tt_RtlIsEcCode(ULONG_PTR addr)
 
 void tt_get_system_time_adjustment_state(DWORD *adj, BOOL *disabled)
 {
-    tt::ScopedLock lk(g_time_adj_lock);
+    tt::SysvScopedLock lk(g_time_adj_lock);
     if (adj) *adj = g_time_adj;
     if (disabled) *disabled = g_time_adj_disabled;
 }
@@ -3549,7 +3550,7 @@ bool tt_get_tz_override(void *tzi_out)
 {
     TIME_ZONE_INFORMATION_K32 copy{};
     {
-        tt::ScopedLock lk(g_tz_override_lock);
+        tt::SysvScopedLock lk(g_tz_override_lock);
         if (!g_tz_has_override) return false;
         copy = g_tz_override;
     }
@@ -3564,14 +3565,14 @@ void tt_set_tz_override(const void *tzi_in)
     memcpy(&copy, tzi_in, sizeof(copy));
     copy.StandardName[31] = 0;
     copy.DaylightName[31] = 0;
-    tt::ScopedLock lk(g_tz_override_lock);
+    tt::SysvScopedLock lk(g_tz_override_lock);
     g_tz_override = copy;
     g_tz_has_override = true;
     __atomic_store_n(&tt_tz_is_set, true, __ATOMIC_RELEASE);
 }
 void tt_clear_tz_override(void)
 {
-    tt::ScopedLock lk(g_tz_override_lock);
+    tt::SysvScopedLock lk(g_tz_override_lock);
     g_tz_has_override = false;
     __atomic_store_n(&tt_tz_is_set, false, __ATOMIC_RELEASE);
 }

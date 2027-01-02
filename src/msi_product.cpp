@@ -31,6 +31,7 @@
 #include "util/host_clock.h"
 #include "util/io_threads.h"
 #include "util/time64.h"
+#include "util/sysv_lock.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/evp.h>
@@ -868,7 +869,7 @@ void publish_product(Package *p)
                     if (iname.empty() || iname == u"." || iname == u".." || iname.find_first_of(u"\\/:*?\"<>|") != ustr::npos) continue;
                     std::shared_ptr<Blob> blob;
                     {
-                        tt::ScopedLock dl(p->db->lock);
+                        tt::SysvScopedLock dl(p->db->lock);
                         blob = p->db->stream(u"Icon." + iname);
                     }
                     if (!blob) continue;
@@ -1357,14 +1358,14 @@ static WINAPI UINT tt_MsiSetExternalUIRecord(void *handler, DWORD filter, void *
 static UINT enable_log(DWORD mode, const ustr &path, DWORD attrs, bool have_path, bool check_create = false)
 {
     if (!have_path || path.empty() || !mode) {
-        tt::ScopedLock l(ui_lock);
+        tt::SysvScopedLock l(ui_lock);
         ui.log_gen++;   /* open package logs reopen (this call may truncate their file) */
         ui.log_path.clear(); ui.log_mode = 0;
         return ERROR_SUCCESS;
     }
     std::string u = unix_path(path);
     if (u.empty()) {
-        tt::ScopedLock l(ui_lock);
+        tt::SysvScopedLock l(ui_lock);
         ui.log_gen++;
         if (check_create) return ERROR_INVALID_PARAMETER;
         ui.log_path.clear(); ui.log_mode = mode;
@@ -1383,11 +1384,11 @@ static UINT enable_log(DWORD mode, const ustr &path, DWORD attrs, bool have_path
         }
     }
     if (fd < 0 && check_create) {
-        tt::ScopedLock l(ui_lock);
+        tt::SysvScopedLock l(ui_lock);
         ui.log_gen++;
         return E_INSTALL_LOG_FAILURE;
     }
-    tt::ScopedLock l(ui_lock);
+    tt::SysvScopedLock l(ui_lock);
     ui.log_gen++;
     ui.log_path = u; ui.log_mode = mode; ui.log_append = attrs & 1;
     return ERROR_SUCCESS;
@@ -3951,7 +3952,7 @@ static UINT determine_applicable(const ustr &pkg, DWORD n, const ustr *data, con
     if (!db) return 14 /* ERROR_OUTOFMEMORY */;
     if (db->open(win_full_path(pkg), 0, ustr()) || !memcmp(db->clsid, CLSID_MSI_PATCH, 16) || !memcmp(db->clsid, CLSID_MSI_TRANSFORM, 16))
         return E_INSTALL_PACKAGE_OPEN_FAILED;
-    tt::ScopedLock l(db->lock);
+    tt::SysvScopedLock l(db->lock);
     determine_sequence(db.get(), n, data, types, order, status);
     return ERROR_SUCCESS;
 }
@@ -4492,7 +4493,7 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
     std::set<int> old_media;
     size_t old_patch_rows = 0;
     {
-        tt::ScopedLock l(db->lock);
+        tt::SysvScopedLock l(db->lock);
         if (!patch_applicable(db.get(), pf)) return E_PATCH_TARGET_NOT_FOUND;
         if (Table *m = db->table(u"Media")) {
             int cd = m->col(u"DiskId");
@@ -4529,7 +4530,7 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
         }
         if (!has_sum) continue;
         {
-            tt::ScopedLock l(db->lock);
+            tt::SysvScopedLock l(db->lock);
             if (!xform_suminfo_valid(db.get(), sum)) continue;
         }
         uint64_t rnd = 0;
@@ -4563,7 +4564,7 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
     std::vector<ExtractJob> extract_jobs;
 
     {
-    tt::ScopedLock l(db->lock);
+    tt::SysvScopedLock l(db->lock);
     if (Table *pt = db->table(u"Patch")) {
         if (pt->rows.size() > old_patch_rows) return E_PATCH_PACKAGE_UNSUPPORTED;
     }
@@ -4913,7 +4914,7 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
 
     UINT cr;
     {
-        tt::ScopedLock l(db->lock);
+        tt::SysvScopedLock l(db->lock);
         cr = db->commit();
     }
     if (cr) return cr;
@@ -5773,7 +5774,7 @@ static WINAPI UINT tt_MsiMessageBoxExW(void *hwnd, const WCHAR *text, const WCHA
     if (text && !probe_wstr(text, tw)) return 0;
     if (caption && !probe_wstr(caption, cw)) return 0;
     int level = 5;
-    { tt::ScopedLock l(ui_lock); level = ui.level; }
+    { tt::SysvScopedLock l(ui_lock); level = ui.level; }
     if ((level & 0x0F) == 2 /* INSTALLUILEVEL_NONE */) return msi_default_mb_result(uType);
     typedef int (WINAPI *mbw_t)(void *, const WCHAR *, const WCHAR *, UINT, WORD);
     if (auto pMb = api<mbw_t>("user32", "MessageBoxExW"))
@@ -6077,7 +6078,7 @@ WINAPI DWORD msiserver_ctrl(DWORD code, DWORD, void *, void *)
     if (code == 1 /* SERVICE_CONTROL_STOP */ || code == 5 /* SERVICE_CONTROL_SHUTDOWN */) {
         void *sh;
         {
-            tt::ScopedLock lk(g_msiserver_mu);
+            tt::SysvScopedLock lk(g_msiserver_mu);
             g_msiserver_stop = true;
             sh = g_msiserver_sh;
             pthread_cond_broadcast(&g_msiserver_cv);
@@ -6090,19 +6091,19 @@ WINAPI DWORD msiserver_ctrl(DWORD code, DWORD, void *, void *)
 
 WINAPI void msiserver_service_main(DWORD, WCHAR **)
 {
-    { tt::ScopedLock lk(g_msiserver_mu); g_msiserver_stop = false; g_msiserver_sh = nullptr; }
+    { tt::SysvScopedLock lk(g_msiserver_mu); g_msiserver_stop = false; g_msiserver_sh = nullptr; }
     void *sh = api<void *(WINAPI *)(const WCHAR *, void *, void *)>("advapi32", "RegisterServiceCtrlHandlerExW")(
         (const WCHAR *)u"msiserver", (void *)msiserver_ctrl, nullptr);
     if (!sh) return;
     bool stopped;
     {
-        tt::ScopedLock lk(g_msiserver_mu);
+        tt::SysvScopedLock lk(g_msiserver_mu);
         g_msiserver_sh = sh;
         stopped = g_msiserver_stop;
     }
     if (!stopped) msiserver_set_status(sh, 4 /* SERVICE_RUNNING */, 5 /* SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN */);
     {
-        tt::ScopedLock lk(g_msiserver_mu);
+        tt::SysvScopedLock lk(g_msiserver_mu);
         while (!g_msiserver_stop && !tt_process_is_terminating()) tt_cond_wait_look(&g_msiserver_cv, &g_msiserver_mu);
     }
     msiserver_set_status(sh, 1 /* SERVICE_STOPPED */, 0);
