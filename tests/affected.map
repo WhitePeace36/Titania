@@ -31558,3 +31558,9 @@ src/comdlg.cpp                         ^test_h89_p3_com42_1440\b
 src/rpcproxy.cpp                       ^test_h89_p3_com42_1440\b
 src/msvcirt.cpp                        ^test_h89_p3_com42_1440\b
 tests/test_h89_p3_com42_1440.c         ^test_h89_p3_com42_1440\b
+# test_h89_p3_com41_1440: Bug Hunt 89 P3 COM41 (H84-AV-12 + H87-PRF-06 Wave 41)
+src/mfplat.cpp                         ^test_h89_p3_com41_1440\b
+src/dstorage.cpp                       ^test_h89_p3_com41_1440\b
+src/explorer.cpp                       ^test_h89_p3_com41_1440\b
+src/xps.cpp                            ^test_h89_p3_com41_1440\b
+tests/test_h89_p3_com41_1440.c         ^test_h89_p3_com41_1440\b

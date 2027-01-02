@@ -7,9 +7,13 @@
  *       CreateStreamSenderOnIStream, DDLogHelper
  */
 #include "titania.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/sysv_lock.h"
 #include "com.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -252,17 +256,13 @@ struct XpsPrintJobObj final : tt::Com<XpsPrintJobObj, IXpsPrintJob_> {
     explicit XpsPrintJobObj(XpsPrintJobState *s) : st_(s) { st_->add_ref(); }
     ~XpsPrintJobObj() { st_->release(); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IXpsPrintJob_) {
-            AddRef();
-            *out = static_cast<IXpsPrintJob_ *>(this);
-            return S_OK;
-        }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IXpsPrintJob_)
+            return tt::com_publish(out, static_cast<IXpsPrintJob_ *>(this), this);
         return E_NOINTERFACE;
     }
 
@@ -271,16 +271,16 @@ struct XpsPrintJobObj final : tt::Com<XpsPrintJobObj, IXpsPrintJob_> {
         return st_->finish_job(true);
     }
 
-    HRESULT WINAPI GetJobStatus(XPS_JOB_STATUS_ *jobStatus) override
+    HRESULT WINAPI TT_NOSP GetJobStatus(XPS_JOB_STATUS_ *jobStatus) override
     {
         if (!jobStatus || !tt_mem_writable(jobStatus, sizeof(*jobStatus))) return E_POINTER;
-        XPS_JOB_STATUS_ snap = {};
+        XPS_JOB_STATUS_ snap;
+        memset(&snap, 0, sizeof(snap));
         {
             tt::ScopedLock g(st_->mu);
             snap = st_->status;
         }
-        *jobStatus = snap;
-        return S_OK;
+        return tt_probe_poke_copy(jobStatus, &snap, sizeof(snap)) ? S_OK : E_POINTER;
     }
 };
 
@@ -290,36 +290,28 @@ struct XpsPrintJobStreamObj final : tt::Com<XpsPrintJobStreamObj, IXpsPrintJobSt
     XpsPrintJobStreamObj(XpsPrintJobState *s, bool ticket) : st_(s), is_ticket_(ticket) { st_->add_ref(); }
     ~XpsPrintJobStreamObj() { st_->release(); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_ISequentialStream_ || *piid == IID_IXpsPrintJobStream_) {
-            AddRef();
-            *out = static_cast<IXpsPrintJobStream_ *>(this);
-            return S_OK;
-        }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_ISequentialStream_ || g == IID_IXpsPrintJobStream_)
+            return tt::com_publish(out, static_cast<IXpsPrintJobStream_ *>(this), this);
         return E_NOINTERFACE;
     }
 
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
     {
         (void)pv; (void)cb;
-        if (pcbRead) {
-            if (!tt_mem_writable(pcbRead, sizeof(*pcbRead))) return E_POINTER;
-            *pcbRead = 0;
-        }
+        if (pcbRead && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pcbRead), 0))
+            return E_POINTER;
         return E_NOTIMPL;
     }
 
     HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override
     {
-        if (pcbWritten) {
-            if (!tt_mem_writable(pcbWritten, sizeof(*pcbWritten))) return E_POINTER;
-            *pcbWritten = 0;
-        }
+        if (pcbWritten && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pcbWritten), 0))
+            return E_POINTER;
         if (cb > 0 && (!pv || !tt_mem_readable(pv, cb))) return STG_E_INVALIDPOINTER_;
 
         HANDLE ep = nullptr;
@@ -343,7 +335,8 @@ struct XpsPrintJobStreamObj final : tt::Com<XpsPrintJobStreamObj, IXpsPrintJobSt
             ULONG off = 0;
             do {
                 ULONG n = std::min<ULONG>(cb - off, (ULONG)sizeof(chunk));
-                if (n > 0) memcpy(chunk, (const BYTE *)pv + off, n);
+                if (n > 0 && !tt_probe_peek_copy(chunk, (const BYTE *)pv + off, n))
+                    return STG_E_INVALIDPOINTER_;
                 DWORD w = 0;
                 {
                     tt::SysvScopedLock g(st_->mu);
@@ -370,7 +363,8 @@ struct XpsPrintJobStreamObj final : tt::Com<XpsPrintJobStreamObj, IXpsPrintJobSt
                 if (w < n) break;
             } while (off < cb);
         }
-        if (pcbWritten) *pcbWritten = total_written;
+        if (pcbWritten && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pcbWritten), total_written))
+            return E_POINTER;
         signal_handle(ep);
         return S_OK;
     }
@@ -397,17 +391,13 @@ struct XpsOMPackageWriterObj final : tt::Com<XpsOMPackageWriterObj, IXpsOMPackag
     explicit XpsOMPackageWriterObj(XpsPrintJobState *s) : st_(s) { st_->add_ref(); }
     ~XpsOMPackageWriterObj() { st_->release(); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IXpsOMPackageWriter_) {
-            AddRef();
-            *out = static_cast<IXpsOMPackageWriter_ *>(this);
-            return S_OK;
-        }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IXpsOMPackageWriter_)
+            return tt::com_publish(out, static_cast<IXpsOMPackageWriter_ *>(this), this);
         return E_NOINTERFACE;
     }
 
@@ -478,8 +468,7 @@ struct XpsOMPackageWriterObj final : tt::Com<XpsOMPackageWriterObj, IXpsOMPackag
             tt::ScopedLock g(st_->mu);
             closed = closed_;
         }
-        *isClosed = closed ? TRUE : FALSE;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(isClosed), closed ? (uint32_t)TRUE : (uint32_t)FALSE) ? S_OK : E_POINTER;
     }
 };
 
@@ -488,17 +477,13 @@ struct XpsOMPackageTargetObj final : tt::Com<XpsOMPackageTargetObj, IXpsOMPackag
     explicit XpsOMPackageTargetObj(XpsPrintJobState *s) : st_(s) { st_->add_ref(); }
     ~XpsOMPackageTargetObj() { st_->release(); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IXpsOMPackageTarget_) {
-            AddRef();
-            *out = static_cast<IXpsOMPackageTarget_ *>(this);
-            return S_OK;
-        }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IXpsOMPackageTarget_)
+            return tt::com_publish(out, static_cast<IXpsOMPackageTarget_ *>(this), this);
         return E_NOINTERFACE;
     }
 
@@ -508,14 +493,11 @@ struct XpsOMPackageTargetObj final : tt::Com<XpsOMPackageTargetObj, IXpsOMPackag
                                             IXpsOMPackageWriter_ **packageWriter) override
     {
         (void)documentSequencePrintTicket; (void)discardControlPartName;
-        if (!packageWriter || !tt_mem_writable(packageWriter, sizeof(*packageWriter))) return E_POINTER;
-        *packageWriter = nullptr;
+        if (!tt::com_clear(packageWriter)) return E_POINTER;
         if (!documentSequencePartName || !tt_mem_readable(documentSequencePartName, sizeof(void *)))
             return E_POINTER;
         auto *w = new (std::nothrow) XpsOMPackageWriterObj(st_);
-        if (!w) return E_OUTOFMEMORY;
-        *packageWriter = static_cast<IXpsOMPackageWriter_ *>(w);
-        return S_OK;
+        return tt::com_publish_owned(packageWriter, static_cast<IXpsOMPackageWriter_ *>(w), w);
     }
 };
 
@@ -562,26 +544,20 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
 
     ~SeekableBufferStream() { pthread_mutex_destroy(&mu_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_ISequentialStream_ || *piid == IID_IStream_) {
-            AddRef();
-            *out = static_cast<IStream_ *>(this);
-            return S_OK;
-        }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_ISequentialStream_ || g == IID_IStream_)
+            return tt::com_publish(out, static_cast<IStream_ *>(this), this);
         return E_NOINTERFACE;
     }
 
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
     {
-        if (pcbRead) {
-            if (!tt_mem_writable(pcbRead, sizeof(*pcbRead))) return STG_E_INVALIDPOINTER_;
-            *pcbRead = 0;
-        }
+        if (pcbRead && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pcbRead), 0))
+            return STG_E_INVALIDPOINTER_;
         if (cb > 0 && (!pv || !tt_mem_writable(pv, cb))) return STG_E_INVALIDPOINTER_;
         BYTE *raw = nullptr;
         ULONG got = 0;
@@ -599,16 +575,15 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
         }
         tt::Malloc<BYTE> tmp(raw);
         if (got && !tt_probe_poke_copy(pv, tmp.get(), got)) return STG_E_INVALIDPOINTER_;
-        if (pcbRead) *pcbRead = got;
+        if (pcbRead && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pcbRead), got))
+            return STG_E_INVALIDPOINTER_;
         return got == cb ? S_OK : S_FALSE;
     }
 
     HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override
     {
-        if (pcbWritten) {
-            if (!tt_mem_writable(pcbWritten, sizeof(*pcbWritten))) return STG_E_INVALIDPOINTER_;
-            *pcbWritten = 0;
-        }
+        if (pcbWritten && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pcbWritten), 0))
+            return STG_E_INVALIDPOINTER_;
         if (cb > 0 && (!pv || !tt_mem_readable(pv, cb))) return STG_E_INVALIDPOINTER_;
         tt::Malloc<BYTE> tmp(cb ? (BYTE *)malloc(cb) : nullptr);
         if (cb && !tmp) return E_OUTOFMEMORY;
@@ -622,11 +597,12 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
             if (cb) memcpy(data_.p + (size_t)pos_, tmp.get(), cb);
             pos_ = end;
         }
-        if (pcbWritten) *pcbWritten = cb;
+        if (pcbWritten && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pcbWritten), cb))
+            return STG_E_INVALIDPOINTER_;
         return S_OK;
     }
 
-    HRESULT WINAPI Seek(LONGLONG dlibMove, DWORD dwOrigin, ULONGLONG *plibNewPosition) override
+    HRESULT WINAPI TT_NOSP Seek(LONGLONG dlibMove, DWORD dwOrigin, ULONGLONG *plibNewPosition) override
     {
         if (plibNewPosition && !tt_mem_writable(plibNewPosition, sizeof(*plibNewPosition)))
             return STG_E_INVALIDPOINTER_;
@@ -643,7 +619,8 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
             pos_ = (ULONGLONG)next;
             new_pos = pos_;
         }
-        if (plibNewPosition) *plibNewPosition = new_pos;
+        if (plibNewPosition && !tt_probe_poke_copy(plibNewPosition, &new_pos, sizeof(new_pos)))
+            return STG_E_INVALIDPOINTER_;
         return S_OK;
     }
 
@@ -657,14 +634,11 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
 
     HRESULT WINAPI CopyTo(IStream_ *pstm, ULONGLONG cb, ULONGLONG *pcbRead, ULONGLONG *pcbWritten) override
     {
-        if (pcbRead) {
-            if (!tt_mem_writable(pcbRead, sizeof(*pcbRead))) return STG_E_INVALIDPOINTER_;
-            *pcbRead = 0;
-        }
-        if (pcbWritten) {
-            if (!tt_mem_writable(pcbWritten, sizeof(*pcbWritten))) return STG_E_INVALIDPOINTER_;
-            *pcbWritten = 0;
-        }
+        if ((pcbRead && !tt_mem_writable(pcbRead, sizeof(*pcbRead))) ||
+            (pcbWritten && !tt_mem_writable(pcbWritten, sizeof(*pcbWritten))))
+            return STG_E_INVALIDPOINTER_;
+        if (pcbRead && !tt_poke_zero(pcbRead, sizeof(*pcbRead))) return STG_E_INVALIDPOINTER_;
+        if (pcbWritten && !tt_poke_zero(pcbWritten, sizeof(*pcbWritten))) return STG_E_INVALIDPOINTER_;
         if (!pstm || !tt_probe_com_slots(pstm, {4}, false)) return STG_E_INVALIDPOINTER_;
         size_t n = 0;
         tt::Box<tt::TryBuf> chunk;
@@ -704,17 +678,16 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
             tt::SysvScopedLock g(mu_);
             sz = data_.len;
         }
-        STATSTG_xps_ st = {};
+        STATSTG_xps_ st;
+        memset(&st, 0, sizeof(st));
         st.type = 2 /* STGTY_STREAM */;
         st.cbSize = sz;
-        *pstatstg = st;
-        return S_OK;
+        return tt_probe_poke_copy(pstatstg, &st, sizeof(st)) ? S_OK : STG_E_INVALIDPOINTER_;
     }
 
     HRESULT WINAPI Clone(IStream_ **ppstm) override
     {
-        if (!ppstm || !tt_mem_writable(ppstm, sizeof(*ppstm))) return STG_E_INVALIDPOINTER_;
-        *ppstm = nullptr;
+        if (!ppstm || !tt::com_clear(ppstm)) return STG_E_INVALIDPOINTER_;
         auto *c = new (std::nothrow) SeekableBufferStream();
         if (!c) return E_OUTOFMEMORY;
         bool ok = false;
@@ -727,7 +700,10 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
             c->Release();
             return E_OUTOFMEMORY;
         }
-        *ppstm = static_cast<IStream_ *>(c);
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(ppstm), static_cast<IStream_ *>(c))) {
+            c->Release();
+            return STG_E_INVALIDPOINTER_;
+        }
         return S_OK;
     }
 };
@@ -790,26 +766,20 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
         return S_OK;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_ISequentialStream_ || *piid == IID_IStream_) {
-            AddRef();
-            *out = static_cast<IStream_ *>(this);
-            return S_OK;
-        }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_ISequentialStream_ || g == IID_IStream_)
+            return tt::com_publish(out, static_cast<IStream_ *>(this), this);
         return E_NOINTERFACE;
     }
 
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
     {
-        if (pcbRead) {
-            if (!tt_mem_writable(pcbRead, sizeof(*pcbRead))) return STG_E_INVALIDPOINTER_;
-            *pcbRead = 0;
-        }
+        if (pcbRead && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pcbRead), 0))
+            return STG_E_INVALIDPOINTER_;
         if (writable_) return STG_E_ACCESSDENIED_;
         if (cb == 0) return S_OK;
         if (!pv || !tt_mem_writable(pv, cb)) return STG_E_INVALIDPOINTER_;
@@ -845,27 +815,26 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
                 if (!ok) io_hr = hr_from_win32(tt_get_last_error());
             }
             if (!ok) {
-                if (pcbRead) *pcbRead = total;
+                if (pcbRead) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pcbRead), total);
                 return io_hr;
             }
             if (rd == 0) break;
             if (!tt_probe_poke_copy((uint8_t *)pv + total, tmp.get(), rd)) {
-                if (pcbRead) *pcbRead = total;
+                if (pcbRead) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pcbRead), total);
                 return STG_E_INVALIDPOINTER_;
             }
             total += rd;
             if (rd < want) break;
         }
-        if (pcbRead) *pcbRead = total;
+        if (pcbRead && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pcbRead), total))
+            return STG_E_INVALIDPOINTER_;
         return total == cb ? S_OK : S_FALSE;
     }
 
     HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override
     {
-        if (pcbWritten) {
-            if (!tt_mem_writable(pcbWritten, sizeof(*pcbWritten))) return STG_E_INVALIDPOINTER_;
-            *pcbWritten = 0;
-        }
+        if (pcbWritten && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pcbWritten), 0))
+            return STG_E_INVALIDPOINTER_;
         if (!writable_) return STG_E_ACCESSDENIED_;
         if (cb == 0) return S_OK;
         if (!pv || !tt_mem_readable(pv, cb)) return STG_E_INVALIDPOINTER_;
@@ -881,7 +850,7 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
         while (total < cb) {
             ULONG want = (cb - total) < bufsz ? (cb - total) : bufsz;
             if (!tt_probe_peek_copy(tmp.get(), (const uint8_t *)pv + total, want)) {
-                if (pcbWritten) *pcbWritten = total;
+                if (pcbWritten) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pcbWritten), total);
                 return STG_E_INVALIDPOINTER_;
             }
             DWORD wr = 0;
@@ -905,13 +874,14 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
                 if (!ok) io_hr = hr_from_win32(tt_get_last_error());
             }
             if (!ok) {
-                if (pcbWritten) *pcbWritten = total;
+                if (pcbWritten) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pcbWritten), total);
                 return io_hr;
             }
             total += wr;
             if (wr < want) break;
         }
-        if (pcbWritten) *pcbWritten = total;
+        if (pcbWritten && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pcbWritten), total))
+            return STG_E_INVALIDPOINTER_;
         return S_OK;
     }
 
@@ -940,7 +910,9 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
             pos_ = (ULONGLONG)np;
             seekable_ = true;
         }
-        if (plibNewPosition) *plibNewPosition = (ULONGLONG)np;
+        ULONGLONG unp = (ULONGLONG)np;
+        if (plibNewPosition && !tt_probe_poke_copy(plibNewPosition, &unp, sizeof(unp)))
+            return STG_E_INVALIDPOINTER_;
         return S_OK;
     }
 
@@ -969,14 +941,11 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
 
     HRESULT WINAPI CopyTo(IStream_ *pstm, ULONGLONG cb, ULONGLONG *pcbRead, ULONGLONG *pcbWritten) override
     {
-        if (pcbRead) {
-            if (!tt_mem_writable(pcbRead, sizeof(*pcbRead))) return STG_E_INVALIDPOINTER_;
-            *pcbRead = 0;
-        }
-        if (pcbWritten) {
-            if (!tt_mem_writable(pcbWritten, sizeof(*pcbWritten))) return STG_E_INVALIDPOINTER_;
-            *pcbWritten = 0;
-        }
+        if ((pcbRead && !tt_mem_writable(pcbRead, sizeof(*pcbRead))) ||
+            (pcbWritten && !tt_mem_writable(pcbWritten, sizeof(*pcbWritten))))
+            return STG_E_INVALIDPOINTER_;
+        if (pcbRead && !tt_poke_zero(pcbRead, sizeof(*pcbRead))) return STG_E_INVALIDPOINTER_;
+        if (pcbWritten && !tt_poke_zero(pcbWritten, sizeof(*pcbWritten))) return STG_E_INVALIDPOINTER_;
         void *write_fn_ptr = nullptr;
         if (!pstm || !tt_peek_com_slot(pstm, 4, &write_fn_ptr, false)) return STG_E_INVALIDPOINTER_;
         if (writable_) return STG_E_ACCESSDENIED_;
@@ -1043,7 +1012,10 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
             tt_heap_free(buf);
         }
         if (pcbRead && !tt_probe_poke_copy(pcbRead, &total_rd, sizeof(total_rd))) return STG_E_INVALIDPOINTER_;
-        if (pcbWritten && !tt_probe_poke_copy(pcbWritten, &total_wr, sizeof(total_wr))) return STG_E_INVALIDPOINTER_;
+        if (pcbWritten && !tt_probe_poke_copy(pcbWritten, &total_wr, sizeof(total_wr))) {
+            if (pcbRead) { ULONGLONG z = 0; (void)tt_probe_poke_copy(pcbRead, &z, sizeof(z)); }
+            return STG_E_INVALIDPOINTER_;
+        }
         return hr;
     }
 
@@ -1065,19 +1037,18 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
     {
         (void)grfStatFlag;
         if (!pstatstg || !tt_mem_writable(pstatstg, sizeof(*pstatstg))) return STG_E_INVALIDPOINTER_;
-        STATSTG_xps_ st = {};
+        STATSTG_xps_ st;
+        memset(&st, 0, sizeof(st));
         st.type = 2 /* STGTY_STREAM */;
         auto gfse = XPS_API("kernel32", GetFileSizeEx, BOOL, HANDLE, LONGLONG *);
         LONGLONG sz = 0;
         if (gfse && gfse(h_file_, &sz) && sz >= 0) st.cbSize = (ULONGLONG)sz;
-        *pstatstg = st;
-        return S_OK;
+        return tt_probe_poke_copy(pstatstg, &st, sizeof(st)) ? S_OK : STG_E_INVALIDPOINTER_;
     }
 
     HRESULT WINAPI Clone(IStream_ **ppstm) override
     {
-        if (!ppstm || !tt_mem_writable(ppstm, sizeof(*ppstm))) return STG_E_INVALIDPOINTER_;
-        *ppstm = nullptr;
+        if (!tt::com_clear(ppstm)) return STG_E_INVALIDPOINTER_;
         auto gcp = XPS_API("kernel32", GetCurrentProcess, HANDLE);
         auto dh  = XPS_API("kernel32", DuplicateHandle, BOOL, HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD);
         if (!gcp || !dh) return E_FAIL;
@@ -1098,7 +1069,10 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
             if (ch) ch(dup);
             return E_OUTOFMEMORY;
         }
-        *ppstm = static_cast<IStream_ *>(cloned);
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(ppstm), static_cast<IStream_ *>(cloned))) {
+            cloned->Release();
+            return STG_E_INVALIDPOINTER_;
+        }
         return S_OK;
     }
 };
@@ -1186,22 +1160,17 @@ struct IXpsOMObjectFactory1_ : IXpsOMObjectFactory_ {
 struct XpsOMObjectFactoryObj final : tt::Com<XpsOMObjectFactoryObj, IXpsOMObjectFactory1_> {
     static HRESULT notimpl_out(void **out)
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         return E_NOTIMPL;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IXpsOMObjectFactory_ || *piid == IID_IXpsOMObjectFactory1_) {
-            AddRef();
-            *out = static_cast<IXpsOMObjectFactory1_ *>(this);
-            return S_OK;
-        }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IXpsOMObjectFactory_ || g == IID_IXpsOMObjectFactory1_)
+            return tt::com_publish(out, static_cast<IXpsOMObjectFactory1_ *>(this), this);
         return E_NOINTERFACE;
     }
 
@@ -1245,8 +1214,7 @@ struct XpsOMObjectFactoryObj final : tt::Com<XpsOMObjectFactoryObj, IXpsOMObject
 
     HRESULT WINAPI CreatePartUri(const WCHAR *uri, void **partUri) override
     {
-        if (!partUri || !tt_mem_writable(partUri, sizeof(*partUri))) return E_POINTER;
-        *partUri = nullptr;
+        if (!tt::com_clear(partUri)) return E_POINTER;
         if (!uri) return E_POINTER;
         void *opc_raw = nullptr;
         HRESULT hr = tt_com_create(CLSID_OpcFactory_xps_, IID_IOpcFactory_xps_, &opc_raw);
@@ -1259,8 +1227,7 @@ struct XpsOMObjectFactoryObj final : tt::Com<XpsOMObjectFactoryObj, IXpsOMObject
 
     HRESULT WINAPI CreateReadOnlyStreamOnFile(const WCHAR *filename, IStream_ **stream) override
     {
-        if (!stream || !tt_mem_writable(stream, sizeof(*stream))) return E_POINTER;
-        *stream = nullptr;
+        if (!tt::com_clear(stream)) return E_POINTER;
         if (!filename) return E_POINTER;
         std::basic_string<WCHAR> path;
         HRESULT chr = copy_guest_filename(filename, path);
@@ -1270,18 +1237,19 @@ struct XpsOMObjectFactoryObj final : tt::Com<XpsOMObjectFactoryObj, IXpsOMObject
         HANDLE hf = cfw(path.c_str(), 0x80000000u /* GENERIC_READ */, 1u /* FILE_SHARE_READ */,
                         nullptr, 3u /* OPEN_EXISTING */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
         if (!hf || hf == (HANDLE)(intptr_t)-1) return hr_from_win32(tt_get_last_error());
-        HRESULT hr = FileHandleStream::create(hf, false, true, stream);
+        IStream_ *stm = nullptr;
+        HRESULT hr = FileHandleStream::create(hf, false, true, &stm);
         if (hr < 0) {
             auto ch = XPS_API("kernel32", CloseHandle, BOOL, HANDLE);
             if (ch) ch(hf);
+            return hr;
         }
-        return hr;
+        return tt::com_publish_owned(stream, stm);
     }
 
     HRESULT WINAPI GetDocumentTypeFromFile(const WCHAR *filename, int *t) override
     {
-        if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER;
-        *t = 0;
+        if (!t || !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(t), 0)) return E_POINTER;
         if (!filename) return E_POINTER;
         std::basic_string<WCHAR> path;
         HRESULT chr = copy_guest_filename(filename, path);
@@ -1296,7 +1264,7 @@ struct XpsOMObjectFactoryObj final : tt::Com<XpsOMObjectFactoryObj, IXpsOMObject
         return E_NOTIMPL;
     }
     HRESULT WINAPI GetDocumentTypeFromStream(IStream_ *, int *t) override
-    { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; *t = 0; return E_NOTIMPL; }
+    { if (!t || !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(t), 0)) return E_POINTER; return E_NOTIMPL; }
     HRESULT WINAPI ConvertHDPhotoToJpegXR(void *) override { return E_NOTIMPL; }
     HRESULT WINAPI ConvertJpegXRToHDPhoto(void *) override { return E_NOTIMPL; }
     HRESULT WINAPI CreatePackageWriterOnFile1(const WCHAR *, void *, DWORD, BOOL, int, void *, void *, void *, void *, void *, int, IXpsOMPackageWriter_ **p) override
@@ -1313,8 +1281,7 @@ struct XpsOMObjectFactoryObj final : tt::Com<XpsOMObjectFactoryObj, IXpsOMObject
 
 static HRESULT create_xps_om_object_factory(const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     auto *obj = new (std::nothrow) XpsOMObjectFactoryObj();
     if (!obj) return E_OUTOFMEMORY;
     HRESULT hr = obj->QueryInterface(iid, out);
@@ -1344,26 +1311,22 @@ struct StreamSenderAdapter final : ISequentialStream_ {
         return (ULONG)r;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_ISequentialStream_) {
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_ISequentialStream_) {
             AddRef();
-            *out = static_cast<ISequentialStream_ *>(this);
-            return S_OK;
+            return tt::com_publish_guest_owned(out, static_cast<ISequentialStream_ *>(this));
         }
         return E_NOINTERFACE;
     }
 
     HRESULT WINAPI Read(void *, ULONG, ULONG *pcbRead) override
     {
-        if (pcbRead) {
-            if (!tt_mem_writable(pcbRead, sizeof(*pcbRead))) return STG_E_INVALIDPOINTER_;
-            *pcbRead = 0;
-        }
+        if (pcbRead && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pcbRead), 0))
+            return STG_E_INVALIDPOINTER_;
         return STG_E_ACCESSDENIED_;
     }
 
@@ -1397,16 +1360,14 @@ struct XpsPipelineObj final : tt::IUnknown {
         return (ULONG)r;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown) {
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown) {
             AddRef();
-            *out = static_cast<tt::IUnknown *>(this);
-            return S_OK;
+            return tt::com_publish_guest_owned(out, static_cast<tt::IUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -1459,25 +1420,22 @@ static HRESULT open_xps_job_state(const WCHAR *printerName, const WCHAR *jobName
         auto cp  = XPS_API("winspool.drv", ClosePrinter, BOOL, HANDLE);
         if (!opw || !sdp || !cp) return E_FAIL;
 
-        std::basic_string<WCHAR> pcopy(reinterpret_cast<const WCHAR *>(pname_s.data()), pname_s.size());
         {
             tt::GuestScratch<HANDLE> hp_sc;
             if (!hp_sc) return E_OUTOFMEMORY;
             *hp_sc.get() = nullptr;
-            if (!opw(pcopy.data(), hp_sc.get(), nullptr) || !*hp_sc.get()) {
+            if (!opw(reinterpret_cast<WCHAR *>(pname_s.data()), hp_sc.get(), nullptr) || !*hp_sc.get()) {
                 DWORD err = tt_get_last_error();
                 return err ? hr_from_win32(err) : HR_INVALID_PRINTER_;
             }
             h_printer = *hp_sc.get();
         }
-        std::basic_string<WCHAR> dname = !jname_s.empty()
-            ? std::basic_string<WCHAR>(reinterpret_cast<const WCHAR *>(jname_s.data()), jname_s.size())
-            : std::basic_string<WCHAR>((const WCHAR *)u"XPS Print Job");
-        std::basic_string<WCHAR> dtype((const WCHAR *)u"XPS_PASS");
+        WCHAR default_dname[] = { 'X','P','S',' ','P','r','i','n','t',' ','J','o','b', 0 };
+        WCHAR dtype[] = { 'X','P','S','_','P','A','S','S', 0 };
         tt::GuestScratch<DOC_INFO_1W_xps_> di_sc;
         if (!di_sc) { cp(h_printer); return E_OUTOFMEMORY; }
-        tt::UnwindUndo di_undo(di_sc.heap ? (void *)di_sc.ptr : nullptr, [](void *p) { if (p) tt_heap_free(p); });
-        *di_sc.get() = { dname.data(), nullptr, dtype.data() };
+        tt::UnwindUndo di_undo(di_sc.heap ? (void *)di_sc.ptr : nullptr, [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); });
+        *di_sc.get() = { !jname_s.empty() ? reinterpret_cast<WCHAR *>(jname_s.data()) : default_dname, nullptr, dtype };
         DWORD jid = sdp(h_printer, 1u, di_sc.get());
         if (jid == 0) {
             DWORD err = tt_get_last_error();
@@ -1536,16 +1494,12 @@ static WINAPI HRESULT tt_StartXpsPrintJob(const WCHAR *printerName, const WCHAR 
                                           UINT32 printablePagesOnCount, void **xpsPrintJob,
                                           void **documentStream, void **printTicketStream)
 {
-    if (xpsPrintJob) {
-        if (!tt_mem_writable(xpsPrintJob, sizeof(*xpsPrintJob))) return E_POINTER;
-        *xpsPrintJob = nullptr;
-    }
     if (!documentStream || !tt_mem_writable(documentStream, sizeof(*documentStream))) return E_POINTER;
-    *documentStream = nullptr;
-    if (printTicketStream) {
-        if (!tt_mem_writable(printTicketStream, sizeof(*printTicketStream))) return E_POINTER;
-        *printTicketStream = nullptr;
-    }
+    if (xpsPrintJob && !tt_mem_writable(xpsPrintJob, sizeof(*xpsPrintJob))) return E_POINTER;
+    if (printTicketStream && !tt_mem_writable(printTicketStream, sizeof(*printTicketStream))) return E_POINTER;
+    if (xpsPrintJob && !tt::com_clear(xpsPrintJob)) return E_POINTER;
+    if (!tt::com_clear(documentStream)) return E_POINTER;
+    if (printTicketStream && !tt::com_clear(printTicketStream)) return E_POINTER;
     if (printablePagesOnCount > 0 && (!printablePagesOn || !tt_mem_readable(printablePagesOn, printablePagesOnCount)))
         return E_INVALIDARG;
 
@@ -1575,9 +1529,27 @@ static WINAPI HRESULT tt_StartXpsPrintJob(const WCHAR *printerName, const WCHAR 
         }
     }
     st->release();
-    if (xpsPrintJob) *xpsPrintJob = static_cast<IXpsPrintJob_ *>(job);
-    *documentStream = static_cast<IXpsPrintJobStream_ *>(doc);
-    if (printTicketStream) *printTicketStream = static_cast<IXpsPrintJobStream_ *>(ticket);
+    bool ok = true;
+    bool wrote_job = false, wrote_doc = false;
+    if (xpsPrintJob) {
+        ok = tt::com_poke_ptr_ms(xpsPrintJob, static_cast<IXpsPrintJob_ *>(job));
+        wrote_job = ok;
+    }
+    if (ok) {
+        ok = tt::com_poke_ptr_ms(documentStream, static_cast<IXpsPrintJobStream_ *>(doc));
+        wrote_doc = ok;
+    }
+    if (ok && printTicketStream) {
+        ok = tt::com_poke_ptr_ms(printTicketStream, static_cast<IXpsPrintJobStream_ *>(ticket));
+    }
+    if (!ok) {
+        if (wrote_doc) (void)tt::com_clear(documentStream);
+        if (wrote_job) (void)tt::com_clear(xpsPrintJob);
+        if (ticket) ticket->Release();
+        doc->Release();
+        if (job) job->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -1586,13 +1558,11 @@ static WINAPI HRESULT tt_StartXpsPrintJob1(const WCHAR *printerName, const WCHAR
                                            HANDLE completionEvent, void **xpsPrintJob,
                                            void **printContentReceiver)
 {
-    if (xpsPrintJob) {
-        if (!tt_mem_writable(xpsPrintJob, sizeof(*xpsPrintJob))) return E_POINTER;
-        *xpsPrintJob = nullptr;
-    }
     if (!printContentReceiver || !tt_mem_writable(printContentReceiver, sizeof(*printContentReceiver)))
         return E_POINTER;
-    *printContentReceiver = nullptr;
+    if (xpsPrintJob && !tt_mem_writable(xpsPrintJob, sizeof(*xpsPrintJob))) return E_POINTER;
+    if (xpsPrintJob && !tt::com_clear(xpsPrintJob)) return E_POINTER;
+    if (!tt::com_clear(printContentReceiver)) return E_POINTER;
 
     XpsPrintJobState *st = nullptr;
     HRESULT hr = open_xps_job_state(printerName, jobName, outputFileName, progressEvent, completionEvent, &st);
@@ -1610,8 +1580,21 @@ static WINAPI HRESULT tt_StartXpsPrintJob1(const WCHAR *printerName, const WCHAR
         return E_OUTOFMEMORY;
     }
     st->release();
-    if (xpsPrintJob) *xpsPrintJob = static_cast<IXpsPrintJob_ *>(job);
-    *printContentReceiver = static_cast<IXpsOMPackageTarget_ *>(target);
+    bool ok = true;
+    bool wrote_job = false;
+    if (xpsPrintJob) {
+        ok = tt::com_poke_ptr_ms(xpsPrintJob, static_cast<IXpsPrintJob_ *>(job));
+        wrote_job = ok;
+    }
+    if (ok) {
+        ok = tt::com_poke_ptr_ms(printContentReceiver, static_cast<IXpsOMPackageTarget_ *>(target));
+    }
+    if (!ok) {
+        if (wrote_job) (void)tt::com_clear(xpsPrintJob);
+        target->Release();
+        if (job) job->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -1623,8 +1606,7 @@ TT_EXPORTS("xpsprint", xpsprint_mod,
 
 static HRESULT create_xps_pipeline_obj(tt::IUnknown *pStream, void **ppOut)
 {
-    if (!ppOut || !tt_mem_writable(ppOut, sizeof(*ppOut))) return E_POINTER;
-    *ppOut = nullptr;
+    if (!tt::com_clear(ppOut)) return E_POINTER;
     if (!pStream || !tt_probe_com_slots(pStream, {}, true)) return E_INVALIDARG;
     auto *obj = new (std::nothrow) XpsPipelineObj(pStream);
     if (!obj) return E_OUTOFMEMORY;
@@ -1635,11 +1617,7 @@ static HRESULT create_xps_pipeline_obj(tt::IUnknown *pStream, void **ppOut)
     });
     { tt::AppCall app; pStream->AddRef(); }
     undo_obj.end();
-    if (!tt_poke(ppOut, static_cast<void *>(static_cast<tt::IUnknown *>(obj)))) {
-        obj->Release();
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish_owned(ppOut, static_cast<tt::IUnknown *>(obj), obj);
 }
 
 static WINAPI HRESULT tt_CreateContainerConsumer(tt::IUnknown *pStream, void **ppConsumer)
@@ -1666,45 +1644,37 @@ static WINAPI HRESULT tt_CreateReachPackageSender(tt::IUnknown *pStream, void *p
 
 static WINAPI HRESULT tt_CreateSeekableBuffer(tt::IUnknown *pStream, void **ppBuffer)
 {
-    if (!ppBuffer || !tt_mem_writable(ppBuffer, sizeof(*ppBuffer))) return E_POINTER;
-    *ppBuffer = nullptr;
+    if (!tt::com_clear(ppBuffer)) return E_POINTER;
     if (pStream && !tt_probe_com_slots(pStream, {}, true)) return E_INVALIDARG;
     auto *buf = new (std::nothrow) SeekableBufferStream();
-    if (!buf) return E_OUTOFMEMORY;
-    *ppBuffer = static_cast<IStream_ *>(buf);
-    return S_OK;
+    return tt::com_publish_owned(ppBuffer, static_cast<IStream_ *>(buf), buf);
 }
 
 static WINAPI HRESULT tt_CreateStreamReceiverOnFileHandle(HANDLE hFile, void **ppReceiver)
 {
-    if (!ppReceiver || !tt_mem_writable(ppReceiver, sizeof(*ppReceiver))) return E_POINTER;
-    *ppReceiver = nullptr;
+    if (!tt::com_clear(ppReceiver)) return E_POINTER;
     HRESULT hr = validate_file_handle(hFile);
     if (hr < 0) return hr;
     IStream_ *stm = nullptr;
     hr = FileHandleStream::create(hFile, false, false, &stm);
     if (hr < 0) return hr;
-    *ppReceiver = stm;
-    return S_OK;
+    return tt::com_publish_owned(ppReceiver, stm);
 }
 
 static WINAPI HRESULT tt_CreateStreamSenderOnFileHandle(HANDLE hFile, void **ppSender)
 {
-    if (!ppSender || !tt_mem_writable(ppSender, sizeof(*ppSender))) return E_POINTER;
-    *ppSender = nullptr;
+    if (!tt::com_clear(ppSender)) return E_POINTER;
     HRESULT hr = validate_file_handle(hFile);
     if (hr < 0) return hr;
     IStream_ *stm = nullptr;
     hr = FileHandleStream::create(hFile, true, false, &stm);
     if (hr < 0) return hr;
-    *ppSender = stm;
-    return S_OK;
+    return tt::com_publish_owned(ppSender, stm);
 }
 
 static WINAPI HRESULT tt_CreateStreamSenderOnIStream(tt::IUnknown *pStream, void **ppSender)
 {
-    if (!ppSender || !tt_mem_writable(ppSender, sizeof(*ppSender))) return E_POINTER;
-    *ppSender = nullptr;
+    if (!tt::com_clear(ppSender)) return E_POINTER;
     if (!pStream || !tt_probe_com_slots(pStream, {}, true)) return E_INVALIDARG;
     ISequentialStream_ *seq = nullptr;
     GUID seq_iid = IID_ISequentialStream_;
@@ -1725,11 +1695,7 @@ static WINAPI HRESULT tt_CreateStreamSenderOnIStream(tt::IUnknown *pStream, void
         { tt::AppCall app; seq->Release(); }
         return E_OUTOFMEMORY;
     }
-    if (!tt_poke(ppSender, static_cast<void *>(static_cast<ISequentialStream_ *>(ad)))) {
-        ad->Release();
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish_owned(ppSender, static_cast<ISequentialStream_ *>(ad), ad);
 }
 
 static WINAPI HRESULT tt_DDLogHelper(const WCHAR *wszMessage)

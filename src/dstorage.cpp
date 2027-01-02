@@ -10,6 +10,7 @@
 #include "titania.h"
 #include "com.h"
 #include "util/call_refs.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/gdeflate.h"
 #include "util/guest_copy.h"
@@ -1057,6 +1058,7 @@ class DsCustomDecompQueue final : public IDStorageCustomDecompressionQueue1 {
         bool done = false;
         HRESULT hr = E_DS_PENDING;
         uint32_t refs = 2; /* 1 for queue waiter, 1 for map while pending/in-flight */
+        Job() { memset(&req, 0, sizeof req); }
 
         void release()
         {
@@ -1093,7 +1095,7 @@ class DsCustomDecompQueue final : public IDStorageCustomDecompressionQueue1 {
         if (!job_pool_.empty()) {
             j = job_pool_.back();
             job_pool_.pop_back();
-            j->req = {};
+            memset(&j->req, 0, sizeof j->req);
             j->dequeued = false;
             j->done = false;
             j->hr = E_DS_PENDING;
@@ -2998,6 +3000,7 @@ public:
     DsQueue(const DSTORAGE_QUEUE_DESC &desc, std::string name, DsCustomDecompQueue *cq, tt::IUnknown *factory_ref)
         : desc_(desc), name_copy_(std::move(name)), custom_q_(cq), factory_ref_(factory_ref)
     {
+        memset(&err_rec_, 0, sizeof err_rec_);
         desc_.Name = name_copy_.empty() ? nullptr : name_copy_.c_str();
         pthread_condattr_t a;
         pthread_condattr_init(&a);
@@ -3600,10 +3603,8 @@ public:
     HRESULT WINAPI CreateQueue(const DSTORAGE_QUEUE_DESC *desc, const GUID &riid, void **ppv) override
     {
         DsQueue::drain_retired_if_needed();
-        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(riid);
         GUID iid = {};
-        if (!tt_probe_read_guid(piid, &iid)) return E_POINTER;
+        if (!tt_com_qi_begin(tt_refiid_ptr(riid), ppv, &iid)) return E_POINTER;
         if (!tt_probe_read_obj(desc)) return E_POINTER;
 
         DSTORAGE_QUEUE_DESC snap = {};
@@ -3635,10 +3636,8 @@ public:
     HRESULT WINAPI OpenFile(const WCHAR *path, const GUID &riid, void **ppv) override
     {
         DsQueue::drain_retired_if_needed();
-        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(riid);
         GUID iid = {};
-        if (!tt_probe_read_guid(piid, &iid)) return E_POINTER;
+        if (!tt_com_qi_begin(tt_refiid_ptr(riid), ppv, &iid)) return E_POINTER;
 
         std::u16string wpath;
         DWORD perr = 0;
@@ -3683,10 +3682,8 @@ public:
     HRESULT WINAPI CreateStatusArray(UINT32 capacity, const char *name, const GUID &riid, void **ppv) override
     {
         DsQueue::drain_retired_if_needed();
-        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(riid);
         GUID iid = {};
-        if (!tt_probe_read_guid(piid, &iid)) return E_POINTER;
+        if (!tt_com_qi_begin(tt_refiid_ptr(riid), ppv, &iid)) return E_POINTER;
         if (capacity == 0) return E_INVALIDARG;
         if (name) {
             std::string nm;
@@ -3722,42 +3719,33 @@ public:
 
 HRESULT WINAPI TT_NOSP DsFile::QueryInterface(const GUID &riid, void **ppv)
 {
-    if (!ppv || !tt_poke(ppv, (void *)nullptr)) return E_POINTER;
-    const GUID *piid = tt_refiid_ptr(riid);
-    GUID iid;
-    if (!piid || !tt_peek_copy(&iid, piid, sizeof iid)) return E_POINTER;
+    GUID iid{};
+    if (!tt_com_qi_begin(tt_refiid_ptr(riid), ppv, &iid)) return E_POINTER;
     if (iid == IID_IUnknown || iid == IID_IDStorageFile) {
         AddRef();
-        *ppv = static_cast<IDStorageFile *>(this);
-        return S_OK;
+        return tt_com_qi_publish_ref(ppv, static_cast<IDStorageFile *>(this), static_cast<IDStorageFile *>(this));
     }
     return E_NOINTERFACE;
 }
 
 HRESULT WINAPI TT_NOSP DsStatusArray::QueryInterface(const GUID &riid, void **ppv)
 {
-    if (!ppv || !tt_poke(ppv, (void *)nullptr)) return E_POINTER;
-    const GUID *piid = tt_refiid_ptr(riid);
-    GUID iid;
-    if (!piid || !tt_peek_copy(&iid, piid, sizeof iid)) return E_POINTER;
+    GUID iid{};
+    if (!tt_com_qi_begin(tt_refiid_ptr(riid), ppv, &iid)) return E_POINTER;
     if (iid == IID_IUnknown || iid == IID_IDStorageStatusArray) {
         AddRef();
-        *ppv = static_cast<IDStorageStatusArray *>(this);
-        return S_OK;
+        return tt_com_qi_publish_ref(ppv, static_cast<IDStorageStatusArray *>(this), static_cast<IDStorageStatusArray *>(this));
     }
     return E_NOINTERFACE;
 }
 
 HRESULT WINAPI TT_NOSP DsGDeflateCodec::QueryInterface(const GUID &riid, void **ppv)
 {
-    if (!ppv || !tt_poke(ppv, (void *)nullptr)) return E_POINTER;
-    const GUID *piid = tt_refiid_ptr(riid);
-    GUID iid;
-    if (!piid || !tt_peek_copy(&iid, piid, sizeof iid)) return E_POINTER;
+    GUID iid{};
+    if (!tt_com_qi_begin(tt_refiid_ptr(riid), ppv, &iid)) return E_POINTER;
     if (iid == IID_IUnknown || iid == IID_IDStorageCompressionCodec) {
         AddRef();
-        *ppv = static_cast<IDStorageCompressionCodec *>(this);
-        return S_OK;
+        return tt_com_qi_publish_ref(ppv, static_cast<IDStorageCompressionCodec *>(this), static_cast<IDStorageCompressionCodec *>(this));
     }
     return E_NOINTERFACE;
 }
@@ -3874,6 +3862,7 @@ HRESULT WINAPI TT_NOSP DsGDeflateCodec::DecompressBuffer(
     UINT32 *numRequests)
 {
     std::vector<DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST> matched;
+    std::vector<Job *> taken;
     {
         tt::SysvScopedLock l(lock_);
         size_t n_match = 0;
@@ -3883,7 +3872,7 @@ HRESULT WINAPI TT_NOSP DsGDeflateCodec::DecompressBuffer(
             if (match && n_match < maxRequests) ++n_match;
         }
         if (n_match > 0) {
-            if (!tt::try_vec_grow(matched, n_match)) return E_OUTOFMEMORY;
+            if (!tt::try_vec_grow(matched, n_match) || !tt::try_vec_grow(taken, n_match)) return E_OUTOFMEMORY;
             size_t w = 0;
             for (size_t i = 0; i < pending_.size(); ++i) {
                 Job *j = pending_[i];
@@ -3891,6 +3880,8 @@ HRESULT WINAPI TT_NOSP DsGDeflateCodec::DecompressBuffer(
                 bool match = is_custom ? want_custom : want_builtin;
                 if (match && matched.size() < maxRequests) {
                     j->dequeued = true;
+                    __atomic_add_fetch(&j->refs, 1u, __ATOMIC_ACQ_REL);
+                    taken.push_back(j);
                     matched.push_back(j->req);
                 } else {
                     pending_[w++] = j;
@@ -3904,11 +3895,48 @@ HRESULT WINAPI TT_NOSP DsGDeflateCodec::DecompressBuffer(
             __atomic_store_n(&ev_signaled_, (uint8_t)0, __ATOMIC_RELEASE);
         }
     }
-    /* Write to guest buffers strictly off-lock with fault-safe copy */
+    /* Write to guest buffers strictly off-lock with fault-safe copy; re-queue taken jobs on fault. */
     UINT32 nout = (UINT32)matched.size();
-    if (nout && !tt_poke_copy(requests, matched.data(), (size_t)nout * sizeof(*requests))) return E_POINTER;
-    if (!tt_poke(numRequests, nout)) return E_POINTER;
-    return S_OK;
+    bool ok = true;
+    if (nout && !tt_poke_copy(requests, matched.data(), (size_t)nout * sizeof(*requests))) ok = false;
+    if (ok && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(numRequests), nout)) ok = false;
+    if (!ok) {
+        if (nout) {
+            size_t wiped = 0;
+            (void)tt_poke_zero(requests, (size_t)nout * sizeof(*requests), &wiped);
+        }
+        if (!taken.empty()) {
+            tt::SysvScopedLock l(lock_);
+            if (!destroying_) {
+                bool wake_waiters = false;
+                for (size_t i = taken.size(); i-- > 0; ) {
+                    Job *j = taken[i];
+                    if (j->done) continue;
+                    auto it = inflight_.find(j->req.Id);
+                    if (it == inflight_.end()) continue;
+                    if (tt::try_deque_push_ok(pending_)) {
+                        j->dequeued = false;
+                        pending_.push_front(j);
+                    } else {
+                        inflight_.erase(it);
+                        j->hr = E_OUTOFMEMORY;
+                        j->done = true;
+                        /* Drop inflight_ map ref; taken[i] still holds >= 1 ref until off-lock release below. */
+                        __atomic_sub_fetch(&j->refs, 1u, __ATOMIC_ACQ_REL);
+                        wake_waiters = true;
+                    }
+                }
+                sync_counts_locked();
+                if (!pending_.empty() && ev_obj_) {
+                    __atomic_store_n(&ev_signaled_, (uint8_t)1, __ATOMIC_RELEASE);
+                    tt_event_set(ev_obj_);
+                }
+                if (wake_waiters) pthread_cond_broadcast(&wait_cv_);
+            }
+        }
+    }
+    for (Job *j : taken) j->release();
+    return ok ? S_OK : E_POINTER;
 }
 
 [[gnu::noinline]] HRESULT WINAPI DsCustomDecompQueue::get_requests1_ms(
@@ -3916,12 +3944,16 @@ HRESULT WINAPI TT_NOSP DsGDeflateCodec::DecompressBuffer(
     DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST *requests,
     UINT32 *numRequests)
 {
+    if (!tt_mem_writable(numRequests, sizeof(*numRequests))) return E_POINTER;
     if (maxRequests > 0 && !tt_probe_write_array(requests, maxRequests, sizeof(*requests)))
         return E_POINTER;
 
     bool want_custom  = (flags == 0) || ((flags & DS_GET_REQ_SELECT_CUSTOM) != 0);
     bool want_builtin = (flags == 0) || ((flags & DS_GET_REQ_SELECT_BUILTIN) != 0);
     if (!want_custom && !want_builtin) return E_INVALIDARG;
+
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(numRequests), 0))
+        return E_POINTER;
 
     if (__builtin_expect(__atomic_load_n(&pending_cnt_, __ATOMIC_ACQUIRE) == 0 &&
                          !__atomic_load_n(&ev_signaled_, __ATOMIC_ACQUIRE), 1))
@@ -3942,22 +3974,18 @@ HRESULT WINAPI TT_NOSP DsCustomDecompQueue::GetRequests1(
     DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST *requests,
     UINT32 *numRequests)
 {
-    UINT32 z = 0;
-    if (!numRequests || !tt_poke(numRequests, z)) return E_POINTER;
+    if (!numRequests) return E_POINTER;
     return get_requests1_ms(flags, maxRequests, requests, numRequests);
 }
 
 HRESULT WINAPI TT_NOSP DsQueue::QueryInterface(const GUID &riid, void **ppv)
 {
-    if (!ppv || !tt_poke(ppv, (void *)nullptr)) return E_POINTER;
-    const GUID *piid = tt_refiid_ptr(riid);
-    GUID iid;
-    if (!piid || !tt_peek_copy(&iid, piid, sizeof iid)) return E_POINTER;
+    GUID iid{};
+    if (!tt_com_qi_begin(tt_refiid_ptr(riid), ppv, &iid)) return E_POINTER;
     if (iid == IID_IUnknown || iid == IID_IDStorageQueue ||
         iid == IID_IDStorageQueue1 || iid == IID_IDStorageQueue2) {
         AddRef();
-        *ppv = static_cast<IDStorageQueue2 *>(this);
-        return S_OK;
+        return tt_com_qi_publish_ref(ppv, static_cast<IDStorageQueue2 *>(this), static_cast<IDStorageQueue2 *>(this));
     }
     return E_NOINTERFACE;
 }
@@ -3965,10 +3993,11 @@ HRESULT WINAPI TT_NOSP DsQueue::QueryInterface(const GUID &riid, void **ppv)
 [[gnu::noinline]] void WINAPI DsQueue::retrieve_error_slow(DSTORAGE_ERROR_RECORD *record)
 {
     if (!tt_probe_write_obj(record)) return;
-    DSTORAGE_ERROR_RECORD snap = {};
+    DSTORAGE_ERROR_RECORD snap;
+    memset(&snap, 0, sizeof snap);
     {
         tt::SysvScopedLock l(err_lock_);
-        snap = err_rec_;
+        memcpy(&snap, &err_rec_, sizeof snap);
         memset(&err_rec_, 0, sizeof err_rec_);
         if (err_ev_obj_) tt_event_reset(err_ev_obj_);
     }
@@ -3990,8 +4019,13 @@ void WINAPI TT_NOSP DsQueue::Query(DSTORAGE_QUEUE_INFO *info)
 {
     drain_retired_if_needed();
     if (!info) return;
-    DSTORAGE_QUEUE_INFO qi = {};
-    qi.Desc = desc_;
+    DSTORAGE_QUEUE_INFO qi;
+    memset(&qi, 0, sizeof qi);
+    qi.Desc.SourceType = desc_.SourceType;
+    qi.Desc.Capacity = desc_.Capacity;
+    qi.Desc.Priority = desc_.Priority;
+    qi.Desc.Name = desc_.Name;
+    qi.Desc.Device = desc_.Device;
     uint32_t used = __atomic_load_n(&queued_reqs_, __ATOMIC_ACQUIRE);
     qi.EmptySlotCount = (used < desc_.Capacity) ? (UINT16)(desc_.Capacity - used) : (UINT16)0;
     uint32_t half = desc_.Capacity / 2u;
@@ -4002,19 +4036,15 @@ void WINAPI TT_NOSP DsQueue::Query(DSTORAGE_QUEUE_INFO *info)
 
 HRESULT WINAPI TT_NOSP DsFactory::QueryInterface(const GUID &riid, void **ppv)
 {
-    if (!ppv || !tt_poke(ppv, (void *)nullptr)) return E_POINTER;
-    const GUID *piid = tt_refiid_ptr(riid);
-    GUID iid;
-    if (!piid || !tt_peek_copy(&iid, piid, sizeof iid)) return E_POINTER;
+    GUID iid{};
+    if (!tt_com_qi_begin(tt_refiid_ptr(riid), ppv, &iid)) return E_POINTER;
     if (iid == IID_IUnknown || iid == IID_IDStorageFactory) {
         AddRef();
-        *ppv = static_cast<IDStorageFactory *>(this);
-        return S_OK;
+        return tt_com_qi_publish_ref(ppv, static_cast<IDStorageFactory *>(this), static_cast<IDStorageFactory *>(this));
     }
     if (iid == IID_IDStorageCustomDecompressionQueue || iid == IID_IDStorageCustomDecompressionQueue1) {
         AddRef();
-        *ppv = static_cast<IDStorageCustomDecompressionQueue1 *>(&custom_q_);
-        return S_OK;
+        return tt_com_qi_publish_ref(ppv, static_cast<IDStorageCustomDecompressionQueue1 *>(&custom_q_), static_cast<IDStorageFactory *>(this));
     }
     return E_NOINTERFACE;
 }
@@ -4047,9 +4077,8 @@ static inline DsFactory *singleton_factory()
 static WINAPI TT_NOSP HRESULT tt_DStorageGetFactory(const GUID *riid, void **ppv)
 {
     tt_ds::DsQueue::drain_retired_if_needed();
-    if (!ppv || !tt_poke(ppv, (void *)nullptr)) return E_POINTER;
-    GUID iid;
-    if (!riid || !tt_peek_copy(&iid, riid, sizeof iid)) return E_POINTER;
+    GUID iid{};
+    if (!tt_com_qi_begin(riid, ppv, &iid)) return E_POINTER;
     tt_ds::DsFactory *f = tt_ds::singleton_factory();
     if (!f) return E_OUTOFMEMORY;
     return f->QueryInterface(iid, ppv);
@@ -4091,9 +4120,8 @@ static WINAPI HRESULT tt_DStorageSetConfiguration1(const tt_ds::DSTORAGE_CONFIGU
 static WINAPI HRESULT tt_DStorageCreateCompressionCodec(UINT8 format, UINT32 numThreads, const GUID *riid, void **ppv)
 {
     tt_ds::DsQueue::drain_retired_if_needed();
-    if (!tt_probe_out_ptr(ppv)) return E_POINTER;
     GUID iid = {};
-    if (!tt_probe_read_guid(riid, &iid)) return E_POINTER;
+    if (!tt_com_qi_begin(riid, ppv, &iid)) return E_POINTER;
     if (format != tt_ds::DS_COMP_GDEFLATE) return E_INVALIDARG;
     tt_ds::DsGDeflateCodec *codec = new (std::nothrow) tt_ds::DsGDeflateCodec(numThreads);
     if (!codec) return E_OUTOFMEMORY;

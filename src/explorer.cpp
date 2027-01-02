@@ -16,11 +16,15 @@
  * last object went away.
  */
 #include "titania.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/sysv_lock.h"
 #include "com.h"
 #include "proclist.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -41,12 +45,6 @@
 namespace {
 #define EXPL_FN(dll, name, ...) \
     ({ static void *tt_cached_slot_; (__VA_ARGS__)tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); })
-template <class T> static inline HRESULT publish_com(T **out, T *obj)
-{
-    if (!obj) return E_OUTOFMEMORY;
-    if (!tt_poke_copy(out, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
-    return S_OK;
-}
 TT_GUID(IID_IDispatch_, 0x00020400, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_ITypeInfo_, 0x00020401, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IServiceProvider_, 0x6D5140C1, 0x7436, 0x11CE, 0x80, 0x34, 0x00, 0xAA, 0x00, 0x60, 0x09, 0xFA);
@@ -318,6 +316,7 @@ class MinimalTypeInfo final : public Obj<MinimalTypeInfo, ITypeInfo_exp> {
 public:
     explicit MinimalTypeInfo(const GUID &g)
     {
+        memset(&attr_, 0, sizeof(attr_));
         attr_.guid = g;
         attr_.memidConstructor = -1;
         attr_.memidDestructor = -1;
@@ -327,11 +326,11 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ITypeInfo_ }); }
     HRESULT WINAPI GetTypeAttr(TYPEATTR_exp **pp) override
     {
-        if (!pp || !tt_poke_zero(pp, sizeof(*pp))) return E_INVALIDARG;
+        if (!tt::com_clear(pp)) return E_INVALIDARG;
         auto *copy = (TYPEATTR_exp *)tt_heap_alloc(sizeof(TYPEATTR_exp), true);
         if (!copy) return E_OUTOFMEMORY;
-        *copy = attr_;
-        if (!tt_probe_poke_copy(pp, &copy, sizeof copy)) { tt_heap_free(copy); return E_INVALIDARG; }
+        memcpy(copy, &attr_, sizeof(attr_));
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(pp), copy)) { tt_heap_free(copy); return E_INVALIDARG; }
         return S_OK;
     }
     HRESULT WINAPI GetTypeComp(void **p) override { if (p) (void)tt_poke_zero(p, sizeof *p); return E_NOTIMPL; }
@@ -344,8 +343,11 @@ public:
     HRESULT WINAPI Invoke(void *, LONG, WORD, void *, VAR *, void *, UINT *) override { return DISP_E_MEMBERNOTFOUND_; }
     HRESULT WINAPI GetDocumentation(LONG, WCHAR **a, WCHAR **b, DWORD *c, WCHAR **d) override
     {
-        if ((a && !tt_poke_zero(a, sizeof *a)) || (b && !tt_poke_zero(b, sizeof *b)) ||
-            (c && !tt_poke_zero(c, sizeof *c)) || (d && !tt_poke_zero(d, sizeof *d)))
+        if ((a && !tt_mem_writable(a, sizeof *a)) || (b && !tt_mem_writable(b, sizeof *b)) ||
+            (c && !tt_mem_writable(c, sizeof *c)) || (d && !tt_mem_writable(d, sizeof *d)))
+            return E_POINTER;
+        if ((a && !tt::com_clear(a)) || (b && !tt::com_clear(b)) ||
+            (c && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(c), 0)) || (d && !tt::com_clear(d)))
             return E_POINTER;
         return S_OK;
     }
@@ -363,13 +365,10 @@ public:
 #define TT_DISPATCH_TYPEINFO(ti_iid) \
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return exp_poke_val(n, (UINT)1) ? S_OK : E_POINTER; } \
     HRESULT WINAPI GetTypeInfo(UINT i, DWORD, void **t) override { \
-        if (!t || !tt_poke_zero(t, sizeof *t)) return E_POINTER; \
+        if (!tt::com_clear(t)) return E_POINTER; \
         if (i != 0) return (HRESULT)0x8002000B /* DISP_E_BADINDEX */; \
         auto *ti = new (std::nothrow) MinimalTypeInfo(ti_iid); \
-        if (!ti) return E_OUTOFMEMORY; \
-        void *res = ti; \
-        if (!tt_probe_poke_copy(t, &res, sizeof res)) { ti->Release(); return E_POINTER; } \
-        return S_OK; \
+        return tt::com_publish_owned(t, static_cast<void *>(ti), ti); \
     } \
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT n, DWORD, LONG *ids) override { if (!exp_fill_unknown_ids(n, ids)) return E_POINTER; return DISP_E_UNKNOWNNAME_; } \
     HRESULT WINAPI Invoke(LONG, const GUID &, DWORD, WORD, void *, VAR *, void *, UINT *) override { return DISP_E_MEMBERNOTFOUND_; }
@@ -387,7 +386,7 @@ static HRESULT exp_poke_bstr(WCHAR **dst, const std::u16string &s)
     if (!dst || !tt_mem_writable(dst, sizeof *dst)) return E_POINTER;
     WCHAR *b = exp_alloc_bstr(s);
     if (!b) return E_OUTOFMEMORY;
-    if (!tt_probe_poke_copy(dst, &b, sizeof b)) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(dst), b)) {
         auto fn_f = EXPL_FN("oleaut32", "SysFreeString", void (WINAPI *)(WCHAR *));
         if (fn_f) fn_f(b);
         return E_POINTER;
@@ -399,10 +398,10 @@ static HRESULT exp_poke_bstr_opt(WCHAR **dst, const std::u16string &s)
     if (!dst || !tt_mem_writable(dst, sizeof *dst)) return E_POINTER;
     WCHAR *b = exp_alloc_bstr(s);
     if (!b) {
-        if (!tt_poke_zero(dst, sizeof *dst)) return E_POINTER;
+        if (!tt::com_clear(dst)) return E_POINTER;
         return s.empty() ? S_FALSE : E_OUTOFMEMORY;
     }
-    if (!tt_poke_copy(dst, &b, sizeof b)) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(dst), b)) {
         auto fn_f = EXPL_FN("oleaut32", "SysFreeString", void (WINAPI *)(WCHAR *));
         if (fn_f) fn_f(b);
         return E_POINTER;
@@ -443,27 +442,31 @@ class ShellDispatch final : public Obj<ShellDispatch, IShellDispatch2_> {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_IShellDispatch_, &IID_IShellDispatch2_ }); }
     TT_DISPATCH_TYPEINFO(IID_IShellDispatch2_)
-    HRESULT WINAPI get_Application(IDispatch_ **out) override { if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; AddRef(); *out = this; return S_OK; }
+    HRESULT WINAPI get_Application(IDispatch_ **out) override { return tt::com_publish(out, static_cast<IDispatch_ *>(this), this); }
     HRESULT WINAPI get_Parent(IDispatch_ **out) override { return get_Application(out); }
     HRESULT WINAPI NameSpace(VAR vDir, void **o) override
     {
-        if (!o || !tt_mem_writable(o, sizeof *o)) return E_POINTER;
-        *o = nullptr;
+        if (!tt::com_clear(o)) return E_POINTER;
         static constexpr GUID kCLSID_Shell = { 0x13709620, 0xC279, 0x11CE, { 0xA4, 0x9E, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 } };
         auto cci = EXPL_FN("ole32", "CoCreateInstance", HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **));
         if (!cci) return E_FAIL;
         IShellDispatch2_ *sh = nullptr;
         HRESULT hr = cci(&kCLSID_Shell, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IShellDispatch_, (void **)&sh);
         if (hr < 0 || !sh) return hr < 0 ? hr : E_FAIL;
-        hr = sh->NameSpace(vDir, o);
+        void *res = nullptr;
+        hr = sh->NameSpace(vDir, &res);
         sh->Release();
+        if (hr >= 0 && res) {
+            HRESULT phr = tt::com_publish_guest_owned(o, static_cast<tt::IUnknown *>(res));
+            return phr < 0 ? phr : hr;
+        }
         return hr;
     }
-    HRESULT WINAPI BrowseForFolder(LONG, WCHAR *, LONG, VAR, void **o) override { if (o && tt_mem_writable(o, sizeof *o)) *o = nullptr; return S_FALSE; }
+    HRESULT WINAPI BrowseForFolder(LONG, WCHAR *, LONG, VAR, void **o) override { if (o) (void)tt::com_clear(o); return S_FALSE; }
     HRESULT WINAPI Windows(IDispatch_ **o) override
     {
-        if (!o || !tt_mem_writable(o, sizeof *o)) return E_POINTER;
-        return publish_com(o, make_shell_windows_exp());
+        if (!tt::com_clear(o)) return E_POINTER;
+        return tt::com_publish_owned(o, make_shell_windows_exp());
     }
     HRESULT WINAPI Open(VAR v) override { return run(bstr_of(v), nullptr, nullptr, nullptr, 1); }
     HRESULT WINAPI Explore(VAR v) override { return run(bstr_of(v), nullptr, nullptr, nullptr, 1); }
@@ -482,12 +485,16 @@ public:
     HRESULT WINAPI FindFiles() override { return S_OK; }
     HRESULT WINAPI FindComputer() override { return S_OK; }
     HRESULT WINAPI RefreshMenu() override { return S_OK; }
-    HRESULT WINAPI ControlPanelItem(WCHAR *szDir) override
+    HRESULT WINAPI TT_NOSP ControlPanelItem(WCHAR *szDir) override
     {
-        if (!szDir || !tt_mem_readable(szDir, sizeof(WCHAR)) || !*szDir) return E_INVALIDARG;
+        WCHAR ch = 0;
+        if (!szDir || !tt_probe_peek_copy(&ch, szDir, sizeof ch) || !ch) return E_INVALIDARG;
         return S_OK;
     }
-    HRESULT WINAPI IsRestricted(WCHAR *, WCHAR *, LONG *r) override { if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER; *r = 0; return S_OK; }
+    HRESULT WINAPI IsRestricted(WCHAR *, WCHAR *, LONG *r) override
+    {
+        return (r && tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(r), 0)) ? S_OK : E_POINTER;
+    }
     /* IShellDispatch2::ShellExecute(file, args, dir, verb, show): optional arguments come as VT_EMPTY or VT_ERROR */
     HRESULT WINAPI ShellExecute(WCHAR *file, VAR args, VAR dir, VAR verb, VAR show) override
     {
@@ -500,28 +507,32 @@ public:
     HRESULT WINAPI FindPrinter(WCHAR *, WCHAR *, WCHAR *) override { return S_OK; }
     HRESULT WINAPI GetSystemInformation(WCHAR *name, VAR *r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
-        memset(r, 0, sizeof *r);
+        if (!r || !tt_poke_zero(r, sizeof *r)) return E_POINTER;
         std::u16string nm;
         if (!name || !exp_read_wstr(name, nm) || nm.empty()) return E_INVALIDARG;
+        VAR v;
+        memset(&v, 0, sizeof v);
         if (exp_ieq_ascii(nm, "DirectoryServiceAvailable") || exp_ieq_ascii(nm, "IsOS_DomainMember") ||
             exp_ieq_ascii(nm, "IsOS_Personal")) {
-            r->vt = 11 /* VT_BOOL */; r->i2 = 0; return S_OK;
+            v.vt = 11 /* VT_BOOL */; v.i2 = 0;
+            return tt_probe_poke_copy(r, &v, sizeof v) ? S_OK : E_POINTER;
         }
         if (exp_ieq_ascii(nm, "IsOS_Professional")) {
-            r->vt = 11 /* VT_BOOL */; r->i2 = -1; return S_OK;
+            v.vt = 11 /* VT_BOOL */; v.i2 = -1;
+            return tt_probe_poke_copy(r, &v, sizeof v) ? S_OK : E_POINTER;
         }
         if (exp_ieq_ascii(nm, "DoubleClickTime")) {
             auto gdct = EXPL_FN("user32", "GetDoubleClickTime", UINT (WINAPI *)());
-            r->vt = VT_I4; r->i4 = gdct ? (int32_t)gdct() : 500; return S_OK;
+            v.vt = VT_I4; v.i4 = gdct ? (int32_t)gdct() : 500;
+            return tt_probe_poke_copy(r, &v, sizeof v) ? S_OK : E_POINTER;
         }
         if (exp_ieq_ascii(nm, "ProcessorArchitecture") || exp_ieq_ascii(nm, "ProcessorLevel")) {
             struct SysInfo { WORD arch, res; DWORD pagesz; void *min_a, *max_a; uintptr_t mask; DWORD nproc, type, gran; WORD level, rev; } si{};
             auto gsi = EXPL_FN("kernel32", "GetSystemInfo", void (WINAPI *)(void *));
             if (gsi) gsi(&si);
-            r->vt = VT_I4;
-            r->i4 = exp_ieq_ascii(nm, "ProcessorArchitecture") ? (int32_t)si.arch : (int32_t)si.level;
-            return S_OK;
+            v.vt = VT_I4;
+            v.i4 = exp_ieq_ascii(nm, "ProcessorArchitecture") ? (int32_t)si.arch : (int32_t)si.level;
+            return tt_probe_poke_copy(r, &v, sizeof v) ? S_OK : E_POINTER;
         }
         if (exp_ieq_ascii(nm, "PhysicalMemoryInstalled")) {
             struct MemStatEx { DWORD len, load; uint64_t tot_phys, av_phys, tot_pf, av_pf, tot_v, av_v, av_ext; } ms{};
@@ -529,14 +540,17 @@ public:
             auto gms = EXPL_FN("kernel32", "GlobalMemoryStatusEx", BOOL (WINAPI *)(void *));
             if (gms) gms(&ms);
             double d = (double)ms.tot_phys;
-            r->vt = 5 /* VT_R8 */; memcpy(&r->i8, &d, sizeof d); return S_OK;
+            v.vt = 5 /* VT_R8 */; memcpy(&v.i8, &d, sizeof d);
+            return tt_probe_poke_copy(r, &v, sizeof v) ? S_OK : E_POINTER;
         }
         return S_FALSE;
     }
     HRESULT WINAPI ServiceStart(WCHAR *svcName, VAR, VAR *r) override
     {
-        if (r && !tt_mem_writable(r, sizeof *r)) return E_POINTER;
-        if (r) { memset(r, 0, sizeof *r); r->vt = 11 /* VT_BOOL */; r->i2 = 0; }
+        VAR v;
+        memset(&v, 0, sizeof v);
+        v.vt = 11 /* VT_BOOL */; v.i2 = 0;
+        if (r && !tt_probe_poke_copy(r, &v, sizeof v)) return E_POINTER;
         std::u16string nm;
         if (!svcName || !exp_read_wstr(svcName, nm) || nm.empty()) return E_INVALIDARG;
         auto oscm = EXPL_FN("advapi32", "OpenSCManagerW", HANDLE (WINAPI *)(const WCHAR *, const WCHAR *, DWORD));
@@ -546,20 +560,23 @@ public:
         if (oscm && osvc && start && close) {
             HANDLE mgr = oscm(nullptr, nullptr, 1 /* SC_MANAGER_CONNECT */);
             if (mgr) {
-                HANDLE s = osvc(mgr, svcName, 0x0010 /* SERVICE_START */);
+                HANDLE s = osvc(mgr, reinterpret_cast<const WCHAR *>(nm.c_str()), 0x0010 /* SERVICE_START */);
                 if (s) {
-                    if (start(s, 0, nullptr) && r) r->i2 = -1;
+                    if (start(s, 0, nullptr)) v.i2 = -1;
                     close(s);
                 }
                 close(mgr);
             }
         }
+        if (r && v.i2 && !tt_probe_poke_copy(r, &v, sizeof v)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI ServiceStop(WCHAR *svcName, VAR, VAR *r) override
     {
-        if (r && !tt_mem_writable(r, sizeof *r)) return E_POINTER;
-        if (r) { memset(r, 0, sizeof *r); r->vt = 11 /* VT_BOOL */; r->i2 = 0; }
+        VAR v;
+        memset(&v, 0, sizeof v);
+        v.vt = 11 /* VT_BOOL */; v.i2 = 0;
+        if (r && !tt_probe_poke_copy(r, &v, sizeof v)) return E_POINTER;
         std::u16string nm;
         if (!svcName || !exp_read_wstr(svcName, nm) || nm.empty()) return E_INVALIDARG;
         auto oscm = EXPL_FN("advapi32", "OpenSCManagerW", HANDLE (WINAPI *)(const WCHAR *, const WCHAR *, DWORD));
@@ -569,22 +586,24 @@ public:
         if (oscm && osvc && ctrl && close) {
             HANDLE mgr = oscm(nullptr, nullptr, 1);
             if (mgr) {
-                HANDLE s = osvc(mgr, svcName, 0x0020 /* SERVICE_STOP */);
+                HANDLE s = osvc(mgr, reinterpret_cast<const WCHAR *>(nm.c_str()), 0x0020 /* SERVICE_STOP */);
                 if (s) {
                     DWORD st[7] = {};
-                    if (ctrl(s, 1 /* SERVICE_CONTROL_STOP */, st) && r) r->i2 = -1;
+                    if (ctrl(s, 1 /* SERVICE_CONTROL_STOP */, st)) v.i2 = -1;
                     close(s);
                 }
                 close(mgr);
             }
         }
+        if (r && v.i2 && !tt_probe_poke_copy(r, &v, sizeof v)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI IsServiceRunning(WCHAR *svcName, VAR *r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
-        memset(r, 0, sizeof *r);
-        r->vt = 11 /* VT_BOOL */; r->i2 = 0;
+        VAR v;
+        memset(&v, 0, sizeof v);
+        v.vt = 11 /* VT_BOOL */; v.i2 = 0;
+        if (!r || !tt_probe_poke_copy(r, &v, sizeof v)) return E_POINTER;
         std::u16string nm;
         if (!svcName || !exp_read_wstr(svcName, nm) || nm.empty()) return E_INVALIDARG;
         auto oscm = EXPL_FN("advapi32", "OpenSCManagerW", HANDLE (WINAPI *)(const WCHAR *, const WCHAR *, DWORD));
@@ -594,22 +613,24 @@ public:
         if (oscm && osvc && qst && close) {
             HANDLE mgr = oscm(nullptr, nullptr, 1);
             if (mgr) {
-                HANDLE s = osvc(mgr, svcName, 0x0004 /* SERVICE_QUERY_STATUS */);
+                HANDLE s = osvc(mgr, reinterpret_cast<const WCHAR *>(nm.c_str()), 0x0004 /* SERVICE_QUERY_STATUS */);
                 if (s) {
                     DWORD st[7] = {};
-                    if (qst(s, st) && st[1] == 4 /* SERVICE_RUNNING */) r->i2 = -1;
+                    if (qst(s, st) && st[1] == 4 /* SERVICE_RUNNING */) v.i2 = -1;
                     close(s);
                 }
                 close(mgr);
             }
         }
+        if (v.i2 && !tt_probe_poke_copy(r, &v, sizeof v)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI CanStartStopService(WCHAR *svcName, VAR *r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
-        memset(r, 0, sizeof *r);
-        r->vt = 11 /* VT_BOOL */; r->i2 = 0;
+        VAR v;
+        memset(&v, 0, sizeof v);
+        v.vt = 11 /* VT_BOOL */; v.i2 = 0;
+        if (!r || !tt_probe_poke_copy(r, &v, sizeof v)) return E_POINTER;
         std::u16string nm;
         if (!svcName || !exp_read_wstr(svcName, nm) || nm.empty()) return E_INVALIDARG;
         auto oscm = EXPL_FN("advapi32", "OpenSCManagerW", HANDLE (WINAPI *)(const WCHAR *, const WCHAR *, DWORD));
@@ -618,17 +639,22 @@ public:
         if (oscm && osvc && close) {
             HANDLE mgr = oscm(nullptr, nullptr, 1);
             if (mgr) {
-                HANDLE s = osvc(mgr, svcName, 0x0030 /* SERVICE_START | SERVICE_STOP */);
-                if (s) { r->i2 = -1; close(s); }
+                HANDLE s = osvc(mgr, reinterpret_cast<const WCHAR *>(nm.c_str()), 0x0030 /* SERVICE_START | SERVICE_STOP */);
+                if (s) { v.i2 = -1; close(s); }
                 close(mgr);
             }
         }
+        if (v.i2 && !tt_probe_poke_copy(r, &v, sizeof v)) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI ShowBrowserBar(WCHAR *, VAR, VAR *r) override
+    HRESULT WINAPI TT_NOSP ShowBrowserBar(WCHAR *, VAR, VAR *r) override
     {
-        if (r && !tt_mem_writable(r, sizeof *r)) return E_POINTER;
-        if (r) { memset(r, 0, sizeof *r); r->vt = 11 /* VT_BOOL */; r->i2 = 0; }
+        if (r) {
+            VAR v;
+            memset(&v, 0, sizeof v);
+            v.vt = 11 /* VT_BOOL */; v.i2 = 0;
+            if (!tt_probe_poke_copy(r, &v, sizeof v)) return E_POINTER;
+        }
         return S_OK;
     }
 private:
@@ -660,33 +686,32 @@ class FolderView final : public Obj<FolderView, IShellFolderViewDual3_> {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_IShellFolderViewDual_, &IID_IShellFolderViewDual2_, &IID_IShellFolderViewDual3_ }); }
     TT_DISPATCH_TYPEINFO(IID_IShellFolderViewDual3_)
-    HRESULT WINAPI get_Application(IDispatch_ **out) override { if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; return publish_com(out, static_cast<IDispatch_ *>(new (std::nothrow) ShellDispatch())); }
-    HRESULT WINAPI get_Parent(IDispatch_ **out) override { if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; AddRef(); *out = this; return S_OK; }
+    HRESULT WINAPI get_Application(IDispatch_ **out) override { if (!tt::com_clear(out)) return E_POINTER; return tt::com_publish_owned(out, static_cast<IDispatch_ *>(new (std::nothrow) ShellDispatch())); }
+    HRESULT WINAPI get_Parent(IDispatch_ **out) override { return tt::com_publish(out, static_cast<IDispatch_ *>(this), this); }
     HRESULT WINAPI get_Folder(void **o) override
     {
-        if (!o || !tt_mem_writable(o, sizeof *o)) return E_POINTER;
-        *o = nullptr;
+        if (!tt::com_clear(o)) return E_POINTER;
         ShellDispatch sd;
         VAR v{}; v.vt = VT_I4; v.i4 = 0 /* ssfDESKTOP */;
         return sd.NameSpace(v, o);
     }
-    HRESULT WINAPI SelectedItems(void **o) override { if (!o || !tt_mem_writable(o, sizeof *o)) return E_POINTER; *o = nullptr; return S_FALSE; }
-    HRESULT WINAPI get_FocusedItem(void **o) override { if (!o || !tt_mem_writable(o, sizeof *o)) return E_POINTER; *o = nullptr; return S_FALSE; }
+    HRESULT WINAPI SelectedItems(void **o) override { return tt::com_clear(o) ? S_FALSE : E_POINTER; }
+    HRESULT WINAPI get_FocusedItem(void **o) override { return tt::com_clear(o) ? S_FALSE : E_POINTER; }
     HRESULT WINAPI SelectItem(VAR *, int) override { return S_OK; }
-    HRESULT WINAPI PopupItemMenu(void *, VAR, VAR, WCHAR **o) override { if (o && tt_mem_writable(o, sizeof *o)) *o = nullptr; return S_FALSE; }
-    HRESULT WINAPI get_Script(IDispatch_ **o) override { if (!o || !tt_mem_writable(o, sizeof *o)) return E_POINTER; *o = nullptr; return S_FALSE; }
-    HRESULT WINAPI get_ViewOptions(LONG *o) override { if (!o || !tt_mem_writable(o, sizeof *o)) return E_POINTER; *o = 0; return S_OK; }
-    HRESULT WINAPI get_CurrentViewMode(UINT *o) override { if (!o || !tt_mem_writable(o, sizeof *o)) return E_POINTER; *o = view_mode_; return S_OK; }
+    HRESULT WINAPI PopupItemMenu(void *, VAR, VAR, WCHAR **o) override { if (o) (void)tt::com_clear(o); return S_FALSE; }
+    HRESULT WINAPI get_Script(IDispatch_ **o) override { return tt::com_clear(o) ? S_FALSE : E_POINTER; }
+    HRESULT WINAPI get_ViewOptions(LONG *o) override { return (o && tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(o), 0)) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_CurrentViewMode(UINT *o) override { return (o && tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(o), view_mode_)) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_CurrentViewMode(UINT m) override { view_mode_ = m; return S_OK; }
     HRESULT WINAPI SelectItemRelative(int iRelative) override { sel_idx_ += iRelative; if (sel_idx_ < 0) sel_idx_ = 0; return S_OK; }
     HRESULT WINAPI get_GroupBy(WCHAR **o) override { return exp_poke_bstr_opt(o, group_by_); }
     HRESULT WINAPI put_GroupBy(WCHAR *s) override { return exp_read_wstr(s, group_by_) ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI get_FolderFlags(DWORD *o) override { if (!o || !tt_mem_writable(o, sizeof *o)) return E_POINTER; *o = folder_flags_; return S_OK; }
+    HRESULT WINAPI get_FolderFlags(DWORD *o) override { return (o && tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(o), folder_flags_)) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_FolderFlags(DWORD f) override { folder_flags_ = f; return S_OK; }
     HRESULT WINAPI get_SortColumns(WCHAR **o) override { return exp_poke_bstr_opt(o, sort_cols_); }
     HRESULT WINAPI put_SortColumns(WCHAR *s) override { return exp_read_wstr(s, sort_cols_) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI put_IconSize(int s) override { if (s > 0) icon_size_ = s; return S_OK; }
-    HRESULT WINAPI get_IconSize(int *o) override { if (!o || !tt_mem_writable(o, sizeof *o)) return E_POINTER; *o = icon_size_; return S_OK; }
+    HRESULT WINAPI get_IconSize(int *o) override { return (o && tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(o), (uint32_t)icon_size_)) ? S_OK : E_POINTER; }
     HRESULT WINAPI FilterView(WCHAR *s) override { return exp_read_wstr(s, filter_) ? S_OK : E_INVALIDARG; }
 };
 
@@ -698,26 +723,24 @@ class ShellView final : public Obj<ShellView, IShellView_> {
 public:
     ~ShellView() { pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IOleWindow_, &IID_IShellView_ }); }
-    HRESULT WINAPI GetWindow(HWND *h) override { if (!h || !tt_mem_writable(h, sizeof *h)) return E_INVALIDARG; *h = desktop(); return S_OK; }
+    HRESULT WINAPI GetWindow(HWND *h) override { return (h && tt::com_poke_ptr_ms(reinterpret_cast<void **>(h), desktop())) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI ContextSensitiveHelp(BOOL) override { return S_OK; }
     HRESULT WINAPI TranslateAccelerator(void *) override { return S_FALSE; }
     HRESULT WINAPI EnableModeless(BOOL) override { return S_OK; }
     HRESULT WINAPI UIActivate(UINT) override { return S_OK; }
     HRESULT WINAPI Refresh() override { return S_OK; }
-    HRESULT WINAPI CreateViewWindow(void *, const void *pfs, void *, const void *, HWND *h) override
+    HRESULT WINAPI TT_NOSP CreateViewWindow(void *, const void *pfs, void *, const void *, HWND *h) override
     {
         if (!h || !tt_mem_writable(h, sizeof *h)) return E_POINTER;
-        if (pfs && tt_mem_readable(pfs, sizeof(UINT) * 2)) {
-            UINT u[2] = {};
-            memcpy(u, pfs, sizeof u);
+        UINT u[2] = {};
+        if (pfs && tt_probe_peek_copy(u, pfs, sizeof u)) {
             tt::ScopedLock lk(mu_);
             view_mode_ = u[0]; folder_flags_ = u[1];
         }
-        *h = desktop();
-        return S_OK;
+        return tt::com_poke_ptr_ms(reinterpret_cast<void **>(h), desktop()) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI DestroyViewWindow() override { return S_OK; }
-    HRESULT WINAPI GetCurrentInfo(void *pfs) override
+    HRESULT WINAPI TT_NOSP GetCurrentInfo(void *pfs) override
     {
         if (!pfs || !tt_mem_writable(pfs, sizeof(UINT) * 2)) return E_POINTER;
         UINT u[2];
@@ -725,8 +748,7 @@ public:
             tt::ScopedLock lk(mu_);
             u[0] = view_mode_; u[1] = folder_flags_;
         }
-        memcpy(pfs, u, sizeof u);
-        return S_OK;
+        return tt_probe_poke_copy(pfs, u, sizeof u) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI AddPropertySheetPages(DWORD, void *, LPARAM) override { return S_OK; }
     HRESULT WINAPI SaveViewState() override { return S_OK; }
@@ -736,9 +758,10 @@ public:
         if (pidl) {
             auto ilsz = EXPL_FN("shell32", "ILGetSize", UINT (WINAPI *)(const void *));
             UINT sz = ilsz ? ilsz(pidl) : 0;
-            if (sz >= 2 && tt_mem_readable(pidl, sz)) {
+            if (sz >= 2) {
+                if (!tt::try_vec_grow(copy, sz)) return E_OUTOFMEMORY;
                 copy.resize(sz);
-                memcpy(copy.data(), pidl, sz);
+                if (!tt_probe_peek_copy(copy.data(), pidl, sz)) copy.clear();
             }
         }
         tt::SysvScopedLock lk(mu_);
@@ -766,12 +789,9 @@ public:
     /* SVGIO_BACKGROUND: automation FolderView; SVGIO_SELECTION/SVGIO_ALLVIEW: IDataObject / IContextMenu */
     HRESULT WINAPI GetItemObject(UINT what, const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID req = {};
-        memcpy(&req, piid, sizeof req);
+        if (!tt_probe_guid_ref(iid, &req)) return E_INVALIDARG;
         UINT kind = what & 0xFu;
         if (kind == 0 /* SVGIO_BACKGROUND */) {
             FolderView *v = new (std::nothrow) FolderView();
@@ -785,12 +805,22 @@ public:
         std::vector<std::vector<BYTE>> items;
         {
             tt::SysvScopedLock lk(mu_);
-            items = selected_;
+            if (!selected_.empty()) {
+                if (!tt::try_vec_grow(items, selected_.size())) return E_OUTOFMEMORY;
+                for (const auto &b : selected_) {
+                    std::vector<BYTE> c;
+                    if (!b.empty()) {
+                        if (!tt::try_vec_grow(c, b.size())) return E_OUTOFMEMORY;
+                        c.assign(b.begin(), b.end());
+                    }
+                    items.push_back(std::move(c));
+                }
+            }
         }
         if (kind == 1 /* SVGIO_SELECTION */ && items.empty())
             return E_FAIL;
         std::vector<const void *> ptrs;
-        ptrs.reserve(items.size());
+        if (!items.empty() && !tt::try_vec_grow(ptrs, items.size())) return E_OUTOFMEMORY;
         for (const auto &b : items) ptrs.push_back(b.data());
         WORD empty_pidl = 0;
         if (req == IID_IDataObject_ || req == IID_IUnknown) {
@@ -825,23 +855,30 @@ class ShellBrowser final : public Obj<ShellBrowser, IShellBrowser_> {
 public:
     ~ShellBrowser() { pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IOleWindow_, &IID_IShellBrowser_ }); }
-    HRESULT WINAPI GetWindow(HWND *h) override { if (!h || !tt_mem_writable(h, sizeof *h)) return E_INVALIDARG; *h = desktop(); return S_OK; }
+    HRESULT WINAPI GetWindow(HWND *h) override { return (h && tt::com_poke_ptr_ms(reinterpret_cast<void **>(h), desktop())) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI ContextSensitiveHelp(BOOL) override { return S_OK; }
     HRESULT WINAPI InsertMenusSB(HMENU hmenuShared, void *lpMenuWidths) override
     {
         if (!hmenuShared) return E_INVALIDARG;
-        if (!lpMenuWidths || !tt_mem_writable(lpMenuWidths, 6 * sizeof(LONG))) return E_POINTER;
         LONG w[6] = {};
-        memcpy(w, lpMenuWidths, sizeof w);
+        if (!lpMenuWidths || !tt_mem_writable(lpMenuWidths, sizeof w) || !tt_probe_peek_copy(w, lpMenuWidths, sizeof w)) return E_POINTER;
         w[0] = 0; w[2] = 0; w[4] = 0; /* browser owns File(0), View(2), Window(4) groups */
+        bool inserted = false;
         {
             tt::SysvScopedLock lk(mu_);
-            if (merged_menus_.find(hmenuShared) == merged_menus_.end() &&
-                !tt::try_hash_insert_probe(merged_menus_))
-                return E_OUTOFMEMORY;
-            merged_menus_.insert(hmenuShared);
+            if (merged_menus_.find(hmenuShared) == merged_menus_.end()) {
+                if (!tt::try_hash_insert_probe(merged_menus_)) return E_OUTOFMEMORY;
+                merged_menus_.insert(hmenuShared);
+                inserted = true;
+            }
         }
-        memcpy(lpMenuWidths, w, sizeof w);
+        if (!tt_probe_poke_copy(lpMenuWidths, w, sizeof w)) {
+            if (inserted) {
+                tt::SysvScopedLock lk(mu_);
+                merged_menus_.erase(hmenuShared);
+            }
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI SetMenuSB(HMENU hmenuShared, HANDLE holemenuRes, HWND hwndActiveObject) override
@@ -852,12 +889,13 @@ public:
         active_menu_hwnd_ = hwndActiveObject;
         return S_OK;
     }
-    HRESULT WINAPI RemoveMenusSB(HMENU hmenuShared) override
+    HRESULT WINAPI TT_NOSP RemoveMenusSB(HMENU hmenuShared) override
     {
         if (!hmenuShared) return E_INVALIDARG;
+        HMENU key = hmenuShared;
         tt::SysvScopedLock lk(mu_);
-        merged_menus_.erase(hmenuShared);
-        if (active_menu_ == hmenuShared) {
+        merged_menus_.erase(key);
+        if (active_menu_ == key) {
             active_menu_ = nullptr;
             active_holemenu_ = nullptr;
             active_menu_hwnd_ = nullptr;
@@ -870,14 +908,13 @@ public:
     HRESULT WINAPI BrowseObject(const void *, UINT) override { return S_OK; }
     HRESULT WINAPI GetViewStateStream(DWORD, void **s) override
     {
-        if (!s || !tt_mem_writable(s, sizeof *s)) return E_POINTER;
-        *s = nullptr;
+        if (!tt::com_clear(s)) return E_POINTER;
         auto csoh = EXPL_FN("ole32", "CreateStreamOnHGlobal", HRESULT (WINAPI *)(HANDLE, BOOL, void **));
         return csoh ? csoh(nullptr, TRUE, s) : E_FAIL;
     }
-    HRESULT WINAPI GetControlWindow(UINT, HWND *h) override { if (!h || !tt_mem_writable(h, sizeof *h)) return E_POINTER; *h = nullptr; return E_FAIL; }
-    HRESULT WINAPI SendControlMsg(UINT, UINT, WPARAM, LPARAM, LRESULT *r) override { if (r && tt_mem_writable(r, sizeof *r)) *r = 0; return S_OK; }
-    HRESULT WINAPI QueryActiveShellView(IShellView_ **out) override { if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; return publish_com(out, static_cast<IShellView_ *>(new (std::nothrow) ShellView())); }
+    HRESULT WINAPI GetControlWindow(UINT, HWND *h) override { return tt::com_clear(h) ? E_FAIL : E_POINTER; }
+    HRESULT WINAPI SendControlMsg(UINT, UINT, WPARAM, LPARAM, LRESULT *r) override { if (r) (void)tt_poke_zero(r, sizeof *r); return S_OK; }
+    HRESULT WINAPI QueryActiveShellView(IShellView_ **out) override { if (!tt::com_clear(out)) return E_POINTER; return tt::com_publish_owned(out, static_cast<IShellView_ *>(new (std::nothrow) ShellView())); }
     HRESULT WINAPI OnViewWindowActive(IShellView_ *) override { return S_OK; }
     HRESULT WINAPI SetToolbarItems(void *, UINT, UINT) override { return S_OK; }
 };
@@ -892,10 +929,9 @@ class DesktopDispatch final : public Obj<DesktopDispatch, IWebBrowser2_> {
         ULONG WINAPI Release() override { return owner->Release(); }
         HRESULT WINAPI QueryService(const GUID &sid, const GUID &iid, void **out) override
         {
-            if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
-            const GUID *psid = tt_refiid_ptr(sid);
+            if (!tt::com_clear(out)) return E_POINTER;
             GUID s{};
-            if (!psid || !tt_peek_copy(&s, psid, sizeof s)) return E_INVALIDARG;
+            if (!tt_probe_guid_ref(sid, &s)) return E_INVALIDARG;
             if (!(s == SID_STopLevelBrowser_) && !(s == IID_IShellBrowser_)) return E_NOINTERFACE;   /* SVC_E_UNKNOWNSERVICE as Windows' shell answers */
             if (!owner->browser_) return E_OUTOFMEMORY;
             return owner->browser_->QueryInterface(iid, out);
@@ -985,23 +1021,12 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
-        const GUID *p = tt_refiid_ptr(iid);
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID g{};
-        if (!p || !tt_probe_peek_copy(&g, p, sizeof g)) return E_INVALIDARG;
-        if (g == IID_IServiceProvider_) {
-            void *res = &services_;
-            AddRef();
-            if (!tt_probe_poke_copy(out, &res, sizeof res)) { Release(); return E_POINTER; }
-            return S_OK;
-        }
-        void *res = nullptr;
-        HRESULT hr = qi(g, &res, { &IID_IDispatch_, &IID_IWebBrowser_, &IID_IWebBrowserApp_, &IID_IWebBrowser2_ });
-        if (hr >= 0 && !tt_probe_poke_copy(out, &res, sizeof res)) {
-            static_cast<tt::IUnknown *>(res)->Release();
-            return E_POINTER;
-        }
-        return hr;
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IServiceProvider_)
+            return tt::com_publish(out, static_cast<IServiceProvider_ *>(&services_), this);
+        return qi(g, out, { &IID_IDispatch_, &IID_IWebBrowser_, &IID_IWebBrowserApp_, &IID_IWebBrowser2_ });
     }
     TT_DISPATCH_TYPEINFO(IID_IWebBrowser2_)
     HRESULT WINAPI GoBack() override
@@ -1033,21 +1058,15 @@ public:
     HRESULT WINAPI Stop() override { return S_OK; }
     HRESULT WINAPI get_Application(IDispatch_ **out) override
     {
-        if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
-        IDispatch_ *res = this;
-        AddRef();
-        if (!tt_probe_poke_copy(out, &res, sizeof res)) { Release(); return E_POINTER; }
-        return S_OK;
+        if (!tt::com_clear(out)) return E_POINTER;
+        return tt::com_publish(out, static_cast<IDispatch_ *>(this), this);
     }
     HRESULT WINAPI get_Parent(IDispatch_ **out) override { return get_Application(out); }
-    HRESULT WINAPI get_Container(IDispatch_ **out) override { if (out) (void)tt_poke_zero(out, sizeof *out); return E_NOINTERFACE; }
+    HRESULT WINAPI get_Container(IDispatch_ **out) override { if (out) (void)tt::com_clear(out); return E_NOINTERFACE; }
     HRESULT WINAPI get_Document(IDispatch_ **out) override
     {
-        if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
-        IDispatch_ *res = new (std::nothrow) FolderView();
-        if (!res) return E_OUTOFMEMORY;
-        if (!tt_probe_poke_copy(out, &res, sizeof res)) { res->Release(); return E_POINTER; }
-        return S_OK;
+        if (!tt::com_clear(out)) return E_POINTER;
+        return tt::com_publish_owned(out, static_cast<IDispatch_ *>(new (std::nothrow) FolderView()));
     }
     HRESULT WINAPI get_TopLevelContainer(short *v) override { return exp_poke_val(v, (short)-1) ? S_OK : E_POINTER; }
     HRESULT WINAPI get_Type(WCHAR **v) override { return exp_poke_bstr(v, u"Shell Folder View"); }
@@ -1059,8 +1078,8 @@ public:
     HRESULT WINAPI put_Width(LONG v) override { tt::ScopedLock l(mu_); width_ = v; return S_OK; }
     HRESULT WINAPI get_Height(LONG *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; LONG val; { tt::SysvScopedLock l(mu_); val = height_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_Height(LONG v) override { tt::ScopedLock l(mu_); height_ = v; return S_OK; }
-    HRESULT WINAPI get_LocationName(WCHAR **v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; std::u16string s; { tt::SysvScopedLock l(mu_); s = loc_name_; } return exp_poke_bstr(v, s); }
-    HRESULT WINAPI get_LocationURL(WCHAR **v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; std::u16string s; { tt::SysvScopedLock l(mu_); s = loc_url_; } return exp_poke_bstr(v, s); }
+    HRESULT WINAPI get_LocationName(WCHAR **v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; std::u16string s; { tt::SysvScopedLock l(mu_); if (!tt::try_str_reserve(s, loc_name_.size())) return E_OUTOFMEMORY; s = loc_name_; } return exp_poke_bstr(v, s); }
+    HRESULT WINAPI get_LocationURL(WCHAR **v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; std::u16string s; { tt::SysvScopedLock l(mu_); if (!tt::try_str_reserve(s, loc_url_.size())) return E_OUTOFMEMORY; s = loc_url_; } return exp_poke_bstr(v, s); }
     HRESULT WINAPI get_Busy(short *v) override { return exp_poke_val(v, (short)0) ? S_OK : E_POINTER; }
     HRESULT WINAPI Quit() override { return E_FAIL; }
     HRESULT WINAPI ClientToWindow(int *pcx, int *pcy) override
@@ -1112,8 +1131,7 @@ public:
     }
     HRESULT WINAPI GetProperty(WCHAR *prop, VAR *out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        memset(out, 0, sizeof *out);
+        if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
         ExpVarBox *box = nullptr;
         {
             std::u16string k;
@@ -1130,7 +1148,7 @@ public:
             { tt::AppCall app; hr = vcopy(out, &box->v); }
             undo_box.end();
         } else {
-            *out = box->v;
+            if (!tt_probe_poke_copy(out, &box->v, sizeof(VAR))) hr = E_POINTER;
         }
         box->drop();
         return hr;
@@ -1143,7 +1161,7 @@ public:
     HRESULT WINAPI put_Visible(short v) override { tt::ScopedLock l(mu_); visible_ = v ? -1 : 0; return S_OK; }
     HRESULT WINAPI get_StatusBar(short *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; short val; { tt::SysvScopedLock l(mu_); val = statusbar_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_StatusBar(short v) override { tt::ScopedLock l(mu_); statusbar_ = v ? -1 : 0; return S_OK; }
-    HRESULT WINAPI get_StatusText(WCHAR **v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; std::u16string s; { tt::SysvScopedLock l(mu_); s = status_text_; } return exp_poke_bstr(v, s); }
+    HRESULT WINAPI get_StatusText(WCHAR **v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; std::u16string s; { tt::SysvScopedLock l(mu_); if (!tt::try_str_reserve(s, status_text_.size())) return E_OUTOFMEMORY; s = status_text_; } return exp_poke_bstr(v, s); }
     HRESULT WINAPI put_StatusText(WCHAR *s) override { std::u16string tmp; if (!exp_read_wstr(s, tmp)) return E_INVALIDARG; tt::SysvScopedLock l(mu_); status_text_ = std::move(tmp); return S_OK; }
     HRESULT WINAPI get_ToolBar(int *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; int val; { tt::SysvScopedLock l(mu_); val = toolbar_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_ToolBar(int v) override { tt::ScopedLock l(mu_); toolbar_ = v; return S_OK; }
@@ -1153,10 +1171,11 @@ public:
     HRESULT WINAPI put_FullScreen(short v) override { tt::ScopedLock l(mu_); fullscreen_ = v ? -1 : 0; return S_OK; }
     HRESULT WINAPI Navigate2(VAR *url, VAR *, VAR *, VAR *, VAR *) override
     {
-        if (!url || !tt_mem_readable(url, sizeof *url)) return E_INVALIDARG;
+        VAR v{};
+        if (!url || !tt_probe_peek_copy(&v, url, sizeof v)) return E_INVALIDARG;
         std::u16string u;
-        if (url->vt == VT_BSTR && url->bstr) {
-            if (!exp_read_wstr(url->bstr, u)) return E_INVALIDARG;
+        if (v.vt == VT_BSTR && v.bstr) {
+            if (!exp_read_wstr(v.bstr, u)) return E_INVALIDARG;
         }
         return push_nav(u);
     }
@@ -1252,13 +1271,11 @@ public:
             tt::ScopedLock l(g_sw_lock);
             cnt = (LONG)g_sw_entries.size();
         }
-        *n = cnt;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), (uint32_t)cnt) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI Item(VAR idx, IDispatch_ **o) override
     {
-        if (!o || !tt_mem_writable(o, sizeof *o)) return E_POINTER;
-        *o = nullptr;
+        if (!tt::com_clear(o)) return E_POINTER;
         LONG i = (idx.vt == VT_I4 || idx.vt == VT_INT) ? idx.i4 : (idx.vt == VT_I2 ? idx.i2 : -1);
         ExpDispRef *snap = nullptr;
         {
@@ -1277,7 +1294,7 @@ public:
                 }
                 tt::UnwindUndo undo_snap(snap, [](void *p) { static_cast<ExpDispRef *>(p)->drop(); });
                 { tt::AppCall app; d->AddRef(); }
-                if (!tt_poke_copy(o, &d, sizeof d)) {
+                if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(o), d)) {
                     tt::com_release_safe(d);
                     undo_snap.end();
                     snap->drop();
@@ -1303,40 +1320,51 @@ public:
         HRESULT WINAPI Next(ULONG celt, VAR *rgvar, ULONG *fetched) override
         {
             if (celt > 1 && !fetched) return E_INVALIDARG;
-            if (fetched) { if (!tt_mem_writable(fetched, sizeof *fetched)) return E_POINTER; *fetched = 0; }
+            if (fetched && !tt_mem_writable(fetched, sizeof *fetched)) return E_POINTER;
             if (celt) {
                 size_t bytes = 0;
                 if (!rgvar || !tt::checked_mul((size_t)celt, sizeof(VAR), &bytes) || !tt_mem_writable(rgvar, bytes))
                     return E_POINTER;
             }
+            if (fetched && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(fetched), 0)) return E_POINTER;
             tt::SelfPin<SwEnumVar> pin(this);
             size_t start_pos = pos_;
             size_t cur = start_pos;
             ULONG n = 0;
+            size_t avail = items_.size() > start_pos ? items_.size() - start_pos : 0;
+            size_t want = (size_t)celt < avail ? (size_t)celt : avail;
             tt::CallRefs refs;
+            VAR sbo[8];
+            VAR *staged = sbo;
+            if (want > 8) {
+                size_t sbytes = 0;
+                if (!tt::checked_mul(want, sizeof(VAR), &sbytes)) return E_OUTOFMEMORY;
+                staged = static_cast<VAR *>(malloc(sbytes));
+                if (!staged) return E_OUTOFMEMORY;
+                refs.hold(staged, [](void *p) { if (!tt_unwind_ending) free(p); });
+            }
             while (n < celt && cur < items_.size()) {
-                VAR v{};
+                VAR v;
+                memset(&v, 0, sizeof v);
                 ExpDispRef *r = items_[cur];
                 if (r && r->ptr) {
                     IDispatch_ *d = r->ptr;
-                    if (!tt_probe_com_iface(d, 3, true)) {
-                        if (n) tt_poke_zero(rgvar, (size_t)n * sizeof(VAR));
-                        return E_INVALIDARG;
-                    }
+                    if (!tt_probe_com_iface(d, 3, true)) return E_INVALIDARG;
                     { tt::AppCall app; d->AddRef(); }
                     refs.hold(d, [](void *p) { tt::com_release_safe(static_cast<IDispatch_ *>(p)); });
                     v.vt = 9 /* VT_DISPATCH */;
                     v.p = d;
                 }
-                if (!tt_poke_copy(&rgvar[n], &v, sizeof(VAR))) {
-                    if (n) tt_poke_zero(rgvar, (size_t)n * sizeof(VAR));
-                    return E_POINTER;
-                }
+                staged[n] = v;
                 cur++;
                 n++;
             }
-            if (fetched && !tt_poke_copy(fetched, &n, sizeof(n))) {
-                if (n) tt_poke_zero(rgvar, (size_t)n * sizeof(VAR));
+            if (fetched && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(fetched), n))
+                return E_POINTER;
+            if (n && !tt_poke_copy(rgvar, staged, (size_t)n * sizeof(VAR))) {
+                if (fetched) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(fetched), 0);
+                size_t wiped = 0;
+                (void)tt_poke_zero(rgvar, (size_t)n * sizeof(VAR), &wiped);
                 return E_POINTER;
             }
             for (size_t i = start_pos; i < cur; i++) {
@@ -1354,7 +1382,7 @@ public:
         HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
         HRESULT WINAPI Clone(IEnumVARIANT_exp **pp) override
         {
-            if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
+            if (!tt::com_clear(pp)) return E_POINTER;
             std::vector<ExpDispRef *> cp;
             if (!items_.empty()) {
                 if (!tt::try_vec_grow(cp, items_.size())) return E_OUTOFMEMORY;
@@ -1363,13 +1391,12 @@ public:
             for (auto *r : cp) if (r) r->grab();
             IEnumVARIANT_exp *e = new (std::nothrow) SwEnumVar(std::move(cp), pos_);
             if (!e) { for (auto *r : cp) if (r) r->drop(); return E_OUTOFMEMORY; }
-            if (!tt_probe_poke_copy(pp, &e, sizeof e)) { e->Release(); return E_POINTER; }
-            return S_OK;
+            return tt::com_publish_owned(pp, e);
         }
     };
     HRESULT WINAPI _NewEnum(tt::IUnknown **o) override
     {
-        if (!tt_probe_out_ptr((void **)o)) return E_POINTER;
+        if (!tt::com_clear(o)) return E_POINTER;
         std::vector<ExpDispRef *> snap;
         {
             tt::SysvScopedLock l(g_sw_lock);
@@ -1383,13 +1410,11 @@ public:
             for (auto *r : snap) if (r) r->drop();
             return E_OUTOFMEMORY;
         }
-        if (!tt_probe_poke_copy(o, &e, sizeof e)) { e->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(o, e);
     }
     HRESULT WINAPI Register(IDispatch_ *disp, LONG hwnd, int cls, LONG *c) override
     {
-        if (!c || !tt_mem_writable(c, sizeof *c)) return E_POINTER;
-        *c = 0;
+        if (!c || !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(c), 0)) return E_POINTER;
         if (!hwnd) return E_POINTER;
         ExpDispRef *ref = nullptr;
         if (disp) {
@@ -1491,15 +1516,30 @@ public:
     HRESULT WINAPI OnActivated(LONG, short) override { return S_OK; }
     HRESULT WINAPI FindWindowSW(VAR *loc, VAR *, int cls, LONG *hwnd, int opts, IDispatch_ **out) override
     {
-        if (out) { if (!tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; }
-        if (hwnd) { if (!tt_mem_writable(hwnd, sizeof *hwnd)) return E_POINTER; *hwnd = 0; }
-        if (loc && !tt_mem_readable(loc, sizeof *loc)) return E_INVALIDARG;
+        if (out && !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        if (hwnd && !tt_mem_writable(hwnd, sizeof *hwnd)) return E_POINTER;
+        VAR loc_s{};
+        if (loc && !tt_probe_peek_copy(&loc_s, loc, sizeof loc_s)) return E_INVALIDARG;
+        if (out && !tt::com_clear(out)) return E_POINTER;
+        if (hwnd && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(hwnd), 0)) return E_POINTER;
         if (cls == 8 /* SWC_DESKTOP */) {
-            if (hwnd) *hwnd = (LONG)(LONG_PTR)desktop();
+            if ((opts & 1 /* SWFO_NEEDDISPATCH */) && !out) return E_POINTER;
+            LONG dh = (LONG)(LONG_PTR)desktop();
             if (opts & 1 /* SWFO_NEEDDISPATCH */) {
-                if (!out) return E_POINTER;
-                return publish_com(out, static_cast<IDispatch_ *>(new (std::nothrow) DesktopDispatch()));
+                IDispatch_ *dd = new (std::nothrow) DesktopDispatch();
+                if (!dd) return E_OUTOFMEMORY;
+                if (hwnd && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(hwnd), (uint32_t)dh)) {
+                    dd->Release();
+                    return E_POINTER;
+                }
+                if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), dd)) {
+                    if (hwnd) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(hwnd), 0);
+                    dd->Release();
+                    return E_POINTER;
+                }
+                return S_OK;
             }
+            if (hwnd && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(hwnd), (uint32_t)dh)) return E_POINTER;
             return S_OK;
         }
         LONG found_hwnd = 0;
@@ -1512,8 +1552,8 @@ public:
             bool has_loc = false;
             if (by_cookie) {
                 if (!loc) return S_FALSE;
-                if (loc->vt == VT_I4 || loc->vt == VT_INT) want_cookie = loc->i4;
-                else if (loc->vt == VT_I2) want_cookie = loc->i2;
+                if (loc_s.vt == VT_I4 || loc_s.vt == VT_INT) want_cookie = loc_s.i4;
+                else if (loc_s.vt == VT_I2) want_cookie = loc_s.i2;
                 else return S_FALSE;
             } else {
                 has_loc = extract_pidl_bytes(loc, &want);
@@ -1534,20 +1574,29 @@ public:
             }
         }
         if (!found) return S_FALSE;
-        if (hwnd && !tt_poke_copy(hwnd, &found_hwnd, sizeof found_hwnd)) {
-            if (snap) snap->drop();
-            return E_POINTER;
-        }
+        IDispatch_ *d = nullptr;
         if ((opts & 1 /* SWFO_NEEDDISPATCH */) && snap) {
             if (!out) { snap->drop(); return E_POINTER; }
-            IDispatch_ *d = snap->ptr;
+            d = snap->ptr;
             if (d) {
                 if (!tt_probe_com_iface(d, 3, true)) { snap->drop(); return E_INVALIDARG; }
                 tt::UnwindUndo undo_snap(snap, [](void *p) { static_cast<ExpDispRef *>(p)->drop(); });
                 { tt::AppCall app; d->AddRef(); }
                 undo_snap.end();
             }
-            if (!tt_poke_copy(out, &d, sizeof d)) {
+        }
+        if (hwnd && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(hwnd), (uint32_t)found_hwnd)) {
+            if (d) {
+                tt::UnwindUndo undo_snap(snap, [](void *p) { static_cast<ExpDispRef *>(p)->drop(); });
+                tt::com_release_safe(d);
+                undo_snap.end();
+            }
+            if (snap) snap->drop();
+            return E_POINTER;
+        }
+        if ((opts & 1 /* SWFO_NEEDDISPATCH */) && snap) {
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), d)) {
+                if (hwnd) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(hwnd), 0);
                 if (d) {
                     tt::UnwindUndo undo_snap(snap, [](void *p) { static_cast<ExpDispRef *>(p)->drop(); });
                     tt::com_release_safe(d);
@@ -1580,15 +1629,11 @@ class Factory final : public IClassFactory_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
         GUID g{};
-        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof g)) return E_POINTER;
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
         if (g == IID_IUnknown || g == IID_IClassFactory) {
-            void *res = this;
             AddRef();
-            if (!tt_probe_poke_copy(out, &res, sizeof res)) { Release(); return E_POINTER; }
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<IClassFactory_ *>(this), static_cast<IClassFactory_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -1598,7 +1643,7 @@ public:
     ULONG WINAPI Release() override { return (ULONG)__atomic_sub_fetch(&factory_refs, 1, __ATOMIC_ACQ_REL) + 1; }
     HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
     {
-        if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         if (outer) return CLASS_E_NOAGGREGATION;
         ShellWindows *w = new (std::nothrow) ShellWindows();
         if (!w) return E_OUTOFMEMORY;
