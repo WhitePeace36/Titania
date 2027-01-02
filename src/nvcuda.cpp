@@ -375,12 +375,13 @@ static WINAPI CUresult tt_cuDriverGetVersion(int *driverVersion)
     cu_ensure_host();
     if (!host_cuDriverGetVersion) {
         int zero = 0;
-        memcpy(driverVersion, &zero, sizeof(zero));
+        if (!tt_poke_copy(driverVersion, &zero, sizeof(zero))) return CUDA_ERROR_INVALID_VALUE;
         return CUDA_ERROR_NO_DEVICE;
     }
     int ver = 0;
     CUresult r = host_cuDriverGetVersion(&ver);
-    if (r == CUDA_SUCCESS) memcpy(driverVersion, &ver, sizeof(ver));
+    if (r == CUDA_SUCCESS && !tt_poke_copy(driverVersion, &ver, sizeof(ver)))
+        return CUDA_ERROR_INVALID_VALUE;
     return r;
 }
 
@@ -391,19 +392,16 @@ static WINAPI CUresult tt_cuGetErrorName(CUresult error, const char **pStr)
     cu_ensure_host();
     if (host_cuGetErrorName) {
         CUresult r = host_cuGetErrorName(error, &s);
-        if (r == CUDA_SUCCESS && s) {
-            memcpy(pStr, &s, sizeof(s));
-            return CUDA_SUCCESS;
-        }
+        if (r == CUDA_SUCCESS && s)
+            return tt_poke_copy(pStr, &s, sizeof(s)) ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
     }
     const CuErrorInfo *info = lookup_cu_error(error);
     if (!info) {
-        memcpy(pStr, &s, sizeof(s));
+        (void)tt_poke_copy(pStr, &s, sizeof(s));
         return CUDA_ERROR_INVALID_VALUE;
     }
     s = info->name;
-    memcpy(pStr, &s, sizeof(s));
-    return CUDA_SUCCESS;
+    return tt_poke_copy(pStr, &s, sizeof(s)) ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
 }
 
 static WINAPI CUresult tt_cuGetErrorString(CUresult error, const char **pStr)
@@ -413,19 +411,16 @@ static WINAPI CUresult tt_cuGetErrorString(CUresult error, const char **pStr)
     cu_ensure_host();
     if (host_cuGetErrorString) {
         CUresult r = host_cuGetErrorString(error, &s);
-        if (r == CUDA_SUCCESS && s) {
-            memcpy(pStr, &s, sizeof(s));
-            return CUDA_SUCCESS;
-        }
+        if (r == CUDA_SUCCESS && s)
+            return tt_poke_copy(pStr, &s, sizeof(s)) ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
     }
     const CuErrorInfo *info = lookup_cu_error(error);
     if (!info) {
-        memcpy(pStr, &s, sizeof(s));
+        (void)tt_poke_copy(pStr, &s, sizeof(s));
         return CUDA_ERROR_INVALID_VALUE;
     }
     s = info->desc;
-    memcpy(pStr, &s, sizeof(s));
-    return CUDA_SUCCESS;
+    return tt_poke_copy(pStr, &s, sizeof(s)) ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
 }
 
 /* ==================================================================
@@ -438,12 +433,13 @@ static WINAPI CUresult tt_cuDeviceGetCount(int *count)
     cu_ensure_host();
     if (!host_cuDeviceGetCount) {
         int zero = 0;
-        memcpy(count, &zero, sizeof(zero));
+        if (!tt_poke_copy(count, &zero, sizeof(zero))) return CUDA_ERROR_INVALID_VALUE;
         return CUDA_ERROR_NO_DEVICE;
     }
     int c = 0;
     CUresult r = host_cuDeviceGetCount(&c);
-    if (r == CUDA_SUCCESS) memcpy(count, &c, sizeof(c));
+    if (r == CUDA_SUCCESS && !tt_poke_copy(count, &c, sizeof(c)))
+        return CUDA_ERROR_INVALID_VALUE;
     return r;
 }
 
@@ -455,7 +451,8 @@ static WINAPI CUresult tt_cuDeviceGet(CUdevice *device, int ordinal)
     if (!host_cuDeviceGet) return cu_no_host_err();
     CUdevice dev = 0;
     CUresult r = host_cuDeviceGet(&dev, ordinal);
-    if (r == CUDA_SUCCESS) memcpy(device, &dev, sizeof(dev));
+    if (r == CUDA_SUCCESS && !tt_poke_copy(device, &dev, sizeof(dev)))
+        return CUDA_ERROR_INVALID_VALUE;
     return r;
 }
 
@@ -474,7 +471,8 @@ static WINAPI CUresult tt_cuDeviceGetUuid(CUuuid *uuid, CUdevice dev)
     if (!host_cuDeviceGetUuid) return cu_no_host_err();
     CUuuid u = {};
     CUresult r = host_cuDeviceGetUuid(&u, dev);
-    if (r == CUDA_SUCCESS) memcpy(uuid, &u, sizeof(u));
+    if (r == CUDA_SUCCESS && !tt_poke_copy(uuid, &u, sizeof(u)))
+        return CUDA_ERROR_INVALID_VALUE;
     return r;
 }
 
@@ -485,7 +483,8 @@ static WINAPI CUresult tt_cuDeviceGetUuid_v2(CUuuid *uuid, CUdevice dev)
     if (!host_cuDeviceGetUuid_v2) return cu_no_host_err();
     CUuuid u = {};
     CUresult r = host_cuDeviceGetUuid_v2(&u, dev);
-    if (r == CUDA_SUCCESS) memcpy(uuid, &u, sizeof(u));
+    if (r == CUDA_SUCCESS && !tt_poke_copy(uuid, &u, sizeof(u)))
+        return CUDA_ERROR_INVALID_VALUE;
     return r;
 }
 
@@ -496,18 +495,22 @@ static WINAPI CUresult tt_cuDeviceTotalMem_v2(size_t *bytes, CUdevice dev)
     if (!host_cuDeviceTotalMem_v2) return cu_no_host_err();
     size_t sz = 0;
     CUresult r = host_cuDeviceTotalMem_v2(&sz, dev);
-    if (r == CUDA_SUCCESS) memcpy(bytes, &sz, sizeof(sz));
+    if (r == CUDA_SUCCESS && !tt_poke_copy(bytes, &sz, sizeof(sz)))
+        return CUDA_ERROR_INVALID_VALUE;
     return r;
 }
 
 static WINAPI CUresult tt_cuDeviceTotalMem(uint32_t *bytes, CUdevice dev)
 {
     if (!tt_probe_write_obj(bytes)) return CUDA_ERROR_INVALID_VALUE;
+    cu_ensure_host();
+    if (!host_cuDeviceTotalMem_v2) return cu_no_host_err();
     size_t sz = 0;
-    CUresult r = tt_cuDeviceTotalMem_v2(&sz, dev);
+    CUresult r = host_cuDeviceTotalMem_v2(&sz, dev);
     if (r == CUDA_SUCCESS) {
         uint32_t clamped = sz > UINT32_MAX ? UINT32_MAX : (uint32_t)sz;
-        memcpy(bytes, &clamped, sizeof(clamped));
+        if (!tt_poke_copy(bytes, &clamped, sizeof(clamped)))
+            return CUDA_ERROR_INVALID_VALUE;
     }
     return r;
 }
@@ -519,7 +522,8 @@ static WINAPI CUresult tt_cuDeviceGetAttribute(int *pi, int attrib, CUdevice dev
     if (!host_cuDeviceGetAttribute) return cu_no_host_err();
     int v = 0;
     CUresult r = host_cuDeviceGetAttribute(&v, attrib, dev);
-    if (r == CUDA_SUCCESS) memcpy(pi, &v, sizeof(v));
+    if (r == CUDA_SUCCESS && !tt_poke_copy(pi, &v, sizeof(v)))
+        return CUDA_ERROR_INVALID_VALUE;
     return r;
 }
 
@@ -530,7 +534,10 @@ static WINAPI CUresult tt_cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev
     if (!host_cuDevicePrimaryCtxRetain) return cu_no_host_err();
     CUcontext ctx = nullptr;
     CUresult r = host_cuDevicePrimaryCtxRetain(&ctx, dev);
-    if (r == CUDA_SUCCESS) memcpy(pctx, &ctx, sizeof(ctx));
+    if (r == CUDA_SUCCESS && !tt_poke_copy(pctx, &ctx, sizeof(ctx))) {
+        if (host_cuDevicePrimaryCtxRelease_v2) host_cuDevicePrimaryCtxRelease_v2(dev);
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     return r;
 }
 
@@ -549,10 +556,9 @@ static WINAPI CUresult tt_cuDevicePrimaryCtxGetState(CUdevice dev, unsigned int 
     unsigned int fl = 0;
     int act = 0;
     CUresult r = host_cuDevicePrimaryCtxGetState(dev, &fl, &act);
-    if (r == CUDA_SUCCESS) {
-        memcpy(flags, &fl, sizeof(fl));
-        memcpy(active, &act, sizeof(act));
-    }
+    if (r == CUDA_SUCCESS &&
+        (!tt_poke_copy(flags, &fl, sizeof(fl)) || !tt_poke_copy(active, &act, sizeof(act))))
+        return CUDA_ERROR_INVALID_VALUE;
     return r;
 }
 
@@ -581,7 +587,10 @@ static WINAPI CUresult tt_cuCtxCreate_v2(CUcontext *pctx, unsigned int flags, CU
     if (!host_cuCtxCreate_v2) return cu_no_host_err();
     CUcontext ctx = nullptr;
     CUresult r = host_cuCtxCreate_v2(&ctx, flags, dev);
-    if (r == CUDA_SUCCESS) memcpy(pctx, &ctx, sizeof(ctx));
+    if (r == CUDA_SUCCESS && !tt_poke_copy(pctx, &ctx, sizeof(ctx))) {
+        if (host_cuCtxDestroy_v2) host_cuCtxDestroy_v2(ctx);
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     return r;
 }
 
@@ -608,7 +617,10 @@ static WINAPI CUresult tt_cuCtxPopCurrent_v2(CUcontext *pctx)
     if (!host_cuCtxPopCurrent_v2) return cu_no_host_err();
     CUcontext ctx = nullptr;
     CUresult r = host_cuCtxPopCurrent_v2(pctx ? &ctx : nullptr);
-    if (r == CUDA_SUCCESS && pctx) memcpy(pctx, &ctx, sizeof(ctx));
+    if (r == CUDA_SUCCESS && pctx && !tt_poke_copy(pctx, &ctx, sizeof(ctx))) {
+        if (ctx && host_cuCtxPushCurrent_v2) host_cuCtxPushCurrent_v2(ctx);
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     return r;
 }
 
@@ -619,7 +631,8 @@ static WINAPI CUresult tt_cuCtxGetCurrent(CUcontext *pctx)
     if (!host_cuCtxGetCurrent) return cu_no_host_err();
     CUcontext ctx = nullptr;
     CUresult r = host_cuCtxGetCurrent(&ctx);
-    if (r == CUDA_SUCCESS) memcpy(pctx, &ctx, sizeof(ctx));
+    if (r == CUDA_SUCCESS && !tt_poke_copy(pctx, &ctx, sizeof(ctx)))
+        return CUDA_ERROR_INVALID_VALUE;
     return r;
 }
 
@@ -637,7 +650,8 @@ static WINAPI CUresult tt_cuCtxGetDevice(CUdevice *device)
     if (!host_cuCtxGetDevice) return cu_no_host_err();
     CUdevice dev = 0;
     CUresult r = host_cuCtxGetDevice(&dev);
-    if (r == CUDA_SUCCESS) memcpy(device, &dev, sizeof(dev));
+    if (r == CUDA_SUCCESS && !tt_poke_copy(device, &dev, sizeof(dev)))
+        return CUDA_ERROR_INVALID_VALUE;
     return r;
 }
 
@@ -659,22 +673,30 @@ static WINAPI CUresult tt_cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize)
     if (!host_cuMemAlloc_v2) return cu_no_host_err();
     CUdeviceptr dp = 0;
     CUresult r = host_cuMemAlloc_v2(&dp, bytesize);
-    if (r == CUDA_SUCCESS) memcpy(dptr, &dp, sizeof(dp));
+    if (r == CUDA_SUCCESS && !tt_poke_copy(dptr, &dp, sizeof(dp))) {
+        if (host_cuMemFree_v2) host_cuMemFree_v2(dp);
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     return r;
 }
 
 static WINAPI CUresult tt_cuMemAlloc(CUdeviceptr_v1 *dptr, uint32_t bytesize)
 {
     if (!tt_probe_write_obj(dptr) || bytesize == 0) return CUDA_ERROR_INVALID_VALUE;
+    cu_ensure_host();
+    if (!host_cuMemAlloc_v2) return cu_no_host_err();
     CUdeviceptr dp = 0;
-    CUresult r = tt_cuMemAlloc_v2(&dp, bytesize);
+    CUresult r = host_cuMemAlloc_v2(&dp, bytesize);
     if (r == CUDA_SUCCESS) {
         if (dp > UINT32_MAX) {
             if (host_cuMemFree_v2) host_cuMemFree_v2(dp);
             return CUDA_ERROR_OUT_OF_MEMORY;
         }
         CUdeviceptr_v1 dp32 = (CUdeviceptr_v1)dp;
-        memcpy(dptr, &dp32, sizeof(dp32));
+        if (!tt_poke_copy(dptr, &dp32, sizeof(dp32))) {
+            if (host_cuMemFree_v2) host_cuMemFree_v2(dp);
+            return CUDA_ERROR_INVALID_VALUE;
+        }
     }
     return r;
 }
@@ -698,7 +720,10 @@ static WINAPI CUresult tt_cuMemAllocHost_v2(void **pp, size_t bytesize)
     if (!host_cuMemAllocHost_v2) return cu_no_host_err();
     void *p = nullptr;
     CUresult r = host_cuMemAllocHost_v2(&p, bytesize);
-    if (r == CUDA_SUCCESS) memcpy(pp, &p, sizeof(p));
+    if (r == CUDA_SUCCESS && !tt_poke_copy(pp, &p, sizeof(p))) {
+        if (host_cuMemFreeHost) host_cuMemFreeHost(p);
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     return r;
 }
 
@@ -721,7 +746,10 @@ static WINAPI CUresult tt_cuMemHostAlloc(void **pp, size_t bytesize, unsigned in
     if (!host_cuMemHostAlloc) return cu_no_host_err();
     void *p = nullptr;
     CUresult r = host_cuMemHostAlloc(&p, bytesize, Flags);
-    if (r == CUDA_SUCCESS) memcpy(pp, &p, sizeof(p));
+    if (r == CUDA_SUCCESS && !tt_poke_copy(pp, &p, sizeof(p))) {
+        if (host_cuMemFreeHost) host_cuMemFreeHost(p);
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     return r;
 }
 
@@ -852,8 +880,9 @@ static WINAPI CUresult tt_cuMemGetInfo_v2(size_t *free_mem, size_t *total_mem)
     size_t f = 0, t = 0;
     CUresult r = host_cuMemGetInfo_v2(free_mem ? &f : nullptr, total_mem ? &t : nullptr);
     if (r == CUDA_SUCCESS) {
-        if (free_mem) memcpy(free_mem, &f, sizeof(f));
-        if (total_mem) memcpy(total_mem, &t, sizeof(t));
+        if ((free_mem && !tt_poke_copy(free_mem, &f, sizeof(f))) ||
+            (total_mem && !tt_poke_copy(total_mem, &t, sizeof(t))))
+            return CUDA_ERROR_INVALID_VALUE;
     }
     return r;
 }
@@ -862,16 +891,18 @@ static WINAPI CUresult tt_cuMemGetInfo(uint32_t *free_mem, uint32_t *total_mem)
 {
     if ((free_mem && !tt_probe_write_obj(free_mem)) || (total_mem && !tt_probe_write_obj(total_mem)))
         return CUDA_ERROR_INVALID_VALUE;
+    cu_ensure_host();
+    if (!host_cuMemGetInfo_v2) return cu_no_host_err();
     size_t f = 0, t = 0;
-    CUresult r = tt_cuMemGetInfo_v2(free_mem ? &f : nullptr, total_mem ? &t : nullptr);
+    CUresult r = host_cuMemGetInfo_v2(free_mem ? &f : nullptr, total_mem ? &t : nullptr);
     if (r == CUDA_SUCCESS) {
         if (free_mem) {
             uint32_t f32 = f > UINT32_MAX ? UINT32_MAX : (uint32_t)f;
-            memcpy(free_mem, &f32, sizeof(f32));
+            if (!tt_poke_copy(free_mem, &f32, sizeof(f32))) return CUDA_ERROR_INVALID_VALUE;
         }
         if (total_mem) {
             uint32_t t32 = t > UINT32_MAX ? UINT32_MAX : (uint32_t)t;
-            memcpy(total_mem, &t32, sizeof(t32));
+            if (!tt_poke_copy(total_mem, &t32, sizeof(t32))) return CUDA_ERROR_INVALID_VALUE;
         }
     }
     return r;
@@ -897,7 +928,10 @@ static WINAPI CUresult tt_cuModuleLoad(CUmodule *module, const char *fname)
     CUmodule mod = nullptr;
     CUresult r = host_cuModuleLoad(&mod, path);
     free(unix_path);
-    if (r == CUDA_SUCCESS) memcpy(module, &mod, sizeof(mod));
+    if (r == CUDA_SUCCESS && !tt_poke_copy(module, &mod, sizeof(mod))) {
+        if (host_cuModuleUnload) host_cuModuleUnload(mod);
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     return r;
 }
 
@@ -909,7 +943,10 @@ static WINAPI CUresult tt_cuModuleLoadData(CUmodule *module, const void *image)
     if (!host_cuModuleLoadData) return cu_no_host_err();
     CUmodule mod = nullptr;
     CUresult r = host_cuModuleLoadData(&mod, image);
-    if (r == CUDA_SUCCESS) memcpy(module, &mod, sizeof(mod));
+    if (r == CUDA_SUCCESS && !tt_poke_copy(module, &mod, sizeof(mod))) {
+        if (host_cuModuleUnload) host_cuModuleUnload(mod);
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     return r;
 }
 
@@ -1020,7 +1057,10 @@ static WINAPI CUresult tt_cuModuleLoadDataEx(CUmodule *module, const void *image
         if (o == 1 || o == 2 || o == 4 || o == 6)
             (void)tt_poke_copy(optionValues + i, &vals[i], sizeof(void *));
     }
-    if (r == CUDA_SUCCESS) (void)tt_poke_copy(module, &mod, sizeof(mod));
+    if (r == CUDA_SUCCESS && !tt_poke_copy(module, &mod, sizeof(mod))) {
+        if (host_cuModuleUnload) host_cuModuleUnload(mod);
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     return r;
 }
 
@@ -1043,7 +1083,8 @@ static WINAPI CUresult tt_cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, 
     if (!host_cuModuleGetFunction) return cu_no_host_err();
     CUfunction fn = nullptr;
     CUresult r = host_cuModuleGetFunction(&fn, hmod, fn_name.c_str());
-    if (r == CUDA_SUCCESS) memcpy(hfunc, &fn, sizeof(fn));
+    if (r == CUDA_SUCCESS && !tt_poke_copy(hfunc, &fn, sizeof(fn)))
+        return CUDA_ERROR_INVALID_VALUE;
     return r;
 }
 
@@ -1061,8 +1102,9 @@ static WINAPI CUresult tt_cuModuleGetGlobal_v2(CUdeviceptr *dptr, size_t *bytes,
     size_t sz = 0;
     CUresult r = host_cuModuleGetGlobal_v2(dptr ? &dp : nullptr, bytes ? &sz : nullptr, hmod, sym_name.c_str());
     if (r == CUDA_SUCCESS) {
-        if (dptr) memcpy(dptr, &dp, sizeof(dp));
-        if (bytes) memcpy(bytes, &sz, sizeof(sz));
+        if ((dptr && !tt_poke_copy(dptr, &dp, sizeof(dp))) ||
+            (bytes && !tt_poke_copy(bytes, &sz, sizeof(sz))))
+            return CUDA_ERROR_INVALID_VALUE;
     }
     return r;
 }
@@ -1071,18 +1113,24 @@ static WINAPI CUresult tt_cuModuleGetGlobal(CUdeviceptr_v1 *dptr, uint32_t *byte
 {
     if ((dptr && !tt_probe_write_obj(dptr)) || (bytes && !tt_probe_write_obj(bytes)))
         return CUDA_ERROR_INVALID_VALUE;
+    std::string sym_name;
+    if (!tt_read_guest_astr(name, sym_name, (size_t)INT_MAX) || sym_name.empty())
+        return CUDA_ERROR_INVALID_VALUE;
+    if (!hmod) return CUDA_ERROR_INVALID_HANDLE;
+    cu_ensure_host();
+    if (!host_cuModuleGetGlobal_v2) return cu_no_host_err();
     CUdeviceptr dp = 0;
     size_t sz = 0;
-    CUresult r = tt_cuModuleGetGlobal_v2(dptr ? &dp : nullptr, bytes ? &sz : nullptr, hmod, name);
+    CUresult r = host_cuModuleGetGlobal_v2(dptr ? &dp : nullptr, bytes ? &sz : nullptr, hmod, sym_name.c_str());
     if (r == CUDA_SUCCESS) {
         if (dptr) {
             if (dp > UINT32_MAX) return CUDA_ERROR_OUT_OF_MEMORY;
             CUdeviceptr_v1 dp32 = (CUdeviceptr_v1)dp;
-            memcpy(dptr, &dp32, sizeof(dp32));
+            if (!tt_poke_copy(dptr, &dp32, sizeof(dp32))) return CUDA_ERROR_INVALID_VALUE;
         }
         if (bytes) {
             uint32_t sz32 = sz > UINT32_MAX ? UINT32_MAX : (uint32_t)sz;
-            memcpy(bytes, &sz32, sizeof(sz32));
+            if (!tt_poke_copy(bytes, &sz32, sizeof(sz32))) return CUDA_ERROR_INVALID_VALUE;
         }
     }
     return r;
@@ -1148,7 +1196,10 @@ static WINAPI CUresult tt_cuStreamCreate(CUstream *phStream, unsigned int Flags)
     if (!host_cuStreamCreate) return cu_no_host_err();
     CUstream st = nullptr;
     CUresult r = host_cuStreamCreate(&st, Flags);
-    if (r == CUDA_SUCCESS) memcpy(phStream, &st, sizeof(st));
+    if (r == CUDA_SUCCESS && !tt_poke_copy(phStream, &st, sizeof(st))) {
+        if (host_cuStreamDestroy_v2) host_cuStreamDestroy_v2(st);
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     return r;
 }
 
@@ -1159,7 +1210,10 @@ static WINAPI CUresult tt_cuStreamCreateWithPriority(CUstream *phStream, unsigne
     if (!host_cuStreamCreateWithPriority) return cu_no_host_err();
     CUstream st = nullptr;
     CUresult r = host_cuStreamCreateWithPriority(&st, flags, priority);
-    if (r == CUDA_SUCCESS) memcpy(phStream, &st, sizeof(st));
+    if (r == CUDA_SUCCESS && !tt_poke_copy(phStream, &st, sizeof(st))) {
+        if (host_cuStreamDestroy_v2) host_cuStreamDestroy_v2(st);
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     return r;
 }
 
@@ -1200,7 +1254,10 @@ static WINAPI CUresult tt_cuEventCreate(CUevent *phEvent, unsigned int Flags)
     if (!host_cuEventCreate) return cu_no_host_err();
     CUevent ev = nullptr;
     CUresult r = host_cuEventCreate(&ev, Flags);
-    if (r == CUDA_SUCCESS) memcpy(phEvent, &ev, sizeof(ev));
+    if (r == CUDA_SUCCESS && !tt_poke_copy(phEvent, &ev, sizeof(ev))) {
+        if (host_cuEventDestroy_v2) host_cuEventDestroy_v2(ev);
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     return r;
 }
 
@@ -1244,7 +1301,8 @@ static WINAPI CUresult tt_cuEventElapsedTime(float *pMilliseconds, CUevent hStar
     if (!host_cuEventElapsedTime) return cu_no_host_err();
     float ms = 0.0f;
     CUresult r = host_cuEventElapsedTime(&ms, hStart, hEnd);
-    if (r == CUDA_SUCCESS) memcpy(pMilliseconds, &ms, sizeof(ms));
+    if (r == CUDA_SUCCESS && !tt_poke_copy(pMilliseconds, &ms, sizeof(ms)))
+        return CUDA_ERROR_INVALID_VALUE;
     return r;
 }
 
@@ -1369,11 +1427,10 @@ static const CuProcEntry *lookup_cu_proc(const char *sym)
 
 } /* anonymous namespace */
 
-static WINAPI CUresult tt_cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion,
-                                              cuuint64_t flags, int32_t *symbolStatus)
+static CUresult cu_get_proc_address_impl(const char *symbol, void **pfn, int cudaVersion,
+                                         cuuint64_t flags, int32_t *status_out)
 {
     if (!tt_probe_out_ptr(pfn)) return CUDA_ERROR_INVALID_VALUE;
-    if (symbolStatus && !tt_probe_write_obj(symbolStatus)) return CUDA_ERROR_INVALID_VALUE;
     std::string sym;
     if (!tt_read_guest_astr(symbol, sym, (size_t)INT_MAX) || sym.empty())
         return CUDA_ERROR_INVALID_VALUE;
@@ -1382,34 +1439,37 @@ static WINAPI CUresult tt_cuGetProcAddress_v2(const char *symbol, void **pfn, in
 
     const CuProcEntry *e = lookup_cu_proc(sym.c_str());
     if (!e) {
-        if (symbolStatus) {
-            int32_t st = CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND;
-            memcpy(symbolStatus, &st, sizeof(st));
-        }
+        *status_out = CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND;
         return CUDA_SUCCESS;
     }
     if (cudaVersion < e->min_version) {
-        if (symbolStatus) {
-            int32_t st = CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT;
-            memcpy(symbolStatus, &st, sizeof(st));
-        }
+        *status_out = CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT;
         return CUDA_SUCCESS;
     }
     void *fn = (e->v2_min_version > 0 && cudaVersion >= e->v2_min_version && e->win_fn_v2)
                    ? e->win_fn_v2
                    : e->win_fn;
-    memcpy(pfn, &fn, sizeof(fn));
-    if (symbolStatus) {
-        int32_t st = CU_GET_PROC_ADDRESS_SUCCESS;
-        memcpy(symbolStatus, &st, sizeof(st));
-    }
+    if (!tt_poke_copy(pfn, &fn, sizeof(fn))) return CUDA_ERROR_INVALID_VALUE;
+    *status_out = CU_GET_PROC_ADDRESS_SUCCESS;
+    return CUDA_SUCCESS;
+}
+
+static WINAPI CUresult tt_cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion,
+                                              cuuint64_t flags, int32_t *symbolStatus)
+{
+    if (symbolStatus && !tt_probe_write_obj(symbolStatus)) return CUDA_ERROR_INVALID_VALUE;
+    int32_t st = CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND;
+    CUresult r = cu_get_proc_address_impl(symbol, pfn, cudaVersion, flags, &st);
+    if (r != CUDA_SUCCESS) return r;
+    if (symbolStatus && !tt_poke_copy(symbolStatus, &st, sizeof(st)))
+        return CUDA_ERROR_INVALID_VALUE;
     return CUDA_SUCCESS;
 }
 
 static WINAPI CUresult tt_cuGetProcAddress(const char *symbol, void **pfn, int cudaVersion, cuuint64_t flags)
 {
     int32_t st = CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND;
-    CUresult r = tt_cuGetProcAddress_v2(symbol, pfn, cudaVersion, flags, &st);
+    CUresult r = cu_get_proc_address_impl(symbol, pfn, cudaVersion, flags, &st);
     if (r != CUDA_SUCCESS) return r;
     return st == CU_GET_PROC_ADDRESS_SUCCESS ? CUDA_SUCCESS : CUDA_ERROR_NOT_FOUND;
 }

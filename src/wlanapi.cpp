@@ -3258,7 +3258,10 @@ static WINAPI DWORD tt_WlanExtractPsdIEDataList(HANDLE hClientHandle, DWORD dwIe
         memcpy((BYTE *)out + cur, found[i].first, found[i].second);
         cur += (found[i].second + 3) & ~size_t(3);
     }
-    *ppPsdIEDataList = out;
+    if (!tt_poke(ppPsdIEDataList, out)) {
+        wlan_free(out);
+        return ERR_INVALID_PARAMETER_;
+    }
     return ERR_SUCCESS_;
 }
 
@@ -3276,10 +3279,11 @@ static WINAPI DWORD tt_WlanSetPsdIEDataList(HANDLE hClientHandle, const WCHAR *s
 static WINAPI DWORD tt_WlanIhvControl(HANDLE hClientHandle, const GUID *pInterfaceGuid, DWORD, DWORD, void *,
                                       DWORD, void *, DWORD *pdwBytesReturned)
 {
-    if (!hClientHandle || !pInterfaceGuid || !pdwBytesReturned) return ERR_INVALID_PARAMETER_;
+    if (!hClientHandle || !pInterfaceGuid || !pdwBytesReturned || !tt_mem_writable(pdwBytesReturned, sizeof(*pdwBytesReturned)))
+        return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
-    *pdwBytesReturned = 0;
+    if (!tt_poke(pdwBytesReturned, (DWORD)0)) return ERR_INVALID_PARAMETER_;
     if (!find_wlan_if(pInterfaceGuid, nullptr)) return ERR_NOT_FOUND_;
     return ERR_NOT_SUPPORTED_;
 }
@@ -3466,18 +3470,18 @@ static WINAPI DWORD tt_WlanHostedNetworkSetSecondaryKey(HANDLE hClientHandle, DW
     if (herr) return herr;
     if (bIsPassPhrase) {
         if (dwKeyLength < 9u || dwKeyLength > 64u) {
-            if (pFailReason) *pFailReason = WLAN_HOSTED_REASON_BAD_PARAMS;
+            if (pFailReason) (void)tt_poke(pFailReason, (DWORD)WLAN_HOSTED_REASON_BAD_PARAMS);
             return ERR_INVALID_PARAMETER_;
         }
     } else if (dwKeyLength != 32u) {
-        if (pFailReason) *pFailReason = WLAN_HOSTED_REASON_BAD_PARAMS;
+        if (pFailReason) (void)tt_poke(pFailReason, (DWORD)WLAN_HOSTED_REASON_BAD_PARAMS);
         return ERR_INVALID_PARAMETER_;
     }
     std::vector<BYTE> key(dwKeyLength);
     if (!tt_peek_copy(key.data(), pucKeyData, dwKeyLength)) return ERR_INVALID_PARAMETER_;
     if (bIsPassPhrase && key.back() != 0) {
         tt_wipe(key);
-        if (pFailReason) *pFailReason = WLAN_HOSTED_REASON_BAD_PARAMS;
+        if (pFailReason) (void)tt_poke(pFailReason, (DWORD)WLAN_HOSTED_REASON_BAD_PARAMS);
         return ERR_INVALID_PARAMETER_;
     }
     {
@@ -3490,7 +3494,7 @@ static WINAPI DWORD tt_WlanHostedNetworkSetSecondaryKey(HANDLE hClientHandle, DW
         st.hosted.has_key = true;
         st.hosted.has_sec = true;
     }
-    if (pFailReason) *pFailReason = WLAN_HOSTED_REASON_SUCCESS;
+    if (pFailReason && !tt_poke(pFailReason, (DWORD)WLAN_HOSTED_REASON_SUCCESS)) return ERR_INVALID_PARAMETER_;
     return ERR_SUCCESS_;
 }
 

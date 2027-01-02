@@ -17,6 +17,9 @@
 #include "controls_ref.h"
 #include "util/box_vec.h"
 #include "util/counting_bloom.h"
+#include "util/guest_copy.h"
+#include "util/guest_probe.h"
+#include "util/guest_scratch.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <wctype.h>
@@ -58,6 +61,7 @@ void tt_scroll_forget(HWND h);
 
 #define LB_OKAY 0
 #define LB_ERR (-1)
+#define LB_ERRSPACE (-2)
 #define LBS_NOTIFY 0x1
 #define LBS_SORT 0x2
 #define LBS_NOREDRAW 0x4
@@ -167,15 +171,43 @@ static bool is_nodata(const listbox *b) { return (b->style & LBS_NODATA) && (b->
 static bool multi(const listbox *b) { return !(b->style & LBS_NOSEL) && (b->style & (LBS_MULTIPLESEL | LBS_EXTENDEDSEL)); }
 static int count(const listbox *b) { return is_nodata(b) ? b->nodata_count : (int)b->items.size(); }
 
-static std::u16string from_param(const listbox *b, LPARAM lp)
+static int from_param(const listbox *b, LPARAM lp, std::u16string &out)
 {
-    if (!lp) return u"";
-    if (!b->ansi) return std::u16string((const char16_t *)lp);
-    WCHAR *w = tt_acp2w((const char *)lp, -1);   /* an ANSI list box: the ANSI code page */
-    if (!w) return u"";
-    std::u16string s((const char16_t *)w);
+    out.clear();
+    if (!lp) return 0;
+    bool oom = false;
+    if (!b->ansi) {
+        if (!tt_peek_guest_wstr((const WCHAR *)lp, out, false, &oom))
+            return oom ? LB_ERRSPACE : LB_ERR;
+        return 0;
+    }
+    std::string astr;
+    if (!tt_peek_guest_astr((const char *)lp, astr, false, &oom))
+        return oom ? LB_ERRSPACE : LB_ERR;
+    if (astr.empty()) return 0;
+    WCHAR *w = tt_acp2w(astr.c_str(), (int)astr.size());   /* an ANSI list box: the ANSI code page */
+    if (!w) return LB_ERRSPACE;
+    size_t wlen = tt_wcslen(w);
+    if (!tt::try_str_reserve(out, wlen)) { free(w); return LB_ERRSPACE; }
+    out.assign((const char16_t *)w, wlen);
     free(w);
-    return s;
+    return 0;
+}
+static bool stage_lb_text(const listbox *b, const std::u16string &s, tt::GuestScratchBuf &buf)
+{
+    if (b->ansi) {
+        char *a = tt_w2acp((const WCHAR *)s.c_str(), -1);
+        if (!a) return false;
+        size_t sz = strlen(a) + 1u;
+        bool ok = buf.alloc(sz);
+        if (ok) memcpy(buf.get(), a, sz);
+        free(a);
+        return ok;
+    }
+    size_t sz = 0;
+    if (!tt::checked_mul(s.size() + 1u, sizeof(WCHAR), &sz) || !buf.alloc(sz)) return false;
+    memcpy(buf.get(), s.c_str(), sz);
+    return true;
 }
 static int text_out(const listbox *b, const std::u16string &s, LPARAM lp)
 {
@@ -183,17 +215,11 @@ static int text_out(const listbox *b, const std::u16string &s, LPARAM lp)
         char *u = tt_w2acp((const WCHAR *)s.c_str(), -1);
         if (!u) return 0;
         size_t n = strlen(u);
-        if (lp) {
-            if (!tt_mem_writable((void *)lp, n + 1)) { free(u); return LB_ERR; }
-            memcpy((char *)lp, u, n + 1);
-        }
+        if (lp && !tt_poke_copy((void *)lp, u, n + 1)) { free(u); return LB_ERR; }
         free(u);
         return (int)n;
     }
-    if (lp) {
-        if (!tt_mem_writable((void *)lp, (s.size() + 1) * 2)) return LB_ERR;
-        memcpy((void *)lp, s.c_str(), (s.size() + 1) * 2);
-    }
+    if (lp && !tt_poke_copy((void *)lp, s.c_str(), (s.size() + 1) * 2)) return LB_ERR;
     return (int)s.size();
 }
 static int text_len(const listbox *b, const std::u16string &s)
@@ -482,19 +508,82 @@ static void notify(listbox *b, int code)
 static void measure(listbox *b, int i)
 {
     if (!owner_draw(b) || !b->parent) return;
+    tt::GuestScratch<MEASUREITEMSTRUCT_> mi;
+    if (!mi) return;
+    tt::UnwindUndo mi_undo(mi.heap ? mi.get() : nullptr, tt::GuestScratchBuf::free_buf);
+    tt::GuestScratchBuf txt;
     ULONG_PTR data = 0;
-    if (i >= 0 && i < (int)b->items.size()) data = has_strings(b) ? (ULONG_PTR)b->items[i].text.c_str() : b->items[i].data;
-    MEASUREITEMSTRUCT_ mi = { ODT_LISTBOX, b->id, (UINT)i, 0, (UINT)b->item_height, data };
-    send(b->parent, 0x002C /* WM_MEASUREITEM */, b->id, (LPARAM)&mi);
+    if (i >= 0 && i < (int)b->items.size()) {
+        if (has_strings(b)) {
+            if (stage_lb_text(b, b->items[i].text, txt)) data = (ULONG_PTR)txt.get();
+        } else {
+            data = b->items[i].data;
+        }
+    }
+    *mi.get() = { ODT_LISTBOX, b->id, (UINT)i, 0, (UINT)b->item_height, data };
+    send(b->parent, 0x002C /* WM_MEASUREITEM */, b->id, (LPARAM)mi.get());
     if (b->dead) return;
-    if (i < 0) { if (mi.itemHeight) b->item_height = (int)mi.itemHeight; }
-    else if (i < (int)b->items.size()) b->items[i].height = (int)(mi.itemHeight ? mi.itemHeight : (UINT)b->item_height);
+    if (i < 0) { if (mi->itemHeight) b->item_height = (int)mi->itemHeight; }
+    else if (i < (int)b->items.size()) b->items[i].height = (int)(mi->itemHeight ? mi->itemHeight : (UINT)b->item_height);
 }
 static void delete_notify_item(HWND hw, HWND par, UINT id, bool od, int i, ULONG_PTR data)
 {
     if (!par || (!od && !data)) return;
-    DELETEITEMSTRUCT_ di = { ODT_LISTBOX, id, (UINT)i, hw, data };
-    send(par, 0x002D /* WM_DELETEITEM */, id, (LPARAM)&di);
+    tt::GuestScratch<DELETEITEMSTRUCT_> di;
+    if (!di) return;
+    tt::UnwindUndo di_undo(di.heap ? di.get() : nullptr, tt::GuestScratchBuf::free_buf);
+    *di.get() = { ODT_LISTBOX, id, (UINT)i, hw, data };
+    send(par, 0x002D /* WM_DELETEITEM */, id, (LPARAM)di.get());
+}
+static int insert_item(listbox *b, int at, lb_item &&it, bool sorted)
+{
+    int n = (int)b->items.size();
+    if (sorted && (b->style & LBS_SORT)) {
+        if (has_strings(b)) {
+            auto pos = std::upper_bound(b->items.begin(), b->items.end(), it.text,
+                [&](const std::u16string &val, const lb_item &elem) {
+                    return lb_compare(b, elem.text, val, true) > 0;
+                });
+            at = (int)(pos - b->items.begin());
+        } else if (b->parent) {
+            tt::GuestScratch<COMPAREITEMSTRUCT_> cis;
+            if (!cis) return LB_ERRSPACE;
+            tt::UnwindUndo cis_undo(cis.heap ? cis.get() : nullptr, tt::GuestScratchBuf::free_buf);
+            int lo = 0, hi = n - 1;
+            while (lo <= hi) {
+                int mid = (lo + hi) / 2;
+                if (mid >= (int)b->items.size()) { hi = (int)b->items.size() - 1; continue; }
+                *cis.get() = { ODT_LISTBOX, b->id, b->hwnd, (UINT)mid, b->items[mid].data, (UINT)-1, it.data, (DWORD)b->locale };
+                int r = (int)send(b->parent, 0x0039 /* WM_COMPAREITEM */, b->id, (LPARAM)cis.get());
+                if (b->dead) return LB_ERR;
+                if (r < 0) lo = mid + 1;
+                else if (r > 0) hi = mid - 1;
+                else { lo = mid; break; }
+                hi = std::min(hi, (int)b->items.size() - 1);
+            }
+            at = std::min(lo, (int)b->items.size());
+        } else {
+            at = n;
+        }
+    } else if (at > n) return LB_ERR;   /* past the end (Windows); -1 appends */
+    else if (at < 0) at = n;
+    at = std::clamp(at, 0, (int)b->items.size());
+    if (!tt::try_vec_grow(b->items, b->items.size() + 1u)) return LB_ERRSPACE;
+    b->items.insert(b->items.begin() + at, std::move(it));
+    if (b->capacity < (int)b->items.size()) b->capacity = (int)b->items.size();
+    if (b->cur >= at) b->cur++;
+    if (b->caret >= at) b->caret++;
+    if (b->anchor >= at) b->anchor++;
+    if (b->style & LBS_OWNERDRAWVARIABLE) {
+        measure(b, at);
+        if (b->dead) return LB_ERR;
+    }
+    update_scroll(b);
+    redraw(b);
+    HWND hw = b->hwnd;
+    U32(void (WINAPI *)(DWORD, HWND, LONG, LONG), NotifyWinEvent);
+    if (NotifyWinEvent_) NotifyWinEvent_(0x8000 /* EVENT_OBJECT_CREATE */, hw, -4 /* OBJID_CLIENT */, at + 1);
+    return at;
 }
 static int insert(listbox *b, int at, LPARAM lp, bool sorted)
 {
@@ -518,54 +607,17 @@ static int insert(listbox *b, int at, LPARAM lp, bool sorted)
         return at;
     }
     lb_item it;
-    if (has_strings(b)) it.text = from_param(b, lp); else it.data = (ULONG_PTR)lp;
-    int n = (int)b->items.size();
-    if (sorted && (b->style & LBS_SORT)) {
-        if (has_strings(b)) {
-            auto pos = std::upper_bound(b->items.begin(), b->items.end(), it.text,
-                [&](const std::u16string &val, const lb_item &elem) {
-                    return lb_compare(b, elem.text, val, true) > 0;
-                });
-            at = (int)(pos - b->items.begin());
-        } else if (b->parent) {
-            int lo = 0, hi = n - 1;
-            while (lo <= hi) {
-                int mid = (lo + hi) / 2;
-                if (mid >= (int)b->items.size()) { hi = (int)b->items.size() - 1; continue; }
-                COMPAREITEMSTRUCT_ cis = { ODT_LISTBOX, b->id, b->hwnd, (UINT)mid, b->items[mid].data, (UINT)-1, it.data, (DWORD)b->locale };
-                int r = (int)send(b->parent, 0x0039 /* WM_COMPAREITEM */, b->id, (LPARAM)&cis);
-                if (b->dead) return LB_ERR;
-                if (r < 0) lo = mid + 1;
-                else if (r > 0) hi = mid - 1;
-                else { lo = mid; break; }
-                hi = std::min(hi, (int)b->items.size() - 1);
-            }
-            at = std::min(lo, (int)b->items.size());
-        } else {
-            at = n;
-        }
-    } else if (at > n) return LB_ERR;   /* past the end (Windows); -1 appends */
-    else if (at < 0) at = n;
-    at = std::clamp(at, 0, (int)b->items.size());
-    b->items.insert(b->items.begin() + at, it);
-    if (b->capacity < (int)b->items.size()) b->capacity = (int)b->items.size();
-    if (b->cur >= at) b->cur++;
-    if (b->caret >= at) b->caret++;
-    if (b->anchor >= at) b->anchor++;
-    if (b->style & LBS_OWNERDRAWVARIABLE) {
-        measure(b, at);
-        if (b->dead) return LB_ERR;
-    }
-    update_scroll(b);
-    redraw(b);
-    HWND hw = b->hwnd;
-    U32(void (WINAPI *)(DWORD, HWND, LONG, LONG), NotifyWinEvent);
-    if (NotifyWinEvent_) NotifyWinEvent_(0x8000 /* EVENT_OBJECT_CREATE */, hw, -4 /* OBJID_CLIENT */, at + 1);
-    return at;
+    if (has_strings(b)) {
+        int fp = from_param(b, lp, it.text);
+        if (fp < 0) return fp;
+    } else it.data = (ULONG_PTR)lp;
+    return insert_item(b, at, std::move(it), sorted);
 }
 static int lb_dir(listbox *b, UINT attrs, LPARAM lp)
 {
-    std::u16string spec = from_param(b, lp);
+    std::u16string spec;
+    int fp = from_param(b, lp, spec);
+    if (fp < 0) return fp;
     if (spec.empty()) spec = u"*";
     typedef HANDLE (WINAPI *fff_t)(LPCWSTR, LB_FIND_DATAW_ *);
     typedef BOOL (WINAPI *fnf_t)(HANDLE, LB_FIND_DATAW_ *);
@@ -594,12 +646,14 @@ static int lb_dir(listbox *b, UINT attrs, LPARAM lp)
                     if ((fd.dwFileAttributes & 0x02u) && !(attrs & 0x0002u)) continue;
                     if ((fd.dwFileAttributes & 0x04u) && !(attrs & 0x0004u)) continue;
                     std::u16string d = u"["; d += (const char16_t *)fd.cFileName; d += u"]";
-                    dirs.push_back(d);
+                    if (!tt::try_vec_grow(dirs, dirs.size() + 1u)) { pFc(hf); return LB_ERRSPACE; }
+                    dirs.push_back(std::move(d));
                 } else {
                     if (excl && !file_mask) continue;
                     if ((fd.dwFileAttributes & 0x02u) && !(attrs & 0x0002u)) continue;
                     if ((fd.dwFileAttributes & 0x04u) && !(attrs & 0x0004u)) continue;
-                    files.push_back((const char16_t *)fd.cFileName);
+                    if (!tt::try_vec_grow(files, files.size() + 1u)) { pFc(hf); return LB_ERRSPACE; }
+                    files.emplace_back((const char16_t *)fd.cFileName);
                 }
             } while (pFnf(hf, &fd));
             pFc(hf);
@@ -609,14 +663,13 @@ static int lb_dir(listbox *b, UINT attrs, LPARAM lp)
     std::sort(files.begin(), files.end(), cmp);
     std::sort(dirs.begin(), dirs.end(), cmp);
     auto add_u16 = [&](const std::u16string &s) -> int {
-        if (b->ansi) {
-            char *u = tt_w2acp((const WCHAR *)s.c_str(), -1);
-            if (!u) return LB_ERR;
-            int r = insert(b, -1, (LPARAM)u, true);
-            free(u);
-            return r;
+        if (is_nodata(b)) return insert(b, -1, 0, true);
+        lb_item it;
+        if (has_strings(b)) {
+            if (!tt::try_str_reserve(it.text, s.size())) return LB_ERRSPACE;
+            it.text = s;
         }
-        return insert(b, -1, (LPARAM)s.c_str(), true);
+        return insert_item(b, -1, std::move(it), true);
     };
     int last = LB_ERR;
     for (auto &s : files) { int r = add_u16(s); if (r >= 0) last = r; if (b->dead) return LB_ERR; }
@@ -650,10 +703,13 @@ static void draw_od_item(listbox *b, HDC dc, const RECT &c, bool disabled, int i
         if (b->dead) return;
     }
     RECT r = { c.left, y, c.right, y + height_of(b, idx) };
-    DRAWITEMSTRUCT_ di = { ODT_LISTBOX, b->id, (UINT)idx, action,
+    tt::GuestScratch<DRAWITEMSTRUCT_> di;
+    if (!di) return;
+    tt::UnwindUndo di_undo(di.heap ? di.get() : nullptr, tt::GuestScratchBuf::free_buf);
+    *di.get() = { ODT_LISTBOX, b->id, (UINT)idx, action,
         (UINT)((sel ? ODS_SELECTED : 0) | (foc ? ODS_FOCUS : 0) | (disabled ? ODS_DISABLED : 0)),
         b->hwnd, dc, r, idx < (int)b->items.size() ? b->items[idx].data : 0 };
-    send(b->parent, 0x002B /* WM_DRAWITEM */, b->id, (LPARAM)&di);
+    send(b->parent, 0x002B /* WM_DRAWITEM */, b->id, (LPARAM)di.get());
 }
 static void lb_release_dc_unwind(void *p)
 {
@@ -778,9 +834,15 @@ static void paint(listbox *b)
         bool sel = multi(b) ? sel_get(b, i) : i == b->cur;
         bool foc = b->focused && i == (multi(b) ? b->caret : b->cur);
         if (owner_draw(b)) {
-            DRAWITEMSTRUCT_ di = { ODT_LISTBOX, b->id, (UINT)i, ODA_DRAWENTIRE, (UINT)((sel ? ODS_SELECTED : 0) | (foc ? ODS_FOCUS : 0) | (disabled ? ODS_DISABLED : 0)),
-                                   b->hwnd, dc, r, i < (int)b->items.size() ? b->items[i].data : 0 };
-            if (b->parent) send(b->parent, 0x002B /* WM_DRAWITEM */, b->id, (LPARAM)&di);
+            if (b->parent) {
+                tt::GuestScratch<DRAWITEMSTRUCT_> di;
+                if (di) {
+                    tt::UnwindUndo di_undo(di.heap ? di.get() : nullptr, tt::GuestScratchBuf::free_buf);
+                    *di.get() = { ODT_LISTBOX, b->id, (UINT)i, ODA_DRAWENTIRE, (UINT)((sel ? ODS_SELECTED : 0) | (foc ? ODS_FOCUS : 0) | (disabled ? ODS_DISABLED : 0)),
+                                  b->hwnd, dc, r, i < (int)b->items.size() ? b->items[i].data : 0 };
+                    send(b->parent, 0x002B /* WM_DRAWITEM */, b->id, (LPARAM)di.get());
+                }
+            }
             if (b->dead) break;
         } else if (i < (int)b->items.size()) {
             if (sel && FillRect_ && GetSysColorBrush_) FillRect_(dc, &r, GetSysColorBrush_(13 /* COLOR_HIGHLIGHT */));
@@ -861,8 +923,9 @@ static void click(listbox *b, int i, WPARAM keys, bool from_key = false, bool de
     if (!defer_notify && !(b->style & LBS_NOSEL)) notify(b, LBN_SELCHANGE);
 }
 
-static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
+static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp, bool *handled)
 {
+    *handled = true;
     int n = count(b);
     bool valid = (int)wp >= 0 && (int)wp < n;
     switch (m) {
@@ -933,9 +996,9 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
     case 0x0188: return multi(b) ? (b->caret >= 0 ? b->caret : 0) : b->cur;        /* LB_GETCURSEL */
     case 0x0189:                                                                   /* LB_GETTEXT */
         if (!valid) { tt_set_last_error(1413 /* ERROR_INVALID_INDEX */); return LB_ERR; }
-        if (is_nodata(b)) { if (lp && tt_mem_writable((void *)lp, sizeof(ULONG_PTR))) *(ULONG_PTR *)lp = 0; return sizeof(ULONG_PTR); }
+        if (is_nodata(b)) { if (lp) { ULONG_PTR z = 0; if (!tt_poke_copy((void *)lp, &z, sizeof z)) return LB_ERR; } return sizeof(ULONG_PTR); }
         if ((int)wp >= (int)b->items.size()) { tt_set_last_error(1413 /* ERROR_INVALID_INDEX */); return LB_ERR; }
-        if (!has_strings(b)) { if (lp && tt_mem_writable((void *)lp, sizeof(ULONG_PTR))) *(ULONG_PTR *)lp = b->items[(int)wp].data; return sizeof(ULONG_PTR); }
+        if (!has_strings(b)) { if (lp) { ULONG_PTR d = b->items[(int)wp].data; if (!tt_poke_copy((void *)lp, &d, sizeof d)) return LB_ERR; } return sizeof(ULONG_PTR); }
         return text_out(b, b->items[(int)wp].text, lp);
     case 0x018A:                                                                   /* LB_GETTEXTLEN */
         if (!valid) { tt_set_last_error(1413 /* ERROR_INVALID_INDEX */); return LB_ERR; }
@@ -949,8 +1012,11 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
         if (is_nodata(b)) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return LB_ERR; }
         if (!n) return LB_ERR;
         int start = (int)wp < -1 || (int)wp >= n ? -1 : (int)wp;
-        std::u16string key = has_strings(b) ? from_param(b, lp) : u"";
-        if (has_strings(b) && key.empty()) return LB_ERR;   /* an empty string finds nothing (Win11 26100) */
+        std::u16string key;
+        if (has_strings(b)) {
+            int fp = from_param(b, lp, key);
+            if (fp < 0 || key.empty()) return LB_ERR;   /* an empty string finds nothing (Win11 26100) */
+        }
         for (int k = 1; k <= n; k++) {
             int i = (start + k) % n;
             if (i >= (int)b->items.size()) continue;
@@ -977,20 +1043,28 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
         if (lim <= 0 || n <= 0) return 0;
         if (is_nodata(b)) {
             int k = std::min(nodata_sel_count(b), lim);
-            if (k && ((size_t)k > SIZE_MAX / sizeof(int) || !lp || !tt_mem_writable((void *)lp, (size_t)k * sizeof(int)))) return LB_ERR;
-            int out = 0;
+            if (!k) return 0;
+            size_t bytes = 0;
+            if (!lp || !tt::checked_mul((size_t)k, sizeof(int), &bytes)) return LB_ERR;
+            std::vector<int> out;
+            if (!tt::try_vec_grow(out, (size_t)k)) return LB_ERRSPACE;
             for (const auto &s : b->nodata_sel) {
-                for (int i = s.lo; i <= s.hi && out < k; i++) ((int *)lp)[out++] = i;
-                if (out >= k) break;
+                for (int i = s.lo; i <= s.hi && (int)out.size() < k; i++) out.push_back(i);
+                if ((int)out.size() >= k) break;
             }
-            return out;
+            if (!out.empty() && !tt_poke_copy((void *)lp, out.data(), out.size() * sizeof(int))) return LB_ERR;
+            return (LRESULT)out.size();
         }
         int k = 0;
         for (int i = 0; i < n && k < lim; i++) if (sel_get(b, i)) k++;
-        if (k && ((size_t)k > SIZE_MAX / sizeof(int) || !lp || !tt_mem_writable((void *)lp, (size_t)k * sizeof(int)))) return LB_ERR;
-        k = 0;
-        for (int i = 0; i < n && k < lim; i++) if (sel_get(b, i)) ((int *)lp)[k++] = i;
-        return k;
+        if (!k) return 0;
+        size_t bytes = 0;
+        if (!lp || !tt::checked_mul((size_t)k, sizeof(int), &bytes)) return LB_ERR;
+        std::vector<int> out;
+        if (!tt::try_vec_grow(out, (size_t)k)) return LB_ERRSPACE;
+        for (int i = 0; i < n && (int)out.size() < k; i++) if (sel_get(b, i)) out.push_back(i);
+        if (!out.empty() && !tt_poke_copy((void *)lp, out.data(), out.size() * sizeof(int))) return LB_ERR;
+        return (LRESULT)out.size();
     }
     case 0x0183: case 0x019B: {                                                    /* LB_SELITEMRANGEEX / LB_SELITEMRANGE */
         if (!multi(b)) return LB_ERR;
@@ -1007,8 +1081,11 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
     case 0x0194: b->horz_extent = (int)wp; b->horz_extent_set = true; update_hscroll(b); return 0; /* LB_SETHORIZONTALEXTENT */
     case 0x0195: if ((int)wp > 0) b->col_width = (int)wp; update_scroll(b); redraw(b); return 0; /* LB_SETCOLUMNWIDTH */
     case 0x0198: {                                                                 /* LB_GETITEMRECT */
-        if (!lp || !tt_mem_writable((void *)lp, sizeof(RECT)) || (int)wp < 0 || ((int)wp >= n && n)) return LB_ERR;
-        return item_rect(b, (int)wp, (RECT *)lp) ? 1 : 0;
+        if (!lp || (int)wp < 0 || ((int)wp >= n && n)) return LB_ERR;
+        RECT r = {};
+        bool vis = item_rect(b, (int)wp, &r);
+        if (!tt_poke_copy((void *)lp, &r, sizeof r)) return LB_ERR;
+        return vis ? 1 : 0;
     }
     case 0x0199:                                                                   /* LB_GETITEMDATA */
         if (!valid) { tt_set_last_error(1413 /* ERROR_INVALID_INDEX */); return LB_ERR; }
@@ -1091,7 +1168,8 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x01B2: return items_per_col(b);                                          /* LB_GETLISTBOXINFO: items per column */
     }
-    return -2;   /* not a list box message */
+    *handled = false;
+    return 0;   /* not a list box message */
 }
 
 typedef LRESULT (WINAPI *defproc_t)(HWND, UINT, WPARAM, LPARAM);
@@ -1147,8 +1225,9 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                                      LBS_MULTIPLESEL | LBS_EXTENDEDSEL | LBS_NOSEL;
             b->style = (b->style & frozen) | (w->style & ~frozen);
         }
-        LRESULT r = listbox_msg(b, m, wp, lp);
-        if (r != -2 || m == 0x01A8) return r;   /* LB_INITSTORAGE's -2 is LB_ERRSPACE, not "unhandled" */
+        bool handled = false;
+        LRESULT r = listbox_msg(b, m, wp, lp, &handled);
+        if (handled) return r;
     }
     switch (m) {
     case 0x0081: return DefWindowProcW_ ? DefWindowProcW_(h, m, wp, lp) : TRUE;    /* WM_NCCREATE */

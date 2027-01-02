@@ -583,7 +583,10 @@ store *add_target(store *s)
 }
 bool subject_canon_hash(const BYTE *pb, DWORD cb, uint64_t *out)
 {
-    if (!pb || !cb || cb > 0x100000) return false;
+    if (!pb || !cb) return false;
+#if LONG_MAX < UINT32_MAX
+    if (cb > (DWORD)LONG_MAX) return false;
+#endif
     const unsigned char *p = pb;
     X509_NAME *n = d2i_X509_NAME(nullptr, &p, (long)cb);
     if (!n) return false;

@@ -2,6 +2,8 @@
  * subclassed, so neither answer is a size to rely on; only what was allocated here is. */
 #pragma once
 #include "titania.h"
+#include "guest_scratch.h"
+#include "try_alloc.h"
 #include "unwind_undo.h"
 #include <limits.h>
 #include <pthread.h>
@@ -105,13 +107,17 @@ static inline std::u16string window_text(HWND h)
     auto get_text = (int (WINAPI *)(HWND, WCHAR *, int))tt_cached_builtin(&text_slot, "user32", "GetWindowTextW");
     int n = get_len(h);
     if (n <= 0) return {};
-    WCHAR *b = (WCHAR *)calloc((size_t)n + 2, sizeof(WCHAR));   /* calloc: the size cannot wrap; one more: it always ends */
-    if (!b) return {};
-    UnwindUndo u(b, free, false);
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)n + 2u, sizeof(WCHAR), &bytes)) return {};
+    GuestScratchBuf buf(bytes);
+    if (!buf) return {};
+    WCHAR *b = reinterpret_cast<WCHAR *>(buf.get());
     get_text(h, b, n < INT_MAX ? n + 1 : n);
-    u.end();
-    std::u16string s((const char16_t *)b);
-    free(b);
+    b[(size_t)n + 1u] = 0;
+    size_t len = tt_wcslen(b);
+    std::u16string s;
+    if (!tt::try_str_reserve(s, len)) return {};
+    s.assign(reinterpret_cast<const char16_t *>(b), len);
     return s;
 }
 

@@ -930,9 +930,9 @@ static __attribute__((noinline)) bool cwp_marshal_call(tt_window *w, UINT m, WPA
             LRESULT len = call_wndproc_from_nohook(w, len_msg, wp, 0, !ansi, slot);
             if (w->destroyed && !was_gone) { *out_res = 0; return true; }
             if (len < 0) len = 0;
-            if (len > 1024) return false;
+            if ((size_t)len >= SIZE_MAX) return false;
             lb_max_chars = (size_t)len + 1u;
-            sz = lb_max_chars * text_csz;
+            if (!tt::checked_mul(lb_max_chars, text_csz, &sz)) return false;
             if (sz < 2048u) sz = 2048u;
             /* LB_GETTEXT / CB_GETLBTEXT: separate program-heap block so an overrunning wndproc cannot hit this frame or clean. */
             if (!ensure_bufs(sz, true)) return false;

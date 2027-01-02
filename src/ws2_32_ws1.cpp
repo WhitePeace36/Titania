@@ -2061,6 +2061,7 @@ std::vector<char> ip_table(ip_tbl_fn get, bool order = false)
         DWORD r = get(t.empty() ? nullptr : t.data(), &size, order);
         if (r == 0 && !t.empty()) return t;
         if (r != ERROR_INSUFFICIENT_BUFFER_) break;
+        if (!tt::try_vec_grow(t, size)) return {};
         t.assign(size, 0);
     }
     return {};
@@ -2069,29 +2070,51 @@ std::vector<char> ip_table(ip_tbl_fn get, bool order = false)
 static WINAPI DWORD tt_WsControl(DWORD proto, DWORD action, void *req, DWORD *reqlen, void *resp, DWORD *resplen)
 {
     if (proto != IPPROTO_TCP || !req) return ERROR_INVALID_PARAMETER_;
-    if (!reqlen || *reqlen < sizeof(tdi_id)) return ERROR_INVALID_ACCESS_;
+    if (!reqlen) return ERROR_INVALID_ACCESS_;
+    DWORD rlen = 0;
+    if (!tt_peek_copy(&rlen, reqlen, sizeof rlen)) return ERROR_NOACCESS;
+    if (rlen < sizeof(tdi_id)) return ERROR_INVALID_ACCESS_;
     if (!resp) return ERROR_INVALID_PARAMETER_;
-    const tdi_id *q = (const tdi_id *)req;
+    tdi_id q_copy = {};
+    if (!tt_peek_copy(&q_copy, req, sizeof q_copy)) return ERROR_NOACCESS;
+    const tdi_id *q = &q_copy;
     if (q->type != 0x100 /* INFO_TYPE_PROVIDER */) return ERROR_INVALID_PARAMETER_;
     if (action != 0 /* WSCNTL_TCPIP_QUERY_INFO */) return ERROR_NOT_SUPPORTED_;
     if (q->cls != 0x100 && q->cls != 0x200) return ERROR_BAD_ENVIRONMENT_;   /* INFO_CLASS_GENERIC, INFO_CLASS_PROTOCOL */
     if (!resplen) return ERROR_BAD_ENVIRONMENT_;
+    DWORD out_cap = 0;
+    if (!tt_peek_copy(&out_cap, resplen, sizeof out_cap)) return ERROR_NOACCESS;
     bool generic = q->cls == 0x100;
     auto put = [&](const void *p, size_t n) -> DWORD {
-        if (*resplen < n) return ERROR_LOCK_VIOLATION_;
-        memcpy(resp, p, n); *resplen = (DWORD)n;
+        if (n > out_cap) return ERROR_LOCK_VIOLATION_;
+        if (n && !tt_poke_copy(resp, p, n)) return ERROR_NOACCESS;
+        DWORD dn = (DWORD)n;
+        if (!tt_poke_copy(resplen, &dn, sizeof dn)) return ERROR_NOACCESS;
         return 0;
+    };
+    auto tbl_count = [](const std::vector<char> &t, size_t row_sz) -> DWORD {
+        if (t.size() < 4u) return 0;
+        DWORD n = 0;
+        memcpy(&n, t.data(), 4u);
+        size_t max_n = row_sz ? (t.size() - 4u) / row_sz : 0u;
+        return (size_t)n > max_n ? (DWORD)max_n : n;
     };
     enum { CO_TL = 0x400, CL_TL = 0x401, AT = 0x280, CL_NL = 0x301, IF = 0x200, ER = 0x380 };
     switch (q->id) {
     case 0: {   /* ENTITY_LIST_ID: IF and CL_NL per interface; TCP, UDP, ARP and ICMP echo once */
         if (!generic) return ERROR_BAD_ENVIRONMENT_;
         std::vector<char> t = ip_table((ip_tbl_fn)TT_BUILTIN_CACHED("iphlpapi", "GetIfTable"));
-        if (t.empty()) return ERROR_NOT_ENOUGH_MEMORY_;
-        DWORD n = *(DWORD *)t.data();
+        if (t.size() < 4u) return ERROR_NOT_ENOUGH_MEMORY_;
+        DWORD n = tbl_count(t, 860u);
         std::vector<ULONG> e;
+        size_t need_ulongs = 0;
+        if (n) {
+            if (!tt::checked_mul((size_t)n, 4u, &need_ulongs) || !tt::checked_add(need_ulongs, 8u, &need_ulongs) ||
+                !tt::try_vec_grow(e, need_ulongs))
+                return ERROR_NOT_ENOUGH_MEMORY_;
+        }
         for (DWORD i = 0; i < n; i++) {
-            DWORD idx; memcpy(&idx, t.data() + 4 + i * 860 + 512, 4);   /* MIB_IFROW.dwIndex */
+            DWORD idx; memcpy(&idx, t.data() + 4u + (size_t)i * 860u + 512u, 4u);   /* MIB_IFROW.dwIndex */
             if (!i) { for (ULONG k : { (ULONG)CO_TL, (ULONG)CL_TL, (ULONG)AT, (ULONG)ER }) { e.push_back(k); e.push_back(0); } }
             e.push_back(CL_NL); e.push_back(idx);
             e.push_back(IF); e.push_back(idx);
@@ -2104,14 +2127,17 @@ static WINAPI DWORD tt_WsControl(DWORD proto, DWORD action, void *req, DWORD *re
             if (generic) { ULONG v = 0x202 /* IF_MIB */; return put(&v, 4); }
             char row[860] = {}; memcpy(row + 512, &q->instance, 4);
             if (((DWORD (WINAPI *)(void *))TT_BUILTIN_CACHED("iphlpapi", "GetIfEntry"))(row)) return ERROR_INVALID_PARAMETER_;
-            DWORD dl; memcpy(&dl, row + 600, 4);   /* the IFEntry: MIB_IFROW from dwIndex, with dwDescrLen bytes of description */
-            return put(row + 512, 92 + dl);
+            DWORD dl = 0; memcpy(&dl, row + 600, 4);   /* the IFEntry: MIB_IFROW from dwIndex, with dwDescrLen bytes of description */
+            if (dl > 256u) dl = 256u;
+            return put(row + 512, 92u + (size_t)dl);
         }
         case AT: {
             if (generic) { ULONG v = 0x280 /* AT_ARP */; return put(&v, 4); }
             std::vector<char> t = ip_table((ip_tbl_fn)TT_BUILTIN_CACHED("iphlpapi", "GetIpNetTable"));
-            ULONG v[2] = { t.empty() ? 0 : *(ULONG *)t.data(), 0 };
-            if (!t.empty() && v[0]) memcpy(&v[1], t.data() + 4, 4);   /* the first entry's interface */
+            DWORD cnt = 0;
+            if (t.size() >= 4u) memcpy(&cnt, t.data(), 4u);
+            ULONG v[2] = { cnt, 0 };
+            if (cnt && t.size() >= 8u) memcpy(&v[1], t.data() + 4, 4);   /* the first entry's interface */
             return put(v, sizeof v);
         }
         case CL_NL: {
@@ -2138,35 +2164,39 @@ static WINAPI DWORD tt_WsControl(DWORD proto, DWORD action, void *req, DWORD *re
     case 0x101: {   /* IP_MIB_TABLE_ENTRY_ID: route table (IPRouteEntry), ARP table, TCP connections (host-order ports) */
         if (q->entity == CL_NL) {
             std::vector<char> t = ip_table((ip_tbl_fn)TT_BUILTIN_CACHED("iphlpapi", "GetIpForwardTable"));
-            DWORD n = t.empty() ? 0 : *(DWORD *)t.data();
-            std::vector<ULONG> out(n * 12, 0);
+            DWORD n = tbl_count(t, 56u);
+            size_t out_n = 0;
+            if (!tt::checked_mul((size_t)n, 12u, &out_n)) return ERROR_NOT_ENOUGH_MEMORY_;
+            std::vector<ULONG> out;
+            if (out_n && !tt::try_vec_grow(out, out_n)) return ERROR_NOT_ENOUGH_MEMORY_;
+            out.assign(out_n, 0);
             for (DWORD i = 0; i < n; i++) {
-                const DWORD *f = (const DWORD *)(t.data() + 4) + i * 14;   /* MIB_IPFORWARDROW */
-                ULONG *o = &out[i * 12];
+                const DWORD *f = (const DWORD *)(t.data() + 4u) + (size_t)i * 14u;   /* MIB_IPFORWARDROW */
+                ULONG *o = &out[(size_t)i * 12u];
                 o[0] = f[0]; o[1] = f[4]; o[2] = f[9]; o[6] = f[3]; o[10] = f[1];   /* addr, index, metric, gateway, mask */
             }
             return put(out.data(), out.size() * sizeof(ULONG));
         }
         if (q->entity == AT) {
             std::vector<char> t = ip_table((ip_tbl_fn)TT_BUILTIN_CACHED("iphlpapi", "GetIpNetTable"));
-            DWORD n = t.empty() ? 0 : *(DWORD *)t.data();
-            return put(t.empty() ? "" : t.data() + 4, n * 24);
+            DWORD n = tbl_count(t, 24u);
+            return put(n ? t.data() + 4u : "", (size_t)n * 24u);
         }
         if (q->entity == CO_TL) {
             std::vector<char> t = ip_table((ip_tbl_fn)TT_BUILTIN_CACHED("iphlpapi", "GetTcpTable"));
-            DWORD n = t.empty() ? 0 : *(DWORD *)t.data();
-            DWORD *r = t.empty() ? nullptr : (DWORD *)(t.data() + 4);
-            for (DWORD i = 0; i < n; i++) { r[i * 5 + 2] = ntohs((uint16_t)r[i * 5 + 2]); r[i * 5 + 4] = ntohs((uint16_t)r[i * 5 + 4]); }
-            return put(r ? (void *)r : (void *)"", n * 20);
+            DWORD n = tbl_count(t, 20u);
+            DWORD *r = n ? (DWORD *)(t.data() + 4u) : nullptr;
+            for (DWORD i = 0; i < n; i++) { r[(size_t)i * 5u + 2u] = ntohs((uint16_t)r[(size_t)i * 5u + 2u]); r[(size_t)i * 5u + 4u] = ntohs((uint16_t)r[(size_t)i * 5u + 4u]); }
+            return put(r ? (void *)r : (void *)"", (size_t)n * 20u);
         }
         return ERROR_BAD_ENVIRONMENT_;
     }
     case 0x102: {   /* IP_MIB_ADDRTABLE_ENTRY_ID: the addresses (MIB_IPADDRROW) */
         std::vector<char> t = ip_table((ip_tbl_fn)TT_BUILTIN_CACHED("iphlpapi", "GetIpAddrTable"));
-        DWORD n = t.empty() ? 0 : *(DWORD *)t.data();
-        if (*resplen < 24) return ERROR_LOCK_VIOLATION_;
-        if (*resplen < n * 24) n = *resplen / 24;   /* what fits */
-        return put(t.empty() ? "" : t.data() + 4, n * 24);
+        DWORD n = tbl_count(t, 24u);
+        if (out_cap < 24u) return ERROR_LOCK_VIOLATION_;
+        if (out_cap / 24u < n) n = out_cap / 24u;   /* what fits */
+        return put(n ? t.data() + 4u : "", (size_t)n * 24u);
     }
     }
     return ERROR_BAD_ENVIRONMENT_;

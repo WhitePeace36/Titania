@@ -438,10 +438,8 @@ extern void tt_link_rtarget_set(const char *path, uint32_t flags, const std::str
 extern void tt_ci_cache_invalidate_dir(const char *unix_path);   /* process_env.cpp */
 static bool w_has_trailing_sep(const WCHAR *w) { size_t n = tt_wcslen(w); return n > 0 && (w[n - 1] == '\\' || w[n - 1] == '/'); }
 extern void tt_share_two_names(const struct stat &st, const char *existing_path);   /* share.cpp */
-static WINAPI BOOL tt_CreateHardLinkW(const WCHAR *link, const WCHAR *target, void *sa)
+static BOOL create_hard_link_w_impl(const WCHAR *link, const WCHAR *target)
 {
-    (void)sa;
-    if (!link || !target) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     /* the existing file first: when it is missing, that is the error, whatever the new name (run17 sweep215 devname) */
     char *tu = tt_w2u(target, -1), *l = nullptr, *t = nullptr;
     if (!tu) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
@@ -470,12 +468,31 @@ static WINAPI BOOL tt_CreateHardLinkW(const WCHAR *link, const WCHAR *target, vo
     free(l); free(t);
     return e ? set_error_ret(e, FALSE) : TRUE;
 }
+static __attribute__((noinline)) WINAPI BOOL create_hard_link_w_slow(const WCHAR *link, const WCHAR *target)
+{
+    std::u16string lsnap, tsnap;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(link, lsnap, false, &oom) || !tt_peek_guest_wstr(target, tsnap, false, &oom))
+        return set_error_ret(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS, FALSE);
+    return create_hard_link_w_impl((const WCHAR *)lsnap.c_str(), (const WCHAR *)tsnap.c_str());
+}
+static WINAPI BOOL tt_CreateHardLinkW(const WCHAR *link, const WCHAR *target, void *sa)
+{
+    (void)sa;
+    if (!link || !target) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    return create_hard_link_w_slow(link, target);
+}
 static WINAPI BOOL tt_CreateHardLinkA(const char *link, const char *target, void *sa)
 {
+    (void)sa;
     if (!link || !target) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    WCHAR *l = tt_acp2w(link, -1), *t = tt_acp2w(target, -1);
+    std::string lsnap, tsnap;
+    bool oom = false;
+    if (!tt_peek_guest_astr(link, lsnap, false, &oom) || !tt_peek_guest_astr(target, tsnap, false, &oom))
+        return set_error_ret(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS, FALSE);
+    WCHAR *l = tt_acp2w(lsnap.c_str(), -1), *t = tt_acp2w(tsnap.c_str(), -1);
     if (!l || !t) { free(l); free(t); return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE); }
-    BOOL r = tt_CreateHardLinkW(l, t, sa);
+    BOOL r = create_hard_link_w_impl(l, t);
     free(l); free(t);
     return r;
 }

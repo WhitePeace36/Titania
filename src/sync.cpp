@@ -35,6 +35,7 @@ static_assert(tt_custom_kind_unique_check(TT_CK_TOOLHELP), "TT_OBJ_CUSTOM kind t
 #include "util/io_threads.h"
 #include "util/named_object.h"
 #include "util/wine_frame.h"
+#include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include "util/retire_drain.h"
 #include "util/keep_errno.h"
@@ -7275,10 +7276,25 @@ static HANDLE open_timer(DWORD access, BOOL inherit, LPCWSTR name)
 }
 static TT_TRACE_NI WINAPI HANDLE tt_OpenWaitableTimerW(DWORD access, BOOL inherit, LPCWSTR name)
 { HANDLE h = open_timer(access, inherit, name); TRACE_OBJ("OpenWaitableTimerW", name, access, h, false); return h; }
+static __attribute__((noinline)) WINAPI bool peek_timer_name_a(LPCSTR name, WCHAR **out)
+{
+    *out = NULL;
+    if (!name) return true;
+    std::string snap;
+    bool oom = false;
+    if (!tt_peek_guest_astr(name, snap, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
+        return false;
+    }
+    WCHAR *w = tt_acp2w(snap.c_str(), -1);
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    *out = w;
+    return true;
+}
 static TT_TRACE_NI WINAPI HANDLE tt_OpenWaitableTimerA(DWORD access, BOOL inherit, LPCSTR name)
 {
-    WCHAR *w = name ? tt_acp2w(name, -1) : NULL;
-    if (name && !w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    WCHAR *w = NULL;
+    if (!peek_timer_name_a(name, &w)) return NULL;
     HANDLE h = open_timer(access, inherit, w); free(w);
     TRACE_OBJA("OpenWaitableTimerA", name, access, h, false);
     return h;
@@ -7296,21 +7312,25 @@ static TT_TRACE_NI WINAPI HANDLE tt_CreateWaitableTimerExW(void *sa, LPCWSTR nam
 }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateWaitableTimerA(void *sa, BOOL manual, LPCSTR name)
 {
-    WCHAR *w = name ? tt_acp2w(name, -1) : NULL;
-    if (name && !w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    WCHAR *w = NULL;
+    if (!peek_timer_name_a(name, &w)) return NULL;
     HANDLE h = create_timer_w(sa, manual, w, 0x001F0003u); free(w);
     TRACE_OBJA("CreateWaitableTimerA", name, 0, h, true);
+    return h;
+}
+static __attribute__((noinline)) WINAPI HANDLE create_timer_ex_a_slow(void *sa, LPCSTR name, DWORD flags, DWORD access)
+{
+    WCHAR *w = NULL;
+    if (!peek_timer_name_a(name, &w)) return NULL;
+    HANDLE h = (flags & 2u) ? timer2_create(sa, (flags & 1u) != 0, w, access, true) : create_timer_w(sa, flags & 1, w, access);
+    free(w);
+    TRACE_OBJA("CreateWaitableTimerExA", name, access, h, true);
     return h;
 }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateWaitableTimerExA(void *sa, LPCSTR name, DWORD flags, DWORD access)
 {
     if (flags & ~3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    WCHAR *w = name ? tt_acp2w(name, -1) : NULL;
-    if (name && !w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    HANDLE h = (flags & 2u) ? timer2_create(sa, (flags & 1u) != 0, w, access, true) : create_timer_w(sa, flags & 1, w, access);
-    free(w);
-    TRACE_OBJA("CreateWaitableTimerExA", name, access, h, true);
-    return h;
+    return create_timer_ex_a_slow(sa, name, flags, access);
 }
 
 /* due: 100 ns units, negative = relative, positive = absolute UTC FILETIME; period in ms */

@@ -998,11 +998,22 @@ static DWORD verify_property_table_impl(const RESUTIL_PROPERTY_ITEM_ *pPropertyT
 {
     (void)Reserved;
     if (!pPropertyTable) return ERROR_BAD_ARGUMENTS_;
-    size_t n = 0;
-    DWORD err = count_prop_table(pPropertyTable, &n);
-    if (err != ERROR_SUCCESS) return err;
+    struct PropSnap { RESUTIL_PROPERTY_ITEM_ item; std::u16string name; };
+    std::vector<PropSnap> table;
+    for (size_t i = 0; ; i++) {
+        if (i > SIZE_MAX / sizeof(RESUTIL_PROPERTY_ITEM_)) return ERROR_INVALID_PARAMETER;
+        RESUTIL_PROPERTY_ITEM_ item = {};
+        if (!tt_peek_copy(&item, pPropertyTable + i, sizeof(item))) return ERROR_INVALID_PARAMETER;
+        if (!item.Name) break;
+        std::u16string pname;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(item.Name, pname, false, &oom))
+            return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+        if (!tt::try_vec_grow(table, table.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
+        table.push_back({ item, std::move(pname) });
+    }
     std::vector<ParsedProp> props;
-    err = parse_clusprop_list(pInPropertyList, cbInPropertyListSize, &props);
+    DWORD err = parse_clusprop_list(pInPropertyList, cbInPropertyListSize, &props);
     if (err != ERROR_SUCCESS) return err;
 
     struct PendingDw { DWORD off; DWORD val; };
@@ -1016,10 +1027,9 @@ static DWORD verify_property_table_impl(const RESUTIL_PROPERTY_ITEM_ *pPropertyT
 
     for (const auto &pp : props) {
         const RESUTIL_PROPERTY_ITEM_ *item = nullptr;
-        for (size_t i = 0; i < n; i++) {
-            size_t ilen = tt_wcslen(pPropertyTable[i].Name);
-            if (wstr_ieq_n((const WCHAR *)pp.name.data(), pp.name.size(), pPropertyTable[i].Name, ilen)) {
-                item = &pPropertyTable[i];
+        for (const auto &ts : table) {
+            if (wstr_ieq_n((const WCHAR *)pp.name.data(), pp.name.size(), (const WCHAR *)ts.name.data(), ts.name.size())) {
+                item = &ts.item;
                 break;
             }
         }
@@ -1044,8 +1054,10 @@ static DWORD verify_property_table_impl(const RESUTIL_PROPERTY_ITEM_ *pPropertyT
                 return ERROR_INVALID_DATA;
             }
             if (param_ptr_ok(pOutParams, item->Offset, sizeof(DWORD)) &&
-                tt_mem_writable(pOutParams + item->Offset, sizeof(DWORD)))
+                tt_mem_writable(pOutParams + item->Offset, sizeof(DWORD))) {
+                if (!tt::try_vec_grow(pending_dw, pending_dw.size() + 1u)) { free_staged(); return ERROR_NOT_ENOUGH_MEMORY; }
                 pending_dw.push_back({ item->Offset, v });
+            }
         } else if ((item->Format == CLUSPROP_FORMAT_SZ_ || item->Format == CLUSPROP_FORMAT_EXPAND_SZ_) && pOutParams) {
             if ((pp.cb & 1u) != 0) { free_staged(); return ERROR_INVALID_DATA; }
             if (param_ptr_ok(pOutParams, item->Offset, sizeof(WCHAR *)) &&
@@ -1064,12 +1076,29 @@ static DWORD verify_property_table_impl(const RESUTIL_PROPERTY_ITEM_ *pPropertyT
                         break;
                     }
                 }
-                if (!replaced) pending_str.push_back({ item->Offset, dup });
+                if (!replaced) {
+                    if (!tt::try_vec_grow(pending_str, pending_str.size() + 1u)) {
+                        resutil_local_free(dup);
+                        free_staged();
+                        return ERROR_NOT_ENOUGH_MEMORY;
+                    }
+                    pending_str.push_back({ item->Offset, dup });
+                }
             }
         }
     }
-    for (const auto &pd : pending_dw) memcpy(pOutParams + pd.off, &pd.val, sizeof(DWORD));
-    for (const auto &ps : pending_str) memcpy(pOutParams + ps.off, &ps.str, sizeof(WCHAR *));
+    for (const auto &pd : pending_dw) {
+        if (!tt_poke_copy(pOutParams + pd.off, &pd.val, sizeof(DWORD))) {
+            free_staged();
+            return ERROR_NOACCESS;
+        }
+    }
+    for (size_t i = 0; i < pending_str.size(); i++) {
+        if (!tt_poke_copy(pOutParams + pending_str[i].off, &pending_str[i].str, sizeof(WCHAR *))) {
+            for (size_t j = i; j < pending_str.size(); j++) resutil_local_free(pending_str[j].str);
+            return ERROR_NOACCESS;
+        }
+    }
     return ERROR_SUCCESS;
 }
 

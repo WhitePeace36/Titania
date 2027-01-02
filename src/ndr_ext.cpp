@@ -487,12 +487,18 @@ WINAPI bool ctx_buf_advance_check(MIDL_STUB_MESSAGE_ *m, uint8_t **aligned_out, 
     uintptr_t cur = (uintptr_t)buf;
     uintptr_t al = (cur + 3u) & ~(uintptr_t)3u;
     if (al < cur || al > (~(uintptr_t)0) - 20u) return false;
-    uint8_t *end = m->BufferEnd;
+    uint8_t *end = nullptr;
+    if (!tt_peek_copy(&end, &m->BufferEnd, sizeof end)) return false;
+    decltype(m->RpcMsg) rpc_msg_ptr = nullptr;
+    if (!tt_peek_copy(&rpc_msg_ptr, &m->RpcMsg, sizeof rpc_msg_ptr)) return false;
     /* /Os stubs call I_RpcGetBuffer and overwrite m->Buffer without updating m->BufferEnd (still the request buffer) */
-    if (m->RpcMsg && tt_mem_readable(m->RpcMsg, sizeof(*m->RpcMsg)) && m->RpcMsg->Buffer && m->RpcMsg->BufferLength) {
-        uintptr_t rb = (uintptr_t)m->RpcMsg->Buffer;
-        uintptr_t re = rb + m->RpcMsg->BufferLength;
-        if (re >= rb && cur >= rb && cur <= re) end = (uint8_t *)re;
+    if (rpc_msg_ptr) {
+        std::remove_pointer_t<decltype(m->RpcMsg)> rpc_msg = {};
+        if (tt_peek_copy(&rpc_msg, rpc_msg_ptr, sizeof rpc_msg) && rpc_msg.Buffer && rpc_msg.BufferLength) {
+            uintptr_t rb = (uintptr_t)rpc_msg.Buffer;
+            uintptr_t re = rb + rpc_msg.BufferLength;
+            if (re >= rb && cur >= rb && cur <= re) end = (uint8_t *)re;
+        }
     }
     if (end && (uint8_t *)(al + 20u) > end) return false;
     *aligned_out = (uint8_t *)al;

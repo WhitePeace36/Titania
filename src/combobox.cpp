@@ -27,7 +27,9 @@
 #include "nls.h"
 #include "util/counting_bloom.h"
 #include "util/guest_copy.h"
+#include "util/guest_scratch.h"
 #include "util/sent_text.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <wctype.h>
 
@@ -167,15 +169,19 @@ void measure(Combo *c)
     c->field_h = fh + 2;
     int item_h = fh;
     if (owner_draw(c) && c->parent) {
-        MEASUREITEMSTRUCT_ mi = { 3 /* ODT_COMBOBOX */, (UINT)ctl_id(c->hwnd), (UINT)-1, 0, (UINT)(fh + 2), 0 };
-        send(c->parent, 0x002C /* WM_MEASUREITEM */, (WPARAM)ctl_id(c->hwnd), (LPARAM)&mi);
-        if (c->dead) return;
-        c->field_h = (int)mi.itemHeight;
-        if (c->style & CBS_OWNERDRAWFIXED) {
-            MEASUREITEMSTRUCT_ m0 = { 3, (UINT)ctl_id(c->hwnd), 0, 0, (UINT)fh, 0 };
-            send(c->parent, 0x002C, (WPARAM)ctl_id(c->hwnd), (LPARAM)&m0);
+        tt::GuestScratch<MEASUREITEMSTRUCT_> mi;
+        if (mi) {
+            tt::UnwindUndo mi_undo(mi.heap ? mi.get() : nullptr, tt::GuestScratchBuf::free_buf);
+            *mi.get() = { 3 /* ODT_COMBOBOX */, (UINT)ctl_id(c->hwnd), (UINT)-1, 0, (UINT)(fh + 2), 0 };
+            send(c->parent, 0x002C /* WM_MEASUREITEM */, (WPARAM)ctl_id(c->hwnd), (LPARAM)mi.get());
             if (c->dead) return;
-            item_h = (int)m0.itemHeight;
+            c->field_h = (int)mi->itemHeight;
+            if (c->style & CBS_OWNERDRAWFIXED) {
+                *mi.get() = { 3, (UINT)ctl_id(c->hwnd), 0, 0, (UINT)fh, 0 };
+                send(c->parent, 0x002C, (WPARAM)ctl_id(c->hwnd), (LPARAM)mi.get());
+                if (c->dead) return;
+                item_h = (int)mi->itemHeight;
+            }
         }
     }
     if (!(c->style & CBS_OWNERDRAWVARIABLE)) send(c->list, LB_SETITEMHEIGHT, 0, item_h);
@@ -268,10 +274,17 @@ void paint_field_now(Combo *c, int i)
         bool hot = c->focused && !c->dropped;
         bool enabled = IsWindowEnabled_(c->hwnd);
         RECT f = field_rect(c);
-        DRAWITEMSTRUCT_ di = { 3 /* ODT_COMBOBOX */, (UINT)ctl_id(c->hwnd), (UINT)i, 1 /* ODA_DRAWENTIRE */,
-                               (UINT)(0x1000 /* ODS_COMBOBOXEDIT */ | (hot ? 0x11 /* ODS_SELECTED | ODS_FOCUS */ : 0) | (enabled ? 0 : 4 /* ODS_DISABLED */)),
-                               c->hwnd, dc, f, i >= 0 ? (ULONG_PTR)send(c->list, LB_GETITEMDATA, (WPARAM)i, 0) : 0 };
-        if (!c->dead) send(c->parent, 0x002B /* WM_DRAWITEM */, (WPARAM)ctl_id(c->hwnd), (LPARAM)&di);
+        ULONG_PTR idata = i >= 0 ? (ULONG_PTR)send(c->list, LB_GETITEMDATA, (WPARAM)i, 0) : 0;
+        if (!c->dead) {
+            tt::GuestScratch<DRAWITEMSTRUCT_> di;
+            if (di) {
+                tt::UnwindUndo di_undo(di.heap ? di.get() : nullptr, tt::GuestScratchBuf::free_buf);
+                *di.get() = { 3 /* ODT_COMBOBOX */, (UINT)ctl_id(c->hwnd), (UINT)i, 1 /* ODA_DRAWENTIRE */,
+                              (UINT)(0x1000 /* ODS_COMBOBOXEDIT */ | (hot ? 0x11 /* ODS_SELECTED | ODS_FOCUS */ : 0) | (enabled ? 0 : 4 /* ODS_DISABLED */)),
+                              c->hwnd, dc, f, idata };
+                send(c->parent, 0x002B /* WM_DRAWITEM */, (WPARAM)ctl_id(c->hwnd), (LPARAM)di.get());
+            }
+        }
     }
     dc_undo.end();
     ReleaseDC_(c->hwnd, dc);
@@ -294,10 +307,14 @@ void sync_text(Combo *c, bool immediate_paint = false)
         return;
     }
     if (i < 0) {
-        bool prev_sync = c->in_sync;
-        c->in_sync = true;
-        send(c->edit, 0x000C /* WM_SETTEXT */, 0, c->unicode ? (LPARAM)u"" : (LPARAM)"");
-        c->in_sync = prev_sync;
+        tt::GuestScratch<WCHAR> empty;
+        if (empty) {
+            tt::UnwindUndo empty_undo(empty.heap ? empty.get() : nullptr, tt::GuestScratchBuf::free_buf);
+            bool prev_sync = c->in_sync;
+            c->in_sync = true;
+            send(c->edit, 0x000C /* WM_SETTEXT */, 0, (LPARAM)empty.get());
+            c->in_sync = prev_sync;
+        }
         if (!c->dead && c->focused) send(c->edit, 0x00B1 /* EM_SETSEL */, 0, 0x7FFFFFFF /* INT_MAX */);
         return;
     }
@@ -589,10 +606,17 @@ void paint(Combo *c)
         int i = cur(c);
         bool hot = c->focused && !c->dropped;
         if (owner_draw(c) && c->parent) {
-            DRAWITEMSTRUCT_ di = { 3 /* ODT_COMBOBOX */, (UINT)ctl_id(c->hwnd), (UINT)i, 1 /* ODA_DRAWENTIRE */,
-                                   (UINT)(0x1000 /* ODS_COMBOBOXEDIT */ | (hot ? 0x11 /* ODS_SELECTED | ODS_FOCUS */ : 0) | (enabled ? 0 : 4 /* ODS_DISABLED */)),
-                                   c->hwnd, dc, f, i >= 0 ? (ULONG_PTR)send(c->list, LB_GETITEMDATA, (WPARAM)i, 0) : 0 };
-            send(c->parent, 0x002B /* WM_DRAWITEM */, (WPARAM)ctl_id(c->hwnd), (LPARAM)&di);
+            ULONG_PTR idata = i >= 0 ? (ULONG_PTR)send(c->list, LB_GETITEMDATA, (WPARAM)i, 0) : 0;
+            if (!c->dead) {
+                tt::GuestScratch<DRAWITEMSTRUCT_> di;
+                if (di) {
+                    tt::UnwindUndo di_undo(di.heap ? di.get() : nullptr, tt::GuestScratchBuf::free_buf);
+                    *di.get() = { 3 /* ODT_COMBOBOX */, (UINT)ctl_id(c->hwnd), (UINT)i, 1 /* ODA_DRAWENTIRE */,
+                                  (UINT)(0x1000 /* ODS_COMBOBOXEDIT */ | (hot ? 0x11 /* ODS_SELECTED | ODS_FOCUS */ : 0) | (enabled ? 0 : 4 /* ODS_DISABLED */)),
+                                  c->hwnd, dc, f, idata };
+                    send(c->parent, 0x002B /* WM_DRAWITEM */, (WPARAM)ctl_id(c->hwnd), (LPARAM)di.get());
+                }
+            }
         } else {
             FillRect_(dc, &f, GetSysColorBrush_(hot ? 13 /* COLOR_HIGHLIGHT */ : 5));
             if (i >= 0) {
@@ -619,26 +643,24 @@ void paint(Combo *c)
 LRESULT get_text(Combo *c, WPARAM size, void *buf, bool len_only)
 {
     int i = cur(c);
-    if (i < 0) { if (!len_only && buf && size) { if (c->unicode) *(WCHAR *)buf = 0; else *(char *)buf = 0; } return 0; }
+    size_t cs = c->unicode ? 2 : 1;
+    if (i < 0) { if (!len_only && buf && size) (void)tt_poke_zero(buf, cs); return 0; }
     if (len_only || !buf || !size) {
         int n = (int)send(c->list, LB_GETTEXTLEN, (WPARAM)i, 0);
         return len_only && n > 0 ? n : 0;
     }
-    size_t cs = c->unicode ? 2 : 1;
     tt::ItemText t = item_text(c, i);
     if (t.len < 0) return 0;
-    if (!t.data) { memset(buf, 0, cs); return 0; }
+    if (!t.data) { (void)tt_poke_zero(buf, cs); return 0; }
     size_t k = (size_t)t.len < size - 1 ? (size_t)t.len : size - 1;
-    memcpy(buf, t.data, k * cs);
-    memset((char *)buf + k * cs, 0, cs);
+    if ((k && !tt_poke_copy(buf, t.data, k * cs)) || !tt_poke_zero((char *)buf + k * cs, cs)) return 0;
     return (LRESULT)k;
 }
 
 LRESULT create(HWND h, const CREATESTRUCT_ *cs_in)
 {
     CREATESTRUCT_ cs_copy = {};
-    if (!cs_in || !tt_mem_readable(cs_in, sizeof cs_copy)) return -1;
-    memcpy(&cs_copy, cs_in, sizeof cs_copy);
+    if (!cs_in || !tt_peek_copy(&cs_copy, cs_in, sizeof cs_copy)) return -1;
     const CREATESTRUCT_ *cs = &cs_copy;
     FN("user32", CreateWindowExW, HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *));
     FN("user32", CreateWindowExA, HWND (WINAPI *)(DWORD, const char *, const char *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *));
@@ -732,8 +754,14 @@ LRESULT combo_msg(Combo *c, UINT m, WPARAM wp, LPARAM lp, bool *handled)
     case 0x0149: return send(c->list, LB_GETTEXTLEN, wp, 0);                                           /* CB_GETLBTEXTLEN */
     case 0x014B:                                                                                        /* CB_RESETCONTENT */
         send(c->list, LB_RESETCONTENT, 0, 0);
-        if (c->edit) send(c->edit, 0x000C, 0, c->unicode ? (LPARAM)u"" : (LPARAM)"");
-        invalidate(c->hwnd);
+        if (c->edit && !c->dead) {
+            tt::GuestScratch<WCHAR> empty;
+            if (empty) {
+                tt::UnwindUndo empty_undo(empty.heap ? empty.get() : nullptr, tt::GuestScratchBuf::free_buf);
+                send(c->edit, 0x000C, 0, (LPARAM)empty.get());
+            }
+        }
+        if (!c->dead) invalidate(c->hwnd);
         return TRUE;
     case 0x014C: return send(c->list, LB_FINDSTRING, wp, lp);                                          /* CB_FINDSTRING */
     case 0x0158: return send(c->list, LB_FINDSTRINGEXACT, wp, lp);                                     /* CB_FINDSTRINGEXACT */
@@ -756,12 +784,13 @@ LRESULT combo_msg(Combo *c, UINT m, WPARAM wp, LPARAM lp, bool *handled)
     case 0x0150: return send(c->list, LB_GETITEMDATA, wp, 0);                                          /* CB_GETITEMDATA */
     case 0x0151: return send(c->list, LB_SETITEMDATA, wp, lp);                                         /* CB_SETITEMDATA */
     case 0x0152: {                                                                                      /* CB_GETDROPPEDCONTROLRECT */
-        if (!lp || !tt_mem_writable((void *)lp, sizeof(RECT))) return CB_ERR;
+        if (!lp) return CB_ERR;
         FN("user32", GetWindowRect, BOOL (WINAPI *)(HWND, RECT *));
-        RECT *r = (RECT *)lp, wr;
+        RECT wr;
         GetWindowRect_(c->hwnd, &wr);
         int w = width(c), lw = c->dropped_width > w ? c->dropped_width : w;
-        *r = { wr.left, wr.top, wr.left + lw, wr.top + (drops(c) ? c->dropped_h : wr.bottom - wr.top) };
+        RECT out = { wr.left, wr.top, wr.left + lw, wr.top + (drops(c) ? c->dropped_h : wr.bottom - wr.top) };
+        if (!tt_poke_copy((void *)lp, &out, sizeof out)) return CB_ERR;
         return TRUE;
     }
     case 0x0153:                                                                                        /* CB_SETITEMHEIGHT */
@@ -925,17 +954,29 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                 c->search_tick = now;
                 c->search_buf[c->search_len++] = (WCHAR)wp;
                 c->search_buf[c->search_len] = 0;
-                if (c->unicode) {
-                    i = send(c->list, LB_FINDSTRING, (WPARAM)-1, (LPARAM)c->search_buf);
-                } else {
-                    char a[64];
-                    for (int k = 0; k <= c->search_len; k++) a[k] = (char)c->search_buf[k];
-                    i = send(c->list, LB_FINDSTRING, (WPARAM)-1, (LPARAM)a);
+                struct SearchTmp { WCHAR w[64]; };
+                tt::GuestScratch<SearchTmp> st;
+                if (st) {
+                    tt::UnwindUndo st_undo(st.heap ? st.get() : nullptr, tt::GuestScratchBuf::free_buf);
+                    if (c->unicode) {
+                        memcpy(st->w, c->search_buf, (size_t)(c->search_len + 1) * sizeof(WCHAR));
+                        i = send(c->list, LB_FINDSTRING, (WPARAM)-1, (LPARAM)st->w);
+                    } else {
+                        char *a = reinterpret_cast<char *>(st->w);
+                        for (int k = 0; k <= c->search_len; k++) a[k] = (char)c->search_buf[k];
+                        i = send(c->list, LB_FINDSTRING, (WPARAM)-1, (LPARAM)a);
+                    }
                 }
             } else {
-                WCHAR s[2] = { (WCHAR)wp, 0 }; char a[2] = { (char)wp, 0 };
-                int start = cur(c);
-                i = send(c->list, LB_FINDSTRING, (WPARAM)(LONG_PTR)start, c->unicode ? (LPARAM)s : (LPARAM)a);
+                struct SingleTmp { WCHAR w[2]; };
+                tt::GuestScratch<SingleTmp> st;
+                if (st) {
+                    tt::UnwindUndo st_undo(st.heap ? st.get() : nullptr, tt::GuestScratchBuf::free_buf);
+                    if (c->unicode) { st->w[0] = (WCHAR)wp; st->w[1] = 0; }
+                    else { char *a = reinterpret_cast<char *>(st->w); a[0] = (char)wp; a[1] = 0; }
+                    int start = cur(c);
+                    i = send(c->list, LB_FINDSTRING, (WPARAM)(LONG_PTR)start, (LPARAM)st->w);
+                }
             }
             if (i >= 0) user_select(c, (int)i);
             return 0;
@@ -978,19 +1019,18 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                 if (c->dropped) {   /* the list follows what is typed */
                     int n = std::max(0, (int)send(c->edit, 0x000E, 0, 0));
                     if (c->dead) return 0;
-                    void *buf = calloc((size_t)n + 2, c->unicode ? 2 : 1);   /* one more: it ends even when a subclass fills it */
+                    size_t bytes = 0;
+                    if (!tt::checked_mul((size_t)n + 2u, c->unicode ? 2u : 1u, &bytes)) return 0;
+                    tt::GuestScratchBuf buf(bytes);   /* guest-heap + one extra NUL: ends even when a subclass fills it */
                     if (!buf) return 0;
-                    tt::UnwindUndo buf_undo(buf, free);
-                    send(c->edit, 0x000D, (WPARAM)n + 1, (LPARAM)buf);
+                    send(c->edit, 0x000D, (WPARAM)n + 1, (LPARAM)buf.get());
                     if (!c->dead) {
-                        LRESULT i = n ? send(c->list, LB_FINDSTRING, (WPARAM)-1, (LPARAM)buf) : CB_ERR;
+                        LRESULT i = n ? send(c->list, LB_FINDSTRING, (WPARAM)-1, (LPARAM)buf.get()) : CB_ERR;
                         if (!c->dead) {
                             send(c->list, LB_SETCURSEL, (WPARAM)i, 0);
                             if (!c->dead && i >= 0) send(c->list, LB_SETTOPINDEX, (WPARAM)i, 0);
                         }
                     }
-                    buf_undo.end();
-                    free(buf);
                 }
             } else if (code == 0x400 /* EN_UPDATE */) {
                 if (!c->in_sync) notify(c, CBN_EDITUPDATE);
@@ -1003,17 +1043,17 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!lp) return 0;
         UINT id = (UINT)ctl_id(h);
         if (m == 0x002B) {
-            if (!tt_mem_writable((void *)lp, sizeof(DRAWITEMSTRUCT_))) return 0;
-            DRAWITEMSTRUCT_ *d = (DRAWITEMSTRUCT_ *)lp; d->CtlType = 3; d->CtlID = id; d->hwndItem = h;
+            DRAWITEMSTRUCT_ *d = (DRAWITEMSTRUCT_ *)lp;
+            if (!tt_poke(&d->CtlType, 3u) || !tt_poke(&d->CtlID, id) || !tt_poke(&d->hwndItem, h)) return 0;
         } else if (m == 0x002C) {
-            if (!tt_mem_writable((void *)lp, sizeof(MEASUREITEMSTRUCT_))) return 0;
-            MEASUREITEMSTRUCT_ *d = (MEASUREITEMSTRUCT_ *)lp; d->CtlType = 3; d->CtlID = id;
+            MEASUREITEMSTRUCT_ *d = (MEASUREITEMSTRUCT_ *)lp;
+            if (!tt_poke(&d->CtlType, 3u) || !tt_poke(&d->CtlID, id)) return 0;
         } else if (m == 0x002D) {
-            if (!tt_mem_writable((void *)lp, sizeof(DELETEITEMSTRUCT_))) return 0;
-            DELETEITEMSTRUCT_ *d = (DELETEITEMSTRUCT_ *)lp; d->CtlType = 3; d->CtlID = id; d->hwndItem = h;
+            DELETEITEMSTRUCT_ *d = (DELETEITEMSTRUCT_ *)lp;
+            if (!tt_poke(&d->CtlType, 3u) || !tt_poke(&d->CtlID, id) || !tt_poke(&d->hwndItem, h)) return 0;
         } else {
-            if (!tt_mem_writable((void *)lp, sizeof(COMPAREITEMSTRUCT_))) return 0;
-            COMPAREITEMSTRUCT_ *d = (COMPAREITEMSTRUCT_ *)lp; d->CtlType = 3; d->CtlID = id; d->hwndItem = h;
+            COMPAREITEMSTRUCT_ *d = (COMPAREITEMSTRUCT_ *)lp;
+            if (!tt_poke(&d->CtlType, 3u) || !tt_poke(&d->CtlID, id) || !tt_poke(&d->hwndItem, h)) return 0;
         }
         return c->parent ? send(c->parent, m, (WPARAM)id, lp) : 0;
     }

@@ -1006,11 +1006,13 @@ bool try_alloc_probe_sch(size_t bytes)
 /* the handshake bytes the program passed; false: too long or not readable */
 bool copy_token(const SecBuffer *t, std::vector<uint8_t> &v)
 {
-    if (!t || !t->pvBuffer || !tt_mem_readable(t->pvBuffer, t->cbBuffer)) return false;
+    SecBuffer sb = {};
+    if (!t || !tt_peek_copy(&sb, t, sizeof sb)) return false;
+    if (!sb.pvBuffer || !tt_mem_readable(sb.pvBuffer, sb.cbBuffer)) return false;
     v.clear();
-    if (!tt::try_vec_grow(v, t->cbBuffer)) return false;
-    v.resize(t->cbBuffer);
-    return tt_peek_copy(v.data(), t->pvBuffer, v.size());
+    if (!tt::try_vec_grow(v, sb.cbBuffer)) return false;
+    v.resize(sb.cbBuffer);
+    return sb.cbBuffer == 0 || tt_peek_copy(v.data(), sb.pvBuffer, sb.cbBuffer);
 }
 /* what OpenSSL wants to send, still in the BIO: a buffer that is too small gets it with the next call */
 bool peek_out(BIO *wb, std::vector<uint8_t> &out)

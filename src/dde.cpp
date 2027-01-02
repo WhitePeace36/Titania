@@ -2089,6 +2089,20 @@ static WINAPI BOOL tt_DdeEnableCallback(DWORD idInst, HANDLE hConv, UINT wCmd)
 
 /* ------------------------------------------------------------------ String handles (HSZ) */
 
+static HANDLE dde_intern_string_u16(DWORD idInst, const std::u16string &str)
+{
+    pthread_mutex_lock(&dde_lock);
+    DdeInstance *in = find_inst_or_err_locked(idInst);
+    if (!in) {
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    HANDLE h = hsz_intern_locked(idInst, str);
+    if (!h) in->last_error = DMLERR_MEMORY_ERROR_;
+    pthread_mutex_unlock(&dde_lock);
+    return h;
+}
+
 static WINAPI HANDLE tt_DdeCreateStringHandleA(DWORD idInst, LPCSTR psz, int iCodePage);
 static WINAPI HANDLE tt_DdeCreateStringHandleW(DWORD idInst, LPCWSTR psz, int iCodePage)
 {
@@ -2122,17 +2136,7 @@ static WINAPI HANDLE tt_DdeCreateStringHandleW(DWORD idInst, LPCWSTR psz, int iC
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
-
-    pthread_mutex_lock(&dde_lock);
-    DdeInstance *in = find_inst_or_err_locked(idInst);
-    if (!in) {
-        pthread_mutex_unlock(&dde_lock);
-        return nullptr;
-    }
-    HANDLE h = hsz_intern_locked(idInst, str);
-    if (!h) in->last_error = DMLERR_MEMORY_ERROR_;
-    pthread_mutex_unlock(&dde_lock);
-    return h;
+    return dde_intern_string_u16(idInst, str);
 }
 
 static WINAPI HANDLE tt_DdeCreateStringHandleA(DWORD idInst, LPCSTR psz, int iCodePage)
@@ -2144,26 +2148,38 @@ static WINAPI HANDLE tt_DdeCreateStringHandleA(DWORD idInst, LPCSTR psz, int iCo
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
-    size_t len = 0;
-    if (!psz || !tt_safe_strnlen(psz, 1, MAX_DDE_STRING_CHARS + 1, &len)) {
+    std::string astr;
+    bool oom = false;
+    if (!psz || !tt_peek_guest_astr(psz, astr, false, &oom)) {
         pthread_mutex_lock(&dde_lock);
-        set_entry_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+        set_entry_err_locked(idInst, oom ? DMLERR_MEMORY_ERROR_ : DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
-    if (len == 0) return nullptr;
-    if (len > MAX_DDE_STRING_CHARS) len = MAX_DDE_STRING_CHARS;
+    if (astr.empty()) return nullptr;
+    if (astr.size() > MAX_DDE_STRING_CHARS) astr.resize(MAX_DDE_STRING_CHARS);
 
-    WCHAR *w = tt_acp2w(psz, (int)len);
+    WCHAR *w = tt_acp2w(astr.c_str(), (int)astr.size());
     if (!w) {
         pthread_mutex_lock(&dde_lock);
         set_entry_err_locked(idInst, DMLERR_MEMORY_ERROR_);
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
-    HANDLE h = tt_DdeCreateStringHandleW(idInst, w, (int)CP_WINUNICODE_);
+    size_t wlen = tt_wcslen(w);
+    if (wlen > MAX_DDE_STRING_CHARS) wlen = MAX_DDE_STRING_CHARS;
+    std::u16string str;
+    if (!tt::try_str_reserve(str, wlen)) {
+        free(w);
+        pthread_mutex_lock(&dde_lock);
+        set_entry_err_locked(idInst, DMLERR_MEMORY_ERROR_);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    str.assign(reinterpret_cast<const char16_t *>(w), wlen);
     free(w);
-    return h;
+    if (str.empty()) return nullptr;
+    return dde_intern_string_u16(idInst, str);
 }
 
 static WINAPI BOOL tt_DdeKeepStringHandle(DWORD idInst, HANDLE hsz)

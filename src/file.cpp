@@ -4796,13 +4796,11 @@ std::string tt_resolve_mount_path(const WCHAR *mount)
     }
     return {};
 }
-static WINAPI BOOL tt_GetVolumeNameForVolumeMountPointW(const WCHAR *mount, WCHAR *out, DWORD n)
+static BOOL get_volume_name_for_mount_impl(const WCHAR *mount, size_t ml, std::string &b)
 {
-    if (!mount || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     /* a mount point ends in a backslash (else ERROR_INVALID_NAME) */
-    size_t ml = tt_wcslen(mount);
     if (!ml || (mount[ml - 1] != '\\' && mount[ml - 1] != '/')) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
-    std::string p = tt_resolve_mount_path(mount), b;
+    std::string p = tt_resolve_mount_path(mount);
     if (p.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     if (!tt_lookup_custom_vol_mount(p.c_str(), b)) {
         WCHAR d = p[0] >= 'a' && p[0] <= 'z' ? (WCHAR)(p[0] - 32) : (WCHAR)p[0];
@@ -4830,25 +4828,62 @@ static WINAPI BOOL tt_GetVolumeNameForVolumeMountPointW(const WCHAR *mount, WCHA
         if (g.empty()) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
         b = "\\\\?\\Volume" + g + "\\";
     }
+    return TRUE;
+}
+static __attribute__((noinline)) WINAPI BOOL get_volume_name_for_mount_w_slow(const WCHAR *mount, WCHAR *out, DWORD n)
+{
+    std::u16string msnap;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(mount, msnap, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
+        return FALSE;
+    }
+    std::string b;
+    if (!get_volume_name_for_mount_impl((const WCHAR *)msnap.c_str(), msnap.size(), b)) return FALSE;
     size_t l = b.size();
     if (n < l + 1) { tt_set_last_error(206 /* ERROR_FILENAME_EXCED_RANGE */); return FALSE; }
-    for (size_t i = 0; i <= l; i++) out[i] = (WCHAR)(unsigned char)b.c_str()[i];
+    std::vector<WCHAR> wout;
+    if (!tt::try_vec_grow(wout, l + 1u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    wout.resize(l + 1u);
+    for (size_t i = 0; i <= l; i++) wout[i] = (WCHAR)(unsigned char)b.c_str()[i];
+    if (!tt_poke_copy(out, wout.data(), (l + 1u) * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     tt_set_last_error(234 /* ERROR_MORE_DATA */);
     return TRUE;
+}
+static WINAPI BOOL tt_GetVolumeNameForVolumeMountPointW(const WCHAR *mount, WCHAR *out, DWORD n)
+{
+    if (!mount || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return get_volume_name_for_mount_w_slow(mount, out, n);
 }
 static WINAPI BOOL tt_GetVolumeNameForVolumeMountPointA(const char *mount, char *out, DWORD n)
 {
     if (!mount || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::string msnap;
+    bool oom = false;
+    if (!tt_peek_guest_astr(mount, msnap, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
+        return FALSE;
+    }
     UINT cp = tt_file_cp();
-    WCHAR *wm = tt_a2w(mount, -1, cp);
+    WCHAR *wm = tt_a2w(msnap.c_str(), -1, cp);
     if (!wm) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    WCHAR wout[64];
-    BOOL ok = tt_GetVolumeNameForVolumeMountPointW(wm, wout, 64);
+    std::string b;
+    BOOL ok = get_volume_name_for_mount_impl(wm, tt_wcslen(wm), b);
     free(wm);
     if (!ok) return FALSE;
-    int need = tt_utf16_to_mb(cp, wout, -1, NULL, 0);
+    size_t l = b.size();
+    std::vector<WCHAR> wout;
+    if (!tt::try_vec_grow(wout, l + 1u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    wout.resize(l + 1u);
+    for (size_t i = 0; i <= l; i++) wout[i] = (WCHAR)(unsigned char)b.c_str()[i];
+    int need = tt_utf16_to_mb(cp, wout.data(), -1, NULL, 0);
     if (need <= 0 || n < (DWORD)need) { tt_set_last_error(206 /* ERROR_FILENAME_EXCED_RANGE */); return FALSE; }
-    if (tt_utf16_to_mb(cp, wout, -1, out, need) <= 0) { tt_set_last_error(206 /* ERROR_FILENAME_EXCED_RANGE */); return FALSE; }
+    std::vector<char> aout;
+    if (!tt::try_vec_grow(aout, (size_t)need)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    aout.resize((size_t)need);
+    if (tt_utf16_to_mb(cp, wout.data(), -1, aout.data(), need) <= 0) { tt_set_last_error(206 /* ERROR_FILENAME_EXCED_RANGE */); return FALSE; }
+    if (!tt_poke_copy(out, aout.data(), (size_t)need)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    tt_set_last_error(234 /* ERROR_MORE_DATA */);
     return TRUE;
 }
 static WINAPI BOOL tt_GetVolumePathNameW(const WCHAR *p, WCHAR *out, DWORD n) { return volume_path(p, out, n); }
