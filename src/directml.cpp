@@ -19,6 +19,7 @@
 #define DML_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #include "com.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -639,7 +640,9 @@ public:
                 dml_release_com_node(copy_node);
                 return E_FAIL;
             }
-            if (!tt_probe_poke_copy(data, &p, sizeof(p)) || !tt_probe_poke_copy(dataSize, &need, sizeof(need))) {
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(data), p) ||
+                !tt::com_poke_u32_ms(dataSize, need)) {
+                (void)tt::com_clear(reinterpret_cast<void **>(data));
                 if (p) tt::com_release_safe(p);
                 node_undo.end();
                 dml_release_com_node(copy_node);
@@ -2267,6 +2270,7 @@ public:
                     if (!init) { recycle_bind_state(st); return E_INVALIDARG; }
                     next_disp = tt::ComBox<tt::IUnknown>::retain(static_cast<IDMLOperatorInitializer *>(init.get()));
                 }
+                if (!next_disp) { recycle_bind_state(st); return E_OUTOFMEMORY; }
             }
         }
         {
@@ -2522,7 +2526,7 @@ public:
         if (!parse_operator_desc(desc, &spec)) return E_INVALIDARG;
         auto *op = new (std::nothrow) DmlOperator(this, std::move(spec));
         if (!op) return E_OUTOFMEMORY;
-        op->publish();
+        if (!op->publish()) { op->Release(); return E_OUTOFMEMORY; }
         HRESULT hr = op->QueryInterface(iid, ppv);
         op->Release();
         return hr;
@@ -2538,7 +2542,7 @@ public:
         if (!live_op || live_op->device() != this) return E_INVALIDARG;
         auto *co = new (std::nothrow) DmlCompiledOperator(this, live_op->spec(), flags);
         if (!co) return E_OUTOFMEMORY;
-        co->publish();
+        if (!co->publish()) { co->Release(); return E_OUTOFMEMORY; }
         HRESULT hr = co->QueryInterface(iid, ppv);
         co->Release();
         return hr;
@@ -2558,7 +2562,7 @@ public:
             init->Release();
             return hr;
         }
-        init->publish();
+        if (!init->publish()) { init->Release(); return E_OUTOFMEMORY; }
         hr = init->QueryInterface(iid, ppv);
         init->Release();
         return hr;
@@ -2571,7 +2575,7 @@ public:
         if (!tt_probe_guid_ref(riid, &iid)) return E_POINTER;
         auto *rec = new (std::nothrow) DmlCommandRecorder(this);
         if (!rec) return E_OUTOFMEMORY;
-        rec->publish();
+        if (!rec->publish()) { rec->Release(); return E_OUTOFMEMORY; }
         HRESULT hr = rec->QueryInterface(iid, ppv);
         rec->Release();
         return hr;
@@ -2592,7 +2596,7 @@ public:
                 return hr;
             }
         }
-        bt->publish();
+        if (!bt->publish()) { bt->Release(); return E_OUTOFMEMORY; }
         HRESULT hr = bt->QueryInterface(iid, ppv);
         bt->Release();
         return hr;
@@ -2623,15 +2627,17 @@ public:
 
     HRESULT WINAPI GetParentDevice(const GUID &riid, void **ppv) override
     {
-        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt::com_clear(ppv)) return E_POINTER;
         GUID iid = {};
         if (!tt_probe_guid_ref(riid, &iid)) return E_POINTER;
         tt::SelfPin<DmlDevice> self_pin(this);
         tt::IUnknown *d = d3d12_dev_.get();
         if (!d || !tt_probe_com_iface(d, 3, true)) return E_FAIL;
+        void *tmp = nullptr;
         HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = d->QueryInterface(iid, ppv); }
-        return hr;
+        { tt::AppCall app; hr = d->QueryInterface(iid, &tmp); }
+        if (hr < 0) return hr;
+        return tt::com_publish_guest_owned(ppv, tmp);
     }
 
     HRESULT WINAPI CompileGraph(const DML_GRAPH_DESC *desc, UINT32 flags,
@@ -2877,7 +2883,7 @@ public:
 
         auto *co = new (std::nothrow) DmlCompiledOperator(this, std::move(plan), flags);
         if (!co) return E_OUTOFMEMORY;
-        co->publish();
+        if (!co->publish()) { co->Release(); return E_OUTOFMEMORY; }
         HRESULT hr = co->QueryInterface(iid, ppv);
         co->Release();
         return hr;
@@ -3332,7 +3338,7 @@ void WINAPI DmlCommandRecorder::RecordDispatch(tt::IUnknown *commandList, IDMLDi
 
     auto *dev = new (std::nothrow) DmlDevice(std::move(box), flags, minFeatureLevel);
     if (!dev) return E_OUTOFMEMORY;
-    dev->publish();
+    if (!dev->publish()) { dev->Release(); return E_OUTOFMEMORY; }
     hr = dev->QueryInterface(iid, ppv);
     dev->Release();
     return hr;

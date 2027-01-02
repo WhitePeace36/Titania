@@ -53,6 +53,7 @@
 #include "util/clock_sync.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/fiber_tls.h"
 #include "util/guest_copy.h"
@@ -1462,21 +1463,28 @@ static WINAPI __attribute__((noinline, cold)) void play_dmos_and_unlock_ms(Buffe
 
 HRESULT WINAPI TT_NOSP Buffer::GetCaps(DSBCAPS *caps)
 {
-    if (!caps || caps->dwSize < sizeof(DSBCAPS)) return DSERR_INVALIDPARAM;
+    uint32_t sz = 0;
+    if (!caps || !tt_mem_writable(caps, sizeof(DSBCAPS)) ||
+        !tt_peek_u32(&caps->dwSize, &sz) || sz < sizeof(DSBCAPS))
+        return DSERR_INVALIDPARAM;
     DWORD buf_bytes = 0;
     {
         DsGuard l(dev->lock);
         buf_bytes = data ? data->len : 0;
     }
-    caps->dwFlags = flags | DSBCAPS_LOCSOFTWARE;
-    caps->dwBufferBytes = buf_bytes;
-    caps->dwUnlockTransferRate = 0;
-    caps->dwPlayCpuOverhead = 0;
+    if (!tt::com_poke_u32_ms(&caps->dwFlags, flags | DSBCAPS_LOCSOFTWARE) ||
+        !tt::com_poke_u32_ms(&caps->dwBufferBytes, buf_bytes) ||
+        !tt::com_poke_u32_ms(&caps->dwUnlockTransferRate, 0) ||
+        !tt::com_poke_u32_ms(&caps->dwPlayCpuOverhead, 0))
+        return DSERR_INVALIDPARAM;
     return DS_OK_;
 }
 
 HRESULT WINAPI TT_NOSP Buffer::GetCurrentPosition(DWORD *play, DWORD *write)
 {
+    if ((play && !tt_mem_writable(play, sizeof(*play))) ||
+        (write && !tt_mem_writable(write, sizeof(*write))))
+        return DSERR_INVALIDPARAM;
     DWORD pc = 0, wc = 0;
     bool wake = false;
     {
@@ -1499,8 +1507,8 @@ HRESULT WINAPI TT_NOSP Buffer::GetCurrentPosition(DWORD *play, DWORD *write)
         }
     }
     if (__builtin_expect(wake, 0)) wake_device_ms(dev);
-    if (play) *play = pc;
-    if (write) *write = wc;
+    if (play && !tt::com_poke_u32_ms(play, pc)) return DSERR_INVALIDPARAM;
+    if (write && !tt::com_poke_u32_ms(write, wc)) return DSERR_INVALIDPARAM;
     return DS_OK_;
 }
 
@@ -1544,8 +1552,7 @@ HRESULT WINAPI TT_NOSP Buffer::GetVolume(LONG *v)
         DsGuard l(dev->lock);
         val = primary ? dev->master_vol : vol;
     }
-    *v = val;
-    return DS_OK_;
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), (uint32_t)val) ? DS_OK_ : DSERR_INVALIDPARAM;
 }
 
 HRESULT WINAPI TT_NOSP Buffer::GetPan(LONG *p)
@@ -1557,8 +1564,7 @@ HRESULT WINAPI TT_NOSP Buffer::GetPan(LONG *p)
         DsGuard l(dev->lock);
         val = primary ? dev->master_pan : pan;
     }
-    *p = val;
-    return DS_OK_;
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(p), (uint32_t)val) ? DS_OK_ : DSERR_INVALIDPARAM;
 }
 
 HRESULT WINAPI TT_NOSP Buffer::GetFrequency(DWORD *f)
@@ -1566,16 +1572,14 @@ HRESULT WINAPI TT_NOSP Buffer::GetFrequency(DWORD *f)
     if (!f) return DSERR_INVALIDPARAM;
     if (primary) {
         if (!(flags & DSBCAPS_CTRLFREQUENCY)) return DSERR_CONTROLUNAVAIL;
-        *f = dev->rate;
-        return DS_OK_;
+        return tt::com_poke_u32_ms(f, dev->rate) ? DS_OK_ : DSERR_INVALIDPARAM;
     }
     DWORD val = 0;
     {
         DsGuard l(dev->lock);
         val = freq;
     }
-    *f = val;
-    return DS_OK_;
+    return tt::com_poke_u32_ms(f, val) ? DS_OK_ : DSERR_INVALIDPARAM;
 }
 
 HRESULT WINAPI TT_NOSP Buffer::GetStatus(DWORD *s)
@@ -1600,8 +1604,32 @@ HRESULT WINAPI TT_NOSP Buffer::GetStatus(DWORD *s)
             if ((flags & DSBCAPS_LOCDEFER) && (playing || acquired)) st |= DSBSTATUS_LOCSOFTWARE;
         }
     }
-    *s = st;
-    return DS_OK_;
+    return tt::com_poke_u32_ms(s, st) ? DS_OK_ : DSERR_INVALIDPARAM;
+}
+
+static WINAPI TT_NOSP __attribute__((noinline, cold)) void lock_rollback_ms(Buffer *self, void *p1, void *p2)
+{
+    DsGuard l(self->dev->lock);
+    Shared *data = self->data;
+    if (!data) return;
+    for (int k = 0; k < 2; k++) {
+        void *p = k ? p2 : p1;
+        if (!p) continue;
+        DWORD off = 0, bytes = 0;
+        bool found = false;
+        for (uint32_t i = 0; i < data->n_inline; i++) {
+            if (data->mem + data->inline_regions[i].off == (BYTE *)p) {
+                bytes = data->inline_regions[i].bytes;
+                data->inline_regions[i] = data->inline_regions[--data->n_inline];
+                found = true;
+                break;
+            }
+        }
+        if (!found && !data->extra_regions.empty())
+            found = region_unlock_extra_ms(data, (const BYTE *)p, &off, &bytes);
+        if (found) data->locked -= (LONG)bytes;
+    }
+    if (data->locked < 0) data->locked = 0;
 }
 
 /* Windows tracks every locked piece (Wine's Windows-verified dsound.c test_lock): a piece cannot be
@@ -1609,10 +1637,13 @@ HRESULT WINAPI TT_NOSP Buffer::GetStatus(DWORD *s)
  * stopping at the first pointer that starts no locked piece. Bug: any Lock/Unlock went through. */
 HRESULT WINAPI TT_NOSP Buffer::Lock(DWORD offset, DWORD bytes, void **p1, DWORD *n1, void **p2, DWORD *n2, DWORD lflags)
 {
-    if (!p1 || !n1) { if (p1) *p1 = nullptr; return DSERR_INVALIDPARAM; }   /* only the first pointer is cleared then */
-    *p1 = nullptr; *n1 = 0;   /* every output given is cleared on the other errors */
-    if (p2) *p2 = nullptr;
-    if (n2) *n2 = 0;
+    if (!p1 || !n1) { if (p1) (void)tt::com_clear(p1); return DSERR_INVALIDPARAM; }   /* only the first pointer is cleared then */
+    if (!tt_mem_writable(p1, sizeof(*p1)) || !tt_mem_writable(n1, sizeof(*n1)) ||
+        (p2 && !tt_mem_writable(p2, sizeof(*p2))) || (n2 && !tt_mem_writable(n2, sizeof(*n2))))
+        return DSERR_INVALIDPARAM;
+    if (!tt::com_clear(p1) || !tt::com_poke_u32_ms(n1, 0) ||
+        (p2 && !tt::com_clear(p2)) || (n2 && !tt::com_poke_u32_ms(n2, 0)))
+        return DSERR_INVALIDPARAM;   /* every output given is cleared on the other errors */
     void *rp1 = nullptr, *rp2 = nullptr;
     DWORD rn1 = 0, rn2 = 0;
     {
@@ -1657,11 +1688,18 @@ HRESULT WINAPI TT_NOSP Buffer::Lock(DWORD offset, DWORD bytes, void **p1, DWORD 
         }
         data->locked += (LONG)(a + b);
     }
-    *p1 = rp1;
-    *n1 = rn1;
-    if (rn2) {
-        if (p2) *p2 = rp2;
-        if (n2) *n2 = rn2;
+    bool ok = tt::com_poke_ptr_ms(p1, rp1) && tt::com_poke_u32_ms(n1, rn1);
+    if (ok && rn2) {
+        if (p2) ok = tt::com_poke_ptr_ms(p2, rp2);
+        if (ok && n2) ok = tt::com_poke_u32_ms(n2, rn2);
+    }
+    if (__builtin_expect(!ok, 0)) {
+        lock_rollback_ms(this, rp1, rn2 ? rp2 : nullptr);
+        (void)tt::com_clear(p1);
+        (void)tt::com_poke_u32_ms(n1, 0);
+        if (p2) (void)tt::com_clear(p2);
+        if (n2) (void)tt::com_poke_u32_ms(n2, 0);
+        return DSERR_INVALIDPARAM;
     }
     return DS_OK_;
 }
@@ -2009,12 +2047,10 @@ HRESULT WINAPI TT_NOSP Buffer::AcquireResources(DWORD aflags, DWORD count, DWORD
 
 HRESULT WINAPI Buffer::GetObjectInPath(const GUID &obj, DWORD index, const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return DSERR_INVALIDPARAM;
+    if (!tt::com_clear(out)) return DSERR_INVALIDPARAM;
     GUID want{}, giid{};
-    if (!tt_probe_read_guid(tt_refiid_ptr(obj), &want) || !tt_probe_read_guid(tt_refiid_ptr(iid), &giid)) {
-        tt_poke(out, (void *)nullptr);
+    if (!tt_probe_read_guid(tt_refiid_ptr(obj), &want) || !tt_probe_read_guid(tt_refiid_ptr(iid), &giid))
         return DSERR_INVALIDPARAM;
-    }
     FxBox *raw = nullptr;
     {
         DsGuard l(dev->lock);
@@ -2031,15 +2067,25 @@ HRESULT WINAPI Buffer::GetObjectInPath(const GUID &obj, DWORD index, const GUID 
     }
     tt::CallRefs refs;
     refs.hold(raw, [](void *p) { static_cast<FxBox *>(p)->unpin(); });
+    void *tmp = nullptr;
+    HRESULT hr = E_NOINTERFACE;
     if (!raw->core) {
-        if (!tt_probe_com_slots(raw->obj, { 0 }, false)) {
-            tt_poke(out, (void *)nullptr);
-            return E_NOINTERFACE;
+        if (!tt_probe_com_slots(raw->obj, { 0 }, false)) return E_NOINTERFACE;
+        { tt::AppCall a; hr = raw->obj->QueryInterface(giid, &tmp); }
+        if (hr < 0) return hr;
+        if (!tt::com_poke_ptr_ms(out, tmp)) {
+            if (tmp) tt_com_release_safe_ms(tmp);
+            return DSERR_INVALIDPARAM;
         }
-        tt::AppCall a;
-        return raw->obj->QueryInterface(giid, out);
+        return hr;
     }
-    return raw->obj->QueryInterface(giid, out);
+    hr = raw->obj->QueryInterface(giid, &tmp);
+    if (hr < 0) return hr;
+    if (!tt::com_poke_ptr_ms(out, tmp)) {
+        if (tmp) static_cast<tt::IUnknown *>(tmp)->Release();
+        return DSERR_INVALIDPARAM;
+    }
+    return hr;
 }
 
 /* ------------------------------------------------------------------ DirectSoundBufferConfig */
@@ -2243,10 +2289,12 @@ HRESULT WINAPI BufferConfigDmObj::ParseDescriptor(IStream_ds *s, DMUS_OBJECTDESC
 
 static HRESULT create_buf_cfg(const GUID &iid, void **out)
 {
-    if (!tt_probe_out_ptr(out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
     BufferConfig *c = new (std::nothrow) BufferConfig();
     if (!c) return E_OUTOFMEMORY;
-    HRESULT hr = c->QueryInterface(iid, out);
+    HRESULT hr = c->QueryInterface(g, out);
     c->Release();
     return hr;
 }

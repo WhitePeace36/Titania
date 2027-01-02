@@ -31372,3 +31372,8 @@ src/gdi_ddi_local_ext.cpp              ^test_h88_p3_perf7_1440\b
 src/xps.cpp                            ^test_h88_p3_perf7_1440\b
 src/rtworkq.cpp                        ^test_h88_p3_perf7_1440\b
 tests/test_h88_p3_perf7_1440.c         ^test_h88_p3_perf7_1440\b
+src/dsound.cpp                         ^test_h88_p3_com28_1440\b
+src/directml.cpp                       ^test_h88_p3_com28_1440\b
+src/msxml_http.cpp                     ^test_h88_p3_com28_1440\b
+src/winbio.cpp                         ^test_h88_p3_com28_1440\b
+tests/test_h88_p3_com28_1440.c         ^test_h88_p3_com28_1440\b

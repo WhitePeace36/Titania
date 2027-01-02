@@ -13,6 +13,7 @@
 #include "util/wipe.h"
 #include "util/sysv_lock.h"
 #include "security_internal.h"
+#include "util/com_publish.h"
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -311,10 +312,26 @@ static bool valid_pool(ULONG pool)
     return pool == WB_POOL_SYSTEM || pool == WB_POOL_PRIVATE || pool == WB_POOL_UNASSIGNED;
 }
 
+[[gnu::noinline, gnu::noipa, gnu::section(".text"), gnu::no_stack_protector]]
+static WINAPI bool wb_poke_u8_ms(uint8_t *dst, uint8_t val)
+{
+    return dst && tt_probe_poke_copy(dst, &val, sizeof(val));
+}
+
+[[gnu::noinline, gnu::noipa, gnu::section(".text"), gnu::no_stack_protector]]
+static WINAPI bool wb_poke_u64_ms(uint64_t *dst, uint64_t val)
+{
+    return dst && tt_probe_poke_copy(dst, &val, sizeof(val));
+}
+
+static inline __attribute__((always_inline)) bool wb_poke_size_ms(SIZE_T *dst, SIZE_T val)
+{
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(dst), reinterpret_cast<void *>(val));
+}
+
 static bool probe_identity(const WB_IDENTITY_ *id, WB_IDENTITY_ &out)
 {
-    if (!id || !tt_mem_readable(id, sizeof(*id))) return false;
-    out = *id;
+    if (!id || !tt_probe_peek_copy(&out, id, sizeof(out))) return false;
     if (out.Type > WB_ID_TYPE_SID) return false;
     if (out.Type == WB_ID_TYPE_SID) {
         if (out.Value.AccountSid.Size < 8 || out.Value.AccountSid.Size > 68) return false;
@@ -389,8 +406,8 @@ static WINAPI HRESULT tt_WinBioGetEnabledSetting(BOOLEAN *Value, ULONG *Source)
     if (!Value || !tt_mem_writable(Value, sizeof(*Value)) ||
         !Source || !tt_mem_writable(Source, sizeof(*Source)))
         return E_POINTER;
-    *Value = TRUE;
-    *Source = WB_SETTING_SOURCE_DEFAULT;
+    if (!wb_poke_u8_ms(Value, TRUE) || !tt::com_poke_u32_ms(Source, WB_SETTING_SOURCE_DEFAULT))
+        return E_POINTER;
     return S_OK;
 }
 
@@ -399,8 +416,8 @@ static WINAPI HRESULT tt_WinBioGetLogonSetting(BOOLEAN *Value, ULONG *Source)
     if (!Value || !tt_mem_writable(Value, sizeof(*Value)) ||
         !Source || !tt_mem_writable(Source, sizeof(*Source)))
         return E_POINTER;
-    *Value = FALSE;
-    *Source = WB_SETTING_SOURCE_DEFAULT;
+    if (!wb_poke_u8_ms(Value, FALSE) || !tt::com_poke_u32_ms(Source, WB_SETTING_SOURCE_DEFAULT))
+        return E_POINTER;
     return S_OK;
 }
 
@@ -409,8 +426,8 @@ static WINAPI HRESULT tt_WinBioGetDomainLogonSetting(BOOLEAN *Value, ULONG *Sour
     if (!Value || !tt_mem_writable(Value, sizeof(*Value)) ||
         !Source || !tt_mem_writable(Source, sizeof(*Source)))
         return E_POINTER;
-    *Value = FALSE;
-    *Source = WB_SETTING_SOURCE_DEFAULT;
+    if (!wb_poke_u8_ms(Value, FALSE) || !tt::com_poke_u32_ms(Source, WB_SETTING_SOURCE_DEFAULT))
+        return E_POINTER;
     return S_OK;
 }
 
@@ -419,15 +436,18 @@ static WINAPI HRESULT tt_WinBioEnumServiceProviders(ULONG Factor, WB_BSP_SCHEMA_
     if (!BspSchemaArray || !tt_mem_writable(BspSchemaArray, sizeof(*BspSchemaArray)) ||
         !BspCount || !tt_mem_writable(BspCount, sizeof(*BspCount)))
         return E_POINTER;
-    *BspSchemaArray = nullptr;
-    *BspCount = 0;
+    if (!tt::com_clear(BspSchemaArray) || !wb_poke_size_ms(BspCount, 0))
+        return E_POINTER;
     if (Factor == 0) return E_INVALIDARG;
     if (!valid_factor(Factor)) return WB_E_UNSUPPORTED_FACTOR;
     SIZE_T cnt = 0;
     WB_BSP_SCHEMA_ *arr = alloc_default_bsp(Factor, &cnt);
     if ((Factor & WB_TYPE_FINGERPRINT) && !arr) return E_OUTOFMEMORY;
-    *BspSchemaArray = arr;
-    *BspCount = cnt;
+    if (!wb_poke_size_ms(BspCount, cnt) || !tt::com_poke_ptr_ms(reinterpret_cast<void **>(BspSchemaArray), arr)) {
+        (void)wb_poke_size_ms(BspCount, 0);
+        if (arr) wb_free(arr);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -436,8 +456,8 @@ static WINAPI HRESULT tt_WinBioEnumBiometricUnits(ULONG Factor, void **UnitSchem
     if (!UnitSchemaArray || !tt_mem_writable(UnitSchemaArray, sizeof(*UnitSchemaArray)) ||
         !UnitCount || !tt_mem_writable(UnitCount, sizeof(*UnitCount)))
         return E_POINTER;
-    *UnitSchemaArray = nullptr;
-    *UnitCount = 0;
+    if (!tt::com_clear(UnitSchemaArray) || !wb_poke_size_ms(UnitCount, 0))
+        return E_POINTER;
     if (Factor == 0) return E_INVALIDARG;
     if (!valid_factor(Factor)) return WB_E_UNSUPPORTED_FACTOR;
     return S_OK;
@@ -448,8 +468,8 @@ static WINAPI HRESULT tt_WinBioEnumDatabases(ULONG Factor, void **StorageSchemaA
     if (!StorageSchemaArray || !tt_mem_writable(StorageSchemaArray, sizeof(*StorageSchemaArray)) ||
         !StorageCount || !tt_mem_writable(StorageCount, sizeof(*StorageCount)))
         return E_POINTER;
-    *StorageSchemaArray = nullptr;
-    *StorageCount = 0;
+    if (!tt::com_clear(StorageSchemaArray) || !wb_poke_size_ms(StorageCount, 0))
+        return E_POINTER;
     if (Factor == 0) return E_INVALIDARG;
     if (!valid_factor(Factor)) return WB_E_UNSUPPORTED_FACTOR;
     return S_OK;
@@ -463,9 +483,8 @@ static WINAPI HRESULT tt_WinBioAsyncOpenFramework(ULONG NotificationMethod, HWND
                                                   PFN_WB_ASYNC_COMPLETION CallbackRoutine, void *UserData,
                                                   BOOL AsynchronousOpen, ULONG *FrameworkHandle)
 {
-    if (!FrameworkHandle || !tt_mem_writable(FrameworkHandle, sizeof(*FrameworkHandle)))
+    if (!FrameworkHandle || !tt::com_poke_u32_ms(FrameworkHandle, 0))
         return E_POINTER;
-    *FrameworkHandle = 0;
     if (NotificationMethod != WB_ASYNC_NOTIFY_CALLBACK && NotificationMethod != WB_ASYNC_NOTIFY_MESSAGE)
         return E_INVALIDARG;
     if (NotificationMethod == WB_ASYNC_NOTIFY_CALLBACK) {
@@ -645,9 +664,8 @@ static WINAPI HRESULT tt_WinBioOpenSession(ULONG Factor, ULONG PoolType, ULONG F
                                            ULONG *UnitArray, SIZE_T UnitCount, GUID *DatabaseId,
                                            ULONG *SessionHandle)
 {
-    if (!SessionHandle || !tt_mem_writable(SessionHandle, sizeof(*SessionHandle)))
+    if (!SessionHandle || !tt::com_poke_u32_ms(SessionHandle, 0))
         return E_POINTER;
-    *SessionHandle = 0;
     HRESULT hr = validate_session_params(Factor, PoolType, Flags, UnitArray, UnitCount, DatabaseId);
     if (hr < 0) return hr;
 
@@ -679,9 +697,8 @@ static WINAPI HRESULT tt_WinBioAsyncOpenSession(ULONG Factor, ULONG PoolType, UL
                                                 BOOL AsynchronousOpen, ULONG *SessionHandle)
 {
     (void)AsynchronousOpen;
-    if (!SessionHandle || !tt_mem_writable(SessionHandle, sizeof(*SessionHandle)))
+    if (!SessionHandle || !tt::com_poke_u32_ms(SessionHandle, 0))
         return E_POINTER;
-    *SessionHandle = 0;
     if (NotificationMethod != WB_ASYNC_NOTIFY_CALLBACK && NotificationMethod != WB_ASYNC_NOTIFY_MESSAGE)
         return E_INVALIDARG;
     if (NotificationMethod == WB_ASYNC_NOTIFY_CALLBACK) {
@@ -752,8 +769,8 @@ static WINAPI HRESULT tt_WinBioGetProperty(ULONG SessionHandle, ULONG PropertyTy
     if (!PropertyBuffer || !tt_mem_writable(PropertyBuffer, sizeof(*PropertyBuffer)) ||
         !PropertyBufferSize || !tt_mem_writable(PropertyBufferSize, sizeof(*PropertyBufferSize)))
         return E_POINTER;
-    *PropertyBuffer = nullptr;
-    *PropertyBufferSize = 0;
+    if (!tt::com_clear(PropertyBuffer) || !wb_poke_size_ms(PropertyBufferSize, 0))
+        return E_POINTER;
 
     if (Identity) {
         WB_IDENTITY_ tmp{};
@@ -774,23 +791,29 @@ static WINAPI HRESULT tt_WinBioGetProperty(ULONG SessionHandle, ULONG PropertyTy
     if (PropertyType != WB_PROP_TYPE_SESSION && PropertyType != WB_PROP_TYPE_ACCOUNT)
         return WB_E_INVALID_PROPERTY_TYPE;
 
+    void *p = nullptr;
+    SIZE_T sz = 0;
     if (PropertyId == WB_PROP_SAMPLE_HINT) {
-        auto *p = (ULONG *)wb_alloc(sizeof(ULONG));
-        if (!p) return E_OUTOFMEMORY;
-        *p = 0;
-        *PropertyBuffer = p;
-        *PropertyBufferSize = sizeof(ULONG);
-        return S_OK;
+        auto *v = (ULONG *)wb_alloc(sizeof(ULONG));
+        if (!v) return E_OUTOFMEMORY;
+        *v = 0;
+        p = v;
+        sz = sizeof(ULONG);
+    } else if (PropertyId == WB_PROP_ANTI_SPOOF_POLICY) {
+        auto *v = (WB_ANTI_SPOOF_POLICY_ *)wb_alloc(sizeof(WB_ANTI_SPOOF_POLICY_));
+        if (!v) return E_OUTOFMEMORY;
+        *v = snap.anti_spoof;
+        p = v;
+        sz = sizeof(WB_ANTI_SPOOF_POLICY_);
+    } else {
+        return WB_E_INVALID_PROPERTY_ID;
     }
-    if (PropertyId == WB_PROP_ANTI_SPOOF_POLICY) {
-        auto *p = (WB_ANTI_SPOOF_POLICY_ *)wb_alloc(sizeof(WB_ANTI_SPOOF_POLICY_));
-        if (!p) return E_OUTOFMEMORY;
-        *p = snap.anti_spoof;
-        *PropertyBuffer = p;
-        *PropertyBufferSize = sizeof(WB_ANTI_SPOOF_POLICY_);
-        return S_OK;
+    if (!wb_poke_size_ms(PropertyBufferSize, sz) || !tt::com_poke_ptr_ms(PropertyBuffer, p)) {
+        (void)wb_poke_size_ms(PropertyBufferSize, 0);
+        wb_free(p);
+        return E_POINTER;
     }
-    return WB_E_INVALID_PROPERTY_ID;
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_WinBioSetProperty(ULONG SessionHandle, ULONG PropertyType, ULONG PropertyId,
@@ -815,7 +838,7 @@ static WINAPI HRESULT tt_WinBioSetProperty(ULONG SessionHandle, ULONG PropertyTy
         return WB_E_INVALID_PROPERTY_TYPE;
     if (PropertyId != WB_PROP_ANTI_SPOOF_POLICY) return WB_E_UNSUPPORTED_PROPERTY;
     if (PropertyBufferSize < sizeof(WB_ANTI_SPOOF_POLICY_)) return E_INVALIDARG;
-    memcpy(&pol, PropertyBuffer, sizeof(pol));
+    if (!tt_probe_peek_copy(&pol, PropertyBuffer, sizeof(pol))) return E_INVALIDARG;
 
     auto &st = wb_state();
     tt::SysvScopedLock lk(st.mu);
@@ -827,9 +850,8 @@ static WINAPI HRESULT tt_WinBioSetProperty(ULONG SessionHandle, ULONG PropertyTy
 
 static WINAPI HRESULT tt_WinBioGetEnrolledFactors(WB_IDENTITY_ *AccountOwner, ULONG *EnrolledFactors)
 {
-    if (!EnrolledFactors || !tt_mem_writable(EnrolledFactors, sizeof(*EnrolledFactors)))
+    if (!EnrolledFactors || !tt::com_poke_u32_ms(EnrolledFactors, 0))
         return E_POINTER;
-    *EnrolledFactors = 0;
     WB_IDENTITY_ id{};
     if (!probe_identity(AccountOwner, id)) return E_INVALIDARG;
     return S_OK;
@@ -842,8 +864,8 @@ static WINAPI HRESULT tt_WinBioEnumEnrollments(ULONG SessionHandle, ULONG UnitId
     if (!SubFactorArray || !tt_mem_writable(SubFactorArray, sizeof(*SubFactorArray)) ||
         !SubFactorCount || !tt_mem_writable(SubFactorCount, sizeof(*SubFactorCount)))
         return E_POINTER;
-    *SubFactorArray = nullptr;
-    *SubFactorCount = 0;
+    if (!tt::com_clear(SubFactorArray) || !wb_poke_size_ms(SubFactorCount, 0))
+        return E_POINTER;
     WB_IDENTITY_ id{};
     if (!probe_identity(Identity, id)) return E_INVALIDARG;
     auto &st = wb_state();
@@ -874,8 +896,8 @@ static WINAPI HRESULT tt_WinBioControlUnit(ULONG SessionHandle, ULONG UnitId, UL
     (void)UnitId; (void)Component; (void)ControlCode;
     if (ReceiveDataSizeOut && !tt_mem_writable(ReceiveDataSizeOut, sizeof(*ReceiveDataSizeOut))) return E_POINTER;
     if (OperationStatus && !tt_mem_writable(OperationStatus, sizeof(*OperationStatus))) return E_POINTER;
-    if (ReceiveDataSizeOut) *ReceiveDataSizeOut = 0;
-    if (OperationStatus) *OperationStatus = 0;
+    if (ReceiveDataSizeOut && !wb_poke_size_ms(ReceiveDataSizeOut, 0)) return E_POINTER;
+    if (OperationStatus && !tt::com_poke_u32_ms(OperationStatus, 0)) return E_POINTER;
     if (SendBufferSize && (!SendBuffer || !tt_mem_readable(SendBuffer, SendBufferSize))) return E_INVALIDARG;
     if (ReceiveDataSize && (!ReceiveBuffer || !tt_mem_writable(ReceiveBuffer, ReceiveDataSize))) return E_INVALIDARG;
     auto &st = wb_state();
@@ -919,8 +941,7 @@ static WINAPI HRESULT tt_WinBioEnrollSelect(ULONG SessionHandle, uint64_t Select
 
 static WINAPI HRESULT tt_WinBioEnrollCapture(ULONG SessionHandle, ULONG *RejectDetail)
 {
-    if (RejectDetail && !tt_mem_writable(RejectDetail, sizeof(*RejectDetail))) return E_POINTER;
-    if (RejectDetail) *RejectDetail = 0;
+    if (RejectDetail && !tt::com_poke_u32_ms(RejectDetail, 0)) return E_POINTER;
     auto &st = wb_state();
     tt::ScopedLock lk(st.mu);
     return st.sessions.count(SessionHandle) ? WB_E_SENSOR_UNAVAILABLE : WB_E_HANDLE;
@@ -939,8 +960,8 @@ static WINAPI HRESULT tt_WinBioEnrollCommit(ULONG SessionHandle, WB_IDENTITY_ *I
 {
     if (Identity && !tt_mem_writable(Identity, sizeof(*Identity))) return E_POINTER;
     if (IsNewTemplate && !tt_mem_writable(IsNewTemplate, sizeof(*IsNewTemplate))) return E_POINTER;
-    if (Identity) memset(Identity, 0, sizeof(*Identity));
-    if (IsNewTemplate) *IsNewTemplate = FALSE;
+    if (Identity && !tt_poke_zero(Identity, sizeof(*Identity))) return E_POINTER;
+    if (IsNewTemplate && !wb_poke_u8_ms(IsNewTemplate, FALSE)) return E_POINTER;
     auto &st = wb_state();
     tt::ScopedLock lk(st.mu);
     return st.sessions.count(SessionHandle) ? WB_E_INVALID_OPERATION : WB_E_HANDLE;
@@ -961,10 +982,10 @@ static WINAPI HRESULT tt_WinBioCaptureSample(ULONG SessionHandle, BYTE Purpose, 
     if (Sample && !tt_mem_writable(Sample, sizeof(*Sample))) return E_POINTER;
     if (SampleSize && !tt_mem_writable(SampleSize, sizeof(*SampleSize))) return E_POINTER;
     if (RejectDetail && !tt_mem_writable(RejectDetail, sizeof(*RejectDetail))) return E_POINTER;
-    if (UnitId) *UnitId = 0;
-    if (Sample) *Sample = nullptr;
-    if (SampleSize) *SampleSize = 0;
-    if (RejectDetail) *RejectDetail = 0;
+    if (UnitId && !tt::com_poke_u32_ms(UnitId, 0)) return E_POINTER;
+    if (Sample && !tt::com_clear(Sample)) return E_POINTER;
+    if (SampleSize && !wb_poke_size_ms(SampleSize, 0)) return E_POINTER;
+    if (RejectDetail && !tt::com_poke_u32_ms(RejectDetail, 0)) return E_POINTER;
     auto &st = wb_state();
     tt::ScopedLock lk(st.mu);
     return st.sessions.count(SessionHandle) ? WB_E_SENSOR_UNAVAILABLE : WB_E_HANDLE;
@@ -987,10 +1008,10 @@ static WINAPI HRESULT tt_WinBioIdentify(ULONG SessionHandle, ULONG *UnitId, WB_I
     if (Identity && !tt_mem_writable(Identity, sizeof(*Identity))) return E_POINTER;
     if (SubFactor && !tt_mem_writable(SubFactor, sizeof(*SubFactor))) return E_POINTER;
     if (RejectDetail && !tt_mem_writable(RejectDetail, sizeof(*RejectDetail))) return E_POINTER;
-    if (UnitId) *UnitId = 0;
-    if (Identity) memset(Identity, 0, sizeof(*Identity));
-    if (SubFactor) *SubFactor = 0;
-    if (RejectDetail) *RejectDetail = 0;
+    if (UnitId && !tt::com_poke_u32_ms(UnitId, 0)) return E_POINTER;
+    if (Identity && !tt_poke_zero(Identity, sizeof(*Identity))) return E_POINTER;
+    if (SubFactor && !wb_poke_u8_ms(SubFactor, 0)) return E_POINTER;
+    if (RejectDetail && !tt::com_poke_u32_ms(RejectDetail, 0)) return E_POINTER;
     auto &st = wb_state();
     tt::ScopedLock lk(st.mu);
     return st.sessions.count(SessionHandle) ? WB_E_SENSOR_UNAVAILABLE : WB_E_HANDLE;
@@ -1012,9 +1033,9 @@ static WINAPI HRESULT tt_WinBioVerify(ULONG SessionHandle, WB_IDENTITY_ *Identit
     if (UnitId && !tt_mem_writable(UnitId, sizeof(*UnitId))) return E_POINTER;
     if (Match && !tt_mem_writable(Match, sizeof(*Match))) return E_POINTER;
     if (RejectDetail && !tt_mem_writable(RejectDetail, sizeof(*RejectDetail))) return E_POINTER;
-    if (UnitId) *UnitId = 0;
-    if (Match) *Match = FALSE;
-    if (RejectDetail) *RejectDetail = 0;
+    if (UnitId && !tt::com_poke_u32_ms(UnitId, 0)) return E_POINTER;
+    if (Match && !wb_poke_u8_ms(Match, FALSE)) return E_POINTER;
+    if (RejectDetail && !tt::com_poke_u32_ms(RejectDetail, 0)) return E_POINTER;
     WB_IDENTITY_ id{};
     if (!probe_identity(Identity, id)) return E_INVALIDARG;
     auto &st = wb_state();
@@ -1036,8 +1057,7 @@ static WINAPI HRESULT tt_WinBioVerifyWithCallback(ULONG SessionHandle, WB_IDENTI
 
 static WINAPI HRESULT tt_WinBioLocateSensor(ULONG SessionHandle, ULONG *UnitId)
 {
-    if (!UnitId || !tt_mem_writable(UnitId, sizeof(*UnitId))) return E_POINTER;
-    *UnitId = 0;
+    if (!UnitId || !tt::com_poke_u32_ms(UnitId, 0)) return E_POINTER;
     auto &st = wb_state();
     tt::ScopedLock lk(st.mu);
     return st.sessions.count(SessionHandle) ? WB_E_SENSOR_UNAVAILABLE : WB_E_HANDLE;
@@ -1116,6 +1136,7 @@ static WINAPI HRESULT tt_WinBioSetCredential(ULONG Type, BYTE *Credential, SIZE_
     if (!Credential || CredentialSize == 0 || !tt_mem_readable(Credential, CredentialSize))
         return E_INVALIDARG;
     std::vector<BYTE> data;
+    tt_wipe_on_exit<std::vector<BYTE>> wipe_data{ data };
     if (!tt::try_vec_grow(data, CredentialSize)) return E_OUTOFMEMORY;
     data.resize(CredentialSize);
     if (!tt_peek_copy(data.data(), Credential, CredentialSize)) return E_INVALIDARG;
@@ -1140,9 +1161,8 @@ static WINAPI HRESULT tt_WinBioSetCredential(ULONG Type, BYTE *Credential, SIZE_
 
 static WINAPI HRESULT tt_WinBioGetCredentialState(WB_IDENTITY_ Identity, ULONG Type, ULONG *CredentialState)
 {
-    if (!CredentialState || !tt_mem_writable(CredentialState, sizeof(*CredentialState)))
+    if (!CredentialState || !tt::com_poke_u32_ms(CredentialState, WB_CREDENTIAL_NOT_SET))
         return E_POINTER;
-    *CredentialState = WB_CREDENTIAL_NOT_SET;
     if (Type != 1 && Type != 2 && Type != 3) return E_INVALIDARG;
     std::vector<BYTE> sid;
     if (Identity.Type == WB_ID_TYPE_SID) {
@@ -1161,8 +1181,7 @@ static WINAPI HRESULT tt_WinBioGetCredentialState(WB_IDENTITY_ Identity, ULONG T
         tt::SysvScopedLock lk(st.mu);
         found = st.creds.count(WbCredKey{ sid, Type }) > 0;
     }
-    *CredentialState = found ? WB_CREDENTIAL_SET : WB_CREDENTIAL_NOT_SET;
-    return S_OK;
+    return tt::com_poke_u32_ms(CredentialState, found ? WB_CREDENTIAL_SET : WB_CREDENTIAL_NOT_SET) ? S_OK : E_POINTER;
 }
 
 static WINAPI HRESULT tt_WinBioRemoveCredential(WB_IDENTITY_ Identity, ULONG Type)
@@ -1254,8 +1273,8 @@ static WINAPI HRESULT tt_WinBioGetCredentialWithTicket(ULONG SessionHandle, uint
     if (!Credential || !tt_mem_writable(Credential, sizeof(*Credential)) ||
         !CredentialSize || !tt_mem_writable(CredentialSize, sizeof(*CredentialSize)))
         return E_POINTER;
-    *Credential = nullptr;
-    *CredentialSize = 0;
+    if (!tt::com_clear(Credential) || !wb_poke_size_ms(CredentialSize, 0))
+        return E_POINTER;
     auto &st = wb_state();
     tt::ScopedLock lk(st.mu);
     return st.sessions.count(SessionHandle) ? WB_E_INVALID_TICKET : WB_E_HANDLE;
@@ -1266,8 +1285,8 @@ static WINAPI HRESULT tt_WinBioGetGestureMetadata(ULONG SessionHandle, void **Me
     if (!Metadata || !tt_mem_writable(Metadata, sizeof(*Metadata)) ||
         !MetadataSize || !tt_mem_writable(MetadataSize, sizeof(*MetadataSize)))
         return E_POINTER;
-    *Metadata = nullptr;
-    *MetadataSize = 0;
+    if (!tt::com_clear(Metadata) || !wb_poke_size_ms(MetadataSize, 0))
+        return E_POINTER;
     auto &st = wb_state();
     tt::ScopedLock lk(st.mu);
     return st.sessions.count(SessionHandle) ? WB_E_NO_CAPTURE_DATA : WB_E_HANDLE;
@@ -1275,9 +1294,7 @@ static WINAPI HRESULT tt_WinBioGetGestureMetadata(ULONG SessionHandle, void **Me
 
 static WINAPI HRESULT tt_WinBioGetLastBioUseTime(WB_IDENTITY_ *Identity, WB_FILETIME_ *LastUseTime)
 {
-    if (!LastUseTime || !tt_mem_writable(LastUseTime, sizeof(*LastUseTime))) return E_POINTER;
-    LastUseTime->dwLowDateTime = 0;
-    LastUseTime->dwHighDateTime = 0;
+    if (!LastUseTime || !tt_poke_zero(LastUseTime, sizeof(*LastUseTime))) return E_POINTER;
     if (Identity) {
         WB_IDENTITY_ id{};
         if (!probe_identity(Identity, id)) return E_INVALIDARG;
@@ -1287,8 +1304,7 @@ static WINAPI HRESULT tt_WinBioGetLastBioUseTime(WB_IDENTITY_ *Identity, WB_FILE
 
 static WINAPI HRESULT tt_WinBioGetPolicyProtectionSupport(ULONG Factor, BOOLEAN *Supported)
 {
-    if (!Supported || !tt_mem_writable(Supported, sizeof(*Supported))) return E_POINTER;
-    *Supported = FALSE;
+    if (!Supported || !wb_poke_u8_ms(Supported, FALSE)) return E_POINTER;
     if (Factor == 0) return E_INVALIDARG;
     if (!valid_factor(Factor)) return WB_E_UNSUPPORTED_FACTOR;
     return S_OK;
@@ -1299,8 +1315,8 @@ static WINAPI HRESULT tt_WinBioGetProtectionPolicy(WB_IDENTITY_ *Identity, void 
     if (!Policy || !tt_mem_writable(Policy, sizeof(*Policy)) ||
         !PolicySize || !tt_mem_writable(PolicySize, sizeof(*PolicySize)))
         return E_POINTER;
-    *Policy = nullptr;
-    *PolicySize = 0;
+    if (!tt::com_clear(Policy) || !wb_poke_size_ms(PolicySize, 0))
+        return E_POINTER;
     if (Identity) {
         WB_IDENTITY_ id{};
         if (!probe_identity(Identity, id)) return E_INVALIDARG;
@@ -1311,24 +1327,32 @@ static WINAPI HRESULT tt_WinBioGetProtectionPolicy(WB_IDENTITY_ *Identity, void 
 static WINAPI HRESULT tt_WinBioIdentifyAndReleaseTicket(ULONG SessionHandle, ULONG *UnitId, WB_IDENTITY_ *Identity,
                                                         BYTE *SubFactor, ULONG *RejectDetail, uint64_t *Ticket)
 {
-    if (Ticket && !tt_mem_writable(Ticket, sizeof(*Ticket))) return E_POINTER;
-    if (Ticket) *Ticket = 0;
+    if ((UnitId && !tt_mem_writable(UnitId, sizeof(*UnitId))) ||
+        (Identity && !tt_mem_writable(Identity, sizeof(*Identity))) ||
+        (SubFactor && !tt_mem_writable(SubFactor, sizeof(*SubFactor))) ||
+        (RejectDetail && !tt_mem_writable(RejectDetail, sizeof(*RejectDetail))) ||
+        (Ticket && !tt_mem_writable(Ticket, sizeof(*Ticket))))
+        return E_POINTER;
+    if (Ticket && !wb_poke_u64_ms(Ticket, 0)) return E_POINTER;
     return tt_WinBioIdentify(SessionHandle, UnitId, Identity, SubFactor, RejectDetail);
 }
 
 static WINAPI HRESULT tt_WinBioVerifyAndReleaseTicket(ULONG SessionHandle, WB_IDENTITY_ *Identity, BYTE SubFactor,
                                                       ULONG *UnitId, BOOLEAN *Match, ULONG *RejectDetail, uint64_t *Ticket)
 {
-    if (Ticket && !tt_mem_writable(Ticket, sizeof(*Ticket))) return E_POINTER;
-    if (Ticket) *Ticket = 0;
+    if ((UnitId && !tt_mem_writable(UnitId, sizeof(*UnitId))) ||
+        (Match && !tt_mem_writable(Match, sizeof(*Match))) ||
+        (RejectDetail && !tt_mem_writable(RejectDetail, sizeof(*RejectDetail))) ||
+        (Ticket && !tt_mem_writable(Ticket, sizeof(*Ticket))))
+        return E_POINTER;
+    if (Ticket && !wb_poke_u64_ms(Ticket, 0)) return E_POINTER;
     return tt_WinBioVerify(SessionHandle, Identity, SubFactor, UnitId, Match, RejectDetail);
 }
 
 static WINAPI HRESULT tt_WinBioNgcOpenAuthorizationSession(HANDLE *AuthSessionHandle)
 {
-    if (!AuthSessionHandle || !tt_mem_writable(AuthSessionHandle, sizeof(*AuthSessionHandle)))
+    if (!tt::com_clear(AuthSessionHandle))
         return E_POINTER;
-    *AuthSessionHandle = nullptr;
     uintptr_t h = 0;
     {
         auto &st = wb_state();
@@ -1374,8 +1398,8 @@ static WINAPI HRESULT tt_WinBioNgcGetAuthorizationWithTicket(HANDLE AuthSessionH
     if (!AuthOut || !tt_mem_writable(AuthOut, sizeof(*AuthOut)) ||
         !AuthOutSize || !tt_mem_writable(AuthOutSize, sizeof(*AuthOutSize)))
         return E_POINTER;
-    *AuthOut = nullptr;
-    *AuthOutSize = 0;
+    if (!tt::com_clear(AuthOut) || !wb_poke_size_ms(AuthOutSize, 0))
+        return E_POINTER;
     auto &st = wb_state();
     tt::ScopedLock lk(st.mu);
     return st.ngc_sessions.count((uintptr_t)AuthSessionHandle) ? WB_E_INVALID_TICKET : WB_E_HANDLE;
@@ -1387,8 +1411,8 @@ static WINAPI HRESULT tt_WinBioProtectData(WB_IDENTITY_ *Identity, BYTE *Plainte
     if (!ProtectedData || !tt_mem_writable(ProtectedData, sizeof(*ProtectedData)) ||
         !ProtectedDataSize || !tt_mem_writable(ProtectedDataSize, sizeof(*ProtectedDataSize)))
         return E_POINTER;
-    *ProtectedData = nullptr;
-    *ProtectedDataSize = 0;
+    if (!tt::com_clear(ProtectedData) || !wb_poke_size_ms(ProtectedDataSize, 0))
+        return E_POINTER;
     if (Identity) {
         WB_IDENTITY_ id{};
         if (!probe_identity(Identity, id)) return E_INVALIDARG;
@@ -1405,8 +1429,8 @@ static WINAPI HRESULT tt_WinBioProtectDataWithPolicy(WB_IDENTITY_ *Identity, voi
     if (!ProtectedData || !tt_mem_writable(ProtectedData, sizeof(*ProtectedData)) ||
         !ProtectedDataSize || !tt_mem_writable(ProtectedDataSize, sizeof(*ProtectedDataSize)))
         return E_POINTER;
-    *ProtectedData = nullptr;
-    *ProtectedDataSize = 0;
+    if (!tt::com_clear(ProtectedData) || !wb_poke_size_ms(ProtectedDataSize, 0))
+        return E_POINTER;
     if (PolicySize && (!Policy || !tt_mem_readable(Policy, PolicySize))) return E_INVALIDARG;
     return tt_WinBioProtectData(Identity, Plaintext, PlaintextSize, ProtectedData, ProtectedDataSize);
 }
@@ -1417,8 +1441,8 @@ static WINAPI HRESULT tt_WinBioUnprotectData(BYTE *ProtectedData, SIZE_T Protect
     if (!Plaintext || !tt_mem_writable(Plaintext, sizeof(*Plaintext)) ||
         !PlaintextSize || !tt_mem_writable(PlaintextSize, sizeof(*PlaintextSize)))
         return E_POINTER;
-    *Plaintext = nullptr;
-    *PlaintextSize = 0;
+    if (!tt::com_clear(Plaintext) || !wb_poke_size_ms(PlaintextSize, 0))
+        return E_POINTER;
     if (!ProtectedData || ProtectedDataSize == 0 || !tt_mem_readable(ProtectedData, ProtectedDataSize))
         return E_INVALIDARG;
     return WB_E_DATA_PROTECTION_FAILURE;
@@ -1427,8 +1451,7 @@ static WINAPI HRESULT tt_WinBioUnprotectData(BYTE *ProtectedData, SIZE_T Protect
 static WINAPI HRESULT tt_WinBioRegisterServiceMonitor(void *Callback, void *Context, void **MonitorHandle)
 {
     (void)Context;
-    if (!MonitorHandle || !tt_mem_writable(MonitorHandle, sizeof(*MonitorHandle))) return E_POINTER;
-    *MonitorHandle = nullptr;
+    if (!tt::com_clear(MonitorHandle)) return E_POINTER;
     if (!tt_code_callable(Callback)) return E_INVALIDARG;
     uintptr_t tok = 0;
     {
