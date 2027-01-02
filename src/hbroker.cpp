@@ -35,6 +35,7 @@
 #include "util/open_eintr.h"
 #include "util/readlink_str.h"
 #include "util/keep_errno.h"
+#include "util/sysv_lock.h"
 extern bool tt_vm_page_is_private(const void *va);
 extern int tt_console_current_shm_fd(void);
 extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
@@ -336,7 +337,7 @@ int jobs;
 bool job_admit(pid_t peer, int kind)
 {
     static const int cap[3] = { 2, 1, THREAD_JOBS };
-    tt::ScopedLock l(jobs_lock);
+    tt::SysvScopedLock l(jobs_lock);
     if (jobs >= JOB_MAX) return false;
     job_peer *p = NULL, *free_ = NULL;
     for (job_peer &x : job_peers) {
@@ -365,7 +366,7 @@ bool wake_ready()   /* (the listener) */
 void job_done(pid_t peer, int kind)
 {
     {
-        tt::ScopedLock l(jobs_lock);
+        tt::SysvScopedLock l(jobs_lock);
         for (job_peer &x : job_peers) if (x.pid == peer && x.n[kind]) { x.n[kind]--; __atomic_sub_fetch(&jobs, 1, __ATOMIC_SEQ_CST); break; }
     }
     if (__atomic_exchange_n(&put_off, false, __ATOMIC_SEQ_CST)) listener_wake();
@@ -377,7 +378,7 @@ int n_back;
 void give_back(int c, pid_t verified_pid = 0)
 {
     {
-        tt::ScopedLock l(jobs_lock);
+        tt::SysvScopedLock l(jobs_lock);
         if (n_back < JOB_MAX) { back[n_back++] = { c, verified_pid }; c = -1; }
     }
     if (c >= 0) close(c); else listener_wake();
@@ -405,7 +406,7 @@ bool put_off_reason(int c)
     if (!busy || (h[0] != HB_THREAD && (h[0] != HB_TTHREAD || h[1] == TTX_THREAD_GET || h[1] == TTX_THREAD_SET))) return false;
     ucred cr = {}; socklen_t cl = sizeof cr;
     getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cr, &cl);
-    tt::ScopedLock l(jobs_lock);
+    tt::SysvScopedLock l(jobs_lock);
     if (jobs >= JOB_MAX) return true;
     for (const job_peer &x : job_peers) if (x.pid == cr.pid && x.n[2] >= THREAD_JOBS) return true;
     return false;
@@ -477,7 +478,7 @@ pthread_cond_t turn_cond = PTHREAD_COND_INITIALIZER;
 int turn_waiters;
 void turn_enter(op_turn *t, int c)
 {
-    tt::ScopedLock l(turn_lock);
+    tt::SysvScopedLock l(turn_lock);
     *t = { c, turns }; turns = t;
     for (op_turn *o = t->next; o; ) {
         if (gave_up(o->c)) { turn_waiters++; pthread_cond_wait(&turn_cond, &turn_lock); turn_waiters--; o = t->next; }
@@ -486,7 +487,7 @@ void turn_enter(op_turn *t, int c)
 }
 void turn_leave(op_turn *t)   /* before its socket is closed */
 {
-    tt::ScopedLock l(turn_lock);
+    tt::SysvScopedLock l(turn_lock);
     for (op_turn **o = &turns; *o; o = &(*o)->next) if (*o == t) { *o = t->next; break; }
     if (turn_waiters > 0) pthread_cond_broadcast(&turn_cond);
 }
@@ -566,7 +567,7 @@ void *thread_worker_loop(void *)
     for (;;) {
         thread_job *j = nullptr;
         {
-            tt::ScopedLock l(tpool_lock);
+            tt::SysvScopedLock l(tpool_lock);
             while (!tpool_head) {
                 if (tpool_idle >= TPOOL_IDLE_KEEP) { tpool_workers--; return NULL; }
                 tpool_idle++;
@@ -588,7 +589,7 @@ void *thread_worker_loop(void *)
         job_done(j->peer, 2);
         if (keep && answered) give_back(j->c, j->peer); else close(j->c);
         {
-            tt::ScopedLock l(tpool_lock);
+            tt::SysvScopedLock l(tpool_lock);
             if (tpool_free_n < TPOOL_FREE_CAP) {
                 j->next = tpool_free;
                 tpool_free = j;
@@ -604,7 +605,7 @@ bool thread_job_start(int c, const hb_msg &m, const tt_ctx_ymm<CONTEXT> &ctx, si
     if (!job_admit(peer, 2)) return false;
     thread_job *j = nullptr;
     {
-        tt::ScopedLock l(tpool_lock);
+        tt::SysvScopedLock l(tpool_lock);
         if (tpool_free) { j = tpool_free; tpool_free = j->next; tpool_free_n--; }
     }
     if (!j) j = new (std::nothrow) thread_job;
@@ -612,7 +613,7 @@ bool thread_job_start(int c, const hb_msg &m, const tt_ctx_ymm<CONTEXT> &ctx, si
     j->c = c; j->m = m; j->ctx = ctx; j->ctx_got = ctx_got; j->peer = peer; j->next = nullptr;
     bool need_spawn = false;
     {
-        tt::ScopedLock l(tpool_lock);
+        tt::SysvScopedLock l(tpool_lock);
         if (tpool_tail) tpool_tail->next = j; else tpool_head = j;
         tpool_tail = j;
         if (tpool_idle > 0) pthread_cond_signal(&tpool_cond);
@@ -626,7 +627,7 @@ bool thread_job_start(int c, const hb_msg &m, const tt_ctx_ymm<CONTEXT> &ctx, si
         if (rc != 0) {
             bool removed = false;
             {
-                tt::ScopedLock l(tpool_lock);
+                tt::SysvScopedLock l(tpool_lock);
                 tpool_workers--;
                 if (tpool_workers == 0) {
                     /* No worker left to drain j: remove j from queue so caller falls back inline. */
@@ -1287,7 +1288,7 @@ void *listener(void *arg)
         }
         n = kept;
         if (p_wake) {
-            tt::ScopedLock l(jobs_lock);
+            tt::SysvScopedLock l(jobs_lock);
             for (; n_back; n_back--) {
                 const back_conn &bc = back[n_back - 1];
                 if (n < maxc) cl[n++] = { bc.fd, now + KEEP_MS, true, false, bc.verified_pid };
@@ -1405,7 +1406,7 @@ pthread_mutex_t idle_lock = PTHREAD_MUTEX_INITIALIZER;
 void idle_drop(idle_conn &x) { close(x.fd); x.pid = 0; }
 int idle_take(pid_t pid, uint64_t *start)   /* -1: none */
 {
-    tt::ScopedLock l(idle_lock);
+    tt::SysvScopedLock l(idle_lock);
     for (idle_conn &x : idle) {
         if (x.pid != pid) continue;
         if (x.owner != getpid() || !tt_proc_alive(pid, x.start)) { idle_drop(x); continue; }   /* (another process with its pid) */
@@ -1416,7 +1417,7 @@ int idle_take(pid_t pid, uint64_t *start)   /* -1: none */
 }
 void idle_put(pid_t pid, uint64_t start, int fd)
 {
-    tt::ScopedLock l(idle_lock);
+    tt::SysvScopedLock l(idle_lock);
     idle_conn *to = &idle[0];
     for (idle_conn &x : idle) {
         if (x.pid == pid) { close(fd); return; }
@@ -1609,7 +1610,7 @@ const char *tt_rt_dir(void)
 {
     const char *d = __atomic_load_n(&rt_dir, __ATOMIC_ACQUIRE);
     if (d) return d;
-    tt::ScopedLock l(rt_lock);
+    tt::SysvScopedLock l(rt_lock);
     if (rt_dir) return rt_dir;
     static char path[96];
     const char *x = getenv("XDG_RUNTIME_DIR");
@@ -1674,7 +1675,7 @@ int pcache_poll_pinned(pcache *slot, int pfd, int *close_fd_out)
     do { pr = poll(&p, 1, 0); } while (pr < 0 && errno == EINTR);
     int close_fd = -1;
     {
-        tt::ScopedLock l(pc_lock);
+        tt::SysvScopedLock l(pc_lock);
         slot->refs--;
         if (pr > 0 && slot->pidfd == pfd) {
             slot->dead = true;
@@ -1712,7 +1713,7 @@ uint64_t tt_proc_start(pid_t pid)
     int pfd = -1;
     uint64_t cand_start = 0;
     {
-        tt::ScopedLock l(pc_lock);
+        tt::SysvScopedLock l(pc_lock);
         for (pcache &c : pc) {
             if (c.pid != pid || c.dead || c.pidfd < 0 || c.retire_fd) continue;
             c.refs++;
@@ -1746,7 +1747,7 @@ static bool alive_as(pid_t pid, uint64_t want, bool tag)
     pcache *pinned = nullptr;
     int pfd = -1;
     {
-        tt::ScopedLock l(pc_lock);
+        tt::SysvScopedLock l(pc_lock);
         for (pcache &c : pc) {
             if (!match_entry(c)) continue;
             if (c.dead) return false;
@@ -1776,7 +1777,7 @@ static bool alive_as(pid_t pid, uint64_t want, bool tag)
     int drop_fd = -1;
     bool ret = alive;
     {
-        tt::ScopedLock l(pc_lock);
+        tt::SysvScopedLock l(pc_lock);
         if (!alive) {
             bool found = false;
             for (pcache &c : pc) {
@@ -2371,12 +2372,12 @@ void tt_hbroker_forget(pid_t pid)
 {
     if (pid <= 0) return;   /* (a process object without one; 0 marks a free place) */
     {
-        tt::ScopedLock l(idle_lock);
+        tt::SysvScopedLock l(idle_lock);
         for (idle_conn &x : idle) if (x.pid == pid) idle_drop(x);
     }
     void *drop_vq_gen = nullptr;
     {
-        tt::ScopedLock l(vq_cache_lock);
+        tt::SysvScopedLock l(vq_cache_lock);
         for (int i = 0; i < vq_cache_hwm; i++) {
             if (vq_cache_pids[i] == pid) {
                 drop_vq_gen = (void *)vq_cache[i].gen_ptr;
@@ -2386,7 +2387,7 @@ void tt_hbroker_forget(pid_t pid)
         }
     }
     if (drop_vq_gen) munmap(drop_vq_gen, 4096);
-    tt::ScopedLock l(pc_lock);   /* and what tt_proc_alive keeps to watch it: made again when someone asks */
+    tt::SysvScopedLock l(pc_lock);   /* and what tt_proc_alive keeps to watch it: made again when someone asks */
     for (pcache &c : pc) if (c.pid == pid) { if (c.pidfd >= 0) close(c.pidfd); c = { 0, 0, -1, false, false }; }
 }
 /* a memory call in process pid (TT_VM_*, include/titania.h) */
@@ -2409,7 +2410,7 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
         tt_vm_mbi hit_mbi = {};
         uint64_t hit_priv = 0, hit_start = 0;
         {
-            tt::ScopedLock l(vq_cache_lock);
+            tt::SysvScopedLock l(vq_cache_lock);
             for (int i = 0; i < vq_cache_hwm; i++) {
                 if (vq_cache_pids[i] != pid) continue;
                 vq_cache_slot &s = vq_cache[i];
@@ -2447,7 +2448,7 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
             /* Target exited or PID recycled: evict stale entry and fall through to RPC (which fails). */
             void *dead_gen = nullptr;
             {
-                tt::ScopedLock l(vq_cache_lock);
+                tt::SysvScopedLock l(vq_cache_lock);
                 for (int i = 0; i < vq_cache_hwm; i++) {
                     if (vq_cache_pids[i] == pid && vq_cache[i].start == hit_start) {
                         dead_gen = (void *)vq_cache[i].gen_ptr;
@@ -2491,7 +2492,7 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
         const uint64_t *have_gen = nullptr;
         uint64_t have_start = 0;
         {
-            tt::ScopedLock l(vq_cache_lock);
+            tt::SysvScopedLock l(vq_cache_lock);
             for (int i = 0; i < vq_cache_hwm; i++) {
                 if (vq_cache_pids[i] == pid && vq_cache[i].gen_ptr) { have_gen = vq_cache[i].gen_ptr; have_start = vq_cache[i].start; break; }
             }
@@ -2508,7 +2509,7 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
         }
         void *drop1 = nullptr, *drop2 = nullptr;
         {
-            tt::ScopedLock l(vq_cache_lock);
+            tt::SysvScopedLock l(vq_cache_lock);
             int idx = -1, free_idx = -1;
             for (int i = 0; i < vq_cache_hwm; i++) {
                 if (vq_cache_pids[i] == pid) { idx = i; break; }

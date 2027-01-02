@@ -24,6 +24,7 @@
 #include "util/unwind_undo.h"
 #include "shell32_ns.h"
 #include "util/com_cold.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <limits.h>
 #include <map>
@@ -151,7 +152,7 @@ static WINAPI void *tt_ILCreateFromPathA(const char *path)
     if (!try_to_wa(local, w)) return nullptr;
     return tt_ILCreateFromPathW(w.c_str());
 }
-static WINAPI BOOL tt_SHGetPathFromIDListEx(const void *pidl, WCHAR *out, DWORD n, int flags)
+[[gnu::noinline]] static WINAPI BOOL tt_SHGetPathFromIDListEx(const void *pidl, WCHAR *out, DWORD n, int flags)
 {
     (void)flags;
     WCHAR z = 0;
@@ -533,7 +534,7 @@ struct MinShellBrowser_cd final : public tt::IUnknown {
             size_t n = 0; while (n < 1024 && tt_mem_readable(s + n, sizeof(WCHAR)) && s[n]) n++;
             tmp.assign(s, n);
         }
-        tt::ScopedLock l(mu);
+        tt::SysvScopedLock l(mu);
         status = std::move(tmp);
         return S_OK;
     }
@@ -581,7 +582,7 @@ struct MinFolderView2_cd final : public tt::IUnknown {
     void ensure_entries() {
         wstr dir;
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             if (scanned) return;
             dir = folder;
         }
@@ -609,7 +610,7 @@ struct MinFolderView2_cd final : public tt::IUnknown {
                 }
             }
         }
-        tt::ScopedLock l(mu);
+        tt::SysvScopedLock l(mu);
         if (!scanned) {
             entries = std::move(found);
             scanned = true;
@@ -635,7 +636,7 @@ struct MinFolderView2_cd final : public tt::IUnknown {
         const GUID *g = tt_refiid_ptr(riid);
         if (!g || !tt_mem_readable(g, sizeof(GUID))) return E_INVALIDARG;
         wstr f;
-        { tt::ScopedLock l(mu); f = folder; }
+        { tt::SysvScopedLock l(mu); f = folder; }
         if (f.empty()) return E_FAIL;
         return ::tt_shell32_create_item_for_path(f.c_str(), *g, ppv);
     }
@@ -644,7 +645,7 @@ struct MinFolderView2_cd final : public tt::IUnknown {
         ensure_entries();
         wstr path;
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             if (idx < 0 || (size_t)idx >= entries.size()) return E_INVALIDARG;
             if (!tt::try_str_reserve(path, entries[(size_t)idx].size())) return E_OUTOFMEMORY;
             path = entries[(size_t)idx];
@@ -661,7 +662,7 @@ struct MinFolderView2_cd final : public tt::IUnknown {
         ensure_entries();
         int cnt = 0;
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             cnt = ((flags & 0xF) == 1 /* SVGIO_SELECTION */) ? (int)selected.size() : (int)entries.size();
         }
         *n = cnt;
@@ -675,7 +676,7 @@ struct MinFolderView2_cd final : public tt::IUnknown {
         ensure_entries();
         std::vector<wstr> paths;
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             if ((flags & 0xF) == 1 /* SVGIO_SELECTION */) {
                 for (int idx : selected) {
                     if (idx >= 0 && (size_t)idx < entries.size()) {
@@ -728,7 +729,7 @@ struct MinFolderView2_cd final : public tt::IUnknown {
     virtual HRESULT WINAPI GetAutoArrange() { return S_FALSE; }
     virtual HRESULT WINAPI SelectItem(int idx, DWORD flags) {
         ensure_entries();
-        tt::ScopedLock l(mu);
+        tt::SysvScopedLock l(mu);
         if (flags & 0x00000004 /* SVSI_DESELECTOTHERS */) selected.clear();
         if (idx >= 0 && (size_t)idx < entries.size()) {
             if (flags & 0x00000001 /* SVSI_SELECT */) {
@@ -794,7 +795,7 @@ struct MinFolderView2_cd final : public tt::IUnknown {
             tmp.assign(text, n);
             has = true;
         }
-        tt::ScopedLock l(mu);
+        tt::SysvScopedLock l(mu);
         if (has) {
             auto it = texts.find(type);
             if (it != texts.end()) {
@@ -820,7 +821,7 @@ struct MinFolderView2_cd final : public tt::IUnknown {
             tmp.resize((size_t)count);
             memcpy(tmp.data(), cols, bytes);
         }
-        tt::ScopedLock l(mu);
+        tt::SysvScopedLock l(mu);
         sort_cols = std::move(tmp);
         return S_OK;
     }
@@ -830,7 +831,7 @@ struct MinFolderView2_cd final : public tt::IUnknown {
         if (count > 0 && (!cols || !tt::checked_mul((size_t)count, sizeof(SortCol), &bytes) || !tt_mem_writable(cols, bytes))) return E_INVALIDARG;
         std::vector<SortCol> snap;
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             int n = std::min<int>(count, (int)sort_cols.size());
             if (n > 0) {
                 if (!tt::try_vec_grow(snap, (size_t)n)) return E_OUTOFMEMORY;
@@ -848,7 +849,7 @@ struct MinFolderView2_cd final : public tt::IUnknown {
         ensure_entries();
         wstr path;
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             if (idx < 0 || (size_t)idx >= entries.size()) return E_INVALIDARG;
             if (!tt::try_str_reserve(path, entries[(size_t)idx].size())) return E_OUTOFMEMORY;
             path = entries[(size_t)idx];
@@ -879,7 +880,7 @@ struct MinFolderView2_cd final : public tt::IUnknown {
         ensure_entries();
         std::vector<wstr> paths;
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             if (!selected.empty()) {
                 for (int idx : selected) {
                     if (idx >= 0 && (size_t)idx < entries.size()) {
@@ -1020,7 +1021,7 @@ static comdlg_shell::MinShellBrowser_cd *min_shell_browser_get()
 {
     auto *p = __atomic_load_n(&g_min_shell_browser, __ATOMIC_ACQUIRE);
     if (__builtin_expect(p != nullptr, 1)) return p;
-    tt::ScopedLock l(g_min_shell_browser_mu);
+    tt::SysvScopedLock l(g_min_shell_browser_mu);
     p = g_min_shell_browser;
     if (!p) {
         void *mem = tt_heap_alloc(sizeof(comdlg_shell::MinShellBrowser_cd), false);
@@ -2298,7 +2299,7 @@ protected:
         return k == CtrlKind::OpenDropDown || k == CtrlKind::Menu || k == CtrlKind::ComboBox || k == CtrlKind::RadioButtonList;
     }
 
-    WINAPI HRESULT add_ctrl(DWORD id, CtrlKind kind, const WCHAR *label, const WCHAR *text = nullptr, BOOL checked = FALSE)
+    [[gnu::noinline]] WINAPI HRESULT add_ctrl(DWORD id, CtrlKind kind, const WCHAR *label, const WCHAR *text = nullptr, BOOL checked = FALSE)
     {
         if (ctrls_.count(id)) return E_UNEXPECTED;
         CustomCtrl c;

@@ -29,6 +29,7 @@
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/unflocked_mmap.h"
+#include "util/sysv_lock.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <new>
@@ -210,7 +211,7 @@ static WINAPI __attribute__((noinline, cold)) bool table_ready_slow()
     uint64_t cookie = 0;
     bool need_open = false;
     {
-        tt::ScopedLock l(table_lock);
+        tt::SysvScopedLock l(table_lock);
         if (int ts = __atomic_load_n(&table_state, __ATOMIC_ACQUIRE)) return ts > 0;
         if (table) cookie = table_cookie;
         else need_open = true;
@@ -252,7 +253,7 @@ static WINAPI __attribute__((noinline, cold)) bool table_ready_slow()
         int open_err = errno;
         bool adopted = false, failed = false, log_fail = false;
         {
-            tt::ScopedLock l(table_lock);
+            tt::SysvScopedLock l(table_lock);
             if (int ts = __atomic_load_n(&table_state, __ATOMIC_ACQUIRE)) {
                 failed = ts < 0;
                 cookie = table_cookie;
@@ -547,7 +548,7 @@ int xm_pool_take_idle(pid_t pid, bool enumerate, tt::UnwindUndo *on_fd = nullptr
     size_t nstale = 0;
     int got = -1;
     {
-        tt::ScopedLock l(xm_pool_lock);
+        tt::SysvScopedLock l(xm_pool_lock);
         if (xm_pool) {
             for (size_t i = 0; i < xm_pool->size(); ) {
                 xm_conn &c = (*xm_pool)[i];
@@ -575,7 +576,7 @@ void xm_pool_drain_idle(pid_t pid)
 {
     std::vector<int> drop;
     {
-        tt::ScopedLock l(xm_pool_lock);
+        tt::SysvScopedLock l(xm_pool_lock);
         if (xm_pool) {
             for (size_t i = 0; i < xm_pool->size(); ) {
                 if ((*xm_pool)[i].pid == pid && !(*xm_pool)[i].busy) {
@@ -599,7 +600,7 @@ uint64_t xm_now_ms() { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); re
 bool xm_skipped(pid_t pid)
 {
     uint64_t now = xm_now_ms();
-    tt::ScopedLock l(xm_bad_lock);
+    tt::SysvScopedLock l(xm_bad_lock);
     for (xm_bad &b : xm_bads) if (b.pid == pid && b.until > now) return true;
     return false;
 }
@@ -613,12 +614,12 @@ bool xwin_pid_alive_cached(int slot, uint64_t w)
     uint32_t tag = __atomic_load_n(&table[slot].tag, __ATOMIC_ACQUIRE);
     uint64_t now = xm_now_ms();
     {
-        tt::ScopedLock l(xwin_pid_cache_lock);
+        tt::SysvScopedLock l(xwin_pid_cache_lock);
         for (const xwin_pid_seen &c : xwin_pid_cache)
             if (c.pid == pid && c.tag == tag && now < c.until) return true;
     }
     if (!slot_alive_as(w, tag)) return false;
-    tt::ScopedLock l(xwin_pid_cache_lock);
+    tt::SysvScopedLock l(xwin_pid_cache_lock);
     xwin_pid_seen *dst = nullptr;
     for (xwin_pid_seen &c : xwin_pid_cache)
         if (c.pid == pid) { dst = &c; break; }
@@ -628,7 +629,7 @@ bool xwin_pid_alive_cached(int slot, uint64_t w)
 }
 void xwin_pid_forget(pid_t pid)
 {
-    tt::ScopedLock l(xwin_pid_cache_lock);
+    tt::SysvScopedLock l(xwin_pid_cache_lock);
     for (xwin_pid_seen &c : xwin_pid_cache)
         if (c.pid == (uint32_t)pid) c.until = 0;
 }
@@ -636,7 +637,7 @@ void xwin_pid_forget(pid_t pid)
 void tt_xm_unreachable(pid_t pid)
 {
     xwin_pid_forget(pid);
-    tt::ScopedLock l(xm_bad_lock);
+    tt::SysvScopedLock l(xm_bad_lock);
     xm_bad *slot = NULL;
     for (xm_bad &b : xm_bads) if (b.pid == pid) slot = &b;
     if (!slot) slot = &xm_bads[xm_bad_next++ % 16];
@@ -657,7 +658,7 @@ int tt_xm_acquire(pid_t pid, bool enumerate, int *err, tt::UnwindUndo *on_fd)
         if (enumerate && *err != 1816) tt_xm_unreachable(pid);
         return -1;   /* (the limit: not unreachable) */
     }
-    tt::ScopedLock l(xm_pool_lock);
+    tt::SysvScopedLock l(xm_pool_lock);
     if (!xm_pool) xm_pool = new (std::nothrow) std::vector<xm_conn>();
     if (xm_pool && tt::try_vec_grow(*xm_pool, xm_pool->size() + 1u))
         xm_pool->push_back({ pid, fd, true, ++xm_pool_clock, enumerate });
@@ -670,7 +671,7 @@ void tt_xm_release(int fd, bool ok)
     size_t ndrop = 0;
     bool close_self = false;
     {
-        tt::ScopedLock l(xm_pool_lock);
+        tt::SysvScopedLock l(xm_pool_lock);
         if (!xm_pool) { close_self = true; }
         else {
             size_t idx = xm_pool->size();
@@ -888,7 +889,7 @@ bool evict_idle_locked(pid_t match_pid)
 }
 bool peer_take(pid_t pid)
 {
-    tt::ScopedLock l(xm_peer_lock);
+    tt::SysvScopedLock l(xm_peer_lock);
     if (xm_live >= TT_XM_MAX_CONNS && !evict_idle_locked(0)) return false;
     xm_peer *p = NULL, *free_ = NULL;
     for (xm_peer &e : xm_peers) { if (e.n && e.pid == pid) p = &e; if (!e.n && !free_) free_ = &e; }
@@ -899,7 +900,7 @@ bool peer_take(pid_t pid)
 }
 void peer_drop(pid_t pid)
 {
-    tt::ScopedLock l(xm_peer_lock);
+    tt::SysvScopedLock l(xm_peer_lock);
     peer_drop_locked(pid);
 }
 }
@@ -974,7 +975,7 @@ static void *xm_thread(void *arg)
     tt_xm_hdr h;
     for (;;) {
         {
-            tt::ScopedLock l(xm_peer_lock);
+            tt::SysvScopedLock l(xm_peer_lock);
             if (s->closing) break;
             s->idle = true;
             s->idle_since = xm_now_ms();
@@ -982,7 +983,7 @@ static void *xm_thread(void *arg)
         int pr = tt_poll_fd_eintr(sock, POLLIN, -1);
         bool closing = false;
         {
-            tt::ScopedLock l(xm_peer_lock);
+            tt::SysvScopedLock l(xm_peer_lock);
             s->idle = false;
             closing = s->closing;
             if (pr <= 0 && !closing) break;
@@ -1001,7 +1002,7 @@ static void *xm_thread(void *arg)
         if (closing) break;
     }
     {
-        tt::ScopedLock l(xm_peer_lock);
+        tt::SysvScopedLock l(xm_peer_lock);
         if (xm_srvs) {
             for (size_t i = 0; i < xm_srvs->size(); i++) {
                 if ((*xm_srvs)[i] == s) { xm_srvs->erase(xm_srvs->begin() + (long)i); break; }
@@ -1028,7 +1029,7 @@ bool tt_xwin_serve_messages(int sock)   /* (admitted) */
     if (!s) { tt_xwin_msg_unadmit(sock); return false; }
     bool oom = false;
     {
-        tt::ScopedLock l(xm_peer_lock);
+        tt::SysvScopedLock l(xm_peer_lock);
         if (!xm_srvs) xm_srvs = new (std::nothrow) std::vector<xm_srv *>();
         if (!xm_srvs || !tt::try_vec_grow(*xm_srvs, xm_srvs->size() + 1)) {
             if (s->counted) { s->counted = false; peer_drop_locked(peer); }
@@ -1042,7 +1043,7 @@ bool tt_xwin_serve_messages(int sock)   /* (admitted) */
     pthread_attr_destroy(&at);
     if (!ok) {
         {
-            tt::ScopedLock l(xm_peer_lock);
+            tt::SysvScopedLock l(xm_peer_lock);
             for (size_t i = 0; i < xm_srvs->size(); i++) {
                 if ((*xm_srvs)[i] == s) { xm_srvs->erase(xm_srvs->begin() + (long)i); break; }
             }
@@ -1052,7 +1053,7 @@ bool tt_xwin_serve_messages(int sock)   /* (admitted) */
     }
     return ok;
 }
-int tt_xm_live_connections(void) { tt::ScopedLock l(xm_peer_lock); return xm_live; }
+int tt_xm_live_connections(void) { tt::SysvScopedLock l(xm_peer_lock); return xm_live; }
 
 /* ------------------------------------------------------------------ channel messages */
 
@@ -2178,7 +2179,7 @@ int tt_xm_test_packet(pid_t pid, const tt_xm_hdr *hdr, const void *data, size_t 
 /* count connections to pid that are served (an XM_LIST gets its answer), kept open; count 0 closes them all */
 int tt_xm_test_conns(pid_t pid, int count)
 {
-    tt::ScopedLock l(test_conns_lock);
+    tt::SysvScopedLock l(test_conns_lock);
     if (!count) { for (int fd : test_conns) close(fd); test_conns.clear(); return 0; }
     xm_pool_drain_idle(pid);   /* saturate all 64 peer slots cleanly for M7/R1 */
     int ok = 0;
@@ -2205,7 +2206,7 @@ int tt_xm_test_flood(pid_t pid, const tt_xm_hdr *hdr, int count)
         if (r < 0 && ++waits < 2000) { usleep(1000); continue; }
         break;
     }
-    tt::ScopedLock l(test_conns_lock);
+    tt::SysvScopedLock l(test_conns_lock);
     if (tt::try_vec_grow(test_conns, test_conns.size() + 1)) test_conns.push_back(fd);
     else close(fd);
     return k;
@@ -2736,7 +2737,7 @@ pthread_mutex_t wev_lock = PTHREAD_MUTEX_INITIALIZER;
 uint32_t wev_tag;
 static WINAPI __attribute__((noinline, cold)) bool wev_ready_slow()
 {
-    tt::ScopedLock l(wev_lock);
+    tt::SysvScopedLock l(wev_lock);
     if (wev_state) return wev_state > 0;
     char name[96];
     void *p = MAP_FAILED;
@@ -2779,11 +2780,11 @@ bool wev_alive_cached(int i, uint64_t w, uint32_t tag)
 {
     uint64_t now = xm_now_ms();
     {
-        tt::ScopedLock l(wev_seen_lock);
+        tt::SysvScopedLock l(wev_seen_lock);
         if (wev_seen_[i].word == w && wev_seen_[i].tag == tag && now < wev_seen_[i].until) return true;
     }
     if (!wev_alive(w, tag)) return false;
-    tt::ScopedLock l(wev_seen_lock);
+    tt::SysvScopedLock l(wev_seen_lock);
     wev_seen_[i] = { w, tag, now + 1000 };
     return true;
 }
@@ -2898,7 +2899,7 @@ void *wev_thread(void *)
 }
 void tt_wev_send(const std::vector<pid_t> &pids, const tt_xm_hdr &h)
 {
-    tt::ScopedLock l(wev_qlock);
+    tt::SysvScopedLock l(wev_qlock);
     if (!wev_queue) {
         constexpr size_t w_chunk = sizeof(wev_item) > 512u ? sizeof(wev_item) : 512u;
         if (tt::try_alloc_probe(sizeof(std::deque<wev_item>) + w_chunk + 16u * sizeof(void *)))

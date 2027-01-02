@@ -52,6 +52,7 @@
 #include <unistd.h>
 #include "util/filetime.h"
 #include "util/poll_eintr.h"
+#include "util/sysv_lock.h"
 
 using namespace tt_mfattr;
 
@@ -175,7 +176,7 @@ public:
         tt::CallRefs refs;
         std::vector<tt::ComBox<IMFMediaType_>> snap;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(snap, types_.size())) return E_OUTOFMEMORY;
             snap = types_;
         }
@@ -198,7 +199,7 @@ public:
         *type = nullptr;
         tt::ComBox<IMFMediaType_> snap;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (i >= types_.size()) return MF_E_NO_MORE_TYPES;
             snap = types_[i];
         }
@@ -214,7 +215,7 @@ public:
         tt::ComBox<IMFMediaType_> next, old;
         if (!tt::ComBox<IMFMediaType_>::retain(type, next)) return E_OUTOFMEMORY;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             old.swap(current_);
             current_.swap(next);
         }
@@ -226,7 +227,7 @@ public:
         *type = nullptr;
         tt::ComBox<IMFMediaType_> snap;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             snap = current_;
         }
         if (!snap) return MF_E_NOT_INITIALIZED;
@@ -238,7 +239,7 @@ public:
         tt::CallRefs refs;
         tt::ComBox<IMFMediaType_> snap;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             snap = current_ ? current_ : (types_.empty() ? tt::ComBox<IMFMediaType_>() : types_[0]);
         }
         IMFMediaType_ *s = hold_comref(refs, std::move(snap));
@@ -459,7 +460,7 @@ public:
     static ByteCount *try_acquire(tt::IUnknown *unk)
     {
         if (!unk) return nullptr;
-        tt::ScopedRdLock l(g_mfsrc_live_lock);
+        tt::SysvScopedRdLock l(g_mfsrc_live_lock);
         if (g_live_byte_counts.find(static_cast<void *>(unk)) == g_live_byte_counts.end()) return nullptr;
         auto *bc = static_cast<ByteCount *>(static_cast<IByteCount *>(unk));
         return bc->try_addref() ? bc : nullptr;
@@ -470,7 +471,7 @@ public:
         if (!bc) return nullptr;
         bool ok = false;
         {
-            tt::ScopedWrLock l(g_mfsrc_live_lock);
+            tt::SysvScopedWrLock l(g_mfsrc_live_lock);
             if (tt::try_hash_insert_probe(g_live_byte_counts)) {
                 g_live_byte_counts.insert(static_cast<void *>(static_cast<IByteCount *>(bc)));
                 ok = true;
@@ -590,7 +591,7 @@ public:
             *piid == tt_mf_ifaces::IID_IMFSampleOutputStream) {
             tt_mf_ifaces::ByteStreamExtState *ext = nullptr;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (!ext_) ext_ = tt_mf_ifaces::new_bytestream_ext_state(this, this);
                 ext = ext_;
             }
@@ -613,7 +614,7 @@ public:
         if (!tt_mem_writable(len, sizeof(*len))) return E_POINTER;
         struct stat st;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (fd_ < 0 || fstat(fd_, &st) < 0) return MF_E_INVALIDREQUEST;
         }
         *len = (QWORD)st.st_size;
@@ -621,7 +622,7 @@ public:
     }
     HRESULT WINAPI SetLength(QWORD len) override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (fd_ < 0) return E_UNEXPECTED_;
         if (!(access_ & 2)) return E_FAIL;   /* Windows: not E_ACCESSDENIED */
         if (len > (QWORD)std::numeric_limits<off_t>::max()) return E_FAIL;
@@ -653,7 +654,7 @@ public:
         }
         ssize_t total;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (fd_ < 0) return MF_E_INVALIDREQUEST;
             if (!(access_ & 1)) return (HRESULT)0x80070005;
             total = tt_pread_some(fd_, buf, n, pos_);
@@ -680,7 +681,7 @@ public:
             *written = 0;
         }
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (fd_ < 0) return MF_E_INVALIDREQUEST;
             if (!(access_ & 2)) return (HRESULT)0x80070005;
             if (!tt_pwrite_all(fd_, buf, n, pos_)) return E_FAIL;
@@ -709,7 +710,7 @@ public:
             errno = saved;
         }, /*at_end=*/true);
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (fd_ < 0) return E_INVALIDARG;
             if (access_ & 2) {
                 dup_fd = fcntl(fd_, F_DUPFD_CLOEXEC, 0);
@@ -728,7 +729,7 @@ public:
     }
     HRESULT WINAPI Close() override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (fd_ < 0) return E_INVALIDARG;
         close_file();
         return S_OK;
@@ -880,7 +881,7 @@ public:
         if (!obj) return nullptr;
         bool ok = false;
         {
-            tt::ScopedWrLock l(g_sbs_live_lock);
+            tt::SysvScopedWrLock l(g_sbs_live_lock);
             if (tt::try_hash_insert_probe(g_live_stream_bs)) {
                 g_live_stream_bs.insert(static_cast<const IMFByteStream_ *>(obj));
                 ok = true;
@@ -898,13 +899,13 @@ public:
     static void *data_of(IMFByteStream_ *bs)
     {
         if (!bs) return nullptr;
-        tt::ScopedRdLock l(g_sbs_live_lock);
+        tt::SysvScopedRdLock l(g_sbs_live_lock);
         return g_live_stream_bs.count(bs) ? (void *)static_cast<StreamByteStream *>(bs)->s_ : (void *)bs;
     }
     LONG own_refs_ = 1;
     ~StreamByteStream()
     {
-        { tt::ScopedWrLock l(g_sbs_live_lock); g_live_stream_bs.erase(static_cast<const IMFByteStream_ *>(this)); }
+        { tt::SysvScopedWrLock l(g_sbs_live_lock); g_live_stream_bs.erase(static_cast<const IMFByteStream_ *>(this)); }
         tt_mf_ifaces::delete_bytestream_ext_state(ext_);
         pthread_mutex_destroy(&lock_);
     }
@@ -937,7 +938,7 @@ public:
             *piid == tt_mf_ifaces::IID_IMFSampleOutputStream) {
             tt_mf_ifaces::ByteStreamExtState *ext = nullptr;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (!ext_) ext_ = tt_mf_ifaces::new_bytestream_ext_state(this, this);
                 ext = ext_;
             }
@@ -980,7 +981,7 @@ public:
         HRESULT hr;
         { tt::AppCall app; hr = s_->SetSize(len); }
         if (hr >= 0) {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (pos_ > len) pos_ = len;   /* Windows 11: a shortened stream pulls the position back to its end */
         }
         return hr;
@@ -1029,13 +1030,13 @@ public:
             tt::UnwindLock io_lock(io_);
             if (!is_closed()) {
                 QWORD pos = 0;
-                { tt::ScopedLock l(lock_); pos = pos_; }
+                { tt::SysvScopedLock l(lock_); pos = pos_; }
                 hr = tt_istream_seek(s_, (int64_t)pos, 0 /* STREAM_SEEK_SET */, nullptr, true);
                 if (hr >= 0) hr = tt_istream_read_exact(s_, buf, n, &done_sz, S_OK, true, true);
                 done = (ULONG)done_sz;
                 if (hr >= 0) {
                     if (done > n) done = n;
-                    tt::ScopedLock l(lock_);
+                    tt::SysvScopedLock l(lock_);
                     if (pos_ == pos) pos_ = pos + done;
                 }
             }
@@ -1086,13 +1087,13 @@ public:
             tt::UnwindLock io_lock(io_);
             if (!is_closed()) {
                 QWORD pos = 0;
-                { tt::ScopedLock l(lock_); pos = pos_; }
+                { tt::SysvScopedLock l(lock_); pos = pos_; }
                 hr = tt_istream_seek(s_, (int64_t)pos, 0 /* STREAM_SEEK_SET */, nullptr, true);
                 if (hr >= 0) hr = tt_istream_write_exact(s_, buf, n, &done_sz, S_OK, true, true);
                 done = (ULONG)done_sz;
                 if (hr >= 0) {
                     if (done > n) done = n;
-                    tt::ScopedLock l(lock_);
+                    tt::SysvScopedLock l(lock_);
                     if (pos_ == pos) pos_ = pos + done;
                 }
             }
@@ -1221,7 +1222,7 @@ public:
         if (!s) return nullptr;
         bool ok = false;
         {
-            tt::ScopedWrLock l(g_bsi_live_lock);
+            tt::SysvScopedWrLock l(g_bsi_live_lock);
             if (tt::try_hash_insert_probe(g_live_bs_istream)) {
                 g_live_bs_istream.insert(static_cast<const IStream_ *>(s));
                 ok = true;
@@ -1238,7 +1239,7 @@ public:
     LONG own_refs_ = 1;
     ~ByteStreamIStream()
     {
-        { tt::ScopedWrLock l(g_bsi_live_lock); g_live_bs_istream.erase(static_cast<const IStream_ *>(this)); }
+        { tt::SysvScopedWrLock l(g_bsi_live_lock); g_live_bs_istream.erase(static_cast<const IStream_ *>(this)); }
     }
     [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
@@ -1327,7 +1328,7 @@ public:
         void *to_data = (void *)dst;
         bool is_live_bsi = false;
         {
-            tt::ScopedRdLock l(g_bsi_live_lock);
+            tt::SysvScopedRdLock l(g_bsi_live_lock);
             if (g_live_bs_istream.count(dst)) {
                 is_live_bsi = true;
                 IMFByteStream_ *to_bs = static_cast<ByteStreamIStream *>(dst)->bs_;
@@ -1722,7 +1723,7 @@ static void create_file_job(void *p)
     IMFAsyncResult_ *r = j->r;
     r->AddRef();
     {
-        tt::ScopedLock l(create_lock);
+        tt::SysvScopedLock l(create_lock);
         if (j->cancelled) { drop = s; s = nullptr; hr = MF_E_OPERATION_CANCELLED_; }
         j->stream = s;
         r->SetStatus(hr);
@@ -1760,7 +1761,7 @@ static WINAPI HRESULT tt_MFBeginCreateFile(DWORD access, DWORD mode, DWORD flags
     CreateFileJob *j = new (std::nothrow) CreateFileJob{ r, nullptr, access, mode, flags, path, false, false };
     if (!j) { free(path); r->Release(); return E_OUTOFMEMORY; }
     {
-        tt::ScopedLock l(create_lock);
+        tt::SysvScopedLock l(create_lock);
         if (!tt::try_vec_grow(create_jobs, create_jobs.size() + 1)) {
             l.unlock();
             free(j->path);
@@ -1777,7 +1778,7 @@ static WINAPI HRESULT tt_MFBeginCreateFile(DWORD access, DWORD mode, DWORD flags
             r->Release();
             bool owned = false;
             {
-                tt::ScopedLock l(create_lock);
+                tt::SysvScopedLock l(create_lock);
                 for (size_t i = 0; i < create_jobs.size(); i++) {
                     if (create_jobs[i] == j) {
                         create_jobs.erase(create_jobs.begin() + (long)i);
@@ -1801,7 +1802,7 @@ static WINAPI HRESULT tt_MFBeginCreateFile(DWORD access, DWORD mode, DWORD flags
 /* takes the finished job for a result off the list; a pending one stays on it */
 static CreateFileJob *take_job(tt::IUnknown *unk)
 {
-    tt::ScopedLock l(create_lock);
+    tt::SysvScopedLock l(create_lock);
     for (size_t i = 0; i < create_jobs.size(); i++) {
         CreateFileJob *j = create_jobs[i];
         if ((tt::IUnknown *)j->r != unk) continue;
@@ -1839,7 +1840,7 @@ static WINAPI HRESULT tt_MFCancelCreateFile(tt::IUnknown *cookie)
     if (!cookie) return E_INVALIDARG;
     CreateFileJob *j = nullptr;
     {
-        tt::ScopedLock l(create_lock);
+        tt::SysvScopedLock l(create_lock);
         for (size_t i = 0; i < create_jobs.size(); i++) {
             CreateFileJob *c = create_jobs[i];
             if ((tt::IUnknown *)c->r != cookie) continue;
@@ -3437,7 +3438,7 @@ MediaSource *SourceStream::acquire_source()
 }
 MediaSource *SourceStream::detach_source()
 {
-    tt::ScopedLock l(source_lock_);
+    tt::SysvScopedLock l(source_lock_);
     MediaSource *src = source;
     source = nullptr;
     return src;
@@ -3845,7 +3846,7 @@ public:
         }
         IMFAsyncResult_ *prev = nullptr;
         {
-            tt::ScopedLock l(m_);
+            tt::SysvScopedLock l(m_);
             prev = res_;
             res_ = r;
             if (r) refs.give(r);
@@ -3857,7 +3858,7 @@ public:
     }
     IMFAsyncResult_ *wait()
     {
-        tt::ScopedLock l(m_);
+        tt::SysvScopedLock l(m_);
         while (!done_ && !tt_process_only_exiter()) tt_cond_wait_look(&c_, &m_);   /* Win11 sweep170: sent=0 */
         IMFAsyncResult_ *r = res_;
         res_ = nullptr;
@@ -3900,7 +3901,7 @@ bool has_local_bsh_for_url(const WCHAR *url)
     const WCHAR *ext = nullptr;
     size_t elen = 0;
     if (!extract_url_ext(url, &ext, &elen)) return false;
-    tt::ScopedLock l(local_handlers_lock);
+    tt::SysvScopedLock l(local_handlers_lock);
     for (const auto &h : local_bytestream_handlers) {
         if (h.ext.empty()) continue;
         if (wstr_ieq(h.ext.data(), h.ext.size(), ext, elen)) return true;
@@ -3961,7 +3962,7 @@ HRESULT try_local_bytestream_handlers(IMFByteStream_ *bs, const WCHAR *url, DWOR
 
     std::vector<tt::ComBox<IMFActivate_>> matches;
     {
-        tt::ScopedLock l(local_handlers_lock);
+        tt::SysvScopedLock l(local_handlers_lock);
         for (size_t i = local_bytestream_handlers.size(); i-- > 0;) {
             const auto &h = local_bytestream_handlers[i];
             bool ok = false;
@@ -4056,7 +4057,7 @@ HRESULT try_local_scheme_handlers(const WCHAR *url, DWORD flags, tt::IUnknown *p
     tt::CallRefs refs;
     std::vector<tt::ComBox<IMFActivate_>> matches;
     {
-        tt::ScopedLock l(local_handlers_lock);
+        tt::SysvScopedLock l(local_handlers_lock);
         for (size_t i = local_scheme_handlers.size(); i-- > 0;) {
             const auto &h = local_scheme_handlers[i];
             if (wstr_ieq(h.scheme.data(), h.scheme.size(), scheme, slen)) {
@@ -4187,31 +4188,31 @@ public:
     static ResolverResult *try_acquire(tt::IUnknown *unk)
     {
         if (!unk) return nullptr;
-        tt::ScopedRdLock l(g_mfsrc_live_lock);
+        tt::SysvScopedRdLock l(g_mfsrc_live_lock);
         if (g_live_resolver_results.find(static_cast<void *>(unk)) == g_live_resolver_results.end()) return nullptr;
         auto *rr = static_cast<ResolverResult *>(static_cast<IResolverResult *>(unk));
         return rr->try_addref() ? rr : nullptr;
     }
     bool is_cancelled()
     {
-        tt::ScopedLock l(cancel_lock_);
+        tt::SysvScopedLock l(cancel_lock_);
         return cancelled;
     }
     bool attach_http(tt_http_req *r)
     {
-        tt::ScopedLock l(cancel_lock_);
+        tt::SysvScopedLock l(cancel_lock_);
         if (cancelled) return false;
         active_http_ = r;
         return true;
     }
     void detach_http(tt_http_req *r)
     {
-        tt::ScopedLock l(cancel_lock_);
+        tt::SysvScopedLock l(cancel_lock_);
         if (active_http_ == r) active_http_ = nullptr;
     }
     void cancel()
     {
-        tt::ScopedLock l(cancel_lock_);
+        tt::SysvScopedLock l(cancel_lock_);
         cancelled = true;
         if (active_http_) tt_http_cancel(active_http_);
     }
@@ -4227,7 +4228,7 @@ public:
         if (!rr) return nullptr;
         bool ok = false;
         {
-            tt::ScopedWrLock l(g_mfsrc_live_lock);
+            tt::SysvScopedWrLock l(g_mfsrc_live_lock);
             if (tt::try_hash_insert_probe(g_live_resolver_results)) {
                 g_live_resolver_results.insert(static_cast<void *>(static_cast<IResolverResult *>(rr)));
                 ok = true;
@@ -4239,7 +4240,7 @@ public:
     ~ResolverResult()
     {
         {
-            tt::ScopedWrLock l(g_mfsrc_live_lock);
+            tt::SysvScopedWrLock l(g_mfsrc_live_lock);
             g_live_resolver_results.erase(static_cast<void *>(static_cast<IResolverResult *>(this)));
         }
         pthread_mutex_destroy(&cancel_lock_);
@@ -4772,7 +4773,7 @@ static WINAPI HRESULT tt_MFRegisterLocalSchemeHandler(const WCHAR *scheme, IMFAc
     if (norm.empty() || !probe_activate(activate)) return E_INVALIDARG;
     tt::ComBox<IMFActivate_> act;
     if (!tt::ComBox<IMFActivate_>::retain(activate, act)) return E_OUTOFMEMORY;
-    tt::ScopedLock l(local_handlers_lock);
+    tt::SysvScopedLock l(local_handlers_lock);
     if (!tt::try_vec_grow(local_scheme_handlers, local_scheme_handlers.size() + 1u)) return E_OUTOFMEMORY;
     local_scheme_handlers.push_back({ std::move(norm), std::move(act) });
     return S_OK;
@@ -4787,7 +4788,7 @@ static WINAPI HRESULT tt_MFRegisterLocalByteStreamHandler(const WCHAR *extension
     if ((e.empty() && m.empty()) || !probe_activate(activate)) return E_INVALIDARG;
     tt::ComBox<IMFActivate_> act;
     if (!tt::ComBox<IMFActivate_>::retain(activate, act)) return E_OUTOFMEMORY;
-    tt::ScopedLock l(local_handlers_lock);
+    tt::SysvScopedLock l(local_handlers_lock);
     if (!tt::try_vec_grow(local_bytestream_handlers, local_bytestream_handlers.size() + 1u)) return E_OUTOFMEMORY;
     local_bytestream_handlers.push_back({ std::move(e), std::move(m), std::move(act) });
     return S_OK;
@@ -4820,7 +4821,7 @@ static WINAPI HRESULT tt_MFIsLocallyRegisteredMimeType(const WCHAR *mime, BOOL *
     if (mcopy.empty()) return S_OK;   /* an extension-only handler has no MIME type: "" names none */
     BOOL found = FALSE;
     {
-        tt::ScopedLock l(local_handlers_lock);
+        tt::SysvScopedLock l(local_handlers_lock);
         for (const auto &h : local_bytestream_handlers)
             if (wstr_ieq(h.mime.data(), h.mime.size(), (const WCHAR *)mcopy.data(), mcopy.size())) { found = TRUE; break; }
     }
@@ -4839,7 +4840,7 @@ static WINAPI HRESULT tt_MFIsLocallyRegisteredSchemeHandler(const WCHAR *scheme,
     if (!n) return S_OK;
     BOOL found = FALSE;
     {
-        tt::ScopedLock l(local_handlers_lock);
+        tt::SysvScopedLock l(local_handlers_lock);
         for (const auto &h : local_scheme_handlers)
             if (wstr_ieq(h.scheme.data(), h.scheme.size(), (const WCHAR *)scopy.data(), n)) { found = TRUE; break; }
     }
@@ -4851,7 +4852,7 @@ void tt_mf_copy_local_handlers(bool schemes, void (*cb)(const WCHAR *, void *), 
 {
     std::vector<std::vector<WCHAR>> items;
     {
-        tt::ScopedLock l(local_handlers_lock);
+        tt::SysvScopedLock l(local_handlers_lock);
         if (schemes) {
             for (const auto &h : local_scheme_handlers) {
                 if (h.scheme.empty()) continue;

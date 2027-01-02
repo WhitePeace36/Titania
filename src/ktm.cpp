@@ -14,6 +14,7 @@
 #include "util/sa_copy.h"
 #include "util/sd_probe.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include <atomic>
 #include <cerrno>
 #include <cstdlib>
@@ -142,7 +143,7 @@ WINAPI int tt_ktm_tx_state(HANDLE h)
     KtmRef<tx_state> t;
     if (tx_get(h, 0, t)) return -1;
     auto &reg = ktm_reg();
-    tt::ScopedLock lk(reg.mu);
+    tt::SysvScopedLock lk(reg.mu);
     return (int)t->state;
 }
 
@@ -197,7 +198,7 @@ static WINAPI HANDLE tt_CreateTransaction(void *sa, void *uow, DWORD opts, DWORD
     DWORD reg_err = 0;
     {
         auto &reg = ktm_reg();
-        tt::ScopedLock lk(reg.mu);
+        tt::SysvScopedLock lk(reg.mu);
         if (reg.txs.find(guid_key(id)) == reg.txs.end() && !tt::try_hash_insert_probe(reg.txs))
             reg_err = ERROR_NOT_ENOUGH_MEMORY;
         else if (!reg_insert_locked(reg.txs, id, o))
@@ -237,7 +238,7 @@ static WINAPI HANDLE tt_OpenTransaction(DWORD desired_access, void *tx_id)
     tt_object *found = nullptr;
     {
         auto &reg = ktm_reg();
-        tt::ScopedLock lk(reg.mu);
+        tt::SysvScopedLock lk(reg.mu);
         auto it = reg.txs.find(guid_key(g));
         if (it != reg.txs.end() && tt_object_handle_pin(it->second)) found = it->second;
     }
@@ -257,7 +258,7 @@ static WINAPI BOOL tt_CommitTransaction(HANDLE h)
     std::vector<std::pair<tt_object *, tt_ktm::KtmNotification>> pending_notifs;
     {
         auto &reg = ktm_reg();
-        tt::ScopedLock lk(reg.mu);
+        tt::SysvScopedLock lk(reg.mu);
         if (t->state == 1) { tt_set_last_error(KTM_ERR_TRANSACTION_ALREADY_COMMITTED); return FALSE; }
         if (t->state == 2) { tt_set_last_error(KTM_ERR_TRANSACTION_ALREADY_ABORTED); return FALSE; }
         size_t nnotifs = 0;
@@ -313,7 +314,7 @@ static WINAPI BOOL tt_RollbackTransaction(HANDLE h)
     std::unordered_map<std::string, tt_ktm::TxStagedFile> staged;
     {
         auto &reg = ktm_reg();
-        tt::ScopedLock lk(reg.mu);
+        tt::SysvScopedLock lk(reg.mu);
         if (t->state == 1) { tt_set_last_error(KTM_ERR_TRANSACTION_ALREADY_COMMITTED); return FALSE; }
         if (t->state == 2) return TRUE;
         t->state = 2;
@@ -361,7 +362,7 @@ static WINAPI BOOL tt_GetTransactionInformation(HANDLE h, DWORD *outcome, DWORD 
     std::u16string desc_copy;
     {
         auto &reg = ktm_reg();
-        tt::ScopedLock lk(reg.mu);
+        tt::SysvScopedLock lk(reg.mu);
         st_val = t->state;
         iso_val = t->iso;
         isof_val = t->isof;
@@ -414,7 +415,7 @@ static WINAPI BOOL tt_SetTransactionInformation(HANDLE h, DWORD iso, DWORD isof,
         return FALSE;
     }
     auto &reg = ktm_reg();
-    tt::ScopedLock lk(reg.mu);
+    tt::SysvScopedLock lk(reg.mu);
     if (t->state != 0) {
         tt_set_last_error(KTM_ERR_TRANSACTION_NOT_ACTIVE);
         return FALSE;
@@ -467,7 +468,7 @@ static WINAPI HANDLE tt_CreateTransactionManager(void *sa, LPWSTR log_file_name,
     bool inserted = false;
     {
         auto &reg = ktm_reg();
-        tt::ScopedLock lk(reg.mu);
+        tt::SysvScopedLock lk(reg.mu);
         if (reg.tms.find(guid_key(m->id)) != reg.tms.end() || tt::try_hash_insert_probe(reg.tms)) {
             reg_insert_locked(reg.tms, m->id, o);
             inserted = true;
@@ -506,7 +507,7 @@ static WINAPI HANDLE tt_OpenTransactionManager(LPWSTR log_file_name, DWORD desir
     tt_object *found = nullptr;
     {
         auto &reg = ktm_reg();
-        tt::ScopedLock lk(reg.mu);
+        tt::SysvScopedLock lk(reg.mu);
         for (auto &kv : reg.tms) {
             tt_object *o = kv.second;
             if (__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0) continue;
@@ -535,7 +536,7 @@ static WINAPI HANDLE tt_OpenTransactionManagerById(void *tm_id, DWORD desired_ac
     tt_object *found = nullptr;
     {
         auto &reg = ktm_reg();
-        tt::ScopedLock lk(reg.mu);
+        tt::SysvScopedLock lk(reg.mu);
         auto it = reg.tms.find(guid_key(g));
         if (it != reg.tms.end() && tt_object_handle_pin(it->second)) found = it->second;
     }
@@ -568,7 +569,7 @@ static WINAPI BOOL tt_GetCurrentClockTransactionManager(HANDLE h, void *vclock_o
     int64_t vc = 0;
     {
         auto &reg = ktm_reg();
-        tt::ScopedLock lk(reg.mu);
+        tt::SysvScopedLock lk(reg.mu);
         vc = m->vclock;
     }
     if (!tt_poke_copy(vclock_out, &vc, sizeof(vc))) {
@@ -583,7 +584,7 @@ static WINAPI BOOL tt_RecoverTransactionManager(HANDLE h)
     KtmRef<tm_state> m;
     if (DWORD err = tm_get(h, tt_ktm::TM_RECOVER, m)) { tt_set_last_error(err); return FALSE; }
     auto &reg = ktm_reg();
-    tt::ScopedLock lk(reg.mu);
+    tt::SysvScopedLock lk(reg.mu);
     if (m->volatile_tm) {
         tt_set_last_error(KTM_ERR_TM_VOLATILE);
         return FALSE;
@@ -606,7 +607,7 @@ static WINAPI BOOL tt_RollforwardTransactionManager(HANDLE h, void *vclock_in)
         has_vc = true;
     }
     auto &reg = ktm_reg();
-    tt::ScopedLock lk(reg.mu);
+    tt::SysvScopedLock lk(reg.mu);
     if (has_vc && vc > m->vclock) m->vclock = vc;
     m->recovered = true;
     return TRUE;
@@ -625,7 +626,7 @@ static WINAPI BOOL tt_RenameTransactionManager(LPWSTR log_file_name, void *exist
         return FALSE;
     }
     auto &reg = ktm_reg();
-    tt::ScopedLock lk(reg.mu);
+    tt::SysvScopedLock lk(reg.mu);
     auto it = reg.tms.find(guid_key(g));
     if (it == reg.tms.end() || __atomic_load_n(&it->second->refs, __ATOMIC_ACQUIRE) <= 0) {
         tt_set_last_error(KTM_ERR_TRANSACTIONMANAGER_NOT_FOUND);
@@ -698,7 +699,7 @@ static WINAPI HANDLE tt_CreateResourceManager(void *sa, void *rm_id, DWORD creat
     DWORD reg_err = 0;
     {
         auto &reg = ktm_reg();
-        tt::ScopedLock lk(reg.mu);
+        tt::SysvScopedLock lk(reg.mu);
         if (reg.rms.find(guid_key(id)) == reg.rms.end() && !tt::try_hash_insert_probe(reg.rms))
             reg_err = ERROR_NOT_ENOUGH_MEMORY;
         else if (!reg_insert_locked(reg.rms, id, o))
@@ -737,7 +738,7 @@ static WINAPI HANDLE tt_OpenResourceManager(DWORD desired_access, HANDLE tm_hand
     tt_object *found = nullptr;
     {
         auto &reg = ktm_reg();
-        tt::ScopedLock lk(reg.mu);
+        tt::SysvScopedLock lk(reg.mu);
         auto it = reg.rms.find(guid_key(g));
         if (it != reg.rms.end() && tt_object_handle_pin(it->second)) found = it->second;
     }
@@ -755,7 +756,7 @@ static WINAPI BOOL tt_RecoverResourceManager(HANDLE h)
     bool first = false;
     {
         auto &reg = ktm_reg();
-        tt::ScopedLock lk(reg.mu);
+        tt::SysvScopedLock lk(reg.mu);
         first = !r->recovered;
         r->recovered = true;
     }
@@ -829,7 +830,7 @@ static WINAPI BOOL tt_GetNotificationResourceManager(HANDLE h, void *notif, ULON
     ULONG need = 0;
     {
         tt_ktm::RmRefGuard rm_guard(r);
-        tt::ScopedLock lk(r->nq_mu);
+        tt::SysvScopedLock lk(r->nq_mu);
         while (r->nq.empty() && !r->closed && !tt_process_only_exiter()) {
             if (timeout_ms == 0) {
                 lk.unlock();
@@ -968,7 +969,7 @@ static WINAPI HANDLE tt_CreateEnlistment(void *sa, HANDLE rm_handle, HANDLE tx_h
     if (DWORD err = tx_get(tx_handle, tt_ktm::TX_ENLIST, t)) { tt_set_last_error(err); return INVALID_HANDLE_VALUE; }
     {
         auto &reg = ktm_reg();
-        tt::ScopedLock lk(reg.mu);
+        tt::SysvScopedLock lk(reg.mu);
         if (t->state != 0) {
             tt_set_last_error(KTM_ERR_TRANSACTION_NOT_ACTIVE);
             return INVALID_HANDLE_VALUE;
@@ -1000,7 +1001,7 @@ static WINAPI HANDLE tt_CreateEnlistment(void *sa, HANDLE rm_handle, HANDLE tx_h
     bool inserted = false;
     {
         auto &reg = ktm_reg();
-        tt::ScopedLock lk(reg.mu);
+        tt::SysvScopedLock lk(reg.mu);
         if (reg.enlists.find(guid_key(e->id)) != reg.enlists.end() || tt::try_hash_insert_probe(reg.enlists)) {
             reg_insert_locked(reg.enlists, e->id, o);
             inserted = true;
@@ -1036,7 +1037,7 @@ static WINAPI HANDLE tt_OpenEnlistment(DWORD desired_access, HANDLE rm_handle, v
     tt_object *found = nullptr;
     {
         auto &reg = ktm_reg();
-        tt::ScopedLock lk(reg.mu);
+        tt::SysvScopedLock lk(reg.mu);
         auto it = reg.enlists.find(guid_key(g));
         if (it != reg.enlists.end() && tt_object_handle_pin(it->second)) found = it->second;
     }
@@ -1090,7 +1091,7 @@ static WINAPI BOOL tt_SetEnlistmentRecoveryInformation(HANDLE h, ULONG buf_size,
     BYTE *old = nullptr;
     {
         auto &reg = ktm_reg();
-        tt::ScopedLock lk(reg.mu);
+        tt::SysvScopedLock lk(reg.mu);
         old = e->recovery_data;
         e->recovery_data = staged;
         e->recovery_size = buf_size;
@@ -1108,7 +1109,7 @@ static WINAPI BOOL tt_GetEnlistmentRecoveryInformation(HANDLE h, ULONG buf_size,
     bool oom = false;
     {
         auto &reg = ktm_reg();
-        tt::ScopedLock lk(reg.mu);
+        tt::SysvScopedLock lk(reg.mu);
         need = (ULONG)e->recovery_size;
         if (need > 0 && buf && buf_size >= need) {
             copy = (BYTE *)malloc(need);
@@ -1146,7 +1147,7 @@ static WINAPI BOOL tt_RecoverEnlistment(HANDLE h, void *enlist_key)
     KtmRef<enlist_state> e;
     if (DWORD err = enlist_get(h, tt_ktm::EN_RECOVER, e)) { tt_set_last_error(err); return FALSE; }
     auto &reg = ktm_reg();
-    tt::ScopedLock lk(reg.mu);
+    tt::SysvScopedLock lk(reg.mu);
     e->key = enlist_key;
     return TRUE;
 }
@@ -1168,7 +1169,7 @@ static BOOL enlist_phase_op(HANDLE h, void *vclock, DWORD target_phase, bool req
     tt_ktm::KtmNotification kn{};
     {
         auto &reg = ktm_reg();
-        tt::ScopedLock lk(reg.mu);
+        tt::SysvScopedLock lk(reg.mu);
         if (require_superior && !(e->create_opts & 0x00000001u)) {
             tt_set_last_error(KTM_ERR_ENLISTMENT_NOT_SUPERIOR);
             return FALSE;

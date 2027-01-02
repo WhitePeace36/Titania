@@ -34,6 +34,7 @@
 #include "util/read_once.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <new>
 #include <string>
 #include <vector>
@@ -148,7 +149,7 @@ HWND find_target_hwnd(HWND h)
     };
     while (h && visit(h)) {
         {
-            tt::ScopedLock l(drop_lock);
+            tt::SysvScopedLock l(drop_lock);
             for (auto &d : drop_targets) if (d.first == h) return h;
         }
         tt_window *w = tt_window_get(h);
@@ -176,7 +177,7 @@ IDropTarget_ *target_of(HWND h, HWND *found)
         };
         while (h && visit(h)) {
             {
-                tt::ScopedLock l(drop_lock);
+                tt::SysvScopedLock l(drop_lock);
                 for (auto &d : drop_targets) if (d.first == h) { box = d.second; box->pin(); hit = h; break; }
             }
             if (box) break;
@@ -504,7 +505,7 @@ public:
             for (;;) {
                 StoredMed *m = nullptr;
                 {
-                    tt::ScopedLock l(self->lock_);
+                    tt::SysvScopedLock l(self->lock_);
                     while (!self->stored_.empty()) {
                         StoredEntry e = std::move(self->stored_.back());
                         self->stored_.pop_back();
@@ -545,7 +546,7 @@ public:
         FORMATETC_ fe = {};
         if (!f || !tt_peek_copy(&fe, f, sizeof fe)) return E_INVALIDARG;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             int idx = find_stored_locked(fe);
             if (idx >= 0) {
                 DWORD avail = stored_[idx].has_bytes ? (TYMED_HGLOBAL | TYMED_ISTREAM) : (stored_[idx].med ? stored_[idx].med->med.tymed : 0);
@@ -568,7 +569,7 @@ public:
             STGMEDIUM_ dup = {};
             bool dup_ok = false;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 int idx = find_stored_locked(fe);
                 if (idx >= 0) {
                     found_stored = true;
@@ -762,7 +763,7 @@ public:
         }
         StoredMed *old_med = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             int idx = find_stored_locked(fe);
             if (idx >= 0) {
                 if (!stored_[idx].has_bytes && stored_[idx].med) old_med = stored_[idx].med;
@@ -792,7 +793,7 @@ public:
                 list.push_back({ (WORD)x.first, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL | TYMED_ISTREAM });
         }
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (const auto &s : stored_) {
                 bool dup = false;
                 for (auto &it : list) {
@@ -910,7 +911,7 @@ void forget_current(bool leave, uint64_t only_id = 0)
 {
     IncomingRefs *old = nullptr;
     {
-        tt::ScopedLock l(drop_lock);
+        tt::SysvScopedLock l(drop_lock);
         if (only_id && in.id != only_id) return;
         old = in.obj;
         in = incoming();
@@ -931,7 +932,7 @@ void event_over(void *p)
 void on_dnd(void *p)
 {
     dnd_event *e;
-    { tt::ScopedLock l(drop_lock); e = static_cast<dnd_event *>(posted.take(p)); }
+    { tt::SysvScopedLock l(drop_lock); e = static_cast<dnd_event *>(posted.take(p)); }
     if (!e) return;
     tt::CallRefs refs;   /* the target may raise an exception */
     refs.hold(e, event_over);
@@ -945,7 +946,7 @@ void on_dnd(void *p)
     IncomingRefs *old = nullptr, *over = nullptr;
     DWORD over_allowed = 0;
     {
-        tt::ScopedLock l(drop_lock);
+        tt::SysvScopedLock l(drop_lock);
         if (e->kind != 2 && (in.id != e->id || th != in.target)) {
             entered_new = true;
             same_id = (in.id == e->id);
@@ -974,7 +975,7 @@ void on_dnd(void *p)
             for (const std::string &m : e->mimes) if (m == tt_wl_drag_marker()) own = true;
             IDataObject_ *src_data = nullptr;
             if (own) {
-                tt::ScopedLock l(drop_lock);
+                tt::SysvScopedLock l(drop_lock);
                 if (src.active && src.tid == current_tid()) src_data = src.data;
             }
             IDataObject_ *data = nullptr;
@@ -988,7 +989,7 @@ void on_dnd(void *p)
             refs.hold(nr, unpin);
             IncomingRefs *prev = nullptr;
             {
-                tt::ScopedLock l(drop_lock);
+                tt::SysvScopedLock l(drop_lock);
                 prev = in.obj;
                 in = incoming();
                 in.id = e->id; in.target = th; in.obj = nr;
@@ -1001,14 +1002,14 @@ void on_dnd(void *p)
             if (FAILED(ehr)) eff = 0;
             DWORD masked = eff & allowed;
             {
-                tt::ScopedLock l(drop_lock);
+                tt::SysvScopedLock l(drop_lock);
                 if (in.obj == nr && in.id == e->id) in.effect = masked;
             }
             feedback(e->id, masked, mime);
             refs.undo(nr);
         } else {
             {
-                tt::ScopedLock l(drop_lock);
+                tt::SysvScopedLock l(drop_lock);
                 if (!in.obj) in.id = e->id;
             }
             feedback(e->id, 0, std::string());
@@ -1023,7 +1024,7 @@ void on_dnd(void *p)
         bool changed = false;
         std::string fb_mime;
         {
-            tt::ScopedLock l(drop_lock);
+            tt::SysvScopedLock l(drop_lock);
             if (in.obj == over && in.id == e->id && masked != in.effect) {
                 in.effect = masked;
                 fb_mime = in.mime;
@@ -1039,7 +1040,7 @@ void on_dnd(void *p)
         bool can_drop = false, do_leave = false;
         DWORD drop_allowed = 0;
         {
-            tt::ScopedLock l(drop_lock);
+            tt::SysvScopedLock l(drop_lock);
             drop_obj = in.obj;
             can_drop = drop_obj && drop_obj->t && in.id == e->id && in.effect != 0;
             do_leave = !can_drop && (in.id == e->id);
@@ -1186,7 +1187,7 @@ void src_event_over(void *p) { src_event *e = (src_event *)p; if (e->fd >= 0) cl
 void on_src_event(void *p)   /* the dragging thread */
 {
     src_event *e;
-    { tt::ScopedLock l(drop_lock); e = static_cast<src_event *>(src_posted.take(p)); }
+    { tt::SysvScopedLock l(drop_lock); e = static_cast<src_event *>(src_posted.take(p)); }
     if (!e) return;
     tt::CallRefs refs;   /* the data object may raise an exception: who reads its data sees the end */
     refs.hold(e, src_event_over);
@@ -1213,7 +1214,7 @@ void src_callback(int ev, const char *mime, int fd, uint32_t action)   /* the ev
 {
     src_event *e = new (std::nothrow) src_event{ {}, ev, mime ? mime : "", fd, action };
     if (!e) { if (fd >= 0) close(fd); return; }
-    tt::ScopedLock l(drop_lock);
+    tt::SysvScopedLock l(drop_lock);
     if (!src.active || !src_posted.post(src.thread, on_src_event, e)) src_event_over(e);
 }
 bool test_wl_drag_arm = false, test_wl_drag_active = false;   /* drop_lock */
@@ -1230,7 +1231,7 @@ HRESULT wayland_drag(IDropSource_ *source, DWORD ok, DWORD *effect, DWORD drag_b
     refs.hold(&src, [](void *) {
         bool was_test = false;
         {
-            tt::ScopedLock l(drop_lock);
+            tt::SysvScopedLock l(drop_lock);
             was_test = test_wl_drag_active;
             test_wl_drag_active = false;
         }
@@ -1302,7 +1303,7 @@ void source_over(void *)
 {
     tt_thread *t = nullptr;
     {
-        tt::ScopedLock l(drop_lock);
+        tt::SysvScopedLock l(drop_lock);
         t = src.thread;
         src = source_state();
         __atomic_store_n(&g_ole_src_thread, (tt_thread *)nullptr, __ATOMIC_RELEASE);
@@ -1321,7 +1322,7 @@ void tt_ole_thread_exit(tt_thread *t)
     for (;;) {
         dnd_event *e; src_event *s;
         {
-            tt::ScopedLock l(drop_lock);
+            tt::SysvScopedLock l(drop_lock);
             e = static_cast<dnd_event *>(posted.take_from(t));
             s = e ? nullptr : static_cast<src_event *>(src_posted.take_from(t));
             if (!e && !s && src.active && src.thread == t) {
@@ -1355,7 +1356,7 @@ void tt_ole_on_dnd(int kind, uint64_t id, HWND target, POINT screen, const std::
     if (!e) { if (kind == 3) finish(id, 0); return; }
     bool sent;
     {
-        tt::ScopedLock l(drop_lock);
+        tt::SysvScopedLock l(drop_lock);
         sent = t && tt_window_get(target) && posted.post(t, on_dnd, e);   /* (a thread that ends has no window any more when it looks at what is left) */
     }
     if (!sent) event_over(e);
@@ -1372,7 +1373,7 @@ static WINAPI HRESULT tt_RegisterDragDrop(HWND h, tt::IUnknown *target)
     if (!tt_ole_dragdrop_ready()) return E_OUTOFMEMORY;   /* CoInitialize is not enough, as on Windows */
     if (tt_com_apartment() < 0) return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
     {
-        tt::ScopedLock l(drop_lock);
+        tt::SysvScopedLock l(drop_lock);
         for (auto &d : drop_targets) if (d.first == h) return DRAGDROP_E_ALREADYREGISTERED;
     }
     if (!tt_probe_com_iface(target, 3, true)) return E_INVALIDARG;
@@ -1381,7 +1382,7 @@ static WINAPI HRESULT tt_RegisterDragDrop(HWND h, tt::IUnknown *target)
     if (!box) { tt::com_release_safe(target); return E_OUTOFMEMORY; }
     bool dup = false, oom = false;
     {
-        tt::ScopedLock l(drop_lock);
+        tt::SysvScopedLock l(drop_lock);
         for (auto &d : drop_targets) if (d.first == h) { dup = true; break; }
         if (!dup) {
             if (!tt::try_vec_grow(drop_targets, drop_targets.size() + 1u)) oom = true;
@@ -1398,7 +1399,7 @@ static WINAPI HRESULT tt_RevokeDragDrop(HWND h)
     bool valid = tt_window_get(h) != nullptr;
     DropBox *b = nullptr;
     {
-        tt::ScopedLock l(drop_lock);
+        tt::SysvScopedLock l(drop_lock);
         for (size_t k = 0; k < drop_targets.size(); k++) if (drop_targets[k].first == h) { b = drop_targets[k].second; drop_targets.erase(drop_targets.begin() + (long)k); break; }
     }
     if (valid) API_FN("user32", "RemovePropW", HANDLE (WINAPI *)(HWND, const WCHAR *))(h, ole_drop_prop);
@@ -1414,7 +1415,7 @@ static WINAPI HRESULT tt_DoDragDrop(IDataObject_ *data, IDropSource_ *source, DW
     if (!tt_probe_com_iface(data, 9, true) || !tt_probe_com_iface(source, 5, true)) return E_INVALIDARG;
     *effect = 0;
     {
-        tt::ScopedLock l(drop_lock);
+        tt::SysvScopedLock l(drop_lock);
         if (src.active) return E_UNEXPECTED_;   /* one drag at a time */
         src = source_state();
         src.active = true; src.data = data; src.tid = current_tid(); src.thread = tt_current(); if (src.thread) tt_thread_ref(src.thread);
@@ -1430,7 +1431,7 @@ static WINAPI HRESULT tt_DoDragDrop(IDataObject_ *data, IDropSource_ *source, DW
     *mimes.v = tt_clip_mimes_of_formats(formats_of(data));
     IDataObject_ *gone = nullptr;
     {
-        tt::ScopedLock l(drop_lock);
+        tt::SysvScopedLock l(drop_lock);
         for (size_t i = 0; i < drag_images.size(); i++) if (drag_images[i].data == data) { *img = std::move(drag_images[i]); img->data = nullptr; gone = forget_image_locked(i); break; }
     }
     if (gone) tt::com_release_safe(gone);
@@ -1438,7 +1439,7 @@ static WINAPI HRESULT tt_DoDragDrop(IDataObject_ *data, IDropSource_ *source, DW
     if (!mimes.v->empty()) {
         tt_drag_icon icon = { img->w, img->h, (int)img->hot.x, (int)img->hot.y, img->px.get() };
         {
-            tt::ScopedLock l(drop_lock);
+            tt::SysvScopedLock l(drop_lock);
             if (test_wl_drag_arm) {
                 test_wl_drag_arm = false;
                 test_wl_drag_active = true;
@@ -1474,7 +1475,7 @@ static WINAPI LONG tt_TitaniaInjectDrag(int kind, HWND top, int x, int y, const 
     if (kind == 5) return test_offer.finished ? (LONG)test_offer.finish_effect : -1;
     if (kind == 10) {
         /* Arm fake Wayland DoDragDrop source mode (headless test hook). */
-        tt::ScopedLock l(drop_lock);
+        tt::SysvScopedLock l(drop_lock);
         test_wl_drag_arm = (allowed != 0);
         test_wl_drag_mimes.clear();
         return 1;
@@ -1485,7 +1486,7 @@ static WINAPI LONG tt_TitaniaInjectDrag(int kind, HWND top, int x, int y, const 
         if (!items || pipe2(pfd, 0x80000 /* O_CLOEXEC */)) return -3;
         int old_fd = -1;
         {
-            tt::ScopedLock l(drop_lock);
+            tt::SysvScopedLock l(drop_lock);
             old_fd = test_wl_send_fd;
             test_wl_send_fd = pfd[0];
         }
@@ -1502,7 +1503,7 @@ static WINAPI LONG tt_TitaniaInjectDrag(int kind, HWND top, int x, int y, const 
         /* Read bytes written by kind 11 into mime_out (capacity = allowed); returns byte count or -1. */
         int rfd = -1;
         {
-            tt::ScopedLock l(drop_lock);
+            tt::SysvScopedLock l(drop_lock);
             rfd = test_wl_send_fd;
             test_wl_send_fd = -1;
         }
@@ -1523,7 +1524,7 @@ static WINAPI LONG tt_TitaniaInjectDrag(int kind, HWND top, int x, int y, const 
     }
     if (kind == 14) {
         /* Query whether test_wl_drag_mimes contains MIME `items`. */
-        tt::ScopedLock l(drop_lock);
+        tt::SysvScopedLock l(drop_lock);
         if (!items) return (LONG)test_wl_drag_mimes.size();
         for (const std::string &m : test_wl_drag_mimes) if (m == items) return 1;
         return 0;
@@ -1610,7 +1611,7 @@ struct DragHelper final : tt::Com<DragHelper, IDragSourceHelper2_> {
         IDataObject_ *gone[2] = {};
         bool oom = false;
         {
-            tt::ScopedLock l(drop_lock);
+            tt::SysvScopedLock l(drop_lock);
             if (drag_images.size() < 8 && !tt::try_vec_grow(drag_images, drag_images.size() + 1)) {
                 oom = true;
             } else {

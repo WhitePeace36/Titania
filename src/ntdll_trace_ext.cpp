@@ -26,6 +26,7 @@
 #include "util/readlink_str.h"
 #include "util/retire_drain.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include <deque>
 #include <memory>
 #include <new>
@@ -288,7 +289,7 @@ static WINAPI NTSTATUS tt_RtlInitializeStackTraceDataBase(void *commit_base, SIZ
     USHORT depth = capture_pe_caller_bt(__builtin_frame_address(0), kMaxStackDepth, bt);
     if (!depth) return 0;
 
-    tt::ScopedLock l(g_stdb.lock);
+    tt::SysvScopedLock l(g_stdb.lock);
     if (!g_stdb.initialized) {
         g_stdb.initialized = true;
         g_stdb.committed = 65536u;
@@ -322,7 +323,7 @@ static WINAPI NTSTATUS tt_RtlQueryProcessBackTraceInformation(RTL_DEBUG_INFO_ *b
     ULONG committed = 0, reserved = 0, lookups = 0;
     std::vector<StackTraceRecord> snap;
     {
-        tt::ScopedLock l(g_stdb.lock);
+        tt::SysvScopedLock l(g_stdb.lock);
         committed = g_stdb.committed;
         reserved = g_stdb.reserved;
         lookups = g_stdb.lookups;
@@ -444,7 +445,7 @@ void drain_retired_trace_dbs()
     tt::UnwindUndo repush_u(nullptr, repush_retired_trace_dbs, /*at_end=*/true);
     RTL_TRACE_DATABASE_ *list = nullptr;
     {
-        tt::ScopedLock l(g_trace_db_lock);
+        tt::SysvScopedLock l(g_trace_db_lock);
         list = g_retired_trace_dbs;
         __atomic_store_n(&g_retired_trace_dbs, (RTL_TRACE_DATABASE_ *)nullptr, __ATOMIC_RELEASE);
         for (RTL_TRACE_DATABASE_ *db = list; db; db = db->RetiredNext)
@@ -468,7 +469,7 @@ void drain_retired_trace_dbs()
 bool acquire_trace_db(RTL_TRACE_DATABASE_ *db, bool allow_destroying = false)
 {
     if (!db) return false;
-    tt::ScopedLock l(g_trace_db_lock);
+    tt::SysvScopedLock l(g_trace_db_lock);
     if (!g_trace_dbs.count(db) || db->Refs <= 0) return false;
     if (!allow_destroying) {
         if (db->Destroying || __atomic_load_n(&db->Magic, __ATOMIC_ACQUIRE) != kTraceDbMagic ||
@@ -484,7 +485,7 @@ void release_trace_db(RTL_TRACE_DATABASE_ *db)
     if (!db) return;
     bool destroy_now = false;
     {
-        tt::ScopedLock l(g_trace_db_lock);
+        tt::SysvScopedLock l(g_trace_db_lock);
         if (--db->Refs == 0) {
             g_trace_dbs.erase(db);
             destroy_now = true;
@@ -649,7 +650,7 @@ static WINAPI RTL_TRACE_DATABASE_ *tt_RtlTraceDatabaseCreate(ULONG buckets, SIZE
     db->Destroying = false;
     __atomic_store_n(&db->Magic, kTraceDbMagic, __ATOMIC_RELEASE);
     {
-        tt::ScopedLock l(g_trace_db_lock);
+        tt::SysvScopedLock l(g_trace_db_lock);
         if (!tt::try_hash_insert_probe(g_trace_dbs)) {
             l.unlock();
             __atomic_store_n(&db->Magic, 0u, __ATOMIC_RELEASE);
@@ -667,7 +668,7 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseDestroy(RTL_TRACE_DATABASE_ *db)
 {
     if (!db) return FALSE;
     {
-        tt::ScopedLock l(g_trace_db_lock);
+        tt::SysvScopedLock l(g_trace_db_lock);
         if (!g_trace_dbs.count(db) || db->Destroying) return FALSE;
         db->Destroying = true;
     }
@@ -1305,7 +1306,7 @@ NTSTATUS tt_alpc_cl_register_channel(void *chan, void *buf, ULONG size,
     if (!chan) return ST_INVALID_HANDLE_;
     if (!buf || size < 64u) return ST_INVALID_PARAMETER;
     {
-        tt::ScopedLock l(g_alpc_cl_mu);
+        tt::SysvScopedLock l(g_alpc_cl_mu);
         if (g_alpc_cl_by_chan.count((uintptr_t)chan) ||
             g_alpc_cl_by_buf.count((uintptr_t)buf))
             return ST_CONFLICTING_ADDR_;
@@ -1337,7 +1338,7 @@ NTSTATUS tt_alpc_cl_register_channel(void *chan, void *buf, ULONG size,
     if (!tt_poke_copy(buf, &hdr, sizeof(hdr))) return ST_ACCESS_VIOLATION;
 
     {
-        tt::ScopedLock l(g_alpc_cl_mu);
+        tt::SysvScopedLock l(g_alpc_cl_mu);
         if (g_alpc_cl_by_chan.count((uintptr_t)chan) ||
             g_alpc_cl_by_buf.count((uintptr_t)buf))
             return ST_CONFLICTING_ADDR_;
@@ -1358,7 +1359,7 @@ NTSTATUS tt_alpc_cl_unregister_channel(void *chan)
     if (!chan) return ST_INVALID_HANDLE_;
     AlpcClRef cl;
     {
-        tt::ScopedLock l(g_alpc_cl_mu);
+        tt::SysvScopedLock l(g_alpc_cl_mu);
         auto cit = g_alpc_cl_by_chan.find((uintptr_t)chan);
         if (cit != g_alpc_cl_by_chan.end()) {
             cl = cit->second;
@@ -1378,12 +1379,12 @@ NTSTATUS tt_alpc_cl_rundown_channel(void *chan)
     if (!chan) return ST_INVALID_HANDLE_;
     AlpcClRef cl;
     {
-        tt::ScopedLock l(g_alpc_cl_mu);
+        tt::SysvScopedLock l(g_alpc_cl_mu);
         auto it = g_alpc_cl_by_chan.find((uintptr_t)chan);
         if (it != g_alpc_cl_by_chan.end()) cl = it->second;
     }
     if (!cl) return ST_NOT_FOUND_;
-    tt::ScopedLock lk(cl->mu);
+    tt::SysvScopedLock lk(cl->mu);
     cl->rundown = true;
     return ST_SUCCESS;
 }
@@ -1393,12 +1394,12 @@ NTSTATUS tt_alpc_cl_adjust_concurrency_channel(void *chan, ULONG count)
     if (!chan) return ST_INVALID_HANDLE_;
     AlpcClRef cl;
     {
-        tt::ScopedLock l(g_alpc_cl_mu);
+        tt::SysvScopedLock l(g_alpc_cl_mu);
         auto it = g_alpc_cl_by_chan.find((uintptr_t)chan);
         if (it != g_alpc_cl_by_chan.end()) cl = it->second;
     }
     if (!cl) return ST_NOT_FOUND_;
-    tt::ScopedLock lk(cl->mu);
+    tt::SysvScopedLock lk(cl->mu);
     cl->concurrency = count;
     return ST_SUCCESS;
 }
@@ -1414,7 +1415,7 @@ bool tt_alpc_cl_enqueue(void *chan, const void *hdr, size_t hdr_sz, const BYTE *
     if (!chan || !hdr || !hdr_sz) return false;
     AlpcClRef cl;
     {
-        tt::ScopedLock l(g_alpc_cl_mu);
+        tt::SysvScopedLock l(g_alpc_cl_mu);
         auto it = g_alpc_cl_by_chan.find((uintptr_t)chan);
         if (it == g_alpc_cl_by_chan.end()) return false;
         cl = it->second;
@@ -1427,7 +1428,7 @@ bool tt_alpc_cl_enqueue(void *chan, const void *hdr, size_t hdr_sz, const BYTE *
     size_t slot_len = (raw_slot + 15u) & ~(size_t)15u;
     if (slot_len < raw_slot || slot_len > UINT32_MAX) return false;
 
-    tt::ScopedLock lk(cl->mu);
+    tt::SysvScopedLock lk(cl->mu);
     if (cl->rundown || slot_len > (size_t)(cl->size - cl->data_off)) return false;
     ULONG slen = (ULONG)slot_len;
     ULONG off = cl->write_pos;
@@ -1474,7 +1475,7 @@ static WINAPI NTSTATUS tt_AlpcRegisterCompletionList(HANDLE port, void *buf, ULO
     if (NTSTATUS st = get_alpc_cl_port(port, ch)) return st;
     NTSTATUS st = tt_alpc_cl_register_channel(ch.get(), buf, size, concurrency, attr_flags);
     if (st == ST_SUCCESS) {
-        tt::ScopedLock l(ch->mu);
+        tt::SysvScopedLock l(ch->mu);
         if (ch->has_completion_list) {
             l.unlock();
             tt_alpc_cl_unregister_channel(ch.get());
@@ -1490,7 +1491,7 @@ static WINAPI NTSTATUS tt_AlpcUnregisterCompletionList(HANDLE port)
 {
     std::shared_ptr<tt_alpc::PortChannel> ch;
     if (NTSTATUS st = get_alpc_cl_port(port, ch)) return st;
-    tt::ScopedLock l(ch->mu);
+    tt::SysvScopedLock l(ch->mu);
     ch->has_completion_list = false;
     return tt_alpc_cl_unregister_channel(ch.get());
 }
@@ -1506,7 +1507,7 @@ static WINAPI NTSTATUS tt_AlpcAdjustCompletionListConcurrencyCount(HANDLE port, 
 {
     std::shared_ptr<tt_alpc::PortChannel> ch;
     if (NTSTATUS st = get_alpc_cl_port(port, ch)) return st;
-    tt::ScopedLock l(ch->mu);
+    tt::SysvScopedLock l(ch->mu);
     NTSTATUS st = tt_alpc_cl_adjust_concurrency_channel(ch.get(), count);
     if (st == ST_SUCCESS) ch->concurrency_count = count;
     return st;
@@ -1572,12 +1573,12 @@ static WINAPI ULONG tt_AlpcGetOutstandingCompletionListMessageCount(void *cl_buf
     if (!cl_buf) return 0;
     AlpcClRef cl;
     {
-        tt::ScopedLock l(g_alpc_cl_mu);
+        tt::SysvScopedLock l(g_alpc_cl_mu);
         auto it = g_alpc_cl_by_buf.find((uintptr_t)cl_buf);
         if (it != g_alpc_cl_by_buf.end()) cl = it->second;
     }
     if (!cl) return 0;
-    tt::ScopedLock lk(cl->mu);
+    tt::SysvScopedLock lk(cl->mu);
     size_t total = cl->queued.size() + cl->active.size();
     return total > UINT32_MAX ? UINT32_MAX : (ULONG)total;
 }
@@ -1590,14 +1591,14 @@ static WINAPI void *tt_AlpcGetMessageFromCompletionList(void *cl_buf, void **msg
     if (!cl_buf) return nullptr;
     AlpcClRef cl;
     {
-        tt::ScopedLock l(g_alpc_cl_mu);
+        tt::SysvScopedLock l(g_alpc_cl_mu);
         auto it = g_alpc_cl_by_buf.find((uintptr_t)cl_buf);
         if (it != g_alpc_cl_by_buf.end()) cl = it->second;
     }
     if (!cl) return nullptr;
     AlpcClSlot s{};
     {
-        tt::ScopedLock lk(cl->mu);
+        tt::SysvScopedLock lk(cl->mu);
         if (cl->queued.empty()) return nullptr;
         s = cl->queued.front();
         if (cl->active.find(s.msg_ptr) == cl->active.end() &&
@@ -1620,12 +1621,12 @@ static WINAPI void tt_AlpcFreeCompletionListMessage(void *cl_buf, void *msg)
     if (!cl_buf || !msg) return;
     AlpcClRef cl;
     {
-        tt::ScopedLock l(g_alpc_cl_mu);
+        tt::SysvScopedLock l(g_alpc_cl_mu);
         auto it = g_alpc_cl_by_buf.find((uintptr_t)cl_buf);
         if (it != g_alpc_cl_by_buf.end()) cl = it->second;
     }
     if (!cl) return;
-    tt::ScopedLock lk(cl->mu);
+    tt::SysvScopedLock lk(cl->mu);
     cl->active.erase((uintptr_t)msg);
     if (cl->queued.empty() && cl->active.empty()) cl->write_pos = cl->data_off;
 }
@@ -1635,12 +1636,12 @@ static WINAPI void *tt_AlpcGetCompletionListMessageAttributes(void *cl_buf, void
     if (!cl_buf || !msg) return nullptr;
     AlpcClRef cl;
     {
-        tt::ScopedLock l(g_alpc_cl_mu);
+        tt::SysvScopedLock l(g_alpc_cl_mu);
         auto it = g_alpc_cl_by_buf.find((uintptr_t)cl_buf);
         if (it != g_alpc_cl_by_buf.end()) cl = it->second;
     }
     if (!cl) return nullptr;
-    tt::ScopedLock lk(cl->mu);
+    tt::SysvScopedLock lk(cl->mu);
     auto it = cl->active.find((uintptr_t)msg);
     if (it != cl->active.end()) return (void *)it->second.attr_ptr;
     for (const auto &s : cl->queued) {

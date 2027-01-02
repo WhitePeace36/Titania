@@ -22,6 +22,7 @@
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_lock.h"
+#include "util/sysv_lock.h"
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
 #include <openssl/err.h>
@@ -521,7 +522,7 @@ std::shared_ptr<DssProv> lookup_prov(ULONG_PTR h)
 {
     std::shared_ptr<DssProv> res;
     {
-        tt::ScopedRdLock lk(g_dss_lock);
+        tt::SysvScopedRdLock lk(g_dss_lock);
         auto it = g_provs.find(h);
         if (it != g_provs.end()) res = it->second;
     }
@@ -533,7 +534,7 @@ std::shared_ptr<DssKey> lookup_key(uint64_t prov_id, ULONG_PTR hk)
 {
     std::shared_ptr<DssKey> res;
     {
-        tt::ScopedRdLock lk(g_dss_lock);
+        tt::SysvScopedRdLock lk(g_dss_lock);
         auto it = g_keys.find(hk);
         if (it != g_keys.end() && it->second->prov_id == prov_id) res = it->second;
     }
@@ -545,7 +546,7 @@ std::shared_ptr<DssHash> lookup_hash(uint64_t prov_id, ULONG_PTR hh)
 {
     std::shared_ptr<DssHash> res;
     {
-        tt::ScopedRdLock lk(g_dss_lock);
+        tt::SysvScopedRdLock lk(g_dss_lock);
         auto it = g_hashes.find(hh);
         if (it != g_hashes.end() && it->second->prov_id == prov_id) res = it->second;
     }
@@ -1016,7 +1017,7 @@ static WINAPI BOOL tt_CPAcquireContext(ULONG_PTR *phProv, const char *pszContain
     if (del) {
         bool existed = false;
         {
-            tt::ScopedWrLock lk(g_dss_lock);
+            tt::SysvScopedWrLock lk(g_dss_lock);
             existed = g_containers.erase(store_key) > 0;
         }
         if (!existed) return fail(NTE_BAD_KEYSET_);
@@ -1033,7 +1034,7 @@ static WINAPI BOOL tt_CPAcquireContext(ULONG_PTR *phProv, const char *pszContain
 
     ULONG_PTR h = 0;
     {
-        tt::ScopedWrLock lk(g_dss_lock);
+        tt::SysvScopedWrLock lk(g_dss_lock);
         h = alloc_handle_locked(0x50u);
         if (!h) return fail(NTE_NO_MEMORY_);
         bool add_container = false;
@@ -1069,7 +1070,7 @@ static WINAPI BOOL tt_CPAcquireContext(ULONG_PTR *phProv, const char *pszContain
     }
 
     if (!tt_probe_poke_copy(phProv, &h, sizeof(h))) {
-        tt::ScopedWrLock lk(g_dss_lock);
+        tt::SysvScopedWrLock lk(g_dss_lock);
         g_provs.erase(h);
         return fail(ERROR_INVALID_PARAMETER);
     }
@@ -1079,7 +1080,7 @@ static WINAPI BOOL tt_CPAcquireContext(ULONG_PTR *phProv, const char *pszContain
 static WINAPI BOOL tt_CPReleaseContext(ULONG_PTR hProv, DWORD dwFlags)
 {
     if (dwFlags) return fail(NTE_BAD_FLAGS_);
-    tt::ScopedWrLock lk(g_dss_lock);
+    tt::SysvScopedWrLock lk(g_dss_lock);
     auto it = g_provs.find(hProv);
     if (it == g_provs.end()) return fail(NTE_BAD_UID_);
     uint64_t pid = it->second->id;
@@ -1128,7 +1129,7 @@ static WINAPI BOOL tt_CPGetProvParam(ULONG_PTR hProv, DWORD dwParam, BYTE *pbDat
         size_t total = sizeof(kDssAlgs) / sizeof(kDssAlgs[0]);
         DWORD idx = 0;
         {
-            tt::ScopedWrLock lk(g_dss_lock);
+            tt::SysvScopedWrLock lk(g_dss_lock);
             if (dwFlags & CRYPT_FIRST_) p->enum_alg_idx = 0;
             idx = p->enum_alg_idx;
             if (idx >= total) return fail(ERR_NO_MORE_ITEMS_);
@@ -1145,7 +1146,7 @@ static WINAPI BOOL tt_CPGetProvParam(ULONG_PTR hProv, DWORD dwParam, BYTE *pbDat
             ok = copy_out_param(pbData, pdwDataLen, &kDssAlgs[idx], sizeof(PROV_ENUMALGS_EX_));
         }
         if (ok && pbData) {
-            tt::ScopedWrLock lk(g_dss_lock);
+            tt::SysvScopedWrLock lk(g_dss_lock);
             if (p->enum_alg_idx == idx) p->enum_alg_idx++;
         }
         return ok;
@@ -1155,7 +1156,7 @@ static WINAPI BOOL tt_CPGetProvParam(ULONG_PTR hProv, DWORD dwParam, BYTE *pbDat
         const char *pfx = (p->flags & CRYPT_MACHINE_KEYSET_) ? "M:" : "U:";
         DWORD idx = 0;
         {
-            tt::ScopedWrLock lk(g_dss_lock);
+            tt::SysvScopedWrLock lk(g_dss_lock);
             if (dwFlags & CRYPT_FIRST_) p->enum_cont_idx = 0;
             for (const auto &kv : g_containers) {
                 if (kv.first.compare(0, 2, pfx) == 0) {
@@ -1176,7 +1177,7 @@ static WINAPI BOOL tt_CPGetProvParam(ULONG_PTR hProv, DWORD dwParam, BYTE *pbDat
         if (*pdwDataLen < need) { *pdwDataLen = maxl; return fail(ERR_MORE_DATA_); }
         BOOL ok = copy_out_param(pbData, pdwDataLen, names[idx].c_str(), need);
         if (ok) {
-            tt::ScopedWrLock lk(g_dss_lock);
+            tt::SysvScopedWrLock lk(g_dss_lock);
             if (p->enum_cont_idx == idx) p->enum_cont_idx++;
         }
         return ok;
@@ -1264,7 +1265,7 @@ static WINAPI BOOL tt_CPGenKey(ULONG_PTR hProv, DWORD Algid, DWORD dwFlags, ULON
 
     ULONG_PTR hk = 0;
     {
-        tt::ScopedWrLock lk(g_dss_lock);
+        tt::SysvScopedWrLock lk(g_dss_lock);
         hk = alloc_handle_locked(0x4Bu);
         if (!hk) return fail(NTE_NO_MEMORY_);
         std::shared_ptr<DssKey> dup;
@@ -1312,7 +1313,7 @@ static WINAPI BOOL tt_CPGenKey(ULONG_PTR hProv, DWORD Algid, DWORD dwFlags, ULON
     }
 
     if (!tt_probe_poke_copy(phKey, &hk, sizeof(hk))) {
-        tt::ScopedWrLock lk(g_dss_lock);
+        tt::SysvScopedWrLock lk(g_dss_lock);
         g_keys.erase(hk);
         return fail(ERROR_INVALID_PARAMETER);
     }
@@ -1391,14 +1392,14 @@ static WINAPI BOOL tt_CPDeriveKey(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hBaseD
 
     ULONG_PTR hk = 0;
     {
-        tt::ScopedWrLock lk(g_dss_lock);
+        tt::SysvScopedWrLock lk(g_dss_lock);
         hk = alloc_handle_locked(0x4Bu);
         if (!hk || !tt::try_hash_insert_probe(g_keys)) return fail(NTE_NO_MEMORY_);
         g_keys.emplace(hk, k);
     }
 
     if (!tt_probe_poke_copy(phKey, &hk, sizeof(hk))) {
-        tt::ScopedWrLock lk(g_dss_lock);
+        tt::SysvScopedWrLock lk(g_dss_lock);
         g_keys.erase(hk);
         return fail(ERROR_INVALID_PARAMETER);
     }
@@ -1409,7 +1410,7 @@ static WINAPI BOOL tt_CPDestroyKey(ULONG_PTR hProv, ULONG_PTR hKey)
 {
     auto p = lookup_prov(hProv);
     if (!p) return FALSE;
-    tt::ScopedWrLock lk(g_dss_lock);
+    tt::SysvScopedWrLock lk(g_dss_lock);
     auto it = g_keys.find(hKey);
     if (it == g_keys.end() || it->second->prov_id != p->id) return fail(NTE_BAD_KEY_);
     g_keys.erase(it);
@@ -1432,13 +1433,13 @@ static WINAPI BOOL tt_CPDuplicateKey(ULONG_PTR hProv, ULONG_PTR hKey, DWORD *pdw
     if (!dst) return fail_ossl(NTE_FAIL_);
     ULONG_PTR hk = 0;
     {
-        tt::ScopedWrLock lk(g_dss_lock);
+        tt::SysvScopedWrLock lk(g_dss_lock);
         hk = alloc_handle_locked(0x4Bu);
         if (!hk || !tt::try_hash_insert_probe(g_keys)) return fail(NTE_NO_MEMORY_);
         g_keys.emplace(hk, dst);
     }
     if (!tt_probe_poke_copy(phKey, &hk, sizeof(hk))) {
-        tt::ScopedWrLock lk(g_dss_lock);
+        tt::SysvScopedWrLock lk(g_dss_lock);
         g_keys.erase(hk);
         return fail(ERROR_INVALID_PARAMETER);
     }
@@ -1452,7 +1453,7 @@ static WINAPI BOOL tt_CPGetUserKey(ULONG_PTR hProv, DWORD dwKeySpec, ULONG_PTR *
     if (!phUserKey || !tt_mem_writable(phUserKey, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
     std::shared_ptr<DssKey> src;
     {
-        tt::ScopedRdLock lk(g_dss_lock);
+        tt::SysvScopedRdLock lk(g_dss_lock);
         if (dwKeySpec == AT_SIGNATURE_) src = p->sign_key;
         else if (dwKeySpec == AT_KEYEXCHANGE_) src = p->exch_key;
     }
@@ -1461,13 +1462,13 @@ static WINAPI BOOL tt_CPGetUserKey(ULONG_PTR hProv, DWORD dwKeySpec, ULONG_PTR *
     if (!dst) return fail(NTE_FAIL_);
     ULONG_PTR hk = 0;
     {
-        tt::ScopedWrLock lk(g_dss_lock);
+        tt::SysvScopedWrLock lk(g_dss_lock);
         hk = alloc_handle_locked(0x4Bu);
         if (!hk || !tt::try_hash_insert_probe(g_keys)) return fail(NTE_NO_MEMORY_);
         g_keys.emplace(hk, dst);
     }
     if (!tt_probe_poke_copy(phUserKey, &hk, sizeof(hk))) {
-        tt::ScopedWrLock lk(g_dss_lock);
+        tt::SysvScopedWrLock lk(g_dss_lock);
         g_keys.erase(hk);
         return fail(ERROR_INVALID_PARAMETER);
     }
@@ -1686,7 +1687,7 @@ static WINAPI BOOL tt_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD dwD
         if (k->has_private) {
             auto dup = duplicate_key_obj(*k);
             if (!dup) return fail(NTE_NO_MEMORY_);
-            tt::ScopedWrLock lk(g_dss_lock);
+            tt::SysvScopedWrLock lk(g_dss_lock);
             p->sign_key = std::move(dup);
         }
     } else if (hdr.bType == PRIVATEKEYBLOB_ && (hdr.aiKeyAlg == CALG_DH_SF_ || hdr.aiKeyAlg == CALG_DH_EPHEM_)) {
@@ -1696,7 +1697,7 @@ static WINAPI BOOL tt_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD dwD
         if (hdr.aiKeyAlg == CALG_DH_SF_) {
             auto dup = duplicate_key_obj(*k);
             if (!dup) return fail(NTE_NO_MEMORY_);
-            tt::ScopedWrLock lk(g_dss_lock);
+            tt::SysvScopedWrLock lk(g_dss_lock);
             p->exch_key = std::move(dup);
         }
     } else if (hdr.bType == PUBLICKEYBLOB_ && (hdr.aiKeyAlg == CALG_DH_SF_ || hdr.aiKeyAlg == CALG_DH_EPHEM_) && hPubKey) {
@@ -1806,13 +1807,13 @@ static WINAPI BOOL tt_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD dwD
 
     ULONG_PTR hk = 0;
     {
-        tt::ScopedWrLock lk(g_dss_lock);
+        tt::SysvScopedWrLock lk(g_dss_lock);
         hk = alloc_handle_locked(0x4Bu);
         if (!hk || !tt::try_hash_insert_probe(g_keys)) return fail(NTE_NO_MEMORY_);
         g_keys.emplace(hk, k);
     }
     if (!tt_probe_poke_copy(phKey, &hk, sizeof(hk))) {
-        tt::ScopedWrLock lk(g_dss_lock);
+        tt::SysvScopedWrLock lk(g_dss_lock);
         g_keys.erase(hk);
         return fail(ERROR_INVALID_PARAMETER);
     }
@@ -2204,13 +2205,13 @@ static WINAPI BOOL tt_CPCreateHash(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hKey,
 
     ULONG_PTR hh = 0;
     {
-        tt::ScopedWrLock lk(g_dss_lock);
+        tt::SysvScopedWrLock lk(g_dss_lock);
         hh = alloc_handle_locked(0x48u);
         if (!hh || !tt::try_hash_insert_probe(g_hashes)) return fail(NTE_NO_MEMORY_);
         g_hashes.emplace(hh, h);
     }
     if (!tt_probe_poke_copy(phHash, &hh, sizeof(hh))) {
-        tt::ScopedWrLock lk(g_dss_lock);
+        tt::SysvScopedWrLock lk(g_dss_lock);
         g_hashes.erase(hh);
         return fail(ERROR_INVALID_PARAMETER);
     }
@@ -2221,7 +2222,7 @@ static WINAPI BOOL tt_CPDestroyHash(ULONG_PTR hProv, ULONG_PTR hHash)
 {
     auto p = lookup_prov(hProv);
     if (!p) return FALSE;
-    tt::ScopedWrLock lk(g_dss_lock);
+    tt::SysvScopedWrLock lk(g_dss_lock);
     auto it = g_hashes.find(hHash);
     if (it == g_hashes.end() || it->second->prov_id != p->id) return fail(NTE_BAD_HASH_);
     g_hashes.erase(it);
@@ -2261,13 +2262,13 @@ static WINAPI BOOL tt_CPDuplicateHash(ULONG_PTR hProv, ULONG_PTR hHash, DWORD *p
 
     ULONG_PTR hh = 0;
     {
-        tt::ScopedWrLock lk(g_dss_lock);
+        tt::SysvScopedWrLock lk(g_dss_lock);
         hh = alloc_handle_locked(0x48u);
         if (!hh || !tt::try_hash_insert_probe(g_hashes)) return fail(NTE_NO_MEMORY_);
         g_hashes.emplace(hh, dst);
     }
     if (!tt_probe_poke_copy(phHash, &hh, sizeof(hh))) {
-        tt::ScopedWrLock lk(g_dss_lock);
+        tt::SysvScopedWrLock lk(g_dss_lock);
         g_hashes.erase(hh);
         return fail(ERROR_INVALID_PARAMETER);
     }
@@ -2421,7 +2422,7 @@ static WINAPI BOOL tt_CPSignHash(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwKeySp
 
     std::shared_ptr<DssKey> sk;
     {
-        tt::ScopedRdLock lk(g_dss_lock);
+        tt::SysvScopedRdLock lk(g_dss_lock);
         sk = p->sign_key;
     }
     if (!sk || !sk->pkey || !sk->has_private) return fail(NTE_NO_KEY_);

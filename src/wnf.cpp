@@ -32,6 +32,7 @@
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include <linux/futex.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -169,7 +170,7 @@ void write_fg_win(page *pg, uint32_t stamp, uint32_t hwnd)
 page *map_page()
 {
     if (__atomic_load_n(&shared_state, __ATOMIC_ACQUIRE)) return shared;
-    tt::ScopedLock l(init_lock);
+    tt::SysvScopedLock l(init_lock);
     if (shared_state) return shared;
     char name[96]; uint64_t cookie = 0;
     void *p = MAP_FAILED;
@@ -259,7 +260,7 @@ void wnf_drain_retired_subs(void)
     tt::UnwindUndo repush(nullptr, wnf_repush_retired_subs, /*at_end=*/true);
     sub *list = nullptr;
     {
-        tt::ScopedLock l(sub_lock);
+        tt::SysvScopedLock l(sub_lock);
         list = retired_subs;
         __atomic_store_n(&retired_subs, (sub *)nullptr, __ATOMIC_RELEASE);
         repush.held(list);
@@ -338,7 +339,7 @@ DWORD WINAPI wnf_restart_work(void *)
     tt::UnwindUndo start_undo(nullptr, watcher_start_undo, /*at_end=*/true);
     bool need = false;
     {
-        tt::ScopedLock l(sub_lock);
+        tt::SysvScopedLock l(sub_lock);
         if (!watcher_started && subs) {
             for (sub *s : *subs) {
                 if (!s->dead && s->state == WNF_SHEL_FOREGROUND) { need = true; break; }
@@ -357,7 +358,7 @@ DWORD WINAPI wnf_restart_work(void *)
     }
     wnf_drain_retired_subs();
     if (need && !start_watcher(&start_undo)) {
-        tt::ScopedLock l(sub_lock);
+        tt::SysvScopedLock l(sub_lock);
         tt::NoStop ns;
         start_undo.end();
         watcher_started = false;
@@ -371,7 +372,7 @@ void *wnf_handover_thread(void *)
 {
     for (;;) {
         {
-            tt::ScopedLock l(ho_lock);
+            tt::SysvScopedLock l(ho_lock);
             while (!ho_restart) pthread_cond_wait(&ho_cv, &ho_lock);
             ho_restart = false;
         }
@@ -383,7 +384,7 @@ void *wnf_handover_thread(void *)
 void ensure_handover_helper(void)
 {
     if (__atomic_load_n(&ho_started, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock l(ho_lock);
+    tt::SysvScopedLock l(ho_lock);
     if (ho_started || tt_process_is_terminating()) return;
     pthread_t th;
     pthread_attr_t a;
@@ -400,7 +401,7 @@ void maybe_restart_watcher(void)
     tt::UnwindUndo start_undo(nullptr, watcher_start_undo, /*at_end=*/true);
     bool need = false;
     {
-        tt::ScopedLock l(sub_lock);
+        tt::SysvScopedLock l(sub_lock);
         if (!watcher_started && subs) {
             for (sub *s : *subs)
                 if (!s->dead && s->state == WNF_SHEL_FOREGROUND) { need = true; break; }
@@ -412,7 +413,7 @@ void maybe_restart_watcher(void)
         }
     }
     if (need && !start_watcher(&start_undo)) {
-        tt::ScopedLock l(sub_lock);
+        tt::SysvScopedLock l(sub_lock);
         tt::NoStop ns;
         start_undo.end();
         watcher_started = false;
@@ -446,7 +447,7 @@ DWORD WINAPI watcher(void *)
     tt::UnwindUndo replaced(nullptr, watcher_ended, true);
     page *pg = map_page();
     if (!pg) {
-        tt::ScopedLock l(sub_lock);
+        tt::SysvScopedLock l(sub_lock);
         tt::NoStop ns;
         replaced.end();
         watcher_started = false;
@@ -577,7 +578,7 @@ static bool wnf_state_name_valid(uint64_t state)
 static DWORD wnf_token_il(token *t, bool *ac_out = nullptr)
 {
     bool sys = (t == process_token() && tt_caller_is_system_service());
-    tt::ScopedLock l(t->lock);
+    tt::SysvScopedLock l(t->lock);
     if (ac_out) *ac_out = t->appcontainer;
     if (t->kind & IMP_ANONYMOUS) return 0u;
     if (sys || (t->acct == TOK_ACCT_SYSTEM && t->il < 0)) return 16384u;
@@ -649,7 +650,7 @@ static WINAPI NTSTATUS_ tt_NtQueryWnfStateData(const uint64_t *state, const void
         ULONG st = 0, need = 0;
         std::vector<uint8_t> staged;
         {
-            tt::ScopedLock lk(wnf_store_lock);
+            tt::SysvScopedLock lk(wnf_store_lock);
             auto &stmap = wnf_states();
             auto it = stmap.find((uint64_t)state_val);
             if (it == stmap.end())
@@ -691,7 +692,7 @@ static WINAPI NTSTATUS_ tt_RtlSubscribeWnfStateChangeNotification(void **out, ui
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return (NTSTATUS_)pst;
     if (state != WNF_SHEL_FOREGROUND) {
-        tt::ScopedLock lk(wnf_store_lock);
+        tt::SysvScopedLock lk(wnf_store_lock);
         auto &stmap = wnf_states();
         auto it = stmap.find(state);
         if (it != stmap.end() && !wnf_check_access(it->second.sd, WNF_ACCESS_READ_))
@@ -794,7 +795,7 @@ bool has_subscriber(uint64_t state)
     if (subs) for (sub *s : *subs) if (!s->dead && s->state == state) { any = true; break; }
     pthread_mutex_unlock(&sub_lock);
     if (any) return true;
-    tt::ScopedLock lk(wnf_store_lock);
+    tt::SysvScopedLock lk(wnf_store_lock);
     for (const wnf_ksub &ks : wnf_ksubs()) if (ks.state == state) return true;
     return false;
 }
@@ -814,7 +815,7 @@ static WINAPI NTSTATUS_ tt_NtQueryWnfStateNameInformation(const uint64_t *state,
     if (!wnf_state_name_valid((uint64_t)state_val)) return ST_INVALID_PARAMETER;
     bool known = false;
     {
-        tt::ScopedLock lk(wnf_store_lock);
+        tt::SysvScopedLock lk(wnf_store_lock);
         if ((uint64_t)state_val == WNF_SHEL_FOREGROUND) {
             known = true;
         } else {
@@ -860,7 +861,7 @@ static WINAPI NTSTATUS_ tt_NtUpdateWnfStateData(const uint64_t *state, const voi
     if ((uint64_t)state_val == WNF_SHEL_FOREGROUND || name_lifetime((uint64_t)state_val) == 0) return ST_ACCESS_DENIED;
     tt_object *ev_to_signal = nullptr;
     {
-        tt::ScopedLock lk(wnf_store_lock);
+        tt::SysvScopedLock lk(wnf_store_lock);
         auto &stmap = wnf_states();
         auto it = stmap.find((uint64_t)state_val);
         if (it == stmap.end()) return ST_OBJECT_NAME_NOT_FOUND;
@@ -1015,7 +1016,7 @@ static NTSTATUS_ wnf_capture_sd(const void *sd, std::vector<BYTE> &sd_out)
     if (!parts[0] || !parts[1]) {
         TokRef t((HANDLE)(LONG_PTR)-6);
         if (t) {
-            tt::ScopedLock l(t->lock);
+            tt::SysvScopedLock l(t->lock);
             if (!parts[0]) def_owner = token_owner_sid(t.t);
             if (!parts[1]) def_group = t->group;
         } else {
@@ -1073,7 +1074,7 @@ static WINAPI NTSTATUS_ tt_NtCreateWnfStateName(uint64_t *state_out, ULONG name_
 
     uint64_t encoded = 0;
     {
-        tt::ScopedLock lk(wnf_store_lock);
+        tt::SysvScopedLock lk(wnf_store_lock);
         auto &stmap = wnf_states();
         if (!tt::try_hash_insert_probe(stmap, sd_buf.size())) return ST_NO_MEMORY;
         uint64_t seq = wnf_next_seq++;
@@ -1108,7 +1109,7 @@ static WINAPI NTSTATUS_ tt_NtDeleteWnfStateData(const uint64_t *state, const voi
     if ((uint64_t)state_val == WNF_SHEL_FOREGROUND || name_lifetime((uint64_t)state_val) == 0) return ST_ACCESS_DENIED;
     tt_object *ev_to_signal = nullptr;
     {
-        tt::ScopedLock lk(wnf_store_lock);
+        tt::SysvScopedLock lk(wnf_store_lock);
         auto &stmap = wnf_states();
         auto it = stmap.find((uint64_t)state_val);
         if (it == stmap.end()) return ST_OBJECT_NAME_NOT_FOUND;
@@ -1141,7 +1142,7 @@ static WINAPI NTSTATUS_ tt_NtDeleteWnfStateName(const uint64_t *state)
     if (!tt_probe_read_i64((const LONGLONG *)state, &state_val, &pst)) return (NTSTATUS_)pst;
     if (!wnf_state_name_valid((uint64_t)state_val)) return ST_INVALID_PARAMETER;
     if ((uint64_t)state_val == WNF_SHEL_FOREGROUND || name_lifetime((uint64_t)state_val) == 0) return ST_ACCESS_DENIED;
-    tt::ScopedLock lk(wnf_store_lock);
+    tt::SysvScopedLock lk(wnf_store_lock);
     auto &stmap = wnf_states();
     auto it = stmap.find((uint64_t)state_val);
     if (it == stmap.end()) return ST_OBJECT_NAME_NOT_FOUND;
@@ -1163,7 +1164,7 @@ static WINAPI NTSTATUS_ tt_NtSubscribeWnfStateChange(const uint64_t *state, ULON
     uint64_t sid = 0;
     tt_object *ev_to_signal = nullptr;
     {
-        tt::ScopedLock lk(wnf_store_lock);
+        tt::SysvScopedLock lk(wnf_store_lock);
         uint32_t cur_stamp = 0;
         if (sname == WNF_SHEL_FOREGROUND) {
             uint32_t pid = 0;
@@ -1233,7 +1234,7 @@ static WINAPI NTSTATUS_ tt_NtGetCompleteWnfStateSubscription(const uint64_t *old
     std::vector<uint8_t> staged_payload;
     bool found = false, too_small = false;
     {
-        tt::ScopedLock lk(wnf_store_lock);
+        tt::SysvScopedLock lk(wnf_store_lock);
         auto &ks = wnf_ksubs();
         for (wnf_ksub &k : ks) {
             if (!k.pending) continue;
@@ -1296,7 +1297,7 @@ static WINAPI NTSTATUS_ tt_NtSetWnfProcessNotificationEvent(HANDLE h)
     tt_object *old = nullptr;
     tt_object *to_sig = nullptr;
     {
-        tt::ScopedLock lk(wnf_store_lock);
+        tt::SysvScopedLock lk(wnf_store_lock);
         old = wnf_notify_event;
         wnf_notify_event = ev.release();
         for (const wnf_ksub &k : wnf_ksubs()) {
@@ -1337,7 +1338,7 @@ NTSTATUS tt_wnf_rtl_publish(uint64_t state_name, const void *type_id, const void
         return pst ? pst : (NTSTATUS)ST_ACCESS_VIOLATION;
     tt_object *ev_to_signal = nullptr;
     {
-        tt::ScopedLock lk(wnf_store_lock);
+        tt::SysvScopedLock lk(wnf_store_lock);
         auto &stmap = wnf_states();
         auto it = stmap.find(state_name);
         if (it == stmap.end()) {
@@ -1396,7 +1397,7 @@ NTSTATUS tt_wnf_rtl_query(ULONG *stamp_out, uint64_t state_name, void *cb, void 
             memcpy(staged.v->data(), &pid, sizeof pid);
         }
     } else {
-        tt::ScopedLock lk(wnf_store_lock);
+        tt::SysvScopedLock lk(wnf_store_lock);
         auto &stmap = wnf_states();
         auto it = stmap.find(state_name);
         if (it != stmap.end()) {

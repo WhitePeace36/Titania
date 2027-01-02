@@ -19,6 +19,7 @@
 #include "util/sized_read.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -349,7 +350,7 @@ static NtPrintSelectedDrvInfo *ntprint_alloc_selected(const NtPrintDriverEntry &
     rec.ptrs[5] = si->pszOEMUrl;
     rec.ptrs[6] = si->pszProvider;
     {
-        tt::ScopedLock lk(g_ntprint_mu);
+        tt::SysvScopedLock lk(g_ntprint_mu);
         if (!g_ntprint_selinfos.count(si) && !tt::try_hash_insert_probe(g_ntprint_selinfos)) {
             lk.unlock();
             for (WCHAR *p : rec.ptrs) tt_heap_free(p);
@@ -745,7 +746,7 @@ static WINAPI HANDLE tt_PSetupCreatePrinterDeviceInfoList(HWND hwndParent)
     list->hwnd = hwndParent;
     ntprint_populate_defaults(list->drivers);
     {
-        tt::ScopedLock lk(g_ntprint_mu);
+        tt::SysvScopedLock lk(g_ntprint_mu);
         if (!tt::try_hash_insert_probe(g_ntprint_devlists)) {
             lk.unlock();
             delete list;
@@ -788,7 +789,7 @@ static WINAPI BOOL tt_PSetupBuildDriversFromPath(HANDLE hDevInfo, LPCWSTR pszDri
         ntprint_parse_inf_drivers(dpath, built);
         if (built.empty()) ntprint_populate_defaults(built);
     }
-    tt::ScopedLock lk(g_ntprint_mu);
+    tt::SysvScopedLock lk(g_ntprint_mu);
     if (!g_ntprint_devlists.count(list)) {
         tt_set_last_error(ERR_INVALID_HANDLE_);
         return FALSE;
@@ -803,7 +804,7 @@ static WINAPI BOOL tt_PSetupRefreshDriverList(HANDLE hDevInfo)
     auto *list = (NtPrintDevList *)hDevInfo;
     std::vector<NtPrintDriverEntry> fresh;
     ntprint_populate_defaults(fresh);
-    tt::ScopedLock lk(g_ntprint_mu);
+    tt::SysvScopedLock lk(g_ntprint_mu);
     if (!g_ntprint_devlists.count(list)) {
         tt_set_last_error(ERR_INVALID_HANDLE_);
         return FALSE;
@@ -824,7 +825,7 @@ static WINAPI void *tt_PSetupDriverInfoFromName(HANDLE hDevInfo, LPCWSTR pszMode
     NtPrintDriverEntry found;
     bool ok = false;
     {
-        tt::ScopedLock lk(g_ntprint_mu);
+        tt::SysvScopedLock lk(g_ntprint_mu);
         if (!g_ntprint_devlists.count(list)) {
             tt_set_last_error(ERR_INVALID_HANDLE_);
             return nullptr;
@@ -852,7 +853,7 @@ static WINAPI void *tt_PSetupGetSelectedDriverInfo(HANDLE hDevInfo)
     NtPrintDriverEntry found;
     bool ok = false;
     {
-        tt::ScopedLock lk(g_ntprint_mu);
+        tt::SysvScopedLock lk(g_ntprint_mu);
         if (!g_ntprint_devlists.count(list)) {
             tt_set_last_error(ERR_INVALID_HANDLE_);
             return nullptr;
@@ -877,7 +878,7 @@ static WINAPI void tt_PSetupDestroySelectedDriverInfo(void *pSelectedDrvInfo)
     if (!si) return;
     WCHAR *ptrs[7] = {};
     {
-        tt::ScopedLock lk(g_ntprint_mu);
+        tt::SysvScopedLock lk(g_ntprint_mu);
         auto it = g_ntprint_selinfos.find(si);
         if (it == g_ntprint_selinfos.end()) return;
         memcpy(ptrs, it->second.ptrs, sizeof(ptrs));
@@ -895,7 +896,7 @@ static WINAPI BOOL tt_PSetupPreSelectDriver(HANDLE hDevInfo, LPCWSTR pszManufact
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    tt::ScopedLock lk(g_ntprint_mu);
+    tt::SysvScopedLock lk(g_ntprint_mu);
     if (!g_ntprint_devlists.count(list)) {
         tt_set_last_error(ERR_INVALID_HANDLE_);
         return FALSE;
@@ -934,7 +935,7 @@ static WINAPI void *tt_PSetupGetDriverInfo3(void *pDriverInfo)
     auto *si = (NtPrintSelectedDrvInfo *)pDriverInfo;
     NtPrintDriverEntry entry;
     {
-        tt::ScopedLock lk(g_ntprint_mu);
+        tt::SysvScopedLock lk(g_ntprint_mu);
         auto it = si ? g_ntprint_selinfos.find(si) : g_ntprint_selinfos.end();
         if (it == g_ntprint_selinfos.end()) {
             tt_set_last_error(ERR_INVALID_PARAMETER_);
@@ -972,7 +973,7 @@ static WINAPI void *tt_PSetupGetDriverInfo3(void *pDriverInfo)
         di3->pHelpFile, di3->pDependentFiles, di3->pMonitorName, di3->pDefaultDataType
     }};
     {
-        tt::ScopedLock lk(g_ntprint_mu);
+        tt::SysvScopedLock lk(g_ntprint_mu);
         if (!g_ntprint_di3s.count(di3) && !tt::try_hash_insert_probe(g_ntprint_di3s)) {
             lk.unlock();
             for (WCHAR *p : rec.ptrs) tt_heap_free(p);
@@ -991,7 +992,7 @@ static WINAPI void tt_PSetupDestroyDriverInfo3(void *pDriverInfo3)
     if (!di3) return;
     NtPrintDi3Record rec{};
     {
-        tt::ScopedLock lk(g_ntprint_mu);
+        tt::SysvScopedLock lk(g_ntprint_mu);
         auto it = g_ntprint_di3s.find(di3);
         if (it == g_ntprint_di3s.end()) return;
         rec = it->second;
@@ -1005,7 +1006,7 @@ static WINAPI void tt_PSetupFreeDrvField(void *pDrvField)
 {
     if (!pDrvField) return;
     {
-        tt::ScopedLock lk(g_ntprint_mu);
+        tt::SysvScopedLock lk(g_ntprint_mu);
         if (!g_ntprint_drv_fields.erase(pDrvField)) return;
     }
     tt_heap_free(pDrvField);
@@ -1020,7 +1021,7 @@ static WINAPI BOOL tt_PSetupGetLocalDataField(void *pLocalData, DWORD dwField, v
     }
     std::u16string val;
     {
-        tt::ScopedLock lk(g_ntprint_mu);
+        tt::SysvScopedLock lk(g_ntprint_mu);
         auto it = g_ntprint_selinfos.find(si);
         if (it == g_ntprint_selinfos.end()) {
             tt_set_last_error(ERR_INVALID_HANDLE_);
@@ -1046,7 +1047,7 @@ static WINAPI BOOL tt_PSetupGetLocalDataField(void *pLocalData, DWORD dwField, v
     if (!copy) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return FALSE; }
     uint64_t gen = 0;
     {
-        tt::ScopedLock lk(g_ntprint_mu);
+        tt::SysvScopedLock lk(g_ntprint_mu);
         if (!tt::try_hash_insert_probe(g_ntprint_drv_fields)) {
             lk.unlock();
             tt_heap_free(copy);
@@ -1060,7 +1061,7 @@ static WINAPI BOOL tt_PSetupGetLocalDataField(void *pLocalData, DWORD dwField, v
     if (!tt_poke_copy(pBuffer, &out, sizeof(out))) {
         bool owned = false;
         {
-            tt::ScopedLock lk(g_ntprint_mu);
+            tt::SysvScopedLock lk(g_ntprint_mu);
             auto it = g_ntprint_drv_fields.find(copy);
             if (it != g_ntprint_drv_fields.end() && it->second == gen) {
                 g_ntprint_drv_fields.erase(it);
@@ -1095,7 +1096,7 @@ static WINAPI HANDLE tt_PSetupCreateDrvSetupPage(HANDLE hDevInfo, HWND hwnd)
     auto *list = (NtPrintDevList *)hDevInfo;
     if (!valid_opt_hwnd(hwnd)) { tt_set_last_error(ERR_INVALID_WINDOW_); return nullptr; }
     {
-        tt::ScopedLock lk(g_ntprint_mu);
+        tt::SysvScopedLock lk(g_ntprint_mu);
         if (!list || !g_ntprint_devlists.count(list)) {
             tt_set_last_error(ERR_INVALID_HANDLE_);
             return nullptr;
@@ -1126,7 +1127,7 @@ static WINAPI BOOL tt_PSetupSetSelectDevTitleAndInstructions(HANDLE hDevInfo, LP
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    tt::ScopedLock lk(g_ntprint_mu);
+    tt::SysvScopedLock lk(g_ntprint_mu);
     if (!list || !g_ntprint_devlists.count(list)) {
         tt_set_last_error(ERR_INVALID_HANDLE_);
         return FALSE;
@@ -1147,7 +1148,7 @@ static WINAPI BOOL tt_PSetupGetDriverInfForPrinter(HANDLE hDevInfo, LPCWSTR pszP
     }
     std::u16string inf = u"C:\\Windows\\INF\\ntprint.inf";
     {
-        tt::ScopedLock lk(g_ntprint_mu);
+        tt::SysvScopedLock lk(g_ntprint_mu);
         if (list && !g_ntprint_devlists.count(list)) {
             tt_set_last_error(ERR_INVALID_HANDLE_);
             return FALSE;
@@ -1186,7 +1187,7 @@ static WINAPI DWORD tt_PSetupInstallPrinterDriver(HANDLE hDevInfo, void *pSelect
     auto *si = (NtPrintSelectedDrvInfo *)pSelectedDrvInfo;
     NtPrintDriverEntry ent;
     {
-        tt::ScopedLock lk(g_ntprint_mu);
+        tt::SysvScopedLock lk(g_ntprint_mu);
         if (!list || !g_ntprint_devlists.count(list)) return ERR_INVALID_HANDLE_;
         if (si) {
             auto it = g_ntprint_selinfos.find(si);
@@ -1256,7 +1257,7 @@ static WINAPI BOOL tt_PSetupIsTheDriverFoundInInfInstalled(LPCWSTR pszServerName
     auto *si = (NtPrintSelectedDrvInfo *)pSelectedDrvInfo;
     std::u16string model;
     {
-        tt::ScopedLock lk(g_ntprint_mu);
+        tt::SysvScopedLock lk(g_ntprint_mu);
         auto it = si ? g_ntprint_selinfos.find(si) : g_ntprint_selinfos.end();
         if (it == g_ntprint_selinfos.end() || it->second.entry.model.empty()) {
             tt_set_last_error(ERR_INVALID_PARAMETER_);
@@ -1381,7 +1382,7 @@ static WINAPI BOOL tt_PSetupProcessPrinterAdded(HANDLE hDevInfo, void *pSelected
     }
     auto *list = (NtPrintDevList *)hDevInfo;
     auto *si = (NtPrintSelectedDrvInfo *)pSelectedDrvInfo;
-    tt::ScopedLock lk(g_ntprint_mu);
+    tt::SysvScopedLock lk(g_ntprint_mu);
     if (list && !g_ntprint_devlists.count(list)) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
     if (si && !g_ntprint_selinfos.count(si)) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
     return TRUE;
@@ -1799,7 +1800,7 @@ static WINAPI HRESULT tt_RegisterPageWithPage(
     memcpy(&parent, pguidParentPage, sizeof(GUID));
     memcpy(&child, pguidChildPage, sizeof(GUID));
 
-    tt::ScopedLock lk(g_connect_mu);
+    tt::SysvScopedLock lk(g_connect_mu);
     for (auto &e : g_connect_pages) {
         if (tt_guid_eq(e.parent, parent) && tt_guid_eq(e.child, child)) {
             e.module_path = std::move(mod);
@@ -1821,7 +1822,7 @@ static WINAPI HRESULT tt_UnregisterPage(const GUID *pguidPage, BOOL fUnregisterF
     if (!pguidPage || !tt_mem_readable(pguidPage, sizeof(GUID))) return E_INVALIDARG;
     GUID g{};
     memcpy(&g, pguidPage, sizeof(GUID));
-    tt::ScopedLock lk(g_connect_mu);
+    tt::SysvScopedLock lk(g_connect_mu);
     size_t before = g_connect_pages.size();
     g_connect_pages.erase(
         std::remove_if(g_connect_pages.begin(), g_connect_pages.end(),
@@ -1839,7 +1840,7 @@ static WINAPI HRESULT tt_UnregisterPagesLink(const GUID *pguidParentPage, const 
     GUID parent{}, child{};
     memcpy(&parent, pguidParentPage, sizeof(GUID));
     memcpy(&child, pguidChildPage, sizeof(GUID));
-    tt::ScopedLock lk(g_connect_mu);
+    tt::SysvScopedLock lk(g_connect_mu);
     size_t before = g_connect_pages.size();
     g_connect_pages.erase(
         std::remove_if(g_connect_pages.begin(), g_connect_pages.end(),

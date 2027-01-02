@@ -62,6 +62,7 @@
 #include "oleauto.h"
 #include "fingerprint.h"
 #include "util/copy_over.h"
+#include "util/sysv_lock.h"
 
 #include <pthread.h>
 #include <sys/stat.h>
@@ -1401,7 +1402,7 @@ class UIAnimationVariableImpl final : public IUIAnimationVariable_ {
         auto *self = static_cast<UIAnimationVariableImpl *>(p);
         if (!self || tt_unwind_ending) return;
         {
-            tt::ScopedLock l(g_uianim_live_mu);
+            tt::SysvScopedLock l(g_uianim_live_mu);
             g_live_uianim_vars.erase(static_cast<const void *>(static_cast<IUIAnimationVariable_ *>(self)));
             g_live_uianim_vars.erase(static_cast<const void *>(static_cast<IUIAnimationVariable2_ *>(&self->var2_)));
         }
@@ -3804,7 +3805,7 @@ class ActiveIMMAppImpl final : public IActiveIMMApp_ {
         {
             if (!tt_probe_out_ptr(ppEnum)) return E_POINTER;
             size_t p = 0;
-            { tt::ScopedLock lk(mu_); p = pos_; }
+            { tt::SysvScopedLock lk(mu_); p = pos_; }
             return p2_publish_com(ppEnum, new (std::nothrow) EnumRegWordAImpl(entries_, p));
         }
         virtual HRESULT WINAPI Next(ULONG ulCount, REGISTERWORDA_ *rg, ULONG *pcFetched)
@@ -3893,7 +3894,7 @@ class ActiveIMMAppImpl final : public IActiveIMMApp_ {
         {
             if (!tt_probe_out_ptr(ppEnum)) return E_POINTER;
             size_t p = 0;
-            { tt::ScopedLock lk(mu_); p = pos_; }
+            { tt::SysvScopedLock lk(mu_); p = pos_; }
             return p2_publish_com(ppEnum, new (std::nothrow) EnumRegWordWImpl(entries_, p));
         }
         virtual HRESULT WINAPI Next(ULONG ulCount, REGISTERWORDW_ *rg, ULONG *pcFetched)
@@ -3979,7 +3980,7 @@ class ActiveIMMAppImpl final : public IActiveIMMApp_ {
         {
             if (!tt_probe_out_ptr(ppEnum)) return E_POINTER;
             size_t p = 0;
-            { tt::ScopedLock lk(mu_); p = pos_; }
+            { tt::SysvScopedLock lk(mu_); p = pos_; }
             return p2_publish_com(ppEnum, new (std::nothrow) EnumInputContextImpl(handles_, p));
         }
         virtual HRESULT WINAPI Next(ULONG ulCount, HIMC_ *rg, ULONG *pcFetched)
@@ -4120,7 +4121,7 @@ public:
         std::u16string wu = szRegister ? tt_acp_to_u16(w) : std::u16string();
         std::vector<RegWordEntry> matched;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             for (const auto &e : reg_words_) {
                 if (hkl && e.hkl && e.hkl != hkl) continue;
                 if (dwStyle && e.style != dwStyle) continue;
@@ -4148,7 +4149,7 @@ public:
         if (szRegister && !tt_read_guest_wstr(szRegister, wu)) return E_INVALIDARG;
         std::vector<RegWordEntry> matched;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             for (const auto &e : reg_words_) {
                 if (hkl && e.hkl && e.hkl != hkl) continue;
                 if (dwStyle && e.style != dwStyle) continue;
@@ -4402,7 +4403,7 @@ public:
         if (!tt_probe_out_ptr(ppEnum)) return E_POINTER;
         std::vector<HIMC_> handles;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!tt::try_vec_grow(handles, imcs_.size())) return E_OUTOFMEMORY;
             for (const auto &kv : imcs_) handles.push_back((HIMC_)kv.first);
         }
@@ -4587,7 +4588,7 @@ class AccPropServicesImpl final : public IAccPropServices_ {
                 keys.push_back(std::move(k));
             }
             {
-                tt::ScopedLock lk(mu_);
+                tt::SysvScopedLock lk(mu_);
                 size_t n_new = 0;
                 for (const Key &k : keys) if (props_.find(k) == props_.end()) n_new++;
                 size_t total = 0;
@@ -4638,7 +4639,7 @@ class AccPropServicesImpl final : public IAccPropServices_ {
             if (!tt::try_vec_grow(old_vals, gids.size()) || !tt::try_vec_grow(old_srvs, gids.size()))
                 return E_OUTOFMEMORY;
             {
-                tt::ScopedLock lk(mu_);
+                tt::SysvScopedLock lk(mu_);
                 for (const GUID &g : gids) {
                     Key k{ id_str, GuidKey{ g } };
                     auto it = props_.find(k);
@@ -8221,7 +8222,7 @@ public:
         if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER;
         std::u16string p;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!tt::try_str_reserve(p, provider_.size())) return E_OUTOFMEMORY;
             p = provider_;
         }
@@ -9036,7 +9037,7 @@ public:
             }
         }
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (!tt::try_vec_grow(items_, items_.size() + fetched.v->size())) return E_OUTOFMEMORY;
             items_.insert(items_.end(), fetched.v->begin(), fetched.v->end());
         }
@@ -12226,7 +12227,7 @@ public:
         HWND owner = nullptr;
         ComBox *pd_box = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (queue_.empty()) return (HRESULT)0x8000FFFFu; /* E_UNEXPECTED */
             if (!tt::try_vec_grow(pst->global_sink_boxes, sinks_.size()) ||
                 !tt::try_vec_grow(pst->global_sinks, sinks_.size()))
@@ -14812,7 +14813,7 @@ public:
         {
             if (!tt_probe_out_ptr(pp)) return E_POINTER;
             size_t p = 0;
-            { tt::ScopedLock lk(mu_); p = pos_; }
+            { tt::SysvScopedLock lk(mu_); p = pos_; }
             return p2_publish_com(pp, new (std::nothrow) VerbEnumImpl(verbs_, p));
         }
     };
@@ -14990,8 +14991,8 @@ class ShellFolderItemsImpl final : public FolderItems3_p2 {
             size_t start = 0, take = 0;
             std::vector<Entry> batch;
             {
-                tt::ScopedLock elk(mu_);
-                tt::ScopedLock olk(owner_->mu_);
+                tt::SysvScopedLock elk(mu_);
+                tt::SysvScopedLock olk(owner_->mu_);
                 start = pos_;
                 size_t sz = owner_->entries_.size();
                 size_t avail = pos_ < sz ? sz - pos_ : 0;
@@ -15005,7 +15006,7 @@ class ShellFolderItemsImpl final : public FolderItems3_p2 {
             }
             std::vector<VARIANT> out;
             if (take > 0 && !tt::try_vec_grow(out, take)) {
-                tt::ScopedLock elk(mu_);
+                tt::SysvScopedLock elk(mu_);
                 if (pos_ == start + take) pos_ = start;
                 return E_OUTOFMEMORY;
             }
@@ -15170,7 +15171,7 @@ public:
         if (var_to_long(&v, &idx)) {
             Entry e;
             {
-                tt::ScopedLock lk(mu_);
+                tt::SysvScopedLock lk(mu_);
                 if (idx < 0 || (size_t)idx >= entries_.size()) return S_FALSE;
                 e = entries_[(size_t)idx];
             }
@@ -15210,7 +15211,7 @@ public:
         if (!dir_still_exists()) return S_OK;
         std::vector<Entry> snap;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!tt::try_vec_grow(snap, entries_.size())) return E_OUTOFMEMORY;
             snap = entries_;
         }
@@ -15236,7 +15237,7 @@ public:
                 continue;
             kept.push_back(e);
         }
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         entries_.swap(kept);
         return S_OK;
     }

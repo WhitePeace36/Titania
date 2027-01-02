@@ -23,6 +23,7 @@
 #include "util/try_alloc.h"
 #include "util/k32_alloc.h"
 #include "util/oleaut_decl.h"
+#include "util/sysv_lock.h"
 #include <atomic>
 #include <limits.h>
 #include <memory>
@@ -110,13 +111,13 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
 
     ADsSecurityDescriptorObj() = default;
     bool publish() {
-        tt::ScopedLock lk(g_ads_sd_mu);
+        tt::SysvScopedLock lk(g_ads_sd_mu);
         if (!tt::try_hash_insert_probe(g_ads_sd_live)) return false;
         g_ads_sd_live.insert(static_cast<IADsSecurityDescriptor_ *>(this));
         return true;
     }
     void unpublish() {
-        tt::ScopedLock lk(g_ads_sd_mu);
+        tt::SysvScopedLock lk(g_ads_sd_mu);
         g_ads_sd_live.erase(static_cast<IADsSecurityDescriptor_ *>(this));
     }
     ~ADsSecurityDescriptorObj() {
@@ -129,10 +130,10 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         self->unpublish();
         tt::UnwindUndo retry(self, destroy);
         tt::ComBoxNode<IDispatch_ads> *d = nullptr;
-        { tt::ScopedLock lk(self->mu_); d = self->dacl_; self->dacl_ = nullptr; }
+        { tt::SysvScopedLock lk(self->mu_); d = self->dacl_; self->dacl_ = nullptr; }
         if (d) d->release();
         tt::ComBoxNode<IDispatch_ads> *s = nullptr;
-        { tt::ScopedLock lk(self->mu_); s = self->sacl_; self->sacl_ = nullptr; }
+        { tt::SysvScopedLock lk(self->mu_); s = self->sacl_; self->sacl_ = nullptr; }
         if (s) s->release();
         retry.end();
         delete self;
@@ -156,7 +157,7 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         LONG ctrl = 0;
         std::u16string ow, gr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!tt::try_vec_grow(raw, raw_sd_.size()) ||
                 !tt::try_str_reserve(ow, owner_.size()) ||
                 !tt::try_str_reserve(gr, group_.size()))
@@ -254,7 +255,7 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         *retval = nullptr;
         std::u16string s;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!tt::try_str_reserve(s, owner_.size())) return E_OUTOFMEMORY;
             s = owner_;
         }
@@ -266,7 +267,7 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
     HRESULT WINAPI put_Owner(WCHAR *bstrOwner) override {
         std::u16string s;
         if (!ads_read_bstr(bstrOwner, s)) return E_INVALIDARG;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         owner_ = std::move(s);
         return S_OK;
     }
@@ -287,7 +288,7 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         *retval = nullptr;
         std::u16string s;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!tt::try_str_reserve(s, group_.size())) return E_OUTOFMEMORY;
             s = group_;
         }
@@ -299,7 +300,7 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
     HRESULT WINAPI put_Group(WCHAR *bstrGroup) override {
         std::u16string s;
         if (!ads_read_bstr(bstrGroup, s)) return E_INVALIDARG;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         group_ = std::move(s);
         return S_OK;
     }
@@ -319,7 +320,7 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         if (!retval || !tt_mem_writable(retval, sizeof(void *))) return E_POINTER;
         *retval = nullptr;
         tt::ComBoxNode<IDispatch_ads> *ref = nullptr;
-        { tt::ScopedLock lk(mu_); ref = dacl_; if (ref) ref->pin(); }
+        { tt::SysvScopedLock lk(mu_); ref = dacl_; if (ref) ref->pin(); }
         if (!ref) return S_OK;
         tt::UnwindUndo undo(ref, release_acl_node);
         IDispatch_ads *p = ref->ptr;
@@ -345,7 +346,7 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
             if (!next) { tt::com_release_safe(p); return E_OUTOFMEMORY; }
         }
         tt::ComBoxNode<IDispatch_ads> *old = nullptr;
-        { tt::ScopedLock lk(mu_); old = dacl_; dacl_ = next; }
+        { tt::SysvScopedLock lk(mu_); old = dacl_; dacl_ = next; }
         if (old) old->release();
         return S_OK;
     }
@@ -365,7 +366,7 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         if (!retval || !tt_mem_writable(retval, sizeof(void *))) return E_POINTER;
         *retval = nullptr;
         tt::ComBoxNode<IDispatch_ads> *ref = nullptr;
-        { tt::ScopedLock lk(mu_); ref = sacl_; if (ref) ref->pin(); }
+        { tt::SysvScopedLock lk(mu_); ref = sacl_; if (ref) ref->pin(); }
         if (!ref) return S_OK;
         tt::UnwindUndo undo(ref, release_acl_node);
         IDispatch_ads *p = ref->ptr;
@@ -391,7 +392,7 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
             if (!next) { tt::com_release_safe(p); return E_OUTOFMEMORY; }
         }
         tt::ComBoxNode<IDispatch_ads> *old = nullptr;
-        { tt::ScopedLock lk(mu_); old = sacl_; sacl_ = next; }
+        { tt::SysvScopedLock lk(mu_); old = sacl_; sacl_ = next; }
         if (old) old->release();
         return S_OK;
     }
@@ -414,7 +415,7 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         if (!c) return E_OUTOFMEMORY;
         tt::ComBoxNode<IDispatch_ads> *d = nullptr, *s = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             c->revision_ = revision_;
             c->control_ = control_;
             c->owner_ = owner_;
@@ -441,7 +442,7 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
 static ADsSecurityDescriptorObj *pin_tracked_ads_sd(void *p)
 {
     if (!p) return nullptr;
-    tt::ScopedLock lk(g_ads_sd_mu);
+    tt::SysvScopedLock lk(g_ads_sd_mu);
     if (!g_ads_sd_live.count(p)) return nullptr;
     auto *obj = static_cast<ADsSecurityDescriptorObj *>(static_cast<IADsSecurityDescriptor_ *>(p));
     ULONG cur = obj->ref_.load(std::memory_order_relaxed);

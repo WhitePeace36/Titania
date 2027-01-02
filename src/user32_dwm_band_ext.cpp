@@ -10,6 +10,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/win_id.h"
+#include "util/sysv_lock.h"
 #include <limits.h>
 #include <pthread.h>
 #include <unordered_map>
@@ -263,7 +264,7 @@ static WINAPI HANDLE tt_DeferWindowPosAndBand(HANDLE hdwp, HWND hwnd, HWND after
     if (res && band != ZBID_DEFAULT_) {
         tt_window *lw = tt_window_get(hwnd);
         if (lw && !tt_is_child(lw)) {
-            tt::ScopedLock l(g_u32_ext_lock);
+            tt::SysvScopedLock l(g_u32_ext_lock);
             prune_dead_windows_locked();
             auto it = g_window_bands.find(lw);
             if (it != g_window_bands.end()) it->second = band;
@@ -340,7 +341,7 @@ static WINAPI BOOL tt_RegisterForTooltipDismissNotification(HWND hwnd, UINT tdFl
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock l(g_u32_ext_lock);
+    tt::SysvScopedLock l(g_u32_ext_lock);
     if (tdFlags == TDF_REGISTER_) {
         prune_dead_windows_locked();
         if (g_tooltip_dismiss.find(w) == g_tooltip_dismiss.end()) {
@@ -399,7 +400,7 @@ static WINAPI HWND tt_CreateWindowInBand(DWORD dwExStyle, const WCHAR *lpClassNa
             DWORD eff_band = (tt_is_child(w) || dwBand == ZBID_DEFAULT_) ? ZBID_DESKTOP_ : dwBand;
             bool oom = false;
             {
-                tt::ScopedLock l(g_u32_ext_lock);
+                tt::SysvScopedLock l(g_u32_ext_lock);
                 prune_dead_windows_locked();
                 auto it = g_window_bands.find(w);
                 if (it != g_window_bands.end()) {
@@ -438,7 +439,7 @@ static WINAPI HWND tt_CreateWindowInBandEx(DWORD dwExStyle, const WCHAR *lpClass
         if (w) {
             bool oom = false;
             {
-                tt::ScopedLock l(g_u32_ext_lock);
+                tt::SysvScopedLock l(g_u32_ext_lock);
                 prune_dead_windows_locked();
                 auto it = g_window_band_flags.find(w);
                 if (it != g_window_band_flags.end()) {
@@ -518,7 +519,7 @@ static WINAPI BOOL tt_GetWindowBand(HWND hwnd, DWORD *pdwBand)
     }
     DWORD band = ZBID_DESKTOP_;
     if (w) {
-        tt::ScopedLock l(g_u32_ext_lock);
+        tt::SysvScopedLock l(g_u32_ext_lock);
         auto it = g_window_bands.find(w);
         if (it != g_window_bands.end()) band = it->second;
     }
@@ -692,7 +693,7 @@ static WINAPI BOOL tt_IsInDesktopWindowBand(HWND hwnd)
     }
     DWORD band = ZBID_DESKTOP_;
     if (w) {
-        tt::ScopedLock l(g_u32_ext_lock);
+        tt::SysvScopedLock l(g_u32_ext_lock);
         auto it = g_window_bands.find(w);
         if (it != g_window_bands.end()) band = it->second;
     }
@@ -737,7 +738,7 @@ static WINAPI BOOL tt_SetWindowBand(HWND hwnd, HWND hwndInsertAfter, DWORD dwBan
         if (!fn || !fn(hwnd, hwndInsertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
             return FALSE;
     }
-    tt::ScopedLock l(g_u32_ext_lock);
+    tt::SysvScopedLock l(g_u32_ext_lock);
     prune_dead_windows_locked();
     auto it = g_window_bands.find(w);
     if (it == g_window_bands.end()) {
@@ -760,7 +761,7 @@ static WINAPI BOOL tt_SetWindowCompositionTransition(HWND hwnd, DWORD a2, DWORD 
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    tt::ScopedLock l(g_u32_ext_lock);
+    tt::SysvScopedLock l(g_u32_ext_lock);
     prune_dead_windows_locked();
     auto it = g_comp_transitions.find(w);
     if (it == g_comp_transitions.end()) {
@@ -807,7 +808,7 @@ static WINAPI BOOL tt_AddVisualIdentifier(HWND hwnd, const U32_GUID_ *pVisualId)
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
-    tt::ScopedLock l(g_u32_ext_lock);
+    tt::SysvScopedLock l(g_u32_ext_lock);
     prune_dead_windows_locked();
     auto it = g_visual_ids.find(w);
     if (it == g_visual_ids.end()) {
@@ -829,7 +830,7 @@ static WINAPI BOOL tt_RemoveVisualIdentifier(HWND hwnd)
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    tt::ScopedLock l(g_u32_ext_lock);
+    tt::SysvScopedLock l(g_u32_ext_lock);
     if (g_visual_ids.erase(w) == 0) {
         tt_set_last_error(U32_ERR_NOT_FOUND);
         return FALSE;
@@ -855,7 +856,7 @@ static WINAPI BOOL tt_CreateDCompositionHwndTarget(HWND hwnd, BOOL bTopmost, HAN
     HANDLE h = nullptr;
     DcompTargetKey key{ w, bTopmost != FALSE };
     {
-        tt::ScopedLock l(g_u32_ext_lock);
+        tt::SysvScopedLock l(g_u32_ext_lock);
         prune_dead_windows_locked();
         if (g_dcomp_targets.find(key) != g_dcomp_targets.end()) {
             tt_set_last_error(U32_ERR_ALREADY_EXISTS);
@@ -869,7 +870,7 @@ static WINAPI BOOL tt_CreateDCompositionHwndTarget(HWND hwnd, BOOL bTopmost, HAN
         g_dcomp_targets.emplace(key, h);
     }
     if (!tt_poke_copy(phTarget, &h, sizeof(h))) {
-        tt::ScopedLock l(g_u32_ext_lock);
+        tt::SysvScopedLock l(g_u32_ext_lock);
         auto it = g_dcomp_targets.find(key);
         if (it != g_dcomp_targets.end() && it->second == h) g_dcomp_targets.erase(it);
         tt_set_last_error(U32_ERR_NOACCESS);
@@ -885,7 +886,7 @@ static WINAPI BOOL tt_DestroyDCompositionHwndTarget(HWND hwnd, BOOL bTopmost)
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    tt::ScopedLock l(g_u32_ext_lock);
+    tt::SysvScopedLock l(g_u32_ext_lock);
     DcompTargetKey key{ w, bTopmost != FALSE };
     if (g_dcomp_targets.erase(key) == 0) {
         tt_set_last_error(U32_ERR_NOT_FOUND);
@@ -1141,7 +1142,7 @@ static WINAPI BOOL tt_MapPointsByVisualIdentifier(HWND hwnd, const U32_GUID_ *pV
         }
     }
     if (has_req) {
-        tt::ScopedLock l(g_u32_ext_lock);
+        tt::SysvScopedLock l(g_u32_ext_lock);
         auto it = g_visual_ids.find(w);
         if (it != g_visual_ids.end() && !guid_equal(it->second, req_id)) {
             tt_set_last_error(U32_ERR_NOT_FOUND);
@@ -1230,7 +1231,7 @@ static WINAPI BOOL tt_NotifyOverlayWindow(HWND hwnd, BOOL bShow)
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    tt::ScopedLock l(g_u32_ext_lock);
+    tt::SysvScopedLock l(g_u32_ext_lock);
     prune_dead_windows_locked();
     auto it = g_overlay_windows.find(w);
     if (it != g_overlay_windows.end()) {
@@ -1288,7 +1289,7 @@ static WINAPI BOOL tt_ApplyWindowAction(HWND hwnd, const void *pAction)
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
-    tt::ScopedLock l(g_u32_ext_lock);
+    tt::SysvScopedLock l(g_u32_ext_lock);
     prune_dead_windows_locked();
     auto it = g_suppressed_actions.find(w);
     if (it != g_suppressed_actions.end() && action_kind && (it->second & action_kind) == action_kind) {
@@ -1315,7 +1316,7 @@ static WINAPI BOOL tt_EnableWindowShellWindowManagementBehavior(HWND hwnd, DWORD
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    tt::ScopedLock l(g_u32_ext_lock);
+    tt::SysvScopedLock l(g_u32_ext_lock);
     prune_dead_windows_locked();
     auto it = g_shell_mgmt_behavior.find(w);
     if (it == g_shell_mgmt_behavior.end()) {
@@ -1398,7 +1399,7 @@ static WINAPI BOOL tt_SuppressWindowActions(HWND hwnd, DWORD dwActions)
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    tt::ScopedLock l(g_u32_ext_lock);
+    tt::SysvScopedLock l(g_u32_ext_lock);
     prune_dead_windows_locked();
     auto it = g_suppressed_actions.find(w);
     if (it == g_suppressed_actions.end()) {
@@ -1420,7 +1421,7 @@ static WINAPI BOOL tt_InternalStartMoveSize(HWND hwnd, UINT uMode, LPARAM lParam
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    tt::ScopedLock l(g_u32_ext_lock);
+    tt::SysvScopedLock l(g_u32_ext_lock);
     prune_dead_windows_locked();
     auto it = g_move_size_state.find(w);
     if (it == g_move_size_state.end()) {
@@ -1453,7 +1454,7 @@ static WINAPI BOOL tt_SuppressWindowDisplayChange(HWND hwnd, BOOL bSuppress)
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    tt::ScopedLock l(g_u32_ext_lock);
+    tt::SysvScopedLock l(g_u32_ext_lock);
     if (bSuppress) {
         prune_dead_windows_locked();
         if (!g_display_change_suppressed.count(w)) {
@@ -1494,7 +1495,7 @@ static WINAPI BOOL tt_RegisterCloakedNotification(HWND hwnd, BOOL bRegister)
         tt_set_last_error(U32_ERR_ACCESS_DENIED);
         return FALSE;
     }
-    tt::ScopedLock l(g_u32_ext_lock);
+    tt::SysvScopedLock l(g_u32_ext_lock);
     if (bRegister) {
         prune_dead_windows_locked();
         if (!g_cloaked_notify.count(w)) {
@@ -1518,7 +1519,7 @@ static WINAPI BOOL tt_RegisterForCustomDockTargets(HWND hwnd)
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    tt::ScopedLock l(g_u32_ext_lock);
+    tt::SysvScopedLock l(g_u32_ext_lock);
     prune_dead_windows_locked();
     if (!g_custom_dock_targets.count(w)) {
         if (!tt::try_hash_insert_probe(g_custom_dock_targets)) {
@@ -1537,7 +1538,7 @@ static WINAPI BOOL tt_SetCoreWindow(HWND hwnd, BOOL bCoreWindow)
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    tt::ScopedLock l(g_u32_ext_lock);
+    tt::SysvScopedLock l(g_u32_ext_lock);
     if (bCoreWindow) {
         prune_dead_windows_locked();
         if (!g_core_windows.count(w)) {
@@ -1583,7 +1584,7 @@ static WINAPI BOOL tt_SetCoveredWindowStates(const HWND *pHwnds, UINT cHwnds, DW
             return FALSE;
         }
     }
-    tt::ScopedLock l(g_u32_ext_lock);
+    tt::SysvScopedLock l(g_u32_ext_lock);
     g_covered_windows = std::move(local);
     return TRUE;
 }

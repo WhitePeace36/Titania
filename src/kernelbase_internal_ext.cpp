@@ -58,6 +58,7 @@
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include "nt_internal.h"
 
 #include <algorithm>
@@ -252,7 +253,7 @@ static WINAPI void tt_DsFreeNgcKey(void *p_ngc_key)
     if (!p_ngc_key) return;
     bool owned = false;
     {
-        tt::ScopedLock lk(g_ngc_mu);
+        tt::SysvScopedLock lk(g_ngc_mu);
         owned = (g_ngc_allocs.erase(p_ngc_key) != 0u);
     }
     if (owned) tt_heap_free(p_ngc_key);
@@ -343,7 +344,7 @@ static void pcw_reg_destroy(void *data)
     auto *reg = (PcwCounterSetReg *)data;
     if (!reg) return;
     {
-        tt::ScopedLock lk(g_pcw_mu);
+        tt::SysvScopedLock lk(g_pcw_mu);
         auto it = g_pcw_regs_by_name.find(reg->upper_name);
         if (it != g_pcw_regs_by_name.end() && it->second == reg) {
             g_pcw_regs_by_name.erase(it);
@@ -624,7 +625,7 @@ static WINAPI NTSTATUS tt_PcwRegisterCounterSet(HANDLE *ph_reg, const UNICODE_ST
     reg->sd = std::move(sd_bytes);
 
     {
-        tt::ScopedLock lk(g_pcw_mu);
+        tt::SysvScopedLock lk(g_pcw_mu);
         if (g_pcw_regs_by_name.count(key)) {
             delete reg;
             return ST_OBJECT_NAME_COLLISION_;
@@ -655,7 +656,7 @@ static WINAPI NTSTATUS tt_PcwRegisterCounterSet(HANDLE *ph_reg, const UNICODE_ST
     }
     if (!tt_poke_copy(ph_reg, &h, sizeof h)) {
         {
-            tt::ScopedLock lk(g_pcw_mu);
+            tt::SysvScopedLock lk(g_pcw_mu);
             auto it = g_pcw_regs_by_name.find(key);
             if (it != g_pcw_regs_by_name.end() && it->second == reg)
                 g_pcw_regs_by_name.erase(it);
@@ -673,7 +674,7 @@ static WINAPI NTSTATUS tt_PcwDisconnectCounterSet(HANDLE h_reg, ULONG flags)
     tt::Ref hold;
     PcwCounterSetReg *reg = get_pcw_reg(h_reg, hold);
     if (!reg) return ST_INVALID_HANDLE_;
-    tt::ScopedLock lk(g_pcw_mu);
+    tt::SysvScopedLock lk(g_pcw_mu);
     reg->connected = false;
     auto it = g_pcw_regs_by_name.find(reg->upper_name);
     if (it != g_pcw_regs_by_name.end() && it->second == reg) {
@@ -737,7 +738,7 @@ static WINAPI NTSTATUS tt_PcwAddQueryItem(HANDLE h_query, ULONG id,
     if (cs.empty()) return ST_INVALID_PARAMETER_;
     if (instance_mask && !probe_unicode_str(instance_mask, inst, &st)) return st;
 
-    tt::ScopedLock lk(g_pcw_mu);
+    tt::SysvScopedLock lk(g_pcw_mu);
     for (const auto &it : q->items) {
         if (it.id == id) return ST_OBJECT_NAME_COLLISION_;
     }
@@ -760,7 +761,7 @@ static WINAPI NTSTATUS tt_PcwRemoveQueryItem(HANDLE h_query, ULONG id)
     PcwQueryObj *q = get_pcw_query(h_query, hold);
     if (!q) return ST_INVALID_HANDLE_;
 
-    tt::ScopedLock lk(g_pcw_mu);
+    tt::SysvScopedLock lk(g_pcw_mu);
     for (auto it = q->items.begin(); it != q->items.end(); ++it) {
         if (it->id == id) {
             q->items.erase(it);
@@ -805,7 +806,7 @@ static WINAPI NTSTATUS tt_PcwCollectData(HANDLE h_query, void *buffer, ULONG buf
 
     std::vector<uint8_t> out;
     {
-        tt::ScopedLock lk(g_pcw_mu);
+        tt::SysvScopedLock lk(g_pcw_mu);
         ULONG count = (ULONG)q->items.size();
         size_t pairs_bytes = 0, need = 0;
         if (!tt::checked_mul((size_t)count, 2u * sizeof(ULONG), &pairs_bytes) ||
@@ -851,7 +852,7 @@ static WINAPI NTSTATUS tt_PcwEnumerateInstances(const UNICODE_STRING *machine_na
     std::u16string key = to_upper_u16(cs);
     bool found = false;
     {
-        tt::ScopedLock lk(g_pcw_mu);
+        tt::SysvScopedLock lk(g_pcw_mu);
         auto it = g_pcw_regs_by_name.find(key);
         found = (it != g_pcw_regs_by_name.end() && it->second && it->second->connected);
     }
@@ -923,7 +924,7 @@ static WINAPI NTSTATUS tt_PcwIsNotifierAlive(HANDLE h_notifier, BOOLEAN *p_is_al
 
     BOOLEAN alive = 0;
     {
-        tt::ScopedLock lk(g_pcw_mu);
+        tt::SysvScopedLock lk(g_pcw_mu);
         alive = n->alive ? 1 : 0;
     }
     if (!tt_poke_copy(p_is_alive, &alive, sizeof alive)) return ST_ACCESS_VIOLATION_;
@@ -960,7 +961,7 @@ static WINAPI NTSTATUS tt_PcwSendNotification(HANDLE h_notifier, ULONG notif_id,
     }
 
     {
-        tt::ScopedLock lk(g_pcw_mu);
+        tt::SysvScopedLock lk(g_pcw_mu);
         if (!tt::try_deque_push_ok(n->pending)) return ST_INSUFFICIENT_RESOURCES_;
         n->pending.push_back(std::move(pkt));
     }
@@ -995,7 +996,7 @@ static WINAPI NTSTATUS tt_PcwSendStatelessNotification(const UNICODE_STRING *cou
     std::u16string key = to_upper_u16(cs);
     bool found = false;
     {
-        tt::ScopedLock lk(g_pcw_mu);
+        tt::SysvScopedLock lk(g_pcw_mu);
         auto it = g_pcw_regs_by_name.find(key);
         found = (it != g_pcw_regs_by_name.end() && it->second && it->second->connected);
     }
@@ -1023,7 +1024,7 @@ static WINAPI NTSTATUS tt_PcwReadNotificationData(HANDLE h_notifier, void *buffe
     size_t need = 0u;
     NTSTATUS res = ST_SUCCESS_;
     {
-        tt::ScopedLock lk(g_pcw_mu);
+        tt::SysvScopedLock lk(g_pcw_mu);
         if (n->pending.empty()) {
             res = ST_NO_MORE_ENTRIES_;
         } else {
@@ -1070,7 +1071,7 @@ static WINAPI NTSTATUS tt_PcwCompleteNotification(HANDLE h_notifier, ULONG notif
         if (!tt_probe_read_range(out_buf, out_size, &st)) return st;
     }
 
-    tt::ScopedLock lk(g_pcw_mu);
+    tt::SysvScopedLock lk(g_pcw_mu);
     n->in_flight.erase(notif_id);
     return ST_SUCCESS_;
 }
@@ -1089,7 +1090,7 @@ static WINAPI NTSTATUS tt_PcwSetCounterSetSecurity(const UNICODE_STRING *counter
     if (!probe_copy_security_descriptor(security_descriptor, sd_copy, &st)) return st;
 
     std::u16string key = to_upper_u16(cs);
-    tt::ScopedLock lk(g_pcw_mu);
+    tt::SysvScopedLock lk(g_pcw_mu);
     auto it = g_pcw_regs_by_name.find(key);
     if (it == g_pcw_regs_by_name.end() || !it->second || !it->second->connected)
         return ST_OBJECT_NAME_NOT_FOUND_;
@@ -1124,7 +1125,7 @@ static WINAPI NTSTATUS tt_PcwQueryCounterSetSecurity(const UNICODE_STRING *count
     bool has_sd = false;
     bool oom = false;
     {
-        tt::ScopedLock lk(g_pcw_mu);
+        tt::SysvScopedLock lk(g_pcw_mu);
         auto it = g_pcw_regs_by_name.find(key);
         if (it != g_pcw_regs_by_name.end() && it->second && it->second->connected) {
             found = true;
@@ -1164,7 +1165,7 @@ static WINAPI NTSTATUS tt_PcwClearCounterSetSecurity(const UNICODE_STRING *count
     if (cs.empty()) return ST_INVALID_PARAMETER_;
 
     std::u16string key = to_upper_u16(cs);
-    tt::ScopedLock lk(g_pcw_mu);
+    tt::SysvScopedLock lk(g_pcw_mu);
     auto it = g_pcw_regs_by_name.find(key);
     if (it == g_pcw_regs_by_name.end() || !it->second || !it->second->connected)
         return ST_OBJECT_NAME_NOT_FOUND_;
@@ -1529,7 +1530,7 @@ static WINAPI BOOL tt_BaseCleanupAppcompatCacheSupport(void *param)
 {
     (void)param;
     {
-        tt::ScopedLock lk(g_ac_mu);
+        tt::SysvScopedLock lk(g_ac_mu);
         g_ac_cache.clear();
     }
     g_ac_inited.store(false, std::memory_order_release);
@@ -1565,7 +1566,7 @@ static BOOL check_appcompat_cache_impl(LPCWSTR app_name, HANDLE file_handle,
     BOOL found = FALSE;
     ULONG reason = 0u;
     {
-        tt::ScopedLock lk(g_ac_mu);
+        tt::SysvScopedLock lk(g_ac_mu);
         auto it = g_ac_cache.find(key);
         if (it != g_ac_cache.end()) {
             reason = it->second;
@@ -1612,7 +1613,7 @@ static WINAPI BOOL tt_BaseUpdateAppcompatCache(LPCWSTR app_name, HANDLE file_han
         return FALSE;
     }
     std::u16string key = to_upper_u16(name);
-    tt::ScopedLock lk(g_ac_mu);
+    tt::SysvScopedLock lk(g_ac_mu);
     if (remove_from_cache) {
         g_ac_cache.erase(key);
         return TRUE;
@@ -1661,7 +1662,7 @@ static WINAPI void tt_BaseFreeAppCompatDataForProcess(void *p_data)
     if (!p_data) return;
     bool owned = false;
     {
-        tt::ScopedLock lk(g_ac_mu);
+        tt::SysvScopedLock lk(g_ac_mu);
         owned = (g_ac_data_allocs.erase(p_data) != 0u);
     }
     if (owned) tt_heap_free(p_data);
@@ -1704,7 +1705,7 @@ static WINAPI ULONG_PTR tt_BaseDllMapResourceIdW(LPCWSTR lp_id)
     if (!up.empty()) memcpy(buf, up.data(), up.size() * sizeof(WCHAR));
     buf[up.size()] = 0;
     {
-        tt::ScopedLock lk(g_res_path_mu);
+        tt::SysvScopedLock lk(g_res_path_mu);
         if (!g_res_id_allocs.count(buf) && !tt::try_hash_insert_probe(g_res_id_allocs)) {
             lk.unlock();
             tt_heap_free(buf);
@@ -1723,7 +1724,7 @@ static WINAPI void tt_BaseDllFreeResourceId(ULONG_PTR id)
     void *p = (void *)id;
     bool owned = false;
     {
-        tt::ScopedLock lk(g_res_path_mu);
+        tt::SysvScopedLock lk(g_res_path_mu);
         owned = (g_res_id_allocs.erase(p) != 0u);
     }
     if (owned) tt_heap_free(p);
@@ -1739,7 +1740,7 @@ static WCHAR *alloc_tracked_guest_wstr(const std::u16string &s)
     if (!s.empty()) memcpy(buf, s.data(), s.size() * sizeof(WCHAR));
     buf[s.size()] = 0;
     {
-        tt::ScopedLock lk(g_res_path_mu);
+        tt::SysvScopedLock lk(g_res_path_mu);
         if (!g_path_allocs.count(buf) && !tt::try_hash_insert_probe(g_path_allocs)) {
             lk.unlock();
             tt_heap_free(buf);
@@ -1756,7 +1757,7 @@ static void free_tracked_guest_wstr(WCHAR *p)
     if (!p) return;
     bool owned = false;
     {
-        tt::ScopedLock lk(g_res_path_mu);
+        tt::SysvScopedLock lk(g_res_path_mu);
         owned = (g_path_allocs.erase(p) != 0u);
     }
     if (owned) tt_heap_free(p);

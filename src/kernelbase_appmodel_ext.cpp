@@ -26,6 +26,7 @@
 #include "util/sid.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include "fingerprint.h"
 
 #include <algorithm>
@@ -771,7 +772,7 @@ static bool snapshot_pkg_handle(void *raw, PkgHandleKind expected_kind, PkgInfoR
 {
     uint32_t slot = 0, gen = 0;
     if (!decode_pkg_handle(raw, expected_kind, &slot, &gen)) return false;
-    tt::ScopedLock lk(g_pkg_mu);
+    tt::SysvScopedLock lk(g_pkg_mu);
     if (!g_pkg_slots || slot >= g_pkg_slots->size()) return false;
     const PkgInfoRecord &rec = (*g_pkg_slots)[slot];
     if (!rec.in_use || rec.gen != gen) return false;
@@ -799,7 +800,7 @@ static LONG open_package_info_impl(const WCHAR *packageFullName, UINT32 reserved
     void *handle_out = nullptr;
     uint32_t slot = 0, gen = 0;
     {
-        tt::ScopedLock lk(g_pkg_mu);
+        tt::SysvScopedLock lk(g_pkg_mu);
         if (!g_pkg_slots) g_pkg_slots = new (std::nothrow) std::vector<PkgInfoRecord>();
         if (!g_pkg_free)  g_pkg_free  = new (std::nothrow) std::vector<uint32_t>();
         if (g_pkg_slots && g_pkg_free) {
@@ -831,7 +832,7 @@ static LONG open_package_info_impl(const WCHAR *packageFullName, UINT32 reserved
     }
     if (!handle_out) return (LONG)ERROR_OUTOFMEMORY_KB2;
     if (!tt_poke(packageInfoReference, handle_out)) {
-        tt::ScopedLock lk(g_pkg_mu);
+        tt::SysvScopedLock lk(g_pkg_mu);
         if (g_pkg_slots && slot < g_pkg_slots->size() && (*g_pkg_slots)[slot].in_use && (*g_pkg_slots)[slot].gen == gen) {
             (*g_pkg_slots)[slot].in_use = false;
             (*g_pkg_slots)[slot].gen = (gen >= 0xFu) ? 1u : (gen + 1u);
@@ -946,7 +947,7 @@ static WINAPI LONG tt_ClosePackageInfo(void *packageInfoReference)
     uint32_t slot = 0, gen = 0;
     if (!decode_pkg_handle(packageInfoReference, PKGH_INFO, &slot, &gen))
         return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lk(g_pkg_mu);
+    tt::SysvScopedLock lk(g_pkg_mu);
     if (!g_pkg_slots || slot >= g_pkg_slots->size()) return ERROR_INVALID_PARAMETER;
     PkgInfoRecord &rec = (*g_pkg_slots)[slot];
     if (!rec.in_use || rec.gen != gen) return ERROR_INVALID_PARAMETER;
@@ -1698,7 +1699,7 @@ static WINAPI HRESULT tt_AppContainerRegisterSid(void *sid, const WCHAR *moniker
     if (!probe_copy_wstr(displayName, disp, SIZE_MAX, &err)) return hr_from_win32(err);
 
     std::string key = sid_bytes_key(sid_bytes);
-    tt::ScopedLock lk(g_ac_mu);
+    tt::SysvScopedLock lk(g_ac_mu);
     auto it = g_ac_registry.find(key);
     if (it != g_ac_registry.end()) {
         return hr_from_win32(ERROR_ALREADY_EXISTS_KB2);
@@ -1717,7 +1718,7 @@ static WINAPI HRESULT tt_AppContainerUnregisterSid(void *sid)
     if (!is_appcontainer_sid_bytes(sid_bytes.data(), sid_bytes.size())) return E_INVALIDARG;
 
     std::string key = sid_bytes_key(sid_bytes);
-    tt::ScopedLock lk(g_ac_mu);
+    tt::SysvScopedLock lk(g_ac_mu);
     auto it = g_ac_registry.find(key);
     if (it == g_ac_registry.end()) return hr_from_win32(ERROR_NOT_FOUND_KB2);
     g_ac_registry.erase(it);
@@ -1740,7 +1741,7 @@ static HRESULT ac_lookup_string(void *sid, WCHAR **out, bool want_display)
 
     std::u16string val;
     {
-        tt::ScopedLock lk(g_ac_mu);
+        tt::SysvScopedLock lk(g_ac_mu);
         auto it = g_ac_registry.find(key);
         if (it == g_ac_registry.end()) return hr_from_win32(ERROR_NOT_FOUND_KB2);
         const std::u16string &src = want_display ? it->second.display_name : it->second.moniker;
@@ -2310,7 +2311,7 @@ static LONG pkg_ctx_from_ref(void *pkgInfoRef, UINT32 index, void *reserved, voi
         return ERROR_INVALID_PARAMETER;
     void *h = nullptr;
     {
-        tt::ScopedLock lk(g_pkg_mu);
+        tt::SysvScopedLock lk(g_pkg_mu);
         if (!g_pkg_slots || slot >= g_pkg_slots->size()) return ERROR_INVALID_PARAMETER;
         const PkgInfoRecord &rec = (*g_pkg_slots)[slot];
         if (!rec.in_use || rec.gen != gen) return ERROR_INVALID_PARAMETER;
@@ -2517,7 +2518,7 @@ static WINAPI LONG tt_GetPackageStatus(const WCHAR *packageFullName, UINT32 *pac
     std::u16string key = to_lower_ascii(full);
     UINT32 st = 0;
     {
-        tt::ScopedLock lk(g_status_mu);
+        tt::SysvScopedLock lk(g_status_mu);
         auto it = g_pkg_status_machine.find(key);
         if (it != g_pkg_status_machine.end()) st = it->second;
     }
@@ -2543,7 +2544,7 @@ static WINAPI LONG tt_GetPackageStatusForUser(void *userSid, const WCHAR *packag
     std::string k = user_status_key(usid, to_lower_ascii(full));
     UINT32 st = 0;
     {
-        tt::ScopedLock lk(g_status_mu);
+        tt::SysvScopedLock lk(g_status_mu);
         auto it = g_pkg_status_user.find(k);
         if (it != g_pkg_status_user.end()) st = it->second;
     }
@@ -2570,7 +2571,7 @@ static WINAPI LONG tt_GetEffectivePackageStatusForUser(void *userSid, const WCHA
     std::string ukey = user_status_key(usid, mkey);
     UINT32 ms = 0, us = 0;
     {
-        tt::ScopedLock lk(g_status_mu);
+        tt::SysvScopedLock lk(g_status_mu);
         auto mit = g_pkg_status_machine.find(mkey);
         if (mit != g_pkg_status_machine.end()) ms = mit->second;
         auto uit = g_pkg_status_user.find(ukey);
@@ -2593,7 +2594,7 @@ static WINAPI LONG tt_UpdatePackageStatus(const WCHAR *packageFullName, UINT32 p
 
     std::u16string key = to_lower_ascii(full);
     {
-        tt::ScopedLock lk(g_status_mu);
+        tt::SysvScopedLock lk(g_status_mu);
         auto it = g_pkg_status_machine.find(key);
         if (it != g_pkg_status_machine.end()) {
             it->second = packageStatus;
@@ -2622,7 +2623,7 @@ static WINAPI LONG tt_UpdatePackageStatusForUser(void *userSid, const WCHAR *pac
 
     std::string k = user_status_key(usid, to_lower_ascii(full));
     {
-        tt::ScopedLock lk(g_status_mu);
+        tt::SysvScopedLock lk(g_status_mu);
         auto it = g_pkg_status_user.find(k);
         if (it != g_pkg_status_user.end()) {
             it->second = packageStatus;
@@ -2646,7 +2647,7 @@ static WINAPI LONG tt_RemovePackageStatus(const WCHAR *packageFullName)
 
     std::u16string key = to_lower_ascii(full);
     {
-        tt::ScopedLock lk(g_status_mu);
+        tt::SysvScopedLock lk(g_status_mu);
         g_pkg_status_machine.erase(key);
     }
     g_pkg_status_version.fetch_add(1, std::memory_order_relaxed);
@@ -2667,7 +2668,7 @@ static WINAPI LONG tt_RemovePackageStatusForUser(void *userSid, const WCHAR *pac
 
     std::string k = user_status_key(usid, to_lower_ascii(full));
     {
-        tt::ScopedLock lk(g_status_mu);
+        tt::SysvScopedLock lk(g_status_mu);
         g_pkg_status_user.erase(k);
     }
     g_pkg_status_version.fetch_add(1, std::memory_order_relaxed);
@@ -2795,7 +2796,7 @@ static WINAPI LONG tt_SaveAlternatePackageRootPath(const WCHAR *rootPath)
     if (!probe_copy_wstr(rootPath, root, 32767, &err)) return (LONG)err;
     if (root.empty()) return ERROR_INVALID_PARAMETER;
 
-    tt::ScopedLock lk(g_status_mu);
+    tt::SysvScopedLock lk(g_status_mu);
     for (const auto &r : g_alt_pkg_roots) {
         if (eq_ascii_ci(r, root)) return ERROR_SUCCESS;
     }
@@ -2810,7 +2811,7 @@ static WINAPI LONG tt_GetAlternatePackageRoots(UINT32 *bufferLength, WCHAR *buff
     if (!bufferLength) return ERROR_INVALID_PARAMETER;
     std::u16string joined;
     {
-        tt::ScopedLock lk(g_status_mu);
+        tt::SysvScopedLock lk(g_status_mu);
         size_t total = 0;
         for (size_t i = 0; i < g_alt_pkg_roots.size(); i++) {
             size_t add = g_alt_pkg_roots[i].size() + (i > 0 ? 1u : 0u);
@@ -3364,7 +3365,7 @@ static WINAPI HRESULT_W705 tt_TryCreatePackageDependency(HANDLE user, const WCHA
     }
     uint32_t seq;
     {
-        tt::ScopedLock lk(g_pkgdep_lock);
+        tt::SysvScopedLock lk(g_pkgdep_lock);
         seq = g_pkgdep_seq++;
     }
     char tmp[32];
@@ -3380,7 +3381,7 @@ static WINAPI HRESULT_W705 tt_TryCreatePackageDependency(HANDLE user, const WCHA
     id_val = id;
     id_key = id;
     {
-        tt::ScopedLock lk(g_pkgdep_lock);
+        tt::SysvScopedLock lk(g_pkgdep_lock);
         if (!tt::try_hash_insert_probe(g_pkgdeps)) {
             lk.unlock();
             tt_heap_free(dup);
@@ -3390,7 +3391,7 @@ static WINAPI HRESULT_W705 tt_TryCreatePackageDependency(HANDLE user, const WCHA
     }
     if (!tt_probe_poke_copy(depIdOut, &dup, sizeof dup)) {
         {
-            tt::ScopedLock lk(g_pkgdep_lock);
+            tt::SysvScopedLock lk(g_pkgdep_lock);
             g_pkgdeps.erase(id_key);
         }
         tt_heap_free(dup);
@@ -3411,7 +3412,7 @@ static WINAPI HRESULT_W705 tt_DeletePackageDependency(const WCHAR *depId)
 {
     std::u16string id;
     if (!am_read_wstr(depId, id) || id.empty()) return (HRESULT_W705)0x80070057;
-    tt::ScopedLock lk(g_pkgdep_lock);
+    tt::SysvScopedLock lk(g_pkgdep_lock);
     g_pkgdeps.erase(id);
     return 0;
 }
@@ -3431,7 +3432,7 @@ static WINAPI HRESULT_W705 tt_AddPackageDependency(const WCHAR *depId, INT32 ran
     std::u16string fn, fn_ctx;
     uintptr_t k = 0;
     {
-        tt::ScopedLock lk(g_pkgdep_lock);
+        tt::SysvScopedLock lk(g_pkgdep_lock);
         auto it = g_pkgdeps.find(id);
         if (it == g_pkgdeps.end()) return (HRESULT_W705)0x80070490;
         if (!tt::try_str_reserve(fn, it->second.full_name.size()) ||
@@ -3448,7 +3449,7 @@ static WINAPI HRESULT_W705 tt_AddPackageDependency(const WCHAR *depId, INT32 ran
     if (pkgFullNameOut) {
         dup = am_heap_dup_wstr(fn);
         if (!dup) {
-            tt::ScopedLock lk(g_pkgdep_lock);
+            tt::SysvScopedLock lk(g_pkgdep_lock);
             g_pkgdep_ctxs.erase(k);
             return (HRESULT_W705)0x8007000E;
         }
@@ -3462,7 +3463,7 @@ static WINAPI HRESULT_W705 tt_AddPackageDependency(const WCHAR *depId, INT32 ran
         }
         if (dup) tt_heap_free(dup);
         {
-            tt::ScopedLock lk(g_pkgdep_lock);
+            tt::SysvScopedLock lk(g_pkgdep_lock);
             g_pkgdep_ctxs.erase(k);
         }
         return (HRESULT_W705)0x80070057;
@@ -3496,7 +3497,7 @@ static WINAPI HRESULT_W705 tt_GetResolvedPackageFullNameForPackageDependency(con
     if (!am_read_wstr(depId, id) || id.empty()) return (HRESULT_W705)0x80070057;
     std::u16string fn;
     {
-        tt::ScopedLock lk(g_pkgdep_lock);
+        tt::SysvScopedLock lk(g_pkgdep_lock);
         auto it = g_pkgdeps.find(id);
         if (it != g_pkgdeps.end()) {
             if (!tt::try_str_reserve(fn, it->second.full_name.size())) return (HRESULT_W705)0x8007000E;
@@ -3520,7 +3521,7 @@ static WINAPI HRESULT_W705 tt_GetIdForPackageDependencyContext(HANDLE ctx, WCHAR
     if (!ctx) return (HRESULT_W705)0x80070057;
     std::u16string id;
     {
-        tt::ScopedLock lk(g_pkgdep_lock);
+        tt::SysvScopedLock lk(g_pkgdep_lock);
         auto it = g_pkgdep_ctxs.find((uintptr_t)ctx);
         if (it != g_pkgdep_ctxs.end()) {
             if (!tt::try_str_reserve(id, it->second.dep_id.size())) return (HRESULT_W705)0x8007000E;
@@ -3562,7 +3563,7 @@ static WINAPI HRESULT_W705 tt_AddPackageNameAliasesByPackageDependency(const WCH
             parsed.push_back(std::move(a));
         }
     }
-    tt::ScopedLock lk(g_pkgdep_lock);
+    tt::SysvScopedLock lk(g_pkgdep_lock);
     auto it = g_pkgdeps.find(id);
     if (it == g_pkgdeps.end()) return (HRESULT_W705)0x80070490;
     size_t want = 0;
