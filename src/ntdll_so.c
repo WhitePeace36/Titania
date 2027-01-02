@@ -390,6 +390,7 @@ static void nt_wp_arm(struct tt_eos_map_req *req)
     }
     __atomic_store_n(&wp_armed, 1, __ATOMIC_RELEASE);
     for (int i = 0; i < req->wp_n_ranges; i++) {
+        if (!__atomic_load_n(&wp_armed, __ATOMIC_ACQUIRE)) break;
         const struct tt_eos_wp_range *r = &req->wp_ranges[i];
         if (r->hi <= r->lo) continue;
         if (nt_raw_mprotect((void *)r->lo, (size_t)(r->hi - r->lo), PROT_NONE) != 0) {
@@ -400,6 +401,9 @@ static void nt_wp_arm(struct tt_eos_map_req *req)
                 if (w < req->wp_armed_words)
                     __atomic_fetch_and(&req->wp_armed_bits[w], ~(1ULL << (bit & 63u)), __ATOMIC_RELAXED);
             }
+        } else if (!__atomic_load_n(&wp_armed, __ATOMIC_ACQUIRE)) {
+            nt_raw_mprotect((void *)r->lo, (size_t)(r->hi - r->lo), r->orig_prot);
+            break;
         }
     }
 }

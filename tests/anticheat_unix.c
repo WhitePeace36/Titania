@@ -1348,6 +1348,7 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                         if (getenv("TT_V19_LOG_P33")) {
                             uint64_t wf_rbx = wf ? *(const uint64_t *)(wf + 0x08) : 0xDEADull;
                             int no_host_ptr33 = 1;
+                            int epilog_ok33 = 0;
                             if (wf && rsp_ok) {
                                 unsigned long long sb33 = *(const unsigned long long *)(gs + 0x08);
                                 for (uintptr_t spq = (uintptr_t)rsp; spq + 8u <= sb33 && spq < (uintptr_t)rsp + 0x200u; spq += 8u) {
@@ -1355,11 +1356,15 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                                     if (qv >= 0x700000000000ULL || v19_addr_in_host_exe((const void *)(uintptr_t)qv))
                                         no_host_ptr33 = 0;
                                 }
+                                const uint8_t *ep33 = *(const uint8_t *const *)(uintptr_t)rsp;
+                                if (ep33 && ep33[0] == 0x48 && ep33[1] == 0x83 && ep33[2] == 0xC4 && ep33[3] == 0x58 &&
+                                    ep33[4] == 0xFF && ep33[5] == 0x25)
+                                    epilog_ok33 = 1;
                             } else {
                                 no_host_ptr33 = 0;
                             }
-                            snprintf(line, sizeof line, "V19_P33_FRAME %s rbx=0x%llx no_host_ptr=%d win_unwind_ok=%d\n",
-                                     dll, (unsigned long long)wf_rbx, no_host_ptr33, win_unwind_ok);
+                            snprintf(line, sizeof line, "V19_P33_FRAME %s rbx=0x%llx no_host_ptr=%d win_unwind_ok=%d epilog_ok=%d\n",
+                                     dll, (unsigned long long)wf_rbx, no_host_ptr33, win_unwind_ok, epilog_ok33);
                             v19_log_line(logp, line);
                         }
                         if (getenv("TT_V19_P32_SYNTH_PATCH") && !strcmp(dll, "kernelbase.dll")) {

@@ -5817,7 +5817,7 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva, bool 
         0x4C, 0x8B, 0x4A, 0x18,                             /* 0x50: mov r9,  [rdx+0x18] (args[3]) */
         0x48, 0x8B, 0x52, 0x08,                             /* 0x54: mov rdx, [rdx+0x08] (args[1]) */
         0xFF, 0xD0,                                         /* 0x58: call rax */
-        0x48, 0x83, 0xC4, 0x60,                             /* 0x5A: add rsp, 0x60 */
+        0x48, 0x83, 0xC4, 0x58,                             /* 0x5A: add rsp, 0x58 (exact x64 tail-call epilog matching prolog) */
         0xFF, 0x25, 0, 0, 0, 0,                             /* 0x5E: jmp qword ptr [rip + ptrs+0x48] */
     };
     static_assert((NT_BODY_MAPVIEW_OFF & 15u) == 0 && NT_BODY_MAPVIEW_OFF + sizeof mapview_wrap <= 0x1000u, "mapview_wrap fits");

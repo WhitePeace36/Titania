@@ -11664,7 +11664,7 @@ try:
     d0 = open(dbg0).read() if os.path.exists(dbg0) else ""
     if r1.returncode != 0: fail("unset DIAG failed rc=%d out=%r err=%r log=%r" % (r1.returncode, r1.stdout, r1.stderr, l0))
     for dll in ("kernel32.dll", "kernelbase.dll"):
-        want = "V19_P33_FRAME %s rbx=0x0 no_host_ptr=1 win_unwind_ok=1" % dll
+        want = "V19_P33_FRAME %s rbx=0x0 no_host_ptr=1 win_unwind_ok=1 epilog_ok=1" % dll
         if want not in l0:
             fail("missing %r in v19_0.log:\n%s" % (want, l0))
     if "eos-diag(watchpoint)" in d0:
