@@ -748,7 +748,7 @@ static WINAPI HANDLE tt_GdiGetSpoolFileHandle(LPWSTR pwszPrinterName, void *pDev
             WORD dmSize = dm_hdr[0]; /* offset 68 in DEVMODEW */
             WORD dmExtra = dm_hdr[1];
             size_t total = (size_t)dmSize + dmExtra;
-            if (dmSize >= 72 && dmSize <= 4096 && tt_mem_readable(pDevmode, total)) {
+            if (dmSize >= 72 && tt_mem_readable(pDevmode, total)) {
                 if (!tt::try_vec_grow(s->devmode_bytes, total)) {
                     delete s;
                     tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);

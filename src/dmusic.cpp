@@ -4073,12 +4073,12 @@ class DirectMusicTrackObj final : public DMComBase<DirectMusicTrackObj, IDirectM
                 if (memcmp(bytes.data() + pos, "evtl", 4) == 0 && csz >= 4) {
                     uint32_t item_sz = 0;
                     memcpy(&item_sz, bytes.data() + data, 4);
-                    if (item_sz >= 17 && item_sz <= 4096) {
+                    if (item_sz >= 17 && item_sz <= csz - 4) {
                         size_t cnt = (csz - 4) / item_sz;
                         size_t need = 0;
                         if (cnt && tt::checked_add(evs.size(), cnt, &need) &&
                             tt::try_vec_grow(evs, need)) {
-                            for (size_t off = 4; off + item_sz <= csz; off += item_sz) {
+                            for (size_t off = 4; item_sz <= csz - off; off += item_sz) {
                                 DMUS_IO_SEQ_ITEM_ it = {};
                                 memcpy(&it, bytes.data() + data + off, item_sz < sizeof(it) ? item_sz : sizeof(it));
                                 MidiSegEvent ev;

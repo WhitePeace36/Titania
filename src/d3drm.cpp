@@ -3378,17 +3378,19 @@ public:
                         if (tex_cb && tt_code_callable((const void *)tex_cb)) {
                             for (const auto &tc : mc.children) {
                                 if (!tc.is_ref && strcasecmp(tc.type.c_str(), "TextureFilename") == 0 && !tc.strs.empty()) {
-                                    size_t tlen = tc.strs[0].size();
-                                    char *tname = static_cast<char *>(tt_heap_alloc(tlen + 1, false));
-                                    if (!tname) break;
-                                    memcpy(tname, tc.strs[0].c_str(), tlen + 1);
+                                    struct TexStage { tt::IUnknown *tex; char name[1]; };
+                                    size_t tlen = tc.strs[0].size(), st_sz = 0;
+                                    if (!tt::checked_add(offsetof(TexStage, name) + 1u, tlen, &st_sz)) break;
+                                    auto *st = static_cast<TexStage *>(tt_heap_alloc(st_sz, true));
+                                    if (!st) break;
+                                    memcpy(st->name, tc.strs[0].c_str(), tlen + 1);
                                     tt::UnwindUndo mat_undo(mat, [](void *p) { static_cast<D3DRMMaterial *>(p)->Release(); });
-                                    tt::UnwindUndo tn_undo(tname, [](void *p) { tt_heap_free(p); });
-                                    tt::IUnknown *tex = nullptr;
+                                    tt::UnwindUndo tn_undo(st, tt_heap_free);
                                     HRESULT thr;
-                                    { tt::AppCall app; thr = tex_cb(tname, tex_ctx, &tex); }
+                                    { tt::AppCall app; thr = tex_cb(st->name, tex_ctx, &st->tex); }
+                                    tt::IUnknown *tex = st->tex;
                                     tn_undo.end();
-                                    tt_heap_free(tname);
+                                    tt_heap_free(st);
                                     mat_undo.end();
                                     if (SUCCEEDED(thr) && tex) {
                                         lm.tex = new (std::nothrow) RefBox(tex);
@@ -6610,43 +6612,53 @@ public:
             tt::CallRefs refs;
             d->addref();
             refs.hold(d, [](void *p) { static_cast<D3DRMDevice *>(p)->release(); });
-            D3DRM_DDSD1_ sd{};
-            sd.dwSize = D3DRM_SD1_SIZE;
+            struct SurfStage {
+                D3DRM_DDSD1_ sd;
+                DWORD zcaps[4];
+                tt::IUnknown *existing_z;
+                D3DRM_DDSD1_ zsd;
+                tt::IUnknown *zbuf;
+            };
+            auto *st = (SurfStage *)tt_heap_alloc(sizeof(SurfStage), true);
+            if (!st) return E_OUTOFMEMORY;
+            refs.hold(st, tt_heap_free);
+            st->sd.dwSize = D3DRM_SD1_SIZE;
             DWORD w = 0, h = 0;
             bool got_desc = false;
             void *fnGetDesc = nullptr;
             if (tt_peek_com_slot(surf, 22, &fnGetDesc)) {
                 auto pGetDesc = (HRESULT (WINAPI *)(void *, D3DRM_DDSD1_ *))fnGetDesc; /* IDirectDrawSurface::GetSurfaceDesc */
                 HRESULT ghr;
-                { tt::AppCall app; ghr = pGetDesc(surf, &sd); }
-                if (SUCCEEDED(ghr)) { w = sd.dwWidth; h = sd.dwHeight; got_desc = true; }
+                { tt::AppCall app; ghr = pGetDesc(surf, &st->sd); }
+                if (SUCCEEDED(ghr)) { w = st->sd.dwWidth; h = st->sd.dwHeight; got_desc = true; }
             }
-            if (got_desc && !(sd.caps[0] & 0x00002000u /* DDSCAPS_3DDEVICE */)) return DDERR_INVALIDCAPS_;
+            if (got_desc && !(st->sd.caps[0] & 0x00002000u /* DDSCAPS_3DDEVICE */)) return DDERR_INVALIDCAPS_;
             D3DRM_D3DDevice1 *dev1 = D3DRM_D3DDevice1::create(surf);
             if (!dev1) return E_OUTOFMEMORY;
             refs.hold(dev1, [](void *p) { static_cast<D3DRM_D3DDevice1 *>(p)->release(); });
             void *fnGetAtt = nullptr;
             if (tt_peek_com_slot(surf, 12, &fnGetAtt)) {
-                DWORD zcaps[4] = { 0x00020000u /* DDSCAPS_ZBUFFER */, 0, 0, 0 };
-                tt::IUnknown *existing_z = nullptr;
+                st->zcaps[0] = 0x00020000u /* DDSCAPS_ZBUFFER */;
+                st->existing_z = nullptr;
                 auto pGetAtt = (HRESULT (WINAPI *)(void *, void *, void **))fnGetAtt; /* IDirectDrawSurface::GetAttachedSurface */
                 HRESULT ahr;
-                { tt::AppCall app; ahr = pGetAtt(surf, zcaps, (void **)&existing_z); }
+                { tt::AppCall app; ahr = pGetAtt(surf, st->zcaps, (void **)&st->existing_z); }
+                tt::IUnknown *existing_z = st->existing_z;
                 bool has_z = SUCCEEDED(ahr) && existing_z;
                 if (existing_z) tt::com_release_safe(existing_z);
                 void *fnCreateSurf = nullptr;
                 if (!has_z && w && h && tt_peek_com_slot(dd, 6, &fnCreateSurf)) {
                     auto pCreateSurf = (HRESULT (WINAPI *)(void *, D3DRM_DDSD1_ *, void **, void *))fnCreateSurf;
-                    D3DRM_DDSD1_ zsd{};
-                    zsd.dwSize = D3DRM_SD1_SIZE;
-                    zsd.dwFlags = 1u | 2u | 4u | 0x00000040u /* DDSD_CAPS | DDSD_HEIGHT | DDSD_WIDTH | DDSD_ZBUFFERBITDEPTH */;
-                    zsd.dwWidth = w;
-                    zsd.dwHeight = h;
-                    zsd.dwMipMapCount = 16;
-                    zsd.caps[0] = 0x00020000u /* DDSCAPS_ZBUFFER */;
-                    tt::IUnknown *zbuf = nullptr;
+                    st->zsd.dwSize = D3DRM_SD1_SIZE;
+                    st->zsd.dwFlags = 1u | 2u | 4u | 0x00000040u /* DDSD_CAPS | DDSD_HEIGHT | DDSD_WIDTH | DDSD_ZBUFFERBITDEPTH */;
+                    st->zsd.dwWidth = w;
+                    st->zsd.dwHeight = h;
+                    st->zsd.dwMipMapCount = 16;
+                    st->zsd.caps[0] = 0x00020000u /* DDSCAPS_ZBUFFER */;
+                    st->zbuf = nullptr;
                     HRESULT chr;
-                    { tt::AppCall app; chr = pCreateSurf(dd, &zsd, (void **)&zbuf, nullptr); }
+                    { tt::AppCall app; chr = pCreateSurf(dd, &st->zsd, (void **)&st->zbuf, nullptr); }
+                    tt::IUnknown *zbuf = st->zbuf;
                     if (SUCCEEDED(chr) && zbuf) {
                         refs.hold(zbuf, d3drm_rel_unk);
                         void *fnAttach = nullptr;
@@ -7306,18 +7318,20 @@ public:
         if (tt_peek_com_slot(rt, 25, &fnLock) && tt_peek_com_slot(rt, 32, &fnUnlock, false)) {
             auto pLock = (HRESULT (WINAPI *)(void *, void *, D3DRM_DDSD1_ *, DWORD, HANDLE))fnLock;
             auto pUnlock = (HRESULT (WINAPI *)(void *, void *))fnUnlock;
-            D3DRM_DDSD1_ sd{};
-            sd.dwSize = D3DRM_SD1_SIZE;
+            auto *sd = (D3DRM_DDSD1_ *)tt_heap_alloc(sizeof(D3DRM_DDSD1_), true);
+            if (!sd) return E_OUTOFMEMORY;
+            refs.hold(sd, tt_heap_free);
+            sd->dwSize = D3DRM_SD1_SIZE;
             HRESULT lhr;
-            { tt::AppCall app; lhr = pLock(rt, nullptr, &sd, 1u /* DDLOCK_WAIT */, nullptr); }
+            { tt::AppCall app; lhr = pLock(rt, nullptr, sd, 1u /* DDLOCK_WAIT */, nullptr); }
             if (SUCCEEDED(lhr)) {
                 LONG x0 = 0, y0 = 0, x1 = 0, y1 = 0;
                 DWORD bpp = 0, rm = 0, gm = 0, bm = 0;
-                if (d3drm_validate_locked_surface(sd, vp.x, vp.y, vp.w, vp.h, x0, y0, x1, y1, bpp, rm, gm, bm)) {
+                if (d3drm_validate_locked_surface(*sd, vp.x, vp.y, vp.w, vp.h, x0, y0, x1, y1, bpp, rm, gm, bm)) {
                     uint32_t packed = d3drm_pack_ddpf(bg, bpp, rm, gm, bm);
                     for (LONG py = y0; py < y1; py++)
                         for (LONG px = x0; px < x1; px++)
-                            d3drm_put_pixel((BYTE *)sd.lpSurface, sd.lPitch, bpp, px, py, packed);
+                            d3drm_put_pixel((BYTE *)sd->lpSurface, sd->lPitch, bpp, px, py, packed);
                 }
                 { tt::AppCall app; pUnlock(rt, nullptr); }
             }
@@ -7357,12 +7371,18 @@ public:
         if (rt && tt_peek_com_slot(rt, 25, &fnLock) && tt_peek_com_slot(rt, 32, &fnUnlock, false)) {
             auto pLock = (HRESULT (WINAPI *)(void *, void *, D3DRM_DDSD1_ *, DWORD, HANDLE))fnLock;
             pUnlock = (HRESULT (WINAPI *)(void *, void *))fnUnlock;
+            auto *sd_buf = (D3DRM_DDSD1_ *)tt_heap_alloc(sizeof(D3DRM_DDSD1_), true);
+            if (!sd_buf) return E_OUTOFMEMORY;
+            refs.hold(sd_buf, tt_heap_free);
+            sd_buf->dwSize = D3DRM_SD1_SIZE;
             HRESULT lhr;
-            { tt::AppCall app; lhr = pLock(rt, nullptr, &sd, 1u /* DDLOCK_WAIT */, nullptr); }
+            { tt::AppCall app; lhr = pLock(rt, nullptr, sd_buf, 1u /* DDLOCK_WAIT */, nullptr); }
             if (SUCCEEDED(lhr)) {
+                sd = *sd_buf;
                 locked = true;
                 valid_surf = d3drm_validate_locked_surface(sd, vp.x, vp.y, vp.w, vp.h, vx0, vy0, vx1, vy1, bpp, rm, gm, bm);
             }
+            refs.undo(sd_buf);
         }
         /* Swap zbuf out once under st_.mu (zero per-pixel locking). */
         std::vector<float> local_z;
@@ -9322,8 +9342,11 @@ public:
                 }
                 if (has_mb && load_cb) {
                     tt::IUnknown *obj = tt_guid_eq(want_mb_guid, IID_IDirect3DRMMeshBuilder3_) ? (tt::IUnknown *)&mb->i3 : (tt::IUnknown *)&mb->i2;
-                    GUID cb_iid = want_mb_guid;
-                    { tt::AppCall app; load_cb(obj, &cb_iid, load_arg); }
+                    auto *cb_iid = (GUID *)tt_heap_alloc(sizeof(GUID), false);
+                    if (!cb_iid) { mb_undo.end(); mb->release(); hr = E_OUTOFMEMORY; break; }
+                    *cb_iid = want_mb_guid;
+                    { tt::UnwindUndo iid_undo(cb_iid, tt_heap_free); tt::AppCall app; load_cb(obj, cb_iid, load_arg); }
+                    tt_heap_free(cb_iid);
                 }
                 mb_undo.end();
                 mb->release();
@@ -9339,8 +9362,11 @@ public:
                 }
                 if (has_fr && load_cb) {
                     tt::IUnknown *obj = tt_guid_eq(want_fr_guid, IID_IDirect3DRMFrame3_) ? (tt::IUnknown *)&fr->i3 : (tt::IUnknown *)&fr->i2;
-                    GUID cb_iid = want_fr_guid;
-                    { tt::AppCall app; load_cb(obj, &cb_iid, load_arg); }
+                    auto *cb_iid = (GUID *)tt_heap_alloc(sizeof(GUID), false);
+                    if (!cb_iid) { fr_undo.end(); fr->release(); hr = E_OUTOFMEMORY; break; }
+                    *cb_iid = want_fr_guid;
+                    { tt::UnwindUndo iid_undo(cb_iid, tt_heap_free); tt::AppCall app; load_cb(obj, cb_iid, load_arg); }
+                    tt_heap_free(cb_iid);
                 }
                 fr_undo.end();
                 fr->release();

@@ -635,9 +635,18 @@ using tt::StackGuid;
 unsigned dx11_extensions(tt::IUnknown *dev)
 {
     if (!tt_probe_com_slots(dev, { 0 }, false)) return 0;
-    ID3D11VkExtDevice *ext = nullptr;
+    struct ExtStage { GUID iid; ID3D11VkExtDevice *ext; };
+    auto *st = (ExtStage *)tt_heap_alloc(sizeof(ExtStage), true);
+    if (!st) return 0;
+    st->iid = IID_ID3D11VkExtDevice;
     HRESULT hr = E_FAIL;
-    if (StackGuid sg(IID_ID3D11VkExtDevice); sg) { tt::AppCall app; hr = dev->QueryInterface(sg, (void **)&ext); }
+    {
+        tt::UnwindUndo st_undo(st, tt_heap_free);
+        tt::AppCall app;
+        hr = dev->QueryInterface(st->iid, (void **)&st->ext);
+    }
+    ID3D11VkExtDevice *ext = st->ext;
+    tt_heap_free(st);
     if (hr < 0 || !ext) return 0;
     tt::UnwindUndo ext_undo(ext, ags_com_release_undo);
     unsigned r = 0;
@@ -891,16 +900,21 @@ static CDECL int tt_agsDriverExtensionsDX11_CreateDevice(AGSContext *c, const DX
     auto create = (d3d11_create_t)tt_amd_native_proc("d3d11.dll", "D3D11CreateDevice");
     auto create_sc = (d3d11_create_sc_t)tt_amd_native_proc("d3d11.dll", "D3D11CreateDeviceAndSwapChain");
     if (!create || !create_sc) return rc(cr->ver, MISSING_DLL);
-    tt::IUnknown *dev = nullptr, *ctx = nullptr, *sc = nullptr;
-    int level = 0;
+    struct Dx11Stage { tt::IUnknown *dev, *ctx, *sc; int level; };
+    auto *st = (Dx11Stage *)tt_heap_alloc(sizeof(Dx11Stage), true);
+    if (!st) return rc(cr->ver, OUT_OF_MEMORY);
     HRESULT hr = E_FAIL;
     {
+        tt::UnwindUndo st_undo(st, tt_heap_free);
         tt::AppCall app;
         hr = cpv.pSwapChainDesc
             ? create_sc(cpv.pAdapter, cpv.DriverType, cpv.Software, cpv.Flags, cpv.pFeatureLevels, cpv.FeatureLevels, cpv.SDKVersion,
-                        cpv.pSwapChainDesc, &sc, &dev, &level, &ctx)
-            : create(cpv.pAdapter, cpv.DriverType, cpv.Software, cpv.Flags, cpv.pFeatureLevels, cpv.FeatureLevels, cpv.SDKVersion, &dev, &level, &ctx);
+                        cpv.pSwapChainDesc, &st->sc, &st->dev, &st->level, &st->ctx)
+            : create(cpv.pAdapter, cpv.DriverType, cpv.Software, cpv.Flags, cpv.pFeatureLevels, cpv.FeatureLevels, cpv.SDKVersion, &st->dev, &st->level, &st->ctx);
     }
+    tt::IUnknown *dev = st->dev, *ctx = st->ctx, *sc = st->sc;
+    int level = st->level;
+    tt_heap_free(st);
     if (hr < 0 || !dev) return rc(cr->ver, DX_FAILURE);
     tt::UnwindUndo dev_undo(dev, ags_com_release_undo);
     tt::UnwindUndo ctx_undo(ctx, ags_com_release_undo);
@@ -993,8 +1007,15 @@ static CDECL int tt_agsDriverExtensionsDX11_Init(AGSContext *c, tt::IUnknown *de
     }
     if (old_node) old_node->release();
     if (!dev) return 0;
-    tt::IUnknown *ctx = nullptr;
-    { tt::AppCall app; ((ID3D11Device *)dev)->GetImmediateContext(&ctx); }
+    auto **ctx_p = (tt::IUnknown **)tt_heap_alloc(sizeof(tt::IUnknown *), true);
+    if (!ctx_p) return rc(cr->ver, OUT_OF_MEMORY);
+    {
+        tt::UnwindUndo ctx_undo(ctx_p, tt_heap_free);
+        tt::AppCall app;
+        ((ID3D11Device *)dev)->GetImmediateContext(ctx_p);
+    }
+    tt::IUnknown *ctx = *ctx_p;
+    tt_heap_free(ctx_p);
     if (!ctx) return 0;
     auto *node = tt::ComBoxNode<tt::IUnknown>::adopt(ctx);
     if (!node) return rc(cr->ver, OUT_OF_MEMORY);
@@ -1388,9 +1409,18 @@ static CDECL int ags_dx11_create_not_supported(AGSContext *c, const void *, cons
 static unsigned dx12_extensions(Ver v, tt::IUnknown *dev, unsigned uav_slot, bool slot_given)
 {
     if (!tt_probe_com_slots(dev, { 0 }, false)) return 0;
-    ID3D12DeviceExt3 *ext = nullptr;
+    struct Ext12Stage { GUID iid; ID3D12DeviceExt3 *ext; };
+    auto *st = (Ext12Stage *)tt_heap_alloc(sizeof(Ext12Stage), true);
+    if (!st) return 0;
+    st->iid = IID_ID3D12DeviceExt3;
     HRESULT hr = E_FAIL;
-    if (StackGuid sg(IID_ID3D12DeviceExt3); sg) { tt::AppCall app; hr = dev->QueryInterface(sg, (void **)&ext); }
+    {
+        tt::UnwindUndo st_undo(st, tt_heap_free);
+        tt::AppCall app;
+        hr = dev->QueryInterface(st->iid, (void **)&st->ext);
+    }
+    ID3D12DeviceExt3 *ext = st->ext;
+    tt_heap_free(st);
     if (hr < 0 || !ext) return 0;
     tt::UnwindUndo ext_undo(ext, ags_com_release_undo);
     unsigned bits = 0;   /* AGS 6 bitfield = VKD3D-Proton's D3D12_AGS_EXTENSION numbering */
@@ -1441,9 +1471,18 @@ static CDECL int tt_agsDriverExtensionsDX12_CreateDevice(AGSContext *c, const DX
     if (!tt_peek_copy(&cpv, cp, sizeof cpv) || !tt_poke_copy(ret, &out, sizeof out)) return rc(cr->ver, INVALID_ARGS);
     auto create = (d3d12_create_t)tt_amd_native_proc("d3d12.dll", "D3D12CreateDevice");
     if (!create) return rc(cr->ver, MISSING_DLL);
-    void *dev = nullptr;
+    struct Dx12Stage { GUID iid; void *dev; };
+    auto *st = (Dx12Stage *)tt_heap_alloc(sizeof(Dx12Stage), true);
+    if (!st) return rc(cr->ver, OUT_OF_MEMORY);
+    st->iid = cpv.iid;
     HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = create(cpv.pAdapter, cpv.FeatureLevel, cpv.iid, &dev); }
+    {
+        tt::UnwindUndo st_undo(st, tt_heap_free);
+        tt::AppCall app;
+        hr = create(cpv.pAdapter, cpv.FeatureLevel, st->iid, &st->dev);
+    }
+    void *dev = st->dev;
+    tt_heap_free(st);
     if (hr < 0 || !dev) return rc(cr->ver, DX_FAILURE);
     tt::UnwindUndo dev_undo(dev, ags_com_release_undo);
     out.pDevice = (tt::IUnknown *)dev;

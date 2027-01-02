@@ -17,6 +17,8 @@
  */
 #include "ui.h"
 #include "controls_ref.h"
+#include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include <vector>
 #include <cwchar>
 
@@ -418,18 +420,26 @@ LRESULT WINAPI updown_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 108: {   /* UDM_GETACCEL */
         if (wp && lp) {
             size_t n = wp < u->accel.size() ? wp : u->accel.size();
-            if (n && tt_mem_writable((void *)lp, n * sizeof(UDACCEL_)))
-                memcpy((void *)lp, u->accel.data(), n * sizeof(UDACCEL_));
+            size_t bytes = 0;
+            if (n && tt::checked_mul(n, sizeof(UDACCEL_), &bytes))
+                (void)tt_poke_copy((void *)lp, u->accel.data(), bytes);
         }
         return (LRESULT)u->accel.size();
     }
     case 0x0400 + 107: {   /* UDM_SETACCEL */
         size_t bytes = 0;
-        if (!wp || !lp || wp > 4096 || !tt::checked_mul((size_t)wp, sizeof(UDACCEL_), &bytes) ||
+        if (!wp || !lp || !tt::checked_mul((size_t)wp, sizeof(UDACCEL_), &bytes) ||
             !tt_mem_readable((const void *)lp, bytes))
             return FALSE;
-        u->accel.assign((const UDACCEL_ *)lp, (const UDACCEL_ *)lp + wp);
-        if (u->accel_index >= (int)u->accel.size()) u->accel_index = (int)u->accel.size() - 1;
+        tt::TryBuf tmp;
+        if (!tmp.resize(bytes) || !tt_peek_copy(tmp.data(), (const void *)lp, bytes))
+            return FALSE;
+        if (!tt::try_vec_grow(u->accel, (size_t)wp))
+            return FALSE;
+        const auto *src = reinterpret_cast<const UDACCEL_ *>(tmp.data());
+        u->accel.assign(src, src + (size_t)wp);
+        if (u->accel_index >= 0 && (size_t)u->accel_index >= u->accel.size())
+            u->accel_index = (int)(u->accel.size() - 1);
         return TRUE;
     }
     case 0x0400 + 110: return u->base;   /* UDM_GETBASE */
@@ -445,7 +455,7 @@ LRESULT WINAPI updown_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 103: return set_pos(u, (short)UI_LOWORD(lp));   /* UDM_SETPOS */
     case 0x0400 + 102: return (LRESULT)(DWORD)UI_MAKELONG(u->hi, u->lo);   /* UDM_GETRANGE: LOWORD upper, HIWORD lower */
     case 0x0400 + 101: u->hi = (short)UI_LOWORD(lp); u->lo = (short)UI_HIWORD(lp); return 0;   /* UDM_SETRANGE */
-    case 0x0400 + 112: if (wp && tt_mem_writable((void *)wp, sizeof(int))) *(int *)wp = u->lo; if (lp && tt_mem_writable((void *)lp, sizeof(int))) *(int *)lp = u->hi; return 0;    /* UDM_GETRANGE32 */
+    case 0x0400 + 112: if (wp) (void)tt_poke_copy((void *)wp, &u->lo, sizeof(int)); if (lp) (void)tt_poke_copy((void *)lp, &u->hi, sizeof(int)); return 0;    /* UDM_GETRANGE32 */
     case 0x0400 + 111: u->lo = (int)wp; u->hi = (int)lp; return 0;                         /* UDM_SETRANGE32 */
     case 0x0400 + 114: return get_pos(u, (BOOL *)lp, false);   /* UDM_GETPOS32: unlike UDM_GETPOS, Windows does not clamp to a range set later */
     case 0x0400 + 113: return set_pos(u, (int)lp);       /* UDM_SETPOS32 */

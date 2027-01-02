@@ -4436,8 +4436,9 @@ static WINAPI DWORD tt_WriteEncryptedFileRaw(fe_import_cb cb, void *cb_ctx, void
     if (wrong_mode) return ERR_INVALID_PARAMETER_;
     if (fd < 0) return ERR_INVALID_HANDLE_;
     constexpr size_t kEfsBufSz = 65536;
-    BYTE *buf = (BYTE *)tt_heap_alloc(kEfsBufSz, true);
-    if (!buf) {
+    struct EfsStage { ULONG len; BYTE buf[kEfsBufSz]; };
+    auto *stage = (EfsStage *)tt_heap_alloc(sizeof(EfsStage), true);
+    if (!stage) {
         tt::KeepErrno ke;
         tt_nosuspend_enter();
         fd_undo.end();
@@ -4445,25 +4446,26 @@ static WINAPI DWORD tt_WriteEncryptedFileRaw(fe_import_cb cb, void *cb_ctx, void
         tt_nosuspend_leave();
         return ERR_NOT_ENOUGH_MEMORY_;
     }
-    tt::UnwindUndo buf_undo(buf, [](void *p) {
+    tt::UnwindUndo buf_undo(stage, [](void *p) {
         if (!p) return;
         size_t w = 0;
-        tt_poke_zero(p, kEfsBufSz, &w);
+        tt_poke_zero(p, sizeof(EfsStage), &w);
         tt_heap_free(p);
     });
     DWORD res = ERR_SUCCESS_;
     for (;;) {
-        ULONG len = (ULONG)kEfsBufSz;
+        stage->len = (ULONG)kEfsBufSz;
         DWORD rc = ERR_SUCCESS_;
-        { tt::AppCall app; rc = cb(buf, cb_ctx, &len); }
+        { tt::AppCall app; rc = cb(stage->buf, cb_ctx, &stage->len); }
         if (rc != ERR_SUCCESS_) { res = rc; break; }
+        ULONG len = stage->len;
         if (len == 0) break;
         if (len > kEfsBufSz) len = (ULONG)kEfsBufSz;
         size_t off = 0;
         {
             tt::KeepErrno ke;
             while (off < len) {
-                ssize_t w = write(fd, buf + off, len - off);
+                ssize_t w = write(fd, stage->buf + off, len - off);
                 if (w < 0 && errno == EINTR) continue;
                 if (w <= 0) { res = 29 /* ERROR_WRITE_FAULT */; break; }
                 off += (size_t)w;
@@ -4471,9 +4473,9 @@ static WINAPI DWORD tt_WriteEncryptedFileRaw(fe_import_cb cb, void *cb_ctx, void
         }
         if (res != ERR_SUCCESS_) break;
     }
-    { size_t w = 0; tt_poke_zero(buf, kEfsBufSz, &w); }
+    { size_t w = 0; tt_poke_zero(stage, sizeof(EfsStage), &w); }
     buf_undo.end();
-    tt_heap_free(buf);
+    tt_heap_free(stage);
     {
         tt::KeepErrno ke;
         tt_nosuspend_enter();

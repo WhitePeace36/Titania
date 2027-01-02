@@ -31,6 +31,7 @@
 #include "util/try_alloc.h"
 #include <limits.h>
 #include "util/endian.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/take_msg.h"
 #include "util/try_alloc.h"
@@ -1926,14 +1927,19 @@ static WINAPI HANDLE tt_CreateMappedBitmap(HINSTANCE inst, INT_PTR id, UINT flag
     }
     COLORMAP_ def[4] = { { 0x000000, syscolor(COLOR_BTNTEXT) }, { 0x808080, syscolor(COLOR_BTNSHADOW) }, { 0xC0C0C0, syscolor(COLOR_BTNFACE) },
                          { 0xFFFFFF, syscolor(COLOR_BTNHIGHLIGHT) } };
-    if (!map) { map = def; nmaps = 4; }
+    tt::TryBuf map_buf;
+    const COLORMAP_ *cmap = nullptr;
+    if (!map) { cmap = def; nmaps = 4; }
     else if (nmaps > 0) {
         size_t map_bytes = 0;
-        if (nmaps > 4096 || !tt::checked_mul((size_t)nmaps, sizeof(COLORMAP_), &map_bytes) || !tt_mem_readable(map, map_bytes)) {
+        if (!tt::checked_mul((size_t)nmaps, sizeof(COLORMAP_), &map_bytes) ||
+            !tt_mem_readable(map, map_bytes) || !map_buf.resize(map_bytes) ||
+            !tt_peek_copy(map_buf.data(), map, map_bytes)) {
             UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE));
             DeleteObject_(bmp);
             return nullptr;
         }
+        cmap = reinterpret_cast<const COLORMAP_ *>(map_buf.data());
     }
     struct DIBSECTION_ { LONG type, width, height, widthBytes; WORD planes, bpp; void *bits; } ds = {};
     UI("gdi32", GetObjectW, int (WINAPI *)(HANDLE, int, void *));
@@ -1942,8 +1948,8 @@ static WINAPI HANDLE tt_CreateMappedBitmap(HINSTANCE inst, INT_PTR id, UINT flag
         long n = (long)ds.width * (ds.height < 0 ? -ds.height : ds.height);
         for (long i = 0; i < n; i++) {
             DWORD c = px[i] & 0xFFFFFF, rgb = ((c & 0xFF) << 16) | (c & 0xFF00) | (c >> 16);   /* BGRX -> COLORREF */
-            for (int k = 0; k < nmaps; k++) if (map[k].from == rgb) {
-                DWORD to = map[k].to; px[i] = (px[i] & 0xFF000000) | ((to & 0xFF) << 16) | (to & 0xFF00) | ((to >> 16) & 0xFF);
+            for (int k = 0; k < nmaps; k++) if (cmap[k].from == rgb) {
+                DWORD to = cmap[k].to; px[i] = (px[i] & 0xFF000000) | ((to & 0xFF) << 16) | (to & 0xFF00) | ((to >> 16) & 0xFF);
                 break;
             }
         }

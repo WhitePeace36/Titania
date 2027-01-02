@@ -2296,9 +2296,13 @@ static inline bool gpa_hash_peek(const char *s, uint32_t *out)
 }
 static inline bool gpa_name_readable(const char *s)
 {
-    uint8_t c = 1;
-    for (size_t n = 0; n < 32768 && tt_peek_u8(s + n, &c); n++) if (!c) return true;
-    return false;
+    uintptr_t p = (uintptr_t)s;
+    for (;;) {
+        uint8_t c = 0;
+        if (!tt_peek_u8((const void *)p, &c)) return false;
+        if (!c) return true;
+        if (++p == 0) return false;
+    }
 }
 static inline bool gpa_streq_peek(const char *a, const char *b, bool *eq)
 {

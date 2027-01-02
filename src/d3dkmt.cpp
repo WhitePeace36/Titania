@@ -5337,6 +5337,13 @@ static void *kmt_fence_watch_main(void *)
                     if (cr) { delete sh; shards_ok = false; break; }
                     shards.push_back(sh);
                 }
+                for (size_t c = 0; shards_ok && c < need_shards; c++) {
+                    size_t off = KMT_FUTEX_MAIN_MAX + c * KMT_FUTEX_SHARD_MAX;
+                    size_t cnt = maps.size() - off;
+                    if (cnt > KMT_FUTEX_SHARD_MAX) cnt = KMT_FUTEX_SHARD_MAX;
+                    if (!tt::try_vec_grow(shards[c]->w, cnt + 1u)) shards_ok = false;
+                }
+                if (shards_ok && !tt::try_vec_grow(w, KMT_FUTEX_MAIN_MAX + 2u)) shards_ok = false;
                 if (shards_ok) {
                     uint32_t wake_seen = __atomic_load_n(&st->fence_wake, __ATOMIC_SEQ_CST);
                     for (size_t c = 0; c < need_shards; c++) {

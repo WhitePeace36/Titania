@@ -242,6 +242,13 @@ BYTE *ts_process_list(size_t head, TS_SYS_PROCESS_INFORMATION_ **first, ULONG *c
 
 } /* anonymous namespace */
 
+static inline __attribute__((always_inline)) DWORD winsta_live_session_id(void)
+{
+    uint32_t sid = 1;
+    if (uint8_t *peb = tt_current_peb()) (void)tt_peek_u32(peb + PEB_SessionId, &sid);
+    return sid;
+}
+
 static WINAPI BOOLEAN tt_WinStationEnumerateW(HANDLE hServer, SESSIONIDW_ **ppSessionIds, DWORD *pCount)
 {
     if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -251,12 +258,21 @@ static WINAPI BOOLEAN tt_WinStationEnumerateW(HANDLE hServer, SESSIONIDW_ **ppSe
     }
     auto *arr = (SESSIONIDW_ *)tt_local_alloc(sizeof(SESSIONIDW_), true);
     if (!arr) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    arr[0].SessionId = 1;
+    arr[0].SessionId = winsta_live_session_id();
     static const char16_t con[] = u"Console";
     memcpy(arr[0].WinStationName, con, sizeof(con));
     arr[0].State = 0; /* State_Active */
-    *ppSessionIds = arr;
-    *pCount = 1;
+    if (!tt_poke(ppSessionIds, arr)) {
+        tt_LocalFree(arr);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!tt_poke(pCount, (DWORD)1)) {
+        (void)tt_poke(ppSessionIds, (SESSIONIDW_ *)nullptr);
+        tt_LocalFree(arr);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -290,8 +306,18 @@ static WINAPI BOOLEAN tt_WinStationGetAllProcesses(HANDLE hServer, ULONG Level, 
         info[i].SizeOfSid = kernel[i] ? sizeof system_sid : 28;
         info[i].pSid = sid;
     }
-    *pNumberOfProcesses = n;
-    *ppProcessList = info;
+    void *out_info = info;
+    if (!tt_poke_copy(ppProcessList, &out_info, sizeof(out_info))) {
+        tt_LocalFree(mem);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!tt_poke_copy(pNumberOfProcesses, &n, sizeof(n))) {
+        (void)tt_poke_zero(ppProcessList, sizeof(*ppProcessList));
+        tt_LocalFree(mem);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -572,80 +598,100 @@ static WINAPI BOOLEAN tt_WinStationEnumerateA(HANDLE hServer, SESSIONIDA_ **ppSe
     }
     auto *arr = (SESSIONIDA_ *)tt_local_alloc(sizeof(SESSIONIDA_), true);
     if (!arr) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    arr[0].SessionId = 1;
+    arr[0].SessionId = winsta_live_session_id();
     memcpy(arr[0].WinStationName, "Console", 8);
     arr[0].State = 0;
-    *ppSessionIds = arr;
-    *pCount = 1;
+    if (!tt_poke(ppSessionIds, arr)) {
+        tt_LocalFree(arr);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!tt_poke(pCount, (DWORD)1)) {
+        (void)tt_poke(ppSessionIds, (SESSIONIDA_ *)nullptr);
+        tt_LocalFree(arr);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
 static WINAPI BOOLEAN tt_WinStationEnumerate_IndexedW(HANDLE hServer, DWORD *pEntries, SESSIONIDW_ *pSessionId, DWORD *pByteCount, DWORD *pIndex)
 {
     if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    uint32_t idx = 0, bc = 0;
     if (!pEntries || !pByteCount || !pIndex ||
-        !tt_mem_writable(pEntries, sizeof(DWORD)) || !tt_mem_writable(pByteCount, sizeof(DWORD)) || !tt_mem_writable(pIndex, sizeof(DWORD))) {
+        !tt_mem_writable(pEntries, sizeof(DWORD)) || !tt_mem_writable(pByteCount, sizeof(DWORD)) || !tt_mem_writable(pIndex, sizeof(DWORD)) ||
+        !tt_peek_u32(pIndex, &idx) || !tt_peek_u32(pByteCount, &bc)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (*pIndex > 0) {
-        *pEntries = 0;
-        *pByteCount = 0;
+    if (idx > 0) {
+        if (!tt_poke(pEntries, (DWORD)0) || !tt_poke(pByteCount, (DWORD)0)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         tt_set_last_error(259 /* ERROR_NO_MORE_ITEMS */);
         return FALSE;
     }
-    if (!pSessionId || *pByteCount < sizeof(SESSIONIDW_)) {
-        *pEntries = 0;
-        *pByteCount = sizeof(SESSIONIDW_);
+    if (!pSessionId || bc < sizeof(SESSIONIDW_)) {
+        if (!tt_poke(pEntries, (DWORD)0) || !tt_poke(pByteCount, (DWORD)sizeof(SESSIONIDW_))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    if (!tt_mem_writable(pSessionId, sizeof(SESSIONIDW_))) {
+    static const char16_t con[] = u"Console";
+    if (!tt_mem_writable(pSessionId, sizeof(SESSIONIDW_)) ||
+        !tt_poke_zero(pSessionId, sizeof(SESSIONIDW_)) ||
+        !tt_poke(&pSessionId->SessionId, winsta_live_session_id()) ||
+        !tt_poke_copy(pSessionId->WinStationName, con, sizeof(con)) ||
+        !tt_poke(pEntries, (DWORD)1) ||
+        !tt_poke(pByteCount, (DWORD)sizeof(SESSIONIDW_)) ||
+        !tt_poke(pIndex, (DWORD)1)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    memset(pSessionId, 0, sizeof(SESSIONIDW_));
-    pSessionId->SessionId = 1;
-    static const char16_t con[] = u"Console";
-    memcpy(pSessionId->WinStationName, con, sizeof(con));
-    pSessionId->State = 0;
-    *pEntries = 1;
-    *pByteCount = sizeof(SESSIONIDW_);
-    *pIndex = 1;
     return TRUE;
 }
 
 static WINAPI BOOLEAN tt_WinStationEnumerate_IndexedA(HANDLE hServer, DWORD *pEntries, SESSIONIDA_ *pSessionId, DWORD *pByteCount, DWORD *pIndex)
 {
     if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    uint32_t idx = 0, bc = 0;
     if (!pEntries || !pByteCount || !pIndex ||
-        !tt_mem_writable(pEntries, sizeof(DWORD)) || !tt_mem_writable(pByteCount, sizeof(DWORD)) || !tt_mem_writable(pIndex, sizeof(DWORD))) {
+        !tt_mem_writable(pEntries, sizeof(DWORD)) || !tt_mem_writable(pByteCount, sizeof(DWORD)) || !tt_mem_writable(pIndex, sizeof(DWORD)) ||
+        !tt_peek_u32(pIndex, &idx) || !tt_peek_u32(pByteCount, &bc)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (*pIndex > 0) {
-        *pEntries = 0;
-        *pByteCount = 0;
+    if (idx > 0) {
+        if (!tt_poke(pEntries, (DWORD)0) || !tt_poke(pByteCount, (DWORD)0)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         tt_set_last_error(259 /* ERROR_NO_MORE_ITEMS */);
         return FALSE;
     }
-    if (!pSessionId || *pByteCount < sizeof(SESSIONIDA_)) {
-        *pEntries = 0;
-        *pByteCount = sizeof(SESSIONIDA_);
+    if (!pSessionId || bc < sizeof(SESSIONIDA_)) {
+        if (!tt_poke(pEntries, (DWORD)0) || !tt_poke(pByteCount, (DWORD)sizeof(SESSIONIDA_))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    if (!tt_mem_writable(pSessionId, sizeof(SESSIONIDA_))) {
+    static const char con[] = "Console";
+    if (!tt_mem_writable(pSessionId, sizeof(SESSIONIDA_)) ||
+        !tt_poke_zero(pSessionId, sizeof(SESSIONIDA_)) ||
+        !tt_poke(&pSessionId->SessionId, winsta_live_session_id()) ||
+        !tt_poke_copy(pSessionId->WinStationName, con, sizeof(con)) ||
+        !tt_poke(pEntries, (DWORD)1) ||
+        !tt_poke(pByteCount, (DWORD)sizeof(SESSIONIDA_)) ||
+        !tt_poke(pIndex, (DWORD)1)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    memset(pSessionId, 0, sizeof(SESSIONIDA_));
-    pSessionId->SessionId = 1;
-    memcpy(pSessionId->WinStationName, "Console", 8);
-    pSessionId->State = 0;
-    *pEntries = 1;
-    *pByteCount = sizeof(SESSIONIDA_);
-    *pIndex = 1;
     return TRUE;
 }
 

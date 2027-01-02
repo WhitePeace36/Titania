@@ -573,33 +573,50 @@ int tt_gpu_displays(tt_gpu_display *out, int max, bool with_dxgi)
     }
     if (!with_dxgi || !n) return n;
     auto cf = (create_factory1_t)tt_amd_native_proc("dxgi.dll", "CreateDXGIFactory1");
-    IDXGIFactory1 *f = nullptr;
+    if (!cf) return n;
+    struct DxgiDispStage {
+        GUID iid;
+        IDXGIFactory1 *f;
+        IDXGIAdapter1 *a;
+        tt::IUnknown *o;
+        IDXGIOutput6 *o6;
+        DXGI_OUTPUT_DESC1 desc;
+    };
+    auto *st = (DxgiDispStage *)tt_heap_alloc(sizeof(DxgiDispStage), true);
+    if (!st) return n;
+    tt::UnwindUndo st_undo(st, tt_heap_free);
+    st->iid = IID_IDXGIFactory1_amd;
     HRESULT hr = E_FAIL;
-    if (cf) { if (StackGuid sg(IID_IDXGIFactory1_amd); sg) { tt::AppCall app; hr = cf(sg, (void **)&f); } }
-    if (hr < 0 || !f) return n;
+    { tt::AppCall app; hr = cf(st->iid, (void **)&st->f); }
+    IDXGIFactory1 *f = st->f;
+    if (hr < 0 || !f) { st_undo.end(); tt_heap_free(st); return n; }
     tt::UnwindUndo f_undo(f, amd_com_release_undo);
     if (tt_probe_com_slots(f, { 12 }, false)) {
         for (UINT ai = 0;; ai++) {
-            IDXGIAdapter1 *a = nullptr;
-            { tt::AppCall app; hr = f->EnumAdapters1(ai, &a); }
+            st->a = nullptr;
+            { tt::AppCall app; hr = f->EnumAdapters1(ai, &st->a); }
+            IDXGIAdapter1 *a = st->a;
             if (hr < 0 || !a) break;
             tt::UnwindUndo a_undo(a, amd_com_release_undo);
             if (tt_probe_com_slots(a, { 7 }, false)) {
                 for (UINT oi = 0;; oi++) {
-                    tt::IUnknown *o = nullptr;
-                    { tt::AppCall app; hr = a->EnumOutputs(oi, &o); }
+                    st->o = nullptr;
+                    { tt::AppCall app; hr = a->EnumOutputs(oi, &st->o); }
+                    tt::IUnknown *o = st->o;
                     if (hr < 0 || !o) break;
                     tt::UnwindUndo o_undo(o, amd_com_release_undo);
                     if (tt_probe_com_slots(o, { 0 }, false)) {
-                        IDXGIOutput6 *o6 = nullptr;
-                        hr = E_OUTOFMEMORY;
-                        if (StackGuid sg(IID_IDXGIOutput6_amd); sg) { tt::AppCall app; hr = o->QueryInterface(sg, (void **)&o6); }
+                        st->iid = IID_IDXGIOutput6_amd;
+                        st->o6 = nullptr;
+                        { tt::AppCall app; hr = o->QueryInterface(st->iid, (void **)&st->o6); }
+                        IDXGIOutput6 *o6 = st->o6;
                         if (hr >= 0 && o6) {
                             tt::UnwindUndo o6_undo(o6, amd_com_release_undo);
-                            DXGI_OUTPUT_DESC1 desc{};
+                            memset(&st->desc, 0, sizeof st->desc);
                             HRESULT dhr = E_FAIL;
-                            if (tt_probe_com_slots(o6, { 27 }, false)) { tt::AppCall app; dhr = o6->GetDesc1(&desc); }
+                            if (tt_probe_com_slots(o6, { 27 }, false)) { tt::AppCall app; dhr = o6->GetDesc1(&st->desc); }
                             if (dhr >= 0) {
+                                const DXGI_OUTPUT_DESC1 &desc = st->desc;
                                 char dev[32] = "";
                                 for (int k = 0; k < 31 && desc.DeviceName[k]; k++) dev[k] = (char)desc.DeviceName[k];
                                 for (int k = 0; k < n; k++) {
@@ -627,27 +644,42 @@ int tt_gpu_displays(tt_gpu_display *out, int max, bool with_dxgi)
     }
     f_undo.end();
     tt::com_release_safe(f);
+    st_undo.end();
+    tt_heap_free(st);
     return n;
 }
 
 bool tt_amd_set_hdr(UINT colour_space, const DXGI_HDR_METADATA_HDR10 &md)
 {
     auto cf = (create_factory1_t)tt_amd_native_proc("dxgi.dll", "CreateDXGIFactory1");
-    tt::IUnknown *f = nullptr;
+    if (!cf) return false;
+    struct HdrStage {
+        GUID iid;
+        tt::IUnknown *f;
+        IDXGIVkInteropFactory1 *interop;
+        DXGI_HDR_METADATA_HDR10 md;
+    };
+    auto *st = (HdrStage *)tt_heap_alloc(sizeof(HdrStage), true);
+    if (!st) return false;
+    tt::UnwindUndo st_undo(st, tt_heap_free);
+    st->iid = IID_IDXGIFactory1_amd;
+    st->md = md;
     bool ok = false;
     HRESULT hr = E_FAIL;
-    if (cf) { if (StackGuid sg(IID_IDXGIFactory1_amd); sg) { tt::AppCall app; hr = cf(sg, (void **)&f); } }
+    { tt::AppCall app; hr = cf(st->iid, (void **)&st->f); }
+    tt::IUnknown *f = st->f;
     if (hr >= 0 && f) {
         tt::UnwindUndo f_undo(f, amd_com_release_undo);
         if (tt_probe_com_slots(f, { 0 }, false)) {
-            IDXGIVkInteropFactory1 *interop = nullptr;
-            hr = E_OUTOFMEMORY;
-            if (StackGuid sg(IID_IDXGIVkInteropFactory1); sg) { tt::AppCall app; hr = f->QueryInterface(sg, (void **)&interop); }
+            st->iid = IID_IDXGIVkInteropFactory1;
+            st->interop = nullptr;
+            { tt::AppCall app; hr = f->QueryInterface(st->iid, (void **)&st->interop); }
+            IDXGIVkInteropFactory1 *interop = st->interop;
             if (hr >= 0 && interop) {
                 tt::UnwindUndo i_undo(interop, amd_com_release_undo);
                 if (tt_probe_com_slots(interop, { 5 }, false)) {
                     tt::AppCall app;
-                    ok = interop->SetGlobalHDRState(colour_space, &md) >= 0;
+                    ok = interop->SetGlobalHDRState(colour_space, &st->md) >= 0;
                 }
                 i_undo.end();
                 tt::com_release_safe(interop);
@@ -656,6 +688,8 @@ bool tt_amd_set_hdr(UINT colour_space, const DXGI_HDR_METADATA_HDR10 &md)
         f_undo.end();
         tt::com_release_safe(f);
     }
+    st_undo.end();
+    tt_heap_free(st);
     return ok;
 }
 
@@ -754,9 +788,18 @@ static amd_ifaces::Factory amd_factory;
 static bool device_wmma_fp8(tt::IUnknown *dev)
 {
     if (!tt::com_outer_slot_ok(dev, 0)) return false;
-    ID3D12DeviceExt3 *ext = nullptr;
-    HRESULT hr = E_OUTOFMEMORY;
-    if (StackGuid sg(IID_ID3D12DeviceExt3); sg) { tt::AppCall app; hr = dev->QueryInterface(sg, (void **)&ext); }
+    struct WmmaStage { GUID iid; ID3D12DeviceExt3 *ext; };
+    auto *st = (WmmaStage *)tt_heap_alloc(sizeof(WmmaStage), true);
+    if (!st) return false;
+    st->iid = IID_ID3D12DeviceExt3;
+    HRESULT hr = E_FAIL;
+    {
+        tt::UnwindUndo st_undo(st, tt_heap_free);
+        tt::AppCall app;
+        hr = dev->QueryInterface(st->iid, (void **)&st->ext);
+    }
+    ID3D12DeviceExt3 *ext = st->ext;
+    tt_heap_free(st);
     if (hr < 0 || !ext) return false;
     tt::UnwindUndo ext_undo(ext, amd_com_release_undo);
     bool r = false;
@@ -789,8 +832,8 @@ static CDECL HRESULT tt_AmdExtD3DCreateInterface(tt::IUnknown *outer, const GUID
     if (g == IID_IAmdExtAntiLagApi) {
         if (!outer) return E_INVALIDARG;
         if (!tt::com_outer_slot_ok(outer, 0)) return E_FAIL;
-        tt::AppCall app;
-        return outer->QueryInterface(g, out);   /* VKD3D-Proton's device */
+        if (StackGuid sg(g); sg) { tt::AppCall app; return outer->QueryInterface(sg, out); }   /* VKD3D-Proton's device */
+        return E_OUTOFMEMORY;
     }
     if (g == IID_IAmdExtD3DFactory) {
         void *fp = static_cast<amd_ifaces::IAmdExtD3DFactory *>(&amd_factory);

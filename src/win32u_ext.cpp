@@ -3912,10 +3912,9 @@ static WINAPI BOOL tt_NtUserModifyUserStartupInfoFlags(DWORD mask, DWORD flags)
         void *pp_raw = nullptr;
         if (tt_peek_ptr(peb + PEB_ProcessParameters, &pp_raw) && pp_raw) {
             RTL_USER_PROCESS_PARAMETERS *pp = (RTL_USER_PROCESS_PARAMETERS *)pp_raw;
-            if (tt_mem_writable(&pp->WindowFlags, sizeof(pp->WindowFlags))) {
-                DWORD cur = __atomic_load_n(&pp->WindowFlags, __ATOMIC_ACQUIRE);
-                while (!__atomic_compare_exchange_n(&pp->WindowFlags, &cur, (cur & ~mask) | (flags & mask), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-            }
+            uint32_t cur = 0;
+            if (tt_peek_u32(&pp->WindowFlags, &cur))
+                (void)tt_poke<true>(&pp->WindowFlags, (DWORD)((cur & ~mask) | (flags & mask)));
         }
     }
     return TRUE;

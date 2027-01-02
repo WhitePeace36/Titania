@@ -1255,10 +1255,17 @@ HICON from_ani(const ani_info &a, bool icon, int cx, int cy, UINT flags)
     int steps = a.steps > 0 ? a.steps : (int)(a.seq.empty() ? a.frames.size() : a.seq.size());
     /* a step count from the header beyond the sequence and the frames shows frame 0 at the header's rate: at most as
      * many steps as there is data for (bug: anih's 0x7FFFFFFF steps allocated 2^31 entries) */
-    int most = (int)(a.seq.size() > a.frames.size() ? a.seq.size() : a.frames.size());
-    if (a.rate.size() > (size_t)most) most = (int)a.rate.size();
-    if (most > 4096) most = 4096;
-    if (steps > most) steps = most;
+    size_t most = a.seq.size() > a.frames.size() ? a.seq.size() : a.frames.size();
+    if (a.rate.size() > most) most = a.rate.size();
+    if (most > (size_t)INT_MAX) most = (size_t)INT_MAX;
+    if (steps > (int)most) steps = (int)most;
+    if (steps > 0 && (!tt::try_vec_grow(o->seq, (size_t)steps) ||
+                      !tt::try_vec_grow(o->rate_ms, (size_t)steps) ||
+                      !tt::try_vec_grow(o->rate_jiffies, (size_t)steps))) {
+        delete o;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     for (int i = 0; i < steps; i++) {
         int f = i < (int)a.seq.size() ? a.seq[(size_t)i] : i;
         if (f < 0 || f >= (int)o->frames.size()) f = 0;

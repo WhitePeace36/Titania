@@ -2205,26 +2205,31 @@ bool sign_with_ncrypt_or_capi(ULONG_PTR hKey, DWORD dwKeySpec, const SigAlgSpec 
                         ULONG_PTR hk = 0;
                         if (fn_uk(hKey, dwKeySpec, &hk)) {
                             DWORD blen = 0;
-                            if (fn_ek(hk, 0, 6 /* PUBLICKEYBLOB */, 0, nullptr, &blen) && blen >= 20 && blen <= 8192) {
-                                std::vector<BYTE> kb(blen);
-                                if (fn_ek(hk, 0, 6, 0, kb.data(), &blen) && blen >= 20) {
+                            std::vector<BYTE> kb;
+                            if (fn_ek(hk, 0, 6 /* PUBLICKEYBLOB */, 0, nullptr, &blen) && blen >= 20 &&
+                                tt::try_vec_grow(kb, blen)) {
+                                kb.resize(blen);
+                                if (fn_ek(hk, 0, 6, 0, kb.data(), &blen) && blen >= 20 && blen <= kb.size()) {
                                     DWORD magic = 0, bitlen = 0, pubexp = 0;
                                     memcpy(&magic, kb.data() + 8, 4);
                                     memcpy(&bitlen, kb.data() + 12, 4);
                                     memcpy(&pubexp, kb.data() + 16, 4);
                                     size_t mbytes = bitlen / 8u;
-                                    if (magic == 0x31415352u && mbytes > 0 && 20 + mbytes <= blen) {
-                                        std::vector<BYTE> mod(kb.begin() + 20, kb.begin() + 20 + mbytes);
+                                    std::vector<BYTE> mod;
+                                    if (magic == 0x31415352u && mbytes > 0 && mbytes <= blen - 20u &&
+                                        tt::try_vec_grow(mod, mbytes)) {
+                                        mod.assign(kb.data() + 20, kb.data() + 20 + mbytes);
                                         std::reverse(mod.begin(), mod.end());
-                                        std::vector<BYTE> exp;
+                                        BYTE exp_buf[4];
+                                        size_t exp_len = 0;
                                         DWORD e = pubexp;
-                                        while (e) { exp.push_back((BYTE)(e & 0xFFu)); e >>= 8; }
-                                        std::reverse(exp.begin(), exp.end());
-                                        if (exp.empty()) exp.push_back(0);
+                                        while (e) { exp_buf[exp_len++] = (BYTE)(e & 0xFFu); e >>= 8; }
+                                        if (!exp_len) exp_buf[exp_len++] = 0;
+                                        std::reverse(exp_buf, exp_buf + exp_len);
                                         *out_keyvalue_xml = "<KeyValue><RSAKeyValue><Modulus>" +
                                                             encode_base64(mod.data(), mod.size()) +
                                                             "</Modulus><Exponent>" +
-                                                            encode_base64(exp.data(), exp.size()) +
+                                                            encode_base64(exp_buf, exp_len) +
                                                             "</Exponent></RSAKeyValue></KeyValue>";
                                     }
                                 }

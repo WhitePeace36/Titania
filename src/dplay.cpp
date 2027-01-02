@@ -1929,7 +1929,7 @@ static HRESULT WINAPI dp8net_Host(DP8NetObj *s, const void *app, void **rgpDevic
     DWORD sz = 0;
     if (!app || !tt_peek_copy(&sz, app, sizeof(sz))) return E_POINTER;
     std::vector<BYTE> raw_copy;
-    if (sz >= 4 && sz <= 4096) {
+    if (sz >= 4 && tt_mem_readable(app, sz)) {
         if (!tt::try_vec_grow(raw_copy, sz)) return E_OUTOFMEMORY;
         raw_copy.resize(sz);
         if (!tt_peek_copy(raw_copy.data(), app, sz)) raw_copy.clear();
@@ -2001,7 +2001,7 @@ static HRESULT WINAPI dp8net_SetAppDesc(DP8NetObj *s, const void *app, DWORD)
     DWORD sz = 0;
     if (!app || !tt_peek_copy(&sz, app, sizeof(sz))) return E_POINTER;
     std::vector<BYTE> copy;
-    if (sz >= 4 && sz <= 4096) {
+    if (sz >= 4 && tt_mem_readable(app, sz)) {
         if (!tt::try_vec_grow(copy, sz)) return E_OUTOFMEMORY;
         copy.resize(sz);
         if (!tt_peek_copy(copy.data(), app, sz)) copy.clear();
@@ -5555,7 +5555,7 @@ static HRESULT WINAPI dp1_Open(void *p, const void *d)
     DP4Obj *s = dp4_from_dp1(p);
     uint32_t sz = 0;
     if (!d || (uintptr_t)d + 3u < (uintptr_t)d || !tt_peek_u32(d, &sz)) return E_INVALIDARG;
-    if (sz < 4 || sz > 4096 || !tt_mem_readable(d, sz)) return E_INVALIDARG;
+    if (sz < 4 || !tt_mem_readable(d, sz)) return E_INVALIDARG;
     std::vector<BYTE> copy;
     if (!tt::try_vec_grow(copy, sz)) return E_OUTOFMEMORY;
     copy.resize(sz);

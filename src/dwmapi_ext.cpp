@@ -549,38 +549,52 @@ static bool dwm_d3d_ensure(void **out_dev, void **out_ctx)
     /* Run LoadLibraryW and D3D11CreateDevice off dwm_d3d_lock to avoid loader-lock inversions. */
     auto pLoad = TT_BUILTIN_FN("kernel32", LoadLibraryW, HMODULE, const WCHAR *);
     auto pProc = TT_BUILTIN_FN("kernel32", GetProcAddress, void *, HMODULE, const char *);
-    char16_t dll_name[] = u"d3d11.dll";
-    char proc_name[] = "D3D11CreateDevice";
-    HMODULE d3d11 = (pLoad && pProc) ? pLoad((const WCHAR *)dll_name) : nullptr;
-    void *fn = d3d11 ? pProc(d3d11, proc_name) : nullptr;
+    struct DwmD3dStage {
+        char16_t dll_name[10];
+        char proc_name[18];
+        GUID iid_mt;
+        void *dev, *ctx, *mt;
+    };
+    auto *st = (DwmD3dStage *)tt_heap_alloc(sizeof(DwmD3dStage), true);
+    if (!st) return false;
     void *dev = nullptr, *ctx = nullptr;
     HRESULT hr = E_FAIL;
     tt::CallRefs refs;   /* dev/ctx are released if a call below unwinds, or when they are not published */
-    if (fn && tt_code_callable(fn)) {
-        typedef HRESULT (WINAPI *d3d11_create_t)(void *, UINT, HMODULE, UINT, const UINT *, UINT, UINT, void **, UINT *, void **);
-        {
-            tt::AppCall app;
-            hr = ((d3d11_create_t)fn)(nullptr, 1u /* D3D_DRIVER_TYPE_HARDWARE */, nullptr, 0x20u /* BGRA_SUPPORT */,
-                                      nullptr, 0u, 7u /* D3D11_SDK_VERSION */, &dev, nullptr, &ctx);
-        }
-        if (dev) refs.hold(dev, dwm_release);
-        if (ctx) refs.hold(ctx, dwm_release);
-        /* the immediate context serializes itself (ID3D10Multithread), so no host lock is held across calls into it */
-        GUID iid_mt = { 0x9b7e4e00, 0x342c, 0x4106, { 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0 } };
-        void *qi = (hr >= 0 && ctx) ? dwm_com_slot(dev, 0) : nullptr;
-        void *mt = nullptr;
-        if (qi) {
-            tt::AppCall app;
-            if (((HRESULT (WINAPI *)(void *, const GUID *, void **))qi)(dev, &iid_mt, &mt) < 0) mt = nullptr;
-        }
-        if (mt) {
-            refs.hold(mt, dwm_release);
-            if (void *prot = dwm_com_slot(mt, 5 /* SetMultithreadProtected */)) {
+    {
+        refs.hold(st, tt_heap_free);
+        memcpy(st->dll_name, u"d3d11.dll", sizeof(st->dll_name));
+        memcpy(st->proc_name, "D3D11CreateDevice", sizeof(st->proc_name));
+        st->iid_mt = { 0x9b7e4e00, 0x342c, 0x4106, { 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0 } };
+        HMODULE d3d11 = (pLoad && pProc) ? pLoad((const WCHAR *)st->dll_name) : nullptr;
+        void *fn = d3d11 ? pProc(d3d11, st->proc_name) : nullptr;
+        if (fn && tt_code_callable(fn)) {
+            typedef HRESULT (WINAPI *d3d11_create_t)(void *, UINT, HMODULE, UINT, const UINT *, UINT, UINT, void **, UINT *, void **);
+            {
                 tt::AppCall app;
-                ((BOOL (WINAPI *)(void *, BOOL))prot)(mt, TRUE);
+                hr = ((d3d11_create_t)fn)(nullptr, 1u /* D3D_DRIVER_TYPE_HARDWARE */, nullptr, 0x20u /* BGRA_SUPPORT */,
+                                          nullptr, 0u, 7u /* D3D11_SDK_VERSION */, &st->dev, nullptr, &st->ctx);
             }
-            refs.undo(mt);
+            dev = st->dev;
+            ctx = st->ctx;
+            if (dev) refs.hold(dev, dwm_release);
+            if (ctx) refs.hold(ctx, dwm_release);
+            /* the immediate context serializes itself (ID3D10Multithread), so no host lock is held across calls into it */
+            void *qi = (hr >= 0 && ctx) ? dwm_com_slot(dev, 0) : nullptr;
+            void *mt = nullptr;
+            if (qi) {
+                tt::AppCall app;
+                if (((HRESULT (WINAPI *)(void *, const GUID *, void **))qi)(dev, &st->iid_mt, &st->mt) >= 0) mt = st->mt;
+            }
+            if (mt) {
+                refs.hold(mt, dwm_release);
+                if (void *prot = dwm_com_slot(mt, 5 /* SetMultithreadProtected */)) {
+                    tt::AppCall app;
+                    ((BOOL (WINAPI *)(void *, BOOL))prot)(mt, TRUE);
+                }
+                refs.undo(mt);
+            }
         }
+        refs.undo(st);
     }
     if (hr < 0 || !dev || !ctx) {
         tt::SysvScopedLock dl(dwm_d3d_lock);
@@ -616,34 +630,44 @@ static bool dwm_create_shared_d3d_tex(HWND hwnd, int w, int h, const void *bits,
     void *ct2d = dwm_com_slot(dev, 5 /* ID3D11Device::CreateTexture2D */);
     void *flush = dwm_com_slot(ctx, 111 /* ID3D11DeviceContext::Flush */);
     if (!ct2d) return false;
-    struct { UINT w, h, mips, arr, fmt, cnt, qual, usage, bind, cpu, misc; } td = {
+    struct DwmTexStage {
+        struct { UINT w, h, mips, arr, fmt, cnt, qual, usage, bind, cpu, misc; } td;
+        struct { const void *pSysMem; UINT SysMemPitch; UINT SysMemSlicePitch; } init;
+        GUID iid_dxgi_res;
+        void *tex;
+        void *dxgi_res;
+        HANDLE hsh;
+    };
+    auto *st = (DwmTexStage *)tt_heap_alloc(sizeof(DwmTexStage), true);
+    if (!st) return false;
+    st->td = {
         (UINT)w, (UINT)h, 1u, 1u, 87u /* DXGI_FORMAT_B8G8R8A8_UNORM */, 1u, 0u,
         0u /* DEFAULT */, 0x28u /* SHADER_RESOURCE | RENDER_TARGET */, 0u, 0x2u /* D3D11_RESOURCE_MISC_SHARED */
     };
-    struct { const void *pSysMem; UINT SysMemPitch; UINT SysMemSlicePitch; } init = {
-        bits, (UINT)w * 4u, (UINT)w * (UINT)h * 4u
-    };
-    void *tex = nullptr;
-    HRESULT hr = E_FAIL;
+    st->init = { bits, (UINT)w * 4u, (UINT)w * (UINT)h * 4u };
+    st->iid_dxgi_res = { 0x035f3ab4, 0x482e, 0x4e50, { 0xb4, 0x1f, 0x8a, 0x7f, 0x8b, 0xd8, 0x96, 0x0b } };
     tt::CallRefs refs;   /* no host lock across these calls: the context serializes itself (dwm_d3d_ensure) */
+    refs.hold(st, tt_heap_free);
+    HRESULT hr = E_FAIL;
     {
         tt::AppCall app;
         typedef HRESULT (WINAPI *ct_t)(void *, const void *, const void *, void **);
-        hr = ((ct_t)ct2d)(dev, &td, bits ? &init : nullptr, &tex);
+        hr = ((ct_t)ct2d)(dev, &st->td, bits ? &st->init : nullptr, &st->tex);
     }
+    void *tex = st->tex;
     if (tex) refs.hold(tex, dwm_release);
     if (hr < 0 || !tex) return false;
     if (flush) {
         tt::AppCall app;
         ((void (WINAPI *)(void *))flush)(ctx);
     }
-    GUID iid_dxgi_res = { 0x035f3ab4, 0x482e, 0x4e50, { 0xb4, 0x1f, 0x8a, 0x7f, 0x8b, 0xd8, 0x96, 0x0b } };
     void *qi = dwm_com_slot(tex, 0);
     void *dxgi_res = nullptr;
     hr = E_FAIL;
     if (qi) {
         tt::AppCall app;
-        hr = ((HRESULT (WINAPI *)(void *, const GUID *, void **))qi)(tex, &iid_dxgi_res, &dxgi_res);
+        hr = ((HRESULT (WINAPI *)(void *, const GUID *, void **))qi)(tex, &st->iid_dxgi_res, &st->dxgi_res);
+        dxgi_res = st->dxgi_res;
     }
     HANDLE hsh = nullptr;
     if (hr >= 0 && dxgi_res) {
@@ -651,7 +675,8 @@ static bool dwm_create_shared_d3d_tex(HWND hwnd, int w, int h, const void *bits,
         void *gsh = dwm_com_slot(dxgi_res, 8 /* IDXGIResource::GetSharedHandle */);
         if (gsh) {
             tt::AppCall app;
-            hr = ((HRESULT (WINAPI *)(void *, HANDLE *))gsh)(dxgi_res, &hsh);
+            hr = ((HRESULT (WINAPI *)(void *, HANDLE *))gsh)(dxgi_res, &st->hsh);
+            hsh = st->hsh;
         } else hr = E_FAIL;
         refs.undo(dxgi_res);
     }

@@ -3367,22 +3367,24 @@ HRESULT WINAPI Factory::RegisterEffectFromStream(const GUID &clsid, tt::IUnknown
     auto *buf = new (std::nothrow) tt::TryBuf();
     if (!buf) return E_OUTOFMEMORY;
     tt::UnwindUndo bu(buf, [](void *p) { delete (tt::TryBuf *)p; });
-    BYTE *gchunk = (BYTE *)tt_heap_alloc(4096, false);
-    if (!gchunk) { bu.end(); delete buf; return E_OUTOFMEMORY; }
-    tt::UnwindUndo gu(gchunk, tt_heap_free);
+    struct ReadStage { ULONG got; BYTE chunk[4096]; };
+    auto *st = (ReadStage *)tt_heap_alloc(sizeof(ReadStage), true);
+    if (!st) { bu.end(); delete buf; return E_OUTOFMEMORY; }
+    tt::UnwindUndo gu(st, tt_heap_free);
     typedef HRESULT (WINAPI *read_fn)(tt::IUnknown *, void *, ULONG, ULONG *);
     auto fn_read = (read_fn)read_raw;
     HRESULT hr = S_OK;
     for (;;) {
-        ULONG got = 0;
-        { tt::AppCall ac; hr = fn_read(stream, gchunk, 4096, &got); }
+        st->got = 0;
+        { tt::AppCall ac; hr = fn_read(stream, st->chunk, 4096, &st->got); }
         if (FAILED(hr)) break;
+        ULONG got = st->got;
         if (got > 4096) got = 4096;
-        if (got && !buf->append(gchunk, got)) { hr = E_OUTOFMEMORY; break; }
+        if (got && !buf->append(st->chunk, got)) { hr = E_OUTOFMEMORY; break; }
         if (!got || hr == S_FALSE) { hr = S_OK; break; }
     }
     gu.end();
-    tt_heap_free(gchunk);
+    tt_heap_free(st);
     if (FAILED(hr)) { bu.end(); delete buf; return hr; }
     const BYTE *d = (const BYTE *)buf->data();
     size_t sz = buf->size();

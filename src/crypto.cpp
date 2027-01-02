@@ -895,20 +895,23 @@ static bool read_reg_default_provider(HANDLE root, DWORD type, bool user, std::v
     DWORD rtype = 0, cb = 0;
     bool ok = false;
     if (rquery(hk, (const WCHAR *)u"Name", nullptr, &rtype, nullptr, &cb) == 0 &&
-        (rtype == 1 /* REG_SZ */ || rtype == 2 /* REG_EXPAND_SZ */) && cb >= sizeof(WCHAR) && cb <= 8192) {
+        (rtype == 1 /* REG_SZ */ || rtype == 2 /* REG_EXPAND_SZ */) && cb >= sizeof(WCHAR)) {
         size_t wcnt = cb / sizeof(WCHAR);
-        std::vector<WCHAR> wbuf(wcnt + 1, 0);
-        if (rquery(hk, (const WCHAR *)u"Name", nullptr, &rtype, (BYTE *)wbuf.data(), &cb) == 0 &&
-            (rtype == 1 || rtype == 2) && cb >= sizeof(WCHAR)) {
-            size_t got = std::min<size_t>(cb / sizeof(WCHAR), wcnt);
-            wbuf[got] = 0;
-            size_t slen = 0;
-            while (slen < got && wbuf[slen] != 0) slen++;
-            if (slen > 0) {
-                wbuf.resize(slen + 1);
-                wbuf[slen] = 0;
-                out = std::move(wbuf);
-                ok = true;
+        std::vector<WCHAR> wbuf;
+        if (tt::try_vec_grow(wbuf, wcnt + 1u)) {
+            wbuf.assign(wcnt + 1u, 0);
+            if (rquery(hk, (const WCHAR *)u"Name", nullptr, &rtype, (BYTE *)wbuf.data(), &cb) == 0 &&
+                (rtype == 1 || rtype == 2) && cb >= sizeof(WCHAR)) {
+                size_t got = std::min<size_t>(cb / sizeof(WCHAR), wcnt);
+                wbuf[got] = 0;
+                size_t slen = 0;
+                while (slen < got && wbuf[slen] != 0) slen++;
+                if (slen > 0) {
+                    wbuf.resize(slen + 1);
+                    wbuf[slen] = 0;
+                    out = std::move(wbuf);
+                    ok = true;
+                }
             }
         }
     }

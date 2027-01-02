@@ -2065,15 +2065,23 @@ static WINAPI BOOLEAN tt_AuditEnumerateCategories(sat_guid **pp_cats, ULONG *p_c
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    *pp_cats = nullptr;
-    *p_count = 0;
     constexpr ULONG n = (ULONG)(sizeof(kAuditCats) / sizeof(kAuditCats[0]));
     auto *arr = (sat_guid *)tt_heap_alloc(n * sizeof(sat_guid), false);
-    if (!arr) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
+    if (!arr) {
+        (void)tt_poke_zero(pp_cats, sizeof(*pp_cats));
+        (void)tt_poke_zero(p_count, sizeof(*p_count));
+        tt_set_last_error(ERR_OUTOFMEMORY_);
+        return FALSE;
+    }
     for (ULONG i = 0; i < n; i++) arr[i] = kAuditCats[i].guid;
     ULONG out_n = n;
-    if (!tt_poke_copy(p_count, &out_n, sizeof(out_n)) ||
-        !tt_poke_copy(pp_cats, &arr, sizeof(arr))) {
+    if (!tt_poke_copy(pp_cats, &arr, sizeof(arr))) {
+        tt_heap_free(arr);
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    if (!tt_poke_copy(p_count, &out_n, sizeof(out_n))) {
+        (void)tt_poke_zero(pp_cats, sizeof(*pp_cats));
         tt_heap_free(arr);
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
@@ -2091,31 +2099,45 @@ static WINAPI BOOLEAN tt_AuditEnumerateSubCategories(const sat_guid *cat_guid, B
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    *pp_subs = nullptr;
-    *p_count = 0;
     std::vector<sat_guid> matches;
     if (all_subs) {
         for (const auto &s : kAuditSubs) matches.push_back(s.guid);
     } else {
-        if (!cat_guid || !tt_mem_readable(cat_guid, sizeof(*cat_guid))) {
+        sat_guid cg = {};
+        if (!cat_guid || !tt_peek_copy(&cg, cat_guid, sizeof(cg))) {
+            (void)tt_poke_zero(pp_subs, sizeof(*pp_subs));
+            (void)tt_poke_zero(p_count, sizeof(*p_count));
             tt_set_last_error(ERR_INVALID_PARAM_);
             return FALSE;
         }
-        sat_guid cg = {};
-        memcpy(&cg, cat_guid, sizeof(cg));
         size_t idx = SIZE_MAX;
         for (size_t i = 0; i < sizeof(kAuditCats) / sizeof(kAuditCats[0]); i++) {
             if (guid_eq(kAuditCats[i].guid, cg)) { idx = i; break; }
         }
-        if (idx == SIZE_MAX) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+        if (idx == SIZE_MAX) {
+            (void)tt_poke_zero(pp_subs, sizeof(*pp_subs));
+            (void)tt_poke_zero(p_count, sizeof(*p_count));
+            tt_set_last_error(ERR_INVALID_PARAM_);
+            return FALSE;
+        }
         for (const auto &s : kAuditSubs) if (s.cat_idx == idx) matches.push_back(s.guid);
     }
     auto *arr = (sat_guid *)tt_heap_alloc(matches.size() * sizeof(sat_guid), false);
-    if (!arr) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
+    if (!arr) {
+        (void)tt_poke_zero(pp_subs, sizeof(*pp_subs));
+        (void)tt_poke_zero(p_count, sizeof(*p_count));
+        tt_set_last_error(ERR_OUTOFMEMORY_);
+        return FALSE;
+    }
     memcpy(arr, matches.data(), matches.size() * sizeof(sat_guid));
     ULONG out_n = (ULONG)matches.size();
-    if (!tt_poke_copy(p_count, &out_n, sizeof(out_n)) ||
-        !tt_poke_copy(pp_subs, &arr, sizeof(arr))) {
+    if (!tt_poke_copy(pp_subs, &arr, sizeof(arr))) {
+        tt_heap_free(arr);
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    if (!tt_poke_copy(p_count, &out_n, sizeof(out_n))) {
+        (void)tt_poke_zero(pp_subs, sizeof(*pp_subs));
         tt_heap_free(arr);
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
@@ -2126,48 +2148,46 @@ static WINAPI BOOLEAN tt_AuditEnumerateSubCategories(const sat_guid *cat_guid, B
 
 static WINAPI BOOLEAN tt_AuditLookupCategoryNameW(const sat_guid *cat_guid, WCHAR **ppsz_name)
 {
+    sat_guid cg = {};
     if (!cat_guid || !ppsz_name ||
-        !tt_mem_readable(cat_guid, sizeof(*cat_guid)) ||
-        !tt_mem_writable(ppsz_name, sizeof(*ppsz_name))) {
+        !tt_mem_writable(ppsz_name, sizeof(*ppsz_name)) ||
+        !tt_peek_copy(&cg, cat_guid, sizeof(cg))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    *ppsz_name = nullptr;
-    sat_guid cg = {};
-    memcpy(&cg, cat_guid, sizeof(cg));
     for (const auto &c : kAuditCats) {
         if (guid_eq(c.guid, cg)) {
             WCHAR *p = heap_dup_wstr(c.name);
-            if (!p) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
+            if (!p) { (void)tt_poke_zero(ppsz_name, sizeof(*ppsz_name)); tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
             if (!tt_poke_copy(ppsz_name, &p, sizeof(p))) { tt_heap_free(p); tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
             tt_set_last_error(0);
             return TRUE;
         }
     }
+    (void)tt_poke_zero(ppsz_name, sizeof(*ppsz_name));
     tt_set_last_error(ERR_INVALID_PARAM_);
     return FALSE;
 }
 
 static WINAPI BOOLEAN tt_AuditLookupSubCategoryNameW(const sat_guid *sub_guid, WCHAR **ppsz_name)
 {
+    sat_guid sg = {};
     if (!sub_guid || !ppsz_name ||
-        !tt_mem_readable(sub_guid, sizeof(*sub_guid)) ||
-        !tt_mem_writable(ppsz_name, sizeof(*ppsz_name))) {
+        !tt_mem_writable(ppsz_name, sizeof(*ppsz_name)) ||
+        !tt_peek_copy(&sg, sub_guid, sizeof(sg))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    *ppsz_name = nullptr;
-    sat_guid sg = {};
-    memcpy(&sg, sub_guid, sizeof(sg));
     for (const auto &s : kAuditSubs) {
         if (guid_eq(s.guid, sg)) {
             WCHAR *p = heap_dup_wstr(s.name);
-            if (!p) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
+            if (!p) { (void)tt_poke_zero(ppsz_name, sizeof(*ppsz_name)); tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
             if (!tt_poke_copy(ppsz_name, &p, sizeof(p))) { tt_heap_free(p); tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
             tt_set_last_error(0);
             return TRUE;
         }
     }
+    (void)tt_poke_zero(ppsz_name, sizeof(*ppsz_name));
     tt_set_last_error(ERR_INVALID_PARAM_);
     return FALSE;
 }
@@ -2195,7 +2215,10 @@ static WINAPI BOOLEAN tt_AuditSetSystemPolicy(const audit_policy_info *policy, U
     }
     for (ULONG i = 0; i < count; i++) {
         audit_policy_info pi = {};
-        memcpy(&pi, &policy[i], sizeof(pi));
+        if (!tt_peek_copy(&pi, &policy[i], sizeof(pi))) {
+            tt_set_last_error(ERR_INVALID_PARAM_);
+            return FALSE;
+        }
         tt_audit_sys_policy_set(&pi.SubCategoryGuid, pi.AuditingInformation);
     }
     tt_set_last_error(0);
@@ -2229,11 +2252,15 @@ static WINAPI BOOLEAN tt_AuditQueryPerUserPolicy(const void *sid, const sat_guid
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    *pp_policy = nullptr;
     auto *out = (audit_policy_info *)tt_heap_alloc(out_bytes, true);
-    if (!out) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
+    if (!out) { (void)tt_poke_zero(pp_policy, sizeof(*pp_policy)); tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
     for (ULONG i = 0; i < count; i++) {
-        memcpy(&out[i].SubCategoryGuid, &sub_guids[i], sizeof(sat_guid));
+        if (!tt_peek_copy(&out[i].SubCategoryGuid, &sub_guids[i], sizeof(sat_guid))) {
+            tt_heap_free(out);
+            (void)tt_poke_zero(pp_policy, sizeof(*pp_policy));
+            tt_set_last_error(ERR_INVALID_PARAM_);
+            return FALSE;
+        }
         out[i].AuditingInformation = 0;
         tt_audit_lookup_category_for_sub(&out[i].SubCategoryGuid, &out[i].CategoryGuid);
     }
@@ -2267,11 +2294,15 @@ static WINAPI BOOLEAN tt_AuditComputeEffectivePolicyBySid(const void *sid, const
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    *pp_policy = nullptr;
     auto *out = (audit_policy_info *)tt_heap_alloc(out_bytes, true);
-    if (!out) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
+    if (!out) { (void)tt_poke_zero(pp_policy, sizeof(*pp_policy)); tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
     for (ULONG i = 0; i < count; i++) {
-        memcpy(&out[i].SubCategoryGuid, &sub_guids[i], sizeof(sat_guid));
+        if (!tt_peek_copy(&out[i].SubCategoryGuid, &sub_guids[i], sizeof(sat_guid))) {
+            tt_heap_free(out);
+            (void)tt_poke_zero(pp_policy, sizeof(*pp_policy));
+            tt_set_last_error(ERR_INVALID_PARAM_);
+            return FALSE;
+        }
         out[i].AuditingInformation = tt_audit_sys_policy_get(&out[i].SubCategoryGuid);
         tt_audit_lookup_category_for_sub(&out[i].SubCategoryGuid, &out[i].CategoryGuid);
     }
@@ -2283,11 +2314,10 @@ static WINAPI BOOLEAN tt_AuditComputeEffectivePolicyBySid(const void *sid, const
 static WINAPI BOOLEAN tt_AuditQueryGlobalSaclW(const WCHAR *obj_type, void **pp_acl)
 {
     std::u16string tmp;
-    if (!read_wstr(obj_type, tmp) || tmp.empty() || !pp_acl || !tt_mem_writable(pp_acl, sizeof(*pp_acl))) {
+    if (!read_wstr(obj_type, tmp) || tmp.empty() || !pp_acl || !tt_poke_zero(pp_acl, sizeof(*pp_acl))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    *pp_acl = nullptr;
     tt_set_last_error(0);
     return TRUE;
 }
@@ -2311,10 +2341,9 @@ static WINAPI BOOLEAN tt_AuditQuerySecurity(DWORD sec_info, void **pp_sd)
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    *pp_sd = nullptr;
     /* Minimal self-relative SECURITY_DESCRIPTOR (20 bytes, rev 1, SE_SELF_RELATIVE) */
     uint8_t *sd = (uint8_t *)tt_heap_alloc(20, true);
-    if (!sd) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
+    if (!sd) { (void)tt_poke_zero(pp_sd, sizeof(*pp_sd)); tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
     sd[0] = 1; /* Revision */
     uint16_t ctrl = 0x8000u; /* SE_SELF_RELATIVE */
     memcpy(sd + 2, &ctrl, 2);
@@ -3234,8 +3263,7 @@ static WINAPI BOOL tt_ConvertSDToStringSDRootDomainW(void *root_sid, void *sd, D
 static WINAPI DWORD tt_BuildSecurityDescriptorForSharingAccess(DWORD a1, DWORD a2, void *a3, void **pp_sd)
 {
     (void)a1; (void)a2; (void)a3;
-    if (!pp_sd || !tt_mem_writable(pp_sd, sizeof(*pp_sd))) return ERR_INVALID_PARAM_;
-    *pp_sd = nullptr;
+    if (!pp_sd || !tt_poke_zero(pp_sd, sizeof(*pp_sd))) return ERR_INVALID_PARAM_;
     auto fn = SAT_API("advapi32", ConvertStringSecurityDescriptorToSecurityDescriptorW, BOOL,
                       const WCHAR *, DWORD, void **, ULONG *);
     if (fn && fn((const WCHAR *)u"D:(A;;GA;;;WD)", 1, pp_sd, nullptr)) return ERR_OK_;
@@ -3253,8 +3281,7 @@ static WINAPI NTSTATUS tt_QueryTransientObjectSecurityDescriptor(ULONG obj_type,
 {
     (void)obj_type;
     std::u16string s;
-    if (!read_wstr(name, s) || !pp_sd || !tt_mem_writable(pp_sd, sizeof(*pp_sd))) return ST_INVALID_PARAM_;
-    *pp_sd = nullptr;
+    if (!read_wstr(name, s) || !pp_sd || !tt_poke_zero(pp_sd, sizeof(*pp_sd))) return ST_INVALID_PARAM_;
     return ST_OBJ_NOT_FOUND_;
 }
 
@@ -3554,11 +3581,10 @@ static WINAPI DWORD tt_NotifyServiceStatusChange(HANDLE svc, DWORD mask, void *n
 static WINAPI BOOL tt_QueryServiceDynamicInformation(HANDLE h_status, DWORD info_level, void **pp_info)
 {
     if (!h_status) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
-    if (!pp_info || !tt_mem_writable(pp_info, sizeof(*pp_info))) {
+    if (!pp_info || !tt_poke_zero(pp_info, sizeof(*pp_info))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    *pp_info = nullptr;
     if (info_level != 1 /* SERVICE_DYNAMIC_INFORMATION_LEVEL_START_REASON */) {
         tt_set_last_error(ERR_INVALID_LEVEL_);
         return FALSE;
@@ -4703,8 +4729,7 @@ static WINAPI HRESULT tt_HlinkFindFrame(const WCHAR *target, void **pp_frame)
 {
     std::u16string t;
     if (target && !read_wstr(target, t)) return E_INVALIDARG;
-    if (!pp_frame || !tt_mem_writable(pp_frame, sizeof(*pp_frame))) return E_POINTER;
-    *pp_frame = nullptr;
+    if (!pp_frame || !tt_poke_zero(pp_frame, sizeof(*pp_frame))) return E_POINTER;
     return E_FAIL;
 }
 
