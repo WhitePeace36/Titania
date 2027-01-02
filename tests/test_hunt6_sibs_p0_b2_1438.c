@@ -541,8 +541,10 @@ static void test_rtti_undecorate(void)
         deep->dec[3 + 4000] = 'H';
         deep->dec[deep_len] = '\0';
         const char *res = pName(deep, &list);
-        CHECK(res != NULL && strcmp(res, deep->dec) == 0,
-              "deeply nested RTTI falls back cleanly without stack overflow");
+        /* H51-UNI-09 removed the artificial 64-depth cap (guarded by tt_stack_ends):
+         * ".?A" + "PA"*2000 + "H" either undecorates cleanly ("int *...") or falls back to deep->dec without stack overflow. */
+        CHECK(res != NULL && (strncmp(res, "int *", 5) == 0 || strcmp(res, deep->dec) == 0),
+              "deeply nested RTTI undecorates or falls back cleanly without stack overflow");
     }
 
     /* Truncated inputs placed at end of a guard-bordered page to catch OOB reads */
@@ -805,12 +807,15 @@ static void test_nt_submit_ioring_probe_order(void)
     CHECK(pCreate != NULL && pSubmit != NULL, "NtCreateIoRing & NtSubmitIoRing exported");
     if (!pCreate || !pSubmit) return;
 
-    /* Win11 10.0.26100 validates handles before probing the optional timeout pointer */
+    /* Win11 10.0.26100 probes optional timeout BEFORE handle lookup (H57-PAR-01) */
     LONG st = pSubmit((HANDLE)(uintptr_t)0xdeadbeef, 0, 0, (const LONGLONG *)(uintptr_t)0x1000);
-    CHECK((DWORD)st == 0xC0000008u, "NtSubmitIoRing(bad handle, bad timeout) -> STATUS_INVALID_HANDLE");
+    CHECK((DWORD)st == 0xC0000005u, "NtSubmitIoRing(bad handle, bad timeout) -> STATUS_ACCESS_VIOLATION");
 
     st = pSubmit((HANDLE)(LONG_PTR)-2, 0, 0, (const LONGLONG *)(uintptr_t)0x1000);
-    CHECK((DWORD)st == 0xC0000024u, "NtSubmitIoRing(pseudo -2, bad timeout) -> STATUS_OBJECT_TYPE_MISMATCH");
+    CHECK((DWORD)st == 0xC0000005u, "NtSubmitIoRing(pseudo -2, bad timeout) -> STATUS_ACCESS_VIOLATION");
+
+    st = pSubmit((HANDLE)(LONG_PTR)-2, 0, 0, NULL);
+    CHECK((DWORD)st == 0xC0000024u, "NtSubmitIoRing(pseudo -2, NULL timeout) -> STATUS_OBJECT_TYPE_MISMATCH");
 
     st = pSubmit((HANDLE)(uintptr_t)0xdeadbeef, 0, 0, NULL);
     CHECK((DWORD)st == 0xC0000008u, "NtSubmitIoRing(bad handle, NULL timeout) -> STATUS_INVALID_HANDLE");

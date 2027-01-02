@@ -420,7 +420,7 @@ static HRESULT WINAPI tstm_read(ThrowStream *s, void *pv, ULONG cb, ULONG *pcb)
     if (s->calls == s->throw_on_call) RaiseException(0xE0001441u, 0, 0, NULL);
     if (s->calls == 1 && cb >= 4) { DWORD v = 2; memcpy(pv, &v, 4); if (pcb) *pcb = 4; return S_OK; }
     if (s->calls == 2 && cb >= 4) { DWORD f = 0x10; memcpy(pv, &f, 4); if (pcb) *pcb = 4; return S_OK; }
-    if (s->calls == 3 && cb >= 4) { DWORD len = 2048; memcpy(pv, &len, 4); if (pcb) *pcb = 4; return S_OK; }
+    if (s->calls == 3 && cb >= 4) { DWORD len = 16384; memcpy(pv, &len, 4); if (pcb) *pcb = 4; return S_OK; }
     memset(pv, 'A', cb);
     if (pcb) *pcb = cb;
     return S_OK;

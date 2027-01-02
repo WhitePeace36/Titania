@@ -452,9 +452,9 @@ struct VirtualStreamImpl final : IStream_sat {
             if (FAILED(hr) || !r) break;
             tr += r;
             size_t w = 0;
-            hr = tt_istream_write_exact(pstm, tmp, r, &w, (HRESULT)0x80030070 /* STG_E_MEDIUMFULL */);
+            hr = tt_istream_write_exact(pstm, tmp, r, &w, S_OK, false, false, 4, false);
             tw += w;
-            if (FAILED(hr)) break;
+            if (FAILED(hr) || w < r) break;
         }
         bool out_ok = true;
         if (pcbR && !p4_poke_u64(pcbR, tr)) out_ok = false;
@@ -1117,13 +1117,14 @@ struct MimeSubStreamImpl final : IStream_sat {
             if (got == 0) break;
             total_r += got;
             size_t wr = 0;
-            hr = tt_istream_write_exact(pstm, buf, got, &wr, (HRESULT)0x80030070 /* STG_E_MEDIUMFULL */);
+            hr = tt_istream_write_exact(pstm, buf, got, &wr, S_OK, false, false, 4, false);
             total_w += wr;
             if (FAILED(hr)) {
                 if (pcbRead) (void)p4_poke_u64(pcbRead, total_r);
                 if (pcbWritten) (void)p4_poke_u64(pcbWritten, total_w);
                 return hr;
             }
+            if (wr < got) break;
         }
         bool out_ok = true;
         if (pcbRead && !p4_poke_u64(pcbRead, total_r)) out_ok = false;

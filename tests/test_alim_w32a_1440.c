@@ -666,6 +666,7 @@ typedef struct {
     DWORD cur_block;
     DWORD block_size;
     DWORD phase; /* 0 = header, 1 = body */
+    DWORD body_off;
     BOOL  truncate_body;
 } BigBlockStream;
 
@@ -688,20 +689,32 @@ static HRESULT WINAPI bbs_read(IStream *s, void *pv, ULONG cb, ULONG *rd)
     if (b->phase == 0 && cb == 4) {
         memcpy(pv, &b->block_size, 4);
         b->phase = 1;
+        b->body_off = 0;
         if (rd) *rd = 4;
         return S_OK;
     }
-    if (b->phase == 1 && cb == b->block_size - 4) {
+    if (b->phase == 1 && cb > 0) {
         if (b->truncate_body) {
             if (rd) *rd = 0;
             return S_FALSE;
         }
-        DWORD sig = 0x10000000u + b->cur_block;
-        memcpy(pv, &sig, 4);
-        if (cb > 4) memset((BYTE *)pv + 4, 0, cb - 4);
-        b->phase = 0;
-        b->cur_block++;
-        if (rd) *rd = cb;
+        DWORD body_len = b->block_size - 4;
+        DWORD rem = body_len - b->body_off;
+        ULONG take = cb < rem ? cb : rem;
+        memset(pv, 0, take);
+        if (b->body_off < 4) {
+            DWORD sig = 0x10000000u + b->cur_block;
+            DWORD sig_copy = 4 - b->body_off;
+            if (sig_copy > take) sig_copy = take;
+            memcpy(pv, (const BYTE *)&sig + b->body_off, sig_copy);
+        }
+        b->body_off += take;
+        if (b->body_off >= body_len) {
+            b->body_off = 0;
+            b->phase = 0;
+            b->cur_block++;
+        }
+        if (rd) *rd = take;
         return S_OK;
     }
     return S_FALSE;

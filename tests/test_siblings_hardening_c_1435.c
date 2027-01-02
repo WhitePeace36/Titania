@@ -412,11 +412,11 @@ static void test_wic(void *unmapped)
               "IWICStream InitializeFromIStreamRegion valid over-reporter");
         BYTE rbuf[8] = { 0 };
         ULONG got = 0;
-        CHECK(IWICStream_Read(wstm, rbuf, sizeof(rbuf), &got) == S_OK && got <= sizeof(rbuf),
-              "IWICStream REGION Read clamps over-reporting inner stream");
+        CHECK(FAILED(IWICStream_Read(wstm, rbuf, sizeof(rbuf), &got)) && got == 0,
+              "IWICStream REGION Read rejects over-reporting inner stream");
         ULONG wrote = 0;
-        CHECK(IWICStream_Write(wstm, rbuf, sizeof(rbuf), &wrote) == S_OK && wrote <= sizeof(rbuf),
-              "IWICStream REGION Write clamps over-reporting inner stream");
+        CHECK(FAILED(IWICStream_Write(wstm, rbuf, sizeof(rbuf), &wrote)) && wrote == 0,
+              "IWICStream REGION Write rejects over-reporting inner stream");
         IWICStream_Release(wstm);
     }
 
@@ -443,8 +443,8 @@ static void test_wic(void *unmapped)
                 BYTE px[4] = { 0x11, 0x22, 0x33, 0 };
                 IWICBitmapFrameEncode_WritePixels(fe, 1, 4, 4, px);
                 IWICBitmapFrameEncode_Commit(fe);
-                CHECK(IWICBitmapEncoder_Commit(enc) == S_OK && ors3.write_calls == 1,
-                      "WIC Encoder Commit clamps over-reporting IStream::Write without underflow");
+                CHECK(FAILED(IWICBitmapEncoder_Commit(enc)) && ors3.write_calls == 1,
+                      "WIC Encoder Commit rejects over-reporting IStream::Write without underflow");
                 IWICBitmapFrameEncode_Release(fe);
             }
         }
@@ -460,20 +460,22 @@ static void test_wic(void *unmapped)
                 BYTE pxbuf[16] = { 0 };
                 CHECK(IWICBitmapScaler_CopyPixels(scaler, NULL, 8, sizeof(pxbuf), pxbuf) == S_OK,
                       "WIC Scaler CopyPixels #1 populates cache");
-                /* 2nd call hits cached fast path with unmapped buf: must AV cleanly without holding Scaler::lock */
+                /* 2nd call hits cached fast path with unmapped buf: H42-GFX-02 probes dst -> E_INVALIDARG cleanly without holding Scaler::lock */
                 g_av_tid = GetCurrentThreadId();
                 PVOID vh = AddVectoredExceptionHandler(1, test_av_veh);
                 g_av_code = 0;
+                HRESULT hr_bad = S_OK;
                 if (setjmp(g_av_jb) == 0) {
                     g_av_armed = 1;
-                    (void)IWICBitmapScaler_CopyPixels(scaler, NULL, 8, sizeof(pxbuf), (BYTE *)unmapped);
+                    hr_bad = IWICBitmapScaler_CopyPixels(scaler, NULL, 8, sizeof(pxbuf), (BYTE *)unmapped);
                     g_av_armed = 0;
                 }
                 if (vh) RemoveVectoredExceptionHandler(vh);
-                CHECK(g_av_code == EXCEPTION_ACCESS_VIOLATION, "WIC Scaler cached CopyPixels AV on unmapped buf");
-                /* 3rd call proves Scaler::lock was NOT held during the guest write (no deadlock!) */
+                CHECK(hr_bad == E_INVALIDARG && g_av_code == 0,
+                      "WIC Scaler cached CopyPixels rejects unmapped buf with E_INVALIDARG");
+                /* 3rd call proves Scaler::lock was NOT held during the guest probe/write (no deadlock!) */
                 CHECK(IWICBitmapScaler_CopyPixels(scaler, NULL, 8, sizeof(pxbuf), pxbuf) == S_OK,
-                      "WIC Scaler CopyPixels #3 succeeds after AV (lock not held)");
+                      "WIC Scaler CopyPixels #3 succeeds after rejected buf (lock not held)");
             }
             IWICBitmapScaler_Release(scaler);
         }

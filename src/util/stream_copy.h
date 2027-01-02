@@ -33,7 +33,7 @@ template <class S> static inline LONG tt_copy_in_stream(S *src, S *dst, uint64_t
                 if ((hr = tt_istream_seek(src, (int64_t)(from + at), 0 /* STREAM_SEEK_SET */, nullptr)) < 0 ||
                     (hr = tt_istream_read_exact(src, buf, k, nullptr, (HRESULT)0x8003001E /* STG_E_READFAULT */)) < 0) break;
                 if ((hr = tt_istream_seek(dst, (int64_t)(to + at), 0, nullptr)) < 0 ||
-                    (hr = tt_istream_write_exact(dst, buf, k, nullptr, (HRESULT)0x80030070 /* STG_E_MEDIUMFULL */)) < 0) break;
+                    (hr = tt_istream_write_exact(dst, buf, k, nullptr, (HRESULT)0x80030070 /* STG_E_MEDIUMFULL */, false, false, 4, false)) < 0) break;
                 done += k;
             }
             buf_undo.end();

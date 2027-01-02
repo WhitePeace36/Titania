@@ -2124,7 +2124,7 @@ struct StreamOverRas final : IStream_ {
             total_rd += got;
             if (!tt_probe_com_slots(pstm, { 4 })) { hr = (HRESULT)0x8000FFFF; break; }
             size_t wr_sz = 0;
-            hr = tt_istream_write_exact(pstm, tmp, got, &wr_sz, E_FAIL, false, false);
+            hr = tt_istream_write_exact(pstm, tmp, got, &wr_sz, S_OK, false, false, 4, false);
             total_wr += wr_sz;
             if (hr < 0 || wr_sz < got) break;
         }

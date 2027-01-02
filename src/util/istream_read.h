@@ -189,7 +189,8 @@ static inline HRESULT tt_istream_read_exact(void *stm, void *dst, size_t len, si
 
 static inline HRESULT tt_istream_write_exact(void *stm, const void *src, size_t len, size_t *put_out = nullptr,
                                              HRESULT short_hr = E_FAIL, bool src_is_guest = false,
-                                             bool check_iunk = false, size_t slot = 4)
+                                             bool check_iunk = false, size_t slot = 4,
+                                             bool allow_partial_loop = true)
 {
     if (put_out) *put_out = 0;
     void *fn_ptr = nullptr;
@@ -228,6 +229,7 @@ static inline HRESULT tt_istream_write_exact(void *stm, const void *src, size_t 
                 memcpy(buf, p + done, n);
             }
             ULONG sub = 0;
+            bool stopped_short = false;
             while (sub < n) {
                 *put_p = 0;
                 HRESULT hr = E_FAIL;
@@ -237,11 +239,15 @@ static inline HRESULT tt_istream_write_exact(void *stm, const void *src, size_t 
                 }
                 if (hr < 0) { res = hr; break; }
                 ULONG put = *put_p;
-                if (!put || put > n - sub) { res = fail_short_hr; break; }
+                if (put > n - sub) { res = fail_short_hr; break; }
                 sub += put;
                 done += put;
+                if (put == 0 || !allow_partial_loop) {
+                    if (sub < n) { res = short_hr; stopped_short = true; }
+                    break;
+                }
             }
-            if (res < 0) break;
+            if (res < 0 || stopped_short) break;
         }
     }
     if (put_out) *put_out = done;

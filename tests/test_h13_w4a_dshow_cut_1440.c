@@ -899,8 +899,9 @@ static void test_h13m19_dshow_source_com_probes(void)
         free(wav);
     }
 
-    /* 4D (R1 #1): IAsyncReader::AddRef raises SEH in Splitter::open -> reader_ must NOT be stored,
-     * so ~Splitter()->close() does not over-release sr.ref below 1. */
+    /* 4D (R1 #1 / H85-DLK-05): Splitter::open stages off-lock and transfers on_connect's QI ref
+     * only on success (no extra AddRef). When SyncRead fails, avformat_open_input fails cleanly
+     * without retaining reader_, so CallRefs releases the QI ref and ~Splitter() does not over-release. */
     {
         IBaseFilter *spl = NULL;
         HRESULT hr = CoCreateInstance(&T_CLSID_TtFFmpegSplitter, NULL, CLSCTX_INPROC_SERVER, &IID_IBaseFilter, (void **)&spl);
@@ -920,9 +921,10 @@ static void test_h13m19_dshow_source_com_probes(void)
             MockSrcPin src;
             init_mock_src(&src, NULL, 0);
             src.custom_reader = &sr.iface;
-            int caught = CATCH_EXC(connect_splitter_source(spl, &src));
-            CHECK(caught && g_caught_code == TEST_EXC_CODE,
-                  "H13M-19e AddRef SEH caught via AppCall (caught=%d code=0x%08lx)", caught, (unsigned long)g_caught_code);
+            HRESULT chr = S_OK;
+            int caught = CATCH_EXC(chr = connect_splitter_source(spl, &src));
+            CHECK(!caught && FAILED(chr),
+                  "H13M-19e failed open transfers no extra AddRef (caught=%d hr=0x%08lx)", caught, (unsigned long)chr);
             CHECK(sr.ref == 1, "H13M-19e CallRefs released on_connect ref (ref=%ld)", (long)sr.ref);
             IBaseFilter_Release(spl);
             CHECK(sr.ref == 1, "H13M-19e ~Splitter must not over-release unretained reader_ (ref=%ld)", (long)sr.ref);

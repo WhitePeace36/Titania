@@ -206,9 +206,11 @@ static void test_syscalls_and_access(HMODULE ntdll)
     ULONG uval = 0;
     CHECK(pSir((HANDLE)(LONG_PTR)-2, 1, sizeof(uval), &uval) == (NTSTATUS)0xC0000024u);
 
-    /* NtSubmitIoRing: handle validated BEFORE optional timeout probe */
-    CHECK(pSub((HANDLE)(LONG_PTR)-2, 0, 0, (const LONGLONG *)(uintptr_t)0x10) == (NTSTATUS)0xC0000024u);
-    CHECK(pSub((HANDLE)(LONG_PTR)0xDEAD, 0, 0, (const LONGLONG *)(uintptr_t)0x10) == (NTSTATUS)0xC0000008u);
+    /* NtSubmitIoRing: optional timeout probed BEFORE handle lookup (Win11 parity, H57-PAR-01) */
+    CHECK(pSub((HANDLE)(LONG_PTR)-2, 0, 0, (const LONGLONG *)(uintptr_t)0x10) == (NTSTATUS)0xC0000005u);
+    CHECK(pSub((HANDLE)(LONG_PTR)0xDEAD, 0, 0, (const LONGLONG *)(uintptr_t)0x10) == (NTSTATUS)0xC0000005u);
+    CHECK(pSub((HANDLE)(LONG_PTR)-2, 0, 0, NULL) == (NTSTATUS)0xC0000024u);
+    CHECK(pSub((HANDLE)(LONG_PTR)0xDEAD, 0, 0, NULL) == (NTSTATUS)0xC0000008u);
 
     /* CPU Partition & ProcessStateChange GENERIC_ALL mapping + access enforcement */
     HANDLE hcp = NULL;

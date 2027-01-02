@@ -315,8 +315,10 @@ static void test_dnsapi_unwind(void)
     LONG  (WINAPI *pMdnsStop)(MDNS_Q_HANDLE_ *) = (void *)GetProcAddress(h, "DnsStopMulticastQuery");
     pDnsFree = (PFN_DnsFree_)(void *)GetProcAddress(h, "DnsFree");
     pDnsServiceFreeInstance = (void *)GetProcAddress(h, "DnsServiceFreeInstance");
-    CHECK(pReg && pDeReg && pBrowse && pBrowseCancel && pMdnsStart && pMdnsStop && pDnsFree, "dnsapi exports");
-    if (!pReg || !pBrowse || !pMdnsStart) return;
+    HMODULE hnt = GetModuleHandleW(L"ntdll.dll");
+    NTSTATUS (WINAPI *pNtTermThread)(HANDLE, LONG) = hnt ? (void *)GetProcAddress(hnt, "NtTerminateThread") : NULL;
+    CHECK(pReg && pDeReg && pBrowse && pBrowseCancel && pMdnsStart && pMdnsStop && pDnsFree && pNtTermThread, "dnsapi exports");
+    if (!pReg || !pBrowse || !pMdnsStart || !pNtTermThread) return;
 
     DWORD ip4 = 0x0100007Fu; /* 127.0.0.1 */
     WCHAR inst_name[] = L"h24b4svc._h24b4._tcp.local";
@@ -355,7 +357,7 @@ static void test_dnsapi_unwind(void)
         HANDLE ht = OpenThread(THREAD_TERMINATE | SYNCHRONIZE, FALSE, bctx.tid);
         CHECK(ht != NULL, "OpenThread browse worker");
         if (ht) {
-            CHECK(TerminateThread(ht, 0) != 0, "TerminateThread browse worker");
+            CHECK(pNtTermThread(ht, 0) == 0, "NtTerminateThread browse worker");
             CHECK(WaitForSingleObject(ht, 2000) == WAIT_OBJECT_0, "browse worker ended");
             CloseHandle(ht);
         }
@@ -379,7 +381,7 @@ static void test_dnsapi_unwind(void)
         HANDLE ht = OpenThread(THREAD_TERMINATE | SYNCHRONIZE, FALSE, qctx.tid);
         CHECK(ht != NULL, "OpenThread mdns worker");
         if (ht) {
-            CHECK(TerminateThread(ht, 0) != 0, "TerminateThread mdns worker");
+            CHECK(pNtTermThread(ht, 0) == 0, "NtTerminateThread mdns worker");
             CHECK(WaitForSingleObject(ht, 2000) == WAIT_OBJECT_0, "mdns worker ended");
             CloseHandle(ht);
         }
