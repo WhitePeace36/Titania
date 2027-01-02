@@ -13,10 +13,13 @@
 #include "dwrite.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
+#include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include "util/read_once.h"
 #include "util/try_shared.h"
@@ -49,6 +52,12 @@ bool locale_fits(const char16_t *map_p, size_t n, const ws &text)
 static __attribute__((noinline, noipa, used, section(".text"))) bool dwrite_peek_wlen(const WCHAR *s, size_t *len)
 {
     return tt_peek_len(s, len);
+}
+static inline __attribute__((always_inline)) bool fb_poke_f32(FLOAT *dst, FLOAT val)
+{
+    uint32_t bits = 0;
+    memcpy(&bits, &val, sizeof(bits));
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(dst), bits);
 }
 struct U16Buf {
     std::unique_ptr<char16_t[]> p;
@@ -486,14 +495,14 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
     if (mapped_len && !tt_mem_writable(mapped_len, sizeof(*mapped_len))) return E_INVALIDARG;
     if (mapped_font && !tt_mem_writable(mapped_font, sizeof(*mapped_font))) return E_INVALIDARG;
     if (scale && !tt_mem_writable(scale, sizeof(*scale))) return E_INVALIDARG;
-    if (mapped_len) *mapped_len = 0;
-    if (mapped_font) *mapped_font = nullptr;
-    if (scale) *scale = 1;
+    if (mapped_len && !tt::com_poke_u32_ms(mapped_len, 0)) return E_INVALIDARG;
+    if (mapped_font && !tt::com_clear(mapped_font)) return E_INVALIDARG;
+    if (scale && !fb_poke_f32(scale, 1.0f)) return E_INVALIDARG;
     if (!src || !mapped_len || !mapped_font || !scale || !tt_probe_com_slots(src, { 3, 6 })) return E_INVALIDARG;
     ws base_fam;
     if (base_family) {
         size_t blen = 0, bbytes = 0;
-        if (!tt_peek_len(base_family, &blen) || !tt::checked_mul(blen, sizeof(char16_t), &bbytes)) return E_INVALIDARG;
+        if (!dwrite_peek_wlen(base_family, &blen) || !tt::checked_mul(blen, sizeof(char16_t), &bbytes)) return E_INVALIDARG;
         if (blen) {
             auto btmp = tt::try_make_unique<char16_t[]>(blen);
             if (!btmp) return E_OUTOFMEMORY;
@@ -536,7 +545,7 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
     { tt::AppCall app; lhr = src->GetLocaleName(pos, &ln, &l); }
     if (!lhr && l) {
         size_t lglen = 0, lgbytes = 0;
-        if (tt_peek_len(l, &lglen) && tt::checked_mul(lglen, sizeof(char16_t), &lgbytes)) {
+        if (dwrite_peek_wlen(l, &lglen) && tt::checked_mul(lglen, sizeof(char16_t), &lgbytes)) {
             if (lglen) {
                 auto ltmp = tt::try_make_unique<char16_t[]>(lglen);
                 if (ltmp && tt_peek_copy(ltmp.get(), l, lgbytes)) m.locale.assign(ltmp.get(), lglen);
@@ -664,12 +673,20 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
     case Choice::MAPPED: out_scale = maps[run.a]->scale; [[fallthrough]];
     case Choice::SYSTEM: chosen = m.open(run).font; break;
     }
+    if (!tt_mem_writable(mapped_len, sizeof(*mapped_len)) ||
+        !tt_mem_writable(scale, sizeof(*scale)) ||
+        !tt_mem_writable(mapped_font, sizeof(*mapped_font)))
+        return E_INVALIDARG;
     if (chosen) {
         if (!tt_probe_com_slots(chosen, { 1 }, false)) return E_INVALIDARG;
         tt::AppCall app;
         chosen->AddRef();
     }
-    if (!tt_poke(mapped_len, start) || !tt_poke(scale, out_scale) || !tt_poke(mapped_font, chosen)) {
+    if (!tt::com_poke_u32_ms(mapped_len, start) || !fb_poke_f32(scale, out_scale) ||
+        !tt::com_poke_ptr_ms(reinterpret_cast<void **>(mapped_font), chosen)) {
+        (void)tt::com_poke_u32_ms(mapped_len, 0);
+        (void)fb_poke_f32(scale, 1.0f);
+        (void)tt::com_clear(mapped_font);
         if (chosen && tt_probe_com_slots(chosen, { 2 }, false)) com_release_app(chosen);
         return E_INVALIDARG;
     }
@@ -682,33 +699,51 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
     if (mapped_len && !tt_mem_writable(mapped_len, sizeof(*mapped_len))) return E_INVALIDARG;
     if (scale && !tt_mem_writable(scale, sizeof(*scale))) return E_INVALIDARG;
     if (fontface && !tt_mem_writable(fontface, sizeof(*fontface))) return E_INVALIDARG;
-    if (mapped_len) *mapped_len = 0;
-    if (scale) *scale = 1.0f;
-    if (fontface) *fontface = nullptr;
+    if (mapped_len && !tt::com_poke_u32_ms(mapped_len, 0)) return E_INVALIDARG;
+    if (scale && !fb_poke_f32(scale, 1.0f)) return E_INVALIDARG;
+    if (fontface && !tt::com_clear(fontface)) return E_INVALIDARG;
     size_t cb = 0;
     if (!src || !mapped_len || !scale || !fontface ||
         (num_values && (!axis_values || !tt::checked_mul((size_t)num_values, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(axis_values, cb))))
         return E_INVALIDARG;
     int weight = 400, stretch = 5, style = 0;
-    dwrite_axes_to_wss(axis_values, num_values, &weight, &stretch, &style);
+    if (num_values) {
+        tt::guest_array<DWRITE_FONT_AXIS_VALUE_, 16> av(num_values);
+        if (!av.p) return E_OUTOFMEMORY;
+        if (!tt_peek_copy(av.p, axis_values, cb)) return E_INVALIDARG;
+        dwrite_axes_to_wss(av.p, num_values, &weight, &stretch, &style);
+    }
     tt::SelfPin<FontFallback> self_pin(this);
     tt::CallRefs refs;
+    UINT32 out_len = 0;
+    FLOAT out_scale = 1.0f;
     IDWriteFont *font = nullptr;
-    HRESULT hr = MapCharacters(src, pos, len, base_coll, family_name, weight, style, stretch, mapped_len, &font, scale);
-    if (FAILED(hr) || !font) return hr;
-    refs.hold(font, com_release_app);
-    if (!tt_probe_com_slots(font, { 13 })) return E_INVALIDARG;
-    IDWriteFontFace *face = nullptr;
-    { tt::AppCall app; hr = font->CreateFontFace(&face); }
-    if (FAILED(hr) || !face) return hr ? hr : E_FAIL;
-    if (!tt_probe_com_iface(face, 3, true)) return E_INVALIDARG;
-    refs.hold(face, com_release_app);
-    void *p = nullptr;
-    GUID iid5 = IID_IDWriteFontFace5;
-    { tt::AppCall app; hr = face->QueryInterface(iid5, &p); }
+    HRESULT hr = MapCharacters(src, pos, len, base_coll, family_name, weight, style, stretch, &out_len, &font, &out_scale);
     if (FAILED(hr)) return hr;
-    auto *ff5 = static_cast<IDWriteFontFace5 *>(p);
-    if (!tt_poke(fontface, ff5)) {
+    IDWriteFontFace5 *ff5 = nullptr;
+    if (font) {
+        refs.hold(font, com_release_app);
+        if (!tt_probe_com_slots(font, { 13 })) return E_INVALIDARG;
+        IDWriteFontFace *face = nullptr;
+        { tt::AppCall app; hr = font->CreateFontFace(&face); }
+        if (FAILED(hr) || !face) return hr ? hr : E_FAIL;
+        if (!tt_probe_com_iface(face, 3, true)) return E_INVALIDARG;
+        refs.hold(face, com_release_app);
+        void *p = nullptr;
+        GUID iid5 = IID_IDWriteFontFace5;
+        { tt::AppCall app; hr = face->QueryInterface(iid5, &p); }
+        if (FAILED(hr)) return hr;
+        ff5 = static_cast<IDWriteFontFace5 *>(p);
+    }
+    if (!tt_mem_writable(mapped_len, sizeof(*mapped_len)) ||
+        !tt_mem_writable(scale, sizeof(*scale)) ||
+        !tt_mem_writable(fontface, sizeof(*fontface)) ||
+        !tt::com_poke_u32_ms(mapped_len, out_len) ||
+        !fb_poke_f32(scale, out_scale) ||
+        !tt::com_poke_ptr_ms(reinterpret_cast<void **>(fontface), ff5)) {
+        (void)tt::com_poke_u32_ms(mapped_len, 0);
+        (void)fb_poke_f32(scale, 1.0f);
+        (void)tt::com_clear(fontface);
         if (ff5 && tt_probe_com_slots(ff5, { 2 }, false)) com_release_app(ff5);
         return E_INVALIDARG;
     }
@@ -793,7 +828,7 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
         const Mapping *added = guard.release();
         bool full = false;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (range_count > MAX_RANGES - total_ranges || !tt::try_vec_grow(maps, maps.size() + 1)) full = true;
             else {
                 total_ranges += range_count;
@@ -817,7 +852,7 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
             if (mp->range_count > MAX_RANGES - add_ranges) return E_OUTOFMEMORY;
             add_ranges += mp->range_count;
         }
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         size_t want = 0;
         if (add_ranges > MAX_RANGES - total_ranges ||
             !tt::checked_add(maps.size(), add.size(), &want) ||
@@ -832,11 +867,10 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
     }
     HRESULT WINAPI CreateFontFallback(IDWriteFontFallback **fallback) override
     {
-        if (!fallback || !tt_mem_writable(fallback, sizeof *fallback)) return E_INVALIDARG;
-        *fallback = nullptr;
+        if (!tt::com_clear(fallback)) return E_INVALIDARG;
         Mappings copy;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (!tt::try_vec_grow(copy, maps.size())) return E_OUTOFMEMORY;
             for (const Mapping *mp : maps) {
                 mp->addref();
@@ -849,8 +883,7 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
             return E_OUTOFMEMORY;
         }
         res->publish();
-        IDWriteFontFallback *pub = res;
-        if (!tt_poke_copy(fallback, &pub, sizeof pub)) {
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(fallback), static_cast<IDWriteFontFallback *>(res))) {
             res->Release();
             return E_INVALIDARG;
         }
@@ -862,7 +895,7 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
 
 HRESULT dwrite_system_fallback(IDWriteFontFallback **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
+    if (!tt::com_clear(out)) return E_INVALIDARG;
     static tt_dwrite_fallback::FontFallback *system = []() -> tt_dwrite_fallback::FontFallback * {
         auto *m = new (std::nothrow) tt_dwrite_fallback::Mapping();
         if (!m) return nullptr;
@@ -877,7 +910,7 @@ HRESULT dwrite_system_fallback(IDWriteFontFallback **out)
     }();
     if (!system) return E_OUTOFMEMORY;
     system->AddRef();
-    if (!tt_poke(out, static_cast<IDWriteFontFallback *>(system))) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IDWriteFontFallback *>(system))) {
         system->Release();
         return E_INVALIDARG;
     }
@@ -885,10 +918,10 @@ HRESULT dwrite_system_fallback(IDWriteFontFallback **out)
 }
 HRESULT dwrite_create_fallback_builder(IDWriteFontFallbackBuilder **out, tt::IUnknown *owner_factory)
 {
-    if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
+    if (!tt::com_clear(out)) return E_INVALIDARG;
     auto *fb = new (std::nothrow) tt_dwrite_fallback::FallbackBuilder(owner_factory);
-    if (!fb) { (void)tt_poke(out, (IDWriteFontFallbackBuilder *)nullptr); return E_OUTOFMEMORY; }
-    if (!tt_poke(out, static_cast<IDWriteFontFallbackBuilder *>(fb))) {
+    if (!fb) return E_OUTOFMEMORY;
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IDWriteFontFallbackBuilder *>(fb))) {
         fb->Release();
         return E_INVALIDARG;
     }

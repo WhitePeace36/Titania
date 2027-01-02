@@ -8,9 +8,11 @@
 #include "util/ascii.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/east_asian_fonts.h"
 #include "util/filetime.h"
+#include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
@@ -39,14 +41,19 @@ ws lower_ascii(const ws &s) { return tt_u16_ascii_lower(s); }
 
 bool ieq(const ws &a, const ws &b) { return tt_u16_ieq(a, b); }
 
-HRESULT copy_out(const ws &s, WCHAR *buf, UINT32 size)
+static HRESULT WINAPI TT_NOSP copy_out(const ws &s, WCHAR *buf, UINT32 size)
 {
     if (!buf || size < s.size() + 1) {
-        if (buf && size) buf[0] = 0;
+        if (buf && size) {
+            WCHAR z = 0;
+            if (!tt_probe_poke_copy(buf, &z, sizeof(z))) return E_INVALIDARG;
+        }
         return E_NOT_SUFFICIENT_BUFFER_;
     }
-    memcpy(buf, s.c_str(), (s.size() + 1) * 2);
-    return S_OK;
+    size_t bytes = 0;
+    if (!tt::checked_mul(s.size() + 1, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes))
+        return E_INVALIDARG;
+    return tt_probe_poke_copy(buf, s.c_str(), bytes) ? S_OK : E_INVALIDARG;
 }
 
 ws u16_dec(int v)
@@ -92,16 +99,7 @@ struct FontProp {
 
 bool read_guest_wstr_unbounded(const WCHAR *p, ws &out, bool allow_null = false)
 {
-    out.clear();
-    if (!p) return allow_null;
-    size_t len = 0;
-    if (!tt_peek_len(p, &len)) return false;
-    if (!len) return true;
-    size_t bytes = 0;
-    if (!tt::checked_mul(len, sizeof(char16_t), &bytes) || !tt::try_str_reserve(out, len)) return false;
-    out.resize(len);
-    if (!tt_probe_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
-    return true;
+    return tt_peek_guest_wstr(p, out, allow_null);
 }
 
 template <class T> bool vec_ready(std::vector<T> &v, size_t add = 1)
@@ -137,26 +135,24 @@ struct StringList final : tt::Com<StringList, IDWriteStringList> {
     std::vector<std::pair<ws, ws>> items;   /* locale, string */
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteStringList }); }
     UINT32 WINAPI GetCount() override { return (UINT32)items.size(); }
-    HRESULT WINAPI GetLocaleNameLength(UINT32 i, UINT32 *len) override
+    HRESULT WINAPI TT_NOSP GetLocaleNameLength(UINT32 i, UINT32 *len) override
     {
         if (!len) return E_INVALIDARG;
-        if (i >= items.size()) { *len = ~0u; return E_FAIL; }
-        *len = (UINT32)items[i].first.size();
-        return S_OK;
+        if (i >= items.size()) return tt::com_poke_u32_ms(len, ~0u) ? E_FAIL : E_INVALIDARG;
+        return tt::com_poke_u32_ms(len, (UINT32)items[i].first.size()) ? S_OK : E_INVALIDARG;
     }
-    HRESULT WINAPI GetLocaleName(UINT32 i, WCHAR *buf, UINT32 size) override
+    HRESULT WINAPI TT_NOSP GetLocaleName(UINT32 i, WCHAR *buf, UINT32 size) override
     {
         if (i >= items.size()) return E_FAIL;
         return copy_out(items[i].first, buf, size);
     }
-    HRESULT WINAPI GetStringLength(UINT32 i, UINT32 *len) override
+    HRESULT WINAPI TT_NOSP GetStringLength(UINT32 i, UINT32 *len) override
     {
         if (!len) return E_INVALIDARG;
-        if (i >= items.size()) { *len = ~0u; return E_FAIL; }
-        *len = (UINT32)items[i].second.size();
-        return S_OK;
+        if (i >= items.size()) return tt::com_poke_u32_ms(len, ~0u) ? E_FAIL : E_INVALIDARG;
+        return tt::com_poke_u32_ms(len, (UINT32)items[i].second.size()) ? S_OK : E_INVALIDARG;
     }
-    HRESULT WINAPI GetString(UINT32 i, WCHAR *buf, UINT32 size) override
+    HRESULT WINAPI TT_NOSP GetString(UINT32 i, WCHAR *buf, UINT32 size) override
     {
         if (i >= items.size()) return E_FAIL;
         return copy_out(items[i].second, buf, size);
@@ -201,8 +197,7 @@ struct FontDownloadQueue final : tt::Com<FontDownloadQueue, IDWriteFontDownloadQ
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFontDownloadQueue }); }
     HRESULT WINAPI AddListener(IDWriteFontDownloadListener *listener, UINT32 *token) override
     {
-        if (!token || !tt_mem_writable(token, sizeof *token)) return E_INVALIDARG;
-        *token = 0;
+        if (!token || !tt::com_poke_u32_ms(token, 0)) return E_INVALIDARG;
         if (!listener || !tt_probe_com_iface(listener, 3, true)) return E_INVALIDARG;
         tt::SelfPin<FontDownloadQueue> self_pin(this);
         if (!tt::com_addref_safe(listener)) return E_INVALIDARG;
@@ -222,7 +217,7 @@ struct FontDownloadQueue final : tt::Com<FontDownloadQueue, IDWriteFontDownloadQ
             tt::com_release_safe(listener);
             return E_OUTOFMEMORY;
         }
-        if (!tt_probe_poke_copy(token, &t, sizeof(t))) {
+        if (!tt::com_poke_u32_ms(token, t)) {
             IDWriteFontDownloadListener *dropped = NULL;
             {
                 tt::SysvScopedLock g(lock);
@@ -373,8 +368,7 @@ struct FontFaceReference final : tt::Com<FontFaceReference, IDWriteFontFaceRefer
     }
     HRESULT WINAPI CreateFontFaceWithSimulations(int simulations, IDWriteFontFace3 **fontface) override
     {
-        if (!fontface || !tt_mem_writable(fontface, sizeof *fontface)) return E_INVALIDARG;
-        *fontface = NULL;
+        if (!tt::com_clear(fontface)) return E_INVALIDARG;
         if ((simulations & ~3) != 0) return E_INVALIDARG;
         tt::SelfPin<FontFaceReference> self_pin(this);
         tt::CallRefs refs;
@@ -382,7 +376,7 @@ struct FontFaceReference final : tt::Com<FontFaceReference, IDWriteFontFaceRefer
         IDWriteFontFace3 *out_face = NULL;
         HRESULT hr = dwrite_create_face_from_file(f, unix_path, index, simulations, &out_face);
         if (FAILED(hr)) return hr == E_INVALIDARG ? DWRITE_E_FILEFORMAT : hr;
-        if (!tt_probe_poke_copy(fontface, &out_face, sizeof(out_face))) {
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(fontface), out_face)) {
             if (out_face) tt::com_release_safe(out_face);
             return E_INVALIDARG;
         }
@@ -393,15 +387,14 @@ struct FontFaceReference final : tt::Com<FontFaceReference, IDWriteFontFaceRefer
     int WINAPI GetSimulations() override { return sims; }
     HRESULT WINAPI GetFontFile(IDWriteFontFile **fontfile) override
     {
-        if (!fontfile || !tt_mem_writable(fontfile, sizeof *fontfile)) return E_INVALIDARG;
-        *fontfile = NULL;
+        if (!tt::com_clear(fontfile)) return E_INVALIDARG;
         tt::SelfPin<FontFaceReference> self_pin(this);
         tt::CallRefs refs;
         IDWriteFontFile *f = ensure_file_held(refs);
         if (!f) return DWRITE_E_FILENOTFOUND;
         IDWriteFontFile *cloned = dwrite_clone_font_file(f, unix_path);
         if (!cloned) return E_OUTOFMEMORY;
-        if (!tt_probe_poke_copy(fontfile, &cloned, sizeof(cloned))) {
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(fontfile), cloned)) {
             tt::com_release_safe(cloned);
             return E_INVALIDARG;
         }
@@ -473,9 +466,7 @@ struct FontFaceReference final : tt::Com<FontFaceReference, IDWriteFontFaceRefer
     UINT64 WINAPI GetLocalFileSize() override { return GetFileSize(); }
     HRESULT WINAPI GetFileTime(FILETIME *writetime) override
     {
-        if (!writetime || !tt_mem_writable(writetime, sizeof(*writetime))) return E_INVALIDARG;
-        writetime->dwLowDateTime = 0;
-        writetime->dwHighDateTime = 0;
+        if (!writetime || !tt_poke_zero(writetime, sizeof(*writetime))) return E_INVALIDARG;
         if (!unix_path.empty()) {
             struct stat st;
             if (stat(unix_path.c_str(), &st) != 0) return DWRITE_E_FILENOTFOUND;
@@ -536,7 +527,7 @@ struct FontFaceReference final : tt::Com<FontFaceReference, IDWriteFontFaceRefer
     /* ---- IDWriteFontFaceReference1 */
     HRESULT WINAPI CreateFontFace(IDWriteFontFace5 **fontface) override
     {
-        if (!fontface || !tt_poke_zero(fontface, sizeof *fontface)) return E_INVALIDARG;
+        if (!tt::com_clear(fontface)) return E_INVALIDARG;
         tt::SelfPin<FontFaceReference> self_pin(this);
         tt::CallRefs refs;
         IDWriteFontFile *f = ensure_file_held(refs);
@@ -544,7 +535,7 @@ struct FontFaceReference final : tt::Com<FontFaceReference, IDWriteFontFaceRefer
         HRESULT hr = dwrite_create_face_from_file_axes(f, unix_path, index, sims,
             axis_values.empty() ? nullptr : axis_values.data(), (UINT32)axis_values.size(), &out_face);
         if (FAILED(hr)) return hr == E_INVALIDARG ? DWRITE_E_FILEFORMAT : hr;
-        if (!tt_probe_poke_copy(fontface, &out_face, sizeof(out_face))) {
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(fontface), out_face)) {
             if (out_face) tt::com_release_safe(out_face);
             return E_INVALIDARG;
         }
@@ -960,11 +951,11 @@ tt::LiveSet<FontSet, IDWriteFontSet> &font_set_live()
 }
 
 template <class Out, class Obj>
-static inline HRESULT dwrite_publish_fontset(Out **out, Obj *fs)
+static inline __attribute__((always_inline)) HRESULT dwrite_publish_fontset(Out **out, Obj *fs)
 {
     fs->publish();
     Out *p = fs;
-    if (!tt_probe_poke_copy(out, &p, sizeof(p))) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), p)) {
         fs->Release();
         return E_INVALIDARG;
     }
@@ -1018,15 +1009,14 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     UINT32 WINAPI GetFontCount() override { return (UINT32)entries.size(); }
     HRESULT WINAPI GetFontFaceReference(UINT32 index, IDWriteFontFaceReference **reference) override
     {
-        if (!reference || !tt_mem_writable(reference, sizeof(*reference))) return E_INVALIDARG;
-        *reference = NULL;
+        if (!tt::com_clear(reference)) return E_INVALIDARG;
         if (index >= entries.size()) return E_INVALIDARG;
         tt::SelfPin<FontSet> self_pin(this);
         IDWriteFontFaceReference1 *ref = NULL;
         HRESULT hr = entries[index]->get_ref1(&ref);
         if (FAILED(hr)) return hr;
         IDWriteFontFaceReference *out_ref = ref;
-        if (!tt_probe_poke_copy(reference, &out_ref, sizeof(out_ref))) {
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(reference), out_ref)) {
             if (ref) ref->Release();
             return E_INVALIDARG;
         }
@@ -1036,8 +1026,8 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     {
         if (index && !tt_mem_writable(index, sizeof(*index))) return E_INVALIDARG;
         if (exists && !tt_mem_writable(exists, sizeof(*exists))) return E_INVALIDARG;
-        if (index) *index = 0xFFFFFFFF;
-        if (exists) *exists = FALSE;
+        if (index && !tt::com_poke_u32_ms(index, 0xFFFFFFFFu)) return E_INVALIDARG;
+        if (exists && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(exists), (uint32_t)FALSE)) return E_INVALIDARG;
         if (!reference || !index || !exists) return E_INVALIDARG;
         tt::SelfPin<FontSet> self_pin(this);
         tt::CallRefs refs;
@@ -1067,12 +1057,9 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         }
         for (size_t i = 0; i < entries.size(); i++) {
             if (entries[i]->matches_identity(*opath, ofile, oidx, osims)) {
-                UINT32 idx_val = (UINT32)i;
-                UINT32 invalid_idx = 0xFFFFFFFFu;
-                BOOL ex_val = TRUE;
-                if (!tt_probe_poke_copy(index, &idx_val, sizeof(idx_val))) return E_INVALIDARG;
-                if (!tt_probe_poke_copy(exists, &ex_val, sizeof(ex_val))) {
-                    (void)tt_probe_poke_copy(index, &invalid_idx, sizeof(invalid_idx));
+                if (!tt::com_poke_u32_ms(index, (UINT32)i)) return E_INVALIDARG;
+                if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(exists), (uint32_t)TRUE)) {
+                    (void)tt::com_poke_u32_ms(index, 0xFFFFFFFFu);
                     return E_INVALIDARG;
                 }
                 return S_OK;
@@ -1084,8 +1071,8 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     {
         if (index && !tt_mem_writable(index, sizeof(*index))) return E_INVALIDARG;
         if (exists && !tt_mem_writable(exists, sizeof(*exists))) return E_INVALIDARG;
-        if (index) *index = 0xFFFFFFFF;
-        if (exists) *exists = FALSE;
+        if (index && !tt::com_poke_u32_ms(index, 0xFFFFFFFFu)) return E_INVALIDARG;
+        if (exists && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(exists), (uint32_t)FALSE)) return E_INVALIDARG;
         if (!fontface || !index || !exists) return E_INVALIDARG;
         tt::SelfPin<FontSet> self_pin(this);
         tt::CallRefs refs;
@@ -1101,12 +1088,9 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (!dwrite_face_identity(fontface, &st->opath, &st->ofile, &oidx, &osims)) return S_OK;
         for (size_t i = 0; i < entries.size(); i++) {
             if (entries[i]->matches_identity(st->opath, st->ofile.get(), oidx, osims)) {
-                UINT32 idx_val = (UINT32)i;
-                UINT32 invalid_idx = 0xFFFFFFFFu;
-                BOOL ex_val = TRUE;
-                if (!tt_probe_poke_copy(index, &idx_val, sizeof(idx_val))) return E_INVALIDARG;
-                if (!tt_probe_poke_copy(exists, &ex_val, sizeof(ex_val))) {
-                    (void)tt_probe_poke_copy(index, &invalid_idx, sizeof(invalid_idx));
+                if (!tt::com_poke_u32_ms(index, (UINT32)i)) return E_INVALIDARG;
+                if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(exists), (uint32_t)TRUE)) {
+                    (void)tt::com_poke_u32_ms(index, 0xFFFFFFFFu);
                     return E_INVALIDARG;
                 }
                 return S_OK;
@@ -1117,8 +1101,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     /* Slot 7: GetPropertyValues(id, &string_list) */
     HRESULT WINAPI GetPropertyValues(int id, IDWriteStringList **values) override
     {
-        if (!values || !tt_mem_writable(values, sizeof(*values))) return E_INVALIDARG;
-        *values = NULL;
+        if (!tt::com_clear(values)) return E_INVALIDARG;
         if (!valid_prop_id(id)) return E_INVALIDARG;
         auto *sl = new (std::nothrow) StringList();
         if (!sl) return E_OUTOFMEMORY;
@@ -1130,14 +1113,16 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
                 if (seen.insert(std::move(key)).second) sl->items.push_back(kv);
             }
         }
-        *values = sl;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(values), static_cast<IDWriteStringList *>(sl))) {
+            sl->Release();
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     /* Slot 8: GetPropertyValues(id, preferred_locales, &string_list) */
     HRESULT WINAPI GetPropertyValues(int id, const WCHAR *preferred_locales, IDWriteStringList **values) override
     {
-        if (!values || !tt_mem_writable(values, sizeof *values)) return E_INVALIDARG;
-        *values = NULL;
+        if (!tt::com_clear(values)) return E_INVALIDARG;
         if (!valid_prop_id(id)) return E_INVALIDARG;
         ws loc_buf;
         if (!read_guest_wstr_unbounded(preferred_locales, loc_buf, true)) return E_INVALIDARG;
@@ -1152,41 +1137,47 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
             if (!tt::try_hash_insert_probe(seen) || !vec_ready(sl->items)) { sl->Release(); return E_OUTOFMEMORY; }
             if (seen.insert(lower_ascii(chosen.second)).second) sl->items.push_back(chosen);
         }
-        *values = sl;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(values), static_cast<IDWriteStringList *>(sl))) {
+            sl->Release();
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     /* Slot 9: GetPropertyValues(index, id, &exists, &localized_strings) */
     HRESULT WINAPI GetPropertyValues(UINT32 index, int id, BOOL *exists, IDWriteLocalizedStrings **values) override
     {
-        if (!exists || !values || !tt_mem_writable(exists, sizeof(*exists)) || !tt_mem_writable(values, sizeof(*values)))
+        if (!exists || !values || !tt_mem_writable(exists, sizeof(*exists)) || !tt::com_clear(values))
             return E_INVALIDARG;
-        *exists = FALSE;
-        *values = NULL;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(exists), (uint32_t)FALSE)) return E_INVALIDARG;
         if (index >= entries.size() || !valid_prop_id(id)) return E_INVALIDARG;
         const auto &v = entries[index]->props[(size_t)id];
         if (v.empty()) return S_OK;
         IDWriteLocalizedStrings *ls = dwrite_make_localized_strings(v);
         if (!ls) return E_OUTOFMEMORY;
-        *values = ls;
-        *exists = TRUE;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(values), ls)) {
+            ls->Release();
+            return E_INVALIDARG;
+        }
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(exists), (uint32_t)TRUE)) {
+            (void)tt::com_clear(values);
+            ls->Release();
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetPropertyOccurrenceCount(const DWRITE_FONT_PROPERTY_ *property, UINT32 *count) override
     {
-        if (!count || !tt_mem_writable(count, sizeof(*count))) return E_INVALIDARG;
-        *count = 0;
+        if (!count || !tt::com_poke_u32_ms(count, 0)) return E_INVALIDARG;
         std::vector<FontProp> own;
         if (!property || !read_props(property, 1, own)) return E_INVALIDARG;
         UINT32 n = 0;
         for (const auto &e : entries) if (e->matches_prop(own[0])) n++;
-        *count = n;
-        return S_OK;
+        return tt::com_poke_u32_ms(count, n) ? S_OK : E_INVALIDARG;
     }
     /* Slot 11: GetMatchingFonts(family, weight, stretch, style, &fontset) */
     HRESULT WINAPI GetMatchingFonts(const WCHAR *family, int weight, int stretch, int style, IDWriteFontSet **fontset) override
     {
-        if (!fontset || !tt_mem_writable(fontset, sizeof(*fontset))) return E_INVALIDARG;
-        *fontset = NULL;
+        if (!tt::com_clear(fontset)) return E_INVALIDARG;
         ws fam;
         if (!family || !read_guest_wstr_unbounded(family, fam, false)) return E_INVALIDARG;
         std::vector<std::pair<int64_t, size_t>> scored;
@@ -1213,8 +1204,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
      * Duplicate propertyIds are ORed; distinct propertyIds are ANDed. */
     HRESULT WINAPI GetMatchingFonts(const DWRITE_FONT_PROPERTY_ *props, UINT32 count, IDWriteFontSet **fontset) override
     {
-        if (!fontset || !tt_mem_writable(fontset, sizeof(*fontset))) return E_INVALIDARG;
-        *fontset = NULL;
+        if (!tt::com_clear(fontset)) return E_INVALIDARG;
         std::vector<FontProp> own;
         if ((count && !props) || !read_props(props, count, own)) return E_INVALIDARG;
         uint32_t needed = 0;
@@ -1238,8 +1228,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     /* ---- IDWriteFontSet1 */
     HRESULT WINAPI GetMatchingFonts(const DWRITE_FONT_PROPERTY_ *property, const DWRITE_FONT_AXIS_VALUE_ *axis_values, UINT32 num_values, IDWriteFontSet1 **fontset) override
     {
-        if (!fontset || !tt_mem_writable(fontset, sizeof(*fontset))) return E_INVALIDARG;
-        *fontset = NULL;
+        if (!tt::com_clear(fontset)) return E_INVALIDARG;
         size_t cb = 0;
         std::vector<FontProp> own;
         if ((num_values && (!axis_values || !tt::checked_mul((size_t)num_values, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(axis_values, cb))) ||
@@ -1261,15 +1250,11 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (!fs) return E_OUTOFMEMORY;
         if (!vec_ready(fs->entries, scored.size())) { delete fs; return E_OUTOFMEMORY; }
         for (const auto &p : scored) fs->entries.push_back(entries[p.second]);
-        fs->publish();
-        IDWriteFontSet1 *out_fs = fs;
-        if (!tt_probe_poke_copy(fontset, &out_fs, sizeof(out_fs))) { fs->Release(); return E_INVALIDARG; }
-        return S_OK;
+        return dwrite_publish_fontset(fontset, fs);
     }
     HRESULT WINAPI GetFirstFontResources(IDWriteFontSet1 **fontset) override
     {
-        if (!fontset || !tt_mem_writable(fontset, sizeof(*fontset))) return E_INVALIDARG;
-        *fontset = NULL;
+        if (!tt::com_clear(fontset)) return E_INVALIDARG;
         tt::SelfPin<FontSet> self_pin(this);
         struct PathKey {
             const std::string *path;
@@ -1373,19 +1358,12 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         auto *fs = new (std::nothrow) FontSet();
         if (!fs) return E_OUTOFMEMORY;
         fs->entries = std::move(st->picked);
-        fs->publish();
-        IDWriteFontSet1 *out_fs = fs;
-        if (!tt_probe_poke_copy(fontset, &out_fs, sizeof(out_fs))) {
-            fs->Release();
-            return E_INVALIDARG;
-        }
-        return S_OK;
+        return dwrite_publish_fontset(fontset, fs);
     }
     /* Slot 2 of IDWriteFontSet1: GetFilteredFonts(indices, num_indices, fontset) */
     HRESULT WINAPI GetFilteredFonts(const UINT32 *indices, UINT32 num_indices, IDWriteFontSet1 **fontset) override
     {
-        if (!fontset || !tt_mem_writable(fontset, sizeof(*fontset))) return E_INVALIDARG;
-        *fontset = NULL;
+        if (!tt::com_clear(fontset)) return E_INVALIDARG;
         size_t cb = 0;
         if (num_indices && (!indices || !tt::checked_mul((size_t)num_indices, sizeof(UINT32), &cb) || !tt_mem_readable(indices, cb)))
             return E_INVALIDARG;
@@ -1404,19 +1382,12 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
             for (UINT32 i = 0; i < num_indices; i++)
                 fs->entries.push_back(entries[snap[i]]);
         }
-        fs->publish();
-        IDWriteFontSet1 *out_fs = fs;
-        if (!tt_probe_poke_copy(fontset, &out_fs, sizeof(out_fs))) {
-            fs->Release();
-            return E_INVALIDARG;
-        }
-        return S_OK;
+        return dwrite_publish_fontset(fontset, fs);
     }
     /* Slot 3 of IDWriteFontSet1: GetFilteredFonts(axis_ranges, num_ranges, select_any_range, fontset) */
     HRESULT WINAPI GetFilteredFonts(const DWRITE_FONT_AXIS_RANGE_ *axis_ranges, UINT32 num_ranges, BOOL select_any_range, IDWriteFontSet1 **fontset) override
     {
-        if (!fontset || !tt_mem_writable(fontset, sizeof(*fontset))) return E_INVALIDARG;
-        *fontset = NULL;
+        if (!tt::com_clear(fontset)) return E_INVALIDARG;
         size_t cb = 0;
         if (num_ranges && (!axis_ranges || !tt::checked_mul((size_t)num_ranges, sizeof(DWRITE_FONT_AXIS_RANGE_), &cb) || !tt_mem_readable(axis_ranges, cb)))
             return E_INVALIDARG;
@@ -1440,16 +1411,12 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
                 fs->entries.push_back(e);
             }
         }
-        fs->publish();
-        IDWriteFontSet1 *out_fs = fs;
-        if (!tt_probe_poke_copy(fontset, &out_fs, sizeof(out_fs))) { fs->Release(); return E_INVALIDARG; }
-        return S_OK;
+        return dwrite_publish_fontset(fontset, fs);
     }
     /* Slot 4 of IDWriteFontSet1: GetFilteredFonts(props, num_properties, select_any_property, fontset) */
     HRESULT WINAPI GetFilteredFonts(const DWRITE_FONT_PROPERTY_ *props, UINT32 num_properties, BOOL select_any_property, IDWriteFontSet1 **fontset) override
     {
-        if (!fontset || !tt_mem_writable(fontset, sizeof(*fontset))) return E_INVALIDARG;
-        *fontset = NULL;
+        if (!tt::com_clear(fontset)) return E_INVALIDARG;
         std::vector<FontProp> own;
         if ((num_properties && !props) || !read_props(props, num_properties, own)) return E_INVALIDARG;
         auto *fs = new (std::nothrow) FontSet();
@@ -1472,8 +1439,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     HRESULT WINAPI GetFilteredFontIndices(const DWRITE_FONT_AXIS_RANGE_ *ranges, UINT32 num_ranges, BOOL select_any_range,
         UINT32 *indices, UINT32 num_indices, UINT32 *actual_num_indices) override
     {
-        if (!actual_num_indices || !tt_mem_writable(actual_num_indices, sizeof(*actual_num_indices))) return E_INVALIDARG;
-        *actual_num_indices = 0;
+        if (!actual_num_indices || !tt::com_poke_u32_ms(actual_num_indices, 0)) return E_INVALIDARG;
         size_t cb = 0;
         if ((num_ranges && (!ranges || !tt::checked_mul((size_t)num_ranges, sizeof(DWRITE_FONT_AXIS_RANGE_), &cb) || !tt_mem_readable(ranges, cb))) ||
             (num_indices && !indices))
@@ -1499,17 +1465,15 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         }
         size_t copy_n = std::min<size_t>(num_indices, found.size());
         if (copy_n && (!tt::checked_mul(copy_n, sizeof(UINT32), &cb) || !tt_mem_writable(indices, cb))) return E_INVALIDARG;
-        UINT32 actual_val = (UINT32)found.size();
         if (copy_n && !tt_probe_poke_copy(indices, found.data(), cb)) return E_INVALIDARG;
-        if (!tt_probe_poke_copy(actual_num_indices, &actual_val, sizeof(actual_val))) return E_INVALIDARG;
+        if (!tt::com_poke_u32_ms(actual_num_indices, (UINT32)found.size())) return E_INVALIDARG;
         return num_indices < found.size() ? E_NOT_SUFFICIENT_BUFFER_ : S_OK;
     }
     /* Slot 6 of IDWriteFontSet1: GetFilteredFontIndices(props, ...) */
     HRESULT WINAPI GetFilteredFontIndices(const DWRITE_FONT_PROPERTY_ *props, UINT32 num_properties, BOOL select_any_property,
         UINT32 *indices, UINT32 num_indices, UINT32 *actual_num_indices) override
     {
-        if (!actual_num_indices || !tt_mem_writable(actual_num_indices, sizeof(*actual_num_indices))) return E_INVALIDARG;
-        *actual_num_indices = 0;
+        if (!actual_num_indices || !tt::com_poke_u32_ms(actual_num_indices, 0)) return E_INVALIDARG;
         std::vector<FontProp> own;
         if ((num_properties && !props) || (num_indices && !indices) || !read_props(props, num_properties, own)) return E_INVALIDARG;
         std::vector<UINT32> found;
@@ -1527,35 +1491,27 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         }
         size_t cb = 0, copy_n = std::min<size_t>(num_indices, found.size());
         if (copy_n && (!tt::checked_mul(copy_n, sizeof(UINT32), &cb) || !tt_mem_writable(indices, cb))) return E_INVALIDARG;
-        UINT32 actual_val = (UINT32)found.size();
         if (copy_n && !tt_probe_poke_copy(indices, found.data(), cb)) return E_INVALIDARG;
-        if (!tt_probe_poke_copy(actual_num_indices, &actual_val, sizeof(actual_val))) return E_INVALIDARG;
+        if (!tt::com_poke_u32_ms(actual_num_indices, (UINT32)found.size())) return E_INVALIDARG;
         return num_indices < found.size() ? E_NOT_SUFFICIENT_BUFFER_ : S_OK;
     }
     /* Slot 7 of IDWriteFontSet1: GetFontAxisRanges(font_index, ...) */
     HRESULT WINAPI GetFontAxisRanges(UINT32 font_index, DWRITE_FONT_AXIS_RANGE_ *axis_ranges, UINT32 num_ranges, UINT32 *actual_num_ranges) override
     {
-        UINT32 zero = 0;
-        if (!actual_num_ranges || !tt_mem_writable(actual_num_ranges, sizeof(*actual_num_ranges)) ||
-            !tt_probe_poke_copy(actual_num_ranges, &zero, sizeof(zero)))
-            return E_INVALIDARG;
+        if (!actual_num_ranges || !tt::com_poke_u32_ms(actual_num_ranges, 0)) return E_INVALIDARG;
         if (font_index >= entries.size() || (num_ranges && !axis_ranges)) return E_INVALIDARG;
         auto rs = entries[font_index]->effective_ranges();
         size_t cb = 0, copy_n = std::min<size_t>(num_ranges, rs.size());
         if (copy_n && (!tt::checked_mul(copy_n, sizeof(DWRITE_FONT_AXIS_RANGE_), &cb) || !tt_mem_writable(axis_ranges, cb)))
             return E_INVALIDARG;
         if (copy_n && !tt_probe_poke_copy(axis_ranges, rs.data(), cb)) return E_INVALIDARG;
-        UINT32 total = (UINT32)rs.size();
-        if (!tt_probe_poke_copy(actual_num_ranges, &total, sizeof(total))) return E_INVALIDARG;
+        if (!tt::com_poke_u32_ms(actual_num_ranges, (UINT32)rs.size())) return E_INVALIDARG;
         return num_ranges < rs.size() ? E_NOT_SUFFICIENT_BUFFER_ : S_OK;
     }
     /* Slot 8 of IDWriteFontSet1: GetFontAxisRanges(axis_ranges, ...) */
     HRESULT WINAPI GetFontAxisRanges(DWRITE_FONT_AXIS_RANGE_ *axis_ranges, UINT32 num_ranges, UINT32 *actual_num_ranges) override
     {
-        UINT32 zero = 0;
-        if (!actual_num_ranges || !tt_mem_writable(actual_num_ranges, sizeof(*actual_num_ranges)) ||
-            !tt_probe_poke_copy(actual_num_ranges, &zero, sizeof(zero)))
-            return E_INVALIDARG;
+        if (!actual_num_ranges || !tt::com_poke_u32_ms(actual_num_ranges, 0)) return E_INVALIDARG;
         if (num_ranges && !axis_ranges) return E_INVALIDARG;
         std::vector<DWRITE_FONT_AXIS_RANGE_> all;
         std::unordered_map<UINT32, size_t> tag_idx;
@@ -1583,20 +1539,18 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (copy_n && (!tt::checked_mul(copy_n, sizeof(DWRITE_FONT_AXIS_RANGE_), &cb) || !tt_mem_writable(axis_ranges, cb)))
             return E_INVALIDARG;
         if (copy_n && !tt_probe_poke_copy(axis_ranges, all.data(), cb)) return E_INVALIDARG;
-        UINT32 total = (UINT32)all.size();
-        if (!tt_probe_poke_copy(actual_num_ranges, &total, sizeof(total))) return E_INVALIDARG;
+        if (!tt::com_poke_u32_ms(actual_num_ranges, (UINT32)all.size())) return E_INVALIDARG;
         return num_ranges < all.size() ? E_NOT_SUFFICIENT_BUFFER_ : S_OK;
     }
     HRESULT WINAPI GetFontFaceReference(UINT32 index, IDWriteFontFaceReference1 **reference) override
     {
-        if (!reference || !tt_mem_writable(reference, sizeof(*reference))) return E_INVALIDARG;
-        *reference = NULL;
+        if (!tt::com_clear(reference)) return E_INVALIDARG;
         if (index >= entries.size()) return E_INVALIDARG;
         tt::SelfPin<FontSet> self_pin(this);
         IDWriteFontFaceReference1 *ref = NULL;
         HRESULT hr = entries[index]->get_ref1(&ref);
         if (FAILED(hr)) return hr;
-        if (!tt_probe_poke_copy(reference, &ref, sizeof(ref))) {
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(reference), ref)) {
             if (ref) ref->Release();
             return E_INVALIDARG;
         }
@@ -1604,15 +1558,14 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     }
     HRESULT WINAPI CreateFontResource(UINT32 index, IDWriteFontResource **resource) override
     {
-        if (!resource || !tt_mem_writable(resource, sizeof(*resource))) return E_INVALIDARG;
-        *resource = NULL;
+        if (!tt::com_clear(resource)) return E_INVALIDARG;
         if (index >= entries.size()) return E_INVALIDARG;
         tt::SelfPin<FontSet> self_pin(this);
         const auto &e = entries[index];
         IDWriteFontResource *res = NULL;
         HRESULT hr = dwrite_create_font_resource(e->file.get(), e->unix_path, e->index, &res);
         if (FAILED(hr)) return hr;
-        if (!tt_probe_poke_copy(resource, &res, sizeof(res))) {
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(resource), res)) {
             if (res) res->Release();
             return E_INVALIDARG;
         }
@@ -1620,8 +1573,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     }
     HRESULT WINAPI CreateFontFace(UINT32 index, IDWriteFontFace5 **fontface) override
     {
-        if (!fontface || !tt_mem_writable(fontface, sizeof(*fontface))) return E_INVALIDARG;
-        *fontface = NULL;
+        if (!tt::com_clear(fontface)) return E_INVALIDARG;
         if (index >= entries.size()) return E_INVALIDARG;
         tt::SelfPin<FontSet> self_pin(this);
         const auto &e = entries[index];
@@ -1629,7 +1581,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         HRESULT hr = dwrite_create_face_from_file_axes(e->file.get(), e->unix_path, e->index, e->sims,
             e->axis_values.empty() ? nullptr : e->axis_values.data(), (UINT32)e->axis_values.size(), &ff);
         if (FAILED(hr)) return hr;
-        if (!tt_probe_poke_copy(fontface, &ff, sizeof(ff))) {
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(fontface), ff)) {
             if (ff) ff->Release();
             return E_INVALIDARG;
         }
@@ -1686,13 +1638,26 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     UINT32 WINAPI ConvertWeightStretchStyleToFontAxisValues(const DWRITE_FONT_AXIS_VALUE_ *input_axis_values, UINT32 input_axis_count,
         int weight, int stretch, int style, FLOAT size, DWRITE_FONT_AXIS_VALUE_ *output_axis_values) override
     {
-        return dwrite_wss_to_axes(input_axis_values, input_axis_count, weight, stretch, style, size, output_axis_values);
+        size_t icb = 0;
+        if (input_axis_count && (!input_axis_values || !tt::checked_mul((size_t)input_axis_count, sizeof(DWRITE_FONT_AXIS_VALUE_), &icb) ||
+            !tt_mem_readable(input_axis_values, icb)))
+            return 0;
+        tt::guest_array<DWRITE_FONT_AXIS_VALUE_, 16> in_snap(input_axis_count);
+        if (input_axis_count) {
+            if (!in_snap.p || !tt_peek_copy(in_snap.p, input_axis_values, icb)) return 0;
+        }
+        DWRITE_FONT_AXIS_VALUE_ out_buf[5];
+        UINT32 n = dwrite_wss_to_axes(input_axis_count ? in_snap.p : nullptr, input_axis_count, weight, stretch, style, size, out_buf);
+        if (output_axis_values && n) {
+            size_t ocb = (size_t)n * sizeof(DWRITE_FONT_AXIS_VALUE_);
+            if (!tt_mem_writable(output_axis_values, ocb) || !tt_poke_copy(output_axis_values, out_buf, ocb)) return 0;
+        }
+        return n;
     }
     HRESULT WINAPI GetMatchingFonts(const WCHAR *family_name, const DWRITE_FONT_AXIS_VALUE_ *axis_values, UINT32 axis_value_count,
         int allowed_simulations, IDWriteFontSet4 **fonts) override
     {
-        if (!fonts || !tt_mem_writable(fonts, sizeof *fonts)) return E_INVALIDARG;
-        *fonts = NULL;
+        if (!tt::com_clear(fonts)) return E_INVALIDARG;
         ws fam;
         size_t cb = 0;
         if (!family_name || !read_guest_wstr_unbounded(family_name, fam, false) || (allowed_simulations & ~3) != 0 ||
@@ -1715,10 +1680,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (!fs) return E_OUTOFMEMORY;
         if (!vec_ready(fs->entries, scored.size())) { delete fs; return E_OUTOFMEMORY; }
         for (const auto &p : scored) fs->entries.push_back(entries[p.second]);
-        fs->publish();
-        IDWriteFontSet4 *out_fs = fs;
-        if (!tt_probe_poke_copy(fonts, &out_fs, sizeof(out_fs))) { fs->Release(); return E_INVALIDARG; }
-        return S_OK;
+        return dwrite_publish_fontset(fonts, fs);
     }
 };
 
@@ -1953,7 +1915,7 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
 
     HRESULT WINAPI CreateFontSet(IDWriteFontSet **fontset) override
     {
-        if (!fontset || !tt_mem_writable(fontset, sizeof(*fontset)) || !tt_poke_zero(fontset, sizeof(*fontset))) return E_INVALIDARG;
+        if (!tt::com_clear(fontset)) return E_INVALIDARG;
         auto *fs = new (std::nothrow) FontSet();
         if (!fs) return E_OUTOFMEMORY;
         {
@@ -2116,8 +2078,7 @@ void build_system_fontset(void)
 HRESULT dwrite_create_font_face_ref1(IDWriteFontFile *file, const std::string &unix_path, UINT32 index, int sims,
     const DWRITE_FONT_AXIS_VALUE_ *axes, UINT32 num_axes, IDWriteFontFaceReference1 **out, tt::IUnknown *owner_factory)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    *out = NULL;
+    if (!tt::com_clear(out)) return E_INVALIDARG;
     size_t cb = 0;
     if ((!file && unix_path.empty()) || (file && !tt_probe_com_iface(file, 3, true)) || (sims & ~3) != 0 ||
         (num_axes && (!axes || !tt::checked_mul((size_t)num_axes, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(axes, cb))))
@@ -2142,7 +2103,7 @@ HRESULT dwrite_create_font_face_ref1(IDWriteFontFile *file, const std::string &u
     r->sims = sims;
     if (!own_axes.empty()) r->axis_values = std::move(own_axes);
     r->publish();
-    if (!tt_poke(out, static_cast<IDWriteFontFaceReference1 *>(r))) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IDWriteFontFaceReference1 *>(r))) {
         r->Release();
         return E_INVALIDARG;
     }
@@ -2151,12 +2112,11 @@ HRESULT dwrite_create_font_face_ref1(IDWriteFontFile *file, const std::string &u
 
 HRESULT dwrite_create_font_face_ref(IDWriteFontFile *file, const std::string &unix_path, UINT32 index, int sims, IDWriteFontFaceReference **out, tt::IUnknown *owner_factory)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    *out = NULL;
+    if (!tt::com_clear(out)) return E_INVALIDARG;
     IDWriteFontFaceReference1 *r1 = NULL;
     HRESULT hr = dwrite_create_font_face_ref1(file, unix_path, index, sims, nullptr, 0, &r1, owner_factory);
     if (FAILED(hr)) return hr;
-    if (!tt_poke(out, static_cast<IDWriteFontFaceReference *>(r1))) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IDWriteFontFaceReference *>(r1))) {
         if (r1) r1->Release();
         return E_INVALIDARG;
     }
@@ -2165,7 +2125,7 @@ HRESULT dwrite_create_font_face_ref(IDWriteFontFile *file, const std::string &un
 
 HRESULT dwrite_create_font_set1_from_descs(const std::vector<DWriteFontDesc> &descs, IDWriteFontSet1 **out)
 {
-    if (!out || !tt_poke_zero(out, sizeof(*out))) return E_INVALIDARG;
+    if (!tt::com_clear(out)) return E_INVALIDARG;
     auto *fs = new (std::nothrow) tt_dwrite_fontset::FontSet();
     if (!fs) return E_OUTOFMEMORY;
     if (!tt::try_vec_grow(fs->entries, descs.size())) { delete fs; return E_OUTOFMEMORY; }
@@ -2179,14 +2139,11 @@ HRESULT dwrite_create_font_set1_from_descs(const std::vector<DWriteFontDesc> &de
 
 HRESULT dwrite_create_font_set_from_descs(const std::vector<DWriteFontDesc> &descs, IDWriteFontSet **out)
 {
-    if (!out) return E_INVALIDARG;
-    IDWriteFontSet *z = NULL;
-    if (!tt_probe_poke_copy(out, &z, sizeof z)) return E_INVALIDARG;
+    if (!tt::com_clear(out)) return E_INVALIDARG;
     IDWriteFontSet1 *fs1 = NULL;
     HRESULT hr = dwrite_create_font_set1_from_descs(descs, &fs1);
     if (hr >= 0 && fs1) {
-        IDWriteFontSet *res = fs1;
-        if (!tt_probe_poke_copy(out, &res, sizeof res)) {
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IDWriteFontSet *>(fs1))) {
             fs1->Release();
             return E_INVALIDARG;
         }
@@ -2202,8 +2159,7 @@ void dwrite_prime_system_font_set(void)
 HRESULT dwrite_create_system_font_set_instance(IDWriteFontSet2 **out, tt::IUnknown *owner, void (*detach)(void *, IDWriteFontSet2 *), void *detach_ctx)
 {
     if (!out) return E_INVALIDARG;
-    IDWriteFontSet2 *z = nullptr;
-    if (!tt_poke(out, z)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     pthread_once(&tt_dwrite_fontset::system_fontset_once, tt_dwrite_fontset::build_system_fontset);
     if (!tt_dwrite_fontset::system_fontset) return E_OUTOFMEMORY;
     auto *fs = new (std::nothrow) tt_dwrite_fontset::FontSet();
@@ -2218,8 +2174,7 @@ HRESULT dwrite_create_system_font_set_instance(IDWriteFontSet2 **out, tt::IUnkno
     fs->detach_fn = detach;
     fs->detach_ctx = detach_ctx;
     fs->publish();
-    IDWriteFontSet2 *res = fs;
-    if (!tt_poke(out, res)) { fs->Release(); return E_POINTER; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IDWriteFontSet2 *>(fs))) { fs->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -2231,72 +2186,66 @@ bool dwrite_font_set_try_addref(IDWriteFontSet2 *fs)
 HRESULT dwrite_get_system_font_set(IDWriteFontSet **out)
 {
     if (!out) return E_INVALIDARG;
-    IDWriteFontSet *z = nullptr;
-    if (!tt_poke(out, z)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     pthread_once(&tt_dwrite_fontset::system_fontset_once, tt_dwrite_fontset::build_system_fontset);
     if (!tt_dwrite_fontset::system_fontset) return E_OUTOFMEMORY;
     IDWriteFontSet *fs = tt_dwrite_fontset::system_fontset;
     fs->AddRef();
-    if (!tt_poke(out, fs)) { fs->Release(); return E_POINTER; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), fs)) { fs->Release(); return E_POINTER; }
     return S_OK;
 }
 
 HRESULT dwrite_get_system_font_set1(IDWriteFontSet1 **out)
 {
     if (!out) return E_INVALIDARG;
-    IDWriteFontSet1 *z = nullptr;
-    if (!tt_poke(out, z)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     pthread_once(&tt_dwrite_fontset::system_fontset_once, tt_dwrite_fontset::build_system_fontset);
     if (!tt_dwrite_fontset::system_fontset) return E_OUTOFMEMORY;
     IDWriteFontSet1 *fs = tt_dwrite_fontset::system_fontset;
     fs->AddRef();
-    if (!tt_poke(out, fs)) { fs->Release(); return E_POINTER; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), fs)) { fs->Release(); return E_POINTER; }
     return S_OK;
 }
 
 HRESULT dwrite_get_system_font_set2(IDWriteFontSet2 **out)
 {
     if (!out) return E_INVALIDARG;
-    IDWriteFontSet2 *z = nullptr;
-    if (!tt_poke(out, z)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     pthread_once(&tt_dwrite_fontset::system_fontset_once, tt_dwrite_fontset::build_system_fontset);
     if (!tt_dwrite_fontset::system_fontset) return E_OUTOFMEMORY;
     IDWriteFontSet2 *fs = tt_dwrite_fontset::system_fontset;
     fs->AddRef();
-    if (!tt_poke(out, fs)) { fs->Release(); return E_POINTER; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), fs)) { fs->Release(); return E_POINTER; }
     return S_OK;
 }
 
 HRESULT dwrite_create_font_set_builder(IDWriteFontSetBuilder **out, tt::IUnknown *factory)
 {
     if (!out) return E_INVALIDARG;
-    IDWriteFontSetBuilder *z = nullptr;
-    if (!tt_poke(out, z)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     IDWriteFontSetBuilder *b = new (std::nothrow) tt_dwrite_fontset::FontSetBuilder(factory);
     if (!b) return E_OUTOFMEMORY;
-    if (!tt_poke(out, b)) { b->Release(); return E_POINTER; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), b)) { b->Release(); return E_POINTER; }
     return S_OK;
 }
 
 HRESULT dwrite_create_font_set_builder1(IDWriteFontSetBuilder1 **out, tt::IUnknown *factory)
 {
     if (!out) return E_INVALIDARG;
-    IDWriteFontSetBuilder1 *z = nullptr;
-    if (!tt_poke(out, z)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     IDWriteFontSetBuilder1 *b = new (std::nothrow) tt_dwrite_fontset::FontSetBuilder(factory);
     if (!b) return E_OUTOFMEMORY;
-    if (!tt_poke(out, b)) { b->Release(); return E_POINTER; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), b)) { b->Release(); return E_POINTER; }
     return S_OK;
 }
 
 HRESULT dwrite_create_font_set_builder2(IDWriteFontSetBuilder2 **out, tt::IUnknown *factory)
 {
     if (!out) return E_INVALIDARG;
-    IDWriteFontSetBuilder2 *z = nullptr;
-    if (!tt_poke(out, z)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     IDWriteFontSetBuilder2 *b = new (std::nothrow) tt_dwrite_fontset::FontSetBuilder(factory);
     if (!b) return E_OUTOFMEMORY;
-    if (!tt_poke(out, b)) { b->Release(); return E_POINTER; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), b)) { b->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -2304,8 +2253,7 @@ HRESULT dwrite_create_collection_from_font_set(IDWriteFontSet *fontset, IDWriteF
 {
     using namespace tt_dwrite_fontset;
     if (!out) return E_INVALIDARG;
-    IDWriteFontCollection1 *z = nullptr;
-    if (!tt_poke(out, z)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (!fontset) return E_INVALIDARG;
     std::vector<DWriteFontDesc> descs;
     if (auto fs = as_font_set(fontset)) {
@@ -2432,10 +2380,9 @@ HRESULT dwrite_create_collection_from_font_set(IDWriteFontSet *fontset, IDWriteF
 HRESULT dwrite_create_download_queue(IDWriteFontDownloadQueue **out)
 {
     if (!out) return E_INVALIDARG;
-    IDWriteFontDownloadQueue *z = nullptr;
-    if (!tt_poke(out, z)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     IDWriteFontDownloadQueue *q = new (std::nothrow) tt_dwrite_fontset::FontDownloadQueue();
     if (!q) return E_OUTOFMEMORY;
-    if (!tt_poke(out, q)) { q->Release(); return E_POINTER; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), q)) { q->Release(); return E_POINTER; }
     return S_OK;
 }
