@@ -603,12 +603,21 @@ void tt_unixlib_preload_shim()
 {
     tt::KeepErrno ke;
     tt::ScopedLock l(libs_lock);
-    if (shim_state > 0) return;
-    std::string dir = tt_runtime_dir();
-    if (dir.empty()) return;
-    std::string shim = ntdll_shim_path(dir);
-    if (shim.empty()) return;
-    if (void *h = dlopen(shim.c_str(), NTDLL_DLOPEN_FLAGS)) record_shim(h);
+    if (shim_state <= 0) {
+        std::string dir = tt_runtime_dir();
+        if (dir.empty()) return;
+        std::string shim = ntdll_shim_path(dir);
+        if (shim.empty()) return;
+        if (void *h = dlopen(shim.c_str(), NTDLL_DLOPEN_FLAGS)) record_shim(h);
+    }
+#ifdef __x86_64__
+    /* process.cpp preloads ntdll.so before tt_anticheat_name_prepare() sets eos_on;
+     * every caller of tt_unixlib_preload_shim() is EOS-only, so publish disp now. */
+    if (void *disp = __atomic_load_n(&shim_syscall_dispatcher, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&syscall_dispatcher_ptr, disp, __ATOMIC_RELEASE);
+        tt_syscall_update_dispatcher(disp);
+    }
+#endif
 }
 extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, off_t)
 {
@@ -1280,8 +1289,7 @@ void *tt_unix_call_dispatcher_fn(void)
 void *tt_wine_syscall_dispatcher_fn(void)
 {
 #ifdef __x86_64__
-    if (void *fn = __atomic_load_n(&shim_syscall_dispatcher, __ATOMIC_ACQUIRE)) return fn;
-    return (void *)tt_syscall_fast_dispatch;
+    return __atomic_load_n(&syscall_dispatcher_ptr, __ATOMIC_ACQUIRE);
 #else
     return (void *)wine_syscall_dispatcher_stub;
 #endif

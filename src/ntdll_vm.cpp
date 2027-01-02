@@ -1688,7 +1688,9 @@ static WINAPI NTSTATUS nt_lock_virtual_memory_impl(HANDLE process, void **base, 
     extern bool tt_ws_watch_enabled;
     extern void tt_ws_watch_record_range(void *pc, void *base, size_t pages);
     if (__builtin_expect(__atomic_load_n(&tt_ws_watch_enabled, __ATOMIC_RELAXED), 0)) {
-        tt_ws_watch_record_range(const_cast<void *>(caller), (void *)a, (size_t)((e - a) >> 12));
+        extern const void *tt_sud_unwrap_caller(const void *ra);
+        const void *pc = probe_args ? tt_sud_unwrap_caller(caller) : caller;
+        tt_ws_watch_record_range(const_cast<void *>(pc), (void *)a, (size_t)((e - a) >> 12));
     }
     void *ab = (void *)a; SIZE_T len = e - a;
     if (!tt_poke_copy(base, &ab, sizeof ab) || !tt_poke_copy(size, &len, sizeof len)) return ST_ACCESS_VIOLATION;
@@ -1696,8 +1698,7 @@ static WINAPI NTSTATUS nt_lock_virtual_memory_impl(HANDLE process, void **base, 
 }
 static WINAPI NTSTATUS tt_NtLockVirtualMemory(HANDLE process, void **base, SIZE_T *size, ULONG type)
 {
-    extern const void *tt_sud_unwrap_caller(const void *ra);
-    return nt_lock_virtual_memory_impl(process, base, size, type, true, tt_sud_unwrap_caller(__builtin_return_address(0)));
+    return nt_lock_virtual_memory_impl(process, base, size, type, true, __builtin_return_address(0));
 }
 static WINAPI NTSTATUS nt_unlock_virtual_memory_impl(HANDLE process, void **base, SIZE_T *size, ULONG type, bool probe_args)
 {

@@ -837,25 +837,15 @@ tt_kb_ntcall_ret:
     movq $0, 0x28(%rdx)
 1:  movq %rcx, %rsp
     movups 0x00(%rsp), %xmm6
-    .cfi_restore %xmm6
     movups 0x10(%rsp), %xmm7
-    .cfi_restore %xmm7
     movups 0x20(%rsp), %xmm8
-    .cfi_restore %xmm8
     movups 0x30(%rsp), %xmm9
-    .cfi_restore %xmm9
     movups 0x40(%rsp), %xmm10
-    .cfi_restore %xmm10
     movups 0x50(%rsp), %xmm11
-    .cfi_restore %xmm11
     movups 0x60(%rsp), %xmm12
-    .cfi_restore %xmm12
     movups 0x70(%rsp), %xmm13
-    .cfi_restore %xmm13
     movups 0x80(%rsp), %xmm14
-    .cfi_restore %xmm14
     movups 0x90(%rsp), %xmm15
-    .cfi_restore %xmm15
     addq $0xa8, %rsp
     popq %r15
     popq %r14
