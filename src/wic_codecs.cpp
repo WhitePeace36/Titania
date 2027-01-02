@@ -16,6 +16,7 @@
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/istream_read.h"
 #include "util/dib.h"
@@ -68,21 +69,47 @@ using SelfPin = tt::SelfPin<tt::IUnknown>;
 static HRESULT wic_pin_qi(tt::IUnknown *self, void *iface, const GUID &iid, void **out,
                           std::initializer_list<const GUID *> iids)
 {
-    void *zero = nullptr;
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_probe_poke_copy(out, &zero, sizeof(zero)))
-        return E_POINTER;
-    const GUID *piid = tt_refiid_ptr(iid);
     GUID g{};
-    if (!tt_probe_read_guid(piid, &g)) return E_POINTER;
+    if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
     bool match = g == IID_IUnknown;
     for (const GUID *x : iids) match = match || g == *x;
     if (!match) return E_NOINTERFACE;
     self->AddRef();
-    if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) {
-        self->Release();
-        return E_POINTER;
+    return tt_com_qi_publish_ref(out, iface, self);
+}
+
+template <class T>
+static inline __attribute__((always_inline)) bool probe_out_ptr(T **p)
+{
+    return tt::com_clear(p);
+}
+
+[[gnu::noinline, gnu::section(".text"), gnu::no_stack_protector]]
+static WINAPI bool wic_codecs_poke_u32_pair(UINT *a, UINT va, UINT *b, UINT vb)
+{
+    if (!a || !b) return false;
+    UINT old_a = 0;
+    if (!tt_peek_copy(&old_a, a, sizeof(old_a))) return false;
+    if (!tt::com_poke_u32_ms(a, va)) return false;
+    if (!tt::com_poke_u32_ms(b, vb)) {
+        (void)tt::com_poke_u32_ms(a, old_a);
+        return false;
     }
-    return S_OK;
+    return true;
+}
+
+[[gnu::noinline, gnu::section(".text"), gnu::no_stack_protector]]
+static WINAPI bool wic_codecs_poke_f64_pair(double *a, double va, double *b, double vb)
+{
+    if (!a || !b) return false;
+    double old_a = 0;
+    if (!tt_peek_copy(&old_a, a, sizeof(old_a))) return false;
+    if (!tt_poke_copy(a, &va, sizeof(va))) return false;
+    if (!tt_poke_copy(b, &vb, sizeof(vb))) {
+        (void)tt_poke_copy(a, &old_a, sizeof(old_a));
+        return false;
+    }
+    return true;
 }
 
 template <class Derived, class I> class PinComDestroy : public I {
@@ -236,46 +263,52 @@ public:
     {
         (void)log;
         if (!pp || !vals) return E_INVALIDARG;
-        if (n && ((uint64_t)n * sizeof(*pp) > SIZE_MAX || !tt_mem_readable(pp, (size_t)n * sizeof(*pp)) ||
-                  (uint64_t)n * sizeof(*vals) > SIZE_MAX || !tt_mem_writable(vals, (size_t)n * sizeof(*vals)) ||
-                  (errs && ((uint64_t)n * sizeof(*errs) > SIZE_MAX || !tt_mem_writable(errs, (size_t)n * sizeof(*errs))))))
+        if (!n) return S_OK;
+        size_t pp_bytes = 0, val_bytes = 0, err_bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(*pp), &pp_bytes) || !tt_mem_readable(pp, pp_bytes) ||
+            !tt::checked_mul((size_t)n, sizeof(*vals), &val_bytes) || !tt_mem_writable(vals, val_bytes) ||
+            (errs && (!tt::checked_mul((size_t)n, sizeof(*errs), &err_bytes) || !tt_mem_writable(errs, err_bytes))))
             return E_INVALIDARG;
         for (ULONG i = 0; i < n; i++) {
-            PROPBAG2_ pb;
-            memcpy(&pb, (const BYTE *)pp + (size_t)i * sizeof(pb), sizeof(pb));
+            PROPBAG2_ pb{};
+            if (!tt_peek_copy(&pb, (const BYTE *)pp + (size_t)i * sizeof(pb), sizeof(pb)))
+                return E_INVALIDARG;
             Prop *p = find(pb.pstrName);
             if (!p) return E_FAIL;
-            VARIANT_ outv;
-            memset(&outv, 0, sizeof outv);
-            HRESULT hr = tt_VariantCopy((VARIANT *)&outv, (const VARIANT *)&p->v);
+            VARIANT_ tmp{};
+            HRESULT hr = tt_VariantCopy((VARIANT *)&tmp, (const VARIANT *)&p->v);
             if (FAILED(hr)) {
-                for (ULONG j = 0; j < i; j++) {
-                    VARIANT_ prev;
-                    memcpy(&prev, (const BYTE *)vals + (size_t)j * sizeof(prev), sizeof(prev));
-                    tt_VariantClear((VARIANT *)&prev);
-                    memset(&prev, 0, sizeof prev);
-                    memcpy((BYTE *)vals + (size_t)j * sizeof(prev), &prev, sizeof(prev));
-                }
-                if (errs) memcpy((BYTE *)errs + (size_t)i * sizeof(hr), &hr, sizeof(hr));
+                if (errs) (void)tt_poke_copy((BYTE *)errs + (size_t)i * sizeof(hr), &hr, sizeof(hr));
                 return hr;
             }
-            memcpy((BYTE *)vals + (size_t)i * sizeof(outv), &outv, sizeof(outv));
-            HRESULT ok = S_OK;
-            if (errs) memcpy((BYTE *)errs + (size_t)i * sizeof(ok), &ok, sizeof(ok));
+            if (!tt_poke_copy((BYTE *)vals + (size_t)i * sizeof(tmp), &tmp, sizeof(tmp))) {
+                tt_VariantClear((VARIANT *)&tmp);
+                return E_INVALIDARG;
+            }
+            if (errs) {
+                HRESULT ok = S_OK;
+                if (!tt_poke_copy((BYTE *)errs + (size_t)i * sizeof(ok), &ok, sizeof(ok))) {
+                    (void)tt_poke_zero((BYTE *)vals + (size_t)i * sizeof(tmp), sizeof(tmp));
+                    tt_VariantClear((VARIANT *)&tmp);
+                    return E_INVALIDARG;
+                }
+            }
         }
         return S_OK;
     }
     HRESULT WINAPI Write(ULONG n, PROPBAG2_ *pp, VARIANT_ *vals) override
     {
         if (!pp || !vals) return E_INVALIDARG;
-        if (n && ((uint64_t)n * sizeof(*pp) > SIZE_MAX || !tt_mem_readable(pp, (size_t)n * sizeof(*pp)) ||
-                  (uint64_t)n * sizeof(*vals) > SIZE_MAX || !tt_mem_readable(vals, (size_t)n * sizeof(*vals))))
+        size_t pp_bytes = 0, val_bytes = 0;
+        if (n && (!tt::checked_mul((size_t)n, sizeof(*pp), &pp_bytes) || !tt_mem_readable(pp, pp_bytes) ||
+                  !tt::checked_mul((size_t)n, sizeof(*vals), &val_bytes) || !tt_mem_readable(vals, val_bytes)))
             return E_INVALIDARG;
         for (ULONG i = 0; i < n; i++) {
-            PROPBAG2_ pb;
-            VARIANT_ v;
-            memcpy(&pb, (const BYTE *)pp + (size_t)i * sizeof(pb), sizeof(pb));
-            memcpy(&v, (const BYTE *)vals + (size_t)i * sizeof(v), sizeof(v));
+            PROPBAG2_ pb{};
+            VARIANT_ v{};
+            if (!tt_peek_copy(&pb, (const BYTE *)pp + (size_t)i * sizeof(pb), sizeof(pb)) ||
+                !tt_peek_copy(&v, (const BYTE *)vals + (size_t)i * sizeof(v), sizeof(v)))
+                return E_INVALIDARG;
             Prop *p = find(pb.pstrName);
             if (!p) return E_FAIL;
             if (v.vt != p->vt) return WINCODEC_ERR_PROPERTYUNEXPECTEDTYPE;
@@ -284,25 +317,43 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI CountProperties(ULONG *n) override { if (!n) return E_INVALIDARG; *n = (ULONG)props_n; return S_OK; }
+    HRESULT WINAPI TT_NOSP CountProperties(ULONG *n) override
+    {
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), (uint32_t)props_n) ? S_OK : E_INVALIDARG;
+    }
     HRESULT WINAPI GetPropertyInfo(ULONG first, ULONG n, PROPBAG2_ *pp, ULONG *got) override
     {
-        if (!pp || !got) return E_INVALIDARG;
-        if (!n && !first) { *got = 0; return S_OK; }
+        if (!pp || !got || !tt_mem_writable(got, sizeof(*got))) return E_INVALIDARG;
+        if (!n && !first) return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(got), 0) ? S_OK : E_INVALIDARG;
         if (first >= props_n || n > props_n - first) return WINCODEC_ERR_VALUEOUTOFRANGE;
+        size_t pp_bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(*pp), &pp_bytes) || !tt_mem_writable(pp, pp_bytes))
+            return E_INVALIDARG;
+        PROPBAG2_ *staged = (PROPBAG2_ *)calloc(n, sizeof(PROPBAG2_));
+        if (!staged) return E_OUTOFMEMORY;
         for (ULONG i = 0; i < n; i++) {
             const Prop &p = props[first + i];
-            memset(&pp[i], 0, sizeof pp[i]);
-            pp[i].dwType = 1;   /* PROPBAG2_TYPE_DATA */
-            pp[i].vt = p.vt;
-            pp[i].pstrName = tt_co_wcsdup_alloc((const WCHAR *)p.name.get());
-            if (!pp[i].pstrName) {
-                for (ULONG j = 0; j < i; j++) { tt_CoTaskMemFree(pp[j].pstrName); pp[j].pstrName = nullptr; }
-                *got = 0;
+            staged[i].dwType = 1;   /* PROPBAG2_TYPE_DATA */
+            staged[i].vt = p.vt;
+            staged[i].pstrName = tt_co_wcsdup_alloc((const WCHAR *)p.name.get());
+            if (!staged[i].pstrName) {
+                for (ULONG j = 0; j < i; j++) tt_CoTaskMemFree(staged[j].pstrName);
+                free(staged);
+                (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(got), 0);
                 return E_OUTOFMEMORY;
             }
         }
-        *got = n;
+        bool ok = tt_poke_copy(pp, staged, pp_bytes);
+        if (ok && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(got), n)) {
+            (void)tt_poke_zero(pp, pp_bytes);
+            ok = false;
+        }
+        if (!ok) {
+            for (ULONG j = 0; j < n; j++) tt_CoTaskMemFree(staged[j].pstrName);
+            free(staged);
+            return E_INVALIDARG;
+        }
+        free(staged);
         return S_OK;
     }
     HRESULT WINAPI LoadObject(const WCHAR *, DWORD, tt::IUnknown *, void *) override { return E_NOTIMPL; }
@@ -311,8 +362,7 @@ public:
 
 HRESULT wic_create_property_bag(const wic_bag_prop *props, UINT n, IPropertyBag2_ **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_INVALIDARG;
     PropBag *b = new (std::nothrow) PropBag();
     if (!b) return E_OUTOFMEMORY;
     if (n) {
@@ -340,13 +390,12 @@ HRESULT wic_create_property_bag(const wic_bag_prop *props, UINT n, IPropertyBag2
         }
         b->props_n = i + 1;
     }
-    *out = b;
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IPropertyBag2_ *>(b))) { b->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 HRESULT wic_create_property_bag_from_pb2(const PROPBAG2_ *opts, UINT n, IPropertyBag2_ **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_INVALIDARG;
     size_t opts_bytes = 0;
     if (n && (!opts || !tt::checked_mul((size_t)n, sizeof(*opts), &opts_bytes) || !tt_mem_readable(opts, opts_bytes)))
         return E_INVALIDARG;
@@ -391,7 +440,7 @@ HRESULT wic_create_property_bag_from_pb2(const PROPBAG2_ *opts, UINT n, IPropert
         p.v.vt = p.vt;
         b->props_n = i + 1;
     }
-    *out = b;
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IPropertyBag2_ *>(b))) { b->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 bool wic_property_bag_get(IPropertyBag2_ *bag, const char *name, PROPVARIANT *v)
@@ -441,11 +490,11 @@ static bool wic_backend_icc_profile(wic_decoder_backend *be, const wic_codec *co
 
 static HRESULT wic_fill_color_contexts(const std::vector<BYTE> &icc, bool has, UINT count, IWICColorContext_ **ctx, UINT *actual)
 {
-    *actual = has ? 1u : 0u;
-    if (!has || !ctx || !count) return S_OK;
-    if (!tt_mem_readable(ctx, sizeof(*ctx))) return E_INVALIDARG;
-    IWICColorContext_ *c0 = ctx[0];
-    if (!tt_probe_com_iface(c0, 5, true)) return E_INVALIDARG;
+    if (!has || !ctx || !count)
+        return tt::com_poke_u32_ms(actual, has ? 1u : 0u) ? S_OK : E_INVALIDARG;
+    IWICColorContext_ *c0 = nullptr;
+    if (!tt_peek_copy(&c0, ctx, sizeof(c0)) || !tt_probe_com_iface(c0, 5, true)) return E_INVALIDARG;
+    if (!tt_mem_writable(actual, sizeof(*actual))) return E_INVALIDARG;
     if (icc.size() > UINT32_MAX) return E_OUTOFMEMORY;
     UINT icc_sz = (UINT)icc.size();
     BYTE *gicc = nullptr;
@@ -459,6 +508,7 @@ static HRESULT wic_fill_color_contexts(const std::vector<BYTE> &icc, bool has, U
     { tt::AppCall app; hr = c0->InitializeFromMemory(gicc, icc_sz); }
     gicc_undo.end();
     if (gicc) tt_heap_free(gicc);
+    if (SUCCEEDED(hr) && !tt::com_poke_u32_ms(actual, 1u)) return E_INVALIDARG;
     return hr;
 }
 
@@ -514,9 +564,9 @@ public:
     bool register_live();
     const wic_frame_info &fi() const;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override;
-    HRESULT WINAPI GetSize(UINT *w, UINT *h) override { if (!w || !h) return E_INVALIDARG; *w = fi().w; *h = fi().h; return S_OK; }
-    HRESULT WINAPI GetPixelFormat(GUID *f) override { if (!f) return E_INVALIDARG; *f = *fi().fmt; return S_OK; }
-    HRESULT WINAPI GetResolution(double *x, double *y) override { if (!x || !y) return E_INVALIDARG; *x = fi().dx; *y = fi().dy; return S_OK; }
+    HRESULT WINAPI TT_NOSP GetSize(UINT *w, UINT *h) override { return wic_codecs_poke_u32_pair(w, fi().w, h, fi().h) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI TT_NOSP GetPixelFormat(GUID *f) override { return (f && tt_poke_copy(f, fi().fmt, sizeof(*f))) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI TT_NOSP GetResolution(double *x, double *y) override { return wic_codecs_poke_f64_pair(x, fi().dx, y, fi().dy) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI CopyPalette(IWICPalette_ *p) override
     {
         if (!tt_probe_com_iface(p, 5, true)) return E_INVALIDARG;
@@ -599,7 +649,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override;
     HRESULT WINAPI QueryCapability(IStream_ *s, DWORD *caps) override
     {
-        if (!tt_probe_com_iface(s, 6, true) || !caps) return E_INVALIDARG;
+        if (!tt_probe_com_iface(s, 6, true) || !caps || !tt_mem_writable(caps, sizeof(*caps))) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IWICBitmapDecoder_ *>(this));
         {
             tt::SysvScopedLock l(lock);
@@ -707,7 +757,7 @@ public:
         (void)tt_istream_seek(s, 0, 0, nullptr, true);
         return S_OK;
     }
-    HRESULT WINAPI GetContainerFormat(GUID *g) override { if (!g) return E_INVALIDARG; *g = *codec->container; return S_OK; }
+    HRESULT WINAPI TT_NOSP GetContainerFormat(GUID *g) override { return (g && tt_poke_copy(g, codec->container, sizeof(*g))) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI GetDecoderInfo(IWICBitmapDecoderInfo_ **info) override
     {
         if (!info) return E_INVALIDARG;
@@ -756,7 +806,7 @@ public:
         if (!tt_probe_poke_copy(r, &qr, sizeof(qr))) { qr->Release(); return E_POINTER; }
         return S_OK;
     }
-    HRESULT WINAPI GetPreview(IWICBitmapSource_ **s) override { if (s) *s = nullptr; return WINCODEC_ERR_UNSUPPORTEDOPERATION; }
+    HRESULT WINAPI TT_NOSP GetPreview(IWICBitmapSource_ **s) override { if (s && !tt::com_clear(s)) return E_INVALIDARG; return WINCODEC_ERR_UNSUPPORTEDOPERATION; }
     HRESULT WINAPI GetColorContexts(UINT count, IWICColorContext_ **ctx, UINT *actual) override
     {
         if (!actual || !tt_mem_writable(actual, sizeof(*actual))) return E_INVALIDARG;
@@ -796,13 +846,11 @@ public:
                 cnt = (UINT)be->frames.size();
             }
         }
-        *n = cnt;
-        return S_OK;
+        return tt::com_poke_u32_ms(n, cnt) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI GetFrame(UINT i, IWICBitmapFrameDecode_ **f) override
     {
-        if (!f || !tt_mem_writable(f, sizeof *f)) return E_INVALIDARG;
-        *f = nullptr;
+        if (!tt::com_clear(f)) return E_INVALIDARG;
         {
             tt::SysvScopedLock l(lock);
             if (!init || i >= be->frames.size()) return WINCODEC_ERR_FRAMEMISSING;
@@ -811,9 +859,7 @@ public:
         auto *fr = new (std::nothrow) Frame(this, i);
         if (!fr) return E_OUTOFMEMORY;
         if (!fr->register_live()) { fr->Release(); return E_OUTOFMEMORY; }
-        IWICBitmapFrameDecode_ *iface = fr;
-        if (!tt_probe_poke_copy(f, &iface, sizeof(iface))) { fr->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(f, static_cast<IWICBitmapFrameDecode_ *>(fr), fr);
     }
 };
 
@@ -839,17 +885,21 @@ Frame::~Frame()
     dec->Release();
     pthread_mutex_destroy(&lock);
 }
-const wic_frame_info &Frame::fi() const { return dec->be->frames[index]; }
+const wic_frame_info &Frame::fi() const { return dec->be->frames.data()[index]; }
 
 HRESULT WINAPI Frame::CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE *buf)
 {
     const wic_frame_info &f = fi();
     const wic_pf *pf = wic_pf_find(*f.fmt);
-    if (dec->be->is_dds() && rc && (rc->Width <= 0 || rc->Height <= 0)) return E_INVALIDARG;
-    /* decoder frames reject a negative rect as E_INVALIDARG; only IWICBitmap reports the intsafe overflow */
-    if (rc && (rc->X < 0 || rc->Y < 0 || rc->Width < 0 || rc->Height < 0)) return E_INVALIDARG;
+    WICRect r_in{};
+    if (rc) {
+        if (!tt_peek_copy(&r_in, rc, sizeof(r_in))) return E_INVALIDARG;
+        if (dec->be->is_dds() && (r_in.Width <= 0 || r_in.Height <= 0)) return E_INVALIDARG;
+        /* decoder frames reject a negative rect as E_INVALIDARG; only IWICBitmap reports the intsafe overflow */
+        if (r_in.X < 0 || r_in.Y < 0 || r_in.Width < 0 || r_in.Height < 0) return E_INVALIDARG;
+    }
     WICRect r;
-    HRESULT hr = wic_check_rect(rc, f.w, f.h, pf->bpp, stride, size, buf, &r);
+    HRESULT hr = wic_check_rect(rc ? &r_in : nullptr, f.w, f.h, pf->bpp, stride, size, buf, &r);
     if (hr != S_OK || !r.Width || !r.Height) return hr;
     size_t dst_span = (size_t)stride * (size_t)(r.Height - 1) + (size_t)wic_row_bytes(pf->bpp, r.Width);
     if (!tt_mem_writable(buf, dst_span)) return E_INVALIDARG;
@@ -920,12 +970,8 @@ HRESULT WINAPI Frame::GetThumbnail(IWICBitmapSource_ **t)
 {
     if (!t || !tt_mem_writable(t, sizeof(*t)) || !tt_poke(t, (IWICBitmapSource_ *)nullptr))
         return E_INVALIDARG;
-    if (dec->be->frame_thumbnail_is_self()) {
-        IWICBitmapSource_ *self = static_cast<IWICBitmapSource_ *>(this);
-        if (!tt_poke(t, self)) return E_POINTER;
-        AddRef();
-        return S_OK;
-    }
+    if (dec->be->frame_thumbnail_is_self())
+        return tt::com_publish(t, static_cast<IWICBitmapSource_ *>(this), this);
     std::shared_ptr<wic_bytes> data;
     {
         tt::SysvScopedLock dl(dec->lock);
@@ -941,25 +987,27 @@ public:
     ~DdsDecoderTearoff() { dec->Release(); }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **o) override
     {
-        if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
-        *o = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
         GUID g{};
-        if (!tt_probe_read_guid(piid, &g)) return E_POINTER;
-        if (g == IID_IWICDdsDecoder) { AddRef(); *o = this; return S_OK; }
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), o, &g)) return E_POINTER;
+        if (g == IID_IWICDdsDecoder) { AddRef(); return tt_com_qi_publish_ref(o, this, this); }
         return dec->QueryInterface(g, o);
     }
     HRESULT WINAPI GetParameters(WICDdsParameters *p) override
     {
         if (!p) return E_INVALIDARG;
-        tt::SysvScopedLock l(dec->lock);
-        if (!dec->init) return WINCODEC_ERR_WRONGSTATE;
-        return dec->be->dds_params(p);
+        WICDdsParameters local{};
+        HRESULT hr;
+        {
+            tt::SysvScopedLock l(dec->lock);
+            if (!dec->init) return WINCODEC_ERR_WRONGSTATE;
+            hr = dec->be->dds_params(&local);
+        }
+        if (FAILED(hr)) return hr;
+        return tt_poke_copy(p, &local, sizeof(local)) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI GetFrame(UINT a, UINT m, UINT s, IWICBitmapFrameDecode_ **f) override
     {
-        if (!f) return E_INVALIDARG;
-        *f = nullptr;
+        if (!tt::com_clear(f)) return E_INVALIDARG;
         UINT idx;
         {
             tt::SysvScopedLock l(dec->lock);
@@ -978,25 +1026,28 @@ public:
     ~DdsFrame() { fr->Release(); }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **o) override
     {
-        if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
-        *o = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
         GUID g{};
-        if (!tt_probe_read_guid(piid, &g)) return E_POINTER;
-        if (g == IID_IWICDdsFrameDecode) { AddRef(); *o = this; return S_OK; }
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), o, &g)) return E_POINTER;
+        if (g == IID_IWICDdsFrameDecode) { AddRef(); return tt_com_qi_publish_ref(o, this, this); }
         return fr->QueryInterface(g, o);
     }
     HRESULT WINAPI TT_NOSP GetSizeInBlocks(UINT *w, UINT *h) override
     {
         if (!w || !h) return E_INVALIDARG;
-        WICDdsFormatInfo i;
-        return fr->dec->be->dds_format(fr->index, &i, w, h);
+        WICDdsFormatInfo i{};
+        UINT lw = 0, lh = 0;
+        HRESULT hr = fr->dec->be->dds_format(fr->index, &i, &lw, &lh);
+        if (FAILED(hr)) return hr;
+        return wic_codecs_poke_u32_pair(w, lw, h, lh) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI TT_NOSP GetFormatInfo(WICDdsFormatInfo *i) override
     {
         if (!i) return E_INVALIDARG;
-        UINT w, h;
-        return fr->dec->be->dds_format(fr->index, i, &w, &h);
+        WICDdsFormatInfo li{};
+        UINT w = 0, h = 0;
+        HRESULT hr = fr->dec->be->dds_format(fr->index, &li, &w, &h);
+        if (FAILED(hr)) return hr;
+        return tt_poke_copy(i, &li, sizeof(li)) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI CopyBlocks(const WICRect *rc, UINT stride, UINT size, BYTE *buf) override
     {
@@ -1015,29 +1066,20 @@ public:
         }
         if (ok) {
             auto *br = wic_block_reader(self, *self->codec->container, std::move(blocks));
-            if (!br) return E_OUTOFMEMORY;
-            void *iface = br;
-            if (!tt_probe_poke_copy(o, &iface, sizeof(iface))) { br->Release(); return E_POINTER; }
-            return S_OK;
+            return tt::com_publish_owned(o, br, br);
         }
         return E_NOINTERFACE;
     }
     if (self->be->is_dds()) {
         auto *dt = new (std::nothrow) DdsDecoderTearoff(self);
-        if (!dt) return E_OUTOFMEMORY;
-        void *iface = dt;
-        if (!tt_probe_poke_copy(o, &iface, sizeof(iface))) { dt->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(o, dt, dt);
     }
     return E_NOINTERFACE;
 }
 HRESULT WINAPI TT_NOSP Decoder::QueryInterface(const GUID &iid, void **o)
 {
-    if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
-    *o = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
     GUID g{};
-    if (!tt_probe_read_guid(piid, &g)) return E_POINTER;
+    if (!tt_com_qi_begin(tt_refiid_ptr(iid), o, &g)) return E_POINTER;
     if (__builtin_expect(g == IID_IWICMetadataBlockReader, 0)) return decoder_qi_tearoff_cold(this, false, o);
     if (__builtin_expect(g == IID_IWICDdsDecoder, 0)) return decoder_qi_tearoff_cold(this, true, o);
     return qi(g, o, { &IID_IWICBitmapDecoder });
@@ -1048,29 +1090,20 @@ HRESULT WINAPI TT_NOSP Decoder::QueryInterface(const GUID &iid, void **o)
         std::vector<IWICMetadataReader_ *> blocks;
         if (self->dec->be->frame_meta(self->index, blocks)) {
             auto *br = wic_block_reader(self, *self->dec->codec->container, std::move(blocks));
-            if (!br) return E_OUTOFMEMORY;
-            void *iface = br;
-            if (!tt_probe_poke_copy(o, &iface, sizeof(iface))) { br->Release(); return E_POINTER; }
-            return S_OK;
+            return tt::com_publish_owned(o, br, br);
         }
         return E_NOINTERFACE;
     }
     if (self->dec->be->is_dds()) {
         auto *df = new (std::nothrow) DdsFrame(self);
-        if (!df) return E_OUTOFMEMORY;
-        void *iface = df;
-        if (!tt_probe_poke_copy(o, &iface, sizeof(iface))) { df->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(o, df, df);
     }
     return E_NOINTERFACE;
 }
 HRESULT WINAPI TT_NOSP Frame::QueryInterface(const GUID &iid, void **o)
 {
-    if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
-    *o = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
     GUID g{};
-    if (!tt_probe_read_guid(piid, &g)) return E_POINTER;
+    if (!tt_com_qi_begin(tt_refiid_ptr(iid), o, &g)) return E_POINTER;
     if (__builtin_expect(g == IID_IWICMetadataBlockReader, 0)) return frame_qi_tearoff_cold(this, false, o);
     if (__builtin_expect(g == IID_IWICDdsFrameDecode, 0)) return frame_qi_tearoff_cold(this, true, o);
     return qi(g, o, { &IID_IWICBitmapFrameDecode, &IID_IWICBitmapSource });
@@ -2112,8 +2145,7 @@ public:
     HRESULT WINAPI Reset() override { pos = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumUnknown_ **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IEnumUnknown_ *>(this));
         BlockWriterEnum *e = new (std::nothrow) BlockWriterEnum();
         if (!e) return E_OUTOFMEMORY;
@@ -2174,15 +2206,11 @@ public:
     const EncKind *kind() const;
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **o) override
     {
-        if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
-        *o = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
         GUID g{};
-        if (!tt_probe_read_guid(piid, &g)) return E_POINTER;
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), o, &g)) return E_POINTER;
         if ((g == IID_IWICMetadataBlockWriter || g == IID_IWICMetadataBlockReader) && kind()->has_meta) {
             AddRef();
-            *o = static_cast<IWICMetadataBlockWriter_ *>(&bw);
-            return S_OK;
+            return tt_com_qi_publish_ref(o, static_cast<IWICMetadataBlockWriter_ *>(&bw), this);
         }
         return qi(g, o, { &IID_IWICBitmapFrameEncode });
     }
@@ -2442,13 +2470,12 @@ public:
     }
     HRESULT create_dds_frame(IWICBitmapFrameEncode_ **out, UINT *out_a, UINT *out_m, UINT *out_s)
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-        IWICBitmapFrameEncode_ *zero_fe = nullptr;
-        if (!tt_poke_copy(out, &zero_fe, sizeof zero_fe)) return E_INVALIDARG;
-        if ((out_a && !tt_mem_writable(out_a, sizeof(*out_a))) ||
+        if (!out || !tt_mem_writable(out, sizeof(*out)) ||
+            (out_a && !tt_mem_writable(out_a, sizeof(*out_a))) ||
             (out_m && !tt_mem_writable(out_m, sizeof(*out_m))) ||
             (out_s && !tt_mem_writable(out_s, sizeof(*out_s))))
             return E_INVALIDARG;
+        if (!tt::com_clear(out)) return E_INVALIDARG;
         if (!stream) return WINCODEC_ERR_NOTINITIALIZED;
         if (committed) return WINCODEC_ERR_WRONGSTATE;
         if (!frames.empty() && !frames.back()->committed) return WINCODEC_ERR_WRONGSTATE;
@@ -2459,11 +2486,17 @@ public:
         frames.push_back(fr);
         auto *fe = new (std::nothrow) FrameEncode(this, fr);
         if (!fe || !fe->register_live()) { if (fe) fe->Release(); frames.pop_back(); return E_OUTOFMEMORY; }
-        IWICBitmapFrameEncode_ *fe_out = fe;
-        if ((out_a && !tt_poke_copy(out_a, &a, sizeof a)) ||
-            (out_m && !tt_poke_copy(out_m, &m, sizeof m)) ||
-            (out_s && !tt_poke_copy(out_s, &s, sizeof s)) ||
-            !tt_poke_copy(out, &fe_out, sizeof fe_out)) {
+        UINT old_a = 0, old_m = 0, old_s = 0;
+        bool wrote_a = false, wrote_m = false, wrote_s = false;
+        bool ok = true;
+        if (out_a) { ok = tt_peek_copy(&old_a, out_a, sizeof(old_a)) && tt::com_poke_u32_ms(out_a, a); wrote_a = ok; }
+        if (ok && out_m) { ok = tt_peek_copy(&old_m, out_m, sizeof(old_m)) && tt::com_poke_u32_ms(out_m, m); wrote_m = ok; }
+        if (ok && out_s) { ok = tt_peek_copy(&old_s, out_s, sizeof(old_s)) && tt::com_poke_u32_ms(out_s, s); wrote_s = ok; }
+        if (ok) ok = tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IWICBitmapFrameEncode_ *>(fe));
+        if (!ok) {
+            if (wrote_a) (void)tt::com_poke_u32_ms(out_a, old_a);
+            if (wrote_m) (void)tt::com_poke_u32_ms(out_m, old_m);
+            if (wrote_s) (void)tt::com_poke_u32_ms(out_s, old_s);
             frames.pop_back();
             fe->Release();
             return E_INVALIDARG;
@@ -2491,7 +2524,7 @@ public:
         stream = s;
         return S_OK;
     }
-    HRESULT WINAPI GetContainerFormat(GUID *g) override { if (!g) return E_INVALIDARG; *g = *codec->container; return S_OK; }
+    HRESULT WINAPI TT_NOSP GetContainerFormat(GUID *g) override { return (g && tt_poke_copy(g, codec->container, sizeof(*g))) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI GetEncoderInfo(IWICBitmapEncoderInfo_ **info) override
     {
         if (!info) return E_INVALIDARG;
@@ -2528,15 +2561,11 @@ public:
     HRESULT WINAPI SetPreview(IWICBitmapSource_ *) override { return WINCODEC_ERR_UNSUPPORTEDOPERATION; }
     HRESULT WINAPI CreateNewFrame(IWICBitmapFrameEncode_ **out, IPropertyBag2_ **opts) override
     {
-        if (is_dds()) {
-            if (opts && !tt_mem_writable(opts, sizeof(*opts))) return E_INVALIDARG;
-            if (opts) *opts = nullptr;
-            return create_dds_frame(out, nullptr, nullptr, nullptr);
-        }
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-        *out = nullptr;
-        if (opts && !tt_mem_writable(opts, sizeof(*opts))) return E_INVALIDARG;
-        if (opts) *opts = nullptr;
+        if (!out || !tt_mem_writable(out, sizeof(*out)) ||
+            (opts && !tt_mem_writable(opts, sizeof(*opts))))
+            return E_INVALIDARG;
+        if (!probe_out_ptr(out) || (opts && !probe_out_ptr(opts))) return E_INVALIDARG;
+        if (is_dds()) return create_dds_frame(out, nullptr, nullptr, nullptr);
         if (!stream) return WINCODEC_ERR_NOTINITIALIZED;
         if (committed) return WINCODEC_ERR_WRONGSTATE;
         if (!codec->multiframe && !frames.empty()) return WINCODEC_ERR_UNSUPPORTEDOPERATION;   /* single-frame formats */
@@ -2556,10 +2585,9 @@ public:
             if (bag) bag->Release();
             return E_OUTOFMEMORY;
         }
-        IWICBitmapFrameEncode_ *fe_out = fe;
         bool opts_poked = false;
         if (opts) {
-            if (!tt_poke_copy(opts, &bag, sizeof bag)) {
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(opts), bag)) {
                 frames.pop_back();
                 fe->Release();
                 if (bag) bag->Release();
@@ -2567,8 +2595,11 @@ public:
             }
             opts_poked = true;
         }
-        if (!tt_poke_copy(out, &fe_out, sizeof fe_out)) {
-            if (opts_poked) { IPropertyBag2_ *zb = nullptr; tt_poke_copy(opts, &zb, sizeof zb); }
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IWICBitmapFrameEncode_ *>(fe))) {
+            if (opts_poked) {
+                (void)tt::com_clear(opts);
+                if (bag) bag->Release();
+            }
             frames.pop_back();
             fe->Release();
             return E_INVALIDARG;
@@ -2607,10 +2638,9 @@ public:
         committed = true;
         return S_OK;
     }
-    HRESULT WINAPI GetMetadataQueryWriter(IWICMetadataQueryWriter_ **w) override
+    HRESULT WINAPI TT_NOSP GetMetadataQueryWriter(IWICMetadataQueryWriter_ **w) override
     {
-        if (!w) return E_INVALIDARG;
-        *w = nullptr;
+        if (!tt::com_clear(w)) return E_INVALIDARG;
         return WINCODEC_ERR_UNSUPPORTEDOPERATION;
     }
 };
@@ -2622,29 +2652,25 @@ public:
     ~DdsEncoderTearoff() { enc->Release(); }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **o) override
     {
-        if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
         GUID g{};
-        if (!tt_probe_read_guid(piid, &g)) { *o = nullptr; return E_POINTER; }
-        if (g == IID_IWICDdsEncoder) { AddRef(); *o = this; return S_OK; }
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), o, &g)) return E_POINTER;
+        if (g == IID_IWICDdsEncoder) { AddRef(); return tt_com_qi_publish_ref(o, this, this); }
         return enc->QueryInterface(g, o);
     }
     HRESULT WINAPI TT_NOSP SetParameters(WICDdsParameters *p) override
     {
-        if (!p || !tt_mem_readable(p, sizeof(*p))) return E_INVALIDARG;
         WICDdsParameters local{};
-        memcpy(&local, p, sizeof(local));
+        if (!p || !tt_peek_copy(&local, p, sizeof(local))) return E_INVALIDARG;
         if (!enc->stream || !enc->frames.empty() || enc->committed) return WINCODEC_ERR_WRONGSTATE;
         if (!Encoder::dds_valid_params(local)) return WINCODEC_ERR_BADHEADER;
         enc->dds_params = local;
         return S_OK;
     }
-    HRESULT WINAPI GetParameters(WICDdsParameters *p) override
+    HRESULT WINAPI TT_NOSP GetParameters(WICDdsParameters *p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(*p))) return E_INVALIDARG;
+        if (!p) return E_INVALIDARG;
         if (!enc->stream) return WINCODEC_ERR_WRONGSTATE;
-        memcpy(p, &enc->dds_params, sizeof(*p));
-        return S_OK;
+        return tt_poke_copy(p, &enc->dds_params, sizeof(*p)) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI CreateNewFrame(IWICBitmapFrameEncode_ **out, UINT *a, UINT *m, UINT *s) override
     {
@@ -2656,35 +2682,27 @@ public:
 {
     if (!self->is_dds()) return E_NOINTERFACE;
     auto *et = new (std::nothrow) DdsEncoderTearoff(self);
-    if (!et) return E_OUTOFMEMORY;
-    void *iface = et;
-    if (!tt_probe_poke_copy(o, &iface, sizeof(iface))) { et->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(o, et, et);
 }
 HRESULT WINAPI TT_NOSP Encoder::QueryInterface(const GUID &iid, void **o)
 {
-    if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
-    const GUID *piid = tt_refiid_ptr(iid);
     GUID g{};
-    if (!tt_probe_read_guid(piid, &g)) { *o = nullptr; return E_POINTER; }
-    if (__builtin_expect(g == IID_IWICDdsEncoder, 0)) {
-        *o = nullptr;
+    if (!tt_com_qi_begin(tt_refiid_ptr(iid), o, &g)) return E_POINTER;
+    if (__builtin_expect(g == IID_IWICDdsEncoder, 0))
         return encoder_qi_dds_cold(this, o);
-    }
     return qi(g, o, { &IID_IWICBitmapEncoder });
 }
 
 HRESULT WINAPI FrameEncode::SetPixelFormat(GUID *fmt)
 {
-    if (!fmt || !tt_mem_readable(fmt, sizeof(*fmt)) || !tt_mem_writable(fmt, sizeof(*fmt))) return E_INVALIDARG;
     GUID want{};
-    memcpy(&want, fmt, sizeof(want));
+    if (!fmt || !tt_peek_copy(&want, fmt, sizeof(want)) || !tt_mem_writable(fmt, sizeof(*fmt))) return E_INVALIDARG;
     if (!f->initialized) return enc->is_dds() ? WINCODEC_ERR_NOTINITIALIZED : WINCODEC_ERR_WRONGSTATE;
     if (f->lines || f->committed) return WINCODEC_ERR_WRONGSTATE;
     const GUID *g = enc->is_dds()
         ? (enc->dds_params.AlphaMode == 2u ? &GUID_WICPixelFormat32bppPBGRA : &GUID_WICPixelFormat32bppBGRA)
         : kind()->negotiate(want, f->bag);
-    memcpy(fmt, g, sizeof(*fmt));
+    if (!tt_poke_copy(fmt, g, sizeof(*fmt))) return E_INVALIDARG;
     f->pf = wic_pf_find(*g);
     return S_OK;
 }
@@ -2744,41 +2762,40 @@ HRESULT WINAPI FrameEncode::Initialize(IPropertyBag2_ *opts)
 HRESULT WINAPI FrameEncode::GetMetadataQueryWriter(IWICMetadataQueryWriter_ **w)
 {
     if (!w) return E_INVALIDARG;
-    *w = nullptr;
+    if (!probe_out_ptr(w)) return E_INVALIDARG;
     if (!f->initialized && !kind()->meta_before_init) return WINCODEC_ERR_NOTINITIALIZED;
     if (!kind()->has_meta) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
     if (!f->meta) {
         f->meta = wic_query_writer(*enc->codec->container);
         if (!f->meta) return E_OUTOFMEMORY;
     }
-    f->meta->AddRef(); *w = f->meta;
+    f->meta->AddRef();
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(w), f->meta)) {
+        f->meta->Release();
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
 HRESULT WINAPI TT_NOSP FrameEncodeBlockWriter::QueryInterface(const GUID &iid, void **o) { return fe->QueryInterface(iid, o); }
 ULONG WINAPI FrameEncodeBlockWriter::AddRef() { return fe->AddRef(); }
 ULONG WINAPI FrameEncodeBlockWriter::Release() { return fe->Release(); }
-HRESULT WINAPI FrameEncodeBlockWriter::GetContainerFormat(GUID *g)
+HRESULT WINAPI TT_NOSP FrameEncodeBlockWriter::GetContainerFormat(GUID *g)
 {
-    if (!g) return E_INVALIDARG;
-    *g = *fe->enc->codec->container;
-    return S_OK;
+    return (g && tt_poke_copy(g, fe->enc->codec->container, sizeof(*g))) ? S_OK : E_INVALIDARG;
 }
-HRESULT WINAPI FrameEncodeBlockWriter::GetCount(UINT *c)
+HRESULT WINAPI TT_NOSP FrameEncodeBlockWriter::GetCount(UINT *c)
 {
-    if (!c) return E_INVALIDARG;
-    *c = (UINT)fe->f->meta_writers.size();
-    return S_OK;
+    return tt::com_poke_u32_ms(c, (UINT)fe->f->meta_writers.size()) ? S_OK : E_INVALIDARG;
 }
 HRESULT WINAPI FrameEncodeBlockWriter::GetReaderByIndex(UINT i, IWICMetadataReader_ **r)
 {
-    if (!r || !tt_mem_writable(r, sizeof(*r))) return E_INVALIDARG;
-    *r = nullptr;
+    if (!tt::com_clear(r)) return E_INVALIDARG;
     if (i >= fe->f->meta_writers.size()) return E_INVALIDARG;
     SelfPin self_pin(static_cast<IWICBitmapFrameEncode_ *>(fe));
     IWICMetadataWriter_ *w = fe->f->meta_writers[i];
     { tt::AppCall app; w->AddRef(); }
-    if (!tt_poke(r, static_cast<IWICMetadataReader_ *>(w))) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(r), static_cast<IWICMetadataReader_ *>(w))) {
         tt::com_release_safe(w);
         return E_INVALIDARG;
     }
@@ -2786,8 +2803,7 @@ HRESULT WINAPI FrameEncodeBlockWriter::GetReaderByIndex(UINT i, IWICMetadataRead
 }
 HRESULT WINAPI FrameEncodeBlockWriter::GetEnumerator(IEnumUnknown_ **e)
 {
-    if (!e || !tt_mem_writable(e, sizeof(*e))) return E_INVALIDARG;
-    *e = nullptr;
+    if (!tt::com_clear(e)) return E_INVALIDARG;
     SelfPin self_pin(static_cast<IWICBitmapFrameEncode_ *>(fe));
     BlockWriterEnum *en = new (std::nothrow) BlockWriterEnum();
     if (!en) return E_OUTOFMEMORY;
@@ -2807,7 +2823,7 @@ HRESULT WINAPI FrameEncodeBlockWriter::GetEnumerator(IEnumUnknown_ **e)
             return E_OUTOFMEMORY;
         }
     }
-    if (!tt_poke(e, static_cast<IEnumUnknown_ *>(en))) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(e), static_cast<IEnumUnknown_ *>(en))) {
         en_undo.end();
         en->Release();
         return E_INVALIDARG;
@@ -2891,13 +2907,12 @@ HRESULT WINAPI FrameEncodeBlockWriter::InitializeFromBlockReader(IWICMetadataBlo
 }
 HRESULT WINAPI FrameEncodeBlockWriter::GetWriterByIndex(UINT i, IWICMetadataWriter_ **w)
 {
-    if (!w || !tt_mem_writable(w, sizeof(*w))) return E_INVALIDARG;
-    *w = nullptr;
+    if (!tt::com_clear(w)) return E_INVALIDARG;
     if (i >= fe->f->meta_writers.size()) return E_INVALIDARG;
     SelfPin self_pin(static_cast<IWICBitmapFrameEncode_ *>(fe));
     IWICMetadataWriter_ *cur = fe->f->meta_writers[i];
     { tt::AppCall app; cur->AddRef(); }
-    if (!tt_poke(w, cur)) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(w), cur)) {
         tt::com_release_safe(cur);
         return E_INVALIDARG;
     }
@@ -3800,11 +3815,12 @@ static const GUID *const fmts_wmp[] = { G(24bppBGR), G(32bppBGRA), G(32bppPBGRA)
 
 template <class B> static HRESULT make_dec(const wic_codec *c, B *be, void **out)
 {
+    if (!tt::com_clear(out)) { delete be; return E_INVALIDARG; }
     if (!be) return E_OUTOFMEMORY;
     Decoder *d = new (std::nothrow) Decoder(c, be);
     if (!d) { delete be; return E_OUTOFMEMORY; }
     if (!d->register_live()) { delete d; return E_OUTOFMEMORY; }
-    *out = d;
+    if (!tt::com_poke_ptr_ms(out, d)) { d->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 static HRESULT create_bmp_dec(void **o);
@@ -3847,11 +3863,10 @@ static HRESULT create_tif_dec(void **o) { return make_dec(&codecs[5], wic_new_ti
 static HRESULT create_dds_dec(void **o) { return make_dec(&codecs[6], wic_new_dds_backend(), o); }
 static HRESULT make_enc(const wic_codec *c, const EncKind *k, void **o)
 {
-    if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
+    if (!tt::com_clear(o)) return E_INVALIDARG;
     auto *enc = new (std::nothrow) Encoder(c, k);
     if (!enc) return E_OUTOFMEMORY;
-    void *iface = enc;
-    if (!tt_probe_poke_copy(o, &iface, sizeof(iface))) { enc->Release(); return E_POINTER; }
+    if (!tt::com_poke_ptr_ms(o, enc)) { enc->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 static HRESULT create_png_enc(void **o) { return make_enc(&codecs[7], &png_kind, o); }
@@ -3919,9 +3934,9 @@ bool wic_codec_matches(const wic_codec *c, const BYTE *head, size_t n)
 /* CoCreateInstance(CLSID_WIC*Decoder/Encoder) */
 template <int I> static HRESULT codec_class(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (codecs[I].available && !codecs[I].available()) return REGDB_E_CLASSNOTREG;
-    tt::IUnknown *u;
+    tt::IUnknown *u = nullptr;
     HRESULT hr = codecs[I].create((void **)&u);
     if (FAILED(hr)) return hr;
     hr = u->QueryInterface(iid, out);
@@ -3991,11 +4006,13 @@ public:
     {
         if (!actual || ch >= pf->channels || !tt_mem_writable(actual, sizeof(*actual))) return E_INVALIDARG;
         UINT len = (pf->bpp + 7) / 8;
-        if (!tt_probe_poke_copy(actual, &len, sizeof(len))) return E_INVALIDARG;
-        if (!mask) return S_OK;
-        if (cb < len || !tt_mem_writable(mask, len)) return E_INVALIDARG;
+        if (!mask) return tt::com_poke_u32_ms(actual, len) ? S_OK : E_INVALIDARG;
+        if (cb < len) {
+            (void)tt::com_poke_u32_ms(actual, len);
+            return E_INVALIDARG;
+        }
+        if (len > 32 || !tt_mem_writable(mask, len)) return E_INVALIDARG;
         BYTE local_mask[32] = {};
-        if (len > sizeof(local_mask)) return E_INVALIDARG;
         UINT lo, bits;
         switch (pf->id) {
         case PFI_555: case PFI_5551: lo = ch * 5; bits = ch == 3 ? 1 : 5; break;
@@ -4007,7 +4024,7 @@ public:
         }
         for (UINT b = lo; b < lo + bits && b / 8 < len; b++) local_mask[b / 8] |= (BYTE)(1u << (b % 8));
         if (!tt_probe_poke_copy(mask, local_mask, len)) return E_INVALIDARG;
-        return S_OK;
+        return tt::com_poke_u32_ms(actual, len) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI TT_NOSP SupportsTransparency(BOOL *r) override { BOOL v = (pf->flags & PF_ALPHA) != 0; return (r && tt_mem_writable(r, sizeof(*r)) && tt_probe_poke_copy(r, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI TT_NOSP GetNumericRepresentation(DWORD *r) override { DWORD v = pf->num; return (r && tt_mem_writable(r, sizeof(*r)) && tt_probe_poke_copy(r, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
@@ -4072,9 +4089,10 @@ public:
         if (!count || !actual || !tt_mem_writable(count, sizeof(*count)) || !tt_mem_writable(actual, sizeof(*actual))) return E_INVALIDARG;
         UINT total = c->npatterns * sizeof(WICBitmapPattern);
         for (UINT i = 0; i < c->npatterns; i++) total += 2 * c->patterns[i].len;
-        if (!tt_probe_poke_copy(count, &c->npatterns, sizeof(UINT)) || !tt_probe_poke_copy(actual, &total, sizeof(total))) return E_INVALIDARG;
-        if (!p) return S_OK;
-        if (size < total) return WINCODEC_ERR_INSUFFICIENTBUFFER;
+        if (!p || size < total) {
+            if (!wic_codecs_poke_u32_pair(count, c->npatterns, actual, total)) return E_INVALIDARG;
+            return !p ? S_OK : WINCODEC_ERR_INSUFFICIENTBUFFER;
+        }
         if (!tt_mem_writable(p, total)) return E_INVALIDARG;
         tt::TryBuf stage;
         if (!stage.resize(total)) return E_OUTOFMEMORY;
@@ -4086,7 +4104,8 @@ public:
             sp[i].Pattern = extra_off; memcpy(extra_st, c->patterns[i].bytes, c->patterns[i].len); extra_off += c->patterns[i].len; extra_st += c->patterns[i].len;
             sp[i].Mask = extra_off; memset(extra_st, 0xff, c->patterns[i].len); extra_off += c->patterns[i].len; extra_st += c->patterns[i].len;
         }
-        return tt_probe_poke_copy(p, stage.bytes(), total) ? S_OK : E_INVALIDARG;
+        if (!tt_probe_poke_copy(p, stage.bytes(), total)) return E_INVALIDARG;
+        return wic_codecs_poke_u32_pair(count, c->npatterns, actual, total) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI MatchesPattern(IStream_ *s, BOOL *r) override
     {
@@ -4102,13 +4121,31 @@ public:
         if (!tt_poke(r, matched)) return E_INVALIDARG;
         return S_OK;
     }
-    HRESULT WINAPI CreateInstance(IWICBitmapDecoder_ **d) override { if (!d) return E_INVALIDARG; return c->create((void **)d); }
+    HRESULT WINAPI TT_NOSP CreateInstance(IWICBitmapDecoder_ **d) override
+    {
+        if (!d) return E_INVALIDARG;
+        if (!probe_out_ptr(d)) return E_INVALIDARG;
+        IWICBitmapDecoder_ *dec = nullptr;
+        HRESULT hr = c->create((void **)&dec);
+        if (FAILED(hr)) return hr;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(d), dec)) { dec->Release(); return E_INVALIDARG; }
+        return S_OK;
+    }
 };
 class EncoderInfo final : public CodecInfoBase<EncoderInfo, IWICBitmapEncoderInfo_> {
 public:
     using CodecInfoBase::CodecInfoBase;
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICComponentInfo, &IID_IWICBitmapCodecInfo, &IID_IWICBitmapEncoderInfo }); }
-    HRESULT WINAPI CreateInstance(IWICBitmapEncoder_ **e) override { if (!e) return E_INVALIDARG; return c->create((void **)e); }
+    HRESULT WINAPI TT_NOSP CreateInstance(IWICBitmapEncoder_ **e) override
+    {
+        if (!e) return E_INVALIDARG;
+        if (!probe_out_ptr(e)) return E_INVALIDARG;
+        IWICBitmapEncoder_ *enc = nullptr;
+        HRESULT hr = c->create((void **)&enc);
+        if (FAILED(hr)) return hr;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(e), enc)) { enc->Release(); return E_INVALIDARG; }
+        return S_OK;
+    }
 };
 
 class ConverterInfo final : public InfoBase<ConverterInfo, IWICFormatConverterInfo_> {
@@ -4121,16 +4158,17 @@ public:
     {
         if (!actual || (count && !fmts) || !tt_mem_writable(actual, sizeof(*actual))) return E_INVALIDARG;
         size_t n; const wic_pf *l = wic_pf_list(&n);
-        UINT k = 0, copied = 0;
-        for (size_t i = 0; i < n; i++) if (l[i].flags & PF_CONVERT) {
-            if (fmts && copied < count) {
-                if (!tt_probe_poke_copy(&fmts[copied], l[i].guid, sizeof(GUID))) return E_INVALIDARG;
-                copied++;
-            }
-            k++;
+        UINT k = 0;
+        for (size_t i = 0; i < n; i++) if (l[i].flags & PF_CONVERT) k++;
+        if (!fmts) return tt::com_poke_u32_ms(actual, k) ? S_OK : E_INVALIDARG;
+        UINT want = std::min(count, k);
+        if (want && !tt_probe_write_array(fmts, want, sizeof(GUID))) return E_INVALIDARG;
+        UINT copied = 0;
+        for (size_t i = 0; i < n && copied < want; i++) if (l[i].flags & PF_CONVERT) {
+            if (!tt_probe_poke_copy(&fmts[copied], l[i].guid, sizeof(GUID))) return E_INVALIDARG;
+            copied++;
         }
-        UINT out_n = fmts ? copied : k;
-        return tt_probe_poke_copy(actual, &out_n, sizeof(out_n)) ? S_OK : E_INVALIDARG;
+        return tt::com_poke_u32_ms(actual, copied) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI CreateInstance(IWICFormatConverter_ **c) override { return wic_create_converter(c); }
 };

@@ -829,17 +829,25 @@ static void test_h16k9_wic_meta_codecs(void)
                                 struct qw_set_arg sa = { sqw, npage, &pv, S_OK };
                                 struct seh_ctx sctx = { 0 };
                                 int caught = seh_call(call_qw_set, &sa, &sctx);
-                                CHECK(caught == 0 && sa.hr == E_INVALIDARG, "R1 #2 SetMetadataByName unmapped name caught=%d hr=0x%lx", caught, (unsigned long)sa.hr);
-                                CHECK(eu.refs == 1, "R1 #2 SetMetadataByName leaked ref: refs=%ld", (long)eu.refs);
+                                /* 6a6b2b9d9 snapshots name at entry before wic_pv_copy/AddRef, so unmapping npage
+                                 * inside EvilUnk::AddRef does not fail SetMetadataByName; f->meta holds 1 ref
+                                 * until sqw, fe, and enc are all released. */
+                                CHECK(caught == 0 && sa.hr == S_OK, "R1 #2 SetMetadataByName snapshotted name caught=%d hr=0x%lx", caught, (unsigned long)sa.hr);
+                                CHECK(eu.refs == 2, "R1 #2 SetMetadataByName expected qw ref: refs=%ld", (long)eu.refs);
+                                IWICMetadataQueryWriter_Release(sqw); sqw = NULL;
+                                IWICBitmapFrameEncode_Release(fe);    fe  = NULL;
+                                IWICStream_Release(wstm);             wstm = NULL;
+                                IWICBitmapEncoder_Release(enc);       enc = NULL;
+                                CHECK(eu.refs == 1, "R1 #2 SetMetadataByName ref released with enc/qw: refs=%ld", (long)eu.refs);
                             }
-                            IWICMetadataQueryWriter_Release(sqw);
+                            if (sqw) IWICMetadataQueryWriter_Release(sqw);
                         }
-                        IWICBitmapFrameEncode_Release(fe);
+                        if (fe) IWICBitmapFrameEncode_Release(fe);
                     }
                 }
-                IWICStream_Release(wstm);
+                if (wstm) IWICStream_Release(wstm);
             }
-            IWICBitmapEncoder_Release(enc);
+            if (enc) IWICBitmapEncoder_Release(enc);
         }
     }
 
