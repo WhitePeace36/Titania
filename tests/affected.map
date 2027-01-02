@@ -31320,3 +31320,7 @@ src/mapi32.cpp                         ^test_h88_p1_dlk1_1440\b
 src/steam.cpp                          ^test_h88_p1_dlk1_1440\b
 src/opcservices.cpp                    ^test_h88_p1_dlk1_1440\b
 tests/test_h88_p1_dlk1_1440.c          ^test_h88_p1_dlk1_1440\b
+
+# test_h88_p1_dlk11_1440: Bug Hunt 88 Wave 6 H88-DLK-11 (DispatchVariantEnum Next/Clone SelfPin + BoxVec/CallRefs SEH unwind & poke-fault zero-leak)
+src/p2_web_ifaces.cpp                  ^test_h88_p1_dlk11_1440\b
+tests/test_h88_p1_dlk11_1440.c         ^test_h88_p1_dlk11_1440\b

@@ -84,6 +84,7 @@ static inline __attribute__((always_inline)) HRESULT p2w_publish_ref(T **out, O 
 #include "util/com_slots.h"
 #include <locale.h>
 #include "util/com_box.h"
+#include "util/box_vec.h"
 #include "util/com_cold.h"
 #include "util/call_refs.h"
 #include "util/try_alloc.h"
@@ -593,10 +594,62 @@ class DispatchVariantEnum final : public IEnumVARIANT_ {
         }
         delete self;
     }
+    struct PosUndo {
+        DispatchVariantEnum *self;
+        size_t orig_pos;
+        size_t expected_pos;
+    };
+    static void release_disp(void *p) { tt::com_release_safe(static_cast<IDispatch *>(p)); }
+    static void undo_pos(void *p)
+    {
+        auto *u = static_cast<PosUndo *>(p);
+        if (!u) return;
+        if (!tt_unwind_ending) {
+            pthread_mutex_lock(&u->self->mu_);
+            if (u->self->pos_ == u->expected_pos) u->self->pos_ = u->orig_pos;
+            pthread_mutex_unlock(&u->self->mu_);
+        }
+        delete u;
+    }
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(DispatchVariantEnum *self) { destroy(self); }
+    [[gnu::noinline]] HRESULT clone_impl(IEnumVARIANT_ **ppEnum)
+    {
+        tt::SelfPin<DispatchVariantEnum> self_pin(this);
+        tt::BoxVec<IDispatch *> raw;
+        if (!raw.v) return E_OUTOFMEMORY_;
+        tt::CallRefs refs;
+        size_t pos = 0;
+        pthread_mutex_lock(&mu_);
+        pos = pos_;
+        if (!items_.empty() && !tt::try_vec_grow(*raw.v, items_.size())) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY_;
+        }
+        for (auto &it : items_) raw.v->push_back(it.get());
+        pthread_mutex_unlock(&mu_);
+        for (IDispatch *d : *raw.v) {
+            if (!d) continue;
+            if (!tt::com_addref_safe(d)) return E_FAIL_;
+            refs.hold(d, release_disp);
+        }
+        return p2w_publish(ppEnum, create_adopted(refs, *raw.v, pos));
+    }
 public:
     explicit DispatchVariantEnum(std::vector<ComRef<IDispatch>> items, size_t pos = 0)
         : items_(std::move(items)), pos_(pos) {}
+    static DispatchVariantEnum *create_adopted(tt::CallRefs &refs, const std::vector<IDispatch *> &raw, size_t pos = 0)
+    {
+        auto *e = new (std::nothrow) DispatchVariantEnum({}, pos);
+        if (!e) return nullptr;
+        if (!raw.empty() && !tt::try_vec_grow(e->items_, raw.size())) {
+            delete e;
+            return nullptr;
+        }
+        for (size_t i = raw.size(); i--;)
+            if (raw[i]) refs.give(raw[i]);
+        for (IDispatch *d : raw) e->items_.emplace_back(d, false);
+        return e;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -619,46 +672,61 @@ public:
                 return E_POINTER_;
         }
         if (pCeltFetched && !p2w_poke(pCeltFetched, (ULONG)0)) return E_POINTER_;
-        std::vector<IDispatch *> raw;
+        if (celt == 0) return S_OK;
+        tt::SelfPin<DispatchVariantEnum> self_pin(this);
+        tt::BoxVec<IDispatch *> raw;
+        if (!raw.v) return E_OUTOFMEMORY_;
+        tt::CallRefs refs;
+        auto *pu = new (std::nothrow) PosUndo{ this, 0, 0 };
+        if (!pu) return E_OUTOFMEMORY_;
         pthread_mutex_lock(&mu_);
         size_t orig_pos = pos_;
         size_t avail = pos_ < items_.size() ? (items_.size() - pos_) : 0;
         size_t take = std::min<size_t>(celt, avail);
-        if (take > 0 && !tt::try_vec_grow(raw, take)) {
+        if (take > 0 && !tt::try_vec_grow(*raw.v, take)) {
             pthread_mutex_unlock(&mu_);
+            delete pu;
             return E_OUTOFMEMORY_;
         }
-        for (size_t i = 0; i < take; i++) raw.push_back(items_[pos_++].get());
+        for (size_t i = 0; i < take; i++) raw.v->push_back(items_[pos_++].get());
         pthread_mutex_unlock(&mu_);
-        auto rollback_disp = [&](size_t written) {
+        if (take == 0) {
+            delete pu;
+            return S_FALSE;
+        }
+        pu->orig_pos = orig_pos;
+        pu->expected_pos = orig_pos + take;
+        refs.hold(pu, undo_pos);
+        for (IDispatch *d : *raw.v) {
+            if (!d) continue;
+            if (!tt::com_addref_safe(d)) return E_FAIL_;
+            refs.hold(d, release_disp);
+        }
+        auto clear_rg = [&](size_t written) {
             VARIANT empty_v;
             tt_VariantInit(&empty_v);
-            for (size_t j = 0; j < written; j++) {
-                (void)tt_probe_poke_copy(&rgVar[j], &empty_v, sizeof(empty_v));
-                if (raw[j]) raw[j]->Release();
-            }
+            for (size_t j = 0; j < written; j++) (void)tt_probe_poke_copy(&rgVar[j], &empty_v, sizeof(empty_v));
             if (pCeltFetched) (void)p2w_poke(pCeltFetched, (ULONG)0);
-            pthread_mutex_lock(&mu_);
-            if (pos_ == orig_pos + take) pos_ = orig_pos;
-            pthread_mutex_unlock(&mu_);
         };
-        for (size_t i = 0; i < raw.size(); i++) {
+        for (size_t i = 0; i < take; i++) {
             VARIANT v;
             tt_VariantInit(&v);
             v.vt = VT_DISPATCH;
-            v.pdispVal = raw[i];
-            if (raw[i]) raw[i]->AddRef();
+            v.pdispVal = (*raw.v)[i];
             if (!tt_probe_poke_copy(&rgVar[i], &v, sizeof(v))) {
-                if (raw[i]) raw[i]->Release();
-                rollback_disp(i);
+                clear_rg(i);
                 return E_POINTER_;
             }
         }
-        if (pCeltFetched && !p2w_poke(pCeltFetched, (ULONG)raw.size())) {
-            rollback_disp(raw.size());
+        if (pCeltFetched && !p2w_poke(pCeltFetched, (ULONG)take)) {
+            clear_rg(take);
             return E_POINTER_;
         }
-        return raw.size() == celt ? S_OK : S_FALSE;
+        for (size_t i = take; i--;)
+            if ((*raw.v)[i]) refs.give((*raw.v)[i]);
+        refs.give(pu);
+        delete pu;
+        return take == celt ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
     {
@@ -677,20 +745,7 @@ public:
     HRESULT WINAPI Clone(IEnumVARIANT_ **ppEnum) override
     {
         if (!zero_out(ppEnum)) return E_POINTER_;
-        std::vector<IDispatch *> raw;
-        size_t pos = 0;
-        pthread_mutex_lock(&mu_);
-        pos = pos_;
-        if (!tt::try_vec_grow(raw, items_.size())) {
-            pthread_mutex_unlock(&mu_);
-            return E_OUTOFMEMORY_;
-        }
-        for (auto &it : items_) raw.push_back(it.get());
-        pthread_mutex_unlock(&mu_);
-        std::vector<ComRef<IDispatch>> copy;
-        copy.reserve(raw.size());
-        for (auto *d : raw) copy.emplace_back(d, true);
-        return p2w_publish(ppEnum, new (std::nothrow) DispatchVariantEnum(std::move(copy), pos));
+        return clone_impl(ppEnum);
     }
 };
 
@@ -4403,7 +4458,7 @@ public:
     {
         if (!zero_out(ppunk)) return E_POINTER_;
         std::vector<ComRef<IDispatch>> disp;
-        disp.reserve(items_.size());
+        if (!items_.empty() && !tt::try_vec_grow(disp, items_.size())) return E_OUTOFMEMORY_;
         for (auto &e : items_) disp.emplace_back(static_cast<IDispatch *>(e.item.get()), true);
         return p2w_publish(ppunk, new (std::nothrow) DispatchVariantEnum(std::move(disp)));
     }
@@ -5500,6 +5555,7 @@ public:
         }
         for (auto &it : items_) raw->push_back(it.get());
         pthread_mutex_unlock(&mu_);
+        if (!raw->empty() && !tt::try_vec_grow(*raw_disp, raw->size())) return E_OUTOFMEMORY_;
         for (auto *u : *raw) {
             IDispatch *d = nullptr;
             if (u && probe_vtable(u, 3)) {
@@ -5510,16 +5566,7 @@ public:
                 }
             }
         }
-        std::vector<ComRef<IDispatch>> disp;
-        disp.reserve(raw_disp->size());
-        for (auto *d : *raw_disp) {
-            refs.give(d);
-            disp.emplace_back(d, false);
-        }
-        auto *e = new (std::nothrow) DispatchVariantEnum(std::move(disp));
-        if (!e) { p2w_poke(ppunk, (IUnknown *)nullptr); return E_OUTOFMEMORY_; }
-        if (!p2w_poke(ppunk, static_cast<IUnknown *>(e))) { e->Release(); return E_POINTER_; }
-        return S_OK;
+        return p2w_publish(ppunk, DispatchVariantEnum::create_adopted(refs, *raw_disp));
     }
 };
 
