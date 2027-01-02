@@ -9002,7 +9002,7 @@ public:
                         BSTR b = alloc_bstr(i == 0 ? f.name : f.params[i - 1]);
                         if (!b) return rollback(i, E_OUTOFMEMORY);
                         if (!p2s_poke(&rg[i], b)) { tt_SysFreeString(b); return rollback(i, E_POINTER); }
-                        bs[i] = b;
+                        bs.push_back(b);
                     }
                     if (!p2s_poke(cnt, n)) return rollback(n, E_POINTER);
                 }

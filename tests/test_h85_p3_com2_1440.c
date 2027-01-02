@@ -60,6 +60,50 @@ static const GUID kCLSID_WshShell =
 static const GUID kIID_IWshShell3 =
     { 0x41904400, 0xBE18, 0x11D3, { 0xA2, 0x8B, 0x00, 0x10, 0x4B, 0xD3, 0x50, 0x90 } };
 
+/* Minimal IActiveScriptSite for VBScript SetScriptSite so GetScriptDispatch succeeds */
+static HRESULT WINAPI min_site_qi(void *self, const GUID *iid, void **out)
+{
+    static const GUID kIID_IActiveScriptSite =
+        { 0xDB01A1E3, 0xA42B, 0x11CF, { 0x8F, 0x20, 0x00, 0x80, 0x5F, 0x2C, 0xD0, 0x64 } };
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &kIID_IActiveScriptSite)) {
+        *out = self;
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI min_site_addref(void *self) { (void)self; return 2; }
+static ULONG WINAPI min_site_release(void *self) { (void)self; return 1; }
+static HRESULT WINAPI min_site_get_lcid(void *self, LCID *p) { (void)self; if (p) *p = 0x0409; return S_OK; }
+static HRESULT WINAPI min_site_get_item(void *self, const WCHAR *n, DWORD m, IUnknown **u, ITypeInfo **t)
+{ (void)self; (void)n; (void)m; if (u) *u = NULL; if (t) *t = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI min_site_get_doc(void *self, BSTR *p) { (void)self; if (p) *p = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI min_site_on_term(void *self, const VARIANT *v, const EXCEPINFO *e) { (void)self; (void)v; (void)e; return S_OK; }
+static HRESULT WINAPI min_site_on_state(void *self, LONG s) { (void)self; (void)s; return S_OK; }
+static HRESULT WINAPI min_site_on_err(void *self, IUnknown *e) { (void)self; (void)e; return S_OK; }
+static HRESULT WINAPI min_site_on_enter(void *self) { (void)self; return S_OK; }
+static HRESULT WINAPI min_site_on_leave(void *self) { (void)self; return S_OK; }
+static void *g_min_site_vtbl[11] = {
+    (void *)min_site_qi, (void *)min_site_addref, (void *)min_site_release,
+    (void *)min_site_get_lcid, (void *)min_site_get_item, (void *)min_site_get_doc,
+    (void *)min_site_on_term, (void *)min_site_on_state, (void *)min_site_on_err,
+    (void *)min_site_on_enter, (void *)min_site_on_leave
+};
+static struct { void **vtbl; } g_min_site = { g_min_site_vtbl };
+
+static const GUID kCLSID_VBScript =
+    { 0xB54F3741, 0x5B07, 0x11CF, { 0xA4, 0xB0, 0x00, 0xAA, 0x00, 0x4A, 0x55, 0xE8 } };
+static const GUID kIID_IActiveScript =
+    { 0xBB1A2AE1, 0xA4F9, 0x11CF, { 0x8F, 0x20, 0x00, 0x80, 0x5F, 0x2C, 0xD0, 0x64 } };
+#ifdef _WIN64
+static const GUID kIID_IActiveScriptParse =
+    { 0xC7EF7658, 0xE1EE, 0x480E, { 0x97, 0xEA, 0xD5, 0x2C, 0xB4, 0xD7, 0x6D, 0x17 } };
+#else
+static const GUID kIID_IActiveScriptParse =
+    { 0xBB1A2AE2, 0xA4F9, 0x11CF, { 0x8F, 0x20, 0x00, 0x80, 0x5F, 0x2C, 0xD0, 0x64 } };
+#endif
+
 static const GUID kCLSID_VBScriptRegExp =
     { 0x3F4DACA4, 0x160D, 0x11D2, { 0xA8, 0xE9, 0x00, 0x10, 0x4B, 0x36, 0x5C, 0x9F } };
 static const GUID kIID_IRegExp2 =
@@ -418,6 +462,94 @@ static void test_p2_web_script(void **ro_out, void **na_out)
             CHECK(mk->lpVtbl->Release(mk) == 0, "MsitMoniker final Release == 0");
         }
         CHECK(pdn->lpVtbl->Release(pdn) == 0, "MSITStore final Release == 0");
+    }
+
+    /* VBScript IActiveScript -> AddScriptlet RO/NA + ScriptTypeInfoObj::GetNames(func n>0) + Bind RO/NA */
+    {
+        IUnknown *as = NULL;
+        hr = CoCreateInstance(&kCLSID_VBScript, NULL, CLSCTX_INPROC_SERVER, &kIID_IActiveScript, (void **)&as);
+        CHECK(SUCCEEDED(hr) && as != NULL, "CoCreateInstance VBScript hr=0x%08lx", (unsigned long)hr);
+        if (as) {
+            IUnknown *asp = NULL;
+            hr = as->lpVtbl->QueryInterface(as, &kIID_IActiveScriptParse, (void **)&asp);
+            CHECK(SUCCEEDED(hr) && asp != NULL, "VBScript QI IActiveScriptParse hr=0x%08lx", (unsigned long)hr);
+            if (asp) {
+                typedef HRESULT (WINAPI *fn_InitNew)(void *);
+                typedef HRESULT (WINAPI *fn_AddScriptlet)(void *, const WCHAR *, const WCHAR *, const WCHAR *,
+                    const WCHAR *, const WCHAR *, const WCHAR *, DWORD_PTR, ULONG, DWORD, BSTR *, EXCEPINFO *);
+                typedef HRESULT (WINAPI *fn_ParseText)(void *, const WCHAR *, const WCHAR *, IUnknown *,
+                    const WCHAR *, DWORD_PTR, ULONG, DWORD, VARIANT *, EXCEPINFO *);
+                /* IActiveScript: SetScriptSite(3), GetScriptSite(4), SetScriptState(5), GetScriptState(6),
+                 * Close(7), AddNamedItem(8), AddTypeLib(9), GetScriptDispatch(10) */
+                typedef HRESULT (WINAPI *fn_SetSite)(void *, void *);
+                typedef HRESULT (WINAPI *fn_SetState)(void *, LONG);
+                typedef HRESULT (WINAPI *fn_GetDisp)(void *, const WCHAR *, IDispatch **);
+                typedef HRESULT (WINAPI *fn_Close)(void *);
+                void **avt = *(void ***)as;
+                void **pvt = *(void ***)asp;
+                CHECK(((fn_InitNew)pvt[3])(asp) == S_OK, "VBScript InitNew");
+                CHECK(((fn_SetSite)avt[3])(as, &g_min_site) == S_OK, "VBScript SetScriptSite");
+                CHECK(((fn_AddScriptlet)pvt[4])(asp, L"fn1", L"x = 1", NULL, NULL, NULL, NULL,
+                    0, 0, 0, (BSTR *)ro_out, NULL) == E_POINTER, "AddScriptlet(RO)");
+                CHECK(((fn_AddScriptlet)pvt[4])(asp, L"fn1", L"x = 1", NULL, NULL, NULL, NULL,
+                    0, 0, 0, (BSTR *)na_out, NULL) == E_POINTER, "AddScriptlet(NA)");
+                CHECK(((fn_ParseText)pvt[5])(asp, L"Function Add(a, b)\n Add = a + b\nEnd Function\n",
+                    NULL, NULL, NULL, 0, 0, 0, NULL, NULL) == S_OK, "VBScript ParseScriptText");
+                CHECK(((fn_SetState)avt[5])(as, 1 /* SCRIPTSTATE_STARTED */) == S_OK, "VBScript SetScriptState(STARTED)");
+                IDispatch *disp = NULL;
+                CHECK(((fn_GetDisp)avt[10])(as, NULL, &disp) == S_OK && disp != NULL, "VBScript GetScriptDispatch");
+                if (disp) {
+                    LPOLESTR fn_name = (LPOLESTR)L"Add";
+                    DISPID did = DISPID_UNKNOWN;
+                    CHECK(disp->lpVtbl->GetIDsOfNames(disp, &IID_NULL, &fn_name, 1, 0, &did) == S_OK,
+                        "VBScript GetIDsOfNames(Add)");
+                    ITypeInfo *ti = NULL;
+                    CHECK(disp->lpVtbl->GetTypeInfo(disp, 0, 0, &ti) == S_OK && ti != NULL,
+                        "VBScript GetTypeInfo");
+                    if (ti) {
+                        BSTR names[4] = { NULL, NULL, NULL, NULL };
+                        UINT cnt = 0;
+                        hr = ti->lpVtbl->GetNames(ti, did, names, 4, &cnt);
+                        CHECK(hr == S_OK && cnt == 3, "ScriptTypeInfo::GetNames(Add) hr=0x%08lx cnt=%u",
+                            (unsigned long)hr, cnt);
+                        if (cnt >= 3) {
+                            CHECK(names[0] && wcscmp(names[0], L"Add") == 0, "GetNames[0]==Add");
+                            CHECK(names[1] && wcscmp(names[1], L"a") == 0, "GetNames[1]==a");
+                            CHECK(names[2] && wcscmp(names[2], L"b") == 0, "GetNames[2]==b");
+                        }
+                        for (UINT i = 0; i < cnt && i < 4; i++) SysFreeString(names[i]);
+                        CHECK(ti->lpVtbl->GetNames(ti, did, (BSTR *)ro_out, 4, &cnt) == E_INVALIDARG,
+                            "ScriptTypeInfo::GetNames(rg=RO)");
+                        CHECK(ti->lpVtbl->GetNames(ti, did, names, 4, (UINT *)ro_out) == E_INVALIDARG,
+                            "ScriptTypeInfo::GetNames(cnt=RO)");
+                        ITypeComp *tc = NULL;
+                        CHECK(ti->lpVtbl->GetTypeComp(ti, &tc) == S_OK && tc != NULL, "ScriptTypeInfo::GetTypeComp");
+                        if (tc) {
+                            DESCKIND dk = DESCKIND_NONE;
+                            BINDPTR bp = { NULL };
+                            ITypeInfo *bti = NULL;
+                            CHECK(tc->lpVtbl->Bind(tc, fn_name, 0, 0, (ITypeInfo **)ro_out, &dk, &bp) == E_INVALIDARG,
+                                "ScriptTypeComp::Bind(ppTInfo=RO)");
+                            CHECK(tc->lpVtbl->Bind(tc, fn_name, 0, 0, &bti, (DESCKIND *)ro_out, &bp) == E_INVALIDARG,
+                                "ScriptTypeComp::Bind(pDescKind=RO)");
+                            CHECK(tc->lpVtbl->Bind(tc, fn_name, 0, 0, &bti, &dk, (BINDPTR *)ro_out) == E_INVALIDARG,
+                                "ScriptTypeComp::Bind(pBindPtr=RO)");
+                            hr = tc->lpVtbl->Bind(tc, fn_name, 0, 0, &bti, &dk, &bp);
+                            CHECK(hr == S_OK && bti != NULL && dk == DESCKIND_FUNCDESC && bp.lpfuncdesc != NULL,
+                                "ScriptTypeComp::Bind(Add) hr=0x%08lx dk=%d", (unsigned long)hr, (int)dk);
+                            if (bti && bp.lpfuncdesc) bti->lpVtbl->ReleaseFuncDesc(bti, bp.lpfuncdesc);
+                            if (bti) bti->lpVtbl->Release(bti);
+                            tc->lpVtbl->Release(tc);
+                        }
+                        ti->lpVtbl->Release(ti);
+                    }
+                    disp->lpVtbl->Release(disp);
+                }
+                ((fn_Close)avt[7])(as);
+                asp->lpVtbl->Release(asp);
+            }
+            CHECK(as->lpVtbl->Release(as) == 0, "VBScript final Release == 0");
+        }
     }
 }
 
