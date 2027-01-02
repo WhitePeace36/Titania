@@ -104,6 +104,7 @@ struct ICreateErrorInfo_ : tt::IUnknown {
 };
 }
 #include "util/win_id.h"
+#include "util/sysv_lock.h"
 
 using namespace orpc;
 extern "C" void tt_extconn_acquire(tt::IUnknown *identity, const GUID &iid);
@@ -232,7 +233,7 @@ bool tt_prefix_run_dir_for(const char *prefix, char *out, size_t cap, bool creat
 const char *tt_prefix_run_dir(void)
 {
     if (__builtin_expect(__atomic_load_n(&run_state, __ATOMIC_ACQUIRE) == 1, 1)) return run_buf;
-    tt::ScopedLock l(run_lock);
+    tt::SysvScopedLock l(run_lock);
     if (run_state) return run_state == 1 ? run_buf : "";
     char b[400] = "";
     bool ok = tt_prefix_run_dir_for(tt_prefix, b, sizeof b, true);
@@ -256,7 +257,7 @@ pthread_mutex_t dir_lock = PTHREAD_MUTEX_INITIALIZER;
 const char *com_dir(void)
 {
     if (__builtin_expect(__atomic_load_n(&dir_state, __ATOMIC_ACQUIRE) == 1, 1)) return dir_buf;
-    tt::ScopedLock l(dir_lock);
+    tt::SysvScopedLock l(dir_lock);
     if (dir_state) return dir_state == 1 ? dir_buf : "";
     const char *base = tt_prefix_run_dir();
     char b[400];
@@ -724,14 +725,14 @@ WINAPI void drain(Apt *a, bool all, WPARAM upto = 0)
         Apt *ap = (Apt *)p;
         bool do_free = false;
         {
-            tt::ScopedLock lk(ap->lock);
+            tt::SysvScopedLock lk(ap->lock);
             if (!--ap->waits && ap->free_pending) do_free = true;
         }
         if (do_free) apt_free(ap);
     });
     tt::UnwindUndo waits_end(nullptr, apt_wait_leave_end, /*at_end=*/true);
     {
-        tt::ScopedLock lk(a->lock);
+        tt::SysvScopedLock lk(a->lock);
         if (all) a->efd_pending = false;
         a->waits++;   /* a job may end this apartment (its last window goes, CoUninitialize): it is freed below, not under us */
         waits_undo.held(a);
@@ -748,7 +749,7 @@ WINAPI void drain(Apt *a, bool all, WPARAM upto = 0)
                 retire_job_at_end(jb);
         }, /*at_end=*/true);
         {
-            tt::ScopedLock lk(a->lock);
+            tt::SysvScopedLock lk(a->lock);
             if (a->q.empty() || (!all && (LONG_PTR)(a->q.front()->seq - upto) > 0)) break;
             j = a->q.front(); a->q.pop_front();
             job_undo.held(j);
@@ -767,7 +768,7 @@ WINAPI void drain(Apt *a, bool all, WPARAM upto = 0)
     }
     bool do_free = false;
     {
-        tt::ScopedLock lk(a->lock);
+        tt::SysvScopedLock lk(a->lock);
         waits_end.end();
         waits_undo.end();
         if (!--a->waits && a->free_pending) do_free = true;
@@ -821,7 +822,7 @@ Apt *sta_here(void)
         making.set(false);
     }
     {
-        tt::ScopedWrLock l(apts_lock);
+        tt::SysvScopedWrLock l(apts_lock);
         if (!tt::try_hash_insert_probe(apts)) {
             l.unlock();
             if (a->hwnd) ORPC_FN("user32", "DestroyWindow", BOOL (WINAPI *)(HWND))(a->hwnd);
@@ -844,7 +845,7 @@ void apt_free(Apt *a)
 {
     bool abandoned = false;
     {
-        tt::ScopedLock lk(a->lock);
+        tt::SysvScopedLock lk(a->lock);
         while (__atomic_load_n(&a->users, __ATOMIC_ACQUIRE) && !tt_process_only_exiter())
             tt_cond_wait_look(&a->cond, &a->lock);
         abandoned = __atomic_load_n(&a->users, __ATOMIC_ACQUIRE) != 0;
@@ -872,14 +873,14 @@ void apt_enter(Apt *a)
 void apt_leave(Apt *a)
 {
     {
-        tt::ScopedLock l(a->lock);
+        tt::SysvScopedLock l(a->lock);
         if (!__atomic_sub_fetch(&a->users, 1, __ATOMIC_ACQ_REL) && a->dead) pthread_cond_broadcast(&a->cond);
     }
     tt_nosuspend_leave();
 }
 Apt *apt_find_enter(long apt)
 {
-    tt::ScopedRdLock l(apts_lock);
+    tt::SysvScopedRdLock l(apts_lock);
     auto it = apts.find(apt);
     if (it == apts.end() || it->second->dead || apt_owner_finished(it->second)) return nullptr;
     apt_enter(it->second);
@@ -898,7 +899,7 @@ bool run_async(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nu
     bool dead, oom = false, sig_efd = false;
     WPARAM seq = 0;
     {
-        tt::ScopedLock lk(a->lock);
+        tt::SysvScopedLock lk(a->lock);
         dead = a->dead || apt_owner_finished(a);
         if (!dead) {
             if (!tt::try_deque_push_ok(a->q)) oom = true;
@@ -928,7 +929,7 @@ HRESULT run_in(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nu
     bool dead, oom = false, sig_efd = false;
     WPARAM seq = 0;
     {
-        tt::ScopedLock lk(a->lock);
+        tt::SysvScopedLock lk(a->lock);
         dead = a->dead || apt_owner_finished(a);
         if (!dead) {
             if (!tt::try_deque_push_ok(a->q)) oom = true;
@@ -1192,7 +1193,7 @@ void drop_export_now(void *arg)
     delete e;
 }
 /* the last reference went: forget the object and release it in its apartment; exp_lock held, dropped */
-void unexport_locked(Export *e, tt::ScopedLock &lk, bool sync_drop = false)
+void unexport_locked(Export *e, tt::SysvScopedLock &lk, bool sync_drop = false)
 {
     exports->erase(e->oid);
     by_identity->erase(e->identity);
@@ -1208,7 +1209,7 @@ void hold_locked(Export *e) { e->holds++; e->total++; }
 /* its end; exp_lock held, dropped. An object whose apartment ended meanwhile was disconnected by
  * apartment_ended: the last holder frees the record (bug, review 103 F3: apartment_ended freed it under
  * the holder, which then wrote to freed memory) */
-void unhold_locked(Export *e, tt::ScopedLock &lk)
+void unhold_locked(Export *e, tt::SysvScopedLock &lk)
 {
     e->holds--;
     if (e->disconnected) {
@@ -1222,7 +1223,7 @@ void unhold_locked(Export *e, tt::ScopedLock &lk)
 static constexpr DWORD TABLE_BUCKET = 0xFFFFFFFFu;   /* REF_TABLE marshal refs (isolated from bucket 0 M_CLAIM) */
 void watch_client(DWORD pid);
 /* count n references of pid (negative: release); exp_lock held, dropped */
-bool adjust_locked(Export *e, tt::ScopedLock &lk, DWORD pid, int32_t n, bool sync_drop = false)
+bool adjust_locked(Export *e, tt::SysvScopedLock &lk, DWORD pid, int32_t n, bool sync_drop = false)
 {
     int32_t *rp = n > 0 ? refs_of_try(e, pid) : find_refs_of(e, pid);
     if (!rp) {
@@ -1256,7 +1257,7 @@ bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr, bool extconn = true
     ExpPinTok *pin_tok = exp_pin_acquire(e, self, pin_undo);
     if (!pin_tok) { *hr = E_OUTOFMEMORY; return false; }
     {
-        tt::ScopedLock l(exp_lock);
+        tt::SysvScopedLock l(exp_lock);
         for (ExportItf *x : e->itfs) {
             if (x->iid == iid) {
                 if (!extconn || x->extconn) { already_ok = true; break; }
@@ -1285,7 +1286,7 @@ bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr, bool extconn = true
     }
     { tt::AppCall app; id->AddRef(); }
     {
-        tt::ScopedLock l(exp_lock);
+        tt::SysvScopedLock l(exp_lock);
         unpin_export_locked(e, self);
         pin_tok->pinned = false;
     }
@@ -1296,7 +1297,7 @@ bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr, bool extconn = true
         tt_extconn_acquire(id, iid);
         bool upgraded = false, disc = false;
         {
-            tt::ScopedLock l(exp_lock);
+            tt::SysvScopedLock l(exp_lock);
             disc = e->disconnected;
             if (!disc) {
                 for (ExportItf *x : e->itfs) {
@@ -1321,7 +1322,7 @@ bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr, bool extconn = true
     bool added = false;
     if (extconn) tt_extconn_acquire(id, iid);
     {
-        tt::ScopedLock l(exp_lock);
+        tt::SysvScopedLock l(exp_lock);
         bool have = false;
         for (ExportItf *x : e->itfs) if (x->iid == iid) {
             have = true;
@@ -1363,7 +1364,7 @@ void client_died(DWORD pid)
     std::vector<uint64_t> oids;
     bool complete = true;
     {
-        tt::ScopedLock lk(exp_lock);
+        tt::SysvScopedLock lk(exp_lock);
         if (exports) {
             for (auto &kv : *exports) {
                 for (auto &r : kv.second->refs) {
@@ -1378,14 +1379,14 @@ void client_died(DWORD pid)
         }
     }
     for (uint64_t oid : oids) {
-        tt::ScopedLock lk(exp_lock);
+        tt::SysvScopedLock lk(exp_lock);
         Export *hit = find_export_locked(oid);
         if (!hit) continue;
         if (int32_t *rp = find_refs_of(hit, pid); rp && *rp > 0) adjust_locked(hit, lk, pid, -*rp);
     }
     if (complete) return;
     for (;;) {
-        tt::ScopedLock lk(exp_lock);
+        tt::SysvScopedLock lk(exp_lock);
         Export *hit = nullptr;
         if (exports) {
             for (auto &kv : *exports) {
@@ -1517,7 +1518,7 @@ DWORD WINAPI dispatcher_worker(void *)
     tt::UnwindUndo worker_undo((void *)4, disp_worker_unwind, /*at_end=*/true);
     tt::UnwindUndo job_undo((void *)nullptr, disp_job_unwind, /*at_end=*/true);
     {
-        tt::ScopedLock lk(disp_mu);
+        tt::SysvScopedLock lk(disp_mu);
         if (disp_spawning > 0) disp_spawning--;
         disp_started++;
         worker_undo.held((void *)1);
@@ -1525,7 +1526,7 @@ DWORD WINAPI dispatcher_worker(void *)
     for (;;) {
         DispJob *cur = nullptr;
         {
-            tt::ScopedLock lk(disp_mu);
+            tt::SysvScopedLock lk(disp_mu);
             int64_t idle_deadline_ns = -1;
             while (!disp_head) {
                 if (disp_idle >= ORPC_DISP_IDLE_CAP ||
@@ -1585,7 +1586,7 @@ DWORD WINAPI dispatcher_worker(void *)
             /* Guest COM code left per-thread COM/OLE/spy state behind: retire so tt_com_thread_exit() cleans it. */
             bool mark_respawn = false;
             {
-                tt::ScopedLock lk(disp_mu);
+                tt::SysvScopedLock lk(disp_mu);
                 disp_started--;
                 if (disp_head && disp_idle == 0 && disp_claimed == 0 && disp_spawning == 0 &&
                     !__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) && !tt_process_is_terminating()) {
@@ -1604,7 +1605,7 @@ void orpc_disp_respawn_if_needed()
 {
     bool do_spawn = false;
     {
-        tt::ScopedLock lk(disp_mu);
+        tt::SysvScopedLock lk(disp_mu);
         if (disp_head && disp_idle == 0 && disp_claimed == 0 && disp_spawning == 0 &&
             !__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) && !tt_process_is_terminating()) {
             disp_spawning++;
@@ -1622,7 +1623,7 @@ void orpc_disp_respawn_if_needed()
         }
         return;
     }
-    tt::ScopedLock lk(disp_mu);
+    tt::SysvScopedLock lk(disp_mu);
     if (disp_spawning > 0) disp_spawning--;
 }
 bool orpc_disp_submit(DispJob *j)
@@ -1632,7 +1633,7 @@ bool orpc_disp_submit(DispJob *j)
     j->next = nullptr;
     bool need_spawn = false;
     {
-        tt::ScopedLock lk(disp_mu);
+        tt::SysvScopedLock lk(disp_mu);
         if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) || tt_process_is_terminating())
             return false;
         if (disp_tail) disp_tail->next = j; else disp_head = j;
@@ -1657,7 +1658,7 @@ bool orpc_disp_submit(DispJob *j)
         }
         return true;
     }
-    tt::ScopedLock lk(disp_mu);
+    tt::SysvScopedLock lk(disp_mu);
     if (disp_spawning > 0) disp_spawning--;
     return !disp_unlink_locked(j);
 }
@@ -1675,7 +1676,7 @@ void watch_client(DWORD pid)
 {
     if (!pid || pid == TABLE_BUCKET || pid == (DWORD)getpid()) return;
     {
-        tt::ScopedLock l(server_lock);
+        tt::SysvScopedLock l(server_lock);
         for (Watch &w : watches) if (w.pid == pid) return;
         int fd = (int)syscall(434 /* pidfd_open */, (pid_t)pid, 0);
         if (fd >= 0) {
@@ -1702,7 +1703,7 @@ DWORD WINAPI listener_thread(void *)
         pf.push_back({ listen_fd, POLLIN, 0 });
         pf.push_back({ wake_fd, POLLIN, 0 });
         {
-            tt::ScopedLock l(server_lock);
+            tt::SysvScopedLock l(server_lock);
             size_t need = 0;
             if (!__builtin_add_overflow(watches.size(), (size_t)2u, &need) &&
                 tt::try_vec_grow(pf, need) && tt::try_vec_grow(pids, watches.size())) {
@@ -1723,7 +1724,7 @@ DWORD WINAPI listener_thread(void *)
             if (!pf[i].revents) continue;
             DWORD pid = pids[i - 2];
             {
-                tt::ScopedLock l(server_lock);
+                tt::SysvScopedLock l(server_lock);
                 for (size_t k = 0; k < watches.size(); k++) if (watches[k].pid == pid) { close(watches[k].fd); watches[k] = watches.back(); watches.pop_back(); break; }
             }
             client_died_async(pid);
@@ -1756,7 +1757,7 @@ bool ensure_server(void)
     tt::UnwindUndo start_u(nullptr, server_start_undo, /*at_end=*/true);
     bool started = false;
     {
-        tt::ScopedLock l(server_lock);
+        tt::SysvScopedLock l(server_lock);
         while (server_starting && !server_started) tt_cond_wait_look(&server_cv, &server_lock);
         if (server_started) return true;
         path = sock_path((DWORD)getpid());
@@ -1782,7 +1783,7 @@ bool ensure_server(void)
             DWORD err;   /* unlocked: never spawn thread or close handles under server_lock */
             HANDLE t = tt_thread_create_internal(256 << 10, listener_thread, nullptr, 0, nullptr, &err);
             if (!t) {
-                tt::ScopedLock l2(server_lock);
+                tt::SysvScopedLock l2(server_lock);
                 start_u.end();
                 if (wake_fd >= 0) { close(wake_fd); wake_fd = -1; }
                 if (listen_fd >= 0) { close(listen_fd); listen_fd = -1; }
@@ -1790,7 +1791,7 @@ bool ensure_server(void)
                 pthread_cond_broadcast(&server_cv);
             } else {
                 {
-                    tt::ScopedLock l2(server_lock);
+                    tt::SysvScopedLock l2(server_lock);
                     start_u.end();
                     server_starting = false;
                     __atomic_store_n(&server_started, true, __ATOMIC_RELEASE);
@@ -2133,7 +2134,7 @@ HRESULT rpc(DWORD pid, Wr &w, uint32_t type, uint64_t oid, const GUID &iid, uint
             tt_thread *cur = tt_current();
             bool do_free = false, clear_wake = false;
             {
-                tt::ScopedLock lk(ap->lock);
+                tt::SysvScopedLock lk(ap->lock);
                 if (!--ap->waits) {
                     clear_wake = !ap->free_pending;
                     do_free = ap->free_pending;
@@ -2145,7 +2146,7 @@ HRESULT rpc(DWORD pid, Wr &w, uint32_t type, uint64_t oid, const GUID &iid, uint
         tt::UnwindUndo wait_end(nullptr, apt_wait_leave_end, /*at_end=*/true);
         bool has_q = false;
         {
-            tt::ScopedLock lk(a->lock);
+            tt::SysvScopedLock lk(a->lock);
             if (me) __atomic_store_n(&me->msg_wake_fd1, a->efd + 1, __ATOMIC_SEQ_CST);
             a->waits++;
             has_q = !a->free_pending && !a->q.empty();
@@ -2165,7 +2166,7 @@ HRESULT rpc(DWORD pid, Wr &w, uint32_t type, uint64_t oid, const GUID &iid, uint
         }
         bool do_free = false, clear_wake = false;
         {
-            tt::ScopedLock lk(a->lock);
+            tt::SysvScopedLock lk(a->lock);
             wait_end.end();
             wait_undo.end();
             if (!--a->waits) {
@@ -2235,7 +2236,7 @@ bool mgr_try_addref(ProxyMgr *m)
 ProxyMgr *acquire_live_proxy(const void *ptr)
 {
     if (!ptr) return nullptr;
-    tt::ScopedLock l(proxy_ptr_lock);
+    tt::SysvScopedLock l(proxy_ptr_lock);
     auto it = live_proxy_ptrs.find(ptr);
     if (it == live_proxy_ptrs.end()) return nullptr;
     return mgr_try_addref(it->second) ? it->second : nullptr;
@@ -2244,13 +2245,13 @@ ULONG mgr_addref(ProxyMgr *m) { return (ULONG)__atomic_add_fetch(&m->refs, 1, __
 WINAPI __attribute__((noinline, cold, noipa)) ULONG mgr_release_slow(ProxyMgr *m)
 {
     {
-        tt::ScopedLock l(prox_lock);   /* the last reference: no import may find it meanwhile */
+        tt::SysvScopedLock l(prox_lock);   /* the last reference: no import may find it meanwhile */
         if (__atomic_sub_fetch(&m->refs, 1, __ATOMIC_ACQ_REL)) return (ULONG)m->refs;
         auto it = proxies.find(ProxyKey{ m->pid, m->oid, m->apt });
         if (it != proxies.end() && it->second == m) proxies.erase(it);
     }
     {
-        tt::ScopedLock pl(proxy_ptr_lock);
+        tt::SysvScopedLock pl(proxy_ptr_lock);
         live_proxy_ptrs.erase(m);
         for (ProxyItf *p : m->itfs) {
             live_proxy_ptrs.erase(p);
@@ -2332,7 +2333,7 @@ namespace {
 pthread_mutex_t vtbl_lock = PTHREAD_MUTEX_INITIALIZER;
 void **vtbl_for(const Iface *d)
 {
-    tt::ScopedLock l(vtbl_lock);
+    tt::SysvScopedLock l(vtbl_lock);
     if (d->vtbl) return d->vtbl;
     uint32_t n = d->nmethods < 1024 ? d->nmethods : 1024;
     void **v = new (std::nothrow) void *[n < 3 ? 3 : n];
@@ -2353,7 +2354,7 @@ HRESULT WINAPI mgr_qi(ProxyMgr *m, const GUID &iid, void **out)
     if (__atomic_load_n(&m->disconnected, __ATOMIC_ACQUIRE)) return CO_E_OBJNOTCONNECTED_;
     void *hit = nullptr;
     {
-        tt::ScopedLock l(m->lock);
+        tt::SysvScopedLock l(m->lock);
         for (ProxyItf *p : m->itfs) if (p->iid == g) { hit = p->ndr_itf ? p->ndr_itf : (void *)p; break; }
     }
     if (hit) { *out = hit; mgr_addref(m); return S_OK; }
@@ -2368,14 +2369,14 @@ HRESULT WINAPI mgr_qi(ProxyMgr *m, const GUID &iid, void **out)
     if (hr < 0) { mgr_u.end(); mgr_release(m); return hr; }
     ProxyItf *p = nullptr;
     {
-        tt::ScopedLock l(m->lock);
+        tt::SysvScopedLock l(m->lock);
         for (ProxyItf *x : m->itfs) if (x->iid == g) p = x;
         if (!p) {
             if (void **vt = vtbl_for(d)) p = new (std::nothrow) ProxyItf{ vt, m, d, g };
             if (p) {
                 bool ok = tt::try_vec_grow(m->itfs, m->itfs.size() + 1);
                 if (ok) {
-                    tt::ScopedLock pl(proxy_ptr_lock);
+                    tt::SysvScopedLock pl(proxy_ptr_lock);
                     if (live_proxy_ptrs.count(p) || orpc_hash_insert_oom_ok(live_proxy_ptrs)) {
                         m->itfs.push_back(p);
                         live_proxy_ptrs[p] = m;
@@ -2706,7 +2707,7 @@ void exec_call(void *arg)
     if (!pin_tok) { j.st = E_OUTOFMEMORY; return; }
     bool pin_oom = false;
     {
-        tt::ScopedLock l(exp_lock);
+        tt::SysvScopedLock l(exp_lock);
         if (!j.e->disconnected && j.x->itf) {
             if (pin_export_locked(j.e, self_thr)) {
                 call_itf = j.x->itf;
@@ -2719,7 +2720,7 @@ void exec_call(void *arg)
     if (!call_itf) { exp_pin_release(pin_tok, pin_undo); j.st = pin_oom ? E_OUTOFMEMORY : RPC_E_DISCONNECTED_; return; }
     if (!tt_probe_com_slots(call_itf, { 1, 2, j.idx }, false)) {
         {
-            tt::ScopedLock l(exp_lock);
+            tt::SysvScopedLock l(exp_lock);
             unpin_export_locked(j.e, self_thr);
             pin_tok->pinned = false;
         }
@@ -2729,7 +2730,7 @@ void exec_call(void *arg)
     }
     { tt::AppCall app; call_itf->AddRef(); }
     {
-        tt::ScopedLock l(exp_lock);
+        tt::SysvScopedLock l(exp_lock);
         unpin_export_locked(j.e, self_thr);
         pin_tok->pinned = false;
     }
@@ -3100,7 +3101,7 @@ HRESULT ndr_proxy(ProxyMgr *m, const Iface *d, const GUID &iid, void **out)
     void *existing_itf = nullptr;
     bool oom = false;
     {
-        tt::ScopedLock l(m->lock);
+        tt::SysvScopedLock l(m->lock);
         for (ProxyItf *x : m->itfs)
             if (x->iid == iid) {   /* another thread made it meanwhile */
                 existing_itf = x->ndr_itf ? x->ndr_itf : (void *)x;
@@ -3113,7 +3114,7 @@ HRESULT ndr_proxy(ProxyMgr *m, const Iface *d, const GUID &iid, void **out)
             } else {
                 bool ok = tt::try_vec_grow(m->itfs, m->itfs.size() + 1);
                 if (ok) {
-                    tt::ScopedLock pl(proxy_ptr_lock);
+                    tt::SysvScopedLock pl(proxy_ptr_lock);
                     if (live_proxy_ptrs.count(itf) || orpc_hash_insert_oom_ok(live_proxy_ptrs)) {
                         if (__atomic_load_n(&m->disconnected, __ATOMIC_ACQUIRE))
                             __atomic_store_n(&ch->disconnected, true, __ATOMIC_RELEASE);
@@ -3178,7 +3179,7 @@ void exec_ndr(CallJob &j)
         if (!pin_tok) { j.st = E_OUTOFMEMORY; return; }
         bool pin_oom = false;
         {
-            tt::ScopedLock l(exp_lock);
+            tt::SysvScopedLock l(exp_lock);
             stub = x->stub;
             itf = stub ? nullptr : x->itf;
             if (stub || itf) {
@@ -3194,22 +3195,22 @@ void exec_ndr(CallJob &j)
         if (pin_oom) { exp_pin_release(pin_tok, pin_undo); j.st = E_OUTOFMEMORY; return; }
         if (stub) {
             if (!tt_probe_com_slots(stub, { 1, 2, 5 }, false)) {
-                { tt::ScopedLock l(exp_lock); unpin_export_locked(j.e, self); pin_tok->pinned = false; }
+                { tt::SysvScopedLock l(exp_lock); unpin_export_locked(j.e, self); pin_tok->pinned = false; }
                 exp_pin_release(pin_tok, pin_undo);
                 j.st = (HRESULT)0x80010108;
                 return;
             }
             { tt::AppCall app; stub->AddRef(); }
-            { tt::ScopedLock l(exp_lock); unpin_export_locked(j.e, self); pin_tok->pinned = false; }
+            { tt::SysvScopedLock l(exp_lock); unpin_export_locked(j.e, self); pin_tok->pinned = false; }
         } else if (itf) {
             if (!tt_probe_com_slots(itf, { 1, 2 }, false)) {
-                { tt::ScopedLock l(exp_lock); unpin_export_locked(j.e, self); pin_tok->pinned = false; }
+                { tt::SysvScopedLock l(exp_lock); unpin_export_locked(j.e, self); pin_tok->pinned = false; }
                 exp_pin_release(pin_tok, pin_undo);
                 j.st = (HRESULT)0x80010108;
                 return;
             }
             { tt::AppCall app; itf->AddRef(); }
-            { tt::ScopedLock l(exp_lock); unpin_export_locked(j.e, self); pin_tok->pinned = false; }
+            { tt::SysvScopedLock l(exp_lock); unpin_export_locked(j.e, self); pin_tok->pinned = false; }
         }
         exp_pin_release(pin_tok, pin_undo);
     }
@@ -3249,7 +3250,7 @@ void exec_ndr(CallJob &j)
         if (!ex_tok) { safe_release(s); safe_disconnect(s); safe_release(s); j.st = E_OUTOFMEMORY; return; }
         bool ex_oom = false;
         {
-            tt::ScopedLock l(exp_lock);
+            tt::SysvScopedLock l(exp_lock);
             if (!x->stub && x->itf && !j.e->disconnected) {
                 x->stub = s;   /* export takes one ref, we keep the other */
             } else if (x->stub) {
@@ -3280,7 +3281,7 @@ void exec_ndr(CallJob &j)
             } else {
                 existing = nullptr;
             }
-            { tt::ScopedLock l(exp_lock); unpin_export_locked(j.e, self); ex_tok->pinned = false; }
+            { tt::SysvScopedLock l(exp_lock); unpin_export_locked(j.e, self); ex_tok->pinned = false; }
             exp_pin_release(ex_tok, ex_pin_undo);
             drain_retired_exp_pins();
             crefs.undo(s);
@@ -3389,7 +3390,7 @@ void qi_job(void *a)
 
 void export_unhold_cb(void *p)
 {
-    tt::ScopedLock lk(exp_lock);
+    tt::SysvScopedLock lk(exp_lock);
     unhold_locked((Export *)p, lk);
 }
 
@@ -3428,7 +3429,7 @@ void serve(Conn &c, DWORD client)
             long apt = 0;
             bool was_disc = false;
             {
-                tt::ScopedLock lk(exp_lock);
+                tt::SysvScopedLock lk(exp_lock);
                 e = find_export_locked(h.oid);
                 if (e) for (ExportItf *i : e->itfs) if (i->iid == h.iid) x = i;
                 apt = e ? e->apt : 0;
@@ -3450,7 +3451,7 @@ void serve(Conn &c, DWORD client)
                 if (st < 0) msg_start(w);
                 send_ok = send_msg(c.fd, w, M_REPLY, h.oid, h.iid, h.method, 0, st);
             }
-            if (e) { tt::ScopedLock lk(exp_lock); hold_undo.end(); unhold_locked(e, lk); }
+            if (e) { tt::SysvScopedLock lk(exp_lock); hold_undo.end(); unhold_locked(e, lk); }
             if (!send_ok) return;
             break;
         }
@@ -3458,7 +3459,7 @@ void serve(Conn &c, DWORD client)
             /* bug (review 103 F11): the count was unchecked (INT_MIN, negative releases) and any peer could
              * drop another client's references: only its own or those of marshal data */
             if (h.aux && h.aux <= 65535 && (!h.method || h.method == TABLE_BUCKET || h.method == client)) {
-                tt::ScopedLock lk(exp_lock);
+                tt::SysvScopedLock lk(exp_lock);
                 Export *e = find_export_locked(h.oid);
                 if (e) adjust_locked(e, lk, h.method, -(int32_t)h.aux, h.type == M_RELEASE_SYNC);
             }
@@ -3467,7 +3468,7 @@ void serve(Conn &c, DWORD client)
         }
         case M_ADDREF: case M_CLAIM: {
             {
-                tt::ScopedLock lk(exp_lock);
+                tt::SysvScopedLock lk(exp_lock);
                 Export *e = find_export_locked(h.oid);
                 if (!e) { st = CO_E_OBJNOTCONNECTED_; }
                 else if (h.type == M_CLAIM) {
@@ -3490,7 +3491,7 @@ void serve(Conn &c, DWORD client)
             long apt = 0;
             bool need_qi = false;
             {
-                tt::ScopedLock lk(exp_lock);
+                tt::SysvScopedLock lk(exp_lock);
                 e = find_export_locked(h.oid);
                 if (!e) {
                     bool was_disc = disc_oids.count(h.oid) != 0;
@@ -3512,7 +3513,7 @@ void serve(Conn &c, DWORD client)
                 QiJob q{ e, h.iid, S_OK };
                 HRESULT hr = run_in(apt, qi_job, &q);   /* QueryInterface in the object's apartment */
                 st = hr < 0 ? hr : q.hr;
-                tt::ScopedLock lk(exp_lock);
+                tt::SysvScopedLock lk(exp_lock);
                 hold_undo.end();
                 unhold_locked(e, lk);
             }
@@ -3574,7 +3575,7 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
     Export *e = nullptr;
     tt::IUnknown *drop_id = nullptr;
     {
-        tt::ScopedLock lk(exp_lock);
+        tt::SysvScopedLock lk(exp_lock);
         if (!exports) {
             auto *ex = new (std::nothrow) std::unordered_map<uint64_t, Export *>;
             auto *bi = new (std::nothrow) std::unordered_map<tt::IUnknown *, uint64_t>;
@@ -3610,7 +3611,7 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
     HRESULT hr = S_OK;
     bool ok = export_itf_add(e, iid, &hr, extconn);
     {
-        tt::ScopedLock lk(exp_lock);
+        tt::SysvScopedLock lk(exp_lock);
         if (ok && !e->disconnected) {
             out->pid = (DWORD)getpid(); out->oid = e->oid;
             DWORD bucket = dest;
@@ -3632,7 +3633,7 @@ void orpc::unexport_ref(const ObjRef &ref, DWORD dest)
 {
     if (ref.flags & REF_SENDER) { if (ref.pid != (DWORD)getpid()) oneway(ref.pid, M_RELEASE, ref.oid, (DWORD)getpid(), 1); return; }
     if (ref.pid != (DWORD)getpid() || (ref.flags & REF_NOREF)) return;
-    tt::ScopedLock lk(exp_lock);
+    tt::SysvScopedLock lk(exp_lock);
     Export *e = find_export_locked(ref.oid);
     DWORD bucket = (ref.flags & REF_TABLE) ? TABLE_BUCKET : (ref.flags & REF_UNCLAIMED) ? 0 : dest;
     if (e) adjust_locked(e, lk, bucket, -1);
@@ -3648,7 +3649,7 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD f
     *out = nullptr;
     auto release_sender_ref = [&]() {
         if (ref.pid == (DWORD)getpid() && (ref.flags & REF_SENDER) && from) {
-            tt::ScopedLock lk(exp_lock);
+            tt::SysvScopedLock lk(exp_lock);
             Export *ex = find_export_locked(ref.oid);
             if (ex) adjust_locked(ex, lk, from, -1);
         }
@@ -3660,7 +3661,7 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD f
         OwnQi q{};
         bool same_apt = false;
         {
-            tt::ScopedLock lk(exp_lock);
+            tt::SysvScopedLock lk(exp_lock);
             e = find_export_locked(ref.oid);
             if (!e) return CO_E_OBJNOTCONNECTED_;
             if (e->apt == cur_apt) {
@@ -3681,7 +3682,7 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD f
              * apartment: now outside the lock, in its apartment */
             HRESULT hr = run_in(e->apt, own_qi, &q);
             if (hr >= 0) hr = q.hr;
-            tt::ScopedLock lk(exp_lock);
+            tt::SysvScopedLock lk(exp_lock);
             if (!unclaimed && !(ref.flags & (REF_NOREF | REF_TABLE)) && !e->disconnected) {
                 DWORD bucket = (ref.flags & REF_SENDER) ? from : (DWORD)getpid();
                 int32_t *rp = find_refs_of(e, bucket);
@@ -3694,7 +3695,7 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD f
     }
     ProxyMgr *m = nullptr;
     if (!(ref.flags & REF_UNCLAIMED)) {
-        tt::ScopedLock l(prox_lock);
+        tt::SysvScopedLock l(prox_lock);
         m = find_proxy_locked(ref.pid, ref.oid, cur_apt);
         if (m) mgr_addref(m);
     }
@@ -3725,13 +3726,13 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD f
         }
         bool won = false, oom = false;
         {
-            tt::ScopedLock l(prox_lock);
+            tt::SysvScopedLock l(prox_lock);
             ProxyMgr *existing = find_proxy_locked(ref.pid, ref.oid, cur_apt);
             if (existing) {
                 mgr_addref(existing);
                 m = existing;
             } else {
-                tt::ScopedLock pl(proxy_ptr_lock);
+                tt::SysvScopedLock pl(proxy_ptr_lock);
                 size_t p_need = 0, lp_need = 0, tot = 0;
                 if (!orpc_hash_insert_bytes(proxies, &p_need) ||
                     !orpc_hash_insert_bytes(live_proxy_ptrs, &lp_need) ||
@@ -3767,7 +3768,7 @@ void orpc::drop_ref(const ObjRef &ref)
     if (ref.flags & REF_NOREF) return;
     DWORD bucket = (ref.flags & REF_TABLE) ? TABLE_BUCKET : (ref.flags & REF_UNCLAIMED) ? 0 : (DWORD)getpid();
     if (ref.pid == (DWORD)getpid()) {
-        tt::ScopedLock lk(exp_lock);
+        tt::SysvScopedLock lk(exp_lock);
         Export *e = find_export_locked(ref.oid);
         if (e) adjust_locked(e, lk, bucket, -1);
         return;
@@ -4105,7 +4106,7 @@ bool orpc::run_sta_calls(void)
 {
     Apt *a = my_apt;
     if (!a) return false;
-    { tt::ScopedLock l(a->lock); if (a->q.empty()) return false; }
+    { tt::SysvScopedLock l(a->lock); if (a->q.empty()) return false; }
     drain(a, true);   /* each call leaves the queue before it runs, without the lock; its WM_ORPC finds nothing then */
     return true;
 }
@@ -4202,7 +4203,7 @@ void drain_retired_calls()
     StaCall *sl = nullptr;
     MtaCall *ml = nullptr;
     {
-        tt::ScopedLock l(retired_call_lock);
+        tt::SysvScopedLock l(retired_call_lock);
         sl = retired_sta_head; __atomic_store_n(&retired_sta_head, (StaCall *)nullptr, __ATOMIC_RELEASE);
         ml = retired_mta_head; __atomic_store_n(&retired_mta_head, (MtaCall *)nullptr, __ATOMIC_RELEASE);
         sta_u.held(sl);
@@ -4418,7 +4419,7 @@ void teardown_exports(Export *gone, bool release_extconn)
                 return true;
             };
             {
-                tt::ScopedLock l(exp_lock);
+                tt::SysvScopedLock l(exp_lock);
                 if (!waited) {
                     for (;;) {
                         bool wait_pin = false;
@@ -4474,7 +4475,7 @@ void teardown_exports(Export *gone, bool release_extconn)
     }
     Export *unheld = nullptr;
     {
-        tt::ScopedLock lk(exp_lock);
+        tt::SysvScopedLock lk(exp_lock);
         for (Export *e = gone; e; ) {
             Export *next = e->teardown_next;
             e->teardown_next = nullptr;
@@ -4497,7 +4498,7 @@ void tt_orpc_disconnect_object(tt::IUnknown *identity, long apt)
     if (!identity) return;
     Export *gone = nullptr;
     {
-        tt::ScopedLock l(exp_lock);
+        tt::SysvScopedLock l(exp_lock);
         if (exports && by_identity) {
             auto bit = by_identity->find(identity);
             if (bit != by_identity->end()) {
@@ -4523,7 +4524,7 @@ void orpc::apartment_ended(long apt)
     /* RCM-5: disconnect all client proxies belonging to this apartment (both STA and MTA) and return server refs */
     ProxyMgr *disc_proxies = nullptr;
     {
-        tt::ScopedLock l(prox_lock);
+        tt::SysvScopedLock l(prox_lock);
         for (auto it = proxies.begin(); it != proxies.end();) {
             ProxyMgr *m = it->second;
             if (m->apt == apt) {
@@ -4540,7 +4541,7 @@ void orpc::apartment_ended(long apt)
         ProxyMgr *next = m->disc_next;
         m->disc_next = nullptr;
         {
-            tt::ScopedLock l(m->lock);
+            tt::SysvScopedLock l(m->lock);
             for (ProxyItf *p : m->itfs)
                 if (p->chan) __atomic_store_n(&p->chan->disconnected, true, __ATOMIC_RELEASE);
         }
@@ -4555,7 +4556,7 @@ void orpc::apartment_ended(long apt)
     Apt *a = nullptr;
     if (apt > 0) {
         {
-            tt::ScopedWrLock l(apts_lock);
+            tt::SysvScopedWrLock l(apts_lock);
             auto it = apts.find(apt);
             if (it != apts.end() && it->second == my_apt) { a = it->second; apts.erase(it); }
         }
@@ -4566,7 +4567,7 @@ void orpc::apartment_ended(long apt)
             for (;;) {
                 Job *j = nullptr;
                 {
-                    tt::ScopedLock lk(a->lock);
+                    tt::SysvScopedLock lk(a->lock);
                     if (!a->q.empty()) { j = a->q.front(); a->q.pop_front(); }
                     else { a->dead = true; pthread_cond_broadcast(&a->cond); }   /* with the lock: nothing is posted after the last check */
                 }
@@ -4582,7 +4583,7 @@ void orpc::apartment_ended(long apt)
      * dispatcher that holds one for a call (queued here, failing now) frees the record when it is done. */
     Export *gone = nullptr;
     {
-        tt::ScopedLock lk(exp_lock);
+        tt::SysvScopedLock lk(exp_lock);
         if (exports)
             for (auto it = exports->begin(); it != exports->end();) {
                 Export *e = it->second;
@@ -4603,7 +4604,7 @@ void orpc::apartment_ended(long apt)
         if (me) __atomic_store_n(&me->msg_wake_fd1, 0, __ATOMIC_SEQ_CST);
         bool defer_free = false;
         {
-            tt::ScopedLock lk(a->lock);
+            tt::SysvScopedLock lk(a->lock);
             if (a->waits) { __atomic_store_n(&a->free_pending, true, __ATOMIC_RELEASE); defer_free = true; }
         }
         if (defer_free) return;   /* inside an incoming call: the outer rpc() wait frees it */

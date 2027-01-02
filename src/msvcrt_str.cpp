@@ -289,21 +289,60 @@ static void str_case(char *s, size_t n, bool upper, void *loc, bool ucrt)
         else if (m[c] != c) s[i] = (char)m[c];
     }
 }
-template <bool U> static CDECL char *strlwr_l_(char *s, void *l) { if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; } str_case(s, (size_t)-1, false, l, U); return s; }
-template <bool U> static CDECL char *strupr_l_(char *s, void *l) { if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; } str_case(s, (size_t)-1, true, l, U); return s; }
-template <bool U> static CDECL char *strlwr_(char *s) { return strlwr_l_<U>(s, NULL); }
-template <bool U> static CDECL char *strupr_(char *s) { return strupr_l_<U>(s, NULL); }
-template <crt_dll D, bool U = (D == CRT_UCRT)> static int str_case_s(char *s, size_t n, bool upper, void *l)
+static CDECL __attribute__((noinline, cold)) char *str_case_null_ms(void)
+{
+    tt_crt_invalid_parameter();
+    errno = EINVAL;
+    return NULL;
+}
+template <bool U> static CDECL __attribute__((noinline, cold)) void str_case_slow_ms(char *s, size_t n, bool upper, void *l)
+{
+    str_case(s, n, upper, l, U);
+}
+template <crt_dll D> static CDECL __attribute__((noinline, cold)) int str_case_s_refuse_ms(char *s, size_t n)
 {
     if (!s || (D == CRT_SHARED && !n)) return crt_refuse<D>();
-    if (strnlen(s, n) == n) { s[0] = 0; return crt_refuse<D>(); }   /* size 0 too (sweep324 p3._strlwr_s size0) */
-    str_case(s, n, upper, l, U);
+    s[0] = 0;   /* size 0 too (sweep324 p3._strlwr_s size0) */
+    return crt_refuse<D>();
+}
+template <bool U, bool Upper> static __attribute__((always_inline)) inline char *str_case_body(char *s, void *l)
+{
+    if (__builtin_expect(!s, 0)) return str_case_null_ms();
+    const unsigned char *m = l ? (Upper ? crt_upper_loc_fast(l) : crt_lower_loc_fast(l))
+                               : __atomic_load_n(Upper ? &crt_upper_fast[U ? 1 : 0] : &crt_lower_fast[U ? 1 : 0], __ATOMIC_RELAXED);
+    if (__builtin_expect(!m, 0)) { str_case_slow_ms<U>(s, (size_t)-1, Upper, l); return s; }
+    for (char *p = s; ; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (!c) return s;
+        if (__builtin_expect(c >= 0x80, 0)) { str_case_slow_ms<U>(p, (size_t)-1, Upper, l); return s; }
+        unsigned char mc = m[c];
+        if (mc != c) *p = (char)mc;
+    }
+}
+template <crt_dll D, bool U, bool Upper> static __attribute__((always_inline)) inline int str_case_s_body(char *s, size_t n, void *l)
+{
+    if (__builtin_expect(!s || !n, 0)) return str_case_s_refuse_ms<D>(s, n);
+    size_t len = scan_len((const uint8_t *)s, n);
+    if (__builtin_expect(len == n, 0)) return str_case_s_refuse_ms<D>(s, n);
+    const unsigned char *m = l ? (Upper ? crt_upper_loc_fast(l) : crt_lower_loc_fast(l))
+                               : __atomic_load_n(Upper ? &crt_upper_fast[U ? 1 : 0] : &crt_lower_fast[U ? 1 : 0], __ATOMIC_RELAXED);
+    if (__builtin_expect(!m, 0)) { str_case_slow_ms<U>(s, len, Upper, l); return 0; }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (__builtin_expect(c >= 0x80, 0)) { str_case_slow_ms<U>(s + i, len - i, Upper, l); return 0; }
+        unsigned char mc = m[c];
+        if (mc != c) s[i] = (char)mc;
+    }
     return 0;
 }
-template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL int tt__strlwr_s(char *s, size_t n) { return str_case_s<D, U>(s, n, false, NULL); }
-template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL int tt__strupr_s(char *s, size_t n) { return str_case_s<D, U>(s, n, true, NULL); }
-template <bool U> static CDECL int strlwr_s_l_(char *s, size_t n, void *l) { return str_case_s<CRT_SHARED, U>(s, n, false, l); }
-template <bool U> static CDECL int strupr_s_l_(char *s, size_t n, void *l) { return str_case_s<CRT_SHARED, U>(s, n, true, l); }
+template <bool U> static CDECL TT_NOSP char *strlwr_l_(char *s, void *l) { return str_case_body<U, false>(s, l); }
+template <bool U> static CDECL TT_NOSP char *strupr_l_(char *s, void *l) { return str_case_body<U, true>(s, l); }
+template <bool U> static CDECL TT_NOSP char *strlwr_(char *s) { return str_case_body<U, false>(s, NULL); }
+template <bool U> static CDECL TT_NOSP char *strupr_(char *s) { return str_case_body<U, true>(s, NULL); }
+template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL TT_SCAN_FN int tt__strlwr_s(char *s, size_t n) { return str_case_s_body<D, U, false>(s, n, NULL); }
+template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL TT_SCAN_FN int tt__strupr_s(char *s, size_t n) { return str_case_s_body<D, U, true>(s, n, NULL); }
+template <bool U> static CDECL TT_SCAN_FN int strlwr_s_l_(char *s, size_t n, void *l) { return str_case_s_body<CRT_SHARED, U, false>(s, n, l); }
+template <bool U> static CDECL TT_SCAN_FN int strupr_s_l_(char *s, size_t n, void *l) { return str_case_s_body<CRT_SHARED, U, true>(s, n, l); }
 static CDECL TT_SCAN_FN char *tt__strrev(char *s) { TT_LEAF(); size_t n = scan_len((const uint8_t *)s, SIZE_MAX); for (size_t i = 0; i < n / 2; i++) { char t = s[i]; s[i] = s[n - 1 - i]; s[n - 1 - i] = t; } return s; }
 /* the CRT's messages for Windows' errno numbers (msvcrt.cpp's _sys_errlist), not the host's text */
 static CDECL char *tt_strerror(int e) { return (char *)crt_strerror(e); }

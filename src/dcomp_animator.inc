@@ -113,7 +113,7 @@ bool animator_switch(Target *t)
     UINT cw, ch;
     tt::UnwindUndo pres_u((void *)nullptr, target_drop_presenting, true);
     {
-        Lock l;
+        SysvLock l;
         if (t->may != Target::YES || !t->chain || t->waitable || t->dead || !client_size(t, &cw, &ch)) return true;
         if (t->presenting || t->claims) return false;
         o[0] = t->rtv; o[1] = t->bb; o[2] = t->chain;
@@ -137,7 +137,7 @@ bool animator_switch(Target *t)
     tt_vk_keep_child(NULL);
     TT_TRACE("dcomp: window %p: the old swapchain went in %.1f ms (frames on the GPU), the animator's came in %.1f ms\n", t->hwnd, (t1 - t0) / 1e4, ((int64_t)tt_qpc_100ns() - t1) / 1e4);
     {
-        Lock l;
+        SysvLock l;
         if (chain && !t->dead && com_ptr(t->chain_dev) == com_ptr(dev)) { t->chain = chain; t->latency = latency; t->waitable = true; t->cw = cw; t->ch = ch; chain = NULL; latency = NULL; }
     }
     tt::UnwindUndo ch_u(chain, d11_rel_unwind);
@@ -145,7 +145,7 @@ bool animator_switch(Target *t)
     ch_u.end(); rel(chain);
     dev_u.end(); com_unpin(dev);
     {
-        Lock l;
+        SysvLock l;
         t->presenting = t->by_animator = t->switching = false;   /* (a compose left meanwhile: pending, done by animator_show next) */
         pres_u.held(nullptr);
         wake_idle();
@@ -284,7 +284,7 @@ void animator_show(Target *t, ComNode *dev_node, int64_t frame, int64_t period)
     AnimatorWaitHandle *wh = NULL;
     tt::UnwindUndo wait_u((void *)nullptr, animator_retire_wait, /*at_end=*/true);
     {
-        Lock l;
+        SysvLock l;
         if (t->latency && !t->dead) {
             {
                 tt::NoStop ns;
@@ -359,7 +359,7 @@ void animator_show(Target *t, ComNode *dev_node, int64_t frame, int64_t period)
             if (chain) present_chain(t, chain, 0);   /* (the vblank wait below paces) */
         }
         if (c.in) break;
-        Lock l;
+        SysvLock l;
         if (t->may == Target::YES) t->may = Target::OFF;
         TT_TRACE("dcomp: target %p: the program turned multithread protection off: animations move at its commits and presents only\n", (void *)t);
         break;
@@ -371,7 +371,7 @@ void animator_show(Target *t, ComNode *dev_node, int64_t frame, int64_t period)
     other_u.end(); com_unpin(other);
     chain_u.end(); rel(chain);
     if (!chain) return;
-    Lock l;
+    SysvLock l;
     t->presenting = t->by_animator = false;
     pres_u.held(nullptr);
     wake_idle();
@@ -401,7 +401,7 @@ void animator_drop_due_drain(AnimatorDueBatch *b)
     while (!b->v.empty()) {
         ComNode *dev = NULL;
         {
-            Lock l;
+            SysvLock l;
             if (!b->v.empty()) {
                 dev = b->v.back().dev;
                 b->v.back().dev = NULL;
@@ -410,7 +410,7 @@ void animator_drop_due_drain(AnimatorDueBatch *b)
         if (dev) com_unpin(dev);
         Target *del = NULL;
         {
-            Lock l;
+            SysvLock l;
             if (!b->v.empty()) {
                 Target *cur = b->v.back().t;
                 b->v.back().t = NULL;
@@ -492,11 +492,11 @@ WINAPI DWORD animator_main(void *)
             Target *t = due->v.back().t;
             ComNode *dev = due->v.back().dev;
             animator_show(t, dev, st.next, period);
-            { Lock l; due->v.back().dev = NULL; }
+            { SysvLock l; due->v.back().dev = NULL; }
             if (dev) com_unpin(dev);
             Target *del = NULL;
             {
-                Lock l;
+                SysvLock l;
                 due->v.back().t = NULL;
                 due->v.pop_back();
                 del = t->drop(&due->junk);
@@ -537,7 +537,7 @@ void start_animator()
         __atomic_store_n(&animator_runs, false, __ATOMIC_SEQ_CST);
     }, true);
     {
-        Lock l;
+        SysvLock l;
         __atomic_store_n(&animator_wanted, false, __ATOMIC_RELAXED);
         if (animator_runs) return;
         __atomic_store_n(&animator_runs, true, __ATOMIC_SEQ_CST);
@@ -568,7 +568,7 @@ void start_animator()
     }
     tt_nosuspend_leave();
     delete th;
-    Lock l;
+    SysvLock l;
     __atomic_store_n(&animator_runs, false, __ATOMIC_SEQ_CST);
     runs_u.end();
     TT_TRACE("dcomp: no thread for animations: they move at the program's commits and presents only\n");

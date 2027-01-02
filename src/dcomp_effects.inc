@@ -15,7 +15,7 @@ struct FilterBase {
     {
         std::vector<tt::IUnknown *> old;
         {
-            Lock l;
+            SysvLock l;
             old.swap(inputs);
             filter_inputs.clear();
         }
@@ -75,7 +75,7 @@ template <class I> struct FilterObj : Obj<I, DCompKind::None>, FilterBase {
     }
     void destroy() override
     {
-        { Lock l; filter_inputs.clear(); }
+        { SysvLock l; filter_inputs.clear(); }
         destroy_cb(this);
     }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &g, void **out) override
@@ -104,7 +104,7 @@ template <class I> struct FilterObj : Obj<I, DCompKind::None>, FilterBase {
         tt::IUnknown *old = NULL;
         bool cycle = false, oom = false;
         {
-            Lock l;
+            SysvLock l;
             int reach = in_fe ? filter_reaches_locked(in_fe, this) : 0;
             if (reach < 0) {
                 oom = true;
@@ -174,7 +174,7 @@ struct BrightnessEffect final : FilterObj<IDCompBrightnessEffect> {
         Vec2F v;
         if (!dcomp_read_ref(pt, &v) || !isfinite(v.x) || !isfinite(v.y) ||
             v.x < 0.0f || v.x > 1.0f || v.y < 0.0f || v.y > 1.0f) return E_INVALIDARG;
-        Lock l; touch(); vx.set(v.x); vy.set(v.y); return S_OK;
+        SysvLock l; touch(); vx.set(v.x); vy.set(v.y); return S_OK;
     }
     HRESULT WINAPI SetWhitePoint(const Vec2F &pt) override { return set_pt(white_x, white_y, pt); }
     HRESULT WINAPI SetBlackPoint(const Vec2F &pt) override { return set_pt(black_x, black_y, pt); }
@@ -201,7 +201,7 @@ struct ColorMatrixEffect final : FilterObj<IDCompColorMatrixEffect> {
     {
         M5x4 mv;
         if (!dcomp_read_ref(m, &mv) || !all_finite(&mv.m[0][0], 20)) return E_INVALIDARG;
-        Lock l; touch();
+        SysvLock l; touch();
         for (int i = 0; i < 20; i++) mat[i].set((&mv.m[0][0])[i]);
         return S_OK;
     }
@@ -220,7 +220,7 @@ struct ShadowEffect final : FilterObj<IDCompShadowEffect> {
     {
         Vec4F cv;
         if (!dcomp_read_ref(color, &cv) || !all_finite(&cv.x, 4)) return E_INVALIDARG;
-        Lock l; touch(); r.set(cv.x); g.set(cv.y); b.set(cv.z); a.set(cv.w); return S_OK;
+        SysvLock l; touch(); r.set(cv.x); g.set(cv.y); b.set(cv.z); a.set(cv.w); return S_OK;
     }
     HRESULT WINAPI SetRedA(void *anim) override { return follow(r, anim); }
     HRESULT WINAPI SetRed(float v) override { return set(r, v); }
@@ -320,13 +320,13 @@ struct TableTransferEffect final : FilterObj<IDCompTableTransferEffect> {
         std::unique_ptr<Val[]> nv(new (std::nothrow) Val[count]);
         if (!nv) return E_OUTOFMEMORY;
         for (UINT i = 0; i < count; i++) nv[i].set(tmp.p[i]);
-        { Lock l; touch(); tables[ch] = std::move(nv); table_len[ch] = count; }
+        { SysvLock l; touch(); tables[ch] = std::move(nv); table_len[ch] = count; }
         return S_OK;
     }
     HRESULT set_table_val(int ch, UINT idx, float v)
     {
         if (!isfinite(v)) return E_INVALIDARG;
-        Lock l;
+        SysvLock l;
         if (idx >= table_len[ch]) return E_INVALIDARG;
         touch();
         tables[ch][idx].set(v);
@@ -337,7 +337,7 @@ struct TableTransferEffect final : FilterObj<IDCompTableTransferEffect> {
         std::shared_ptr<const Curve> cv = curve_of(anim, core);
         if (!cv) return E_INVALIDARG;
         int64_t nf = next_frame();
-        Lock l;
+        SysvLock l;
         if (idx >= table_len[ch]) return E_INVALIDARG;
         touch();
         tables[ch][idx].set(std::move(cv), nf);
@@ -382,7 +382,7 @@ struct ArithmeticCompositeEffect final : FilterObj<IDCompArithmeticCompositeEffe
     {
         Vec4F cv;
         if (!dcomp_read_ref(c, &cv) || !all_finite(&cv.x, 4)) return E_INVALIDARG;
-        Lock l; touch();
+        SysvLock l; touch();
         coeff[0].set(cv.x); coeff[1].set(cv.y); coeff[2].set(cv.z); coeff[3].set(cv.w);
         return S_OK;
     }
@@ -409,7 +409,7 @@ struct AffineTransform2DEffect final : FilterObj<IDCompAffineTransform2DEffect> 
     {
         M3x2 mv;
         if (!dcomp_read_ref(m, &mv) || !all_finite(&mv.m11, 6)) return E_INVALIDARG;
-        Lock l; touch();
+        SysvLock l; touch();
         for (int i = 0; i < 6; i++) mat[i].set((&mv.m11)[i]);
         return S_OK;
     }

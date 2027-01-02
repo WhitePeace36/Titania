@@ -4504,13 +4504,9 @@ void *icmp_reactor_main(void *)   /* native thread: no TEB access */
         for (size_t batch = 0;; batch++) {
             for (int i = 0; i < n; i++) {
                 if (!evs[i].data.ptr) {
-                    for (;;) {
-                        uint64_t v;
-                        ssize_t rr = read(wfd, &v, sizeof v);
-                        if (rr > 0) continue;
-                        if (rr < 0 && errno == EINTR) continue;
-                        break;
-                    }
+                    uint64_t v;
+                    ssize_t rr;
+                    do { rr = read(wfd, &v, sizeof v); } while (rr < 0 && errno == EINTR);
                     continue;
                 }
                 echo_job *j = (echo_job *)evs[i].data.ptr;

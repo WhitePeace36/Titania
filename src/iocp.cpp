@@ -2555,11 +2555,8 @@ static inline void iocp_drain_eventfd(int fd)
 {
     tt::KeepErrno ke;
     uint64_t evv = 0;
-    for (;;) {
-        ssize_t r = read(fd, &evv, sizeof evv);
-        if (r > 0 || (r < 0 && errno == EINTR)) continue;
-        break;
-    }
+    ssize_t r;
+    do { r = read(fd, &evv, sizeof evv); } while (r < 0 && errno == EINTR);
 }
 inline pending *pend_erase_and_promote_locked(PendShard &S, pending *p, PendState next_state, int next_cancel_fd)
 {
@@ -3254,6 +3251,7 @@ void *reactor_main(void *)
         }
     };
     struct epoll_event evs[64];
+    std::vector<int> cfds;
     bool kick_fired = true;
     for (;;) {
         if (kick_fired || __atomic_load_n(&g_reactor.kicked, __ATOMIC_ACQUIRE) != 0u) {
@@ -3262,7 +3260,7 @@ void *reactor_main(void *)
             __atomic_store_n(&g_reactor.kicked, 0u, __ATOMIC_SEQ_CST);
             for (;;) {
                 pending *batch = nullptr;
-                std::vector<int> cfds;
+                cfds.clear();
                 bool scan_all = false;
                 {
                     tt::SysvScopedLock l(g_reactor.lock);

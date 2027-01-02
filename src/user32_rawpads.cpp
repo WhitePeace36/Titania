@@ -15,6 +15,7 @@
 #include "util/poll_eintr.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
+#include "util/sysv_lock.h"
 
 uint64_t tt_user32::raw_pad_rt[3] __attribute__((aligned(8)));
 static pthread_mutex_t look_lock = PTHREAD_MUTEX_INITIALIZER, pads_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -64,7 +65,7 @@ static void send_state(raw_pad &p)           /* pads_lock held; the report tt_hi
 static void on_joy(void *, uint32_t id, int type, int code, int v)
 {
     if (__atomic_load_n(&wake_fd, __ATOMIC_RELAXED) < 0) return;
-    tt::ScopedLock l(pads_lock);
+    tt::SysvScopedLock l(pads_lock);
     if (wake_fd < 0) return;
     if (type == TT_JOY_ADDED) { wake_locked(); return; }   /* (what it is, is asked outside the joystick lock) */
     raw_pad *p = find_locked(id);
@@ -88,16 +89,16 @@ static void follow(raw_pad &p)
     int abs[ABS_CNT];
     uint8_t keys[KEY_CNT / 8 + 1];
     {
-        tt::ScopedLock l(pads_lock);
+        tt::SysvScopedLock l(pads_lock);
         if (p.live || wake_fd < 0 || !route_of(p.usage).on) return;
         p.live = true; p.synced = false; p.seen_abs = 0; memset(p.seen_keys, 0, sizeof p.seen_keys);
     }
     if (!tt_joy_state(p.id, abs, keys)) {
-        tt::ScopedLock l(pads_lock);
+        tt::SysvScopedLock l(pads_lock);
         p.live = false;
         return;
     }
-    tt::ScopedLock l(pads_lock);
+    tt::SysvScopedLock l(pads_lock);
     if (!p.live || wake_fd < 0 || !route_of(p.usage).on || find_locked(p.id) != &p) {
         p.live = p.synced = false;
         return;
@@ -175,7 +176,7 @@ static bool look_locked(void)                /* look_lock held; true: a pad is l
         if (!there) return true;
     }
     {
-        tt::ScopedLock l(pads_lock);
+        tt::SysvScopedLock l(pads_lock);
         std::erase_if(pads, [&](const raw_pad_ref &p) {
             for (int i = 0; i < n; i++) if (js[i].id == p->id) return false;
             announce(*p, 2);
@@ -189,7 +190,7 @@ static bool look_locked(void)                /* look_lock held; true: a pad is l
         if (!p) { coming = true; continue; }
         bool do_follow = false;
         {
-            tt::ScopedLock l(pads_lock);
+            tt::SysvScopedLock l(pads_lock);
             if (!tt::try_vec_grow(pads, pads.size() + 1)) { coming = true; continue; }
             pads.push_back(p);
             announce(*p, 1);
@@ -205,7 +206,7 @@ static bool look_locked(void)                /* look_lock held; true: a pad is l
 std::vector<raw_pad_ref> tt_user32::raw_pads_known(void)
 {
     std::vector<raw_pad_ref> out;
-    tt::ScopedLock l(pads_lock);
+    tt::SysvScopedLock l(pads_lock);
     if (tt::try_vec_grow(out, pads.size())) out.assign(pads.begin(), pads.end());
     return out;
 }
@@ -220,7 +221,7 @@ raw_pad_ref tt_user32::raw_pad_of(const tt_joy_info &j, bool described)
         return p;
     }
     {
-        tt::ScopedLock s(look_lock);
+        tt::SysvScopedLock s(look_lock);
         look_locked();
     }
     for (const raw_pad_ref &p : raw_pads_known()) if (p->id == j.id) return p;
@@ -232,7 +233,7 @@ void tt_user32::raw_pads_look(void)
 {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, [] { tt_joy_listen(on_joy, nullptr); });
-    tt::ScopedLock s(look_lock);
+    tt::SysvScopedLock s(look_lock);
     look_locked();
 }
 
@@ -250,9 +251,9 @@ static void *reader(void *arg)
         pf.assign(1, { wake, POLLIN, 0 });
         std::vector<raw_pad_ref> hid_pads;
         {
-            tt::ScopedLock s(look_lock);
+            tt::SysvScopedLock s(look_lock);
             {
-                tt::ScopedLock l(pads_lock);
+                tt::SysvScopedLock l(pads_lock);
                 if (!any_route()) {              /* nobody asks any more: the next registration starts another reader */
                     for (raw_pad_ref &p : pads) { if (p->fd >= 0) close(p->fd); p->fd = -1; p->dead = p->live = p->synced = false; }
                     __atomic_store_n(&wake_fd, -1, __ATOMIC_RELAXED);
@@ -266,7 +267,7 @@ static void *reader(void *arg)
                 bool on = route_of(p->usage).on;
                 if (p->dev < 0) {
                     if (on) follow(*p);
-                    else { tt::ScopedLock l(pads_lock); p->live = p->synced = false; }
+                    else { tt::SysvScopedLock l(pads_lock); p->live = p->synced = false; }
                 } else {
                     if (tt::try_vec_grow(hid_pads, hid_pads.size() + 1))
                         hid_pads.push_back(p);
@@ -282,7 +283,7 @@ static void *reader(void *arg)
         }
         for (bool same = true; same && tt_poll_eintr(pf.data(), pf.size(), coming ? 10 : -1) > 0; ) {
             if (pf[0].revents) {
-                tt::ScopedLock l(pads_lock);
+                tt::SysvScopedLock l(pads_lock);
                 uint64_t v; ssize_t r;
                 do { r = read(wake, &v, sizeof v); } while (r < 0 && errno == EINTR);
                 (void)r;
@@ -302,7 +303,7 @@ static void *reader(void *arg)
 }
 void tt_user32::raw_pads_changed(void)
 {
-    tt::ScopedLock l(pads_lock);
+    tt::SysvScopedLock l(pads_lock);
     if (wake_fd >= 0) { wake_locked(); return; }
     if (!any_route()) return;
     int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);

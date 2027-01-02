@@ -1416,11 +1416,8 @@ void drain_eventfd(int fd)
 {
     tt::KeepErrno ke;
     uint64_t tmp;
-    for (;;) {
-        ssize_t r = read(fd, &tmp, sizeof tmp);
-        if (r > 0 || (r < 0 && errno == EINTR)) continue;
-        break;
-    }
+    ssize_t r;
+    do { r = read(fd, &tmp, sizeof tmp); } while (r < 0 && errno == EINTR);
 }
 
 void finish_io_stop_locked()

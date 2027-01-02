@@ -2312,11 +2312,8 @@ static void *ras_watch_thread(void *)
         }
         if (pfds[1].revents & POLLIN) {
             uint64_t v = 0;
-            for (;;) {
-                ssize_t r = read(wake, &v, sizeof v);
-                if (r > 0 || (r < 0 && errno == EINTR)) continue;
-                break;
-            }
+            ssize_t r;
+            do { r = read(wake, &v, sizeof v); } while (r < 0 && errno == EINTR);
         }
         if (pfds[0].revents & POLLIN) {
             std::vector<tt_object *> to_signal;

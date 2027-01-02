@@ -1464,12 +1464,9 @@ void *input_thread(void *)
         for (size_t i = 0; i < pf.size(); i++) {
             if (!pf[i].revents) continue;
             if (pf[i].fd == xi.wake) {
-                for (;;) {
-                    uint64_t v;
-                    ssize_t dr = read(xi.wake, &v, sizeof v);
-                    if (dr > 0 || (dr < 0 && errno == EINTR)) continue;
-                    break;
-                }
+                uint64_t v;
+                ssize_t dr;
+                do { dr = read(xi.wake, &v, sizeof v); } while (dr < 0 && errno == EINTR);
                 continue;
             }
             if (!who[i]) {   /* inotify: new or changed nodes, or SteamVirtualGamepadInfo file changed */

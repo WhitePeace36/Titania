@@ -25,7 +25,7 @@ struct Animation final : Obj<IDCompAnimation, DCompKind::Animation> {
     HRESULT WINAPI add(Curve::Kind kind, double at, double a, double b = 0, double d = 0, double e = 0)
     {
         if (!isfinite(at) || !isfinite(a) || !isfinite(b) || !isfinite(d) || !isfinite(e) || at < 0) return E_INVALIDARG;
-        Lock l;
+        SysvLock l;
         /* in ascending order, nothing after the end, which may cut the last one to nothing (an animation of length 0); a
          * repeat needs something before it to repeat */
         if (!c->segs.empty() && (at < c->segs.back().at || (at == c->segs.back().at && kind != Curve::END) || c->segs.back().kind == Curve::END)) return E_INVALIDARG;
@@ -41,7 +41,7 @@ struct Animation final : Obj<IDCompAnimation, DCompKind::Animation> {
     {
         auto nc = tt::try_make_shared<Curve>();
         if (!nc) return E_OUTOFMEMORY;
-        Lock l;
+        SysvLock l;
         c = std::move(nc);
         return S_OK;
     }
@@ -79,7 +79,7 @@ std::shared_ptr<const Curve> curve_of(void *animation, Core *c)
     if (!a) return NULL;
     std::shared_ptr<const Curve> cv;
     if (a->core == c) {
-        Lock l;
+        SysvLock l;
         if (!a->c->segs.empty()) cv = a->c;
     }
     a->Release();
@@ -303,7 +303,7 @@ struct Matrix2 final : XObj<IDCompMatrixTransform> {
     {
         M3x2 mv;
         if (!dcomp_read_ref(v, &mv) || !all_finite(&mv.m11, 6)) return E_INVALIDARG;
-        Lock l; touch();
+        SysvLock l; touch();
         for (int r = 0; r < 3; r++) for (int c = 0; c < 2; c++) p[at(r, c)].set((&mv.m11)[r * 2 + c]);
         return S_OK;
     }
@@ -317,7 +317,7 @@ struct Matrix3 final : XObj<IDCompMatrixTransform3D> {
     {
         M44 mv;
         if (!dcomp_read_ref(v, &mv) || !all_finite(&mv.m[0][0], 16)) return E_INVALIDARG;
-        Lock l; touch();
+        SysvLock l; touch();
         for (int i = 0; i < 16; i++) p[i].set((&mv.m[0][0])[i]);
         return S_OK;
     }

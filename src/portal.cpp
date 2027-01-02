@@ -530,11 +530,8 @@ void gs_close_session(DBusConnection *c, std::string &session_path)
 void drain_eventfd(int fd)
 {
     uint64_t v;
-    for (;;) {
-        ssize_t r = read(fd, &v, sizeof v);
-        if (r > 0 || (r < 0 && errno == EINTR)) continue;
-        break;
-    }
+    ssize_t r;
+    do { r = read(fd, &v, sizeof v); } while (r < 0 && errno == EINTR);
 }
 
 void *gs_worker(void *)

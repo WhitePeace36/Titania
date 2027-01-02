@@ -19,6 +19,7 @@
 #include "util/fiber_tls.h"
 #include "util/try_alloc.h"
 #include "util/com_cold.h"
+#include "util/sysv_lock.h"
 #include <cstdarg>
 #include <new>
 #include <pthread.h>
@@ -374,7 +375,7 @@ struct HandlerNode {
         {
             VecNode *node = nullptr;
             {
-                tt::ScopedLock lk(pool_mu);
+                tt::SysvScopedLock lk(pool_mu);
                 if (pool_head) {
                     node = pool_head;
                     pool_head = node->next;
@@ -389,7 +390,7 @@ struct HandlerNode {
             if (!node) return;
             node->v.clear();
             if (node->v.capacity() <= 64) {
-                tt::ScopedLock lk(pool_mu);
+                tt::SysvScopedLock lk(pool_mu);
                 if (pool_cnt < kPoolCap) {
                     node->next = pool_head;
                     pool_head = node;
@@ -523,7 +524,7 @@ public:
             node->apt = tt_winrt_delegate_apt(handler);
         }
         AsyncHandlerNode *to_invoke = nullptr;
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         if (closed_) {
             lk2.unlock();
             return E_ILLEGAL_METHOD_CALL_;
@@ -556,7 +557,7 @@ public:
         if (!handler || !tt_mem_writable(handler, sizeof(*handler))) return E_POINTER;
         *handler = nullptr;
         AsyncHandlerNode *node = nullptr;
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         if (closed_) {
             lk2.unlock();
             return E_ILLEGAL_METHOD_CALL_;
@@ -638,7 +639,7 @@ public:
 
     void mark_completed_status_only()
     {
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         if (!closed_) status_ = ASYNC_COMPLETED_;
         lk2.unlock();
     }
@@ -652,7 +653,7 @@ public:
     void mark_completed()
     {
         AsyncHandlerNode *to_invoke = nullptr;
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         if (closed_) {
             lk2.unlock();
             return;
@@ -849,7 +850,7 @@ public:
         if (!node) { tt::com_release_safe(handler); return E_OUTOFMEMORY; }
         tt::UnwindUndo node_u(node, HandlerNode::release_cb);
         node->apt = tt_winrt_delegate_apt(handler);
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         if (!tt::try_vec_grow(ticks_, ticks_.size() + 1)) {
             lk2.unlock();
             node_u.end();
@@ -871,7 +872,7 @@ public:
     HRESULT WINAPI remove_Tick(EventRegistrationToken token) override
     {
         HandlerNode *removed = nullptr;
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         for (auto it = ticks_.begin(); it != ticks_.end(); ++it) {
             if ((*it)->token == token.value) {
                 removed = *it;
@@ -922,7 +923,7 @@ class DispatcherQueueImpl final : public IDispatcherQueue_CM {
         for (;;) {
             DispatcherQueueTimerImpl *t = nullptr;
             {
-                tt::ScopedLock lk2(lock_);
+                tt::SysvScopedLock lk2(lock_);
                 while (!timers_.empty()) {
                     DispatcherQueueTimerImpl *cand = timers_.back();
                     timers_.pop_back();
@@ -952,7 +953,7 @@ class DispatcherQueueImpl final : public IDispatcherQueue_CM {
             q->stop_all_timers_unlocked(hwnd_to_destroy);
             if (!tables_cleaned) {
                 tables_cleaned = true;
-                tt::ScopedLock lk2(g_dq_table_lock);
+                tt::SysvScopedLock lk2(g_dq_table_lock);
                 for (auto it = g_hwnd_queues.begin(); it != g_hwnd_queues.end();) {
                     if (it->second == q) it = g_hwnd_queues.erase(it);
                     else ++it;
@@ -972,7 +973,7 @@ class DispatcherQueueImpl final : public IDispatcherQueue_CM {
         void finalize_state_and_post()
         {
             std::vector<ShutdownAsyncAction *> extra;
-            tt::ScopedLock lk2(q->lock_);
+            tt::SysvScopedLock lk2(q->lock_);
             q->state_ = QState::ShutDown;
             extra.swap(q->shutdown_actions_);
             lk2.unlock();
@@ -1034,7 +1035,7 @@ private:
         DWORD tid = 0;
         bool is_dedicated = false;
         {
-            tt::ScopedLock lk2(lock_);
+            tt::SysvScopedLock lk2(lock_);
             state_ = QState::ShutDown;
             hw = retired_hwnd_;
             retired_hwnd_ = nullptr;
@@ -1045,7 +1046,7 @@ private:
         }
         stop_all_timers_unlocked(hw);
         {
-            tt::ScopedLock lk2(g_dq_table_lock);
+            tt::SysvScopedLock lk2(g_dq_table_lock);
             for (auto it = g_hwnd_queues.begin(); it != g_hwnd_queues.end();) {
                 if (it->second == this) it = g_hwnd_queues.erase(it);
                 else ++it;
@@ -1086,7 +1087,7 @@ private:
         if (!q) return;
         if (!q->tables_unreg_) {
             q->tables_unreg_ = true;
-            tt::ScopedLock lk2(g_dq_table_lock);
+            tt::SysvScopedLock lk2(g_dq_table_lock);
             for (auto it = g_hwnd_queues.begin(); it != g_hwnd_queues.end();) {
                 if (it->second == q) it = g_hwnd_queues.erase(it);
                 else ++it;
@@ -1159,17 +1160,17 @@ public:
     bool attach_thread(DWORD tid, HWND hwnd)
     {
         {
-            tt::ScopedLock lk2(lock_);
+            tt::SysvScopedLock lk2(lock_);
             owner_tid_ = tid;
             __atomic_store_n(&owner_fid_, tt_fiber_id(), __ATOMIC_RELEASE);
             msg_hwnd_ = hwnd;
         }
         {
-            tt::ScopedLock lk3(g_dq_table_lock);
+            tt::SysvScopedLock lk3(g_dq_table_lock);
             if (!tt::try_vec_grow(g_hwnd_queues, g_hwnd_queues.size() + 1u) ||
                 !tt::try_vec_grow(g_tid_queues, g_tid_queues.size() + 1u)) {
                 lk3.unlock();
-                tt::ScopedLock lk2(lock_);
+                tt::SysvScopedLock lk2(lock_);
                 owner_tid_ = 0;
                 __atomic_store_n(&owner_fid_, 0, __ATOMIC_RELEASE);
                 msg_hwnd_ = nullptr;
@@ -1192,7 +1193,7 @@ public:
 
     HWND msg_hwnd()
     {
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         HWND h = msg_hwnd_;
         lk2.unlock();
         return h;
@@ -1200,7 +1201,7 @@ public:
 
     void unregister_timer(DispatcherQueueTimerImpl *t)
     {
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         for (auto it = timers_.begin(); it != timers_.end(); ++it) {
             if (*it == t) { timers_.erase(it); break; }
         }
@@ -1238,7 +1239,7 @@ public:
     void handle_wm_timer(UINT_PTR timer_id)
     {
         DispatcherQueueTimerImpl *target = nullptr;
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         for (auto *t : timers_) {
             if (t->timer_id() == timer_id) {
                 if (t->try_addref()) target = t;
@@ -1265,7 +1266,7 @@ public:
             q->draining_--;
             tt_mutex_unlock_plain(&q->lock_);
         }, /*at_end=*/true);
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         draining_++;
         drain_undo.held(this);
         lk2.unlock();
@@ -1275,14 +1276,14 @@ public:
             if (max_items && done >= max_items) {
                 HWND h = nullptr;
                 bool more = false;
-                tt::ScopedLock lk3(lock_);
+                tt::SysvScopedLock lk3(lock_);
                 more = !q_high_.empty() || !q_normal_.empty() || !q_low_.empty();
                 h = msg_hwnd_;
                 lk3.unlock();
                 if (more && h) cm_post_message(h, WM_DQ_WAKE_, 0, 0);
                 break;
             }
-            tt::ScopedLock lk3(lock_);
+            tt::SysvScopedLock lk3(lock_);
             IDispatcherQueueHandler_ *cb = pop_next_locked();
             lk3.unlock();
             if (!cb) break;
@@ -1292,7 +1293,7 @@ public:
             done++;
         }
 
-        tt::ScopedLock lk3(lock_);
+        tt::SysvScopedLock lk3(lock_);
         draining_--;
         drain_undo.end();
         lk3.unlock();
@@ -1306,7 +1307,7 @@ public:
         refs.hold(this);
 
         /* Re-entrancy guard (H2): only one caller transitions into ShutdownStarting -> ShutDown. */
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         if (state_ >= QState::ShutdownStarting) {
             lk2.unlock();
             return;
@@ -1320,7 +1321,7 @@ public:
             bool defer = false;
             bool post_pinned = false;
             HWND h = nullptr;
-            tt::ScopedLock lk3(q->lock_);
+            tt::SysvScopedLock lk3(q->lock_);
             q->starting_dispatching_ = false;
             if (q->state_ == QState::ShutdownStarting) {
                 if (q->pending_deferrals_ > 0 && q->msg_hwnd_ != nullptr) {
@@ -1381,7 +1382,7 @@ public:
             auto *starting = HandlerNode::VecNode::acquire();
             if (starting) {
                 srefs.hold(starting, HandlerNode::VecNode::drop);
-                tt::ScopedLock lk3(lock_);
+                tt::SysvScopedLock lk3(lock_);
                 if (tt::try_vec_grow(starting->v, on_starting_.size())) {
                     for (auto *n : on_starting_) {
                         if (n) { n->addref(); starting->v.push_back(n); }
@@ -1394,7 +1395,7 @@ public:
                 ShutdownStartingArgs *args = new (std::nothrow) ShutdownStartingArgs(this);
                 if (args) {
                     srefs.hold(args);
-                    tt::ScopedLock lk3(lock_);
+                    tt::SysvScopedLock lk3(lock_);
                     starting_dispatching_ = true;
                     lk3.unlock();
                     for (auto *&n : starting->v) {
@@ -1407,7 +1408,7 @@ public:
                                               this, args);
                         srefs.undo(cur);
                     }
-                    tt::ScopedLock lk4(lock_);
+                    tt::SysvScopedLock lk4(lock_);
                     starting_dispatching_ = false;
                     lk4.unlock();
                 }
@@ -1419,7 +1420,7 @@ public:
 
         /* If any ShutdownStarting handler acquired a deferral, keep the queue accepting work
          * until all deferrals complete (Win11 ShutdownStarting deferral semantics). */
-        tt::ScopedLock lk3(lock_);
+        tt::SysvScopedLock lk3(lock_);
         if (pending_deferrals_ > 0 && msg_hwnd_ != nullptr) {
             awaiting_deferrals_ = true;
             fin_end.end();
@@ -1436,7 +1437,7 @@ public:
 
     bool add_shutdown_deferral()
     {
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         if (state_ != QState::ShutdownStarting || !starting_dispatching_) {
             lk2.unlock();
             return false;
@@ -1449,7 +1450,7 @@ public:
     void consume_defer_finish_msg_ref()
     {
         bool drop = false;
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         if (defer_finish_msg_ref_) {
             defer_finish_msg_ref_ = false;
             drop = true;
@@ -1464,7 +1465,7 @@ public:
         bool post_pinned = false;
         HWND h = nullptr;
         DWORD tid = 0;
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         if (pending_deferrals_ > 0) pending_deferrals_--;
         if (pending_deferrals_ == 0 && awaiting_deferrals_) {
             awaiting_deferrals_ = false;
@@ -1515,7 +1516,7 @@ public:
             s->retire_ref = true;
             dq_retire_finish_state(s);
         }, /*at_end=*/true);
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         if (state_ >= QState::ShuttingDown) {
             lk2.unlock();
             delete fs;
@@ -1541,7 +1542,7 @@ public:
         lk2.unlock();
         if (!fs) {
             stop_all_timers_unlocked(hwnd_to_destroy);
-            tt::ScopedLock lk3(g_dq_table_lock);
+            tt::SysvScopedLock lk3(g_dq_table_lock);
             for (auto it = g_hwnd_queues.begin(); it != g_hwnd_queues.end();) {
                 if (it->second == this) it = g_hwnd_queues.erase(it);
                 else ++it;
@@ -1556,7 +1557,7 @@ public:
                 else cm_post_message(hwnd_to_destroy, WM_DQ_DESTROY_, 0, 0);
             }
             std::vector<ShutdownAsyncAction *> actions;
-            tt::ScopedLock lk4(lock_);
+            tt::SysvScopedLock lk4(lock_);
             state_ = QState::ShutDown;
             actions.swap(shutdown_actions_);
             lk4.unlock();
@@ -1618,7 +1619,7 @@ public:
     void consume_shutdown_msg_ref()
     {
         bool drop = false;
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         if (shutdown_msg_ref_) {
             shutdown_msg_ref_ = false;
             drop = true;
@@ -1636,7 +1637,7 @@ public:
         ShutdownAsyncAction *act = nullptr;
 
         if (out_action) {
-            tt::ScopedLock lk2(lock_);
+            tt::SysvScopedLock lk2(lock_);
             if (state_ == QState::ShutDown) {
                 lk2.unlock();
                 act = new (std::nothrow) ShutdownAsyncAction(true);
@@ -1663,7 +1664,7 @@ public:
             if (!tt_probe_poke_copy(out_action, &out_ptr, sizeof(out_ptr))) {
                 bool removed = false;
                 {
-                    tt::ScopedLock lk_rb(lock_);
+                    tt::SysvScopedLock lk_rb(lock_);
                     for (auto it = shutdown_actions_.begin(); it != shutdown_actions_.end(); ++it) {
                         if (*it == act) { shutdown_actions_.erase(it); removed = true; break; }
                     }
@@ -1674,7 +1675,7 @@ public:
             }
         }
 
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         if (state_ >= QState::ShutdownStarting) {
             /* Already executing or finished shutdown on dispatcher thread: outer shutdown completes `act` (H2). */
             lk2.unlock();
@@ -1758,12 +1759,12 @@ public:
     HRESULT WINAPI CreateTimer(IDispatcherQueueTimer_CM **result) override
     {
         if (!result || !tt_poke_zero(result, sizeof *result)) return E_POINTER;
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         UINT_PTR tid = next_timer_id_++;
         lk2.unlock();
         DispatcherQueueTimerImpl *t = new (std::nothrow) DispatcherQueueTimerImpl(this, tid);
         if (!t) return E_OUTOFMEMORY;
-        tt::ScopedLock lk3(lock_);
+        tt::SysvScopedLock lk3(lock_);
         if (!tt::try_vec_grow(timers_, timers_.size() + 1u)) {
             lk3.unlock();
             t->Release();
@@ -1796,7 +1797,7 @@ public:
         { tt::AppCall app; callback->AddRef(); }
         HWND h = nullptr;
         bool ok = false, oom = false;
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         if (state_ <= QState::ShutdownStarting && msg_hwnd_) {
             auto &q = (priority >= DQPRIO_HIGH_) ? q_high_
                     : (priority <= DQPRIO_LOW_)  ? q_low_
@@ -1837,7 +1838,7 @@ public:
         if (!node) { tt::com_release_safe(handler); return E_OUTOFMEMORY; }
         tt::UnwindUndo node_u(node, HandlerNode::release_cb);
         node->apt = tt_winrt_delegate_apt(handler);
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         if (!tt::try_vec_grow(on_starting_, on_starting_.size() + 1)) {
             lk2.unlock();
             node_u.end();
@@ -1859,7 +1860,7 @@ public:
     HRESULT WINAPI remove_ShutdownStarting(EventRegistrationToken token) override
     {
         HandlerNode *removed = nullptr;
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         for (auto it = on_starting_.begin(); it != on_starting_.end(); ++it) {
             if ((*it)->token == token.value) { removed = *it; on_starting_.erase(it); break; }
         }
@@ -1879,7 +1880,7 @@ public:
         if (!node) { tt::com_release_safe(handler); return E_OUTOFMEMORY; }
         tt::UnwindUndo node_u(node, HandlerNode::release_cb);
         node->apt = tt_winrt_delegate_apt(handler);
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         if (!tt::try_vec_grow(on_completed_, on_completed_.size() + 1)) {
             lk2.unlock();
             node_u.end();
@@ -1901,7 +1902,7 @@ public:
     HRESULT WINAPI remove_ShutdownCompleted(EventRegistrationToken token) override
     {
         HandlerNode *removed = nullptr;
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         for (auto it = on_completed_.begin(); it != on_completed_.end(); ++it) {
             if ((*it)->token == token.value) { removed = *it; on_completed_.erase(it); break; }
         }
@@ -1989,7 +1990,7 @@ HRESULT WINAPI DispatcherQueueTimerImpl::Stop()
 
 void DispatcherQueueTimerImpl::stop_on_shutdown()
 {
-    tt::ScopedLock lk2(lock_);
+    tt::SysvScopedLock lk2(lock_);
     running_ = false;
     lk2.unlock();
 }
@@ -2003,7 +2004,7 @@ void DispatcherQueueTimerImpl::fire_on_dispatcher_thread()
     if (!handlers) return;
     refs.hold(handlers, HandlerNode::VecNode::drop);
     bool one_shot = false;
-    tt::ScopedLock lk2(lock_);
+    tt::SysvScopedLock lk2(lock_);
     if (!running_) {
         lk2.unlock();
         return;
@@ -2190,7 +2191,7 @@ LRESULT WINAPI dq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     if (msg == WM_DQ_WAKE_ || msg == WM_DQ_SHUTDOWN_ || msg == WM_DQ_TIMER_CTL_ || msg == WM_TIMER_) {
         DispatcherQueueImpl *q = nullptr;
-        tt::ScopedLock lk2(g_dq_table_lock);
+        tt::SysvScopedLock lk2(g_dq_table_lock);
         for (const auto &p : g_hwnd_queues) {
             if (p.first == hwnd) { if (p.second->try_addref()) q = p.second; break; }
         }
@@ -2220,7 +2221,7 @@ LRESULT WINAPI dq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     if (msg == WM_NCDESTROY_) {
         DispatcherQueueImpl *q_nc = nullptr;
-        tt::ScopedLock lk2(g_dq_table_lock);
+        tt::SysvScopedLock lk2(g_dq_table_lock);
         for (auto it = g_hwnd_queues.begin(); it != g_hwnd_queues.end(); ++it) {
             if (it->first == hwnd) {
                 if (it->second->try_addref()) q_nc = it->second;
@@ -2577,7 +2578,7 @@ HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQu
 
     if (options.threadType == DQTYPE_CURRENT_) {
         DWORD tid = cm_current_tid();
-        tt::ScopedLock lk2(g_dq_table_lock);
+        tt::SysvScopedLock lk2(g_dq_table_lock);
         for (const auto &p : g_tid_queues) {
             if (p.first == tid) {
                 lk2.unlock();
@@ -2751,7 +2752,7 @@ HRESULT WINAPI DqStaticsTearOff::GetForCurrentThread(IDispatcherQueue_CM **resul
     *result = nullptr;
     DWORD tid = cm_current_tid();
     DispatcherQueueImpl *q = nullptr;
-    tt::ScopedLock lk2(g_dq_table_lock);
+    tt::SysvScopedLock lk2(g_dq_table_lock);
     for (const auto &p : g_tid_queues) {
         if (p.first == tid) { if (p.second->try_addref()) q = p.second; break; }
     }
@@ -2955,7 +2956,7 @@ static WINAPI HRESULT tt_GetDispatcherQueueForCurrentThread(IDispatcherQueue_CM 
         return E_POINTER;
     DWORD tid = cm_current_tid();
     DispatcherQueueImpl *q = nullptr;
-    tt::ScopedLock lk2(g_dq_table_lock);
+    tt::SysvScopedLock lk2(g_dq_table_lock);
     for (const auto &p : g_tid_queues) {
         if (p.first == tid) { if (p.second->try_addref()) q = p.second; break; }
     }
@@ -2990,7 +2991,7 @@ class CoreUISessionImpl final : public IUnknown {
         if (!self) return;
         if (self->published_) {
             self->published_ = false;
-            tt::ScopedLock lk2(g_coreui_lock);
+            tt::SysvScopedLock lk2(g_coreui_lock);
             g_coreui_sessions.erase(self);
             if (self->registered_) {
                 self->registered_ = false;
@@ -3032,7 +3033,7 @@ public:
     }
     bool publish()
     {
-        tt::ScopedLock lk2(g_coreui_lock);
+        tt::SysvScopedLock lk2(g_coreui_lock);
         if (tid_ && !tt::try_vec_grow(g_tid_coreui, g_tid_coreui.size() + 1)) return false;
         if (!tt::try_hash_insert_probe(g_coreui_sessions)) return false;
         g_coreui_sessions.insert(this);
@@ -3054,7 +3055,7 @@ public:
     {
         if (!queue_) return;
         HWND hw = nullptr;
-        tt::ScopedLock lk2(g_dq_table_lock);
+        tt::SysvScopedLock lk2(g_dq_table_lock);
         for (const auto &p : g_hwnd_queues) {
             if (p.second == queue_) { hw = p.first; break; }
         }
@@ -3099,7 +3100,7 @@ class CoreUIEndpointImpl final : public IUnknown {
         if (!self) return;
         if (self->published_) {
             self->published_ = false;
-            tt::ScopedLock lk2(g_coreui_lock);
+            tt::SysvScopedLock lk2(g_coreui_lock);
             g_coreui_endpoints.erase(self);
         }
         if (!tt_unwind_ending && self->session_) {
@@ -3121,7 +3122,7 @@ public:
     }
     bool publish()
     {
-        tt::ScopedLock lk2(g_coreui_lock);
+        tt::SysvScopedLock lk2(g_coreui_lock);
         if (!tt::try_hash_insert_probe(g_coreui_endpoints)) return false;
         g_coreui_endpoints.insert(this);
         published_ = true;
@@ -3149,7 +3150,7 @@ public:
             msg.resize(size);
             if (!tt_probe_peek_copy(msg.data(), data, size)) return E_POINTER;
         }
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         if (!cm_deque_can_push(msgs_)) return E_OUTOFMEMORY;
         msgs_.push_back(std::move(msg));
         lk2.unlock();
@@ -3162,7 +3163,7 @@ public:
         if (buf_sz && (!buf || !tt_mem_writable(buf, buf_sz))) return E_POINTER;
         std::vector<BYTE> msg;
         bool have = false;
-        tt::ScopedLock lk2(lock_);
+        tt::SysvScopedLock lk2(lock_);
         if (!msgs_.empty()) {
             if (msgs_.front().size() > buf_sz) {
                 DWORD need = (DWORD)msgs_.front().size();
@@ -3208,7 +3209,7 @@ CoreUISessionImpl *coreui_ref_session(void *p)
 {
     if (!p) return nullptr;
     CoreUISessionImpl *s = nullptr;
-    tt::ScopedLock lk2(g_coreui_lock);
+    tt::SysvScopedLock lk2(g_coreui_lock);
     if (g_coreui_sessions.count(p)) {
         auto *cand = static_cast<CoreUISessionImpl *>(p);
         if (cand->try_addref()) s = cand;
@@ -3221,7 +3222,7 @@ CoreUIEndpointImpl *coreui_ref_endpoint(void *p)
 {
     if (!p) return nullptr;
     CoreUIEndpointImpl *e = nullptr;
-    tt::ScopedLock lk2(g_coreui_lock);
+    tt::SysvScopedLock lk2(g_coreui_lock);
     if (g_coreui_endpoints.count(p)) {
         auto *cand = static_cast<CoreUIEndpointImpl *>(p);
         if (cand->try_addref()) e = cand;
@@ -3246,7 +3247,7 @@ HRESULT coreui_create_impl(DWORD flags, void **out)
             q = static_cast<DispatcherQueueImpl *>(iq);
         }
     } else {
-        tt::ScopedLock lk2(g_dq_table_lock);
+        tt::SysvScopedLock lk2(g_dq_table_lock);
         for (const auto &p : g_tid_queues) {
             if (p.first == tid && p.second->try_addref()) { q = p.second; break; }
         }
@@ -3505,7 +3506,7 @@ static WINAPI HRESULT tt_MsgBlobCreateShared(const void *data, DWORD size, void 
     if (!b) return E_OUTOFMEMORY;
     buf.release();
     {
-        tt::ScopedLock lk2(g_msg_lock);
+        tt::SysvScopedLock lk2(g_msg_lock);
         if (!tt::try_vec_grow(g_msg_bufs, g_msg_bufs.size() + 1u)) {
             lk2.unlock();
             delete b;
@@ -3582,7 +3583,7 @@ static WINAPI HRESULT tt_MsgStringCreateShared(const WCHAR *str, DWORD cch, void
     if (!b) return E_OUTOFMEMORY;
     buf.release();
     {
-        tt::ScopedLock lk2(g_msg_lock);
+        tt::SysvScopedLock lk2(g_msg_lock);
         if (!tt::try_vec_grow(g_msg_bufs, g_msg_bufs.size() + 1u)) {
             lk2.unlock();
             delete b;
@@ -3718,7 +3719,7 @@ static WINAPI ULONG tt_RegisterAppStateChangeNotification(void *routine, void *c
         !tt_poke(registration, (void *)nullptr))
         return 87 /* ERROR_INVALID_PARAMETER */;
     if (!routine) return 87 /* ERROR_INVALID_PARAMETER */;
-    tt::ScopedLock lk2(g_appstate_lock);
+    tt::SysvScopedLock lk2(g_appstate_lock);
     if (!tt::try_vec_grow(g_appstate_regs, g_appstate_regs.size() + 1u))
         return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
     uintptr_t h = g_appstate_next++;
@@ -3841,7 +3842,7 @@ static NTSTATUS bi_signal(const GUID *id, const void *data, DWORD len)
 {
     GUID g;
     if (!id || !tt_peek_copy(&g, id, sizeof(g)) || !bi_data_ok(data, len)) return BI_INVALID_PARAMETER;
-    tt::ScopedLock lk2(g_bi_psm_lock);
+    tt::SysvScopedLock lk2(g_bi_psm_lock);
     bool known = bi_event_known_locked(g);
     lk2.unlock();
     return known ? 0 : BI_NOT_FOUND;   /* no work item subscribes in Titania: the signal reaches nobody */
@@ -3984,7 +3985,7 @@ static WINAPI NTSTATUS tt_BiPtCreateEvent(const GUID *trigger_id, DWORD flags, G
     if (!trigger_id || !out_id) return (NTSTATUS)0xC0030009u /* RPC_NT_NULL_REF_POINTER */;
     if (!tt_mem_readable(trigger_id, sizeof(*trigger_id)) || !tt_mem_writable(out_id, sizeof(*out_id)))
         return (NTSTATUS)0xC000000D;
-    tt::ScopedLock lk2(g_bi_psm_lock);
+    tt::SysvScopedLock lk2(g_bi_psm_lock);
     if (!tt::try_vec_grow(g_bi_evts, g_bi_evts.size() + 1u))
         return (NTSTATUS)0xC0000017 /* STATUS_NO_MEMORY */;
     uintptr_t n = g_bi_next_evt++;
@@ -3994,7 +3995,7 @@ static WINAPI NTSTATUS tt_BiPtCreateEvent(const GUID *trigger_id, DWORD flags, G
     g.d1 = (DWORD)n;
     g.d2 = 0x4249;
     if (!tt_poke_copy(out_id, &g, sizeof g)) {
-        tt::ScopedLock rb(g_bi_psm_lock);
+        tt::SysvScopedLock rb(g_bi_psm_lock);
         for (auto it = g_bi_evts.begin(); it != g_bi_evts.end(); ++it) {
             if (*it == n) { g_bi_evts.erase(it); break; }
         }
@@ -4018,7 +4019,7 @@ static WINAPI NTSTATUS tt_BiPtDeleteEvent(const GUID *id)
     GUID g;
     memcpy(&g, id, sizeof(g));
     NTSTATUS st = BI_NOT_FOUND;
-    tt::ScopedLock lk2(g_bi_psm_lock);
+    tt::SysvScopedLock lk2(g_bi_psm_lock);
     for (auto it = g_bi_evts.begin(); g.d2 == 0x4249 && it != g_bi_evts.end(); ++it) {
         if ((DWORD)(*it) == g.d1) { g_bi_evts.erase(it); st = 0; break; }
     }
@@ -4147,7 +4148,7 @@ static WINAPI NTSTATUS tt_PsmTimerInitialize(void **timer)
     void *nil = nullptr;
     if (!tt_poke_copy(timer, &nil, sizeof nil)) return (NTSTATUS)0xC000000D;
     uintptr_t h = (uintptr_t)timer;
-    tt::ScopedLock lk2(g_bi_psm_lock);
+    tt::SysvScopedLock lk2(g_bi_psm_lock);
     bool found = false;
     for (auto &p : g_psm_timers) {
         if (p.first == h) { p.second = PsmTimerRec{}; found = true; break; }
@@ -4163,7 +4164,7 @@ static WINAPI NTSTATUS tt_PsmTimerInitialize(void **timer)
 static WINAPI NTSTATUS tt_PsmTimerStart(void *timer, uint64_t limit_100ns)
 {
     if (!timer) return (NTSTATUS)0xC000000D;
-    tt::ScopedLock lk2(g_bi_psm_lock);
+    tt::SysvScopedLock lk2(g_bi_psm_lock);
     for (auto &p : g_psm_timers) {
         if (p.first == (uintptr_t)timer) {
             p.second.start_ns = cm_mono_ns();
@@ -4185,7 +4186,7 @@ static WINAPI NTSTATUS tt_PsmTimerElapsedResourceTimeGet(void *timer, uint64_t *
     uint64_t val = 0;
     bool found = false;
     {
-        tt::ScopedLock lk(g_bi_psm_lock);
+        tt::SysvScopedLock lk(g_bi_psm_lock);
         for (const auto &p : g_psm_timers) {
             if (p.first == (uintptr_t)timer) {
                 found = true;
@@ -4209,7 +4210,7 @@ static WINAPI NTSTATUS tt_PsmTimerRemainingResourceTimeGet(void *timer, uint64_t
     uint64_t val = 0;
     bool found = false;
     {
-        tt::ScopedLock lk(g_bi_psm_lock);
+        tt::SysvScopedLock lk(g_bi_psm_lock);
         for (const auto &p : g_psm_timers) {
             if (p.first == (uintptr_t)timer) {
                 found = true;

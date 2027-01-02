@@ -1568,12 +1568,16 @@ struct SwapChain final : IDXGISwapChain4_ {
         { Lock l; v = latency; }
         return tt_poke(n, v) ? S_OK : E_INVALIDARG;
     }
-    HANDLE WINAPI GetFrameLatencyWaitableObject() override
+    static HANDLE WINAPI TT_NOSP __attribute__((noinline)) dup_waitable(HANDLE w)
+    {
+        HANDLE self = (HANDLE)(intptr_t)-1, out = NULL;   /* a handle of the program's own, which it closes */
+        if (!tt_duplicate_handle_internal(self, w, self, &out, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) return NULL;
+        return out;
+    }
+    HANDLE WINAPI TT_NOSP GetFrameLatencyWaitableObject() override
     {
         if (!waitable) return NULL;
-        HANDLE self = (HANDLE)(intptr_t)-1, out = NULL;   /* a handle of the program's own, which it closes */
-        if (!tt_duplicate_handle_internal(self, waitable, self, &out, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) return NULL;
-        return out;
+        return dup_waitable(waitable);
     }
     HRESULT WINAPI TT_NOSP SetMatrixTransform(const M3x2 *m) override
     {
@@ -2469,7 +2473,7 @@ struct Core {
 void WINAPI __attribute__((noinline, cold)) core_release(Core *c);
 HRESULT WINAPI TT_NOSP core_qi(Core *c, const GUID &iid, void **out);
 HRESULT WINAPI core_commit(Core *c);
-HRESULT WINAPI TT_NOSP core_stats(FrameStats *s);
+HRESULT WINAPI TT_NOSP __attribute__((noinline)) core_stats(FrameStats *s);
 int64_t next_frame();
 HRESULT WINAPI core_visual(Core *c, IDCompVisual **out);
 HRESULT WINAPI core_surface(Core *c, void *d3d, UINT w, UINT h, UINT fmt, UINT alpha, bool virt, void **out);   /* d3d: its rendering device */

@@ -2076,11 +2076,13 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
         }
         if (d->wake_fd >= 0 && !pf.empty() && pf[0].revents) {
             uint64_t v;
-            while (read(d->wake_fd, &v, sizeof v) > 0) {}
+            ssize_t rr;
+            do { rr = read(d->wake_fd, &v, sizeof v); } while (rr < 0 && errno == EINTR);
         }
         if (alert_idx >= 0 && pf[(size_t)alert_idx].revents) {
             uint64_t v;
-            while (read(aw.alert_fd, &v, sizeof v) > 0) {}
+            ssize_t rr;
+            do { rr = read(aw.alert_fd, &v, sizeof v); } while (rr < 0 && errno == EINTR);
             aw.saw_wake = true;
         }
 

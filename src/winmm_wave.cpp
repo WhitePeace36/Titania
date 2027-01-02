@@ -52,6 +52,7 @@ HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 #include "winmm_int.h"
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
+#include "util/sysv_lock.h"
 #endif
 #include <algorithm>
 #include <unordered_map>
@@ -288,7 +289,7 @@ static WINAPI __attribute__((noinline, cold)) void wave_slot_wake_ms(void)
         pthread_cond_broadcast(&handles_idle);
         return;
     }
-    tt::ScopedLock l(handles_lock);
+    tt::SysvScopedLock l(handles_lock);
     pthread_cond_broadcast(&handles_idle);
 }
 template <class T> static inline __attribute__((always_inline)) void wave_slot_release_inline(WaveSlot<T> *s)
@@ -740,11 +741,11 @@ void renew(wave_out *w)
     void *r = nullptr;
     bool lost;
     {
-        tt::ScopedLock cl_guard(w->ctrl_lock);
+        tt::SysvScopedLock cl_guard(w->ctrl_lock);
         UINT32 held;
-        { tt::ScopedLock l(w->lock); lost = w->lost; held = w->held; }
+        { tt::SysvScopedLock l(w->lock); lost = w->lost; held = w->held; }
         if (!w->keep.renew(lost, !w->paused, held, w->bufsize, &c, &r)) return;
-        tt::ScopedLock l(w->lock);
+        tt::SysvScopedLock l(w->lock);
         w->lost = false;
         std::swap(c, w->client);
         void *old = w->render;
@@ -777,7 +778,7 @@ DWORD WINAPI worker(void *arg)
         if (w->client) { w->client->Release(); w->client = nullptr; }
     }
     {
-        tt::ScopedLock l(w->lock);
+        tt::SysvScopedLock l(w->lock);
         __atomic_store_n(&w->worker_fid, tt_fiber_id(), __ATOMIC_RELEASE);
         w->init_hr = hr;
         w->ready = true;
@@ -797,8 +798,8 @@ DWORD WINAPI worker(void *arg)
         k32_wait_single(w->event, w->keep.active() ? 10 : ms);
         bool lost;
         {
-            tt::ScopedLock cl_guard(w->ctrl_lock);
-            tt::ScopedLock l(w->lock);
+            tt::SysvScopedLock cl_guard(w->ctrl_lock);
+            tt::SysvScopedLock l(w->lock);
             if (w->quit) break;
             pump(w, done);
             lost = w->lost;
@@ -816,7 +817,7 @@ DWORD WINAPI worker(void *arg)
     w->client = nullptr;
     bool do_self = false;
     {
-        tt::ScopedLock l(w->lock);
+        tt::SysvScopedLock l(w->lock);
         do_self = w->self_close;
         done_undo.end();
         if (!do_self) {
@@ -993,7 +994,7 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
     }
     bool stopped = false;
     {
-        tt::ScopedLock l(w->lock);
+        tt::SysvScopedLock l(w->lock);
         while (!w->ready) {
             if (tt_process_only_exiter()) { stopped = true; break; }
             tt::Ref tr = tt::handle(w->thread, TT_OBJ_THREAD);
@@ -1004,7 +1005,7 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
     }
     if (stopped) {
         if (!tt_process_only_exiter()) {
-            { tt::ScopedLock l(w->lock); w->quit = true; }
+            { tt::SysvScopedLock l(w->lock); w->quit = true; }
             k32_set_event(w->event);
             k32_wait_single(w->thread, 0xFFFFFFFF);
             k32_close_handle(w->thread); k32_close_handle(w->event);
@@ -1014,13 +1015,13 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
     }
     bool placed = false;
     if (w->init_hr == S_OK) {
-        tt::ScopedLock l(handles_lock);
+        tt::SysvScopedLock l(handles_lock);
         placed = wave_table_insert_locked(out_tab, w);
     }
     if (!placed) {
         MMRESULT r = w->init_hr == S_OK ? MMSYSERR_NOMEM : MMSYSERR_NODRIVER;
         if (!tt_process_only_exiter()) {
-            { tt::ScopedLock l(w->lock); w->quit = true; }
+            { tt::SysvScopedLock l(w->lock); w->quit = true; }
             k32_set_event(w->event);
             k32_wait_single(w->thread, 0xFFFFFFFF);
             k32_close_handle(w->thread); k32_close_handle(w->event);
@@ -1041,7 +1042,7 @@ static WINAPI MMRESULT wave_out_close_impl(HANDLE h)
         WaveOutUse u(h);
         wave_out *chk = u.get();
         if (!chk) return MMSYSERR_INVALHANDLE;
-        tt::ScopedLock l(chk->lock);
+        tt::SysvScopedLock l(chk->lock);
         if (!chk->queue.empty()) return WAVERR_STILLPLAYING;
     }
     wave_out *w = nullptr;
@@ -1057,7 +1058,7 @@ static WINAPI MMRESULT wave_out_close_impl(HANDLE h)
         pthread_cond_broadcast(&handles_idle);
     }, /*at_end=*/true);
     {
-        tt::ScopedLock l(handles_lock);
+        tt::SysvScopedLock l(handles_lock);
         slot = wave_table_find_closing_locked(out_tab, h, &chunk, &slot_idx);
         if (!slot) return MMSYSERR_INVALHANDLE;
         w = slot->w;
@@ -1079,18 +1080,18 @@ static WINAPI MMRESULT wave_out_close_impl(HANDLE h)
     bool self = wfid != 0 && wfid == tt_fiber_id();
     bool busy = false;
     {
-        tt::ScopedLock l(w->lock);
+        tt::SysvScopedLock l(w->lock);
         if (!w->queue.empty()) busy = true;
     }
     if (busy) {
-        tt::ScopedLock l(handles_lock);
+        tt::SysvScopedLock l(handles_lock);
         __atomic_fetch_and(&slot->refs, ~WAVE_SLOT_CLOSING, __ATOMIC_RELEASE);
         close_undo.end();
         pthread_cond_broadcast(&handles_idle);
         return WAVERR_STILLPLAYING;
     }
     {
-        tt::ScopedLock l(handles_lock);
+        tt::SysvScopedLock l(handles_lock);
         __atomic_fetch_and(&chunk->mask, ~(1ULL << slot_idx), __ATOMIC_RELEASE);
         __atomic_store_n(&slot->w, (wave_out *)nullptr, __ATOMIC_RELEASE);
         __atomic_fetch_and(&slot->refs, ~WAVE_SLOT_CLOSING, __ATOMIC_RELEASE);
@@ -1098,7 +1099,7 @@ static WINAPI MMRESULT wave_out_close_impl(HANDLE h)
     }
     bool done = false;
     {
-        tt::ScopedLock l(w->lock);
+        tt::SysvScopedLock l(w->lock);
         w->quit = true;
         if (self) w->self_close = true;
         k32_set_event(w->event);
@@ -1152,7 +1153,7 @@ static WINAPI MMRESULT tt_waveOutWrite(HANDLE h, WAVEHDR_ *hdr, UINT size)
     if (MMRESULT r = check_hdr(w, hdr, size)) return r;
     if (s.dwBufferLength && (!s.lpData || !tt_vm_buf_readable(s.lpData, s.dwBufferLength))) return MMSYSERR_INVALPARAM;
     {
-        tt::ScopedLock l(w->lock);
+        tt::SysvScopedLock l(w->lock);
         if (!wave_deque_can_push(w->queue)) return MMSYSERR_NOMEM;
         if (MMRESULT r = hdr_take(hdr, false)) return r;
         w->queue.push_back({ hdr, s.lpData, s.dwBufferLength, s.dwFlags, s.dwLoops });
@@ -1200,16 +1201,16 @@ static WINAPI MMRESULT wave_out_reset_impl(HANDLE h)
         wave_out *w = u.get();
         if (!w) { done_undo.end(); delete done; return MMSYSERR_INVALHANDLE; }
         cb = { (HANDLE)w, w->cb_type, w->cb, w->inst };
-        tt::ScopedLock cl_guard(w->ctrl_lock);
+        tt::SysvScopedLock cl_guard(w->ctrl_lock);
         IAudioClient_ *cl = nullptr;
         {
-            tt::ScopedLock l(w->lock);
+            tt::SysvScopedLock l(w->lock);
             w->paused = true;
             cl = w->client;
         }
         if (cl) { cl->Stop(); cl->Reset(); }
         {
-            tt::ScopedLock l(w->lock);
+            tt::SysvScopedLock l(w->lock);
             bool done_ok = tt::try_vec_grow(*done, w->queue.size());
             for (auto &q : w->queue) { hdr_done(q.hdr); if (done_ok) done->push_back(q.hdr); }
             w->queue.clear(); w->pending.clear();
@@ -1544,10 +1545,10 @@ void in_renew(wave_in *w)
     void *s = nullptr;
     bool lost;
     {
-        tt::ScopedLock cl_guard(w->ctrl_lock);
-        { tt::ScopedLock l(w->lock); lost = w->lost; }
+        tt::SysvScopedLock cl_guard(w->ctrl_lock);
+        { tt::SysvScopedLock l(w->lock); lost = w->lost; }
         if (!w->keep.renew(lost, w->started, 0, w->wfx.rate / 5 /* 200 ms */, &c, &s)) return;
-        tt::ScopedLock l(w->lock);
+        tt::SysvScopedLock l(w->lock);
         w->lost = false;
         std::swap(c, w->client);
         void *old = w->capture;
@@ -1577,7 +1578,7 @@ DWORD WINAPI in_worker(void *arg)
         if (w->client) { w->client->Release(); w->client = nullptr; }
     }
     {
-        tt::ScopedLock l(w->lock);
+        tt::SysvScopedLock l(w->lock);
         __atomic_store_n(&w->worker_fid, tt_fiber_id(), __ATOMIC_RELEASE);
         w->init_hr = hr;
         w->ready = true;
@@ -1597,8 +1598,8 @@ DWORD WINAPI in_worker(void *arg)
         k32_wait_single(w->event, w->keep.active() ? 20 : rests ? 0xFFFFFFFF : 100);   /* the stream gives an event for each packet */
         bool lost;
         {
-            tt::ScopedLock cl_guard(w->ctrl_lock);
-            tt::ScopedLock l(w->lock);
+            tt::SysvScopedLock cl_guard(w->ctrl_lock);
+            tt::SysvScopedLock l(w->lock);
             if (w->quit) break;
             in_pump(w, done);
             lost = w->lost;
@@ -1615,7 +1616,7 @@ DWORD WINAPI in_worker(void *arg)
     w->client = nullptr;
     bool do_self = false;
     {
-        tt::ScopedLock l(w->lock);
+        tt::SysvScopedLock l(w->lock);
         do_self = w->self_close;
         done_undo.end();
         if (!do_self) {
@@ -1726,7 +1727,7 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
     }
     bool stopped = false;
     {
-        tt::ScopedLock l(w->lock);
+        tt::SysvScopedLock l(w->lock);
         while (!w->ready) {
             if (tt_process_only_exiter()) { stopped = true; break; }
             tt::Ref tr = tt::handle(w->thread, TT_OBJ_THREAD);
@@ -1737,7 +1738,7 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
     }
     if (stopped) {
         if (!tt_process_only_exiter()) {
-            { tt::ScopedLock l(w->lock); w->quit = true; }
+            { tt::SysvScopedLock l(w->lock); w->quit = true; }
             k32_set_event(w->event);
             k32_wait_single(w->thread, 0xFFFFFFFF);
             k32_close_handle(w->thread); k32_close_handle(w->event);
@@ -1747,13 +1748,13 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
     }
     bool placed = false;
     if (w->init_hr == S_OK) {
-        tt::ScopedLock l(handles_lock);
+        tt::SysvScopedLock l(handles_lock);
         placed = wave_table_insert_locked(in_tab, w);
     }
     if (!placed) {
         MMRESULT r = w->init_hr == S_OK ? MMSYSERR_NOMEM : MMSYSERR_NODRIVER;
         if (!tt_process_only_exiter()) {
-            { tt::ScopedLock l(w->lock); w->quit = true; }
+            { tt::SysvScopedLock l(w->lock); w->quit = true; }
             k32_set_event(w->event);
             k32_wait_single(w->thread, 0xFFFFFFFF);
             k32_close_handle(w->thread); k32_close_handle(w->event);
@@ -1773,7 +1774,7 @@ static WINAPI MMRESULT tt_waveInClose(HANDLE h)
         WaveInUse u(h);
         wave_in *chk = u.get();
         if (!chk) return MMSYSERR_INVALHANDLE;
-        tt::ScopedLock l(chk->lock);
+        tt::SysvScopedLock l(chk->lock);
         if (!chk->queue.empty()) return WAVERR_STILLPLAYING;
     }
     wave_in *w = nullptr;
@@ -1789,7 +1790,7 @@ static WINAPI MMRESULT tt_waveInClose(HANDLE h)
         pthread_cond_broadcast(&handles_idle);
     }, /*at_end=*/true);
     {
-        tt::ScopedLock l(handles_lock);
+        tt::SysvScopedLock l(handles_lock);
         slot = wave_table_find_closing_locked(in_tab, h, &chunk, &slot_idx);
         if (!slot) return MMSYSERR_INVALHANDLE;
         w = slot->w;
@@ -1811,18 +1812,18 @@ static WINAPI MMRESULT tt_waveInClose(HANDLE h)
     bool self = wfid != 0 && wfid == tt_fiber_id();
     bool busy = false;
     {
-        tt::ScopedLock l(w->lock);
+        tt::SysvScopedLock l(w->lock);
         if (!w->queue.empty()) busy = true;
     }
     if (busy) {
-        tt::ScopedLock l(handles_lock);
+        tt::SysvScopedLock l(handles_lock);
         __atomic_fetch_and(&slot->refs, ~WAVE_SLOT_CLOSING, __ATOMIC_RELEASE);
         close_undo.end();
         pthread_cond_broadcast(&handles_idle);
         return WAVERR_STILLPLAYING;
     }
     {
-        tt::ScopedLock l(handles_lock);
+        tt::SysvScopedLock l(handles_lock);
         __atomic_fetch_and(&chunk->mask, ~(1ULL << slot_idx), __ATOMIC_RELEASE);
         __atomic_store_n(&slot->w, (wave_in *)nullptr, __ATOMIC_RELEASE);
         __atomic_fetch_and(&slot->refs, ~WAVE_SLOT_CLOSING, __ATOMIC_RELEASE);
@@ -1830,7 +1831,7 @@ static WINAPI MMRESULT tt_waveInClose(HANDLE h)
     }
     bool done = false;
     {
-        tt::ScopedLock l(w->lock);
+        tt::SysvScopedLock l(w->lock);
         w->quit = true;
         if (self) w->self_close = true;
         k32_set_event(w->event);
@@ -1879,7 +1880,7 @@ static WINAPI MMRESULT tt_waveInAddBuffer(HANDLE h, WAVEHDR_ *hdr, UINT size)
     if (!w) return MMSYSERR_INVALHANDLE;
     if (s.dwBufferLength && (!s.lpData || !tt_vm_buf_writable(s.lpData, s.dwBufferLength))) return MMSYSERR_INVALPARAM;
     {
-        tt::ScopedLock l(w->lock);
+        tt::SysvScopedLock l(w->lock);
         if (!wave_deque_can_push(w->queue)) return MMSYSERR_NOMEM;
         if (MMRESULT r = hdr_take(hdr, true)) return r;
         w->queue.push_back({ hdr, s.lpData, s.dwBufferLength, s.dwFlags, s.dwLoops });
@@ -1913,10 +1914,10 @@ static WINAPI MMRESULT tt_waveInStop(HANDLE h)
         wave_in *w = u.get();
         if (!w) { done_undo.end(); delete done; return MMSYSERR_INVALHANDLE; }
         cb = { (HANDLE)w, w->cb_type, w->cb, w->inst };
-        tt::ScopedLock cl_guard(w->ctrl_lock);
+        tt::SysvScopedLock cl_guard(w->ctrl_lock);
         IAudioClient_ *cl = nullptr;
         {
-            tt::ScopedLock l(w->lock);
+            tt::SysvScopedLock l(w->lock);
             if (w->started) {
                 in_pump(w, *done);
                 w->started = false;
@@ -1944,11 +1945,11 @@ static WINAPI MMRESULT tt_waveInReset(HANDLE h)
         wave_in *w = u.get();
         if (!w) { done_undo.end(); delete done; return MMSYSERR_INVALHANDLE; }
         cb = { (HANDLE)w, w->cb_type, w->cb, w->inst };
-        tt::ScopedLock cl_guard(w->ctrl_lock);
+        tt::SysvScopedLock cl_guard(w->ctrl_lock);
         IAudioClient_ *cl = nullptr;
         bool need_stop = false;
         {
-            tt::ScopedLock l(w->lock);
+            tt::SysvScopedLock l(w->lock);
             if (w->started) { in_pump(w, *done); w->started = false; need_stop = true; }
             cl = w->client;
             size_t want = 0;
@@ -2105,7 +2106,7 @@ void player_finish_cleanup(player *p, bool from_play, tt::UnwindUndo *exit_undo 
     HANDLE wo = nullptr, done = nullptr, stop = nullptr;
     bool del = false;
     {
-        tt::ScopedLock l(ps_lock);
+        tt::SysvScopedLock l(ps_lock);
         wo = p->wo; p->wo = nullptr;
         done = p->done_ev; p->done_ev = nullptr;
         stop = p->stop; p->stop = nullptr;
@@ -2130,7 +2131,7 @@ void player_finish_cleanup(player *p, bool from_play, tt::UnwindUndo *exit_undo 
     if (done) close_h(done);
     if (stop) close_h(stop);
     if (wo) {
-        tt::ScopedLock l(ps_lock);
+        tt::SysvScopedLock l(ps_lock);
         p->refs--;
         del = (p->refs <= 0);
     }
@@ -2156,7 +2157,7 @@ static WINAPI __attribute__((noinline, cold)) void drain_ps_orphans_slow(void)
     tt::UnwindUndo rest_u(nullptr, ps_repush_orphans, /*at_end=*/true);
     player *list = nullptr;
     {
-        tt::ScopedLock l(ps_lock);
+        tt::SysvScopedLock l(ps_lock);
         list = ps_orphans;
         __atomic_store_n(&ps_orphans, (player *)nullptr, __ATOMIC_RELAXED);
         rest_u.held(list);
@@ -2595,7 +2596,7 @@ BOOL play(player *p, tt::UnwindUndo *handoff = nullptr)
     bool go = true;
     HANDLE stop_ev = nullptr;
     {
-        tt::ScopedLock l(ps_lock);
+        tt::SysvScopedLock l(ps_lock);
         p->tid = tt_current()->tid;
         p->play_tid_set = true;
         stop_ev = p->stop;
@@ -2612,10 +2613,10 @@ BOOL play(player *p, tt::UnwindUndo *handoff = nullptr)
         player_finish_cleanup(p, true, &exit_undo);
         return FALSE;
     }
-    { tt::ScopedLock l(ps_lock); p->done_ev = done; }
+    { tt::SysvScopedLock l(ps_lock); p->done_ev = done; }
     BOOL ok = tt_waveOutOpen(&wo, WAVE_MAPPER, p->fmt, (DWORD_PTR)done, 0, CALLBACK_EVENT) == MMSYSERR_NOERROR;
     if (ok) {
-        { tt::ScopedLock l(ps_lock); p->wo = wo; }
+        { tt::SysvScopedLock l(ps_lock); p->wo = wo; }
         size_t total = p->pcm_len - p->pcm_len % p->fmt->nBlockAlign;
         HANDLE hs[2] = { done, stop_ev };
         if (total <= 0x7FFFFFFFu) {
@@ -2690,7 +2691,7 @@ static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
     player *orphan = nullptr;
     tt::UnwindUndo spawn_undo(nullptr, ps_spawn_unwind, /*at_end=*/true);
     {
-        tt::ScopedLock l(ps_lock);
+        tt::SysvScopedLock l(ps_lock);
         if ((flags & SND_NOSTOP) && ps_current) { l.unlock(); drain_ps_orphans(); if (p) { WAVE_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(p->stop); delete p; } return FALSE; }
         while (ps_current) {   /* stop what plays and wait for it to go */
             /* if its thread was ended abruptly without running exit_undo (e.g. ExitProcess), reclaim its waveOut handle */
@@ -2736,7 +2737,7 @@ static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
     DWORD tid = WAVE_API("kernel32", "GetThreadId", DWORD (WINAPI *)(HANDLE))(t);
     bool del = false, wake = false;
     {   /* ExitProcess may end it before it gets to run */
-        tt::ScopedLock l(ps_lock);
+        tt::SysvScopedLock l(ps_lock);
         if (ps_current == p && !p->play_tid_set && tid) {
             p->tid = tt_linux_id(tid);
             wake = true;
@@ -2863,7 +2864,7 @@ struct mixer {
 std::vector<mixer *> mixer_handles;
 void mixer_destroy(mixer *x)
 {
-    if (x->events) { tt::ScopedLock l(x->events->lock); x->events->closed = true; }
+    if (x->events) { tt::SysvScopedLock l(x->events->lock); x->events->closed = true; }
     if (x->ctl) {
         if (x->events) x->ctl->UnregisterAudioSessionNotification(x->events);
         x->ctl->Release();
@@ -3030,7 +3031,7 @@ namespace {
 HANDLE widen_handle(UINT id, DWORD flags)
 {
     if (!(flags & MIXER_OBJECTF_HANDLE)) return (HANDLE)(UINT_PTR)id;
-    tt::ScopedLock l(handles_lock);
+    tt::SysvScopedLock l(handles_lock);
     DWORD type = flags & MIXER_OBJECTF_TYPEMASK;
     if (type == OBJ_WAVEOUT) {
         for (WaveChunk<wave_out> *c = &out_tab.first; c; c = c->next)
@@ -3078,7 +3079,7 @@ static WINAPI MMRESULT tt_mixerOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PT
         if (x->ctl) x->ctl->RegisterAudioSessionNotification(x->events);
     }
     {
-        tt::ScopedLock l(handles_lock);
+        tt::SysvScopedLock l(handles_lock);
         if (!tt::try_vec_grow(mixer_handles, mixer_handles.size() + 1)) {
             l.unlock();
             mixer_destroy(x);
@@ -3090,7 +3091,7 @@ static WINAPI MMRESULT tt_mixerOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PT
     if (!tt_poke_copy(out, &h, sizeof(h))) {
         bool owned = false;
         {
-            tt::ScopedLock l(handles_lock);
+            tt::SysvScopedLock l(handles_lock);
             auto it = std::find(mixer_handles.begin(), mixer_handles.end(), x);
             if (it != mixer_handles.end()) {
                 *it = mixer_handles.back();

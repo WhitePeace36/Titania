@@ -10115,11 +10115,8 @@ bool sync_wait(rswap *r, int timeout_ms)
         int k = tt_poll_eintr(p, 2, timeout_ms);
         if (k > 0 && p[1].revents) {
             uint64_t v;
-            for (;;) {
-                ssize_t rr = read(evfd, &v, sizeof v);
-                if (rr > 0 || (rr < 0 && errno == EINTR)) continue;
-                break;
-            }
+            ssize_t rr;
+            do { rr = read(evfd, &v, sizeof v); } while (rr < 0 && errno == EINTR);
         }
     } else so_wait(drm, hp, pp, n, timeout_ms < 0 || timeout_ms > 2 ? 2 : timeout_ms);   /* short, so the owner is heard too */
     return drain_nonblock(r);

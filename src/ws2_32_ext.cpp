@@ -16,6 +16,7 @@
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "netlist.h"
+#include "util/sysv_lock.h"
 extern bool tt_hbroker_close(pid_t pid, uint32_t handle, DWORD *err);   /* hbroker.cpp */
 #include <new>
 #include <sys/eventfd.h>
@@ -1615,7 +1616,7 @@ std::unordered_map<tt_object *, PsnPortState>::iterator psn_ensure_port_locked(t
 void psn_level_del_locked(tt_object *port, tt_sock *s, sock_notify_ext *ex)
 {
     if (!port || (!ex->level_queued && !ex->level_dirty)) return;
-    tt::ScopedLock pl(g_psn_mu);
+    tt::SysvScopedLock pl(g_psn_mu);
     auto it = g_psn_ports.find(port);
     if (it != g_psn_ports.end()) {
         if (ex->level_queued) psn_erase_queued_locked(it->second, ex->queued_key, s);
@@ -1630,7 +1631,7 @@ void psn_level_del_locked(tt_object *port, tt_sock *s, sock_notify_ext *ex)
 /* s->m held */
 void psn_mark_queued_locked(tt_object *port, tt_sock *s, sock_notify_ext *ex, ULONG_PTR key, uint32_t ev)
 {
-    tt::ScopedLock pl(g_psn_mu);
+    tt::SysvScopedLock pl(g_psn_mu);
     auto it = psn_ensure_port_locked(port);
     if (it == g_psn_ports.end()) return;
     if (ex->level_dirty) { psn_erase_dirty_locked(it->second, s); ex->level_dirty = false; }
@@ -1645,7 +1646,7 @@ void psn_mark_queued_locked(tt_object *port, tt_sock *s, sock_notify_ext *ex, UL
 /* s->m held */
 void psn_move_queued_to_dirty_locked(tt_object *port, tt_sock *s, sock_notify_ext *ex)
 {
-    tt::ScopedLock pl(g_psn_mu);
+    tt::SysvScopedLock pl(g_psn_mu);
     auto it = g_psn_ports.find(port);
     if (it != g_psn_ports.end()) {
         if (ex->level_queued) psn_erase_queued_locked(it->second, ex->queued_key, s);
@@ -1662,7 +1663,7 @@ void psn_move_queued_to_dirty_locked(tt_object *port, tt_sock *s, sock_notify_ex
 /* s->m held */
 void psn_clear_dirty_and_maybe_queue_locked(tt_object *port, tt_sock *s, sock_notify_ext *ex, ULONG_PTR key, uint32_t ev)
 {
-    tt::ScopedLock pl(g_psn_mu);
+    tt::SysvScopedLock pl(g_psn_mu);
     auto it = g_psn_ports.find(port);
     if (it == g_psn_ports.end()) {
         ex->level_dirty = false;
@@ -1966,7 +1967,7 @@ static void psn_level_pump(tt_object *port)
     tt_sock **socks = stk;
     size_t n_socks = 0;
     {
-        tt::ScopedLock pl(g_psn_mu);
+        tt::SysvScopedLock pl(g_psn_mu);
         auto it = g_psn_ports.find(port);
         if (it == g_psn_ports.end() || it->second.dirty.empty()) return;
         const auto &dirty = it->second.dirty;
@@ -2041,7 +2042,7 @@ void tt_ws2_psn_on_dequeue(tt_object *port, const tt_psn_deq_entry *entries, siz
         std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return entries[a].key < entries[b].key; });
     }
     {
-        tt::ScopedLock pl(g_psn_mu);
+        tt::SysvScopedLock pl(g_psn_mu);
         auto it = g_psn_ports.find(port);
         if (it == g_psn_ports.end() || !it->second.queued_total) return;
         const auto &qmap = it->second.queued_by_key;
@@ -2251,7 +2252,7 @@ WahContextTable *wah_table_get(void *t)
 {
     if (!t) return nullptr;
     WahContextTable *wt = nullptr;
-    tt::ScopedRdLock l(g_wah_mu);
+    tt::SysvScopedRdLock l(g_wah_mu);
     if (g_wah_tables && g_wah_tables->count(t)) {
         auto *cand = (WahContextTable *)t;
         if (cand->magic == WAH_TABLE_MAGIC) {
@@ -2272,7 +2273,7 @@ void wah_table_release(WahContextTable *wt)
 bool wah_helper_valid(HANDLE h, uint32_t kind)
 {
     if (!h) return false;
-    tt::ScopedRdLock l(g_wah_mu);
+    tt::SysvScopedRdLock l(g_wah_mu);
     if (g_wah_helpers) {
         auto it = g_wah_helpers->find((uintptr_t)h);
         if (it != g_wah_helpers->end() && (!kind || it->second == kind)) return true;
@@ -2284,7 +2285,7 @@ DWORD wah_open_helper(HANDLE *out, uint32_t kind)
     if (!out || !user_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
     uintptr_t id = 0;
     {
-        tt::ScopedWrLock l(g_wah_mu);
+        tt::SysvScopedWrLock l(g_wah_mu);
         if (!g_wah_helpers) g_wah_helpers = new (std::nothrow) std::unordered_map<uintptr_t, uint32_t>;
         if (!g_wah_helpers) return ERROR_NOT_ENOUGH_MEMORY;
         id = g_wah_next_id;
@@ -2292,7 +2293,7 @@ DWORD wah_open_helper(HANDLE *out, uint32_t kind)
         (*g_wah_helpers)[id] = kind;
     }
     if (!tt_poke(out, (HANDLE)id)) {
-        tt::ScopedWrLock l(g_wah_mu);
+        tt::SysvScopedWrLock l(g_wah_mu);
         if (g_wah_helpers) g_wah_helpers->erase(id);
         return ERROR_INVALID_PARAMETER;
     }
@@ -2301,7 +2302,7 @@ DWORD wah_open_helper(HANDLE *out, uint32_t kind)
 DWORD wah_close_helper(HANDLE h, uint32_t kind)
 {
     if (!h) return ERROR_INVALID_PARAMETER;
-    tt::ScopedWrLock l(g_wah_mu);
+    tt::SysvScopedWrLock l(g_wah_mu);
     if (g_wah_helpers) {
         auto it = g_wah_helpers->find((uintptr_t)h);
         if (it != g_wah_helpers->end() && (!kind || it->second == kind)) {
@@ -2319,7 +2320,7 @@ static WINAPI DWORD tt_WahCreateHandleContextTable(void **table)
     auto *wt = new (std::nothrow) WahContextTable;
     if (!wt) return ERROR_NOT_ENOUGH_MEMORY;
     {
-        tt::ScopedWrLock l(g_wah_mu);
+        tt::SysvScopedWrLock l(g_wah_mu);
         if (!g_wah_tables) g_wah_tables = new (std::nothrow) std::unordered_set<void *>;
         if (!g_wah_tables || !tt::try_hash_insert_probe(*g_wah_tables)) { delete wt; return ERROR_NOT_ENOUGH_MEMORY; }
         g_wah_tables->insert(wt);
@@ -2327,7 +2328,7 @@ static WINAPI DWORD tt_WahCreateHandleContextTable(void **table)
     if (!tt_poke(table, (void *)wt)) {
         bool erased = false;
         {
-            tt::ScopedWrLock l(g_wah_mu);
+            tt::SysvScopedWrLock l(g_wah_mu);
             if (g_wah_tables) erased = g_wah_tables->erase(wt) > 0;
         }
         if (erased) wah_table_release(wt);
@@ -2340,7 +2341,7 @@ static WINAPI DWORD tt_WahDestroyHandleContextTable(void *table)
     if (!table) return WSAEINVAL;
     WahContextTable *wt = nullptr;
     {
-        tt::ScopedWrLock l(g_wah_mu);
+        tt::SysvScopedWrLock l(g_wah_mu);
         if (g_wah_tables && g_wah_tables->count(table)) {
             auto *cand = (WahContextTable *)table;
             if (cand->magic == WAH_TABLE_MAGIC) { g_wah_tables->erase(table); wt = cand; }
@@ -2358,7 +2359,7 @@ static WINAPI WahHandleContext_ *tt_WahInsertHandleContext(void *table, WahHandl
     if (!wt) return nullptr;
     WahHandleContext_ *prev = nullptr;
     {
-        tt::ScopedLock l(wt->mu);
+        tt::SysvScopedLock l(wt->mu);
         auto it = wt->entries.find(key);
         if (it != wt->entries.end()) { prev = it->second; it->second = ctx; }
         else if (tt::try_hash_insert_probe(wt->entries)) { wt->entries.emplace(key, ctx); prev = ctx; }
@@ -2560,7 +2561,7 @@ static WINAPI DWORD tt_WahCloseNotificationHandleHelper(HANDLE h)
     WahNotifyWaiter *cancel_head = nullptr, **cancel_tail = &cancel_head;
     uint32_t n = 0;
     {
-        tt::ScopedWrLock wl(g_wah_mu);
+        tt::SysvScopedWrLock wl(g_wah_mu);
         if (g_wah_helpers) {
             auto it = g_wah_helpers->find((uintptr_t)h);
             if (it != g_wah_helpers->end() && it->second == 3) {
@@ -2642,7 +2643,7 @@ static WINAPI DWORD tt_WahWaitForNotification(HANDLE helper, HANDLE h, WSAOV *ov
         bool closed_fast = false;
         DWORD err = 0;
         {
-            tt::ScopedRdLock rl(g_wah_mu);
+            tt::SysvScopedRdLock rl(g_wah_mu);
             bool helper_ok = false;
             if (g_wah_helpers) {
                 auto hit = g_wah_helpers->find((uintptr_t)helper);

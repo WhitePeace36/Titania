@@ -1619,11 +1619,17 @@ static CDECL int tt__wctime32_s(WCHAR *b, size_t n, const int32_t *t) { int64_t 
 /* struct _timespec64 { __time64_t tv_sec; long tv_nsec; } (16 bytes on both architectures; alignas(8) for i386) */
 struct ms_timespec64 { alignas(8) int64_t tv_sec; int32_t tv_nsec; };
 static_assert(sizeof(ms_timespec64) == 16 && offsetof(ms_timespec64, tv_nsec) == 8 && alignof(ms_timespec64) == 8);
-static CDECL int tt__timespec64_get(ms_timespec64 *ts, int base)
+static CDECL __attribute__((no_stack_protector)) int tt__timespec64_get(ms_timespec64 *ts, int base)
 {
-    if (!ts || base != 1 /* TIME_UTC */) return 0;
-    struct timespec h; clock_gettime(CLOCK_REALTIME, &h);
-    ts->tv_sec = h.tv_sec; ts->tv_nsec = (int32_t)h.tv_nsec;
+    if (__builtin_expect(!ts || base != 1 /* TIME_UTC */, 0)) return 0;
+    uint64_t ft = tt_kuser_system_time();
+    static constexpr int64_t FT_UNIX_EPOCH = 116444736000000000LL;
+    int64_t diff = (int64_t)ft - FT_UNIX_EPOCH;
+    int64_t sec = diff / 10000000LL;
+    int64_t rem = diff % 10000000LL;
+    if (__builtin_expect(rem < 0, 0)) { rem += 10000000LL; sec--; }
+    ts->tv_sec = sec;
+    ts->tv_nsec = (int32_t)(rem * 100LL);
     return base;
 }
 
@@ -2064,7 +2070,19 @@ static CDECL int tt___toascii(int c) { TT_LEAF(); return c & 0x7f; }
 static CDECL int tt__wcsicmp_l(const WCHAR *a, const WCHAR *b, void *) { return tt__wcsicmp(a, b); }
 static CDECL int tt__wcsnicmp_l(const WCHAR *a, const WCHAR *b, size_t n, void *) { return tt__wcsnicmp(a, b, n); }
 /* _memccpy: copies up to n bytes, stopping after the first c; the byte after it in dst, or NULL */
-static CDECL void *tt__memccpy(void *d, const void *s, int c, size_t n) { return memccpy(d, s, c, n); }
+static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) void *tt__memccpy(void *d, const void *s, int c, size_t n)
+{
+    TT_LEAF();
+    unsigned char *dp = (unsigned char *)d;
+    const unsigned char *sp = (const unsigned char *)s;
+    unsigned char target = (unsigned char)c;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char b = sp[i];
+        dp[i] = b;
+        if (b == target) return dp + i + 1;
+    }
+    return NULL;
+}
 /* _strset/_strnset and the wide forms: the first n (all) characters become c */
 static CDECL char *tt__strset(char *s, int c) { TT_LEAF(); for (char *p = s; *p; p++) *p = (char)c; return s; }
 static CDECL char *tt__strnset(char *s, int c, size_t n) { TT_LEAF(); for (char *p = s; n && *p; p++, n--) *p = (char)c; return s; }

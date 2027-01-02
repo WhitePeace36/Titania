@@ -35,6 +35,7 @@
 #include "util/utf8_span.h"
 #include "util/win_id.h"
 #include "xwindow.h"
+#include "util/sysv_lock.h"
 #include <atomic>
 #include <climits>
 #include <deque>
@@ -413,7 +414,7 @@ imc *default_imc_for_locked(DWORD tid)
     tt_set_last_error(saved_err);
     return c;
 }
-bool is_live_imc_locked(imc *c)
+inline __attribute__((always_inline)) bool is_live_imc_locked(imc *c)
 {
     if (!c) return false;
     if (live_imcs.count(c)) return true;
@@ -437,7 +438,7 @@ struct imc_ref {
         if (!c) { if (u) u->end(); return; }
         bool retired = false;
         {
-            tt::ScopedLock l(imm_lock);
+            tt::SysvScopedLock l(imm_lock);
             if (u) u->end();
             if (--c->refs == 0) {
                 retire_imc_locked(c);
@@ -456,7 +457,7 @@ imc *ctx_of_raw(void *h, tt::UnwindUndo *u = nullptr)
 {
     if (!h) return nullptr;
     imc *c = (imc *)h;
-    tt::ScopedLock l(imm_lock);
+    tt::SysvScopedLock l(imm_lock);
     if (live_imcs.count(c)) {
         c->refs++;
         c->used = true;
@@ -482,16 +483,16 @@ DWORD hwnd_tid(HWND h)
 }
 bool thread_disabled(DWORD tid)
 {
-    tt::ScopedLock l(imm_lock);
+    tt::SysvScopedLock l(imm_lock);
     if (disabled_process) return true;
     for (DWORD t : disabled_threads) if (t == tid) return true;
     return false;
 }
 /* the context a window uses: its association, else its owning thread's default IMC */
-imc *window_ctx_raw(HWND h, tt::UnwindUndo *u = nullptr)
+[[gnu::noinline]] imc *window_ctx_raw(HWND h, tt::UnwindUndo *u = nullptr)
 {
     DWORD wtid = hwnd_tid(h);
-    tt::ScopedLock l(imm_lock);
+    tt::SysvScopedLock l(imm_lock);
     auto it = assoc.find(h);
     if (it != assoc.end()) {
         imc *c = it->second;
@@ -534,7 +535,7 @@ HWND owner_of(imc *c)
 {
     if (!c) return nullptr;
     HWND hw = nullptr;
-    { tt::ScopedLock l(imm_lock); hw = c->ic.hWnd; }
+    { tt::SysvScopedLock l(imm_lock); hw = c->ic.hWnd; }
     if (hw && tt_window_get(hw)) return hw;
     HWND f = focus_window();
     return f && window_ctx(f).get() == c ? f : nullptr;
@@ -543,7 +544,7 @@ HWND owner_of(imc *c)
 HWND ic_hwnd_of(imc *c)
 {
     if (!c) return nullptr;
-    tt::ScopedLock l(imm_lock);
+    tt::SysvScopedLock l(imm_lock);
     return (c->ic.hWnd && tt_window_get(c->ic.hWnd)) ? c->ic.hWnd : nullptr;
 }
 bool active_ime_is_unicode(void *hkl = nullptr);
@@ -698,7 +699,7 @@ void report_cursor(HWND h)
         POINT p = { 0, 0 };
         bool have_pos = false;
         if (c) {
-            tt::ScopedLock l(imm_lock);
+            tt::SysvScopedLock l(imm_lock);
             if (c->ic.cfCandForm[0].dwIndex != (DWORD)-1 &&
                 (c->ic.cfCandForm[0].dwStyle & (0x40 /* CFS_CANDIDATEPOS */ | 0x80 /* CFS_EXCLUDE */))) {
                 p = c->ic.cfCandForm[0].ptCurrentPos;
@@ -790,7 +791,7 @@ void sync_text_input(HWND h)
             imc_ref c = window_ctx(h);
             if (c) {
                 bool open = false, opt_in = false;
-                { tt::ScopedLock l(imm_lock); open = c->ic.fOpen != 0; opt_in = c->ti_opt_in; }
+                { tt::SysvScopedLock l(imm_lock); open = c->ic.fOpen != 0; opt_in = c->ti_opt_in; }
                 if (open && (opt_in || is_text_input_class(w) || has_active_caret(h)))
                     enable = true;
             }
@@ -798,7 +799,7 @@ void sync_text_input(HWND h)
         if (ehost) {
             ime_xproc_enable_wire ew = { enable ? 1u : 0u };
             xproc_ime_dispatch(ehost, h, IME_XPROC_ENABLE, &ew, sizeof ew);
-            { tt::ScopedLock l(imm_lock); ti_wanted_top = enable ? eroot : nullptr; imm_sync_hwnd_state_locked(); }
+            { tt::SysvScopedLock l(imm_lock); ti_wanted_top = enable ? eroot : nullptr; imm_sync_hwnd_state_locked(); }
             tt_set_last_error(saved_err);
             return;
         }
@@ -806,11 +807,11 @@ void sync_text_input(HWND h)
         if (HWND xtop = tt_xembed_focus_top(h)) {
             top_hwnd = xtop;
             top = tt_window_get(xtop);
-            tt::ScopedLock l(imm_lock);
+            tt::SysvScopedLock l(imm_lock);
             enable = (xembed_ime_hwnd == h) ? xembed_ime_enable : false;
         }
     }
-    { tt::ScopedLock l(imm_lock); ti_wanted_top = enable ? top_hwnd : nullptr; imm_sync_hwnd_state_locked(); }
+    { tt::SysvScopedLock l(imm_lock); ti_wanted_top = enable ? top_hwnd : nullptr; imm_sync_hwnd_state_locked(); }
     tt_wl_text_input_enable(top ? top->wl : nullptr, enable);
     tt_set_last_error(saved_err);
 }
@@ -822,7 +823,7 @@ void composition_changed(HWND h, imc *c, bool had_result)
     bool start = false, send_comp = false, send_gone = false, end = false;
     WPARAM res_ch = 0, comp_ch = 0;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         if (!c->composing && (!c->comp.empty() || had_result)) { c->composing = true; start = true; }
         if (had_result) res_ch = c->result.empty() ? 0 : c->result[0];
         if (!c->comp.empty()) { send_comp = true; comp_ch = c->comp.back(); }
@@ -917,14 +918,14 @@ void apply(void *p)
         imc_unwind_guard c;
         if (!thread_disabled(current_tid())) c.acquire_window(h);
         bool open = false;
-        if (c) { tt::ScopedLock l(imm_lock); open = c->ic.fOpen != 0; }
+        if (c) { tt::SysvScopedLock l(imm_lock); open = c->ic.fOpen != 0; }
         if (!c || !open) {   /* no IME here: committed text arrives as characters */
             c.reset();
             for (char16_t ch : e->commit) { WCHAR wc = ch; tt_post_chars(h, 0x0102 /* WM_CHAR */, &wc, 1, 1); }   /* an ANSI window: its ANSI bytes (bug: UTF-16 codes) */
         } else {
             bool had_result = !e->commit.empty();
             {
-                tt::ScopedLock l(imm_lock);
+                tt::SysvScopedLock l(imm_lock);
                 if (had_result) c->result = e->commit;
                 std::u16string old_comp = std::move(c->comp);
                 c->comp = e->preedit;
@@ -993,7 +994,7 @@ bool tt_imm_xproc_handle(pid_t peer, HWND h, uint32_t sub, const uint8_t *data, 
         HWND top_hwnd = tt_xembed_focus_top(h);
         tt_window *top = top_hwnd ? tt_window_get(top_hwnd) : nullptr;
         {
-            tt::ScopedLock l(imm_lock);
+            tt::SysvScopedLock l(imm_lock);
             HWND f = focus_window();
             if (!xembed_ime_hwnd || f != xembed_ime_hwnd || h == xembed_ime_hwnd) {
                 xembed_ime_hwnd = h;
@@ -1061,7 +1062,7 @@ void tt_imm_xembed_focus_changed(HWND top_hwnd, HWND child_focus)
     tt_window *top = top_hwnd ? tt_window_get(top_hwnd) : nullptr;
     bool en = false;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         if (child_focus) {
             en = (xembed_ime_hwnd == child_focus) ? xembed_ime_enable : false;
             ti_wanted_top = (en && top) ? top_hwnd : nullptr;
@@ -1130,7 +1131,7 @@ TT_IMAGE_PROCS("imm32", wndproc_ime, (void *)ime_default_wndproc)
 bool tt_imm_is_ime_window(HWND h)
 {
     if (!h) return false;
-    tt::ScopedLock l(imm_lock);
+    tt::SysvScopedLock l(imm_lock);
     for (const auto &kv : ime_windows) {
         if (kv.second.def_wnd == h || kv.second.ui_wnd == h) return true;
     }
@@ -1151,7 +1152,7 @@ static HWND create_default_ime_wnd_for_current_thread(void)
     if (thread_disabled(tid)) return nullptr;
     tt::UnwindUndo create_undo(nullptr, clear_creating_ime_tid_unwind, /*at_end=*/true);
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         if (creating_ime_tid_has_locked(tid)) return nullptr;
         auto it = ime_windows.find(tid);
         if (it != ime_windows.end() && it->second.def_wnd && tt_window_get(it->second.def_wnd))
@@ -1173,7 +1174,7 @@ static HWND create_default_ime_wnd_for_current_thread(void)
         0, (const WCHAR *)u"IME", (const WCHAR *)u"Default IME",
         0x8C000000u /* WS_POPUP | WS_DISABLED | WS_CLIPSIBLINGS */, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         creating_ime_tid_erase_one_locked(tid);
         create_undo.end();
     }
@@ -1186,7 +1187,7 @@ static HWND create_default_ime_wnd_for_current_thread(void)
         void *cur_hkl = tt_user_thread_hkl();
         bool oom = false;
         {
-            tt::ScopedLock l(imm_lock);
+            tt::SysvScopedLock l(imm_lock);
             auto it = ime_windows.find(tid);
             bool ins = false;
             if (it == ime_windows.end()) {
@@ -1221,7 +1222,7 @@ static void destroy_thread_ime_wnd(DWORD tid)
 {
     HWND def = nullptr, ui = nullptr;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         auto it = ime_windows.find(tid);
         if (it != ime_windows.end()) {
             def = it->second.def_wnd;
@@ -1263,7 +1264,7 @@ bool tt_imm_thread_has_window(void)
     if (thread_disabled(tid)) return false;   /* (no IME there) */
     HWND ime = nullptr;
     if (__atomic_load_n(&g_ime_windows_live, __ATOMIC_ACQUIRE)) {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         auto it = ime_windows.find(tid);
         if (it != ime_windows.end()) ime = it->second.def_wnd;
     }
@@ -1283,13 +1284,13 @@ void tt_imm_window_destroyed(bool on_thread_exit)
     DWORD tid = current_tid();
     HWND ime = nullptr;
     if (__atomic_load_n(&g_ime_windows_live, __ATOMIC_ACQUIRE)) {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         auto it = ime_windows.find(tid);
         if (it != ime_windows.end()) ime = it->second.def_wnd;
     }
     if (ime && !tt_thread_has_window(ime)) {
         if (on_thread_exit) {
-            tt::ScopedLock l(imm_lock);
+            tt::SysvScopedLock l(imm_lock);
             if (ime_windows.erase(tid)) g_imm_thr_bloom.remove_locked(tid);
             imm_sync_ime_windows_locked();
         } else {
@@ -1306,7 +1307,7 @@ void tt_imm_focus_changed(HWND old_focus, HWND new_focus)
 {
     __atomic_add_fetch(&ime_state_gen, 1, __ATOMIC_RELEASE);
     if (old_focus && old_focus != new_focus) {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         if (imc *def = default_imc_for_locked(hwnd_tid(old_focus))) def->ti_opt_in = false;
     }
     if (old_focus && old_focus != new_focus && tt_window_get(old_focus) &&
@@ -1316,7 +1317,7 @@ void tt_imm_focus_changed(HWND old_focus, HWND new_focus)
         if (oc) {
             bool cancel_wl_comp = false;
             {
-                tt::ScopedLock l(imm_lock);
+                tt::SysvScopedLock l(imm_lock);
                 if (oc->composing && !oc->app_comp) {
                     oc->comp.clear();
                     oc->cursor = 0;
@@ -1333,7 +1334,7 @@ void tt_imm_focus_changed(HWND old_focus, HWND new_focus)
     if (tt_window *w = new_focus ? tt_window_get(new_focus) : nullptr) tt_imm_window_active(w);
     if (new_focus && tt_window_get(new_focus)) {
         {
-            tt::ScopedLock l(imm_lock);
+            tt::SysvScopedLock l(imm_lock);
             update_ui_himc_locked(hwnd_tid(new_focus), c.get());
         }
         sync_ui_himc(hwnd_tid(new_focus));
@@ -1374,7 +1375,7 @@ LRESULT tt_imm_def_window_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp, bool unic
         if (tt_imm_is_ime_window(h)) return 0;
         HWND def = nullptr;
         {
-            tt::ScopedLock l(imm_lock);
+            tt::SysvScopedLock l(imm_lock);
             auto it = ime_windows.find(hwnd_tid(h));
             if (it != ime_windows.end() && it->second.def_wnd && tt_window_get(it->second.def_wnd))
                 def = it->second.def_wnd;
@@ -1411,7 +1412,7 @@ WINAPI void tt_imm_caret_changed(void)
 int tt_imm_test_text_input_wanted(HWND h)
 {
     HWND top = h ? api<HWND (WINAPI *)(HWND, UINT), "user32", "GetAncestor">()(h, 2 /* GA_ROOT */) : nullptr;
-    tt::ScopedLock l(imm_lock);
+    tt::SysvScopedLock l(imm_lock);
     return ti_wanted_top && (!top || ti_wanted_top == top) ? 1 : 0;
 }
 
@@ -1438,7 +1439,7 @@ static WINAPI void *tt_ImmCreateContext(void)
     c->tid = current_tid();
     DWORD saved_err = tt_get_last_error();
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         if (!tt::try_hash_insert_probe(live_imcs)) {
             l.unlock();
             delete c;
@@ -1462,7 +1463,7 @@ static WINAPI BOOL tt_ImmDestroyContext(void *himc)
     DWORD sel_kl = 0;
     tt::UnwindUndo ref_undo(nullptr, imc_unref_unwind, /*at_end=*/true);
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         if (!c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         for (auto &kv : thread_default_imcs) {
             if (kv.second == c) return FALSE;   /* the thread's own: refused, the last error as it was */
@@ -1478,7 +1479,7 @@ static WINAPI BOOL tt_ImmDestroyContext(void *himc)
     if (sel_kl) unselect_ime_for_imc(sel_kl, c);
     std::vector<DWORD> sync_ui_tids;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         ref_undo.end();
         c->refs--;
         if (live_imcs.erase(c)) {
@@ -1518,7 +1519,7 @@ UINT tt_imm_associate_context_ex(HWND h, void *himc, DWORD flags, bool notify)
     imc *target_c = nullptr;
     imc_unwind_guard target_ref;
     if (himc && !(flags & IACE_DEFAULT)) {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         imc *p = (imc *)himc;
         if (!is_live_imc_locked(p)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 2; }
         if (p->tid != cur_tid || wtid != cur_tid) return 2;
@@ -1548,7 +1549,7 @@ UINT tt_imm_associate_context_ex(HWND h, void *himc, DWORD flags, bool notify)
             }
         }
         f = focus_window();
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         if (target_c && !is_live_imc_locked(target_c)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 2; }
         for (HWND t : targets) {
             DWORD ttid = hwnd_tid(t);
@@ -1604,7 +1605,7 @@ static WINAPI void *tt_ImmAssociateContext(HWND h, void *himc)
     imc *old = nullptr;
     imc *c = nullptr;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         if (himc) {
             imc *p = (imc *)himc;
             if (!is_live_imc_locked(p)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
@@ -1623,7 +1624,7 @@ static WINAPI void *tt_ImmAssociateContext(HWND h, void *himc)
     }
     if (h == focus_window() && old != c) {
         {
-            tt::ScopedLock l(imm_lock);
+            tt::SysvScopedLock l(imm_lock);
             update_ui_himc_locked(wtid, c);
         }
         sync_ui_himc(wtid);
@@ -1674,7 +1675,7 @@ static WINAPI BOOL tt_ImmDisableIME(DWORD tid)
     if (tid != 0 && tid != (DWORD)-1 && tid != cur) return FALSE;
     std::vector<tt_thread *> other_threads;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         if (tid == (DWORD)-1) {
             disabled_process = true;
             for (auto &kv : ime_windows) {
@@ -1711,7 +1712,7 @@ static WINAPI BOOL tt_ImmDisableIME(DWORD tid)
 static WINAPI BOOL tt_ImmDisableTextFrameService(DWORD tid)
 {
     if (!valid_own_tid(tid)) return FALSE;
-    tt::ScopedLock l(imm_lock);
+    tt::SysvScopedLock l(imm_lock);
     if (tid == (DWORD)-1) tsf_disabled_process = true;
     else {
         DWORD target = tid ? tid : current_tid();
@@ -1733,7 +1734,7 @@ static bool real_ime(void *hkl)   /* an IME layout itself, not TSF's: what the o
     if (!hkl) return false;
     DWORD kl = (DWORD)(uintptr_t)hkl;
     if (((kl >> 16) & 0xF000u) == 0xE000u) return true;
-    tt::ScopedLock l(imm_lock);
+    tt::SysvScopedLock l(imm_lock);
     return registered_ime_hkls.count(kl) != 0;
 }
 static WINAPI BOOL tt_ImmIsIME(void *hkl)
@@ -1741,7 +1742,7 @@ static WINAPI BOOL tt_ImmIsIME(void *hkl)
     if (!hkl) return FALSE;
     if (real_ime(hkl)) return TRUE;
     DWORD tid = current_tid();
-    tt::ScopedLock l(imm_lock);
+    tt::SysvScopedLock l(imm_lock);
     return !(tsf_disabled_process || tsf_disabled_threads.count(tid)) ? TRUE : FALSE;
 }
 /* GetOpen/ConversionStatus and AssociateContext: ERROR_SUCCESS when they succeed (Windows) */
@@ -1750,7 +1751,7 @@ static WINAPI BOOL tt_ImmGetOpenStatus(void *himc)
     imc_ref c = ctx_of(himc);
     if (!c) return FALSE;
     tt_set_last_error(0);
-    tt::ScopedLock l(imm_lock);
+    tt::SysvScopedLock l(imm_lock);
     return c->ic.fOpen;
 }
 static WINAPI BOOL tt_ImmSetOpenStatus(void *himc, BOOL open)
@@ -1761,7 +1762,7 @@ static WINAPI BOOL tt_ImmSetOpenStatus(void *himc, BOOL open)
     if (c->tid != current_tid()) return FALSE;
     bool open_changed = false, opt_changed = false, was_composing = false;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         open_changed = (c->ic.fOpen != open);
         bool want = open != 0;
         opt_changed = (c->ti_opt_in != want);
@@ -1783,7 +1784,7 @@ static WINAPI BOOL tt_ImmSetOpenStatus(void *himc, BOOL open)
         send(h, WM_IME_NOTIFY, IMN_SETOPENSTATUS, 0);
         sync_text_input(h);
     } else if (was_composing) {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         if (c->comp.empty()) c->composing = false;
     }
     return TRUE;
@@ -1793,7 +1794,7 @@ static WINAPI BOOL tt_ImmGetConversionStatus(void *himc, DWORD *conv, DWORD *sen
     imc_ref c = ctx_of(himc);
     if (!c) return FALSE;
     DWORD cv, st;   /* program memory is written without the lock: a fault there would leave it locked (so below) */
-    { tt::ScopedLock l(imm_lock); cv = c->ic.fdwConversion; st = c->ic.fdwSentence; }
+    { tt::SysvScopedLock l(imm_lock); cv = c->ic.fdwConversion; st = c->ic.fdwSentence; }
     c.reset();   /* drop IMC ref before guest writes so an SEH fault on conv or sent cannot leak c->refs */
     if (conv) *conv = cv;
     if (sent) *sent = st;
@@ -1809,7 +1810,7 @@ static WINAPI BOOL tt_ImmSetConversionStatus(void *himc, DWORD conv, DWORD sent)
     bool conv_changed, sent_changed;
     DWORD old_conv, old_sent;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         old_conv = c->ic.fdwConversion;
         old_sent = c->ic.fdwSentence;
         conv_changed = old_conv != conv;
@@ -1857,7 +1858,7 @@ static bool read_comp_imcc(imc *c, DWORD index, bool ansi, tt::TryBuf &out_bytes
     out_bytes = tt::TryBuf();
     HANDLE h = nullptr;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         h = c->ic.hCompStr;
     }
     if (!h) return false;
@@ -1929,7 +1930,7 @@ static LONG get_comp(void *himc, DWORD index, void *buf, DWORD len, bool ansi)
     std::u16string comp, result;
     int cursor = 0, target_begin = -1, target_end = -1, delta = 0;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         comp = c->comp; result = c->result;
         cursor = c->cursor; target_begin = c->target_begin; target_end = c->target_end; delta = c->delta;
     }
@@ -2026,7 +2027,7 @@ static BOOL set_comp(void *himc, DWORD index, const void *comp, DWORD clen, cons
         }
     }
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         c->comp = std::move(s); c->app_comp = !c->comp.empty(); c->cursor = (int)c->comp.size(); c->target_begin = c->target_end = -1; c->delta = 0;
     }
     __atomic_add_fetch(&ime_state_gen, 1, __ATOMIC_RELEASE);
@@ -2049,7 +2050,7 @@ static WINAPI BOOL tt_ImmNotifyIME(void *himc, DWORD action, DWORD index, DWORD 
     bool had_result = false;
     switch (index) {
     case CPS_COMPLETE: {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         if (c->comp.empty()) return TRUE;   /* Win11 26100: completing an empty composition succeeds without WM_IME_COMPOSITION */
         c->result = c->comp; c->comp.clear(); c->cursor = 0;
         if (c->app_comp) { c->composing = false; c->app_comp = false; }
@@ -2057,7 +2058,7 @@ static WINAPI BOOL tt_ImmNotifyIME(void *himc, DWORD action, DWORD index, DWORD 
         break;
     }
     case CPS_CANCEL: {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         if (c->comp.empty()) return TRUE;   /* Win11: canceling an empty composition succeeds without WM_IME_COMPOSITION */
         c->comp.clear(); c->app_comp = false; c->cursor = 0;
         break;
@@ -2083,7 +2084,7 @@ static WINAPI BOOL tt_ImmSetCompositionWindow(void *himc, const COMPOSITIONFORM_
     if (!cf || !tt_mem_readable(cf, sizeof(COMPOSITIONFORM_))) { tt_set_last_error(87); return FALSE; }
     const COMPOSITIONFORM_ in = *cf;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         c->ic.cfCompForm = in;
         c->ic.fdwInit |= INIT_COMPFORM_;
         c->ti_opt_in = true;
@@ -2099,7 +2100,7 @@ static WINAPI BOOL tt_ImmGetCompositionWindow(void *himc, COMPOSITIONFORM_ *cf)
     if (!c || !cf || !tt_mem_writable(cf, sizeof(COMPOSITIONFORM_))) return FALSE;
     COMPOSITIONFORM_ out;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         if (!(c->ic.fdwInit & INIT_COMPFORM_)) return FALSE;
         out = c->ic.cfCompForm;
     }
@@ -2117,7 +2118,7 @@ static WINAPI BOOL tt_ImmSetCandidateWindow(void *himc, const CANDIDATEFORM_ *ca
     if (!c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (c->tid != current_tid()) return FALSE;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         c->ic.cfCandForm[in.dwIndex] = in;
         c->ti_opt_in = true;
     }
@@ -2134,7 +2135,7 @@ static WINAPI BOOL tt_ImmGetCandidateWindow(void *himc, DWORD index, CANDIDATEFO
     if (index > 3) return FALSE;
     CANDIDATEFORM_ out;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         out = c->ic.cfCandForm[index];
     }
     c.reset();
@@ -2167,7 +2168,7 @@ static bool snapshot_cand_info(void *himc, tt::TryBuf *out)
     if (!c) return false;
     HANDLE h = nullptr;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         if (!c->ic.hCandInfo) ensure_imc_imccs_locked(c.get());
         h = c->ic.hCandInfo;
     }
@@ -2339,7 +2340,7 @@ static WINAPI UINT tt_ImmGetIMEFileNameW(void *hkl, WCHAR *buf, UINT n)
     DWORD kl = (DWORD)(uintptr_t)hkl;
     std::u16string name;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         auto it = installed_imes.find(kl);
         if (it != installed_imes.end()) name = it->second.filename;
     }
@@ -2414,7 +2415,7 @@ struct ime_mod_guard {
         tt::BoxVec<std::pair<DWORD, HWND>> stale_uis;
         if (!stale_uis.v) return;
         {
-            tt::ScopedLock l(imm_lock);
+            tt::SysvScopedLock l(imm_lock);
             for (auto &kv : ime_windows) {
                 if (kv.second.ui_hkl == kl_target && kv.second.ui_wnd) {
                     if (tt::try_vec_grow(*stale_uis.v, stale_uis.v->size() + 1)) {
@@ -2486,7 +2487,7 @@ struct ime_mod_guard {
             tt::BoxVec<WCHAR> path_buf;
             if (!path_buf.v) return false;
             {
-                tt::ScopedLock l(imm_lock);
+                tt::SysvScopedLock l(imm_lock);
                 auto it = installed_imes.find(kl);
                 if (it == installed_imes.end() || it->second.erase_on_unload) return false;
                 if (it->second.mod) {
@@ -2537,7 +2538,7 @@ struct ime_mod_guard {
         HINSTANCE dup = nullptr;
         DeferredFreeLib *drop_node = nullptr;
         {
-            tt::ScopedLock l(imm_lock);
+            tt::SysvScopedLock l(imm_lock);
             auto it = installed_imes.find(kl);
             if (it == installed_imes.end() || it->second.erase_on_unload) {
                 dup = m;
@@ -2587,7 +2588,7 @@ struct ime_mod_guard {
         if (!active) return;
         active = false;
         /* Host-only destructor: decrement in_use and defer UI detach / FreeLibrary to drain_deferred_imm(). */
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         auto it = installed_imes.find(kl);
         if (it != installed_imes.end()) {
             if (it->second.in_use > 0) it->second.in_use--;
@@ -2652,7 +2653,7 @@ void drain_retired_imm_host(void)
         tt::UnwindUndo snap_u(nullptr, repush_retired_snaps_unwind, /*at_end=*/true);
         tt::UnwindUndo imc_u(nullptr, repush_retired_imcs_unwind, /*at_end=*/true);
         {
-            tt::ScopedLock l(imm_lock);
+            tt::SysvScopedLock l(imm_lock);
             if (deferred_del_snaps_head) {
                 snaps = deferred_del_snaps_head;
                 deferred_del_snaps_head = nullptr;
@@ -2720,7 +2721,7 @@ static void drain_deferred_imm()
         DeferredFreeLib *n = nullptr;
         tt::UnwindUndo fl_u(nullptr, ime_mod_guard::free_lib_node_unwind, /*at_end=*/true);
         {
-            tt::ScopedLock l(imm_lock);
+            tt::SysvScopedLock l(imm_lock);
             n = deferred_free_libs_head;
             if (n) {
                 deferred_free_libs_head = n->next;
@@ -2741,7 +2742,7 @@ static void drain_deferred_imm()
         bool found = false;
         tt::UnwindUndo fl_undo(nullptr, ime_mod_guard::free_lib_node_unwind, /*at_end=*/true);
         {
-            tt::ScopedLock l(imm_lock);
+            tt::SysvScopedLock l(imm_lock);
             for (auto it = installed_imes.begin(); it != installed_imes.end(); ++it) {
                 if (it->second.deferred_cleanup && it->second.in_use == 0) {
                     kl = it->first;
@@ -2784,7 +2785,7 @@ bool active_ime_is_unicode(void *hkl)
 {
     if (!hkl) hkl = tt_user_thread_hkl();
     DWORD kl = (DWORD)(uintptr_t)hkl;
-    tt::ScopedLock l(imm_lock);
+    tt::SysvScopedLock l(imm_lock);
     auto it = installed_imes.find(kl);
     if (it != installed_imes.end() && it->second.mod)
         return (it->second.info.fdwProperty & IME_PROP_UNICODE_) != 0;
@@ -2822,7 +2823,7 @@ void sync_ui_himc(DWORD tid)
         HWND ui = nullptr;
         void *himc = nullptr;
         {
-            tt::ScopedLock l(imm_lock);
+            tt::SysvScopedLock l(imm_lock);
             auto it = ime_windows.find(tid);
             if (it != ime_windows.end()) { ui = it->second.ui_wnd; himc = it->second.ui_himc; }
         }
@@ -2842,7 +2843,7 @@ void sync_ime_ui_window(DWORD tid, void *hkl)
     void *cur_himc = nullptr;
     bool has_loaded = false;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         auto wit = ime_windows.find(tid);
         if (wit == ime_windows.end() || !wit->second.def_wnd || !tt_window_get(wit->second.def_wnd))
             return;
@@ -2867,7 +2868,7 @@ void sync_ime_ui_window(DWORD tid, void *hkl)
         if (g.acquire(hkl)) {
             tt::BoxVec<WCHAR> ui_cls;
             if (ui_cls.v) {
-                tt::ScopedLock l(imm_lock);
+                tt::SysvScopedLock l(imm_lock);
                 auto iit = installed_imes.find(kl);
                 if (iit != installed_imes.end() && iit->second.mod && !iit->second.ui_class.empty() &&
                     tt::try_vec_grow(*ui_cls.v, iit->second.ui_class.size() + 1)) {
@@ -2880,7 +2881,7 @@ void sync_ime_ui_window(DWORD tid, void *hkl)
                 tt::UnwindUndo create_undo(nullptr, clear_creating_ime_tid_unwind, /*at_end=*/true);
                 bool pushed = false;
                 {
-                    tt::ScopedLock l(imm_lock);
+                    tt::SysvScopedLock l(imm_lock);
                     pushed = creating_ime_tid_push_locked(tid);
                     if (pushed) create_undo.held((void *)(uintptr_t)tid);
                 }
@@ -2889,14 +2890,14 @@ void sync_ime_ui_window(DWORD tid, void *hkl)
                         0, ui_cls.v->data(), (const WCHAR *)u"",
                         0x88000000u /* WS_POPUP | WS_DISABLED */, 0, 0, 0, 0, def, nullptr, mod, nullptr);
                     {
-                        tt::ScopedLock l(imm_lock);
+                        tt::SysvScopedLock l(imm_lock);
                         creating_ime_tid_erase_one_locked(tid);
                         create_undo.end();
                     }
                     if (ui) {
                         auto swl = api<LONG_PTR (WINAPI *)(HWND, int, LONG_PTR), "user32", "SetWindowLongPtrW">();
                         if (swl) swl(ui, 0 /* IMMGWL_IMC */, (LONG_PTR)cur_himc);
-                        tt::ScopedLock l(imm_lock);
+                        tt::SysvScopedLock l(imm_lock);
                         auto wit = ime_windows.find(tid);
                         if (wit != ime_windows.end() && wit->second.def_wnd == def) {
                             wit->second.ui_wnd = ui;
@@ -3047,7 +3048,7 @@ static WINAPI UINT tt_ImmGetIMEFileNameA(void *hkl, char *buf, UINT n)
     DWORD kl = (DWORD)(uintptr_t)hkl;
     std::u16string name;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         auto it = installed_imes.find(kl);
         if (it != installed_imes.end()) name = it->second.filename;
     }
@@ -3061,7 +3062,7 @@ static WINAPI DWORD tt_ImmGetProperty(void *hkl, DWORD index)
     IMEINFO_ cached_info = {};
     bool have_cached = false;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         auto it = installed_imes.find(kl);
         if (it != installed_imes.end() && it->second.info_cached) {
             cached_info = it->second.info;
@@ -3106,7 +3107,7 @@ std::u16string ime_description_for(void *hkl)
 {
     DWORD kl = (DWORD)(uintptr_t)hkl;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         auto it = installed_imes.find(kl);
         if (it != installed_imes.end() && !it->second.desc.empty()) return it->second.desc;
     }
@@ -3235,7 +3236,7 @@ static WINAPI BOOL tt_ImmEnumInputContext(DWORD idThread, IMCENUMPROC_ lpfn, LPA
     ImcSnap *snap_box = nullptr;
     tt::UnwindUndo snap_undo(nullptr, drop_imc_snap_unwind, /*at_end=*/true);
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         snap_box = new (std::nothrow) ImcSnap();
         if (!snap_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         std::vector<imc *> *snap = &snap_box->v;
@@ -3279,7 +3280,7 @@ static WINAPI BOOL tt_ImmEnumInputContext(DWORD idThread, IMCENUMPROC_ lpfn, LPA
     }
     bool retired = false;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         snap_undo.end();
         for (imc *c : *snap) {
             if (--c->refs == 0) { retire_imc_locked(c); retired = true; }
@@ -3345,7 +3346,7 @@ static WINAPI BOOL tt_ImmRegisterWordW(void *hkl, LPCWSTR lpszReading, DWORD dwS
     if (!tt_peek_guest_wstr(lpszRegister, wd) || wd.empty()) return FALSE;
     if (!tt_peek_guest_wstr(lpszReading, rd, true)) return FALSE;
     DWORD kl = (DWORD)(uintptr_t)hkl;
-    tt::ScopedLock l(imm_lock);
+    tt::SysvScopedLock l(imm_lock);
     for (const auto &rw : registered_words)
         if (rw.hkl == kl && rw.style == dwStyle && rw.reading == rd && rw.word == wd) return TRUE;
     if (!tt::try_vec_grow(registered_words, registered_words.size() + 1u)) {
@@ -3369,7 +3370,7 @@ static WINAPI BOOL tt_ImmRegisterWordA(void *hkl, LPCSTR lpszReading, DWORD dwSt
     return tt_ImmRegisterWordW(hkl, lpszReading ? (LPCWSTR)rd.c_str() : nullptr, dwStyle, (LPCWSTR)wd.c_str());
 }
 
-static WINAPI BOOL tt_ImmUnregisterWordW(void *hkl, LPCWSTR lpszReading, DWORD dwStyle, LPCWSTR lpszUnregister)
+static WINAPI [[gnu::noipa]] BOOL tt_ImmUnregisterWordW(void *hkl, LPCWSTR lpszReading, DWORD dwStyle, LPCWSTR lpszUnregister)
 {
     BOOL dr = call_ime_reg_word(hkl, lpszReading, dwStyle, lpszUnregister, true, true);
     if (dr != -1) return dr;
@@ -3378,7 +3379,7 @@ static WINAPI BOOL tt_ImmUnregisterWordW(void *hkl, LPCWSTR lpszReading, DWORD d
     if (!tt_peek_guest_wstr(lpszUnregister, wd)) return FALSE;
     if (!tt_peek_guest_wstr(lpszReading, rd, true)) return FALSE;
     DWORD kl = (DWORD)(uintptr_t)hkl;
-    tt::ScopedLock l(imm_lock);
+    tt::SysvScopedLock l(imm_lock);
     for (size_t i = 0; i < registered_words.size(); i++) {
         const auto &rw = registered_words[i];
         if (rw.hkl == kl && (!dwStyle || rw.style == dwStyle) && (!lpszReading || rw.reading == rd) && rw.word == wd) {
@@ -3509,7 +3510,7 @@ static WINAPI UINT tt_ImmEnumRegisterWordW(void *hkl, REGWORDENUMW_ lpfnEnumProc
         std::u16string wd = std::move(wd_snap);
         std::vector<reg_word> matches;
         {
-            tt::ScopedLock l(imm_lock);
+            tt::SysvScopedLock l(imm_lock);
             for (const auto &rw : registered_words) {
                 if (rw.hkl != kl) continue;
                 if (dwStyle && rw.style != dwStyle) continue;
@@ -3588,7 +3589,7 @@ static WINAPI UINT tt_ImmEnumRegisterWordA(void *hkl, REGWORDENUMA_ lpfnEnumProc
         std::u16string wd = lpszRegister ? from_acp(wd_a.c_str(), (int)wd_a.size()) : u"";
         std::vector<reg_word> raw;
         {
-            tt::ScopedLock l(imm_lock);
+            tt::SysvScopedLock l(imm_lock);
             for (const auto &rw : registered_words) {
                 if (rw.hkl != kl) continue;
                 if (dwStyle && rw.style != dwStyle) continue;
@@ -3854,7 +3855,7 @@ static WINAPI BOOL tt_ImmGetCompositionFontW(void *himc, LOGFONTW_ *lplf)
     bool ime_u = active_ime_is_unicode();
     LOGFONTW_ out = {};
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         if (!(c->ic.fdwInit & INIT_LOGFONT_)) return FALSE;
         if (ime_u) out = c->ic.lfFont.W;
         else logfont_a_to_w(c->ic.lfFont.A, out);
@@ -3870,7 +3871,7 @@ static WINAPI BOOL tt_ImmGetCompositionFontA(void *himc, LOGFONTA_ *lplf)
     bool ime_u = active_ime_is_unicode();
     LOGFONTA_ out = {};
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         if (!(c->ic.fdwInit & INIT_LOGFONT_)) return FALSE;
         if (ime_u) logfont_w_to_a(c->ic.lfFont.W, out);
         else out = c->ic.lfFont.A;
@@ -3889,7 +3890,7 @@ static WINAPI BOOL tt_ImmSetCompositionFontW(void *himc, const LOGFONTW_ *lplf)
     bool ime_u = active_ime_is_unicode();
     const LOGFONTW_ in = *lplf;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         if (ime_u) c->ic.lfFont.W = in;
         else logfont_w_to_a(in, c->ic.lfFont.A);
         c->ic.fdwInit |= INIT_LOGFONT_;
@@ -3909,7 +3910,7 @@ static WINAPI BOOL tt_ImmSetCompositionFontA(void *himc, const LOGFONTA_ *lplf)
     bool ime_u = active_ime_is_unicode();
     const LOGFONTA_ in = *lplf;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         if (ime_u) logfont_a_to_w(in, c->ic.lfFont.W);
         else c->ic.lfFont.A = in;
         c->ic.fdwInit |= INIT_LOGFONT_;
@@ -4036,7 +4037,7 @@ static DWORD get_ime_menu_items_impl(void *himc, DWORD dwFlags, DWORD dwType, vo
     }
     void *hkl = nullptr;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         if (c->selected_hkl) hkl = (void *)(intptr_t)(int32_t)c->selected_hkl;
         else {
             auto it = active_ime_layouts.find(c->tid);
@@ -4072,7 +4073,7 @@ static WINAPI BOOL tt_ImmGetStatusWindowPos(void *himc, POINT *lpptPos)
     if (!c || !lpptPos || !tt_mem_writable(lpptPos, sizeof(POINT))) return FALSE;
     POINT out = {};
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         if (!(c->ic.fdwInit & INIT_STATUSWNDPOS_)) return FALSE;
         out = c->ic.ptStatusWndPos;
     }
@@ -4089,7 +4090,7 @@ static WINAPI BOOL tt_ImmSetStatusWindowPos(void *himc, const POINT *lpptPos)
     if (!lpptPos || !tt_mem_readable(lpptPos, sizeof(POINT))) return FALSE;
     const POINT in = *lpptPos;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         c->ic.ptStatusWndPos = in;
         c->ic.fdwInit |= INIT_STATUSWNDPOS_;
         c->ti_opt_in = true;
@@ -4100,9 +4101,8 @@ static WINAPI BOOL tt_ImmSetStatusWindowPos(void *himc, const POINT *lpptPos)
     return TRUE;
 }
 
-static WINAPI UINT tt_ImmGetVirtualKey(HWND hWnd)
+static WINAPI __attribute__((noinline)) UINT imm_get_virtual_key_impl(HWND hWnd)
 {
-    if (!hWnd) return 0xE5 /* VK_PROCESSKEY */;
     if (!tt_window_get(hWnd)) {
         if (tt_xwin_owner(hWnd, NULL)) return 0xE5;
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
@@ -4110,8 +4110,13 @@ static WINAPI UINT tt_ImmGetVirtualKey(HWND hWnd)
     }
     imc_ref c = window_ctx(hWnd);
     if (!c) return 0xE5;
-    tt::ScopedLock l(imm_lock);
+    tt::SysvScopedLock l(imm_lock);
     return c->vk_pending ? c->last_vk : 0xE5u /* VK_PROCESSKEY */;
+}
+static WINAPI __attribute__((no_stack_protector)) UINT tt_ImmGetVirtualKey(HWND hWnd)
+{
+    if (!hWnd) return 0xE5 /* VK_PROCESSKEY */;
+    return imm_get_virtual_key_impl(hWnd);
 }
 
 uint32_t tt_imm_has_installed = 0;
@@ -4180,7 +4185,7 @@ static WINAPI void *tt_ImmInstallIMEW(LPCWSTR lpszIMEFileName, LPCWSTR lpszLayou
 
     DWORD kl = 0;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         for (DWORD hi = 0xE020u; hi <= 0xE0FFu; ++hi) {
             DWORD cand = (hi << 16) | lang;
             if (installed_imes.count(cand)) continue;
@@ -4368,7 +4373,7 @@ static void select_thread_imcs_for_layout(DWORD tid, void *old_hkl, void *new_hk
     ImcSnap *snap_ptr = nullptr;
     tt::UnwindUndo snap_undo(nullptr, drop_imc_snap_unwind, /*at_end=*/true);
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         snap_ptr = new (std::nothrow) ImcSnap();
         if (!snap_ptr) { tt_user_set_thread_hkl(new_hkl); return; }
         std::vector<imc *> &snap = snap_ptr->v;
@@ -4397,7 +4402,7 @@ static void select_thread_imcs_for_layout(DWORD tid, void *old_hkl, void *new_hk
     auto release_snap = [&]() {
         bool retired = false;
         {
-            tt::ScopedLock l(imm_lock);
+            tt::SysvScopedLock l(imm_lock);
             snap_undo.end();
             for (imc *c : snap) {
                 if (--c->refs == 0) { retire_imc_locked(c); retired = true; }
@@ -4410,7 +4415,7 @@ static void select_thread_imcs_for_layout(DWORD tid, void *old_hkl, void *new_hk
     /* 1. Deactivate old installed IME if any */
     if (old_kl && old_kl != new_kl) {
         bool old_is_inst = false;
-        { tt::ScopedLock l(imm_lock); old_is_inst = installed_imes.count(old_kl) != 0; }
+        { tt::SysvScopedLock l(imm_lock); old_is_inst = installed_imes.count(old_kl) != 0; }
         if (old_is_inst) {
             ime_mod_guard g;
             if (g.acquire(old_hkl, true)) {
@@ -4422,7 +4427,7 @@ static void select_thread_imcs_for_layout(DWORD tid, void *old_hkl, void *new_hk
                 }
                 if (has_ime_wnd) {
                     HWND ui = nullptr;
-                    { tt::ScopedLock l(imm_lock); auto it = ime_windows.find(tid); if (it != ime_windows.end()) ui = it->second.ui_wnd; }
+                    { tt::SysvScopedLock l(imm_lock); auto it = ime_windows.find(tid); if (it != ime_windows.end()) ui = it->second.ui_wnd; }
                     if (ui && tt_window_get(ui)) {
                         send(ui, WM_IME_NOTIFY, IMN_CLOSESTATUSWINDOW, 0);
                         send(ui, WM_IME_SELECT, FALSE, (LPARAM)old_hkl);
@@ -4430,7 +4435,7 @@ static void select_thread_imcs_for_layout(DWORD tid, void *old_hkl, void *new_hk
                 }
                 /* Save open/conv status for the installed IME before switching away */
                 {
-                    tt::ScopedLock l(imm_lock);
+                    tt::SysvScopedLock l(imm_lock);
                     for (imc *c : snap) {
                         auto it = c->hkl_cache.find(old_kl);
                         if (it == c->hkl_cache.end()) {
@@ -4450,7 +4455,7 @@ static void select_thread_imcs_for_layout(DWORD tid, void *old_hkl, void *new_hk
                     for (imc *c : snap) {
                         bool do_unselect = false;
                         {
-                            tt::ScopedLock l(imm_lock);
+                            tt::SysvScopedLock l(imm_lock);
                             if (c->selected_hkl == old_kl) { c->selected_hkl = 0; do_unselect = true; }
                         }
                         if (do_unselect) { tt::AppCall ac; select_fn(c, FALSE); }
@@ -4464,7 +4469,7 @@ static void select_thread_imcs_for_layout(DWORD tid, void *old_hkl, void *new_hk
 
     /* 2. Restore cached open/conv status for new_hkl (or default layout defaults for non-IME layout) */
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         bool new_inst_now = installed_imes.count(new_kl) != 0;
         for (imc *c : snap) {
             if (new_inst_now) {
@@ -4487,7 +4492,7 @@ static void select_thread_imcs_for_layout(DWORD tid, void *old_hkl, void *new_hk
 
     /* 3. Activate new installed IME if any */
     bool new_is_inst = false;
-    { tt::ScopedLock l(imm_lock); new_is_inst = installed_imes.count(new_kl) != 0; }
+    { tt::SysvScopedLock l(imm_lock); new_is_inst = installed_imes.count(new_kl) != 0; }
     if (new_is_inst) {
         ime_mod_guard g;
         if (g.acquire(new_hkl, true)) {
@@ -4496,16 +4501,16 @@ static void select_thread_imcs_for_layout(DWORD tid, void *old_hkl, void *new_hk
                 for (imc *c : snap) {
                     bool do_select = false;
                     {
-                        tt::ScopedLock l(imm_lock);
+                        tt::SysvScopedLock l(imm_lock);
                         if (c->selected_hkl != new_kl) { c->selected_hkl = new_kl; do_select = true; }
                     }
                     if (do_select) {
                         if (g.info.dwPrivateDataSize > 0) {
                             HANDLE hp = nullptr;
-                            { tt::ScopedLock l(imm_lock); ensure_imc_imccs_locked(c); hp = c->ic.hPrivate; }
+                            { tt::SysvScopedLock l(imm_lock); ensure_imc_imccs_locked(c); hp = c->ic.hPrivate; }
                             if (hp) {
                                 HANDLE nh = tt_ImmReSizeIMCC(hp, g.info.dwPrivateDataSize);
-                                if (nh) { tt::ScopedLock l(imm_lock); c->ic.hPrivate = nh; }
+                                if (nh) { tt::SysvScopedLock l(imm_lock); c->ic.hPrivate = nh; }
                             }
                         }
                         { tt::AppCall ac; select_fn(c, TRUE); }
@@ -4515,7 +4520,7 @@ static void select_thread_imcs_for_layout(DWORD tid, void *old_hkl, void *new_hk
             if (has_ime_wnd) {
                 sync_ime_ui_window(tid, new_hkl);
                 HWND ui = nullptr;
-                { tt::ScopedLock l(imm_lock); auto it = ime_windows.find(tid); if (it != ime_windows.end()) ui = it->second.ui_wnd; }
+                { tt::SysvScopedLock l(imm_lock); auto it = ime_windows.find(tid); if (it != ime_windows.end()) ui = it->second.ui_wnd; }
                 if (ui && tt_window_get(ui)) {
                     send(ui, WM_IME_SELECT, TRUE, (LPARAM)new_hkl);
                     send(ui, WM_IME_NOTIFY, IMN_OPENSTATUSWINDOW, 0);
@@ -4547,7 +4552,7 @@ void tt_imm_on_layout_activated(HANDLE old_hkl, HANDLE new_hkl)
     DWORD tid = current_tid();
     bool has_wnd = false;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         auto it = ime_windows.find(tid);
         has_wnd = (it != ime_windows.end() && it->second.def_wnd && tt_window_get(it->second.def_wnd));
     }
@@ -4566,7 +4571,7 @@ bool tt_imm_unload_hkl(HANDLE hkl)
     HINSTANCE to_free = nullptr;
     bool found = false;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         auto it = installed_imes.find(kl);
         if (it != installed_imes.end()) {
             found = true;
@@ -4619,7 +4624,7 @@ static WINAPI BOOL tt_ImmFreeLayout(void *hkl)
     DWORD kl = (DWORD)(uintptr_t)hkl;
     HINSTANCE to_free = nullptr;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         active_ime_layout_erase_locked(current_tid());
         auto it = installed_imes.find(kl);
         if (it != installed_imes.end()) {
@@ -4648,7 +4653,7 @@ static WINAPI BOOL tt_ImmLoadIME(void *hkl)
     DWORD kl = (DWORD)(uintptr_t)hkl;
     bool is_installed = false;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         is_installed = installed_imes.count(kl) != 0;
     }
     if (is_installed) {
@@ -4768,7 +4773,7 @@ static INPUTCONTEXT_ *lock_imc_impl(void *himc, bool require_ime_wnd)
     DWORD cur_kl = (DWORD)(uintptr_t)cur_hkl;
     tt::UnwindUndo lock_undo(nullptr, unlock_imc_unwind, /*at_end=*/true);
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         if (!p->is_default && require_ime_wnd) {
             auto wit = ime_windows.find(p->tid);
             if (wit == ime_windows.end() || !wit->second.def_wnd || !tt_window_get(wit->second.def_wnd))
@@ -4794,15 +4799,15 @@ static INPUTCONTEXT_ *lock_imc_impl(void *himc, bool require_ime_wnd)
         if (g.acquire(cur_hkl)) {
             if (g.info.dwPrivateDataSize > 0) {
                 HANDLE hp = nullptr;
-                { tt::ScopedLock l(imm_lock); hp = p->ic.hPrivate; }
+                { tt::SysvScopedLock l(imm_lock); hp = p->ic.hPrivate; }
                 if (hp) {
                     HANDLE nh = tt_ImmReSizeIMCC(hp, g.info.dwPrivateDataSize);
-                    if (nh) { tt::ScopedLock l(imm_lock); p->ic.hPrivate = nh; }
+                    if (nh) { tt::SysvScopedLock l(imm_lock); p->ic.hPrivate = nh; }
                 }
             }
             bool do_select = false;
             {
-                tt::ScopedLock l(imm_lock);
+                tt::SysvScopedLock l(imm_lock);
                 if (p->selected_hkl != cur_kl) { p->selected_hkl = cur_kl; do_select = true; }
             }
             if (do_select) {
@@ -4838,7 +4843,7 @@ static WINAPI BOOL tt_ImmUnlockIMC(void *himc)
     imc *del = nullptr;
     bool ok = false;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         ok = unlock_imc_locked(p, &del);
     }
     if (del) delete_imc(del);
@@ -4891,7 +4896,7 @@ static WINAPI BOOL tt_ImmGenerateMessage(void *himc)
     HANDLE hmsg = nullptr;
     HWND hwnd = nullptr;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         n = c->ic.dwNumMsgBuf;
         c->ic.dwNumMsgBuf = 0;
         hmsg = c->ic.hMsgBuf;
@@ -4995,7 +5000,7 @@ static WINAPI BOOL tt_ImmProcessKey(HWND hWnd, void *hKL, UINT vKey, LPARAM lKey
         ks_undo.end();
     }
     if (r) {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         c->last_vk = vKey;
         c->vk_pending = true;
         return 2;   /* Win11 returns 2 (IPK_PROCESSKEY) when ImeProcessKey consumes the key */
@@ -5014,12 +5019,12 @@ static WINAPI BOOL tt_ImmSetActiveContext(HWND hWnd, void *himc, BOOL fFlag)
     tt_com_imm_enter();
     if (c) {
         if (fFlag) {
-            tt::ScopedLock l(imm_lock);
+            tt::SysvScopedLock l(imm_lock);
             c->ic.hWnd = hWnd;
         } else {
             bool was_comp = false;
             {
-                tt::ScopedLock l(imm_lock);
+                tt::SysvScopedLock l(imm_lock);
                 if (c->composing || !c->comp.empty()) {
                     c->comp.clear();
                     c->app_comp = false;
@@ -5035,7 +5040,7 @@ static WINAPI BOOL tt_ImmSetActiveContext(HWND hWnd, void *himc, BOOL fFlag)
         if (g.acquire(hkl)) {
             bool do_select = false;
             {
-                tt::ScopedLock l(imm_lock);
+                tt::SysvScopedLock l(imm_lock);
                 if (c->selected_hkl != kl) { c->selected_hkl = kl; do_select = true; }
             }
             if (do_select) {
@@ -5068,7 +5073,7 @@ static WINAPI BOOL tt_ImmTranslateMessage(HWND hWnd, UINT msg, WPARAM wParam, LP
     UINT orig_vk = 0;
     bool had_pending = false;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         had_pending = c->vk_pending;
         orig_vk = c->last_vk;
         c->vk_pending = false;
@@ -5148,7 +5153,7 @@ static WINAPI BOOL tt_TitaniaInjectIme(const WCHAR *preedit, int cbegin, int cen
 static WINAPI BOOL tt_ImmSetHotKey(DWORD dwHotKeyID, UINT uModifiers, UINT uVKey, void *hKL)
 {
     if (dwHotKeyID == 0) return FALSE;
-    tt::ScopedLock l(imm_lock);
+    tt::SysvScopedLock l(imm_lock);
     if (uModifiers == 0 && uVKey == 0) {
         g_hotkeys.erase(dwHotKeyID);
     } else {
@@ -5182,7 +5187,7 @@ static WINAPI UINT tt_GetKeyboardLayoutCP(WORD wLangID)
 
 static WINAPI BOOL tt_ImmWINNLSEnableIME(HWND hWnd, BOOL bEnable)
 {
-    tt::ScopedLock l(imm_lock);
+    tt::SysvScopedLock l(imm_lock);
     BOOL prev = TRUE;
     auto it = g_winnls_enabled.find(hWnd);
     if (it != g_winnls_enabled.end()) {
@@ -5264,7 +5269,7 @@ extern "C" {
 void tt_imm_hwnd_destroyed(HWND h)
 {
     if (!h || !__atomic_load_n(&g_imm_hwnd_state_live, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock l(imm_lock);
+    tt::SysvScopedLock l(imm_lock);
     assoc.erase(h);
     g_winnls_enabled.erase(h);
     console_ime_erase_locked(h);
@@ -5279,7 +5284,7 @@ void tt_imm_thread_exit(DWORD tid)
     std::vector<imc *> to_del;
     bool retired = false;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         imc *first_dying = nullptr;
         std::unordered_set<imc *> dying_set;
         auto erase_assoc_one = [&](imc *c) {
@@ -5479,7 +5484,7 @@ static WINAPI BOOL tt_ImmGetImeInfoEx(void *pImeInfoEx, DWORD searchType, const 
         DWORD kl = (DWORD)(uintptr_t)hkl;
         bool tsf_disabled = false;
         {
-            tt::ScopedLock l(imm_lock);
+            tt::SysvScopedLock l(imm_lock);
             auto it = installed_imes.find(kl);
             if (it != installed_imes.end()) {
                 fill_ime_info_ex(ex, hkl, &it->second);
@@ -5503,7 +5508,7 @@ static WINAPI BOOL tt_ImmGetImeInfoEx(void *pImeInfoEx, DWORD searchType, const 
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         for (const auto &kv : installed_imes) {
             const std::u16string &cand = (searchType == 2u) ? kv.second.ui_class : kv.second.filename;
             if (!cand.empty() && u16_ascii_ieq_imm(cand, key)) {
@@ -5538,7 +5543,7 @@ static WINAPI void tt_ImmUnlockClientImc(void *pClientImc)
     imc *del = nullptr;
     bool invalid = false;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         imc *found = nullptr;
         for (auto &kv : thread_default_imcs) {
             if (&kv.second->ic == pClientImc || kv.second == pClientImc) { found = kv.second; break; }
@@ -5561,7 +5566,7 @@ static WINAPI void tt_ImmUnlockClientImc(void *pClientImc)
 static WINAPI void *tt_ImmLockImeDpi(void *hkl)
 {
     if (!hkl || !real_ime(hkl)) return nullptr;
-    tt::ScopedLock l(imm_lock);
+    tt::SysvScopedLock l(imm_lock);
     auto it = g_ime_dpis.find(hkl);
     if (it != g_ime_dpis.end()) {
         it->second->cLockObj++;
@@ -5666,7 +5671,7 @@ static WINAPI BOOL tt_ImmSetActiveContextConsoleIME(HWND hWnd, BOOL fFlag)
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    tt::ScopedLock l(imm_lock);
+    tt::SysvScopedLock l(imm_lock);
     auto it = g_console_ime_active.find(hWnd);
     if (it != g_console_ime_active.end()) {
         it->second = fFlag ? TRUE : FALSE;
@@ -5747,7 +5752,7 @@ static WINAPI LONG tt_CtfImmLastEnabledWndDestroy(LPARAM lParam)
 {
     HWND hwnd = (HWND)(uintptr_t)lParam;
     if (hwnd) {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         assoc.erase(hwnd);
         console_ime_erase_locked(hwnd);
         imm_sync_hwnd_state_locked();
@@ -5849,7 +5854,7 @@ static WINAPI DWORD tt_ImmGetAppCompatFlags(void *himc)
 static WINAPI LONG tt_CtfImmTIMActivate(void *hkl, DWORD flags)
 {
     if (flags & ~0xFFFFu) return (LONG)0x80070057u; /* E_INVALIDARG */
-    tt::ScopedLock l(imm_lock);
+    tt::SysvScopedLock l(imm_lock);
     if (tsf_disabled_process || tsf_disabled_threads.count(current_tid())) return (LONG)0x80004005u; /* E_FAIL */
     if (hkl && !active_ime_layout_put_locked(current_tid(), hkl)) return (LONG)0x8007000Eu; /* E_OUTOFMEMORY */
     g_ctf_cicero_started = TRUE;
