@@ -879,7 +879,7 @@ static WINAPI LONG tt_OleRelease(void *pObj)
     if (!pObj) return OLE_ERROR_OBJECT;
     OleCliObj *obj = (OleCliObj *)pObj;
     {
-        tt::ScopedLock l(g_olecli_lock);
+        tt::SysvScopedLock l(g_olecli_lock);
         auto it = g_olecli_objs.find(obj);
         if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
         g_olecli_objs.erase(it);
@@ -1060,12 +1060,11 @@ static WINAPI LONG tt_OleSetTargetDevice(void *pObj, HANDLE htd)
     return OLE_OK;
 }
 
-static WINAPI LONG tt_OleSetBounds(void *pObj, const RECT_ *prc)
+static WINAPI LONG TT_NOSP tt_OleSetBounds(void *pObj, const RECT_ *prc)
 {
     if (!pObj) return OLE_ERROR_OBJECT;
-    if (!prc || !tt_mem_readable(prc, sizeof(RECT_))) return OLE_ERROR_GENERIC;
     RECT_ rc = {};
-    memcpy(&rc, prc, sizeof rc);
+    if (!prc || !tt_probe_peek_copy(&rc, prc, sizeof rc)) return OLE_ERROR_GENERIC;
     tt::ScopedLock l(g_olecli_lock);
     auto it = g_olecli_objs.find((OleCliObj *)pObj);
     if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
@@ -1549,13 +1548,14 @@ static WINAPI HRESULT tt_coml2_StgIsStorageILockBytes(void *lb)
     auto fn = SAT_API("ole32", "StgIsStorageILockBytes", HRESULT (WINAPI *)(void *));
     return fn ? fn(lb) : E_NOTIMPL;
 }
-static WINAPI HRESULT tt_coml2_Coml2DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+static WINAPI HRESULT TT_NOSP tt_coml2_Coml2DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
     if (!tt::com_clear(ppv)) return E_POINTER;
-    if (!rclsid || !tt_mem_readable(rclsid, sizeof *rclsid) || !riid || !tt_mem_readable(riid, sizeof *riid))
+    GUID c{}, i{};
+    if (!tt_probe_read_guid(rclsid, &c) || !tt_probe_read_guid(riid, &i))
         return E_INVALIDARG;
     auto fn = SAT_API("ole32", "DllGetClassObject", HRESULT (WINAPI *)(const GUID *, const GUID *, void **));
-    return fn ? fn(rclsid, riid, ppv) : (HRESULT)0x80040111 /* CLASS_E_CLASSNOTAVAILABLE */;
+    return fn ? fn(&c, &i, ppv) : (HRESULT)0x80040111 /* CLASS_E_CLASSNOTAVAILABLE */;
 }
 static WINAPI HRESULT tt_coml2_StgCreateDocfile(const WCHAR *name, DWORD mode, DWORD reserved, void **out)
 {
@@ -1753,7 +1753,7 @@ static WINAPI DWORD tt_OleQueryServerVersion(void)
 static WINAPI LONG tt_OleRevokeObject(void *pClient)
 {
     if (!pClient || !tt_mem_readable(pClient, sizeof(void *))) return OLE_ERROR_OBJECT;
-    tt::ScopedLock l(g_olesvr_lock);
+    tt::SysvScopedLock l(g_olesvr_lock);
     for (auto it = g_olesvr_docs.begin(); it != g_olesvr_docs.end();) {
         if (it->second.vtbl_doc == pClient) it = g_olesvr_docs.erase(it);
         else ++it;
@@ -2056,8 +2056,10 @@ static WINAPI HRESULT tt_RoResolveNamespace(HSTRING name, HSTRING windowsMetaDat
     bool explicit_dirs = false;
     if (wbuf && wlen) { dirs.emplace_back(wbuf, wlen); explicit_dirs = true; }
     for (DWORD i = 0; i < packageGraphDirsCount; i++) {
+        HSTRING hs = nullptr;
+        if (!tt_peek_copy(&hs, packageGraphDirs + i, sizeof(hs))) return E_POINTER;
         uint32_t dlen = 0;
-        const WCHAR *dbuf = tt_hstring_buffer(packageGraphDirs[i], &dlen);
+        const WCHAR *dbuf = tt_hstring_buffer(hs, &dlen);
         if (dbuf && dlen) { dirs.emplace_back(dbuf, dlen); explicit_dirs = true; }
     }
     /* WOW64: the metadata lives in the 64-bit system32 only (Windows 26100 answers through SysNative: wintypes.c:1217) */
@@ -3597,9 +3599,11 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
             if (!romd_ecma::decode_compressed_uint(outer->meta.blob_heap, outer->meta.blob_size, ix, &blen, &c)) return CLDB_E_FILE_CORRUPT_;
             size_t end = 0;
             if (!tt::checked_add((size_t)ix + c, (size_t)blen, &end) || end > outer->meta.blob_size) return CLDB_E_FILE_CORRUPT_;
-            if (!tt::com_poke_u32_ms(pcb, blen) ||
-                !sat_poke_cptr(ppData, outer->meta.blob_heap + ix + c))
+            if (!tt::com_poke_u32_ms(pcb, blen)) return E_POINTER;
+            if (!sat_poke_cptr(ppData, outer->meta.blob_heap + ix + c)) {
+                (void)tt::com_poke_u32_ms(pcb, 0u);
                 return E_POINTER;
+            }
             return S_OK;
         }
         HRESULT WINAPI GetGuid(ULONG ix, const GUID **ppGuid) override
@@ -3621,9 +3625,11 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
             if (!romd_ecma::decode_compressed_uint(outer->meta.us_heap, outer->meta.us_size, ix, &blen, &c)) return CLDB_E_FILE_CORRUPT_;
             size_t end = 0;
             if (!tt::checked_add((size_t)ix + c, (size_t)blen, &end) || end > outer->meta.us_size) return CLDB_E_FILE_CORRUPT_;
-            if (!tt::com_poke_u32_ms(pcb, blen) ||
-                !sat_poke_cptr(ppData, outer->meta.us_heap + ix + c))
+            if (!tt::com_poke_u32_ms(pcb, blen)) return E_POINTER;
+            if (!sat_poke_cptr(ppData, outer->meta.us_heap + ix + c)) {
+                (void)tt::com_poke_u32_ms(pcb, 0u);
                 return E_POINTER;
+            }
             return S_OK;
         }
         HRESULT WINAPI GetNextString(ULONG ix, ULONG *pNext) override
@@ -3684,15 +3690,16 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
         ULONG need = (wlen > 0) ? (ULONG)wlen : 1u;
         if (pchOut && !tt::com_poke_u32_ms(pchOut, need)) return E_POINTER;
         if (!buf || cchBuf == 0) return S_OK;
-        std::vector<WCHAR> tmp(need);
-        if (wlen > 0) tt_utf8_to_utf16(src, -1, tmp.data(), wlen);
+        std::unique_ptr<WCHAR[]> tmp(new (std::nothrow) WCHAR[need]);
+        if (!tmp) return E_OUTOFMEMORY;
+        if (wlen > 0) tt_utf8_to_utf16(src, -1, tmp.get(), wlen);
         else tmp[0] = 0;
         if (cchBuf < need) {
             tmp[cchBuf - 1] = 0;
-            if (!tt_poke_copy(buf, tmp.data(), (size_t)cchBuf * sizeof(WCHAR))) return E_POINTER;
+            if (!tt_poke_copy(buf, tmp.get(), (size_t)cchBuf * sizeof(WCHAR))) return E_POINTER;
             return CLDB_S_TRUNCATION_;
         }
-        return tt_poke_copy(buf, tmp.data(), (size_t)need * sizeof(WCHAR)) ? S_OK : E_POINTER;
+        return tt_poke_copy(buf, tmp.get(), (size_t)need * sizeof(WCHAR)) ? S_OK : E_POINTER;
     }
 
     static bool wstr_to_utf8(const WCHAR *ws, std::string &out)
@@ -4033,7 +4040,7 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
         uintptr_t hid = (uintptr_t)h;
         CorEnum *del = nullptr;
         {
-            tt::ScopedLock l(enum_lock_);
+            tt::SysvScopedLock l(enum_lock_);
             for (auto it = enums_.begin(); it != enums_.end(); ++it) {
                 if ((*it)->id == hid) { del = *it; enums_.erase(it); break; }
             }
@@ -4330,7 +4337,12 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
     [[gnu::noinline]] HRESULT WINAPI FindMethod(uint32_t td, const WCHAR *szName, const uint8_t *pvSig, ULONG cbSig, uint32_t *pmb) override
     {
         if (!szName || !pmb || !tt_mem_writable(pmb, sizeof(*pmb))) return E_INVALIDARG;
-        if (cbSig > 0 && (!pvSig || !tt_mem_readable(pvSig, cbSig))) return E_INVALIDARG;
+        tt::TryBuf sig_buf;
+        if (cbSig > 0) {
+            if (!pvSig || !tt_mem_readable(pvSig, cbSig)) return E_INVALIDARG;
+            if (!sig_buf.resize(cbSig)) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(sig_buf.bytes(), pvSig, cbSig)) return E_INVALIDARG;
+        }
         if (!tt::com_poke_u32_ms(pmb, 0u)) return E_POINTER;
         std::string target;
         if (!wstr_to_utf8(szName, target)) return E_INVALIDARG;
@@ -4341,10 +4353,10 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
         for (ULONG r = ms; r < me; ++r) {
             ULONG nix = 0, six = 0;
             if (!meta.get_col_raw(6, 3, r, &nix) || target != meta.get_str(nix)) continue;
-            if (pvSig && cbSig > 0) {
+            if (cbSig > 0) {
                 const uint8_t *sdata = nullptr; ULONG slen = 0;
                 if (!meta.get_col_raw(6, 4, r, &six) || !meta.get_blob(six, &sdata, &slen) ||
-                    slen != cbSig || memcmp(sdata, pvSig, cbSig) != 0)
+                    slen != cbSig || memcmp(sdata, sig_buf.data(), cbSig) != 0)
                     continue;
             }
             return tt::com_poke_u32_ms(pmb, 0x06000000u | r) ? S_OK : E_POINTER;
@@ -4354,7 +4366,12 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
     [[gnu::noinline]] HRESULT WINAPI FindField(uint32_t td, const WCHAR *szName, const uint8_t *pvSig, ULONG cbSig, uint32_t *pmb) override
     {
         if (!szName || !pmb || !tt_mem_writable(pmb, sizeof(*pmb))) return E_INVALIDARG;
-        if (cbSig > 0 && (!pvSig || !tt_mem_readable(pvSig, cbSig))) return E_INVALIDARG;
+        tt::TryBuf sig_buf;
+        if (cbSig > 0) {
+            if (!pvSig || !tt_mem_readable(pvSig, cbSig)) return E_INVALIDARG;
+            if (!sig_buf.resize(cbSig)) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(sig_buf.bytes(), pvSig, cbSig)) return E_INVALIDARG;
+        }
         if (!tt::com_poke_u32_ms(pmb, 0u)) return E_POINTER;
         std::string target;
         if (!wstr_to_utf8(szName, target)) return E_INVALIDARG;
@@ -4365,10 +4382,10 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
         for (ULONG r = fs; r < fe; ++r) {
             ULONG nix = 0, six = 0;
             if (!meta.get_col_raw(4, 1, r, &nix) || target != meta.get_str(nix)) continue;
-            if (pvSig && cbSig > 0) {
+            if (cbSig > 0) {
                 const uint8_t *sdata = nullptr; ULONG slen = 0;
                 if (!meta.get_col_raw(4, 2, r, &six) || !meta.get_blob(six, &sdata, &slen) ||
-                    slen != cbSig || memcmp(sdata, pvSig, cbSig) != 0)
+                    slen != cbSig || memcmp(sdata, sig_buf.data(), cbSig) != 0)
                     continue;
             }
             return tt::com_poke_u32_ms(pmb, 0x04000000u | r) ? S_OK : E_POINTER;
@@ -4378,7 +4395,12 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
     HRESULT WINAPI FindMemberRef(uint32_t td, const WCHAR *szName, const uint8_t *pvSig, ULONG cbSig, uint32_t *pmr) override
     {
         if (!szName || !pmr || !tt_mem_writable(pmr, sizeof(*pmr))) return E_INVALIDARG;
-        if (cbSig > 0 && (!pvSig || !tt_mem_readable(pvSig, cbSig))) return E_INVALIDARG;
+        tt::TryBuf sig_buf;
+        if (cbSig > 0) {
+            if (!pvSig || !tt_mem_readable(pvSig, cbSig)) return E_INVALIDARG;
+            if (!sig_buf.resize(cbSig)) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(sig_buf.bytes(), pvSig, cbSig)) return E_INVALIDARG;
+        }
         if (!tt::com_poke_u32_ms(pmr, 0u)) return E_POINTER;
         std::string target;
         if (!wstr_to_utf8(szName, target)) return E_INVALIDARG;
@@ -4386,10 +4408,10 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
             ULONG cls = 0, nix = 0, six = 0;
             if (td != 0 && (!meta.get_col_val(10, 0, r, &cls) || cls != td)) continue;
             if (!meta.get_col_raw(10, 1, r, &nix) || target != meta.get_str(nix)) continue;
-            if (pvSig && cbSig > 0) {
+            if (cbSig > 0) {
                 const uint8_t *sdata = nullptr; ULONG slen = 0;
                 if (!meta.get_col_raw(10, 2, r, &six) || !meta.get_blob(six, &sdata, &slen) ||
-                    slen != cbSig || memcmp(sdata, pvSig, cbSig) != 0)
+                    slen != cbSig || memcmp(sdata, sig_buf.data(), cbSig) != 0)
                     continue;
             }
             return tt::com_poke_u32_ms(pmr, 0x0A000000u | r) ? S_OK : E_POINTER;
@@ -5666,10 +5688,10 @@ TT_EXPORTS("wintypes", wintypes,
     TT_X(RoIsApiContractMajorVersionPresent), TT_X(RoIsApiContractPresent),
     TT_X(RoParseTypeName), TT_X(RoResolveNamespace))
 
-static WINAPI HRESULT tt_olepro_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+static WINAPI HRESULT TT_NOSP tt_olepro_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
     if (!tt::com_clear(ppv)) return E_POINTER;
-    if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+    if (!tt_probe_read_guid(rclsid) || !tt_probe_read_guid(riid))
         return E_INVALIDARG;
     /* Win11 26100 SysWOW64 olepro32!DllGetClassObject returns E_UNEXPECTED (0x8000FFFF). */
     return (HRESULT)0x8000FFFF;
@@ -5677,10 +5699,10 @@ static WINAPI HRESULT tt_olepro_DllGetClassObject(const GUID *rclsid, const GUID
 static WINAPI HRESULT tt_olepro_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_olepro_DllRegisterServer(void) { return S_OK; }
 
-static WINAPI HRESULT tt_actxprxy_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+static WINAPI HRESULT TT_NOSP tt_actxprxy_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
     if (!tt::com_clear(ppv)) return E_POINTER;
-    if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+    if (!tt_probe_read_guid(rclsid) || !tt_probe_read_guid(riid))
         return E_INVALIDARG;
     return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
 }
