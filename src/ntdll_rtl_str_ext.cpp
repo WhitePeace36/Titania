@@ -708,7 +708,11 @@ static WINAPI NTSTATUS tt_RtlDosSearchPath_Ustr(ULONG flags, const UNICODE_STRIN
     if (!probe_ustr_read(path_str, pu, &st)) return st;
     if (!probe_ustr_read(file_str, fu, &st)) return st;
     if (ext_str && !probe_ustr_read(ext_str, eu, &st)) return st;
-    if (caller_buf && !tt_probe_write_range(caller_buf, sizeof(*caller_buf), &st)) return st;
+    UNICODE_STRING cb_snap = {};
+    if (caller_buf) {
+        if (!tt_probe_write_range(caller_buf, sizeof(*caller_buf), &st)) return st;
+        if (!tt_peek_copy(&cb_snap, caller_buf, sizeof cb_snap)) return ST_ACCESS_VIOLATION;
+    }
     if (dyn_str && !tt_probe_write_range(dyn_str, sizeof(*dyn_str), &st)) return st;
 
     const WCHAR *p_cstr = pu.empty() ? nullptr : reinterpret_cast<const WCHAR *>(pu.c_str());
@@ -741,28 +745,39 @@ static WINAPI NTSTATUS tt_RtlDosSearchPath_Ustr(ULONG flags, const UNICODE_STRIN
     if (need > 0xFFFEu) return ST_NAME_TOO_LONG;
     SIZE_T fp_prefix = (fp && fp >= tmp.data() && fp <= tmp.data() + got) ? (SIZE_T)(fp - tmp.data()) : 0;
 
-    if (caller_buf && caller_buf->Buffer && caller_buf->MaximumLength >= need) {
-        if (!tt_probe_write_range(caller_buf->Buffer, need, &st)) return st;
-        memcpy(caller_buf->Buffer, tmp.data(), need);
-        caller_buf->Length = (USHORT)out_bytes;
-        if (full_name_out) *full_name_out = caller_buf;
-        if (file_part_size) *file_part_size = fp_prefix;
-        if (len_needed) *len_needed = need;
+    if (caller_buf && cb_snap.Buffer && cb_snap.MaximumLength >= need) {
+        if (!tt_probe_write_range(cb_snap.Buffer, need, &st)) return st;
+        if (!tt_poke_copy(cb_snap.Buffer, tmp.data(), need)) return ST_ACCESS_VIOLATION;
+        USHORT out_len = (USHORT)out_bytes;
+        if (!tt_poke_copy(&caller_buf->Length, &out_len, sizeof out_len)) return ST_ACCESS_VIOLATION;
+        if (full_name_out && !tt_poke_copy(full_name_out, &caller_buf, sizeof caller_buf)) return ST_ACCESS_VIOLATION;
+        if (file_part_size && !tt_poke_copy(file_part_size, &fp_prefix, sizeof fp_prefix)) return ST_ACCESS_VIOLATION;
+        if (len_needed && !tt_poke_copy(len_needed, &need, sizeof need)) return ST_ACCESS_VIOLATION;
         return ST_SUCCESS;
     }
     if (dyn_str) {
         WCHAR *mem = (WCHAR *)tt_heap_alloc(need, false);
         if (!mem) return ST_NO_MEMORY;
         memcpy(mem, tmp.data(), need);
-        dyn_str->Buffer = mem;
-        dyn_str->Length = (USHORT)out_bytes;
-        dyn_str->MaximumLength = (USHORT)need;
-        if (full_name_out) *full_name_out = dyn_str;
-        if (file_part_size) *file_part_size = fp_prefix;
-        if (len_needed) *len_needed = need;
+        UNICODE_STRING ds = {};
+        ds.Length = (USHORT)out_bytes;
+        ds.MaximumLength = (USHORT)need;
+        ds.Buffer = mem;
+        if (!tt_poke_copy(dyn_str, &ds, sizeof ds)) {
+            tt_heap_free(mem);
+            return ST_ACCESS_VIOLATION;
+        }
+        if ((full_name_out && !tt_poke_copy(full_name_out, &dyn_str, sizeof dyn_str)) ||
+            (file_part_size && !tt_poke_copy(file_part_size, &fp_prefix, sizeof fp_prefix)) ||
+            (len_needed && !tt_poke_copy(len_needed, &need, sizeof need))) {
+            UNICODE_STRING zero_ds = {};
+            tt_poke_copy(dyn_str, &zero_ds, sizeof zero_ds);
+            tt_heap_free(mem);
+            return ST_ACCESS_VIOLATION;
+        }
         return ST_SUCCESS;
     }
-    if (len_needed) *len_needed = need;
+    if (len_needed && !tt_poke_copy(len_needed, &need, sizeof need)) return ST_ACCESS_VIOLATION;
     return ST_BUFFER_TOO_SMALL;
 }
 

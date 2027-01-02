@@ -13,6 +13,7 @@
  * 4 of them that are not listed in src/kernelbase_only.inc, as on Windows.
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "util/keep_last_error.h"
 #include "fingerprint.h"
 #include "util/code_ptr.h"
@@ -467,7 +468,7 @@ static SlotT *lookup_slot_locked(std::vector<SlotT> &vec, HANDLE h, uint8_t tag)
 
 static HANDLE open_state_impl(const std::u16string &user_sid, const std::u16string &pkg_family)
 {
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto repo = get_or_create_repo_locked(user_sid, pkg_family);
     if (!repo) {
         tt_set_last_error(ERR_OUTOFMEMORY_KB3);
@@ -684,7 +685,7 @@ static WINAPI HANDLE tt_OpenStateExplicitForUserSidString(const WCHAR *user_sid_
 
 static WINAPI BOOL tt_CloseState(HANDLE state)
 {
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!slot) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -697,7 +698,7 @@ static WINAPI BOOL tt_CloseState(HANDLE state)
 
 static WINAPI BOOL tt_ResetState(HANDLE state)
 {
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!slot || !slot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -721,7 +722,7 @@ static WINAPI BOOL tt_GetStateVersion(HANDLE state, UINT32 *version, void *reser
         tt_set_last_error(ERR_NOACCESS_KB3);
         return FALSE;
     }
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!slot || !slot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -764,7 +765,7 @@ static WINAPI BOOL tt_GetStateFolder(HANDLE state, DWORD folder_type, WCHAR *buf
     }
     std::u16string root;
     {
-        tt::ScopedLock lk(g_state_mu);
+        tt::SysvScopedLock lk(g_state_mu);
         auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
         if (!slot || !slot->repo) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -800,7 +801,7 @@ static WINAPI BOOL tt_GetStateRootFolder(HANDLE state, WCHAR *buf, UINT32 *cch)
     }
     std::u16string root;
     {
-        tt::ScopedLock lk(g_state_mu);
+        tt::SysvScopedLock lk(g_state_mu);
         auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
         if (!slot || !slot->repo) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -823,7 +824,7 @@ static WINAPI BOOL tt_GetStateRootFolderBase(HANDLE state, WCHAR *buf, UINT32 *c
         return FALSE;
     }
     if (state) {
-        tt::ScopedLock lk(g_state_mu);
+        tt::SysvScopedLock lk(g_state_mu);
         if (!lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3)) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
             return FALSE;
@@ -846,7 +847,7 @@ static WINAPI BOOL tt_GetStateSettingsFolder(HANDLE state, WCHAR *buf, UINT32 *c
     }
     std::u16string path;
     {
-        tt::ScopedLock lk(g_state_mu);
+        tt::SysvScopedLock lk(g_state_mu);
         auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
         if (!slot || !slot->repo) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -870,7 +871,7 @@ static WINAPI BOOL tt_GetSystemStateRootFolder(HANDLE state, WCHAR *buf, UINT32 
     }
     std::u16string pkg;
     if (state) {
-        tt::ScopedLock lk(g_state_mu);
+        tt::SysvScopedLock lk(g_state_mu);
         auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
         if (!slot || !slot->repo) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -896,7 +897,7 @@ static WINAPI BOOL tt_SaveStateRootFolderPath(HANDLE state, const WCHAR *path)
         return FALSE;
     }
     while (p.size() > 3 && (p.back() == u'\\' || p.back() == u'/')) p.pop_back();
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!slot || !slot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -916,7 +917,7 @@ static WINAPI BOOL tt_GetRoamingLastObservedChangeTime(HANDLE state, FILETIME *c
         tt_set_last_error(ERR_NOACCESS_KB3);
         return FALSE;
     }
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!slot || !slot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -945,7 +946,7 @@ static WINAPI BOOL tt_SetRoamingLastObservedChangeTime(HANDLE state, const FILET
         tt_set_last_error(ERR_NOACCESS_KB3);
         return FALSE;
     }
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!slot || !slot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -976,7 +977,7 @@ static WINAPI BOOL tt_OverrideRoamingDataModificationTimesInRange(HANDLE state,
         tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
         return FALSE;
     }
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!slot || !slot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1075,7 +1076,7 @@ static WINAPI HANDLE tt_CreateStateContainer(HANDLE state, DWORD location, const
             return nullptr;
         }
     }
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!sslot || !sslot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1111,7 +1112,7 @@ static WINAPI HANDLE tt_CreateStateSubcontainer(HANDLE parent_container, const W
         tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
         return nullptr;
     }
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *pslot = lookup_slot_locked(g_ctr_handles, parent_container, TAG_CONTAINER_KB3);
     if (!pslot || !pslot->repo || !pslot->node) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1127,7 +1128,7 @@ static WINAPI HANDLE tt_CreateStateSubcontainer(HANDLE parent_container, const W
 
 static WINAPI BOOL tt_CloseStateContainer(HANDLE container)
 {
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
     if (!slot) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1154,7 +1155,7 @@ static WINAPI BOOL tt_DeleteStateContainer(HANDLE state_or_ctr, const WCHAR *nam
             return FALSE;
         }
     }
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     std::shared_ptr<StateRepo> repo;
     std::shared_ptr<StateContainerNode> cur;
     if (auto *cslot = lookup_slot_locked(g_ctr_handles, state_or_ctr, TAG_CONTAINER_KB3)) {
@@ -1213,7 +1214,7 @@ static WINAPI BOOL tt_DeleteStateContainer(HANDLE state_or_ctr, const WCHAR *nam
 
 static WINAPI HANDLE tt_DuplicateStateContainerHandle(HANDLE container)
 {
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *src = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
     if (!src || !src->repo || !src->node) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1246,7 +1247,7 @@ static WINAPI BOOL tt_GetStateContainerDepth(HANDLE container, UINT32 *depth)
         tt_set_last_error(ERR_NOACCESS_KB3);
         return FALSE;
     }
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
     if (!slot || !slot->node) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1268,7 +1269,7 @@ static WINAPI BOOL tt_QueryStateContainerCreatedNew(HANDLE container, BOOL *crea
         tt_set_last_error(ERR_NOACCESS_KB3);
         return FALSE;
     }
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
     if (!slot) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1312,7 +1313,7 @@ static WINAPI BOOL tt_WriteStateContainerValue(HANDLE container, const WCHAR *na
         tt_set_last_error(ERR_OUTOFMEMORY_KB3);
         return FALSE;
     }
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
     if (!slot || !slot->node) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1369,7 +1370,7 @@ static WINAPI BOOL tt_ReadStateContainerValue(HANDLE container, const WCHAR *nam
     DWORD vtype = 0;
     std::shared_ptr<tt::TryBuf> bytes;
     {
-        tt::ScopedLock lk(g_state_mu);
+        tt::SysvScopedLock lk(g_state_mu);
         auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
         if (!slot || !slot->node) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1383,21 +1384,29 @@ static WINAPI BOOL tt_ReadStateContainerValue(HANDLE container, const WCHAR *nam
         vtype = it->second.type;
         bytes = it->second.data;
     }
-    if (value_type) write_guest(value_type, vtype);
+    if (value_type && !write_guest(value_type, vtype)) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
     UINT32 need = bytes ? (UINT32)bytes->size() : 0u;
     if (!data || cap < need) {
-        write_guest(data_size, need);
+        if (!write_guest(data_size, need)) {
+            tt_set_last_error(ERR_NOACCESS_KB3);
+            return FALSE;
+        }
         tt_set_last_error(ERR_INSUFFICIENT_BUFFER_KB3);
         return FALSE;
     }
     if (need > 0) {
-        if (!tt_probe_write(data, need)) {
+        if (!tt_probe_write(data, need) || !tt_poke_copy(data, bytes->data(), need)) {
             tt_set_last_error(ERR_NOACCESS_KB3);
             return FALSE;
         }
-        memcpy(data, bytes->data(), need);
     }
-    write_guest(data_size, need);
+    if (!write_guest(data_size, need)) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1409,7 +1418,7 @@ static WINAPI BOOL tt_DeleteStateContainerValue(HANDLE container, const WCHAR *n
         tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
         return FALSE;
     }
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
     if (!slot || !slot->node) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1437,7 +1446,7 @@ static WINAPI BOOL tt_QueryStateContainerItemInfo(HANDLE container, const WCHAR 
         tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
         return FALSE;
     }
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
     if (!slot || !slot->node) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1485,7 +1494,7 @@ static WINAPI BOOL tt_EnumerateStateContainerItems(HANDLE container, DWORD item_
     DWORD filt = item_filter ? item_filter : 3u;
     std::vector<std::tuple<DWORD, DWORD, UINT32, std::u16string>> items;
     {
-        tt::ScopedLock lk(g_state_mu);
+        tt::SysvScopedLock lk(g_state_mu);
         auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
         if (!slot || !slot->node) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1544,7 +1553,7 @@ static WINAPI HANDLE tt_CreateStateAtom(HANDLE container, const WCHAR *name)
         tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
         return nullptr;
     }
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *cslot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
     if (!cslot || !cslot->repo || !cslot->node) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1573,7 +1582,7 @@ static WINAPI HANDLE tt_OpenStateAtom(HANDLE container, const WCHAR *name)
         tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
         return nullptr;
     }
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *cslot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
     if (!cslot || !cslot->repo || !cslot->node) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1603,7 +1612,7 @@ static WINAPI HANDLE tt_OpenStateAtom(HANDLE container, const WCHAR *name)
 
 static WINAPI BOOL tt_CloseStateAtom(HANDLE atom)
 {
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_atom_handles, atom, TAG_ATOM_KB3);
     if (!slot) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1620,7 +1629,7 @@ static WINAPI BOOL tt_CloseStateAtom(HANDLE atom)
 static WINAPI BOOL tt_CommitStateAtom(HANDLE atom, DWORD flags, void *reserved)
 {
     (void)flags; (void)reserved;
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_atom_handles, atom, TAG_ATOM_KB3);
     if (!slot || !slot->parent) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1701,7 +1710,7 @@ static WINAPI BOOL tt_WriteStateAtomValue(HANDLE atom, const WCHAR *name,
         tt_set_last_error(ERR_OUTOFMEMORY_KB3);
         return FALSE;
     }
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_atom_handles, atom, TAG_ATOM_KB3);
     if (!slot) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1758,7 +1767,7 @@ static WINAPI BOOL tt_ReadStateAtomValue(HANDLE atom, const WCHAR *name,
     DWORD vtype = 0;
     std::shared_ptr<tt::TryBuf> bytes;
     {
-        tt::ScopedLock lk(g_state_mu);
+        tt::SysvScopedLock lk(g_state_mu);
         auto *slot = lookup_slot_locked(g_atom_handles, atom, TAG_ATOM_KB3);
         if (!slot) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1772,21 +1781,29 @@ static WINAPI BOOL tt_ReadStateAtomValue(HANDLE atom, const WCHAR *name,
         vtype = it->second.type;
         bytes = it->second.data;
     }
-    if (value_type) write_guest(value_type, vtype);
+    if (value_type && !write_guest(value_type, vtype)) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
     UINT32 need = bytes ? (UINT32)bytes->size() : 0u;
     if (!data || cap < need) {
-        write_guest(data_size, need);
+        if (!write_guest(data_size, need)) {
+            tt_set_last_error(ERR_NOACCESS_KB3);
+            return FALSE;
+        }
         tt_set_last_error(ERR_INSUFFICIENT_BUFFER_KB3);
         return FALSE;
     }
     if (need > 0) {
-        if (!tt_probe_write(data, need)) {
+        if (!tt_probe_write(data, need) || !tt_poke_copy(data, bytes->data(), need)) {
             tt_set_last_error(ERR_NOACCESS_KB3);
             return FALSE;
         }
-        memcpy(data, bytes->data(), need);
     }
-    write_guest(data_size, need);
+    if (!write_guest(data_size, need)) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1798,7 +1815,7 @@ static WINAPI BOOL tt_DeleteStateAtomValue(HANDLE atom, const WCHAR *name)
         tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
         return FALSE;
     }
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_atom_handles, atom, TAG_ATOM_KB3);
     if (!slot) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1826,7 +1843,7 @@ static WINAPI BOOL tt_QueryStateAtomValueInfo(HANDLE atom, const WCHAR *name,
         tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
         return FALSE;
     }
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_atom_handles, atom, TAG_ATOM_KB3);
     if (!slot) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1864,7 +1881,7 @@ static WINAPI BOOL tt_EnumerateStateAtomValues(HANDLE atom, void *buf, UINT32 *b
     }
     std::vector<std::tuple<DWORD, DWORD, UINT32, std::u16string>> items;
     {
-        tt::ScopedLock lk(g_state_mu);
+        tt::SysvScopedLock lk(g_state_mu);
         auto *slot = lookup_slot_locked(g_atom_handles, atom, TAG_ATOM_KB3);
         if (!slot) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1896,7 +1913,7 @@ static WINAPI BOOL tt_EnumerateStateAtomValues(HANDLE atom, void *buf, UINT32 *b
 
 static WINAPI BOOL tt_RegisterStateLock(HANDLE state)
 {
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!sslot || !sslot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1926,7 +1943,7 @@ static WINAPI BOOL tt_UnregisterStateLock(HANDLE state, const WCHAR *name)
             return FALSE;
         }
     }
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!sslot || !sslot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1945,7 +1962,7 @@ static WINAPI BOOL tt_UnregisterStateLock(HANDLE state, const WCHAR *name)
 
 static WINAPI HANDLE tt_CreateStateLock(HANDLE state)
 {
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!sslot || !sslot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -2020,7 +2037,7 @@ static WINAPI BOOL tt_AcquireStateLock(HANDLE lock, DWORD timeout_ms, DWORD flag
     tt::UnwindUndo wait_undo(nullptr, state_lock_wait_retire, /*at_end=*/true);
     StateLockWaitCtx *wait_ctx = nullptr;
     {
-        tt::ScopedLock lk(g_state_mu);
+        tt::SysvScopedLock lk(g_state_mu);
         auto *slot = lookup_slot_locked(g_lock_handles, lock, TAG_LOCK_KB3);
         if (!slot || !slot->repo) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -2117,7 +2134,7 @@ static WINAPI BOOL tt_ReleaseStateLock(HANDLE lock)
     if (me == 0) me = 1;
     bool notify = false;
     {
-        tt::ScopedLock lk(g_state_mu);
+        tt::SysvScopedLock lk(g_state_mu);
         auto *slot = lookup_slot_locked(g_lock_handles, lock, TAG_LOCK_KB3);
         if (!slot || !slot->repo) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -2145,7 +2162,7 @@ static WINAPI BOOL tt_CloseStateLock(HANDLE lock)
 {
     state_drain_retired();
     {
-        tt::ScopedLock lk(g_state_mu);
+        tt::SysvScopedLock lk(g_state_mu);
         auto *slot = lookup_slot_locked(g_lock_handles, lock, TAG_LOCK_KB3);
         if (!slot) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -2183,7 +2200,7 @@ static WINAPI BOOL tt_RegisterStateChangeNotification(HANDLE state, const WCHAR 
         return FALSE;
     }
     std::u16string key = fold_ascii_lower(nname);
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!sslot || !sslot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -2201,7 +2218,7 @@ static WINAPI BOOL tt_RegisterStateChangeNotification(HANDLE state, const WCHAR 
 
 static WINAPI BOOL tt_UnregisterStateChangeNotification(HANDLE state)
 {
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!sslot || !sslot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -2225,7 +2242,7 @@ static WINAPI BOOL tt_CheckIfStateChangeNotificationExists(HANDLE state, BOOL *e
         tt_set_last_error(ERR_NOACCESS_KB3);
         return FALSE;
     }
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!sslot || !sslot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -2239,7 +2256,7 @@ static WINAPI BOOL tt_CheckIfStateChangeNotificationExists(HANDLE state, BOOL *e
 
 static WINAPI HANDLE tt_CreateStateChangeNotification(HANDLE state)
 {
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!sslot || !sslot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -2269,7 +2286,7 @@ static WINAPI HANDLE tt_CreateStateChangeNotification(HANDLE state)
 
 static WINAPI BOOL tt_CloseStateChangeNotification(HANDLE notify)
 {
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_notify_handles, notify, TAG_NOTIFY_KB3);
     if (!slot) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -2292,7 +2309,7 @@ static WINAPI HANDLE tt_SubscribeStateChangeNotification(HANDLE notify, void *ca
         tt_set_last_error(ERR_NOACCESS_KB3);
         return nullptr;
     }
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *nslot = lookup_slot_locked(g_notify_handles, notify, TAG_NOTIFY_KB3);
     if (!nslot || !nslot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -2315,7 +2332,7 @@ static WINAPI HANDLE tt_SubscribeStateChangeNotification(HANDLE notify, void *ca
 
 static WINAPI BOOL tt_UnsubscribeStateChangeNotification(HANDLE subscription)
 {
-    tt::ScopedLock lk(g_state_mu);
+    tt::SysvScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_sub_handles, subscription, TAG_SUB_KB3);
     if (!slot) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -2340,7 +2357,7 @@ static WINAPI BOOL tt_PublishStateChangeNotification(HANDLE notify)
         return FALSE;
     }
     {
-        tt::ScopedLock lk(g_state_mu);
+        tt::SysvScopedLock lk(g_state_mu);
         auto *nslot = lookup_slot_locked(g_notify_handles, notify, TAG_NOTIFY_KB3);
         if (!nslot || !nslot->repo) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -2431,7 +2448,7 @@ static WINAPI HRESULT tt_BemCreateReference(const GUID *iid, void *interface_ins
     target->free_cb = free_callback;
     target->refs = 1;
 
-    tt::ScopedLock lk(g_bem_mu);
+    tt::SysvScopedLock lk(g_bem_mu);
     uint32_t slot = 0;
     uint16_t gen = 0;
     if (!alloc_slot_locked(g_bem_refs, g_bem_refs_free, slot, gen)) return HR_E_OUTOFMEM_KB3;
@@ -2439,7 +2456,7 @@ static WINAPI HRESULT tt_BemCreateReference(const GUID *iid, void *interface_ins
     void *h = (void *)encode_handle(TAG_BEM_REF_KB3, gen, slot);
     lk.unlock();
     if (!tt_poke_copy(reference, &h, sizeof(h))) {
-        tt::ScopedLock rlk(g_bem_mu);
+        tt::SysvScopedLock rlk(g_bem_mu);
         if (auto *rs = lookup_slot_locked(g_bem_refs, (HANDLE)h, TAG_BEM_REF_KB3)) {
             rs->target.reset();
             free_slot_locked(g_bem_refs, g_bem_refs_free, rs);
@@ -2460,7 +2477,7 @@ static WINAPI HRESULT tt_BemCopyReference(void *reference, void **copied_referen
     if (!tt_poke_copy(copied_reference, &zero, sizeof(zero))) return HR_E_POINTER_KB3;
     if (!reference) return HR_E_INVALID_KB3;
 
-    tt::ScopedLock lk(g_bem_mu);
+    tt::SysvScopedLock lk(g_bem_mu);
     auto *src = lookup_slot_locked(g_bem_refs, (HANDLE)reference, TAG_BEM_REF_KB3);
     if (!src || !src->target) return HR_E_INVALID_KB3;
     auto target = src->target;
@@ -2485,7 +2502,7 @@ static WINAPI void tt_BemFreeReference(void *reference)
     BEM_FREE_CB_KB3 cb = nullptr;
     void *iface = nullptr;
     {
-        tt::ScopedLock lk(g_bem_mu);
+        tt::SysvScopedLock lk(g_bem_mu);
         auto *slot = lookup_slot_locked(g_bem_refs, (HANDLE)reference, TAG_BEM_REF_KB3);
         if (!slot) return;
         auto target = std::move(slot->target);
@@ -2521,7 +2538,7 @@ static WINAPI HRESULT tt_BemCreateContractFrom(const WCHAR *dll_path, const GUID
     if (!tt_probe_read_val(extension_id, &eid)) return HR_E_POINTER_KB3;
     if (!tt_probe_read(contract_desc, sizeof(DWORD))) return HR_E_POINTER_KB3;
 
-    tt::ScopedLock lk(g_bem_mu);
+    tt::SysvScopedLock lk(g_bem_mu);
     uint32_t slot = 0;
     uint16_t gen = 0;
     if (!alloc_slot_locked(g_bem_contracts, g_bem_contracts_free, slot, gen)) return HR_E_OUTOFMEM_KB3;
@@ -2532,7 +2549,7 @@ static WINAPI HRESULT tt_BemCreateContractFrom(const WCHAR *dll_path, const GUID
     void *h = (void *)encode_handle(TAG_BEM_CTR_KB3, gen, slot);
     lk.unlock();
     if (!tt_poke_copy(contract, &h, sizeof(h))) {
-        tt::ScopedLock rlk(g_bem_mu);
+        tt::SysvScopedLock rlk(g_bem_mu);
         if (auto *rs = lookup_slot_locked(g_bem_contracts, (HANDLE)h, TAG_BEM_CTR_KB3)) {
             free_slot_locked(g_bem_contracts, g_bem_contracts_free, rs);
             rs->dll_path.clear();
@@ -2548,7 +2565,7 @@ static WINAPI void tt_BemFreeContract(void *contract)
 {
     SaveLastError save_le;
     if (!contract) return;
-    tt::ScopedLock lk(g_bem_mu);
+    tt::SysvScopedLock lk(g_bem_mu);
     auto *slot = lookup_slot_locked(g_bem_contracts, (HANDLE)contract, TAG_BEM_CTR_KB3);
     if (!slot) return;
     free_slot_locked(g_bem_contracts, g_bem_contracts_free, slot);
@@ -3125,9 +3142,8 @@ static WINAPI LONG tt_QuirkGetData(ULONG quirk_id, void *out_data)
     SaveLastError save_le;
     (void)quirk_id;
     if (!out_data) return (LONG)ERR_INVALID_PARAMETER_KB3;
-    if (!tt_probe_write(out_data, sizeof(DWORD))) return (LONG)ERR_NOACCESS_KB3;
-    DWORD zero = 0;
-    memcpy(out_data, &zero, sizeof(zero));
+    if (!tt_probe_write_val((DWORD *)out_data, (DWORD)0))
+        return (LONG)ERR_NOACCESS_KB3;
     return ERROR_SUCCESS;
 }
 
@@ -3136,9 +3152,8 @@ static WINAPI LONG tt_QuirkGetData2(const void *quirk_desc, void *out_data)
     SaveLastError save_le;
     if (!quirk_desc || !out_data) return (LONG)ERR_INVALID_PARAMETER_KB3;
     if (!tt_probe_read(quirk_desc, sizeof(DWORD))) return (LONG)ERR_NOACCESS_KB3;
-    if (!tt_probe_write(out_data, sizeof(DWORD))) return (LONG)ERR_NOACCESS_KB3;
-    DWORD zero = 0;
-    memcpy(out_data, &zero, sizeof(zero));
+    if (!tt_probe_write_val((DWORD *)out_data, (DWORD)0))
+        return (LONG)ERR_NOACCESS_KB3;
     return ERROR_SUCCESS;
 }
 
@@ -3150,12 +3165,10 @@ static WINAPI BOOL tt_QuirkIsEnabled2(ULONG_PTR quirk_id, const void *context, B
         return FALSE;
     }
     if (enabled_out) {
-        if (!tt_probe_write(enabled_out, sizeof(BOOL))) {
+        if (!tt_probe_write_val(enabled_out, (BOOL)FALSE)) {
             tt_set_last_error(ERR_NOACCESS_KB3);
             return FALSE;
         }
-        BOOL no = FALSE;
-        memcpy(enabled_out, &no, sizeof(no));
     }
     return FALSE;
 }
@@ -3171,8 +3184,7 @@ static WINAPI LONG tt_QuirkIsEnabledForProcess(HANDLE process, ULONG_PTR quirk_i
         if (!o) return (LONG)ERR_INVALID_HANDLE_KB3;
         tt_object_release(o);
     }
-    BOOL no = FALSE;
-    memcpy(enabled, &no, sizeof(no));
+    if (!tt_probe_write_val(enabled, (BOOL)FALSE)) return (LONG)ERR_NOACCESS_KB3;
     return ERROR_SUCCESS;
 }
 
@@ -3188,7 +3200,7 @@ static WINAPI LONG tt_QuirkIsEnabledForPackage(const WCHAR *pkg_full_name, ULONG
     if (!tt_probe_copy_wstr_err(pkg_full_name, pfn, SIZE_MAX, &err) || pfn.empty())
         return (LONG)(err ? err : ERR_INVALID_PARAMETER_KB3);
     BOOL no = FALSE;
-    memcpy(enabled, &no, sizeof(no));
+    if (!tt_poke_copy(enabled, &no, sizeof(no))) return (LONG)ERR_NOACCESS_KB3;
     return ERROR_SUCCESS;
 }
 
@@ -3209,7 +3221,7 @@ static WINAPI LONG tt_QuirkIsEnabledForPackage2(HANDLE user_token, const WCHAR *
         if (!tt_probe_copy_wstr_err(app_name, an, SIZE_MAX, &err)) return (LONG)err;
     }
     BOOL no = FALSE;
-    memcpy(enabled, &no, sizeof(no));
+    if (!tt_poke_copy(enabled, &no, sizeof(no))) return (LONG)ERR_NOACCESS_KB3;
     return ERROR_SUCCESS;
 }
 
@@ -3225,7 +3237,7 @@ static WINAPI LONG tt_QuirkIsEnabledForPackage3(HANDLE user_token, const WCHAR *
     if (!tt_probe_copy_wstr_err(pkg_full_name, pfn, SIZE_MAX, &err) || pfn.empty())
         return (LONG)(err ? err : ERR_INVALID_PARAMETER_KB3);
     BOOL no = FALSE;
-    memcpy(enabled, &no, sizeof(no));
+    if (!tt_poke_copy(enabled, &no, sizeof(no))) return (LONG)ERR_NOACCESS_KB3;
     return ERROR_SUCCESS;
 }
 
@@ -3243,7 +3255,7 @@ static WINAPI LONG tt_QuirkIsEnabledForPackage4(HANDLE user_token, const WCHAR *
     if (quirk_info && !tt_probe_read(quirk_info, sizeof(DWORD)))
         return (LONG)ERR_NOACCESS_KB3;
     BOOL no = FALSE;
-    memcpy(enabled, &no, sizeof(no));
+    if (!tt_poke_copy(enabled, &no, sizeof(no))) return (LONG)ERR_NOACCESS_KB3;
     return ERROR_SUCCESS;
 }
 
@@ -3316,7 +3328,7 @@ static void signal_gp_events(bool machine)
     std::vector<tt_object *> to_signal;
     std::vector<tt_object *> to_release;
     {
-        tt::ScopedLock lk(g_gp_mu);
+        tt::SysvScopedLock lk(g_gp_mu);
         for (auto it = g_gp_notifies.begin(); it != g_gp_notifies.end(); ) {
             if (!tt::try_vec_grow(to_signal, to_signal.size() + 1u) ||
                 !tt::try_vec_grow(to_release, to_release.size() + 2u))
@@ -3349,9 +3361,8 @@ static WINAPI DWORD tt_AreThereVisibleLogoffScriptsInternal(BOOL *visible)
 {
     SaveLastError save_le;
     if (!visible) return ERR_INVALID_PARAMETER_KB3;
-    if (!tt_probe_write(visible, sizeof(BOOL))) return ERR_NOACCESS_KB3;
-    BOOL no = FALSE;
-    memcpy(visible, &no, sizeof(no));
+    if (!tt_probe_write_val(visible, (BOOL)FALSE))
+        return ERR_NOACCESS_KB3;
     return ERROR_SUCCESS;
 }
 
@@ -3359,9 +3370,8 @@ static WINAPI DWORD tt_AreThereVisibleShutdownScriptsInternal(BOOL *visible)
 {
     SaveLastError save_le;
     if (!visible) return ERR_INVALID_PARAMETER_KB3;
-    if (!tt_probe_write(visible, sizeof(BOOL))) return ERR_NOACCESS_KB3;
-    BOOL no = FALSE;
-    memcpy(visible, &no, sizeof(no));
+    if (!tt_probe_write_val(visible, (BOOL)FALSE))
+        return ERR_NOACCESS_KB3;
     return ERROR_SUCCESS;
 }
 
@@ -3371,7 +3381,7 @@ static WINAPI HANDLE tt_EnterCriticalPolicySectionInternal(BOOL machine)
     if (me == 0) me = 1;
     pid_t my_tid = tt_thread_has_teb() ? tt_current()->tid : (pid_t)syscall(SYS_gettid);
     int idx = machine ? 1 : 0;
-    tt::ScopedLock lk(g_gp_mu);
+    tt::SysvScopedLock lk(g_gp_mu);
     while (!(g_gp_depth[idx] == 0 || g_gp_owner[idx] == me)) {
         if (g_gp_owner_tid[idx] > 0 && tt_thread_tid_stopped(g_gp_owner_tid[idx], false)) {
             g_gp_depth[idx] = 0;
@@ -3405,7 +3415,7 @@ static WINAPI BOOL tt_LeaveCriticalPolicySectionInternal(HANDLE section)
     if (me == 0) me = 1;
     bool notify = false;
     {
-        tt::ScopedLock lk(g_gp_mu);
+        tt::SysvScopedLock lk(g_gp_mu);
         auto *slot = lookup_slot_locked(g_gp_critsecs, section, TAG_GP_CRITSEC_KB3);
         if (!slot) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -3439,7 +3449,7 @@ static WINAPI DWORD tt_ForceSyncFgPolicyInternal(const WCHAR *user_sid)
         if (key.empty()) key = u"MACHINE";
         else for (char16_t &c : key) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
     }
-    tt::ScopedLock lk(g_gp_mu);
+    tt::SysvScopedLock lk(g_gp_mu);
     auto it = g_gp_force_sync.find(key);
     if (it != g_gp_force_sync.end()) {
         it->second = true;
@@ -3639,7 +3649,7 @@ static WINAPI DWORD tt_GetNextFgPolicyRefreshInfoInternal(const WCHAR *user_sid,
     }
     bool forced = false;
     {
-        tt::ScopedLock lk(g_gp_mu);
+        tt::SysvScopedLock lk(g_gp_mu);
         auto it = g_gp_force_sync.find(key);
         if (it != g_gp_force_sync.end()) forced = it->second;
     }
@@ -3691,7 +3701,7 @@ static WINAPI DWORD tt_HasPolicyForegroundProcessingCompletedInternal(BOOL machi
 static WINAPI BOOL tt_IsSyncForegroundPolicyRefresh(HANDLE user_token, BOOL machine, DWORD flags)
 {
     (void)user_token; (void)flags;
-    tt::ScopedLock lk(g_gp_mu);
+    tt::SysvScopedLock lk(g_gp_mu);
     if (machine) {
         auto it = g_gp_force_sync.find(u"MACHINE");
         return (it != g_gp_force_sync.end() && it->second) ? TRUE : FALSE;
@@ -3722,7 +3732,7 @@ static WINAPI BOOL tt_RegisterGPNotificationInternal(HANDLE event_handle, BOOL m
 
     std::vector<tt_object *> to_release;
     {
-        tt::ScopedLock lk(g_gp_mu);
+        tt::SysvScopedLock lk(g_gp_mu);
         if (!tt::try_vec_grow(to_release, g_gp_notifies.size() + 1u) ||
             !tt::try_vec_grow(g_gp_notifies, g_gp_notifies.size() + 1u)) {
             lk.unlock();
@@ -3760,7 +3770,7 @@ static WINAPI BOOL tt_UnregisterGPNotificationInternal(HANDLE event_handle)
     std::vector<tt_object *> to_release;
     bool found = false;
     {
-        tt::ScopedLock lk(g_gp_mu);
+        tt::SysvScopedLock lk(g_gp_mu);
         if (!tt::try_vec_grow(to_release, g_gp_notifies.size())) {
             lk.unlock();
             if (cur) tt_object_release(cur);
@@ -4166,7 +4176,7 @@ static WINAPI HANDLE tt_TestOpen(DWORD testId, DWORD options, DWORD flags, DWORD
     HANDLE h = nullptr;
     uint8_t guid[16] = {};
     {
-        tt::ScopedLock lk(g_test_lock);
+        tt::SysvScopedLock lk(g_test_lock);
         for (const auto &kv : g_test_map) {
             if (kv.second.test_id == testId) {
                 memcpy(guid, kv.second.guid, 16);

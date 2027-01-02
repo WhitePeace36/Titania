@@ -1394,7 +1394,7 @@ static WINAPI NTSTATUS tt_BasepAllocateActivationContextActivationBlock(DWORD Fl
         GuestScratch sc(sizeof(HANDLE));
         if (sc) {
             if (pGet((HANDLE *)sc.ptr)) {
-                memcpy(&h_cur, sc.ptr, sizeof(HANDLE));
+                tt_peek_copy(&h_cur, sc.ptr, sizeof(HANDLE));
             }
         }
     }
@@ -1584,10 +1584,8 @@ static WINAPI void tt_BasepFreeActivationContextActivationBlock(void *Activation
             typedef void (WINAPI *ReleaseActCtx_t)(HANDLE);
             if (auto pRel = builtin_fn<ReleaseActCtx_t>(&s_rel_actctx, "kernel32", "ReleaseActCtx")) pRel(h_actctx);
         }
-        if (tt_probe_write(ActivationBlock, sizeof(ActCtxActivationBlock))) {
-            ActCtxActivationBlock zero_blk = {};
-            memcpy(ActivationBlock, &zero_blk, sizeof(zero_blk));
-        }
+        if (tt_probe_write(ActivationBlock, sizeof(ActCtxActivationBlock)))
+            tt_poke_zero(ActivationBlock, sizeof(ActCtxActivationBlock));
         tt_heap_free(ActivationBlock);
     }
 }
@@ -1699,10 +1697,8 @@ static WINAPI void tt_FreeLSCallback(void *cb)
         }
     }
     if (owned) {
-        if (tt_probe_write(cb, sizeof(LsCallbackDesc))) {
-            LsCallbackDesc zero_desc = {};
-            memcpy(cb, &zero_desc, sizeof(zero_desc));
-        }
+        if (tt_probe_write(cb, sizeof(LsCallbackDesc)))
+            tt_poke_zero(cb, sizeof(LsCallbackDesc));
         tt_heap_free(cb);
     }
 }

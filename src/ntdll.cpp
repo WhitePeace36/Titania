@@ -1012,9 +1012,11 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_create_file_impl(HANDLE *ou
                 struct { DWORD n; void *sd; BOOL inherit; } sa = { sizeof sa, NULL, (oac.Attributes & 2) != 0 };
                 DWORD f = (opts & 0x30) ? 0 : 0x40000000 /* FILE_FLAG_OVERLAPPED */;
                 if (const BYTE *q = (const BYTE *)oac.SecurityQualityOfService) {   /* back to CreateFile's SECURITY_SQOS_* flags */
-                    if (!tt_probe_read_range(q, 12 /* SECURITY_QUALITY_OF_SERVICE */, &pst)) return io->Status = (NTSTATUS_)pst;
-                    DWORD level; memcpy(&level, q + 4, 4);
-                    f |= 0x00100000u | (level & 3) << 16 | (q[8] ? 0x00040000u : 0) | (q[9] ? 0x00080000u : 0);
+                    BYTE sqos[12];
+                    if (!tt_probe_read_range(q, sizeof sqos, &pst)) return io->Status = (NTSTATUS_)pst;
+                    if (!tt_peek_copy(sqos, q, sizeof sqos)) return io->Status = ST_ACCESS_VIOLATION;
+                    DWORD level; memcpy(&level, sqos + 4, 4);
+                    f |= 0x00100000u | (level & 3) << 16 | (sqos[8] ? 0x00040000u : 0) | (sqos[9] ? 0x00080000u : 0);
                 }
                 h = tt_file_create_sa(w.c_str(), access, share, &sa, 3, f, false, false, nullptr);
                 if (h == (HANDLE)(LONG_PTR)-1) {
@@ -2500,9 +2502,14 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_set_info_file_impl(HANDLE h
         if (stream || n[0] == u':') {   /* the name of a stream, which never leaves its file (sweep215 setname.*, stream.*; bug: "new" made a file of it) */
             if (root || (stream && (link || n[0] != u':'))) return io->Status = ST_INVALID_PARAMETER;
             if (link) return io->Status = ST_OBJECT_NAME_INVALID;
-            if (NTSTATUS_ s = tt_rename_to_stream(src.c_str(), o.get(), utf8(n).c_str(), flags, &name)) return io->Status = s;
+            const std::string ns = utf8(n);
+            size_t np_cap = src.size() + ns.size() + 1u;
+            char *np = (char *)malloc(np_cap);
+            if (!np) return io->Status = ST_NO_MEMORY;
+            if (NTSTATUS_ s = tt_rename_to_stream(src.c_str(), o.get(), ns.c_str(), flags, &name)) { free(np); return io->Status = s; }
             tt_tx_stage_gone(nullptr, src.c_str(), 4, true);
-            tt_file_path_set(o.get(), strdup(name.c_str()));
+            if (name.size() < np_cap) { memcpy(np, name.c_str(), name.size() + 1u); tt_file_path_set(o.get(), np); }
+            else { free(np); if (char *np2 = strdup(name.c_str())) tt_file_path_set(o.get(), np2); }
             break;
         }
         char *ux = nullptr;
@@ -2557,13 +2564,17 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_set_info_file_impl(HANDLE h
             }
         }
         if (DWORD e = tt_new_name_resolve_unix(utf8(dst).c_str(), &ux, &name)) return io->Status = win32_to_status(e);
+        size_t np_cap = !link ? name.size() + 1u : 0;
+        char *np = !link ? (char *)malloc(np_cap) : nullptr;
+        if (!link && !np) { free(ux); return io->Status = ST_NO_MEMORY; }
         extern NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags, std::string *name);   /* share.cpp */
         extern NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags, std::string *name);
         NTSTATUS_ s = link ? tt_share_link(o.get(), ux, flags, &name) : tt_share_rename(src.c_str(), o.get(), ux, flags, &name);
         free(ux);
-        if (link || s) return io->Status = s;
+        if (link || s) { free(np); return io->Status = s; }
         tt_tx_stage_gone(nullptr, src.c_str(), 4, true);
-        tt_file_path_set(o.get(), strdup(name.c_str()));
+        if (name.size() < np_cap) { memcpy(np, name.c_str(), name.size() + 1u); tt_file_path_set(o.get(), np); }
+        else { free(np); if (char *np2 = strdup(name.c_str())) tt_file_path_set(o.get(), np2); }
         break;
     }
     default: return io->Status = ST_INVALID_INFO_CLASS;
@@ -3841,7 +3852,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_sysinfo(int cls, void
                 self_p.name = shown(wide(tt_argv[0]));
             uint64_t min_ct = 0;
             {
-                tt::ScopedRdLock rlk(tt_threads_lock);
+                tt::SysvScopedRdLock rlk(tt_threads_lock);
                 extern bool tt_is_main_thread(const tt_thread *t);
                 for (tt_thread *t = tt_threads; t; t = t->next) {
                     if (t->finished) continue;
@@ -4231,17 +4242,15 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_sysinfo(int cls, void
 static std::string trace_unicode_str(const void *buf, size_t len)
 {
     if (!buf || len < sizeof(UNICODE_STRING)) return "";
-    NTSTATUS pst = 0;
     UNICODE_STRING u = {};
-    if (!tt_probe_read_range(buf, sizeof u, &pst)) return "";
-    memcpy(&u, buf, sizeof u);
+    if (!tt_peek_copy(&u, buf, sizeof u)) return "";
     if (!u.Buffer || !u.Length) return "";
     size_t bytes = u.Length < 1024u ? (size_t)u.Length : 1024u;
     bytes &= ~(size_t)1;
-    if (!bytes || !tt_probe_read_range(u.Buffer, bytes, &pst)) return "";
+    if (!bytes) return "";
     WCHAR w[513];
     size_t n = bytes / 2;
-    memcpy(w, u.Buffer, n * 2);
+    if (!tt_peek_copy(w, u.Buffer, n * 2)) return "";
     w[n] = 0;
     char *s = tt_w2u(w, (int)n);
     std::string r = s ? s : "";
@@ -4277,44 +4286,45 @@ static __attribute__((noinline, cold)) void trace_query_sysinfo(NTSTATUS_ st, co
     char c[96];
     tt_code_name(caller, c, sizeof c);
     if (log_ok_detail) {
-        NTSTATUS pst = 0;
-        if (cls == 35 && len >= 2 && tt_probe_read_range(buf, 2, &pst)) {
+        if (cls == 35 && len >= 2) {
             uint8_t b[2] = {};
-            memcpy(b, buf, 2);
-            TT_TRACE("NtQuerySystemInformation(cls=35, len=%u) -> 0 enabled=%u not_present=%u from %s\n", (unsigned)len, b[0], b[1], c);
-            return;
+            if (tt_peek_copy(b, buf, 2)) {
+                TT_TRACE("NtQuerySystemInformation(cls=35, len=%u) -> 0 enabled=%u not_present=%u from %s\n", (unsigned)len, b[0], b[1], c);
+                return;
+            }
         }
-        if (cls == 103 && len >= 8 && tt_probe_read_range(buf, 8, &pst)) {
+        if (cls == 103 && len >= 8) {
             ULONG v[2] = {};
-            memcpy(v, buf, 8);
-            TT_TRACE("NtQuerySystemInformation(cls=103, len=%u) -> 0 sz=%u opts=%#x from %s\n", (unsigned)len, (unsigned)v[0], (unsigned)v[1], c);
-            return;
+            if (tt_peek_copy(v, buf, 8)) {
+                TT_TRACE("NtQuerySystemInformation(cls=103, len=%u) -> 0 sz=%u opts=%#x from %s\n", (unsigned)len, (unsigned)v[0], (unsigned)v[1], c);
+                return;
+            }
         }
-        if (cls == 11 && len >= 4 && tt_probe_read_range(buf, 4, &pst)) {
+        if (cls == 11 && len >= 4) {
             ULONG cnt = 0;
-            memcpy(&cnt, buf, 4);
-            const size_t hdr = TT_64 ? 8 : 4, esz = TT_64 ? 296 : 284, poff = TT_64 ? 40 : 28;
-            char first[128] = "", last[128] = "";
-            auto read_mod = [&](ULONG idx, char *dst, size_t dsz) {
-                if (len < hdr + poff + 256 || (size_t)idx > ((size_t)len - hdr - poff - 256) / esz) return;
-                size_t off = hdr + (size_t)idx * esz + poff;
-                if (tt_probe_read_range((const uint8_t *)buf + off, 256, &pst)) {
+            if (tt_peek_copy(&cnt, buf, 4)) {
+                const size_t hdr = TT_64 ? 8 : 4, esz = TT_64 ? 296 : 284, poff = TT_64 ? 40 : 28;
+                char first[128] = "", last[128] = "";
+                auto read_mod = [&](ULONG idx, char *dst, size_t dsz) {
+                    if (len < hdr + poff + 256 || (size_t)idx > ((size_t)len - hdr - poff - 256) / esz) return;
+                    size_t off = hdr + (size_t)idx * esz + poff;
                     char tmp[257];
-                    memcpy(tmp, (const uint8_t *)buf + off, 256);
-                    tmp[256] = 0;
-                    snprintf(dst, dsz, "%s", tmp);
-                }
-            };
-            if (cnt > 0) { read_mod(0, first, sizeof first); read_mod(cnt - 1, last, sizeof last); }
-            TT_TRACE("NtQuerySystemInformation(cls=11, len=%u) -> 0 count=%u first=\"%s\" last=\"%s\" from %s\n",
-                     (unsigned)len, (unsigned)cnt, first, last, c);
-            return;
+                    if (tt_peek_copy(tmp, (const uint8_t *)buf + off, 256)) {
+                        tmp[256] = 0;
+                        snprintf(dst, dsz, "%s", tmp);
+                    }
+                };
+                if (cnt > 0) { read_mod(0, first, sizeof first); read_mod(cnt - 1, last, sizeof last); }
+                TT_TRACE("NtQuerySystemInformation(cls=11, len=%u) -> 0 count=%u first=\"%s\" last=\"%s\" from %s\n",
+                         (unsigned)len, (unsigned)cnt, first, last, c);
+                return;
+            }
         }
         if (cls == 64 || cls == 77) {
             ULONG_PTR cnt = 0;   /* 64: NumberOfHandles; 77: the entries, by their NextOffset */
-            if (cls == 64) { if (len >= sizeof cnt && !tt_probe_read_val((const ULONG_PTR *)buf, &cnt, &pst)) cnt = 0; }
+            if (cls == 64) { if (len >= sizeof cnt && !tt_peek_copy(&cnt, buf, sizeof cnt)) cnt = 0; }
             else for (uint16_t next = 0; ; cnt++, buf = (const uint8_t *)buf + next, len -= next)
-                if (len < 2 || !tt_probe_read_val((const uint16_t *)buf, &next, &pst) || !next || next > len) break;
+                if (len < 2 || !tt_peek_copy(&next, buf, sizeof next) || !next || next > len) break;
             TT_TRACE("NtQuerySystemInformation(cls=%d) -> 0 count=%u from %s\n", cls, (unsigned)cnt, c);
             return;
         }
@@ -4324,14 +4334,14 @@ static __attribute__((noinline, cold)) void trace_query_sysinfo(NTSTATUS_ st, co
             ULONG cnt = 0;
             std::string list;
             for (ULONG guard = 0; guard < 128 && (size_t)len >= min_ent && off <= (size_t)len - min_ent; guard++) {
-                const uint8_t *e = (const uint8_t *)buf + off;
-                if (!tt_probe_read_range(e, min_ent, &pst)) break;
+                uint8_t ent[0x58];
+                if (!tt_peek_copy(ent, (const uint8_t *)buf + off, min_ent)) break;
                 ULONG next = 0;
-                memcpy(&next, e, 4);
+                memcpy(&next, ent, 4);
                 uintptr_t pid = 0;
-                memcpy(&pid, e + pid_off, sizeof pid);
+                memcpy(&pid, ent + pid_off, sizeof pid);
                 if (cnt < 16) {
-                    std::string nm = trace_unicode_str(e + 0x38, sizeof(UNICODE_STRING));
+                    std::string nm = trace_unicode_str(ent + 0x38, sizeof(UNICODE_STRING));
                     if (!list.empty()) list += ", ";
                     char item[96];
                     snprintf(item, sizeof item, "%llu:%s", (unsigned long long)pid, nm.empty() ? "?" : nm.c_str());
@@ -6120,7 +6130,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_info_thread_impl(HAND
         else if (!buf) return ST_ACCESS_VIOLATION;
         int active = 0;
         {
-            tt::ScopedRdLock rlk(tt_threads_lock);
+            tt::SysvScopedRdLock rlk(tt_threads_lock);
             for (tt_thread *th = tt_threads; th; th = th->next) {
                 if (!__atomic_load_n(&th->finished, __ATOMIC_ACQUIRE) && ++active >= 2) break;
             }
@@ -6823,7 +6833,7 @@ static WINAPI NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, UL
         void *zero_val = nullptr;
         pid_t me_pid = getpid();
         {
-            tt::ScopedRdLock rlk(tt_threads_lock);
+            tt::SysvScopedRdLock rlk(tt_threads_lock);
             for (tt_thread *th = tt_threads; th; th = th->next) {
                 uint8_t *teb = __atomic_load_n(&th->teb, __ATOMIC_ACQUIRE);
                 if (!teb) continue;
@@ -7344,7 +7354,7 @@ static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret)
     if (tt_kernel_info_caller()) {
         const ULONG one = hdr + esz;   /* (that a length is given is recorded, not which; it says nothing of the others) */
         if (buf && len >= one) return ST_ACCESS_DENIED;
-        if (ret) memcpy(ret, &one, sizeof one);
+        if (ret && !tt_poke_copy(ret, &one, sizeof one)) return ST_ACCESS_VIOLATION;
         return ST_INFO_LENGTH_MISMATCH;
     }
     struct source { DWORD pid; uint64_t start; tt_handle_table t; };
@@ -7355,7 +7365,9 @@ static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret)
     bool have_live = false;
     /* Snapshot own handles before scanning /proc so same-process handle storms cannot outrun +0x2000 retries. */
     if (buf && len >= hdr && self_n <= (len - hdr) / esz) {
-        live.reserve(self_n + 64);
+        size_t want_live = 0;
+        if (__builtin_add_overflow(self_n, (size_t)64, &want_live) || !tt::try_vec_grow(live, want_live))
+            return ST_NO_MEMORY;
         live_handles(objects, live, self_n);
         have_live = true;
     }
@@ -7364,35 +7376,44 @@ static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret)
     for (const tt_procinfo &p : tt_visible_processes()) {
         source s = { p.pid, 0, {} }; DWORD open;
         if (p.pid == (DWORD)tt_self_pid() || !tt_listed_handle_table(p, &s.start, &s.t, &open, until)) continue;
+        if (!tt::try_vec_grow(others, others.size() + 1u)) return ST_NO_MEMORY;
         others.push_back(s); count += open;
     }
     ULONG total;
-    auto fits = [&](size_t n) {
+    auto fits = [&](size_t n) -> int {
+        if (n > (size_t)(UINT32_MAX - hdr) / esz) return -2;
         total = hdr + esz * (ULONG)n;
-        if (ret) memcpy(ret, &total, sizeof total);
-        if (buf && len >= total) return true;
+        if (ret && !tt_poke_copy(ret, &total, sizeof total)) return -1;
+        if (buf && len >= total) return 1;
         if (buf && len >= (ext ? hdr : 8u)) {
             if (ext) {
-                ULONG_PTR cnt = (ULONG_PTR)n, zero = 0;
-                memcpy(buf, &cnt, sizeof cnt);
-                memcpy((uint8_t *)buf + sizeof cnt, &zero, sizeof zero);
+                ULONG_PTR h2[2] = { (ULONG_PTR)n, 0 };
+                if (!tt_poke_copy(buf, h2, sizeof h2)) return -1;
             } else {
                 ULONG cnt = (ULONG)n;
-                memcpy(buf, &cnt, sizeof cnt);
+                if (!tt_poke_copy(buf, &cnt, sizeof cnt)) return -1;
             }
         }
-        return false;
+        return 0;
     };
-    if (!fits(count)) return ST_INFO_LENGTH_MISMATCH;   /* (the counts are enough to say so) */
-    live.reserve(count + 64);
+    int fit = fits(count);
+    if (fit < 0) return fit == -1 ? ST_ACCESS_VIOLATION : ST_NO_MEMORY;
+    if (!fit) return ST_INFO_LENGTH_MISMATCH;   /* (the counts are enough to say so) */
+    {
+        size_t want_all = 0;
+        if (__builtin_add_overflow(count, (size_t)64, &want_all) || !tt::try_vec_grow(live, want_all))
+            return ST_NO_MEMORY;
+    }
     if (!have_live) live_handles(objects, live, self_n);
     for (const source &s : others) remote_handles(s.pid, s.start, s.t, objects, live);
-    if (!fits(live.size())) return ST_INFO_LENGTH_MISMATCH;   /* (opened meanwhile) */
+    fit = fits(live.size());
+    if (fit < 0) return fit == -1 ? ST_ACCESS_VIOLATION : ST_NO_MEMORY;
+    if (!fit) return ST_INFO_LENGTH_MISMATCH;   /* (opened meanwhile) */
     uint8_t *b = (uint8_t *)buf;
-    memset(b, 0, total);
+    if (!tt_poke_zero(b, total)) return ST_ACCESS_VIOLATION;
     if (ext) {
         ULONG_PTR cnt = (ULONG_PTR)live.size();
-        memcpy(b, &cnt, sizeof cnt);
+        if (!tt_poke_copy(b, &cnt, sizeof cnt)) return ST_ACCESS_VIOLATION;
         for (size_t i = 0; i < live.size(); i++) {
             SYS_HANDLE_ENTRY_EX_ e = {};
             e.Object = (void *)(uintptr_t)live[i].obj;
@@ -7401,11 +7422,11 @@ static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret)
             e.GrantedAccess = live[i].access;
             e.ObjectTypeIndex = live[i].type_idx;
             e.HandleAttributes = live[i].attrs;
-            memcpy(b + hdr + i * esz, &e, sizeof e);
+            if (!tt_poke_copy(b + hdr + i * esz, &e, sizeof e)) return ST_ACCESS_VIOLATION;
         }
     } else {
         ULONG cnt = (ULONG)live.size();
-        memcpy(b, &cnt, sizeof cnt);
+        if (!tt_poke_copy(b, &cnt, sizeof cnt)) return ST_ACCESS_VIOLATION;
         for (size_t i = 0; i < live.size(); i++) {
             SYS_HANDLE_ENTRY_ e = {};
             e.UniqueProcessId = tt_win_id(live[i].pid);
@@ -7414,7 +7435,7 @@ static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret)
             e.HandleValue = (USHORT)live[i].h;
             e.Object = (void *)(uintptr_t)live[i].obj;
             e.GrantedAccess = live[i].access;
-            memcpy(b + hdr + i * esz, &e, sizeof e);
+            if (!tt_poke_copy(b + hdr + i * esz, &e, sizeof e)) return ST_ACCESS_VIOLATION;
         }
     }
     return ST_SUCCESS;
@@ -7456,7 +7477,7 @@ static void count_obj_types(ULONG hnd_cnt[NT_OBJECT_TYPE_COUNT], ULONG obj_cnt[N
     if (tidx >= 0 && (only_idx < 0 || only_idx == tidx)) {
         ULONG lt = 0;
         {
-            tt::ScopedRdLock rlk(tt_threads_lock);
+            tt::SysvScopedRdLock rlk(tt_threads_lock);
             for (tt_thread *t = tt_threads; t; t = t->next) if (!t->finished) lt++;
         }
         if (lt < 1) lt = 1;

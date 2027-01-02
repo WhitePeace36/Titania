@@ -1676,10 +1676,10 @@ static WINAPI NTSTATUS tt_CreateNlsSecurityDescriptor(void *pSecurityDescriptor,
     if (!pSecurityDescriptor) return ST_INVALID_PARAM_K2;
     if (SecurityDescriptorSize < kMinSdSize) return ST_BUFFER_TOO_SMALL_K2;
     if (!tt_probe_write(pSecurityDescriptor, (size_t)SecurityDescriptorSize)) return ST_ACCESS_VIOLATION_K2;
-    memset(pSecurityDescriptor, 0, (size_t)SecurityDescriptorSize);
+    if (!tt_poke_zero(pSecurityDescriptor, (size_t)SecurityDescriptorSize)) return ST_ACCESS_VIOLATION_K2;
     /* SECURITY_DESCRIPTOR: Revision = 1, Control = 0 (null DACL = full access) */
-    uint8_t *sd = (uint8_t *)pSecurityDescriptor;
-    sd[0] = 1; /* SECURITY_DESCRIPTOR_REVISION */
+    uint8_t rev = 1; /* SECURITY_DESCRIPTOR_REVISION */
+    if (!tt_poke_copy(pSecurityDescriptor, &rev, sizeof rev)) return ST_ACCESS_VIOLATION_K2;
     return ST_SUCCESS_K2;
 }
 
@@ -1781,8 +1781,8 @@ static WINAPI NTSTATUS tt_GetNlsSectionName(UINT CodePage, UINT Base, ULONG Unkn
     for (int i = dn - 1; i >= 0; i--) full.push_back(digits[i]);
 
     if (full.size() + 1 > (size_t)ResultSize) return ST_BUFFER_TOO_SMALL_K2;
-    if (!tt_probe_write(Result, full.size() + 1)) return ST_ACCESS_VIOLATION_K2;
-    memcpy(Result, full.c_str(), full.size() + 1);
+    if (!tt_probe_write(Result, full.size() + 1) ||
+        !tt_poke_copy(Result, full.c_str(), full.size() + 1)) return ST_ACCESS_VIOLATION_K2;
     return ST_SUCCESS_K2;
 }
 
@@ -2085,11 +2085,7 @@ static CDECL void *tt_uaw_wcscpy(void *Destination, const void *Source)
     std::u16string src;
     if (!uaw_read_str(Source, SIZE_MAX / 2u - 1u, src)) return nullptr;
     size_t bytes = (src.size() + 1u) * 2u;
-    if (!tt_probe_write(Destination, bytes)) return nullptr;
-    uint8_t *d = (uint8_t *)Destination;
-    if (!src.empty()) memmove(d, src.data(), src.size() * 2u);
-    WCHAR nul = 0;
-    memcpy(d + src.size() * 2u, &nul, 2u);
+    if (!tt_probe_write(Destination, bytes) || !tt_poke_copy(Destination, src.c_str(), bytes)) return nullptr;
     return Destination;
 }
 
@@ -2664,22 +2660,23 @@ static WINAPI DWORD tt_EnumerateLocalComputerNamesW(int NameType, ULONG ulFlags,
     if (list.empty()) need = 2;
 
     if (!lpBuffer || cap < need) {
-        *lpcchBuffer = (DWORD)need;
+        DWORD dneed = (DWORD)need;
+        if (!tt_poke_copy(lpcchBuffer, &dneed, sizeof dneed)) return ERR_NOACCESS_K2;
         return ERR_MORE_DATA_K2;
     }
     if (!tt_probe_write(lpBuffer, need * sizeof(WCHAR))) return ERR_NOACCESS_K2;
 
-    size_t pos = 0;
+    std::vector<WCHAR> out;
+    if (!tt::try_vec_grow(out, need)) return ERR_NOT_ENOUGH_MEMORY_K2;
     for (const auto &s : list) {
-        if (!s.empty()) {
-            memcpy(lpBuffer + pos, s.data(), s.size() * sizeof(WCHAR));
-            pos += s.size();
-        }
-        lpBuffer[pos++] = 0;
+        for (char16_t ch : s) out.push_back((WCHAR)ch);
+        out.push_back(0);
     }
-    if (list.empty()) lpBuffer[pos++] = 0;
-    lpBuffer[pos++] = 0;
-    *lpcchBuffer = (DWORD)pos;
+    if (list.empty()) out.push_back(0);
+    out.push_back(0);
+    if (!tt_poke_copy(lpBuffer, out.data(), out.size() * sizeof(WCHAR))) return ERR_NOACCESS_K2;
+    DWORD dpos = (DWORD)out.size();
+    if (!tt_poke_copy(lpcchBuffer, &dpos, sizeof dpos)) return ERR_NOACCESS_K2;
     return ERR_SUCCESS_K2;
 }
 
@@ -2707,22 +2704,23 @@ static WINAPI DWORD tt_EnumerateLocalComputerNamesA(int NameType, ULONG ulFlags,
     if (alist.empty()) need = 2;
 
     if (!lpBuffer || cap < need) {
-        *lpcchBuffer = (DWORD)need;
+        DWORD dneed = (DWORD)need;
+        if (!tt_poke_copy(lpcchBuffer, &dneed, sizeof dneed)) return ERR_NOACCESS_K2;
         return ERR_MORE_DATA_K2;
     }
     if (!tt_probe_write(lpBuffer, need)) return ERR_NOACCESS_K2;
 
-    size_t pos = 0;
+    std::string out;
+    if (!tt::try_str_reserve(out, need)) return ERR_NOT_ENOUGH_MEMORY_K2;
     for (const auto &a : alist) {
-        if (!a.empty()) {
-            memcpy(lpBuffer + pos, a.data(), a.size());
-            pos += a.size();
-        }
-        lpBuffer[pos++] = '\0';
+        out.append(a);
+        out.push_back('\0');
     }
-    if (alist.empty()) lpBuffer[pos++] = '\0';
-    lpBuffer[pos++] = '\0';
-    *lpcchBuffer = (DWORD)pos;
+    if (alist.empty()) out.push_back('\0');
+    out.push_back('\0');
+    if (!tt_poke_copy(lpBuffer, out.data(), out.size())) return ERR_NOACCESS_K2;
+    DWORD dpos = (DWORD)out.size();
+    if (!tt_poke_copy(lpcchBuffer, &dpos, sizeof dpos)) return ERR_NOACCESS_K2;
     return ERR_SUCCESS_K2;
 }
 
@@ -2967,12 +2965,14 @@ static WINAPI DWORD tt_GetProductName(WCHAR *lpProductName, DWORD *lpcchProductN
     constexpr DWORD kNeed = kLen + 1u;
 
     if (!lpProductName || cap < kNeed) {
-        *lpcchProductName = kNeed;
+        DWORD dneed = kNeed;
+        if (!tt_poke_copy(lpcchProductName, &dneed, sizeof dneed)) return ERR_NOACCESS_K2;
         return ERR_INSUFFICIENT_BUFFER_K2;
     }
-    if (!tt_probe_write(lpProductName, (size_t)kNeed * sizeof(WCHAR))) return ERR_NOACCESS_K2;
-    memcpy(lpProductName, kProd, (size_t)kNeed * sizeof(WCHAR));
-    *lpcchProductName = kLen;
+    if (!tt_probe_write(lpProductName, (size_t)kNeed * sizeof(WCHAR)) ||
+        !tt_poke_copy(lpProductName, kProd, (size_t)kNeed * sizeof(WCHAR))) return ERR_NOACCESS_K2;
+    DWORD dlen = kLen;
+    if (!tt_poke_copy(lpcchProductName, &dlen, sizeof dlen)) return ERR_NOACCESS_K2;
     return ERR_SUCCESS_K2;
 }
 

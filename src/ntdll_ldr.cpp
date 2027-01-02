@@ -412,9 +412,13 @@ static WINAPI NTSTATUS tt_LdrSetDllDirectory(const UNICODE_STRING *dir)
         NTSTATUS pst = 0;
         UNICODE_STRING u = {};
         if (!tt_probe_read_val(dir, &u, &pst)) return pst;
-        if (u.Length && (!u.Buffer || !tt_probe_read_range(u.Buffer, u.Length, &pst)))
-            return u.Buffer ? pst : ST_ACCESS_VIOLATION;
-        if (u.Length) d.assign((const char16_t *)u.Buffer, u.Length / 2);
+        if (u.Length) {
+            if (!u.Buffer || !tt_probe_read_range(u.Buffer, u.Length, &pst))
+                return u.Buffer ? pst : ST_ACCESS_VIOLATION;
+            size_t chars = u.Length / 2;
+            if (!tt::try_str_reset_resize(d, chars)) return (NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */;
+            if (chars && !tt_peek_copy(d.data(), u.Buffer, chars * sizeof(WCHAR))) return ST_ACCESS_VIOLATION;
+        }
     }
     API(sd, "kernel32", SetDllDirectoryW, BOOL (WINAPI *SetDllDirectoryW_t)(const WCHAR *));
     KeepLastError keep;
@@ -444,18 +448,25 @@ static WINAPI NTSTATUS tt_LdrGetDllDirectory(UNICODE_STRING *dir)
     if (n >= 0x7FFFu) return (NTSTATUS)0xC0000106u /* STATUS_NAME_TOO_LONG */;
     USHORT need = (USHORT)((n + 1) * 2);
     if (d.MaximumLength < need) {
-        dir->Length = need;
+        if (!tt_poke_copy(&dir->Length, &need, sizeof need)) return ST_ACCESS_VIOLATION;
         if (d.MaximumLength >= sizeof(WCHAR) && d.Buffer) {
             if (!tt_probe_write_range(d.Buffer, sizeof(WCHAR), &pst)) return pst;
-            d.Buffer[0] = 0;
+            WCHAR nul = 0;
+            if (!tt_poke_copy(d.Buffer, &nul, sizeof nul)) return ST_ACCESS_VIOLATION;
         }
         return ST_BUFFER_TOO_SMALL;
     }
     if (!d.Buffer || !tt_probe_write_range(d.Buffer, need, &pst))
         return d.Buffer ? pst : ST_ACCESS_VIOLATION;
-    if (n) memcpy(d.Buffer, buf.data(), n * 2);
-    d.Buffer[n] = 0;
-    dir->Length = (USHORT)(n * 2);
+    if (n) {
+        buf[n] = 0;
+        if (!tt_poke_copy(d.Buffer, buf.data(), need)) return ST_ACCESS_VIOLATION;
+    } else {
+        WCHAR nul = 0;
+        if (!tt_poke_copy(d.Buffer, &nul, sizeof nul)) return ST_ACCESS_VIOLATION;
+    }
+    USHORT out_len = (USHORT)(n * 2);
+    if (!tt_poke_copy(&dir->Length, &out_len, sizeof out_len)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 

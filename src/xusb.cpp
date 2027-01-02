@@ -41,6 +41,7 @@
  * issuing thread (unless the handle is bound to a completion port) cancel it.
  */
 #include "hid.h"
+#include "util/sysv_lock.h"
 #include "nt_io.h"
 #include "iocp_post.h"
 #include "joystick.h"
@@ -170,7 +171,7 @@ void complete(tt_object *o, const tt_xusbh::pend &p, DWORD status, ULONG_PTR n, 
     if (port) tt_iocp_post_announced(port, key, p.nt.apc_ctx, status, n);
     if (p.thread) tt_object_release(p.thread);
 }
-void wake_all() { tt::ScopedLock l(xs.wake); xs.gen++; pthread_cond_broadcast(&xs.cond); }
+void wake_all() { tt::SysvScopedLock l(xs.wake); xs.gen++; pthread_cond_broadcast(&xs.cond); }
 
 /* the 1.1 state record (29 bytes) or 1.0 (20 bytes) */
 DWORD fill_state(uint8_t *o, WORD ver, const tt_joy_pad &s)
@@ -340,7 +341,7 @@ void drain_deferred_syncs()
     tt::UnwindUndo repush(nullptr, repush_deferred_syncs, /*at_end=*/true);
     tt_xusbh::sync *list = nullptr;
     {
-        tt::ScopedLock l(xs.lock);
+        tt::SysvScopedLock l(xs.lock);
         list = xs.deferred_syncs;
         __atomic_store_n(&xs.deferred_syncs, (tt_xusbh::sync *)nullptr, __ATOMIC_RELAXED);
         repush.held(list);
@@ -390,7 +391,7 @@ BOOL wait_sync(tt_xusbh *h, Wait w, WORD ver, uint8_t *out, DWORD out_len, DWORD
     tt::UnwindUndo undo((void *)nullptr, sync_undo, true);
     tt_xusbh::sync *me = nullptr;
     {
-        tt::ScopedLock l(xs.lock);
+        tt::SysvScopedLock l(xs.lock);
         if (tt::try_vec_grow(h->syncs, h->syncs.size() + 1)) {
             tt::NoStop ns;
             me = xusb_sync_pool_try_pop();
@@ -407,7 +408,7 @@ BOOL wait_sync(tt_xusbh *h, Wait w, WORD ver, uint8_t *out, DWORD out_len, DWORD
     for (;;) {
         uint64_t g;
         {
-            tt::ScopedLock wl(xs.wake);
+            tt::SysvScopedLock wl(xs.wake);
             g = xs.gen;
         }
         tt_joy_pad s;
@@ -415,7 +416,7 @@ BOOL wait_sync(tt_xusbh *h, Wait w, WORD ver, uint8_t *out, DWORD out_len, DWORD
         bool cancelled = false, done = false;
         bool need_drain = false;
         {
-            tt::ScopedLock l(xs.lock);
+            tt::SysvScopedLock l(xs.lock);
             cancelled = me->cancelled || tt_process_only_exiter();
             done = cancelled || wait_done(h, w, ok, s);
             if (done && !cancelled && ok && w == W_INPUT) { h->have_last = true; h->last = s.packet; }
@@ -449,7 +450,7 @@ BOOL wait_sync(tt_xusbh *h, Wait w, WORD ver, uint8_t *out, DWORD out_len, DWORD
             return TRUE;
         }
         {
-            tt::ScopedLock wl(xs.wake);
+            tt::SysvScopedLock wl(xs.wake);
             while (xs.gen == g && !tt_process_only_exiter()) tt_cond_wait_look(&xs.cond, &xs.wake);
         }
     }
@@ -457,13 +458,13 @@ BOOL wait_sync(tt_xusbh *h, Wait w, WORD ver, uint8_t *out, DWORD out_len, DWORD
 
 BYTE led_of(uint32_t joy, int slot)
 {
-    tt::ScopedLock l(xs.lock);
+    tt::SysvScopedLock l(xs.lock);
     for (int i = 0; i < xs.nleds; i++) if (xs.leds[i].joy == joy) return xs.leds[i].led;
     return (BYTE)(slot >= 0 && slot < 4 ? 6 + slot : 0);   /* XINPUT_LED: 6..9 "on, player 1..4" */
 }
 void set_led(uint32_t joy, BYTE led)
 {
-    tt::ScopedLock l(xs.lock);
+    tt::SysvScopedLock l(xs.lock);
     int i = 0;
     while (i < xs.nleds && xs.leds[i].joy != joy) i++;
     if (i == xs.nleds) { if (xs.nleds == 16) { memmove(xs.leds, xs.leds + 1, sizeof xs.leds[0] * 15); i = 15; } else xs.nleds++; }
@@ -493,7 +494,7 @@ BOOL xusb_ioctl(tt_xusbh *h, DWORD code, void *in, DWORD in_len, void *out_, DWO
     tt_joy_info j;
     bool present = tt_joy_info_of(h->joy, &j) && j.xinput_slot >= 0;
     WORD ver = 0; BYTE index = 0;
-    auto pend_locked = [&](tt::ScopedLock &lk, Wait pw, WORD pver) -> BOOL {
+    auto pend_locked = [&](tt::SysvScopedLock &lk, Wait pw, WORD pver) -> BOOL {
         if (tt_io_closed(h->obj)) return fail(995 /* ERROR_OPERATION_ABORTED */);   /* nobody would end it any more (bug: it waited for ever) */
         if (!tt::try_vec_grow(h->pending, h->pending.size() + 1)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         OVL *o = (OVL *)ov;
@@ -594,7 +595,7 @@ BOOL xusb_ioctl(tt_xusbh *h, DWORD code, void *in, DWORD in_len, void *out_, DWO
         if (w == W_NONE) {
             if (!tt_joy_gamepad(h->joy, &s)) return fail(ERROR_DEVICE_NOT_CONNECTED_);
             *ret = fill_state(out, ver, s);
-            tt::ScopedLock l(xs.lock);
+            tt::SysvScopedLock l(xs.lock);
             h->have_last = true; h->last = s.packet;
             return TRUE;
         }
@@ -602,7 +603,7 @@ BOOL xusb_ioctl(tt_xusbh *h, DWORD code, void *in, DWORD in_len, void *out_, DWO
         tt_test_until_closed(h->obj);
         if (!ov || !h->obj->u.file.overlapped) return wait_sync(h, w, ver, out, out_len, ret);
         bool ok = tt_joy_gamepad(h->joy, &s);
-        tt::ScopedLock l(xs.lock);
+        tt::SysvScopedLock l(xs.lock);
         if (wait_done(h, w, ok, s)) {
             if (ok && w == W_INPUT) { h->have_last = true; h->last = s.packet; }
             l.unlock();
@@ -618,7 +619,7 @@ BOOL xusb_ioctl(tt_xusbh *h, DWORD code, void *in, DWORD in_len, void *out_, DWO
         listen_once();
         tt_test_until_closed(h->obj);
         if (!ov || !h->obj->u.file.overlapped) return wait_sync(h, W_EVENT, 0x0103, out, out_len, ret);
-        tt::ScopedLock l(xs.lock);
+        tt::SysvScopedLock l(xs.lock);
         return pend_locked(l, W_EVENT, 0x0103);
     }
     case IOCTL_XUSB_SET_STATE: {
@@ -643,7 +644,7 @@ BOOL xusb_ioctl(tt_xusbh *h, DWORD code, void *in, DWORD in_len, void *out_, DWO
         if (!request(in, in_len, 3, &ver, &index)) return fail(ERROR_INVALID_PARAMETER);
         if (!present || index) return fail(ERROR_DEVICE_NOT_CONNECTED_);
         if (in_len >= 4 && test_hooks()) {   /* test hook: holds xs.lock 10 * in[3] ms (a thread stopped or killed in there) */
-            tt::ScopedLock l(xs.lock);
+            tt::SysvScopedLock l(xs.lock);
             usleep(((const uint8_t *)in)[3] * 10000u);
         }
         return TRUE;   /* evdev cannot turn a pad off; as XInputPowerOffController */
@@ -675,13 +676,14 @@ HANDLE tt_xusb_open(const char *path, DWORD access, DWORD flags)
     h->rd = access & (GENERIC_READ | GENERIC_ALL | 1);
     h->wr = access & (GENERIC_WRITE | GENERIC_ALL | 2);
     o->u.file.fd = -1;
-    o->u.file.path = strdup(path);
     o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
     o->u.file.xusb = h;
     h->obj = o;
+    o->u.file.path = strdup(path);
+    if (!o->u.file.path) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     bool listed = false;
     {
-        tt::ScopedLock l(xs.lock);
+        tt::SysvScopedLock l(xs.lock);
         if (tt::try_vec_grow(xs.handles, xs.handles.size() + 1u)) {
             xs.handles.push_back(h);
             __atomic_add_fetch(&xs.open, 1, __ATOMIC_RELAXED);
@@ -702,7 +704,7 @@ void tt_xusb_release(tt_object *o)
     if (!h) return;
     std::vector<tt_xusbh::pend> left;
     {
-        tt::ScopedLock l(xs.lock);
+        tt::SysvScopedLock l(xs.lock);
         bool erased = false;
         for (size_t i = 0; i < xs.handles.size(); i++) if (xs.handles[i] == h) { xs.handles.erase(xs.handles.begin() + (long)i); erased = true; break; }
         if (erased) __atomic_sub_fetch(&xs.open, 1, __ATOMIC_RELAXED);
@@ -726,7 +728,7 @@ bool tt_xusb_cancel(tt_object *o, void *ov, tt_thread *only, bool syncs)
         tt_xusbh::pend batch[16];
         size_t n = 0;
         {
-            tt::ScopedLock l(xs.lock);
+            tt::SysvScopedLock l(xs.lock);
             if (!woke && syncs && !ov) {
                 for (tt_xusbh::sync *s : h->syncs) if (!s->cancelled && (!only || s->issuer == only->serial)) { s->cancelled = true; any = true; }
             }
@@ -761,7 +763,7 @@ bool tt_xusb_cancel_sync(uint64_t thread)
     if (!thread || !__atomic_load_n(&xs.open, __ATOMIC_RELAXED)) return false;
     bool any = false;
     {
-        tt::ScopedLock l(xs.lock);
+        tt::SysvScopedLock l(xs.lock);
         for (tt_xusbh *h : xs.handles)
             for (tt_xusbh::sync *s : h->syncs) if (s->issuer == thread && !s->cancelled) { s->cancelled = true; any = true; }
     }
@@ -785,7 +787,7 @@ void tt_xusb_thread_gone(uint64_t thread)
         size_t n = 0;
         bool more = false;
         {
-            tt::ScopedLock l(xs.lock);
+            tt::SysvScopedLock l(xs.lock);
             for (tt_xusbh *h : xs.handles) {
                 size_t sw = 0;
                 for (size_t i = 0; i < h->syncs.size(); i++) {
@@ -826,7 +828,7 @@ void tt_xusb_thread_gone(uint64_t thread)
             complete(batch[i].first, batch[i].second, ST_CANCELLED, 0);
             tt_xusbh *h = batch[i].first->u.file.xusb;
             {
-                tt::ScopedLock l(xs.lock);
+                tt::SysvScopedLock l(xs.lock);
                 h->completing.end(&xs.drain_cond);
             }
             tt_object_release(batch[i].first);
@@ -839,7 +841,7 @@ void tt_xusb_thread_gone(uint64_t thread)
         tt_object *drain[16];
         size_t dn = 0;
         {
-            tt::ScopedLock l(xs.lock);
+            tt::SysvScopedLock l(xs.lock);
             for (tt_xusbh *h : xs.handles) {
                 if (__atomic_load_n(&h->obj->port, __ATOMIC_ACQUIRE) || !h->completing.under_way) continue;
                 uintptr_t k = (uintptr_t)h->obj;
@@ -863,7 +865,7 @@ void tt_xusb_thread_gone(uint64_t thread)
             if (!drain[i]) continue;
             tt_xusbh *h = drain[i]->u.file.xusb;
             {
-                tt::ScopedLock l(xs.lock);
+                tt::SysvScopedLock l(xs.lock);
                 h->completing.wait(&xs.drain_cond, &xs.lock);
             }
             tt_object_release(drain[i]);

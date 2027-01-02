@@ -1073,11 +1073,17 @@ static WINAPI uint64_t tt_NumaVirtualQueryNode(ULONG num_ranges, const ULONG_PTR
         return 0;
     }
     for (size_t i = 0; i < count; i++) {
-        ULONG_PTR va = 0;
-        memcpy(&va, range_list + i, sizeof(va));
+        void *raw = nullptr;
+        if (!tt_peek_ptr(range_list + i, &raw)) {
+            tt_set_last_error(ERR_NOACCESS);
+            return 0;
+        }
         /* Single NUMA node (node 0): page-aligned VA | 0. */
-        ULONG_PTR packed = va & ~(ULONG_PTR)0xFFFu;
-        memcpy(virt_page_and_node + i, &packed, sizeof(packed));
+        ULONG_PTR packed = (ULONG_PTR)raw & ~(ULONG_PTR)0xFFFu;
+        if (!tt_poke(virt_page_and_node + i, packed)) {
+            tt_set_last_error(ERR_NOACCESS);
+            return 0;
+        }
     }
     return (uint64_t)count;
 }

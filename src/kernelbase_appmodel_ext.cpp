@@ -198,18 +198,19 @@ static LONG give_wstr(const std::u16string &s, UINT32 *len, WCHAR *buf)
 {
     if (!len) return ERROR_INVALID_PARAMETER;
     if (!tt_probe_write(len, sizeof(UINT32))) return ERROR_NOACCESS;
-    UINT32 have = *len;
+    UINT32 have = 0;
+    if (!tt_peek_copy(&have, len, sizeof have)) return ERROR_NOACCESS;
     if (!buf && have > 0) return ERROR_INVALID_PARAMETER;
     if (s.size() >= (size_t)UINT32_MAX) return ERROR_INVALID_PARAMETER;
     UINT32 need = (UINT32)s.size() + 1;
     if (!buf || have < need) {
-        *len = need;
+        if (!tt_poke_copy(len, &need, sizeof need)) return ERROR_NOACCESS;
         return ERROR_INSUFFICIENT_BUFFER;
     }
     if ((size_t)need > SIZE_MAX / sizeof(WCHAR)) return ERROR_INVALID_PARAMETER;
     if (!tt_probe_write(buf, (size_t)need * sizeof(WCHAR))) return ERROR_NOACCESS;
-    memcpy(buf, s.c_str(), (size_t)need * sizeof(WCHAR));
-    *len = need;
+    if (!tt_poke_copy(buf, s.c_str(), (size_t)need * sizeof(WCHAR))) return ERROR_NOACCESS;
+    if (!tt_poke_copy(len, &need, sizeof need)) return ERROR_NOACCESS;
     return ERROR_SUCCESS;
 }
 
@@ -217,18 +218,19 @@ static NTSTATUS give_wstr_nt(const std::u16string &s, WCHAR *buf, ULONG *len)
 {
     if (!len) return ST_INVALID_PARAM_KB2;
     if (!tt_probe_write(len, sizeof(ULONG))) return ST_ACCESS_VIOLATION_KB2;
-    ULONG have = *len;
+    ULONG have = 0;
+    if (!tt_peek_copy(&have, len, sizeof have)) return ST_ACCESS_VIOLATION_KB2;
     if (!buf && have > 0) return ST_INVALID_PARAM_KB2;
     if (s.size() >= (size_t)UINT32_MAX) return ST_INVALID_PARAM_KB2;
     ULONG need = (ULONG)s.size() + 1;
     if (!buf || have < need) {
-        *len = need;
+        if (!tt_poke_copy(len, &need, sizeof need)) return ST_ACCESS_VIOLATION_KB2;
         return ST_BUFFER_TOO_SMALL_KB2;
     }
     if ((size_t)need > SIZE_MAX / sizeof(WCHAR)) return ST_INVALID_PARAM_KB2;
     if (!tt_probe_write(buf, (size_t)need * sizeof(WCHAR))) return ST_ACCESS_VIOLATION_KB2;
-    memcpy(buf, s.c_str(), (size_t)need * sizeof(WCHAR));
-    *len = need;
+    if (!tt_poke_copy(buf, s.c_str(), (size_t)need * sizeof(WCHAR))) return ST_ACCESS_VIOLATION_KB2;
+    if (!tt_poke_copy(len, &need, sizeof need)) return ST_ACCESS_VIOLATION_KB2;
     return ST_SUCCESS_KB2;
 }
 
@@ -236,17 +238,17 @@ static LONG give_bytes(const void *src, size_t nbytes, UINT32 *len, void *buf)
 {
     if (!len) return ERROR_INVALID_PARAMETER;
     if (!tt_probe_write(len, sizeof(UINT32))) return ERROR_NOACCESS;
-    UINT32 have = *len;
+    UINT32 have = 0;
+    if (!tt_peek_copy(&have, len, sizeof have)) return ERROR_NOACCESS;
     if (!buf && have > 0) return ERROR_INVALID_PARAMETER;
     if (nbytes > (size_t)UINT32_MAX) return ERROR_INVALID_PARAMETER;
     UINT32 need = (UINT32)nbytes;
     if (!buf || have < need) {
-        *len = need;
+        if (!tt_poke_copy(len, &need, sizeof need)) return ERROR_NOACCESS;
         return ERROR_INSUFFICIENT_BUFFER;
     }
-    if (need > 0 && !tt_probe_write(buf, need)) return ERROR_NOACCESS;
-    if (need > 0) memcpy(buf, src, need);
-    *len = need;
+    if (need > 0 && (!tt_probe_write(buf, need) || !tt_poke_copy(buf, src, need))) return ERROR_NOACCESS;
+    if (!tt_poke_copy(len, &need, sizeof need)) return ERROR_NOACCESS;
     return ERROR_SUCCESS;
 }
 
@@ -964,7 +966,8 @@ static WINAPI LONG tt_GetPackageInfo(void *packageInfoReference, UINT32 flags,
     (void)flags;
     if (!bufferLength) return ERROR_INVALID_PARAMETER;
     if (!tt_probe_write(bufferLength, sizeof(UINT32))) return ERROR_NOACCESS;
-    UINT32 have = *bufferLength;
+    UINT32 have = 0;
+    if (!tt_peek_copy(&have, bufferLength, sizeof have)) return ERROR_NOACCESS;
     if (!buffer && have > 0) return ERROR_INVALID_PARAMETER;
     if (count && !tt_probe_write(count, sizeof(UINT32))) return ERROR_NOACCESS;
 
@@ -981,25 +984,29 @@ static WINAPI LONG tt_GetPackageInfo(void *packageInfoReference, UINT32 flags,
     UINT32 need = (UINT32)need_sz;
 
     if (!buffer || have < need) {
-        *bufferLength = need;
-        if (count) *count = 0;
+        if (!tt_poke_copy(bufferLength, &need, sizeof need)) return ERROR_NOACCESS;
+        UINT32 zero = 0;
+        if (count && !tt_poke_copy(count, &zero, sizeof zero)) return ERROR_NOACCESS;
         return ERROR_INSUFFICIENT_BUFFER;
     }
     if (!tt_probe_write(buffer, need)) return ERROR_NOACCESS;
 
-    PACKAGE_INFO_KB2 *pi = (PACKAGE_INFO_KB2 *)buffer;
-    memset(pi, 0, sizeof(*pi));
+    tt::TryBuf out;
+    if (!out.resize(need)) return ERROR_NOT_ENOUGH_MEMORY;
+    PACKAGE_INFO_KB2 *pi = (PACKAGE_INFO_KB2 *)out.bytes();
     pi->packageId.processorArchitecture = snap.parsed.arch;
     pi->packageId.version.Major    = snap.parsed.major;
     pi->packageId.version.Minor    = snap.parsed.minor;
     pi->packageId.version.Build    = snap.parsed.build;
     pi->packageId.version.Revision = snap.parsed.revision;
 
-    WCHAR *w = (WCHAR *)(pi + 1);
+    WCHAR *gw = (WCHAR *)(buffer + sizeof(PACKAGE_INFO_KB2));
+    WCHAR *hw = (WCHAR *)(out.bytes() + sizeof(PACKAGE_INFO_KB2));
     auto put = [&](const std::u16string &s) -> WCHAR * {
-        WCHAR *dst = w;
-        memcpy(w, s.c_str(), (s.size() + 1) * sizeof(WCHAR));
-        w += s.size() + 1;
+        WCHAR *dst = gw;
+        memcpy(hw, s.c_str(), (s.size() + 1) * sizeof(WCHAR));
+        hw += s.size() + 1;
+        gw += s.size() + 1;
         return dst;
     };
     pi->path                  = put(snap.path);
@@ -1010,8 +1017,10 @@ static WINAPI LONG tt_GetPackageInfo(void *packageInfoReference, UINT32 flags,
     pi->packageId.resourceId  = put(snap.parsed.resource_id);
     pi->packageId.publisherId = put(snap.parsed.publisher_id);
 
-    *bufferLength = need;
-    if (count) *count = 1;
+    if (!tt_poke_copy(buffer, out.data(), need)) return ERROR_NOACCESS;
+    if (!tt_poke_copy(bufferLength, &need, sizeof need)) return ERROR_NOACCESS;
+    UINT32 one = 1;
+    if (count && !tt_poke_copy(count, &one, sizeof one)) return ERROR_NOACCESS;
     return ERROR_SUCCESS;
 }
 
@@ -1021,7 +1030,8 @@ static WINAPI LONG tt_GetPackageApplicationIds(void *packageInfoReference, UINT3
     SaveLastError save_le;
     if (!bufferLength) return ERROR_INVALID_PARAMETER;
     if (!tt_probe_write(bufferLength, sizeof(UINT32))) return ERROR_NOACCESS;
-    UINT32 have = *bufferLength;
+    UINT32 have = 0;
+    if (!tt_peek_copy(&have, bufferLength, sizeof have)) return ERROR_NOACCESS;
     if (!buffer && have > 0) return ERROR_INVALID_PARAMETER;
     if (count && !tt_probe_write(count, sizeof(UINT32))) return ERROR_NOACCESS;
 
@@ -1032,8 +1042,9 @@ static WINAPI LONG tt_GetPackageApplicationIds(void *packageInfoReference, UINT3
     std::vector<std::u16string> aumids;
     if (LONG err = reg_enum_package_apps(snap.full_name, snap.parsed.family_name(), aumids)) return err;
     if (aumids.empty()) {
-        *bufferLength = 0;
-        if (count) *count = 0;
+        UINT32 zero = 0;
+        if (!tt_poke_copy(bufferLength, &zero, sizeof zero)) return ERROR_NOACCESS;
+        if (count && !tt_poke_copy(count, &zero, sizeof zero)) return ERROR_NOACCESS;
         return ERROR_SUCCESS;
     }
 
@@ -1048,23 +1059,29 @@ static WINAPI LONG tt_GetPackageApplicationIds(void *packageInfoReference, UINT3
     size_t need_sz = ptr_bytes + str_chars * sizeof(WCHAR);
     if (need_sz > (size_t)UINT32_MAX) return ERROR_INVALID_PARAMETER;
     UINT32 need = (UINT32)need_sz;
+    UINT32 cnt = (UINT32)aumids.size();
 
     if (!buffer || have < need) {
-        *bufferLength = need;
-        if (count) *count = (UINT32)aumids.size();
+        if (!tt_poke_copy(bufferLength, &need, sizeof need)) return ERROR_NOACCESS;
+        if (count && !tt_poke_copy(count, &cnt, sizeof cnt)) return ERROR_NOACCESS;
         return ERROR_INSUFFICIENT_BUFFER;
     }
     if (!tt_probe_write(buffer, need)) return ERROR_NOACCESS;
 
-    WCHAR **ptrs = (WCHAR **)buffer;
-    WCHAR *w = (WCHAR *)(buffer + ptr_bytes);
+    tt::TryBuf out;
+    if (!out.resize(need)) return ERROR_NOT_ENOUGH_MEMORY;
+    WCHAR **ptrs = (WCHAR **)out.bytes();
+    WCHAR *gw = (WCHAR *)(buffer + ptr_bytes);
+    WCHAR *hw = (WCHAR *)(out.bytes() + ptr_bytes);
     for (size_t i = 0; i < aumids.size(); i++) {
-        ptrs[i] = w;
-        memcpy(w, aumids[i].c_str(), (aumids[i].size() + 1) * sizeof(WCHAR));
-        w += aumids[i].size() + 1;
+        ptrs[i] = gw;
+        memcpy(hw, aumids[i].c_str(), (aumids[i].size() + 1) * sizeof(WCHAR));
+        hw += aumids[i].size() + 1;
+        gw += aumids[i].size() + 1;
     }
-    *bufferLength = need;
-    if (count) *count = (UINT32)aumids.size();
+    if (!tt_poke_copy(buffer, out.data(), need)) return ERROR_NOACCESS;
+    if (!tt_poke_copy(bufferLength, &need, sizeof need)) return ERROR_NOACCESS;
+    if (count && !tt_poke_copy(count, &cnt, sizeof cnt)) return ERROR_NOACCESS;
     return ERROR_SUCCESS;
 }
 
@@ -1078,8 +1095,10 @@ static WINAPI LONG tt_FindPackagesByPackageFamily(const WCHAR *packageFamilyName
     if (!count || !bufferLength) return ERROR_INVALID_PARAMETER;
     if (!tt_probe_write(count, sizeof(UINT32)) || !tt_probe_write(bufferLength, sizeof(UINT32)))
         return ERROR_NOACCESS;
-    UINT32 have_count = *count;
-    UINT32 have_chars = *bufferLength;
+    UINT32 have_count = 0, have_chars = 0;
+    if (!tt_peek_copy(&have_count, count, sizeof have_count) ||
+        !tt_peek_copy(&have_chars, bufferLength, sizeof have_chars))
+        return ERROR_NOACCESS;
     if ((!packageFullNames && have_count > 0) || (!buffer && have_chars > 0))
         return ERROR_INVALID_PARAMETER;
 
@@ -1101,8 +1120,11 @@ static WINAPI LONG tt_FindPackagesByPackageFamily(const WCHAR *packageFamilyName
     if (found.size() > (size_t)UINT32_MAX / sizeof(WCHAR *))
         return ERROR_INVALID_PARAMETER;
 
-    *count = (UINT32)found.size();
-    *bufferLength = (UINT32)total_chars;
+    UINT32 out_cnt = (UINT32)found.size();
+    UINT32 out_chars = (UINT32)total_chars;
+    if (!tt_poke_copy(count, &out_cnt, sizeof out_cnt) ||
+        !tt_poke_copy(bufferLength, &out_chars, sizeof out_chars))
+        return ERROR_NOACCESS;
     if (found.empty()) return ERROR_SUCCESS;
 
     if (!packageFullNames || !buffer || have_count < found.size() || have_chars < total_chars)
@@ -1114,11 +1136,13 @@ static WINAPI LONG tt_FindPackagesByPackageFamily(const WCHAR *packageFamilyName
         return ERROR_NOACCESS;
 
     WCHAR *w = buffer;
+    UINT32 prop_zero = 0;
     for (size_t i = 0; i < found.size(); i++) {
-        packageFullNames[i] = w;
-        memcpy(w, found[i].c_str(), (found[i].size() + 1) * sizeof(WCHAR));
+        if (!tt_poke_copy(packageFullNames + i, &w, sizeof w) ||
+            !tt_poke_copy(w, found[i].c_str(), (found[i].size() + 1) * sizeof(WCHAR)) ||
+            (packageProperties && !tt_poke_copy(packageProperties + i, &prop_zero, sizeof prop_zero)))
+            return ERROR_NOACCESS;
         w += found[i].size() + 1;
-        if (packageProperties) packageProperties[i] = 0;
     }
     return ERROR_SUCCESS;
 }
@@ -1153,8 +1177,10 @@ static WINAPI LONG tt_ParseApplicationUserModelId(const WCHAR *applicationUserMo
     if (!tt_probe_write(packageFamilyNameLength, sizeof(UINT32)) ||
         !tt_probe_write(packageRelativeApplicationIdLength, sizeof(UINT32)))
         return ERROR_NOACCESS;
-    UINT32 have_pfn   = *packageFamilyNameLength;
-    UINT32 have_praid = *packageRelativeApplicationIdLength;
+    UINT32 have_pfn = 0, have_praid = 0;
+    if (!tt_peek_copy(&have_pfn, packageFamilyNameLength, sizeof have_pfn) ||
+        !tt_peek_copy(&have_praid, packageRelativeApplicationIdLength, sizeof have_praid))
+        return ERROR_NOACCESS;
     if ((!packageFamilyName && have_pfn > 0) || (!packageRelativeApplicationId && have_praid > 0))
         return ERROR_INVALID_PARAMETER;
 
@@ -1166,8 +1192,9 @@ static WINAPI LONG tt_ParseApplicationUserModelId(const WCHAR *applicationUserMo
 
     UINT32 need_pfn   = (UINT32)pfn.size() + 1;
     UINT32 need_praid = (UINT32)praid.size() + 1;
-    *packageFamilyNameLength = need_pfn;
-    *packageRelativeApplicationIdLength = need_praid;
+    if (!tt_poke_copy(packageFamilyNameLength, &need_pfn, sizeof need_pfn) ||
+        !tt_poke_copy(packageRelativeApplicationIdLength, &need_praid, sizeof need_praid))
+        return ERROR_NOACCESS;
 
     if (!packageFamilyName || have_pfn < need_pfn ||
         !packageRelativeApplicationId || have_praid < need_praid)
@@ -1177,8 +1204,9 @@ static WINAPI LONG tt_ParseApplicationUserModelId(const WCHAR *applicationUserMo
         !tt_probe_write(packageRelativeApplicationId, (size_t)need_praid * sizeof(WCHAR)))
         return ERROR_NOACCESS;
 
-    memcpy(packageFamilyName, pfn.c_str(), (size_t)need_pfn * sizeof(WCHAR));
-    memcpy(packageRelativeApplicationId, praid.c_str(), (size_t)need_praid * sizeof(WCHAR));
+    if (!tt_poke_copy(packageFamilyName, pfn.c_str(), (size_t)need_pfn * sizeof(WCHAR)) ||
+        !tt_poke_copy(packageRelativeApplicationId, praid.c_str(), (size_t)need_praid * sizeof(WCHAR)))
+        return ERROR_NOACCESS;
     return ERROR_SUCCESS;
 }
 

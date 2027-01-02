@@ -970,21 +970,25 @@ static WINAPI BOOL tt_DnsHostnameToComputerNameW(const WCHAR *hostname, WCHAR *c
     DWORD perr = 0;
     if (!tt_probe_copy_wstr_err(hostname, whost, SIZE_MAX, &perr)) { tt_set_last_error(perr); return FALSE; }
     if (!valid_dns_label_for_netbios(whost)) { tt_set_last_error(1210 /* ERROR_INVALID_COMPUTERNAME */); return FALSE; }
-    if (!size || !tt_probe_write(size, sizeof(*size))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD cap = 0;
+    if (!size || !tt_probe_write(size, sizeof(*size)) || !tt_peek_copy(&cap, size, sizeof cap)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     std::u16string out = dns_hostname_to_netbios(whost, /*stop_at_dot=*/true);
     DWORD len = (DWORD)out.size();
-    if (!computer_name || *size < len + 1) {
-        *size = len + 1;
+    if (!computer_name || cap < len + 1) {
+        DWORD need = len + 1;
+        if (!tt_poke_copy(size, &need, sizeof need)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         tt_set_last_error(234 /* ERROR_MORE_DATA */);
         return FALSE;
     }
-    if (!tt_probe_write(computer_name, (size_t)(len + 1) * sizeof(WCHAR))) {
+    if (!tt_probe_write(computer_name, (size_t)(len + 1) * sizeof(WCHAR)) ||
+        !tt_poke_copy(computer_name, out.c_str(), (size_t)(len + 1) * sizeof(WCHAR))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    for (DWORD i = 0; i < len; i++) computer_name[i] = (WCHAR)out[i];
-    computer_name[len] = 0;
-    *size = len;
+    if (!tt_poke_copy(size, &len, sizeof len)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 
@@ -1000,7 +1004,8 @@ static WINAPI BOOL tt_DnsHostnameToComputerNameA(const char *hostname, char *com
     tt::A16 wh(ahost.c_str());
     std::u16string whost = wh.c_str() ? std::u16string(reinterpret_cast<const char16_t *>(wh.c_str())) : std::u16string();
     if (!valid_dns_label_for_netbios(whost)) { tt_set_last_error(1210 /* ERROR_INVALID_COMPUTERNAME */); return FALSE; }
-    if (!size || !tt_probe_write(size, sizeof(*size))) {
+    DWORD cap = 0;
+    if (!size || !tt_probe_write(size, sizeof(*size)) || !tt_peek_copy(&cap, size, sizeof cap)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -1009,20 +1014,21 @@ static WINAPI BOOL tt_DnsHostnameToComputerNameA(const char *hostname, char *com
     char *acp = tt_w2acp(reinterpret_cast<const WCHAR *>(out.c_str()), (int)out.size());
     if (!acp) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     DWORD alen = (DWORD)strlen(acp);
-    if (!computer_name || *size < alen + 1) {
+    if (!computer_name || cap < alen + 1) {
         free(acp);
-        *size = alen + 1;
+        DWORD need = alen + 1;
+        if (!tt_poke_copy(size, &need, sizeof need)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         tt_set_last_error(234 /* ERROR_MORE_DATA */);
         return FALSE;
     }
-    if (!tt_probe_write(computer_name, (size_t)alen + 1)) {
+    if (!tt_probe_write(computer_name, (size_t)alen + 1) ||
+        !tt_poke_copy(computer_name, acp, (size_t)alen + 1)) {
         free(acp);
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    memcpy(computer_name, acp, (size_t)alen + 1);
     free(acp);
-    *size = alen;
+    if (!tt_poke_copy(size, &alen, sizeof alen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 
@@ -2903,7 +2909,12 @@ static WINAPI BOOL tt_GetFileMUIPath(DWORD flags, const WCHAR *path, WCHAR *lang
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    if (*enumerator != 0) {
+    ULONGLONG enum_val = 0;
+    if (!tt_peek_copy(&enum_val, enumerator, sizeof enum_val)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (enum_val != 0) {
         tt_set_last_error(ERROR_NO_MORE_FILES);
         return FALSE;
     }
@@ -2919,51 +2930,74 @@ static WINAPI BOOL tt_GetFileMUIPath(DWORD flags, const WCHAR *path, WCHAR *lang
     struct stat st{};
     bool exists = upath && stat(upath, &st) == 0 && S_ISREG(st.st_mode);
     free(upath);
+    const ULONGLONG one = 1;
     if (!exists) {
-        *enumerator = 1;
+        if (!tt_poke_copy(enumerator, &one, sizeof one)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
         tt_set_last_error(ERROR_NO_MORE_FILES);
         return FALSE;
     }
 
     bool need_more = false;
     if (lang_len) {
+        ULONG have = 0;
+        if (!tt_peek_copy(&have, lang_len, sizeof have)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
         ULONG need = (ULONG)(lang_str.size() + 1);
-        if (!lang || *lang_len < need) {
-            *lang_len = need;
-            need_more = true;
-        } else {
-            if (!tt_probe_write(lang, (size_t)need * sizeof(WCHAR))) {
+        if (!lang || have < need) {
+            if (!tt_poke_copy(lang_len, &need, sizeof need)) {
                 tt_set_last_error(ERROR_NOACCESS);
                 return FALSE;
             }
-            memcpy(lang, lang_str.c_str(), (size_t)need * sizeof(WCHAR));
-            *lang_len = need;
+            need_more = true;
+        } else {
+            if (!tt_probe_write(lang, (size_t)need * sizeof(WCHAR)) ||
+                !tt_poke_copy(lang, lang_str.c_str(), (size_t)need * sizeof(WCHAR)) ||
+                !tt_poke_copy(lang_len, &need, sizeof need)) {
+                tt_set_last_error(ERROR_NOACCESS);
+                return FALSE;
+            }
         }
     }
     if (mui_path_len) {
+        ULONG have = 0;
+        if (!tt_peek_copy(&have, mui_path_len, sizeof have)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
         size_t need_sz = 0;
         if (!tt::checked_add(candidate.size(), (size_t)1u, &need_sz) || need_sz > UINT32_MAX) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
         ULONG need = (ULONG)need_sz;
-        if (!mui_path || *mui_path_len < need) {
-            *mui_path_len = need;
-            need_more = true;
-        } else {
-            if (!tt_probe_write(mui_path, (size_t)need * sizeof(WCHAR))) {
+        if (!mui_path || have < need) {
+            if (!tt_poke_copy(mui_path_len, &need, sizeof need)) {
                 tt_set_last_error(ERROR_NOACCESS);
                 return FALSE;
             }
-            memcpy(mui_path, candidate.c_str(), (size_t)need * sizeof(WCHAR));
-            *mui_path_len = need;
+            need_more = true;
+        } else {
+            if (!tt_probe_write(mui_path, (size_t)need * sizeof(WCHAR)) ||
+                !tt_poke_copy(mui_path, candidate.c_str(), (size_t)need * sizeof(WCHAR)) ||
+                !tt_poke_copy(mui_path_len, &need, sizeof need)) {
+                tt_set_last_error(ERROR_NOACCESS);
+                return FALSE;
+            }
         }
     }
     if (need_more) {
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    *enumerator = 1;
+    if (!tt_poke_copy(enumerator, &one, sizeof one)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 

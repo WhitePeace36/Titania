@@ -1122,27 +1122,36 @@ static WINAPI NTSTATUS tt_PcwQueryCounterSetSecurity(const UNICODE_STRING *count
     std::vector<uint8_t> sd_copy;
     bool found = false;
     bool has_sd = false;
+    bool oom = false;
     {
         tt::ScopedLock lk(g_pcw_mu);
         auto it = g_pcw_regs_by_name.find(key);
         if (it != g_pcw_regs_by_name.end() && it->second && it->second->connected) {
             found = true;
             has_sd = it->second->has_sd;
-            if (has_sd) sd_copy = it->second->sd;
+            if (has_sd && !it->second->sd.empty()) {
+                if (!tt::try_vec_grow(sd_copy, it->second->sd.size())) oom = true;
+                else sd_copy.assign(it->second->sd.begin(), it->second->sd.end());
+            }
         }
     }
+    if (oom) return (NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */;
     if (!found) {
-        if (bytes_needed) *bytes_needed = 0u;
+        ULONG z = 0u;
+        if (bytes_needed && !tt_poke_copy(bytes_needed, &z, sizeof z)) return ST_ACCESS_VIOLATION_;
         return ST_OBJECT_NAME_NOT_FOUND_;
     }
     if (!has_sd) {
-        if (bytes_needed) *bytes_needed = 0u;
+        ULONG z = 0u;
+        if (bytes_needed && !tt_poke_copy(bytes_needed, &z, sizeof z)) return ST_ACCESS_VIOLATION_;
         return ST_NOT_FOUND_;
     }
-    if (bytes_needed) *bytes_needed = (ULONG)sd_copy.size();
+    ULONG need = (ULONG)sd_copy.size();
+    if (bytes_needed && !tt_poke_copy(bytes_needed, &need, sizeof need)) return ST_ACCESS_VIOLATION_;
     if (buffer_size < sd_copy.size() || (sd_copy.size() > 0u && !security_descriptor))
         return ST_BUFFER_TOO_SMALL_;
-    if (!sd_copy.empty()) memcpy(security_descriptor, sd_copy.data(), sd_copy.size());
+    if (!sd_copy.empty() && !tt_poke_copy(security_descriptor, sd_copy.data(), sd_copy.size()))
+        return ST_ACCESS_VIOLATION_;
     return ST_SUCCESS_;
 }
 

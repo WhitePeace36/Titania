@@ -207,6 +207,11 @@ int rebind_test_mode(void)
 NTSTATUS rebind(tt_object *o, const std::string &path, int nfd, bool link, bool dir)
 {
     if (nfd < 0) return errno_status(errno);
+    char *np = strdup(path.c_str());
+    if (!np) {
+        if (nfd != o->u.file.fd) close(nfd);
+        return (NTSTATUS)0xC0000017 /* STATUS_NO_MEMORY */;
+    }
     {
         tt::ScopedLock l(rebind_lock);
         int r = -1, e = 0;
@@ -221,14 +226,14 @@ NTSTATUS rebind(tt_object *o, const std::string &path, int nfd, bool link, bool 
         } while (r < 0 && errno == EINTR);
         if (r < 0) e = errno;
         if (nfd != o->u.file.fd) close(nfd);
-        if (r < 0) return errno_status(e);
+        if (r < 0) { free(np); return errno_status(e); }
         bool doc = o->u.file.delete_on_close, pd = o->u.file.posix_delete;
         o->u.file.delete_on_close = o->u.file.posix_delete = false;   /* the share state of the replaced name goes, no delete */
         tt_share_close(o);
         o->u.file.delete_on_close = doc; o->u.file.posix_delete = pd;
         o->u.file.link = link ? TT_FILE_LINK : 0;
         o->u.file.is_dir = dir;
-        tt_file_path_set(o, strdup(path.c_str()));
+        tt_file_path_set(o, np);
         if (!link) tt_share_open(o, o->u.file.access, 7, false);   /* a new file: no other open of it */
     }
     tt_ci_cache_invalidate_dir(path.c_str());

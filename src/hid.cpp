@@ -2591,10 +2591,15 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
     h->ring = ring;
     h->stop_fd = -1;
     o->u.file.fd = fd;
-    o->u.file.path = strdup(path);
     o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
     o->u.file.hid = h;
     h->obj = o;
+    o->u.file.path = strdup(path);
+    if (!o->u.file.path) {
+        tt_object_release(o);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
     if (fd >= 0 && rd && h->len[0]) {
         size_t rcap = std::max<size_t>(4096, h->len[0]);
         if (!h->read_buf.resize(rcap + 1u)) {

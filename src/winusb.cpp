@@ -797,6 +797,7 @@ HANDLE tt_winusb_open(const char *path, DWORD access, DWORD flags)
     }
     o->u.file.fd = fd;
     o->u.file.path = strdup(path);
+    if (!o->u.file.path) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     o->u.file.overlapped = (flags & 0x40000000u /* FILE_FLAG_OVERLAPPED */) != 0;
     bool tracked = false;
     {

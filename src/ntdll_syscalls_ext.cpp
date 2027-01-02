@@ -27,6 +27,7 @@
  *     RtlWow64RequestCrossProcessHeavyFlush)
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "util/guest_copy.h"
 #include "util/keep_last_error.h"
 #include "util/retire_drain.h"
@@ -254,7 +255,7 @@ static bool port_set_client_sqos(const PortChannel *cli, ULONG level, bool dynam
 {
     void *old_tok = nullptr;
     {
-        tt::ScopedLock l(g_port_sec_mu);
+        tt::SysvScopedLock l(g_port_sec_mu);
         auto it = g_port_sec.find(cli);
         if (it == g_port_sec.end()) {
             if (!tt::try_hash_insert_probe(g_port_sec)) {
@@ -279,7 +280,7 @@ void *port_capture_for_channel(const PortChannel *cli)
     ULONG level = 2;
     bool effective_only = false;
     {
-        tt::ScopedLock l(g_port_sec_mu);
+        tt::SysvScopedLock l(g_port_sec_mu);
         auto it = g_port_sec.find(cli);
         if (it != g_port_sec.end()) {
             if (!it->second.dynamic_tracking && it->second.connect_tok) {
@@ -302,7 +303,7 @@ bool port_record_msg_token(const PortChannel *target, ULONG mid, CLIENT_ID_ cid,
     }
     void *old_tok = nullptr;
     {
-        tt::ScopedLock l(g_port_sec_mu);
+        tt::SysvScopedLock l(g_port_sec_mu);
         auto it = g_port_sec.find(target);
         if (it == g_port_sec.end()) {
             const std::unordered_map<ULONG, PortMsgTok> empty_toks;
@@ -341,7 +342,7 @@ void port_erase_msg_token(const PortChannel *target, ULONG mid)
     if (!target || !mid) return;
     void *old_tok = nullptr;
     {
-        tt::ScopedLock l(g_port_sec_mu);
+        tt::SysvScopedLock l(g_port_sec_mu);
         auto it = g_port_sec.find(target);
         if (it != g_port_sec.end()) {
             if (it->second.last_dgram_mid == mid) it->second.last_dgram_mid = 0;
@@ -360,7 +361,7 @@ static void port_on_msg_received(const PortChannel *ch, ULONG mid, bool is_dgram
     if (!ch) return;
     void *old_tok = nullptr;
     {
-        tt::ScopedLock l(g_port_sec_mu);
+        tt::SysvScopedLock l(g_port_sec_mu);
         auto it = g_port_sec.find(ch);
         if (it != g_port_sec.end()) {
             ULONG prev = it->second.last_dgram_mid;
@@ -382,7 +383,7 @@ static void port_clear_channel_sec(const PortChannel *ch, bool destroy)
     void *conn_tok = nullptr;
     std::unordered_map<ULONG, PortMsgTok> dead_msgs;
     {
-        tt::ScopedLock l(g_port_sec_mu);
+        tt::SysvScopedLock l(g_port_sec_mu);
         auto it = g_port_sec.find(ch);
         if (it != g_port_sec.end()) {
             dead_msgs.swap(it->second.msg_toks);
@@ -403,7 +404,7 @@ static void *port_lookup_msg_token(const std::shared_ptr<PortChannel> &ch, ULONG
 {
     if (!mid) return nullptr;
     auto find_on = [&](const PortChannel *p) -> void * {
-        tt::ScopedLock l(g_port_sec_mu);
+        tt::SysvScopedLock l(g_port_sec_mu);
         auto it = g_port_sec.find(p);
         if (it == g_port_sec.end()) return nullptr;
         auto mit = it->second.msg_toks.find(mid);
@@ -435,13 +436,13 @@ bool read_us(const UNICODE_STRING *us_ptr, std::u16string &out, NTSTATUS *st)
     out.clear();
     if (!tt_probe_read_range(us_ptr, sizeof *us_ptr, st)) return false;
     UNICODE_STRING us;
-    tt_read_once(us, us_ptr);
+    if (!tt_peek_copy(&us, us_ptr, sizeof us)) { *st = ST_ACCESS_VIOLATION; return false; }
     if (us.Length && ((uintptr_t)us.Buffer & 1u)) { *st = (NTSTATUS)0x80000002u /* STATUS_DATATYPE_MISALIGNMENT */; return false; }
     if ((us.Length & 1u) || us.Length >= 0xFFFEu || us.Length > us.MaximumLength) { *st = ST_OBJECT_NAME_INVALID; return false; }
     if (us.Length) {
         if (!tt_probe_read_range(us.Buffer, us.Length, st)) return false;
         if (!tt::try_str_reset_resize(out, us.Length / 2)) { *st = ST_NO_MEMORY; return false; }
-        memcpy(out.data(), us.Buffer, us.Length);
+        if (!tt_peek_copy(out.data(), us.Buffer, us.Length)) { out.clear(); *st = ST_ACCESS_VIOLATION; return false; }
     }
     return true;
 }
@@ -694,7 +695,7 @@ static WINAPI __attribute__((noinline, cold)) void port_drain_retired_slow()
     tt::UnwindUndo repush(nullptr, port_repush_retired, /*at_end=*/true);
     PortWaitState *list = nullptr;
     {
-        tt::ScopedLock lk(g_port_retire_mu);
+        tt::SysvScopedLock lk(g_port_retire_mu);
         list = g_port_retire_head;
         g_port_retire_head = nullptr;
         __atomic_store_n(&g_port_retire_pending, 0u, __ATOMIC_RELAXED);
@@ -710,7 +711,7 @@ static WINAPI __attribute__((noinline, cold)) void port_drain_retired_slow()
         }
         if (ws->connect_mid && ws->peer) {
             {
-                tt::ScopedLock slk(ws->peer->mu);
+                tt::SysvScopedLock slk(ws->peer->mu);
                 auto it = ws->peer->pending_connects.find(ws->connect_mid);
                 if (it != ws->peer->pending_connects.end() && it->second.lock().get() == ws->ch.get())
                     ws->peer->pending_connects.erase(it);
@@ -719,12 +720,12 @@ static WINAPI __attribute__((noinline, cold)) void port_drain_retired_slow()
         }
         if (ws->reply_mid) {
             if (ws->ch) {
-                tt::ScopedLock clk(ws->ch->mu);
+                tt::SysvScopedLock clk(ws->ch->mu);
                 ws->ch->stop_waiting(ws->reply_mid);
             }
             if (ws->peer) {
                 {
-                    tt::ScopedLock tlk(ws->peer->mu);
+                    tt::SysvScopedLock tlk(ws->peer->mu);
                     auto it = ws->peer->pending_replies.find(ws->reply_mid);
                     if (it != ws->peer->pending_replies.end() && it->second.lock().get() == ws->ch.get())
                         ws->peer->pending_replies.erase(it);
@@ -753,7 +754,7 @@ static void port_handle_destroy(void *p)
     if (d && d->ch) {
         auto ch = d->ch;
         if (ch->is_conn_port && !ch->name.empty()) {
-            tt::ScopedLock rl(g_port_reg_lock);
+            tt::SysvScopedLock rl(g_port_reg_lock);
             auto it = g_port_registry.find(fold_ci(ch->name));
             if (it != g_port_registry.end() && it->second.lock().get() == ch.get())
                 g_port_registry.erase(it);
@@ -1014,7 +1015,7 @@ NTSTATUS create_port_common(HANDLE *out, const OA_ *oa, SIZE_T max_conn, SIZE_T 
 
     if (has_name) {
         std::u16string key = fold_ci(name);
-        tt::ScopedLock l(g_port_reg_lock);
+        tt::SysvScopedLock l(g_port_reg_lock);
         auto it = g_port_registry.find(key);
         if (it != g_port_registry.end()) {
             if (!it->second.expired()) return ST_OBJECT_NAME_COLLISION;
@@ -1038,7 +1039,7 @@ NTSTATUS create_port_common(HANDLE *out, const OA_ *oa, SIZE_T max_conn, SIZE_T 
 NTSTATUS lookup_named_port(const std::u16string &name, std::shared_ptr<PortChannel> &out)
 {
     {
-        tt::ScopedLock l(g_port_reg_lock);
+        tt::SysvScopedLock l(g_port_reg_lock);
         auto it = g_port_registry.find(fold_ci(name));
         if (it != g_port_registry.end()) out = it->second.lock();
     }
@@ -1145,7 +1146,7 @@ NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ 
     }
 
     {
-        tt::ScopedLock slk(ws->peer->mu);
+        tt::SysvScopedLock slk(ws->peer->mu);
         if (ws->peer->disconnected) {
             ws->connect_mid = 0;
             slk.unlock();
@@ -1172,12 +1173,12 @@ NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ 
     bool ok = false;
     std::vector<BYTE> reply_data;
     {
-        tt::ScopedLock clk(ws->ch->mu);
+        tt::SysvScopedLock clk(ws->ch->mu);
         while (!ws->ch->completed && !ws->ch->rejected && !ws->ch->disconnected) {
             if (tt_process_only_exiter()) {
                 clk.unlock();
                 {
-                    tt::ScopedLock slk(ws->peer->mu);
+                    tt::SysvScopedLock slk(ws->peer->mu);
                     ws->peer->pending_connects.erase(mid);
                     ws->connect_mid = 0;
                 }
@@ -1189,7 +1190,7 @@ NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ 
             if (rc == ETIMEDOUT) {
                 clk.unlock();
                 {
-                    tt::ScopedLock slk(ws->peer->mu);
+                    tt::SysvScopedLock slk(ws->peer->mu);
                     ws->peer->pending_connects.erase(mid);
                     ws->connect_mid = 0;
                 }
@@ -1366,7 +1367,7 @@ static WINAPI NTSTATUS tt_NtSecureConnectPort(HANDLE *out, const UNICODE_STRING 
     }
 
     {
-        tt::ScopedLock slk(ws->peer->mu);
+        tt::SysvScopedLock slk(ws->peer->mu);
         if (ws->peer->disconnected) {
             ws->connect_mid = 0;
             slk.unlock();
@@ -1394,12 +1395,12 @@ static WINAPI NTSTATUS tt_NtSecureConnectPort(HANDLE *out, const UNICODE_STRING 
     bool ok = false;
     std::vector<BYTE> reply_data;
     {
-        tt::ScopedLock clk(ws->ch->mu);
+        tt::SysvScopedLock clk(ws->ch->mu);
         while (!ws->ch->completed && !ws->ch->rejected && !ws->ch->disconnected) {
             if (tt_process_only_exiter()) {
                 clk.unlock();
                 {
-                    tt::ScopedLock slk(ws->peer->mu);
+                    tt::SysvScopedLock slk(ws->peer->mu);
                     ws->peer->pending_connects.erase(mid);
                     ws->connect_mid = 0;
                 }
@@ -1464,7 +1465,7 @@ static WINAPI NTSTATUS tt_NtListenPort(HANDLE port_h, PORT_MESSAGE_ *conn_req)
         tt::NoSuspend ns;
         ws->ch = std::move(srv);
     }
-    tt::ScopedLock slk(ws->ch->mu);
+    tt::SysvScopedLock slk(ws->ch->mu);
     for (;;) {
         for (auto it = ws->ch->inbox.begin(); it != ws->ch->inbox.end(); ++it) {
             if (it->hdr.u2.s2.Type == LPC_CONNECTION_REQUEST) {
@@ -1498,7 +1499,7 @@ static WINAPI NTSTATUS tt_NtAcceptConnectPort(HANDLE *out, ULONG_PTR port_ctx, P
     std::shared_ptr<PortChannel> client_ch;
     std::shared_ptr<PortChannel> srv;
     {
-        tt::ScopedLock rl(g_port_reg_lock);
+        tt::SysvScopedLock rl(g_port_reg_lock);
         for (auto &kv : g_port_registry) {
             auto p = kv.second.lock();
             if (!p) continue;
@@ -1623,7 +1624,7 @@ static WINAPI NTSTATUS tt_NtRequestWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *r
         if (!tt_alpc::port_record_msg_token(ws->peer.get(), mid, m.hdr.ClientId, mtok)) return ST_NO_MEMORY;
         bool ok;
         {
-            tt::ScopedLock clk(ws->ch->mu);
+            tt::SysvScopedLock clk(ws->ch->mu);
             if ((ok = tt::try_hash_insert_probe(ws->ch->waiting_replies))) {
                 ws->ch->waiting_replies.insert(mid);   /* before the request goes: the reply may come at once */
                 ws->reply_mid = mid;
@@ -1633,7 +1634,7 @@ static WINAPI NTSTATUS tt_NtRequestWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *r
     }
     bool gone = false, oom = false;
     {
-        tt::ScopedLock tlk(ws->peer->mu);
+        tt::SysvScopedLock tlk(ws->peer->mu);
         gone = ws->peer->disconnected;
         size_t need = 0;
         oom = !gone && !(tt::hash_insert_probe_bytes(ws->peer->pending_replies, &need) && tt::try_deque_push_ok(ws->peer->inbox, need));
@@ -1644,13 +1645,13 @@ static WINAPI NTSTATUS tt_NtRequestWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *r
     }
     if (gone || oom) {
         tt_alpc::port_erase_msg_token(ws->peer.get(), mid);
-        tt::ScopedLock clk(ws->ch->mu);
+        tt::SysvScopedLock clk(ws->ch->mu);
         ws->ch->stop_waiting(mid);
         ws->reply_mid = 0;
         return gone ? ST_PORT_DISCONNECTED : ST_NO_MEMORY;
     }
 
-    tt::ScopedLock clk(ws->ch->mu);
+    tt::SysvScopedLock clk(ws->ch->mu);
     for (;;) {
         auto it = ws->ch->replies.find(mid);
         if (it != ws->ch->replies.end()) {
@@ -1665,7 +1666,7 @@ static WINAPI NTSTATUS tt_NtRequestWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *r
             ws->ch->stop_waiting(mid);
             clk.unlock();
             {
-                tt::ScopedLock tlk(ws->peer->mu);
+                tt::SysvScopedLock tlk(ws->peer->mu);
                 ws->peer->pending_replies.erase(mid);   /* (our own side went: the server's entry would stay) */
                 ws->reply_mid = 0;
             }
@@ -1676,11 +1677,8 @@ static WINAPI NTSTATUS tt_NtRequestWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *r
     }
 }
 
-static WINAPI NTSTATUS tt_NtReplyPort(HANDLE port_h, PORT_MESSAGE_ *reply_msg)
+static WINAPI __attribute__((noinline)) NTSTATUS nt_reply_port_body(HANDLE port_h, PORT_MESSAGE_ *reply_msg)
 {
-    port_drain_retired();
-    NTSTATUS pst = 0;
-    if (!probe_rd(reply_msg, sizeof *reply_msg, &pst)) return pst;
     std::shared_ptr<PortChannel> ch;
     if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
     PortMsg m;
@@ -1714,6 +1712,14 @@ static WINAPI NTSTATUS tt_NtReplyPort(HANDLE port_h, PORT_MESSAGE_ *reply_msg)
     return kept ? ST_OK : ST_REPLY_MESSAGE_MISMATCH;
 }
 
+static WINAPI TT_NOSP NTSTATUS tt_NtReplyPort(HANDLE port_h, PORT_MESSAGE_ *reply_msg)
+{
+    port_drain_retired();
+    NTSTATUS pst = 0;
+    if (!probe_rd(reply_msg, sizeof *reply_msg, &pst)) return pst;
+    return nt_reply_port_body(port_h, reply_msg);
+}
+
 static WINAPI NTSTATUS tt_NtReplyWaitReceivePortEx(HANDLE port_h, ULONG_PTR *port_ctx_out, PORT_MESSAGE_ *reply_msg,
                                                    PORT_MESSAGE_ *recv_msg, const int64_t *timeout)
 {
@@ -1743,7 +1749,7 @@ static WINAPI NTSTATUS tt_NtReplyWaitReceivePortEx(HANDLE port_h, ULONG_PTR *por
     }
     PortMsg m;
     {
-        tt::ScopedLock clk(ws->ch->mu);
+        tt::SysvScopedLock clk(ws->ch->mu);
         while (ws->ch->inbox.empty() && !ws->ch->disconnected && !tt_process_only_exiter()) {
             int rc = cond_wait_deadline(&ws->ch->cv, &ws->ch->mu, has_deadline ? &deadline : nullptr);
             if (rc == ETIMEDOUT) return port_timed_out(tv);
@@ -1839,7 +1845,7 @@ static WINAPI NTSTATUS tt_NtRegisterThreadTerminatePort(HANDLE port_h)
     static void *s_times;
     times_fn times = (times_fn)tt_cached_builtin(&s_times, "kernel32", "GetThreadTimes");
     if (!times || !times((HANDLE)(LONG_PTR)-2, &created, &ft[0], &ft[1], &ft[2])) created = 0;
-    tt::ScopedLock l(g_term_lock);
+    tt::SysvScopedLock l(g_term_lock);
     if (!g_term_ports) {
         g_term_ports = new (std::nothrow) std::unordered_map<uint64_t, term_entry>();
         if (!g_term_ports) return ST_NO_MEMORY;
@@ -1869,7 +1875,7 @@ void tt_port_thread_exit(tt_thread *t)
     std::vector<std::weak_ptr<PortChannel>> ports;
     uint64_t created = 0;   /* LPC_CLIENT_DIED_MSG's CreateTime */
     {
-        tt::ScopedLock l(g_term_lock);
+        tt::SysvScopedLock l(g_term_lock);
         auto it = g_term_ports->find(t->serial);
         if (it == g_term_ports->end()) return;
         ports.swap(it->second.ports);
@@ -2133,7 +2139,7 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
                 if (wait) {   /* before the request goes: the reply may come at once */
                     bool ok;
                     {
-                        tt::ScopedLock clk(ws->ch->mu);
+                        tt::SysvScopedLock clk(ws->ch->mu);
                         if ((ok = tt::try_hash_insert_probe(ws->ch->waiting_replies))) {
                             ws->ch->waiting_replies.insert(sent_mid);
                             ws->reply_mid = sent_mid;
@@ -2143,7 +2149,7 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
                 }
             }
             {
-                tt::ScopedLock tlk(tp->mu);
+                tt::SysvScopedLock tlk(tp->mu);
                 size_t need = 0;
                 NTSTATUS fst = tp->disconnected ? ST_PORT_DISCONNECTED
                     : ((sync_req && !tt::hash_insert_probe_bytes(tp->pending_replies, &need)) || !tt::try_deque_push_ok(tp->inbox, need)) ? ST_NO_MEMORY : ST_OK;
@@ -2151,7 +2157,7 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
                     tlk.unlock();
                     tt_alpc::port_erase_msg_token(tp, sent_mid);
                     if (wait) {
-                        tt::ScopedLock clk(ws->ch->mu);
+                        tt::SysvScopedLock clk(ws->ch->mu);
                         ws->ch->stop_waiting(sent_mid);
                         ws->reply_mid = 0;
                     }
@@ -2170,7 +2176,7 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
         return sizeof(PORT_MESSAGE_) + msg.payload.size();
     };
     if (sync_req && sent_mid) {
-        tt::ScopedLock clk(ws->ch->mu);
+        tt::SysvScopedLock clk(ws->ch->mu);
         for (;;) {
             auto it = ws->ch->replies.find(sent_mid);
             if (it != ws->ch->replies.end()) {
@@ -2192,7 +2198,7 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
                 clk.unlock();
                 NTSTATUS cst = copy_port_msg_out(rep, recv_msg, recv_sz);
                 if (cst == ST_BUFFER_TOO_SMALL) {
-                    tt::ScopedLock clk2(ws->ch->mu);
+                    tt::SysvScopedLock clk2(ws->ch->mu);
                     if (!ws->ch->disconnected) {
                         if (!tt::try_deque_push_ok(ws->ch->inbox)) return ST_NO_MEMORY;
                         ws->ch->inbox.push_front(std::move(rep));
@@ -2208,7 +2214,7 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
                 clk.unlock();
                 if (ws->peer) {
                     {
-                        tt::ScopedLock tlk(ws->peer->mu);
+                        tt::SysvScopedLock tlk(ws->peer->mu);
                         ws->peer->pending_replies.erase(sent_mid);   /* (our own side went: the server's entry would stay) */
                         ws->reply_mid = 0;
                     }
@@ -2224,7 +2230,7 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
                 clk.unlock();
                 if (ws->peer) {
                     {
-                        tt::ScopedLock tlk(ws->peer->mu);
+                        tt::SysvScopedLock tlk(ws->peer->mu);
                         ws->peer->pending_replies.erase(sent_mid);
                         ws->reply_mid = 0;
                     }
@@ -2238,7 +2244,7 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
     }
     PortMsg m;
     {
-        tt::ScopedLock clk(ws->ch->mu);
+        tt::SysvScopedLock clk(ws->ch->mu);
         while (ws->ch->inbox.empty() && !ws->ch->disconnected && !tt_process_only_exiter()) {
             int rc = cond_wait_deadline(&ws->ch->cv, &ws->ch->mu, has_deadline ? &deadline : nullptr);
             if (rc == ETIMEDOUT) return port_timed_out(tv);
@@ -2256,7 +2262,7 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
     }
     NTSTATUS cst = copy_port_msg_out(m, recv_msg, recv_sz);
     if (cst == ST_BUFFER_TOO_SMALL) {
-        tt::ScopedLock clk2(ws->ch->mu);
+        tt::SysvScopedLock clk2(ws->ch->mu);
         if (!ws->ch->disconnected) {
             if (!tt::try_deque_push_ok(ws->ch->inbox)) return ST_NO_MEMORY;
             ws->ch->inbox.push_front(std::move(m));
@@ -2412,7 +2418,7 @@ bool ea_load(int fd, std::vector<EaEntry> &out)
         return true;
     }
     if (errno == EOPNOTSUPP || errno == ENOTSUP) {
-        tt::ScopedLock l(g_ea_lock);
+        tt::SysvScopedLock l(g_ea_lock);
         auto it = g_ea_fallback.find({ st.st_dev, st.st_ino });
         if (it != g_ea_fallback.end()) out = it->second;
         return true;
@@ -2439,7 +2445,7 @@ bool ea_store_one(int fd, const EaEntry &e)
         if (rc == 0) { g_ea_xattr_any.store(1, std::memory_order_release); return true; }
     }
     if (errno == EOPNOTSUPP || errno == ENOTSUP) {
-        tt::ScopedLock l(g_ea_lock);
+        tt::SysvScopedLock l(g_ea_lock);
         EaKey key{ st.st_dev, st.st_ino };
         auto mit = g_ea_fallback.find(key);
         if (e.value.empty()) {
@@ -2741,7 +2747,7 @@ ULONG tt_ea_size_for_fd(int fd)
 ULONG tt_ea_size_for_path(const char *path, const struct stat &st)
 {
     if (g_ea_fallback_cnt.load(std::memory_order_acquire)) {
-        tt::ScopedLock l(g_ea_lock);
+        tt::SysvScopedLock l(g_ea_lock);
         auto it = g_ea_fallback.find({ st.st_dev, st.st_ino });
         if (it != g_ea_fallback.end()) return ea_entries_size(it->second);
     }
@@ -3034,7 +3040,7 @@ static void *map_nls_section(ULONG type, ULONG id, size_t *sz_out)
     int fd = -1;
     size_t sz = 0;
     {
-        tt::ScopedLock lk(mu);
+        tt::SysvScopedLock lk(mu);
         auto it = cache.find(key);
         if (it != cache.end()) {
             fd = it->second.fd;
@@ -3674,7 +3680,7 @@ std::unordered_map<ULONG, ULONG> g_prof_intervals;
 static WINAPI NTSTATUS tt_NtSetIntervalProfile(ULONG interval, ULONG source)
 {
     if (source > 32) return ST_INVALID_PARAMETER;
-    tt::ScopedLock l(g_prof_lock);
+    tt::SysvScopedLock l(g_prof_lock);
     if (g_prof_intervals.find(source) == g_prof_intervals.end() &&
         !tt::try_hash_insert_probe(g_prof_intervals))
         return ST_NO_MEMORY;
@@ -3871,7 +3877,7 @@ static void *pulse_main(void *arg)
         uint64_t next = UINT64_MAX;
         int off[2] = {};
         {
-            tt::ScopedLock l(pulse_lock);
+            tt::SysvScopedLock l(pulse_lock);
             while (pulse_state == 1 && pulse_gen == my_gen) pthread_cond_wait(&pulse_cv, &pulse_lock);
             if (pulse_gen != my_gen || pulse_state != 2) return nullptr;
             const uint64_t now = tt_tick_ms();
@@ -3942,7 +3948,7 @@ static __attribute__((noinline, cold)) void pulse_slow(ULONG bits, uint64_t now)
         bool need_spawn = false;
         uintptr_t my_gen = 0;
         {
-            tt::ScopedLock l(pulse_lock);
+            tt::SysvScopedLock l(pulse_lock);
             while (pulse_state == 1 && !tt_process_only_exiter()) tt_cond_wait_look(&pulse_cv, &pulse_lock);
             if (pulse_state == 1) return;
             if (pulse_state == 0) {
@@ -3999,7 +4005,7 @@ static __attribute__((noinline, cold)) void pulse_slow(ULONG bits, uint64_t now)
     }
     if (on[0] || on[1]) {
         tt_power_hold(on[1], on[0]);
-        tt::ScopedLock l(pulse_lock);
+        tt::SysvScopedLock l(pulse_lock);
         for (int i = 0; i < 2; i++) if (on[i]) { pulse_held[i] = true; pulse_holding[i] = false; }
         if (pulse_in_flight > 0) pulse_in_flight--;
         flight_undo.end();

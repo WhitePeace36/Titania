@@ -719,7 +719,11 @@ static bool acl_find_end(ACL_KB1_ *acl, ACL_KB1_ *hdr_out, size_t *end_off_out, 
         return false;
     }
     if (!tt_probe_write(acl, hdr.AclSize)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
-    const BYTE *base = (const BYTE *)acl;
+    std::vector<BYTE> snap;
+    if (!tt::try_vec_grow(snap, hdr.AclSize)) { if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    snap.resize(hdr.AclSize);
+    if (!tt_peek_copy(snap.data(), acl, hdr.AclSize)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
+    const BYTE *base = snap.data();
     size_t off = sizeof(ACL_KB1_);
     for (WORD i = 0; i < hdr.AceCount; i++) {
         if (hdr.AclSize - off < 4u) { if (err_out) *err_out = ERROR_INVALID_ACL_KB1; return false; }
@@ -1051,7 +1055,10 @@ static WINAPI BOOL tt_AddResourceAttributeAce(ACL_KB1_ *pAcl, DWORD dwAceRevisio
     size_t total_acl_len = end_off + ace_len;
     if (pReturnLength) {
         DWORD rl = (DWORD)total_acl_len;
-        memcpy(pReturnLength, &rl, sizeof rl);
+        if (!tt_poke_copy(pReturnLength, &rl, sizeof rl)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
     }
     if (hdr.AceCount == 0xFFFFu || total_acl_len > 0xFFFFu) {
         tt_set_last_error(ERROR_ALLOTTED_SPACE_EXCEEDED_KB1);
@@ -1061,17 +1068,26 @@ static WINAPI BOOL tt_AddResourceAttributeAce(ACL_KB1_ *pAcl, DWORD dwAceRevisio
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    BYTE *dst = (BYTE *)pAcl + end_off;
-    dst[0] = 0x12u; /* SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE */
-    dst[1] = (BYTE)AceFlags;
+    std::vector<BYTE> ace;
+    if (!tt::try_vec_grow(ace, ace_len)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    ace.resize(ace_len);
+    ace[0] = 0x12u; /* SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE */
+    ace[1] = (BYTE)AceFlags;
     WORD wl = (WORD)ace_len;
-    memcpy(dst + 2, &wl, 2);
-    memcpy(dst + 4, &AccessMask, 4);
-    memcpy(dst + 8, sid_bytes.data(), sid_bytes.size());
-    memcpy(dst + 8 + sid_bytes.size(), rel_attr.data(), rel_attr.size());
+    memcpy(ace.data() + 2, &wl, 2);
+    memcpy(ace.data() + 4, &AccessMask, 4);
+    memcpy(ace.data() + 8, sid_bytes.data(), sid_bytes.size());
+    memcpy(ace.data() + 8 + sid_bytes.size(), rel_attr.data(), rel_attr.size());
     if (dwAceRevision > hdr.AclRevision) hdr.AclRevision = (BYTE)dwAceRevision;
     hdr.AceCount++;
-    memcpy(pAcl, &hdr, sizeof hdr);
+    if (!tt_poke_copy((BYTE *)pAcl + end_off, ace.data(), ace.size()) ||
+        !tt_poke_copy(pAcl, &hdr, sizeof hdr)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1081,11 +1097,12 @@ static WINAPI BOOL tt_CheckTokenCapability(HANDLE TokenHandle, void *CapabilityS
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!tt_probe_write(HasCapability, sizeof *HasCapability)) {
+    BOOL init_false = FALSE;
+    if (!tt_probe_write(HasCapability, sizeof *HasCapability) ||
+        !tt_poke_copy(HasCapability, &init_false, sizeof init_false)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    *HasCapability = FALSE;
 
     DWORD err = 0;
     std::vector<BYTE> sid_bytes;
@@ -1138,7 +1155,11 @@ static WINAPI BOOL tt_CheckTokenCapability(HANDLE TokenHandle, void *CapabilityS
         return pCTME(TokenHandle, sid_bytes.data(), 1u /* CTMF_INCLUDE_APPCONTAINER */, HasCapability);
     }
     /* Non-AppContainer desktop tokens hold all capabilities on Windows. */
-    *HasCapability = TRUE;
+    BOOL yes = TRUE;
+    if (!tt_poke_copy(HasCapability, &yes, sizeof yes)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1182,8 +1203,15 @@ static bool read_guid_key(const void *p, GuidKey_ *out, DWORD *err_out)
 {
     if (!p) { if (err_out) *err_out = ERROR_INVALID_PARAMETER; return false; }
     if (!tt_probe_read(p, 16u)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
-    memcpy(&out->lo, p, 8);
-    memcpy(&out->hi, (const BYTE *)p + 8, 8);
+    uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+    const BYTE *b = (const BYTE *)p;
+    if (!tt_peek_u32(b, &w0) || !tt_peek_u32(b + 4, &w1) ||
+        !tt_peek_u32(b + 8, &w2) || !tt_peek_u32(b + 12, &w3)) {
+        if (err_out) *err_out = ERROR_NOACCESS;
+        return false;
+    }
+    out->lo = (uint64_t)w0 | ((uint64_t)w1 << 32);
+    out->hi = (uint64_t)w2 | ((uint64_t)w3 << 32);
     return true;
 }
 
@@ -1214,7 +1242,10 @@ static WINAPI BOOL tt_SetProtectedPolicy(const void *PolicyGuid, ULONG_PTR Polic
             g_protected_policies.emplace(key, PolicyValue);
         }
     }
-    if (OldPolicyValue) memcpy(OldPolicyValue, &old_val, sizeof old_val);
+    if (OldPolicyValue && !tt_probe_write_val(OldPolicyValue, old_val)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1244,7 +1275,10 @@ static WINAPI BOOL tt_QueryProtectedPolicy(const void *PolicyGuid, ULONG_PTR *Po
             found = true;
         }
     }
-    memcpy(PolicyValue, &val, sizeof val);
+    if (!tt_probe_write_val(PolicyValue, val)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     if (!found) {
         tt_set_last_error(ERROR_NOT_FOUND_KB1);
         return FALSE;
@@ -1258,12 +1292,10 @@ static WINAPI BOOL tt_GetMemoryErrorHandlingCapabilities(ULONG *Capabilities)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!tt_probe_write(Capabilities, sizeof *Capabilities)) {
+    if (!tt_probe_write_val(Capabilities, (ULONG)0)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    ULONG caps = 0;
-    memcpy(Capabilities, &caps, sizeof caps);
     return TRUE;
 }
 

@@ -352,8 +352,14 @@ bool pv_clone(const PROPVARIANT_ &src, PROPVARIANT_ &dst)
         if (!src.pwszVal) return true;
         UINT n = 0;
         if (!probe_bstr_wlen(src.pwszVal, &n)) return false;
-        dst.pwszVal = tt_alloc_bstr(src.pwszVal, n);
-        return dst.pwszVal != nullptr;
+        WCHAR *b = tt_alloc_bstr(nullptr, n);
+        if (!b) return false;
+        if (n && !tt_peek_copy(b, src.pwszVal, (size_t)n * sizeof(WCHAR))) {
+            tt_SysFreeString(b);
+            return false;
+        }
+        dst.pwszVal = b;
+        return true;
     }
     default:
         /* Preserve scalar bytes for unknown simple types without aliasing caller pointers. */
@@ -776,6 +782,10 @@ static WINAPI SERIALIZEDPROPERTYVALUE_ *tt_RtlConvertVariantToProperty(
 
     uint64_t need = 4; /* dwType */
     size_t str_len = 0;
+    GUID clsid_snap = {};
+    std::string astr_snap;
+    std::u16string wstr_snap;
+    tt::TryBuf blob_snap;
     char *bstr_mb = nullptr;
     size_t bstr_mb_len = 0;
     struct FreeBstrMb { char **p; ~FreeBstrMb() { free(*p); } } bstr_mb_g{ &bstr_mb };
@@ -792,12 +802,15 @@ static WINAPI SERIALIZEDPROPERTYVALUE_ *tt_RtlConvertVariantToProperty(
         need += 8;
         break;
     case VT_CLSID_:
-        if (!v.puuid || !tt_probe_read_range(v.puuid, sizeof(GUID), &pst)) return nullptr;
+        if (!v.puuid || !tt_probe_read_range(v.puuid, sizeof(GUID), &pst) ||
+            !tt_peek_copy(&clsid_snap, v.puuid, sizeof(GUID))) return nullptr;
         need += sizeof(GUID);
         break;
     case VT_LPSTR_: {
         if (v.pszVal) {
             if (!probe_cstr_len(v.pszVal, &str_len)) return nullptr;
+            if (!tt::try_str_reset_resize(astr_snap, str_len)) return nullptr;
+            if (str_len && !tt_peek_copy(astr_snap.data(), v.pszVal, str_len)) return nullptr;
             uint64_t n = (uint64_t)str_len + 1ull;
             need += 4ull + ((n + 3ull) & ~3ull);
         } else {
@@ -810,6 +823,8 @@ static WINAPI SERIALIZEDPROPERTYVALUE_ *tt_RtlConvertVariantToProperty(
             if (!probe_wstr_len(v.pwszVal, &str_len)) return nullptr;
             uint64_t n = (uint64_t)str_len + 1ull;
             if (n > (0x7FFFFFFFull / 2ull)) return nullptr;
+            if (!tt::try_str_reset_resize(wstr_snap, str_len)) return nullptr;
+            if (str_len && !tt_peek_copy(wstr_snap.data(), v.pwszVal, str_len * sizeof(WCHAR))) return nullptr;
             need += 4ull + (((n * 2ull) + 3ull) & ~3ull);
         } else {
             need += 4ull;
@@ -817,13 +832,18 @@ static WINAPI SERIALIZEDPROPERTYVALUE_ *tt_RtlConvertVariantToProperty(
         break;
     }
     case VT_BLOB_: {
-        if (v.blob.cb > 0 && (!v.blob.p || !tt_probe_read_range(v.blob.p, v.blob.cb, &pst))) return nullptr;
+        if (v.blob.cb > 0) {
+            if (!v.blob.p || !tt_probe_read_range(v.blob.p, v.blob.cb, &pst)) return nullptr;
+            if (!blob_snap.resize(v.blob.cb) || !tt_peek_copy(blob_snap.data(), v.blob.p, v.blob.cb)) return nullptr;
+        }
         need += 4ull + (((uint64_t)v.blob.cb + 3ull) & ~3ull);
         break;
     }
     case VT_BSTR_: {
         if (v.pwszVal) {
             if (!probe_bstr_wlen(v.pwszVal, &bstr_wlen)) return nullptr;
+            if (!tt::try_str_reset_resize(wstr_snap, bstr_wlen)) return nullptr;
+            if (bstr_wlen && !tt_peek_copy(wstr_snap.data(), v.pwszVal, (size_t)bstr_wlen * sizeof(WCHAR))) return nullptr;
             if (CodePage == 1200) {
                 uint64_t bytes = ((uint64_t)bstr_wlen + 1ull) * 2ull;
                 need += 4ull + ((bytes + 3ull) & ~3ull);
@@ -834,12 +854,13 @@ static WINAPI SERIALIZEDPROPERTYVALUE_ *tt_RtlConvertVariantToProperty(
                 API(wc2mb, "kernel32", WideCharToMultiByte,
                     int (WINAPI *WideCharToMultiByte_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *));
                 if (!wc2mb) return nullptr;
-                int mb = bstr_wlen ? wc2mb(cp, 0, v.pwszVal, (int)bstr_wlen, nullptr, 0, nullptr, nullptr) : 0;
+                const WCHAR *wsrc = reinterpret_cast<const WCHAR *>(wstr_snap.data());
+                int mb = bstr_wlen ? wc2mb(cp, 0, wsrc, (int)bstr_wlen, nullptr, 0, nullptr, nullptr) : 0;
                 if (bstr_wlen && mb <= 0) return nullptr;
                 bstr_mb_len = (size_t)mb + 1u;
                 bstr_mb = static_cast<char *>(calloc(1, bstr_mb_len));
                 if (!bstr_mb) return nullptr;
-                if (mb > 0) wc2mb(cp, 0, v.pwszVal, (int)bstr_wlen, bstr_mb, mb, nullptr, nullptr);
+                if (mb > 0) wc2mb(cp, 0, wsrc, (int)bstr_wlen, bstr_mb, mb, nullptr, nullptr);
                 uint64_t bytes = (uint64_t)bstr_mb_len;
                 need += 4ull + ((bytes + 3ull) & ~3ull);
             }
@@ -854,18 +875,19 @@ static WINAPI SERIALIZEDPROPERTYVALUE_ *tt_RtlConvertVariantToProperty(
 
     if (need > 0x7FFFFFFFull) return nullptr;
     ULONG cur_cb = 0;
-    memcpy(&cur_cb, pcb, sizeof(cur_cb));
+    if (!tt_peek_copy(&cur_cb, pcb, sizeof(cur_cb))) return nullptr;
     ULONG req_cb = (ULONG)need;
     if (!pprop || cur_cb < req_cb) {
-        memcpy(pcb, &req_cb, sizeof(req_cb));
+        tt_poke_copy(pcb, &req_cb, sizeof(req_cb));
         return nullptr;
     }
     if (!tt_probe_write_range(pprop, req_cb, &pst)) return nullptr;
 
-    memcpy(pcb, &req_cb, sizeof(req_cb));
-    memset(pprop, 0, req_cb);
-    pprop->dwType = v.vt;
-    BYTE *d = pprop->rgb;
+    tt::TryBuf out;
+    if (!out.resize(req_cb)) return nullptr;
+    DWORD dw_type = v.vt;
+    memcpy(out.bytes(), &dw_type, 4);
+    BYTE *d = out.bytes() + 4;
 
     switch (v.vt) {
     case VT_EMPTY_: case VT_NULL_: break;
@@ -873,30 +895,23 @@ static WINAPI SERIALIZEDPROPERTYVALUE_ *tt_RtlConvertVariantToProperty(
     case VT_I2_: case VT_UI2_: case VT_BOOL_: memcpy(d, &v.iVal, 2); break;
     case VT_I4_: case VT_UI4_: case VT_R4_: case VT_ERROR_: case VT_INT_: case VT_UINT_: memcpy(d, &v.lVal, 4); break;
     case VT_I8_: case VT_UI8_: case VT_R8_: case VT_CY_: case VT_DATE_: case VT_FILETIME_: memcpy(d, &v.uhVal, 8); break;
-    case VT_CLSID_: memcpy(d, v.puuid, sizeof(GUID)); break;
+    case VT_CLSID_: memcpy(d, &clsid_snap, sizeof(GUID)); break;
     case VT_LPSTR_: {
         DWORD n = v.pszVal ? (DWORD)(str_len + 1) : 0;
         memcpy(d, &n, 4);
-        if (n) {
-            memcpy(d + 4, v.pszVal, str_len);
-            d[4 + str_len] = '\0';
-        }
+        if (n && str_len) memcpy(d + 4, astr_snap.data(), str_len);
         break;
     }
     case VT_LPWSTR_: {
         DWORD n = v.pwszVal ? (DWORD)(str_len + 1) : 0;
         memcpy(d, &n, 4);
-        if (n) {
-            memcpy(d + 4, v.pwszVal, str_len * sizeof(WCHAR));
-            WCHAR nul = 0;
-            memcpy(d + 4 + str_len * sizeof(WCHAR), &nul, sizeof(WCHAR));
-        }
+        if (n && str_len) memcpy(d + 4, wstr_snap.data(), str_len * sizeof(WCHAR));
         break;
     }
     case VT_BLOB_: {
         DWORD n = v.blob.cb;
         memcpy(d, &n, 4);
-        if (n) memcpy(d + 4, v.blob.p, n);
+        if (n) memcpy(d + 4, blob_snap.data(), n);
         break;
     }
     case VT_BSTR_: {
@@ -906,9 +921,7 @@ static WINAPI SERIALIZEDPROPERTYVALUE_ *tt_RtlConvertVariantToProperty(
         } else if (CodePage == 1200) {
             DWORD bytes = (bstr_wlen + 1u) * 2u;
             memcpy(d, &bytes, 4);
-            if (bstr_wlen) memcpy(d + 4, v.pwszVal, (size_t)bstr_wlen * sizeof(WCHAR));
-            WCHAR nul = 0;
-            memcpy(d + 4 + (size_t)bstr_wlen * sizeof(WCHAR), &nul, sizeof(WCHAR));
+            if (bstr_wlen) memcpy(d + 4, wstr_snap.data(), (size_t)bstr_wlen * sizeof(WCHAR));
         } else {
             DWORD bytes = (DWORD)bstr_mb_len;
             memcpy(d, &bytes, 4);
@@ -919,6 +932,8 @@ static WINAPI SERIALIZEDPROPERTYVALUE_ *tt_RtlConvertVariantToProperty(
     default: break;
     }
 
+    if (!tt_poke_copy(pprop, out.data(), req_cb)) return nullptr;
+    if (!tt_poke_copy(pcb, &req_cb, sizeof(req_cb))) return nullptr;
     return reinterpret_cast<SERIALIZEDPROPERTYVALUE_ *>(reinterpret_cast<BYTE *>(pprop) + req_cb);
 }
 
@@ -1018,7 +1033,7 @@ static WINAPI NTSTATUS tt_RtlQueryPropertySet(void *np, STATPROPSETSTG_ *pstatps
         st.atime = obj->atime;
         st.dwOSVersion = 0x0002000Au; /* Win32 NT */
     }
-    memcpy(pstatpsstg, &st, sizeof(st));
+    if (!tt_poke_copy(pstatpsstg, &st, sizeof(st))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -1073,9 +1088,9 @@ static WINAPI NTSTATUS tt_RtlSetProperties(void *np, ULONG cprop, const PROPSPEC
     };
     for (ULONG i = 0; i < cprop; i++) {
         PROPSPEC_ spec = {};
-        memcpy(&spec, &rgpspec[i], sizeof(spec));
+        if (!tt_peek_copy(&spec, &rgpspec[i], sizeof(spec))) { free_items(); return ST_ACCESS_VIOLATION; }
         PROPVARIANT_ val = {};
-        memcpy(&val, &rgpropvar[i], sizeof(val));
+        if (!tt_peek_copy(&val, &rgpropvar[i], sizeof(val))) { free_items(); return ST_ACCESS_VIOLATION; }
         SetItem &item = items[n_items++];
         if (spec.ulKind == PRSPEC_PROPID_) {
             item.is_propid = true;
@@ -1084,8 +1099,8 @@ static WINAPI NTSTATUS tt_RtlSetProperties(void *np, ULONG cprop, const PROPSPEC
             if (!spec.lpwstr) { item.err = ST_INVALID_PARAMETER; break; }
             size_t wlen = 0;
             if (!probe_wstr_len(spec.lpwstr, &wlen)) { item.err = ST_ACCESS_VIOLATION; break; }
-            if (!tt::try_str_reserve(item.name, wlen)) { item.err = ST_NO_MEMORY; break; }
-            item.name.assign(reinterpret_cast<const char16_t *>(spec.lpwstr), wlen);
+            if (!tt::try_str_reset_resize(item.name, wlen)) { item.err = ST_NO_MEMORY; break; }
+            if (wlen && !tt_peek_copy(item.name.data(), spec.lpwstr, wlen * sizeof(WCHAR))) { item.err = ST_ACCESS_VIOLATION; break; }
         } else {
             item.err = ST_INVALID_PARAMETER;
             break;
@@ -1163,7 +1178,7 @@ static WINAPI NTSTATUS tt_RtlSetProperties(void *np, ULONG cprop, const PROPSPEC
     free_items();
     if (rgpropid) {
         for (size_t i = 0; i < n_out_ids; i++)
-            memcpy(&rgpropid[i], &out_ids[i], sizeof(ULONG));
+            if (!tt_poke_copy(&rgpropid[i], &out_ids[i], sizeof(ULONG))) return ST_ACCESS_VIOLATION;
     }
     return res;
 }
@@ -1175,7 +1190,7 @@ static WINAPI NTSTATUS tt_RtlQueryProperties(void *np, ULONG cprop, const PROPSP
     if (pcpropFound) {
         if (!tt_probe_write_range(pcpropFound, sizeof(ULONG), &pst)) return pst;
         ULONG z = 0;
-        memcpy(pcpropFound, &z, sizeof(z));
+        if (!tt_poke_copy(pcpropFound, &z, sizeof(z))) return ST_ACCESS_VIOLATION;
     }
     if (cprop > 0 && (!rgpspec || !rgpropvar)) return ST_INVALID_PARAMETER;
     if (cprop > 0) {
@@ -1200,7 +1215,7 @@ static WINAPI NTSTATUS tt_RtlQueryProperties(void *np, ULONG cprop, const PROPSP
     size_t n_reqs = 0;
     for (ULONG i = 0; i < cprop; i++) {
         PROPSPEC_ spec = {};
-        memcpy(&spec, &rgpspec[i], sizeof(spec));
+        if (!tt_peek_copy(&spec, &rgpspec[i], sizeof(spec))) return ST_ACCESS_VIOLATION;
         QueryReq &q = reqs[n_reqs++];
         if (spec.ulKind == PRSPEC_PROPID_) {
             q.is_propid = true;
@@ -1209,8 +1224,8 @@ static WINAPI NTSTATUS tt_RtlQueryProperties(void *np, ULONG cprop, const PROPSP
             if (!spec.lpwstr) { q.err = ST_INVALID_PARAMETER; break; }
             size_t wlen = 0;
             if (!probe_wstr_len(spec.lpwstr, &wlen)) { q.err = ST_ACCESS_VIOLATION; break; }
-            if (!tt::try_str_reserve(q.name, wlen)) { q.err = ST_NO_MEMORY; break; }
-            q.name.assign(reinterpret_cast<const char16_t *>(spec.lpwstr), wlen);
+            if (!tt::try_str_reset_resize(q.name, wlen)) { q.err = ST_NO_MEMORY; break; }
+            if (wlen && !tt_peek_copy(q.name.data(), spec.lpwstr, wlen * sizeof(WCHAR))) { q.err = ST_ACCESS_VIOLATION; break; }
         } else {
             q.err = ST_INVALID_PARAMETER;
             break;
