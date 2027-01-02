@@ -68,6 +68,7 @@
 #include <unordered_set>
 #include <vector>
 
+#define TT_NOSP __attribute__((no_stack_protector))
 #define ERROR_SXS_KEY_NOT_FOUND 14007
 #define ERROR_SXS_SECTION_NOT_FOUND 14000   /* (bug: 14001, ERROR_SXS_CANT_GEN_ACTCTX) */
 #define ERROR_SXS_PROCESS_DEFAULT_ALREADY_SET 14011
@@ -2968,10 +2969,11 @@ static WINAPI BOOL tt_DeactivateActCtx(DWORD flags, ULONG_PTR cookie)
     act_publish();
     return TRUE;
 }
-static WINAPI BOOL tt_GetCurrentActCtx(HANDLE *h)
+static WINAPI TT_NOSP BOOL tt_GetCurrentActCtx(HANDLE *h)
 {
     if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_mem_writable(h, sizeof *h)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(h, sizeof *h, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     HANDLE cur = nullptr;
     ACTCTX_STACK_ *stk = *(ACTCTX_STACK_ *volatile *)(tt_teb() + (TT_64 ? 0x2c8 : 0x1a8));
     RTL_ACTCTX_FRAME_ *fr = nullptr;
@@ -3959,7 +3961,7 @@ static WINAPI NTSTATUS tt_RtlActivateActivationContext(DWORD flags, void *h, ULO
     return tt_RtlActivateActivationContextEx(flags, nullptr, h, cookie);
 }
 
-static TT_ACTCTX_FASTCALL RTL_ACTCTX_FRAME_ *tt_RtlActivateActivationContextUnsafeFast(RTL_CALLER_ACTCTX_FRAME_ *ext, void *h)
+static TT_ACTCTX_FASTCALL TT_NOSP RTL_ACTCTX_FRAME_ *tt_RtlActivateActivationContextUnsafeFast(RTL_CALLER_ACTCTX_FRAME_ *ext, void *h)
 {
     NTSTATUS pst = 0;
     if (!ext || !tt_probe_write_range(&ext->Frame, sizeof(ext->Frame), &pst)) return nullptr;

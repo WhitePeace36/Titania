@@ -1889,7 +1889,7 @@ static TT_COLD_FN HMODULE gmh_w_slow_or_chained(LPCWSTR name, const void *ra)
         trace_gmh("GetModuleHandleW", name ? tt::U8(name).c_str() : NULL, h, tt_ntb_caller(ra));
     return h;
 }
-HMODULE tt_gmh_w_internal(LPCWSTR name) { return name ? gmh_w_named(name) : peb_image_base(); }
+WINAPI __attribute__((no_stack_protector)) HMODULE tt_gmh_w_internal(LPCWSTR name) { return name ? gmh_w_named(name) : peb_image_base(); }
 static WINAPI __attribute__((noinline, no_stack_protector)) HMODULE tt_GetModuleHandleW(LPCWSTR name)   /* (noinline: not split either, so the return address is the program's) */
 {
     const bool need_trace = (tt_trace_syscalls || tt_debug >= 2) && gmh_trace_cnt < 2000u;
@@ -2006,9 +2006,21 @@ static WINAPI __attribute__((noinline)) BOOL module_handle_ex_slow(DWORD flags, 
     }
     return TRUE;
 }
-BOOL tt_gmh_ex_w_internal(DWORD flags, LPCWSTR name, HMODULE *out)
+static WINAPI __attribute__((noinline)) BOOL gmh_ex_w_named(DWORD flags, LPCWSTR name, HMODULE *out)
 {
-    return module_handle_ex_slow(flags, name, true, out, __builtin_return_address(0));
+    HMODULE h = name ? gmh_w_named(name) : peb_image_base();
+    DWORD err = ERROR_MOD_NOT_FOUND;
+    bool ok = h && module_handle_ex_ref_and_publish(h, flags, !name, false, out, &err);
+    if (!ok) {
+        if (out) *out = NULL;
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    return TRUE;
+}
+WINAPI __attribute__((no_stack_protector)) BOOL tt_gmh_ex_w_internal(DWORD flags, LPCWSTR name, HMODULE *out)
+{
+    return gmh_ex_w_named(flags, name, out);
 }
 static TT_COLD_FN BOOL module_handle_ex_chained(DWORD flags, const void *name, bool wide, HMODULE *out, const void *caller)
 {
@@ -2789,7 +2801,7 @@ static bool wine_caller_module(tt_module *c)
      * wine_get_dos_file_name, as under Proton); only in their own processes: the overlay DLL from the same dir hooks
      * GetProcAddress in games */
     if (tt_steam_client_file(p) && tt_main_module && tt_steam_client_file(tt_main_module->unix_path)) return true;
-    const char *env = getenv("TITANIA_WINE_DLLS");
+    static const char *const env = getenv("TITANIA_WINE_DLLS");
     if (env && *env) {
         for (const char *d = env; *d;) {
             const char *e = strchr(d, ':'); size_t l = e ? (size_t)(e - d) : strlen(d);

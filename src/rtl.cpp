@@ -11,11 +11,12 @@
 
 extern WINAPI FARPROC tt_gpa_internal(HMODULE h, LPCSTR name);   /* loader_api.cpp */
 extern HMODULE tt_load_library_ex_w_internal(LPCWSTR name, HANDLE f, DWORD flags, const void *caller);
-extern HMODULE tt_gmh_w_internal(LPCWSTR name);
-extern BOOL tt_gmh_ex_w_internal(DWORD flags, LPCWSTR name, HMODULE *out);
+extern WINAPI HMODULE tt_gmh_w_internal(LPCWSTR name);
+extern WINAPI BOOL tt_gmh_ex_w_internal(DWORD flags, LPCWSTR name, HMODULE *out);
 #include "util/crc32.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/guest_raise.h"
 #include "util/try_alloc.h"
 #include "util/guid.h"
 #include "util/handle_rights.h"
@@ -689,9 +690,31 @@ int tt_ipv6_format(const void *addr, ULONG scope, USHORT port, char *out) { retu
 static inline NTSTATUS ldr_get_lsv(void) { return tt_thread_has_teb() ? TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) : 0; }
 static inline void ldr_set_lsv(NTSTATUS s) { if (tt_thread_has_teb()) TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = s; }
 
-static WINAPI NTSTATUS tt_LdrGetDllHandle(const WCHAR *path, ULONG *flags, const UNICODE_STRING *name, HMODULE *out)
+static inline __attribute__((always_inline)) int probe_ustr_sbo(const UNICODE_STRING *us, WCHAR buf[260], NTSTATUS *pst)
 {
-    if (__builtin_expect(__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE), 0)) {
+    UNICODE_STRING u;
+    if (__builtin_expect(!tt_probe_read_val(us, &u, pst), 0)) return -1;
+    if (u.Length == 0) { buf[0] = 0; return 1; }
+    if (__builtin_expect(u.Length > 518u, 0)) return 0; /* cold path for >259 WCHARs */
+    uintptr_t a = (uintptr_t)u.Buffer;
+    uintptr_t max = tt_probe_user_max();
+    uintptr_t last = a + (size_t)u.Length - 1u;
+    if (__builtin_expect(!a || a > max || last < a || last > max, 0)) {
+        tt_set_probe_fault(a);
+        *pst = (NTSTATUS)0xC0000005;
+        return -1;
+    }
+    if (__builtin_expect(!tt_probe_peek_copy(buf, u.Buffer, u.Length), 0)) {
+        *pst = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : (NTSTATUS)0xC0000005;
+        return -1;
+    }
+    buf[u.Length / 2u] = 0;
+    return 1;
+}
+[[gnu::noinline, gnu::cold]] static WINAPI NTSTATUS ldr_get_dll_handle_cold(
+    const WCHAR *path, ULONG *flags, const UNICODE_STRING *name, HMODULE *out, bool check_hook)
+{
+    if (check_hook) {
         static void *s_ldhe = nullptr;
         if (void *fn = tt_ntdll_hooked(&s_ldhe, "LdrGetDllHandleEx"))
             return tt_ntdll_call5(fn, (uintptr_t)1u /* UNCHANGED_REFCOUNT */, (uintptr_t)path, (uintptr_t)flags, (uintptr_t)name, (uintptr_t)out);
@@ -699,7 +722,7 @@ static WINAPI NTSTATUS tt_LdrGetDllHandle(const WCHAR *path, ULONG *flags, const
     (void)path; (void)flags;
     if (!name || !out) return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;
-    if (!tt_probe_write_range(out, sizeof *out, &pst)) return pst;
+    if (check_hook && !tt_probe_write_range(out, sizeof *out, &pst)) return pst;
     std::u16string n;
     if (!tt_probe_unicode_string(name, n, &pst)) return pst;
     DWORD saved = tt_get_last_error();
@@ -710,23 +733,62 @@ static WINAPI NTSTATUS tt_LdrGetDllHandle(const WCHAR *path, ULONG *flags, const
     *out = m;
     return m ? ST_SUCCESS : ST_DLL_NOT_FOUND;
 }
-static WINAPI NTSTATUS tt_LdrGetDllHandleEx(ULONG flags, const WCHAR *path, ULONG *chars, const UNICODE_STRING *name, HMODULE *out)
+static WINAPI TT_NOSP NTSTATUS tt_LdrGetDllHandle(const WCHAR *path, ULONG *flags, const UNICODE_STRING *name, HMODULE *out)
+{
+    if (__builtin_expect(__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE), 0))
+        return ldr_get_dll_handle_cold(path, flags, name, out, true);
+    (void)path; (void)flags;
+    if (__builtin_expect(!name || !out, 0)) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (__builtin_expect(!tt_probe_write_range(out, sizeof *out, &pst), 0)) return pst;
+    WCHAR buf[260];
+    int pr = probe_ustr_sbo(name, buf, &pst);
+    if (__builtin_expect(pr <= 0, 0))
+        return pr < 0 ? pst : ldr_get_dll_handle_cold(path, flags, name, out, false);
+    DWORD saved = tt_get_last_error();
+    NTSTATUS saved_lsv = ldr_get_lsv();
+    HMODULE m = tt_gmh_w_internal(buf);
+    tt_set_last_error(saved);
+    ldr_set_lsv(saved_lsv);
+    *out = m;
+    return m ? ST_SUCCESS : ST_DLL_NOT_FOUND;
+}
+[[gnu::noinline, gnu::cold]] static WINAPI NTSTATUS ldr_get_dll_handle_ex_cold(
+    ULONG flags, const WCHAR *path, ULONG *chars, const UNICODE_STRING *name, HMODULE *out)
+{
+    (void)path; (void)chars;
+    NTSTATUS pst = 0;
+    std::u16string n;
+    if (!tt_probe_unicode_string(name, n, &pst)) return pst;
+    DWORD saved = tt_get_last_error();
+    NTSTATUS saved_lsv = ldr_get_lsv();
+    DWORD gmh_flags = ((flags & 2u) ? 1u : 0u) | ((flags & 1u) ? 2u : 0u);
+    HMODULE h = nullptr;
+    BOOL ok = tt_gmh_ex_w_internal(gmh_flags, (const WCHAR *)n.c_str(), &h);
+    tt_set_last_error(saved);
+    ldr_set_lsv(saved_lsv);
+    if (out) *out = ok ? h : nullptr;
+    return ok ? ST_SUCCESS : ST_DLL_NOT_FOUND;
+}
+static WINAPI TT_NOSP NTSTATUS tt_LdrGetDllHandleEx(ULONG flags, const WCHAR *path, ULONG *chars, const UNICODE_STRING *name, HMODULE *out)
 {
     (void)path; (void)chars;
     /* LDR_GET_DLL_HANDLE_EX_UNCHANGED_REFCOUNT (0x1) and _PIN (0x2) are mutually exclusive;
      * flags == 0 MUST atomically increment refcount (paired with LdrUnloadDll).
      * DllHandle (out) is optional on Win11 26100 (e.g. existence check / PIN without handle out). */
-    if ((flags & ~0x7u) || (flags & 0x3u) == 0x3u || !name) return ST_INVALID_PARAMETER;
+    if (__builtin_expect((flags & ~0x7u) || (flags & 0x3u) == 0x3u || !name, 0)) return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;
-    if (out && !tt_probe_write_range(out, sizeof *out, &pst)) return pst;
-    std::u16string n;
-    if (!tt_probe_unicode_string(name, n, &pst)) return pst;
+    if (out && __builtin_expect(!tt_probe_write_range(out, sizeof *out, &pst), 0)) return pst;
+    WCHAR buf[260];
+    int pr = probe_ustr_sbo(name, buf, &pst);
+    if (__builtin_expect(pr <= 0, 0))
+        return pr < 0 ? pst : ldr_get_dll_handle_ex_cold(flags, path, chars, name, out);
     DWORD saved = tt_get_last_error();
     NTSTATUS saved_lsv = ldr_get_lsv();
     /* GetModuleHandleExW swaps the bit positions: PIN=0x1, UNCHANGED_REFCOUNT=0x2. */
     DWORD gmh_flags = ((flags & 2u) ? 1u : 0u) | ((flags & 1u) ? 2u : 0u);
     HMODULE h = nullptr;
-    BOOL ok = tt_gmh_ex_w_internal(gmh_flags, (const WCHAR *)n.c_str(), &h);
+    BOOL ok = tt_gmh_ex_w_internal(gmh_flags, buf, &h);
     tt_set_last_error(saved);
     ldr_set_lsv(saved_lsv);
     if (out) *out = ok ? h : nullptr;
@@ -1032,11 +1094,8 @@ static WINAPI void *tt_RtlFindExportedRoutineByName(HMODULE m, const char *name)
 
 /* ================================================================== strings */
 
-static WINAPI BOOLEAN tt_RtlCreateUnicodeStringFromAsciiz(UNICODE_STRING *s, const char *src)
+[[gnu::noinline, gnu::cold]] static WINAPI BOOLEAN rtl_create_ustr_asciiz_slow(UNICODE_STRING *s, const char *src)
 {
-    NTSTATUS pst = 0;
-    if (!s || !src) return FALSE;
-    if (!tt_probe_write_range(s, sizeof(*s), &pst)) return FALSE;
     size_t n = 0;
     if (!tt_safe_cstrnlen(src, 0xFFFF, &n)) return FALSE;
     int l = tt_mb_to_utf16(tt_acp, src, (int)n + 1, nullptr, 0);
@@ -1046,6 +1105,28 @@ static WINAPI BOOLEAN tt_RtlCreateUnicodeStringFromAsciiz(UNICODE_STRING *s, con
     int got = tt_mb_to_utf16(tt_acp, src, (int)n + 1, b, l);
     if (got <= 0) { tt_heap_free(b); return FALSE; }
     s->Buffer = b; s->Length = (USHORT)((got - 1) * 2); s->MaximumLength = (USHORT)(l * 2);
+    return TRUE;
+}
+static WINAPI TT_NOSP BOOLEAN tt_RtlCreateUnicodeStringFromAsciiz(UNICODE_STRING *s, const char *src)
+{
+    NTSTATUS pst = 0;
+    if (__builtin_expect(!s || !src, 0)) return FALSE;
+    if (__builtin_expect(!tt_probe_write_range(s, sizeof(*s), &pst), 0)) return FALSE;
+    if (__builtin_expect(!tt_acp_ascii, 0)) return rtl_create_ustr_asciiz_slow(s, src);
+    char sbuf[256];
+    size_t n = 0;
+    for (; n < sizeof(sbuf); n++) {
+        uint8_t c = 0;
+        if (__builtin_expect(!tt_peek_u8(src + n, &c), 0)) return FALSE;
+        if (__builtin_expect(c >= 0x80u, 0)) return rtl_create_ustr_asciiz_slow(s, src);
+        sbuf[n] = (char)c;
+        if (!c) break;
+    }
+    if (__builtin_expect(n == sizeof(sbuf), 0)) return rtl_create_ustr_asciiz_slow(s, src);
+    WCHAR *b = (WCHAR *)tt_heap_alloc((n + 1u) * 2u, false);
+    if (__builtin_expect(!b, 0)) return FALSE;
+    for (size_t i = 0; i <= n; i++) b[i] = (WCHAR)(uint8_t)sbuf[i];
+    s->Buffer = b; s->Length = (USHORT)(n * 2u); s->MaximumLength = (USHORT)((n + 1u) * 2u);
     return TRUE;
 }
 static WINAPI __attribute__((noinline)) NTSTATUS rtl_upcase_ustr_alloc(UNICODE_STRING *dst, const WCHAR *sbuf, USHORT len)
@@ -1283,16 +1364,32 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlGUIDFromString(const UNICODE_STRING *s, GUI
     for (int i = 0; i < 6; i++) g->d4[2 + i] = (uint8_t)(v5 >> (40 - 8 * i));
     return ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_RtlStringFromGUID(const GUID *g, UNICODE_STRING *s)
+[[gnu::noinline, gnu::cold]] static WINAPI NTSTATUS rtl_guid_poke_fail_cold(WCHAR *b, UNICODE_STRING *s, const GUID *gv)
 {
-    if (!g || !s) return ST_INVALID_PARAMETER;
-    GUID gv = *g;
+    tt_heap_free(b);
+    for (;;) {
+        tt_raise_guest_fault(true);
+        b = (WCHAR *)tt_heap_alloc(39 * 2, false);
+        if (!b) return ST_NO_MEMORY;
+        tt_guid_format_w(*gv, b, 39, false, true);
+        UNICODE_STRING us = {};
+        us.Length = 38 * 2; us.MaximumLength = 39 * 2; us.Buffer = b;
+        if (tt_poke_copy(s, &us, sizeof(us))) return ST_SUCCESS;
+        tt_heap_free(b);
+    }
+}
+static WINAPI TT_NOSP NTSTATUS tt_RtlStringFromGUID(const GUID *g, UNICODE_STRING *s)
+{
+    if (__builtin_expect(!g || !s, 0)) return ST_INVALID_PARAMETER;
+    GUID gv;
+    while (__builtin_expect(!tt_peek_copy(&gv, g, sizeof(gv)), 0)) tt_raise_guest_fault(false);
     WCHAR *b = (WCHAR *)tt_heap_alloc(39 * 2, false);
-    if (!b) return ST_NO_MEMORY;
-    tt::UnwindUndo undo_b(b, tt_heap_free);
+    if (__builtin_expect(!b, 0)) return ST_NO_MEMORY;
     tt_guid_format_w(gv, b, 39, false, true);
-    s->Buffer = b; s->Length = 38 * 2; s->MaximumLength = 39 * 2;
-    undo_b.end();
+    UNICODE_STRING us = {};
+    us.Length = 38 * 2; us.MaximumLength = 39 * 2; us.Buffer = b;
+    if (__builtin_expect(!tt_poke_copy(s, &us, sizeof(us)), 0))
+        return rtl_guid_poke_fail_cold(b, s, &gv);
     return ST_SUCCESS;
 }
 
