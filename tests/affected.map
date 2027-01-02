@@ -31020,3 +31020,7 @@ src/wnf.cpp                            ^test_h86_p3_perf5_1440\b
 src/p2_launcher_ui_classes.cpp         ^test_h86_p3_perf5_1440\b
 src/ktm.cpp                            ^test_h86_p3_perf5_1440\b
 tests/test_h86_p3_perf5_1440.c         ^test_h86_p3_perf5_1440\b
+src/webservices_channel.cpp            ^test_h86_p3_com13_1440\b
+src/marshal.cpp                        ^test_h86_p3_com13_1440\b
+src/hlink.cpp                          ^test_h86_p3_com13_1440\b
+tests/test_h86_p3_com13_1440.c         ^test_h86_p3_com13_1440\b

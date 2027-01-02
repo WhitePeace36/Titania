@@ -12,6 +12,7 @@
 #include "util/code_ptr.h"
 #include "util/fiber_tls.h"
 #include "util/guest_copy.h"
+#include "util/com_publish.h"
 #include "util/keep_errno.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
@@ -482,7 +483,7 @@ HRESULT WINAPI WsCreateMessage(WS_ENVELOPE_VERSION envelopeVersion,
                                const WS_MESSAGE_PROPERTY *properties, ULONG propertyCount,
                                WS_MESSAGE **message, WS_ERROR *error) {
     ws_drain_retired();
-    if (!probe_write_t(message) || !tt_poke(message, (WS_MESSAGE *)nullptr)) return E_INVALIDARG;
+    if (!probe_write_t(message) || !tt::com_clear(message)) return E_INVALIDARG;
     if (envelopeVersion < WS_ENVELOPE_VERSION_SOAP_1_1 || envelopeVersion > WS_ENVELOPE_VERSION_NONE)
         return E_INVALIDARG;
     if (addressingVersion < WS_ADDRESSING_VERSION_0_9 || addressingVersion > WS_ADDRESSING_VERSION_TRANSPORT)
@@ -499,7 +500,7 @@ HRESULT WINAPI WsCreateMessage(WS_ENVELOPE_VERSION envelopeVersion,
     hr = WsCreateHeap(m->heapMaxSize, 0, nullptr, 0, &m->heap, error);
     if (FAILED(hr)) { delete m; return hr; }
     ws_obj_register(m, MAGIC_MSG);
-    if (!tt_poke(message, m)) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(message), m)) {
         ws_obj_unregister(m, MAGIC_MSG);
         delete m;
         return E_INVALIDARG;
@@ -569,44 +570,48 @@ HRESULT WINAPI WsGetMessageProperty(WS_MESSAGE *message, WS_MESSAGE_PROPERTY_ID 
     MessageUse use;
     if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
     if (!value || !probe_write(value, valueSize)) return E_INVALIDARG;
-    auto put = [&](const void *src, ULONG sz) -> HRESULT {
-        if (valueSize != sz) return E_INVALIDARG;
-        return ws_poke_raw(value, src, sz) ? S_OK : E_INVALIDARG;
+    auto out_u32 = [&](uint32_t v) -> HRESULT {
+        if (valueSize != sizeof(uint32_t)) return E_INVALIDARG;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(value), v) ? S_OK : E_INVALIDARG;
+    };
+    auto out_ptr = [&](void *p) -> HRESULT {
+        if (valueSize != sizeof(void *)) return E_INVALIDARG;
+        return tt::com_poke_ptr_ms(reinterpret_cast<void **>(value), p) ? S_OK : E_INVALIDARG;
     };
     switch (id) {
         case WS_MESSAGE_PROPERTY_STATE:
-            return put(&message->state, sizeof(WS_MESSAGE_STATE));
+            return out_u32((uint32_t)message->state);
         case WS_MESSAGE_PROPERTY_HEAP:
-            return put(&message->heap, sizeof(WS_HEAP *));
+            return out_ptr(message->heap);
         case WS_MESSAGE_PROPERTY_ENVELOPE_VERSION:
-            return put(&message->envelopeVersion, sizeof(WS_ENVELOPE_VERSION));
+            return out_u32((uint32_t)message->envelopeVersion);
         case WS_MESSAGE_PROPERTY_ADDRESSING_VERSION:
-            return put(&message->addressingVersion, sizeof(WS_ADDRESSING_VERSION));
+            return out_u32((uint32_t)message->addressingVersion);
         case WS_MESSAGE_PROPERTY_HEADER_BUFFER:
             if (valueSize != sizeof(WS_XML_BUFFER *)) return E_INVALIDARG;
             if (message->state == WS_MESSAGE_STATE_EMPTY) return WS_E_INVALID_OPERATION;
             msg_ensure_header_buffer(message, error);
-            return put(&message->headerBuffer, sizeof(WS_XML_BUFFER *));
+            return out_ptr(message->headerBuffer);
         case WS_MESSAGE_PROPERTY_BODY_READER:
             if (valueSize != sizeof(WS_XML_READER *)) return E_INVALIDARG;
             if (message->state != WS_MESSAGE_STATE_READING) return WS_E_INVALID_OPERATION;
-            return put(&message->bodyReader, sizeof(WS_XML_READER *));
+            return out_ptr(message->bodyReader);
         case WS_MESSAGE_PROPERTY_BODY_WRITER:
             if (valueSize != sizeof(WS_XML_WRITER *)) return E_INVALIDARG;
             if (message->state != WS_MESSAGE_STATE_WRITING) return WS_E_INVALID_OPERATION;
-            return put(&message->bodyWriter, sizeof(WS_XML_WRITER *));
+            return out_ptr(message->bodyWriter);
         case WS_MESSAGE_PROPERTY_IS_ADDRESSED:
             if (valueSize != sizeof(BOOL)) return E_INVALIDARG;
             if (message->state == WS_MESSAGE_STATE_EMPTY) return WS_E_INVALID_OPERATION;
-            return put(&message->isAddressed, sizeof(BOOL));
+            return out_u32((uint32_t)message->isAddressed);
         case WS_MESSAGE_PROPERTY_IS_FAULT:
-            return put(&message->isFault, sizeof(BOOL));
+            return out_u32((uint32_t)message->isFault);
         case WS_MESSAGE_PROPERTY_MAX_PROCESSED_HEADERS:
-            return put(&message->maxProcessedHeaders, sizeof(ULONG));
+            return out_u32((uint32_t)message->maxProcessedHeaders);
         case WS_MESSAGE_PROPERTY_PROTECTION_LEVEL:
-            return put(&message->protectionLevel, sizeof(WS_PROTECTION_LEVEL));
+            return out_u32((uint32_t)message->protectionLevel);
         case WS_MESSAGE_PROPERTY_SECURITY_CONTEXT:
-            return put(&message->securityContext, sizeof(WS_SECURITY_CONTEXT *));
+            return out_ptr(message->securityContext);
         default:
             return E_INVALIDARG;
     }
@@ -820,8 +825,7 @@ HRESULT WINAPI WsGetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
         if (!src || src->empty()) {
             if (readOption == WS_READ_OPTIONAL_POINTER) {
                 if (!value || valueSize != sizeof(void *) || !probe_write(value, valueSize)) return E_INVALIDARG;
-                void *np = nullptr;
-                return ws_poke_raw(value, &np, sizeof(void *)) ? S_OK : E_INVALIDARG;
+                return tt::com_clear(reinterpret_cast<void **>(value)) ? S_OK : E_INVALIDARG;
             }
             return WS_E_INVALID_FORMAT;
         }
@@ -837,7 +841,7 @@ HRESULT WINAPI WsGetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
                 void *p = heap_alloc_zero(targetHeap, sizeof(xs));
                 if (!p) return WS_E_QUOTA_EXCEEDED;
                 memcpy(p, &xs, sizeof(xs));
-                return ws_poke_raw(value, &p, sizeof(void *)) ? S_OK : E_INVALIDARG;
+                return tt::com_poke_ptr_ms(reinterpret_cast<void **>(value), p) ? S_OK : E_INVALIDARG;
             }
             return ws_poke_raw(value, &xs, sizeof(xs)) ? S_OK : E_INVALIDARG;
         }
@@ -853,7 +857,7 @@ HRESULT WINAPI WsGetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
                 void *p = heap_alloc_zero(targetHeap, sizeof(ws));
                 if (!p) return WS_E_QUOTA_EXCEEDED;
                 memcpy(p, &ws, sizeof(ws));
-                return ws_poke_raw(value, &p, sizeof(void *)) ? S_OK : E_INVALIDARG;
+                return tt::com_poke_ptr_ms(reinterpret_cast<void **>(value), p) ? S_OK : E_INVALIDARG;
             }
             return ws_poke_raw(value, &ws, sizeof(ws)) ? S_OK : E_INVALIDARG;
         }
@@ -862,7 +866,7 @@ HRESULT WINAPI WsGetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
             std::u16string u16 = utf8_to_utf16(src->data(), src->size());
             WCHAR *p = heap_dup_wstr(targetHeap, (const WCHAR *)u16.data(), (ULONG)u16.size(), true);
             if (!p) return WS_E_QUOTA_EXCEEDED;
-            return ws_poke_raw(value, &p, sizeof(p)) ? S_OK : E_INVALIDARG;
+            return tt::com_poke_ptr_ms(reinterpret_cast<void **>(value), p) ? S_OK : E_INVALIDARG;
         }
         return E_INVALIDARG;
     }
@@ -875,8 +879,7 @@ HRESULT WINAPI WsGetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
     if (matches.empty()) {
         if (readOption == WS_READ_OPTIONAL_POINTER) {
             if (!value || valueSize != sizeof(void *) || !probe_write(value, valueSize)) return E_INVALIDARG;
-            void *np = nullptr;
-            return ws_poke_raw(value, &np, sizeof(void *)) ? S_OK : E_INVALIDARG;
+            return tt::com_clear(reinterpret_cast<void **>(value)) ? S_OK : E_INVALIDARG;
         }
         return WS_E_INVALID_FORMAT;
     }
@@ -889,8 +892,14 @@ HRESULT WINAPI WsGetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
     if (SUCCEEDED(hr)) hr = WsSetReaderPosition(r, &pos, error);
     if (SUCCEEDED(hr)) {
         if (valueType == WS_ENDPOINT_ADDRESS_TYPE && readOption == WS_READ_REQUIRED_VALUE) {
-            hr = WsReadStartElement(r, error);
-            if (SUCCEEDED(hr)) hr = xml_read_endpoint_address_internal(r, message->addressingVersion, targetHeap, (WS_ENDPOINT_ADDRESS *)value, error);
+            if (valueSize != sizeof(WS_ENDPOINT_ADDRESS)) {
+                hr = E_INVALIDARG;
+            } else {
+                WS_ENDPOINT_ADDRESS tmp{};
+                hr = WsReadStartElement(r, error);
+                if (SUCCEEDED(hr)) hr = xml_read_endpoint_address_internal(r, message->addressingVersion, targetHeap, &tmp, error);
+                if (SUCCEEDED(hr) && !ws_poke_raw(value, &tmp, sizeof(tmp))) hr = E_INVALIDARG;
+            }
         } else {
             hr = WsReadType(r, WS_ELEMENT_TYPE_MAPPING, valueType, nullptr, readOption, targetHeap, value, valueSize, error);
         }
@@ -1002,9 +1011,8 @@ HRESULT WINAPI WsGetCustomHeader(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTI
     if (headerIndex >= matches.size()) {
         if (readOption == WS_READ_OPTIONAL_POINTER) {
             if (valueSize != sizeof(void *)) return E_INVALIDARG;
-            void *np = nullptr;
-            if (!ws_poke_raw(value, &np, sizeof(void *))) return E_INVALIDARG;
-            if (headerAttributes && !tt_poke(headerAttributes, (ULONG)0)) return E_INVALIDARG;
+            if (!tt::com_clear(reinterpret_cast<void **>(value))) return E_INVALIDARG;
+            if (headerAttributes && !tt::com_poke_u32_ms(headerAttributes, 0u)) return E_INVALIDARG;
             return S_OK;
         }
         return WS_E_INVALID_FORMAT;
@@ -1110,8 +1118,7 @@ HRESULT WINAPI WsGetMappedHeader(WS_MESSAGE *message, const WS_XML_STRING *heade
     if (headerIndex >= matches.size()) {
         if (readOption == WS_READ_OPTIONAL_POINTER) {
             if (valueSize != sizeof(void *)) return E_INVALIDARG;
-            void *np = nullptr;
-            return ws_poke_raw(value, &np, sizeof(void *)) ? S_OK : E_INVALIDARG;
+            return tt::com_clear(reinterpret_cast<void **>(value)) ? S_OK : E_INVALIDARG;
         }
         return WS_E_INVALID_FORMAT;
     }
@@ -1158,7 +1165,7 @@ HRESULT WINAPI WsGetHeaderAttributes(WS_MESSAGE *message, WS_XML_READER *reader,
     if (!rref || !probe_write_t(headerAttributes)) return E_INVALIDARG;
     ULONG attrs = 0;
     const char *sNs = envelope_ns(message->envelopeVersion);
-    if (!sNs[0]) return tt_poke(headerAttributes, attrs) ? S_OK : E_INVALIDARG;
+    if (!sNs[0]) return tt::com_poke_u32_ms(headerAttributes, attrs) ? S_OK : E_INVALIDARG;
 
     WS_XML_STRING sNsWs{ (ULONG)strlen(sNs), (BYTE *)sNs, nullptr, 0 };
     static const BYTE kMu[] = "mustUnderstand", kRelay[] = "relay";
@@ -1182,7 +1189,7 @@ HRESULT WINAPI WsGetHeaderAttributes(WS_MESSAGE *message, WS_XML_READER *reader,
             WsReadEndAttribute(reader, nullptr);
         }
     }
-    return tt_poke(headerAttributes, attrs) ? S_OK : E_INVALIDARG;
+    return tt::com_poke_u32_ms(headerAttributes, attrs) ? S_OK : E_INVALIDARG;
 }
 
 HRESULT WINAPI WsMarkHeaderAsUnderstood(WS_MESSAGE *message, const WS_XML_NODE_POSITION *headerPosition,
@@ -3619,7 +3626,7 @@ HRESULT WINAPI WsCreateChannel(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING c
                                const WS_SECURITY_DESCRIPTION *securityDescription,
                                WS_CHANNEL **channel, WS_ERROR *error) {
     ws_drain_retired();
-    if (!probe_write_t(channel) || !tt_poke(channel, (WS_CHANNEL *)nullptr)) return E_INVALIDARG;
+    if (!probe_write_t(channel) || !tt::com_clear(channel)) return E_INVALIDARG;
     if (channelBinding > WS_NAMEDPIPE_CHANNEL_BINDING) return E_INVALIDARG;
     bool validPair = false;
     switch (channelBinding) {
@@ -3673,7 +3680,7 @@ HRESULT WINAPI WsCreateChannel(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING c
     }
 
     ws_obj_register(ch, MAGIC_CHAN);
-    if (!tt_poke(channel, ch)) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(channel), ch)) {
         ws_obj_unregister(ch, MAGIC_CHAN);
         channel_delete(ch);
         return E_INVALIDARG;
@@ -3686,7 +3693,7 @@ HRESULT WINAPI WsCreateChannelForListener(WS_LISTENER *listener, const WS_CHANNE
     ws_drain_retired();
     if (!listener) return E_INVALIDARG;
     ListenerRef lref(listener);
-    if (!lref || !probe_write_t(channel) || !tt_poke(channel, (WS_CHANNEL *)nullptr)) return E_INVALIDARG;
+    if (!lref || !probe_write_t(channel) || !tt::com_clear(channel)) return E_INVALIDARG;
     constexpr size_t wsc_probe = sizeof(WS_CHANNEL) + 512u + 32u * sizeof(void *);
     WS_CHANNEL *ch = tt::try_alloc_probe(wsc_probe) ? new (std::nothrow) WS_CHANNEL() : nullptr;
     if (!ch) return E_OUTOFMEMORY;
@@ -3717,7 +3724,7 @@ HRESULT WINAPI WsCreateChannelForListener(WS_LISTENER *listener, const WS_CHANNE
         ch->isCustom = true;
     }
     ws_obj_register(ch, MAGIC_CHAN);
-    if (!tt_poke(channel, ch)) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(channel), ch)) {
         ws_obj_unregister(ch, MAGIC_CHAN);
         channel_delete(ch);
         return E_INVALIDARG;
@@ -3823,11 +3830,11 @@ HRESULT WINAPI WsGetChannelProperty(WS_CHANNEL *channel, WS_CHANNEL_PROPERTY_ID 
     if (channel->isCustom && channel->customCbs.getChannelPropertyCallback && channel->customInstance &&
         id == WS_CHANNEL_PROPERTY_CUSTOM_CHANNEL_INSTANCE) {
         if (valueSize != sizeof(void *)) return E_INVALIDARG;
-        return ws_poke_raw(value, &channel->customInstance, sizeof(void *)) ? S_OK : E_INVALIDARG;
+        return tt::com_poke_ptr_ms(reinterpret_cast<void **>(value), channel->customInstance) ? S_OK : E_INVALIDARG;
     }
     auto out_u32 = [&](uint32_t v) -> HRESULT {
         if (valueSize != sizeof(uint32_t)) return E_INVALIDARG;
-        return ws_poke_raw(value, &v, sizeof(uint32_t)) ? S_OK : E_INVALIDARG;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(value), v) ? S_OK : E_INVALIDARG;
     };
     switch (id) {
         case WS_CHANNEL_PROPERTY_MAX_BUFFERED_MESSAGE_SIZE: return out_u32(channel->maxBufferedMsgSize);
@@ -6214,7 +6221,7 @@ static HRESULT receive_message(ChannelCall &io, WS_CHANNEL *channel, WS_MESSAGE 
     if (matched && md.bodyElementDescription && value)
         hr = WsReadBody(message, md.bodyElementDescription, readOption, heap, value, valueSize, error);
     if (SUCCEEDED(hr)) hr = read_message_end(io, channel, message, error);
-    if (SUCCEEDED(hr) && index && !tt_poke(index, matchedIdx)) return E_INVALIDARG;
+    if (SUCCEEDED(hr) && index && !tt::com_poke_u32_ms(index, matchedIdx)) return E_INVALIDARG;
     return hr;
 }
 
@@ -6323,7 +6330,7 @@ HRESULT WINAPI WsCreateListener(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING 
                                 const WS_SECURITY_DESCRIPTION *securityDescription,
                                 WS_LISTENER **listener, WS_ERROR *error) {
     ws_drain_retired();
-    if (!probe_write_t(listener) || !tt_poke(listener, (WS_LISTENER *)nullptr)) return E_INVALIDARG;
+    if (!probe_write_t(listener) || !tt::com_clear(listener)) return E_INVALIDARG;
     if (channelBinding > WS_NAMEDPIPE_CHANNEL_BINDING) return E_INVALIDARG;
     if ((channelBinding == WS_HTTP_CHANNEL_BINDING && channelType != WS_CHANNEL_TYPE_REPLY) ||
         ((channelBinding == WS_TCP_CHANNEL_BINDING || channelBinding == WS_NAMEDPIPE_CHANNEL_BINDING) &&
@@ -6367,7 +6374,7 @@ HRESULT WINAPI WsCreateListener(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING 
         l->customInstance = *inst_sc.get();
     }
     ws_obj_register(l, MAGIC_LIST);
-    if (!tt_poke(listener, l)) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(listener), l)) {
         ws_obj_unregister(l, MAGIC_LIST);
         destroy_listener(l);
         return E_INVALIDARG;
@@ -6447,7 +6454,7 @@ HRESULT WINAPI WsGetListenerProperty(WS_LISTENER *listener, WS_LISTENER_PROPERTY
     if (!lref || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
     auto out_u32 = [&](uint32_t v) -> HRESULT {
         if (valueSize != sizeof(uint32_t)) return E_INVALIDARG;
-        return ws_poke_raw(value, &v, sizeof(uint32_t)) ? S_OK : E_INVALIDARG;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(value), v) ? S_OK : E_INVALIDARG;
     };
     switch (id) {
         case WS_LISTENER_PROPERTY_LISTEN_BACKLOG: return out_u32(listener->listenBacklog);
@@ -6462,7 +6469,7 @@ HRESULT WINAPI WsGetListenerProperty(WS_LISTENER *listener, WS_LISTENER_PROPERTY
         case WS_LISTENER_PROPERTY_MULTICAST_LOOPBACK: return out_u32((uint32_t)listener->multicastLoopback);
         case WS_LISTENER_PROPERTY_CUSTOM_LISTENER_INSTANCE:
             if (valueSize != sizeof(void *)) return E_INVALIDARG;
-            return ws_poke_raw(value, &listener->customInstance, sizeof(void *)) ? S_OK : E_INVALIDARG;
+            return tt::com_poke_ptr_ms(reinterpret_cast<void **>(value), listener->customInstance) ? S_OK : E_INVALIDARG;
         default:
             if (listener->isCustom && listener->customCbs.getListenerPropertyCallback && listener->customInstance) {
                 if (!tt_code_callable((const void *)listener->customCbs.getListenerPropertyCallback)) return E_INVALIDARG;
@@ -7102,7 +7109,7 @@ HRESULT WINAPI WsCreateServiceProxy(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BIND
                                     const WS_PROXY_PROPERTY *proxyProperties, ULONG proxyPropertyCount,
                                     const WS_CHANNEL_PROPERTY *channelProperties, ULONG channelPropertyCount,
                                     WS_SERVICE_PROXY **serviceProxy, WS_ERROR *error) {
-    if (!probe_write_t(serviceProxy) || !tt_poke(serviceProxy, (WS_SERVICE_PROXY *)nullptr)) return E_INVALIDARG;
+    if (!probe_write_t(serviceProxy) || !tt::com_clear(serviceProxy)) return E_INVALIDARG;
 
     WS_SERVICE_PROXY *p = new (std::nothrow) WS_SERVICE_PROXY();
     if (!p) return E_OUTOFMEMORY;
@@ -7118,7 +7125,7 @@ HRESULT WINAPI WsCreateServiceProxy(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BIND
     }
     if (FAILED(hr)) { delete p; return hr; }
     ws_obj_register(p, MAGIC_PROXY);
-    if (!tt_poke(serviceProxy, p)) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(serviceProxy), p)) {
         ws_obj_unregister(p, MAGIC_PROXY);
         delete p;
         return E_INVALIDARG;
@@ -7217,7 +7224,7 @@ HRESULT WINAPI WsCreateServiceProxyFromTemplate(WS_CHANNEL_TYPE channelType,
                                                 void *templateValue, ULONG templateSize,
                                                 const void *templateDescription, ULONG templateDescriptionSize,
                                                 WS_SERVICE_PROXY **serviceProxy, WS_ERROR *error) {
-    if (!probe_write_t(serviceProxy) || !tt_poke(serviceProxy, (WS_SERVICE_PROXY *)nullptr)) return E_INVALIDARG;
+    if (!probe_write_t(serviceProxy) || !tt::com_clear(serviceProxy)) return E_INVALIDARG;
     if (!templateDescription) return E_INVALIDARG;
     WS_HEAP *tmp = nullptr;
     WS_CHANNEL_PROPERTIES chProps{};
@@ -7309,16 +7316,16 @@ HRESULT WINAPI WsGetServiceProxyProperty(WS_SERVICE_PROXY *serviceProxy, WS_PROX
             return E_INVALIDARG; /* write-only on Windows */
         case WS_PROXY_PROPERTY_MAX_CALL_POOL_SIZE:
             if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
-            return ws_poke_raw(value, &serviceProxy->maxCallPoolSize, sizeof(ULONG)) ? S_OK : E_INVALIDARG;
+            return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(value), serviceProxy->maxCallPoolSize) ? S_OK : E_INVALIDARG;
         case WS_PROXY_PROPERTY_STATE:
             if (valueSize != sizeof(WS_SERVICE_PROXY_STATE)) return E_INVALIDARG;
-            return ws_poke_raw(value, &serviceProxy->state, sizeof(WS_SERVICE_PROXY_STATE)) ? S_OK : E_INVALIDARG;
+            return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(value), (uint32_t)serviceProxy->state) ? S_OK : E_INVALIDARG;
         case WS_PROXY_PROPERTY_MAX_PENDING_CALLS:
             if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
-            return ws_poke_raw(value, &serviceProxy->maxPendingCalls, sizeof(ULONG)) ? S_OK : E_INVALIDARG;
+            return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(value), serviceProxy->maxPendingCalls) ? S_OK : E_INVALIDARG;
         case WS_PROXY_PROPERTY_MAX_CLOSE_TIMEOUT:
             if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
-            return ws_poke_raw(value, &serviceProxy->maxCloseTimeout, sizeof(ULONG)) ? S_OK : E_INVALIDARG;
+            return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(value), serviceProxy->maxCloseTimeout) ? S_OK : E_INVALIDARG;
         case WS_PROXY_FAULT_LANG_ID:
             if (valueSize != sizeof(WORD)) return E_INVALIDARG;
             return ws_poke_raw(value, &serviceProxy->faultLangId, sizeof(WORD)) ? S_OK : E_INVALIDARG;
@@ -7706,7 +7713,7 @@ HRESULT WINAPI WsCreateServiceEndpointFromTemplate(WS_CHANNEL_TYPE channelType,
                                                    const void *templateDescription, ULONG templateDescriptionSize,
                                                    WS_SERVICE_ENDPOINT **serviceEndpoint, WS_ERROR *error) {
     if (!ws_obj_valid(heap, MAGIC_HEAP) || !probe_write_t(serviceEndpoint) ||
-        !tt_poke(serviceEndpoint, (WS_SERVICE_ENDPOINT *)nullptr))
+        !tt::com_clear(serviceEndpoint))
         return E_INVALIDARG;
     if (authorizationCallback && !tt_code_callable((const void *)authorizationCallback))
         return E_INVALIDARG;
@@ -7735,14 +7742,14 @@ HRESULT WINAPI WsCreateServiceEndpointFromTemplate(WS_CHANNEL_TYPE channelType,
     HRESULT hr = read_template(templateType, templateValue, templateSize, templateDescription, templateDescriptionSize,
                                heap, &ep->channelProperties, &ep->securityDescription);
     if (FAILED(hr)) return hr;
-    return tt_poke(serviceEndpoint, ep) ? S_OK : E_INVALIDARG;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(serviceEndpoint), ep) ? S_OK : E_INVALIDARG;
 }
 
 HRESULT WINAPI WsCreateServiceHost(const WS_SERVICE_ENDPOINT **endpoints, const USHORT endpointCount,
                                    const WS_SERVICE_PROPERTY *serviceProperties, ULONG servicePropertyCount,
                                    WS_SERVICE_HOST **serviceHost, WS_ERROR *error) {
     ws_drain_retired();
-    if (!probe_write_t(serviceHost) || !tt_poke(serviceHost, (WS_SERVICE_HOST *)nullptr)) return E_INVALIDARG;
+    if (!probe_write_t(serviceHost) || !tt::com_clear(serviceHost)) return E_INVALIDARG;
     if (endpointCount > 0 && (!endpoints || !probe_read_t(endpoints, endpointCount))) return E_INVALIDARG;
     if (servicePropertyCount > 0 && (!serviceProperties || !probe_read_t(serviceProperties, servicePropertyCount))) return E_INVALIDARG;
 
@@ -7799,7 +7806,7 @@ HRESULT WINAPI WsCreateServiceHost(const WS_SERVICE_ENDPOINT **endpoints, const 
     }
 
     ws_obj_register(h, MAGIC_HOST);
-    if (!tt_poke(serviceHost, h)) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(serviceHost), h)) {
         ws_obj_unregister(h, MAGIC_HOST);
         delete h;
         return E_INVALIDARG;
@@ -8482,19 +8489,19 @@ HRESULT WINAPI WsGetServiceHostProperty(WS_SERVICE_HOST *serviceHost, WS_SERVICE
     switch (id) {
         case WS_SERVICE_PROPERTY_HOST_USER_STATE:
             if (valueSize != sizeof(void *)) return E_INVALIDARG;
-            return ws_poke_raw(value, &serviceHost->hostUserState, sizeof(void *)) ? S_OK : E_INVALIDARG;
+            return tt::com_poke_ptr_ms(reinterpret_cast<void **>(value), serviceHost->hostUserState) ? S_OK : E_INVALIDARG;
         case WS_SERVICE_PROPERTY_FAULT_DISCLOSURE:
             if (valueSize != sizeof(WS_FAULT_DISCLOSURE)) return E_INVALIDARG;
-            return ws_poke_raw(value, &serviceHost->faultDisclosure, sizeof(WS_FAULT_DISCLOSURE)) ? S_OK : E_INVALIDARG;
+            return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(value), (uint32_t)serviceHost->faultDisclosure) ? S_OK : E_INVALIDARG;
         case WS_SERVICE_PROPERTY_FAULT_LANGID:
             if (valueSize != sizeof(WORD)) return E_INVALIDARG;
             return ws_poke_raw(value, &serviceHost->faultLangId, sizeof(WORD)) ? S_OK : E_INVALIDARG;
         case WS_SERVICE_PROPERTY_HOST_STATE:
             if (valueSize != sizeof(WS_SERVICE_HOST_STATE)) return E_INVALIDARG;
-            return ws_poke_raw(value, &serviceHost->state, sizeof(WS_SERVICE_HOST_STATE)) ? S_OK : E_INVALIDARG;
+            return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(value), (uint32_t)serviceHost->state) ? S_OK : E_INVALIDARG;
         case WS_SERVICE_PROPERTY_CLOSE_TIMEOUT:
             if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
-            return ws_poke_raw(value, &serviceHost->closeTimeout, sizeof(ULONG)) ? S_OK : E_INVALIDARG;
+            return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(value), serviceHost->closeTimeout) ? S_OK : E_INVALIDARG;
         default:
             return E_INVALIDARG;
     }
@@ -8506,7 +8513,7 @@ HRESULT WINAPI WsGetOperationContextProperty(const WS_OPERATION_CONTEXT *context
     if (!valid_opctx(context) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
     auto write_ptr = [&](const void *p) -> HRESULT {
         if (valueSize != sizeof(void *)) return E_INVALIDARG;
-        return ws_poke_raw(value, &p, sizeof(void *)) ? S_OK : E_INVALIDARG;
+        return tt::com_poke_ptr_ms(reinterpret_cast<void **>(value), const_cast<void *>(p)) ? S_OK : E_INVALIDARG;
     };
     switch (id) {
         case WS_OPERATION_CONTEXT_PROPERTY_CHANNEL:              return write_ptr(context->channel);
@@ -8584,7 +8591,7 @@ static bool valid_policy(const WS_POLICY *p) {
 
 HRESULT WINAPI WsCreateMetadata(const WS_METADATA_PROPERTY *properties, ULONG propertyCount,
                                 WS_METADATA **metadata, WS_ERROR *error) {
-    if (!probe_write_t(metadata) || !tt_poke(metadata, (WS_METADATA *)nullptr)) return E_INVALIDARG;
+    if (!probe_write_t(metadata) || !tt::com_clear(metadata)) return E_INVALIDARG;
     if (propertyCount > 0 && (!properties || !probe_read_t(properties, propertyCount))) return E_INVALIDARG;
     auto *m = new (std::nothrow) WS_METADATA();
     if (!m) return E_OUTOFMEMORY;
@@ -8600,7 +8607,7 @@ HRESULT WINAPI WsCreateMetadata(const WS_METADATA_PROPERTY *properties, ULONG pr
         }
     }
     ws_obj_register(m, MAGIC_META);
-    if (!tt_poke(metadata, m)) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(metadata), m)) {
         ws_obj_unregister(m, MAGIC_META);
         delete m;
         return E_INVALIDARG;
@@ -8642,13 +8649,13 @@ HRESULT WINAPI WsGetMetadataProperty(WS_METADATA *metadata, WS_METADATA_PROPERTY
     switch (id) {
         case WS_METADATA_PROPERTY_STATE:
             if (valueSize != sizeof(WS_METADATA_STATE)) return E_INVALIDARG;
-            return ws_poke_raw(value, &metadata->state, sizeof(WS_METADATA_STATE)) ? S_OK : E_INVALIDARG;
+            return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(value), (uint32_t)metadata->state) ? S_OK : E_INVALIDARG;
         case WS_METADATA_PROPERTY_MAX_DOCUMENTS:
             if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
-            return ws_poke_raw(value, &metadata->maxDocuments, sizeof(ULONG)) ? S_OK : E_INVALIDARG;
+            return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(value), metadata->maxDocuments) ? S_OK : E_INVALIDARG;
         case WS_METADATA_PROPERTY_VERIFY_HOST_NAMES:
             if (valueSize != sizeof(BOOL)) return E_INVALIDARG;
-            return ws_poke_raw(value, &metadata->verifyHostNames, sizeof(BOOL)) ? S_OK : E_INVALIDARG;
+            return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(value), (uint32_t)metadata->verifyHostNames) ? S_OK : E_INVALIDARG;
         case WS_METADATA_PROPERTY_HEAP_REQUESTED_SIZE:
             return WsGetHeapProperty(metadata->heap, WS_HEAP_PROPERTY_REQUESTED_SIZE, value, valueSize, error);
         default:
@@ -8957,7 +8964,7 @@ HRESULT WINAPI WsGetMissingMetadataDocumentAddress(WS_METADATA *metadata, WS_END
     if (!mref || !probe_write_t(address)) return E_INVALIDARG;
     WS_ENDPOINT_ADDRESS *next = (metadata->missingDocIdx < metadata->missingDocs.size())
         ? metadata->missingDocs[metadata->missingDocIdx] : nullptr;
-    if (!tt_poke(address, next)) return E_INVALIDARG;
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(address), next)) return E_INVALIDARG;
     if (next) metadata->missingDocIdx++;
     return S_OK;
 }
@@ -8965,7 +8972,7 @@ HRESULT WINAPI WsGetMissingMetadataDocumentAddress(WS_METADATA *metadata, WS_END
 HRESULT WINAPI WsGetPolicyAlternativeCount(WS_POLICY *policy, ULONG *count, WS_ERROR *error) {
     if (!valid_policy(policy) || !probe_write_t(count)) return E_INVALIDARG;
     ULONG n = (ULONG)policy->alternatives.size();
-    return tt_poke(count, n) ? S_OK : E_INVALIDARG;
+    return tt::com_poke_u32_ms(count, n) ? S_OK : E_INVALIDARG;
 }
 
 HRESULT WINAPI WsGetPolicyProperty(WS_POLICY *policy, WS_POLICY_PROPERTY_ID id,
@@ -8974,16 +8981,16 @@ HRESULT WINAPI WsGetPolicyProperty(WS_POLICY *policy, WS_POLICY_PROPERTY_ID id,
     switch (id) {
         case WS_POLICY_PROPERTY_STATE:
             if (valueSize != sizeof(WS_POLICY_STATE)) return E_INVALIDARG;
-            return ws_poke_raw(value, &policy->state, sizeof(WS_POLICY_STATE)) ? S_OK : E_INVALIDARG;
+            return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(value), (uint32_t)policy->state) ? S_OK : E_INVALIDARG;
         case WS_POLICY_PROPERTY_MAX_ALTERNATIVES:
             if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
-            return ws_poke_raw(value, &policy->maxAlternatives, sizeof(ULONG)) ? S_OK : E_INVALIDARG;
+            return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(value), policy->maxAlternatives) ? S_OK : E_INVALIDARG;
         case WS_POLICY_PROPERTY_MAX_DEPTH:
             if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
-            return ws_poke_raw(value, &policy->maxDepth, sizeof(ULONG)) ? S_OK : E_INVALIDARG;
+            return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(value), policy->maxDepth) ? S_OK : E_INVALIDARG;
         case WS_POLICY_PROPERTY_MAX_EXTENSIONS:
             if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
-            return ws_poke_raw(value, &policy->maxExtensions, sizeof(ULONG)) ? S_OK : E_INVALIDARG;
+            return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(value), policy->maxExtensions) ? S_OK : E_INVALIDARG;
         default:
             return E_INVALIDARG;
     }
@@ -9070,7 +9077,7 @@ HRESULT WINAPI WsCreateXmlSecurityToken(WS_XML_BUFFER *tokenXml, WS_SECURITY_KEY
                                         ULONG propertyCount, WS_SECURITY_TOKEN **token, WS_ERROR *error) {
     if (!tokenXml) return E_INVALIDARG;
     XmlBufRef bref(tokenXml);
-    if (!bref || !probe_write_t(token) || !tt_poke(token, (WS_SECURITY_TOKEN *)nullptr))
+    if (!bref || !probe_write_t(token) || !tt::com_clear(token))
         return E_INVALIDARG;
     if (propertyCount > 0 && !probe_read_t(properties, propertyCount)) return E_INVALIDARG;
 
@@ -9091,7 +9098,7 @@ HRESULT WINAPI WsCreateXmlSecurityToken(WS_XML_BUFFER *tokenXml, WS_SECURITY_KEY
     WS_SECURITY_KEY_HANDLE keySnap{};
     if (tokenKey && ws_take(tokenKey, &keySnap)) t->keyType = keySnap.keyHandleType;
     ws_obj_register(t, MAGIC_TOKEN);
-    if (!tt_poke(token, t)) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(token), t)) {
         ws_obj_unregister(t, MAGIC_TOKEN);
         delete t;
         return E_INVALIDARG;
@@ -9116,7 +9123,7 @@ HRESULT WINAPI WsGetSecurityTokenProperty(WS_SECURITY_TOKEN *securityToken,
     switch (id) {
         case WS_SECURITY_TOKEN_PROPERTY_KEY_TYPE:
             if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
-            return ws_poke_raw(value, &securityToken->keyType, sizeof(ULONG)) ? S_OK : E_INVALIDARG;
+            return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(value), securityToken->keyType) ? S_OK : E_INVALIDARG;
         case WS_SECURITY_TOKEN_PROPERTY_VALID_FROM_TIME:
             if (valueSize != sizeof(WS_DATETIME)) return E_INVALIDARG;
             return ws_poke_raw(value, &securityToken->validFrom, sizeof(WS_DATETIME)) ? S_OK : E_INVALIDARG;
@@ -9125,13 +9132,13 @@ HRESULT WINAPI WsGetSecurityTokenProperty(WS_SECURITY_TOKEN *securityToken,
             return ws_poke_raw(value, &securityToken->validTill, sizeof(WS_DATETIME)) ? S_OK : E_INVALIDARG;
         case WS_SECURITY_TOKEN_PROPERTY_SERIALIZED_XML:
             if (valueSize != sizeof(WS_XML_BUFFER *)) return E_INVALIDARG;
-            return ws_poke_raw(value, &securityToken->serializedXml, sizeof(WS_XML_BUFFER *)) ? S_OK : E_INVALIDARG;
+            return tt::com_poke_ptr_ms(reinterpret_cast<void **>(value), securityToken->serializedXml) ? S_OK : E_INVALIDARG;
         case WS_SECURITY_TOKEN_PROPERTY_ATTACHED_REFERENCE_XML:
             if (valueSize != sizeof(WS_XML_BUFFER *)) return E_INVALIDARG;
-            return ws_poke_raw(value, &securityToken->attachedRefXml, sizeof(WS_XML_BUFFER *)) ? S_OK : E_INVALIDARG;
+            return tt::com_poke_ptr_ms(reinterpret_cast<void **>(value), securityToken->attachedRefXml) ? S_OK : E_INVALIDARG;
         case WS_SECURITY_TOKEN_PROPERTY_UNATTACHED_REFERENCE_XML:
             if (valueSize != sizeof(WS_XML_BUFFER *)) return E_INVALIDARG;
-            return ws_poke_raw(value, &securityToken->unattachedRefXml, sizeof(WS_XML_BUFFER *)) ? S_OK : E_INVALIDARG;
+            return tt::com_poke_ptr_ms(reinterpret_cast<void **>(value), securityToken->unattachedRefXml) ? S_OK : E_INVALIDARG;
         case WS_SECURITY_TOKEN_PROPERTY_SYMMETRIC_KEY: {
             if (valueSize != sizeof(WS_BYTES)) return E_INVALIDARG;
             WS_BYTES b{ (ULONG)securityToken->symmetricKey.size(),
@@ -9160,7 +9167,7 @@ HRESULT WINAPI WsGetSecurityContextProperty(WS_SECURITY_CONTEXT *securityContext
         }
         case WS_SECURITY_CONTEXT_PROPERTY_SAML_ASSERTION:
             if (valueSize != sizeof(WS_XML_BUFFER *)) return E_INVALIDARG;
-            return ws_poke_raw(value, &securityContext->samlAssertion, sizeof(WS_XML_BUFFER *)) ? S_OK : E_INVALIDARG;
+            return tt::com_poke_ptr_ms(reinterpret_cast<void **>(value), securityContext->samlAssertion) ? S_OK : E_INVALIDARG;
         default:
             return E_INVALIDARG;
     }
@@ -9225,7 +9232,7 @@ HRESULT WINAPI WsRequestSecurityToken(WS_CHANNEL *channel,
     (void)asyncContext;
     if (!channel) return E_INVALIDARG;
     ChannelRef cref(channel);
-    if (!cref || !probe_write_t(token) || !tt_poke(token, (WS_SECURITY_TOKEN *)nullptr)) return E_INVALIDARG;
+    if (!cref || !probe_write_t(token) || !tt::com_clear(token)) return E_INVALIDARG;
     {
         tt::SysvScopedLock l(channel->lock);
         if (channel->state != WS_CHANNEL_STATE_OPEN) return WS_E_INVALID_OPERATION;
@@ -9454,7 +9461,7 @@ HRESULT WINAPI WsRequestSecurityToken(WS_CHANNEL *channel,
     cleanupMsgs();
     if (FAILED(hr)) { delete t; return hr; }
     ws_obj_register(t, MAGIC_TOKEN);
-    if (!tt_poke(token, t)) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(token), t)) {
         ws_obj_unregister(t, MAGIC_TOKEN);
         delete t;
         return E_INVALIDARG;
@@ -9487,7 +9494,7 @@ HRESULT WINAPI WsAsyncExecute(WS_ASYNC_STATE *asyncState, WS_ASYNC_FUNCTION oper
     while (cur) {
         if (!tt_code_callable((const void *)cur)) return E_INVALIDARG;
         next_sc->function = nullptr;
-        if (!tt_poke(&asyncState->internal0, (void *)cur)) return E_INVALIDARG;
+        if (!tt::com_poke_ptr_ms(&asyncState->internal0, (void *)cur)) return E_INVALIDARG;
         { tt::AppCall app; hr = cur(hr, model, callbackState, next_sc.get(), asyncContext, error); }
         if (hr == WS_S_ASYNC) return WS_S_ASYNC;
         cur = next_sc->function;
