@@ -23,6 +23,7 @@
  *      InternalRegisterWindowPropInterface, InternalSetOleThunkWowPtr
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "util/builtin_api.h"
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
@@ -344,7 +345,7 @@ struct StdIdentityHandler final : tt::IUnknown {
 
     bool publish()
     {
-        tt::ScopedLock l(g_live_id_lock);
+        tt::SysvScopedLock l(g_live_id_lock);
         const void *k1 = static_cast<const void *>(static_cast<tt::IUnknown *>(this));
         const void *k2 = static_cast<const void *>(static_cast<IMarshal_ *>(&marshal_tearoff));
         if (!tt::try_hash_insert_probe(g_live_std_ids)) return false;
@@ -359,7 +360,7 @@ struct StdIdentityHandler final : tt::IUnknown {
 
     void unpublish()
     {
-        tt::ScopedLock l(g_live_id_lock);
+        tt::SysvScopedLock l(g_live_id_lock);
         g_live_std_ids.erase(static_cast<const void *>(static_cast<tt::IUnknown *>(this)));
         g_live_std_ids.erase(static_cast<const void *>(static_cast<IMarshal_ *>(&marshal_tearoff)));
     }
@@ -451,7 +452,7 @@ struct StdIdentityHandler final : tt::IUnknown {
 static StdIdentityHandler *acquire_std_id(tt::IUnknown *pStdId)
 {
     if (!pStdId) return nullptr;
-    tt::ScopedLock l(g_live_id_lock);
+    tt::SysvScopedLock l(g_live_id_lock);
     auto it = g_live_std_ids.find(static_cast<const void *>(pStdId));
     if (it != g_live_std_ids.end() && it->second->try_addref())
         return it->second;
@@ -600,7 +601,7 @@ struct AggIdHandler final : tt::IUnknown {
 
     bool publish()
     {
-        tt::ScopedLock l(g_live_id_lock);
+        tt::SysvScopedLock l(g_live_id_lock);
         const void *k1 = static_cast<const void *>(static_cast<tt::IUnknown *>(this));
         const void *k2 = static_cast<const void *>(static_cast<IMarshal_ *>(&marshal_tearoff));
         if (!tt::try_hash_insert_probe(g_live_agg_ids)) return false;
@@ -615,7 +616,7 @@ struct AggIdHandler final : tt::IUnknown {
 
     void unpublish()
     {
-        tt::ScopedLock l(g_live_id_lock);
+        tt::SysvScopedLock l(g_live_id_lock);
         g_live_agg_ids.erase(static_cast<const void *>(static_cast<tt::IUnknown *>(this)));
         g_live_agg_ids.erase(static_cast<const void *>(static_cast<IMarshal_ *>(&marshal_tearoff)));
     }
@@ -696,7 +697,7 @@ struct AggIdHandler final : tt::IUnknown {
     {
         bool del = false;
         {
-            tt::ScopedLock l(g_live_id_lock);
+            tt::SysvScopedLock l(g_live_id_lock);
             g_live_agg_ids.erase(static_cast<const void *>(static_cast<tt::IUnknown *>(this)));
             g_live_agg_ids.erase(static_cast<const void *>(static_cast<IMarshal_ *>(&marshal_tearoff)));
             dead = true;
@@ -744,7 +745,7 @@ static void drain_retired_agg_ids(void)
     tt::UnwindUndo repush(nullptr, repush_retired_agg_ids, /*at_end=*/true);
     AggIdHandler *list = nullptr;
     {
-        tt::ScopedLock l(g_live_id_lock);
+        tt::SysvScopedLock l(g_live_id_lock);
         list = g_retired_agg_ids;
         __atomic_store_n(&g_retired_agg_ids, (AggIdHandler *)nullptr, __ATOMIC_RELEASE);
         repush.held(list);
@@ -768,7 +769,7 @@ static void drain_retired_agg_ids(void)
 static AggIdHandler *acquire_agg_id(tt::IUnknown *pAggId, tt::UnwindUndo *undo = nullptr)
 {
     if (!pAggId) return nullptr;
-    tt::ScopedLock l(g_live_id_lock);
+    tt::SysvScopedLock l(g_live_id_lock);
     auto it = g_live_agg_ids.find(static_cast<const void *>(pAggId));
     if (it != g_live_agg_ids.end() && __atomic_load_n(&it->second->refs, __ATOMIC_ACQUIRE) > 0) {
         it->second->pins++;
@@ -783,7 +784,7 @@ static void unpin_agg_id(AggIdHandler *agg, tt::UnwindUndo *undo = nullptr)
     if (!agg) { if (undo) undo->end(); return; }
     bool del = false;
     {
-        tt::ScopedLock l(g_live_id_lock);
+        tt::SysvScopedLock l(g_live_id_lock);
         if (--agg->pins == 0 && agg->dead)
             del = true;
         if (undo) undo->end();
@@ -1013,7 +1014,7 @@ static void drain_removed_objref(void *p)
     orpc::ObjRef drop_remote{};
     bool do_drop_remote = false;
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         for (size_t i = 0; i < g_objref_table.size(); i++) {
             auto &e = g_objref_table[i];
             if (e.pin_id != pin_id) continue;
@@ -1050,7 +1051,7 @@ static void drain_removed_dde(void *p)
     if (!key) return;
     tt::IUnknown *drop = nullptr;
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         for (size_t i = 0; i < g_dde_cache.size(); i++) {
             if ((uintptr_t)g_dde_cache[i].key != key) continue;
             if (g_dde_cache[i].in_use == 0 && g_dde_cache[i].removed) {
@@ -1156,7 +1157,7 @@ static LONG eval_exception_filter(EXCEPTION_POINTERS_ *lpep, const GUID *riid, U
 
     DWORD tid = current_tid(); /* Outside g_state_lock */
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         g_exc_telemetry.last_code   = er.ExceptionCode;
         g_exc_telemetry.last_tid    = tid;
         g_exc_telemetry.last_method = dwMethod;
@@ -1291,7 +1292,7 @@ static WINAPI void tt_InternalCCFreeUnused(DWORD dwUnloadDelay)
     auto free_unused = cb_api<void (WINAPI *)(DWORD, DWORD)>("ole32", "CoFreeUnusedLibrariesEx");
     if (free_unused) free_unused(dwUnloadDelay, 0);
 
-    tt::ScopedLock l(g_state_lock);
+    tt::SysvScopedLock l(g_state_lock);
     prune_dead_dde_locked();
     prune_dead_winprops_locked();
 }
@@ -1306,7 +1307,7 @@ static WINAPI BOOL tt_InternalCCSetDdeServerWindow(DWORD dwKey, HWND hwndDdeServ
     }
 
     DWORD tid = current_tid();
-    tt::ScopedLock l(g_state_lock);
+    tt::SysvScopedLock l(g_state_lock);
     prune_dead_dde_locked();
 
     for (size_t i = 0; i < g_dde_cache.size(); i++) {
@@ -1351,7 +1352,7 @@ static WINAPI BOOL tt_InternalCCGetClassInformationFromKey(DDECLASSINFO_ *lpDdeI
     tt::CallRefs refs;
     tt::UnwindUndo dde_undo(nullptr, unpin_dde_count_only, /*at_end=*/true);
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         prune_dead_dde_locked();
         for (auto &e : g_dde_cache) {
             if (!e.removed && e.key == in.dwRegistrationKey) {
@@ -1381,7 +1382,7 @@ static WINAPI BOOL tt_InternalCCGetClassInformationFromKey(DDECLASSINFO_ *lpDdeI
         }
         tt::IUnknown *drop = nullptr;
         {
-            tt::ScopedLock l(g_state_lock);
+            tt::SysvScopedLock l(g_state_lock);
             for (size_t i = 0; i < g_dde_cache.size(); i++) {
                 if (g_dde_cache[i].key != key) continue;
                 if (g_dde_cache[i].in_use > 0) g_dde_cache[i].in_use--;
@@ -1427,7 +1428,7 @@ static WINAPI BOOL tt_InternalCCGetClassInformationForDde(const GUID *rclsid, DD
     tt::CallRefs refs;
     tt::UnwindUndo dde_undo(nullptr, unpin_dde_count_only, /*at_end=*/true);
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         prune_dead_dde_locked();
         for (auto &e : g_dde_cache) {
             if (!e.removed && !is_zero_guid(e.clsid) && e.clsid == gclsid && (e.context & mask)) {
@@ -1456,7 +1457,7 @@ static WINAPI BOOL tt_InternalCCGetClassInformationForDde(const GUID *rclsid, DD
             }
             tt::IUnknown *drop = nullptr;
             {
-                tt::ScopedLock l(g_state_lock);
+                tt::SysvScopedLock l(g_state_lock);
                 for (size_t i = 0; i < g_dde_cache.size(); i++) {
                     if (g_dde_cache[i].key != key) continue;
                     if (g_dde_cache[i].in_use > 0) g_dde_cache[i].in_use--;
@@ -1552,7 +1553,7 @@ static WINAPI HRESULT tt_InternalMarshalObjRef(OBJREF_ *objref, const GUID *riid
 
     bool oom = false;
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         if (!tt::try_vec_grow(g_objref_table, g_objref_table.size() + 1)) {
             oom = true;
         } else {
@@ -1602,7 +1603,7 @@ static WINAPI HRESULT tt_InternalMarshalObjRef(OBJREF_ *objref, const GUID *riid
         orpc::ObjRef drop_rem{};
         bool do_drop_rem = false;
         {
-            tt::ScopedLock l(g_state_lock);
+            tt::SysvScopedLock l(g_state_lock);
             for (size_t i = 0; i < g_objref_table.size(); i++) {
                 auto &ent = g_objref_table[i];
                 if (ent.removed) continue;
@@ -1648,7 +1649,7 @@ static WINAPI HRESULT tt_InternalUnmarshalObjRef(OBJREF_ *objref, void **ppv, BO
     tt::CallRefs refs;
     tt::UnwindUndo pin_undo(nullptr, unpin_objref_count_only, /*at_end=*/true);
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         for (size_t i = 0; i < g_objref_table.size(); i++) {
             auto &e = g_objref_table[i];
             if (e.removed) continue;
@@ -1678,7 +1679,7 @@ static WINAPI HRESULT tt_InternalUnmarshalObjRef(OBJREF_ *objref, void **ppv, BO
         bool alive = probe_com_obj(itf, 3);
         if (alive) { tt::AppCall app; itf->AddRef(); }
         {
-            tt::ScopedLock l(g_state_lock);
+            tt::SysvScopedLock l(g_state_lock);
             for (size_t i = 0; i < g_objref_table.size(); i++) {
                 auto &e = g_objref_table[i];
                 if (e.pin_id != match_pin_id) continue;
@@ -1715,7 +1716,7 @@ static WINAPI HRESULT tt_InternalReleaseMarshalObjRef(OBJREF_ *objref)
     bool do_drop_remote = false;
     bool found = false;
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         for (size_t i = 0; i < g_objref_table.size(); i++) {
             auto &e = g_objref_table[i];
             if (e.removed) continue;
@@ -1750,7 +1751,7 @@ static WINAPI HRESULT tt_InternalFillLocalOXIDInfo(OBJREF_ *objref, OXID_INFO_ *
         STDOBJREF_ s{};
         HRESULT hr = read_std_or_handler_objref(objref, &hdr, &s);
         if (hr < 0) return hr;
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         for (const auto &e : g_objref_table) {
             if (!e.removed && e.oxid == s.oxid && e.oid == s.oid && e.ipid == s.ipid) {
                 pid = e.pid;
@@ -2057,7 +2058,7 @@ static WINAPI HRESULT tt_HkOleRegisterObject(const GUID *rclsid, const GUID *rii
     if (pvObject && !tt_probe_read_range(pvObject, 1, &st)) return E_INVALIDARG;
 
     HookRegEntry entry{ gclsid, giid, pvObject, fNewInstance ? TRUE : FALSE, current_tid() };
-    tt::ScopedLock l(g_state_lock);
+    tt::SysvScopedLock l(g_state_lock);
     if (!tt::try_vec_grow(g_hook_regs, g_hook_regs.size() + 1)) return E_OUTOFMEMORY;
     g_hook_regs.push_back(entry);
     return S_OK;
@@ -2084,7 +2085,7 @@ static WINAPI HRESULT tt_InternalCoRegisterSurrogatedObject(tt::IUnknown *pObjec
 
     bool dup = false, oom = false;
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         for (tt::IUnknown *existing : g_surrogate_objs) {
             if (existing == id) { dup = true; break; }
         }
@@ -2124,7 +2125,7 @@ static WINAPI HRESULT tt_InternalCoRegisterDisconnectCallback(const GUID *riid, 
     { tt::AppCall app; pUnk->AddRef(); }
     bool oom = false;
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         if (!tt::try_vec_grow(g_disconnect_cookies, g_disconnect_cookies.size() + 1)) oom = true;
         else g_disconnect_cookies.push_back(DisconnectCookie{ cid, giid, dwFlags, pUnk, pfnCallback, nullptr });
     }
@@ -2135,7 +2136,7 @@ static WINAPI HRESULT tt_InternalCoRegisterDisconnectCallback(const GUID *riid, 
     if (!tt_poke(ppvCookie, (void *)cid)) {
         tt::IUnknown *drop = nullptr;
         {
-            tt::ScopedLock l(g_state_lock);
+            tt::SysvScopedLock l(g_state_lock);
             for (size_t i = 0; i < g_disconnect_cookies.size(); i++) {
                 if (g_disconnect_cookies[i].cookie_id == cid) {
                     drop = g_disconnect_cookies[i].punk;
@@ -2197,14 +2198,14 @@ static WINAPI HRESULT tt_InternalRegisterWindowPropInterface(HWND hWnd, const ST
     if (!cookie) cookie = (DWORD_PTR)__atomic_fetch_add(&g_next_winprop_cookie, 1, __ATOMIC_RELAXED);
 
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         prune_dead_winprops_locked();
         if (g_winprop_table.size() >= g_winprop_table.max_size() ||
             !tt::try_vec_grow(g_winprop_table, g_winprop_table.size() + 1)) return E_OUTOFMEMORY;
         g_winprop_table.push_back({ win, cookie, std_copy, ox_copy });
     }
     if (!tt_probe_poke_copy(pdwCookie, &cookie, sizeof(cookie))) {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         for (size_t i = 0; i < g_winprop_table.size(); i++) {
             if (g_winprop_table[i].win == win && g_winprop_table[i].cookie == cookie) {
                 swap_erase(g_winprop_table, i);
@@ -2230,7 +2231,7 @@ static WINAPI HRESULT tt_InternalGetWindowPropInterface(HWND hWnd, DWORD_PTR dwC
     WinPropEntry saved{};
     bool found = false;
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         prune_dead_winprops_locked();
         for (size_t i = 0; i < g_winprop_table.size(); i++) {
             if (g_winprop_table[i].win == win && g_winprop_table[i].cookie == dwCookie) {
@@ -2245,7 +2246,7 @@ static WINAPI HRESULT tt_InternalGetWindowPropInterface(HWND hWnd, DWORD_PTR dwC
 
     auto rollback = [&]() {
         if (!fRevoke) return;
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         if (g_winprop_table.size() < g_winprop_table.max_size() &&
             tt::try_vec_grow(g_winprop_table, g_winprop_table.size() + 1)) g_winprop_table.push_back(saved);
     };
@@ -2297,7 +2298,7 @@ static WINAPI ULONG tt_InternalCAggIdRelease(tt::IUnknown *pAggId)
     bool handled_direct = false;
     tt::UnwindUndo agg_undo((void *)nullptr, unpin_agg_id_unwind, /*at_end=*/true);
     {
-        tt::ScopedLock l(g_live_id_lock);
+        tt::SysvScopedLock l(g_live_id_lock);
         auto it = g_live_agg_ids.find(static_cast<const void *>(pAggId));
         if (it != g_live_agg_ids.end()) {
             AggIdHandler *agg = it->second;
@@ -2447,7 +2448,7 @@ static WINAPI HRESULT tt_InternalRevokeWindowPropInterface(HWND hWnd, DWORD_PTR 
     WinPropEntry saved{};
     bool found = false;
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         prune_dead_winprops_locked();
         for (size_t i = 0; i < g_winprop_table.size(); i++) {
             if (g_winprop_table[i].win == win && g_winprop_table[i].cookie == dwCookie) {
@@ -2460,7 +2461,7 @@ static WINAPI HRESULT tt_InternalRevokeWindowPropInterface(HWND hWnd, DWORD_PTR 
     }
     if (!found) return E_FAIL;
     auto rollback = [&]() {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         if (g_winprop_table.size() < g_winprop_table.max_size() &&
             tt::try_vec_grow(g_winprop_table, g_winprop_table.size() + 1)) g_winprop_table.push_back(saved);
     };

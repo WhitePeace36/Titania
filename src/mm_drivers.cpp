@@ -16,6 +16,7 @@
  * layers; FFmpeg (tt_av_load) is used when present for GSM 6.10 and MP3 streams.
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "com.h"
 #include "util/code_ptr.h"
 #include "util/com_box.h"
@@ -678,7 +679,7 @@ static std::atomic<uint32_t> g_acm_next_id{ 0x1000 };
 /* the stream, kept alive while a call uses it (nullptr: closed) */
 static std::shared_ptr<AcmDrvStream> acm_stream_ref(DWORD_PTR id)
 {
-    tt::ScopedLock l(g_acm_drv_mtx);
+    tt::SysvScopedLock l(g_acm_drv_mtx);
     auto it = g_acm_streams.find(id);
     return it == g_acm_streams.end() ? nullptr : it->second;
 }
@@ -1027,7 +1028,7 @@ static MMRESULT_ acm_stream_open(AcmCodecKind k, LPARAM lp1)
     std::shared_ptr<AcmDrvStream> pinned = st;
     bool tracked = false;
     {
-        tt::ScopedLock l(g_acm_drv_mtx);
+        tt::SysvScopedLock l(g_acm_drv_mtx);
         if (g_acm_streams.find(id) == g_acm_streams.end() &&
             tt::try_alloc_probe(sizeof(decltype(g_acm_streams)::value_type) + sizeof(void *) * 4u + 64u)) {
             g_acm_streams.emplace(id, std::move(st));
@@ -1039,7 +1040,7 @@ static MMRESULT_ acm_stream_open(AcmCodecKind k, LPARAM lp1)
     if (!tt_poke_copy(psi, &si, sizeof(si))) {
         std::shared_ptr<AcmDrvStream> drop;
         {
-            tt::ScopedLock l(g_acm_drv_mtx);
+            tt::SysvScopedLock l(g_acm_drv_mtx);
             auto it = g_acm_streams.find(id);
             if (it != g_acm_streams.end() && it->second == pinned) {
                 drop = std::move(it->second);
@@ -1058,7 +1059,7 @@ static MMRESULT_ acm_stream_close(LPARAM lp1)
     ACMDRVSTREAMINSTANCE_ si = {};
     if (!tt_peek_copy(&si, psi, sizeof(si))) return MMSYSERR_INVALPARAM_;
     std::shared_ptr<AcmDrvStream> st;   /* freed after the lock, or by the conversion that still runs */
-    tt::ScopedLock l(g_acm_drv_mtx);
+    tt::SysvScopedLock l(g_acm_drv_mtx);
     auto it = g_acm_streams.find(si.dwDriver);
     if (it == g_acm_streams.end()) return MMSYSERR_INVALHANDLE_;
     st = std::move(it->second);
@@ -1074,7 +1075,7 @@ static MMRESULT_ acm_stream_reset(LPARAM lp1)
     if (!tt_peek_copy(&si, psi, sizeof(si))) return MMSYSERR_INVALPARAM_;
     std::shared_ptr<AcmDrvStream> st = acm_stream_ref(si.dwDriver);
     if (!st) return MMSYSERR_INVALHANDLE_;
-    tt::ScopedLock l(st->lock);
+    tt::SysvScopedLock l(st->lock);
     st->ima_pred[0] = st->ima_pred[1] = 0;
     st->ima_idx[0] = st->ima_idx[1] = 0;
 #ifdef TT_HAVE_FFMPEG
@@ -1159,7 +1160,7 @@ static MMRESULT_ acm_stream_convert(LPARAM lp1, LPARAM lp2)
     {
         std::shared_ptr<AcmDrvStream> st = acm_stream_ref(si.dwDriver);
         if (!st) return MMSYSERR_INVALHANDLE_;
-        tt::ScopedLock l(st->lock);
+        tt::SysvScopedLock l(st->lock);
         if (hdr.fdwConvert & ACM_STREAMCONVERTF_START_) {
             st->ima_pred[0] = st->ima_pred[1] = 0;
             st->ima_idx[0] = st->ima_idx[1] = 0;
@@ -1252,7 +1253,7 @@ static MMRESULT_ acm_stream_convert(LPARAM lp1, LPARAM lp2)
         }
         if (d.tag == TAG_IMA_) {
             if (std::shared_ptr<AcmDrvStream> st = acm_stream_ref(si.dwDriver)) {
-                tt::ScopedLock l(st->lock);
+                tt::SysvScopedLock l(st->lock);
                 memcpy(st->ima_pred, ima_pred, sizeof ima_pred);
                 memcpy(st->ima_idx, ima_idx, sizeof ima_idx);
             }
@@ -1402,7 +1403,7 @@ static std::atomic<uint32_t> g_midimap_next_id{ 0x2000 };
 
 static HANDLE midimap_lookup(DWORD_PTR id)
 {
-    tt::ScopedLock l(g_midimap_mtx);
+    tt::SysvScopedLock l(g_midimap_mtx);
     auto it = g_midimap_handles.find(id);
     return it == g_midimap_handles.end() ? nullptr : it->second.hmo;
 }
@@ -1493,7 +1494,7 @@ static DWORD WINAPI tt_midimap_modMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
         DWORD_PTR id = (DWORD_PTR)g_midimap_next_id.fetch_add(1, std::memory_order_relaxed);
         bool tracked = false;
         {
-            tt::ScopedLock l(g_midimap_mtx);
+            tt::SysvScopedLock l(g_midimap_mtx);
             if (g_midimap_handles.find(id) == g_midimap_handles.end() &&
                 tt::try_alloc_probe(sizeof(decltype(g_midimap_handles)::value_type) + sizeof(void *) * 4u + 64u)) {
                 g_midimap_handles.emplace(id, MidimapStream{ hmo, desc.hMidi, desc.dwCallback, desc.dwInstance, (DWORD)dwParam2 });
@@ -1508,7 +1509,7 @@ static DWORD WINAPI tt_midimap_modMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
         if (!tt_poke_copy((void *)dwUser, &id, sizeof(id))) {
             bool owned = false;
             {
-                tt::ScopedLock l(g_midimap_mtx);
+                tt::SysvScopedLock l(g_midimap_mtx);
                 auto it = g_midimap_handles.find(id);
                 if (it != g_midimap_handles.end() && it->second.hmo == hmo) {
                     g_midimap_handles.erase(it);
@@ -1526,7 +1527,7 @@ static DWORD WINAPI tt_midimap_modMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
     case MODM_CLOSE_: {
         HANDLE hmo = nullptr;
         {
-            tt::ScopedLock l(g_midimap_mtx);
+            tt::SysvScopedLock l(g_midimap_mtx);
             auto it = g_midimap_handles.find(dwUser);
             if (it == g_midimap_handles.end()) return MMSYSERR_INVALHANDLE_;
             hmo = it->second.hmo;
@@ -1654,7 +1655,7 @@ static std::atomic<uint32_t> g_wavemap_next_id{ 0x3000 };
 
 static HANDLE wavemap_lookup(std::map<DWORD_PTR, HANDLE> &tbl, DWORD_PTR id)
 {
-    tt::ScopedLock l(g_wavemap_mtx);
+    tt::SysvScopedLock l(g_wavemap_mtx);
     auto it = tbl.find(id);
     return it == tbl.end() ? nullptr : it->second;
 }
@@ -1717,7 +1718,7 @@ static DWORD WINAPI tt_wavemap_wodMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
         DWORD_PTR id = (DWORD_PTR)g_wavemap_next_id.fetch_add(1, std::memory_order_relaxed);
         bool tracked = false;
         {
-            tt::ScopedLock l(g_wavemap_mtx);
+            tt::SysvScopedLock l(g_wavemap_mtx);
             if (g_wavemap_out.find(id) == g_wavemap_out.end() &&
                 tt::try_alloc_probe(sizeof(decltype(g_wavemap_out)::value_type) + sizeof(void *) * 4u + 64u)) {
                 g_wavemap_out.emplace(id, hwo);
@@ -1732,7 +1733,7 @@ static DWORD WINAPI tt_wavemap_wodMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
         if (!tt_poke_copy((void *)dwUser, &id, sizeof(id))) {
             bool owned = false;
             {
-                tt::ScopedLock l(g_wavemap_mtx);
+                tt::SysvScopedLock l(g_wavemap_mtx);
                 auto it = g_wavemap_out.find(id);
                 if (it != g_wavemap_out.end() && it->second == hwo) {
                     g_wavemap_out.erase(it);
@@ -1750,7 +1751,7 @@ static DWORD WINAPI tt_wavemap_wodMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
     case WODM_CLOSE_: {
         HANDLE hwo = nullptr;
         {
-            tt::ScopedLock l(g_wavemap_mtx);
+            tt::SysvScopedLock l(g_wavemap_mtx);
             auto it = g_wavemap_out.find(dwUser);
             if (it == g_wavemap_out.end()) return MMSYSERR_INVALHANDLE_;
             hwo = it->second;
@@ -1869,7 +1870,7 @@ static DWORD WINAPI tt_wavemap_widMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
         DWORD_PTR id = (DWORD_PTR)g_wavemap_next_id.fetch_add(1, std::memory_order_relaxed);
         bool tracked = false;
         {
-            tt::ScopedLock l(g_wavemap_mtx);
+            tt::SysvScopedLock l(g_wavemap_mtx);
             if (g_wavemap_in.find(id) == g_wavemap_in.end() &&
                 tt::try_alloc_probe(sizeof(decltype(g_wavemap_in)::value_type) + sizeof(void *) * 4u + 64u)) {
                 g_wavemap_in.emplace(id, hwi);
@@ -1884,7 +1885,7 @@ static DWORD WINAPI tt_wavemap_widMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
         if (!tt_poke_copy((void *)dwUser, &id, sizeof(id))) {
             bool owned = false;
             {
-                tt::ScopedLock l(g_wavemap_mtx);
+                tt::SysvScopedLock l(g_wavemap_mtx);
                 auto it = g_wavemap_in.find(id);
                 if (it != g_wavemap_in.end() && it->second == hwi) {
                     g_wavemap_in.erase(it);
@@ -1902,7 +1903,7 @@ static DWORD WINAPI tt_wavemap_widMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
     case WIDM_CLOSE_: {
         HANDLE hwi = nullptr;
         {
-            tt::ScopedLock l(g_wavemap_mtx);
+            tt::SysvScopedLock l(g_wavemap_mtx);
             auto it = g_wavemap_in.find(dwUser);
             if (it == g_wavemap_in.end()) return MMSYSERR_INVALHANDLE_;
             hwi = it->second;
@@ -2095,7 +2096,7 @@ static LRESULT mci_audio_driver_proc(MciAudioKind kind, DWORD_PTR dwDriverId, HA
         inst.dev_id = dev_id;
         bool tracked = false;
         {
-            tt::ScopedLock l(g_mci_audio_mtx);
+            tt::SysvScopedLock l(g_mci_audio_mtx);
             if (tt::try_alloc_probe(sizeof(decltype(g_mci_audio_insts)::value_type) + 64u)) {
                 g_mci_audio_insts.emplace(id, inst);
                 tracked = true;
@@ -2105,14 +2106,14 @@ static LRESULT mci_audio_driver_proc(MciAudioKind kind, DWORD_PTR dwDriverId, HA
         return (LRESULT)id;
     }
     case DRV_CLOSE_: {
-        tt::ScopedLock l(g_mci_audio_mtx);
+        tt::SysvScopedLock l(g_mci_audio_mtx);
         g_mci_audio_insts.erase(dwDriverId);
         return 1;
     }
     case MCI_OPEN_DRIVER_:
         return 0;
     case MCI_CLOSE_DRIVER_: {
-        tt::ScopedLock l(g_mci_audio_mtx);
+        tt::SysvScopedLock l(g_mci_audio_mtx);
         auto it = g_mci_audio_insts.find(dwDriverId);
         if (it != g_mci_audio_insts.end()) it->second.mode = MCI_MODE_STOP_;
         return 0;
@@ -2163,7 +2164,7 @@ static LRESULT mci_audio_driver_proc(MciAudioKind kind, DWORD_PTR dwDriverId, HA
         if (!((DWORD)lParam1 & MCI_STATUS_ITEM_)) return MCIERR_MISSING_PARAMETER_;
         MCI_STATUS_PARMS_ p = {};
         memcpy(&p, (const void *)lParam2, sizeof(p));
-        tt::ScopedLock l(g_mci_audio_mtx);
+        tt::SysvScopedLock l(g_mci_audio_mtx);
         auto it = g_mci_audio_insts.find(dwDriverId);
         if (it == g_mci_audio_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         switch (p.dwItem) {
@@ -2180,35 +2181,35 @@ static LRESULT mci_audio_driver_proc(MciAudioKind kind, DWORD_PTR dwDriverId, HA
         return tt_poke_copy((void *)lParam2, &p, sizeof(p)) ? 0 : MCIERR_NULL_PARAMETER_BLOCK_;
     }
     case MCI_PLAY_: {
-        tt::ScopedLock l(g_mci_audio_mtx);
+        tt::SysvScopedLock l(g_mci_audio_mtx);
         auto it = g_mci_audio_insts.find(dwDriverId);
         if (it == g_mci_audio_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         it->second.mode = MCI_MODE_PLAY_;
         return 0;
     }
     case MCI_STOP_: {
-        tt::ScopedLock l(g_mci_audio_mtx);
+        tt::SysvScopedLock l(g_mci_audio_mtx);
         auto it = g_mci_audio_insts.find(dwDriverId);
         if (it == g_mci_audio_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         it->second.mode = MCI_MODE_STOP_;
         return 0;
     }
     case MCI_PAUSE_: {
-        tt::ScopedLock l(g_mci_audio_mtx);
+        tt::SysvScopedLock l(g_mci_audio_mtx);
         auto it = g_mci_audio_insts.find(dwDriverId);
         if (it == g_mci_audio_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         if (it->second.mode == MCI_MODE_PLAY_) it->second.mode = MCI_MODE_PAUSE_;
         return 0;
     }
     case MCI_RESUME_: {
-        tt::ScopedLock l(g_mci_audio_mtx);
+        tt::SysvScopedLock l(g_mci_audio_mtx);
         auto it = g_mci_audio_insts.find(dwDriverId);
         if (it == g_mci_audio_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         if (it->second.mode == MCI_MODE_PAUSE_) it->second.mode = MCI_MODE_PLAY_;
         return 0;
     }
     case MCI_SEEK_: {
-        tt::ScopedLock l(g_mci_audio_mtx);
+        tt::SysvScopedLock l(g_mci_audio_mtx);
         auto it = g_mci_audio_insts.find(dwDriverId);
         if (it == g_mci_audio_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         if (MCI_SEEK_PARMS_ p; lParam2 && tt_peek_copy(&p, (const void *)lParam2, sizeof(p))) it->second.position = p.dwTo;
@@ -2216,7 +2217,7 @@ static LRESULT mci_audio_driver_proc(MciAudioKind kind, DWORD_PTR dwDriverId, HA
         return 0;
     }
     case MCI_SET_: {
-        tt::ScopedLock l(g_mci_audio_mtx);
+        tt::SysvScopedLock l(g_mci_audio_mtx);
         auto it = g_mci_audio_insts.find(dwDriverId);
         if (it == g_mci_audio_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         if (MCI_SET_PARMS_ p; lParam2 && tt_peek_copy(&p, (const void *)lParam2, sizeof(p)) && ((DWORD)lParam1 & 0x00000400u /* MCI_SET_TIME_FORMAT */))
@@ -2403,7 +2404,7 @@ static HRESULT WINAPI dmport_DownloadInstrument(EmulatedDMusicPort *self, void *
     if (dwNumNoteRanges && (!pNoteRanges || !tt_mem_readable(pNoteRanges, sizeof(DWORD)))) return E_INVALIDARG;
     EmulatedDownloadedInst *ret = nullptr;
     {
-        tt::ScopedLock l(self->mtx);
+        tt::SysvScopedLock l(self->mtx);
         for (auto &e : self->downloaded) {
             if (e.inst_key == pInst) {
                 e.count++;
@@ -2430,7 +2431,7 @@ static HRESULT WINAPI dmport_DownloadInstrument(EmulatedDMusicPort *self, void *
     if (!tt_probe_poke_copy(pp, &out_p, sizeof out_p)) {
         bool drop_table = false;
         {
-            tt::ScopedLock l(self->mtx);
+            tt::SysvScopedLock l(self->mtx);
             for (auto it = self->downloaded.begin(); it != self->downloaded.end(); ++it) {
                 if (it->obj == ret) {
                     if (--it->count == 0) {
@@ -2529,7 +2530,7 @@ static HRESULT WINAPI dmport_Activate(EmulatedDMusicPort *self, BOOL fActive)
     if (fActive) {
         UINT dev_id = 0;
         {
-            tt::ScopedLock l(self->mtx);
+            tt::SysvScopedLock l(self->mtx);
             if (self->active) return S_OK;
             dev_id = self->dev_id;
         }
@@ -2538,7 +2539,7 @@ static HRESULT WINAPI dmport_Activate(EmulatedDMusicPort *self, BOOL fActive)
         if (open_fn) open_fn(&opened, dev_id, 0, 0, 0);
         HANDLE dup_close = nullptr;
         {
-            tt::ScopedLock l(self->mtx);
+            tt::SysvScopedLock l(self->mtx);
             if (!self->active && !self->hmo) { self->hmo = opened; self->active = TRUE; }
             else { dup_close = opened; self->active = TRUE; }
         }
@@ -2549,7 +2550,7 @@ static HRESULT WINAPI dmport_Activate(EmulatedDMusicPort *self, BOOL fActive)
     } else {
         HANDLE to_close = nullptr;
         {
-            tt::ScopedLock l(self->mtx);
+            tt::SysvScopedLock l(self->mtx);
             if (!self->active) return S_OK;
             to_close = self->hmo;
             self->hmo = nullptr;

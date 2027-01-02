@@ -16,6 +16,7 @@
  * last object went away.
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "com.h"
 #include "proclist.h"
 #include "util/call_refs.h"
@@ -740,7 +741,7 @@ public:
                 memcpy(copy.data(), pidl, sz);
             }
         }
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         bool desel = (uFlags & 0x00000004u /* SVSI_DESELECTOTHERS */) != 0;
         if (copy.empty()) {
             if (desel) selected_.clear();
@@ -783,7 +784,7 @@ public:
             return E_INVALIDARG;
         std::vector<std::vector<BYTE>> items;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             items = selected_;
         }
         if (kind == 1 /* SVGIO_SELECTION */ && items.empty())
@@ -834,7 +835,7 @@ public:
         memcpy(w, lpMenuWidths, sizeof w);
         w[0] = 0; w[2] = 0; w[4] = 0; /* browser owns File(0), View(2), Window(4) groups */
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (merged_menus_.find(hmenuShared) == merged_menus_.end() &&
                 !tt::try_hash_insert_probe(merged_menus_))
                 return E_OUTOFMEMORY;
@@ -938,7 +939,7 @@ class DesktopDispatch final : public Obj<DesktopDispatch, IWebBrowser2_> {
         u_hist = url;
         u_loc = url;
         u_name.assign(nm_p, nm_n);
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         size_t next_sz = (hist_pos_ + 1 < history_.size()) ? (hist_pos_ + 2) : (history_.size() + 1);
         if (!tt::try_vec_grow(history_, next_sz)) return E_OUTOFMEMORY;
         if (hist_pos_ + 1 < history_.size()) history_.resize(hist_pos_ + 1);
@@ -1005,7 +1006,7 @@ public:
     TT_DISPATCH_TYPEINFO(IID_IWebBrowser2_)
     HRESULT WINAPI GoBack() override
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (hist_pos_ == 0 || history_.empty()) return E_FAIL;
         hist_pos_--;
         loc_url_ = history_[hist_pos_];
@@ -1013,7 +1014,7 @@ public:
     }
     HRESULT WINAPI GoForward() override
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (history_.empty() || hist_pos_ + 1 >= history_.size()) return E_FAIL;
         hist_pos_++;
         loc_url_ = history_[hist_pos_];
@@ -1050,16 +1051,16 @@ public:
     }
     HRESULT WINAPI get_TopLevelContainer(short *v) override { return exp_poke_val(v, (short)-1) ? S_OK : E_POINTER; }
     HRESULT WINAPI get_Type(WCHAR **v) override { return exp_poke_bstr(v, u"Shell Folder View"); }
-    HRESULT WINAPI get_Left(LONG *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; LONG val; { tt::ScopedLock l(mu_); val = left_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_Left(LONG *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; LONG val; { tt::SysvScopedLock l(mu_); val = left_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_Left(LONG v) override { tt::ScopedLock l(mu_); left_ = v; return S_OK; }
-    HRESULT WINAPI get_Top(LONG *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; LONG val; { tt::ScopedLock l(mu_); val = top_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_Top(LONG *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; LONG val; { tt::SysvScopedLock l(mu_); val = top_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_Top(LONG v) override { tt::ScopedLock l(mu_); top_ = v; return S_OK; }
-    HRESULT WINAPI get_Width(LONG *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; LONG val; { tt::ScopedLock l(mu_); val = width_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_Width(LONG *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; LONG val; { tt::SysvScopedLock l(mu_); val = width_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_Width(LONG v) override { tt::ScopedLock l(mu_); width_ = v; return S_OK; }
-    HRESULT WINAPI get_Height(LONG *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; LONG val; { tt::ScopedLock l(mu_); val = height_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_Height(LONG *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; LONG val; { tt::SysvScopedLock l(mu_); val = height_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_Height(LONG v) override { tt::ScopedLock l(mu_); height_ = v; return S_OK; }
-    HRESULT WINAPI get_LocationName(WCHAR **v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; std::u16string s; { tt::ScopedLock l(mu_); s = loc_name_; } return exp_poke_bstr(v, s); }
-    HRESULT WINAPI get_LocationURL(WCHAR **v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; std::u16string s; { tt::ScopedLock l(mu_); s = loc_url_; } return exp_poke_bstr(v, s); }
+    HRESULT WINAPI get_LocationName(WCHAR **v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; std::u16string s; { tt::SysvScopedLock l(mu_); s = loc_name_; } return exp_poke_bstr(v, s); }
+    HRESULT WINAPI get_LocationURL(WCHAR **v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; std::u16string s; { tt::SysvScopedLock l(mu_); s = loc_url_; } return exp_poke_bstr(v, s); }
     HRESULT WINAPI get_Busy(short *v) override { return exp_poke_val(v, (short)0) ? S_OK : E_POINTER; }
     HRESULT WINAPI Quit() override { return E_FAIL; }
     HRESULT WINAPI ClientToWindow(int *pcx, int *pcy) override
@@ -1092,7 +1093,7 @@ public:
         }
         ExpVarBox *old = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             auto it = props_.find(*kp);
             if (it != props_.end()) { old = it->second; it->second = box; }
             else {
@@ -1117,7 +1118,7 @@ public:
         {
             std::u16string k;
             if (!prop || !exp_read_wstr(prop, k) || k.empty()) return E_INVALIDARG;
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             auto it = props_.find(k);
             if (it != props_.end() && it->second) { box = it->second; box->grab(); }
         }
@@ -1138,17 +1139,17 @@ public:
     HRESULT WINAPI get_HWND(intptr_t *v) override { return exp_poke_val(v, (intptr_t)desktop()) ? S_OK : E_POINTER; }
     HRESULT WINAPI get_FullName(WCHAR **v) override { return exp_poke_bstr(v, u"C:\\Windows\\explorer.exe"); }
     HRESULT WINAPI get_Path(WCHAR **v) override { return exp_poke_bstr(v, u"C:\\Windows\\"); }
-    HRESULT WINAPI get_Visible(short *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; short val; { tt::ScopedLock l(mu_); val = visible_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_Visible(short *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; short val; { tt::SysvScopedLock l(mu_); val = visible_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_Visible(short v) override { tt::ScopedLock l(mu_); visible_ = v ? -1 : 0; return S_OK; }
-    HRESULT WINAPI get_StatusBar(short *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; short val; { tt::ScopedLock l(mu_); val = statusbar_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_StatusBar(short *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; short val; { tt::SysvScopedLock l(mu_); val = statusbar_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_StatusBar(short v) override { tt::ScopedLock l(mu_); statusbar_ = v ? -1 : 0; return S_OK; }
-    HRESULT WINAPI get_StatusText(WCHAR **v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; std::u16string s; { tt::ScopedLock l(mu_); s = status_text_; } return exp_poke_bstr(v, s); }
-    HRESULT WINAPI put_StatusText(WCHAR *s) override { std::u16string tmp; if (!exp_read_wstr(s, tmp)) return E_INVALIDARG; tt::ScopedLock l(mu_); status_text_ = std::move(tmp); return S_OK; }
-    HRESULT WINAPI get_ToolBar(int *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; int val; { tt::ScopedLock l(mu_); val = toolbar_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_StatusText(WCHAR **v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; std::u16string s; { tt::SysvScopedLock l(mu_); s = status_text_; } return exp_poke_bstr(v, s); }
+    HRESULT WINAPI put_StatusText(WCHAR *s) override { std::u16string tmp; if (!exp_read_wstr(s, tmp)) return E_INVALIDARG; tt::SysvScopedLock l(mu_); status_text_ = std::move(tmp); return S_OK; }
+    HRESULT WINAPI get_ToolBar(int *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; int val; { tt::SysvScopedLock l(mu_); val = toolbar_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_ToolBar(int v) override { tt::ScopedLock l(mu_); toolbar_ = v; return S_OK; }
-    HRESULT WINAPI get_MenuBar(short *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; short val; { tt::ScopedLock l(mu_); val = menubar_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_MenuBar(short *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; short val; { tt::SysvScopedLock l(mu_); val = menubar_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_MenuBar(short v) override { tt::ScopedLock l(mu_); menubar_ = v ? -1 : 0; return S_OK; }
-    HRESULT WINAPI get_FullScreen(short *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; short val; { tt::ScopedLock l(mu_); val = fullscreen_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_FullScreen(short *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; short val; { tt::SysvScopedLock l(mu_); val = fullscreen_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_FullScreen(short v) override { tt::ScopedLock l(mu_); fullscreen_ = v ? -1 : 0; return S_OK; }
     HRESULT WINAPI Navigate2(VAR *url, VAR *, VAR *, VAR *, VAR *) override
     {
@@ -1167,19 +1168,19 @@ public:
     }
     HRESULT WINAPI ShowBrowserBar(VAR *, VAR *, VAR *) override { return S_OK; }
     HRESULT WINAPI get_ReadyState(int *v) override { return exp_poke_val(v, 4) ? S_OK : E_POINTER; }
-    HRESULT WINAPI get_Offline(short *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; short val; { tt::ScopedLock l(mu_); val = offline_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_Offline(short *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; short val; { tt::SysvScopedLock l(mu_); val = offline_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_Offline(short v) override { tt::ScopedLock l(mu_); offline_ = v ? -1 : 0; return S_OK; }
-    HRESULT WINAPI get_Silent(short *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; short val; { tt::ScopedLock l(mu_); val = silent_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_Silent(short *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; short val; { tt::SysvScopedLock l(mu_); val = silent_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_Silent(short v) override { tt::ScopedLock l(mu_); silent_ = v ? -1 : 0; return S_OK; }
-    HRESULT WINAPI get_RegisterAsBrowser(short *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; short val; { tt::ScopedLock l(mu_); val = reg_browser_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_RegisterAsBrowser(short *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; short val; { tt::SysvScopedLock l(mu_); val = reg_browser_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_RegisterAsBrowser(short v) override { tt::ScopedLock l(mu_); reg_browser_ = v ? -1 : 0; return S_OK; }
-    HRESULT WINAPI get_RegisterAsDropTarget(short *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; short val; { tt::ScopedLock l(mu_); val = reg_drop_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_RegisterAsDropTarget(short *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; short val; { tt::SysvScopedLock l(mu_); val = reg_drop_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_RegisterAsDropTarget(short v) override { tt::ScopedLock l(mu_); reg_drop_ = v ? -1 : 0; return S_OK; }
-    HRESULT WINAPI get_TheaterMode(short *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; short val; { tt::ScopedLock l(mu_); val = theater_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_TheaterMode(short *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; short val; { tt::SysvScopedLock l(mu_); val = theater_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_TheaterMode(short v) override { tt::ScopedLock l(mu_); theater_ = v ? -1 : 0; return S_OK; }
-    HRESULT WINAPI get_AddressBar(short *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; short val; { tt::ScopedLock l(mu_); val = addrbar_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_AddressBar(short *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; short val; { tt::SysvScopedLock l(mu_); val = addrbar_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_AddressBar(short v) override { tt::ScopedLock l(mu_); addrbar_ = v ? -1 : 0; return S_OK; }
-    HRESULT WINAPI get_Resizable(short *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; short val; { tt::ScopedLock l(mu_); val = resizable_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_Resizable(short *v) override { if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER; short val; { tt::SysvScopedLock l(mu_); val = resizable_; } return exp_poke_val(v, val) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_Resizable(short v) override { tt::ScopedLock l(mu_); resizable_ = v ? -1 : 0; return S_OK; }
 };
 
@@ -1261,7 +1262,7 @@ public:
         LONG i = (idx.vt == VT_I4 || idx.vt == VT_INT) ? idx.i4 : (idx.vt == VT_I2 ? idx.i2 : -1);
         ExpDispRef *snap = nullptr;
         {
-            tt::ScopedLock l(g_sw_lock);
+            tt::SysvScopedLock l(g_sw_lock);
             if (i >= 0 && (size_t)i < g_sw_entries.size()) {
                 snap = g_sw_entries[(size_t)i].disp;
                 if (snap) snap->grab();
@@ -1371,7 +1372,7 @@ public:
         if (!tt_probe_out_ptr((void **)o)) return E_POINTER;
         std::vector<ExpDispRef *> snap;
         {
-            tt::ScopedLock l(g_sw_lock);
+            tt::SysvScopedLock l(g_sw_lock);
             if (!g_sw_entries.empty() && !tt::try_vec_grow(snap, g_sw_entries.size())) return E_OUTOFMEMORY;
             for (const auto &e : g_sw_entries) {
                 if (e.disp) { e.disp->grab(); snap.push_back(e.disp); }
@@ -1402,7 +1403,7 @@ public:
         LONG cookie = 0;
         bool pushed = false;
         {
-            tt::ScopedLock l(g_sw_lock);
+            tt::SysvScopedLock l(g_sw_lock);
             if (tt::try_vec_grow(g_sw_entries, g_sw_entries.size() + 1u)) {
                 cookie = g_sw_next_cookie++;
                 if (g_sw_next_cookie <= 0) g_sw_next_cookie = 1;
@@ -1417,7 +1418,7 @@ public:
         if (!tt_poke_copy(c, &cookie, sizeof cookie)) {
             ExpDispRef *to_rel = nullptr;
             {
-                tt::ScopedLock l(g_sw_lock);
+                tt::SysvScopedLock l(g_sw_lock);
                 for (auto it = g_sw_entries.begin(); it != g_sw_entries.end(); ++it) {
                     if (it->cookie == cookie) {
                         to_rel = it->disp;
@@ -1439,14 +1440,14 @@ public:
         if (pvarloc && tt_mem_readable(pvarloc, sizeof *pvarloc)) extract_pidl_bytes(pvarloc, &loc);
         LONG cookie;
         {
-            tt::ScopedLock l(g_sw_lock);
+            tt::SysvScopedLock l(g_sw_lock);
             if (!tt::try_vec_grow(g_sw_entries, g_sw_entries.size() + 1u)) return E_OUTOFMEMORY;
             cookie = g_sw_next_cookie++;
             if (g_sw_next_cookie <= 0) g_sw_next_cookie = 1;
             g_sw_entries.push_back({ cookie, lThreadId, swClass, nullptr, std::move(loc) });
         }
         if (!tt_probe_poke_copy(c, &cookie, sizeof cookie)) {
-            tt::ScopedLock l(g_sw_lock);
+            tt::SysvScopedLock l(g_sw_lock);
             for (auto it = g_sw_entries.begin(); it != g_sw_entries.end(); ++it) {
                 if (it->cookie == cookie && it->disp == nullptr) {
                     g_sw_entries.erase(it);
@@ -1481,7 +1482,7 @@ public:
         if (cookie == 0) return E_INVALIDARG;
         std::vector<uint8_t> pidl;
         if (!extract_pidl_bytes(loc, &pidl)) return E_INVALIDARG;
-        tt::ScopedLock l(g_sw_lock);
+        tt::SysvScopedLock l(g_sw_lock);
         for (auto &e : g_sw_entries) {
             if (e.cookie == cookie) { e.loc = std::move(pidl); return S_OK; }
         }
@@ -1517,7 +1518,7 @@ public:
             } else {
                 has_loc = extract_pidl_bytes(loc, &want);
             }
-            tt::ScopedLock l(g_sw_lock);
+            tt::SysvScopedLock l(g_sw_lock);
             for (const auto &e : g_sw_entries) {
                 if (e.cls != cls) continue;
                 if (by_cookie) {

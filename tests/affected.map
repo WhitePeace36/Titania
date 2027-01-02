@@ -30832,3 +30832,14 @@ src/dhcpcsvc.cpp                       ^test_h85_p3_perf10_1440\b
 src/wic_meta.cpp                       ^test_h85_p3_perf10_1440\b
 src/console_output.cpp                 ^test_h85_p3_perf10_1440\b
 tests/test_h85_p3_perf10_1440.c        ^test_h85_p3_perf10_1440\b
+src/directml.cpp                       ^test_h85_p3_perf11_1440\b
+src/explorer.cpp                       ^test_h85_p3_perf11_1440\b
+src/mm_drivers.cpp                     ^test_h85_p3_perf11_1440\b
+src/msi_api.cpp                        ^test_h85_p3_perf11_1440\b
+src/dxva2.cpp                          ^test_h85_p3_perf11_1440\b
+src/winusb.cpp                         ^test_h85_p3_perf11_1440\b
+src/combase_internal_ext.cpp           ^test_h85_p3_perf11_1440\b
+src/kernel32_ext.cpp                   ^test_h85_p3_perf11_1440\b
+src/wbemdisp.cpp                       ^test_h85_p3_perf11_1440\b
+src/tapi32.cpp                         ^test_h85_p3_perf11_1440\b
+tests/test_h85_p3_perf11_1440.c        ^test_h85_p3_perf11_1440\b

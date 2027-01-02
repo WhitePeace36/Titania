@@ -3,6 +3,7 @@
  * Handles are small integers in a process-wide table; each refers to a reference-counted object.
  */
 #include "msi.h"
+#include "util/sysv_lock.h"
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -27,7 +28,7 @@ static std::vector<DWORD> free_handles;
 
 DWORD handle_new(Obj *o)
 {
-    tt::ScopedLock l(handles_lock);
+    tt::SysvScopedLock l(handles_lock);
     if (!free_handles.empty()) {
         o->add_ref();
         DWORD h = free_handles.back();
@@ -42,7 +43,7 @@ DWORD handle_new(Obj *o)
 }
 Obj *handle_get(DWORD h, ObjType t)
 {
-    tt::ScopedLock l(handles_lock);
+    tt::SysvScopedLock l(handles_lock);
     if (!h || h >= handles.size() || !handles[h] || handles[h]->type != t) return nullptr;
     handles[h]->add_ref();
     return handles[h];
@@ -51,7 +52,7 @@ bool handle_close(DWORD h)
 {
     Obj *o;
     {
-        tt::ScopedLock l(handles_lock);
+        tt::SysvScopedLock l(handles_lock);
         if (!h || h >= handles.size() || !handles[h]) return false;
         o = handles[h];
         handles[h] = nullptr;
@@ -64,7 +65,7 @@ bool handle_close_if(DWORD h, Obj *expected)
 {
     Obj *o;
     {
-        tt::ScopedLock l(handles_lock);
+        tt::SysvScopedLock l(handles_lock);
         if (!h || h >= handles.size() || handles[h] != expected) return false;
         o = handles[h];
         handles[h] = nullptr;
@@ -80,7 +81,7 @@ UINT handle_close_all()
     for (;;) {
         Obj *one = nullptr;
         {
-            tt::ScopedLock l(handles_lock);
+            tt::SysvScopedLock l(handles_lock);
             size_t live = 0;
             for (size_t i = 1; i < handles.size(); i++) if (handles[i]) live++;
             if (live == 0) {
@@ -309,7 +310,7 @@ static WINAPI UINT tt_MsiDatabaseCommit(DWORD h)
     if (DWORD rh = remote_of(h, O_DB)) return r_db_commit(rh);
     Ptr<Database> db = get<Database>(h, O_DB);
     if (!db) return ERROR_INVALID_HANDLE;
-    tt::ScopedLock l(db->lock);
+    tt::SysvScopedLock l(db->lock);
     return db->commit();
 }
 static WINAPI int tt_MsiGetDatabaseState(DWORD h)
@@ -345,7 +346,7 @@ static UINT open_view(DWORD hdb, const ustr &q, DWORD *ph)
     v->db = db;
     UINT r;
     {
-        tt::ScopedLock l(db->lock);
+        tt::SysvScopedLock l(db->lock);
         r = sql_prepare(db.get(), q, v->q);
     }
     if (r) return r;
@@ -383,7 +384,7 @@ static WINAPI UINT tt_MsiDatabaseOpenViewA(DWORD hdb, const char *q, DWORD *ph)
 
 static void snapshot_record_fields(const Record &src, Record &dst)
 {
-    tt::ScopedLock l(src.lock);
+    tt::SysvScopedLock l(src.lock);
     dst.f = src.f;
 }
 
@@ -413,7 +414,7 @@ static WINAPI UINT tt_MsiViewExecute(DWORD hv, DWORD hrec)
     UINT r = sql_execute(v->db.get(), *v->q, pcopy.get(), &new_results);
     if (r != ERROR_SUCCESS) new_results.clear();
     {
-        tt::ScopedLock vl(v->lock);
+        tt::SysvScopedLock vl(v->lock);
         v->results.swap(new_results);
         v->pos = 0;
         v->executed = r == ERROR_SUCCESS;
@@ -439,7 +440,7 @@ static WINAPI UINT tt_MsiViewFetch(DWORD hv, DWORD *phrec)
     Ptr<Record> src;
     size_t row_pos = 0;
     {
-        tt::ScopedLock vl(v->lock);
+        tt::SysvScopedLock vl(v->lock);
         if (!v->executed || !v->q || !sql_is_select(*v->q)) return E_FUNCTION_FAILED;
         if (v->pos >= v->results.size()) { v->pos = 0; return ERROR_NO_MORE_ITEMS; }
         src = v->results[v->pos++];
@@ -468,7 +469,7 @@ static WINAPI UINT tt_MsiViewClose(DWORD hv)
     if (!v) return ERROR_INVALID_HANDLE;
     std::vector<Ptr<Record>> doomed;
     {
-        tt::ScopedLock vl(v->lock);
+        tt::SysvScopedLock vl(v->lock);
         doomed.swap(v->results);
         v->pos = 0;
         v->executed = false;
@@ -495,7 +496,7 @@ static WINAPI UINT tt_MsiViewGetColumnInfo(DWORD hv, int kind, DWORD *phrec)
     if (kind != 0 && kind != 1) return ERROR_INVALID_PARAMETER;
     std::vector<ustr> names, types;
     {
-        tt::ScopedLock l(v->db->lock);
+        tt::SysvScopedLock l(v->db->lock);
         if (!sql_columns(v->db.get(), *v->q, names, types)) return E_FUNCTION_FAILED;
     }
     Ptr<Record> r(new (std::nothrow) Record(names.size()));
@@ -519,20 +520,20 @@ static WINAPI UINT tt_MsiViewModify(DWORD hv, int mode, DWORD hrec)
     if (rh) {
         Record copy(rec->count());
         {
-            tt::ScopedLock rl(rec->lock);
+            tt::SysvScopedLock rl(rec->lock);
             copy.f = rec->f;
             copy.host = rec->host;
         }
         UINT r = r_view_modify(rh, mode, &copy);
         {
-            tt::ScopedLock rl(rec->lock);
+            tt::SysvScopedLock rl(rec->lock);
             rec->f = std::move(copy.f);
             rec->host = copy.host;
         }
         copy.host = 0;
         return r;
     }
-    tt::ScopedLock rl(rec->lock);
+    tt::SysvScopedLock rl(rec->lock);
     if ((mode == 0 || mode == 2) && !rec->row && rec->join_rows.empty()) return E_FUNCTION_FAILED;   /* not a fetched record */
     return view_modify(v.get(), mode, rec.get());
 }
@@ -555,7 +556,7 @@ static WINAPI int tt_MsiViewGetErrorW(DWORD hv, WCHAR *buf, DWORD *len)
     int err = 0;
     ustr col;
     {
-        tt::ScopedLock l(v->db->lock);
+        tt::SysvScopedLock l(v->db->lock);
         err = (int)v->last_error;
         if (v->last_error_col >= 0 && v->q) {
             Table *t = nullptr;
@@ -565,7 +566,7 @@ static WINAPI int tt_MsiViewGetErrorW(DWORD hv, WCHAR *buf, DWORD *len)
     }
     UINT cr = copy_out_w(col, buf, len);
     if (cr == ERROR_MORE_DATA || cr == ERROR_SUCCESS) {
-        tt::ScopedLock l(v->db->lock);
+        tt::SysvScopedLock l(v->db->lock);
         v->last_error = 0;
         v->last_error_col = -1;
     }
@@ -592,7 +593,7 @@ static WINAPI int tt_MsiViewGetErrorA(DWORD hv, char *buf, DWORD *len)
     int err = 0;
     ustr col;
     {
-        tt::ScopedLock l(v->db->lock);
+        tt::SysvScopedLock l(v->db->lock);
         err = (int)v->last_error;
         if (v->last_error_col >= 0 && v->q) {
             Table *t = nullptr;
@@ -602,7 +603,7 @@ static WINAPI int tt_MsiViewGetErrorA(DWORD hv, char *buf, DWORD *len)
     }
     UINT cr = copy_out_a(col, buf, len);
     if (cr == ERROR_MORE_DATA || cr == ERROR_SUCCESS) {
-        tt::ScopedLock l(v->db->lock);
+        tt::SysvScopedLock l(v->db->lock);
         v->last_error = 0;
         v->last_error_col = -1;
     }
@@ -622,7 +623,7 @@ static UINT primary_keys(DWORD hdb, const ustr &table, DWORD *phrec)
     if (rh) return r_primary_keys(rh, table, phrec);
     Ptr<Record> r;
     {
-        tt::ScopedLock l(db->lock);
+        tt::SysvScopedLock l(db->lock);
         /* the catalog tables are not tables of the database to it (Win11 26100: _Tables is ERROR_INVALID_TABLE) */
         Table *t = table == u"_Tables" || table == u"_Columns" ? nullptr : db->table(table);
         if (!t) return E_INVALID_TABLE;
@@ -666,7 +667,7 @@ static int table_persistent(DWORD hdb, const ustr &table)
     Ptr<Database> db = db_of(hdb);
     if (!db) return 3;
     if (table == u"_Tables" || table == u"_Columns" || table == u"_Streams" || table == u"_Storages") return 2;
-    tt::ScopedLock l(db->lock);
+    tt::SysvScopedLock l(db->lock);
     Table *t = db->table(table);
     if (!t) return 2;
     return t->temporary ? 0 : 1;
@@ -730,7 +731,7 @@ static WINAPI int tt_MsiRecordGetInteger(DWORD h, UINT i)
 {
     Ptr<Record> r = get<Record>(h, O_RECORD);
     if (!r || !r->in(i)) return NULLINT;
-    tt::ScopedLock l(r->lock);
+    tt::SysvScopedLock l(r->lock);
     return r->f[i].integer();
 }
 static WINAPI UINT tt_MsiRecordSetInteger(DWORD h, UINT i, int v)
@@ -738,7 +739,7 @@ static WINAPI UINT tt_MsiRecordSetInteger(DWORD h, UINT i, int v)
     Ptr<Record> r = get<Record>(h, O_RECORD);
     if (!r) return ERROR_INVALID_HANDLE;
     if (!r->in(i)) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock l(r->lock);
+    tt::SysvScopedLock l(r->lock);
     r->f[i] = Field::of(v);
     return ERROR_SUCCESS;
 }
@@ -746,7 +747,7 @@ static UINT record_string(DWORD h, UINT i, ustr &s)
 {
     Ptr<Record> r = get<Record>(h, O_RECORD);
     if (!r) return ERROR_INVALID_HANDLE;
-    tt::ScopedLock l(r->lock);
+    tt::SysvScopedLock l(r->lock);
     if (r->in(i) && (r->f[i].k == Field::STREAM || r->f[i].k == Field::STORAGE)) return 1804;   /* ERROR_INVALID_DATATYPE */
     s = r->str(i);
     return ERROR_SUCCESS;
@@ -774,7 +775,7 @@ static UINT record_set_string(DWORD h, UINT i, ustr &&s)
     if (!r->in(i)) return ERROR_INVALID_PARAMETER;
     Field f;
     if (!s.empty()) { f.k = Field::STR; f.s = std::move(s); }
-    tt::ScopedLock l(r->lock);
+    tt::SysvScopedLock l(r->lock);
     r->f[i] = std::move(f);
     return ERROR_SUCCESS;
 }
@@ -802,14 +803,14 @@ static WINAPI BOOL tt_MsiRecordIsNull(DWORD h, UINT i)
 {
     Ptr<Record> r = get<Record>(h, O_RECORD);
     if (!r) return FALSE;
-    tt::ScopedLock l(r->lock);
+    tt::SysvScopedLock l(r->lock);
     return r->null(i);
 }
 static WINAPI UINT tt_MsiRecordClearData(DWORD h)
 {
     Ptr<Record> r = get<Record>(h, O_RECORD);
     if (!r) return ERROR_INVALID_HANDLE;
-    tt::ScopedLock l(r->lock);
+    tt::SysvScopedLock l(r->lock);
     for (auto &f : r->f) f = Field();
     return ERROR_SUCCESS;
 }
@@ -822,7 +823,7 @@ static std::unordered_map<const Blob *, FdBlobInfo> g_fd_blobs;
 bool blob_fd_info(const Blob *b, int *fd_out, uint64_t *size_out)
 {
     if (!b) return false;
-    tt::ScopedLock l(g_fd_blobs_lock);
+    tt::SysvScopedLock l(g_fd_blobs_lock);
     auto it = g_fd_blobs.find(b);
     if (it == g_fd_blobs.end()) return false;
     if (fd_out) *fd_out = it->second.fd;
@@ -845,7 +846,7 @@ std::shared_ptr<Blob> make_fd_blob(int fd, uint64_t fsz)
     auto sp = tt::try_wrap_shared<Blob>(raw, [](Blob *p) {
         int close_fd = -1;
         {
-            tt::ScopedLock l(g_fd_blobs_lock);
+            tt::SysvScopedLock l(g_fd_blobs_lock);
             auto it = g_fd_blobs.find(p);
             if (it != g_fd_blobs.end()) {
                 close_fd = it->second.fd;
@@ -857,7 +858,7 @@ std::shared_ptr<Blob> make_fd_blob(int fd, uint64_t fsz)
     });
     if (!sp) return nullptr;
     {
-        tt::ScopedLock l(g_fd_blobs_lock);
+        tt::SysvScopedLock l(g_fd_blobs_lock);
         if (g_fd_blobs.find(raw) == g_fd_blobs.end() && !tt::try_hash_insert_probe(g_fd_blobs))
             return nullptr;
         g_fd_blobs[raw] = FdBlobInfo{ fd, fsz };
@@ -871,7 +872,7 @@ static WINAPI UINT tt_MsiRecordDataSize(DWORD h, UINT i)
 {
     Ptr<Record> r = get<Record>(h, O_RECORD);
     if (!r || !r->in(i)) return 0;
-    tt::ScopedLock l(r->lock);
+    tt::SysvScopedLock l(r->lock);
     const Field &f = r->f[i];
     switch (f.k) {
     case Field::INT: return sizeof(int);
@@ -897,7 +898,7 @@ static WINAPI UINT tt_MsiRecordReadStream(DWORD h, UINT i, char *buf, DWORD *len
     for (;;) {
         size_t need = 0;
         {
-            tt::ScopedLock l(r->lock);
+            tt::SysvScopedLock l(r->lock);
             Field &f = r->f[i];
             if (f.null()) { out_len = 0; rc = ERROR_SUCCESS; break; }   /* Windows: an empty field reads as nothing */
             if (f.k == Field::STORAGE) { out_len = 0; rc = E_INVALID_DATA; break; }   /* _Storages.Data is a storage, not a readable stream */
@@ -958,7 +959,7 @@ static UINT record_set_stream(DWORD h, UINT i, const char *upath, bool reset)
     if (!r) return ERROR_INVALID_HANDLE;
     if (i == 0 || !r->in(i)) return ERROR_INVALID_PARAMETER;
     if (reset) {
-        tt::ScopedLock l(r->lock);
+        tt::SysvScopedLock l(r->lock);
         if (r->f[i].k != Field::STREAM) return ERROR_INVALID_PARAMETER;
         r->f[i].rpos = 0;
         return ERROR_SUCCESS;
@@ -1006,7 +1007,7 @@ static UINT record_set_stream(DWORD h, UINT i, const char *upath, bool reset)
     }
     Field f; f.k = Field::STREAM; f.blob = b;
     {
-        tt::ScopedLock l(r->lock);
+        tt::SysvScopedLock l(r->lock);
         r->f[i] = std::move(f);
     }
     return ERROR_SUCCESS;
@@ -1104,14 +1105,14 @@ static std::shared_ptr<SummaryInfo> make_tracked_suminfo(const SummaryInfo &src)
     if (!raw) return nullptr;
     auto sp = tt::try_wrap_shared<SummaryInfo>(raw, [](SummaryInfo *p) {
         {
-            tt::ScopedLock l(si_base_mu);
+            tt::SysvScopedLock l(si_base_mu);
             si_base_props.erase(p);
         }
         delete p;
     });
     if (!sp) return nullptr;
     {
-        tt::ScopedLock l(si_base_mu);
+        tt::SysvScopedLock l(si_base_mu);
         if (si_base_props.find(raw) == si_base_props.end() && !tt::try_hash_insert_probe(si_base_props))
             return nullptr;
         si_base_props[raw] = base;
@@ -1135,7 +1136,7 @@ static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
     if (!s) return 14 /* ERROR_OUTOFMEMORY */;
     s->updates = updates;
     if (hdb) {
-        tt::ScopedLock l(db->lock);
+        tt::SysvScopedLock l(db->lock);
         if (db->suminfo_unreadable) return E_INSTALL_PACKAGE_INVALID;
         if (!db->suminfo) {
             db->suminfo = tt::try_make_shared<SummaryInfo>();
@@ -1223,7 +1224,7 @@ static WINAPI UINT tt_MsiSummaryInfoGetPropertyCount(DWORD h, UINT *count)
     if (!tt_mem_writable(count, sizeof(*count))) return ERROR_INVALID_PARAMETER;
     UINT n = 0;
     {
-        tt::ScopedLock l(g_suminfo_mu);
+        tt::SysvScopedLock l(g_suminfo_mu);
         n = (UINT)s->si->props.size();
     }
     return tt_poke_copy(count, &n, sizeof n) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
@@ -1252,7 +1253,7 @@ static UINT suminfo_get(DWORD h, UINT pid, UINT *type, int *iv, FILETIME_ *ft, u
     int ival = 0;
     FILETIME_ ftval = { 0, 0 };
     {
-        tt::ScopedLock l(g_suminfo_mu);
+        tt::SysvScopedLock l(g_suminfo_mu);
         auto it = si->si->props.find(pid);
         t = it == si->si->props.end() ? 0 : it->second.type;
         if (t == 2 || t == 3 || t == 19) ival = it->second.i;
@@ -1379,7 +1380,7 @@ static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *f
     if (!si) return ERROR_INVALID_HANDLE;
     if (in_custom_action() && si->of_package) return E_FUNCTION_FAILED;
     {
-        tt::ScopedLock sl(g_suminfo_mu);
+        tt::SysvScopedLock sl(g_suminfo_mu);
         if (!si->updates) return E_FUNCTION_FAILED;
     }
     if (pid == 0) return E_DATATYPE_MISMATCH;
@@ -1391,12 +1392,12 @@ static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *f
     FILETIME_ ft_val = { 0, 0 };
     if (want == 64 && (!ft || !tt_peek_copy(&ft_val, ft, sizeof ft_val))) return ERROR_INVALID_PARAMETER;
     if (want == 30 && !raw_str) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock sl(g_suminfo_mu);
+    tt::SysvScopedLock sl(g_suminfo_mu);
     if (!si->updates) return E_FUNCTION_FAILED;
     if (!si->si->props.count(pid)) {
         size_t base = 0;
         {
-            tt::ScopedLock l(si_base_mu);
+            tt::SysvScopedLock l(si_base_mu);
             auto it = si_base_props.find(si->si.get());
             if (it != si_base_props.end()) base = it->second;
         }
@@ -1483,7 +1484,7 @@ static WINAPI UINT tt_MsiSummaryInfoPersist(DWORD h)
     Ptr<Database> db;
     std::shared_ptr<SummaryInfo> snap;
     {
-        tt::ScopedLock sl(g_suminfo_mu);
+        tt::SysvScopedLock sl(g_suminfo_mu);
         db = si->db;
         if (!db) return E_FUNCTION_FAILED;   /* opened to read, already persisted, or the database is read-only */
         snap = tt::try_make_shared<SummaryInfo>(*si->si);
@@ -1491,7 +1492,7 @@ static WINAPI UINT tt_MsiSummaryInfoPersist(DWORD h)
     if (!snap) return 14 /* ERROR_OUTOFMEMORY */;
     UINT r = ERROR_SUCCESS;
     {
-        tt::ScopedLock l(db->lock);
+        tt::SysvScopedLock l(db->lock);
         db->suminfo = std::move(snap);
         db->suminfo_unreadable = db->suminfo->props.empty();
         db->dirty = true;
@@ -1548,11 +1549,11 @@ static WINAPI UINT tt_MsiSummaryInfoPersist(DWORD h)
         /* Win11 26100: persist flushes, clears the handle's in-memory properties, and seals it against further set/persist */
         Ptr<Database> old_db;
         {
-            tt::ScopedLock sl(g_suminfo_mu);
+            tt::SysvScopedLock sl(g_suminfo_mu);
             si->si->props.clear();
             si->updates = 0;
             old_db = std::move(si->db);
-            tt::ScopedLock bl(si_base_mu);
+            tt::SysvScopedLock bl(si_base_mu);
             auto it = si_base_props.find(si->si.get());
             if (it != si_base_props.end()) it->second = 0;
         }

@@ -16,6 +16,7 @@
  * answer (a laptop panel): ERROR_GRAPHICS_I2C_ERROR_TRANSMITTING_DATA.
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "com.h"
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
@@ -488,7 +489,7 @@ public:
         void *ptr = nullptr;
         UINT sz = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!in_frame_) return E_FAIL;
             Buf &b = bufs_[BufferType];
             if (b.locked) return E_FAIL;
@@ -509,7 +510,7 @@ public:
             !tt_probe_poke_copy(ppBuffer, &ptr, sizeof(ptr)) ||
             !tt_probe_poke_copy(pBufferSize, &sz, sizeof(sz))) {
             (void)zero_out(ppBuffer);
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             bufs_[BufferType].locked = false;
             return E_POINTER;
         }
@@ -569,7 +570,7 @@ public:
         if (params.pExtensionData &&
             !tt_mem_readable(params.pExtensionData, sizeof(DXVA2_DecodeExtensionData_)))
             return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (!in_frame_) return E_FAIL;
         for (UINT i = 0; i < params.NumCompBuffers; i++) {
             if (descs[i].CompressedBufferType > DXVA2_MAX_BUFFER_TYPE_)
@@ -1117,7 +1118,7 @@ class DeviceManager9 final : public tt::Com<DeviceManager9, IDirect3DDeviceManag
         ProcessorService *ps = nullptr;
         DecoderService *ds = nullptr;
         {
-            tt::ScopedLock l(svc_lock_);
+            tt::SysvScopedLock l(svc_lock_);
             ++svc_gen_;
             svc_dev_ = nullptr;
             ps = proc_svc_; proc_svc_ = nullptr;
@@ -1237,14 +1238,14 @@ public:
             ProcessorService *old_ps = nullptr;
             uint64_t gen = 0;
             {
-                tt::ScopedLock l(svc_lock_);
+                tt::SysvScopedLock l(svc_lock_);
                 gen = svc_gen_;
                 if (svc_dev_ == d && dec_svc_) { ds = dec_svc_; ds->grab(); }
             }
             if (!ds) {
                 fresh = make_d3d_svc<DecoderService>(d);
                 if (!fresh) { d_undo.end(); tt::com_release_safe(d); return E_OUTOFMEMORY; }
-                tt::ScopedLock l(svc_lock_);
+                tt::SysvScopedLock l(svc_lock_);
                 if (svc_gen_ != gen) {
                     ds = fresh; fresh = nullptr;
                 } else {
@@ -1279,14 +1280,14 @@ public:
             DecoderService *old_ds = nullptr;
             uint64_t gen = 0;
             {
-                tt::ScopedLock l(svc_lock_);
+                tt::SysvScopedLock l(svc_lock_);
                 gen = svc_gen_;
                 if (svc_dev_ == d && proc_svc_) { ps = proc_svc_; ps->grab(); }
             }
             if (!ps) {
                 fresh = make_d3d_svc<ProcessorService>(d);
                 if (!fresh) { d_undo.end(); tt::com_release_safe(d); return E_OUTOFMEMORY; }
-                tt::ScopedLock l(svc_lock_);
+                tt::SysvScopedLock l(svc_lock_);
                 if (svc_gen_ != gen) {
                     ps = fresh; fresh = nullptr;
                 } else {
@@ -1429,7 +1430,7 @@ static WINAPI BOOL tt_GetPhysicalMonitorsFromHMONITOR(HMONITOR m, DWORD size, PH
     if (!valid_monitor(m)) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
     uintptr_t h = 0;
     {
-        tt::ScopedLock l(phys_lock);
+        tt::SysvScopedLock l(phys_lock);
         if (!tt::try_vec_grow(phys_handles, phys_handles.size() + 1)) {
             l.unlock();
             tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
@@ -1444,7 +1445,7 @@ static WINAPI BOOL tt_GetPhysicalMonitorsFromHMONITOR(HMONITOR m, DWORD size, PH
     static const char desc[] = "Generic PnP Monitor";
     for (size_t i = 0; i < sizeof(desc); i++) pm.szPhysicalMonitorDescription[i] = (WCHAR)desc[i];
     if (!tt_poke_copy(out, &pm, sizeof(pm))) {
-        tt::ScopedLock l(phys_lock);
+        tt::SysvScopedLock l(phys_lock);
         for (size_t i = 0; i < phys_handles.size(); i++)
             if (phys_handles[i] == h) { phys_handles.erase(phys_handles.begin() + (long)i); break; }
         l.unlock();
@@ -1472,7 +1473,7 @@ static WINAPI HRESULT tt_GetPhysicalMonitorsFromIDirect3DDevice9(tt::IUnknown *d
 }
 static WINAPI BOOL tt_DestroyPhysicalMonitor(HANDLE h)
 {
-    tt::ScopedLock l(phys_lock);
+    tt::SysvScopedLock l(phys_lock);
     for (size_t i = 0; i < phys_handles.size(); i++)
         if (phys_handles[i] == (uintptr_t)h) { phys_handles.erase(phys_handles.begin() + (long)i); return TRUE; }
     l.unlock();
@@ -2109,7 +2110,7 @@ HRESULT WINAPI DxvahdVideoProcessor::SetVideoProcessStreamState(UINT stream, UIN
         { tt::AppCall app; hr = dev_->cbs_.SetVideoProcessStreamState(sw_vp_, stream, state, size, local_data); }
         if (hr < 0) return hr;
     }
-    tt::ScopedLock l(lock_);
+    tt::SysvScopedLock l(lock_);
     if (stream >= streams_.size()) {
         if (!tt::try_vec_grow(streams_, (size_t)stream + 1)) return E_OUTOFMEMORY;
         streams_.resize((size_t)stream + 1);
@@ -2159,7 +2160,7 @@ HRESULT WINAPI DxvahdVideoProcessor::GetVideoProcessStreamState(UINT stream, UIN
             return E_POINTER;
         std::vector<DWORD> pal;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (stream < streams_.size()) {
                 const auto &sp = streams_[stream].palette;
                 if (!sp.empty()) {
@@ -2207,7 +2208,7 @@ HRESULT WINAPI DxvahdVideoProcessor::GetVideoProcessStreamState(UINT stream, UIN
     } snap = {};
     {
         static constexpr StreamStateData def_stream{};
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         const StreamStateData &s = stream < streams_.size() ? static_cast<const StreamStateData &>(streams_[stream]) : def_stream;
         switch (state) {
         case 0: snap.fmt = s.fmt; break;
@@ -2258,7 +2259,7 @@ HRESULT WINAPI DxvahdVideoProcessor::VideoProcessBltHD(void *out_surface, UINT o
     /* Snapshot source/dest rects under lock, then invoke StretchRect on D3D9 device if available. */
     DXVAHD_BLT_STATE_TARGET_RECT_DATA_ target_rect;
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         target_rect = target_rect_;
         for (UINT i = 0; i < stream_count; i++) {
             if (i < streams_.size()) {

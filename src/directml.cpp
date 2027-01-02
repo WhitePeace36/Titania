@@ -15,6 +15,7 @@
  * All guest COM invocations happen off-lock under tt::AppCall; all guest pointers are probed.
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #define DML_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #include "com.h"
 #include "util/com_box.h"
@@ -596,7 +597,7 @@ public:
         tt::TryBuf copy_bytes;
         tt::ComBoxNode<tt::IUnknown> *copy_node = nullptr;
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             for (const auto &e : entries_) {
                 if (memcmp(&e.guid, &g, sizeof(GUID)) == 0) {
                     found = true;
@@ -667,7 +668,7 @@ public:
             if (!tt_probe_peek_copy(buf.data(), data, dataSize)) return E_POINTER;
         }
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             bool matched = false;
             for (auto it = entries_.begin(); it != entries_.end(); ++it) {
                 if (memcmp(&it->guid, &g, sizeof(GUID)) == 0) {
@@ -709,7 +710,7 @@ public:
         tt::ComBoxNode<tt::IUnknown> *old_iface = nullptr;
         bool oom = false;
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             bool matched = false;
             for (auto it = entries_.begin(); it != entries_.end(); ++it) {
                 if (memcmp(&it->guid, &g, sizeof(GUID)) == 0) {
@@ -756,7 +757,7 @@ public:
         std::u16string s;
         bool oom = false;
         if (name && !tt_peek_guest_wstr(name, s, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
-        tt::ScopedLock lk(lock_);
+        tt::SysvScopedLock lk(lock_);
         name_ = std::move(s);
         return S_OK;
     }
@@ -1974,7 +1975,7 @@ public:
     {
         UINT32 count = 0;
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             count = (UINT32)ops_.size();
         }
         if (ret && tt_mem_writable(ret, sizeof(*ret))) {
@@ -2012,7 +2013,7 @@ public:
         }
         std::vector<tt::ComPtr<DmlCompiledOperator>> old;
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             old.swap(ops_);
             ops_.swap(next);
         }
@@ -2054,7 +2055,7 @@ class DmlBindingTable final : public DmlLiveCom<DmlBindingTable, IDMLBindingTabl
         {
             BindDropState *list = nullptr;
             {
-                tt::ScopedLock lk(mu);
+                tt::SysvScopedLock lk(mu);
                 dead = true;
                 list = head;
                 head = nullptr;
@@ -2066,7 +2067,7 @@ class DmlBindingTable final : public DmlLiveCom<DmlBindingTable, IDMLBindingTabl
         {
             BindDropState *st = nullptr;
             {
-                tt::ScopedLock lk(mu);
+                tt::SysvScopedLock lk(mu);
                 if (head) { st = head; head = st->free_next; st->free_next = nullptr; cnt--; }
             }
             return st ? st : new (std::nothrow) BindDropState();
@@ -2081,7 +2082,7 @@ class DmlBindingTable final : public DmlLiveCom<DmlBindingTable, IDMLBindingTabl
             if (st->outs.capacity() > VEC_CAP_LIMIT) std::vector<BoundSlot>().swap(st->outs);
             else st->outs.clear();
             {
-                tt::ScopedLock lk(mu);
+                tt::SysvScopedLock lk(mu);
                 if (!dead && cnt < CAP) { st->free_next = head; head = st; cnt++; return; }
             }
             delete st;
@@ -2185,7 +2186,7 @@ class DmlBindingTable final : public DmlLiveCom<DmlBindingTable, IDMLBindingTabl
         BindDropState *st = parse_bindings_state(bindingCount, bindings);
         if (!st) return;
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             st->ins.swap(is_output ? outputs_ : inputs_);
         }
         drop_bind_state(st);
@@ -2197,7 +2198,7 @@ class DmlBindingTable final : public DmlLiveCom<DmlBindingTable, IDMLBindingTabl
         BoundSlot next = parse_single(binding);
         auto *st = alloc_bind_state();
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             BoundSlot &dst = is_pers ? persistent_ : temp_;
             if (st) { (is_pers ? st->pers : st->tmp) = std::move(dst); dst = std::move(next); }
             else { next.res.swap(dst.res); dst.offset = next.offset; dst.size = next.size; }
@@ -2212,7 +2213,7 @@ public:
 
     void snapshot(std::vector<BoundSlot> &ins, std::vector<BoundSlot> &outs)
     {
-        tt::ScopedLock lk(lock_);
+        tt::SysvScopedLock lk(lock_);
         ins = inputs_;
         outs = outputs_;
     }
@@ -2269,7 +2270,7 @@ public:
             }
         }
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             st->disp = std::move(dispatchable_);
             dispatchable_ = std::move(next_disp);
             st->ins.swap(inputs_);
@@ -2323,7 +2324,7 @@ public:
         {
             DispatchState *list = nullptr;
             {
-                tt::ScopedLock lk(mu);
+                tt::SysvScopedLock lk(mu);
                 dead = true;
                 list = head;
                 head = nullptr;
@@ -2335,7 +2336,7 @@ public:
         {
             DispatchState *st = nullptr;
             {
-                tt::ScopedLock lk(mu);
+                tt::SysvScopedLock lk(mu);
                 if (head) { st = head; head = st->free_next; st->free_next = nullptr; cnt--; }
             }
             return st ? st : new (std::nothrow) DispatchState();
@@ -2357,7 +2358,7 @@ public:
             else st->staged_outs.clear();
             st->stg_dirty = false; st->executed = false;
             {
-                tt::ScopedLock lk(mu);
+                tt::SysvScopedLock lk(mu);
                 if (!dead && cnt < CAP) { st->free_next = head; head = st; cnt++; return; }
             }
             delete st;
@@ -2421,7 +2422,7 @@ public:
 
     DmlStaging *checkout_staging()
     {
-        tt::ScopedLock l(staging_lock_);
+        tt::SysvScopedLock l(staging_lock_);
         DmlStaging *s = staging_;
         staging_ = nullptr;
         return s;
@@ -2432,7 +2433,7 @@ public:
         if (!s) return;
         DmlStaging *drop = nullptr;
         {
-            tt::ScopedLock l(staging_lock_);
+            tt::SysvScopedLock l(staging_lock_);
             if (!staging_) staging_ = s;
             else drop = s;
         }

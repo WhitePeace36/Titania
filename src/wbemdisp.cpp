@@ -8,6 +8,7 @@
  * (GetIDsOfNames / Invoke), including dynamic WMI property access on ISWbemObject.
  */
 #include "wmi_internal.h"
+#include "util/sysv_lock.h"
 #include "com.h"
 #include "oaidl.h"
 #include "com_moniker.h"
@@ -1326,7 +1327,7 @@ class SWbemNamedValueSet final : public ISWbemNamedValueSet {
     }
     bool publish()
     {
-        tt::ScopedLock l(g_live_nvs_lock);
+        tt::SysvScopedLock l(g_live_nvs_lock);
         const void *k = static_cast<const void *>(static_cast<ISWbemNamedValueSet *>(this));
         if (g_live_nvs.find(k) == g_live_nvs.end() && !tt::try_hash_insert_probe(g_live_nvs))
             return false;
@@ -1335,7 +1336,7 @@ class SWbemNamedValueSet final : public ISWbemNamedValueSet {
     }
     void unpublish()
     {
-        tt::ScopedLock l(g_live_nvs_lock);
+        tt::SysvScopedLock l(g_live_nvs_lock);
         g_live_nvs.erase(static_cast<const void *>(static_cast<ISWbemNamedValueSet *>(this)));
     }
     bool try_addref()
@@ -1358,7 +1359,7 @@ public:
     static tt::ComPtr<SWbemNamedValueSet> acquire(const void *p)
     {
         if (!p) return {};
-        tt::ScopedLock l(g_live_nvs_lock);
+        tt::SysvScopedLock l(g_live_nvs_lock);
         auto it = g_live_nvs.find(p);
         if (it == g_live_nvs.end()) return {};
         return it->second->try_addref() ? tt::ComPtr<SWbemNamedValueSet>(it->second) : tt::ComPtr<SWbemNamedValueSet>();
@@ -2116,7 +2117,7 @@ class SWbemObjectPath final : public tt::Com<SWbemObjectPath, ISWbemObjectPath> 
         if (full_path && canon.empty() && !try_assign_u16(canon, text.data(), text.size()))
             return E_OUTOFMEMORY;
 
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (full_path) {
             server_ = std::move(srv);
             ns_ = std::move(ns);
@@ -2251,7 +2252,7 @@ public:
     {
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         std::u16string s;
-        { tt::ScopedLock l(lock_); if (!try_assign_u16(s, path_.data(), path_.size())) return E_OUTOFMEMORY; }
+        { tt::SysvScopedLock l(lock_); if (!try_assign_u16(s, path_.data(), path_.size())) return E_OUTOFMEMORY; }
         return wb_poke_bstr(v, bstr(s));
     }
     HRESULT WINAPI put_Path(BSTR v) override
@@ -2259,7 +2260,7 @@ public:
         std::u16string in;
         if (!probe_bstr_copy(v, &in)) return E_INVALIDARG;
         if (in.empty()) {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             path_.clear(); relpath_.clear(); server_.clear(); ns_.clear(); cls_.clear();
             keys_.clear(); is_class_ = false; is_singleton_ = false;
             return S_OK;
@@ -2270,7 +2271,7 @@ public:
     {
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         std::u16string s;
-        { tt::ScopedLock l(lock_); if (!try_assign_u16(s, relpath_.data(), relpath_.size())) return E_OUTOFMEMORY; }
+        { tt::SysvScopedLock l(lock_); if (!try_assign_u16(s, relpath_.data(), relpath_.size())) return E_OUTOFMEMORY; }
         return wb_poke_bstr(v, bstr(s));
     }
     HRESULT WINAPI put_RelPath(BSTR v) override
@@ -2278,7 +2279,7 @@ public:
         std::u16string in;
         if (!probe_bstr_copy(v, &in)) return E_INVALIDARG;
         if (in.empty()) {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             std::u16string empty_rel, next_path;
             if (!try_build_path(server_, ns_, empty_rel, next_path)) return E_OUTOFMEMORY;
             relpath_.clear(); cls_.clear(); keys_.clear(); is_class_ = false; is_singleton_ = false;
@@ -2291,14 +2292,14 @@ public:
     {
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         std::u16string s;
-        { tt::ScopedLock l(lock_); if (!try_assign_u16(s, server_.data(), server_.size())) return E_OUTOFMEMORY; }
+        { tt::SysvScopedLock l(lock_); if (!try_assign_u16(s, server_.data(), server_.size())) return E_OUTOFMEMORY; }
         return wb_poke_bstr(v, bstr(s));
     }
     HRESULT WINAPI put_Server(BSTR v) override
     {
         std::u16string in;
         if (!probe_bstr_copy(v, &in)) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         std::u16string next_path;
         if (!try_build_path(in, ns_, relpath_, next_path)) return E_OUTOFMEMORY;
         server_ = std::move(in);
@@ -2309,14 +2310,14 @@ public:
     {
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         std::u16string s;
-        { tt::ScopedLock l(lock_); if (!try_assign_u16(s, ns_.data(), ns_.size())) return E_OUTOFMEMORY; }
+        { tt::SysvScopedLock l(lock_); if (!try_assign_u16(s, ns_.data(), ns_.size())) return E_OUTOFMEMORY; }
         return wb_poke_bstr(v, bstr(s));
     }
     HRESULT WINAPI put_Namespace(BSTR v) override
     {
         std::u16string in;
         if (!probe_bstr_copy(v, &in)) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         std::u16string next_path;
         if (!try_build_path(server_, in, relpath_, next_path)) return E_OUTOFMEMORY;
         ns_ = std::move(in);
@@ -2328,7 +2329,7 @@ public:
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         std::u16string parent;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             size_t s = ns_.find_last_of(u'\\');
             if (s != std::u16string::npos && !try_assign_u16(parent, ns_.data(), s)) return E_OUTOFMEMORY;
         }
@@ -2339,7 +2340,7 @@ public:
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         std::u16string s;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             size_t need = 0;
             if (__builtin_add_overflow((size_t)9u, path_.size(), &need) || !tt::try_str_reserve(s, need))
                 return E_OUTOFMEMORY;
@@ -2365,7 +2366,7 @@ public:
         }
         std::u16string rest = in.substr(pos);
         if (rest.empty()) {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             path_.clear(); relpath_.clear(); server_.clear(); ns_.clear(); cls_.clear();
             keys_.clear(); is_class_ = false; is_singleton_ = false;
             return S_OK;
@@ -2376,14 +2377,14 @@ public:
     {
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         std::u16string s;
-        { tt::ScopedLock l(lock_); if (!try_assign_u16(s, cls_.data(), cls_.size())) return E_OUTOFMEMORY; }
+        { tt::SysvScopedLock l(lock_); if (!try_assign_u16(s, cls_.data(), cls_.size())) return E_OUTOFMEMORY; }
         return wb_poke_bstr(v, bstr(s));
     }
     HRESULT WINAPI put_Class(BSTR v) override
     {
         std::u16string in;
         if (!probe_bstr_copy(v, &in)) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         std::u16string next_rel, next_path;
         bool next_is_class = is_class_, next_is_sgl = is_singleton_, clear_keys = false;
         if (in.empty()) {
@@ -2425,7 +2426,7 @@ public:
     }
     HRESULT WINAPI SetAsClass() override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         std::u16string next_rel, next_path;
         if (!try_assign_u16(next_rel, cls_.data(), cls_.size()) ||
             !try_build_path(server_, ns_, next_rel, next_path))
@@ -2447,7 +2448,7 @@ public:
     }
     HRESULT WINAPI SetAsSingleton() override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         std::u16string next_rel, next_path;
         if (!cls_.empty()) {
             size_t need = 0;
@@ -2470,7 +2471,7 @@ public:
         *k = nullptr;
         std::vector<KeyItem> snap;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(snap, keys_.size())) return E_OUTOFMEMORY;
             for (const auto &item : keys_) {
                 KeyItem copy;
@@ -2507,14 +2508,14 @@ public:
     {
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         std::u16string s;
-        { tt::ScopedLock l(lock_); s = locale_; }
+        { tt::SysvScopedLock l(lock_); s = locale_; }
         return wb_poke_bstr(v, bstr(s));
     }
     HRESULT WINAPI put_Locale(BSTR v) override
     {
         std::u16string in;
         if (!probe_bstr_copy(v, &in)) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         locale_ = std::move(in);
         return S_OK;
     }
@@ -2522,14 +2523,14 @@ public:
     {
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         std::u16string s;
-        { tt::ScopedLock l(lock_); s = auth_; }
+        { tt::SysvScopedLock l(lock_); s = auth_; }
         return wb_poke_bstr(v, bstr(s));
     }
     HRESULT WINAPI put_Authority(BSTR v) override
     {
         std::u16string in;
         if (!probe_bstr_copy(v, &in)) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         auth_ = std::move(in);
         return S_OK;
     }
@@ -2748,7 +2749,7 @@ class SWbemObject final : public ISWbemObject {
     }
     bool publish()
     {
-        tt::ScopedLock l(g_live_obj_lock);
+        tt::SysvScopedLock l(g_live_obj_lock);
         const void *k = static_cast<const void *>(static_cast<ISWbemObject *>(this));
         if (g_live_objs.find(k) == g_live_objs.end() && !tt::try_hash_insert_probe(g_live_objs))
             return false;
@@ -2757,7 +2758,7 @@ class SWbemObject final : public ISWbemObject {
     }
     void unpublish()
     {
-        tt::ScopedLock l(g_live_obj_lock);
+        tt::SysvScopedLock l(g_live_obj_lock);
         g_live_objs.erase(static_cast<const void *>(static_cast<ISWbemObject *>(this)));
     }
     bool try_addref()
@@ -2780,7 +2781,7 @@ public:
     static tt::ComPtr<SWbemObject> acquire(const void *p)
     {
         if (!p) return {};
-        tt::ScopedLock l(g_live_obj_lock);
+        tt::SysvScopedLock l(g_live_obj_lock);
         auto it = g_live_objs.find(p);
         if (it == g_live_objs.end()) return {};
         return it->second->try_addref() ? tt::ComPtr<SWbemObject>(it->second) : tt::ComPtr<SWbemObject>();

@@ -9,6 +9,7 @@
  * Formatting uses the en-US conventions the rest of Titania reports (GetUserDefaultLCID).
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "util/loader_lock.h"
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
@@ -990,7 +991,7 @@ static WINAPI BOOL tt_SetDllDirectoryW(const WCHAR *dir)
     char *u = !text.empty() ? w2unix((const WCHAR *)text.c_str()) : nullptr;
     {   /* one step (bug: GetDllDirectory in another thread gave a mixture of two folders, two setters left the loader with another one) */
         tt::LoaderScopedLock both;
-        tt::ScopedLock l(set_dll_dir_lock);
+        tt::SysvScopedLock l(set_dll_dir_lock);
         tt_dll_dir_set(dir ? (u ? u : "") : nullptr);
         set_dll_dir = std::move(text);
     }
@@ -1098,7 +1099,7 @@ static WINAPI DWORD tt_PssWalkMarkerCreate(const pss_allocator *a, pss_marker **
     }
     bool inserted = false;
     {
-        tt::ScopedLock l(g_pss_marker_lock);
+        tt::SysvScopedLock l(g_pss_marker_lock);
         if (!a) {
             if (g_pss_own_markers.count(m) || tt::try_hash_insert_probe(g_pss_own_markers)) {
                 g_pss_own_markers.insert(m);
@@ -1120,7 +1121,7 @@ static WINAPI DWORD tt_PssWalkMarkerCreate(const pss_allocator *a, pss_marker **
     if (!tt_poke_copy(out, &m, sizeof m)) {
         bool owned = false;
         {
-            tt::ScopedLock l(g_pss_marker_lock);
+            tt::SysvScopedLock l(g_pss_marker_lock);
             owned = (!a ? g_pss_own_markers.erase(m) : g_pss_custom_markers.erase(m)) != 0;
         }
         if (owned) {
@@ -1140,7 +1141,7 @@ static WINAPI DWORD tt_PssWalkMarkerFree(pss_marker *m)
     bool own = false;
     pss_allocator a = {};
     {
-        tt::ScopedLock l(g_pss_marker_lock);
+        tt::SysvScopedLock l(g_pss_marker_lock);
         if (g_pss_own_markers.erase(m)) {
             own = true;
         } else {
@@ -1657,7 +1658,7 @@ void pss_imp_evict_if_last(tt_object *o, uint64_t snap_id)
 {
     if (!o || o->type != TT_OBJ_FILE || !snap_id) return;
     if (__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) != 0) return;
-    tt::ScopedLock lk(pss_imp_lock);
+    tt::SysvScopedLock lk(pss_imp_lock);
     if (pss_imp_map) pss_imp_map->erase({ (uintptr_t)o, snap_id });
 }
 
@@ -1863,7 +1864,7 @@ static pss_snapshot *pss_snap(HANDLE h, tt::Ref &r, std::shared_ptr<pss_snapshot
     if (out_snap_id) *out_snap_id = snap_id;
     pss_imp_key key = { (uintptr_t)r.get(), snap_id };
     {
-        tt::ScopedLock lk(pss_imp_lock);
+        tt::SysvScopedLock lk(pss_imp_lock);
         if (pss_imp_map) {
             auto it = pss_imp_map->find(key);
             if (it != pss_imp_map->end()) { hold = it->second; return hold.get(); }
@@ -1873,7 +1874,7 @@ static pss_snapshot *pss_snap(HANDLE h, tt::Ref &r, std::shared_ptr<pss_snapshot
     if (!s) return nullptr;
     auto sp = tt::try_wrap_shared<pss_snapshot>(s, pss_snapshot_destroy);
     if (!sp) return nullptr;
-    tt::ScopedLock lk(pss_imp_lock);
+    tt::SysvScopedLock lk(pss_imp_lock);
     if (!pss_imp_map) pss_imp_map = new (std::nothrow) std::unordered_map<pss_imp_key, std::shared_ptr<pss_snapshot>, pss_imp_hash>;
     if (pss_imp_map) {
         auto existing = pss_imp_map->find(key);
@@ -2051,7 +2052,7 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
             struct th_snap { DWORD tid; void *teb, *start; ULONG_PTR aff; int base_prio; WORD susp; };
             std::vector<th_snap> list;
             {
-                tt::ScopedRdLock rlk(tt_threads_lock);
+                tt::SysvScopedRdLock rlk(tt_threads_lock);
                 for (tt_thread *t = tt_threads; t; t = t->next) {
                     if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) continue;
                     int sc = __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE);
@@ -2985,7 +2986,7 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
                 q.th32ParentProcessID = tt_win_id(tt_parent_pid());
                 if (tt_main_module && tt_main_module->win_path) copy_wstr(q.szExeFile, base_name(tt_main_module->win_path), 260);
                 {
-                    tt::ScopedRdLock rlk(tt_threads_lock);
+                    tt::SysvScopedRdLock rlk(tt_threads_lock);
                     for (tt_thread *t = tt_threads; t; t = t->next) if (!t->finished) q.cntThreads++;
                 }
                 continue;
@@ -3060,7 +3061,7 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
             for (DWORD tid : tids) theirs.push_back({ tid, o.pid, proc_bp[i] });
         }
         {
-            tt::ScopedRdLock rlk(tt_threads_lock);
+            tt::SysvScopedRdLock rlk(tt_threads_lock);
             size_t n = theirs.size(); for (tt_thread *t = tt_threads; t; t = t->next) n++;
             s->threads = (THREADENTRY32_ *)calloc(n ? n : 1, sizeof *s->threads);
             if (!s->threads) {
@@ -4215,7 +4216,7 @@ static WINAPI BOOL tt_K32GetPerformanceInfo(PERFORMANCE_INFORMATION_ *pi, DWORD 
     int64_t now = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
     DWORD out_p = 0, out_t = 0, out_h = 0;
     {
-        tt::ScopedLock l(lk);
+        tt::SysvScopedLock l(lk);
         if (!p || now - at >= 1000) { tt_visible_totals(&p, &t, &h); at = now; }
         out_p = p; out_t = t; out_h = h;
     }
@@ -4245,7 +4246,7 @@ void tt_ws_watch_record_range(void *pc, void *base, size_t pages)
     if (!pages) return;
     ULONG_PTR tid = tt_thread_has_teb() ? (ULONG_PTR)tt_win_id(tt_thread_id(tt_current())) : 0;
     uintptr_t a = (uintptr_t)base;
-    tt::ScopedLock l(g_ws_watch_lk);
+    tt::SysvScopedLock l(g_ws_watch_lk);
     if (g_ws_watch_head == g_ws_watch_buf.size()) { g_ws_watch_buf.clear(); g_ws_watch_head = 0; }
     size_t want = 0;
     if (__builtin_add_overflow(g_ws_watch_buf.size(), pages, &want) || !tt::try_vec_grow(g_ws_watch_buf, want)) return;
@@ -4465,7 +4466,7 @@ static WINAPI BOOL tt_K32GetWsChanges(HANDLE p, PSAPI_WS_WATCH_INFORMATION_ *inf
     if (!is_self) return set_error_ret(ERROR_NO_MORE_ITEMS, FALSE);
     std::vector<WsWatchEntry_> drained;
     {
-        tt::ScopedLock l(g_ws_watch_lk);
+        tt::SysvScopedLock l(g_ws_watch_lk);
         size_t avail = g_ws_watch_buf.size() - g_ws_watch_head;
         if (avail) {
             size_t cap = cb / sizeof *info;
@@ -4517,7 +4518,7 @@ static WINAPI BOOL tt_K32GetWsChangesEx(HANDLE p, PSAPI_WS_WATCH_INFORMATION_EX_
     std::vector<WsWatchEntry_> drained;
     DWORD need_cb = 0;
     {
-        tt::ScopedLock l(g_ws_watch_lk);
+        tt::SysvScopedLock l(g_ws_watch_lk);
         size_t avail = g_ws_watch_buf.size() - g_ws_watch_head;
         if (avail) {
             size_t cap = buf_sz / sizeof *info;
@@ -4858,7 +4859,7 @@ tt_proc_page *tt_proc_page_of(tt_object *o, int pid)
 {
     tt_wpm_cache *c = wpm_cache(o);
     if (!c) return NULL;
-    tt::ScopedLock l(c->lock);
+    tt::SysvScopedLock l(c->lock);
     wpm_cache_gen(c, pid);
     if (c->gen && tt_process_il() < c->gen_il) return NULL;   /* (we lowered ourselves since: its broker decides) */
     tt_proc_page *p = (tt_proc_page *)(uintptr_t)c->gen;
@@ -4911,7 +4912,7 @@ static bool remote_read_limits(tt_object *o, pid_t pid, uint64_t *tmax_out, uint
         else tmax = has_high_seal ? 0x7FFEFFFFu : 0xFFFEFFFFu;
     }
     {
-        tt::ScopedLock l(c->lock);
+        tt::SysvScopedLock l(c->lock);
         if (!c->target_limits_done) {
             c->target_max = tmax;
             c->target_stack_lo = slo;
@@ -4933,7 +4934,7 @@ static bool remote_touch(HANDLE p, pid_t pid, uintptr_t a, size_t n)
     if (!c) return false;
     uint64_t g = 0;
     {
-        tt::ScopedLock l(c->lock);
+        tt::SysvScopedLock l(c->lock);
         wpm_cache_gen(c, pid);
         g = c->gen ? __atomic_load_n(c->gen, __ATOMIC_ACQUIRE) : 0;
         if (c->gen && g == c->none_gen && a >= c->none_lo && a < c->none_hi) return false;
@@ -4949,7 +4950,7 @@ static bool remote_touch(HANDLE p, pid_t pid, uintptr_t a, size_t n)
      * debugger waiting for the DLL did not see it). The caller reads once more */
     const bool commit = v.state == 0x1000 /* MEM_COMMIT */;
     if (commit && !(v.protect & 0x100 /* PAGE_GUARD */) && (v.protect & 0xFF) != 0x01 /* PAGE_NOACCESS */) return true;
-    tt::ScopedLock l(c->lock);
+    tt::SysvScopedLock l(c->lock);
     /* committed, but not to be read: the pages asked for; else the whole region */
     if (commit) { v.base = a & ~(uintptr_t)0xFFF; v.size = (((uint64_t)a + n + 0xFFF) & ~0xFFFull) - v.base; }
     c->none_lo = (uintptr_t)v.base; c->none_hi = v.base + v.size > UINTPTR_MAX ? UINTPTR_MAX : (uintptr_t)(v.base + v.size); c->none_gen = g;
@@ -5806,31 +5807,45 @@ static bool get_tz(const TIME_ZONE_INFORMATION_ *in, TIME_ZONE_INFORMATION_ *out
 static WINAPI BOOL tt_SystemTimeToTzSpecificLocalTime(const TIME_ZONE_INFORMATION_ *tzin, const SYSTEMTIME_ *utc, SYSTEMTIME_ *local)
 {
     TIME_ZONE_INFORMATION_ tz;
-    if (!utc || !local || !get_tz(tzin, &tz)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    SYSTEMTIME_ in;
+    if (!utc || !local) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (tzin) {
+        if (!tt_peek_copy(&tz, tzin, sizeof tz)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    } else if (!get_tz(nullptr, &tz)) {
+        return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    }
+    if (!tt_peek_copy(&in, utc, sizeof in)) return set_error_ret(ERROR_NOACCESS, FALSE);
     int64_t u;
-    if (!st_to_ticks(*utc, &u)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!st_to_ticks(in, &u)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     /* the DST rule is expressed in local time: evaluate it at the standard-time local instant */
     int64_t std_local = u - (int64_t)(tz.Bias + tz.StandardBias) * 600000000LL;
     SYSTEMTIME_ ls;   /* the rules of the local year (across New Year it is not the UTC one) */
-    int ly = ticks_to_st(std_local, &ls) ? (int)ls.wYear : (int)utc->wYear;
+    int ly = ticks_to_st(std_local, &ls) ? (int)ls.wYear : (int)in.wYear;
     LONG b;
     if (!bias_at(tz, std_local, ly, true, ly, &b)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     SYSTEMTIME_ r;
     if (!ticks_to_st(u - (int64_t)b * 600000000LL, &r)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    *local = r;
+    if (!tt_poke_copy(local, &r, sizeof r)) return set_error_ret(ERROR_NOACCESS, FALSE);
     return TRUE;
 }
 static WINAPI BOOL tt_TzSpecificLocalTimeToSystemTime(const TIME_ZONE_INFORMATION_ *tzin, const SYSTEMTIME_ *local, SYSTEMTIME_ *utc)
 {
     TIME_ZONE_INFORMATION_ tz;
-    if (!utc || !local || !get_tz(tzin, &tz)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    SYSTEMTIME_ in;
+    if (!utc || !local) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (tzin) {
+        if (!tt_peek_copy(&tz, tzin, sizeof tz)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    } else if (!get_tz(nullptr, &tz)) {
+        return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    }
+    if (!tt_peek_copy(&in, local, sizeof in)) return set_error_ret(ERROR_NOACCESS, FALSE);
     int64_t l;
-    if (!st_to_ticks(*local, &l)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!st_to_ticks(in, &l)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     LONG b;
-    if (!bias_at(tz, l, local->wYear, false, local->wYear, &b)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!bias_at(tz, l, in.wYear, false, in.wYear, &b)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     SYSTEMTIME_ r;
     if (!ticks_to_st(l + (int64_t)b * 600000000LL, &r)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    *utc = r;
+    if (!tt_poke_copy(utc, &r, sizeof r)) return set_error_ret(ERROR_NOACCESS, FALSE);
     return TRUE;
 }
 
@@ -6090,7 +6105,8 @@ static WINAPI BOOL tt_GetProductInfo(DWORD major, DWORD minor, DWORD spmaj, DWOR
 {
     (void)minor; (void)spmaj; (void)spmin;
     if (!type) return FALSE;
-    *type = major >= 6 ? 0x30 /* PRODUCT_PROFESSIONAL */ : 0 /* PRODUCT_UNDEFINED */;
+    DWORD v = major >= 6 ? 0x30 /* PRODUCT_PROFESSIONAL */ : 0 /* PRODUCT_UNDEFINED */;
+    if (!tt_poke(type, v)) return set_error_ret(ERROR_NOACCESS, FALSE);
     return major >= 6;
 }
 static BOOL write_wow64_proc2_out(USHORT *proc_machine, USHORT *native_machine, USHORT pm)
@@ -6324,7 +6340,7 @@ static USHORT numa_node_for_ifname(const char *ifname, uint64_t now_ms)
     constexpr uint64_t kIfTtlMs = 5000ULL;
     std::string key(ifname);
     {
-        tt::ScopedLock lk(g_numa_handle_mu);
+        tt::SysvScopedLock lk(g_numa_handle_mu);
         if (NumaTtlVal *e = g_numa_if_cache.find(key)) {
             if (now_ms - e->ts_ms < kIfTtlMs) return e->node;
         }
@@ -6334,7 +6350,7 @@ static USHORT numa_node_for_ifname(const char *ifname, uint64_t now_ms)
     snprintf(p, sizeof p, "/sys/class/net/%s/device/numa_node", ifname);
     sysfs_read_numa_node(p, &found);
     {
-        tt::ScopedLock lk(g_numa_handle_mu);
+        tt::SysvScopedLock lk(g_numa_handle_mu);
         g_numa_if_cache.try_put(key, NumaTtlVal{ found, now_ms }, 256, key.size() + 1u);
     }
     return found;
@@ -6355,7 +6371,7 @@ static WINAPI BOOL tt_GetNumaNodeNumberFromHandle(HANDLE h, USHORT *node)
             uint64_t dk = (uint64_t)d;
             bool cached = false;
             {
-                tt::ScopedLock lk(g_numa_handle_mu);
+                tt::SysvScopedLock lk(g_numa_handle_mu);
                 if (USHORT *v = g_numa_dev_cache.find(dk)) { found = *v; cached = true; }
             }
             if (!cached) {
@@ -6369,7 +6385,7 @@ static WINAPI BOOL tt_GetNumaNodeNumberFromHandle(HANDLE h, USHORT *node)
                         sysfs_read_numa_node(p, &found);
                     }
                 }
-                tt::ScopedLock lk(g_numa_handle_mu);
+                tt::SysvScopedLock lk(g_numa_handle_mu);
                 g_numa_dev_cache.try_put(dk, found, 512);
             }
         }
@@ -6393,7 +6409,7 @@ static WINAPI BOOL tt_GetNumaNodeNumberFromHandle(HANDLE h, USHORT *node)
                 constexpr uint64_t kAddrTtlMs = 2000ULL;
                 bool cached = false;
                 {
-                    tt::ScopedLock lk(g_numa_handle_mu);
+                    tt::SysvScopedLock lk(g_numa_handle_mu);
                     if (NumaTtlVal *e = g_numa_addr_cache.find(ak)) {
                         if (now_ms - e->ts_ms < kAddrTtlMs) { found = e->node; cached = true; }
                     }
@@ -6413,7 +6429,7 @@ static WINAPI BOOL tt_GetNumaNodeNumberFromHandle(HANDLE h, USHORT *node)
                         }
                         freeifaddrs(ifa);
                     }
-                    tt::ScopedLock lk(g_numa_handle_mu);
+                    tt::SysvScopedLock lk(g_numa_handle_mu);
                     g_numa_addr_cache.try_put(ak, NumaTtlVal{ found, now_ms }, 256);
                 }
             }
@@ -6444,7 +6460,7 @@ constexpr LONG wer_invalidarg = (LONG)0x80070057, wer_not_found = (LONG)0x800704
                wer_full = (LONG)0x8007007A /* (ERROR_INSUFFICIENT_BUFFER) */;
 LONG wer_add(std::vector<wer_entry> *&list, size_t max, wer_entry e, bool (*same)(const wer_entry &, const wer_entry &))
 {
-    tt::ScopedLock l(wer_lock);
+    tt::SysvScopedLock l(wer_lock);
     if (!list) {
         list = new (std::nothrow) std::vector<wer_entry>;
         if (!list) return (LONG)0x8007000E /* E_OUTOFMEMORY */;
@@ -6457,7 +6473,7 @@ LONG wer_add(std::vector<wer_entry> *&list, size_t max, wer_entry e, bool (*same
 }
 LONG wer_remove(std::vector<wer_entry> *list, const wer_entry &e, bool (*same)(const wer_entry &, const wer_entry &))
 {
-    tt::ScopedLock l(wer_lock);
+    tt::SysvScopedLock l(wer_lock);
     if (list) for (size_t i = 0; i < list->size(); i++) if (same((*list)[i], e)) { list->erase(list->begin() + (long)i); return 0; }
     return wer_not_found;
 }
@@ -6495,7 +6511,7 @@ static bool wer_flags_file(pid_t pid, char *out, size_t n)
 }
 static WINAPI LONG tt_WerSetFlags(DWORD f)
 {
-    tt::ScopedLock lk(wer_lock);
+    tt::SysvScopedLock lk(wer_lock);
     __atomic_store_n(&wer_flags, f, __ATOMIC_RELAXED);
     char path[300];
     pid_t self = (pid_t)tt_self_pid();
@@ -6581,7 +6597,7 @@ static WINAPI LONG tt_WerRegisterCustomMetadata(const WCHAR *key, const WCHAR *v
     if (!tt_peek_guest_wstr(key, k, false, &oom)) return oom ? (LONG)0x8007000E : (LONG)0x80070057;
     if (k.empty()) return (LONG)0x80070057;
     if (!tt_peek_guest_wstr(value, v, false, &oom)) return oom ? (LONG)0x8007000E : (LONG)0x80070057;
-    tt::ScopedLock l(wer_meta_lock);
+    tt::SysvScopedLock l(wer_meta_lock);
     if (!wer_meta) {
         wer_meta = new (std::nothrow) std::vector<std::pair<std::u16string, std::u16string>>;
         if (!wer_meta) return (LONG)0x8007000E;
@@ -6597,7 +6613,7 @@ static WINAPI LONG tt_WerUnregisterCustomMetadata(const WCHAR *key)
     bool oom = false;
     std::u16string k;
     if (!tt_peek_guest_wstr(key, k, false, &oom)) return oom ? (LONG)0x8007000E : (LONG)0x80070057;
-    tt::ScopedLock l(wer_meta_lock);
+    tt::SysvScopedLock l(wer_meta_lock);
     if (wer_meta) for (size_t i = 0; i < wer_meta->size(); i++) if ((*wer_meta)[i].first == k) { wer_meta->erase(wer_meta->begin() + (long)i); return 0; }
     return (LONG)0x80070490;   /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
 }
@@ -6631,7 +6647,7 @@ static void *mem_watch(void *)
     for (;;) {
         const struct timespec s = { 1, 0 };
         nanosleep(&s, nullptr);
-        tt::ScopedLock l(mem_event_lock);
+        tt::SysvScopedLock l(mem_event_lock);
         bool used = false;   /* (one reference is mem_event's own; shared: another process may have a handle) */
         for (tt_object *o : mem_event) used |= o && (o->sh || __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) > 1);
         if (!used) { mem_watched = false; return nullptr; }
@@ -6640,7 +6656,7 @@ static void *mem_watch(void *)
 }
 static tt_object *mem_event_get(int type)   /* with a reference; nullptr: no memory or no thread */
 {
-    tt::ScopedLock l(mem_event_lock);
+    tt::SysvScopedLock l(mem_event_lock);
     if (!mem_event[type]) {
         tt_object *o = tt_object_new(TT_OBJ_EVENT);
         if (!o) return nullptr;
@@ -7627,7 +7643,13 @@ static WINAPI void tt_DsRoleFreeMemory(void *p) { if (p) tt_heap_free(p); }
 
 /* ------------------------------------------------------------------ userenv */
 
-static WINAPI BOOL tt_GetProfileType(DWORD *flags) { if (!flags) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); *flags = 0; tt_set_last_error(0); /* a local profile */ return TRUE; }
+static WINAPI BOOL tt_GetProfileType(DWORD *flags)
+{
+    if (!flags) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!tt_poke(flags, (DWORD)0)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    tt_set_last_error(0); /* a local profile */
+    return TRUE;
+}
 /* the token a userenv call names: NULL is the caller's own user, anything else must be a token
  * (GetTokenInformation's error otherwise: a bogus handle is ERROR_INVALID_HANDLE, as on Windows) */
 static bool userenv_token_ok(HANDLE token)
@@ -8204,7 +8226,7 @@ static WINAPI LONG tt_CreateAppContainerProfile(const WCHAR *name, const WCHAR *
     if (!tt::try_str_reserve(stored, key.size())) return (LONG)0x8007000Eu; /* E_OUTOFMEMORY */
     stored = key;
     {
-        tt::ScopedLock lk(g_appcontainer_lock);
+        tt::SysvScopedLock lk(g_appcontainer_lock);
         for (const auto &ex : g_appcontainers)
             if (ex == key) return (LONG)0x800700B7u; /* HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) */
         if (!tt::try_vec_grow(g_appcontainers, g_appcontainers.size() + 1))
@@ -8213,7 +8235,7 @@ static WINAPI LONG tt_CreateAppContainerProfile(const WCHAR *name, const WCHAR *
     }
     LONG hr = tt_DeriveAppContainerSidFromAppContainerName(name, pp_sid);
     if (hr < 0) {
-        tt::ScopedLock lk(g_appcontainer_lock);
+        tt::SysvScopedLock lk(g_appcontainer_lock);
         auto it = std::find(g_appcontainers.begin(), g_appcontainers.end(), key);
         if (it != g_appcontainers.end()) g_appcontainers.erase(it);
         return hr;
@@ -8239,7 +8261,7 @@ static WINAPI LONG tt_DeleteAppContainerProfile(const WCHAR *name)
     if (!u.c_str()) return (LONG)0x8007000Eu; /* E_OUTOFMEMORY */
     std::string key = u.c_str();
     for (char &c : key) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
-    tt::ScopedLock lk(g_appcontainer_lock);
+    tt::SysvScopedLock lk(g_appcontainer_lock);
     auto it = std::find(g_appcontainers.begin(), g_appcontainers.end(), key);
     if (it != g_appcontainers.end()) g_appcontainers.erase(it);
     return 0;
@@ -8318,12 +8340,12 @@ static std::atomic<uint64_t> power_snap{0};
 static pthread_mutex_t power_refresh = PTHREAD_MUTEX_INITIALIZER;
 uint32_t tt_power_status_refresh(tt_battery_state *more)
 {
-    tt::ScopedLock l(power_refresh);
+    tt::SysvScopedLock l(power_refresh);
     const uint32_t v = power_status_read(more);
     power_snap.store((uint64_t)((uint32_t)tt_tick_ms() | 1u) << 32 | v, std::memory_order_release);
     return v;
 }
-static WINAPI BOOL tt_GetSystemPowerStatus(BYTE *st)
+static WINAPI TT_NOSP BOOL tt_GetSystemPowerStatus(BYTE *st)
 {
     if (!st) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     uint64_t s = power_snap.load(std::memory_order_acquire);
@@ -8339,9 +8361,8 @@ static WINAPI BOOL tt_GetSystemPowerStatus(BYTE *st)
             pthread_mutex_unlock(&power_refresh);
         }
     }
-    uint32_t v = (uint32_t)s, unknown = 0xFFFFFFFF;
-    memcpy(st, &v, 4);
-    memcpy(st + 4, &unknown, 4); memcpy(st + 8, &unknown, 4);              /* lifetimes unknown */
+    uint32_t out[3] = { (uint32_t)s, 0xFFFFFFFFu, 0xFFFFFFFFu };           /* lifetimes unknown */
+    if (!tt_poke_copy(st, out, sizeof out)) return set_error_ret(ERROR_NOACCESS, FALSE);
     return TRUE;
 }
 
@@ -8399,7 +8420,7 @@ HANDLE power_register(const pguid *setting, HANDLE recipient, const tt_power_sub
     uint32_t id = 0;
     for (;;) {
         {
-            tt::ScopedLock l(power_lock);
+            tt::SysvScopedLock l(power_lock);
             i = 0;
             while (i < power_regs_n && power_regs[i].used) i++;
             if (i < power_regs_n && power_regs[i].setting) {
@@ -8448,14 +8469,14 @@ BOOL power_unregister(HANDLE h, bool suspend)
     uintptr_t v = (uintptr_t)h - power_base;
     uint32_t listener;
     {
-        tt::ScopedLock l(power_lock);
+        tt::SysvScopedLock l(power_lock);
         if ((uintptr_t)h < power_base || (v & 3) || v / 4 >= power_regs_n || !power_regs[v / 4].used || power_regs[v / 4].ending || power_regs[v / 4].suspend != suspend)
             return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
         listener = power_regs[v / 4].listener;
         power_regs[v / 4].ending = true;
     }
     tt_power_unlisten(listener);   /* (nothing writes into the slot any more: free for the next) */
-    tt::ScopedLock l(power_lock);
+    tt::SysvScopedLock l(power_lock);
     power_regs[v / 4].used = power_regs[v / 4].ending = false;
     return TRUE;
 }
