@@ -1380,6 +1380,8 @@ void tt_wl::send_input_region(struct tt_wl_window *ww)
         wl_region_destroy(r);
     }
     ww->input_rects = ww->in_on ? n : -1;
+    ww->in_surf_w = ww->surf_w; ww->in_surf_h = ww->surf_h;
+    ww->in_app_w = ww->app_w; ww->in_app_h = ww->app_h;
     /* none at all (click-through): the content subsurface over the window takes none either (a shadow's DXVK swapchain) */
     if (ww->vk_surface) {
         if (ww->in_on && n == 0) {
@@ -1398,7 +1400,10 @@ void tt_wl_set_input_region(struct tt_wl_window *ww, const pixman_region32_t *rg
     if (!rgn && !__atomic_load_n(&ww->in_on, __ATOMIC_ACQUIRE)) return;
     tt_wl_lock();
     bool new_on = rgn != nullptr;
-    if (ww->in_on == new_on && (!new_on || pixman_region32_equal(&ww->in_rgn, (pixman_region32_t *)rgn))) {
+    if (ww->in_on == new_on &&
+        (!new_on || (pixman_region32_equal(&ww->in_rgn, (pixman_region32_t *)rgn) &&
+                     ww->in_surf_w == ww->surf_w && ww->in_surf_h == ww->surf_h &&
+                     ww->in_app_w == ww->app_w && ww->in_app_h == ww->app_h))) {
         tt_wl_unlock();
         return;
     }
@@ -3020,6 +3025,9 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     int lost = 0;
     if (!mapped_now && (ww->surf_w != prev_surf_w || ww->surf_h != prev_surf_h))
         suspended_changed = reposition_child_popups_locked(ww, false);
+    if (ww->in_on && (ww->in_surf_w != ww->surf_w || ww->in_surf_h != ww->surf_h ||
+                      ww->in_app_w != ww->app_w || ww->in_app_h != ww->app_h))
+        send_input_region(ww);
     wl_surface_commit(ww->surface);
     ww->configured = true;
     if (mapped_now) ww->cfg_suspended = ww->pending_suspended;
@@ -3091,6 +3099,7 @@ static bool resize_for_scale_impl(struct tt_wl_window *ww, double ds, bool allow
         attach_background_impl(ww, allow_unlock);
         if (!ww->win || !ww->configured || !ww->shown || !ww->surface) return false;
         update_constraint(ww);
+        if (ww->in_on) send_input_region(ww);
         wl_surface_commit(ww->surface);
         return true;
     }
@@ -3107,6 +3116,7 @@ static bool resize_for_scale_impl(struct tt_wl_window *ww, double ds, bool allow
         if (!ww->win || !ww->configured || !ww->shown || !ww->surface) return false;
         update_constraint(ww);
         reposition_child_popups_locked(ww, false);
+        if (ww->in_on) send_input_region(ww);
         wl_surface_commit(ww->surface);
         pending_cfg_note note = { ww->win ? ww->win->hwnd : NULL, rw, rh, ww->cfg_fullscreen, ww->cfg_maximized, ww->activated };
         if (cfg_out) {
@@ -3130,6 +3140,7 @@ static bool resize_for_scale_impl(struct tt_wl_window *ww, double ds, bool allow
             if (!ww->win || !ww->configured || !ww->shown || !ww->surface) return false;
             update_constraint(ww);
             reposition_child_popups_locked(ww, false);   /* the scale changed: so did the children's place in surface units */
+            if (ww->in_on) send_input_region(ww);
             wl_surface_commit(ww->surface);
             return true;
         }

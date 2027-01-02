@@ -276,7 +276,7 @@ void tt_shm_key_release_mine(uint8_t vk);
 void tt_shm_watch_set(int kind, bool on);
 bool tt_shm_watch_has_other(int kind);
 bool tt_xproc_broadcast_raw_kbd(uint8_t scan, bool ext, uint8_t vk, bool down, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash);
-void tt_xproc_broadcast_raw_mouse_btn(USHORT btn_flags, USHORT btn_data, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash);
+bool tt_xproc_broadcast_raw_mouse_btn(USHORT btn_flags, USHORT btn_data, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash);
 bool tt_xproc_ll_key_eaten(uint8_t vk, DWORD scan, bool ext, bool down, bool sys, bool alt, bool injected, uint64_t extra);
 bool tt_xproc_ll_mouse_eaten(UINT msg, LONG x, LONG y, DWORD mouse_data, bool injected, uint64_t extra);
 bool tt_xproc_hotkey_pressed(uint8_t vk, UINT mods, bool repeat);
@@ -2713,15 +2713,20 @@ void tt_user_on_pointer_relative(double dx, double dy, double udx, double udy, b
 {
     note_input();
     tt_dinput_mouse_move(udx, udy);                                    /* DirectInput reports unaccelerated motion */
-    if (raw_on(raw_mouse_rt)) {
+    bool local = raw_on(raw_mouse_rt), remote = tt_shm_watch_has_other(0);
+    if (local || remote) {
         /* raw input is unaccelerated, integer counts; keep fractional remainders */
         raw_acc_x += udx; raw_acc_y += udy;
         LONG ix = (LONG)raw_acc_x, iy = (LONG)raw_acc_y;
         raw_acc_x -= ix; raw_acc_y -= iy;
         if (ix || iy) {
+            bool fg = raw_foreground_active();
             RAWINPUT ri = { 0 /* RIM_TYPEMOUSE */, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } };
             ri.d.mouse.usFlags = 0 /* MOUSE_MOVE_RELATIVE */; ri.d.mouse.lLastX = ix; ri.d.mouse.lLastY = iy;
-            post_raw(&ri);
+            if (local && fg) post_raw(&ri);
+            bool remote_fg = remote &&
+                xproc_broadcast_raw_mouse(ix, iy, 0 /* MOUSE_MOVE_RELATIVE */, in_send_input, (ULONG)injected_extra, fg && local, current_desk_hash(NULL));
+            if (local && !fg) post_raw(&ri, remote_fg);
         }
     }
     if (!absolute) locked_motion(dx, dy, __atomic_load_n(&lock_epoch, __ATOMIC_RELAXED));
@@ -2753,9 +2758,16 @@ void tt_user_on_pointer_button(tt_window *w, uint32_t button, bool down)
     default: return;
     }
     tt_dinput_mouse_button((int)(button - 0x110), down);
-    if (raw_on(raw_mouse_rt)) { RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } }; ri.d.mouse.usButtonFlags = b.raw; post_raw(&ri); }
-    if (tt_shm_watch_has_other(0))
-        tt_xproc_broadcast_raw_mouse_btn(b.raw, 0, in_send_input, (ULONG)injected_extra, raw_foreground_active() && raw_on(raw_mouse_rt), current_desk_hash(w));
+    bool local = raw_on(raw_mouse_rt), remote = tt_shm_watch_has_other(0);
+    if (local || remote) {
+        bool fg = raw_foreground_active();
+        RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } };
+        ri.d.mouse.usButtonFlags = b.raw;
+        if (local && fg) post_raw(&ri);
+        bool remote_fg = remote &&
+            tt_xproc_broadcast_raw_mouse_btn(b.raw, 0, in_send_input, (ULONG)injected_extra, fg && local, current_desk_hash(w));
+        if (local && !fg) post_raw(&ri, remote_fg);
+    }
     pointer_button(w, b, down);
 }
 static void pointer_axis(tt_window *w, bool horizontal, int value120)
@@ -2781,9 +2793,16 @@ void tt_user_on_pointer_axis(tt_window *w, bool horizontal, int value120)
     if (!horizontal) tt_dinput_mouse_wheel(value120);
     USHORT bf = horizontal ? 0x800 : 0x400;
     USHORT bd = (USHORT)(int16_t)value120;
-    if (raw_on(raw_mouse_rt)) { RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } }; ri.d.mouse.usButtonFlags = bf; ri.d.mouse.usButtonData = bd; post_raw(&ri); }
-    if (tt_shm_watch_has_other(0))
-        tt_xproc_broadcast_raw_mouse_btn(bf, bd, in_send_input, (ULONG)injected_extra, raw_foreground_active() && raw_on(raw_mouse_rt), current_desk_hash(w));
+    bool local = raw_on(raw_mouse_rt), remote = tt_shm_watch_has_other(0);
+    if (local || remote) {
+        bool fg = raw_foreground_active();
+        RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } };
+        ri.d.mouse.usButtonFlags = bf; ri.d.mouse.usButtonData = bd;
+        if (local && fg) post_raw(&ri);
+        bool remote_fg = remote &&
+            tt_xproc_broadcast_raw_mouse_btn(bf, bd, in_send_input, (ULONG)injected_extra, fg && local, current_desk_hash(w));
+        if (local && !fg) post_raw(&ri, remote_fg);
+    }
     pointer_axis(w, horizontal, value120);
 }
 

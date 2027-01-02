@@ -1351,7 +1351,13 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     }
     else if (!strcmp(iface, wp_viewporter_interface.name)) wl.viewporter = BIND(wp_viewporter_interface, 1);
     else if (!strcmp(iface, wp_fractional_scale_manager_v1_interface.name)) wl.fscale_mgr = BIND(wp_fractional_scale_manager_v1_interface, 1);
-    else if (!strcmp(iface, zwp_relative_pointer_manager_v1_interface.name)) wl.relptr_mgr = BIND(zwp_relative_pointer_manager_v1_interface, 1);
+    else if (!strcmp(iface, zwp_relative_pointer_manager_v1_interface.name)) {
+        wl.relptr_mgr = BIND(zwp_relative_pointer_manager_v1_interface, 1);
+        if (wl.relptr_mgr && wl.pointer && !wl.relptr) {
+            wl.relptr = zwp_relative_pointer_manager_v1_get_relative_pointer(wl.relptr_mgr, wl.pointer);
+            if (wl.relptr) zwp_relative_pointer_v1_add_listener(wl.relptr, &relptr_listener, NULL);
+        }
+    }
     else if (!strcmp(iface, zwp_pointer_constraints_v1_interface.name)) wl.constraints = BIND(zwp_pointer_constraints_v1_interface, 1);
     else if (!strcmp(iface, wp_cursor_shape_manager_v1_interface.name)) wl.cursor_mgr = BIND(wp_cursor_shape_manager_v1_interface, 1);
     else if (!strcmp(iface, zwp_idle_inhibit_manager_v1_interface.name)) { wl.idle_mgr = BIND(zwp_idle_inhibit_manager_v1_interface, 1); sync_idle_inhibit_locked(); }
@@ -1537,6 +1543,92 @@ uint32_t tt_wl_test_hotplug(int op, int w, int h)
         __atomic_store_n(&pres_next_due_ns, saved_due, __ATOMIC_SEQ_CST);
         __atomic_store_n(&pres_rearm_urgent, saved_urg, __ATOMIC_SEQ_CST);
         if (ok_noforce_zero && ok_force_zero && ok_preserved) bits |= 0x40u;
+        return bits;
+    }
+    if (op == 91) {
+        /* H88-WSI-01 / H88-WSI-05 headless self-test (TITANIA_TEST_HOOKS=1). */
+        if (tt_wl_available()) return 0x3Fu;
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv)) return 0;
+        struct wl_display *dpy = wl_display_connect_to_fd(sv[0]);
+        if (!dpy) { close(sv[0]); close(sv[1]); return 0; }
+        struct wl_registry *lreg = wl_display_get_registry(dpy);
+        struct wl_compositor *comp = lreg ? (struct wl_compositor *)wl_registry_bind(lreg, 1, &wl_compositor_interface, 4) : NULL;
+        struct wl_surface *surf = comp ? wl_compositor_create_surface(comp) : NULL;
+        uint32_t bits = 0;
+        if (surf) {
+            bool saved_ok = wl.ok;
+            struct wl_compositor *saved_comp = wl.compositor;
+            wl.ok = true;
+            wl.compositor = comp;
+            tt_window dummy_win = {};
+            dummy_win.rect = { 0, 0, 800, 600 };
+            tt_wl_window ww = {};
+            ww.win = &dummy_win;
+            ww.surface = surf;
+            ww.configured = true;
+            ww.shown = true;
+            ww.want_show = true;
+            ww.app_w = 800; ww.app_h = 600;
+            ww.surf_w = 400; ww.surf_h = 300;
+            pixman_region32_t rgn;
+            pixman_region32_init_rect(&rgn, 10, 20, 300, 200);
+            tt_wl_set_input_region(&ww, &rgn);
+            if (ww.in_on && ww.input_rects == 1 &&
+                ww.in_surf_w == 400 && ww.in_surf_h == 300 && ww.in_app_w == 800 && ww.in_app_h == 600)
+                bits |= 0x01u;
+            /* Scale change 200% -> 100%: identical region must NOT short-circuit. */
+            ww.surf_w = 800; ww.surf_h = 600;
+            tt_wl_set_input_region(&ww, &rgn);
+            if (ww.in_surf_w == 800 && ww.in_surf_h == 600 && ww.in_app_w == 800 && ww.in_app_h == 600)
+                bits |= 0x02u;
+            /* Floating resize_for_scale_locked(2.0): surf -> 400x300, input region re-sent. */
+            tt_wl_lock();
+            bool r1 = resize_for_scale_locked(&ww, 2.0);
+            tt_wl_unlock();
+            if (r1 && ww.surf_w == 400 && ww.surf_h == 300 && ww.in_surf_w == 400 && ww.in_surf_h == 300)
+                bits |= 0x04u;
+            /* Maximized resize_for_scale_locked(1.5): app -> 600x450, input region re-sent. */
+            ww.cfg_maximized = true;
+            tt_wl_lock();
+            bool r2 = resize_for_scale_locked(&ww, 1.5);
+            tt_wl_unlock();
+            if (r2 && ww.app_w == 600 && ww.app_h == 450 && ww.in_app_w == 600 && ww.in_app_h == 450)
+                bits |= 0x08u;
+            /* tt_wl_set_app_size updates surf & app and re-sends input region. */
+            ww.cfg_maximized = false;
+            tt_wl_set_app_size(&ww, 1000, 750, true);
+            if (ww.app_w == 1000 && ww.app_h == 750 && ww.in_app_w == 1000 && ww.in_app_h == 750 &&
+                ww.in_surf_w == ww.surf_w && ww.in_surf_h == ww.surf_h)
+                bits |= 0x10u;
+            pixman_region32_fini(&rgn);
+            if (ww.in_on) pixman_region32_fini(&ww.in_rgn);
+            wl.ok = saved_ok;
+            wl.compositor = saved_comp;
+            wl_surface_destroy(surf);
+        }
+        /* H88-WSI-05: late zwp_relative_pointer_manager_v1 arrival binds wl.relptr when wl.pointer exists. */
+        if (lreg) {
+            struct wl_seat *seat = (struct wl_seat *)wl_registry_bind(lreg, 2, &wl_seat_interface, 5);
+            struct wl_pointer *ptr = seat ? wl_seat_get_pointer(seat) : NULL;
+            if (ptr) {
+                struct wl_pointer *sp = wl.pointer;
+                struct zwp_relative_pointer_manager_v1 *sm = wl.relptr_mgr;
+                struct zwp_relative_pointer_v1 *sr = wl.relptr;
+                wl.pointer = ptr; wl.relptr_mgr = NULL; wl.relptr = NULL;
+                reg_global(NULL, lreg, 42, zwp_relative_pointer_manager_v1_interface.name, 1);
+                if (wl.relptr_mgr && wl.relptr) bits |= 0x20u;
+                if (wl.relptr) zwp_relative_pointer_v1_destroy(wl.relptr);
+                if (wl.relptr_mgr) zwp_relative_pointer_manager_v1_destroy(wl.relptr_mgr);
+                wl.pointer = sp; wl.relptr_mgr = sm; wl.relptr = sr;
+                wl_pointer_release(ptr);
+            }
+            if (seat) wl_seat_destroy(seat);
+        }
+        if (comp) wl_compositor_destroy(comp);
+        if (lreg) wl_registry_destroy(lreg);
+        wl_display_disconnect(dpy);
+        close(sv[1]);
         return bits;
     }
     static struct wl_registry *reg;

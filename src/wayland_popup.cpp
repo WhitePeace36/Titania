@@ -25,6 +25,7 @@ static int popup_unmap(struct tt_wl_window *ww, bool dismiss_grabs = false);
 static void subsurface_map(struct tt_wl_window *ww, bool commit_parent);
 static int subsurface_unmap(struct tt_wl_window *ww, bool dismiss_grabs, bool commit_parent);
 static int replace_surface(struct tt_wl_window *ww, bool with_xdg_roles = true);
+static void apply_popup_input_region(struct tt_wl_window *ww);
 static void grab_remove(struct tt_wl_window *ww)
 {
     auto it = std::find(grab_stack.begin(), grab_stack.end(), ww);
@@ -149,7 +150,7 @@ static void popup_configure(void *d, struct xdg_popup *p, int32_t x, int32_t y, 
      * take an earlier configure's position */
     struct tt_wl_window *pp = ww->popup == p ? place_parent(ww) : NULL;
     if (pp && pp->win && ww->win && ww->parent && ww->parent->win && ww->repositioned_token == ww->reposition_token && ww->grab) {
-        if (w > 0 && h > 0) { ww->surf_w = w; ww->surf_h = h; }
+        if (w > 0 && h > 0) { ww->surf_w = w; ww->surf_h = h; apply_popup_input_region(ww); }
         RECT pr; tt_window_surface_rect(pp->win, &pr);
         double inv_x = 1.0, inv_y = 1.0;
         int off_x = 0, off_y = 0;
@@ -198,6 +199,9 @@ static void popup_xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     update_vk_viewport(ww);
     attach_background(ww);
     sync_gl_children(ww, false);
+    if (ww->in_on && (ww->in_surf_w != ww->surf_w || ww->in_surf_h != ww->surf_h ||
+                      ww->in_app_w != ww->app_w || ww->in_app_h != ww->app_h))
+        apply_popup_input_region(ww);
     wl_surface_commit(ww->surface);
     if (mapped_now) map_child_popups(ww);
     tt_wl_unlock();
@@ -503,6 +507,9 @@ static void subsurface_map(struct tt_wl_window *ww, bool commit_parent)
     update_vk_viewport(ww);
     attach_background(ww);
     sync_gl_children(ww, false);
+    if (ww->in_on && (ww->in_surf_w != ww->surf_w || ww->in_surf_h != ww->surf_h ||
+                      ww->in_app_w != ww->app_w || ww->in_app_h != ww->app_h))
+        apply_popup_input_region(ww);
     wl_surface_commit(ww->surface);
     if (commit_parent) wl_surface_commit(parent->surface);
     map_child_popups(ww);
@@ -663,6 +670,7 @@ static bool popup_reposition_locked(struct tt_wl_window *ww)
         struct xdg_positioner *pos = popup_positioner(ww, &sw, &sh);
         if (!pos) return false;
         ww->surf_w = sw; ww->surf_h = sh;
+        apply_popup_input_region(ww);
         xdg_popup_reposition(ww->popup, pos, ++ww->reposition_token);
         xdg_positioner_destroy(pos);
         return true;
@@ -886,6 +894,7 @@ static int replace_surface(struct tt_wl_window *ww, bool with_xdg_roles)
     ww->nouts = 0; ww->out_last = NULL;     /* the new surface reports its own outputs */
     ww->fb_main = NULL;                        /* that request ends with the old surface (fb_finish lets it go) */
     ww->opaque_state = -1; ww->opaque_decls = 0;   /* the new surface has no opaque region yet */
+    ww->in_surf_w = ww->in_surf_h = ww->in_app_w = ww->in_app_h = 0;
     /* the alpha multiplier belongs to the old surface: a request on it once that is destroyed is the
      * protocol error no_surface (the connection ends), and the new surface has no multiplier yet; the next
      * commit makes one (apply_alpha_modifier). Bug (review 99 H1): kept, a hidden and shown layered window
@@ -987,6 +996,9 @@ static void layer_configure(void *d, struct zwlr_layer_surface_v1 *ls, uint32_t 
     attach_background(ww);
     pres_request(ww, false);
     sync_gl_children(ww, false);
+    if (ww->in_on && (ww->in_surf_w != ww->surf_w || ww->in_surf_h != ww->surf_h ||
+                      ww->in_app_w != ww->app_w || ww->in_app_h != ww->app_h))
+        apply_popup_input_region(ww);
     wl_surface_commit(ww->surface);
     bool mapped_now = !ww->configured;
     ww->configured = true;
@@ -1776,6 +1788,9 @@ void tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable)
             update_vk_viewport(ww);
             attach_background(ww);
             update_constraint(ww);   /* clip region in surface units follows the new floating size; committed right below */
+            if (ww->in_on && (ww->in_surf_w != ww->surf_w || ww->in_surf_h != ww->surf_h ||
+                              ww->in_app_w != ww->app_w || ww->in_app_h != ww->app_h))
+                send_input_region(ww);
             reposition_child_popups_locked(ww, false);
             wl_surface_commit(ww->surface);
             committed = true;

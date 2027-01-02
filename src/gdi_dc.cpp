@@ -2048,6 +2048,13 @@ static int print_caps(const tt_page_metrics &m, int idx)
     }
     return 0;
 }
+static WINAPI __attribute__((noinline)) TT_NOSP int display_logpixels_ms(void)
+{
+    static void *slot = nullptr;
+    auto fn = (UINT (WINAPI *)(void))tt_cached_builtin(&slot, "user32", "GetDpiForSystem");
+    UINT dpi = fn ? fn() : 96u;
+    return dpi ? (int)dpi : 96;
+}
 static int caps(gdi_dc *dc, int idx)
 {
     if (dc && dc->print) return print_caps(dc->print->m, idx);
@@ -2067,7 +2074,8 @@ static int caps(gdi_dc *dc, int idx)
     switch (idx) {
     case 0: return 0x4000;                                 /* DRIVERVERSION */
     case 2: return 1;                                      /* TECHNOLOGY: DT_RASDISPLAY */
-    case 4: return (int)((w * 254LL + 480) / 960); case 6: return (int)((h * 254LL + 480) / 960);   /* HORZSIZE/VERTSIZE (mm at 96 DPI) */
+    case 4: { int dpi = display_logpixels_ms(); return (int)((w * 254LL + (int64_t)dpi * 5) / ((int64_t)dpi * 10)); }   /* HORZSIZE (mm) */
+    case 6: { int dpi = display_logpixels_ms(); return (int)((h * 254LL + (int64_t)dpi * 5) / ((int64_t)dpi * 10)); }   /* VERTSIZE (mm) */
     case 8: return w; case 10: return h;                   /* HORZRES/VERTRES */
     case 12: return bpp;                                   /* BITSPIXEL */
     case 14: return 1;                                     /* PLANES */
@@ -2076,7 +2084,7 @@ static int caps(gdi_dc *dc, int idx)
     case 28: return 0x1FF; case 30: return 0xFE; case 32: return 0xFF; case 34: return 0xFF; case 36: return 0x7;   /* CURVE/LINE/POLYGONAL/TEXT/CLIPCAPS */
     case 38: return bpp == 8 ? 0x7F99 : 0x7E99;            /* RASTERCAPS (+ RC_PALETTE at 8 bpp): BITBLT, BITMAP64, GDI20, DI_BITMAP, DIBTODEV, BIGFONT, STRETCHBLT, FLOODFILL, STRETCHDIB */
     case 40: return 36; case 42: return 36; case 44: return 51;   /* ASPECTX/Y/XY */
-    case 88: case 90: return 96;                           /* LOGPIXELSX/Y */
+    case 88: case 90: return display_logpixels_ms();       /* LOGPIXELSX/Y */
     case 104: return bpp == 8 ? 256 : 0; case 106: return 20; case 108: return bpp == 8 ? 18 : 24;   /* SIZEPALETTE, NUMRESERVED, COLORRES */
     case 116: return (m->refresh_mhz + 500) / 1000;        /* VREFRESH */
     case 117: return dh; case 118: return dw;              /* DESKTOPVERTRES/HORZRES */
@@ -2107,7 +2115,7 @@ static WINAPI TT_NOSP int tt_GetDeviceCaps(HDC h, int idx)
                 switch (idx) {
                 case 0: return 0x4000;
                 case 2: case 14: case 119: return 1;
-                case 88: case 90: return 96;
+                case 88: case 90: return display_logpixels_ms();
                 case 120: case 121: return 0;
                 default: break;
                 }

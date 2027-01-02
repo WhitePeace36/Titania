@@ -1409,9 +1409,9 @@ bool tt_user32::xproc_broadcast_raw_mouse(LONG dx, LONG dy, USHORT usFlags, bool
     return broadcast_raw_mouse_impl(dx, dy, usFlags, 0, 0, injected, extra, fg_consumed, sender_desk_hash);
 }
 
-extern "C" void tt_xproc_broadcast_raw_mouse_btn(USHORT btn_flags, USHORT btn_data, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash)
+extern "C" bool tt_xproc_broadcast_raw_mouse_btn(USHORT btn_flags, USHORT btn_data, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash)
 {
-    broadcast_raw_mouse_impl(0, 0, 0, btn_flags, btn_data, injected, extra, fg_consumed, sender_desk_hash);
+    return broadcast_raw_mouse_impl(0, 0, 0, btn_flags, btn_data, injected, extra, fg_consumed, sender_desk_hash);
 }
 
 extern "C" bool tt_xproc_broadcast_raw_kbd(uint8_t scan, bool ext, uint8_t vk, bool down, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash)
@@ -2157,21 +2157,20 @@ bool tt_user32::foreign_match(const xm_win &w, const void *cls, const void *titl
         if (wcscmp_ci(n, w.cls.data())) return false;
     }
     if (title) {
+        bool oom = false;
         if (unicode) {
-            size_t tlen = 0;
-            if (!tt_safe_cwcsnlen((const WCHAR *)title, 0x100000, &tlen)) return false;
-            std::vector<WCHAR> tw;
-            if (!tt::try_vec_grow(tw, tlen + 1u)) return false;
-            tw.resize(tlen + 1u);
-            if (tlen && !tt_peek_copy(tw.data(), title, tlen * sizeof(WCHAR))) return false;
-            tw[tlen] = 0;
-            if (wcscmp_ci(w.text.data(), tw.data())) return false;
+            std::u16string tw;
+            if (!tt_peek_guest_wstr((const WCHAR *)title, tw, false, &oom)) {
+                if (oom) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return false;
+            }
+            if (wcscmp_ci(w.text.data(), (const WCHAR *)tw.c_str())) return false;
         } else {
-            size_t alen = 0;
-            if (!tt_safe_cstrnlen((const char *)title, 0x100000, &alen)) return false;
             std::string at;
-            if (!tt::try_str_reset_resize(at, alen)) return false;
-            if (alen && !tt_peek_copy(&at[0], title, alen)) return false;
+            if (!tt_peek_guest_astr((const char *)title, at, false, &oom)) {
+                if (oom) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return false;
+            }
             WCHAR *t = tt_acp2w(at.c_str(), -1);
             if (!t) return false;
             bool eq = !wcscmp_ci(w.text.data(), t);

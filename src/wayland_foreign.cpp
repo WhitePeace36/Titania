@@ -450,7 +450,8 @@ bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, voi
                             wp_linux_drm_syncobj_surface_v1_destroy(ww->syncobj); ww->syncobj = NULL;
                         }
                         wl_surface_attach(ww->vk_surface, b, 0, 0);
-                        wl_surface_damage_buffer(ww->vk_surface, 0, 0, bw, bh);
+                        if (wl_surface_get_version(ww->vk_surface) >= 4) wl_surface_damage_buffer(ww->vk_surface, 0, 0, bw, bh);
+                        else wl_surface_damage(ww->vk_surface, 0, 0, INT32_MAX, INT32_MAX);
                         if (cb) wl_callback_add_listener(cb, &remote_frame_listener, rf);
                         if (f && f->shown && wl.presentation) {
                             struct wp_presentation_feedback *pfb = wp_presentation_feedback(wl_cb_wrap(wl.presentation), ww->vk_surface);
@@ -683,7 +684,8 @@ bool tt_wl_embed_place(struct tt_wl_embed *e, tt_window *top, RECT pos, RECT vis
                  * without new timeline points is protocol-valid; the next explicit-sync present recreates it. */
                 if (e->syncobj) { wp_linux_drm_syncobj_surface_v1_destroy(e->syncobj); e->syncobj = NULL; }
                 wl_surface_attach(e->surface, e->buf, 0, 0);
-                wl_surface_damage_buffer(e->surface, 0, 0, INT32_MAX, INT32_MAX);
+                if (wl_surface_get_version(e->surface) >= 4) wl_surface_damage_buffer(e->surface, 0, 0, INT32_MAX, INT32_MAX);
+                else wl_surface_damage(e->surface, 0, 0, INT32_MAX, INT32_MAX);
                 wl_surface_commit(e->surface); e->mapped = true; e->kept = false; e->reshown++;
             }
         }
@@ -768,9 +770,13 @@ bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int
     RECT d = damage ? *damage : RECT{};   /* inside the buffer (another process's numbers) */
     d.left = std::max(0L, std::min((long)bw, (long)d.left)); d.right = std::max((long)d.left, std::min((long)bw, (long)d.right));
     d.top = std::max(0L, std::min((long)bh, (long)d.top)); d.bottom = std::max((long)d.top, std::min((long)bh, (long)d.bottom));
-    if (damage && d.right > d.left && d.bottom > d.top && bw == obw && bh == obh && was)
-        wl_surface_damage_buffer(e->surface, d.left, d.top, d.right - d.left, d.bottom - d.top);
-    else wl_surface_damage_buffer(e->surface, 0, 0, INT32_MAX, INT32_MAX);
+    if (wl_surface_get_version(e->surface) >= 4) {
+        if (damage && d.right > d.left && d.bottom > d.top && bw == obw && bh == obh && was)
+            wl_surface_damage_buffer(e->surface, d.left, d.top, d.right - d.left, d.bottom - d.top);
+        else wl_surface_damage_buffer(e->surface, 0, 0, INT32_MAX, INT32_MAX);
+    } else {
+        wl_surface_damage(e->surface, 0, 0, INT32_MAX, INT32_MAX);
+    }
     if (cb) wl_callback_add_listener(cb, &remote_frame_listener, rf);
     bool told = false;
     if (f && f->shown && wl.presentation) {

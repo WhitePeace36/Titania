@@ -188,6 +188,7 @@ struct tt_wl_window {
     struct wl_surface *amod_for;       /* the surface amod was made for (test hook: replace_surface must make a new one) */
     uint32_t amod_sent;                /* the multiplier the compositor has (UINT32_MAX: opaque, none set) */
     int input_rects;                   /* the input region sent last: its rectangle count (-1: the whole surface) */
+    int in_surf_w = 0, in_surf_h = 0, in_app_w = 0, in_app_h = 0;   /* dims used when in_rgn was last sent */
     bool in_on;                        /* SetWindowRgn: the input region (buffer pixels), sent again for a new surface */
     bool test_replace;                 /* test hook: the next hide gives up the surface (replace_surface) */
     pixman_region32_t in_rgn;
