@@ -603,8 +603,10 @@ void tt_anticheat_image_ready(bool mapped)   /* the main thread, the image loade
 }
 extern int (*tt_unixlib_ntdll_prctl(void))(int, unsigned long, unsigned long, unsigned long, unsigned long);   /* unixlib.cpp */
 #ifdef __x86_64__
+#include "ntdll_bridge.h"
 extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, off_t);   /* unixlib.cpp */
 extern int (*tt_unixlib_ntdll_mprotect(void))(void *, size_t, int);                      /* unixlib.cpp */
+extern uint32_t (*tt_unixlib_eos_map_image(void))(struct tt_eos_map_req *);              /* unixlib.cpp */
 extern int (*tt_unixlib_ntdll_sigprocmask(void))(int, const sigset_t *, sigset_t *); /* unixlib.cpp */
 static void eos_sigprocmask(int how, const sigset_t *set, sigset_t *old)
 {
@@ -749,7 +751,37 @@ static void replay_main_exe_via_ntdll(void)
         return PROT_NONE;
     };
     auto nt_mprotect = tt_unixlib_ntdll_mprotect();
-    auto prot_fn = nt_mprotect ? nt_mprotect : mprotect;
+    auto eos_map = tt_unixlib_eos_map_image();
+    auto exe_mmap = [&](void *addr, size_t len, int prot, int flags, int fd, off_t off) -> void * {
+        if (eos_map) {
+            tt_eos_map_req req{};
+            req.op = 1;
+            req.op_addr = addr;
+            req.op_len = len;
+            req.op_prot = prot;
+            req.op_flags = flags;
+            req.fd = fd;
+            req.op_off = off;
+            req.mmap_ret = MAP_FAILED;
+            eos_map(&req);
+            if (!req.ok) errno = req.err_out ? req.err_out : EIO;
+            return req.mmap_ret;
+        }
+        return nt_mmap(addr, len, prot, flags, fd, off);
+    };
+    auto exe_mprotect = [&](void *addr, size_t len, int prot) -> int {
+        if (eos_map) {
+            tt_eos_map_req req{};
+            req.op = 2;
+            req.op_addr = addr;
+            req.op_len = len;
+            req.op_prot = prot;
+            eos_map(&req);
+            if (!req.ok) { errno = req.err_out ? req.err_out : EIO; return -1; }
+            return 0;
+        }
+        return nt_mprotect ? nt_mprotect(addr, len, prot) : mprotect(addr, len, prot);
+    };
     auto apply_prots = [&]() {
         for (size_t p = 0; p < npages; ) {
             int prot = page_prot(pp[p]);
@@ -758,7 +790,7 @@ static void replay_main_exe_via_ntdll(void)
             uint8_t *start = main_base + (p << 12);
             size_t len = (q - p) << 12;
             if (prot & PROT_EXEC) __builtin___clear_cache((char *)start, (char *)start + len);
-            prot_fn(start, len, prot);
+            exe_mprotect(start, len, prot);
             p = q;
         }
     };
@@ -834,14 +866,14 @@ static void replay_main_exe_via_ntdll(void)
     };
 
     bool unmapped = (syscall(SYS_munmap, main_base, img_size) == 0);
-    void *res = nt_mmap(main_base, img_size, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS | (unmapped ? MAP_FIXED_NOREPLACE : MAP_FIXED), -1, 0);
+    void *res = exe_mmap(main_base, img_size, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | (unmapped ? MAP_FIXED_NOREPLACE : MAP_FIXED), -1, 0);
     if (res != main_base) {
         int e = (res == MAP_FAILED) ? errno : EEXIST;
         if (res != MAP_FAILED) syscall(SYS_munmap, res, img_size);
         if (unmapped && e == EEXIST) {
-            res = nt_mmap(main_base, img_size, PROT_READ | PROT_WRITE,
-                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+            res = exe_mmap(main_base, img_size, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
             if (res != main_base && res != MAP_FAILED) syscall(SYS_munmap, res, img_size);
         }
         if (res != main_base) {
@@ -866,13 +898,13 @@ static void replay_main_exe_via_ntdll(void)
         any_hole = true;
         for (size_t p = va >> 12, p1 = (va + len) >> 12; p < p1; p++) owner[p] = 2u;
     };
-    void *hp = nt_mmap(main_base, hdr_map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, exe_fd, 0);
+    void *hp = exe_mmap(main_base, hdr_map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, exe_fd, 0);
     if (hp != main_base) {
         if (hp != MAP_FAILED) syscall(SYS_munmap, hp, hdr_map_len);
         if (!restore_anon_from_file(0, hdr_map_len, 0)) mark_hole(0, hdr_map_len);
     }
     for (const map_sec &ms : mapped_secs) {
-        void *sp = nt_mmap(main_base + ms.va, ms.len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, exe_fd, ms.off);
+        void *sp = exe_mmap(main_base + ms.va, ms.len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, exe_fd, ms.off);
         if (sp != main_base + ms.va) {
             if (sp != MAP_FAILED) syscall(SYS_munmap, sp, ms.len);
             if (!restore_anon_from_file(ms.va, ms.len, (size_t)ms.off)) mark_hole(ms.va, ms.len);

@@ -25,7 +25,7 @@ extern "C" const void *_Unwind_Find_FDE(void *pc, struct dwarf_eh_bases *bases);
 namespace {
 
 enum { XMM_FIRST = 23, XMM_N = 10 };   /* DWARF numbers of xmm6..xmm15; rbx, rsi, rdi, rbp: 3..6, r12..r15: 12..15, the return address: 16 */
-enum : uint8_t { AT_NONE, AT_RSP, AT_RBP, AT_CFA, AT_RBP_DEREF, AT_ODD };   /* AT_ODD: only libgcc knows (quick_walk) */
+enum : uint8_t { AT_NONE, AT_RSP, AT_RBP, AT_R14, AT_CFA, AT_RBP_DEREF, AT_ODD };   /* AT_ODD: only libgcc knows (quick_walk) */
 struct rule { uint8_t at; int32_t off; };
 struct rules { rule cfa, r[XMM_FIRST + XMM_N - 3]; };
 static inline rule *rule_of(rules *t, uint64_t reg)
@@ -104,9 +104,9 @@ bool run_cfa(reader r, uint64_t loc, uint64_t target, uint64_t code_align, int64
             reader e = { r.p, r.p + n, false };
             r.skip(n);
             if (!rule_of(cur, reg) || r.bad) break;
-            uint8_t b = e.u8(); int64_t o = e.sleb();   /* GCC: DW_OP_breg7 (rsp) or DW_OP_breg6 (rbp) and an offset */
-            if (e.bad || e.p != e.end || (b != 0x77 && b != 0x76)) { if (!odd(reg)) return false; break; }
-            set(reg, b == 0x77 ? AT_RSP : AT_RBP, o);
+            uint8_t b = e.u8(); int64_t o = e.sleb();   /* GCC: DW_OP_breg7 (rsp) or DW_OP_breg6 (rbp); ntdll.so: DW_OP_breg14 (r14) */
+            if (e.bad || e.p != e.end || (b != 0x77 && b != 0x76 && b != 0x7e)) { if (!odd(reg)) return false; break; }
+            set(reg, b == 0x77 ? AT_RSP : b == 0x76 ? AT_RBP : AT_R14, o);
             break;
         }
         case 0x14: reg = r.uleb(); r.uleb(); if (!odd(reg)) return false; break;       /* val_offset */
@@ -190,12 +190,12 @@ const rules *rules_at(uint64_t pc, rules *room)
     }
     return room;
 }
-void restore_xmm(const rules *t, uint64_t rsp, uint64_t rbp, uint64_t cfa, CONTEXT *c)
+void restore_xmm(const rules *t, uint64_t rsp, uint64_t rbp, uint64_t r14, uint64_t cfa, CONTEXT *c)
 {
     for (int i = 0; i < XMM_N; i++) {
         const rule &x = t->r[XMM_FIRST - 3 + i];
         if (x.at == AT_NONE) continue;
-        uint64_t base = x.at == AT_RSP ? rsp : x.at == AT_RBP ? rbp : cfa;
+        uint64_t base = x.at == AT_RSP ? rsp : x.at == AT_RBP ? rbp : x.at == AT_R14 ? r14 : cfa;
 #if defined(__SANITIZE_ADDRESS__)
         unwind_copy_raw(&c->FltSave.XmmRegisters[6 + i], (const void *)(base + (uint64_t)x.off), sizeof(M128A));
 #else
@@ -204,7 +204,7 @@ void restore_xmm(const rules *t, uint64_t rsp, uint64_t rbp, uint64_t cfa, CONTE
     }
 }
 
-struct walk { CONTEXT *out; uint64_t pc, rsp, rbp; bool started, have, found, bad; int frames; tt_host_walk_note *note; };
+struct walk { CONTEXT *out; uint64_t pc, rsp, rbp, r14; bool started, have, found, bad; int frames; tt_host_walk_note *note; };
 
 _Unwind_Reason_Code frame(struct _Unwind_Context *uc, void *arg)
 {
@@ -228,7 +228,7 @@ _Unwind_Reason_Code frame(struct _Unwind_Context *uc, void *arg)
         rules room;
         const rules *t = rules_at(w->pc, &room);
         if (!t) { w->bad = true; return _URC_END_OF_STACK; }
-        restore_xmm(t, w->rsp, w->rbp, cfa, w->out);
+        restore_xmm(t, w->rsp, w->rbp, w->r14, cfa, w->out);
     }
     w->have = false;
     if (tt_seh_program_code(ip)) {
@@ -239,7 +239,7 @@ _Unwind_Reason_Code frame(struct _Unwind_Context *uc, void *arg)
         w->found = true;
         return _URC_END_OF_STACK;
     }
-    w->pc = exact ? ip : ip - 1; w->rsp = cfa; w->rbp = _Unwind_GetGR(uc, 6); w->have = true;
+    w->pc = exact ? ip : ip - 1; w->rsp = cfa; w->rbp = _Unwind_GetGR(uc, 6); w->r14 = _Unwind_GetGR(uc, 14); w->have = true;
     return _URC_NO_REASON;
 }
 /* What frame() finds from a captured context, without libgcc: every exception that leaves a callback walks twice, and two thirds of
@@ -258,7 +258,7 @@ bool quick_walk(CONTEXT *c, tt_host_walk_note *note)
         rules room;
         const rules *t = rules_at(pc, &room);
         if (!t) return false;
-        const uint64_t rbp = c->Rbp;
+        const uint64_t rbp = c->Rbp, r14 = c->R14;
         uint64_t cfa = (t->cfa.at == AT_RSP ? sp : rbp) + (int64_t)t->cfa.off;
         if (t->cfa.at == AT_RBP_DEREF) cfa = *(const volatile uint64_t *)cfa;
         else if (t->cfa.at != AT_RSP && t->cfa.at != AT_RBP) return false;
@@ -267,13 +267,13 @@ bool quick_walk(CONTEXT *c, tt_host_walk_note *note)
             const rule &x = t->r[reg - 3];
             if (x.at == AT_NONE) return reg != 16;
             if (x.at == AT_ODD) return false;
-            *v = *(const volatile uint64_t *)((x.at == AT_RSP ? sp : x.at == AT_RBP ? rbp : cfa) + (int64_t)x.off);
+            *v = *(const volatile uint64_t *)((x.at == AT_RSP ? sp : x.at == AT_RBP ? rbp : x.at == AT_R14 ? r14 : cfa) + (int64_t)x.off);
             return true;
         };
         DWORD64 ret = 0;
         if (!load(3, &c->Rbx) || !load(4, &c->Rsi) || !load(5, &c->Rdi) || !load(6, &c->Rbp) || !load(12, &c->R12) || !load(13, &c->R13) ||
             !load(14, &c->R14) || !load(15, &c->R15) || !load(16, &ret) || !ret) return false;
-        restore_xmm(t, sp, rbp, cfa, c);
+        restore_xmm(t, sp, rbp, r14, cfa, c);
         ip = tt_real_return(ret, cfa - 8);
         below = sp; sp = cfa;
     }
@@ -288,7 +288,7 @@ bool quick_walk(CONTEXT *c, tt_host_walk_note *note)
  * CFI; out is then not to be used. */
 bool tt_host_fault_caller(CONTEXT *out)
 {
-    walk w = { out, 0, 0, 0, false, false, false, false, 0, nullptr };
+    walk w = { out, 0, 0, 0, 0, false, false, false, false, 0, nullptr };
     _Unwind_Backtrace(frame, &w);
     return w.found && !w.bad;
 }
@@ -296,7 +296,7 @@ bool tt_host_fault_caller(CONTEXT *out)
  * (seh.cpp's host_raise_caller): no signal frame, the walk starts with the caller's own frame. */
 bool tt_host_call_caller(CONTEXT *out)
 {
-    walk w = { out, 0, 0, 0, true, false, false, false, 0, nullptr };
+    walk w = { out, 0, 0, 0, 0, true, false, false, false, 0, nullptr };
     _Unwind_Backtrace(frame, &w);
     return w.found && !w.bad;
 }
@@ -311,7 +311,7 @@ static_assert(offsetof(CONTEXT, Rbx) == 0x90 && offsetof(CONTEXT, Rsp) == 0x98 &
 extern "C" bool tt_host_ctx_unwind_call(const CONTEXT *captured, CONTEXT *out, bool (*fn)(CONTEXT *, tt_host_walk_note *), tt_host_walk_note *note);
 static bool host_ctx_walk(CONTEXT *out, tt_host_walk_note *note)
 {
-    walk w = { out, 0, 0, 0, false, false, false, false, 0, note };
+    walk w = { out, 0, 0, 0, 0, false, false, false, false, 0, note };
     _Unwind_Backtrace(frame, &w);
     return w.found && !w.bad;
 }

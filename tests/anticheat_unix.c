@@ -275,7 +275,7 @@ static void **v19_got_munmap;
 static int v19_p32_got_all_libc, v19_p32_sa_libc, v19_p32_sm_libc, v19_p32_no_tt;
 static volatile int v19_p32_teb128k_seen, v19_p32_ptracer_seen;
 static int v19_armed, v19_pre_pe, v19_prctl3, v19_ntdll_hdr, v19_k32_hdr, v19_main_exe_hdr;
-static uintptr_t v19_ntso_rx_lo, v19_ntso_rx_hi, v19_ntso_base;
+static uintptr_t v19_ntso_rx_lo, v19_ntso_rx_hi, v19_ntso_base, v19_ntso_ro_lo;
 static void *v19_ntso_ucall, *v19_ntso_scall, *v19_ntso_ufuncs;
 static int v19_ntso_non_ff25;
 static uintptr_t v19_res_addr;
@@ -401,7 +401,7 @@ static int v19_patch_nt_stub(uint8_t *fn, void *dst_fn)
 }
 struct v19_phdr_res {
     int found, has_pfx, has_libc, has_stdcxx, has_textrel, is_libwine, has_symbolic;
-    uintptr_t rx_lo, rx_hi;
+    uintptr_t rx_lo, rx_hi, ro_lo;
     int p31_plt8_ok, p31_gotplt_rw_ok, p31_no_bind_now;
     int p32_got_all_libc, p32_sa_libc, p32_sm_libc, p32_tt_exports;
     void **got_mmap;
@@ -450,6 +450,9 @@ static int v19_check_ntdll_phdr(struct dl_phdr_info *info, size_t size, void *da
             uintptr_t hi = lo + (uintptr_t)ph->p_memsz;
             if (!r->rx_lo || lo < r->rx_lo) r->rx_lo = lo;
             if (hi > r->rx_hi) r->rx_hi = hi;
+        } else if (ph->p_type == PT_LOAD && !(ph->p_flags & (PF_X | PF_W)) && (ph->p_flags & PF_R) && ph->p_vaddr > 0) {
+            uintptr_t lo = (uintptr_t)(info->dlpi_addr + ph->p_vaddr) & ~(uintptr_t)0xFFFull;
+            if (!r->ro_lo) r->ro_lo = lo;
         }
         if (ph->p_type == PT_LOAD && (ph->p_flags & (PF_R | PF_W)) == (PF_R | PF_W)) {
             rw_lo = (uintptr_t)(info->dlpi_addr + ph->p_vaddr);
@@ -602,6 +605,8 @@ void *dlopen(const char *path, int flags)
             if (pr.found && pr.has_pfx && wine_main && pr.has_libc && !pr.has_stdcxx && pr.has_textrel == 0 && pre_pe == 0 && ok_p5) {
                 __atomic_store_n(&v19_ntso_rx_lo, pr.rx_lo, __ATOMIC_RELEASE);
                 __atomic_store_n(&v19_ntso_rx_hi, pr.rx_hi, __ATOMIC_RELEASE);
+                if (pr.ro_lo && (!pr.rx_hi || pr.ro_lo >= pr.rx_hi))
+                    __atomic_store_n(&v19_ntso_ro_lo, pr.ro_lo, __ATOMIC_RELEASE);
                 {
                     Dl_info di33;
                     memset(&di33, 0, sizeof di33);
@@ -781,6 +786,45 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                 v19_log_line(logp, line);
                 if (off == 0 && orig && p3 && res_addr == (uintptr_t)ret) {
                     snprintf(v19_last_dll, sizeof v19_last_dll, "%s", dll);
+                }
+                if (getenv("TT_V19_P34_WP_READ") && orig && p3 && gs_ok) {
+                    uintptr_t ro_lo34 = __atomic_load_n(&v19_ntso_ro_lo, __ATOMIC_ACQUIRE);
+                    uintptr_t so_b34 = __atomic_load_n(&v19_ntso_base, __ATOMIC_ACQUIRE);
+                    if (off == 0 && !strcmp(dll, "ntdll.dll")) {
+                        uint32_t kv = *(const volatile uint32_t *)(uintptr_t)0x7FFE0000ULL;
+                        uint32_t elfv = so_b34 ? *(const volatile uint32_t *)so_b34 : 0u;
+                        uint32_t rov = ro_lo34 ? *(const volatile uint32_t *)ro_lo34 : 0u;
+                        uintptr_t f1 = 0;
+                        void **fp = (void **)__builtin_frame_address(0);
+                        if (fp && fp[0]) f1 = (uintptr_t)((void **)fp[0])[1];
+                        int f1_ntso = (rx_lo && f1 >= rx_lo && f1 < rx_hi) ? 1 : 0;
+                        snprintf(line, sizeof line, "V19_P34_WP ntdll-hdr kv=0x%x elf=0x%x ro=0x%x f0_ntso=%d f1_ntso=%d\n",
+                                 kv, elfv, rov, caller_ntso, f1_ntso);
+                        v19_log_line(logp, line);
+                    } else if (off == 0 && !strcmp(dll, "kernel32.dll")) {
+                        uint32_t kv = *(const volatile uint32_t *)(uintptr_t)0x7FFE0000ULL;
+                        uintptr_t dv = *(const volatile uintptr_t *)(uintptr_t)0x7FFE1000ULL;
+                        uint32_t rov = ro_lo34 ? *(const volatile uint32_t *)ro_lo34 : 0u;
+                        snprintf(line, sizeof line, "V19_P34_WP k32-hdr kv=0x%x dv=0x%lx ro=0x%x\n",
+                                 kv, (unsigned long)dv, rov);
+                        v19_log_line(logp, line);
+                    } else if (off == 0x1000 && !strcmp(dll, "kernel32.dll")) {
+                        uint8_t *nt34 = v19_find_ldr_base(gs, "ntdll.dll");
+                        uint16_t mz34 = nt34 ? *(const volatile uint16_t *)nt34 : 0u;
+                        uint32_t kv = *(const volatile uint32_t *)(uintptr_t)0x7FFE0000ULL;
+                        uintptr_t dv = *(const volatile uintptr_t *)(uintptr_t)0x7FFE1000ULL;
+                        uint32_t rov = ro_lo34 ? *(const volatile uint32_t *)ro_lo34 : 0u;
+                        snprintf(line, sizeof line, "V19_P34_WP k32-sec mz=0x%x kv=0x%x dv=0x%lx ro=0x%x\n",
+                                 (unsigned)mz34, kv, (unsigned long)dv, rov);
+                        v19_log_line(logp, line);
+                    } else if (off == 0 && !strcmp(dll, "kernelbase.dll")) {
+                        uint8_t *nt34 = v19_find_ldr_base(gs, "ntdll.dll");
+                        uint16_t mz34 = nt34 ? *(const volatile uint16_t *)nt34 : 0u;
+                        uintptr_t dv = *(const volatile uintptr_t *)(uintptr_t)0x7FFE1000ULL;
+                        snprintf(line, sizeof line, "V19_P34_WP kb-hdr mz=0x%x dv=0x%lx\n",
+                                 (unsigned)mz34, (unsigned long)dv);
+                        v19_log_line(logp, line);
+                    }
                 }
                 if (getenv("TT_V19_P33_WP_READ") && off == 0 && orig && p3 && gs_ok && !strcmp(dll, "kernel32.dll")) {
                     uint8_t *peb33 = *(uint8_t **)(gs + 0x60);
@@ -1481,6 +1525,15 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
             int is_img = ((size_t)rl >= 4 && (strncasecmp(linkbuf + (size_t)rl - 4, ".img", 4) == 0 ||
                                               strncasecmp(linkbuf + (size_t)rl - 4, ".new", 4) == 0));
             int is_reg_gen = ((size_t)rl >= 13 && !strcmp(linkbuf + (size_t)rl - 13, "/registry.gen"));
+            if (getenv("TT_V19_P34_WP_READ") && is_exe && armed && fixed && orig && !p3 && off == 0) {
+                uintptr_t f1 = 0;
+                void **fp = (void **)__builtin_frame_address(0);
+                if (fp && fp[0]) f1 = (uintptr_t)((void **)fp[0])[1];
+                int f1_ntso = (rx_lo && f1 >= rx_lo && f1 < rx_hi) ? 1 : 0;
+                char eline[128];
+                snprintf(eline, sizeof eline, "V19_P34_EXE f0_ntso=%d f1_ntso=%d\n", caller_ntso, f1_ntso);
+                v19_log_line(logp, eline);
+            }
             if (is_reg_gen && !armed) {
                 char line[640];
                 snprintf(line, sizeof line, "V19_REG_GEN_BEFORE_NTSO path=%s off=0x%lx len=0x%lx\n",

@@ -797,7 +797,7 @@ static void stubs_init(void)
     }
     void **t = (void **)p;
     extern void *tt_unixlib_syscall_dispatcher(void);
-    void *disp = tt_unixlib_syscall_dispatcher();
+    void *disp = eos_raw ? tt_unixlib_syscall_dispatcher() : nullptr;
     t[0] = disp ? disp : (void *)tt_syscall_fast_dispatch;
     if (!eos_raw) mprotect(p, 0x1000, PROT_READ);   /* EOS leaves 0x7FFE1000 RW as a standalone 1-page VMA matching Proton */
     if (!tt_kuser_reserved) tt_vm_hide_range(p, 0x1000);   /* when tt_kuser_reserved, tt_kuser_init() already hid [0x7FFE1000, 0x7FFF0000) */
@@ -3018,9 +3018,12 @@ __asm__(".pushsection .text\n"
         ".hidden tt_sud32_host_entry, tt_sud32_host_after, tt_sud32_host_block, tt_sud32_host_popped, tt_sud32_host_entry_end\n"
         ".type tt_sud32_host_entry, @function\n"
         "tt_sud32_host_entry:\n"
+        "    .cfi_startproc\n"
+        "    .cfi_undefined %eip\n"
         "    int $0x80\n"
         "tt_sud32_host_after:\n"
         "    pushl %eax\n"
+        "    .cfi_adjust_cfa_offset 4\n"
         "    movl 8(%esp), %eax\n"
         "tt_sud32_host_block:\n"
         "    movb $1, (%eax)\n"
@@ -3029,8 +3032,10 @@ __asm__(".pushsection .text\n"
         "    movl %eax, %gs:tt_sud32_sp@NTPOFF\n"
         "tt_sud32_host_popped:\n"
         "    popl %eax\n"
+        "    .cfi_adjust_cfa_offset -4\n"
         "    ret $4\n"
         "tt_sud32_host_entry_end:\n"
+        "    .cfi_endproc\n"
         ".size tt_sud32_host_entry, .-tt_sud32_host_entry\n"
         ".popsection\n");
 static bool sud32_on, sud32_inited;

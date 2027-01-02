@@ -1650,7 +1650,7 @@ static WINAPI TT_NOSP NTSTATUS tt_NtAllocateVirtualMemoryEx(HANDLE process, void
     return nt_allocate_virtual_memory_ex_slow_ms(process, base, size, type, prot, params, count);
 }
 /* MAP_PROCESS (1): resident in the working set; MAP_SYSTEM (2) needs a privilege programs lack */
-static WINAPI NTSTATUS nt_lock_virtual_memory_impl(HANDLE process, void **base, SIZE_T *size, ULONG type, bool probe_args)
+static WINAPI NTSTATUS nt_lock_virtual_memory_impl(HANDLE process, void **base, SIZE_T *size, ULONG type, bool probe_args, const void *caller)
 {
     if (probe_args) {
         NTSTATUS pst = ST_ACCESS_VIOLATION;
@@ -1688,7 +1688,7 @@ static WINAPI NTSTATUS nt_lock_virtual_memory_impl(HANDLE process, void **base, 
     extern bool tt_ws_watch_enabled;
     extern void tt_ws_watch_record_range(void *pc, void *base, size_t pages);
     if (__builtin_expect(__atomic_load_n(&tt_ws_watch_enabled, __ATOMIC_RELAXED), 0)) {
-        tt_ws_watch_record_range(__builtin_return_address(0), (void *)a, (size_t)((e - a) >> 12));
+        tt_ws_watch_record_range(const_cast<void *>(caller), (void *)a, (size_t)((e - a) >> 12));
     }
     void *ab = (void *)a; SIZE_T len = e - a;
     if (!tt_poke_copy(base, &ab, sizeof ab) || !tt_poke_copy(size, &len, sizeof len)) return ST_ACCESS_VIOLATION;
@@ -1696,7 +1696,8 @@ static WINAPI NTSTATUS nt_lock_virtual_memory_impl(HANDLE process, void **base, 
 }
 static WINAPI NTSTATUS tt_NtLockVirtualMemory(HANDLE process, void **base, SIZE_T *size, ULONG type)
 {
-    return nt_lock_virtual_memory_impl(process, base, size, type, true);
+    extern const void *tt_sud_unwrap_caller(const void *ra);
+    return nt_lock_virtual_memory_impl(process, base, size, type, true, tt_sud_unwrap_caller(__builtin_return_address(0)));
 }
 static WINAPI NTSTATUS nt_unlock_virtual_memory_impl(HANDLE process, void **base, SIZE_T *size, ULONG type, bool probe_args)
 {
@@ -2119,7 +2120,7 @@ static WINAPI BOOL tt_K32QueryWorkingSet(HANDLE process, void *buf, DWORD size)
 }
 static WINAPI BOOL tt_VirtualLock(void *addr, SIZE_T size)
 {
-    NTSTATUS st = nt_lock_virtual_memory_impl((HANDLE)(LONG_PTR)-1, &addr, &size, 1, false);
+    NTSTATUS st = nt_lock_virtual_memory_impl((HANDLE)(LONG_PTR)-1, &addr, &size, 1, false, __builtin_return_address(0));
     if (st) {
         if (st == (NTSTATUS)0x80000001u /* STATUS_GUARD_PAGE_VIOLATION */) tt_set_last_error((DWORD)st);
         else tt_set_last_nt_error(st);

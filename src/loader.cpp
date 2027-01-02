@@ -6502,6 +6502,7 @@ extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, o
 extern int (*tt_unixlib_ntdll_mprotect(void))(void *, size_t, int);                      /* unixlib.cpp */
 #ifdef __x86_64__
 extern void (*tt_unixlib_set_eos_map_req(void))(struct tt_eos_map_req *);                /* unixlib.cpp */
+extern uint32_t (*tt_unixlib_eos_map_image(void))(struct tt_eos_map_req *);              /* unixlib.cpp */
 extern bool tt_syscall_stubs_active(void);                                               /* syscall.cpp */
 extern bool tt_syscall_stubs_native(void);                                               /* syscall.cpp */
 static uintptr_t tt_ntdll_eat_addr(const char *sym);
@@ -6593,10 +6594,10 @@ static int eos_diag_level(void)
 static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_t map_len, int fd,
                                    const uint8_t hdr[0x1000], uint32_t iat_lo, const uint64_t *iat_vals,
                                    size_t iat_bytes, const std::vector<saved_text_page> &saved_text, int *err_out,
-                                   const char *restore_eat_name = nullptr, bool is_k32 = false)
+                                   const char *restore_eat_name = nullptr, const char *dll_short = nullptr)
 {
 #ifndef __x86_64__
-    (void)is_k32;
+    (void)dll_short;
 #endif
     if ((LAZY_TEXT_AT & 0xFFFu) != 0 || (L.text_end & 0xFFFu) != 0 ||
         (L.dir_rva & 0xFFFu) != 0 || (L.dir_end & 0xFFFu) != 0 ||
@@ -6669,16 +6670,21 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
 #ifdef __x86_64__
     /* EOS Phase 2 (kernel32.dll / kernelbase.dll): enter real ntdll.dll!NtMapViewOfSection -> 0x7FFE1000 ->
      * ntdll.so!__wine_syscall_dispatcher -> ntdll.so!NtMapViewOfSection -> map_image_into_view -> map_pe_header -> mmap
-     * on SYSSTACK with a genuine Windows user-stack frame unwinding through LdrInitializeThunk -> 0. */
-    if (g_eos_mapview_teb) {
-        auto set_req = tt_unixlib_set_eos_map_req();
-        void *mv_tramp = __atomic_load_n(&tt_ntdll_mapview_pc, __ATOMIC_ACQUIRE);
-        void *mv_stub = (void *)tt_ntdll_eat_addr("NtMapViewOfSection");
+     * on SYSSTACK with a genuine Windows user-stack frame unwinding through LdrInitializeThunk -> 0.
+     * EOS Phase 1 (ntdll.dll) & Phase 3 GUI DLLs: call ntdll.so!map_image_into_view -> map_pe_header directly so
+     * libc!mmap / libc!mprotect still see ntdll.so!map_pe_header -> ntdll.so!map_image_into_view above them. */
+    auto eos_map_fn = tt_anticheat_eos_game() ? tt_unixlib_eos_map_image() : nullptr;
+    if (g_eos_mapview_teb || eos_map_fn) {
+        auto set_req = g_eos_mapview_teb ? tt_unixlib_set_eos_map_req() : nullptr;
+        void *mv_tramp = g_eos_mapview_teb ? __atomic_load_n(&tt_ntdll_mapview_pc, __ATOMIC_ACQUIRE) : nullptr;
+        void *mv_stub = g_eos_mapview_teb ? (void *)tt_ntdll_eat_addr("NtMapViewOfSection") : nullptr;
         uint8_t *teb = (uint8_t *)g_eos_mapview_teb;
-        ULONG_PTR win_sb = *(ULONG_PTR *)(teb + TEB_StackBase);
-        ULONG_PTR win_sl = *(ULONG_PTR *)(teb + TEB_StackLimit);
-        if (set_req && mv_tramp && mv_stub && tt_syscall_stubs_active() && !tt_syscall_stubs_native() &&
-            win_sb > win_sl && win_sb - win_sl >= 0x200u) {
+        ULONG_PTR win_sb = teb ? *(ULONG_PTR *)(teb + TEB_StackBase) : 0;
+        ULONG_PTR win_sl = teb ? *(ULONG_PTR *)(teb + TEB_StackLimit) : 0;
+        const bool use_syscall_path = g_eos_mapview_teb && set_req && mv_tramp && mv_stub &&
+            tt_syscall_stubs_active() && !tt_syscall_stubs_native() &&
+            win_sb > win_sl && win_sb - win_sl >= 0x200u;
+        if (use_syscall_path || eos_map_fn) {
             tt_eos_map_req req{};
             req.base = base;
             req.map_len = map_len;
@@ -6714,39 +6720,32 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
                 spages_ok = true;
             }
             if (spages_ok) {
-                if (g_eos_mapview_diag) {
+                if (use_syscall_path && g_eos_mapview_diag) {
                     req.pre_mmap_diag = g_eos_mapview_diag;
                     req.diag_teb = teb;
                     g_eos_mapview_diag = nullptr;
                 }
-                uint8_t *win_buf = (uint8_t *)((uintptr_t)(win_sb - 0x200u) & ~(uintptr_t)15u);
-                uint8_t saved_win[0x200];
-                memcpy(saved_win, win_buf, sizeof saved_win);
-                memset(win_buf, 0, sizeof saved_win);
-                void **win_view_base = (void **)(win_buf + 0x1E0);
-                SIZE_T *win_view_size = (SIZE_T *)(win_buf + 0x1E8);
-                *win_view_base = base;
-                *win_view_size = L.size;
-                uint64_t mv_args[10] = {
-                    (uint64_t)(uintptr_t)TT_EOS_MAP_MAGIC_HANDLE,
-                    ~0ull,
-                    (uint64_t)(uintptr_t)win_view_base,
-                    0ull, 0ull, 0ull,
-                    (uint64_t)(uintptr_t)win_view_size,
-                    1ull, 0ull, 0x40ull
-                };
+                const bool is_ntdll_d = dll_short && !strcmp(dll_short, "ntdll");
+                const bool is_k32_d   = dll_short && !strcmp(dll_short, "kernel32");
+                const bool is_kb_d    = dll_short && !strcmp(dll_short, "kernelbase");
+                const int wp_mode = (eos_diag_level() >= 2) ? (is_k32_d ? 2 : ((is_ntdll_d || is_kb_d) ? 1 : 0)) : 0;
                 tt_eos_wp_range wp_ranges[TT_EOS_WP_MAX_RANGES];
                 int wp_n = 0;
                 uint32_t wp_total_pages = 0;
                 std::vector<uint64_t> wp_bits;
                 std::vector<tt_eos_wp_hit> wp_hits;
-                if (is_k32 && eos_diag_level() >= 2) {
-                    uintptr_t teb_pg = (uintptr_t)teb & ~(uintptr_t)0xFFFull;
+                if (wp_mode) {
+                    uint8_t *wp_teb = teb;
+                    if (!wp_teb) {
+                        unsigned long gs = 0;
+                        if (syscall(SYS_arch_prctl, ARCH_GET_GS, &gs) == 0 && gs) wp_teb = (uint8_t *)(uintptr_t)gs;
+                    }
+                    uintptr_t teb_pg = (uintptr_t)wp_teb & ~(uintptr_t)0xFFFull;
                     auto add_wp = [&](uintptr_t lo, uintptr_t hi, uintptr_t tag_base, int orig_prot, uint8_t tag_id) {
                         lo &= ~(uintptr_t)0xFFFull;
                         hi = (hi + 0xFFFu) & ~(uintptr_t)0xFFFull;
                         if (hi <= lo || wp_n >= TT_EOS_WP_MAX_RANGES) return;
-                        if (lo < teb_pg + 0x2000u && hi > teb_pg) return;
+                        if (teb_pg && lo < teb_pg + 0x2000u && hi > teb_pg) return;
                         for (int j = 0; j < wp_n; j++)
                             if (lo < wp_ranges[j].hi && hi > wp_ranges[j].lo) return;
                         uint32_t np = (uint32_t)((hi - lo) >> 12);
@@ -6754,25 +6753,27 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
                         wp_ranges[wp_n++] = { lo, hi, tag_base, orig_prot, wp_total_pages, tag_id };
                         wp_total_pages += np;
                     };
-                    uint8_t *nt_b = __atomic_load_n(&nt_body_base, __ATOMIC_ACQUIRE);
-                    if (nt_b) {
-                        const IMAGE_NT_HEADERS_N *nth = builtin_nt(nt_b);
-                        uintptr_t ntb = (uintptr_t)nt_b;
-                        size_t ntsz = nth->OptionalHeader.SizeOfImage;
-                        add_wp(ntb, ntb + 0x1000u, ntb, PROT_READ, 0u);
-                        const IMAGE_SECTION_HEADER *sh = (const IMAGE_SECTION_HEADER *)(const void *)((const uint8_t *)&nth->OptionalHeader + nth->FileHeader.SizeOfOptionalHeader);
-                        for (uint16_t si = 0; si < nth->FileHeader.NumberOfSections; si++) {
-                            size_t slen = sh[si].VirtualSize > sh[si].SizeOfRawData ? sh[si].VirtualSize : sh[si].SizeOfRawData;
-                            if (!slen || sh[si].VirtualAddress >= ntsz) continue;
-                            if (slen > ntsz - sh[si].VirtualAddress) slen = ntsz - sh[si].VirtualAddress;
-                            int pr = PROT_READ;
-                            if (sh[si].Characteristics & 0x20000000u) pr |= PROT_EXEC;
-                            if (sh[si].Characteristics & 0x80000000u) pr |= PROT_WRITE;
-                            add_wp(ntb + sh[si].VirtualAddress, ntb + sh[si].VirtualAddress + slen, ntb, pr, 0u);
+                    if (!is_ntdll_d) {
+                        uint8_t *nt_b = __atomic_load_n(&nt_body_base, __ATOMIC_ACQUIRE);
+                        if (nt_b) {
+                            const IMAGE_NT_HEADERS_N *nth = builtin_nt(nt_b);
+                            uintptr_t ntb = (uintptr_t)nt_b;
+                            size_t ntsz = nth->OptionalHeader.SizeOfImage;
+                            add_wp(ntb, ntb + 0x1000u, ntb, PROT_READ, 0u);
+                            const IMAGE_SECTION_HEADER *sh = (const IMAGE_SECTION_HEADER *)(const void *)((const uint8_t *)&nth->OptionalHeader + nth->FileHeader.SizeOfOptionalHeader);
+                            for (uint16_t si = 0; si < nth->FileHeader.NumberOfSections; si++) {
+                                size_t slen = sh[si].VirtualSize > sh[si].SizeOfRawData ? sh[si].VirtualSize : sh[si].SizeOfRawData;
+                                if (!slen || sh[si].VirtualAddress >= ntsz) continue;
+                                if (slen > ntsz - sh[si].VirtualAddress) slen = ntsz - sh[si].VirtualAddress;
+                                int pr = PROT_READ;
+                                if (sh[si].Characteristics & 0x20000000u) pr |= PROT_EXEC;
+                                if (sh[si].Characteristics & 0x80000000u) pr |= PROT_WRITE;
+                                add_wp(ntb + sh[si].VirtualAddress, ntb + sh[si].VirtualAddress + slen, ntb, pr, 0u);
+                            }
                         }
                     }
                     uintptr_t peb_a = 0, ldr_a = 0;
-                    if (tt_peek_copy(&peb_a, teb + 0x60, sizeof peb_a) && peb_a) {
+                    if (wp_teb && tt_peek_copy(&peb_a, wp_teb + 0x60, sizeof peb_a) && peb_a) {
                         uintptr_t peb_pg = peb_a & ~(uintptr_t)0xFFFull;
                         add_wp(peb_pg, peb_pg + 0x1000u, peb_a, PROT_READ | PROT_WRITE, 1u);
                         if (tt_peek_copy(&ldr_a, (const uint8_t *)peb_a + 0x18, sizeof ldr_a) && ldr_a) {
@@ -6781,9 +6782,21 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
                         }
                     }
                     extern uintptr_t tt_unixlib_ntdll_so_base(void);
+                    extern void tt_unixlib_ntdll_so_rodata(uintptr_t *lo, uintptr_t *hi);
                     uintptr_t so_b = tt_unixlib_ntdll_so_base();
                     if (so_b && (so_b & 0xFFFu) == 0 && !tt_unixlib_is_ntdll_code((const void *)so_b))
                         add_wp(so_b, so_b + 0x1000u, so_b, PROT_READ, 3u);
+                    uint32_t kprobe = 0;
+                    if (tt_peek_copy(&kprobe, (const void *)(uintptr_t)0x7FFE0000ull, sizeof kprobe))
+                        add_wp(0x7FFE0000ull, 0x7FFE1000ull, 0x7FFE0000ull, PROT_READ, 4u);
+                    uintptr_t dprobe = 0;
+                    if (tt_peek_copy(&dprobe, (const void *)(uintptr_t)0x7FFE1000ull, sizeof dprobe))
+                        add_wp(0x7FFE1000ull, 0x7FFE2000ull, 0x7FFE1000ull,
+                               tt_anticheat_eos_game() ? (PROT_READ | PROT_WRITE) : PROT_READ, 5u);
+                    uintptr_t ro_lo = 0, ro_hi = 0;
+                    tt_unixlib_ntdll_so_rodata(&ro_lo, &ro_hi);
+                    if (ro_lo && ro_hi > ro_lo && (ro_lo & 0xFFFu) == 0 && !tt_unixlib_is_ntdll_code((const void *)ro_lo))
+                        add_wp(ro_lo, ro_hi, so_b ? so_b : ro_lo, PROT_READ, 6u);
                     size_t nwords = ((size_t)wp_total_pages + 63u) / 64u;
                     if (wp_n > 0 && nwords > 0 &&
                         tt::try_vec_grow(wp_bits, nwords) &&
@@ -6792,34 +6805,90 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
                         if (wp_total_pages & 63u)
                             wp_bits[nwords - 1u] = (1ULL << (wp_total_pages & 63u)) - 1ULL;
                         wp_hits.resize(TT_EOS_WP_MAX_HITS);
-                        req.watchpoint_diag = 1;
+                        req.watchpoint_diag = wp_mode;
                         req.wp_ranges = wp_ranges;
                         req.wp_n_ranges = wp_n;
+                        req.wp_total_pages = wp_total_pages;
                         req.wp_armed_bits = wp_bits.data();
                         req.wp_armed_words = nwords;
                         req.wp_hits = wp_hits.data();
                         req.wp_max_hits = TT_EOS_WP_MAX_HITS;
                     }
                 }
-                set_req(&req);
-                (void)tt_eos_invoke_mapview(win_buf + 0x180, win_buf + 0x1B0, mv_tramp, mv_stub, mv_args);
-                set_req(nullptr);
-                memcpy(win_buf, saved_win, sizeof saved_win);
+                if (use_syscall_path) {
+                    uint8_t *win_buf = (uint8_t *)((uintptr_t)(win_sb - 0x200u) & ~(uintptr_t)15u);
+                    uint8_t saved_win[0x200];
+                    memcpy(saved_win, win_buf, sizeof saved_win);
+                    memset(win_buf, 0, sizeof saved_win);
+                    void **win_view_base = (void **)(win_buf + 0x1E0);
+                    SIZE_T *win_view_size = (SIZE_T *)(win_buf + 0x1E8);
+                    *win_view_base = base;
+                    *win_view_size = L.size;
+                    uint64_t mv_args[10] = {
+                        (uint64_t)(uintptr_t)TT_EOS_MAP_MAGIC_HANDLE,
+                        ~0ull,
+                        (uint64_t)(uintptr_t)win_view_base,
+                        0ull, 0ull, 0ull,
+                        (uint64_t)(uintptr_t)win_view_size,
+                        1ull, 0ull, 0x40ull
+                    };
+                    set_req(&req);
+                    (void)tt_eos_invoke_mapview(win_buf + 0x180, win_buf + 0x1B0, mv_tramp, mv_stub, mv_args);
+                    set_req(nullptr);
+                    memcpy(win_buf, saved_win, sizeof saved_win);
+                } else {
+                    (void)eos_map_fn(&req);
+                }
                 if (req.watchpoint_diag) {
-                    static const char *const wp_tags[4] = { "ntdll", "peb", "peb_ldr", "ntdll.so" };
+                    static const char *const wp_tags[7] = { "ntdll", "peb", "peb_ldr", "ntdll.so", "kuser", "kuser_disp", "ntdll.so.rodata" };
                     uint32_t total = req.wp_total_hits;
                     uint32_t rec = total < req.wp_max_hits ? total : req.wp_max_hits;
-                    uint32_t show = rec < 64u ? rec : 64u;
-                    tt_log("eos-diag(watchpoint): total=%u recorded=%u ranges=%d\n", total, rec, req.wp_n_ranges);
-                    for (uint32_t hi = 0; hi < show; hi++) {
-                        const tt_eos_wp_hit &h = req.wp_hits[hi];
-                        const char *tg = h.tag_id < 4u ? wp_tags[h.tag_id] : "?";
-                        tt_log("eos-diag(watchpoint): [%u] %s+0x%lx fault=0x%lx rip=0x%lx w=%u\n",
-                               hi, tg, (unsigned long)h.offset, (unsigned long)h.fault_addr,
-                               (unsigned long)h.rip, (unsigned)((h.err_code & 2u) != 0));
+                    if (req.watchpoint_diag == 1) {
+                        const char *phase = is_ntdll_d ? "ntdll-hdr" : "kb-hdr";
+                        uint32_t show = rec < 64u ? rec : 64u;
+                        tt_log("eos-diag(watchpoint:%s): total=%u recorded=%u ranges=%d\n", phase, total, rec, req.wp_n_ranges);
+                        for (uint32_t hi = 0; hi < show; hi++) {
+                            const tt_eos_wp_hit &h = req.wp_hits[hi];
+                            const char *tg = h.tag_id < 7u ? wp_tags[h.tag_id] : "?";
+                            tt_log("eos-diag(watchpoint:%s): [%u] %s+0x%lx fault=0x%lx rip=0x%lx w=%u\n",
+                                   phase, hi, tg, (unsigned long)h.offset, (unsigned long)h.fault_addr,
+                                   (unsigned long)h.rip, (unsigned)((h.err_code & 2u) != 0));
+                        }
+                        if (total > show)
+                            tt_log("eos-diag(watchpoint:%s): ... (%u more hits omitted, total=%u)\n", phase, total - show, total);
+                    } else {
+                        uint32_t hdr_tot = req.wp_sec_hits[0];
+                        uint32_t sec_tot = total >= hdr_tot ? (total - hdr_tot) : 0u;
+                        tt_log("eos-diag(watchpoint:k32-hdr): total=%u ranges=%d\n", hdr_tot, req.wp_n_ranges);
+                        uint32_t shown_h = 0, shown_s = 0;
+                        for (uint32_t hi = 0; hi < rec; hi++) {
+                            const tt_eos_wp_hit &h = req.wp_hits[hi];
+                            if (h.sec_idx >= 0) continue;
+                            if (shown_h < 64u) {
+                                const char *tg = h.tag_id < 7u ? wp_tags[h.tag_id] : "?";
+                                tt_log("eos-diag(watchpoint:k32-hdr): [%u] %s+0x%lx fault=0x%lx rip=0x%lx w=%u\n",
+                                       shown_h, tg, (unsigned long)h.offset, (unsigned long)h.fault_addr,
+                                       (unsigned long)h.rip, (unsigned)((h.err_code & 2u) != 0));
+                            }
+                            shown_h++;
+                        }
+                        if (hdr_tot > 64u)
+                            tt_log("eos-diag(watchpoint:k32-hdr): ... (%u more hits omitted, total=%u)\n", hdr_tot - 64u, hdr_tot);
+                        tt_log("eos-diag(watchpoint:k32-sec): total=%u secs=%d ranges=%d\n", sec_tot, req.nsecs, req.wp_n_ranges);
+                        for (uint32_t hi = 0; hi < rec; hi++) {
+                            const tt_eos_wp_hit &h = req.wp_hits[hi];
+                            if (h.sec_idx < 0) continue;
+                            if (shown_s < 64u) {
+                                const char *tg = h.tag_id < 7u ? wp_tags[h.tag_id] : "?";
+                                tt_log("eos-diag(watchpoint:k32-sec): [%u] sec=%d %s+0x%lx fault=0x%lx rip=0x%lx w=%u\n",
+                                       shown_s, (int)h.sec_idx, tg, (unsigned long)h.offset, (unsigned long)h.fault_addr,
+                                       (unsigned long)h.rip, (unsigned)((h.err_code & 2u) != 0));
+                            }
+                            shown_s++;
+                        }
+                        if (sec_tot > 64u)
+                            tt_log("eos-diag(watchpoint:k32-sec): ... (%u more hits omitted, total=%u)\n", sec_tot - 64u, sec_tot);
                     }
-                    if (total > show)
-                        tt_log("eos-diag(watchpoint): ... (%u more hits omitted, total=%u)\n", total - show, total);
                 }
                 if (req.executed) {
                     if (!req.ok && err_out) *err_out = req.err_out ? req.err_out : EIO;
@@ -7119,7 +7188,7 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
                     iat[0] = (uint64_t)(uintptr_t)k32_iat_addr();
                 }
                 int e = 0;
-                ok = file_back_map_sections(d.base, L, map_len, fd, hdr, iat_lo, iat_lo ? iat : nullptr, iat_bytes, saved_text, &e, restore_eat_name, !strcmp(n, "kernel32"));
+                ok = file_back_map_sections(d.base, L, map_len, fd, hdr, iat_lo, iat_lo ? iat : nullptr, iat_bytes, saved_text, &e, restore_eat_name, n);
                 close(fd);
                 fd = -1;
                 if (ok) { if (is_core) record_core_fb_path(n, path, d.base, LAZY_TEXT_AT, L.text_end - LAZY_TEXT_AT); }
@@ -7225,7 +7294,7 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
     }
     memcpy(hdr, d.base, sizeof hdr);
     int e = 0;
-    bool ok = file_back_map_sections(d.base, L, map_len, fd, hdr, iat_lo, iat_lo ? saved_iat : nullptr, iat_bytes, saved_text, &e, restore_eat_name, !strcmp(n, "kernel32"));
+    bool ok = file_back_map_sections(d.base, L, map_len, fd, hdr, iat_lo, iat_lo ? saved_iat : nullptr, iat_bytes, saved_text, &e, restore_eat_name, n);
     close(fd);
     if (ok) { if (is_core) record_core_fb_path(n, path, d.base, LAZY_TEXT_AT, L.text_end - LAZY_TEXT_AT); }
     else tt_log("file-back %s from %s failed: %s\n", mod_name, path, strerror(e));
@@ -11235,6 +11304,8 @@ void tt_code_name(const void *pc, char *out, size_t n)
  * host pointer that still leaks to a program (topic 575: window procedures are covered by TT_IMAGE_PROCS). */
 __attribute__((noinline, cold)) void tt_trace_builtin_probe(const char *api, const void *addr, const void *caller)
 {
+    extern const void *tt_sud_unwrap_caller(const void *ra);
+    caller = tt_sud_unwrap_caller(caller);
     static unsigned n;
     uintptr_t off;
     extern bool tt_trace_budget_of(unsigned *n, const char *what, unsigned first);

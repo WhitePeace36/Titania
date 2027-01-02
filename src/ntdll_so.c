@@ -268,6 +268,7 @@ __asm__(
 static struct tt_eos_map_req *wp_active_req;
 static struct nt_k_sigaction wp_orig_sa;
 static int wp_armed;
+static int8_t wp_cur_sec;
 static uintptr_t wp_last_page;
 static uintptr_t wp_last_rip;
 static long wp_last_tid;
@@ -327,12 +328,17 @@ static void nt_wp_sigsegv_handler(int sig, siginfo_t *si, void *ucv)
             int mp_ok = (nt_raw_mprotect((void *)fault_page, 0x1000u, hit_r->orig_prot) == 0);
             if (prev & mask) {
                 uint32_t idx = __atomic_fetch_add(&req->wp_total_hits, 1u, __ATOMIC_RELAXED);
+                int8_t sidx = wp_cur_sec;
+                int slot = sidx < 0 ? 0 : (1 + (int)sidx);
+                if (slot >= 0 && slot < 1 + TT_EOS_MAX_SECS)
+                    __atomic_fetch_add(&req->wp_sec_hits[slot], 1u, __ATOMIC_RELAXED);
                 if (req->wp_hits && idx < req->wp_max_hits) {
                     req->wp_hits[idx].fault_addr = fault_addr;
                     req->wp_hits[idx].rip = rip;
                     req->wp_hits[idx].offset = fault_addr - hit_r->tag_base;
                     req->wp_hits[idx].err_code = err;
                     req->wp_hits[idx].tag_id = hit_r->tag_id;
+                    req->wp_hits[idx].sec_idx = sidx;
                 }
                 if (can_satisfy && mp_ok) {
                     long tid = nt_raw_sc6(SYS_gettid, 0, 0, 0, 0, 0, 0);
@@ -366,10 +372,15 @@ static void nt_wp_sigsegv_handler(int sig, siginfo_t *si, void *ucv)
     }
 }
 
-static void nt_wp_arm(struct tt_eos_map_req *req)
+static void nt_wp_arm(struct tt_eos_map_req *req, int8_t sec_idx)
 {
     if (!req || !req->wp_ranges || req->wp_n_ranges <= 0 || !req->wp_armed_bits || !req->wp_armed_words)
         return;
+    for (size_t w = 0; w < req->wp_armed_words; w++)
+        req->wp_armed_bits[w] = ~0ULL;
+    if (req->wp_total_pages & 63u)
+        req->wp_armed_bits[req->wp_armed_words - 1u] = (1ULL << (req->wp_total_pages & 63u)) - 1ULL;
+    wp_cur_sec = sec_idx;
     wp_orig_sa.sa_fn = NULL;
     wp_orig_sa.sa_flags = 0;
     wp_orig_sa.sa_restorer = NULL;
@@ -506,6 +517,21 @@ __attribute__((used, noinline, noclone, optimize("no-optimize-sibling-calls")))
 static NTSTATUS map_pe_header(struct tt_eos_map_req *req) __asm__("map_pe_header");
 static NTSTATUS map_pe_header(struct tt_eos_map_req *req)
 {
+    if (req->op == 1) {
+        void *r = mmap(req->op_addr, req->op_len, req->op_prot, req->op_flags, req->fd, req->op_off);
+        __asm__ __volatile__("" : "+r"(r) :: "memory");
+        req->mmap_ret = r;
+        req->err_out = (r == MAP_FAILED) ? errno : 0;
+        req->ok = (r != MAP_FAILED);
+        return req->ok ? 0u : 0xC0000001u;
+    }
+    if (req->op == 2) {
+        int r = mprotect(req->op_addr, req->op_len, req->op_prot);
+        __asm__ __volatile__("" : "+r"(r) :: "memory");
+        req->err_out = (r != 0) ? errno : 0;
+        req->ok = (r == 0);
+        return req->ok ? 0u : 0xC0000001u;
+    }
     uint8_t *const base = req->base;
     uint8_t *const p_hdr = base;
     uint8_t *const p_txt = base + req->txt_rva;
@@ -553,7 +579,7 @@ static NTSTATUS map_pe_header(struct tt_eos_map_req *req)
         if (req->saved_data) nt_memcpy(base + map_len, req->saved_data, data_len);
     }
 
-    if (req->watchpoint_diag) nt_wp_arm(req);
+    if (req->watchpoint_diag) nt_wp_arm(req, -1);
     void *hp = mmap(p_hdr, 0x1000u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, req->fd, 0);
     if (req->watchpoint_diag) nt_wp_disarm(req);
     if (hp != p_hdr) {
@@ -581,7 +607,9 @@ static NTSTATUS map_pe_header(struct tt_eos_map_req *req)
 
     for (int i = 0; i < req->nsecs; i++) {
         const struct tt_eos_map_sec *s = &req->secs[i];
+        if (req->watchpoint_diag >= 2) nt_wp_arm(req, (int8_t)i);
         void *sp = mmap(base + s->rva, s->len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, req->fd, (off_t)s->rva);
+        if (req->watchpoint_diag >= 2) nt_wp_disarm(req);
         if (sp != base + s->rva) {
             int e = (sp == MAP_FAILED) ? errno : EIO;
             if (sp != MAP_FAILED) nt_raw_munmap(sp, s->len);
@@ -818,8 +846,11 @@ __asm__(
     "    .cfi_def_cfa_offset 16\n"
     "    movq %gs:0x378, %rcx\n"
     "    popq 0x70(%rcx)\n"
+    "    .cfi_def_cfa_offset 8\n"
     "    pushfq\n"
+    "    .cfi_adjust_cfa_offset 8\n"
     "    popq 0x80(%rcx)\n"
+    "    .cfi_adjust_cfa_offset -8\n"
     "    movl $0, 0xb4(%rcx)\n"
     "    movq %rbx, 0x08(%rcx)\n"
     "    movq %rdx, 0x18(%rcx)\n"
@@ -850,7 +881,27 @@ __asm__(
     "    movdqa %xmm15, 0x250(%rcx)\n"
     "    ldmxcsr 0x33c(%r13)\n"
     "    movq %rcx, %rsp\n"
+    "    .cfi_escape 0x0f,0x06,0x77,0x88,0x01,0x06,0x23,0x08\n"
     "    movq %rsp, %r14\n"
+    "    .cfi_escape 0x0f,0x06,0x7e,0x88,0x01,0x06,0x23,0x08\n"
+    "    .cfi_escape 0x10,3,2,0x7e,0x08\n"
+    "    .cfi_escape 0x10,4,2,0x7e,0x20\n"
+    "    .cfi_escape 0x10,5,2,0x7e,0x28\n"
+    "    .cfi_escape 0x10,6,3,0x7e,0x98,0x01\n"
+    "    .cfi_escape 0x10,12,3,0x7e,0xd0,0x00\n"
+    "    .cfi_escape 0x10,13,3,0x7e,0xd8,0x00\n"
+    "    .cfi_escape 0x10,14,3,0x7e,0xe0,0x00\n"
+    "    .cfi_escape 0x10,15,3,0x7e,0xe8,0x00\n"
+    "    .cfi_escape 0x10,23,3,0x7e,0xc0,0x03\n"
+    "    .cfi_escape 0x10,24,3,0x7e,0xd0,0x03\n"
+    "    .cfi_escape 0x10,25,3,0x7e,0xe0,0x03\n"
+    "    .cfi_escape 0x10,26,3,0x7e,0xf0,0x03\n"
+    "    .cfi_escape 0x10,27,3,0x7e,0x80,0x04\n"
+    "    .cfi_escape 0x10,28,3,0x7e,0x90,0x04\n"
+    "    .cfi_escape 0x10,29,3,0x7e,0xa0,0x04\n"
+    "    .cfi_escape 0x10,30,3,0x7e,0xb0,0x04\n"
+    "    .cfi_escape 0x10,31,3,0x7e,0xc0,0x04\n"
+    "    .cfi_escape 0x10,32,3,0x7e,0xd0,0x04\n"
     "    movq 0x370(%r13), %r11\n"
     "    testq %r11, %r11\n"
     "    jz .Lsc_bad\n"
@@ -966,6 +1017,8 @@ __asm__(
     "    cmpq __tt_host_instr_fn(%rip), %r11\n"
     "    je .Lsvc_instr\n"
     "    movq %rsp, %r15\n"
+    "    .cfi_remember_state\n"
+    "    .cfi_def_cfa %r15, 8\n"
     "    movl $0x10000, 0xb4(%r14)\n"
     "    tt_load_fstep %eax\n"
     "    movq %r14, %r12\n"
@@ -998,8 +1051,10 @@ __asm__(
     "    jne 4f\n"
     "    movq %r14, 0x378(%r13)\n"
     "4:  movq %r15, %rsp\n"
+    "    .cfi_def_cfa %rsp, 8\n"
     "    ret\n"
     ".Lsvc_instr:\n"
+    "    .cfi_restore_state\n"
     "    movq %r14, %r10\n"
     "    ldmxcsr 0xd8(%r10)\n"
     "    movdqa 0x1c0(%r10), %xmm6\n"
@@ -1133,6 +1188,8 @@ __asm__(
     "    movq %rcx, %r10\n"
     "    movq %gs:0x378, %rcx\n"
     "    popq 0x70(%rcx)\n"
+    "    .cfi_def_cfa_offset 0\n"
+    "    .cfi_escape 0x10,16,3,0x72,0xf0,0x00\n"
     "    movl $0x20000, 0xb4(%rcx)\n"
     "    movq %rbx, 0x08(%rcx)\n"
     "    movq %rsi, 0x20(%rcx)\n"
@@ -1158,6 +1215,26 @@ __asm__(
     "    movb $0, 0x340(%r13)\n"
     "    ldmxcsr 0x33c(%r13)\n"
     "    movq %rcx, %r14\n"
+    "    .cfi_escape 0x0f,0x04,0x7e,0x88,0x01,0x06\n"
+    "    .cfi_escape 0x10,16,3,0x7e,0xf0,0x00\n"
+    "    .cfi_escape 0x10,3,2,0x7e,0x08\n"
+    "    .cfi_escape 0x10,4,2,0x7e,0x20\n"
+    "    .cfi_escape 0x10,5,2,0x7e,0x28\n"
+    "    .cfi_escape 0x10,6,3,0x7e,0x98,0x01\n"
+    "    .cfi_escape 0x10,12,3,0x7e,0xd0,0x00\n"
+    "    .cfi_escape 0x10,13,3,0x7e,0xd8,0x00\n"
+    "    .cfi_escape 0x10,14,3,0x7e,0xe0,0x00\n"
+    "    .cfi_escape 0x10,15,3,0x7e,0xe8,0x00\n"
+    "    .cfi_escape 0x10,23,3,0x7e,0xc0,0x03\n"
+    "    .cfi_escape 0x10,24,3,0x7e,0xd0,0x03\n"
+    "    .cfi_escape 0x10,25,3,0x7e,0xe0,0x03\n"
+    "    .cfi_escape 0x10,26,3,0x7e,0xf0,0x03\n"
+    "    .cfi_escape 0x10,27,3,0x7e,0x80,0x04\n"
+    "    .cfi_escape 0x10,28,3,0x7e,0x90,0x04\n"
+    "    .cfi_escape 0x10,29,3,0x7e,0xa0,0x04\n"
+    "    .cfi_escape 0x10,30,3,0x7e,0xb0,0x04\n"
+    "    .cfi_escape 0x10,31,3,0x7e,0xc0,0x04\n"
+    "    .cfi_escape 0x10,32,3,0x7e,0xd0,0x04\n"
     "    tt_load_fstep %eax\n"
     "    subq %rax, %rcx\n"
     "    movq %rcx, %r15\n"
@@ -1452,6 +1529,7 @@ void __wine_main(int argc, char **argv, char **envp)
             b->set_syscall_dispatcher = __tt_set_syscall_dispatcher;
             b->set_unix_call_dispatcher = __tt_set_unix_call_dispatcher;
             b->set_eos_map_req = __tt_set_eos_map_req;
+            b->eos_map_image = map_image_into_view;
             b->sig_trampolines[0] = (void *)__tt_ntdll_sigsys_trampoline;
             b->sig_trampolines[1] = (void *)__tt_ntdll_sigfault_trampoline;
             b->sig_trampolines[2] = (void *)__tt_ntdll_sigtrap_trampoline;

@@ -507,8 +507,12 @@ tt_seh_fault_tramp:
     .globl tt__CxxThrowException
     .type tt__CxxThrowException, @function
 tt__CxxThrowException:
+    .cfi_startproc
     pushq %rbp
+    .cfi_def_cfa_offset 16
+    .cfi_offset %rbp, -16
     movq %rsp, %rbp
+    .cfi_def_cfa_register %rbp
     andq $-16, %rsp
     subq $0x6a0, %rsp                  /* CONTEXT at 0x30, its CONTEXT_EX and XSTATE behind it (tt_xstate_raise) */
     leaq 0x30(%rsp), %rax
@@ -523,7 +527,10 @@ tt__CxxThrowException:
     call tt_cxx_throw_impl
     movq %rbp, %rsp
     popq %rbp
+    .cfi_def_cfa %rsp, 8
     ret
+    .cfi_endproc
+    .size tt__CxxThrowException, . - tt__CxxThrowException
 
 /* TT_SEH_PASS_API exports (titania.h): the caller's context (as RaiseException's) goes on the dispatcher stack while
  * <name>_body runs (tt_seh_host_call_enter), so an exception from the program's callback walks on into the caller. Up to
@@ -620,15 +627,25 @@ tt_ntb_bridge:
     subq $0xa8, %rsp
     .cfi_adjust_cfa_offset 0xa8
     movups %xmm6, 0x00(%rsp)
+    .cfi_offset %xmm6, -0xf0
     movups %xmm7, 0x10(%rsp)
+    .cfi_offset %xmm7, -0xe0
     movups %xmm8, 0x20(%rsp)
+    .cfi_offset %xmm8, -0xd0
     movups %xmm9, 0x30(%rsp)
+    .cfi_offset %xmm9, -0xc0
     movups %xmm10, 0x40(%rsp)
+    .cfi_offset %xmm10, -0xb0
     movups %xmm11, 0x50(%rsp)
+    .cfi_offset %xmm11, -0xa0
     movups %xmm12, 0x60(%rsp)
+    .cfi_offset %xmm12, -0x90
     movups %xmm13, 0x70(%rsp)
+    .cfi_offset %xmm13, -0x80
     movups %xmm14, 0x80(%rsp)
+    .cfi_offset %xmm14, -0x70
     movups %xmm15, 0x90(%rsp)
+    .cfi_offset %xmm15, -0x60
     movq $0, 0xa0(%rsp)                 /* keep +0xa0 zero: no host/internal pointers on guest stack */
     movq %rsp, %rbx                     /* %rbx = guest rec (preserved across ms_abi call) */
     .cfi_def_cfa_register %rbx
@@ -760,15 +777,25 @@ tt_ntb_bridge_ret:
 3:  movq %rbx, %rsp
     .cfi_def_cfa_register %rsp
     movups 0x00(%rsp), %xmm6
+    .cfi_restore %xmm6
     movups 0x10(%rsp), %xmm7
+    .cfi_restore %xmm7
     movups 0x20(%rsp), %xmm8
+    .cfi_restore %xmm8
     movups 0x30(%rsp), %xmm9
+    .cfi_restore %xmm9
     movups 0x40(%rsp), %xmm10
+    .cfi_restore %xmm10
     movups 0x50(%rsp), %xmm11
+    .cfi_restore %xmm11
     movups 0x60(%rsp), %xmm12
+    .cfi_restore %xmm12
     movups 0x70(%rsp), %xmm13
+    .cfi_restore %xmm13
     movups 0x80(%rsp), %xmm14
+    .cfi_restore %xmm14
     movups 0x90(%rsp), %xmm15
+    .cfi_restore %xmm15
     addq $0xa8, %rsp
     .cfi_adjust_cfa_offset -0xa8
     popq %r15
@@ -810,15 +837,25 @@ tt_kb_ntcall_ret:
     movq $0, 0x28(%rdx)
 1:  movq %rcx, %rsp
     movups 0x00(%rsp), %xmm6
+    .cfi_restore %xmm6
     movups 0x10(%rsp), %xmm7
+    .cfi_restore %xmm7
     movups 0x20(%rsp), %xmm8
+    .cfi_restore %xmm8
     movups 0x30(%rsp), %xmm9
+    .cfi_restore %xmm9
     movups 0x40(%rsp), %xmm10
+    .cfi_restore %xmm10
     movups 0x50(%rsp), %xmm11
+    .cfi_restore %xmm11
     movups 0x60(%rsp), %xmm12
+    .cfi_restore %xmm12
     movups 0x70(%rsp), %xmm13
+    .cfi_restore %xmm13
     movups 0x80(%rsp), %xmm14
+    .cfi_restore %xmm14
     movups 0x90(%rsp), %xmm15
+    .cfi_restore %xmm15
     addq $0xa8, %rsp
     popq %r15
     popq %r14
@@ -1152,8 +1189,12 @@ tt_longjmp_raw_end:
     .globl tt_RtlCaptureStackBackTrace
     .type tt_RtlCaptureStackBackTrace, @function
 tt_RtlCaptureStackBackTrace:
+    .cfi_startproc
     pushq %rbp
+    .cfi_def_cfa_offset 16
+    .cfi_offset %rbp, -16
     movq %rsp, %rbp
+    .cfi_def_cfa_register %rbp
     andq $-16, %rsp
     subq $0x520, %rsp                  /* shadow 0x20, 5th arg 0x20, CONTEXT at 0x30 (16-aligned), saved args 0x500..0x51f */
     movq %rcx, 0x500(%rsp)
@@ -1177,7 +1218,10 @@ tt_RtlCaptureStackBackTrace:
     call tt_backtrace_from
     movq %rbp, %rsp
     popq %rbp
+    .cfi_def_cfa %rsp, 8
     ret
+    .cfi_endproc
+    .size tt_RtlCaptureStackBackTrace, . - tt_RtlCaptureStackBackTrace
 
 /* FARPROC tt_gpa_wine_entry(HMODULE, LPCSTR): GetProcAddress's wine-name path (loader_api.cpp), reached by a tail
  * call, so the registers are GetProcAddress's caller's: its context (Rip = return address, Rsp = after the
@@ -1187,8 +1231,12 @@ tt_RtlCaptureStackBackTrace:
     .globl tt_gpa_wine_entry
     .type tt_gpa_wine_entry, @function
 tt_gpa_wine_entry:
+    .cfi_startproc
     pushq %rbp
+    .cfi_def_cfa_offset 16
+    .cfi_offset %rbp, -16
     movq %rsp, %rbp
+    .cfi_def_cfa_register %rbp
     andq $-16, %rsp
     subq $0x510, %rsp                  /* shadow 0x20, CONTEXT at 0x30 (16-aligned), saved args 0x500..0x50f */
     movq %rcx, 0x500(%rsp)
@@ -1207,7 +1255,10 @@ tt_gpa_wine_entry:
     call tt_gpa_wine
     movq %rbp, %rsp
     popq %rbp
+    .cfi_def_cfa %rsp, 8
     ret
+    .cfi_endproc
+    .size tt_gpa_wine_entry, . - tt_gpa_wine_entry
 
 .macro GPA_CMPB imm, mem, fallback
 99: cmpb \imm, \mem
@@ -1835,8 +1886,12 @@ tt__setjmp3:
     .globl tt_longjmp
     .type tt_longjmp, @function
 tt_longjmp:
+    .cfi_startproc
     pushl %ebp
+    .cfi_def_cfa_offset 8
+    .cfi_offset %ebp, -8
     movl %esp, %ebp
+    .cfi_def_cfa_register %ebp
     movl 8(%ebp), %ecx
     andl $-16, %esp
     subl $12, %esp
@@ -1855,13 +1910,19 @@ tt_longjmp:
     movl 12(%ecx), %esi
     movl 16(%ecx), %esp
     jmp *20(%ecx)
+    .cfi_endproc
+    .size tt_longjmp, . - tt_longjmp
 
 /* USHORT __stdcall RtlCaptureStackBackTrace(ULONG skip, ULONG n, void **frames, ULONG *hash) */
     .globl tt_RtlCaptureStackBackTrace
     .type tt_RtlCaptureStackBackTrace, @function
 tt_RtlCaptureStackBackTrace:
+    .cfi_startproc
     pushl %ebp                         /* {ebp, ret} at (%ebp) */
+    .cfi_def_cfa_offset 8
+    .cfi_offset %ebp, -8
     movl %esp, %ebp
+    .cfi_def_cfa_register %ebp
     andl $-16, %esp
     subl $12, %esp
     pushl 20(%ebp)                     /* hash */
@@ -1872,15 +1933,22 @@ tt_RtlCaptureStackBackTrace:
     call tt_backtrace_from             /* stdcall: pops its 20 bytes */
     movl %ebp, %esp
     popl %ebp
+    .cfi_def_cfa %esp, 4
     ret $16
+    .cfi_endproc
+    .size tt_RtlCaptureStackBackTrace, . - tt_RtlCaptureStackBackTrace
 
 /* FARPROC __stdcall tt_gpa_wine_entry(HMODULE, LPCSTR): GetProcAddress's wine-name path, reached by a tail call
  * (EBP and the return address are GetProcAddress's caller's) -> tt_gpa_wine(h, name, {ebp, ret}) */
     .globl tt_gpa_wine_entry
     .type tt_gpa_wine_entry, @function
 tt_gpa_wine_entry:
+    .cfi_startproc
     pushl %ebp                         /* {ebp, ret} at (%ebp) */
+    .cfi_def_cfa_offset 8
+    .cfi_offset %ebp, -8
     movl %esp, %ebp
+    .cfi_def_cfa_register %ebp
     andl $-16, %esp
     subl $4, %esp
     pushl %ebp
@@ -1889,7 +1957,10 @@ tt_gpa_wine_entry:
     call tt_gpa_wine                   /* stdcall: pops its 12 bytes */
     movl %ebp, %esp
     popl %ebp
+    .cfi_def_cfa %esp, 4
     ret $8
+    .cfi_endproc
+    .size tt_gpa_wine_entry, . - tt_gpa_wine_entry
 
 .macro GPA_CMPB32 imm, mem, fallback
 99: cmpb \imm, \mem

@@ -1453,7 +1453,6 @@ static _Unwind_Reason_Code pe_frame(struct _Unwind_Context *uc, void *arg)
 /* the walk from the stop handler (uc: where it stopped); false: stopped in the program's code, or no frame found */
 static bool pe_find(tt_thread *t, void *uc, pe_walk *w)
 {
-    (void)t;
     uintptr_t pc = UC_PC(uc), sp = UC_SP(uc);
     w->host_fn = 0;
     w->way = false;
@@ -1477,7 +1476,10 @@ static bool pe_find(tt_thread *t, void *uc, pe_walk *w)
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         _Unwind_Backtrace(pe_frame, w);
         uintptr_t s = (uintptr_t)w->slot;
-        if (s && !(s & (sizeof(void *) - 1)) && ((s >= sp && s - sp <= (64u << 20)) || (w->sys && tt_syscall_on_stack(s)))) {
+        const live_stack_range stk = thread_live_stack(t);
+        if (s && !(s & (sizeof(void *) - 1)) &&
+            ((s >= sp && s - sp <= (64u << 20)) || (w->sys && tt_syscall_on_stack(s)) ||
+             (stk.lo && s >= stk.lo && s < stk.hi))) {
             const uintptr_t held = tt_real_return(*w->slot, s);
             if (w->pend) ok = held == (uintptr_t)tt_pe_ret_tramp && (w->rec = pe_rec_at(w->slot)) >= 0;
             else ok = held == w->ra && w->ra > 16 && (w->sys || tt::call_before((const uint8_t *)w->ra));

@@ -21,7 +21,7 @@ struct tt_eos_wp_range {
     uintptr_t tag_base;
     int orig_prot;
     uint32_t bit_base;
-    uint8_t tag_id; /* 0=ntdll, 1=peb, 2=peb_ldr, 3=ntdll.so */
+    uint8_t tag_id; /* 0=ntdll, 1=peb, 2=peb_ldr, 3=ntdll.so, 4=kuser, 5=kuser_disp, 6=ntdll.so.rodata */
 };
 
 struct tt_eos_wp_hit {
@@ -30,6 +30,7 @@ struct tt_eos_wp_hit {
     uintptr_t offset;
     uint64_t err_code;
     uint8_t tag_id;
+    int8_t sec_idx; /* -1=hdr, 0..nsecs-1=section */
 };
 
 struct tt_eos_map_sec {
@@ -45,6 +46,13 @@ struct tt_eos_saved_page {
 };
 
 struct tt_eos_map_req {
+    int op; /* 0=full PE map, 1=single mmap, 2=single mprotect */
+    void *op_addr;
+    size_t op_len;
+    int op_prot;
+    int op_flags;
+    off_t op_off;
+    void *mmap_ret;
     uint8_t *base;
     size_t map_len;
     size_t total_size;
@@ -69,14 +77,16 @@ struct tt_eos_map_req {
     size_t n_saved_pages;
     void (*pre_mmap_diag)(void *teb);
     void *diag_teb;
-    int watchpoint_diag;
+    int watchpoint_diag; /* 0=off, 1=hdr only, 2=hdr + all sections */
     const struct tt_eos_wp_range *wp_ranges;
     int wp_n_ranges;
+    uint32_t wp_total_pages;
     uint64_t *wp_armed_bits;
     size_t wp_armed_words;
     struct tt_eos_wp_hit *wp_hits;
     uint32_t wp_max_hits;
     uint32_t wp_total_hits;
+    uint32_t wp_sec_hits[1 + TT_EOS_MAX_SECS]; /* [0]=hdr, [1+i]=sec i */
     int executed;
     int ok;
     int err_out;
@@ -108,6 +118,7 @@ struct tt_ntdll_bridge {
     void (*set_syscall_dispatcher)(void *);
     void (*set_unix_call_dispatcher)(void *);
     void (*set_eos_map_req)(struct tt_eos_map_req *);
+    uint32_t (*eos_map_image)(struct tt_eos_map_req *);
     void *sig_trampolines[8];
 #endif
 };

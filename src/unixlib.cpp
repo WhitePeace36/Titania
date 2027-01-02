@@ -279,11 +279,14 @@ const ntdll_gotplt_entry *ntdll_gotplt_ptr;
 size_t ntdll_gotplt_n;
 char ntdll_so_path[PATH_MAX];
 uintptr_t ntdll_so_base;
+uintptr_t ntdll_so_ro_lo, ntdll_so_ro_hi;
 uintptr_t ntdll_so_rx_foff;
 size_t ntdll_so_rx_fsz;
 #ifdef __x86_64__
 using ntdll_set_eos_map_req_fn = void (*)(struct tt_eos_map_req *);
 ntdll_set_eos_map_req_fn shim_set_eos_map_req_fn;
+using ntdll_eos_map_image_fn = uint32_t (*)(struct tt_eos_map_req *);
+ntdll_eos_map_image_fn shim_eos_map_image_fn;
 struct ntdll_sdt0_snap_t {
     void *sdt;
     void *const *st;
@@ -335,7 +338,7 @@ void record_shim(void *h)
         Dl_info di = {};
         if (dladdr((const void *)fn, &di) && di.dli_fbase) {
             struct phdr_scan {
-                uintptr_t fbase, rx_lo, rx_hi, rx_foff;
+                uintptr_t fbase, rx_lo, rx_hi, rx_foff, ro_lo, ro_hi;
                 size_t rx_fsz;
                 char path[PATH_MAX];
                 uintptr_t jmprel, symtab, strtab;
@@ -368,6 +371,13 @@ void record_shim(void *h)
                                 s->rx_fsz = (size_t)ph.p_filesz;
                             }
                             if (hi > s->rx_hi) s->rx_hi = hi;
+                        } else if (ph.p_type == PT_LOAD && !(ph.p_flags & (PF_X | PF_W)) && (ph.p_flags & PF_R) && ph.p_vaddr > 0) {
+                            uintptr_t lo = (uintptr_t)(info->dlpi_addr + ph.p_vaddr) & ~(uintptr_t)0xFFFu;
+                            uintptr_t hi = ((uintptr_t)(info->dlpi_addr + ph.p_vaddr + ph.p_memsz) + 0xFFFu) & ~(uintptr_t)0xFFFu;
+                            if (hi > lo && !s->ro_lo) {
+                                s->ro_lo = lo;
+                                s->ro_hi = hi;
+                            }
                         } else if (ph.p_type == PT_DYNAMIC) {
                             const ElfW(Dyn) *dyn = (const ElfW(Dyn) *)(uintptr_t)(info->dlpi_addr + ph.p_vaddr);
                             for (const ElfW(Dyn) *d = dyn; d->d_tag != DT_NULL; d++) {
@@ -482,6 +492,10 @@ void record_shim(void *h)
                 __atomic_store_n(&::tt_ntdll_so_rx_hi, sc.rx_hi, __ATOMIC_RELAXED);
                 __atomic_store_n(&::tt_ntdll_so_rx_lo, sc.rx_lo, __ATOMIC_RELEASE);
             }
+            if (sc.ro_lo && sc.ro_hi > sc.ro_lo && (!sc.rx_hi || sc.ro_lo >= sc.rx_hi)) {
+                __atomic_store_n(&ntdll_so_ro_hi, sc.ro_hi, __ATOMIC_RELAXED);
+                __atomic_store_n(&ntdll_so_ro_lo, sc.ro_lo, __ATOMIC_RELEASE);
+            }
             if (!ntdll_gotplt_snap.empty()) {
                 __atomic_store_n(&ntdll_gotplt_ptr, ntdll_gotplt_snap.data(), __ATOMIC_RELAXED);
                 __atomic_store_n(&ntdll_gotplt_n, ntdll_gotplt_snap.size(), __ATOMIC_RELEASE);
@@ -509,6 +523,7 @@ void record_shim(void *h)
     __atomic_store_n(&shim_set_sigsys_fn, br.ok ? br.set_sigsys_handler : nullptr, __ATOMIC_RELEASE);
     __atomic_store_n(&shim_set_sig_fn, br.ok ? br.set_sig_handler : nullptr, __ATOMIC_RELEASE);
     __atomic_store_n(&shim_set_eos_map_req_fn, br.ok ? br.set_eos_map_req : nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_eos_map_image_fn, br.ok ? br.eos_map_image : nullptr, __ATOMIC_RELEASE);
     for (int i = 0; i < 8; i++)
         __atomic_store_n(&shim_sig_trampolines[i], br.ok ? br.sig_trampolines[i] : nullptr, __ATOMIC_RELEASE);
     if (br.ok && br.init_syscall_tables) {
@@ -546,8 +561,10 @@ void record_shim(void *h)
         br.set_syscall_dispatcher((void *)tt_syscall_fast_dispatch);
         if (void *disp = dlsym(h, "__wine_syscall_dispatcher")) {
             __atomic_store_n(&shim_syscall_dispatcher, disp, __ATOMIC_RELEASE);
-            __atomic_store_n(&syscall_dispatcher_ptr, disp, __ATOMIC_RELEASE);
-            tt_syscall_update_dispatcher(disp);
+            if (tt_anticheat_eos_game()) {
+                __atomic_store_n(&syscall_dispatcher_ptr, disp, __ATOMIC_RELEASE);
+                tt_syscall_update_dispatcher(disp);
+            }
         }
     }
     if (br.ok && br.set_unix_call_dispatcher) {
@@ -641,6 +658,13 @@ uintptr_t tt_unixlib_ntdll_so_base(void)
 {
     return __atomic_load_n(&ntdll_so_base, __ATOMIC_ACQUIRE);
 }
+void tt_unixlib_ntdll_so_rodata(uintptr_t *lo, uintptr_t *hi)
+{
+    uintptr_t a = __atomic_load_n(&ntdll_so_ro_lo, __ATOMIC_ACQUIRE);
+    uintptr_t b = a ? __atomic_load_n(&ntdll_so_ro_hi, __ATOMIC_RELAXED) : 0;
+    if (lo) *lo = a;
+    if (hi) *hi = b;
+}
 long tt_unixlib_ntdll_gotplt_diff(size_t *total_out)
 {
     size_t n = __atomic_load_n(&ntdll_gotplt_n, __ATOMIC_ACQUIRE);
@@ -687,6 +711,10 @@ long tt_unixlib_ntdll_text_diff(uint32_t *first_off)
 void (*tt_unixlib_set_eos_map_req(void))(struct tt_eos_map_req *)
 {
     return __atomic_load_n(&shim_set_eos_map_req_fn, __ATOMIC_ACQUIRE);
+}
+uint32_t (*tt_unixlib_eos_map_image(void))(struct tt_eos_map_req *)
+{
+    return __atomic_load_n(&shim_eos_map_image_fn, __ATOMIC_ACQUIRE);
 }
 long tt_unixlib_ntdll_sdt0_diff(const void *teb_or_null, uint32_t *first_idx)
 {

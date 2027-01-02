@@ -11673,7 +11673,7 @@ try:
         want = "V19_P33_FRAME %s rbx=0x0 no_host_ptr=1 win_unwind_ok=1 epilog_ok=1" % dll
         if want not in l0:
             fail("missing %r in v19_0.log:\n%s" % (want, l0))
-    if "eos-diag(watchpoint)" in d0:
+    if "eos-diag(watchpoint" in d0:
         fail("unexpected watchpoint activity when TITANIA_EOS_DIAG unset:\n%s" % d0[-1200:])
     # 2. TITANIA_EOS_DIAG=1: still ZERO watchpoint activity
     lg1 = os.path.join(td, "v19_1.log"); dbg1 = os.path.join(td, "dbg_1.log")
@@ -11682,7 +11682,7 @@ try:
                          exe, "--eos-p33"], env=e1, capture_output=True, text=True)
     d1 = open(dbg1).read() if os.path.exists(dbg1) else ""
     if r2.returncode != 0: fail("DIAG=1 failed rc=%d out=%r err=%r" % (r2.returncode, r2.stdout, r2.stderr))
-    if "eos-diag(watchpoint)" in d1:
+    if "eos-diag(watchpoint" in d1:
         fail("unexpected watchpoint activity when TITANIA_EOS_DIAG=1:\n%s" % d1[-1200:])
     # 3. TITANIA_EOS_DIAG=2 with mock mmap reads of ntdll+0x0, LdrLoadDll, PEB+0x18, ntdll.so+0x0
     lg2 = os.path.join(td, "v19_2.log"); dbg2 = os.path.join(td, "dbg_2.log")
@@ -11699,7 +11699,7 @@ try:
     mz_s, ldr_rva_s, ldr_b0_s, peb_ldr_s, elf_s = mw.groups()
     if mz_s != "5a4d" or int(ldr_rva_s, 16) == 0 or int(ldr_b0_s, 16) == 0 or int(peb_ldr_s, 16) == 0 or elf_s != "464c457f":
         fail("bad transparent watchpoint read values: %s" % mw.group(0))
-    for want in ("eos-diag(watchpoint): total=", " ntdll+0x0 ", " ntdll+0x" + ldr_rva_s + " ", " peb+0x18 ", " ntdll.so+0x0 "):
+    for want in ("eos-diag(watchpoint:k32-hdr): total=", " ntdll+0x0 ", " ntdll+0x" + ldr_rva_s + " ", " peb+0x18 ", " ntdll.so+0x0 "):
         if want not in d2:
             fail("missing %r in DIAG=2 log:\n%s" % (want, d2[-2000:]))
     # 4. tt_sud_unwrap_caller on ntdll.so .Lsvc_dispatch: self-NtTerminateProcess reports guest exe+offset
@@ -11716,6 +11716,53 @@ try:
 finally:
     shutil.rmtree(td, ignore_errors=True)
 print("TEST_BODYCAM_P33_1440 OK")
+'
+run "test_cod_cw_cfi_1440 (Cold War P0 DWARF CFI + pe_find SYSSTACK + seh_host_unwind DW_OP_breg14 + non-EOS 0x7FFE1000 gating + WsWatch unwrap + fiber CFI + Pass 34 expanded EOS watchpoints)" "TEST_COD_CW_CFI_1440 OK" python3 -I -c '
+import os, re, shutil, signal, subprocess, sys, tempfile
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+x64 = b"x86-64" in subprocess.check_output(["../titania", "--version"])
+def fail(m): print("FAIL: " + m); sys.exit(1)
+base_env = os.environ.copy()
+for k in ("EAC_LAUNCHERDIR", "TITANIA_EAC", "TITANIA_DEBUG", "TITANIA_LOG", "TITANIA_EOS_DIAG", "LD_PRELOAD", "TT_V19_LOG", "TT_V19_P33_WP_READ", "TT_V19_P34_WP_READ"):
+    base_env.pop(k, None)
+base_env.update({"WAYLAND_DISPLAY": "titania-none-%d" % os.getpid(), "PIPEWIRE_REMOTE": "titania-no-such-server", "TITANIA_STRICT": "1"})
+exe = os.path.abspath("test_cod_cw_cfi_1440.exe")
+r0 = subprocess.run([os.path.abspath("../titania"), exe], env=base_env, capture_output=True, text=True)
+if r0.returncode != 0 or "TEST_COD_CW_CFI_1440 OK" not in r0.stdout:
+    fail("non-EOS failed rc=%d out=%r err=%r" % (r0.returncode, r0.stdout, r0.stderr))
+if not x64:
+    e32 = base_env.copy(); e32["EAC_LAUNCHERDIR"] = "/nowhere"
+    r32 = subprocess.run([os.path.abspath("../titania"), exe, "--eos"], env=e32, capture_output=True, text=True)
+    if r32.returncode != 0 or "TEST_COD_CW_CFI_1440 OK" not in r32.stdout:
+        fail("i386 EOS failed rc=%d out=%r err=%r" % (r32.returncode, r32.stdout, r32.stderr))
+    print("TEST_COD_CW_CFI_1440 OK"); sys.exit(0)
+td = tempfile.mkdtemp(prefix="tt-cwc-")
+try:
+    lg = os.path.join(td, "v19.log"); dbg = os.path.join(td, "dbg.log")
+    e = base_env.copy()
+    e.update({"TITANIA_ANTICHEAT": "1", "EAC_LAUNCHERDIR": "/nowhere", "TITANIA_BUNDLED": "0",
+              "TITANIA_DEBUG": "1", "TITANIA_EOS_DIAG": "2", "TITANIA_LOG": dbg,
+              "LD_PRELOAD": os.path.abspath("anticheat_fix/eac_v19_hook.so"),
+              "TT_V19_LOG": lg, "TT_V19_P34_WP_READ": "1"})
+    r1 = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"),
+                         exe, "--eos", "--check-maps"], env=e, capture_output=True, text=True)
+    l1 = open(lg).read() if os.path.exists(lg) else ""
+    d1 = open(dbg).read() if os.path.exists(dbg) else ""
+    if r1.returncode != 0 or "TEST_COD_CW_CFI_1440 OK" not in r1.stdout:
+        fail("EOS DIAG=2 failed rc=%d out=%r err=%r v19=%r dbg=%r" % (r1.returncode, r1.stdout, r1.stderr, l1, d1[-1500:]))
+    for want in ("V19_P34_EXE f0_ntso=1 f1_ntso=1", "V19_P34_WP ntdll-hdr ", "f0_ntso=1 f1_ntso=1",
+                 "V19_P34_WP k32-hdr ", "V19_P34_WP k32-sec ", "V19_P34_WP kb-hdr "):
+        if want not in l1:
+            fail("missing %r in v19.log:\n%s" % (want, l1))
+    for want in ("eos-diag(watchpoint:ntdll-hdr): total=", "eos-diag(watchpoint:k32-hdr): total=",
+                 "eos-diag(watchpoint:k32-sec): total=", "eos-diag(watchpoint:kb-hdr): total=",
+                 " kuser+0x0 ", " kuser_disp+0x0 ", " ntdll.so.rodata+0x"):
+        if want not in d1:
+            fail("missing %r in DIAG=2 log:\n%s" % (want, d1[-2500:]))
+finally:
+    shutil.rmtree(td, ignore_errors=True)
+print("TEST_COD_CW_CFI_1440 OK")
 '
 par_flush
 par_flush_serial

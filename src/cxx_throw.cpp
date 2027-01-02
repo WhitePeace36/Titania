@@ -56,7 +56,9 @@ __asm__(".macro CXXTHROW_SAVE_REGS\n\t"
         ".endm\n"
         ".text\n\t.globl tt_cxxthrow_entry\n\t.type tt_cxxthrow_entry,@function\n"
         "tt_cxxthrow_entry:\n\t"
-        "pushq %rbp\n\tmovq %rsp, %rbp\n\tandq $-16, %rsp\n\tsubq $0x6a0, %rsp\n\t"   /* room for the XSTATE (tt_xstate_raise) */
+        ".cfi_startproc\n\t"
+        "pushq %rbp\n\t.cfi_def_cfa_offset 16\n\t.cfi_offset %rbp, -16\n\t"
+        "movq %rsp, %rbp\n\t.cfi_def_cfa_register %rbp\n\tandq $-16, %rsp\n\tsubq $0x6a0, %rsp\n\t"   /* room for the XSTATE (tt_xstate_raise) */
         "movq %rax, %r11\n\t"
         "leaq 0x30(%rsp), %rax\n\t"
         "CXXTHROW_SAVE_REGS\n\t"
@@ -64,7 +66,8 @@ __asm__(".macro CXXTHROW_SAVE_REGS\n\t"
         "leaq 16(%rbp), %r10\n\tmovq %r10, 0x98(%rax)\n\t"        /* the caller's rsp after the return */
         "movq 8(%rbp), %r10\n\tmovq %r10, 0xf8(%rax)\n\t"         /* rip: the return address */
         "movq %rax, %r8\n\tmovq %r11, %r9\n\t"
-        "call tt_cxxthrow_impl\n\tud2\n");
+        "call tt_cxxthrow_impl\n\tud2\n\t"
+        ".cfi_endproc\n\t.size tt_cxxthrow_entry, .-tt_cxxthrow_entry\n");
 
 namespace {
 void __attribute__((noreturn)) raise_cxx(void *obj, const cxx_exception_type *ti, ULONG_PTR base, CONTEXT *ctx)

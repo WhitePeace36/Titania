@@ -373,7 +373,10 @@ void *tt_hostlib_resolve(long i)
 #if defined(__x86_64__)
 asm(".text\n.globl tt_hostlib_entry\n.hidden tt_hostlib_entry\n.type tt_hostlib_entry,@function\n.p2align 4\n"
     "tt_hostlib_entry:\n"
-    "    pushq %rbp\n    movq %rsp, %rbp\n    andq $-16, %rsp\n    subq $192, %rsp\n"
+    "    .cfi_startproc\n"
+    "    .cfi_def_cfa_offset 16\n"
+    "    pushq %rbp\n    .cfi_def_cfa_offset 24\n    .cfi_offset %rbp, -24\n"
+    "    movq %rsp, %rbp\n    .cfi_def_cfa_register %rbp\n    andq $-16, %rsp\n    subq $192, %rsp\n"
     "    movq %rdi, 0(%rsp)\n    movq %rsi, 8(%rsp)\n    movq %rdx, 16(%rsp)\n    movq %rcx, 24(%rsp)\n"
     "    movq %r8, 32(%rsp)\n    movq %r9, 40(%rsp)\n    movq %rax, 48(%rsp)\n    movq %r10, 56(%rsp)\n"
     "    movdqa %xmm0, 64(%rsp)\n    movdqa %xmm1, 80(%rsp)\n    movdqa %xmm2, 96(%rsp)\n    movdqa %xmm3, 112(%rsp)\n"
@@ -383,14 +386,19 @@ asm(".text\n.globl tt_hostlib_entry\n.hidden tt_hostlib_entry\n.type tt_hostlib_
     "    movq 32(%rsp), %r8\n    movq 40(%rsp), %r9\n    movq 48(%rsp), %rax\n    movq 56(%rsp), %r10\n"
     "    movdqa 64(%rsp), %xmm0\n    movdqa 80(%rsp), %xmm1\n    movdqa 96(%rsp), %xmm2\n    movdqa 112(%rsp), %xmm3\n"
     "    movdqa 128(%rsp), %xmm4\n    movdqa 144(%rsp), %xmm5\n    movdqa 160(%rsp), %xmm6\n    movdqa 176(%rsp), %xmm7\n"
-    "    movq %rbp, %rsp\n    popq %rbp\n    addq $8, %rsp\n    jmp *%r11\n"
+    "    movq %rbp, %rsp\n    popq %rbp\n    .cfi_def_cfa %rsp, 16\n    addq $8, %rsp\n    .cfi_def_cfa_offset 8\n    jmp *%r11\n"
+    "    .cfi_endproc\n"
     ".size tt_hostlib_entry,.-tt_hostlib_entry\n");
 #else
 asm(".text\n.globl tt_hostlib_entry\n.hidden tt_hostlib_entry\n.type tt_hostlib_entry,@function\n.p2align 4\n"
     "tt_hostlib_entry:\n"
-    "    pushl %ebp\n    movl %esp, %ebp\n    pushl %ecx\n    pushl %edx\n"
+    "    .cfi_startproc\n"
+    "    .cfi_def_cfa_offset 8\n"
+    "    pushl %ebp\n    .cfi_def_cfa_offset 12\n    .cfi_offset %ebp, -12\n"
+    "    movl %esp, %ebp\n    .cfi_def_cfa_register %ebp\n    pushl %ecx\n    pushl %edx\n"
     "    andl $-16, %esp\n    subl $12, %esp\n    pushl 4(%ebp)\n    call tt_hostlib_resolve\n"
     "    movl -4(%ebp), %ecx\n    movl -8(%ebp), %edx\n"
-    "    movl %ebp, %esp\n    popl %ebp\n    addl $4, %esp\n    jmp *%eax\n"
+    "    movl %ebp, %esp\n    popl %ebp\n    .cfi_def_cfa %esp, 8\n    addl $4, %esp\n    .cfi_def_cfa_offset 4\n    jmp *%eax\n"
+    "    .cfi_endproc\n"
     ".size tt_hostlib_entry,.-tt_hostlib_entry\n");
 #endif
