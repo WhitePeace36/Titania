@@ -31812,3 +31812,8 @@ src/wmvcore.cpp                        ^test_h91_p2_dlk3_1440\b
 src/dshow_source.cpp                   ^test_h91_p2_dlk3_1440\b
 src/dplay.cpp                          ^test_h91_p2_dlk3_1440\b
 tests/test_h91_p2_dlk3_1440.c          ^test_h91_p2_dlk3_1440\b
+# test_h91_p2_perf6_1440: Bug Hunt 91 P2+P3 Perf Batch 6 (H91-PRF-10 codepage, H91-PRF-11 console_write, H91-PRF-16 GetKeyNameTextA)
+src/codepage.cpp                       ^test_h91_p2_perf6_1440\b
+src/file.cpp                           ^test_h91_p2_perf6_1440\b
+src/ansi_compat.cpp                    ^test_h91_p2_perf6_1440\b
+tests/test_h91_p2_perf6_1440.c         ^test_h91_p2_perf6_1440\b

@@ -77,15 +77,38 @@ static WINAPI int tt_GetKeyNameTextA(LONG lp, LPSTR buf, int n)
     int k = API_FN("user32", "GetKeyNameTextW", int (WINAPI *)(LONG, LPWSTR, int))(lp, w->w, 64);
     if (k < 0) k = 0;
     if (k > 63) k = 63;
-    while (k > 0 && tt_utf16_to_acp(w->w, k, nullptr, 0) > n - 1) k--;
-    char tmp[256];
-    int copy = k > 0 ? tt_utf16_to_acp(w->w, k, tmp, (int)sizeof(tmp)) : 0;
-    if (copy < 0) copy = 0;
-    if (copy > n - 1) copy = n - 1;
-    if (!tt_probe_write_range(buf, (size_t)copy + 1, &pst)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-    if (copy > 0) memcpy(buf, tmp, (size_t)copy);
-    buf[copy] = 0;
-    return copy;
+    if (k > 0 && n > 1) {
+        int lim = k < n - 1 ? k : n - 1;
+        bool ascii = tt_acp_ascii;
+        for (int i = 0; ascii && i < lim; i++) if (w->w[i] >= 0x80) ascii = false;
+        if (ascii) {
+            if (!tt_probe_write_range(buf, (size_t)lim + 1, &pst)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+            for (int i = 0; i < lim; i++) buf[i] = (char)w->w[i];
+            buf[lim] = 0;
+            return lim;
+        }
+        char tmp[320];
+        int copy = tt_utf16_to_acp(w->w, k, tmp, (int)sizeof(tmp));
+        if (copy < 0 || copy > n - 1) {
+            int lo = 0, hi = k - 1;
+            while (lo < hi) {
+                int mid = (lo + hi + 1) >> 1;
+                int need = tt_utf16_to_acp(w->w, mid, nullptr, 0);
+                if (need >= 0 && need <= n - 1) lo = mid;
+                else hi = mid - 1;
+            }
+            copy = lo > 0 ? tt_utf16_to_acp(w->w, lo, tmp, (int)sizeof(tmp)) : 0;
+        }
+        if (copy < 0) copy = 0;
+        if (copy > n - 1) copy = n - 1;
+        if (!tt_probe_write_range(buf, (size_t)copy + 1, &pst)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        if (copy > 0) memcpy(buf, tmp, (size_t)copy);
+        buf[copy] = 0;
+        return copy;
+    }
+    if (!tt_probe_write_range(buf, 1, &pst)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    buf[0] = 0;
+    return 0;
 }
 
 /* ------------------------------------------------------------------ classes, messages */

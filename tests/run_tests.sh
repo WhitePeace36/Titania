@@ -11815,6 +11815,37 @@ run "test_h91_p0_dlk1_1440 (Bug Hunt 91 P0+P1: H91-DLK-01 dxva2 LockDevice unloc
 run "test_h91_p1_dlk2_1440 (Bug Hunt 91 P1/P2 DLK Batch 2: H91-DLK-03 mfengine re-arming unwind/RemoveAllEffects, H91-DLK-06 EvrPresenter ReleaseServicePointers/apply_dst CallRefs, H91-DLK-11 dwrite_tables AddRef/Release SEH unwind + XMM6-15)" "TEST_H91_P1_DLK2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null prlimit --core=1 ../titania test_h91_p1_dlk2_1440.exe
 run "test_h91_p1_perf4_1440 (Bug Hunt 91 P1+P2 perf4: H91-PRF-06 TT_NOSP batch & GetSystemPaletteEntries 0-spill, H91-PRF-14 IsWow64Process/GetPriorityClass/GetProcessAffinityMask 0-spill fast paths + XMM6-15)" "TEST_H91_P1_PERF4_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null prlimit --core=1 ../titania test_h91_p1_perf4_1440.exe
 run "test_h91_p2_dlk3_1440 (Bug Hunt 91 P2 H91-DLK-13 Batch 3: com_runtime ROT/GetActiveObject, activeds, shell_ext AccWindow/AccEnum, wmvcore Editor::Open, dshow_source AsyncSplitter, dplay EnumSessions SEH unwind + XMM6-15)" "TEST_H91_P2_DLK3_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null prlimit --core=1 ../titania test_h91_p2_dlk3_1440.exe
+run "test_h91_p2_perf6_1440 (Bug Hunt 91 P2+P3 perf6: H91-PRF-10 GetCPInfo*/CharToOem*/OemToChar* 0-spill & ASCII fast paths, H91-PRF-16 GetKeyNameTextA ASCII/bsearch + XMM6-15)" "TEST_H91_P2_PERF6_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null prlimit --core=1 ../titania test_h91_p2_perf6_1440.exe
+run "test_h91_p2_perf6_1440 console_pty (Bug Hunt 91 H91-PRF-11: console_write stack sbuf + large ASCII + NUL + CP437 + CP932 split DBCS on real PTY)" "TEST_H91_P2_PERF6_1440_PTY OK" python3 -I -c '
+import os, pty, select, subprocess, sys, termios
+m, s = pty.openpty()
+attrs = termios.tcgetattr(s)
+attrs[1] &= ~termios.OPOST
+termios.tcsetattr(s, termios.TCSANOW, attrs)
+env = os.environ.copy()
+env.update({"WAYLAND_DISPLAY": "titania-none-%d" % os.getpid(), "PIPEWIRE_REMOTE": "titania-no-such-server", "TITANIA_STRICT": "1", "TITANIA_AUDIO": "null", "TITANIA_CODEPAGE": "1252"})
+p = subprocess.Popen(["../titania", "test_h91_p2_perf6_1440.exe", "--console-pty"], stdin=s, stdout=s, stderr=subprocess.PIPE, env=env, close_fds=True)
+os.close(s)
+out = bytearray()
+while True:
+    r, _, _ = select.select([m], [], [], 10.0)
+    if not r: break
+    try:
+        chunk = os.read(m, 8192)
+    except OSError:
+        break
+    if not chunk: break
+    out.extend(chunk)
+os.close(m)
+err = p.stderr.read()
+rc = p.wait(timeout=10)
+want = b"H91_ASCII_SHORT:AB\x00CD" + b"Z" * 5000 + b"\xc3\xa9|\xe3\x81\x82:END\n"
+got = bytes(out).replace(b"\x1b[6n", b"")
+if rc != 0 or got != want:
+    sys.stderr.write("PTY FAIL rc=%d got_len=%d want_len=%d head=%r tail=%r err=%r\n" % (rc, len(got), len(want), got[:40], got[-40:], err))
+    sys.exit(1)
+print("TEST_H91_P2_PERF6_1440_PTY OK")
+'
 run "test_bodycam_p33_1440 (Bodycam Pass 33: builtin_view_fill init_block base, mapview_wrap rbx==0, clean Wine DOS stub, tt_sud_unwrap_caller ntdll.so .Lsvc_dispatch, TITANIA_EOS_DIAG=2 read-watchpoint probe)" "TEST_BODYCAM_P33_1440 OK" python3 -I -c '
 import os, re, shutil, signal, subprocess, sys, tempfile
 signal.signal(signal.SIGINT, signal.SIG_DFL)

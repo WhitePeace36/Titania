@@ -300,9 +300,16 @@ WINAPI const cp_table *tt_cp_find(unsigned cp)
     return t->cp == cp ? t : cp_search(cp);
 }
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+#define TT_NOLDP __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns")))
+
 unsigned tt_acp = 65001, tt_oemcp = 65001;
 const cp_table *tt_acp_table;
 bool tt_acp_ascii = true;
+static const cp_table *tt_oemcp_table;
+static bool tt_oemcp_ascii = true;
 WINAPI bool tt_cp_ascii(unsigned cp)
 {
     if (cp <= 3) cp = tt_cp_resolve(cp);
@@ -1389,6 +1396,8 @@ void tt_codepage_init(const char *manifest, size_t manifest_len)
     tt_oemcp = oem;
     tt_acp_table = acp == 65001 ? nullptr : tt_cp_find(acp);
     tt_acp_ascii = !tt_acp_table || tt_acp_table->ascii;
+    tt_oemcp_table = oem == 65001 ? nullptr : tt_cp_find(oem);
+    tt_oemcp_ascii = !tt_oemcp_table || tt_oemcp_table->ascii;
     console_cp = console_out_cp = oem;
     extern void tt_crt_mbcs_startup(void);   /* msvcrt_mbcs.cpp: _mbctype follows the ANSI code page */
     tt_crt_mbcs_startup();
@@ -1401,28 +1410,39 @@ void tt_codepage_init(const char *manifest, size_t manifest_len)
 typedef struct { UINT MaxCharSize; BYTE DefaultChar[2]; BYTE LeadByte[12]; } CPINFO_;
 struct CPINFOEXW_ { UINT MaxCharSize; BYTE DefaultChar[2], LeadByte[12]; WCHAR UnicodeDefaultChar; UINT CodePage; WCHAR CodePageName[260]; };
 struct CPINFOEXA_ { UINT MaxCharSize; BYTE DefaultChar[2], LeadByte[12]; WCHAR UnicodeDefaultChar; UINT CodePage; char CodePageName[260]; };
+static_assert(sizeof(CPINFOEXW_) == 24 + 260 * sizeof(WCHAR), "CPINFOEXW_ padding");
+static_assert(sizeof(CPINFOEXA_) == 24 + 260, "CPINFOEXA_ padding");
 
 /* the CPINFOEX fields of a code page: false if unknown */
-static bool cp_info(UINT cp, CPINFOEXW_ *ci)
+struct cp_info_meta {
+    UINT max_char;
+    BYTE def_char[2];
+    BYTE lead_byte[12];
+    WCHAR udef;
+    UINT cp;
+    const char *name;
+};
+static inline bool cp_info_lookup(UINT cp, cp_info_meta *m)
 {
     cp = tt_cp_resolve(cp);
-    memset(ci, 0, sizeof *ci);
-    const char *name;
+    m->cp = cp;
+    m->def_char[1] = 0;
+    for (int i = 0; i < 12; i++) m->lead_byte[i] = 0;
     if (cp == 65001 || cp == 65000) {
-        ci->MaxCharSize = cp == 65001 ? 4 : 5;
-        ci->DefaultChar[0] = '?';
-        ci->UnicodeDefaultChar = 0xFFFD;
-        name = cp == 65001 ? "65001 (UTF-8)" : "65000 (UTF-7)";
-    } else if (const cp_table *t = tt_cp_find(cp)) {
-        ci->MaxCharSize = t->maxchar;
-        ci->DefaultChar[0] = (BYTE)(t->defmb >> 8 ? t->defmb >> 8 : t->defmb);
-        ci->DefaultChar[1] = (BYTE)(t->defmb >> 8 ? t->defmb : 0);
-        memcpy(ci->LeadByte, t->lead, 12);
-        ci->UnicodeDefaultChar = t->defwc;
-        name = t->name;
-    } else return false;
-    ci->CodePage = cp;
-    for (int i = 0; name[i]; i++) ci->CodePageName[i] = (WCHAR)(unsigned char)name[i];
+        m->max_char = cp == 65001 ? 4 : 5;
+        m->def_char[0] = '?';
+        m->udef = 0xFFFD;
+        m->name = cp == 65001 ? "65001 (UTF-8)" : "65000 (UTF-7)";
+        return true;
+    }
+    const cp_table *t = (cp == tt_acp && tt_acp_table) ? tt_acp_table : tt_cp_find(cp);
+    if (!t) return false;
+    m->max_char = t->maxchar;
+    m->def_char[0] = (BYTE)(t->defmb >> 8 ? t->defmb >> 8 : t->defmb);
+    m->def_char[1] = (BYTE)(t->defmb >> 8 ? t->defmb : 0);
+    for (int i = 0; i < 12; i++) m->lead_byte[i] = t->lead[i];
+    m->udef = t->defwc;
+    m->name = t->name;
     return true;
 }
 
@@ -1484,34 +1504,52 @@ static WINAPI BOOL tt_IsValidCodePage(UINT cp)
 {
     return cp_is_valid(cp);
 }
-static WINAPI BOOL tt_GetCPInfo(UINT cp, CPINFO_ *out)
+static WINAPI TT_NOLDP BOOL tt_GetCPInfo(UINT cp, CPINFO_ *out)
 {
-    CPINFOEXW_ ci;
-    if (!out || !cp_info(cp, &ci)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    cp_info_meta m;
+    if (!out || !cp_info_lookup(cp, &m)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     CPINFO_ local = {};
-    local.MaxCharSize = ci.MaxCharSize;
-    memcpy(local.DefaultChar, ci.DefaultChar, 2);
-    memcpy(local.LeadByte, ci.LeadByte, 12);
+    local.MaxCharSize = m.max_char;
+    local.DefaultChar[0] = m.def_char[0];
+    local.DefaultChar[1] = m.def_char[1];
+    for (int i = 0; i < 12; i++) local.LeadByte[i] = m.lead_byte[i];
     if (!tt_poke_copy(out, &local, sizeof local)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL tt_GetCPInfoExW(UINT cp, DWORD flags, CPINFOEXW_ *out)
+static WINAPI TT_NOLDP BOOL tt_GetCPInfoExW(UINT cp, DWORD flags, CPINFOEXW_ *out)
 {
-    CPINFOEXW_ ci;
-    if (!out || !cp_info(cp, &ci)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    cp_info_meta m;
+    if (!out || !cp_info_lookup(cp, &m)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     /* Win11 26100 ignores dwFlags on UTF-8 / UTF-7 fast path (GetCPInfoExW(CP_UTF8, 1, &ci) -> TRUE). */
-    if (flags && ci.CodePage != 65001 && ci.CodePage != 65000) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    if (flags && m.cp != 65001 && m.cp != 65000) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    CPINFOEXW_ ci;
+    ci.MaxCharSize = m.max_char;
+    ci.DefaultChar[0] = m.def_char[0];
+    ci.DefaultChar[1] = m.def_char[1];
+    for (int i = 0; i < 12; i++) ci.LeadByte[i] = m.lead_byte[i];
+    ci.UnicodeDefaultChar = m.udef;
+    ci.CodePage = m.cp;
+    int i = 0;
+    for (; i < 259 && m.name[i]; i++) ci.CodePageName[i] = (WCHAR)(unsigned char)m.name[i];
+    for (; i < 260; i++) ci.CodePageName[i] = 0;
     if (!tt_poke_copy(out, &ci, sizeof ci)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL tt_GetCPInfoExA(UINT cp, DWORD flags, CPINFOEXA_ *out)
+static WINAPI TT_NOLDP BOOL tt_GetCPInfoExA(UINT cp, DWORD flags, CPINFOEXA_ *out)
 {
-    CPINFOEXW_ ci;
-    if (!out || !cp_info(cp, &ci)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (flags && ci.CodePage != 65001 && ci.CodePage != 65000) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
-    CPINFOEXA_ a = {};
-    memcpy(&a, &ci, offsetof(CPINFOEXA_, CodePageName));
-    for (int i = 0; i < 260; i++) a.CodePageName[i] = (char)ci.CodePageName[i];   /* the names are ASCII */
+    cp_info_meta m;
+    if (!out || !cp_info_lookup(cp, &m)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (flags && m.cp != 65001 && m.cp != 65000) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    CPINFOEXA_ a;
+    a.MaxCharSize = m.max_char;
+    a.DefaultChar[0] = m.def_char[0];
+    a.DefaultChar[1] = m.def_char[1];
+    for (int i = 0; i < 12; i++) a.LeadByte[i] = m.lead_byte[i];
+    a.UnicodeDefaultChar = m.udef;
+    a.CodePage = m.cp;
+    int i = 0;
+    for (; i < 259 && m.name[i]; i++) a.CodePageName[i] = m.name[i];
+    for (; i < 260; i++) a.CodePageName[i] = 0;
     if (!tt_poke_copy(out, &a, sizeof a)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
@@ -1555,20 +1593,13 @@ static WINAPI LPSTR tt_CharPrevExA(WORD cp, LPCSTR start, LPCSTR ptr, DWORD flag
 
 /* CharToOem / OemToChar: ANSI (or UTF-16) <-> OEM code page, with best fit; n bytes or characters,
  * in place allowed */
-static WINAPI BOOL oem_conv(const void *s, void *d, DWORD n, bool to_oem, bool wide)
+static WINAPI __attribute__((noinline, cold)) BOOL oem_conv_slow(const void *s, void *d, DWORD n, bool to_oem, bool wide)
 {
-    if (!s || !d) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!n) return TRUE;
-    size_t wbytes = 0;
-    if (n > (DWORD)(INT32_MAX / 3) || !tt::checked_mul((size_t)n, sizeof(WCHAR), &wbytes)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    NTSTATUS pst = 0;
-    size_t src_bytes = (to_oem && wide) ? wbytes : (size_t)n;
-    if (!tt_probe_read_range(s, src_bytes, &pst)) { tt_set_last_nt_error(pst); return FALSE; }
-    WCHAR *w = (WCHAR *)malloc(wbytes);
+    size_t wbytes = (size_t)n * sizeof(WCHAR);
+    WCHAR wbuf[256];
+    WCHAR *w = n <= 256 ? wbuf : (WCHAR *)malloc(wbytes);
     if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    NTSTATUS pst = 0;
     int wn;
     BOOL ok = TRUE;
     if (to_oem) {
@@ -1610,36 +1641,106 @@ static WINAPI BOOL oem_conv(const void *s, void *d, DWORD n, bool to_oem, bool w
             }
         }
     }
-    free(w);
+    if (w != wbuf) free(w);
     return ok;
 }
-static WINAPI BOOL tt_CharToOemBuffA(LPCSTR s, LPSTR d, DWORD n) { return oem_conv(s, d, n, true, false); }
-static WINAPI __attribute__((no_stack_protector)) BOOL tt_CharToOemA(LPCSTR s, LPSTR d)
+template <bool to_oem, bool wide>
+static inline __attribute__((always_inline)) BOOL oem_conv(const void *s, void *d, DWORD n)
+{
+    if (!s || !d) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!n) return TRUE;
+    size_t wbytes = 0;
+    if (n > (DWORD)(INT32_MAX / 3) || !tt::checked_mul((size_t)n, sizeof(WCHAR), &wbytes)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    NTSTATUS pst = 0;
+    size_t src_bytes = (to_oem && wide) ? wbytes : (size_t)n;
+    if (!tt_probe_read_range(s, src_bytes, &pst)) { tt_set_last_nt_error(pst); return FALSE; }
+    if constexpr (!wide) {
+        if (tt_acp_ascii && tt_oemcp_ascii) {
+            const unsigned char *sb = (const unsigned char *)s;
+            unsigned char acc = 0;
+            for (DWORD i = 0; i < n; i++) acc |= sb[i];
+            if (!(acc & 0x80u)) {
+                if (!tt_probe_write_range(d, (size_t)n, &pst)) { tt_set_last_nt_error(pst); return FALSE; }
+                if (d != s) {
+                    unsigned char *db = (unsigned char *)d;
+                    if ((uintptr_t)db - (uintptr_t)sb < (size_t)n)
+                        for (DWORD i = n; i-- > 0;) db[i] = sb[i];
+                    else
+                        for (DWORD i = 0; i < n; i++) db[i] = sb[i];
+                }
+                return TRUE;
+            }
+        }
+    } else if constexpr (to_oem) {
+        if (tt_oemcp_ascii && ((uintptr_t)d <= (uintptr_t)s || (uintptr_t)d >= (uintptr_t)s + wbytes)) {
+            const WCHAR *sw = (const WCHAR *)s;
+            WCHAR acc = 0;
+            for (DWORD i = 0; i < n; i++) acc |= sw[i];
+            if (acc < 0x80u) {
+                if (!tt_probe_write_range(d, (size_t)n, &pst)) { tt_set_last_nt_error(pst); return FALSE; }
+                char *db = (char *)d;
+                for (DWORD i = 0; i < n; i++) db[i] = (char)sw[i];
+                return TRUE;
+            }
+        }
+    } else {
+        if (tt_oemcp_ascii && ((uintptr_t)d >= (uintptr_t)s || (uintptr_t)d + wbytes <= (uintptr_t)s)) {
+            const unsigned char *sb = (const unsigned char *)s;
+            bool ascii_ok = true;
+            if (tt_oemcp_table) {
+                /* OemToChar*W uses MB_USEGLYPHCHARS: 0x01..0x1F and 0x7F map to glyphs */
+                for (DWORD i = 0; i < n; i++) {
+                    unsigned char c = sb[i];
+                    if (c != 0 && (c < 0x20u || c >= 0x7Fu)) { ascii_ok = false; break; }
+                }
+            } else {
+                unsigned char acc = 0;
+                for (DWORD i = 0; i < n; i++) acc |= sb[i];
+                ascii_ok = !(acc & 0x80u);
+            }
+            if (ascii_ok) {
+                if (!tt_probe_write_range(d, wbytes, &pst)) { tt_set_last_nt_error(pst); return FALSE; }
+                WCHAR *dw = (WCHAR *)d;
+                if ((uintptr_t)dw >= (uintptr_t)sb && (uintptr_t)dw < (uintptr_t)sb + (size_t)n)
+                    for (DWORD i = n; i-- > 0;) dw[i] = (WCHAR)sb[i];
+                else
+                    for (DWORD i = 0; i < n; i++) dw[i] = (WCHAR)sb[i];
+                return TRUE;
+            }
+        }
+    }
+    return oem_conv_slow(s, d, n, to_oem, wide);
+}
+static WINAPI TT_NOLDP BOOL tt_CharToOemBuffA(LPCSTR s, LPSTR d, DWORD n) { return oem_conv<true, false>(s, d, n); }
+static WINAPI TT_NOSP BOOL tt_CharToOemA(LPCSTR s, LPSTR d)
 {
     size_t len = 0;
     if (!s || !tt_safe_cstrnlen(s, SIZE_MAX, &len) || len >= UINT32_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return oem_conv(s, d, (DWORD)(len + 1), true, false);
+    return tt_CharToOemBuffA(s, d, (DWORD)(len + 1));
 }
-static WINAPI BOOL tt_CharToOemBuffW(LPCWSTR s, LPSTR d, DWORD n) { return oem_conv(s, d, n, true, true); }
-static WINAPI __attribute__((no_stack_protector)) BOOL tt_CharToOemW(LPCWSTR s, LPSTR d)
+static WINAPI TT_NOLDP BOOL tt_CharToOemBuffW(LPCWSTR s, LPSTR d, DWORD n) { return oem_conv<true, true>(s, d, n); }
+static WINAPI TT_NOSP BOOL tt_CharToOemW(LPCWSTR s, LPSTR d)
 {
     size_t len = 0;
     if (!s || !tt_safe_cwcsnlen(s, SIZE_MAX / sizeof(WCHAR), &len) || len >= UINT32_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return oem_conv(s, d, (DWORD)(len + 1), true, true);
+    return tt_CharToOemBuffW(s, d, (DWORD)(len + 1));
 }
-static WINAPI BOOL tt_OemToCharBuffA(LPCSTR s, LPSTR d, DWORD n) { return oem_conv(s, d, n, false, false); }
-static WINAPI __attribute__((no_stack_protector)) BOOL tt_OemToCharA(LPCSTR s, LPSTR d)
+static WINAPI TT_NOLDP BOOL tt_OemToCharBuffA(LPCSTR s, LPSTR d, DWORD n) { return oem_conv<false, false>(s, d, n); }
+static WINAPI TT_NOSP BOOL tt_OemToCharA(LPCSTR s, LPSTR d)
 {
     size_t len = 0;
     if (!s || !tt_safe_cstrnlen(s, SIZE_MAX, &len) || len >= UINT32_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return oem_conv(s, d, (DWORD)(len + 1), false, false);
+    return tt_OemToCharBuffA(s, d, (DWORD)(len + 1));
 }
-static WINAPI BOOL tt_OemToCharBuffW(LPCSTR s, LPWSTR d, DWORD n) { return oem_conv(s, d, n, false, true); }
-static WINAPI __attribute__((no_stack_protector)) BOOL tt_OemToCharW(LPCSTR s, LPWSTR d)
+static WINAPI TT_NOLDP BOOL tt_OemToCharBuffW(LPCSTR s, LPWSTR d, DWORD n) { return oem_conv<false, true>(s, d, n); }
+static WINAPI TT_NOSP BOOL tt_OemToCharW(LPCSTR s, LPWSTR d)
 {
     size_t len = 0;
     if (!s || !tt_safe_cstrnlen(s, SIZE_MAX, &len) || len >= UINT32_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return oem_conv(s, d, (DWORD)(len + 1), false, true);
+    return tt_OemToCharBuffW(s, d, (DWORD)(len + 1));
 }
 
 TT_EXPORTS("user32", codepage_user32, TT_X(CharNextA), TT_X(CharPrevA), TT_X(CharNextExA), TT_X(CharPrevExA),

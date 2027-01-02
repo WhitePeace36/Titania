@@ -2679,43 +2679,71 @@ static bool console_conv(int fd)
  * written; a lead byte and its trail byte in two writes became two default characters) */
 static pthread_mutex_t console_wlock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned char console_lead[3];
+static inline bool bytes_all_ascii(const char *p, size_t n)
+{
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t v;
+        memcpy(&v, p + i, 8);
+        if (v & 0x8080808080808080ull) return false;
+    }
+    for (; i < n; i++)
+        if ((unsigned char)p[i] & 0x80u) return false;
+    return true;
+}
 static ssize_t console_write(int fd, const void *buf, DWORD n)
 {
     if (!n) return 0;
     if (!buf || !file_buf_readable_fast(buf, n, /*user_only=*/false, nullptr)) { errno = EFAULT; return -1; }
     constexpr size_t CHUNK = 1u << 20;
+    char sbuf[4096];
     std::string staged;
     for (size_t done = 0; done < n;) {
         size_t chunk = std::min<size_t>(n - done, CHUNK);
-        if (!tt::try_str_reset_resize(staged, chunk)) { errno = ENOMEM; return -1; }
-        if (!tt_peek_copy(&staged[0], (const char *)buf + done, chunk)) { errno = EFAULT; return -1; }   /* copy guest memory outside console_wlock */
+        char *stage_ptr;
+        if (chunk <= sizeof(sbuf)) {
+            stage_ptr = sbuf;
+        } else {
+            if (!tt::try_str_reset_resize(staged, chunk)) { errno = ENOMEM; return -1; }
+            stage_ptr = &staged[0];
+        }
+        if (!tt_peek_copy(stage_ptr, (const char *)buf + done, chunk)) { errno = EFAULT; return -1; }   /* copy guest memory outside console_wlock */
         tt::SysvScopedLock l(console_wlock);   /* the pending byte, and the order of the writes */
         unsigned cp = tt_console_cp(true);
         unsigned char lead = console_lead[fd];
-        size_t in_len = (lead ? 1u : 0u) + staged.size();
-        std::string in;
-        if (!tt::try_str_reset_resize(in, in_len)) { errno = ENOMEM; return -1; }
-        if (lead) { in[0] = (char)lead; memcpy(&in[1], staged.data(), staged.size()); }
-        else memcpy(&in[0], staged.data(), staged.size());
-        unsigned char next_lead = 0;
-        if (tt_mb_tail(cp, in.data(), in.size())) { next_lead = (unsigned char)in.back(); in.pop_back(); }   /* a lead byte at the very end waits */
+        const char *out_ptr;
+        size_t out_len;
         std::string u;
-        if (!in.empty()) {
-            int wn = tt_mb_to_utf16(cp, in.data(), (int)in.size(), nullptr, 0);
-            size_t wlen = (size_t)(wn > 0 ? wn : 0) + 1u;
-            std::vector<WCHAR> w;
-            if (!tt::try_vec_grow(w, wlen)) { errno = ENOMEM; return -1; }
-            w.resize(wlen);
-            if (wn > 0) tt_mb_to_utf16(cp, in.data(), (int)in.size(), w.data(), wn);
-            int un = wn > 0 ? tt_utf16_to_utf8(w.data(), wn, nullptr, 0) : 0;
-            if (un > 0) {
-                if (!tt::try_str_reset_resize(u, (size_t)un)) { errno = ENOMEM; return -1; }
-                tt_utf16_to_utf8(w.data(), wn, &u[0], un);
+        if (!lead && tt_cp_ascii(cp) && bytes_all_ascii(stage_ptr, chunk)) {
+            out_ptr = stage_ptr;
+            out_len = chunk;
+        } else {
+            size_t in_len = (lead ? 1u : 0u) + chunk;
+            std::string in;
+            if (!tt::try_str_reset_resize(in, in_len)) { errno = ENOMEM; return -1; }
+            if (lead) { in[0] = (char)lead; memcpy(&in[1], stage_ptr, chunk); }
+            else memcpy(&in[0], stage_ptr, chunk);
+            unsigned char next_lead = 0;
+            if (tt_mb_tail(cp, in.data(), in.size())) { next_lead = (unsigned char)in.back(); in.pop_back(); }   /* a lead byte at the very end waits */
+            if (!in.empty()) {
+                int wn = tt_mb_to_utf16(cp, in.data(), (int)in.size(), nullptr, 0);
+                size_t wlen = (size_t)(wn > 0 ? wn : 0) + 1u;
+                std::vector<WCHAR> w;
+                if (!tt::try_vec_grow(w, wlen)) { errno = ENOMEM; return -1; }
+                w.resize(wlen);
+                if (wn > 0) tt_mb_to_utf16(cp, in.data(), (int)in.size(), w.data(), wn);
+                int un = wn > 0 ? tt_utf16_to_utf8(w.data(), wn, nullptr, 0) : 0;
+                if (un > 0) {
+                    if (!tt::try_str_reset_resize(u, (size_t)un)) { errno = ENOMEM; return -1; }
+                    tt_utf16_to_utf8(w.data(), wn, &u[0], un);
+                }
             }
+            console_lead[fd] = next_lead;
+            out_ptr = u.data();
+            out_len = u.size();
         }
-        console_lead[fd] = next_lead;
-        for (size_t off = 0; off < u.size();) {
-            ssize_t r = write(fd, u.data() + off, u.size() - off);
+        for (size_t off = 0; off < out_len;) {
+            ssize_t r = write(fd, out_ptr + off, out_len - off);
             if (r < 0) { if (errno == EINTR) continue; return -1; }
             if (r == 0) { errno = EIO; return -1; }
             off += (size_t)r;
