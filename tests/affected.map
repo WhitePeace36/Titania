@@ -31177,3 +31177,7 @@ src/oleaut32_ext.cpp                   ^test_h87_p1_av5_1440\b
 src/webservices_channel.cpp            ^test_h87_p1_av5_1440\b
 src/misc.cpp                           ^test_h87_p1_av5_1440\b
 tests/test_h87_p1_av5_1440.c           ^test_h87_p1_av5_1440\b
+src/ddraw.cpp                          ^test_h87_p3_com16_1440\b
+src/mfwriter.cpp                       ^test_h87_p3_com16_1440\b
+src/mf_dxva_ifaces.cpp                 ^test_h87_p3_com16_1440\b
+tests/test_h87_p3_com16_1440.c         ^test_h87_p3_com16_1440\b
