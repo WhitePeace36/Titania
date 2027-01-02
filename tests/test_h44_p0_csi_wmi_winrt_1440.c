@@ -552,7 +552,7 @@ static void test_h44_csi_02_getmany(void)
     CHECK(SUCCEEDED(vec->lpVtbl->Append(vec, &item0)), "Append item0");
     CHECK(SUCCEEDED(vec->lpVtbl->Append(vec, &item1)), "Append item1");
 
-    /* 2a: Invalid out must NOT clobber *actual */
+    /* 2a: Invalid out returns E_POINTER and zeroes *actual per WinRT GetMany ABI */
     IVecView *vv = NULL;
     CHECK(SUCCEEDED(vec->lpVtbl->GetView(vec, (void **)&vv)) && vv, "GetView 2a");
     IIterable *itable = NULL;
@@ -562,9 +562,10 @@ static void test_h44_csi_02_getmany(void)
 
     uint32_t actual = 0xDEADBEEFu;
     hr = vv->lpVtbl->GetMany(vv, 0, 2, NULL, &actual);
-    CHECK(hr == E_POINTER && actual == 0xDEADBEEFu, "2a vec: hr=0x%lx actual=0x%x", (unsigned long)hr, actual);
+    CHECK(hr == E_POINTER && actual == 0u, "2a vec: hr=0x%lx actual=0x%x", (unsigned long)hr, actual);
+    actual = 0xDEADBEEFu;
     hr = it->lpVtbl->GetMany(it, 2, NULL, &actual);
-    CHECK(hr == E_POINTER && actual == 0xDEADBEEFu, "2a iter: hr=0x%lx actual=0x%x", (unsigned long)hr, actual);
+    CHECK(hr == E_POINTER && actual == 0u, "2a iter: hr=0x%lx actual=0x%x", (unsigned long)hr, actual);
 
     /* 2b: Re-entrant Release() inside AddRef() dropping LAST ref on iter & view (SelfPin) */
     void *out_buf[4] = { NULL, NULL, NULL, NULL };
@@ -703,8 +704,8 @@ static void test_h44_csi_02_getmany(void)
                               (unsigned long)hr, ws_act, sentinel);
                         ws_act = 0xABCD1234u;
                         hr = ws_vv->lpVtbl->GetMany(ws_vv, 0, 1, NULL, &ws_act);
-                        CHECK(hr == E_POINTER && ws_act == 0xABCD1234u,
-                              "2e ws NULL out must not clobber actual: hr=0x%lx act=0x%x", (unsigned long)hr, ws_act);
+                        CHECK(hr == E_POINTER && ws_act == 0u,
+                              "2e ws NULL out must zero actual: hr=0x%lx act=0x%x", (unsigned long)hr, ws_act);
                         ws_vv->lpVtbl->base.Release(ws_vv);
                     }
                 }

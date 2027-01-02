@@ -802,12 +802,11 @@ public:
     }
     HRESULT WINAPI GetMany(UINT32 start, UINT32 cap, IInspectable **out, UINT32 *n) override
     {
-        size_t cap_bytes = 0;
-        if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
-        if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &cap_bytes) || !tt_mem_writable(out, cap_bytes)))
-            return E_POINTER;
         if (!wn_poke_u32(n, 0u)) return E_POINTER;
-        if (cap && !tt_poke_zero(out, cap_bytes)) return E_POINTER;
+        size_t cap_bytes = 0;
+        if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &cap_bytes) ||
+                    !tt_mem_writable(out, cap_bytes) || !tt_poke_zero(out, cap_bytes)))
+            return E_POINTER;
         if (start > items.size()) return E_BOUNDS;
         tt::CallRefs refs;
         AddRef();
@@ -890,12 +889,11 @@ HRESULT WINAPI ObjIterator::MoveNext(BYTE *v)
 }
 HRESULT WINAPI ObjIterator::GetMany(UINT32 cap, IInspectable **out, UINT32 *n)
 {
-    size_t cap_bytes = 0;
-    if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
-    if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &cap_bytes) || !tt_mem_writable(out, cap_bytes)))
-        return E_POINTER;
     if (!wn_poke_u32(n, 0u)) return E_POINTER;
-    if (cap && !tt_poke_zero(out, cap_bytes)) return E_POINTER;
+    size_t cap_bytes = 0;
+    if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &cap_bytes) ||
+                !tt_mem_writable(out, cap_bytes) || !tt_poke_zero(out, cap_bytes)))
+        return E_POINTER;
     tt::CallRefs refs;
     AddRef();
     refs.hold(this);
@@ -998,12 +996,11 @@ public:
     }
     HRESULT WINAPI GetMany(UINT32 start, UINT32 cap, HSTRING *out, UINT32 *n) override
     {
-        size_t cap_bytes = 0;
-        if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
-        if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &cap_bytes) || !tt_mem_writable(out, cap_bytes)))
-            return E_POINTER;
         if (!wn_poke_u32(n, 0u)) return E_POINTER;
-        if (cap && !tt_poke_zero(out, cap_bytes)) return E_POINTER;
+        size_t cap_bytes = 0;
+        if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &cap_bytes) ||
+                    !tt_mem_writable(out, cap_bytes) || !tt_poke_zero(out, cap_bytes)))
+            return E_POINTER;
         if (start > items.size()) return E_BOUNDS;
         size_t avail = items.size() - (size_t)start;
         UINT32 count = (size_t)cap < avail ? cap : (UINT32)avail;
@@ -1069,12 +1066,11 @@ HRESULT WINAPI StrIterator::MoveNext(BYTE *v)
 }
 HRESULT WINAPI StrIterator::GetMany(UINT32 cap, HSTRING *out, UINT32 *n)
 {
-    size_t cap_bytes = 0;
-    if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
-    if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &cap_bytes) || !tt_mem_writable(out, cap_bytes)))
-        return E_POINTER;
     if (!wn_poke_u32(n, 0u)) return E_POINTER;
-    if (cap && !tt_poke_zero(out, cap_bytes)) return E_POINTER;
+    size_t cap_bytes = 0;
+    if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &cap_bytes) ||
+                !tt_mem_writable(out, cap_bytes) || !tt_poke_zero(out, cap_bytes)))
+        return E_POINTER;
     UINT32 start = 0, count = 0;
     {
         tt::SysvScopedLock l(lock_);

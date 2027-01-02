@@ -14,6 +14,7 @@
 #include "util/code_ptr.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -56,10 +57,15 @@ struct tt_hstr_hdr_ {
 };
 static_assert(offsetof(tt_hstr_hdr_, buf) == 16 && sizeof(tt_hstr_hdr_) == (TT_64 ? 24 : 20), "HSTRING header layout");
 
+__attribute__((always_inline)) static inline bool winrt_poke_u64(void *dst, uint64_t v) noexcept
+{
+    uintptr_t a = reinterpret_cast<uintptr_t>(dst);
+    return a != 0u && a + sizeof(v) - 1u >= a && tt_probe_poke_u64(dst, v);
+}
+
 HRESULT WINAPI tt_hstring_create(const char16_t *s, HSTRING *out)
 {
-    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     size_t n = 0;
     while (s[n]) n++;
     return ((HRESULT (WINAPI *)(const WCHAR *, uint32_t, HSTRING *))TT_CACHED_FN("combase", "WindowsCreateString"))((const WCHAR *)s, (uint32_t)n, out);
@@ -197,8 +203,7 @@ static tt_winrt_class *find_class_u16(const char16_t *s, uint32_t len)
 
 HRESULT tt_winrt_get_class_factory(const char16_t *name, const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (!name) return E_INVALIDARG;
     uint32_t len = 0;
     while (name[len]) len++;
@@ -506,10 +511,9 @@ static bool winrt_registry_dll_path(const WCHAR *cls_buf, uint32_t cls_len, std:
 
 static WINAPI HRESULT ro_get_activation_factory(HSTRING cls, const GUID *iid, void **out, const void *caller)
 {
-    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     GUID giid{};
-    if (!cls || !iid || !tt_peek_copy(&giid, iid, sizeof giid)) return E_INVALIDARG;
+    if (!cls || !tt_probe_read_guid(iid, &giid)) return E_INVALIDARG;
     uint32_t cls_len = 0;
     const WCHAR *cls_buf = tt_hstring_buffer(cls, &cls_len);
     if (!cls_buf || !cls_len) return E_INVALIDARG;
@@ -631,8 +635,7 @@ static WINAPI HRESULT tt_RoActivateInstance(HSTRING cls, tt::IInspectable **out)
 {
     tt_com_mta_drain_retired_inline();
     tt_winrt_classes_ext_drain_retired_inline();
-    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     const void *caller = __builtin_return_address(0);
     tt::IActivationFactory *f = nullptr;
     HRESULT hr = ro_get_activation_factory(cls, &IID_IActivationFactory, (void **)&f, caller);
@@ -663,8 +666,7 @@ static void *new_cookie(void)
 }
 static WINAPI HRESULT tt_RoRegisterActivationFactories(HSTRING *ids, get_factory_t *fns, uint32_t n, void **cookie)
 {
-    if (!cookie || !tt_mem_writable(cookie, sizeof *cookie)) return E_POINTER;
-    *cookie = nullptr;
+    if (!tt::com_clear(cookie)) return E_POINTER;
     if (!n || !ids || !fns) return E_INVALIDARG;
     size_t id_bytes = 0, fn_bytes = 0;
     if (!tt::checked_mul((size_t)n, sizeof(HSTRING), &id_bytes) ||
@@ -713,7 +715,14 @@ static WINAPI HRESULT tt_RoRegisterActivationFactories(HSTRING *ids, get_factory
         for (uint32_t i = 0; i < n; i++) registered->push_back({ std::move(names[i]), fn_copy[i], c, apt });
         reg_count.store(registered->size(), std::memory_order_release);
     }
-    *cookie = c;
+    if (!tt::com_poke_ptr_ms(cookie, c)) {
+        tt::SysvScopedLock l(reg_lock);
+        if (registered) {
+            std::erase_if(*registered, [&](const reg_factory &r) { return r.cookie == c; });
+            reg_count.store(registered->size(), std::memory_order_release);
+        }
+        return E_POINTER;
+    }
     return S_OK;
 }
 static WINAPI void tt_RoRevokeActivationFactories(void *cookie)
@@ -809,8 +818,13 @@ struct RestrictedError final : IErrorInfo_ {
     }
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(RestrictedError *self)
     {
-        if (self->language) tt_com_safe_release(self->language);
-        if (self->app) tt_com_safe_release(self->app);
+        if (!self) return;
+        if (!tt_unwind_ending && (self->language || self->app)) {
+            tt::UnwindUndo retry(self, [](void *p) { destroy_ms(static_cast<RestrictedError *>(p)); });
+            if (tt::IUnknown *l = self->language) { self->language = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_com_safe_release(l); }
+            if (IRestrictedErrorInfo_ *a = self->app) { self->app = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_com_safe_release(a); }
+            retry.end();
+        }
         delete self;
     }
     ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -821,41 +835,59 @@ struct RestrictedError final : IErrorInfo_ {
         return (ULONG)r;
     }
     HRESULT WINAPI GetGUID(GUID *g) override { return (g && tt_poke_zero(g, sizeof *g)) ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI GetSource(BSTR_ *s) override { if (!s || !tt_mem_writable(s, sizeof *s)) return E_INVALIDARG; *s = source.empty() ? nullptr : bstr(source); return S_OK; }
+    HRESULT WINAPI GetSource(BSTR_ *s) override
+    {
+        if (!tt::com_clear(s)) return E_INVALIDARG;
+        if (source.empty()) return S_OK;
+        BSTR_ b = bstr(source);
+        if (!b) return E_OUTOFMEMORY;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(s), b)) { tt_SysFreeString(b); return E_INVALIDARG; }
+        return S_OK;
+    }
     HRESULT WINAPI GetDescription(BSTR_ *d) override
     {
-        if (!d || !tt_mem_writable(d, sizeof *d)) return E_INVALIDARG;
+        if (!tt::com_clear(d)) return E_INVALIDARG;
         if (app) {   /* the program's restricted error: its own description */
             tt::SelfPin<RestrictedError> self_pin(this);
             IRestrictedErrorInfo_ *a = app;
             HRESULT ret = E_FAIL;
             if (!tt_probe_com_iface(a, 5, true)) {
-                tt_poke(d, (BSTR_)nullptr);
+                (void)tt::com_clear(d);
             } else {
                 BSTR_ x = nullptr, r = nullptr, sid = nullptr; HRESULT e = 0;
                 HRESULT h;
                 { tt::AppCall call; h = a->GetErrorDetails(&x, &e, &r, &sid); }
                 if (h != S_OK) {
-                    tt_poke(d, (BSTR_)nullptr);
+                    (void)tt::com_clear(d);
                     ret = h;
                 } else {
                     BSTR_ res = nullptr;
                     if (r && tt_mem_readable(r, sizeof(WCHAR)) && *(const WCHAR *)r) { tt_SysFreeString(x); res = r; }
                     else { tt_SysFreeString(r); res = x; }
                     tt_SysFreeString(sid);
-                    if (tt_poke(d, res)) ret = S_OK;
+                    if (tt::com_poke_ptr_ms(reinterpret_cast<void **>(d), res)) ret = S_OK;
                     else { tt_SysFreeString(res); ret = E_POINTER; }
                 }
             }
             return ret;
         }
-        *d = bstr(restricted.empty() ? desc : restricted);
+        BSTR_ b = bstr(restricted.empty() ? desc : restricted);
+        if (!b) return E_OUTOFMEMORY;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(d), b)) { tt_SysFreeString(b); return E_INVALIDARG; }
         return S_OK;
     }
-    HRESULT WINAPI GetHelpFile(BSTR_ *f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return E_INVALIDARG; *f = help_file.empty() ? nullptr : bstr(help_file); return S_OK; }
-    HRESULT WINAPI GetHelpContext(DWORD *c) override { if (!c || !tt_mem_writable(c, sizeof *c)) return E_INVALIDARG; *c = 0; return S_OK; }
+    HRESULT WINAPI GetHelpFile(BSTR_ *f) override
+    {
+        if (!tt::com_clear(f)) return E_INVALIDARG;
+        if (help_file.empty()) return S_OK;
+        BSTR_ b = bstr(help_file);
+        if (!b) return E_OUTOFMEMORY;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(f), b)) { tt_SysFreeString(b); return E_INVALIDARG; }
+        return S_OK;
+    }
+    HRESULT WINAPI GetHelpContext(DWORD *c) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(c), 0u) ? S_OK : E_INVALIDARG; }
 };
-HRESULT WINAPI RestrictedTearOff::QueryInterface(const GUID &iid, void **out) { return outer->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP RestrictedTearOff::QueryInterface(const GUID &iid, void **out) { return outer->QueryInterface(iid, out); }
 ULONG WINAPI TT_NOSP RestrictedTearOff::AddRef() { return outer->AddRef(); }
 ULONG WINAPI TT_NOSP RestrictedTearOff::Release() { return outer->Release(); }
 HRESULT WINAPI RestrictedTearOff::GetErrorDetails(BSTR_ *d, HRESULT *e, BSTR_ *r, BSTR_ *sid)
@@ -864,13 +896,45 @@ HRESULT WINAPI RestrictedTearOff::GetErrorDetails(BSTR_ *d, HRESULT *e, BSTR_ *r
         !tt_mem_writable(d, sizeof *d) || !tt_mem_writable(e, sizeof *e) ||
         !tt_mem_writable(r, sizeof *r) || !tt_mem_writable(sid, sizeof *sid))
         return E_POINTER;
-    *d = bstr(outer->desc); *e = outer->hr; *r = bstr(outer->restricted); *sid = nullptr;
+    BSTR_ bd = bstr(outer->desc);
+    if (!bd) return E_OUTOFMEMORY;
+    BSTR_ br = bstr(outer->restricted);
+    if (!br) { tt_SysFreeString(bd); return E_OUTOFMEMORY; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(d), bd)) {
+        tt_SysFreeString(bd);
+        tt_SysFreeString(br);
+        return E_POINTER;
+    }
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(e), (uint32_t)outer->hr)) {
+        (void)tt::com_clear(d);
+        tt_SysFreeString(bd);
+        tt_SysFreeString(br);
+        return E_POINTER;
+    }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(r), br)) {
+        (void)tt::com_clear(d);
+        (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(e), 0u);
+        tt_SysFreeString(bd);
+        tt_SysFreeString(br);
+        return E_POINTER;
+    }
+    if (!tt::com_clear(sid)) {
+        (void)tt::com_clear(d);
+        (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(e), 0u);
+        (void)tt::com_clear(r);
+        tt_SysFreeString(bd);
+        tt_SysFreeString(br);
+        return E_POINTER;
+    }
     return S_OK;
 }
 HRESULT WINAPI RestrictedTearOff::GetReference(BSTR_ *ref)
 {
-    if (!ref || !tt_mem_writable(ref, sizeof *ref)) return E_POINTER;
-    *ref = outer->ref_token.empty() ? nullptr : bstr(outer->ref_token);
+    if (!tt::com_clear(ref)) return E_POINTER;
+    if (outer->ref_token.empty()) return S_OK;
+    BSTR_ b = bstr(outer->ref_token);
+    if (!b) return E_OUTOFMEMORY;
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(ref), b)) { tt_SysFreeString(b); return E_POINTER; }
     return S_OK;
 }
 
@@ -969,8 +1033,7 @@ static WINAPI HRESULT tt_SetRestrictedErrorInfo(IRestrictedErrorInfo_ *e)
  * IErrorInfo (no IRestrictedErrorInfo) stays in the slot for GetErrorInfo (bug: it was taken and dropped). */
 static WINAPI HRESULT tt_GetRestrictedErrorInfo(IRestrictedErrorInfo_ **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     tt::IUnknown *u = nullptr;
     if (((HRESULT (WINAPI *)(ULONG, tt::IUnknown **))TT_CACHED_FN("ole32", "GetErrorInfo"))(0, &u) != S_OK || !u) return S_FALSE;
     if (!tt_probe_com_iface(u, 3, true)) return S_FALSE;
@@ -980,7 +1043,7 @@ static WINAPI HRESULT tt_GetRestrictedErrorInfo(IRestrictedErrorInfo_ **out)
     GUID giid = IID_IRestrictedErrorInfo_;
     { tt::AppCall call; hr = u->QueryInterface(giid, (void **)&ri); }
     if (hr != S_OK || !ri) {
-        tt_poke(out, (IRestrictedErrorInfo_ *)nullptr);
+        (void)tt::com_clear(out);
         set_error_slot(u);
         u_undo.end();
         tt_com_safe_release(u);
@@ -989,7 +1052,7 @@ static WINAPI HRESULT tt_GetRestrictedErrorInfo(IRestrictedErrorInfo_ **out)
     tt::UnwindUndo ri_undo(ri, tt_com_safe_release);
     u_undo.end();
     tt_com_safe_release(u);
-    if (!tt_poke(out, ri)) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), ri)) {
         ri_undo.end();
         tt_com_safe_release(ri);
         return E_POINTER;
@@ -1009,13 +1072,16 @@ static WINAPI BOOL tt_RoOriginateLanguageException(HRESULT hr, HSTRING msg, tt::
 /* WindowsStringHasEmbeddedNull: a NUL before the end of the string */
 static WINAPI __attribute__((no_stack_protector)) HRESULT tt_WindowsStringHasEmbeddedNull(HSTRING h, BOOL *out)
 {
-    if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
-    *out = FALSE;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(out), 0u)) return E_INVALIDARG;
     if (!h) return S_OK;
     uint32_t len = 0;
     const WCHAR *s = hstring_buffer_nonnull(h, &len);
     if (!s) return E_INVALIDARG;
-    for (uint32_t i = 0; i < len; i++) if (!s[i]) { *out = TRUE; break; }
+    for (uint32_t i = 0; i < len; i++) {
+        uint16_t ch = 0;
+        if (!tt_peek_u16(&s[i], &ch)) return E_INVALIDARG;
+        if (!ch) return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(out), 1u) ? S_OK : E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -1029,16 +1095,14 @@ static WINAPI HRESULT tt_RoGetApartmentIdentifier(uint64_t *id)
 {
     if (!id || !tt_mem_writable(id, sizeof *id)) return E_POINTER;
     long apt = tt_com_apartment();
-    if (apt < 0) { *id = 0; return (HRESULT)0x800401F0; }   /* CO_E_NOTINITIALIZED */
-    *id = apartment_id(apt);
-    return S_OK;
+    if (apt < 0) return winrt_poke_u64(id, 0u) ? (HRESULT)0x800401F0 : E_POINTER;   /* CO_E_NOTINITIALIZED */
+    return winrt_poke_u64(id, apartment_id(apt)) ? S_OK : E_POINTER;
 }
 static WINAPI HRESULT tt_RoRegisterForApartmentShutdown(IApartmentShutdown_ *cb, uint64_t *id, void **cookie)
 {
     if (!cb || !id || !cookie) return E_INVALIDARG;
     if (!tt_mem_writable(id, sizeof *id) || !tt_mem_writable(cookie, sizeof *cookie)) return E_POINTER;
-    *id = 0;
-    *cookie = nullptr;
+    if (!winrt_poke_u64(id, 0u) || !tt::com_clear(cookie)) return E_POINTER;
     if (!tt_probe_com_iface(cb, 4, true)) return E_INVALIDARG;
     long apt = tt_com_apartment();
     if (apt < 0) return (HRESULT)0x800401F0;
@@ -1058,7 +1122,8 @@ static WINAPI HRESULT tt_RoRegisterForApartmentShutdown(IApartmentShutdown_ *cb,
         return E_OUTOFMEMORY;
     }
     uint64_t aid = apartment_id(apt);
-    if (!tt_poke_copy(id, &aid, sizeof(aid)) || !tt_poke(cookie, c)) {
+    if (!winrt_poke_u64(id, aid) || !tt::com_poke_ptr_ms(cookie, c)) {
+        (void)winrt_poke_u64(id, 0u);
         IApartmentShutdown_ *drop = nullptr;
         {
             tt::SysvScopedLock l(reg_lock);

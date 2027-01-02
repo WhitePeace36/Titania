@@ -629,10 +629,14 @@ static void test_winrt_net(void)
         UINT32 sentinel_idx = 0x12345678u;
         CHECK(((fn_idxof_t)vvt[8])(vv, NULL, &sentinel_idx, (BYTE *)g_ro_page) == E_POINTER, "VV.IndexOf(valid, RO)");
         CHECK(sentinel_idx == 0x12345678u, "VV.IndexOf clobbered valid idx: 0x%x", sentinel_idx);
-        /* Multi-out non-clobber: RO out buffer with valid actual -> actual must NOT be clobbered */
+        /* WinRT GetMany zeroes *actual first on E_POINTER (RO items), and leaves items untouched on RO actual */
         UINT32 sentinel_n = 0x87654321u;
         CHECK(((fn_getmany_t)vvt[9])(vv, 0, 2, (IUnknown **)g_ro_page, &sentinel_n) == E_POINTER, "VV.GetMany(RO, valid)");
-        CHECK(sentinel_n == 0x87654321u, "VV.GetMany clobbered valid actual: 0x%x", sentinel_n);
+        CHECK(sentinel_n == 0u, "VV.GetMany did not zero actual on RO items: 0x%x", sentinel_n);
+        IUnknown *sentinel_items[2] = { (IUnknown *)(uintptr_t)0x1111u, (IUnknown *)(uintptr_t)0x2222u };
+        CHECK(((fn_getmany_t)vvt[9])(vv, 0, 2, sentinel_items, (UINT32 *)g_ro_page) == E_POINTER, "VV.GetMany(valid, RO)");
+        CHECK(sentinel_items[0] == (IUnknown *)(uintptr_t)0x1111u && sentinel_items[1] == (IUnknown *)(uintptr_t)0x2222u,
+              "VV.GetMany clobbered items on RO actual");
 
         /* IIterator QI & getters */
         IUnknown *itbl = NULL;

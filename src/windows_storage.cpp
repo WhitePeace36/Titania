@@ -2698,14 +2698,8 @@ struct AccessListEntryIterObj final : IIterator_AccessListEntry_ws {
         }
         return ws_poke_u8(has, v) ? S_OK : E_POINTER;
     }
-    HRESULT WINAPI TT_NOSP GetMany(uint32_t cap, AccessListEntry_ws *out, uint32_t *actual) override
+    [[gnu::noinline]] HRESULT WINAPI get_many_body(uint32_t cap, AccessListEntry_ws *out, uint32_t *actual)
     {
-        if (!actual) return E_POINTER;
-        if (!tt::com_poke_u32_ms(actual, 0u)) return E_POINTER;
-        if (!cap) return S_OK;
-        size_t bytes = 0;
-        if (!out || !tt::checked_mul((size_t)cap, sizeof(AccessListEntry_ws), &bytes) || !tt_mem_writable(out, bytes))
-            return E_POINTER;
         size_t start = 0, take = 0;
         {
             tt::SysvScopedLock lk(mu);
@@ -2714,18 +2708,37 @@ struct AccessListEntryIterObj final : IIterator_AccessListEntry_ws {
             idx = start + take;
         }
         if (!take) return S_OK;
+        auto rollback_idx = [&]() {
+            tt::SysvScopedLock lk(mu);
+            if (idx == start + take) idx = start;
+        };
         auto *staged = (AccessListEntry_ws *)calloc(take, sizeof(AccessListEntry_ws));
-        if (!staged) return E_OUTOFMEMORY;
+        if (!staged) {
+            rollback_idx();
+            return E_OUTOFMEMORY;
+        }
         const auto *src = items.data() + start;
         uint32_t n = 0;
+        HRESULT hr = S_OK;
         while (n < take) {
-            if (FAILED(tt_hstring_create(src[n].first.c_str(), &staged[n].Token))) break;
-            if (FAILED(tt_hstring_create(src[n].second.c_str(), &staged[n].Metadata))) {
+            hr = tt_hstring_create(src[n].first.c_str(), &staged[n].Token);
+            if (FAILED(hr)) break;
+            hr = tt_hstring_create(src[n].second.c_str(), &staged[n].Metadata);
+            if (FAILED(hr)) {
                 if (staged[n].Token) tt_hstring_delete(staged[n].Token);
                 staged[n].Token = nullptr;
                 break;
             }
             ++n;
+        }
+        if (FAILED(hr)) {
+            for (uint32_t k = 0; k < n; ++k) {
+                if (staged[k].Metadata) tt_hstring_delete(staged[k].Metadata);
+                if (staged[k].Token) tt_hstring_delete(staged[k].Token);
+            }
+            free(staged);
+            rollback_idx();
+            return hr;
         }
         bool ok = !n || tt_poke_copy(out, staged, (size_t)n * sizeof(AccessListEntry_ws));
         if (ok && !tt::com_poke_u32_ms(actual, n)) {
@@ -2738,10 +2751,21 @@ struct AccessListEntryIterObj final : IIterator_AccessListEntry_ws {
                 if (staged[k].Token) tt_hstring_delete(staged[k].Token);
             }
             free(staged);
+            rollback_idx();
             return E_POINTER;
         }
         free(staged);
         return S_OK;
+    }
+    HRESULT WINAPI TT_NOSP GetMany(uint32_t cap, AccessListEntry_ws *out, uint32_t *actual) override
+    {
+        if (!actual || !tt::com_poke_u32_ms(actual, 0u)) return E_POINTER;
+        if (!cap) return S_OK;
+        size_t bytes = 0;
+        if (!out || !tt::checked_mul((size_t)cap, sizeof(AccessListEntry_ws), &bytes) ||
+            !tt_mem_writable(out, bytes) || !tt_poke_zero(out, bytes))
+            return E_POINTER;
+        return get_many_body(cap, out, actual);
     }
 };
 
@@ -2809,7 +2833,8 @@ struct AccessListEntryViewObj final : IVectorView_AccessListEntry_ws {
         if (!tt::com_poke_u32_ms(actual, 0u)) return E_POINTER;
         if (cap) {
             size_t bytes = 0;
-            if (!out || !tt::checked_mul((size_t)cap, sizeof(AccessListEntry_ws), &bytes) || !tt_poke_zero(out, bytes))
+            if (!out || !tt::checked_mul((size_t)cap, sizeof(AccessListEntry_ws), &bytes) ||
+                !tt_mem_writable(out, bytes) || !tt_poke_zero(out, bytes))
                 return E_POINTER;
         }
         if (start > items.size()) return (HRESULT)0x8000000Bu /* E_BOUNDS */;
@@ -2825,10 +2850,16 @@ struct AccessListEntryViewObj final : IVectorView_AccessListEntry_ws {
         };
         for (size_t k = 0; k < take; ++k) {
             AccessListEntry_ws e = { nullptr, nullptr };
-            if (FAILED(tt_hstring_create(items[(size_t)start + k].first.c_str(), &e.Token))) break;
-            if (FAILED(tt_hstring_create(items[(size_t)start + k].second.c_str(), &e.Metadata))) {
+            HRESULT hr = tt_hstring_create(items[(size_t)start + k].first.c_str(), &e.Token);
+            if (FAILED(hr)) {
+                free_staged();
+                return hr;
+            }
+            hr = tt_hstring_create(items[(size_t)start + k].second.c_str(), &e.Metadata);
+            if (FAILED(hr)) {
                 if (e.Token) tt_hstring_delete(e.Token);
-                break;
+                free_staged();
+                return hr;
             }
             staged.push_back(e);
         }

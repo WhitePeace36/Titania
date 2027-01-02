@@ -31453,3 +31453,10 @@ src/mf_ext_asf.cpp                     ^test_h89_p1_dlk1_1440\b
 src/dshow_render.cpp                   ^(test_h89_p1_dlk1_1440|test_h13_w4a_dshow_cut_1440)\b
 tests/test_h89_p1_dlk1_1440.c          ^test_h89_p1_dlk1_1440\b
 tests/test_h14g_dshow_1440.c           ^test_h14g_dshow_1440\b
+
+# test_h89_winrt_getmany_1440: Hunt 89 WinRT GetMany error-zeroing + winrt.cpp H84-AV-12 fault-safety
+src/winrt_net.cpp                      ^test_h89_winrt_getmany_1440\b
+src/winrt.cpp                          ^test_h89_winrt_getmany_1440\b
+src/util/winrt_storage.h               ^test_h89_winrt_getmany_1440\b
+src/windows_storage.cpp                ^test_h89_winrt_getmany_1440\b
+tests/test_h89_winrt_getmany_1440.c    ^test_h89_winrt_getmany_1440\b

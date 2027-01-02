@@ -4,6 +4,7 @@
 #include "com.h"
 #include "titania.h"
 #include "winrt.h"
+#include "guest_copy.h"
 #include "guest_probe.h"
 #include "box_vec.h"
 #include "call_refs.h"
@@ -205,20 +206,6 @@ using WinRtSelfPin = SelfPin<tt::IUnknown>;
 
 } // namespace tt
 
-static inline bool tt_winrt_probe_zero(void *dst, size_t n)
-{
-    if (!n) return true;
-    if (!tt_mem_writable(dst, n)) return false;
-    alignas(64) static const uint8_t zeros[4096] = {};
-    size_t off = 0;
-    while (off < n) {
-        size_t chunk = n - off < sizeof(zeros) ? n - off : sizeof(zeros);
-        if (!tt_probe_poke_copy((uint8_t *)dst + off, zeros, chunk)) return false;
-        off += chunk;
-    }
-    return true;
-}
-
 static inline void tt_winrt_drain_inspectables(void *p)
 {
     auto *v = static_cast<std::vector<tt::IInspectable *> *>(p);
@@ -237,14 +224,14 @@ static inline HRESULT tt_winrt_iter_get_many(pthread_mutex_t &mu, size_t &idx,
                                              const std::vector<tt::IInspectable *> &items,
                                              uint32_t cap, tt::IInspectable **out, uint32_t *actual)
 {
-    if (!actual || !tt_mem_writable(actual, sizeof(*actual))) return E_POINTER;
-    size_t bytes = 0;
-    if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !tt_mem_writable(out, bytes)))
+    uint32_t zero = 0;
+    if (!actual || !tt_mem_writable(actual, sizeof(*actual)) || !tt_probe_poke_copy(actual, &zero, sizeof(zero)))
         return E_POINTER;
-    if (!cap) {
-        uint32_t zero = 0;
-        return tt_probe_poke_copy(actual, &zero, sizeof(zero)) ? S_OK : E_POINTER;
-    }
+    size_t bytes = 0;
+    if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) ||
+                !tt_mem_writable(out, bytes) || !tt_poke_zero(out, bytes)))
+        return E_POINTER;
+    if (!cap) return S_OK;
     struct IterCursorRollback {
         pthread_mutex_t *mu;
         size_t *idx;
@@ -282,8 +269,7 @@ static inline HRESULT tt_winrt_iter_get_many(pthread_mutex_t &mu, size_t &idx,
         refs.give(rb);
         delete rb;
         refs.give(staged.v);
-        uint32_t zero = 0;
-        return tt_probe_poke_copy(actual, &zero, sizeof(zero)) ? S_OK : E_POINTER;
+        return S_OK;
     }
     if (!tt::try_vec_grow(*staged.v, take)) {
         refs.undo(rb);
@@ -310,7 +296,7 @@ static inline HRESULT tt_winrt_iter_get_many(pthread_mutex_t &mu, size_t &idx,
         refs.give(staged.v);
         return S_OK;
     }
-    if (wrote_out) tt_winrt_probe_zero(out, copy_bytes);
+    if (wrote_out) (void)tt_poke_zero(out, copy_bytes);
     refs.undo(rb);
     refs.undo(staged.v);
     return E_POINTER;
@@ -320,27 +306,18 @@ static inline HRESULT tt_winrt_vec_get_many(const std::vector<tt::IInspectable *
                                             uint32_t start, uint32_t cap, tt::IInspectable **out,
                                             uint32_t *actual, bool bounds_err)
 {
-    if (!actual || !tt_mem_writable(actual, sizeof(*actual))) return E_POINTER;
+    uint32_t zero = 0;
+    if (!actual || !tt_mem_writable(actual, sizeof(*actual)) || !tt_probe_poke_copy(actual, &zero, sizeof(zero)))
+        return E_POINTER;
     size_t bytes = 0;
     if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !tt_mem_writable(out, bytes)))
         return E_POINTER;
-    if (bounds_err) {
-        if (start > items.size()) {
-            uint32_t zero = 0;
-            if (!tt_probe_poke_copy(actual, &zero, sizeof(zero))) return E_POINTER;
-            return (HRESULT)0x8000000Bu /* E_BOUNDS */;
-        }
-        if (!cap || start == items.size()) {
-            if (bytes && !tt_winrt_probe_zero(out, bytes)) return E_POINTER;
-            uint32_t zero = 0;
-            return tt_probe_poke_copy(actual, &zero, sizeof(zero)) ? S_OK : E_POINTER;
-        }
-    } else {
-        if (!cap || start >= items.size()) {
-            uint32_t zero = 0;
-            return tt_probe_poke_copy(actual, &zero, sizeof(zero)) ? S_OK : E_POINTER;
-        }
-    }
+    if (bounds_err && start > items.size())
+        return (HRESULT)0x8000000Bu /* E_BOUNDS */;
+    if (bytes && !tt_poke_zero(out, bytes))
+        return E_POINTER;
+    if (!cap || start >= items.size())
+        return S_OK;
     size_t take = std::min((size_t)cap, items.size() - (size_t)start);
     tt::BoxVec<tt::IInspectable *> staged;
     if (!staged.v || !tt::try_vec_grow(*staged.v, take)) return E_OUTOFMEMORY;
@@ -357,7 +334,7 @@ static inline HRESULT tt_winrt_vec_get_many(const std::vector<tt::IInspectable *
               tt_mem_writable(out, bounds_err ? bytes : copy_bytes);
     bool wrote_out = false;
     if (ok && bounds_err && bytes > copy_bytes)
-        ok = tt_winrt_probe_zero((uint8_t *)out + copy_bytes, bytes - copy_bytes);
+        ok = tt_poke_zero((uint8_t *)out + copy_bytes, bytes - copy_bytes);
     if (ok) {
         ok = tt_probe_poke_copy(out, staged.v->data(), copy_bytes);
         wrote_out = ok;
@@ -367,7 +344,7 @@ static inline HRESULT tt_winrt_vec_get_many(const std::vector<tt::IInspectable *
         refs.give(staged.v);
         return S_OK;
     }
-    if (wrote_out) tt_winrt_probe_zero(out, copy_bytes);
+    if (wrote_out) (void)tt_poke_zero(out, copy_bytes);
     refs.undo(staged.v);
     return E_POINTER;
 }
