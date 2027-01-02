@@ -31202,3 +31202,9 @@ src/fusion.cpp                         ^test_h87_p3_perf5_1440\b
 src/fiber.cpp                          ^test_h87_p3_perf5_1440\b
 src/dpa.cpp                            ^test_h87_p3_perf5_1440\b
 tests/test_h87_p3_perf5_1440.c         ^test_h87_p3_perf5_1440\b
+
+# test_h87_p3_com17_1440: Bug Hunt 87 P3 COM17 (H84-AV-12 Part 17 comctl32/richedit/orpc out-params + SysvScopedLock sweep)
+src/comctl32.cpp                       ^test_h87_p3_com17_1440\b
+src/richedit.cpp                       ^test_h87_p3_com17_1440\b
+src/orpc.cpp                           ^test_h87_p3_com17_1440\b
+tests/test_h87_p3_com17_1440.c         ^test_h87_p3_com17_1440\b

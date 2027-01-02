@@ -30,6 +30,7 @@
 #include "util/fiber_tls.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/fd_io.h"
 #include "util/flock_ns.h"
@@ -2345,19 +2346,25 @@ void **vtbl_for(const Iface *d)
 }
 HRESULT WINAPI mgr_qi(ProxyMgr *m, const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-    const GUID g = *piid;
-    if (g == IID_IUnknown) { *out = m; mgr_addref(m); return S_OK; }
+    if (!tt::com_clear(out)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_POINTER;
+    if (g == IID_IUnknown) {
+        mgr_addref(m);
+        if (!tt::com_poke_ptr_ms(out, m)) { mgr_release(m); return E_POINTER; }
+        return S_OK;
+    }
     if (__atomic_load_n(&m->disconnected, __ATOMIC_ACQUIRE)) return CO_E_OBJNOTCONNECTED_;
     void *hit = nullptr;
     {
         tt::SysvScopedLock l(m->lock);
         for (ProxyItf *p : m->itfs) if (p->iid == g) { hit = p->ndr_itf ? p->ndr_itf : (void *)p; break; }
     }
-    if (hit) { *out = hit; mgr_addref(m); return S_OK; }
+    if (hit) {
+        mgr_addref(m);
+        if (!tt::com_poke_ptr_ms(out, hit)) { mgr_release(m); return E_POINTER; }
+        return S_OK;
+    }
     const Iface *d = lookup(g);
     if (d && d->ps) return ndr_proxy(m, d, g, out);
     if (!d || !d->proxyable) return E_NOINTERFACE;   /* i386: a method's argument size is unknown */
@@ -2389,8 +2396,7 @@ HRESULT WINAPI mgr_qi(ProxyMgr *m, const GUID &iid, void **out)
         }
     }
     if (!p) { mgr_u.end(); mgr_release(m); return E_OUTOFMEMORY; }
-    void *res = p;
-    if (!tt_poke_copy(out, &res, sizeof res)) {
+    if (!tt::com_poke_ptr_ms(out, p)) {
         mgr_u.end();
         mgr_release(m);
         return E_POINTER;
@@ -2908,12 +2914,10 @@ bool put_guest_bytes(Wr &w, const void *src, size_t len)
 WINAPI TT_NOSP bool poke_msg_out(RPCOLEMESSAGE_ *msg, void *b, const ULONG *blen, ULONG drep)
 {
     if (!tt_mem_writable(msg, sizeof(*msg))) return false;
-    if (!tt_poke_copy(&msg->DataRepresentation, &drep, sizeof drep)) return false;
-    if (blen && !tt_poke_copy(&msg->BufferLength, blen, sizeof *blen)) return false;
-    if (!tt_poke_copy(&msg->Buffer, &b, sizeof b)) {
-        void *z = nullptr;
-        size_t done = 0;
-        (void)tt_poke_copy(&msg->Buffer, &z, sizeof z, &done);
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&msg->DataRepresentation), static_cast<uint32_t>(drep))) return false;
+    if (blen && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&msg->BufferLength), static_cast<uint32_t>(*blen))) return false;
+    if (!tt::com_poke_ptr_ms(&msg->Buffer, b)) {
+        (void)tt::com_clear(&msg->Buffer);
         return false;
     }
     return true;
@@ -2921,13 +2925,13 @@ WINAPI TT_NOSP bool poke_msg_out(RPCOLEMESSAGE_ *msg, void *b, const ULONG *blen
 
 struct ChannelBase : IRpcChannelBuffer_ {
     LONG refs = 1;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_IUnknown || *piid == IID_IRpcChannelBuffer_) { AddRef(); *out = this; return S_OK; }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_POINTER;
+        if (g == IID_IUnknown || g == IID_IRpcChannelBuffer_)
+            return tt::com_publish(out, static_cast<IRpcChannelBuffer_ *>(this), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -2949,8 +2953,7 @@ struct ChannelBase : IRpcChannelBuffer_ {
         void *b = nullptr;
         if (!msg || !tt_mem_writable(msg, sizeof(*msg)) || !tt_peek_copy(&b, &msg->Buffer, sizeof b))
             return E_INVALIDARG;
-        void *z = nullptr;
-        if (!tt_poke_copy(&msg->Buffer, &z, sizeof z)) return E_POINTER;
+        if (!tt::com_clear(&msg->Buffer)) return E_POINTER;
         if (b) tt_heap_free(b);
         return S_OK;
     }
@@ -2958,10 +2961,9 @@ struct ChannelBase : IRpcChannelBuffer_ {
     {
         if ((pv && !tt_mem_writable(pv, sizeof(*pv))) || (ctx && !tt_mem_writable(ctx, sizeof(*ctx))))
             return E_POINTER;
-        if (pv && !tt_poke_zero(pv, sizeof(*pv)))
+        if (pv && !tt::com_clear(pv))
             return E_POINTER;
-        DWORD c = 0;   /* MSHCTX_LOCAL: another process */
-        if (ctx && !tt_poke_copy(ctx, &c, sizeof c))
+        if (ctx && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(ctx), 0u /* MSHCTX_LOCAL: another process */))
             return E_POINTER;
         return S_OK;
     }
@@ -2970,10 +2972,11 @@ struct ChannelBase : IRpcChannelBuffer_ {
 struct ClientChannel final : ChannelBase {
     DWORD pid; uint64_t oid; GUID iid;
     bool disconnected = false;
+    WINAPI __attribute__((noinline, cold)) static void destroy_cold(ClientChannel *p) { delete p; }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (__builtin_expect(!r, 0)) destroy_cold(this);
         return (ULONG)r;
     }
     HRESULT WINAPI SendReceive(RPCOLEMESSAGE_ *msg, ULONG *status) override
@@ -2984,21 +2987,16 @@ struct ClientChannel final : ChannelBase {
             return E_INVALIDARG;
         if (snap.BufferLength > 0 && (!snap.Buffer || !tt_mem_readable(snap.Buffer, snap.BufferLength)))
             return E_INVALIDARG;
-        if (status) {
-            ULONG zero = 0;
-            if (!tt_poke_copy(status, &zero, sizeof zero)) return E_POINTER;
-        }
+        if (status && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(status), 0u)) return E_POINTER;
         if (__atomic_load_n(&disconnected, __ATOMIC_ACQUIRE)) return CO_E_OBJNOTCONNECTED_;
         Wr w;
         msg_start(w);
         if (snap.BufferLength > 0 && !put_guest_bytes(w, snap.Buffer, snap.BufferLength))
             return E_POINTER;
         void *old_buf = snap.Buffer;
-        ULONG zlen = 0;
-        void *zbuf = nullptr;
         if (!tt_mem_writable(msg, sizeof(*msg)) ||
-            !tt_poke_copy(&msg->BufferLength, &zlen, sizeof zlen) ||
-            !tt_poke_copy(&msg->Buffer, &zbuf, sizeof zbuf))
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&msg->BufferLength), 0u) ||
+            !tt::com_clear(&msg->Buffer))
             return E_POINTER;
         if (old_buf) tt_heap_free(old_buf);
         if (w.err < 0) { tt_com_ei_set(nullptr); return w.err; }
@@ -3025,16 +3023,14 @@ struct ClientChannel final : ChannelBase {
             r.p += ndr_len;
             ei_read_and_set(r);
             if (fault) {
-                ULONG f = (ULONG)fault;
-                if (status) (void)tt_poke_copy(status, &f, sizeof f);
+                if (status) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(status), static_cast<uint32_t>(fault));
                 return RPC_E_FAULT_;
             }
             return S_OK;
         }
         tt_com_ei_set(nullptr);
         if (fault) {
-            ULONG f = (ULONG)fault;
-            if (status) (void)tt_poke_copy(status, &f, sizeof f);
+            if (status) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(status), static_cast<uint32_t>(fault));
             return RPC_E_FAULT_;
         }
         size_t n = (size_t)(r.e - r.p);
@@ -3135,7 +3131,7 @@ HRESULT ndr_proxy(ProxyMgr *m, const Iface *d, const GUID &iid, void **out)
         }
     }
     if (!existing_itf && !oom) {
-        if (!tt_poke_copy(out, &itf, sizeof itf)) {
+        if (!tt::com_poke_ptr_ms(out, itf)) {
             mgr_u.end();
             mgr_release(m);
             return E_POINTER;
@@ -3153,7 +3149,7 @@ HRESULT ndr_proxy(ProxyMgr *m, const Iface *d, const GUID &iid, void **out)
     ch_undo.end();
     ch->Release();
     if (oom) { mgr_u.end(); mgr_release(m); return E_OUTOFMEMORY; }
-    if (!tt_poke_copy(out, &existing_itf, sizeof existing_itf)) {
+    if (!tt::com_poke_ptr_ms(out, existing_itf)) {
         mgr_u.end();
         mgr_release(m);
         return E_POINTER;
@@ -3645,8 +3641,7 @@ void own_qi(void *a) { OwnQi &q = *(OwnQi *)a; tt::AppCall app; q.hr = q.u->Quer
 }
 HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD from)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     auto release_sender_ref = [&]() {
         if (ref.pid == (DWORD)getpid() && (ref.flags & REF_SENDER) && from) {
             tt::SysvScopedLock lk(exp_lock);
@@ -4631,6 +4626,7 @@ HRESULT tt_orpc_export_class(tt::IUnknown *obj, const GUID &iid, DWORD dest, lon
 /* Cross-apartment in-process typelib/PSOAInterface proxy via ORPC loopback */
 HRESULT tt_orpc_wrap_inproc(tt::IUnknown *itf, long src_apt, const GUID &iid, void **out)
 {
+    if (!tt::com_clear(out)) return E_POINTER;
     const orpc::Iface *d = orpc::lookup(iid);
     if (!d || !d->proxyable) return E_NOINTERFACE;
     orpc::ObjRef ref;

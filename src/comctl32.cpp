@@ -31,6 +31,7 @@
 #include "util/istream_read.h"
 #include "util/code_ptr.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -4177,7 +4178,13 @@ static WINAPI HANDLE tt_ImageList_GetIcon(void *h, int i, UINT flags)
     static void *ci_slot_; ci_t const ci = (ci_t)tt_cached_builtin(&ci_slot_, "user32", "CopyIcon");
     return ci ? ci(p->images[(size_t)i].icon) : NULL;   /* the caller destroys what it gets */
 }
-static WINAPI BOOL tt_ImageList_GetIconSize(void *h, int *cx, int *cy) { imagelist *p = il(h); if (!p || !cx || !cy || !tt_mem_writable(cx, sizeof(int)) || !tt_mem_writable(cy, sizeof(int))) return FALSE; *cx = p->cx; *cy = p->cy; return TRUE; }
+static WINAPI BOOL tt_ImageList_GetIconSize(void *h, int *cx, int *cy)
+{
+    imagelist *p = il(h);
+    if (!p || !cx || !cy || !tt_mem_writable(cx, sizeof(int)) || !tt_mem_writable(cy, sizeof(int))) return FALSE;
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(cx), static_cast<uint32_t>(p->cx)) &&
+           tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(cy), static_cast<uint32_t>(p->cy)) ? TRUE : FALSE;
+}
 static WINAPI BOOL tt_ImageList_SetIconSize(void *h, int cx, int cy)
 {
     imagelist *p = il(h);
@@ -4284,29 +4291,32 @@ static void il_rebuild_atlas(imagelist *p)
     if (ddc && pDd) pDd(ddc);
     p->atlas_dirty = false;
 }
-static WINAPI BOOL tt_ImageList_GetImageInfo(void *h, int i, IMAGEINFO_ *info)
+static WINAPI TT_NOSP BOOL tt_ImageList_GetImageInfo(void *h, int i, IMAGEINFO_ *info)
 {
     imagelist *p = il(h);
     if (!p || !info || !tt_mem_writable(info, sizeof(IMAGEINFO_)) || i < 0 || (size_t)i >= p->images.size()) return FALSE;
-    memset(info, 0, sizeof *info);
     il_rebuild_atlas(p);
+    IMAGEINFO_ out = {};
     if (p->atlas_bmp) {
-        info->hbmImage = p->atlas_bmp;
-        info->hbmMask = p->atlas_mask;
-        info->left = 0; info->top = i * p->cy; info->right = p->cx; info->bottom = (i + 1) * p->cy;
-        return TRUE;
+        out.hbmImage = p->atlas_bmp;
+        out.hbmMask = p->atlas_mask;
+        out.left = 0; out.top = i * p->cy; out.right = p->cx; out.bottom = (i + 1) * p->cy;
+    } else {
+        image &im = p->images[(size_t)i];
+        if (im.s) { out.hbmImage = im.s->bmp; out.hbmMask = im.s->mask; }
+        out.left = im.index * p->cx; out.right = out.left + p->cx; out.bottom = p->cy;
     }
-    image &im = p->images[(size_t)i];
-    if (im.s) { info->hbmImage = im.s->bmp; info->hbmMask = im.s->mask; }
-    info->left = im.index * p->cx; info->right = info->left + p->cx; info->bottom = p->cy;
-    return TRUE;
+    return tt_poke_copy(info, &out, sizeof(out)) ? TRUE : FALSE;
 }
 static WINAPI BOOL tt_ImageList_GetImageRect(void *h, int i, RECT *r)
 {
     imagelist *p = il(h);
     if (!p || !r || !tt_mem_writable(r, sizeof(RECT)) || i < 0 || (size_t)i >= p->images.size()) return FALSE;
-    *r = { 0, i * p->cy, p->cx, (i + 1) * p->cy };
-    return TRUE;
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&r->left), 0u) &&
+           tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&r->top), static_cast<uint32_t>(i * p->cy)) &&
+           tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&r->right), static_cast<uint32_t>(p->cx)) &&
+           tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&r->bottom), static_cast<uint32_t>((i + 1) * p->cy))
+           ? TRUE : FALSE;
 }
 static WINAPI COLORREF tt_ImageList_SetBkColor(void *h, COLORREF c) { imagelist *p = il(h); if (!p) return c; COLORREF o = p->bk; p->bk = c; return o; }
 static WINAPI COLORREF tt_ImageList_GetBkColor(void *h) { imagelist *p = il(h); return p ? p->bk : 0; }
@@ -4845,8 +4855,12 @@ static WINAPI void *tt_ImageList_GetDragImage(POINT *pt, POINT *hotspot)
         himl = drag.himl;
         x = drag.x; y = drag.y; dx_hot = drag.dx_hot; dy_hot = drag.dy_hot;
     }
-    if (pt) { pt->x = x; pt->y = y; }
-    if (hotspot) { hotspot->x = dx_hot; hotspot->y = dy_hot; }
+    if (pt && (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&pt->x), static_cast<uint32_t>(x)) ||
+               !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&pt->y), static_cast<uint32_t>(y))))
+        return NULL;
+    if (hotspot && (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&hotspot->x), static_cast<uint32_t>(dx_hot)) ||
+                    !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&hotspot->y), static_cast<uint32_t>(dy_hot))))
+        return NULL;
     return himl;
 }
 
@@ -4861,8 +4875,7 @@ static WINAPI BOOL tt__TrackMouseEvent(void *tme)
 /* LoadIconMetric (#380): LIM_SMALL 0 / LIM_LARGE 1; LoadIconWithScaleDown (#381) */
 static WINAPI LONG tt_LoadIconWithScaleDown(HINSTANCE inst, const WCHAR *name, int cx, int cy, HANDLE *icon)
 {
-    if (!icon || !tt_mem_writable(icon, sizeof *icon)) return (LONG)0x80070057; /* E_INVALIDARG */
-    *icon = nullptr;
+    if (!tt::com_clear(icon)) return (LONG)0x80070057; /* E_INVALIDARG */
     if (!name) return (LONG)0x80070057;
     std::u16string name_copy;
     const WCHAR *load_name = name;
@@ -4875,7 +4888,7 @@ static WINAPI LONG tt_LoadIconWithScaleDown(HINSTANCE inst, const WCHAR *name, i
     UINT flags = (!inst && (ULONG_PTR)name > 0xFFFFu) ? 0x0010u /* LR_LOADFROMFILE */ : 0u;
     HANDLE h = li ? li(inst, load_name, 1 /* IMAGE_ICON */, cx, cy, flags) : nullptr;
     if (!h) return (LONG)0x80070715;   /* HRESULT_FROM_WIN32(ERROR_RESOURCE_TYPE_NOT_FOUND) */
-    if (!tt_poke(icon, h)) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(icon), h)) {
         if (auto di = (BOOL (WINAPI *)(HANDLE))U32_FN("DestroyIcon")) di(h);
         return (LONG)0x80004003;   /* E_POINTER */
     }
@@ -4883,8 +4896,7 @@ static WINAPI LONG tt_LoadIconWithScaleDown(HINSTANCE inst, const WCHAR *name, i
 }
 static WINAPI LONG tt_LoadIconMetric(HINSTANCE inst, const WCHAR *name, int metric, HANDLE *icon)
 {
-    if (!icon || !tt_mem_writable(icon, sizeof *icon)) return (LONG)0x80070057;
-    *icon = nullptr;
+    if (!tt::com_clear(icon)) return (LONG)0x80070057;
     if (metric != 0 && metric != 1) return (LONG)0x80070057;
     auto pGsm = (int (WINAPI *)(int))U32_FN("GetSystemMetrics");
     int cx = pGsm ? pGsm(metric == 0 ? 49 /* SM_CXSMICON */ : 11 /* SM_CXICON */) : (metric == 0 ? 16 : 32);
@@ -5756,7 +5768,7 @@ static WINAPI LONG tt_TaskDialogIndirect(const TASKDIALOGCONFIG_ *c, int *button
 {
     if (!c || !tt_mem_readable(c, sizeof(UINT))) return (LONG)0x80070057;
     UINT cb = 0;
-    memcpy(&cb, c, sizeof cb);
+    if (!tt_peek_u32(c, &cb)) return (LONG)0x80070057;
     if (cb != sizeof(TASKDIALOGCONFIG_) || !tt_mem_readable(c, sizeof(TASKDIALOGCONFIG_))) return (LONG)0x80070057;
     if (button && !tt_mem_writable(button, sizeof(int))) return (LONG)0x80070057;
     if (radio && !tt_mem_writable(radio, sizeof(int))) return (LONG)0x80070057;
@@ -5779,12 +5791,17 @@ static WINAPI LONG tt_TaskDialogIndirect(const TASKDIALOGCONFIG_ *c, int *button
     }
 
     if (!st->cfg.callback && tt_msgbox_auto()) {
-        if (button) *button = st->result_btn;
-        if (radio) *radio = st->result_radio;
-        if (verify) *verify = st->result_verify;
+        LONG hr = 0;
+        if ((button && !tt_mem_writable(button, sizeof(int))) ||
+            (radio && !tt_mem_writable(radio, sizeof(int))) ||
+            (verify && !tt_mem_writable(verify, sizeof(BOOL))) ||
+            (button && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(button), static_cast<uint32_t>(st->result_btn))) ||
+            (radio && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(radio), static_cast<uint32_t>(st->result_radio))) ||
+            (verify && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(verify), static_cast<uint32_t>(st->result_verify))))
+            hr = (LONG)0x80004003; /* E_POINTER */
         st_undo.end();
         td_state_drop(st);
-        return 0;
+        return hr;
     }
 
     bool always_statics = (st->cfg.callback != nullptr);
@@ -5839,9 +5856,12 @@ static WINAPI LONG tt_TaskDialogIndirect(const TASKDIALOGCONFIG_ *c, int *button
     INT_PTR r = pDbip(nullptr, tpl.data(), st->cfg.parent, (void *)td_dlg_proc, (LPARAM)st);
     LONG hr = (r < 0 && !st->ended) ? (LONG)0x80004005 : 0;
     if (hr == 0) {
-        if ((button && !tt_poke(button, st->result_btn)) ||
-            (radio && !tt_poke(radio, st->result_radio)) ||
-            (verify && !tt_poke(verify, st->result_verify)))
+        if ((button && !tt_mem_writable(button, sizeof(int))) ||
+            (radio && !tt_mem_writable(radio, sizeof(int))) ||
+            (verify && !tt_mem_writable(verify, sizeof(BOOL))) ||
+            (button && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(button), static_cast<uint32_t>(st->result_btn))) ||
+            (radio && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(radio), static_cast<uint32_t>(st->result_radio))) ||
+            (verify && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(verify), static_cast<uint32_t>(st->result_verify))))
             hr = (LONG)0x80004003; /* E_POINTER */
     }
     st_undo.end();
@@ -6150,7 +6170,7 @@ com_IImageList *iml_retain_handle(void *h)
 {
     if (!h) return nullptr;
     auto *c = static_cast<com_IImageList *>(h);
-    tt::ScopedLock l(g_iml_mu);
+    tt::SysvScopedLock l(g_iml_mu);
     if (!g_iml_live) return nullptr;
     auto it = g_iml_live->find(c);
     return (it != g_iml_live->end() && iml_try_addref(*it)) ? *it : nullptr;
@@ -6160,7 +6180,7 @@ com_IImageList *iml_alloc(imagelist *state)
 {
     com_IImageList *obj = new (std::nothrow) com_IImageList{ &iml_vtbl, IL_MAGIC, 1, state, nullptr };
     if (obj) {
-        tt::ScopedLock l(g_iml_mu);
+        tt::SysvScopedLock l(g_iml_mu);
         auto *live = g_iml_live ? g_iml_live : iml_live_init_cold();
         if (!live || !tt::try_hash_insert_probe(*live)) {
             l.unlock();
@@ -6187,26 +6207,34 @@ bool iml_iid_supported(const GUID *riid)
            !memcmp(riid, &IID_IImageList2_il, sizeof(GUID));
 }
 
+ULONG WINAPI iml_Release(com_IImageList *self);
+
 HRESULT iml_create_empty(const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
-    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    if (!iml_iid_supported(riid)) return E_NOINTERFACE;
+    if (!tt::com_clear(ppv)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
+    if (!iml_iid_supported(&g)) return E_NOINTERFACE;
     com_IImageList *obj = iml_alloc(nullptr);
     if (!obj) return E_OUTOFMEMORY;
-    *ppv = obj;
+    if (!tt::com_poke_ptr_ms(ppv, obj)) {
+        iml_Release(obj);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
-HRESULT WINAPI iml_QI(com_IImageList *self, const GUID *riid, void **ppv)
+HRESULT WINAPI TT_NOSP iml_QI(com_IImageList *self, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
-    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    if (iml_iid_supported(riid)) {
+    if (!tt::com_clear(ppv)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
+    if (iml_iid_supported(&g)) {
         __atomic_add_fetch(&self->ref, 1, __ATOMIC_RELAXED);
-        *ppv = self;
+        if (!tt::com_poke_ptr_ms(ppv, self)) {
+            iml_Release(self);
+            return E_POINTER;
+        }
         return S_OK;
     }
     return E_NOINTERFACE;
@@ -6243,14 +6271,14 @@ HRESULT WINAPI iml_Add(com_IImageList *s, HANDLE b, HANDLE m, int *pi)
 {
     if (pi && !tt_mem_writable(pi, sizeof(int))) return E_POINTER;
     int r = tt_ImageList_Add(s, b, m);
-    if (pi) *pi = r;
+    if (pi && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pi), static_cast<uint32_t>(r))) return E_POINTER;
     return r >= 0 ? S_OK : E_FAIL;
 }
 HRESULT WINAPI iml_ReplaceIcon(com_IImageList *s, int i, HANDLE ic, int *pi)
 {
     if (pi && !tt_mem_writable(pi, sizeof(int))) return E_POINTER;
     int r = tt_ImageList_ReplaceIcon(s, i, ic);
-    if (pi) *pi = r;
+    if (pi && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pi), static_cast<uint32_t>(r))) return E_POINTER;
     return r >= 0 ? S_OK : E_FAIL;
 }
 HRESULT WINAPI iml_SetOverlayImage(com_IImageList *s, int i, int ov) { return tt_ImageList_SetOverlayImage(s, i, ov) ? S_OK : E_INVALIDARG; }
@@ -6259,7 +6287,7 @@ HRESULT WINAPI iml_AddMasked(com_IImageList *s, HANDLE b, COLORREF c, int *pi)
 {
     if (pi && !tt_mem_writable(pi, sizeof(int))) return E_POINTER;
     int r = tt_ImageList_AddMasked(s, b, c);
-    if (pi) *pi = r;
+    if (pi && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pi), static_cast<uint32_t>(r))) return E_POINTER;
     return r >= 0 ? S_OK : E_FAIL;
 }
 HRESULT WINAPI iml_Draw(com_IImageList *s, IMAGELISTDRAWPARAMS_ *d)
@@ -6278,16 +6306,16 @@ HRESULT WINAPI iml_GetIcon(com_IImageList *s, int i, UINT f, HANDLE *out)
     if (!out || !tt_mem_writable(out, sizeof(HANDLE))) return E_POINTER;
     HANDLE h = tt_ImageList_GetIcon(s, i, f);
     if (!h) {
-        (void)tt_poke(out, (HANDLE)nullptr);
+        (void)tt::com_clear(out);
         return E_FAIL;
     }
-    if (!tt_poke(out, h)) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), h)) {
         destroy_icon(h);
         return E_POINTER;
     }
     return S_OK;
 }
-HRESULT WINAPI iml_GetImageInfo(com_IImageList *s, int i, IMAGEINFO_ *inf)
+HRESULT WINAPI TT_NOSP iml_GetImageInfo(com_IImageList *s, int i, IMAGEINFO_ *inf)
 {
     if (!inf || !tt_mem_writable(inf, sizeof(IMAGEINFO_))) return E_POINTER;
     return tt_ImageList_GetImageInfo(s, i, inf) ? S_OK : E_FAIL;
@@ -6302,30 +6330,36 @@ HRESULT WINAPI iml_Copy(com_IImageList *s, int dst, void *src, int isrc, UINT f)
 }
 HRESULT WINAPI iml_Merge(com_IImageList *s, int i1, void *u2, int i2, int dx, int dy, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
-    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    if (!tt::com_clear(ppv)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
     com_IImageList *h2 = u2 ? iml_retain_handle(u2) : s;
     if (!h2) return E_INVALIDARG;
-    if (!iml_iid_supported(riid)) {
+    if (!iml_iid_supported(&g)) {
         if (u2) iml_Release(h2);
         return E_NOINTERFACE;
     }
     void *m = tt_ImageList_Merge(s, i1, h2, i2, dx, dy);
     if (u2) iml_Release(h2);
     if (!m) return E_FAIL;
-    *ppv = m;
+    if (!tt::com_poke_ptr_ms(ppv, m)) {
+        iml_Release(static_cast<com_IImageList *>(m));
+        return E_POINTER;
+    }
     return S_OK;
 }
-HRESULT WINAPI iml_Clone(com_IImageList *s, const GUID *riid, void **ppv)
+HRESULT WINAPI TT_NOSP iml_Clone(com_IImageList *s, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
-    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    if (!iml_iid_supported(riid)) return E_NOINTERFACE;
+    if (!tt::com_clear(ppv)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
+    if (!iml_iid_supported(&g)) return E_NOINTERFACE;
     void *c = tt_ImageList_Duplicate(s);
     if (!c) return E_FAIL;
-    *ppv = c;
+    if (!tt::com_poke_ptr_ms(ppv, c)) {
+        iml_Release(static_cast<com_IImageList *>(c));
+        return E_POINTER;
+    }
     return S_OK;
 }
 HRESULT WINAPI iml_GetImageRect(com_IImageList *s, int i, RECT *r)
@@ -6336,24 +6370,32 @@ HRESULT WINAPI iml_GetImageRect(com_IImageList *s, int i, RECT *r)
 HRESULT WINAPI iml_GetIconSize(com_IImageList *s, int *cx, int *cy)
 {
     if (!cx || !cy || !tt_mem_writable(cx, sizeof(int)) || !tt_mem_writable(cy, sizeof(int))) return E_INVALIDARG;
-    if (!il(s)) { *cx = 0; *cy = 0; return S_OK; }
+    if (!il(s)) {
+        return (tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(cx), 0u) &&
+                tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(cy), 0u)) ? S_OK : E_POINTER;
+    }
     return tt_ImageList_GetIconSize(s, cx, cy) ? S_OK : E_INVALIDARG;
 }
 HRESULT WINAPI iml_SetIconSize(com_IImageList *s, int cx, int cy) { return tt_ImageList_SetIconSize(s, cx, cy) ? S_OK : E_INVALIDARG; }
-HRESULT WINAPI iml_GetImageCount(com_IImageList *s, int *pi) { if (!pi || !tt_mem_writable(pi, sizeof(int))) return E_POINTER; *pi = tt_ImageList_GetImageCount(s); return S_OK; }
+HRESULT WINAPI iml_GetImageCount(com_IImageList *s, int *pi)
+{
+    if (!pi || !tt_mem_writable(pi, sizeof(int))) return E_POINTER;
+    int n = tt_ImageList_GetImageCount(s);
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pi), static_cast<uint32_t>(n)) ? S_OK : E_POINTER;
+}
 HRESULT WINAPI iml_SetImageCount(com_IImageList *s, UINT n) { return tt_ImageList_SetImageCount(s, n) ? S_OK : E_FAIL; }
 HRESULT WINAPI iml_SetBkColor(com_IImageList *s, COLORREF c, COLORREF *old)
 {
     if (old && !tt_mem_writable(old, sizeof(COLORREF))) return E_POINTER;
     COLORREF o = tt_ImageList_SetBkColor(s, c);
-    if (old) *old = o;
+    if (old && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(old), static_cast<uint32_t>(o))) return E_POINTER;
     return S_OK;
 }
 HRESULT WINAPI iml_GetBkColor(com_IImageList *s, COLORREF *out)
 {
     if (!out || !tt_mem_writable(out, sizeof(COLORREF))) return E_POINTER;
-    *out = tt_ImageList_GetBkColor(s);
-    return S_OK;
+    COLORREF c = tt_ImageList_GetBkColor(s);
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(out), static_cast<uint32_t>(c)) ? S_OK : E_POINTER;
 }
 HRESULT WINAPI iml_BeginDrag(com_IImageList *s, int i, int x, int y) { return tt_ImageList_BeginDrag(s, i, x, y) ? S_OK : E_FAIL; }
 HRESULT WINAPI iml_EndDrag(com_IImageList *) { tt_ImageList_EndDrag(); return S_OK; }
@@ -6371,12 +6413,13 @@ HRESULT WINAPI iml_SetDragCursorImage(com_IImageList *, void *u, int i, int x, i
 HRESULT WINAPI iml_DragShowNolock(com_IImageList *, BOOL show) { return tt_ImageList_DragShowNolock(show) ? S_OK : E_FAIL; }
 HRESULT WINAPI iml_GetDragImage(com_IImageList *, POINT *pt, POINT *hot, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
-    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    if (pt && !tt_mem_writable(pt, sizeof(POINT))) return E_POINTER;
-    if (hot && !tt_mem_writable(hot, sizeof(POINT))) return E_POINTER;
-    GUID iid = *riid;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *)) ||
+        (pt && !tt_mem_writable(pt, sizeof(POINT))) ||
+        (hot && !tt_mem_writable(hot, sizeof(POINT))))
+        return E_POINTER;
+    if (!tt::com_clear(ppv)) return E_POINTER;
+    GUID iid{};
+    if (!tt_probe_read_guid(riid, &iid)) return E_INVALIDARG;
     void *out_iface = nullptr;
     int x = 0, y = 0, dx_hot = 0, dy_hot = 0;
     HRESULT hr = E_FAIL;
@@ -6387,9 +6430,14 @@ HRESULT WINAPI iml_GetDragImage(com_IImageList *, POINT *pt, POINT *hot, const G
         x = drag.x; y = drag.y; dx_hot = drag.dx_hot; dy_hot = drag.dy_hot;
     }
     if (hr >= 0) {
-        *ppv = out_iface;
-        if (pt) { pt->x = x; pt->y = y; }
-        if (hot) { hot->x = dx_hot; hot->y = dy_hot; }
+        if ((pt && (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&pt->x), static_cast<uint32_t>(x)) ||
+                    !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&pt->y), static_cast<uint32_t>(y)))) ||
+            (hot && (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&hot->x), static_cast<uint32_t>(dx_hot)) ||
+                     !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&hot->y), static_cast<uint32_t>(dy_hot)))) ||
+            !tt::com_poke_ptr_ms(ppv, out_iface)) {
+            iml_Release(static_cast<com_IImageList *>(out_iface));
+            return E_POINTER;
+        }
     }
     return hr;
 }
@@ -6398,16 +6446,15 @@ HRESULT WINAPI iml_GetItemFlags(com_IImageList *s, int i, DWORD *pf)
     if (pf && !tt_mem_writable(pf, sizeof(DWORD))) return E_POINTER;
     imagelist *p = il(s);
     if (!p || i < 0 || (size_t)i >= p->images.size() || !pf) return E_INVALIDARG;
-    *pf = p->images[(size_t)i].has_alpha ? 1u /* ILIF_ALPHA */ : 0u;
-    return S_OK;
+    DWORD fl = p->images[(size_t)i].has_alpha ? 1u /* ILIF_ALPHA */ : 0u;
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pf), fl) ? S_OK : E_POINTER;
 }
 HRESULT WINAPI iml_GetOverlayImage(com_IImageList *s, int ov, int *pi)
 {
     if (!pi || !tt_mem_writable(pi, sizeof(int))) return E_POINTER;
     imagelist *p = il(s);
     if (!p || ov < 1 || ov > 15) return E_INVALIDARG;
-    *pi = p->overlay[ov];
-    return S_OK;
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pi), static_cast<uint32_t>(p->overlay[ov])) ? S_OK : E_POINTER;
 }
 /* IImageList2 methods (slots 32..43) */
 HRESULT WINAPI iml_Resize(com_IImageList *s, int cx, int cy)
@@ -6421,9 +6468,10 @@ HRESULT WINAPI iml_GetOriginalSize(com_IImageList *s, int image, DWORD flags, in
     imagelist *p = il(s);
     if (!p || image < 0 || (size_t)image >= p->images.size()) return E_INVALIDARG;
     const struct image &im = p->images[(size_t)image];
-    *cx = im.orig_cx > 0 ? im.orig_cx : p->cx;
-    *cy = im.orig_cy > 0 ? im.orig_cy : p->cy;
-    return S_OK;
+    int ox = im.orig_cx > 0 ? im.orig_cx : p->cx;
+    int oy = im.orig_cy > 0 ? im.orig_cy : p->cy;
+    return (tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(cx), static_cast<uint32_t>(ox)) &&
+            tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(cy), static_cast<uint32_t>(oy))) ? S_OK : E_POINTER;
 }
 HRESULT WINAPI iml_SetOriginalSize(com_IImageList *s, int image, int cx, int cy)
 {
@@ -6465,9 +6513,9 @@ HRESULT WINAPI iml_SetCallback(com_IImageList *s, void *cb_ptr)
 }
 HRESULT WINAPI iml_GetCallback(com_IImageList *s, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
-    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    if (!tt::com_clear(ppv)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
     if (!iml_retain_handle(s)) return E_INVALIDARG;
     tt::UnwindUndo self_undo(s, [](void *x) { if (x && !tt_unwind_ending) iml_Release(static_cast<com_IImageList *>(x)); });
     iml_cb_box *cur = nullptr;
@@ -6516,19 +6564,17 @@ HRESULT WINAPI iml_PreloadImages(com_IImageList *s, IMAGELISTDRAWPARAMS_ *params
     if (!p || !snapshot_draw_params(params, &cp)) return E_INVALIDARG;
     return S_OK;
 }
-HRESULT WINAPI iml_GetStatistics(com_IImageList *s, IMAGELISTSTATS_ *stats)
+HRESULT WINAPI TT_NOSP iml_GetStatistics(com_IImageList *s, IMAGELISTSTATS_ *stats)
 {
-    if (!stats || !tt_mem_writable(stats, sizeof(IMAGELISTSTATS_)) || stats->cbSize != sizeof(IMAGELISTSTATS_))
+    DWORD cb = 0;
+    if (!stats || !tt_mem_writable(stats, sizeof(IMAGELISTSTATS_)) ||
+        !tt_peek_u32(&stats->cbSize, &cb) || cb != sizeof(IMAGELISTSTATS_))
         return E_INVALIDARG;
     imagelist *p = il(s);
-    if (!p) {
-        stats->cAlloc = 0; stats->cUsed = 0; stats->cStandby = 0;
-        return S_OK;
-    }
-    stats->cAlloc = (int)p->images.size();
-    stats->cUsed = (int)p->images.size();
-    stats->cStandby = 0;
-    return S_OK;
+    uint32_t cnt = p ? static_cast<uint32_t>(p->images.size()) : 0u;
+    return (tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&stats->cAlloc), cnt) &&
+            tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&stats->cUsed), cnt) &&
+            tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&stats->cStandby), 0u)) ? S_OK : E_POINTER;
 }
 HRESULT WINAPI iml_Initialize(com_IImageList *s, int cx, int cy, UINT flags, int initial, int grow)
 {
@@ -6593,20 +6639,20 @@ TT_COM_CLASS(ImageList, CLSID_ImageList_il, iml_com_factory)
 
 static WINAPI HRESULT tt_ImageList_CoCreateInstance(const GUID *rclsid, const void *punkOuter, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
-    if (!rclsid || !tt_mem_readable(rclsid, sizeof(GUID)) || !riid || !tt_mem_readable(riid, sizeof(GUID)))
+    if (!tt::com_clear(ppv)) return E_POINTER;
+    GUID clsid{}, iid{};
+    if (!tt_probe_read_guid(rclsid, &clsid) || !tt_probe_read_guid(riid, &iid))
         return E_INVALIDARG;
-    if (memcmp(rclsid, &CLSID_ImageList_il, sizeof(GUID)) != 0)
+    if (!(clsid == CLSID_ImageList_il))
         return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
     if (punkOuter) return CLASS_E_NOAGGREGATION;
-    return iml_create_empty(riid, ppv);
+    return iml_create_empty(&iid, ppv);
 }
 
-static WINAPI HRESULT tt_HIMAGELIST_QueryInterface(void *himl, const GUID *riid, void **ppv)
+static WINAPI TT_NOSP HRESULT tt_HIMAGELIST_QueryInterface(void *himl, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!ppv) return E_POINTER;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     com_IImageList *c = iml_retain_handle(himl);
     if (!c) return E_INVALIDARG;
     HRESULT hr = iml_QI(c, riid, ppv);
@@ -7148,15 +7194,18 @@ static WINAPI void *tt_ImageList_Read(void *pstm_ptr)
 
 static WINAPI HRESULT tt_ImageList_ReadEx(DWORD dwFlags, void *pstm_ptr, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     if (dwFlags != ILP_NORMAL_ && dwFlags != ILP_DOWNLEVEL_) return E_INVALIDARG;
-    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    if (!iml_iid_supported(riid)) return E_NOINTERFACE;
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
+    if (!iml_iid_supported(&g)) return E_NOINTERFACE;
     void *h = nullptr;
     HRESULT hr = il_read_stream(dwFlags, pstm_ptr, &h);
     if (hr < 0) return hr;
-    *ppv = h;
+    if (!tt::com_poke_ptr_ms(ppv, h)) {
+        iml_Release(static_cast<com_IImageList *>(h));
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -8252,7 +8301,7 @@ static WINAPI HRESULT tt_DllGetVersion_comctl32(void *pdvi)
     struct DLLVERSIONINFO2_ { DLLVERSIONINFO_ info1; DWORD dwFlags; alignas(8) ULONGLONG ullVersion; };
     if (!pdvi || !tt_mem_readable(pdvi, sizeof(DWORD))) return E_INVALIDARG;
     DWORD cb = 0;
-    memcpy(&cb, pdvi, sizeof cb);
+    if (!tt_peek_u32(pdvi, &cb)) return E_INVALIDARG;
     if (cb != sizeof(DLLVERSIONINFO_) && cb != sizeof(DLLVERSIONINFO2_)) return E_INVALIDARG;
     if (!tt_mem_writable(pdvi, cb)) return E_INVALIDARG;
 
@@ -8268,8 +8317,7 @@ static WINAPI HRESULT tt_DllGetVersion_comctl32(void *pdvi)
     out.dwFlags = 0;
     out.ullVersion = ((ULONGLONG)out.info1.dwMajorVersion << 48) | ((ULONGLONG)out.info1.dwMinorVersion << 32)
                    | ((ULONGLONG)out.info1.dwBuildNumber << 16) | 1ULL;
-    memcpy(pdvi, &out, cb);
-    return S_OK;
+    return tt_poke_copy(pdvi, &out, cb) ? S_OK : E_POINTER;
 }
 
 static WINAPI HRESULT tt_DllInstall_comctl32(BOOL, LPCWSTR) { return S_OK; }
