@@ -1076,7 +1076,8 @@ public:
                 if (__builtin_expect(!v->q.empty(), 0)) return XAUDIO2_E_INVALID_CALL;
                 UINT32 orate = en->out_rate(v);
                 if (__builtin_expect((v->flags & XAUDIO2_VOICE_NOSRC) && rate != orate, 0)) return XAUDIO2_E_INVALID_CALL;
-                if (__builtin_expect(v->fx.empty() || v->fx_rate == orate, 1)) {
+                UINT32 post_orate = v->sends.empty() ? rate : orate;
+                if (__builtin_expect(v->fx.empty() || v->fx_rate == post_orate, 1)) {
                     v->in_rate = v->fmt.rate = rate;
                     return S_OK;
                 }

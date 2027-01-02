@@ -366,6 +366,59 @@ static void WINAPI vc_err(IXAudio2VoiceCallback *This, void *c, HRESULT hr) { (v
 static IXAudio2VoiceCallbackVtbl g_vc_vtbl = { vc_pass_start, vc_pass_end, vc_stream_end, vc_buf_start, vc_buf_end, vc_loop_end, vc_err };
 static IXAudio2VoiceCallback g_vc = { &g_vc_vtbl };
 
+/* Minimal IXAPO spy to verify SetSourceSampleRate re-locks XAPO when source voice has 0 sends */
+typedef struct {
+    IXAPO iface;
+    LONG refs;
+    UINT32 last_rate;
+    UINT32 reject_rate;
+    LONG lock_calls;
+} SpyXapo;
+static HRESULT WINAPI spy_qi(IXAPO *This, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IXAPO)) {
+        InterlockedIncrement(&((SpyXapo *)This)->refs);
+        *out = This;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI spy_addref(IXAPO *This) { return (ULONG)InterlockedIncrement(&((SpyXapo *)This)->refs); }
+static ULONG WINAPI spy_release(IXAPO *This) { return (ULONG)InterlockedDecrement(&((SpyXapo *)This)->refs); }
+static HRESULT WINAPI spy_props(IXAPO *This, XAPO_REGISTRATION_PROPERTIES **p)
+{
+    (void)This;
+    *p = (XAPO_REGISTRATION_PROPERTIES *)CoTaskMemAlloc(sizeof(**p));
+    if (!*p) return E_OUTOFMEMORY;
+    memset(*p, 0, sizeof(**p));
+    (*p)->Flags = XAPO_FLAG_INPLACE_REQUIRED | XAPO_FLAG_CHANNELS_MUST_MATCH | XAPO_FLAG_FRAMERATE_MUST_MATCH;
+    (*p)->MinInputBufferCount = (*p)->MaxInputBufferCount = (*p)->MinOutputBufferCount = (*p)->MaxOutputBufferCount = 1;
+    return S_OK;
+}
+static HRESULT WINAPI spy_fmt(IXAPO *This, const WAVEFORMATEX *a, const WAVEFORMATEX *b, WAVEFORMATEX **c)
+{ (void)This; (void)a; (void)b; if (c) *c = NULL; return S_OK; }
+static HRESULT WINAPI spy_init(IXAPO *This, const void *d, UINT32 n) { (void)This; (void)d; (void)n; return S_OK; }
+static void WINAPI spy_reset(IXAPO *This) { (void)This; }
+static HRESULT WINAPI spy_lock(IXAPO *This, UINT32 ni, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *in,
+                               UINT32 no, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *out)
+{
+    SpyXapo *s = (SpyXapo *)This;
+    (void)no; (void)out;
+    if (ni != 1 || !in || !in->pFormat) return E_INVALIDARG;
+    InterlockedIncrement(&s->lock_calls);
+    if (s->reject_rate && in->pFormat->nSamplesPerSec == s->reject_rate) return E_INVALIDARG;
+    s->last_rate = in->pFormat->nSamplesPerSec;
+    return S_OK;
+}
+static void WINAPI spy_unlock(IXAPO *This) { (void)This; }
+static void WINAPI spy_process(IXAPO *This, UINT32 ni, const XAPO_PROCESS_BUFFER_PARAMETERS *in,
+                               UINT32 no, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL en)
+{ (void)This; (void)ni; (void)no; (void)en; if (in && out) out->ValidFrameCount = in->ValidFrameCount; }
+static UINT32 WINAPI spy_calc(IXAPO *This, UINT32 n) { (void)This; return n; }
+static IXAPOVtbl g_spy_vtbl = { spy_qi, spy_addref, spy_release, spy_props, spy_fmt, spy_fmt, spy_init, spy_reset, spy_lock, spy_unlock, spy_process, spy_calc, spy_calc };
+
 static void test_xaudio2(void)
 {
     HMODULE xa = LoadLibraryA("xaudio2_9.dll");
@@ -477,6 +530,36 @@ static void test_xaudio2(void)
                         CHECK(vd.InputSampleRate == 22050, "InputSampleRate after FX=%u", vd.InputSampleRate);
                         IXAudio2SourceVoice_SetEffectChain(sv, NULL);
                     }
+                }
+
+                /* Empty sends + attached XAPO: SetSourceSampleRate MUST re-lock XAPO at new rate and propagate errors */
+                {
+                    SpyXapo spy = { { &g_spy_vtbl }, 1, 0, 22050, 0 };
+                    XAUDIO2_VOICE_SENDS empty_sends = { 0, NULL };
+                    HRESULT hr_s0 = IXAudio2SourceVoice_SetOutputVoices(sv, &empty_sends);
+                    CHECK(hr_s0 == S_OK, "SetOutputVoices(empty) hr=0x%08lx", (unsigned long)hr_s0);
+                    HRESULT hr_r0 = IXAudio2SourceVoice_SetSourceSampleRate(sv, 48000);
+                    CHECK(hr_r0 == S_OK, "SetSourceSampleRate(48000) before spy FX hr=0x%08lx", (unsigned long)hr_r0);
+                    XAUDIO2_EFFECT_DESCRIPTOR ed = { (IUnknown *)&spy, TRUE, 2 };
+                    XAUDIO2_EFFECT_CHAIN ec = { 1, &ed };
+                    HRESULT hr_ec = IXAudio2SourceVoice_SetEffectChain(sv, &ec);
+                    CHECK(hr_ec == S_OK && spy.last_rate == 48000, "SetEffectChain(spy) hr=0x%08lx rate=%u",
+                          (unsigned long)hr_ec, spy.last_rate);
+                    if (hr_ec == S_OK) {
+                        LONG before_locks = spy.lock_calls;
+                        XMM_GUARD_BEGIN();
+                        HRESULT hr_ok_44 = IXAudio2SourceVoice_SetSourceSampleRate(sv, 44100);
+                        HRESULT hr_rej_22 = IXAudio2SourceVoice_SetSourceSampleRate(sv, 22050);
+                        XMM_GUARD_END("SetSourceSampleRate empty-sends XAPO relock");
+                        CHECK(hr_ok_44 == S_OK && spy.last_rate == 44100 && spy.lock_calls > before_locks,
+                              "empty-sends relock hr=0x%08lx rate=%u locks=%ld->%ld",
+                              (unsigned long)hr_ok_44, spy.last_rate, before_locks, spy.lock_calls);
+                        CHECK(FAILED(hr_rej_22), "empty-sends XAPO rejection hr=0x%08lx", (unsigned long)hr_rej_22);
+                        IXAudio2SourceVoice_GetVoiceDetails(sv, &vd);
+                        CHECK(vd.InputSampleRate == 44100, "empty-sends rollback InputSampleRate=%u", vd.InputSampleRate);
+                        IXAudio2SourceVoice_SetEffectChain(sv, NULL);
+                    }
+                    IXAudio2SourceVoice_SetOutputVoices(sv, NULL);
                 }
 
                 /* Queue buffers -> SetSourceSampleRate rejected -> FlushSourceBuffers -> succeeds again */
