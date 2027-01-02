@@ -4101,8 +4101,9 @@ static WINAPI HRESULT tt_NdrpReleaseTypeFormatString(void *fmt)
     if (!fmt) return S_OK;
     bool owned = false;
     {
-        tt::ScopedLock l(g_rpc_ext_lock);
-        owned = g_typegen_fmts.erase(fmt) > 0;
+        tt::SysvScopedLock l(g_rpc_ext_lock);
+        auto it = g_typegen_fmts.find(fmt);
+        if (it != g_typegen_fmts.end()) { g_typegen_fmts.erase(it); owned = true; }
     }
     if (owned) tt_heap_free(fmt);
     return S_OK;
@@ -4112,8 +4113,9 @@ static WINAPI HRESULT tt_NdrpReleaseTypeGenCookie(void *cookie)
     if (!cookie) return (HRESULT)0x80070057u;
     bool owned = false;
     {
-        tt::ScopedLock l(g_rpc_ext_lock);
-        owned = g_typegen_cookies.erase(cookie) > 0;
+        tt::SysvScopedLock l(g_rpc_ext_lock);
+        auto it = g_typegen_cookies.find(cookie);
+        if (it != g_typegen_cookies.end()) { g_typegen_cookies.erase(it); owned = true; }
     }
     if (!owned) return (HRESULT)0x80070057u;
     TypeGenCookieObj *c = (TypeGenCookieObj *)cookie;

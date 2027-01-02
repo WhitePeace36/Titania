@@ -3507,7 +3507,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             if (p) return tt::com_publish(p, static_cast<IDispatch_ie *>(&o->window_), o);
             return S_OK;
         }
-        HRESULT WINAPI close() override { tt::ScopedLock lk(o->mu_); o->page_open_ = false; return S_OK; }
+        [[gnu::noinline]] HRESULT WINAPI close() override { tt::ScopedLock lk(o->mu_); o->page_open_ = false; return S_OK; }
         HRESULT WINAPI clear() override { return S_OK; }
         HRESULT WINAPI queryCommandSupported(WCHAR *c, int16_t *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->queryCommandSupported(c, p); }); }
         HRESULT WINAPI queryCommandEnabled(WCHAR *c, int16_t *p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->queryCommandEnabled(c, p); }); }
