@@ -31582,3 +31582,8 @@ src/ole32_ole.cpp                      ^test_h89_p3_com46_1440\b
 src/shelllink.cpp                      ^test_h89_p3_com46_1440\b
 src/shlwapi_misc.cpp                   ^test_h89_p3_com46_1440\b
 tests/test_h89_p3_com46_1440.c         ^test_h89_p3_com46_1440\b
+# test_h89_p3_com47_1440: Bug Hunt 89 Wave 47 H84-AV-12 COM fault-safety & H87-PRF-06 audit (dxcore, xaudio2_hrtf, amd_ags)
+src/dxcore.cpp                         ^test_h89_p3_com47_1440\b
+src/xaudio2_hrtf.cpp                   ^test_h89_p3_com47_1440\b
+src/amd_ags.cpp                        ^test_h89_p3_com47_1440\b
+tests/test_h89_p3_com47_1440.c         ^test_h89_p3_com47_1440\b

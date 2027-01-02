@@ -5,6 +5,7 @@
 #include "xaudio2_internal.h"
 #include "util/nested_suspend.h"
 #include "util/com_alloc.h"
+#include "util/com_publish.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
@@ -146,16 +147,23 @@ private:
     unsigned comb_len_[COMBS] = {}, comb_pos_[COMBS] = {};
     float comb_lp_[COMBS] = {};
 
-    static bool mono_float(const WAVEFORMATEX *f, WORD ch, UINT32 *out_rate = nullptr, UINT32 *raw_rate = nullptr)
+    static bool mono_float(const WAVEFORMATEX *f, WORD ch, UINT32 *out_rate = nullptr, UINT32 *raw_rate = nullptr, bool *fault = nullptr)
     {
+        if (fault) *fault = false;
         WAVEFORMATEX w = {};
-        if (!f || !tt_peek_copy(&w, f, sizeof(w))) return false;
+        if (!f || !tt_peek_copy(&w, f, sizeof(w))) { if (fault) *fault = true; return false; }
         if (raw_rate) *raw_rate = w.nSamplesPerSec;
         if (w.wBitsPerSample != 32 || w.nChannels != ch || w.nSamplesPerSec < XAUDIO2_MIN_SAMPLE_RATE || w.nSamplesPerSec > XAUDIO2_MAX_SAMPLE_RATE) return false;
         if (w.wFormatTag == 3) { if (out_rate) *out_rate = w.nSamplesPerSec; return true; }
         if (w.wFormatTag != 0xFFFE || w.cbSize < 22) return false;
+        constexpr size_t tail_off = sizeof(WAVEFORMATEX);
+        constexpr size_t tail_sz = sizeof(WAVEFORMATEXTENSIBLE) - tail_off;
         WAVEFORMATEXTENSIBLE ext = {};
-        if (!tt_peek_copy(&ext, f, sizeof(ext))) return false;
+        if ((uintptr_t)f > UINTPTR_MAX - sizeof(WAVEFORMATEXTENSIBLE) ||
+            !tt_peek_copy((uint8_t *)&ext + tail_off, (const uint8_t *)f + tail_off, tail_sz)) {
+            if (fault) *fault = true;
+            return false;
+        }
         if (ext.SubFormat != KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_) return false;
         if (out_rate) *out_rate = w.nSamplesPerSec;
         return true;
@@ -236,7 +244,7 @@ public:
 
     HRESULT WINAPI GetRegistrationProperties(XAPO_REGISTRATION_PROPERTIES **out) override
     {
-        if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         auto *p = (XAPO_REGISTRATION_PROPERTIES *)tt_CoTaskMemAlloc(sizeof(XAPO_REGISTRATION_PROPERTIES));
         if (!p) return E_OUTOFMEMORY;
         memset(p, 0, sizeof(XAPO_REGISTRATION_PROPERTIES));
@@ -245,21 +253,21 @@ public:
         for (int i = 0; name[i]; i++) p->FriendlyName[i] = (WCHAR)name[i];
         p->MajorVersion = 1; p->Flags = XAPO_FLAG_FRAMERATE_MUST_MATCH | XAPO_FLAG_BITSPERSAMPLE_MUST_MATCH;
         p->MinInputBufferCount = p->MaxInputBufferCount = p->MinOutputBufferCount = p->MaxOutputBufferCount = 1;
-        if (!tt_poke_copy(out, &p, sizeof p)) { tt_CoTaskMemFree(p); return E_POINTER; }
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), p)) { tt_CoTaskMemFree(p); return E_POINTER; }
         return S_OK;
     }
     /* as CXAPOBase: a format that does not fit gets the nearest one (float32, this side's channels, the other side's
      * rate when it gives one) */
     static HRESULT check_fmt(const WAVEFORMATEX *other, const WAVEFORMATEX *f, WORD ch, WAVEFORMATEX **supported)
     {
-        WAVEFORMATEX *null_wf = nullptr;
-        if (supported && !tt_poke_copy(supported, &null_wf, sizeof(null_wf))) return E_POINTER;
-        WAVEFORMATEX wf_chk = {};
-        if (!f || !tt_peek_copy(&wf_chk, f, sizeof(wf_chk))) return E_POINTER;
+        if (supported && !tt::com_clear(supported)) return E_POINTER;
         WAVEFORMATEX wo = {};
         if (other && !tt_peek_copy(&wo, other, sizeof(wo))) return E_POINTER;
         UINT32 f_rate = 0, raw_f_rate = 0;
-        if (mono_float(f, ch, &f_rate, &raw_f_rate) && (!other || wo.nSamplesPerSec == f_rate)) return S_OK;
+        bool f_fault = false;
+        bool ok = mono_float(f, ch, &f_rate, &raw_f_rate, &f_fault);
+        if (f_fault) return E_POINTER;
+        if (ok && (!other || wo.nSamplesPerSec == f_rate)) return S_OK;
         if (supported) {
             auto *n = (WAVEFORMATEX *)tt_CoTaskMemAlloc(sizeof(WAVEFORMATEX));
             if (!n) return E_OUTOFMEMORY;
@@ -268,7 +276,7 @@ public:
             if (rate < XAUDIO2_MIN_SAMPLE_RATE || rate > XAUDIO2_MAX_SAMPLE_RATE) rate = 48000;
             n->wFormatTag = 3; n->nChannels = ch; n->nSamplesPerSec = rate; n->wBitsPerSample = 32;
             n->nBlockAlign = (WORD)(4 * ch); n->nAvgBytesPerSec = rate * 4 * ch;
-            if (!tt_poke_copy(supported, &n, sizeof(n))) { tt_CoTaskMemFree(n); return E_POINTER; }
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(supported), n)) { tt_CoTaskMemFree(n); return E_POINTER; }
         }
         return XAPO_E_FORMAT_UNSUPPORTED;
     }
@@ -382,9 +390,9 @@ public:
     void WINAPI TT_NOSP Process(UINT32, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL enabled) override
     {
         if (!in || !out) return;
-        if (!probe_r(in, sizeof(*in)) || !probe_w(out, sizeof(*out))) return;
-        XAPO_PROCESS_BUFFER_PARAMETERS in_s = *in;
-        XAPO_PROCESS_BUFFER_PARAMETERS out_s = *out;
+        XAPO_PROCESS_BUFFER_PARAMETERS in_s = {}, out_s = {};
+        if (!tt_probe_peek_copy(&in_s, in, sizeof(in_s)) || !tt_probe_peek_copy(&out_s, out, sizeof(out_s)) ||
+            !probe_w(out, sizeof(*out))) return;
         const bool valid_in = (in_s.BufferFlags == 1 /* XAPO_BUFFER_VALID */);
         if (!out_s.pBuffer || (valid_in && !in_s.pBuffer)) return;
         UINT32 n = in_s.ValidFrameCount;
@@ -395,8 +403,10 @@ public:
         if (ob64 && !probe_w(out_s.pBuffer, (size_t)ob64)) return;
         const float *s = valid_in ? (const float *)in_s.pBuffer : nullptr;
         float *o = (float *)out_s.pBuffer;
-        out->ValidFrameCount = n;
-        out->BufferFlags = 1;
+        static_assert(sizeof(out->BufferFlags) == sizeof(uint32_t));
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&out->ValidFrameCount), n) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&out->BufferFlags), 1u))
+            return;
         if (!enabled || !locked_) {   /* the dry source on both ears */
             for (UINT32 i = 0; i < n; i++) o[2 * i] = o[2 * i + 1] = s ? s[i] : 0.0f;
             return;
@@ -519,10 +529,8 @@ static HRESULT WINAPI tt_CreateHrtfApo(const HrtfApoInit *init, IXAPO **out)
         }
         dir = &dir_s.base;
     }
-    IXAPO *apo = new (std::nothrow) HrtfApo(dd, dir);
-    if (!apo) return E_OUTOFMEMORY;
-    if (!tt_poke_copy(out, &apo, sizeof(apo))) { apo->Release(); return E_POINTER; }
-    return S_OK;
+    HrtfApo *apo = new (std::nothrow) HrtfApo(dd, dir);
+    return tt::com_publish_owned(out, static_cast<IXAPO *>(apo), apo);
 }
 
 static HRESULT WINAPI tt_CreateHrtfApoWithDatasetType(const HrtfApoInit *init, UINT32 datasetType, IXAPO **out)
@@ -553,10 +561,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IClassFactory }); }
     HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
     {
-        if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
         GUID g{};
-        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_POINTER;
-        if (outer) return (HRESULT)0x80040110;   /* CLASS_E_NOAGGREGATION */
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (outer) return CLASS_E_NOAGGREGATION;
         IXAPO *apo = nullptr;
         HRESULT hr = tt_CreateHrtfApo(nullptr, &apo);
         if (hr != S_OK) return hr;
@@ -569,14 +576,9 @@ public:
 
 static HRESULT WINAPI tt_CreateHrtfEngineFactory(void **factory)
 {
-    if (!factory || !tt_poke_zero(factory, sizeof(*factory))) return E_POINTER;
+    if (!factory || !tt::com_clear(factory)) return E_POINTER;
     HrtfEngineFactory *f = new (std::nothrow) HrtfEngineFactory();
-    if (!f) return E_OUTOFMEMORY;
-    if (!tt_poke(factory, static_cast<void *>(static_cast<IClassFactory_ *>(f)))) {
-        f->Release();
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish_owned(factory, static_cast<IClassFactory_ *>(f), f);
 }
 
 TT_EXPORTS("hrtfapo", hrtfapo,

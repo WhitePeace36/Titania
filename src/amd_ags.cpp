@@ -31,6 +31,7 @@
 #include "util/nested_suspend.h"
 #include "com.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
@@ -479,8 +480,10 @@ static inline __attribute__((always_inline)) bool ags_com_slot_ok(const void *ob
     return TT_COLD_CALL(ags_code_callable_cold, fn, 0) != 0;
 }
 
-static void ags_com_release_undo(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
-static void ags_node_release_undo(void *p) { if (p) static_cast<tt::ComBoxNode<tt::IUnknown> *>(p)->release(); }
+static void ags_free_undo(void *p) { if (p && !tt_unwind_ending) free(p); }
+static void ags_heap_free_undo(void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); }
+static void ags_com_release_undo(void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+static void ags_node_release_undo(void *p) { if (p && !tt_unwind_ending) static_cast<tt::ComBoxNode<tt::IUnknown> *>(p)->release(); }
 TT_COLD_FN static uintptr_t ags_node_release_cold(uintptr_t p, uintptr_t)
 {
     if (p) reinterpret_cast<tt::ComBoxNode<tt::IUnknown> *>(p)->release();
@@ -509,7 +512,7 @@ static void ctx_release_raw(AGSContext *c)
     }
     if (doomed) destroy(doomed);
 }
-static void ctx_ref_undo(void *p) { ctx_release_raw(static_cast<AGSContext *>(p)); }
+static void ctx_ref_undo(void *p) { if (p && !tt_unwind_ending) ctx_release_raw(static_cast<AGSContext *>(p)); }
 
 struct CtxRef {
     AGSContext *p = nullptr;
@@ -567,7 +570,7 @@ CtxRef create(Ver v, unsigned pub, int *err)
     if (!tt::checked_mul((size_t)cap, sizeof(tt_gpu_display), &dbytes)) { *err = rc(v, OUT_OF_MEMORY); return CtxRef(); }
     tt_gpu_display *disp = (tt_gpu_display *)malloc(dbytes);
     if (!disp) { *err = rc(v, OUT_OF_MEMORY); return CtxRef(); }
-    tt::UnwindUndo disp_undo(disp, free);
+    tt::UnwindUndo disp_undo(disp, ags_free_undo);
     auto free_disp = [&]() { disp_undo.end(); free(disp); };
     int nd = tt_gpu_displays(disp, cap, v != V403);   /* before allocations so DXGI SEH unwind leaks nothing */
     AGSContext *c = new (std::nothrow) AGSContext();
@@ -641,7 +644,7 @@ unsigned dx11_extensions(tt::IUnknown *dev)
     st->iid = IID_ID3D11VkExtDevice;
     HRESULT hr = E_FAIL;
     {
-        tt::UnwindUndo st_undo(st, tt_heap_free);
+        tt::UnwindUndo st_undo(st, ags_heap_free_undo);
         tt::AppCall app;
         hr = dev->QueryInterface(st->iid, (void **)&st->ext);
     }
@@ -692,19 +695,21 @@ static CDECL int tt_agsInit(AGSContext **context, const void *config, void *gpu_
         TT_FIXME("agsInit: AGS %u.%u.%u is not supported\n", pub >> 22, pub >> 12 & 0x3FF, pub & 0xFFF);
         return 1;   /* AGS_FAILURE (AGS 3/5) */
     }
+    size_t gsz = v == V403 ? sizeof(GPUInfo403) : sizeof(GPUInfo511);
     if (!context || !tt_mem_writable(context, sizeof(*context))) return rc(v, INVALID_ARGS);
-    if (gpu_info && !tt_mem_writable(gpu_info, v == V403 ? sizeof(GPUInfo403) : sizeof(GPUInfo511)))
+    if (gpu_info && !tt_mem_writable(gpu_info, gsz))
         return rc(v, INVALID_ARGS);
     int err;
     CtxRef c = create(v, pub, &err);
     AGSContext *raw = c.get();
     if (!c) {
-        (void)tt_poke_copy(context, &raw, sizeof raw);
+        (void)tt::com_clear(context);
         return err;
     }
     bool ok = true;
     if (gpu_info && v == V403) {
-        GPUInfo403 gi = {};
+        GPUInfo403 gi;
+        memset(&gi, 0, sizeof gi);
         /* the AMD GPU: AGS 4 describes one (bug: device 0, which is another vendor's dGPU beside an AMD iGPU) */
         const Dev511 *d = (const Dev511 *)c->devices;
         for (int i = 0; i < c->ndev; i++) if (((const Dev511 *)c->devices)[i].vendorId == 0x1002) { d = (const Dev511 *)c->devices + i; break; }
@@ -714,13 +719,15 @@ static CDECL int tt_agsInit(AGSContext **context, const void *config, void *gpu_
         gi.numCUs = d->numCUs; gi.coreClock = d->coreClock; gi.memoryClock = d->memoryClock; gi.teraFlops = d->teraFlops;
         ok = tt_poke_copy(gpu_info, &gi, sizeof gi);
     } else if (gpu_info) {
-        GPUInfo511 gi = {};
+        GPUInfo511 gi;
+        memset(&gi, 0, sizeof gi);
         gi.major = (int)(pub >> 22); gi.minor = (int)(pub >> 12 & 0x3FF); gi.patch = (int)(pub & 0xFFF);
         gi.driverVersion = tt_amd_driver_version; gi.radeonSoftwareVersion = tt_amd_software_version;
         gi.numDevices = c->ndev; gi.devices = c->devices;
         ok = tt_poke_copy(gpu_info, &gi, sizeof gi);
     }
-    if (!ok || !tt_poke_copy(context, &raw, sizeof raw)) {
+    if (!ok || !tt::com_poke_ptr_ms(reinterpret_cast<void **>(context), raw)) {
+        if (gpu_info) { size_t wiped = 0; tt_poke_zero(gpu_info, gsz, &wiped); }
         AGSContext *doomed = nullptr;
         ctx_unregister(raw, &doomed);
         if (doomed) destroy(doomed);
@@ -740,7 +747,8 @@ static CDECL int tt_agsDeInit(AGSContext *c)
 
 static bool gpu_info_600(AGSContext *c, void *gpu_info)
 {
-    GPUInfo600 gi = {};
+    GPUInfo600 gi;
+    memset(&gi, 0, sizeof gi);
     gi.driverVersion = tt_amd_driver_version; gi.radeonSoftwareVersion = tt_amd_software_version;
     gi.numDevices = c->ndev; gi.devices = c->devices;
     return tt_poke_copy(gpu_info, &gi, sizeof gi);
@@ -759,10 +767,11 @@ static CDECL int tt_agsInitialize(int ags_version, const void *config, AGSContex
     CtxRef c = create(v, (unsigned)ags_version, &err);
     AGSContext *raw = c.get();
     if (!c) {
-        (void)tt_poke_copy(context, &raw, sizeof raw);
+        (void)tt::com_clear(context);
         return err;
     }
-    if ((gpu_info && !gpu_info_600(raw, gpu_info)) || !tt_poke_copy(context, &raw, sizeof raw)) {
+    if ((gpu_info && !gpu_info_600(raw, gpu_info)) || !tt::com_poke_ptr_ms(reinterpret_cast<void **>(context), raw)) {
+        if (gpu_info) { size_t wiped = 0; tt_poke_zero(gpu_info, sizeof(GPUInfo600), &wiped); }
         AGSContext *doomed = nullptr;
         ctx_unregister(raw, &doomed);
         if (doomed) destroy(doomed);
@@ -905,7 +914,7 @@ static CDECL int tt_agsDriverExtensionsDX11_CreateDevice(AGSContext *c, const DX
     if (!st) return rc(cr->ver, OUT_OF_MEMORY);
     HRESULT hr = E_FAIL;
     {
-        tt::UnwindUndo st_undo(st, tt_heap_free);
+        tt::UnwindUndo st_undo(st, ags_heap_free_undo);
         tt::AppCall app;
         hr = cpv.pSwapChainDesc
             ? create_sc(cpv.pAdapter, cpv.DriverType, cpv.Software, cpv.Flags, cpv.pFeatureLevels, cpv.FeatureLevels, cpv.SDKVersion,
@@ -922,17 +931,21 @@ static CDECL int tt_agsDriverExtensionsDX11_CreateDevice(AGSContext *c, const DX
     unsigned ext_bits = dx11_extensions(dev);
     bool poke_ok = false;
     if (cr->ver < V520) {
-        DX11Ret511 r = {};
+        DX11Ret511 r;
+        memset(&r, 0, sizeof r);
         r.pDevice = dev; r.FeatureLevel = level; r.pImmediateContext = ctx; r.pSwapChain = sc; r.extensionsSupported = dx11_bits_v5(cr->ver, ext_bits);
         poke_ok = tt_poke_copy(ret, &r, sizeof r);
     } else {
-        DX11Ret520 r = {};
+        DX11Ret520 r;
+        memset(&r, 0, sizeof r);
         r.pDevice = dev; r.pImmediateContext = ctx; r.pSwapChain = sc; r.FeatureLevel = level;
         r.extensionsSupported = cr->ver >= V600 ? ext_bits : dx11_bits_v5(cr->ver, ext_bits);
         r.crossfireGPUCount = 1;
         poke_ok = tt_poke_copy(ret, &r, sizeof r);
     }
     if (!poke_ok) {
+        size_t wiped = 0;
+        tt_poke_zero(ret, rs, &wiped);
         sc_undo.end(); tt::com_release_safe(sc);
         ctx_undo.end(); tt::com_release_safe(ctx);
         dev_undo.end(); tt::com_release_safe(dev);
@@ -1010,7 +1023,7 @@ static CDECL int tt_agsDriverExtensionsDX11_Init(AGSContext *c, tt::IUnknown *de
     auto **ctx_p = (tt::IUnknown **)tt_heap_alloc(sizeof(tt::IUnknown *), true);
     if (!ctx_p) return rc(cr->ver, OUT_OF_MEMORY);
     {
-        tt::UnwindUndo ctx_undo(ctx_p, tt_heap_free);
+        tt::UnwindUndo ctx_undo(ctx_p, ags_heap_free_undo);
         tt::AppCall app;
         ((ID3D11Device *)dev)->GetImmediateContext(ctx_p);
     }
@@ -1398,10 +1411,7 @@ static CDECL int ags_dx11_not_supported(AGSContext *c)
 static CDECL int ags_dx11_create_not_supported(AGSContext *c, const void *, const void *, void **out)
 {
     CtxRef cr = ctx_acquire(c);
-    if (out) {
-        void *nullp = nullptr;
-        if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke_copy(out, &nullp, sizeof nullp)) return rc(vc(cr), INVALID_ARGS);
-    }
+    if (out && !tt::com_clear(out)) return rc(vc(cr), INVALID_ARGS);
     return rc(vc(cr), cr ? EXT_NOT_SUPPORTED : INVALID_ARGS);
 }
 
@@ -1415,7 +1425,7 @@ static unsigned dx12_extensions(Ver v, tt::IUnknown *dev, unsigned uav_slot, boo
     st->iid = IID_ID3D12DeviceExt3;
     HRESULT hr = E_FAIL;
     {
-        tt::UnwindUndo st_undo(st, tt_heap_free);
+        tt::UnwindUndo st_undo(st, ags_heap_free_undo);
         tt::AppCall app;
         hr = dev->QueryInterface(st->iid, (void **)&st->ext);
     }
@@ -1467,7 +1477,8 @@ static CDECL int tt_agsDriverExtensionsDX12_CreateDevice(AGSContext *c, const DX
     }
     tt::UnwindUndo cr_undo(cr.get(), ctx_ref_undo);
     DX12Create cpv;
-    DX12Ret out = {};
+    DX12Ret out;
+    memset(&out, 0, sizeof out);
     if (!tt_peek_copy(&cpv, cp, sizeof cpv) || !tt_poke_copy(ret, &out, sizeof out)) return rc(cr->ver, INVALID_ARGS);
     auto create = (d3d12_create_t)tt_amd_native_proc("d3d12.dll", "D3D12CreateDevice");
     if (!create) return rc(cr->ver, MISSING_DLL);
@@ -1477,7 +1488,7 @@ static CDECL int tt_agsDriverExtensionsDX12_CreateDevice(AGSContext *c, const DX
     st->iid = cpv.iid;
     HRESULT hr = E_FAIL;
     {
-        tt::UnwindUndo st_undo(st, tt_heap_free);
+        tt::UnwindUndo st_undo(st, ags_heap_free_undo);
         tt::AppCall app;
         hr = create(cpv.pAdapter, cpv.FeatureLevel, st->iid, &st->dev);
     }
@@ -1488,6 +1499,8 @@ static CDECL int tt_agsDriverExtensionsDX12_CreateDevice(AGSContext *c, const DX
     out.pDevice = (tt::IUnknown *)dev;
     out.extensionsSupported = dx12_extensions(cr->ver, out.pDevice, uav_slot, slot);
     if (!tt_poke_copy(ret, &out, sizeof out)) {
+        size_t wiped = 0;
+        tt_poke_zero(ret, sizeof out, &wiped);
         dev_undo.end();
         tt::com_release_safe(static_cast<tt::IUnknown *>(dev));
         return rc(cr->ver, INVALID_ARGS);
