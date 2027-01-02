@@ -31702,3 +31702,8 @@ src/dstorage.cpp                       ^test_h91_p1_av4_1440\b
 src/amd_ags.cpp                        ^test_h91_p1_av4_1440\b
 src/ole32_ole1.cpp                     ^test_h91_p1_av4_1440\b
 tests/test_h91_p1_av4_1440.c           ^test_h91_p1_av4_1440\b
+# test_h91_p2_perf5_1440: Bug Hunt 91 P2 perf5 (H91-PRF-07 ws2_32_dns + H91-PRF-09 ntdll_obj NtCreate*)
+src/ws2_32_dns.cpp                     ^test_h91_p2_perf5_1440\b
+src/rtl.cpp                            ^test_h91_p2_perf5_1440\b
+src/ntdll_obj.cpp                      ^test_h91_p2_perf5_1440\b
+tests/test_h91_p2_perf5_1440.c         ^test_h91_p2_perf5_1440\b

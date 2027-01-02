@@ -249,18 +249,9 @@ static inline bool oa_probe_read(const void *p, size_t n, NTSTATUS *pst, bool al
     *pst = ST_ACCESS_VIOLATION;
     return false;
 }
-NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name, OA *oa_out = nullptr, int *parent = nullptr, bool allow_host = false)
+static NTSTATUS object_name_parsed(const OA &oa_copy, std::u16string &out, bool need_name, int *parent, bool allow_host)
 {
-    out.clear();
-    if (oa_out) memset(oa_out, 0, sizeof *oa_out);
-    if (!oa) return need_name ? ST_INVALID_PARAMETER : ST_SUCCESS;
     NTSTATUS pst = 0;
-    if (!oa_probe_read(oa, sizeof(OA), &pst, allow_host)) return pst;
-    OA oa_copy;
-    if (!tt_peek_copy(&oa_copy, oa, sizeof oa_copy)) return ST_ACCESS_VIOLATION;
-    if (oa_out) *oa_out = oa_copy;
-    /* Bug: any Length was taken (0 too) where Windows fails every create and open, named or not */
-    if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return ST_INVALID_PARAMETER;
     if (!oa_copy.ObjectName) {
         if (oa_copy.RootDirectory) return ST_OBJECT_NAME_INVALID;
         return need_name ? ST_OBJECT_PATH_SYNTAX_BAD : ST_SUCCESS;
@@ -394,6 +385,20 @@ NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name, OA *oa_o
     if (ci) ci_resolve_named(out, from);
     if (parent) *parent = at;
     return ST_SUCCESS;
+}
+NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name, OA *oa_out = nullptr, int *parent = nullptr, bool allow_host = false)
+{
+    out.clear();
+    if (oa_out) memset(oa_out, 0, sizeof *oa_out);
+    if (!oa) return need_name ? ST_INVALID_PARAMETER : ST_SUCCESS;
+    NTSTATUS pst = 0;
+    if (!oa_probe_read(oa, sizeof(OA), &pst, allow_host)) return pst;
+    OA oa_copy;
+    if (!tt_peek_copy(&oa_copy, oa, sizeof oa_copy)) return ST_ACCESS_VIOLATION;
+    if (oa_out) *oa_out = oa_copy;
+    /* Bug: any Length was taken (0 too) where Windows fails every create and open, named or not */
+    if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return ST_INVALID_PARAMETER;
+    return object_name_parsed(oa_copy, out, need_name, parent, allow_host);
 }
 struct NoOpenIfGuard {
     bool prev;
@@ -1170,6 +1175,19 @@ static bool dir_refuses_all(int id)
 /* object_name() for a call that makes the object if there is none of that name. A descriptor, OBJ_PERMANENT and
  * ACCESS_SYSTEM_SECURITY have errors of their own, which come first: such a call is not refused here (with a descriptor or a
  * privilege that is good Windows is not recorded) */
+static NTSTATUS new_object_name_parsed(const OA &oa_copy, ACCESS_MASK access, std::u16string &out, bool allow_host = false)
+{
+    out.clear();
+    int parent = -1;
+    if (NTSTATUS st = object_name_parsed(oa_copy, out, false, &parent, allow_host)) return st;
+    if (oa_copy.SecurityDescriptor || (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) || (access & 0x01000000u)) return ST_SUCCESS;
+    if (dir_refuses_all(parent) && !oa_copy.RootDirectory) {
+        bool oom = false;
+        if (!named_exists(out, &oom))
+            return oom ? (NTSTATUS)0xC0000017 /* STATUS_NO_MEMORY */ : ST_ACCESS_DENIED;
+    }
+    return ST_SUCCESS;
+}
 static NTSTATUS new_object_name(const OA *oa, ACCESS_MASK access, std::u16string &out, OA *oa_out, bool allow_host = false)
 {
     if (!oa) return ST_SUCCESS;
@@ -2611,28 +2629,106 @@ static inline __attribute__((always_inline)) NTSTATUS nt_ref_rights_ms(HANDLE h,
     return ST_SUCCESS;
 }
 
-/* ================================================================== events */
-
-TRACED_WORK NTSTATUS nt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, int type, BOOLEAN initial)
+enum create_sync_kind { CSYNC_EVENT = 0, CSYNC_MUTANT, CSYNC_SEMAPHORE, CSYNC_TIMER };
+static const char *const create_sync_names[4] = { "NtCreateEvent", "NtCreateMutant", "NtCreateSemaphore", "NtCreateTimer" };
+static inline HANDLE create_sync_call_ms(create_sync_kind kind, SA *sa, const WCHAR *name, ACCESS_MASK access, LONG a1, LONG a2)
+{
+    switch (kind) {
+    case CSYNC_EVENT: {
+        API_MS(ce, "kernel32", CreateEventExW, HANDLE (WINAPI *CreateEventExW_t)(void *, const WCHAR *, DWORD, DWORD));
+        return ce(sa, name, (a1 == 0 ? 1u : 0u) | (a2 ? 2u : 0u), access);
+    }
+    case CSYNC_MUTANT: {
+        API_MS(cm, "kernel32", CreateMutexExW, HANDLE (WINAPI *CreateMutexExW_t)(void *, const WCHAR *, DWORD, DWORD));
+        return cm(sa, name, a1 ? 1u : 0u, access);
+    }
+    case CSYNC_SEMAPHORE: {
+        API_MS(cs, "kernel32", CreateSemaphoreExW, HANDLE (WINAPI *CreateSemaphoreExW_t)(void *, LONG, LONG, const WCHAR *, DWORD, DWORD));
+        return cs(sa, a1, a2, name, 0, access);
+    }
+    default: {
+        API_MS(ct, "kernel32", CreateWaitableTimerExW, HANDLE (WINAPI *CreateWaitableTimerExW_t)(void *, const WCHAR *, DWORD, DWORD));
+        return ct(sa, name, a1 == 0 ? 1u : 0u, access);
+    }
+    }
+}
+static WINAPI __attribute__((noinline, cold)) NTSTATUS created_err_ms(void)
+{
+    return created(NULL, nullptr, nullptr, 1);
+}
+static WINAPI __attribute__((noinline, cold)) NTSTATUS created_close_av_ms(HANDLE h)
+{
+    tt::Ref r = tt::handle(h, 0);
+    if (r) tt_handle_close_if(h, r.get());
+    return ST_ACCESS_VIOLATION;
+}
+static WINAPI __attribute__((noinline, cold)) NTSTATUS nt_create_sync_slow_ms(create_sync_kind kind, HANDLE *out,
+                                                                              ACCESS_MASK access, const OA *oa_copy,
+                                                                              LONG a1, LONG a2)
 {
     KeepLastError keep;
+    std::u16string n;
+    NTSTATUS st = new_object_name_parsed(*oa_copy, access, n);
+    if (st) return st;
+    if ((oa_copy->Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+    NTSTATUS pst = 0;
+    if (oa_copy->SecurityDescriptor && !obj_probe_sd(oa_copy->SecurityDescriptor, &pst)) return pst;
+    SA sa = sa_of(oa_copy);
+    HANDLE h; { NoOpenIfGuard ng(oa_copy); h = create_sync_call_ms(kind, &sa, wname(n), access, a1, a2); }
+    return created(h, oa_copy, out, access);
+}
+static WINAPI __attribute__((noinline)) TT_NOSP NTSTATUS nt_create_sync_ms(create_sync_kind kind, HANDLE *out,
+                                                                           ACCESS_MASK access, const OA *oa,
+                                                                           LONG a1, LONG a2)
+{
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    if (type != 0 && type != 1) return ST_INVALID_PARAMETER;   /* NotificationEvent, SynchronizationEvent */
-    std::u16string n; OA oa_copy = {};
-    NTSTATUS st = new_object_name(oa, access, n, &oa_copy);
-    if (st) return st;
-    if (oa && (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
-        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
-    if (oa && oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
-    API(ce, "kernel32", CreateEventExW, HANDLE (WINAPI *CreateEventExW_t)(void *, const WCHAR *, DWORD, DWORD));
-    SA sa = sa_of(oa ? &oa_copy : nullptr);
-    HANDLE h; { NoOpenIfGuard ng(oa ? &oa_copy : nullptr); h = ce(&sa, wname(n), (type == 0 ? 1u : 0u) | (initial ? 2u : 0u), access); }
-    return created(h, oa ? &oa_copy : nullptr, out, access);
+    if (kind == CSYNC_EVENT) {
+        if (a1 != 0 && a1 != 1) return ST_INVALID_PARAMETER;
+    } else if (kind == CSYNC_SEMAPHORE) {
+        if (a2 <= 0 || a1 < 0 || a1 > a2) return ST_INVALID_PARAMETER;
+    } else if (kind == CSYNC_TIMER) {
+        if (a1 != 0 && a1 != 1) return (NTSTATUS)0xC00000F2;   /* STATUS_INVALID_PARAMETER_4 */
+    }
+    OA oa_copy = {};
+    if (oa) {
+        if (tt_oa_misaligned(oa)) return (NTSTATUS)0x80000002;
+        if (!tt_probe_read_range(oa, sizeof(OA), &pst)) return pst;
+        if (!tt_peek_copy(&oa_copy, oa, sizeof oa_copy)) return ST_ACCESS_VIOLATION;
+        if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return ST_INVALID_PARAMETER;
+        if (oa_copy.ObjectName || oa_copy.RootDirectory || oa_copy.SecurityDescriptor ||
+            (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */))
+            return nt_create_sync_slow_ms(kind, out, access, &oa_copy, a1, a2);
+    }
+    KeepLastError keep;
+    SA sa = { sizeof(SA), NULL, oa && (oa_copy.Attributes & OBJ_INHERIT) != 0 };
+    HANDLE h;
+    {
+        NoOpenIfGuard ng(oa ? &oa_copy : nullptr);
+        h = create_sync_call_ms(kind, &sa, nullptr, access, a1, a2);
+    }
+    if (__builtin_expect(!h, 0)) return created_err_ms();
+    if (__builtin_expect(!tt_poke_copy(out, &h, sizeof h), 0)) return created_close_av_ms(h);
+    return ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, int type, BOOLEAN initial)
+static WINAPI __attribute__((noinline, cold)) NTSTATUS nt_create_sync_traced_ms(create_sync_kind kind, HANDLE *out,
+                                                                                ACCESS_MASK access, const OA *oa,
+                                                                                LONG a1, LONG a2, const void *ra)
 {
-    return tt_wow64_out(TT_TRACED(nt_NtCreateEvent, TRACE_OBJ("NtCreateEvent", true), out, access, oa, type, initial), out, oa);
+    NTSTATUS st = nt_create_sync_ms(kind, out, access, oa, a1, a2);
+    if (tt_debug) tt_trace_obj_nt(create_sync_names[kind], oa, access, out, st, true, ra);
+    return st;
+}
+
+/* ================================================================== events */
+
+static WINAPI TT_NOSP NTSTATUS tt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, int type, BOOLEAN initial)
+{
+    NTSTATUS st = __builtin_expect(tt_syscall_record, 0)
+        ? nt_create_sync_traced_ms(CSYNC_EVENT, out, access, oa, type, (LONG)(unsigned char)initial, __builtin_return_address(0))
+        : nt_create_sync_ms(CSYNC_EVENT, out, access, oa, type, (LONG)(unsigned char)initial);
+    return tt_wow64_out(st, out, oa);
 }
 static void *open_event_slot;
 static const open_sync_desc open_event_desc = { &open_event_slot, "OpenEventW", "NtOpenEvent" };
@@ -2688,25 +2784,12 @@ static WINAPI TT_NOSP NTSTATUS tt_NtQueryEvent(HANDLE h, int cls, void *buf, ULO
 
 /* ================================================================== mutants */
 
-TRACED_WORK NTSTATUS nt_NtCreateMutant(HANDLE *out, ACCESS_MASK access, const OA *oa, BOOLEAN owner)
+static WINAPI TT_NOSP NTSTATUS tt_NtCreateMutant(HANDLE *out, ACCESS_MASK access, const OA *oa, BOOLEAN owner)
 {
-    KeepLastError keep;
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    std::u16string n; OA oa_copy = {};
-    NTSTATUS st = new_object_name(oa, access, n, &oa_copy);
-    if (st) return st;
-    if (oa && (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
-        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
-    if (oa && oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
-    API(cm, "kernel32", CreateMutexExW, HANDLE (WINAPI *CreateMutexExW_t)(void *, const WCHAR *, DWORD, DWORD));
-    SA sa = sa_of(oa ? &oa_copy : nullptr);
-    HANDLE h; { NoOpenIfGuard ng(oa ? &oa_copy : nullptr); h = cm(&sa, wname(n), owner ? 1 : 0, access); }
-    return created(h, oa ? &oa_copy : nullptr, out, access);
-}
-static WINAPI NTSTATUS tt_NtCreateMutant(HANDLE *out, ACCESS_MASK access, const OA *oa, BOOLEAN owner)
-{
-    return tt_wow64_out(TT_TRACED(nt_NtCreateMutant, TRACE_OBJ("NtCreateMutant", true), out, access, oa, owner), out, oa);
+    NTSTATUS st = __builtin_expect(tt_syscall_record, 0)
+        ? nt_create_sync_traced_ms(CSYNC_MUTANT, out, access, oa, (LONG)(unsigned char)owner, 0, __builtin_return_address(0))
+        : nt_create_sync_ms(CSYNC_MUTANT, out, access, oa, (LONG)(unsigned char)owner, 0);
+    return tt_wow64_out(st, out, oa);
 }
 static void *open_mutant_slot;
 static const open_sync_desc open_mutant_desc = { &open_mutant_slot, "OpenMutexW", "NtOpenMutant" };
@@ -2800,26 +2883,12 @@ static WINAPI TT_NOSP NTSTATUS tt_NtQueryMutant(HANDLE h, int cls, void *buf, UL
 
 /* ================================================================== semaphores */
 
-TRACED_WORK NTSTATUS nt_NtCreateSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa, LONG init, LONG max)
+static WINAPI TT_NOSP NTSTATUS tt_NtCreateSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa, LONG init, LONG max)
 {
-    KeepLastError keep;
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    if (max <= 0 || init < 0 || init > max) return ST_INVALID_PARAMETER;
-    std::u16string n; OA oa_copy = {};
-    NTSTATUS st = new_object_name(oa, access, n, &oa_copy);
-    if (st) return st;
-    if (oa && (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
-        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
-    if (oa && oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
-    API(cs, "kernel32", CreateSemaphoreExW, HANDLE (WINAPI *CreateSemaphoreExW_t)(void *, LONG, LONG, const WCHAR *, DWORD, DWORD));
-    SA sa = sa_of(oa ? &oa_copy : nullptr);
-    HANDLE h; { NoOpenIfGuard ng(oa ? &oa_copy : nullptr); h = cs(&sa, init, max, wname(n), 0, access); }
-    return created(h, oa ? &oa_copy : nullptr, out, access);
-}
-static WINAPI NTSTATUS tt_NtCreateSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa, LONG init, LONG max)
-{
-    return tt_wow64_out(TT_TRACED(nt_NtCreateSemaphore, TRACE_OBJ("NtCreateSemaphore", true), out, access, oa, init, max), out, oa);
+    NTSTATUS st = __builtin_expect(tt_syscall_record, 0)
+        ? nt_create_sync_traced_ms(CSYNC_SEMAPHORE, out, access, oa, init, max, __builtin_return_address(0))
+        : nt_create_sync_ms(CSYNC_SEMAPHORE, out, access, oa, init, max);
+    return tt_wow64_out(st, out, oa);
 }
 static void *open_semaphore_slot;
 static const open_sync_desc open_semaphore_desc = { &open_semaphore_slot, "OpenSemaphoreW", "NtOpenSemaphore" };
@@ -2872,26 +2941,12 @@ static WINAPI TT_NOSP NTSTATUS tt_NtQuerySemaphore(HANDLE h, int cls, void *buf,
 
 /* ================================================================== timers */
 
-TRACED_WORK NTSTATUS nt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const OA *oa, int type)
+static WINAPI TT_NOSP NTSTATUS tt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const OA *oa, int type)
 {
-    KeepLastError keep;
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    if (type != 0 && type != 1) return (NTSTATUS)0xC00000F2;   /* STATUS_INVALID_PARAMETER_4: NotificationTimer, SynchronizationTimer */
-    std::u16string n; OA oa_copy = {};
-    NTSTATUS st = new_object_name(oa, access, n, &oa_copy);
-    if (st) return st;
-    if (oa && (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
-        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
-    if (oa && oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
-    API(ct, "kernel32", CreateWaitableTimerExW, HANDLE (WINAPI *CreateWaitableTimerExW_t)(void *, const WCHAR *, DWORD, DWORD));
-    SA sa = sa_of(oa ? &oa_copy : nullptr);
-    HANDLE h; { NoOpenIfGuard ng(oa ? &oa_copy : nullptr); h = ct(&sa, wname(n), type == 0 ? 1 : 0, access); }
-    return created(h, oa ? &oa_copy : nullptr, out, access);
-}
-static WINAPI NTSTATUS tt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const OA *oa, int type)
-{
-    return tt_wow64_out(TT_TRACED(nt_NtCreateTimer, TRACE_OBJ("NtCreateTimer", true), out, access, oa, type), out, oa);
+    NTSTATUS st = __builtin_expect(tt_syscall_record, 0)
+        ? nt_create_sync_traced_ms(CSYNC_TIMER, out, access, oa, type, 0, __builtin_return_address(0))
+        : nt_create_sync_ms(CSYNC_TIMER, out, access, oa, type, 0);
+    return tt_wow64_out(st, out, oa);
 }
 static void *open_timer_slot;
 static const open_sync_desc open_timer_desc = { &open_timer_slot, "OpenWaitableTimerW", "NtOpenTimer" };

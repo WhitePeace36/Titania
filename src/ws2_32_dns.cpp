@@ -925,9 +925,15 @@ struct ws2_dns_tls {
 static pthread_key_t g_ws2_dns_tls_key;
 static pthread_once_t g_ws2_dns_tls_once = PTHREAD_ONCE_INIT;
 static bool g_ws2_dns_tls_ready = false;
+static __thread ws2_dns_tls *g_ws2_dns_tls_cache;
+static void ws2_dns_tls_dtor(void *p)
+{
+    g_ws2_dns_tls_cache = nullptr;
+    tt_heap_free(p);
+}
 static void ws2_dns_tls_init()
 {
-    if (pthread_key_create(&g_ws2_dns_tls_key, tt_heap_free) == 0) g_ws2_dns_tls_ready = true;
+    if (pthread_key_create(&g_ws2_dns_tls_key, ws2_dns_tls_dtor) == 0) g_ws2_dns_tls_ready = true;
 }
 static ws2_dns_tls *ws2_dns_tls_get()
 {
@@ -939,7 +945,17 @@ static ws2_dns_tls *ws2_dns_tls_get()
         if (!p) return nullptr;
         if (pthread_setspecific(g_ws2_dns_tls_key, p) != 0) { tt_heap_free(p); return nullptr; }
     }
+    g_ws2_dns_tls_cache = p;
     return p;
+}
+static WINAPI __attribute__((noinline, cold)) ws2_dns_tls *ws2_dns_tls_get_ms()
+{
+    return ws2_dns_tls_get();
+}
+static inline ws2_dns_tls *ws2_dns_tls_fast()
+{
+    ws2_dns_tls *p = g_ws2_dns_tls_cache;
+    return __builtin_expect(p != nullptr, 1) ? p : ws2_dns_tls_get_ms();
 }
 
 /* gethostbyname and WSAAsyncGetHostByName: nothing and "localhost" answer with the own machine's name, nothing also with its
@@ -1039,69 +1055,163 @@ typedef struct { char *s_name; char **s_aliases; short s_port; char *s_proto; } 
 #endif
 /* RtlIpv4StringToAddressA (not strict) up to a NUL or white space: "1.2.3 .4" is 1.2.0.3, " 1.2.3.4" and
    "1.2.3.4x" are INADDR_NONE (bug: inet_aton allowed leading blanks and NULL crashed) */
-NTSTATUS tt_ipv4_parse_a(const char *s, bool strict, const char **term, uint32_t *addr);   /* rtl.cpp */
-WINAPI ULONG tt_ws2::tt_inet_addr(const char *s)
+WINAPI NTSTATUS tt_ipv4_parse_a(const char *s, bool strict, const char **term, uint32_t *addr);   /* rtl.cpp */
+WINAPI NTSTATUS tt_ipv6_parse_a(const char *s, const char **term, void *addr);   /* rtl.cpp */
+NTSTATUS tt_ipv4_parse_ex_a(const char *s, void *addr, USHORT *port);
+NTSTATUS tt_ipv6_parse_ex_a(const char *s, void *addr, ULONG *scope, USHORT *port);
+WINAPI int tt_ipv6_format(const void *addr, ULONG scope, USHORT port, char *out);
+
+enum sbo_peek_res { SBO_OK = 0, SBO_FAULT = 1, SBO_SLOW = 2 };
+static inline __attribute__((always_inline)) sbo_peek_res peek_astr_sbo(const char *s, char out[64], size_t *len_out)
+{
+    uintptr_t a = (uintptr_t)s;
+    for (size_t i = 0; i < 64; i++) {
+        uint8_t c = 0;
+        if (__builtin_expect(!tt_peek_u8((const void *)a, &c), 0)) return SBO_FAULT;
+        out[i] = (char)c;
+        if (!c) { *len_out = i; return SBO_OK; }
+        if (__builtin_expect(a == UINTPTR_MAX, 0)) return SBO_FAULT;
+        a++;
+    }
+    return SBO_SLOW;
+}
+static inline __attribute__((always_inline)) sbo_peek_res peek_wstr_ascii_sbo(LPCWSTR s, char out[64], size_t *len_out)
+{
+    uintptr_t a = (uintptr_t)s;
+    for (size_t i = 0; i < 64; i++) {
+        if (__builtin_expect(a > UINTPTR_MAX - 1u, 0)) return SBO_FAULT;
+        uint16_t w = 0;
+        if (__builtin_expect(!tt_peek_u16((const void *)a, &w), 0)) return SBO_FAULT;
+        if (__builtin_expect(w >= 0x80u, 0)) return SBO_SLOW;
+        out[i] = (char)w;
+        if (!w) { *len_out = i; return SBO_OK; }
+        if (__builtin_expect(a > UINTPTR_MAX - 2u, 0)) return SBO_FAULT;
+        a += 2u;
+    }
+    return SBO_SLOW;
+}
+static inline __attribute__((always_inline)) char *fmt_u8_dec(char *p, uint8_t v)
+{
+    if (v >= 100u) {
+        uint8_t h = v / 100u;
+        v = (uint8_t)(v - h * 100u);
+        *p++ = (char)('0' + h);
+        *p++ = (char)('0' + v / 10u);
+        *p++ = (char)('0' + v % 10u);
+        return p;
+    }
+    if (v >= 10u) {
+        *p++ = (char)('0' + v / 10u);
+        *p++ = (char)('0' + v % 10u);
+        return p;
+    }
+    *p++ = (char)('0' + v);
+    return p;
+}
+static inline __attribute__((always_inline)) int fmt_ipv4(const uint8_t a[4], char *out)
+{
+    char *p = fmt_u8_dec(out, a[0]);
+    *p++ = '.';
+    p = fmt_u8_dec(p, a[1]);
+    *p++ = '.';
+    p = fmt_u8_dec(p, a[2]);
+    *p++ = '.';
+    p = fmt_u8_dec(p, a[3]);
+    *p = '\0';
+    return (int)(p - out);
+}
+static inline __attribute__((always_inline)) ULONG inet_addr_parsed(const char *s, size_t len)
+{
+    if (len == 1 && s[0] == ' ') return 0;   /* Windows: a lone space is 0.0.0.0 */
+    const char *t; uint32_t a;
+    if (tt_ipv4_parse_a(s, false, &t, &a) || (*t && !(*t == ' ' || (*t >= '\t' && *t <= '\r')))) return 0xFFFFFFFFu;
+    return a;
+}
+static WINAPI __attribute__((noinline, cold)) ULONG inet_addr_slow(const char *s)
 {
     std::string snap;
     bool oom = false;
-    if (!s || !tt_peek_guest_astr(s, snap, false, &oom)) {
+    if (!tt_peek_guest_astr(s, snap, false, &oom)) {
         set_wsa(oom ? 8 /* WSA_NOT_ENOUGH_MEMORY */ : WSAEFAULT);
         return 0xFFFFFFFFu;
     }
-    if (snap.size() == 1 && snap[0] == ' ') return 0;   /* Windows: a lone space is 0.0.0.0 */
-    const char *t; uint32_t a;
-    if (tt_ipv4_parse_a(snap.c_str(), false, &t, &a) || (*t && !(*t == ' ' || (*t >= '\t' && *t <= '\r')))) return 0xFFFFFFFFu;
-    return a;
+    return inet_addr_parsed(snap.c_str(), snap.size());
 }
-static WINAPI char *tt_inet_ntoa(struct in_addr a)
+WINAPI TT_NOSP ULONG tt_ws2::tt_inet_addr(const char *s)
 {
-    ws2_dns_tls *dtls = ws2_dns_tls_get();
-    if (!dtls) { set_wsa(8 /* WSA_NOT_ENOUGH_MEMORY */); return nullptr; }
-    const uint8_t *b = (const uint8_t *)&a.s_addr;
-    snprintf(dtls->ntoa_buf, sizeof dtls->ntoa_buf, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+    if (!s) { set_wsa(WSAEFAULT); return 0xFFFFFFFFu; }
+    char sbuf[64];
+    size_t len = 0;
+    sbo_peek_res pr = peek_astr_sbo(s, sbuf, &len);
+    if (__builtin_expect(pr != SBO_OK, 0)) {
+        if (pr == SBO_SLOW) return inet_addr_slow(s);
+        set_wsa(WSAEFAULT);
+        return 0xFFFFFFFFu;
+    }
+    return inet_addr_parsed(sbuf, len);
+}
+static WINAPI TT_NOSP char *tt_inet_ntoa(struct in_addr a)
+{
+    ws2_dns_tls *dtls = ws2_dns_tls_fast();
+    if (__builtin_expect(!dtls, 0)) { set_wsa(8 /* WSA_NOT_ENOUGH_MEMORY */); return nullptr; }
+    uint32_t raw = a.s_addr;
+    uint8_t b[4] = { (uint8_t)raw, (uint8_t)(raw >> 8), (uint8_t)(raw >> 16), (uint8_t)(raw >> 24) };
+    fmt_ipv4(b, dtls->ntoa_buf);
     set_wsa(0);
     return dtls->ntoa_buf;
 }
-NTSTATUS tt_ipv6_parse_a(const char *s, const char **term, void *addr);   /* rtl.cpp */
-NTSTATUS tt_ipv4_parse_ex_a(const char *s, void *addr, USHORT *port);
-NTSTATUS tt_ipv6_parse_ex_a(const char *s, void *addr, ULONG *scope, USHORT *port);
-int tt_ipv6_format(const void *addr, ULONG scope, USHORT port, char *out);
-/* RtlIpv4StringToAddressA (strict) or RtlIpv6StringToAddressA up to the end of the string, as on
- * Windows: the address is written as far as it parses, also when the call returns 0 ("1.1.1.0a"
- * writes 1.1.1.0). NULL strings fail with WSAEFAULT, unknown families with WSAEAFNOSUPPORT
- * (bugs: glibc's inet_pton wrote nothing and differed on many IPv6 forms; NULL crashed) */
-static WINAPI int tt_inet_pton(int af, const char *src, void *dst)
+static inline __attribute__((always_inline)) int inet_pton_parsed(int af, const char *s, void *dst)
 {
-    if (!src || !dst) { set_wsa(WSAEFAULT); return -1; }
-    if (af != AF_INET && af != WS_AF_INET6) { set_wsa(WSAEAFNOSUPPORT); return -1; }
     const size_t dlen = af == AF_INET ? 4 : 16;
+    if (!user_writable(dst, dlen)) { set_wsa(WSAEFAULT); return -1; }
+    uint8_t tmp[16] = {};
+    (void)tt_peek_copy(tmp, dst, dlen);
+    const char *t = nullptr;
+    NTSTATUS st = af == AF_INET ? tt_ipv4_parse_a(s, true, &t, (uint32_t *)tmp) : tt_ipv6_parse_a(s, &t, tmp);
+    if (!tt_probe_poke_copy(dst, tmp, dlen)) { set_wsa(WSAEFAULT); return -1; }
+    return !st && t && !*t;
+}
+static WINAPI __attribute__((noinline, cold)) int inet_pton_slow(int af, const char *src, void *dst)
+{
     std::string snap;
     bool oom = false;
     if (!tt_peek_guest_astr(src, snap, false, &oom)) {
         set_wsa(oom ? 8 /* WSA_NOT_ENOUGH_MEMORY */ : WSAEFAULT);
         return -1;
     }
-    if (!user_writable(dst, dlen)) { set_wsa(WSAEFAULT); return -1; }
-    uint8_t tmp[16] = {};
-    (void)tt_peek_copy(tmp, dst, dlen);
-    const char *t = nullptr;
-    NTSTATUS st = af == AF_INET ? tt_ipv4_parse_a(snap.c_str(), true, &t, (uint32_t *)tmp) : tt_ipv6_parse_a(snap.c_str(), &t, tmp);
-    if (!tt_probe_poke_copy(dst, tmp, dlen)) { set_wsa(WSAEFAULT); return -1; }
-    return !st && t && !*t;
+    return inet_pton_parsed(af, snap.c_str(), dst);
+}
+/* RtlIpv4StringToAddressA (strict) or RtlIpv6StringToAddressA up to the end of the string, as on
+ * Windows: the address is written as far as it parses, also when the call returns 0 ("1.1.1.0a"
+ * writes 1.1.1.0). NULL strings fail with WSAEFAULT, unknown families with WSAEAFNOSUPPORT
+ * (bugs: glibc's inet_pton wrote nothing and differed on many IPv6 forms; NULL crashed) */
+static WINAPI TT_NOSP int tt_inet_pton(int af, const char *src, void *dst)
+{
+    if (!src || !dst) { set_wsa(WSAEFAULT); return -1; }
+    if (af != AF_INET && af != WS_AF_INET6) { set_wsa(WSAEAFNOSUPPORT); return -1; }
+    char sbuf[64];
+    size_t len = 0;
+    sbo_peek_res pr = peek_astr_sbo(src, sbuf, &len);
+    if (__builtin_expect(pr != SBO_OK, 0)) {
+        if (pr == SBO_SLOW) return inet_pton_slow(af, src, dst);
+        set_wsa(WSAEFAULT);
+        return -1;
+    }
+    return inet_pton_parsed(af, sbuf, dst);
 }
 /* Windows' text (RtlIpv4/6AddressToStringEx): IPv6 with ISATAP and IPv4-compatible/mapped tails as
  * Windows writes them (bug: glibc's forms, e.g. ::5efe:102:304 for ISATAP). NULL or too small output:
  * NULL with WSAEINVAL (Win11 26100; Windows 8 left STATUS_INVALID_PARAMETER) and nothing written. */
-static int ntop_text(int af, const void *src, char *b /* 64 */)
+static inline __attribute__((always_inline)) int ntop_text(int af, const void *src, char *b /* 64 */)
 {
     if (af != AF_INET && af != WS_AF_INET6) { set_wsa(WSAEAFNOSUPPORT); return -1; }
     size_t slen = af == AF_INET ? 4 : 16;
     BYTE a[16];
     if (!src || !user_readable(src, slen) || !tt_peek_copy(a, src, slen)) { set_wsa(WSAEINVAL); return -1; }
-    if (af == AF_INET) return snprintf(b, 64, "%u.%u.%u.%u", a[0], a[1], a[2], a[3]);
+    if (af == AF_INET) return fmt_ipv4(a, b);
     return tt_ipv6_format(a, 0, 0, b);
 }
-static WINAPI const char *tt_inet_ntop(int af, const void *src, char *dst, size_t n)
+static WINAPI TT_NOSP const char *tt_inet_ntop(int af, const void *src, char *dst, size_t n)
 {
     char b[64];
     int l = ntop_text(af, src, b);
@@ -1109,21 +1219,35 @@ static WINAPI const char *tt_inet_ntop(int af, const void *src, char *dst, size_
     if (!dst || n < (size_t)l + 1 || !user_writable(dst, (size_t)l + 1) || !tt_poke_copy(dst, b, (size_t)l + 1)) { set_wsa(WSAEINVAL); return nullptr; }
     return dst;
 }
-static WINAPI int tt_InetPtonW(int af, LPCWSTR src, void *dst)
+static WINAPI __attribute__((noinline, cold)) int inet_pton_w_slow(int af, LPCWSTR src, void *dst)
 {
-    if (!src || !dst) { set_wsa(WSAEFAULT); return -1; }
-    if (af != AF_INET && af != WS_AF_INET6) { set_wsa(WSAEAFNOSUPPORT); return -1; }
     std::u16string sw;
     bool oom = false;
     if (!tt_peek_guest_wstr(src, sw, false, &oom)) { set_wsa(oom ? 8 /* WSA_NOT_ENOUGH_MEMORY */ : WSAEFAULT); return -1; }
     if (!user_writable(dst, af == AF_INET ? 4 : 16)) { set_wsa(WSAEFAULT); return -1; }
     tt::U8 s((const WCHAR *)sw.c_str());
     if (!s.c_str()) { set_wsa(8 /* WSA_NOT_ENOUGH_MEMORY */); return -1; }
-    int r = tt_inet_pton(af, s.c_str(), dst);
+    int r = inet_pton_parsed(af, s.c_str(), dst);
     if (!r) set_wsa(WSAEINVAL);   /* the W form says why, inet_pton does not */
     return r;
 }
-static WINAPI LPCWSTR tt_InetNtopW(int af, const void *src, LPWSTR dst, size_t n)
+static WINAPI TT_NOSP int tt_InetPtonW(int af, LPCWSTR src, void *dst)
+{
+    if (!src || !dst) { set_wsa(WSAEFAULT); return -1; }
+    if (af != AF_INET && af != WS_AF_INET6) { set_wsa(WSAEAFNOSUPPORT); return -1; }
+    char sbuf[64];
+    size_t len = 0;
+    sbo_peek_res pr = peek_wstr_ascii_sbo(src, sbuf, &len);
+    if (__builtin_expect(pr != SBO_OK, 0)) {
+        if (pr == SBO_SLOW) return inet_pton_w_slow(af, src, dst);
+        set_wsa(WSAEFAULT);
+        return -1;
+    }
+    int r = inet_pton_parsed(af, sbuf, dst);
+    if (!r) set_wsa(WSAEINVAL);   /* the W form says why, inet_pton does not */
+    return r;
+}
+static WINAPI TT_NOSP LPCWSTR tt_InetNtopW(int af, const void *src, LPWSTR dst, size_t n)
 {
     char b[64];
     int l = ntop_text(af, src, b);
@@ -1135,14 +1259,14 @@ static WINAPI LPCWSTR tt_InetNtopW(int af, const void *src, LPWSTR dst, size_t n
 }
 static WINAPI UINT tt_htons(USHORT v) { return (UINT)__builtin_bswap16(v); }
 static WINAPI ULONG tt_htonl(ULONG v) { return __builtin_bswap32(v); }
-static WINAPI int tt_WSAHtons(SOCKET s, USHORT v, USHORT *o)
+static WINAPI TT_NOSP int tt_WSAHtons(SOCKET s, USHORT v, USHORT *o)
 {
     if (wsa_swap_check(s, o)) return SOCKET_ERROR;
     USHORT swapped = __builtin_bswap16(v);
     if (!tt_poke_copy(o, &swapped, sizeof swapped)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     return 0;
 }
-static WINAPI int tt_WSANtohs(SOCKET s, USHORT v, USHORT *o)
+static WINAPI TT_NOSP int tt_WSANtohs(SOCKET s, USHORT v, USHORT *o)
 {
     if (wsa_swap_check(s, o)) return SOCKET_ERROR;
     USHORT swapped = __builtin_bswap16(v);
