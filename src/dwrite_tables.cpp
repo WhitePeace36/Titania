@@ -556,6 +556,7 @@ static HRESULT dwrite_run_advances_into(const DWRITE_GLYPH_RUN_ *app_run, int me
     if (FAILED(hr)) { u_undo.end(); if (g_units) tt_heap_free(g_units); return hr; }
     DWRITE_FONT_METRICS1_ m = {};
     { tt::AppCall app; face->GetMetrics(&m); }
+    refs.undo(face);
     if (!m.base.designUnitsPerEm) { u_undo.end(); if (g_units) tt_heap_free(g_units); return E_FAIL; }
     if (!adv.try_resize(n)) { u_undo.end(); if (g_units) tt_heap_free(g_units); return E_OUTOFMEMORY; }
     for (UINT32 i = 0; i < n; i++) adv[i] = g_units[i] * run->fontEmSize / m.base.designUnitsPerEm;

@@ -4320,44 +4320,44 @@ public:
         IMFMediaType_ *t = nullptr;
         HRESULT ghr;
         { tt::AppCall app; ghr = m->GetOutputAvailableType(0, 0, &t); }
-        if (ghr >= 0 && t && tt_probe_com_iface(t, 33, true)) {
-            ULONGLONG fs = 0, par = 0;
-            mf_get_u64(t, MF_MT_FRAME_SIZE, &fs);
-            mf_get_u64(t, MF_MT_PIXEL_ASPECT_RATIO, &par);
-            if (dw > 0 && dh > 0) {
-                ULONGLONG dfs = ((ULONGLONG)(UINT)dw << 32) | (UINT)dh;
-                mf_set_u64(t, MF_MT_FRAME_SIZE, dfs);
-                MFVideoArea_ ga = {};
-                ga.cx = dw;
-                ga.cy = dh;
-                mf_set_blob_raw(t, MF_MT_GEOMETRIC_APERTURE, (const BYTE *)&ga, sizeof ga);
-            }
-            HRESULT shr;
-            { tt::AppCall app; shr = m->SetOutputType(0, t, 0); }
-            if (shr >= 0) {
-                IMFFormatMediaType_ *vt = nullptr;
-                HRESULT qhr = mf_qi(t, IID_IMFVideoMediaType, (void **)&vt);
-                if (qhr >= 0 && vt) {
-                    EvrComBox<IMFFormatMediaType_> *next = new (std::nothrow) EvrComBox<IMFFormatMediaType_>(vt);
-                    if (!next) {
-                        if (tt_probe_com_iface(vt, 3, true)) { tt::AppCall app; vt->Release(); }
-                    } else {
-                        EvrComBox<IMFFormatMediaType_> *old = nullptr;
-                        {
-                            MfGuard l(lock_);
-                            old = media_type_;
-                            media_type_ = next;
-                            if (fs) { w_ = (UINT)(fs >> 32); h_ = (UINT)fs; }
-                            if ((par >> 32) && (UINT)par) { par_n_ = (UINT)(par >> 32); par_d_ = (UINT)par; }
+        if (ghr >= 0 && t) {
+            tt::CallRefs refs;
+            refs.hold(t, [](void *q) { tt::com_release_safe(static_cast<IMFMediaType_ *>(q)); });
+            if (tt_probe_com_iface(t, 33, true)) {
+                ULONGLONG fs = 0, par = 0;
+                mf_get_u64(t, MF_MT_FRAME_SIZE, &fs);
+                mf_get_u64(t, MF_MT_PIXEL_ASPECT_RATIO, &par);
+                if (dw > 0 && dh > 0) {
+                    ULONGLONG dfs = ((ULONGLONG)(UINT)dw << 32) | (UINT)dh;
+                    mf_set_u64(t, MF_MT_FRAME_SIZE, dfs);
+                    MFVideoArea_ ga = {};
+                    ga.cx = dw;
+                    ga.cy = dh;
+                    mf_set_blob_raw(t, MF_MT_GEOMETRIC_APERTURE, (const BYTE *)&ga, sizeof ga);
+                }
+                HRESULT shr;
+                { tt::AppCall app; shr = m->SetOutputType(0, t, 0); }
+                if (shr >= 0) {
+                    IMFFormatMediaType_ *vt = nullptr;
+                    HRESULT qhr = mf_qi(t, IID_IMFVideoMediaType, (void **)&vt);
+                    if (qhr >= 0 && vt) {
+                        EvrComBox<IMFFormatMediaType_> *next = new (std::nothrow) EvrComBox<IMFFormatMediaType_>(vt);
+                        if (!next) {
+                            tt::com_release_safe(vt);
+                        } else {
+                            EvrComBox<IMFFormatMediaType_> *old = nullptr;
+                            {
+                                MfGuard l(lock_);
+                                old = media_type_;
+                                media_type_ = next;
+                                if (fs) { w_ = (UINT)(fs >> 32); h_ = (UINT)fs; }
+                                if ((par >> 32) && (UINT)par) { par_n_ = (UINT)(par >> 32); par_d_ = (UINT)par; }
+                            }
+                            if (old) old->unpin();
                         }
-                        if (old) old->unpin();
                     }
                 }
             }
-            { tt::AppCall app; t->Release(); }
-        } else if (ghr >= 0 && t && tt_probe_com_iface(t, 3, true)) {
-            tt::AppCall app;
-            t->Release();
         }
     }
 
@@ -5078,9 +5078,15 @@ HRESULT WINAPI PresenterLookupClient::ReleaseServicePointers()
         p_->frame_w_ = 0;
         p_->frame_h_ = 0;
     }
-    if (old_m) old_m->unpin();
-    if (old_c) tt::com_release_safe(old_c);
-    if (old_t) old_t->unpin();
+    old_rgb.reset();
+    if (old_m || old_c || old_t) {
+        tt::CallRefs refs;
+        if (old_t) refs.hold(old_t, [](void *q) { static_cast<EvrComBox<IMFFormatMediaType_> *>(q)->unpin(); });
+        if (old_c) refs.hold(old_c, [](void *q) { tt::com_release_safe(static_cast<IMFPresentationClock_ *>(q)); });
+        if (old_m) old_m->unpin();
+        if (old_c) refs.undo(old_c);
+        if (old_t) refs.undo(old_t);
+    }
     return S_OK;
 }
 

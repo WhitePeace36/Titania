@@ -584,17 +584,19 @@ public:
     {
         while (!video_effects_.empty()) {
             auto e = video_effects_.back(); video_effects_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
             if (e.obj) e.obj->drop();
         }
         while (!audio_effects_.empty()) {
             auto e = audio_effects_.back(); audio_effects_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
             if (e.obj) e.obj->drop();
         }
-        if (auto *ex = ext_) { ext_ = nullptr; ex->drop(); }
-        if (auto *nt = notify_) { notify_ = nullptr; drop_notify(nt); }   /* null after Shutdown; set when the worker could not be started */
+        if (auto *ex = ext_) { ext_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); ex->drop(); }
+        if (auto *nt = notify_) { notify_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); drop_notify(nt); }   /* null after Shutdown; set when the worker could not be started */
         drain_worker_notify();
-        if (auto *dx = dxgi_) { dxgi_ = nullptr; tt::com_release_safe(dx); }
-        if (auto *bs = bytes_) { bytes_ = nullptr; bs->drop(); }
+        if (auto *dx = dxgi_) { dxgi_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt::com_release_safe(dx); }
+        if (auto *bs = bytes_) { bytes_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); bs->drop(); }
     }
     void release_audio_session()
     {
@@ -619,16 +621,20 @@ public:
     }
     void drain_worker_notify()
     {
-        NotifyRef *n = nullptr;
-        unsigned cnt = 0;
-        {
-            tt::SysvScopedLock l(lock_);
-            n = worker_notify_;
-            cnt = worker_notify_n_;
-            worker_notify_ = nullptr;
-            worker_notify_n_ = 0;
+        for (;;) {
+            NotifyRef *n = nullptr;
+            {
+                tt::SysvScopedLock l(lock_);
+                if (!worker_notify_n_ || !worker_notify_) {
+                    worker_notify_ = nullptr;
+                    worker_notify_n_ = 0;
+                    break;
+                }
+                n = worker_notify_;
+                if (--worker_notify_n_ == 0) worker_notify_ = nullptr;
+            }
+            n->drop();
         }
-        while (cnt-- && n) n->drop();
     }
     static void unwind_worker_notify(void *p)
     {
@@ -673,13 +679,15 @@ public:
     }
     static void unwind_worker_teardown(void *p)
     {
-        if (!p) return;
+        if (!p || tt_unwind_ending) return;
         auto *e = (Engine *)p;
+        tt::UnwindUndo retry(e, unwind_worker_teardown);
         __atomic_store_n(&e->worker_unwound_, true, __ATOMIC_RELEASE);
         e->teardown();
         e->release_audio_session();
         if (__atomic_load_n(&e->app_refs_, __ATOMIC_ACQUIRE) <= 0)
             e->drop_program_objects();
+        retry.end();
     }
     static void unwind_worker_done(void *p)
     {
@@ -934,12 +942,19 @@ public:
             ss_ = SS_NONE; playing_ = false; scrub_ = false; loaded_ = false;
             pending_starts_ = 0; scrub_starts_ = 0; first_frame_sent_ = false;
         }
-        if (v) v->drop();
-        if (rc) rc->drop();
-        if (clk) clk->drop();
-        if (s) { s->ptr->Shutdown(); s->drop(); }
-        if (src) { src->ptr->Shutdown(); src->drop(); }
-        if (pd) pd->drop();
+        tt::CallRefs refs;
+        if (pd) refs.hold(pd, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> *>(p)->drop(); });
+        if (src) refs.hold(src, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFMediaSource_> *>(p)->drop(); });
+        if (s) refs.hold(s, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFMediaSession_> *>(p)->drop(); });
+        if (clk) refs.hold(clk, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFPresentationClock_> *>(p)->drop(); });
+        if (rc) refs.hold(rc, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFRateControl_> *>(p)->drop(); });
+        if (v) refs.hold(v, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFSimpleAudioVolume_> *>(p)->drop(); });
+        if (v) refs.undo(v);
+        if (rc) refs.undo(rc);
+        if (clk) refs.undo(clk);
+        if (s) { s->ptr->Shutdown(); refs.undo(s); }
+        if (src) { src->ptr->Shutdown(); refs.undo(src); }
+        if (pd) refs.undo(pd);
     }
     void unload()
     {
@@ -2965,17 +2980,32 @@ public:
     }
     HRESULT WINAPI InsertVideoEffect(tt::IUnknown *effect, BOOL optional) override { return insert_effect(video_effects_, effect, optional); }
     HRESULT WINAPI InsertAudioEffect(tt::IUnknown *effect, BOOL optional) override { return insert_effect(audio_effects_, effect, optional); }
+    struct EffectDropBox {
+        std::vector<EffectEntry> v, a;
+        static void drop(EffectDropBox *b)
+        {
+            while (!b->v.empty()) {
+                auto e = b->v.back(); b->v.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (e.obj) e.obj->drop();
+            }
+            while (!b->a.empty()) {
+                auto e = b->a.back(); b->a.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (e.obj) e.obj->drop();
+            }
+        }
+    };
     HRESULT WINAPI RemoveAllEffects() override
     {
-        std::vector<EffectEntry> drop_v, drop_a;
+        tt::Box<EffectDropBox, EffectDropBox::drop> box;
+        if (!box) return E_OUTOFMEMORY;
         {
             tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
-            drop_v.swap(video_effects_);
-            drop_a.swap(audio_effects_);
+            box->v.swap(video_effects_);
+            box->a.swap(audio_effects_);
         }
-        for (auto &e : drop_v) if (e.obj) e.obj->drop();
-        for (auto &e : drop_a) if (e.obj) e.obj->drop();
         return S_OK;
     }
     HRESULT WINAPI SetTimelineMarkerTimer(double t) override
