@@ -1212,14 +1212,23 @@ static WINAPI LONG tt_GetMessageTime(void) { return (LONG)last_msg_time; }
  * delivers it to the active window; evdev 0 only says whether the hook is there */
 static WINAPI BOOL tt_TitaniaInjectKey(UINT evdev, BOOL down, UINT utf32)
 {
-    const char *e = getenv("TITANIA_TEST_HOOKS");
-    if (!e || e[0] != '1') return FALSE;
+    if (!test_hooks_on()) return FALSE;
     if (evdev && !tt_wl_test_key(evdev, down)) tt_user_on_key(tt_window_get(active_hwnd), evdev, down, 0, utf32, false);
     return TRUE;
 }
 /* test hooks: the compositor holds all of a toplevel's buffers (hold) or releases them; the frame
  * last committed to its surface */
-bool tt_user32::test_hooks_on(void) { const char *e = getenv("TITANIA_TEST_HOOKS"); return e && e[0] == '1'; }
+bool tt_user32::test_hooks_on(void)
+{
+    static int8_t cached = -1;
+    int8_t v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        const char *e = getenv("TITANIA_TEST_HOOKS");
+        v = (e && e[0] == '1') ? 1 : 0;
+        __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    }
+    return v != 0;
+}
 /* test hook: one of Titania's plain internal messages (a thread call, queued like a configure) for
  * the calling thread; it does nothing when run */
 bool tt_post_thread_call(tt_thread *t, void (*fn)(void *), void *arg);

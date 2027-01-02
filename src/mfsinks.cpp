@@ -3632,7 +3632,7 @@ public:
             if (dl.left > dl.right || dl.top > dl.bottom) return E_INVALIDARG;
         }
         {
-            tt::ScopedLock l(r->lock_);
+            tt::SysvScopedLock l(r->lock_);
             if (src) r->src_ = sl;
             if (dst) { r->dst_ = dl; r->dst_set_ = true; }
         }
@@ -5206,7 +5206,7 @@ TT_NOSP HRESULT WINAPI ArchiveTypeHandler::GetMediaTypeByIndex(DWORD i, IMFMedia
     if (!tt::com_clear(type)) return E_POINTER;
     tt::ComBox<IMFMediaType_> cur;
     {
-        tt::ScopedLock l(stream_->sink_->lock_);
+        tt::SysvScopedLock l(stream_->sink_->lock_);
         if (stream_->sink_->shutdown_) return MF_E_SHUTDOWN;
         if (stream_->removed_) return MF_E_STREAMSINK_REMOVED;
         if (i > 0) return MF_E_NO_MORE_TYPES;

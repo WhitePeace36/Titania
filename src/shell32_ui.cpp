@@ -1707,7 +1707,8 @@ public:
             if (hwnd) (void)tt::com_clear(hwnd);
             return E_INVALIDARG;
         }
-        FOLDERSETTINGS_u32 fs = tt::locked_copy(view_mtx_, fs_);
+        FOLDERSETTINGS_u32 fs{};
+        { tt::SysvScopedLock l(view_mtx_); fs = fs_; }
         if ((view_flags & 2u /* SV3CVW3_FORCEVIEWMODE */) || mode != (UINT)-1) {
             if (mode != 0 && mode != (UINT)-1) fs.ViewMode = mode;
         }
@@ -1749,7 +1750,8 @@ public:
                     {
                         tt::UnwindUndo undo_sf(sf, [](void *x) { tt::com_release_safe(static_cast<IShellFolder_u32 *>(x)); });
                         if (tt_probe_com_slots(sf, { 8 }, false)) {
-                            HWND vh = tt::locked_copy(view_mtx_, view_hwnd_);
+                            HWND vh = nullptr;
+                            { tt::SysvScopedLock l(view_mtx_); vh = view_hwnd_; }
                             GUID iid_cm = IID_IContextMenu_u32;
                             tt::AppCall app;
                             hr = sf->CreateViewObject(vh, iid_cm, &res);

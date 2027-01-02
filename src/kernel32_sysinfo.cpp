@@ -13,6 +13,7 @@
 #include "util/proc_numbers.h"
 #include "util/readlink_str.h"
 #include "util/secureboot.h"
+#include "util/sysv_lock.h"
 #include "util/told_version.h"
 #include "util/try_alloc.h"
 #include "util/win_id.h"
@@ -72,7 +73,7 @@ static WINAPI __attribute__((noinline, cold)) void system_info_init_ms(SYSTEM_IN
     int idx = native ? 1 : 0;
     SYSTEM_INFO tmp;
     {
-        tt::ScopedLock l(cached_sysinfo_lock);
+        tt::SysvScopedLock l(cached_sysinfo_lock);
         if (!__atomic_load_n(&cached_sysinfo_ready[idx], __ATOMIC_ACQUIRE)) {
             system_info(&cached_sysinfo[idx], native);
             __atomic_store_n(&cached_sysinfo_ready[idx], 1u, __ATOMIC_RELEASE);
@@ -725,7 +726,7 @@ ULONGLONG tt_numa_avail(ULONG node)
     int fd = -1;
     bool can_cache = (node <= highest);
     if (can_cache) {
-        tt::ScopedLock lk(g_numa_avail_mu);
+        tt::SysvScopedLock lk(g_numa_avail_mu);
         if (node < g_numa_avail_slots.size()) {
             const NumaAvailSlot &sl = g_numa_avail_slots[node];
             if (sl.valid && (now - sl.ts_ms) < (sl.missing ? kNumaMissingTtlMs : kNumaAvailTtlMs))
@@ -747,7 +748,7 @@ ULONGLONG tt_numa_avail(ULONG node)
     ULONGLONG bytes = (ULONGLONG)sum * 1024;
     int close_fd = -1;
     if (can_cache) {
-        tt::ScopedLock lk(g_numa_avail_mu);
+        tt::SysvScopedLock lk(g_numa_avail_mu);
         if (node >= g_numa_avail_slots.size() && tt::try_vec_grow(g_numa_avail_slots, (size_t)node + 1u))
             g_numa_avail_slots.resize((size_t)node + 1u);
         if (node < g_numa_avail_slots.size()) {
@@ -812,10 +813,8 @@ static topo *topo_build(void)
     return nt;
 }
 /* SYSTEM_LOGICAL_PROCESSOR_INFORMATION: { ULONG_PTR mask; DWORD relationship; union (16 bytes, 8-aligned) } */
-static WINAPI BOOL tt_GetLogicalProcessorInformation(void *buf, DWORD *len)
+static WINAPI __attribute__((noinline)) BOOL get_lpi_slow_ms(void *buf, DWORD *len, DWORD cur_len)
 {
-    DWORD cur_len = 0;
-    if (!len || !tt_mem_writable(len, sizeof(DWORD)) || !tt_peek_u32(len, &cur_len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     const tt_cpu_topo &t = get_topo_full();
     const DWORD esz = TT_64 ? 32 : 24, uoff = 8 + (TT_64 ? 8 : 0);
     size_t count = t.cores.size() + t.packages.size() + t.nodes.size() + t.caches.size();
@@ -850,19 +849,27 @@ static WINAPI BOOL tt_GetLogicalProcessorInformation(void *buf, DWORD *len)
     }
     return TRUE;
 }
-/* SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX records; GROUP_AFFINITY is { KAFFINITY Mask; WORD Group; WORD Reserved[3]; } */
-static WINAPI BOOL tt_GetLogicalProcessorInformationEx(int rel, void *buf, DWORD *len)
+static WINAPI TT_NOSP BOOL tt_GetLogicalProcessorInformation(void *buf, DWORD *len)
 {
-    DWORD in_len = 0;
-    if (!len || !tt_mem_writable(len, sizeof(DWORD)) || !tt_peek_u32(len, &in_len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    /* Win11 26100 x64 probes (buf, *len) before checking rel, leaving *len untouched on ERROR_NOACCESS. */
-    if (TT_64 && in_len > 0 && (!buf || !tt_mem_writable(buf, in_len))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    if ((unsigned)rel > 7 && rel != 0xFFFF) {   /* past RelationProcessorModule: ERROR_GEN_FAILURE, an empty length (32-bit: kept) */
-        DWORD z = 0;
-        if (TT_64) (void)tt_poke_copy(len, &z, sizeof z);
-        tt_set_last_error(31 /* ERROR_GEN_FAILURE */);
-        return FALSE;
+    DWORD cur_len = 0;
+    if (!len || !tt_mem_writable(len, sizeof(DWORD)) || !tt_peek_u32(len, &cur_len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (const topo *ct = __atomic_load_n(&topo_cur, __ATOMIC_ACQUIRE); ct && ct->n) {
+        if (const tt_cpu_topo *f = __atomic_load_n(&ct->full, __ATOMIC_ACQUIRE)) {
+            const DWORD esz = TT_64 ? 32 : 24;
+            DWORD need = (DWORD)((f->cores.size() + f->packages.size() + f->nodes.size() + f->caches.size()) * esz);
+            if (!buf || cur_len < need) {
+                if (!tt_poke_copy(len, &need, sizeof need)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+                tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+                return FALSE;
+            }
+            if (!tt_mem_writable(buf, need)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        }
     }
+    return get_lpi_slow_ms(buf, len, cur_len);
+}
+/* SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX records; GROUP_AFFINITY is { KAFFINITY Mask; WORD Group; WORD Reserved[3]; } */
+static WINAPI __attribute__((noinline)) BOOL get_lpi_ex_slow_ms(int rel, void *buf, DWORD *len, DWORD in_len)
+{
     const tt_cpu_topo &t = get_topo_full();
     const DWORD ga = TT_64 ? 16 : 12;                          /* sizeof(GROUP_AFFINITY) */
     const DWORD proc_sz = 32 + ga, cache_sz = 40 + ga, group_sz = 32 + (TT_64 ? 48 : 44);
@@ -931,6 +938,41 @@ static WINAPI BOOL tt_GetLogicalProcessorInformationEx(int rel, void *buf, DWORD
         return FALSE;
     }
     return TRUE;
+}
+static WINAPI TT_NOSP BOOL tt_GetLogicalProcessorInformationEx(int rel, void *buf, DWORD *len)
+{
+    DWORD in_len = 0;
+    if (!len || !tt_mem_writable(len, sizeof(DWORD)) || !tt_peek_u32(len, &in_len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* Win11 26100 x64 probes (buf, *len) before checking rel, leaving *len untouched on ERROR_NOACCESS. */
+    if (TT_64 && in_len > 0 && (!buf || !tt_mem_writable(buf, in_len))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if ((unsigned)rel > 7 && rel != 0xFFFF) {   /* past RelationProcessorModule: ERROR_GEN_FAILURE, an empty length (32-bit: kept) */
+        DWORD z = 0;
+        if (TT_64) (void)tt_poke_copy(len, &z, sizeof z);
+        tt_set_last_error(31 /* ERROR_GEN_FAILURE */);
+        return FALSE;
+    }
+    if (const topo *ct = __atomic_load_n(&topo_cur, __ATOMIC_ACQUIRE); ct && ct->n) {
+        if (const tt_cpu_topo *f = __atomic_load_n(&ct->full, __ATOMIC_ACQUIRE)) {
+            const DWORD ga = TT_64 ? 16 : 12;
+            const DWORD proc_sz = 32 + ga, cache_sz = 40 + ga, group_sz = 32 + (TT_64 ? 48 : 44);
+            bool all = rel == 0xFFFF;
+            size_t need_sz = 0;
+            if (all || rel == 0) need_sz += f->cores.size() * proc_sz;
+            if (all || rel == 7) need_sz += f->modules.size() * proc_sz;
+            if (all || rel == 1 || rel == 6) need_sz += f->nodes.size() * proc_sz;
+            if (all || rel == 2) need_sz += f->caches.size() * cache_sz;
+            if (all || rel == 3 || rel == 5) need_sz += f->packages.size() * proc_sz;
+            if (all || rel == 4) need_sz += group_sz;
+            DWORD need = (DWORD)need_sz;
+            if (!buf || in_len < need) {
+                if (!tt_poke_copy(len, &need, sizeof need)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+                tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+                return FALSE;
+            }
+            if (!tt_mem_writable(buf, need)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        }
+    }
+    return get_lpi_ex_slow_ms(rel, buf, len, in_len);
 }
 /* the Linux CPU behind a logical processor index (-1: none) */
 int tt_topo_cpu_id(int index) { const topo &t = get_topo(); return index >= 0 && index < t.n ? t.ids[index] : -1; }

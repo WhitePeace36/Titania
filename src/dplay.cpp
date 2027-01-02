@@ -579,7 +579,7 @@ static HRESULT WINAPI dp8addr_Duplicate(DP8AddressObj *self, void **ppNew)
     if (!dup) return E_OUTOFMEMORY;
     bool ok = false;
     {
-        tt::ScopedLock l(self->mtx);
+        tt::SysvScopedLock l(self->mtx);
         if (dp_try_copy_comps(dup->comps, self->comps) &&
             tt::try_vec_grow(dup->user_data, self->user_data.size())) {
             dup->user_data.assign(self->user_data.begin(), self->user_data.end());

@@ -944,7 +944,20 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret, bool probe_g
     }
 }
 
-static WINAPI NTSTATUS tt_NtQuerySystemInformationEx(int cls, void *query, ULONG qlen, void *buf, ULONG len, ULONG *ret)
+static WINAPI __attribute__((noinline)) NTSTATUS proc_idle_cycle_time_ms(void *buf, ULONG len, ULONG *ret)
+{
+    return proc_idle_cycle_time(buf, len, ret);
+}
+static WINAPI __attribute__((noinline)) NTSTATUS cpu_set_info_ms(HANDLE proc, void *buf, ULONG len, ULONG *ret)
+{
+    return cpu_set_info(proc, buf, len, ret);
+}
+static WINAPI __attribute__((noinline)) NTSTATUS supported_architectures_ms(HANDLE proc, void *buf, ULONG len, ULONG *ret)
+{
+    return supported_architectures(proc, buf, len, ret);
+}
+
+static WINAPI __attribute__((no_stack_protector)) NTSTATUS tt_NtQuerySystemInformationEx(int cls, void *query, ULONG qlen, void *buf, ULONG len, ULONG *ret)
 {
     NTSTATUS pst = 0;
     if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
@@ -996,13 +1009,13 @@ static WINAPI NTSTATUS tt_NtQuerySystemInformationEx(int cls, void *query, ULONG
         USHORT grp = 0;
         if (!tt_peek_copy(&grp, query, sizeof grp)) return STATUS_ACCESS_VIOLATION;
         if (grp != 0) return ST_INVALID_PARAMETER;
-        return proc_idle_cycle_time(buf, len, ret);
+        return proc_idle_cycle_time_ms(buf, len, ret);
     }
     case 107: {   /* SystemLogicalProcessorAndGroupInformation: query = LOGICAL_PROCESSOR_RELATIONSHIP */
         if (qlen < sizeof(DWORD)) return ST_INVALID_PARAMETER;
         int rel = 0;
         if (!tt_peek_copy(&rel, query, sizeof rel)) return STATUS_ACCESS_VIOLATION;
-        API(glpiex, "kernel32", GetLogicalProcessorInformationEx, BOOL (WINAPI *GetLogicalProcessorInformationEx_t)(int, void *, DWORD *));
+        auto glpiex = TT_BUILTIN_FN("kernel32", GetLogicalProcessorInformationEx, BOOL, int, void *, DWORD *);
         KeepLastError keep;
         DWORD n = len;
         if (glpiex(rel, len ? buf : NULL, &n)) {
@@ -1014,21 +1027,32 @@ static WINAPI NTSTATUS tt_NtQuerySystemInformationEx(int cls, void *query, ULONG
         if (ret && !tt_poke_copy(ret, &n, sizeof n)) return STATUS_ACCESS_VIOLATION;
         return n ? ST_INFO_LENGTH_MISMATCH : (NTSTATUS)0xC0000001 /* STATUS_UNSUCCESSFUL */;
     }
-    case 149:
-    case 163:
-        return tt_sysinfo_more(cls, buf, len, ret);
+    case 149: {   /* SystemKernelDebuggerInformationEx: 3 zero BOOLEANs */
+        ULONG sz = 3;
+        if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION;
+        if (len < sz || !buf) return ST_INFO_LENGTH_MISMATCH;
+        BYTE z[3] = { 0, 0, 0 };
+        return tt_poke_copy(buf, z, sizeof z) ? ST_SUCCESS : STATUS_ACCESS_VIOLATION;
+    }
+    case 163: {   /* SystemKernelDebuggerFlags: 1 zero UCHAR */
+        ULONG sz = 1;
+        if (ret && !tt_poke_copy(ret, &sz, sizeof sz)) return STATUS_ACCESS_VIOLATION;
+        if (len < sz || !buf) return ST_INFO_LENGTH_MISMATCH;
+        BYTE z = 0;
+        return tt_poke_copy(buf, &z, sizeof z) ? ST_SUCCESS : STATUS_ACCESS_VIOLATION;
+    }
     case 175: {   /* SystemCpuSetInformation: query = optional process handle (qlen == sizeof(HANDLE)) */
         if (qlen != sizeof(HANDLE)) return ST_INVALID_PARAMETER;
         HANDLE proc = NULL;
         if (!tt_peek_copy(&proc, query, sizeof proc)) return STATUS_ACCESS_VIOLATION;
-        return cpu_set_info(proc, buf, len, ret);
+        return cpu_set_info_ms(proc, buf, len, ret);
     }
     case 181:     /* SystemSupportedProcessorArchitectures: query = a process handle */
     case 230: {   /* ...Architectures2: the same list (they differ on ARM64 only, where 181 hides AMD64) */
         if (qlen != sizeof(HANDLE)) return ST_INVALID_PARAMETER;
         HANDLE proc = NULL;
         if (!tt_peek_copy(&proc, query, sizeof proc)) return STATUS_ACCESS_VIOLATION;
-        return supported_architectures(proc, buf, len, ret);
+        return supported_architectures_ms(proc, buf, len, ret);
     }
     default:
         if (tt_debug) TT_TRACE("NtQuerySystemInformationEx: unsupported class %d (qlen %u len %u)\n", cls, (unsigned)qlen, (unsigned)len);

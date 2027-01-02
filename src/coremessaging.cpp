@@ -1197,12 +1197,14 @@ public:
         lk2.unlock();
     }
 
+    template <bool Sysv = false>
     bool control_timer(UINT_PTR timer_id, UINT ms, bool start)
     {
+        using Lock = std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock>;
         HWND h = nullptr;
         DWORD tid = 0;
         bool active = false;
-        tt::ScopedLock lk2(lock_);
+        Lock lk2(lock_);
         h = msg_hwnd_;
         tid = owner_tid_;
         active = (state_ == QState::Running || state_ == QState::ShutdownRequested || state_ == QState::ShutdownStarting);
@@ -1923,7 +1925,7 @@ DispatcherQueueTimerImpl::~DispatcherQueueTimerImpl()
             if (!t->timer_stopped_) {
                 t->timer_stopped_ = true;
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                t->queue_->control_timer(t->timer_id_, 0, false);
+                t->queue_->control_timer<true>(t->timer_id_, 0, false);
             }
             DispatcherQueueImpl *q = t->queue_;
             t->queue_ = nullptr;
