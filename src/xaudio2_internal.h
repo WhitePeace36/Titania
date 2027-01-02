@@ -461,13 +461,9 @@ struct Send {
  * and unpinning off-lock runs guest Release() under AppCall (skipping guest calls and deferring
  * delete via retire drain on tt_unwind_ending / tt_nosuspend). */
 struct FxParamsBox;
-inline FxParamsBox *g_fx_params_retire_head = nullptr;
+extern FxParamsBox *g_fx_params_retire_head;
+extern tt_retire_drain_hook g_fx_params_retire_hook;
 inline void drain_retired_fx_params();
-inline tt_retire_drain_hook g_fx_params_retire_hook = { drain_retired_fx_params, nullptr, 0u, 0u };
-__attribute__((constructor)) static void g_fx_params_retire_hook_reg(void)
-{
-    tt_retire_drain_register(&g_fx_params_retire_hook);
-}
 struct FxParamsBox {
     LONG refs = 1;
     IXAPOParameters *p;
@@ -501,43 +497,7 @@ struct FxParamsBox {
         }
     }
 };
-inline void repush_retired_fx_params(void *p)
-{
-    auto *rem = static_cast<FxParamsBox *>(p);
-    if (!rem) return;
-    FxParamsBox *tail = rem;
-    while (tail->retired_next) tail = tail->retired_next;
-    FxParamsBox *h = __atomic_load_n(&g_fx_params_retire_head, __ATOMIC_RELAXED);
-    do { tail->retired_next = h; }
-    while (!__atomic_compare_exchange_n(&g_fx_params_retire_head, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_fx_params_retire_hook);
-}
-inline WINAPI __attribute__((noinline, cold)) void drain_retired_fx_params_slow()
-{
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-        tt_retire_drain_mark(&g_fx_params_retire_hook);
-        return;
-    }
-    tt::UnwindUndo repush(nullptr, repush_retired_fx_params, /*at_end=*/true);
-    FxParamsBox *list = nullptr;
-    {
-        tt::NoStop ns;
-        list = __atomic_exchange_n(&g_fx_params_retire_head, (FxParamsBox *)nullptr, __ATOMIC_ACQ_REL);
-        repush.held(list);
-    }
-    while (list) {
-        FxParamsBox *next = nullptr;
-        {
-            tt::NoStop ns;
-            next = list->retired_next;
-            repush.held(next);
-            list->retired_next = nullptr;
-        }
-        delete list;
-        list = next;
-    }
-    repush.end();
-}
+WINAPI __attribute__((noinline, cold)) void drain_retired_fx_params_slow();
 inline void drain_retired_fx_params()
 {
     if (__builtin_expect(__atomic_load_n(&g_fx_params_retire_head, __ATOMIC_ACQUIRE) != nullptr, 0))

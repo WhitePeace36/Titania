@@ -6342,3 +6342,705 @@ TT_EXPORTS("mf", mf_ext,
     TT_X(MFCreatePMPMediaSession), TT_X(MFCreatePMPServer), TT_X(MFCreatePMPHost),
     TT_X(AppendPropVariant), TT_X(ConvertPropVariant), TT_X(CopyPropertyStore), TT_X(ExtractPropVariant), TT_X(MergePropertyStore),
     TT_X(MFReadSequencerSegmentOffset))
+
+namespace tt_mfattr {
+
+void unkbox_drop(void *p) { tt::ComBoxPin<tt::IUnknown>::drop(p); }
+void unk_drop(void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+void unkbox_free_only(void *p) { if (p && !tt_unwind_ending) delete static_cast<UnkBox *>(p); }
+
+Value::Value(const Value &o) : vt(o.vt), bytes(o.bytes)
+{
+    memcpy(&g, &o.g, sizeof g);
+    if (vt == T_UNKNOWN && unk_box) unk_box->pin();
+}
+
+Value &Value::operator=(const Value &o)
+{
+    if (this != &o) {
+        clear();
+        vt = o.vt; bytes = o.bytes; memcpy(&g, &o.g, sizeof g);
+        if (vt == T_UNKNOWN && unk_box) unk_box->pin();
+    }
+    return *this;
+}
+
+Value &Value::operator=(Value &&o) noexcept
+{
+    if (this != &o) {
+        clear();
+        vt = o.vt; bytes = std::move(o.bytes); memcpy(&g, &o.g, sizeof g);
+        o.vt = 0; o.u64 = 0;
+    }
+    return *this;
+}
+
+Value::~Value() { clear(); }
+
+void Value::clear()
+{
+    UnkBox *b = (vt == T_UNKNOWN) ? unk_box : nullptr;
+    vt = 0; u64 = 0; bytes.clear();
+    if (b && !tt_unwind_ending) b->unpin();
+}
+
+bool Value::operator==(const Value &o) const
+{
+    if (vt != o.vt) return false;
+    switch (vt) {
+    case T_UINT32: return u32 == o.u32;
+    case T_UINT64: return u64 == o.u64;
+    case T_DOUBLE: return d == o.d;
+    case T_GUID: return guid_eq(g, o.g);
+    case T_UNKNOWN: return unk_ptr() == o.unk_ptr();
+    default: return bytes == o.bytes;
+    }
+}
+
+bool copy_value(const Value &src, Value *dst)
+{
+    dst->clear();
+    if (!src.bytes.empty()) {
+        if (!tt::try_vec_grow(dst->bytes, src.bytes.size())) return false;
+        dst->bytes.assign(src.bytes.begin(), src.bytes.end());
+    }
+    dst->vt = src.vt;
+    memcpy(&dst->g, &src.g, sizeof(dst->g));
+    if (dst->vt == T_UNKNOWN && dst->unk_box) dst->unk_box->pin();
+    return true;
+}
+
+static inline __attribute__((always_inline)) Value *find_item(AttrVec *items, const GUID &k)
+{
+    for (auto &i : *items) if (guid_eq(i.first, k)) return &i.second;
+    return nullptr;
+}
+
+static WINAPI __attribute__((noinline, cold, noipa)) HRESULT set_scalar_slow_ms(
+    tt::CallMutex *lock, AttrVec *items, const GUID *key, DWORD vt, const void *src, size_t n)
+{
+    Value v;
+    v.vt = vt;
+    if (n == 4) { UINT x; memcpy(&x, src, 4); v.u32 = x; }
+    else if (n == 8) { ULONGLONG x; memcpy(&x, src, 8); v.u64 = x; }
+    else { GUID x; memcpy(&x, src, 16); v.g = x; }
+    Value dropped;
+    {
+        tt::CallLock l(lock);
+        if (Value *e = find_item(items, *key)) {
+            dropped = std::move(*e);
+            *e = std::move(v);
+        } else {
+            if (!tt::try_vec_grow(*items, items->size() + 1)) return E_OUTOFMEMORY;
+            items->push_back({ *key, std::move(v) });
+        }
+    }
+    return S_OK;
+}
+
+WINAPI __attribute__((no_stack_protector, noinline, noipa)) HRESULT set_scalar_ms(
+    tt::CallMutex *lock, AttrVec *items, const GUID *pk, DWORD vt, const void *src, size_t n)
+{
+    GUID key;
+    if (!pk || !tt_probe_read_guid_ms(pk, &key)) return E_POINTER;
+    {
+        tt::CallLock l(lock);
+        Value *v = find_item(items, key);
+        if (__builtin_expect(v && v->vt == vt, 1)) {
+            if (n == 4) { UINT x; memcpy(&x, src, 4); v->u32 = x; }
+            else if (n == 8) { ULONGLONG x; memcpy(&x, src, 8); v->u64 = x; }
+            else { GUID x; memcpy(&x, src, 16); v->g = x; }
+            return S_OK;
+        }
+    }
+    return set_scalar_slow_ms(lock, items, &key, vt, src, n);
+}
+
+WINAPI __attribute__((no_stack_protector, noinline, noipa)) HRESULT get_len_ms(
+    tt::CallMutex *lock, AttrVec *items, const GUID *pk, DWORD vt, UINT *out, bool is_str)
+{
+    GUID key;
+    if (!pk || !tt_probe_read_guid_ms(pk, &key)) return E_POINTER;
+    UINT sz = 0;
+    {
+        tt::CallLock l(lock);
+        Value *v = find_item(items, key);
+        if (!v) return MF_E_ATTRIBUTENOTFOUND;
+        if (v->vt != vt) return MF_E_INVALIDTYPE;
+        size_t nb = v->bytes.size();
+        sz = is_str ? (nb >= 2 ? (UINT)(nb / 2 - 1) : 0u) : (UINT)nb;
+    }
+    if (out && !tt_probe_poke_copy(out, &sz, sizeof(sz))) return E_POINTER;
+    return S_OK;
+}
+
+static WINAPI __attribute__((noinline, cold, noipa)) HRESULT get_bytes_large_ms(
+    tt::CallMutex *lock, AttrVec *items, const GUID *key, DWORD vt,
+    void *buf, UINT size, UINT *out_len, bool is_str)
+{
+    uint8_t *heap_buf = nullptr;
+    tt::UnwindUndo heap_undo((void *)nullptr, [](void *p) { if (p && !tt_unwind_ending) delete[] static_cast<uint8_t *>(p); });
+    size_t nb = 0;
+    UINT out_val = 0;
+    bool too_small = false;
+    {
+        tt::CallLock l(lock);
+        Value *v = find_item(items, *key);
+        if (!v) return MF_E_ATTRIBUTENOTFOUND;
+        if (v->vt != vt) return MF_E_INVALIDTYPE;
+        nb = v->bytes.size();
+        size_t need = is_str ? (nb / 2) : nb;
+        out_val = is_str ? (need ? (UINT)(need - 1) : 0u) : (UINT)nb;
+        if (!buf || size < need) {
+            too_small = true;
+        } else if (nb > 0) {
+            heap_buf = new (std::nothrow) uint8_t[nb];
+            if (!heap_buf) return E_OUTOFMEMORY;
+            heap_undo.held(heap_buf);
+            memcpy(heap_buf, v->bytes.data(), nb);
+        }
+    }
+    HRESULT hr = S_OK;
+    if (out_len && !tt_probe_poke_copy(out_len, &out_val, sizeof(out_val))) hr = E_POINTER;
+    else if (too_small) hr = E_NOT_SUFFICIENT_BUFFER;
+    else if (nb > 0 && !tt_probe_poke_copy(buf, heap_buf, nb)) hr = E_POINTER;
+    if (heap_buf) {
+        tt::NoStop ns;
+        heap_undo.end();
+        delete[] heap_buf;
+    }
+    return hr;
+}
+
+WINAPI __attribute__((no_stack_protector, noinline, noipa)) HRESULT get_bytes_ms(
+    tt::CallMutex *lock, AttrVec *items, const GUID *pk, DWORD vt,
+    void *buf, UINT size, UINT *out_len, bool is_str)
+{
+    GUID key;
+    if (!pk || !tt_probe_read_guid_ms(pk, &key)) return E_POINTER;
+    alignas(16) uint8_t small[512];
+    size_t nb = 0;
+    UINT out_val = 0;
+    bool too_small = false;
+    bool need_large = false;
+    {
+        tt::CallLock l(lock);
+        Value *v = find_item(items, key);
+        if (!v) return MF_E_ATTRIBUTENOTFOUND;
+        if (v->vt != vt) return MF_E_INVALIDTYPE;
+        nb = v->bytes.size();
+        size_t need = is_str ? (nb / 2) : nb;
+        out_val = is_str ? (need ? (UINT)(need - 1) : 0u) : (UINT)nb;
+        if (!buf || size < need) {
+            too_small = true;
+        } else if (nb > sizeof(small)) {
+            need_large = true;
+        } else if (nb > 0) {
+            tt_block_move(small, v->bytes.data(), nb);
+        }
+    }
+    if (__builtin_expect(need_large, 0))
+        return get_bytes_large_ms(lock, items, &key, vt, buf, size, out_len, is_str);
+    if (out_len && !tt_probe_poke_copy(out_len, &out_val, sizeof(out_val))) return E_POINTER;
+    if (too_small) return E_NOT_SUFFICIENT_BUFFER;
+    if (nb > 0 && !tt_probe_poke_copy(buf, small, nb)) return E_POINTER;
+    return S_OK;
+}
+
+bool from_prop(const PROPVARIANT &p, Value *v, HRESULT *err)
+{
+    v->clear();
+    if (err) *err = MF_E_INVALIDTYPE;
+    const void *pp = &p;
+    __asm__("" : "+r"(pp));
+    PROPVARIANT pv = {};
+    if (!pp || !tt_mem_readable(pp, sizeof(pv)) || !tt_probe_peek_copy(&pv, pp, sizeof(pv))) {
+        if (err) *err = E_POINTER;
+        return false;
+    }
+    switch (pv.vt) {
+    case VT_UI4: v->vt = T_UINT32; v->u32 = pv.ulVal; return true;
+    case VT_UI8: v->vt = T_UINT64; v->u64 = pv.uhVal; return true;
+    case VT_R8: v->vt = T_DOUBLE; v->d = pv.dblVal; return true;
+    case VT_CLSID:
+        if (!pv.puuid) return false;
+        if (!tt_mem_readable(pv.puuid, sizeof(GUID)) || !tt_probe_peek_copy(&v->g, pv.puuid, sizeof(GUID))) {
+            if (err) *err = E_POINTER;
+            return false;
+        }
+        v->vt = T_GUID;
+        return true;
+    case VT_LPWSTR: {
+        if (!pv.pwszVal) return false;
+        std::u16string ws;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(pv.pwszVal, ws, false, &oom)) {
+            if (err) *err = oom ? E_OUTOFMEMORY : E_POINTER;
+            return false;
+        }
+        size_t n1 = 0, bytes = 0;
+        if (!tt::checked_add(ws.size(), (size_t)1, &n1) || !tt::checked_mul(n1, sizeof(WCHAR), &bytes) ||
+            !tt::try_vec_grow(v->bytes, bytes)) {
+            if (err) *err = E_OUTOFMEMORY;
+            return false;
+        }
+        v->bytes.resize(bytes);
+        if (!ws.empty()) memcpy(v->bytes.data(), ws.data(), ws.size() * sizeof(WCHAR));
+        v->bytes[bytes - 2] = 0;
+        v->bytes[bytes - 1] = 0;
+        v->vt = T_STRING;
+        return true;
+    }
+    case VT_VECTOR | VT_UI1: {
+        if (pv.blob.cbSize) {
+            if (!pv.blob.pBlobData || !tt_mem_readable(pv.blob.pBlobData, pv.blob.cbSize)) {
+                if (err) *err = E_POINTER;
+                return false;
+            }
+            if (!tt::try_vec_grow(v->bytes, pv.blob.cbSize)) {
+                if (err) *err = E_OUTOFMEMORY;
+                return false;
+            }
+            v->bytes.resize(pv.blob.cbSize);
+            if (!tt_probe_peek_copy(v->bytes.data(), pv.blob.pBlobData, pv.blob.cbSize)) {
+                v->bytes.clear();
+                if (err) *err = E_POINTER;
+                return false;
+            }
+        }
+        v->vt = T_BLOB;
+        return true;
+    }
+    case VT_UNKNOWN: {
+        tt::IUnknown *u = (tt::IUnknown *)pv.punkVal;
+        if (u) {
+            if (!tt_probe_com_iface(u, 3, true)) {
+                if (err) *err = E_INVALIDARG;
+                return false;
+            }
+            auto *b = new (std::nothrow) UnkBox(u);
+            if (!b) {
+                if (err) *err = E_OUTOFMEMORY;
+                return false;
+            }
+            tt::UnwindUndo b_undo(b, unkbox_free_only);
+            { tt::AppCall app; u->AddRef(); }
+            b_undo.end();
+            v->vt = T_UNKNOWN; v->unk_box = b;
+        } else {
+            v->vt = T_UNKNOWN; v->unk_box = nullptr;
+        }
+        return true;
+    }
+    }
+    return false;
+}
+
+HRESULT to_prop_unk(tt::IUnknown *u, PROPVARIANT *p)
+{
+    if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
+    PROPVARIANT empty = {};
+    if (!tt_probe_poke_copy(p, &empty, sizeof(empty))) return E_POINTER;
+    PROPVARIANT local = {};
+    local.vt = (USHORT)T_UNKNOWN;
+    local.punkVal = u;
+    if (u && !tt::com_addref_safe(u)) return E_NOINTERFACE;
+    if (!tt_probe_poke_copy(p, &local, sizeof(local))) {
+        tt::com_release_safe(u);
+        return E_POINTER;
+    }
+    return S_OK;
+}
+
+HRESULT to_prop(const Value &v, PROPVARIANT *p)
+{
+    if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
+    if (v.vt == T_UNKNOWN) return to_prop_unk(v.unk_ptr(), p);
+    PROPVARIANT empty = {};
+    if (!tt_probe_poke_copy(p, &empty, sizeof(empty))) return E_POINTER;
+    PROPVARIANT local = {};
+    void *alloc = nullptr;
+    switch (v.vt) {
+    case T_UINT32: local.ulVal = v.u32; break;
+    case T_UINT64: local.uhVal = v.u64; break;
+    case T_DOUBLE: local.dblVal = v.d; break;
+    case T_GUID:
+        if (!(alloc = co_alloc(sizeof(GUID)))) return E_OUTOFMEMORY;
+        memcpy(alloc, &v.g, sizeof(GUID));
+        local.puuid = (GUID *)alloc;
+        break;
+    case T_STRING:
+        if (!(alloc = co_alloc(v.bytes.size() ? v.bytes.size() : sizeof(WCHAR)))) return E_OUTOFMEMORY;
+        if (!v.bytes.empty()) memcpy(alloc, v.bytes.data(), v.bytes.size());
+        else memset(alloc, 0, sizeof(WCHAR));
+        local.pwszVal = (WCHAR *)alloc;
+        break;
+    case T_BLOB:
+        if (!(alloc = co_alloc(v.bytes.size() ? v.bytes.size() : 1))) return E_OUTOFMEMORY;
+        if (!v.bytes.empty()) memcpy(alloc, v.bytes.data(), v.bytes.size());
+        local.blob.pBlobData = (BYTE *)alloc;
+        local.blob.cbSize = (ULONG)v.bytes.size();
+        break;
+    }
+    local.vt = (USHORT)v.vt;
+    if (!tt_probe_poke_copy(p, &local, sizeof(local))) {
+        co_free(alloc);
+        return E_POINTER;
+    }
+    return S_OK;
+}
+
+void attr_drain(AttrVec *items)
+{
+    while (!items->empty()) {
+        Value v = std::move(items->back().second);
+        items->pop_back();
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        v.clear();
+    }
+}
+
+HRESULT attr_get(tt::CallMutex *lock, AttrVec *items, const GUID *pk, DWORD vt, Value *out)
+{
+    GUID key;
+    if (!pk || !tt_probe_read_guid_ms(pk, &key)) return E_POINTER;
+    CallLock l(lock);
+    Value *v = find_item(items, key);
+    if (!v) return MF_E_ATTRIBUTENOTFOUND;
+    if (v->vt != vt) return MF_E_INVALIDTYPE;
+    if (!copy_value(*v, out)) return E_OUTOFMEMORY;
+    return S_OK;
+}
+
+HRESULT attr_set_key(tt::CallMutex *lock, AttrVec *items, const GUID &key, Value &&v)
+{
+    Value dropped;
+    {
+        CallLock l(lock);
+        if (Value *e = find_item(items, key)) {
+            dropped = std::move(*e);
+            *e = std::move(v);
+        } else {
+            if (!tt::try_vec_grow(*items, items->size() + 1)) return E_OUTOFMEMORY;
+            items->push_back({ key, std::move(v) });
+        }
+    }
+    return S_OK;
+}
+
+WINAPI HRESULT attr_get_item(tt::CallMutex *lock, AttrVec *items, const GUID *pk, PROPVARIANT *value)
+{
+    GUID key;
+    if (!pk || !tt_probe_read_guid_ms(pk, &key)) return E_POINTER;
+    Value copy;
+    {
+        CallLock l(lock);
+        Value *v = find_item(items, key);
+        if (!v) return MF_E_ATTRIBUTENOTFOUND;
+        if (!value) return S_OK;
+        if (!copy_value(*v, &copy)) return E_OUTOFMEMORY;
+    }
+    if (copy.vt == T_UNKNOWN) {
+        tt::ComBoxPin<tt::IUnknown> pin(copy.unk_box);
+        copy.unk_box = nullptr;
+        copy.vt = 0;
+        return to_prop_unk(pin.get(), value);
+    }
+    return to_prop(copy, value);
+}
+
+WINAPI HRESULT attr_compare_item(IMFAttributes_ *self, tt::CallMutex *lock, AttrVec *items, const GUID *pk,
+                                 const PROPVARIANT &value, BOOL *result)
+{
+    if (!result || !tt_mem_writable(result, sizeof(*result))) return E_POINTER;
+    GUID key;
+    if (!pk || !tt_probe_read_guid_ms(pk, &key)) return E_POINTER;
+    tt::SelfPin<IMFAttributes_> pin_self(self);
+    Value want;
+    HRESULT ferr = MF_E_INVALIDTYPE;
+    if (!from_prop(value, &want, &ferr)) {
+        if (ferr == E_POINTER || ferr == E_OUTOFMEMORY) return ferr;
+        BOOL f = FALSE;
+        return tt_probe_poke_copy(result, &f, sizeof(f)) ? S_OK : E_POINTER;
+    }
+    BOOL eq = FALSE;
+    {
+        CallLock l(lock);
+        Value *v = find_item(items, key);
+        eq = (v && *v == want) ? TRUE : FALSE;
+    }
+    return tt_probe_poke_copy(result, &eq, sizeof(eq)) ? S_OK : E_POINTER;
+}
+
+WINAPI HRESULT attr_compare(IMFAttributes_ *me, IMFAttributes_ *theirs, int match, BOOL *result)
+{
+    if (!theirs || !result) return E_POINTER;
+    if (match < 0 || match > 4) return E_INVALIDARG;
+    UINT mine_n = 0, their_n = 0;
+    me->GetCount(&mine_n);
+    theirs->GetCount(&their_n);
+    auto contains = [](IMFAttributes_ *a, IMFAttributes_ *b) {   /* every item of a is in b, equal */
+        UINT n = 0; a->GetCount(&n);
+        for (UINT i = 0; i < n; i++) {
+            GUID k; PROPVARIANT pv; BOOL eq = FALSE;
+            if (a->GetItemByIndex(i, &k, &pv) < 0) return false;
+            b->CompareItem(k, pv, &eq);
+            tt_PropVariantClear(&pv);
+            if (!eq) return false;
+        }
+        return true;
+    };
+    switch (match) {
+    case 0: *result = contains(me, theirs); break;                            /* MF_ATTRIBUTES_MATCH_OUR_ITEMS */
+    case 1: *result = contains(theirs, me); break;                            /* THEIR_ITEMS */
+    case 2: *result = mine_n == their_n && contains(me, theirs); break;       /* ALL_ITEMS */
+    case 3: {                                                                  /* INTERSECTION */
+        bool ok = true;
+        UINT n = mine_n;
+        for (UINT i = 0; i < n && ok; i++) {
+            GUID k; PROPVARIANT pv; DWORD t;
+            if (me->GetItemByIndex(i, &k, &pv) < 0) break;
+            if (theirs->GetItemType(k, &t) >= 0) { BOOL eq = FALSE; theirs->CompareItem(k, pv, &eq); ok = eq; }
+            tt_PropVariantClear(&pv);
+        }
+        *result = ok;
+        break;
+    }
+    case 4: *result = mine_n <= their_n ? contains(me, theirs) : contains(theirs, me); break;   /* SMALLER */
+    }
+    return S_OK;
+}
+
+WINAPI HRESULT attr_get_alloc_string(tt::CallMutex *lock, AttrVec *items, const GUID *pk, WCHAR **out, UINT *len)
+{
+    if (!out || !len || !tt_mem_writable(out, sizeof(*out)) || !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
+    WCHAR *z = nullptr;
+    if (!tt_probe_poke_copy(out, &z, sizeof(z))) return E_POINTER;
+    Value v;
+    HRESULT hr = attr_get(lock, items, pk, T_STRING, &v);
+    if (hr < 0) return hr;
+    size_t bytes = v.bytes.size() ? v.bytes.size() : sizeof(WCHAR);
+    WCHAR *buf = (WCHAR *)co_alloc(bytes);
+    if (!buf) {
+        UINT zero = 0;
+        (void)tt_probe_poke_copy(len, &zero, sizeof(zero));
+        return E_OUTOFMEMORY;
+    }
+    if (!v.bytes.empty()) memcpy(buf, v.bytes.data(), v.bytes.size());
+    else memset(buf, 0, sizeof(WCHAR));
+    UINT cch = v.bytes.size() >= 2 ? (UINT)(v.bytes.size() / 2 - 1) : 0u;
+    if (!tt_probe_poke_copy(len, &cch, sizeof(cch)) || !tt_probe_poke_copy(out, &buf, sizeof(buf))) {
+        co_free(buf);
+        return E_POINTER;
+    }
+    return S_OK;
+}
+
+WINAPI HRESULT attr_get_alloc_blob(tt::CallMutex *lock, AttrVec *items, const GUID *pk, BYTE **out, UINT *size)
+{
+    if (!out || !size || !tt_mem_writable(out, sizeof(*out)) || !tt_mem_writable(size, sizeof(*size))) return E_POINTER;
+    BYTE *z = nullptr;
+    UINT zero = 0;
+    if (!tt_probe_poke_copy(out, &z, sizeof(z)) || !tt_probe_poke_copy(size, &zero, sizeof(zero))) return E_POINTER;
+    Value v;
+    HRESULT hr = attr_get(lock, items, pk, T_BLOB, &v);
+    if (hr < 0) return hr;
+    BYTE *buf = (BYTE *)co_alloc(v.bytes.size() ? v.bytes.size() : 1);
+    if (!buf) return E_OUTOFMEMORY;
+    if (!v.bytes.empty()) memcpy(buf, v.bytes.data(), v.bytes.size());
+    UINT sz = (UINT)v.bytes.size();
+    if (!tt_probe_poke_copy(size, &sz, sizeof(sz)) || !tt_probe_poke_copy(out, &buf, sizeof(buf))) {
+        co_free(buf);
+        return E_POINTER;
+    }
+    return S_OK;
+}
+
+WINAPI HRESULT attr_get_unknown(tt::CallMutex *lock, AttrVec *items, const GUID *pk, const GUID *piid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    void *z = nullptr;
+    if (!tt_probe_poke_copy(out, &z, sizeof(z))) return E_POINTER;
+    GUID key;
+    if (!pk || !tt_probe_read_guid_ms(pk, &key)) return E_POINTER;
+    tt::ComBoxPin<tt::IUnknown> pin;
+    {
+        CallLock l(lock);
+        Value *v = find_item(items, key);
+        if (!v) return MF_E_ATTRIBUTENOTFOUND;
+        if (v->vt != T_UNKNOWN) return MF_E_INVALIDTYPE;
+        if (v->unk_box) {
+            v->unk_box->pin();
+            pin.set(v->unk_box);
+        }
+    }
+    if (!pin) return E_NOINTERFACE;
+    GUID g;
+    if (!piid || !tt_probe_read_guid_ms(piid, &g)) return E_POINTER;
+    tt::IUnknown *u = pin.get();
+    if (!tt_probe_com_iface(u, 3, true)) return E_NOINTERFACE;
+    void *res = nullptr;
+    HRESULT hr;
+    {
+        asm volatile("" : "+m"(g));
+        tt::AppCall app;
+        hr = u->QueryInterface(g, &res);
+    }
+    tt::UnwindUndo res_undo((hr >= 0 && res) ? res : nullptr, unk_drop);
+    pin.reset();
+    res_undo.back();
+    res_undo.end();
+    if (hr >= 0 && !tt_probe_poke_copy(out, &res, sizeof(res))) {
+        tt::com_release_safe(static_cast<tt::IUnknown *>(res));
+        return E_POINTER;
+    }
+    return hr;
+}
+
+WINAPI HRESULT attr_set_item(IMFAttributes_ *self, tt::CallMutex *lock, AttrVec *items, const GUID *pk,
+                             const PROPVARIANT &value)
+{
+    GUID key;
+    if (!pk || !tt_probe_read_guid_ms(pk, &key)) return E_POINTER;
+    tt::SelfPin<IMFAttributes_> pin_self(self);
+    Value v;
+    HRESULT err = MF_E_INVALIDTYPE;
+    if (!from_prop(value, &v, &err)) return err;
+    return attr_set_key(lock, items, key, std::move(v));
+}
+
+WINAPI HRESULT attr_delete_item(tt::CallMutex *lock, AttrVec *items, const GUID *pk)
+{
+    GUID key;
+    if (!pk || !tt_probe_read_guid_ms(pk, &key)) return E_POINTER;
+    Value dropped;
+    {
+        CallLock l(lock);
+        for (size_t i = 0; i < items->size(); i++) {
+            if (guid_eq((*items)[i].first, key)) {
+                dropped = std::move((*items)[i].second);
+                items->erase(items->begin() + (long)i);
+                break;
+            }
+        }
+    }
+    return S_OK;
+}
+
+WINAPI HRESULT attr_delete_all(tt::CallMutex *lock, AttrVec *items)
+{
+    AttrVec dropped;
+    {
+        CallLock l(lock);
+        dropped.swap(*items);
+    }
+    return S_OK;
+}
+
+WINAPI HRESULT attr_set_string(tt::CallMutex *lock, AttrVec *items, const GUID *pk, const WCHAR *value)
+{
+    if (!value) return E_INVALIDARG;
+    GUID key;
+    if (!pk || !tt_probe_read_guid_ms(pk, &key)) return E_POINTER;
+    std::u16string ws;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(value, ws, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+    size_t n1 = 0, bytes = 0;
+    if (!tt::checked_add(ws.size(), (size_t)1, &n1) || !tt::checked_mul(n1, sizeof(WCHAR), &bytes))
+        return E_OUTOFMEMORY;
+    Value v;
+    v.vt = T_STRING;
+    if (!tt::try_vec_grow(v.bytes, bytes)) return E_OUTOFMEMORY;
+    v.bytes.resize(bytes);
+    if (!ws.empty()) memcpy(v.bytes.data(), ws.data(), ws.size() * sizeof(WCHAR));
+    v.bytes[bytes - 2] = 0;
+    v.bytes[bytes - 1] = 0;
+    return attr_set_key(lock, items, key, std::move(v));
+}
+
+WINAPI HRESULT attr_set_blob(tt::CallMutex *lock, AttrVec *items, const GUID *pk, const BYTE *buf, UINT size)
+{
+    if (!buf && size) return E_INVALIDARG;
+    GUID key;
+    if (!pk || !tt_probe_read_guid_ms(pk, &key)) return E_POINTER;
+    Value v;
+    v.vt = T_BLOB;
+    if (size) {
+        if (!tt_mem_readable(buf, size)) return E_POINTER;
+        if (!tt::try_vec_grow(v.bytes, size)) return E_OUTOFMEMORY;
+        v.bytes.resize(size);
+        if (!tt_probe_peek_copy(v.bytes.data(), buf, size)) return E_POINTER;
+    }
+    return attr_set_key(lock, items, key, std::move(v));
+}
+
+WINAPI HRESULT attr_set_unknown(IMFAttributes_ *self, tt::CallMutex *lock, AttrVec *items, const GUID *pk,
+                                tt::IUnknown *unk)
+{
+    GUID key;
+    if (!pk || !tt_probe_read_guid_ms(pk, &key)) return E_POINTER;
+    tt::SelfPin<IMFAttributes_> pin_self(self);
+    Value v;
+    v.vt = T_UNKNOWN;
+    if (unk) {
+        if (!tt_probe_com_iface(unk, 3, true)) return E_INVALIDARG;
+        auto *b = new (std::nothrow) UnkBox(unk);
+        if (!b) return E_OUTOFMEMORY;
+        tt::UnwindUndo b_undo(b, unkbox_free_only);
+        { tt::AppCall app; unk->AddRef(); }
+        b_undo.end();
+        v.unk_box = b;
+    } else {
+        v.unk_box = nullptr;
+    }
+    return attr_set_key(lock, items, key, std::move(v));
+}
+
+WINAPI HRESULT attr_get_item_by_index(tt::CallMutex *lock, AttrVec *items, UINT index, GUID *key, PROPVARIANT *value)
+{
+    GUID k_out = {};
+    Value copy;
+    {
+        CallLock l(lock);
+        if (index >= items->size()) return E_INVALIDARG;
+        k_out = (*items)[index].first;
+        if (value && !copy_value((*items)[index].second, &copy)) return E_OUTOFMEMORY;
+    }
+    if (key && !tt_probe_poke_copy(key, &k_out, sizeof(k_out))) return E_POINTER;
+    if (!value) return S_OK;
+    if (copy.vt == T_UNKNOWN) {
+        tt::ComBoxPin<tt::IUnknown> pin(copy.unk_box);
+        copy.unk_box = nullptr;
+        copy.vt = 0;
+        return to_prop_unk(pin.get(), value);
+    }
+    return to_prop(copy, value);
+}
+
+WINAPI HRESULT attr_copy_all(IMFAttributes_ *me, tt::CallMutex *lock, AttrVec *items, IMFAttributes_ *dest)
+{
+    if (!dest) return E_POINTER;
+    if (dest == me) return S_OK;
+    AttrVec snap;
+    {
+        CallLock l(lock);
+        if (!items->empty()) {
+            if (!tt::try_vec_grow(snap, items->size())) return E_OUTOFMEMORY;
+            for (const auto &it : *items) {
+                Value copy;
+                if (!copy_value(it.second, &copy)) return E_OUTOFMEMORY;
+                snap.push_back({ it.first, std::move(copy) });
+            }
+        }
+    }
+    dest->DeleteAllItems();
+    for (auto &i : snap) {
+        PROPVARIANT pv;
+        if (to_prop(i.second, &pv) < 0) return E_OUTOFMEMORY;
+        dest->SetItem(i.first, pv);
+        tt_PropVariantClear(&pv);
+    }
+    return S_OK;
+}
+
+} // namespace tt_mfattr

@@ -27,15 +27,7 @@ struct tt_completing {
     uint32_t under_way = 0, waiters = 0;
     pthread_mutex_t *wait_m = nullptr;
 
-    static void undo_waiter(void *arg)
-    {
-        auto *self = static_cast<tt_completing *>(arg);
-        if (!self) return;
-        pthread_mutex_t *m = __atomic_load_n(&self->wait_m, __ATOMIC_ACQUIRE);
-        if (!m) return;
-        tt::PlainLock l(*m);
-        if (self->waiters) self->waiters--;
-    }
+    static void undo_waiter(void *arg);
 
     void begin() { tt_nosuspend_enter(); under_way++; }
     void end(pthread_cond_t *c)
@@ -43,26 +35,7 @@ struct tt_completing {
         if (--under_way == 0 && waiters) pthread_cond_broadcast(c);
         tt_nosuspend_leave();
     }
-    WINAPI __attribute__((noinline, cold)) void wait_slow(pthread_cond_t *c, pthread_mutex_t *m)
-    {
-        while (under_way && !tt_process_only_exiter()) {
-            pthread_mutex_unlock(m);
-            {
-                tt::UnwindUndo u(nullptr, undo_waiter, /*at_end=*/true);
-                pthread_mutex_lock(m);
-                if (under_way && !tt_process_only_exiter()) {
-                    __atomic_store_n(&wait_m, m, __ATOMIC_RELEASE);
-                    waiters++;
-                    u.held(this);
-                    while (under_way && !tt_process_only_exiter()) tt_cond_wait_look(c, m);
-                    waiters--;
-                    u.end();
-                }
-                pthread_mutex_unlock(m);
-            }
-            pthread_mutex_lock(m);
-        }
-    }
+    WINAPI __attribute__((noinline, cold)) void wait_slow(pthread_cond_t *c, pthread_mutex_t *m);
     __attribute__((always_inline)) void wait(pthread_cond_t *c, pthread_mutex_t *m)
     {
         if (__builtin_expect(under_way != 0, 0)) wait_slow(c, m);

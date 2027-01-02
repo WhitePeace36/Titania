@@ -6,6 +6,8 @@
  *   - tt_nt_timeout_to_rel_ns / tt_nt_timeout_to_ms: overflow-safe single-clock NT timeout conversion
  */
 #include "titania.h"
+#include "util/base64.h"
+#include "util/completing.h"
 #include "util/fd_sync.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
@@ -415,4 +417,38 @@ DWORD tt_nt_timeout_to_ms(const int64_t *timeout)
 {
     if (!timeout) return INFINITE;
     return tt_due_ms(nt_timeout_rel_100ns(timeout), INFINITE - 1u);
+}
+
+extern const char TT_BASE64_TABLE[65] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+void tt_completing::undo_waiter(void *arg)
+{
+    auto *self = static_cast<tt_completing *>(arg);
+    if (!self) return;
+    pthread_mutex_t *m = __atomic_load_n(&self->wait_m, __ATOMIC_ACQUIRE);
+    if (!m) return;
+    tt::PlainLock l(*m);
+    if (self->waiters) self->waiters--;
+}
+
+WINAPI __attribute__((noinline, cold)) void tt_completing::wait_slow(pthread_cond_t *c, pthread_mutex_t *m)
+{
+    while (under_way && !tt_process_only_exiter()) {
+        pthread_mutex_unlock(m);
+        {
+            tt::UnwindUndo u(nullptr, undo_waiter, /*at_end=*/true);
+            pthread_mutex_lock(m);
+            if (under_way && !tt_process_only_exiter()) {
+                __atomic_store_n(&wait_m, m, __ATOMIC_RELEASE);
+                waiters++;
+                u.held(this);
+                while (under_way && !tt_process_only_exiter()) tt_cond_wait_look(c, m);
+                waiters--;
+                u.end();
+            }
+            pthread_mutex_unlock(m);
+        }
+        pthread_mutex_lock(m);
+    }
 }

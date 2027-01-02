@@ -6672,6 +6672,52 @@ static WINAPI LONG tt_GdiGetCharDimensions(HDC h, TEXTMETRICW_ *tm, LONG *height
     if (height) *height = sz.cy;
     return (sz.cx / 26 + 1) / 2;
 }
+static const char *const tt_ea_jp_sans[] = { "Noto Sans CJK JP", "Noto Sans Mono CJK JP", "IPAexGothic", "IPAGothic", "VL Gothic", "TakaoPGothic", "Droid Sans Fallback", nullptr };
+static const char *const tt_ea_jp_mono[] = { "Noto Sans Mono CJK JP", "Noto Sans CJK JP", "IPAGothic", "IPAexGothic", "VL Gothic", "TakaoGothic", "Droid Sans Fallback", nullptr };
+static const char *const tt_ea_jp_serif[] = { "Noto Serif CJK JP", "IPAexMincho", "IPAMincho", "TakaoMincho", "Noto Sans CJK JP", nullptr };
+static const char *const tt_ea_sc_sans[] = { "Noto Sans CJK SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "Droid Sans Fallback", nullptr };
+static const char *const tt_ea_sc_serif[] = { "Noto Serif CJK SC", "AR PL UMing CN", "Noto Sans CJK SC", "WenQuanYi Micro Hei", nullptr };
+static const char *const tt_ea_tc_sans[] = { "Noto Sans CJK TC", "Noto Sans CJK HK", "WenQuanYi Micro Hei", "Droid Sans Fallback", nullptr };
+static const char *const tt_ea_tc_serif[] = { "Noto Serif CJK TC", "AR PL UMing TW", "Noto Sans CJK TC", "Noto Sans CJK HK", nullptr };
+static const char *const tt_ea_kr_sans[] = { "Noto Sans CJK KR", "NanumGothic", "UnDotum", "Baekmuk Gulim", "Droid Sans Fallback", nullptr };
+static const char *const tt_ea_kr_serif[] = { "Noto Serif CJK KR", "NanumMyeongjo", "UnBatang", "Baekmuk Batang", "Noto Sans CJK KR", nullptr };
+
+extern const tt_ea_font tt_ea_fonts[33] = {
+    { "MS Gothic", u"\uFF2D\uFF33 \u30B4\u30B7\u30C3\u30AF", "ja", tt_ea_jp_mono },
+    { "MS PGothic", u"\uFF2D\uFF33 \uFF30\u30B4\u30B7\u30C3\u30AF", "ja", tt_ea_jp_sans },
+    { "MS UI Gothic", nullptr, "ja", tt_ea_jp_sans },
+    { "MS Mincho", u"\uFF2D\uFF33 \u660E\u671D", "ja", tt_ea_jp_serif },
+    { "MS PMincho", u"\uFF2D\uFF33 \uFF30\u660E\u671D", "ja", tt_ea_jp_serif },
+    { "Meiryo", u"\u30E1\u30A4\u30EA\u30AA", "ja", tt_ea_jp_sans },
+    { "Meiryo UI", nullptr, "ja", tt_ea_jp_sans },
+    { "Yu Gothic", u"\u6E38\u30B4\u30B7\u30C3\u30AF", "ja", tt_ea_jp_sans },
+    { "Yu Gothic Medium", u"\u6E38\u30B4\u30B7\u30C3\u30AF Medium", "ja", tt_ea_jp_sans },
+    { "Yu Gothic UI", nullptr, "ja", tt_ea_jp_sans },
+    { "Yu Mincho", u"\u6E38\u660E\u671D", "ja", tt_ea_jp_serif },
+    { "Microsoft YaHei", u"\u5FAE\u8F6F\u96C5\u9ED1", "zh-cn", tt_ea_sc_sans },
+    { "Microsoft YaHei UI", nullptr, "zh-cn", tt_ea_sc_sans },
+    { "SimHei", u"\u9ED1\u4F53", "zh-cn", tt_ea_sc_sans },
+    { "DengXian", u"\u7B49\u7EBF", "zh-cn", tt_ea_sc_sans },
+    { "SimSun", u"\u5B8B\u4F53", "zh-cn", tt_ea_sc_serif },
+    { "NSimSun", u"\u65B0\u5B8B\u4F53", "zh-cn", tt_ea_sc_serif },
+    { "FangSong", u"\u4EFF\u5B8B", "zh-cn", tt_ea_sc_serif },
+    { "KaiTi", u"\u6977\u4F53", "zh-cn", tt_ea_sc_serif },
+    { "Microsoft JhengHei", u"\u5FAE\u8EDF\u6B63\u9ED1\u9AD4", "zh-tw", tt_ea_tc_sans },
+    { "Microsoft JhengHei UI", nullptr, "zh-tw", tt_ea_tc_sans },
+    { "PMingLiU", u"\u65B0\u7D30\u660E\u9AD4", "zh-tw", tt_ea_tc_serif },
+    { "MingLiU", u"\u7D30\u660E\u9AD4", "zh-tw", tt_ea_tc_serif },
+    { "DFKai-SB", u"\u6A19\u6977\u9AD4", "zh-tw", tt_ea_tc_serif },
+    { "Malgun Gothic", u"\uB9D1\uC740 \uACE0\uB515", "ko", tt_ea_kr_sans },
+    { "Gulim", u"\uAD74\uB9BC", "ko", tt_ea_kr_sans },
+    { "GulimChe", u"\uAD74\uB9BC\uCCB4", "ko", tt_ea_kr_sans },
+    { "Dotum", u"\uB3CB\uC6C0", "ko", tt_ea_kr_sans },
+    { "DotumChe", u"\uB3CB\uC6C0\uCCB4", "ko", tt_ea_kr_sans },
+    { "Batang", u"\uBC14\uD0D5", "ko", tt_ea_kr_serif },
+    { "BatangChe", u"\uBC14\uD0D5\uCCB4", "ko", tt_ea_kr_serif },
+    { "Gungsuh", u"\uAD81\uC11C", "ko", tt_ea_kr_serif },
+    { "GungsuhChe", u"\uAD81\uC11C\uCCB4", "ko", tt_ea_kr_serif },
+};
+
 TT_EXPORTS("gdi32", gdi_text_ansi, TT_X(GdiGetCharDimensions),
     TT_X(GetOutlineTextMetricsA), TT_X(GetCharacterPlacementA), TT_X(GetCharWidthFloatA), TT_X(GetCharABCWidthsFloatA), TT_X(PolyTextOutA),
     TT_X(TranslateCharsetInfo))

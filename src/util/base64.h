@@ -6,8 +6,7 @@
 #include <vector>
 
 /* Canonical RFC 4648 standard Base64 encode/decode helpers. */
-inline constexpr char TT_BASE64_TABLE[65] =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+extern const char TT_BASE64_TABLE[65];
 
 enum tt_base64_flags : unsigned {
     TT_B64_STRICT      = 0u, /* reject whitespace, invalid chars, misplaced padding, len%4==1 */
