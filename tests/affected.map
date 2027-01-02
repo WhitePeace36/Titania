@@ -31307,3 +31307,16 @@ src/user32_events.cpp                  ^test_h88_p2_wsi1_1440\b
 src/user32_xproc.cpp                   ^test_h88_p2_wsi1_1440\b
 src/gdi_dc.cpp                         ^test_h88_p2_wsi1_1440\b
 tests/test_h88_p2_wsi1_1440.c          ^test_h88_p2_wsi1_1440\b
+src/dwrite.cpp                         ^test_h88_p1_dlk1_1440\b
+src/com_runtime.cpp                    ^test_h88_p1_dlk1_1440\b
+src/orpc.cpp                           ^test_h88_p1_dlk1_1440\b
+src/misc.cpp                           ^test_h88_p1_dlk1_1440\b
+src/combase_winrt_co_ext.cpp           ^test_h88_p1_dlk1_1440\b
+src/ole32_ext.cpp                      ^test_h88_p1_dlk1_1440\b
+src/mfplat.cpp                         ^test_h88_p1_dlk1_1440\b
+src/mfsource.cpp                       ^test_h88_p1_dlk1_1440\b
+src/mfsession.cpp                      ^test_h88_p1_dlk1_1440\b
+src/mapi32.cpp                         ^test_h88_p1_dlk1_1440\b
+src/steam.cpp                          ^test_h88_p1_dlk1_1440\b
+src/opcservices.cpp                    ^test_h88_p1_dlk1_1440\b
+tests/test_h88_p1_dlk1_1440.c          ^test_h88_p1_dlk1_1440\b

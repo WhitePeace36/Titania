@@ -2589,7 +2589,7 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
         SerItem(SerItem &&o) noexcept
             : key(o.key), vt(o.vt), data(o.data), size(o.size), unk(o.unk)
         { o.data = nullptr; o.size = 0; o.unk = nullptr; }
-        ~SerItem() { free(data); if (unk) tt::com_release_safe(unk); }
+        ~SerItem() { free(data); }
         bool set_copy(const void *p, size_t n)
         {
             free(data); data = nullptr; size = 0;
@@ -2608,25 +2608,54 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
         bool marshaled_live = false;
         void drain_deferred()
         {
-            if (oom_unk) { tt::IUnknown *u = oom_unk; oom_unk = nullptr; tt::com_release_safe(u); }
+            if (tt::IUnknown *u = oom_unk) {
+                oom_unk = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(u);
+            }
             while (!deferred_release.empty()) {
                 tt::IUnknown *u = deferred_release.back();
                 deferred_release.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 if (u) tt::com_release_safe(u);
             }
         }
-        ~SerState()
+        static void destroy(void *p)
         {
-            drain_deferred();
-            if (marshaled_live)
-                for (const auto &it : items) if (it.vt == VT_UNKNOWN && it.size >= 4)
-                    release_marshaled_unk(it.data, it.size);
+            auto *st = static_cast<SerState *>(p);
+            if (!st) return;
+            if (!tt_unwind_ending && (st->oom_unk || !st->deferred_release.empty() || !st->items.empty())) {
+                tt::UnwindUndo retry(st, destroy, false, true);
+                st->drain_deferred();
+                while (!st->items.empty()) {
+                    SerItem &back = st->items.back();
+                    if (st->marshaled_live && back.vt == VT_UNKNOWN && back.size >= 4 && back.data) {
+                        BYTE *d = back.data;
+                        size_t sz = back.size;
+                        back.data = nullptr;
+                        back.size = 0;
+                        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                        tt::UnwindUndo d_u(d, free, false, true);
+                        release_marshaled_unk(d, sz);
+                        d_u.end();
+                        free(d);
+                        continue;
+                    }
+                    tt::IUnknown *u = back.unk;
+                    back.unk = nullptr;
+                    st->items.pop_back();
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    if (u) tt::com_release_safe(u);
+                }
+                retry.end();
+            }
+            delete st;
         }
     };
     tt::CallRefs refs;
     SerState *st = new (std::nothrow) SerState;
     if (!st) return E_OUTOFMEMORY;
-    refs.hold(st, [](void *p) { delete static_cast<SerState *>(p); });
+    refs.hold(st, SerState::destroy);
 
     HRESULT hr;
     { tt::AppCall app; hr = attr->LockStore(); }
@@ -2817,18 +2846,39 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
         WCHAR *wstr = nullptr;
         BYTE *blob = nullptr;
         uint32_t blob_len = 0;
-        tt::ComPtr<tt::IUnknown> unk;
+        tt::IUnknown *unk = nullptr;
         DeserItem() = default;
         DeserItem(DeserItem &&o) noexcept
             : key(o.key), vt(o.vt), u32(o.u32), u64(o.u64), dbl(o.dbl), guid(o.guid),
-              wstr(o.wstr), blob(o.blob), blob_len(o.blob_len), unk(std::move(o.unk))
-        { o.wstr = nullptr; o.blob = nullptr; o.blob_len = 0; }
+              wstr(o.wstr), blob(o.blob), blob_len(o.blob_len), unk(o.unk)
+        { o.wstr = nullptr; o.blob = nullptr; o.blob_len = 0; o.unk = nullptr; }
         ~DeserItem() { tt_heap_free(wstr); tt_heap_free(blob); }
     };
+    struct DeserState {
+        std::vector<DeserItem> items;
+        static void destroy(void *p)
+        {
+            auto *ds = static_cast<DeserState *>(p);
+            if (!ds) return;
+            if (!tt_unwind_ending && !ds->items.empty()) {
+                tt::UnwindUndo retry(ds, destroy, false, true);
+                while (!ds->items.empty()) {
+                    tt::IUnknown *u = ds->items.back().unk;
+                    ds->items.back().unk = nullptr;
+                    ds->items.pop_back();
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    if (u) tt::com_release_safe(u);
+                }
+                retry.end();
+            }
+            delete ds;
+        }
+    };
     tt::CallRefs refs;
-    auto *items = new (std::nothrow) std::vector<DeserItem>();
-    if (!items) return E_OUTOFMEMORY;
-    refs.hold(items, [](void *p) { delete static_cast<std::vector<DeserItem> *>(p); });
+    auto *dstate = new (std::nothrow) DeserState();
+    if (!dstate) return E_OUTOFMEMORY;
+    refs.hold(dstate, DeserState::destroy);
+    auto *items = &dstate->items;
     for (uint32_t i = 0; i < hdr[1] && hr >= 0; i++) {
         DeserItem it;
         hr = stm_read_all(stm, &it.key, sizeof it.key);
@@ -2895,7 +2945,7 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
                             hr = co_unmarshal(ms, IID_IUnknown, (void **)&u);
                         }
                         refs.undo(ms);
-                        if (hr >= 0) it.unk = tt::ComPtr<tt::IUnknown>(u);
+                        if (hr >= 0) it.unk = u;
                     }
                 }
                 refs.undo(mb);
@@ -2906,7 +2956,14 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
             hr = E_FAIL;
             break;
         }
-        if (hr >= 0) items->push_back(std::move(it));
+        if (hr >= 0) {
+            if (!tt::try_vec_grow(*items, items->size() + 1u)) {
+                if (tt::IUnknown *u = it.unk) { it.unk = nullptr; tt::com_release_safe(u); }
+                hr = E_OUTOFMEMORY;
+                break;
+            }
+            items->push_back(std::move(it));
+        }
     }
     if (hr < 0) return hr;
 
@@ -2927,7 +2984,7 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
             case VT_CLSID: hr = attr->SetGUID(it.key, it.guid); break;
             case VT_LPWSTR: hr = attr->SetString(it.key, it.wstr); break;
             case VT_VECTOR | VT_UI1: hr = attr->SetBlob(it.key, it.blob_len ? it.blob : empty_b.get(), it.blob_len); break;
-            case VT_UNKNOWN: hr = attr->SetUnknown(it.key, it.unk.get()); break;
+            case VT_UNKNOWN: hr = attr->SetUnknown(it.key, it.unk); break;
             }
             if (hr < 0) break;
         }

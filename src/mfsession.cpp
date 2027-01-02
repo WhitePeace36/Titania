@@ -1785,21 +1785,23 @@ public:
             IMFTransform_ *prev_t = nullptr;
             if (get_node_transform(prev, &prev_t) >= 0 && prev_t) {
                 refs.hold(prev_t, [](void *p) { tt::com_release_safe(static_cast<IMFTransform_ *>(p)); });
-                std::vector<IMFMediaType_ *> prev_outs;
-                for (DWORD i = 0; i < 32; i++) {
-                    IMFMediaType_ *mt = nullptr;
-                    HRESULT phr;
-                    { tt::AppCall app; phr = prev_t->GetOutputAvailableType(prev_out, i, &mt); }
-                    if (phr < 0 || !mt) break;
-                    refs.hold(mt, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
-                    if (!tt::try_vec_grow(prev_outs, prev_outs.size() + 1u)) break;
-                    prev_outs.push_back(mt);
-                }
-                for (IMFMediaType_ *mt : prev_outs) {
-                    if (!ok) {
+                tt::BoxVec<IMFMediaType_ *> prev_outs;
+                if (prev_outs.v) {
+                    for (DWORD i = 0; i < 32; i++) {
+                        IMFMediaType_ *mt = nullptr;
                         HRESULT phr;
-                        { tt::AppCall app; phr = prev_t->SetOutputType(prev_out, mt, 0); }
-                        if (phr >= 0 && try_with_in_type(mt)) ok = true;
+                        { tt::AppCall app; phr = prev_t->GetOutputAvailableType(prev_out, i, &mt); }
+                        if (phr < 0 || !mt) break;
+                        refs.hold(mt, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
+                        if (!tt::try_vec_grow(*prev_outs.v, prev_outs.v->size() + 1u)) break;
+                        prev_outs.v->push_back(mt);
+                    }
+                    for (IMFMediaType_ *mt : *prev_outs.v) {
+                        if (!ok) {
+                            HRESULT phr;
+                            { tt::AppCall app; phr = prev_t->SetOutputType(prev_out, mt, 0); }
+                            if (phr >= 0 && try_with_in_type(mt)) ok = true;
+                        }
                     }
                 }
                 if (!ok) { tt::AppCall app; prev_t->SetOutputType(prev_out, prev_type, 0); }
@@ -4659,6 +4661,7 @@ public:
             }
             return PENDING;
         }
+        auto rel_unk = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
         IMFTransform_ *t = b.transforms[level - 1];
         if (b.async_mft[level - 1]) {
             if (b.mft_have_output[level - 1] > 0) {
@@ -4666,6 +4669,7 @@ public:
                 MFT_OUTPUT_STREAM_INFO_ info = {};
                 { tt::AppCall app; t->GetOutputStreamInfo(0, &info); }
                 MFT_OUTPUT_DATA_BUFFER_ buf = {};
+                tt::CallRefs orefs;
                 if (!(info.dwFlags & 0x300)) {
                     IMFMediaBuffer_ *mb = nullptr;
                     DWORD align = info.cbSize ? info.cbSize : 1u;
@@ -4677,13 +4681,18 @@ public:
                     }
                     buf.pSample->AddBuffer(mb);
                     mb->Release();
+                    orefs.hold(buf.pSample, rel_unk);
                 }
+                IMFSample_ *pre_sample = buf.pSample;
                 DWORD status = 0;
                 HRESULT hr;
                 { tt::AppCall app; hr = t->ProcessOutput(0, 1, &buf, &status); }
-                if (buf.pEvents) { tt::AppCall app; buf.pEvents->Release(); }
-                if (hr >= 0 && buf.pSample) { *out = buf.pSample; return GOT; }
-                if (buf.pSample) { tt::AppCall app; buf.pSample->Release(); }
+                if (buf.pSample != pre_sample) {
+                    if (pre_sample) orefs.give(pre_sample);
+                    if (buf.pSample) orefs.hold(buf.pSample, rel_unk);
+                }
+                if (buf.pEvents) rel_unk(buf.pEvents);
+                if (hr >= 0 && buf.pSample) { orefs.give(buf.pSample); *out = buf.pSample; return GOT; }
                 return PENDING;
             }
             if (b.mft_drain_done[level - 1]) return END;
@@ -4692,8 +4701,11 @@ public:
                 Pull p = pull(b, level - 1, &in);
                 if (p == GOT) {
                     b.mft_need_input[level - 1]--;
+                    tt::CallRefs irefs;
+                    irefs.hold(in, rel_unk);
                     HRESULT hr;
-                    { tt::AppCall app; hr = t->ProcessInput(0, in, 0); in->Release(); }
+                    { tt::AppCall app; hr = t->ProcessInput(0, in, 0); }
+                    irefs.undo(in);
                     if (hr < 0 && hr != MF_E_NOTACCEPTING) return FAIL;
                     return PENDING;
                 }
@@ -4715,6 +4727,7 @@ public:
                 MFT_OUTPUT_STREAM_INFO_ info = {};
                 { tt::AppCall app; t->GetOutputStreamInfo(0, &info); }
                 MFT_OUTPUT_DATA_BUFFER_ buf = {};
+                tt::CallRefs orefs;
                 if (!(info.dwFlags & 0x300 /* PROVIDES / CAN_PROVIDE_SAMPLES */)) {
                     IMFMediaBuffer_ *mb = nullptr;
                     DWORD align = info.cbSize ? info.cbSize : 1u;
@@ -4726,13 +4739,19 @@ public:
                     }
                     buf.pSample->AddBuffer(mb);
                     mb->Release();
+                    orefs.hold(buf.pSample, rel_unk);
                 }
+                IMFSample_ *pre_sample = buf.pSample;
                 DWORD status = 0;
                 HRESULT hr;
                 { tt::AppCall app; hr = t->ProcessOutput(0, 1, &buf, &status); }
-                if (buf.pEvents) { tt::AppCall app; buf.pEvents->Release(); }
-                if (hr >= 0 && buf.pSample) { *out = buf.pSample; return GOT; }
-                if (buf.pSample) { tt::AppCall app; buf.pSample->Release(); }
+                if (buf.pSample != pre_sample) {
+                    if (pre_sample) orefs.give(pre_sample);
+                    if (buf.pSample) orefs.hold(buf.pSample, rel_unk);
+                }
+                if (buf.pEvents) rel_unk(buf.pEvents);
+                if (hr >= 0 && buf.pSample) { orefs.give(buf.pSample); *out = buf.pSample; return GOT; }
+                if (buf.pSample) orefs.undo(buf.pSample);
                 if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {   /* keep the subtype, take the new geometry */
                     tt::CallRefs refs;
                     auto rel = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
@@ -4798,8 +4817,11 @@ public:
             IMFSample_ *in = nullptr;
             Pull p = pull(b, level - 1, &in);
             if (p == GOT) {
+                tt::CallRefs irefs;
+                irefs.hold(in, rel_unk);
                 HRESULT hr;
-                { tt::AppCall app; hr = t->ProcessInput(0, in, 0); in->Release(); }
+                { tt::AppCall app; hr = t->ProcessInput(0, in, 0); }
+                irefs.undo(in);
                 if (hr < 0 && hr != MF_E_NOTACCEPTING) return FAIL;
                 b.mft_waiting_input[level - 1] = false;
                 continue;
@@ -4828,43 +4850,52 @@ public:
         if (pending_ != P_NONE && pending_ != P_PREROLL && pending_ != P_SINK_START &&
             !(pending_ == P_SEEK_STOP && b.source_eos)) return;
         if (exec_state_ != STARTED && exec_state_ != PAUSED && pending_ != P_PREROLL) return;
+        auto rel_unk = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
         while (b.sink_requests > 0 && !b.marker_sent) {
             IMFSample_ *s = nullptr;
             Pull p = pull(b, b.transforms.size(), &s);
             /* shortcut: ends with a whole sample; cut the last sound sample when the 50 ms of a wave file matter */
-            LONGLONG at = 0;
-            if (p == GOT && b.stop_pos > 0 && s->GetSampleTime(&at) >= 0 && at >= b.stop_pos) {
-                { tt::AppCall app; s->Release(); }
-                b.source_eos = b.cut = true;
-                p = END;
-            }
             if (p == GOT) {
-                if (b.trim_active) {
-                    LONGLONG st = 0, sd = 0;
-                    if (s->GetSampleTime(&st) >= 0 && st < b.trim_pos &&
-                        s->GetSampleDuration(&sd) >= 0 && sd > 0) {
-                        uint64_t dist = (uint64_t)b.trim_pos - (uint64_t)st;
-                        if ((uint64_t)sd <= dist) {
-                            if (auto *th = b.trim_held) { b.trim_held = nullptr; tt::com_release_safe(th); }
-                            b.trim_held = s;
-                            continue;
+                tt::CallRefs srefs;
+                srefs.hold(s, rel_unk);
+                LONGLONG at = 0;
+                if (b.stop_pos > 0 && s->GetSampleTime(&at) >= 0 && at >= b.stop_pos) {
+                    srefs.undo(s);
+                    b.source_eos = b.cut = true;
+                    p = END;
+                } else {
+                    if (b.trim_active) {
+                        LONGLONG st = 0, sd = 0;
+                        if (s->GetSampleTime(&st) >= 0 && st < b.trim_pos &&
+                            s->GetSampleDuration(&sd) >= 0 && sd > 0) {
+                            uint64_t dist = (uint64_t)b.trim_pos - (uint64_t)st;
+                            if ((uint64_t)sd <= dist) {
+                                if (auto *th = b.trim_held) { b.trim_held = nullptr; tt::com_release_safe(th); }
+                                srefs.give(s);
+                                b.trim_held = s;
+                                continue;
+                            }
+                            s->SetSampleTime(b.trim_pos);
+                            s->SetSampleDuration((LONGLONG)((uint64_t)sd - dist));
                         }
-                        s->SetSampleTime(b.trim_pos);
-                        s->SetSampleDuration((LONGLONG)((uint64_t)sd - dist));
+                        if (auto *th = b.trim_held) { b.trim_held = nullptr; tt::com_release_safe(th); }
+                        b.trim_active = false;
                     }
-                    if (auto *th = b.trim_held) { b.trim_held = nullptr; tt::com_release_safe(th); }
-                    b.trim_active = false;
+                    b.sink_requests--;
+                    { tt::AppCall app; b.sink->ProcessSample(s); }
+                    srefs.undo(s);
+                    continue;
                 }
-                b.sink_requests--;
-                { tt::AppCall app; b.sink->ProcessSample(s); s->Release(); }
-                continue;
             }
             if (p == END && b.trim_active && b.trim_held) {
                 IMFSample_ *last = b.trim_held;
                 b.trim_held = nullptr;
                 b.trim_active = false;
                 b.sink_requests--;
-                { tt::AppCall app; b.sink->ProcessSample(last); last->Release(); }
+                tt::CallRefs srefs;
+                srefs.hold(last, rel_unk);
+                { tt::AppCall app; b.sink->ProcessSample(last); }
+                srefs.undo(last);
                 continue;
             }
             if (p == END || p == FAIL) {
@@ -5144,7 +5175,10 @@ public:
                             Pull p = pull(b, i, &in);
                             if (p == GOT) {
                                 b.mft_need_input[i]--;
-                                { tt::AppCall app; b.transforms[i]->ProcessInput(0, in, 0); in->Release(); }
+                                tt::CallRefs irefs;
+                                irefs.hold(in, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+                                { tt::AppCall app; b.transforms[i]->ProcessInput(0, in, 0); }
+                                irefs.undo(in);
                             } else if (p == END && !b.drained[i]) {
                                 {
                                     tt::AppCall app;
@@ -5604,15 +5638,20 @@ public:
                         tt_mf_ifaces::IMFMediaSinkPreroll_ *pr = nullptr;
                         HRESULT qhr;
                         qhr = mfs_qi(k.get(), tt_mf_ifaces::IID_IMFMediaSinkPreroll, (void **)&pr);
-                        if (qhr >= 0 && tt_probe_com_iface(pr, 4, true)) {
-                            HRESULT phr;
-                            { tt::AppCall app; phr = pr->NotifyPreroll(start_pos_); pr->Release(); }
-                            if (phr >= 0) {
-                                int matched = 0;
-                                for (const auto &b : branches_) if (b.media_sink == k.get()) matched++;
-                                pr_cnt += (matched > 0 ? matched : 1);
+                        if (qhr >= 0 && pr) {
+                            tt::CallRefs prefs;
+                            prefs.hold(pr, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+                            if (tt_probe_com_iface(pr, 4, true)) {
+                                HRESULT phr;
+                                { tt::AppCall app; phr = pr->NotifyPreroll(start_pos_); }
+                                prefs.undo(pr);
+                                if (phr >= 0) {
+                                    int matched = 0;
+                                    for (const auto &b : branches_) if (b.media_sink == k.get()) matched++;
+                                    pr_cnt += (matched > 0 ? matched : 1);
+                                }
                             }
-                        } else if (qhr >= 0 && tt_probe_com_iface(pr, 3, true)) { tt::AppCall app; pr->Release(); }
+                        }
                     }
                 }
                 if (pr_cnt > 0) {
@@ -5748,23 +5787,26 @@ public:
                         if (mfs_get_unknown(b.source_node, MF_TOPONODE_PRESENTATION_DESCRIPTOR, IID_IMFPresentationDescriptor, (void **)&pd) < 0) pd = nullptr;
                     }
                     if (pd) {
+                        tt::CallRefs srefs;
+                        auto rel_unk = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
+                        srefs.hold(pd, rel_unk);
                         DWORD nsd = 0;
                         { tt::AppCall app; pd->GetStreamDescriptorCount(&nsd); }
                         for (DWORD i = 0; i < nsd; i++) {
                             BOOL sel = FALSE; IMFStreamDescriptor_ *sd = nullptr;
                             HRESULT ghr;
                             { tt::AppCall app; ghr = pd->GetStreamDescriptorByIndex(i, &sel, &sd); }
-                            if (ghr < 0 || !tt_probe_com_iface(sd, 35, true)) {
-                                if (ghr >= 0 && tt_probe_com_iface(sd, 3, true)) { tt::AppCall app; sd->Release(); }
-                                continue;
-                            }
+                            if (ghr < 0 || !sd) continue;
+                            srefs.hold(sd, rel_unk);
+                            if (!tt_probe_com_iface(sd, 35, true)) { srefs.undo(sd); continue; }
                             DWORD sid = 0;
-                            { tt::AppCall app; sd->GetStreamIdentifier(&sid); sd->Release(); }
+                            { tt::AppCall app; sd->GetStreamIdentifier(&sid); }
+                            srefs.undo(sd);
                             bool used = false;
                             for (auto &b : branches_) if (b.source == s.get() && b.stream_id == sid) { used = true; break; }
                             if (sel && !used) { tt::AppCall app; pd->DeselectStream(i); }
                         }
-                        { tt::AppCall app; pd->Release(); }
+                        srefs.undo(pd);
                     }
                 }
                 for (const auto &s : sources_) {
@@ -5783,16 +5825,25 @@ public:
                         IMFGetService_ *gs = nullptr;
                         HRESULT ghr;
                         ghr = mfs_qi(s.get(), IID_IMFGetService, (void **)&gs);
-                        if (ghr >= 0 && tt_probe_com_iface(gs, 4, true)) {
-                            IMFRateControl_ *rc = nullptr;
-                            ghr = mfs_get_service(gs, MF_RATE_CONTROL_SERVICE, IID_IMFRateControl, (void **)&rc);
-                            { tt::AppCall app; gs->Release(); }
-                            if (ghr >= 0 && tt_probe_com_iface(rc, 5, true)) {
-                                HRESULT rhr;
-                                { tt::AppCall app; rhr = rc->SetRate(pending_init_thin_, pending_init_rate_val_); rc->Release(); }
-                                if (rhr >= 0) rate_wait++;
-                            } else if (ghr >= 0 && tt_probe_com_iface(rc, 3, true)) { tt::AppCall app; rc->Release(); }
-                        } else if (ghr >= 0 && tt_probe_com_iface(gs, 3, true)) { tt::AppCall app; gs->Release(); }
+                        if (ghr >= 0 && gs) {
+                            tt::CallRefs rrefs;
+                            auto rel_unk = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
+                            rrefs.hold(gs, rel_unk);
+                            if (tt_probe_com_iface(gs, 4, true)) {
+                                IMFRateControl_ *rc = nullptr;
+                                ghr = mfs_get_service(gs, MF_RATE_CONTROL_SERVICE, IID_IMFRateControl, (void **)&rc);
+                                rrefs.undo(gs);
+                                if (ghr >= 0 && rc) {
+                                    rrefs.hold(rc, rel_unk);
+                                    if (tt_probe_com_iface(rc, 5, true)) {
+                                        HRESULT rhr;
+                                        { tt::AppCall app; rhr = rc->SetRate(pending_init_thin_, pending_init_rate_val_); }
+                                        rrefs.undo(rc);
+                                        if (rhr >= 0) rate_wait++;
+                                    }
+                                }
+                            }
+                        }
                     }
                     if (rate_wait > 0) {
                         pending_ = P_RATE_BEFORE_START;
@@ -5914,15 +5965,24 @@ public:
                     IMFGetService_ *gs = nullptr;
                     HRESULT ghr;
                     ghr = mfs_qi(s.get(), IID_IMFGetService, (void **)&gs);
-                    if (ghr >= 0 && tt_probe_com_iface(gs, 4, true)) {
-                        IMFRateControl_ *rc = nullptr;
-                        ghr = mfs_get_service(gs, MF_RATE_CONTROL_SERVICE, IID_IMFRateControl, (void **)&rc);
-                        { tt::AppCall app; gs->Release(); }
-                        if (ghr >= 0 && tt_probe_com_iface(rc, 5, true)) {
-                            { tt::AppCall app; rhr = rc->SetRate(c.thin, c.rate); rc->Release(); }
-                            if (rhr < 0) break;
-                        } else if (ghr >= 0 && tt_probe_com_iface(rc, 3, true)) { tt::AppCall app; rc->Release(); }
-                    } else if (ghr >= 0 && tt_probe_com_iface(gs, 3, true)) { tt::AppCall app; gs->Release(); }
+                    if (ghr >= 0 && gs) {
+                        tt::CallRefs rrefs;
+                        auto rel_unk = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
+                        rrefs.hold(gs, rel_unk);
+                        if (tt_probe_com_iface(gs, 4, true)) {
+                            IMFRateControl_ *rc = nullptr;
+                            ghr = mfs_get_service(gs, MF_RATE_CONTROL_SERVICE, IID_IMFRateControl, (void **)&rc);
+                            rrefs.undo(gs);
+                            if (ghr >= 0 && rc) {
+                                rrefs.hold(rc, rel_unk);
+                                if (tt_probe_com_iface(rc, 5, true)) {
+                                    { tt::AppCall app; rhr = rc->SetRate(c.thin, c.rate); }
+                                    rrefs.undo(rc);
+                                    if (rhr < 0) break;
+                                }
+                            }
+                        }
+                    }
                 }
                 if (rhr < 0) {
                     session_event(MESessionRateChanged, rhr);

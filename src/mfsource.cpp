@@ -1198,13 +1198,10 @@ static WINAPI HRESULT tt_MFCreateMFByteStreamOnStreamEx(tt::IUnknown *punk, IMFB
     HRESULT hr;
     { tt::AppCall app; hr = punk->QueryInterface(sg_stm, (void **)&stream); }
     if (hr < 0 || !stream) return hr < 0 ? hr : E_NOINTERFACE;
-    if (!tt_probe_com_iface(stream, 14, true)) {
-        if (tt_probe_com_iface(stream, 3, true)) { tt::AppCall app; stream->Release(); }
-        return E_INVALIDARG;
-    }
-    hr = tt_MFCreateMFByteStreamOnStream(stream, out);
-    { tt::AppCall app; stream->Release(); }
-    return hr;
+    tt::CallRefs refs;
+    refs.hold(stream, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+    if (!tt_probe_com_iface(stream, 14, true)) return E_INVALIDARG;
+    return tt_MFCreateMFByteStreamOnStream(stream, out);
 }
 
 /* ------------------------------------------------------------------ an IStream over a byte stream */
@@ -1818,7 +1815,16 @@ static CreateFileJob *take_job(tt::IUnknown *unk)
     }
     return nullptr;
 }
-static void free_job(CreateFileJob *j) { if (j->stream) j->stream->Release(); j->r->Release(); delete j; }
+static void free_job(CreateFileJob *j)
+{
+    IMFByteStream_ *stream = j->stream;
+    IMFAsyncResult_ *r = j->r;
+    delete j;
+    tt::CallRefs refs;
+    auto rel = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
+    if (r) refs.hold(r, rel);
+    if (stream) refs.hold(stream, rel);
+}
 
 static WINAPI HRESULT tt_MFEndCreateFile(IMFAsyncResult_ *result, IMFByteStream_ **out)
 {
@@ -1830,11 +1836,11 @@ static WINAPI HRESULT tt_MFEndCreateFile(IMFAsyncResult_ *result, IMFByteStream_
     HRESULT hr = j->r->GetStatus();
     IMFByteStream_ *st = j->stream;
     j->stream = nullptr;
+    tt::CallRefs refs;
+    if (st) refs.hold(st, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     free_job(j);
-    if (!tt_probe_poke_copy(out, &st, sizeof st)) {
-        if (st) st->Release();
-        return E_POINTER;
-    }
+    if (!tt_probe_poke_copy(out, &st, sizeof st)) return E_POINTER;
+    if (st) refs.give(st);
     return hr;
 }
 
@@ -2686,11 +2692,13 @@ public:
                 return !av && bv;
             });
         }
-        std::vector<IMFStreamDescriptor_ *> sds;
-        sds.reserve(streams_.size());
-        for (auto *s : streams_) sds.push_back(s->sd);
-        HRESULT pd_hr = tt_mf_create_presentation_descriptor((DWORD)sds.size(), sds.data(), &pd_);
-        if (pd_hr < 0 || !pd_) return pd_hr < 0 ? pd_hr : E_OUTOFMEMORY;
+        {
+            std::vector<IMFStreamDescriptor_ *> sds;
+            sds.reserve(streams_.size());
+            for (auto *s : streams_) sds.push_back(s->sd);
+            HRESULT pd_hr = tt_mf_create_presentation_descriptor((DWORD)sds.size(), sds.data(), &pd_);
+            if (pd_hr < 0 || !pd_) return pd_hr < 0 ? pd_hr : E_OUTOFMEMORY;
+        }
         bool have_video = false, have_audio = false;   /* the first stream of each type plays */
         for (size_t i = 0; i < streams_.size(); i++) {
             bool video = streams_[i]->st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO;

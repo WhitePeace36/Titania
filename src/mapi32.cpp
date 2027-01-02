@@ -1599,96 +1599,98 @@ struct IPropDataImpl final : IPropData_ {
             return MAPI_E_NOT_ENOUGH_MEMORY;
 
         /* Clone incoming properties into internal MAPI buffers BEFORE acquiring mu_ */
-        std::vector<SPropValue *> staged;
-        staged.reserve(cValues);
-        staged.assign(cValues, nullptr);
         std::vector<SPropProblem> probs;
-        auto push_prob = [&](SPropProblem pr) -> bool {
-            if (!lppProblems) return true;
-            if (probs.size() == probs.capacity()) {
-                size_t cap = probs.capacity();
-                size_t grow = cap ? (cap / 2u < 16u ? 16u : cap / 2u) : 16u;
-                size_t next_cap = 0, pb = 0;
-                if (__builtin_add_overflow(cap, grow, &next_cap) ||
-                    !checked_mul_sz(next_cap, sizeof(SPropProblem), &pb) || !tt::try_alloc_probe(pb)) {
-                    next_cap = cap + 1u;
-                    if (!checked_mul_sz(next_cap, sizeof(SPropProblem), &pb) || !tt::try_alloc_probe(pb))
-                        return false;
+        {
+            std::vector<SPropValue *> staged;
+            staged.reserve(cValues);
+            staged.assign(cValues, nullptr);
+            auto push_prob = [&](SPropProblem pr) -> bool {
+                if (!lppProblems) return true;
+                if (probs.size() == probs.capacity()) {
+                    size_t cap = probs.capacity();
+                    size_t grow = cap ? (cap / 2u < 16u ? 16u : cap / 2u) : 16u;
+                    size_t next_cap = 0, pb = 0;
+                    if (__builtin_add_overflow(cap, grow, &next_cap) ||
+                        !checked_mul_sz(next_cap, sizeof(SPropProblem), &pb) || !tt::try_alloc_probe(pb)) {
+                        next_cap = cap + 1u;
+                        if (!checked_mul_sz(next_cap, sizeof(SPropProblem), &pb) || !tt::try_alloc_probe(pb))
+                            return false;
+                    }
+                    probs.reserve(next_cap);
                 }
-                probs.reserve(next_cap);
+                probs.push_back(pr);
+                return true;
+            };
+            size_t valid_cnt = 0;
+            for (ULONG i = 0; i < cValues; i++) {
+                USHORT pt = PROP_TYPE(lpProps[i].ulPropTag);
+                if (pt == PT_ERROR || pt == PT_NULL || pt == PT_OBJECT || !is_valid_prop_type(pt)) {
+                    if (!push_prob({ i, lpProps[i].ulPropTag, MAPI_E_INVALID_PARAMETER })) {
+                        for (SPropValue *p : staged) if (p) mapi_free_buffer(p);
+                        return MAPI_E_NOT_ENOUGH_MEMORY;
+                    }
+                    continue;
+                }
+                LPVOID mem = nullptr;
+                SCODE sc = mapi_alloc_buffer(sizeof(SPropValue), &mem);
+                if (sc != S_OK) {
+                    for (SPropValue *p : staged) if (p) mapi_free_buffer(p);
+                    return sc;
+                }
+                sc = prop_copy_more_impl((SPropValue *)mem, &lpProps[i], mapi_alloc_more_cb, mem);
+                if (sc != S_OK) {
+                    mapi_free_buffer(mem);
+                    for (SPropValue *p : staged) if (p) mapi_free_buffer(p);
+                    return sc;
+                }
+                staged[i] = (SPropValue *)mem;
+                valid_cnt++;
             }
-            probs.push_back(pr);
-            return true;
-        };
-        size_t valid_cnt = 0;
-        for (ULONG i = 0; i < cValues; i++) {
-            USHORT pt = PROP_TYPE(lpProps[i].ulPropTag);
-            if (pt == PT_ERROR || pt == PT_NULL || pt == PT_OBJECT || !is_valid_prop_type(pt)) {
-                if (!push_prob({ i, lpProps[i].ulPropTag, MAPI_E_INVALID_PARAMETER })) {
+
+            std::vector<SPropValue *> to_free;
+            if (valid_cnt) {
+                if (!tt::try_vec_grow(to_free, valid_cnt)) {
                     for (SPropValue *p : staged) if (p) mapi_free_buffer(p);
                     return MAPI_E_NOT_ENOUGH_MEMORY;
                 }
-                continue;
             }
-            LPVOID mem = nullptr;
-            SCODE sc = mapi_alloc_buffer(sizeof(SPropValue), &mem);
-            if (sc != S_OK) {
-                for (SPropValue *p : staged) if (p) mapi_free_buffer(p);
-                return sc;
-            }
-            sc = prop_copy_more_impl((SPropValue *)mem, &lpProps[i], mapi_alloc_more_cb, mem);
-            if (sc != S_OK) {
-                mapi_free_buffer(mem);
-                for (SPropValue *p : staged) if (p) mapi_free_buffer(p);
-                return sc;
-            }
-            staged[i] = (SPropValue *)mem;
-            valid_cnt++;
-        }
-
-        std::vector<SPropValue *> to_free;
-        if (valid_cnt) {
-            if (!tt::try_vec_grow(to_free, valid_cnt)) {
-                for (SPropValue *p : staged) if (p) mapi_free_buffer(p);
-                return MAPI_E_NOT_ENOUGH_MEMORY;
-            }
-        }
-        pthread_mutex_lock(&mu_);
-        if (obj_access_ == 1) { /* IPROP_READONLY */
-            pthread_mutex_unlock(&mu_);
-            for (SPropValue *p : staged) if (p) mapi_free_buffer(p);
-            return MAPI_E_NO_ACCESS;
-        }
-        if (valid_cnt) {
-            size_t need_props = 0;
-            if (__builtin_add_overflow(props_.size(), valid_cnt, &need_props) ||
-                !tt::try_vec_grow(props_, need_props)) {
+            pthread_mutex_lock(&mu_);
+            if (obj_access_ == 1) { /* IPROP_READONLY */
                 pthread_mutex_unlock(&mu_);
                 for (SPropValue *p : staged) if (p) mapi_free_buffer(p);
-                return MAPI_E_NOT_ENOUGH_MEMORY;
+                return MAPI_E_NO_ACCESS;
             }
-        }
-        for (ULONG i = 0; i < cValues; i++) {
-            SPropValue *copy = staged[i];
-            if (!copy) continue;
-            bool replaced = false;
-            for (auto &e : props_) {
-                if (PROP_ID(e.val->ulPropTag) == PROP_ID(copy->ulPropTag)) {
-                    if (e.access == 1) {
-                        to_free.push_back(copy);
-                        (void)push_prob({ i, copy->ulPropTag, MAPI_E_NO_ACCESS });
-                    } else {
-                        to_free.push_back(e.val);
-                        e.val = copy;
-                    }
-                    replaced = true;
-                    break;
+            if (valid_cnt) {
+                size_t need_props = 0;
+                if (__builtin_add_overflow(props_.size(), valid_cnt, &need_props) ||
+                    !tt::try_vec_grow(props_, need_props)) {
+                    pthread_mutex_unlock(&mu_);
+                    for (SPropValue *p : staged) if (p) mapi_free_buffer(p);
+                    return MAPI_E_NOT_ENOUGH_MEMORY;
                 }
             }
-            if (!replaced) props_.push_back({ copy, 2 });
+            for (ULONG i = 0; i < cValues; i++) {
+                SPropValue *copy = staged[i];
+                if (!copy) continue;
+                bool replaced = false;
+                for (auto &e : props_) {
+                    if (PROP_ID(e.val->ulPropTag) == PROP_ID(copy->ulPropTag)) {
+                        if (e.access == 1) {
+                            to_free.push_back(copy);
+                            (void)push_prob({ i, copy->ulPropTag, MAPI_E_NO_ACCESS });
+                        } else {
+                            to_free.push_back(e.val);
+                            e.val = copy;
+                        }
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced) props_.push_back({ copy, 2 });
+            }
+            pthread_mutex_unlock(&mu_);
+            for (SPropValue *p : to_free) mapi_free_buffer(p);
         }
-        pthread_mutex_unlock(&mu_);
-        for (SPropValue *p : to_free) mapi_free_buffer(p);
 
         if (lppProblems && !probs.empty()) {
             size_t pb = 0, tot = 0;

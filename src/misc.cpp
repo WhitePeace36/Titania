@@ -984,17 +984,26 @@ template <class F> static void tell_spies(F fn)
         static void drop(void *p)
         {
             auto *sn = static_cast<SpySnap *>(p);
-            while (!sn->v.empty()) {
-                Item it = sn->v.back();
-                sn->v.pop_back();
-                if (it.held) tt::com_release_safe(it.spy);
+            if (!sn) return;
+            if (!tt_unwind_ending && !sn->v.empty()) {
+                tt::UnwindUndo retry(sn, drop, false, true);
+                while (!sn->v.empty()) {
+                    Item it = sn->v.back();
+                    sn->v.pop_back();
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    if (it.held) tt::com_release_safe(it.spy);
+                }
+                retry.end();
             }
             delete sn;
         }
     };
     auto *sn = new (std::nothrow) SpySnap();
     if (!sn) return;
-    for (init_spy *s = init_spies; s; s = s->next) sn->v.push_back({ s->id, s->spy, false });
+    for (init_spy *s = init_spies; s; s = s->next) {
+        if (!tt::try_vec_grow(sn->v, sn->v.size() + 1u)) break;
+        sn->v.push_back({ s->id, s->spy, false });
+    }
     auto is_alive = [](DWORD id, IInitializeSpy *spy) {
         for (init_spy *s = init_spies; s; s = s->next) if (s->id == id && s->spy == spy) return true;
         return false;
@@ -1008,6 +1017,7 @@ template <class F> static void tell_spies(F fn)
             if (!it.held) continue;
             if (is_alive(it.id, it.spy) && tt_probe_com_iface(it.spy, 7, true)) { tt::AppCall app; fn(it.spy); }
             it.held = false;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
             tt::com_release_safe(it.spy);
         }
     }

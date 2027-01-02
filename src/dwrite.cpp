@@ -4898,9 +4898,10 @@ struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop1> {
 
 /* ---- factory ---- */
 struct Factory final : tt::Com<Factory, IDWriteFactory8> {
+    LONG own_refs_ = 1;
     std::vector<tt::IUnknown *> collection_loaders;   /* registered collection loaders (AddRef'd outside lock) */
     std::vector<tt::IUnknown *> file_loaders;         /* registered file loaders (AddRef'd outside lock) */
-    tt::ComPtr<IDWriteFontDownloadQueue> download_queue;
+    IDWriteFontDownloadQueue *download_queue = nullptr;
     Collection *sys_coll_cached = nullptr;            /* weak pointer; Collection holds ref to Factory */
     Collection *sys_coll_typo_cached = nullptr;       /* weak pointer; typographic model Collection */
     Collection *eudc_coll_cached = nullptr;           /* weak pointer; EUDC Collection holds ref to Factory */
@@ -4909,12 +4910,42 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     ~Factory()
     {
-        download_queue = tt::ComPtr<IDWriteFontDownloadQueue>();
-        for (tt::IUnknown *l : collection_loaders) dwrite_release_safe(l);
-        collection_loaders.clear();
-        for (tt::IUnknown *l : file_loaders) dwrite_release_safe(l);
-        file_loaders.clear();
         pthread_mutex_destroy(&lock);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<Factory *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending && (self->download_queue || !self->collection_loaders.empty() || !self->file_loaders.empty())) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            if (IDWriteFontDownloadQueue *q = self->download_queue) {
+                self->download_queue = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                dwrite_release_safe(q);
+            }
+            while (!self->collection_loaders.empty()) {
+                tt::IUnknown *l = self->collection_loaders.back();
+                self->collection_loaders.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                dwrite_release_safe(l);
+            }
+            while (!self->file_loaders.empty()) {
+                tt::IUnknown *l = self->file_loaders.back();
+                self->file_loaders.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                dwrite_release_safe(l);
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(Factory *self) { destroy(self); }
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI TT_NOSP Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
+        return (ULONG)r;
     }
     static bool has_loader(const std::vector<tt::IUnknown *> &list, const tt::IUnknown *l)
     {
@@ -5429,9 +5460,9 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
                 IDWriteFontDownloadQueue *q = NULL;
                 HRESULT hr = dwrite_create_download_queue(&q);
                 if (FAILED(hr)) return hr;
-                download_queue = tt::ComPtr<IDWriteFontDownloadQueue>(q);
+                download_queue = q;
             }
-            ret = download_queue.get();
+            ret = download_queue;
         }
         if (ret) ret->AddRef();
         if (!tt_poke(queue, ret)) { if (ret) ret->Release(); return E_INVALIDARG; }

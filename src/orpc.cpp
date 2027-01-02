@@ -1181,17 +1181,42 @@ struct Drop { Export *e; };
 void drop_export_now(void *arg)
 {
     Export *e = (Export *)arg;
-    for (ExportItf *x : e->itfs) {
-        if (x->extconn && e->identity) tt_extconn_release(e->identity, x->iid);
-        if (x->stub) {
-            safe_disconnect(x->stub);
-            safe_release(x->stub);
+    if (!e) return;
+    if (!tt_unwind_ending && (!e->itfs.empty() || e->identity)) {
+        tt::UnwindUndo retry(e, drop_export_now, false, true);
+        while (!e->itfs.empty()) {
+            ExportItf *x = e->itfs.back();
+            if (x->extconn && e->identity) {
+                GUID iid = x->iid;
+                x->extconn = false;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_extconn_release(e->identity, iid);
+                continue;
+            }
+            if (x->stub) {
+                tt::IUnknown *st = x->stub;
+                x->stub = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::UnwindUndo st_u(st, [](void *p) { if (!tt_unwind_ending) safe_release(static_cast<tt::IUnknown *>(p)); }, false, true);
+                safe_disconnect(st);
+                st_u.end();
+                safe_release(st);
+                continue;
+            }
+            tt::IUnknown *itf = x->owns_itf ? x->itf : nullptr;
+            e->itfs.pop_back();
+            delete x;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (itf) safe_release(itf);
         }
-        if (x->owns_itf) safe_release(x->itf);
-        delete x;
+        if (tt::IUnknown *id = e->identity) {
+            e->identity = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            safe_release(id);
+        }
+        retry.end();
     }
-    safe_release(e->identity);
-    delete e;
+    free_export(e);
 }
 /* the last reference went: forget the object and release it in its apartment; exp_lock held, dropped */
 void unexport_locked(Export *e, tt::SysvScopedLock &lk, bool sync_drop = false)
@@ -4390,101 +4415,244 @@ HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
 namespace {
 void teardown_exports(Export *gone, bool release_extconn)
 {
+    if (!gone) return;
+    struct TeardownState {
+        Export *gone;
+        Export *done = nullptr;
+        bool release_extconn;
+        bool waited = false;
+        uintptr_t self;
+        pid_t self_tid;
+        tt::IUnknown *ec_sbo_u[4];
+        GUID ec_sbo_iid[4];
+        tt::IUnknown *stub_sbo[8];
+        tt::IUnknown *unk_sbo[8];
+        size_t n_ec = 0, n_stub = 0, n_unk = 0;
+        std::vector<std::pair<tt::IUnknown *, GUID>> ec;
+        std::vector<tt::IUnknown *> stubs;
+        std::vector<tt::IUnknown *> unks;
+        tt::IUnknown *identity = nullptr;
+
+        static void finish_exports(Export *list)
+        {
+            if (!list) return;
+            Export *unheld = nullptr;
+            {
+                tt::SysvScopedLock lk(exp_lock);
+                for (Export *e = list; e; ) {
+                    Export *next = e->teardown_next;
+                    e->teardown_next = nullptr;
+                    e->released = true;
+                    if (!e->holds) { e->teardown_next = unheld; unheld = e; }
+                    e = next;
+                }
+            }
+            for (Export *e = unheld; e; ) {
+                Export *next = e->teardown_next;
+                e->teardown_next = nullptr;
+                free_export(e);
+                e = next;
+            }
+        }
+
+        static void wait_pinners_locked(Export *e, uintptr_t self, pid_t self_tid, bool rel_ec)
+        {
+            for (;;) {
+                bool wait_pin = false;
+                for (size_t i = 0; i < exp_pinners.size(); i++) {
+                    const ExpPinner &p = exp_pinners[i];
+                    bool same_tid_skip = (p.tid == self_tid && (e->apt > 0 || rel_ec));
+                    if (p.e == e && p.fiber_id != self && !same_tid_skip &&
+                        !(p.tid && tt_thread_tid_stopped(p.tid, false))) {
+                        wait_pin = true;
+                        break;
+                    }
+                }
+                if (!wait_pin) break;
+                tt_cond_wait_look(&exp_cv, &exp_lock);
+            }
+        }
+
+        bool push_ec(tt::IUnknown *u, const GUID &iid)
+        {
+            if (n_ec < 4u) { ec_sbo_u[n_ec] = u; ec_sbo_iid[n_ec] = iid; n_ec++; return true; }
+            if (!tt::try_vec_grow(ec, ec.size() + 1u)) return false;
+            ec.push_back({ u, iid });
+            return true;
+        }
+        bool push_stub(tt::IUnknown *u)
+        {
+            if (n_stub < 8u) { stub_sbo[n_stub++] = u; return true; }
+            if (!tt::try_vec_grow(stubs, stubs.size() + 1u)) return false;
+            stubs.push_back(u);
+            return true;
+        }
+        bool push_unk(tt::IUnknown *u)
+        {
+            if (n_unk < 8u) { unk_sbo[n_unk++] = u; return true; }
+            if (!tt::try_vec_grow(unks, unks.size() + 1u)) return false;
+            unks.push_back(u);
+            return true;
+        }
+
+        static void drain(void *p)
+        {
+            auto *st = static_cast<TeardownState *>(p);
+            if (!st) return;
+            if (!tt_unwind_ending) {
+                tt::UnwindUndo retry(st, drain, false, true);
+                for (;;) {
+                    while (!st->ec.empty()) {
+                        auto ecp = st->ec.back();
+                        st->ec.pop_back();
+                        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                        tt_extconn_release(ecp.first, ecp.second);
+                    }
+                    while (st->n_ec > 0) {
+                        size_t idx = --st->n_ec;
+                        tt::IUnknown *u = st->ec_sbo_u[idx];
+                        GUID iid = st->ec_sbo_iid[idx];
+                        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                        tt_extconn_release(u, iid);
+                    }
+                    while (!st->stubs.empty()) {
+                        tt::IUnknown *s = st->stubs.back();
+                        st->stubs.pop_back();
+                        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                        tt::UnwindUndo su(s, [](void *sp) { if (!tt_unwind_ending) safe_release(static_cast<tt::IUnknown *>(sp)); }, false, true);
+                        safe_disconnect(s);
+                        su.end();
+                        safe_release(s);
+                    }
+                    while (st->n_stub > 0) {
+                        tt::IUnknown *s = st->stub_sbo[--st->n_stub];
+                        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                        tt::UnwindUndo su(s, [](void *sp) { if (!tt_unwind_ending) safe_release(static_cast<tt::IUnknown *>(sp)); }, false, true);
+                        safe_disconnect(s);
+                        su.end();
+                        safe_release(s);
+                    }
+                    while (!st->unks.empty()) {
+                        tt::IUnknown *u = st->unks.back();
+                        st->unks.pop_back();
+                        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                        safe_release(u);
+                    }
+                    while (st->n_unk > 0) {
+                        tt::IUnknown *u = st->unk_sbo[--st->n_unk];
+                        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                        safe_release(u);
+                    }
+                    if (tt::IUnknown *id = st->identity) {
+                        st->identity = nullptr;
+                        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                        safe_release(id);
+                    }
+                    Export *e = st->gone;
+                    if (!e) break;
+                    bool more = false;
+                    {
+                        tt::SysvScopedLock l(exp_lock);
+                        if (!st->waited) {
+                            wait_pinners_locked(e, st->self, st->self_tid, st->release_extconn);
+                            st->waited = true;
+                        }
+                        for (ExportItf *x : e->itfs) {
+                            if (x->extconn && e->identity) {
+                                if (st->release_extconn && !st->push_ec(e->identity, x->iid)) { more = true; break; }
+                                x->extconn = false;
+                            }
+                            if (x->stub) {
+                                if (!st->push_stub(x->stub)) { more = true; break; }
+                                x->stub = nullptr;
+                            }
+                            if (x->itf && x->owns_itf) {
+                                if (!st->push_unk(x->itf)) { more = true; break; }
+                                x->itf = nullptr;
+                            } else {
+                                x->itf = nullptr;
+                            }
+                        }
+                        if (!more && e->identity) {
+                            st->identity = e->identity;
+                            e->identity = nullptr;
+                        }
+                    }
+                    if (!more) {
+                        st->gone = e->teardown_next;
+                        e->teardown_next = st->done;
+                        st->done = e;
+                        st->waited = false;
+                    }
+                }
+                Export *done_list = st->done;
+                st->done = nullptr;
+                finish_exports(done_list);
+                retry.end();
+            } else {
+                Export *d = st->done; st->done = nullptr;
+                Export *g = st->gone; st->gone = nullptr;
+                finish_exports(d);
+                finish_exports(g);
+            }
+            delete st;
+        }
+    };
+
     uintptr_t self = exp_fiber_id.get();
     pid_t self_tid = tt_current()->tid;
-    for (Export *e = gone; e; e = e->teardown_next) {
+    auto *st = new (std::nothrow) TeardownState;
+    if (st) {
+        st->gone = gone;
+        st->release_extconn = release_extconn;
+        st->self = self;
+        st->self_tid = self_tid;
+        TeardownState::drain(st);
+        return;
+    }
+
+    /* OOM fallback: drain one COM ref at a time without heap-boxing, always freeing Export nodes. */
+    tt::UnwindUndo oom_u(gone, [](void *p) { TeardownState::finish_exports(static_cast<Export *>(p)); }, false, true);
+    while (gone) {
+        Export *e = gone;
         bool waited = false;
         for (;;) {
-            tt::IUnknown *drop_sbo[16], *stub_sbo[16];
-            std::pair<tt::IUnknown *, GUID> ec_sbo[8];
-            size_t n_drop = 0, n_stub = 0, n_ec = 0;
-            std::vector<tt::IUnknown *> drop, drop_stubs;
-            std::vector<std::pair<tt::IUnknown *, GUID>> drop_ec;
-            bool more = false;
-            auto push_u = [](tt::IUnknown *u, tt::IUnknown **sbo, size_t &ns, size_t cap, std::vector<tt::IUnknown *> &vec) -> bool {
-                if (ns < cap) { sbo[ns++] = u; return true; }
-                if (!tt::try_vec_grow(vec, vec.size() + 1u)) return false;
-                vec.push_back(u);
-                return true;
-            };
-            auto push_ec = [&](tt::IUnknown *u, const GUID &iid) -> bool {
-                if (n_ec < 8u) { ec_sbo[n_ec++] = { u, iid }; return true; }
-                if (!tt::try_vec_grow(drop_ec, drop_ec.size() + 1u)) return false;
-                drop_ec.push_back({ u, iid });
-                return true;
-            };
+            tt::IUnknown *ec_u = nullptr, *stub_u = nullptr, *itf_u = nullptr, *id_u = nullptr;
+            GUID ec_iid{};
+            bool any = false;
             {
                 tt::SysvScopedLock l(exp_lock);
                 if (!waited) {
-                    for (;;) {
-                        bool wait_pin = false;
-                        for (size_t i = 0; i < exp_pinners.size(); i++) {
-                            const ExpPinner &p = exp_pinners[i];
-                            bool same_tid_skip = (p.tid == self_tid && (e->apt > 0 || release_extconn));
-                            if (p.e == e && p.fiber_id != self && !same_tid_skip &&
-                                !(p.tid && tt_thread_tid_stopped(p.tid, false))) {
-                                wait_pin = true;
-                                break;
-                            }
-                        }
-                        if (!wait_pin) break;
-                        tt_cond_wait_look(&exp_cv, &exp_lock);
-                    }
+                    TeardownState::wait_pinners_locked(e, self, self_tid, release_extconn);
                     waited = true;
                 }
                 for (ExportItf *x : e->itfs) {
                     if (x->extconn && e->identity) {
-                        if (release_extconn && !push_ec(e->identity, x->iid)) { more = true; break; }
                         x->extconn = false;
+                        if (release_extconn) { ec_u = e->identity; ec_iid = x->iid; any = true; break; }
                     }
-                    if (x->stub) {
-                        if (!push_u(x->stub, stub_sbo, n_stub, 16u, drop_stubs)) { more = true; break; }
-                        x->stub = nullptr;
-                    }
-                    if (x->itf && x->owns_itf) {
-                        if (!push_u(x->itf, drop_sbo, n_drop, 16u, drop)) { more = true; break; }
-                        x->itf = nullptr;
-                    } else {
-                        x->itf = nullptr;
-                    }
+                    if (x->stub) { stub_u = x->stub; x->stub = nullptr; any = true; break; }
+                    if (x->itf && x->owns_itf) { itf_u = x->itf; x->itf = nullptr; any = true; break; }
+                    x->itf = nullptr;
                 }
-                if (!more && e->identity) {
-                    if (!push_u(e->identity, drop_sbo, n_drop, 16u, drop)) more = true;
-                    else e->identity = nullptr;
-                }
+                if (!any && e->identity) { id_u = e->identity; e->identity = nullptr; any = true; }
             }
-            for (size_t i = 0; i < n_ec; i++) tt_extconn_release(ec_sbo[i].first, ec_sbo[i].second);
-            for (auto &ecp : drop_ec) tt_extconn_release(ecp.first, ecp.second);
-            for (size_t i = 0; i < n_stub; i++) {
-                safe_disconnect(stub_sbo[i]);
-                safe_release(stub_sbo[i]);
-            }
-            for (tt::IUnknown *s : drop_stubs) {
-                safe_disconnect(s);
-                safe_release(s);
-            }
-            for (size_t i = 0; i < n_drop; i++) safe_release(drop_sbo[i]);
-            for (tt::IUnknown *u : drop) safe_release(u);
-            if (!more) break;
+            if (ec_u) tt_extconn_release(ec_u, ec_iid);
+            else if (stub_u) {
+                tt::UnwindUndo su(stub_u, [](void *sp) { if (!tt_unwind_ending) safe_release(static_cast<tt::IUnknown *>(sp)); }, false, true);
+                safe_disconnect(stub_u);
+                su.end();
+                safe_release(stub_u);
+            } else if (itf_u) safe_release(itf_u);
+            else if (id_u) safe_release(id_u);
+            else break;
         }
-    }
-    Export *unheld = nullptr;
-    {
-        tt::SysvScopedLock lk(exp_lock);
-        for (Export *e = gone; e; ) {
-            Export *next = e->teardown_next;
-            e->teardown_next = nullptr;
-            e->released = true;
-            if (!e->holds) { e->teardown_next = unheld; unheld = e; }
-            e = next;
-        }
-    }
-    for (Export *e = unheld; e; ) {
-        Export *next = e->teardown_next;
+        gone = e->teardown_next;
         e->teardown_next = nullptr;
-        free_export(e);
-        e = next;
+        oom_u.held(gone);
+        TeardownState::finish_exports(e);
     }
+    oom_u.end();
 }
 }
 

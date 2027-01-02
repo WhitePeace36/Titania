@@ -3082,61 +3082,135 @@ static WINAPI HRESULT tt_CLSIDFromOle1Class(const WCHAR *lpsz, GUID *lpclsid, BO
     return tt_probe_poke_copy(lpclsid, &gen, sizeof(GUID)) ? S_OK : E_INVALIDARG;
 }
 
+struct ComReleaseBatch {
+    std::vector<tt::IUnknown *> objs;
+    static void drain(void *p)
+    {
+        auto *b = static_cast<ComReleaseBatch *>(p);
+        if (!b) return;
+        if (!tt_unwind_ending && !b->objs.empty()) {
+            tt::UnwindUndo retry(b, drain, false, true);
+            while (!b->objs.empty()) {
+                tt::IUnknown *u = b->objs.back();
+                b->objs.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_com_safe_release(u);
+            }
+            retry.end();
+        }
+        delete b;
+    }
+};
+
 static WINAPI void tt_CleanupOleStateInAllTls(void)
 {
     drain_retired_service_domains();
     tt_ole_errorinfo_clear(true);
 
-    std::vector<CapturedErrorBlock *> err_blks;
-    std::vector<tt::IUnknown *> release_list;
-    {
-        tt::SysvScopedLock l(g_state_lock);
-        for (auto it = g_thread_err_ctx.begin(); it != g_thread_err_ctx.end(); ) {
-            if (!it->second) {
-                it = g_thread_err_ctx.erase(it);
-            } else if (tt::try_vec_grow(err_blks, err_blks.size() + 1u)) {
-                err_blks.push_back(it->second);
-                it = g_thread_err_ctx.erase(it);
-            } else {
-                ++it;
+    auto *batch = new (std::nothrow) ComReleaseBatch();
+    if (!batch) {
+        __atomic_store_n(&g_cleanup_flags, 0u, __ATOMIC_RELEASE);
+        for (;;) {
+            CapturedErrorBlock *err_blk = nullptr;
+            tt::IUnknown *u = nullptr;
+            {
+                tt::SysvScopedLock l(g_state_lock);
+                for (auto it = g_thread_err_ctx.begin(); it != g_thread_err_ctx.end(); ) {
+                    err_blk = it->second;
+                    it = g_thread_err_ctx.erase(it);
+                    if (err_blk) break;
+                }
+                if (!err_blk) {
+                    for (auto it = g_cancel_threads.begin(); it != g_cancel_threads.end(); ) {
+                        auto &st = it->second.stack;
+                        for (size_t i = 0; i < st.size(); ) {
+                            st[i].popped = true;
+                            if (!u && st[i].in_use == 0) {
+                                u = st[i].obj;
+                                st.erase(st.begin() + (long)i);
+                            } else {
+                                i++;
+                            }
+                        }
+                        it->second.dcom_hr = S_OK;
+                        if (st.empty()) it = g_cancel_threads.erase(it);
+                        else ++it;
+                        if (u) break;
+                    }
+                }
+                if (!err_blk && !u) {
+                    for (auto it = g_service_domains.begin(); it != g_service_domains.end(); ) {
+                        auto &v = it->second;
+                        if (!v.empty()) {
+                            u = v.back();
+                            v.pop_back();
+                            if (v.empty()) g_service_domains.erase(it);
+                            break;
+                        }
+                        it = g_service_domains.erase(it);
+                    }
+                }
+                sync_thread_state_live_locked();
             }
+            if (err_blk) { tt_heap_free(err_blk); continue; }
+            if (u) { tt_com_safe_release(u); continue; }
+            break;
         }
-        for (auto it = g_cancel_threads.begin(); it != g_cancel_threads.end(); ) {
-            auto &st = it->second.stack;
-            for (size_t i = 0; i < st.size(); ) {
-                st[i].popped = true;
-                if (st[i].in_use == 0 && tt::try_vec_grow(release_list, release_list.size() + 1u)) {
-                    release_list.push_back(st[i].obj);
-                    st.erase(st.begin() + (long)i);
+        return;
+    }
+
+    {
+        std::vector<CapturedErrorBlock *> err_blks;
+        {
+            tt::SysvScopedLock l(g_state_lock);
+            for (auto it = g_thread_err_ctx.begin(); it != g_thread_err_ctx.end(); ) {
+                if (!it->second) {
+                    it = g_thread_err_ctx.erase(it);
+                } else if (tt::try_vec_grow(err_blks, err_blks.size() + 1u)) {
+                    err_blks.push_back(it->second);
+                    it = g_thread_err_ctx.erase(it);
                 } else {
-                    i++;
+                    ++it;
                 }
             }
-            it->second.dcom_hr = S_OK;
-            if (st.empty()) it = g_cancel_threads.erase(it);
-            else ++it;
-        }
-        for (auto it = g_service_domains.begin(); it != g_service_domains.end(); ) {
-            auto &v = it->second;
-            while (!v.empty() && tt::try_vec_grow(release_list, release_list.size() + 1u)) {
-                release_list.push_back(v.back());
-                v.pop_back();
+            for (auto it = g_cancel_threads.begin(); it != g_cancel_threads.end(); ) {
+                auto &st = it->second.stack;
+                for (size_t i = 0; i < st.size(); ) {
+                    st[i].popped = true;
+                    if (st[i].in_use == 0 && tt::try_vec_grow(batch->objs, batch->objs.size() + 1u)) {
+                        batch->objs.push_back(st[i].obj);
+                        st.erase(st.begin() + (long)i);
+                    } else {
+                        i++;
+                    }
+                }
+                it->second.dcom_hr = S_OK;
+                if (st.empty()) it = g_cancel_threads.erase(it);
+                else ++it;
             }
-            if (v.empty()) it = g_service_domains.erase(it);
-            else ++it;
+            for (auto it = g_service_domains.begin(); it != g_service_domains.end(); ) {
+                auto &v = it->second;
+                while (!v.empty() && tt::try_vec_grow(batch->objs, batch->objs.size() + 1u)) {
+                    batch->objs.push_back(v.back());
+                    v.pop_back();
+                }
+                if (v.empty()) it = g_service_domains.erase(it);
+                else ++it;
+            }
+            sync_thread_state_live_locked();
         }
-        sync_thread_state_live_locked();
+        for (CapturedErrorBlock *b : err_blks) tt_heap_free(b);
     }
-    for (CapturedErrorBlock *b : err_blks) tt_heap_free(b);
-    for (tt::IUnknown *u : release_list) tt_com_safe_release(u);
     __atomic_store_n(&g_cleanup_flags, 0u, __ATOMIC_RELEASE);
+    ComReleaseBatch::drain(batch);
 }
 
 extern "C" void tt_combase_winrt_thread_exit(uint64_t serial)
 {
     if (!serial || !__atomic_load_n(&g_thread_state_live, __ATOMIC_ACQUIRE)) return;
     CapturedErrorBlock *err_blk = nullptr;
-    std::vector<tt::IUnknown *> release_list;
+    ComReleaseBatch *batch = nullptr;
+    bool oom_fallback = false;
     {
         tt::SysvScopedLock l(g_state_lock);
         auto ite = g_thread_err_ctx.find(serial);
@@ -3147,22 +3221,52 @@ extern "C" void tt_combase_winrt_thread_exit(uint64_t serial)
         auto itc = g_cancel_threads.find(serial);
         if (itc != g_cancel_threads.end()) {
             auto &st = itc->second.stack;
-            for (size_t i = 0; i < st.size(); ) {
-                st[i].popped = true;
-                if (st[i].in_use == 0 && tt::try_vec_grow(release_list, release_list.size() + 1u)) {
-                    release_list.push_back(st[i].obj);
-                    st.erase(st.begin() + (long)i);
-                } else {
-                    i++;
+            if (!st.empty()) batch = new (std::nothrow) ComReleaseBatch();
+            if (!st.empty() && !batch) {
+                oom_fallback = true;
+            } else {
+                for (size_t i = 0; i < st.size(); ) {
+                    st[i].popped = true;
+                    if (st[i].in_use == 0 && tt::try_vec_grow(batch->objs, batch->objs.size() + 1u)) {
+                        batch->objs.push_back(st[i].obj);
+                        st.erase(st.begin() + (long)i);
+                    } else {
+                        i++;
+                    }
                 }
+                itc->second.dcom_hr = S_OK;
+                if (st.empty()) g_cancel_threads.erase(itc);
             }
-            itc->second.dcom_hr = S_OK;
-            if (st.empty()) g_cancel_threads.erase(itc);
         }
         sync_thread_state_live_locked();
     }
     if (err_blk) tt_heap_free(err_blk);
-    for (tt::IUnknown *u : release_list) tt_com_safe_release(u);
+    if (batch) { ComReleaseBatch::drain(batch); return; }
+    if (oom_fallback) {
+        for (;;) {
+            tt::IUnknown *u = nullptr;
+            {
+                tt::SysvScopedLock l(g_state_lock);
+                auto itc = g_cancel_threads.find(serial);
+                if (itc == g_cancel_threads.end()) break;
+                auto &st = itc->second.stack;
+                for (size_t i = 0; i < st.size(); ) {
+                    st[i].popped = true;
+                    if (!u && st[i].in_use == 0) {
+                        u = st[i].obj;
+                        st.erase(st.begin() + (long)i);
+                    } else {
+                        i++;
+                    }
+                }
+                itc->second.dcom_hr = S_OK;
+                if (st.empty()) g_cancel_threads.erase(itc);
+                sync_thread_state_live_locked();
+            }
+            if (!u) break;
+            tt_com_safe_release(u);
+        }
+    }
 }
 
 static WINAPI void tt_SetCleanupFlag(DWORD dwFlag)
@@ -3234,34 +3338,41 @@ static WINAPI HRESULT tt_GetFuncDescs(ITypeInfo *pTypeInfo, FUNCDESC ***pppFuncD
     if (!arr) return E_OUTOFMEMORY;
     memset(arr, 0, (size_t)nfuncs * sizeof(FUNCDESC *));
 
-    struct FuncDescGuard { ITypeInfo *ti; FUNCDESC **arr; ULONG count; };
+    struct FuncDescGuard {
+        ITypeInfo *ti;
+        FUNCDESC **arr;
+        ULONG count;
+        static void drain(void *p)
+        {
+            auto *g = static_cast<FuncDescGuard *>(p);
+            if (!g) return;
+            if (!tt_unwind_ending && g->count > 0) {
+                tt::UnwindUndo retry(g, drain, false, true);
+                while (g->count > 0) {
+                    FUNCDESC *fd = g->arr[--g->count];
+                    g->arr[g->count] = nullptr;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    if (fd && tt_probe_com_iface(g->ti, 21, true)) { tt::AppCall app; g->ti->ReleaseFuncDesc(fd); }
+                }
+                retry.end();
+            }
+            tt_CoTaskMemFree(g->arr);
+            delete g;
+        }
+    };
     FuncDescGuard *guard = new (std::nothrow) FuncDescGuard{ pTypeInfo, arr, 0 };
     if (!guard) { tt_CoTaskMemFree(arr); return E_OUTOFMEMORY; }
-    tt::UnwindUndo fd_undo(guard, [](void *p) {
-        auto *g = static_cast<FuncDescGuard *>(p);
-        for (ULONG j = 0; j < g->count; j++) {
-            FUNCDESC *fd = g->arr[j];
-            g->arr[j] = nullptr;
-            if (fd && tt_probe_com_iface(g->ti, 21, true)) { tt::AppCall app; g->ti->ReleaseFuncDesc(fd); }
-        }
-        tt_CoTaskMemFree(g->arr);
-        delete g;
-    });
+    tt::UnwindUndo fd_undo(guard, FuncDescGuard::drain);
 
     for (ULONG i = 0; i < nfuncs; i++) {
         { tt::AppCall app; hr = pTypeInfo->GetFuncDesc((UINT)i, &arr[i]); }
         if (hr < 0) {
-            for (ULONG j = 0; j < i; j++) {
-                FUNCDESC *fd = arr[j];
-                arr[j] = nullptr;
-                if (fd) { tt::AppCall app; pTypeInfo->ReleaseFuncDesc(fd); }
-            }
             fd_undo.end();
-            tt_CoTaskMemFree(arr);
-            delete guard;
+            FuncDescGuard::drain(guard);
             return hr;
         }
         guard->count = i + 1;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
     }
     bool pushed = false;
     uint64_t my_gen = 0;
@@ -3274,14 +3385,8 @@ static WINAPI HRESULT tt_GetFuncDescs(ITypeInfo *pTypeInfo, FUNCDESC ***pppFuncD
         }
     }
     if (!pushed) {
-        for (ULONG j = 0; j < nfuncs; j++) {
-            FUNCDESC *fd = arr[j];
-            arr[j] = nullptr;
-            if (fd && tt_probe_com_iface(pTypeInfo, 21, true)) { tt::AppCall app; pTypeInfo->ReleaseFuncDesc(fd); }
-        }
         fd_undo.end();
-        tt_CoTaskMemFree(arr);
-        delete guard;
+        FuncDescGuard::drain(guard);
         return E_OUTOFMEMORY;
     }
     if (!tt_poke(pppFuncDescs, arr)) {
@@ -3296,18 +3401,9 @@ static WINAPI HRESULT tt_GetFuncDescs(ITypeInfo *pTypeInfo, FUNCDESC ***pppFuncD
                 }
             }
         }
-        if (owned) {
-            for (ULONG j = 0; j < nfuncs; j++) {
-                FUNCDESC *fd = arr[j];
-                arr[j] = nullptr;
-                if (fd && tt_probe_com_iface(pTypeInfo, 21, true)) { tt::AppCall app; pTypeInfo->ReleaseFuncDesc(fd); }
-            }
-            fd_undo.end();
-            tt_CoTaskMemFree(arr);
-        } else {
-            fd_undo.end();
-        }
-        delete guard;
+        fd_undo.end();
+        if (owned) FuncDescGuard::drain(guard);
+        else delete guard;
         return E_POINTER;
     }
     fd_undo.end();

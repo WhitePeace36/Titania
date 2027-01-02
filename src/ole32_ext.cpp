@@ -4339,6 +4339,28 @@ static WINAPI TT_NOSP HRESULT tt_CoGetDefaultContext(int apt_type, const GUID *i
     return api<HRESULT (WINAPI *)(const GUID &, void **)>("ole32", "CoGetObjectContext")(ig, out);
 }
 
+struct MqiBuf {
+    DWORD count;
+    bool committed;
+    MULTI_QI_ items[1];
+};
+static void drain_mqi_buf(void *p)
+{
+    auto *m = static_cast<MqiBuf *>(p);
+    if (!m) return;
+    if (!tt_unwind_ending && !m->committed && m->count > 0) {
+        tt::UnwindUndo retry(m, drain_mqi_buf, false, true);
+        while (m->count > 0) {
+            tt::IUnknown *u = m->items[--m->count].pItf;
+            m->items[m->count].pItf = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (u) tt::com_release_safe(u);
+        }
+        retry.end();
+    }
+    tt_heap_free(m);
+}
+
 static WINAPI HRESULT tt_CoGetInstanceFromFile(void *server_info, GUID *clsid, tt::IUnknown *outer, DWORD ctx, DWORD mode,
                                                WCHAR *name, DWORD count, MULTI_QI_ *results)
 {
@@ -4347,27 +4369,16 @@ static WINAPI HRESULT tt_CoGetInstanceFromFile(void *server_info, GUID *clsid, t
     bool oom = false;
     if (!tt_peek_guest_wstr(name, name_snap, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
     size_t rbytes = 0, mb_bytes = 0;
-    struct MqiBuf { DWORD count; bool committed; MULTI_QI_ items[1]; };
     if (!tt::checked_mul((size_t)count, sizeof(MULTI_QI_), &rbytes) || !tt_mem_writable(results, rbytes)) return E_INVALIDARG;
     if (!tt::checked_add(offsetof(MqiBuf, items), rbytes, &mb_bytes)) return E_OUTOFMEMORY;
     GUID c = {};
     if (clsid && !tt_peek_copy(&c, clsid, sizeof(c))) return E_INVALIDARG;
-    auto *mbuf = static_cast<MqiBuf *>(calloc(1, mb_bytes));
+    auto *mbuf = static_cast<MqiBuf *>(tt_heap_alloc(mb_bytes, true));
     if (!mbuf) return E_OUTOFMEMORY;
     mbuf->count = count;
     mbuf->committed = true;   /* no owned pItf until the QI loop below */
     tt::CallRefs refs;
-    refs.hold(mbuf, [](void *p) {
-        auto *m = static_cast<MqiBuf *>(p);
-        if (!m->committed) {
-            for (DWORD i = 0; i < m->count; i++) {
-                tt::IUnknown *u = m->items[i].pItf;
-                m->items[i].pItf = nullptr;
-                if (u) tt::com_release_safe(u);
-            }
-        }
-        free(m);
-    });
+    refs.hold(mbuf, drain_mqi_buf);
     MULTI_QI_ *local_res = mbuf->items;
     if (!tt_peek_copy(local_res, results, rbytes)) return E_INVALIDARG;
     for (DWORD i = 0; i < count; i++) if (local_res[i].pItf) return E_INVALIDARG;
@@ -4418,6 +4429,7 @@ static WINAPI HRESULT tt_CoGetInstanceFromFile(void *server_info, GUID *clsid, t
     }
     if (!tt_poke_copy(results, local_res, rbytes)) return E_POINTER;
     mbuf->committed = true;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     if (ok == count) return S_OK;
     return ok ? (HRESULT)0x00080012 /* CO_S_NOTALLINTERFACES */ : E_NOINTERFACE;
 }
@@ -4426,11 +4438,20 @@ static WINAPI TT_NOSP HRESULT tt_CoGetInstanceFromIStorage(void *server_info, GU
                                                    IStorage *stg, DWORD count, MULTI_QI_ *results)
 {
     if (!stg || !count || !results || !tt_probe_com_iface(stg, 18, true)) return E_INVALIDARG;
-    size_t rbytes = 0;
+    size_t rbytes = 0, mb_bytes = 0;
     if (!tt::checked_mul((size_t)count, sizeof(MULTI_QI_), &rbytes) || !tt_mem_writable(results, rbytes)) return E_INVALIDARG;
-    if (clsid && !tt_mem_readable(clsid, sizeof(*clsid))) return E_INVALIDARG;
+    if (!tt::checked_add(offsetof(MqiBuf, items), rbytes, &mb_bytes)) return E_OUTOFMEMORY;
     GUID c = {};
-    if (clsid) memcpy(&c, clsid, sizeof(c));
+    if (clsid && !tt_peek_copy(&c, clsid, sizeof(c))) return E_INVALIDARG;
+    auto *mbuf = static_cast<MqiBuf *>(tt_heap_alloc(mb_bytes, true));
+    if (!mbuf) return E_OUTOFMEMORY;
+    mbuf->count = count;
+    mbuf->committed = true;
+    tt::CallRefs refs;
+    refs.hold(mbuf, drain_mqi_buf);
+    MULTI_QI_ *local_res = mbuf->items;
+    if (!tt_peek_copy(local_res, results, rbytes)) return E_INVALIDARG;
+    for (DWORD i = 0; i < count; i++) { local_res[i].pItf = nullptr; local_res[i].hr = E_NOINTERFACE; }
     if (c == CLSID_NULL_e) {
         STATSTG st = {};
         HRESULT hr = E_FAIL;
@@ -4444,7 +4465,6 @@ static WINAPI TT_NOSP HRESULT tt_CoGetInstanceFromIStorage(void *server_info, GU
     (void)server_info;
     if (hr < 0) return hr;
     if (!obj || !tt_probe_com_iface(obj, 3, true)) return E_UNEXPECTED_;
-    tt::CallRefs refs;
     refs.hold(obj, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     IPersistStorage_ *ps = nullptr;
     HRESULT qhr = E_NOINTERFACE;
@@ -4457,20 +4477,23 @@ static WINAPI TT_NOSP HRESULT tt_CoGetInstanceFromIStorage(void *server_info, GU
         refs.undo(ps);
         if (hr < 0) return hr;
     }
+    mbuf->committed = false;
     DWORD ok = 0;
     for (DWORD i = 0; i < count; i++) {
-        results[i].pItf = nullptr;
-        const GUID *piid = results[i].pIID;
-        if (piid && tt_mem_readable(piid, sizeof(GUID))) {
-            GUID req_iid;
-            memcpy(&req_iid, piid, sizeof(req_iid));
+        local_res[i].pItf = nullptr;
+        const GUID *piid = local_res[i].pIID;
+        GUID req_iid{};
+        if (piid && tt_peek_copy(&req_iid, piid, sizeof(req_iid))) {
             tt::AppCall app;
-            results[i].hr = obj->QueryInterface(req_iid, (void **)&results[i].pItf);
+            local_res[i].hr = obj->QueryInterface(req_iid, (void **)&local_res[i].pItf);
         } else {
-            results[i].hr = piid ? E_POINTER : E_INVALIDARG;
+            local_res[i].hr = piid ? E_POINTER : E_INVALIDARG;
         }
-        if (results[i].hr >= 0) ok++;
+        if (local_res[i].hr >= 0) ok++;
     }
+    if (!tt_poke_copy(results, local_res, rbytes)) return E_POINTER;
+    mbuf->committed = true;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     if (ok == count) return S_OK;
     return ok ? (HRESULT)0x00080012 : E_NOINTERFACE;
 }

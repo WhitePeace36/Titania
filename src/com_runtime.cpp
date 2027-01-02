@@ -456,34 +456,58 @@ void tt_com_revoke_apartment(long apt)
 {
     drain_retired_classes();
     tt_winrt_apartment_ended(apt);
-    std::vector<tt::IUnknown *> drop;
-    std::vector<GUID> unpublish;
-    {
-        tt::SysvScopedWrLock l(classes_lock);
-        for (auto it = classes.begin(); it != classes.end();) {
-            if (!it->second.revoked && it->second.apt == apt) {
-                it->second.revoked = true;
-                GUID g = it->second.clsid;
-                bool local = (it->second.ctx & CLSCTX_LOCAL_SERVER) != 0;
-                if (__atomic_load_n(&it->second.in_use, __ATOMIC_SEQ_CST) == 0 &&
-                    tt::try_vec_grow(drop, drop.size() + 1u)) {
-                    drop.push_back(it->second.obj);
-                    auto cur = it++;
-                    classes_erase_locked(cur);
-                } else {
-                    __atomic_store_n(&classes_retired_pending, 1, __ATOMIC_RELEASE);
-                    ++it;
+    struct DropVec {
+        std::vector<tt::IUnknown *> v;
+        static void drain(void *p)
+        {
+            auto *d = static_cast<DropVec *>(p);
+            if (!d) return;
+            if (!tt_unwind_ending && !d->v.empty()) {
+                tt::UnwindUndo retry(d, drain, false, true);
+                while (!d->v.empty()) {
+                    tt::IUnknown *o = d->v.back();
+                    d->v.pop_back();
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    tt_com_safe_release(o);
                 }
-                if (local && !local_registered_locked(g) && tt::try_vec_grow(unpublish, unpublish.size() + 1u))
-                    unpublish.push_back(g);
-            } else ++it;
+                retry.end();
+            }
+            delete d;
         }
+    };
+    DropVec *drop = nullptr;
+    {
+        std::vector<GUID> unpublish;
+        {
+            tt::SysvScopedWrLock l(classes_lock);
+            for (auto it = classes.begin(); it != classes.end();) {
+                if (!it->second.revoked && it->second.apt == apt) {
+                    it->second.revoked = true;
+                    GUID g = it->second.clsid;
+                    bool local = (it->second.ctx & CLSCTX_LOCAL_SERVER) != 0;
+                    if (__atomic_load_n(&it->second.in_use, __ATOMIC_SEQ_CST) == 0 &&
+                        (drop || (drop = new (std::nothrow) DropVec())) &&
+                        tt::try_vec_grow(drop->v, drop->v.size() + 1u)) {
+                        drop->v.push_back(it->second.obj);
+                        auto cur = it++;
+                        classes_erase_locked(cur);
+                    } else {
+                        __atomic_store_n(&classes_retired_pending, 1, __ATOMIC_RELEASE);
+                        ++it;
+                    }
+                    if (local && !local_registered_locked(g) && tt::try_vec_grow(unpublish, unpublish.size() + 1u))
+                        unpublish.push_back(g);
+                } else ++it;
+            }
+        }
+        for (const GUID &g : unpublish) orpc::publish_class(g, false);
     }
-    for (const GUID &g : unpublish) orpc::publish_class(g, false);
+    tt::UnwindUndo drop_u(drop, DropVec::drain, false, true);
     orpc::apartment_ended(apt);
     { extern void tt_marshal_revoke_apartment(long apt); tt_marshal_revoke_apartment(apt); }
     { extern void tt_oleclip_apartment_teardown(long apt); tt_oleclip_apartment_teardown(apt); }
-    for (tt::IUnknown *o : drop) tt_com_safe_release(o);             /* outside the lock: Release may re-enter COM */
+    drop_u.end();
+    DropVec::drain(drop);                                            /* outside the lock: Release may re-enter COM */
     extern bool tt_com_has_any_apartment(void);
     if (!tt_com_has_any_apartment()) com_unload_all_servers();
 }

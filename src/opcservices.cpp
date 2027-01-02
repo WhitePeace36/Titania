@@ -2086,7 +2086,8 @@ class OpcPackageObj final : public tt::Com<OpcPackageObj, IOpcPackage> {
         {
             tt::SysvScopedLock l(load_lock_);
             while (load_state_ == LOADING) {
-                if (loader_pinned_ ? (tt_pin_count(&load_cv_) != 0) : pthread_equal(loader_thr_, self)) return E_FAIL;
+                if (pthread_equal(loader_thr_, self) || (loader_pinned_ && tt_pin_count(&load_cv_) != 0)) return E_FAIL;
+                if (tt_process_only_exiter()) return E_FAIL;
                 tt_cond_wait_look(&load_cv_, &load_lock_);
             }
             if (load_state_ == LOADED) return load_hr_;

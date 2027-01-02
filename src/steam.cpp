@@ -595,8 +595,24 @@ static void wait_session1_prefix_procs(void)
         all_tracked = false;
 #endif
         if (!any_gone && !steam_stop_sig && (!pf.empty() || !all_tracked)) {
-            while (poll(pf.empty() ? nullptr : pf.data(), (nfds_t)pf.size(), all_tracked ? -1 : 100) < 0 && errno == EINTR)
+            int64_t deadline_ms = 0;
+            if (!all_tracked) {
+                struct timespec ts;
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                deadline_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 + 100;
+            }
+            int timeout = all_tracked ? -1 : 100;
+            while (poll(pf.empty() ? nullptr : pf.data(), (nfds_t)pf.size(), timeout) < 0 && errno == EINTR) {
                 if (steam_stop_sig) break;
+                if (!all_tracked) {
+                    struct timespec ts;
+                    clock_gettime(CLOCK_MONOTONIC, &ts);
+                    int64_t now_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+                    int64_t rem = deadline_ms - now_ms;
+                    if (rem <= 0) break;
+                    timeout = (int)rem;
+                }
+            }
         }
         for (int fd : fds) close(fd);
         for (;;) {
