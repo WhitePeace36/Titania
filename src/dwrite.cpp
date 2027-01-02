@@ -2427,11 +2427,12 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
                               : get_design_glyph_advances_chunked_sysv<256>(n, glyphs, advances, sideways);
         if (hr) return hr;
         INT32 buf[256];
-        for (UINT32 off = 0; off < n; off += 256) {
+        for (UINT32 off = 0; off < n; ) {
             UINT32 k = std::min<UINT32>(256, n - off);
             dwrite_guest_read(buf, advances + off, (size_t)k * sizeof(INT32));
             for (UINT32 i = 0; i < k; i++) buf[i] = gdi.fit(buf[i]);
             dwrite_guest_write(advances + off, buf, (size_t)k * sizeof(INT32));
+            off += k;
         }
         return S_OK;
     }
@@ -5560,7 +5561,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         FLOAT adv_chunk[CHUNK];
         DWRITE_GLYPH_OFFSET_ off_chunk[CHUNK];
         POINT2F out_chunk[CHUNK];
-        for (UINT32 off = 0; off < n; off += CHUNK) {
+        for (UINT32 off = 0; off < n; ) {
             UINT32 k = std::min(CHUNK, n - off);
             const FLOAT *adv_cur = adv_computed ? (adv_computed + off) : adv_chunk;
             if (!adv_computed && !tt_probe_peek_copy(adv_chunk, run->glyphAdvances + off, (size_t)k * sizeof(FLOAT))) {
@@ -5603,6 +5604,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
                 if (sb) tt_heap_free(sb);
                 return E_INVALIDARG;
             }
+            off += k;
         }
         sb_undo.end();
         if (sb) tt_heap_free(sb);

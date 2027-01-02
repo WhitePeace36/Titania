@@ -1055,20 +1055,49 @@ public:
     }
     HRESULT WINAPI Next(ULONG celt, void **rgelt, ULONG *fetched) override
     {
+        ULONG zero = 0;
         if (fetched) {
-            if (!can_write(fetched, sizeof(ULONG))) return E_POINTER;
-            *fetched = 0;
+            if (!can_write(fetched, sizeof(ULONG)) || !tt_poke_copy(fetched, &zero, sizeof zero))
+                return E_POINTER;
         }
         if (celt > 1 && !fetched) return E_INVALIDARG;
         size_t bytes = 0;
         if (celt && (!rgelt || !tt::checked_mul((size_t)celt, sizeof(void *), &bytes) || !can_write(rgelt, bytes)))
             return E_POINTER;
-        ULONG got = 0;
-        for (; got < celt && idx_ < items_.size(); got++, idx_++)
-            if (!(rgelt[got] = pidl_dup(items_[idx_]))) break;
-        if (celt && !got) rgelt[0] = nullptr;
-        if (fetched) *fetched = got;
-        return got || !celt ? S_OK : S_FALSE;   /* a part of them is success too */
+        if (!celt) return S_OK;
+        size_t avail = idx_ < items_.size() ? items_.size() - idx_ : 0;
+        if (!avail) {
+            void *null_p = nullptr;
+            if (!tt_poke_copy(rgelt, &null_p, sizeof null_p)) return E_POINTER;
+            return S_FALSE;
+        }
+        ULONG want = (ULONG)(celt < avail ? celt : avail);
+        std::vector<void *> staged;
+        if (!tt::try_vec_grow(staged, want)) return E_OUTOFMEMORY;
+        size_t start = idx_;
+        auto rollback = [&]() {
+            for (void *p : staged) tt_CoTaskMemFree(p);
+            idx_ = start;
+        };
+        for (ULONG i = 0; i < want; i++) {
+            void *dup = pidl_dup(items_[start + i]);
+            if (!dup) {
+                rollback();
+                return E_OUTOFMEMORY;
+            }
+            staged.push_back(dup);
+        }
+        if (fetched && !tt_poke_copy(fetched, &want, sizeof want)) {
+            rollback();
+            return E_POINTER;
+        }
+        if (!tt_poke_copy(rgelt, staged.data(), (size_t)want * sizeof(void *))) {
+            if (fetched) tt_poke_copy(fetched, &zero, sizeof zero);
+            rollback();
+            return E_POINTER;
+        }
+        idx_ = start + want;
+        return S_OK;   /* a part of them is success too */
     }
     HRESULT WINAPI Skip(ULONG celt) override
     {

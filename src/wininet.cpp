@@ -11902,7 +11902,7 @@ static WINAPI DWORD tt_UrlCacheCheckEntriesExist(const WCHAR **urls, DWORD count
     constexpr DWORD BATCH = 64;
     std::string parsed[BATCH];
     bool valid[BATCH];
-    for (DWORD base = 0; base < count; base += BATCH) {
+    for (DWORD base = 0; base < count; ) {
         DWORD n = (count - base) < BATCH ? (count - base) : BATCH;
         for (DWORD i = 0; i < n; i++) {
             const WCHAR *up = nullptr;
@@ -11913,6 +11913,7 @@ static WINAPI DWORD tt_UrlCacheCheckEntriesExist(const WCHAR **urls, DWORD count
         ensure_cache_init_locked(lk);
         for (DWORD i = 0; i < n; i++)
             res.p[base + i] = (valid[i] && g_cache_entries->count(parsed[i])) ? TRUE : FALSE;
+        base += n;
     }
     return tt_poke_copy(exist, res.p, eb) ? 0u : (DWORD)ERROR_INVALID_PARAMETER;
 }

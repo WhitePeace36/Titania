@@ -2054,9 +2054,12 @@ static WINAPI BOOL tt_PolyPatBlt(HDC hdc, DWORD rop, const POLYPATBLT_GDI_ *pPol
     BOOL all_ok = TRUE;
     constexpr DWORD CHUNK = 64u;
     POLYPATBLT_GDI_ batch[CHUNK];
-    for (DWORD base = 0; base < count; base += CHUNK) {
+    for (DWORD base = 0; base < count; ) {
         DWORD n = std::min<DWORD>(CHUNK, count - base);
-        memcpy(batch, pPoly + base, (size_t)n * sizeof(POLYPATBLT_GDI_));
+        if (!tt_peek_copy(batch, pPoly + base, (size_t)n * sizeof(POLYPATBLT_GDI_))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
         for (DWORD i = 0; i < n; i++) {
             const POLYPATBLT_GDI_ &e = batch[i];
             HGDIOBJ prev_brush = nullptr;
@@ -2084,6 +2087,7 @@ static WINAPI BOOL tt_PolyPatBlt(HDC hdc, DWORD rop, const POLYPATBLT_GDI_ *pPol
             }
             if (swapped) pSelect(hdc, prev_brush);
         }
+        base += n;
     }
     return all_ok;
 }

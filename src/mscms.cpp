@@ -3269,7 +3269,7 @@ static WINAPI BOOL tt_TranslateBitmapBits(HANDLE h, void *src_bits, DWORD in_fmt
         }
         const BYTE *srow = sp + (size_t)y * (size_t)istr64;
         BYTE *drow = dp + (size_t)y * (size_t)ostr64;
-        for (DWORD x0 = 0; x0 < width; x0 += BM_CHUNK) {
+        for (DWORD x0 = 0; x0 < width; ) {
             DWORD cnt = std::min<DWORD>(BM_CHUNK, width - x0);
             if (!tt_peek_copy(in_chunk, srow + (size_t)x0 * ibpp, (size_t)cnt * ibpp)) {
                 tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -3287,6 +3287,7 @@ static WINAPI BOOL tt_TranslateBitmapBits(HANDLE h, void *src_bits, DWORD in_fmt
                 ok = FALSE;
                 break;
             }
+            x0 += cnt;
         }
     }
     t_undo.end();
@@ -3357,7 +3358,7 @@ static WINAPI BOOL tt_CheckBitmapBits(HANDLE h, void *src_bits, DWORD in_fmt, DW
             if (!cont) { ok = FALSE; break; }
         }
         const BYTE *srow = sp + (size_t)y * (size_t)istr64;
-        for (DWORD x0 = 0; x0 < width; x0 += BM_CHUNK) {
+        for (DWORD x0 = 0; x0 < width; ) {
             DWORD cnt = std::min<DWORD>(BM_CHUNK, width - x0);
             if (!tt_peek_copy(in_chunk, srow + (size_t)x0 * ibpp, (size_t)cnt * ibpp)) {
                 tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -3376,6 +3377,7 @@ static WINAPI BOOL tt_CheckBitmapBits(HANDLE h, void *src_bits, DWORD in_fmt, DW
                 ok = FALSE;
                 break;
             }
+            x0 += cnt;
         }
     }
     t_undo.end();

@@ -1512,13 +1512,14 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         zws.resize(n);
         constexpr UINT32 CHUNK = 64;
         DWRITE_SHAPING_GLYPH_PROPERTIES_ tmp[CHUNK];
-        for (UINT32 off = 0; off < n; off += CHUNK) {
+        for (UINT32 off = 0; off < n; ) {
             UINT32 k = std::min(CHUNK, n - off);
             if (!tt_peek_copy(tmp, props + off, (size_t)k * sizeof(DWRITE_SHAPING_GLYPH_PROPERTIES_))) {
                 *err_out = E_INVALIDARG;
                 return false;
             }
             for (UINT32 i = 0; i < k; i++) zws[off + i] = tmp[i].isZeroWidthSpace ? 1u : 0u;
+            off += k;
         }
         return true;
     }
@@ -1728,10 +1729,11 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         if (!(use && use->positioned) || sideways) {   /* sideways: the vertical advance, plus GPOS' change of it */
             constexpr UINT32 CHUNK = 64;
             DWRITE_GLYPH_METRICS_ gm[CHUNK];
-            for (UINT32 off = 0; off < n; off += CHUNK) {
+            for (UINT32 off = 0; off < n; ) {
                 UINT32 k = std::min(CHUNK, n - off);
                 { tt::CallOut app; if (HRESULT hr = face->GetDesignGlyphMetrics(glyphs + off, k, gm, sideways)) return hr; }
                 for (UINT32 i = 0; i < k; i++) ps.adv[off + i] += (int32_t)(sideways ? gm[i].advanceHeight : gm[i].advanceWidth);
+                off += k;
             }
         }
         for (UINT32 g = 0; g < n; g++) if (ps.zws[g]) ps.adv[g] = 0;
