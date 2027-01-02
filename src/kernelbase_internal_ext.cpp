@@ -1215,8 +1215,9 @@ static void *get_or_alloc_guest_slot(void **slot_ptr, size_t bytes, bool init_hk
     return p;
 }
 
-static WINAPI LONG tt_CLOSE_LOCAL_HANDLE_INTERNAL(HKEY h_key)
+static WINAPI LONG tt_CLOSE_LOCAL_HANDLE_INTERNAL(HKEY h_key, ULONG_PTR reserved)
 {
+    (void)reserved;
     SaveLastError save_le;
     if (is_predefined_hkey(h_key)) return (LONG)ERR_SUCCESS_;
     if (!h_key || h_key == INVALID_HANDLE_VALUE || is_pseudo_handle(h_key))
@@ -1226,8 +1227,9 @@ static WINAPI LONG tt_CLOSE_LOCAL_HANDLE_INTERNAL(HKEY h_key)
     return tt_handle_close_if(h_key, o.get()) ? (LONG)ERR_SUCCESS_ : (LONG)ERR_INVALID_HANDLE_;
 }
 
-static WINAPI LONG tt_GetHivePath(HKEY h_key, WCHAR *psz_path, DWORD *pcch_path)
+static WINAPI LONG tt_GetHivePath(HKEY h_key, WCHAR *psz_path, DWORD *pcch_path, DWORD flags)
 {
+    (void)flags;
     SaveLastError save_le;
     if (!pcch_path) return (LONG)ERR_INVALID_PARAMETER_;
     if (!tt_probe_write(pcch_path, sizeof(*pcch_path))) return (LONG)ERR_NOACCESS_;
@@ -1266,8 +1268,9 @@ static WINAPI LONG tt_GetHivePath(HKEY h_key, WCHAR *psz_path, DWORD *pcch_path)
     return (LONG)ERR_SUCCESS_;
 }
 
-static WINAPI DWORD tt_GetRegistryExtensionFlags(void)
+static WINAPI DWORD tt_GetRegistryExtensionFlags(DWORD flags)
 {
+    (void)flags;
     SaveLastError save_le;
     return g_reg_ext_flags.load(std::memory_order_acquire);
 }
@@ -1298,8 +1301,9 @@ static WINAPI LONG tt_MapPredefinedHandleInternal(HKEY h_key, HKEY *phk_result,
 }
 
 static WINAPI NTSTATUS tt_OpenRegKey(HKEY *ph_key, const WCHAR *wsz_path,
-                                    DWORD sam_desired, DWORD ul_options)
+                                    DWORD sam_desired, DWORD ul_options, void *reserved)
 {
+    (void)reserved;
     SaveLastError save_le;
     if (!ph_key || !wsz_path) return ST_INVALID_PARAMETER_;
     NTSTATUS st = ST_SUCCESS_;
@@ -1588,10 +1592,14 @@ static WINAPI BOOL tt_BaseCheckAppcompatCache(LPCWSTR app_name, HANDLE file_hand
 
 static WINAPI BOOL tt_BaseCheckAppcompatCacheEx(LPCWSTR app_name, HANDLE file_handle,
                                                 LPCWSTR env, USHORT exe_type,
-                                                ULONG *pdw_reason, ULONG flags)
+                                                ULONG *pdw_reason, ULONG flags,
+                                                void *p_data, DWORD *pcb_data, void *reserved)
 {
     (void)exe_type;
     (void)flags;
+    (void)p_data;
+    (void)pcb_data;
+    (void)reserved;
     return check_appcompat_cache_impl(app_name, file_handle, env, pdw_reason);
 }
 
@@ -1946,35 +1954,23 @@ static WINAPI void tt_BaseMarkFileForDelete(HANDLE file_handle, ULONG file_attri
                                        13 /* FileDispositionInformation */);
 }
 
-static WINAPI DWORD tt_BasepCopyFileCallback(LONGLONG total_file_size,
-                                             LONGLONG total_bytes_transferred,
-                                             LONGLONG stream_size,
-                                             LONGLONG stream_bytes_transferred,
-                                             DWORD stream_number,
-                                             DWORD callback_reason,
-                                             HANDLE src_file,
-                                             HANDLE dst_file,
-                                             void *data)
+static WINAPI DWORD tt_BasepCopyFileCallback(void *a1, void *a2)
 {
     SaveLastError save_le;
-    (void)total_file_size;
-    (void)total_bytes_transferred;
-    (void)stream_size;
-    (void)stream_bytes_transferred;
-    (void)stream_number;
-    (void)callback_reason;
-    (void)src_file;
-    (void)dst_file;
-    (void)data;
+    (void)a1;
+    (void)a2;
     return 0u; /* PROGRESS_CONTINUE */
 }
 
 static WINAPI BOOL tt_BasepCopyFileExW(LPCWSTR existing_name, LPCWSTR new_name,
                                        void *progress_routine, void *data, BOOL *pb_cancel,
                                        DWORD copy_flags, DWORD basep_flags,
-                                       HANDLE *lp_existing_handle, HANDLE *lp_new_handle)
+                                       HANDLE *lp_existing_handle, HANDLE *lp_new_handle,
+                                       void *a10, void *a11, void *a12, void *a13,
+                                       void *a14, void *a15, void *a16)
 {
     (void)basep_flags;
+    (void)a10; (void)a11; (void)a12; (void)a13; (void)a14; (void)a15; (void)a16;
     if (!existing_name || !new_name) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
@@ -2106,8 +2102,11 @@ static WINAPI BOOL tt_MoveFileWithProgressTransactedW(LPCWSTR existing_name, LPC
 
 static WINAPI BOOL tt_ReplaceFileExInternal(LPCWSTR replaced, LPCWSTR replacement,
                                             LPCWSTR backup, DWORD flags,
-                                            void *exclude, void *reserved)
+                                            void *exclude, void *reserved,
+                                            void *a7, void *a8)
 {
+    (void)a7;
+    (void)a8;
     if (!replaced || !replacement) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;

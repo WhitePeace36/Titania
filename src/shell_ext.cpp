@@ -8067,8 +8067,44 @@ struct IOleUndoManager_se_ : tt::IUnknown {
     virtual HRESULT WINAPI Enable(BOOL fEnable) = 0;
 };
 
+using UndoUnitNode = tt::ComBoxNode<IOleUndoUnit_se_>;
+
+static void drain_unit_vec(void *p)
+{
+    auto *v = static_cast<std::vector<UndoUnitNode *> *>(p);
+    if (!v || tt_unwind_ending) return;
+    if (!v->empty()) {
+        tt::UnwindUndo retry(v, drain_unit_vec, false, true);
+        while (!v->empty()) {
+            UndoUnitNode *n = v->back();
+            v->pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (n) n->release();
+        }
+        retry.end();
+    }
+    delete v;
+}
+
+static void drain_raw_units(void *p)
+{
+    auto *v = static_cast<std::vector<IOleUndoUnit_se_ *> *>(p);
+    if (!v || tt_unwind_ending) return;
+    if (!v->empty()) {
+        tt::UnwindUndo retry(v, drain_raw_units, false, true);
+        while (!v->empty()) {
+            IOleUndoUnit_se_ *u = v->back();
+            v->pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (u) tt::com_release_safe(u);
+        }
+        retry.end();
+    }
+    delete v;
+}
+
 struct UndoUnitsEnum final : IEnumOleUndoUnits_se_ {
-    using UnitNode = tt::ComBoxNode<IOleUndoUnit_se_>;
+    using UnitNode = UndoUnitNode;
     LONG refs = 1;
     std::vector<UnitNode *> items_;
     size_t idx_ = 0;
@@ -8076,9 +8112,25 @@ struct UndoUnitsEnum final : IEnumOleUndoUnits_se_ {
     explicit UndoUnitsEnum(std::vector<UnitNode *> items) : items_(std::move(items)) {}
     ~UndoUnitsEnum()
     {
-        for (auto *n : items_) if (n) n->release();
         pthread_mutex_destroy(&mu_);
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<UndoUnitsEnum *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (!self->items_.empty()) {
+            tt::UnwindUndo retry(self, destroy, false, true);
+            while (!self->items_.empty()) {
+                UnitNode *n = self->items_.back();
+                self->items_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (n) n->release();
+            }
+            retry.end();
+        }
+        delete self;
+    }
+    static WINAPI [[gnu::noinline, gnu::cold]] void destroy_ms(UndoUnitsEnum *self) { destroy(self); }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt::com_clear(ppv)) return E_POINTER;
@@ -8090,7 +8142,7 @@ struct UndoUnitsEnum final : IEnumOleUndoUnits_se_ {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) destroy_ms(this); return (ULONG)r; }
     HRESULT WINAPI Next(ULONG cElt, IOleUndoUnit_se_ **rgElt, ULONG *pcEltFetched) override
     {
         if (cElt > 1 && !pcEltFetched) return E_INVALIDARG;
@@ -8102,15 +8154,7 @@ struct UndoUnitsEnum final : IEnumOleUndoUnits_se_ {
         if (cElt == 0) return S_OK;
         auto *batch = new (std::nothrow) std::vector<UnitNode *>();
         if (!batch) return E_OUTOFMEMORY;
-        auto drain_batch = [](std::vector<UnitNode *> *v) {
-            for (auto *&n : *v) { auto *p = n; n = nullptr; if (p) p->release(); }
-        };
-        auto rel_batch = [](void *x) {
-            auto *v = static_cast<std::vector<UnitNode *> *>(x);
-            for (auto *&n : *v) { auto *p = n; n = nullptr; if (p) p->release(); }
-            delete v;
-        };
-        tt::UnwindUndo b_undo(batch, rel_batch);
+        tt::UnwindUndo b_undo(batch, drain_unit_vec);
         bool oom = false;
         {
             tt::SysvScopedLock lk(mu_);
@@ -8127,35 +8171,46 @@ struct UndoUnitsEnum final : IEnumOleUndoUnits_se_ {
             }
         }
         if (oom) { b_undo.end(); delete batch; return E_OUTOFMEMORY; }
-        ULONG got = 0;
+        auto *staged = new (std::nothrow) std::vector<IOleUndoUnit_se_ *>();
+        if (!staged || (!batch->empty() && !tt::try_vec_grow(*staged, batch->size()))) {
+            delete staged;
+            b_undo.end();
+            drain_unit_vec(batch);
+            return E_OUTOFMEMORY;
+        }
+        tt::UnwindUndo s_undo(staged, drain_raw_units);
         HRESULT fail_hr = S_OK;
         for (size_t i = 0; i < batch->size(); i++) {
             IOleUndoUnit_se_ *u = (*batch)[i] ? (*batch)[i]->ptr : nullptr;
             if (!u || !tt::com_addref_safe(u)) { fail_hr = E_FAIL; goto rollback; }
-            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(rgElt + i), u)) {
-                tt::com_release_safe(u);
+            staged->push_back(u);
+        }
+        for (size_t i = 0; i < staged->size(); i++) {
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(rgElt + i), (*staged)[i])) {
+                for (size_t j = 0; j < i; j++) (void)tt::com_clear(rgElt + j);
                 fail_hr = E_POINTER;
                 goto rollback;
             }
-            got++;
         }
-        if (pcEltFetched && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pcEltFetched), got)) {
-            fail_hr = E_POINTER;
-            goto rollback;
+        {
+            ULONG got = (ULONG)staged->size();
+            if (pcEltFetched && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pcEltFetched), got)) {
+                for (size_t j = 0; j < staged->size(); j++) (void)tt::com_clear(rgElt + j);
+                fail_hr = E_POINTER;
+                goto rollback;
+            }
+            staged->clear();
+            s_undo.end();
+            delete staged;
+            b_undo.end();
+            drain_unit_vec(batch);
+            return got == cElt ? S_OK : S_FALSE;
         }
-        drain_batch(batch);
-        b_undo.end();
-        delete batch;
-        return got == cElt ? S_OK : S_FALSE;
     rollback:
-        for (ULONG j = 0; j < got; j++) {
-            (void)tt::com_clear(rgElt + j);
-            IOleUndoUnit_se_ *prev = (*batch)[j] ? (*batch)[j]->ptr : nullptr;
-            if (prev) tt::com_release_safe(prev);
-        }
-        drain_batch(batch);
+        s_undo.end();
+        drain_raw_units(staged);
         b_undo.end();
-        delete batch;
+        drain_unit_vec(batch);
         return fail_hr;
     }
     HRESULT WINAPI Skip(ULONG cElt) override
@@ -8242,11 +8297,6 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
         delete self;
     }
     static WINAPI [[gnu::noinline, gnu::cold]] void destroy_ms(ThreadUndoManager *self) { destroy(self); }
-    static void release_nodes(std::vector<UnitNode *> &v)
-    {
-        for (auto *&n : v) { auto *p = n; n = nullptr; if (p) p->release(); }
-        v.clear();
-    }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt::com_clear(ppv)) return E_POINTER;
@@ -8358,15 +8408,7 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
         UnitNode *prev_top = nullptr;
         auto *to_drop = new (std::nothrow) std::vector<UnitNode *>();
         if (!to_drop) { node->release(); return E_OUTOFMEMORY; }
-        self_refs.hold(to_drop, [](void *p) {
-            auto *v = static_cast<std::vector<UnitNode *> *>(p);
-            while (!v->empty()) {
-                UnitNode *u = v->back();
-                v->pop_back();
-                if (u) u->release();
-            }
-            delete v;
-        });
+        self_refs.hold(to_drop, drain_unit_vec);
         bool oom = false, disabled = false;
         {
             tt::SysvScopedLock lk(mu_);
@@ -8402,11 +8444,6 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
         }
         if (prev_top)
             self_refs.hold(prev_top, [](void *x) { static_cast<UnitNode *>(x)->release(); });
-        while (!to_drop->empty()) {
-            UnitNode *u = to_drop->back();
-            to_drop->pop_back();
-            if (u) u->release();
-        }
         self_refs.undo(to_drop);
         if (prev_top && tt_probe_com_slots(prev_top->ptr, { 6 }, false)) {
             tt::AppCall app;
@@ -8438,24 +8475,19 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
     }
     HRESULT WINAPI DiscardFrom(IOleUndoUnit_se_ *pUU) override
     {
-        struct DropPair { std::vector<UnitNode *> d1, d2; };
-        auto *dp = new (std::nothrow) DropPair();
-        if (!dp) return E_OUTOFMEMORY;
-        auto free_dp = [](void *x) {
-            auto *p = static_cast<DropPair *>(x);
-            release_nodes(p->d1);
-            release_nodes(p->d2);
-            delete p;
-        };
-        tt::UnwindUndo dp_u(dp, free_dp);
+        auto *d1 = new (std::nothrow) std::vector<UnitNode *>();
+        auto *d2 = new (std::nothrow) std::vector<UnitNode *>();
+        if (!d1 || !d2) { delete d1; delete d2; return E_OUTOFMEMORY; }
+        tt::UnwindUndo d1_u(d1, drain_unit_vec);
+        tt::UnwindUndo d2_u(d2, drain_unit_vec);
         HRESULT err = S_OK;
         {
             tt::SysvScopedLock lk(mu_);
             if (!open_.empty()) {
                 err = (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
             } else if (!pUU) {
-                dp->d1.swap(undo_);
-                dp->d2.swap(redo_);
+                d1->swap(undo_);
+                d2->swap(redo_);
             } else {
                 bool oom = false;
                 auto find_and_trim = [&](std::vector<UnitNode *> &stk, std::vector<UnitNode *> &out) -> bool {
@@ -8469,17 +8501,17 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
                     }
                     return false;
                 };
-                if (!find_and_trim(undo_, dp->d1) && !oom && !find_and_trim(redo_, dp->d2) && !oom)
+                if (!find_and_trim(undo_, *d1) && !oom && !find_and_trim(redo_, *d2) && !oom)
                     err = E_INVALIDARG;
                 else if (oom)
                     err = E_OUTOFMEMORY;
             }
         }
-        if (err < 0) { dp_u.end(); delete dp; return err; }
-        release_nodes(dp->d1);
-        release_nodes(dp->d2);
-        dp_u.end();
-        delete dp;
+        if (err < 0) { d2_u.end(); delete d2; d1_u.end(); delete d1; return err; }
+        d2_u.end();
+        drain_unit_vec(d2);
+        d1_u.end();
+        drain_unit_vec(d1);
         return S_OK;
     }
     HRESULT do_stack(IOleUndoUnit_se_ *target, bool is_redo)
@@ -8495,12 +8527,7 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
         }, true);
         auto *run = new (std::nothrow) std::vector<UnitNode *>();
         if (!run) return E_OUTOFMEMORY;
-        auto free_run = [](void *x) {
-            auto *v = static_cast<std::vector<UnitNode *> *>(x);
-            for (auto *&n : *v) { auto *p = n; n = nullptr; if (p) p->release(); }
-            delete v;
-        };
-        tt::UnwindUndo run_u(run, free_run);
+        tt::UnwindUndo run_u(run, drain_unit_vec);
         HRESULT err = S_OK;
         {
             tt::SysvScopedLock lk(mu_);
@@ -8542,6 +8569,7 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
                 hr = n->ptr->Do(this);
             }
             (*run)[i] = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
             if (n) n->release();
         }
         run_u.end();
@@ -8558,23 +8586,33 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
     HRESULT make_enum(bool is_redo, IEnumOleUndoUnits_se_ **pp)
     {
         if (!tt::com_clear(pp)) return E_POINTER;
-        std::vector<UnitNode *> snap;
+        auto *snap = new (std::nothrow) std::vector<UnitNode *>();
+        if (!snap) return E_OUTOFMEMORY;
+        tt::UnwindUndo snap_u(snap, drain_unit_vec);
+        bool oom = false;
         {
             tt::SysvScopedLock lk(mu_);
             const auto &stk = is_redo ? redo_ : undo_;
-            if (!stk.empty() && !tt::try_vec_grow(snap, stk.size())) return E_OUTOFMEMORY;
-            /* OLE Undo enumerators yield most-recent (top of stack) first */
-            for (size_t i = stk.size(); i-- > 0;) {
-                UnitNode *n = stk[i];
-                if (n) n->pin();
-                snap.push_back(n);
+            if (!stk.empty() && !tt::try_vec_grow(*snap, stk.size())) {
+                oom = true;
+            } else {
+                /* OLE Undo enumerators yield most-recent (top of stack) first */
+                for (size_t i = stk.size(); i-- > 0;) {
+                    UnitNode *n = stk[i];
+                    if (n) n->pin();
+                    snap->push_back(n);
+                }
             }
         }
-        auto *en = new (std::nothrow) UndoUnitsEnum(std::move(snap));
+        if (oom) { snap_u.end(); delete snap; return E_OUTOFMEMORY; }
+        auto *en = new (std::nothrow) UndoUnitsEnum(std::move(*snap));
         if (!en) {
-            release_nodes(snap);
+            snap_u.end();
+            drain_unit_vec(snap);
             return E_OUTOFMEMORY;
         }
+        snap_u.end();
+        delete snap;
         return tt::com_publish_owned(pp, en);
     }
     HRESULT WINAPI EnumUndoable(IEnumOleUndoUnits_se_ **pp) override { return make_enum(false, pp); }
@@ -8610,8 +8648,10 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
     }
 };
 }
-static WINAPI HRESULT tt_SHCreateCategoryEnum(const void *, DWORD, const GUID *riid, void **ppv)
+static WINAPI HRESULT tt_SHCreateCategoryEnum(const void *a1, DWORD a2, const GUID *riid, void **ppv,
+    void *a5, void *a6, void *a7, void *a8, void *a9, void *a10, void *a11)
 {
+    (void)a1; (void)a2; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; (void)a10; (void)a11;
     if (!tt::com_clear(ppv)) return E_POINTER;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
     GUID g{}; memcpy(&g, riid, sizeof g);
@@ -8817,7 +8857,7 @@ static WINAPI BOOL tt_SHELL32_ResolveLinkInfoW(const void *pLinkInfo, WCHAR *psz
 }
 
 /* ---- SHELL32_Rating / AppID / CPL / MountPoint / CDBurn / COM Factories ---- */
-static WINAPI UINT tt_SHELL32_GetRatingBucket(UINT rating)
+static UINT rating_bucket_impl(UINT rating)
 {
     if (rating == 0) return 0;
     if (rating <= 12) return 1;
@@ -8826,10 +8866,16 @@ static WINAPI UINT tt_SHELL32_GetRatingBucket(UINT rating)
     if (rating <= 87) return 4;
     return 5;
 }
-static WINAPI UINT tt_SHELL32_NormalizeRating(UINT rating)
+static WINAPI UINT tt_SHELL32_GetRatingBucket(UINT rating, void *a2)
 {
+    (void)a2;
+    return rating_bucket_impl(rating);
+}
+static WINAPI UINT tt_SHELL32_NormalizeRating(UINT rating, void *a2)
+{
+    (void)a2;
     static constexpr UINT kCanon[6] = { 0, 1, 25, 50, 75, 99 };
-    return kCanon[tt_SHELL32_GetRatingBucket(rating)];
+    return kCanon[rating_bucket_impl(rating)];
 }
 namespace shell_ext_com {
 struct FilterConditionObj final : tt::IUnknown {
@@ -9021,10 +9067,11 @@ struct ShellServiceObj final : tt::IUnknown {
 };
 } // namespace shell_ext_com
 
-static WINAPI HRESULT tt_SHELL32_SimpleRatingToFilterCondition(UINT rating, void **ppCond)
+static WINAPI HRESULT tt_SHELL32_SimpleRatingToFilterCondition(UINT rating, void **ppCond, void *a3)
 {
+    (void)a3;
     if (!zero_out(ppCond)) return E_POINTER;
-    auto *fc = new (std::nothrow) shell_ext_com::FilterConditionObj(tt_SHELL32_GetRatingBucket(rating));
+    auto *fc = new (std::nothrow) shell_ext_com::FilterConditionObj(rating_bucket_impl(rating));
     return tt::com_publish_owned(ppCond, fc);
 }
 static WINAPI HRESULT tt_SHELL32_GenerateAppID(const WCHAR *pszPath, const WCHAR *pszArgs, const WCHAR *pszDesc, WCHAR **ppszAppID)
@@ -9044,8 +9091,9 @@ static WINAPI HRESULT tt_SHELL32_GenerateAppID(const WCHAR *pszPath, const WCHAR
     }
     return S_OK;
 }
-static WINAPI HRESULT tt_SHELL32_GetAppIDRoot(const WCHAR *pszAppID, WCHAR **ppszRoot)
+static WINAPI HRESULT tt_SHELL32_GetAppIDRoot(const WCHAR *pszAppID, WCHAR **ppszRoot, void *a3, void *a4)
 {
+    (void)a3; (void)a4;
     return tt_SHELL32_GenerateAppID(pszAppID, nullptr, nullptr, ppszRoot);
 }
 
@@ -9068,31 +9116,33 @@ static WINAPI HRESULT tt_SHELL32_CDBurn_GetCDInfo(const WCHAR *pszDrive, DWORD *
     if (!pszDrive || !tt_mem_readable(pszDrive, sizeof(WCHAR))) return E_INVALIDARG;
     return (HRESULT)0x80070015u; /* HRESULT_FROM_WIN32(ERROR_NOT_READY) */
 }
-static WINAPI HRESULT tt_SHELL32_CDBurn_GetLiveFSDiscInfo(const WCHAR *pszDrive, DWORD *pInfo)
+static WINAPI HRESULT tt_SHELL32_CDBurn_GetLiveFSDiscInfo(const WCHAR *pszDrive, DWORD *pInfo, void *a3)
 {
+    (void)a3;
     if (pInfo) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pInfo), 0u);
     if (!pszDrive || !tt_mem_readable(pszDrive, sizeof(WCHAR))) return E_INVALIDARG;
     return (HRESULT)0x80070015u; /* HRESULT_FROM_WIN32(ERROR_NOT_READY) */
 }
-static WINAPI HRESULT tt_SHELL32_CDBurn_GetStagingPathOrNormalPath(const void *pidl, WCHAR *buf, UINT cch)
+static WINAPI HRESULT tt_SHELL32_CDBurn_GetStagingPathOrNormalPath(const void *pidl, WCHAR *buf)
 {
-    if (!buf || !cch) return E_INVALIDARG;
-    size_t bytes = 0;
-    if (!tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes)) return E_POINTER;
+    if (!buf) return E_INVALIDARG;
+    constexpr UINT kCch = 260u;
+    if (!tt_mem_writable(buf, (size_t)kCch * sizeof(WCHAR))) return E_POINTER;
     buf[0] = 0;
     if (!pidl) return E_INVALIDARG;
     auto fn = TT_BUILTIN_FN("shell32", SHGetPathFromIDListEx, BOOL, const void *, WCHAR *, DWORD, DWORD);
-    if (fn && fn(pidl, buf, cch, 0)) return S_OK;
+    if (fn && fn(pidl, buf, kCch, 0)) return S_OK;
     return E_FAIL;
 }
-static WINAPI HRESULT tt_SHELL32_CDBurn_GetTaskInfo(void *p1, void *p2, void *p3)
+static WINAPI HRESULT tt_SHELL32_CDBurn_GetTaskInfo(void *p1, void *p2, void *p3, void *p4, void *p5)
 {
+    (void)p4; (void)p5;
     if (!p1 && !p2 && !p3) return E_INVALIDARG;
     return (HRESULT)0x80070015u; /* HRESULT_FROM_WIN32(ERROR_NOT_READY) */
 }
 static WINAPI BOOL tt_SHELL32_CDBurn_IsBlankDisc(const WCHAR *) { return FALSE; }
-static WINAPI BOOL tt_SHELL32_CDBurn_IsBlankDisc2(const WCHAR *, BOOL *) { return FALSE; }
-static WINAPI BOOL tt_SHELL32_CDBurn_IsLiveFS(const WCHAR *) { return FALSE; }
+static WINAPI BOOL tt_SHELL32_CDBurn_IsBlankDisc2(const WCHAR *) { return FALSE; }
+static WINAPI BOOL tt_SHELL32_CDBurn_IsLiveFS(const WCHAR *, void *) { return FALSE; }
 static WINAPI void tt_SHELL32_CDBurn_OnDeviceChange(int, const WCHAR *) {}
 static WINAPI void tt_SHELL32_CDBurn_OnEject(HWND, int) {}
 static WINAPI void tt_SHELL32_CDBurn_OnMediaChange(int, const WCHAR *) {}
@@ -9106,54 +9156,38 @@ static WINAPI BOOL tt_SHELL32_CMountPoint_WantAutorunUI(const WCHAR *) { return 
 static WINAPI BOOL tt_SHELL32_CMountPoint_WantAutorunUIGetReady(const WCHAR *) { return FALSE; }
 
 /* ---- CPL (3) ---- */
-static WINAPI HRESULT tt_SHELL32_CPL_CategoryIdArrayFromVariant(const void *pvar, int *pArr, UINT cMax, UINT *pcOut)
+static WINAPI HRESULT tt_SHELL32_CPL_CategoryIdArrayFromVariant(const void *pvar, int *pOut)
 {
-    if (pcOut && !tt_mem_writable(pcOut, sizeof(UINT))) return E_POINTER;
-    size_t arr_bytes = 0;
-    if (cMax && (!pArr || !tt::checked_mul((size_t)cMax, sizeof(int), &arr_bytes) || !tt_mem_writable(pArr, arr_bytes))) return E_INVALIDARG;
-    if (pcOut && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pcOut), 0u)) return E_POINTER;
+    if (!pOut || !tt_mem_writable(pOut, sizeof(int))) return E_POINTER;
     if (!pvar || !tt_mem_readable(pvar, TT_64 ? 24 : 16)) return E_INVALIDARG;
     USHORT vt = 0;
     memcpy(&vt, pvar, sizeof vt);
-    UINT count = 0;
+    int out_v = 0;
     if (vt == 3 /* VT_I4 */ || vt == 19 /* VT_UI4 */ || vt == 22 /* VT_INT */ || vt == 2 /* VT_I2 */) {
-        int val = 0;
-        if (vt == 2) { int16_t s = 0; memcpy(&s, (const char *)pvar + 8, sizeof s); val = s; }
-        else memcpy(&val, (const char *)pvar + 8, sizeof val);
-        if (cMax > 0) {
-            if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pArr + count), (uint32_t)val)) return E_POINTER;
-            count++;
-        }
+        if (vt == 2) { int16_t s = 0; memcpy(&s, (const char *)pvar + 8, sizeof s); out_v = s; }
+        else memcpy(&out_v, (const char *)pvar + 8, sizeof out_v);
     } else if (vt == 8 /* VT_BSTR */) {
         const WCHAR *s = nullptr;
         memcpy(&s, (const char *)pvar + 8, sizeof s);
         if (s && tt_mem_readable(s, sizeof(WCHAR))) {
             size_t i = 0;
-            while (count < cMax && i < 1024 && tt_mem_readable(s + i, sizeof(WCHAR)) && s[i]) {
-                while (i < 1024 && tt_mem_readable(s + i, sizeof(WCHAR)) && (s[i] == ' ' || s[i] == ',' || s[i] == ';')) i++;
-                if (i >= 1024 || !tt_mem_readable(s + i, sizeof(WCHAR)) || !s[i]) break;
+            while (tt_mem_readable(s + i, sizeof(WCHAR)) && (s[i] == ' ' || s[i] == ',' || s[i] == ';')) i++;
+            if (tt_mem_readable(s + i, sizeof(WCHAR)) && s[i]) {
                 bool neg = false, any = false;
                 uint64_t uv = 0;
                 if (s[i] == '-') { neg = true; i++; }
-                while (i < 1024 && tt_mem_readable(s + i, sizeof(WCHAR)) && s[i] >= '0' && s[i] <= '9') {
+                while (tt_mem_readable(s + i, sizeof(WCHAR)) && s[i] >= '0' && s[i] <= '9') {
                     uint64_t lim = neg ? 2147483648ull : 2147483647ull;
                     uint64_t d = (uint64_t)(s[i] - '0');
                     uv = (uv > (lim - d) / 10ull) ? lim : (uv * 10ull + d);
                     any = true;
                     i++;
                 }
-                if (any) {
-                    int out_v = neg ? (uv >= 2147483648ull ? INT32_MIN : -(int)uv) : (int)uv;
-                    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pArr + count), (uint32_t)out_v)) return E_POINTER;
-                    count++;
-                } else {
-                    while (i < 1024 && tt_mem_readable(s + i, sizeof(WCHAR)) && s[i] && s[i] != ',' && s[i] != ';') i++;
-                }
+                if (any) out_v = neg ? (uv >= 2147483648ull ? INT32_MIN : -(int)uv) : (int)uv;
             }
         }
     }
-    if (pcOut && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pcOut), count)) return E_POINTER;
-    return S_OK;
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pOut), (uint32_t)out_v) ? S_OK : E_POINTER;
 }
 static WINAPI BOOL tt_SHELL32_CPL_IsLegacyCanonicalNameListedUnderKey(const WCHAR *, const WCHAR *) { return FALSE; }
 static WINAPI HRESULT tt_SHELL32_CPL_ModifyWowDisplayName(WCHAR *pszName, UINT cch)
@@ -9187,8 +9221,9 @@ static WINAPI HRESULT tt_SHELL32_CFSDropTarget_CreateInstance(tt::IUnknown *oute
     dt->Release();
     return hr;
 }
-static WINAPI HRESULT tt_SHELL32_CFillPropertiesTask_CreateInstance(tt::IUnknown *outer, const GUID *riid, void **ppv)
+static WINAPI HRESULT tt_SHELL32_CFillPropertiesTask_CreateInstance(tt::IUnknown *outer, const GUID *riid, void **ppv, void *a4)
 {
+    (void)a4;
     if (!tt::com_clear(ppv)) return E_POINTER;
     if (outer) return CLASS_E_NOAGGREGATION;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
@@ -9199,12 +9234,14 @@ static WINAPI HRESULT tt_SHELL32_CFillPropertiesTask_CreateInstance(tt::IUnknown
     t->Release();
     return hr;
 }
-static WINAPI HRESULT tt_SHELL32_CLibraryDropTarget_CreateInstance(tt::IUnknown *outer, const GUID *riid, void **ppv)
+static WINAPI HRESULT tt_SHELL32_CLibraryDropTarget_CreateInstance(tt::IUnknown *outer, const GUID *riid, void **ppv, void *a4)
 {
+    (void)a4;
     return tt_SHELL32_CFSDropTarget_CreateInstance(outer, riid, ppv);
 }
-static WINAPI HRESULT tt_SHELL32_CLocationFolderUI_CreateInstance(tt::IUnknown *outer, const GUID *riid, void **ppv)
+static WINAPI HRESULT tt_SHELL32_CLocationFolderUI_CreateInstance(tt::IUnknown *outer, const GUID *riid, void **ppv, void *a4)
 {
+    (void)a4;
     if (!tt::com_clear(ppv)) return E_POINTER;
     if (outer) return CLASS_E_NOAGGREGATION;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
@@ -9217,7 +9254,7 @@ static WINAPI HRESULT tt_SHELL32_CLocationFolderUI_CreateInstance(tt::IUnknown *
 }
 static WINAPI HRESULT tt_SHELL32_CNetFolderUI_CreateInstance(tt::IUnknown *outer, const GUID *riid, void **ppv)
 {
-    return tt_SHELL32_CLocationFolderUI_CreateInstance(outer, riid, ppv);
+    return tt_SHELL32_CLocationFolderUI_CreateInstance(outer, riid, ppv, nullptr);
 }
 static WINAPI HRESULT tt_SHELL32_CTransferConfirmation_CreateInstance(tt::IUnknown *outer, const GUID *riid, void **ppv)
 {
@@ -9232,9 +9269,9 @@ static WINAPI HRESULT tt_SHELL32_CTransferConfirmation_CreateInstance(tt::IUnkno
     tc->Release();
     return hr;
 }
-static WINAPI HRESULT tt_UsersLibrariesFolderUI_CreateInstance(tt::IUnknown *outer, const GUID *riid, void **ppv)
+static WINAPI HRESULT tt_UsersLibrariesFolderUI_CreateInstance(tt::IUnknown *outer, const GUID *riid, void **ppv, void *a4)
 {
-    return tt_SHELL32_CLocationFolderUI_CreateInstance(outer, riid, ppv);
+    return tt_SHELL32_CLocationFolderUI_CreateInstance(outer, riid, ppv, a4);
 }
 
 static WINAPI HRESULT tt_SHELL32_AreAllItemsAvailable(BOOL, HWND, void *, DWORD) { return S_OK; }
@@ -9268,7 +9305,7 @@ static WINAPI TT_NOSP HRESULT tt_SHELL32_CommandLineFromMsiDescriptor(const WCHA
     if (!desc || !tt_mem_readable(desc, sizeof(WCHAR))) return E_INVALIDARG;
     return (HRESULT)0x80070002u; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND): descriptor not registered in MSI */
 }
-static WINAPI HRESULT tt_SHELL32_CopySecondaryTiles(const WCHAR *, const WCHAR *) { return S_OK; }
+static WINAPI HRESULT tt_SHELL32_CopySecondaryTiles(const WCHAR *) { return S_OK; }
 static WINAPI HRESULT tt_SHELL32_CreateConfirmationInterrupt(const void *, const GUID *riid, void **ppv)
 {
     if (!zero_out(ppv)) return E_POINTER;
@@ -9277,16 +9314,18 @@ static WINAPI HRESULT tt_SHELL32_CreateConfirmationInterrupt(const void *, const
     auto *obj = new (std::nothrow) shell_ext_com::ShellServiceObj(gi);
     return tt::com_publish_owned(ppv, obj);
 }
-static WINAPI HRESULT tt_SHELL32_CreateConflictInterrupt(const void *, const GUID *riid, void **ppv)
+static WINAPI HRESULT tt_SHELL32_CreateConflictInterrupt(const void *, const GUID *riid, void **ppv, void *a4, void *a5)
 {
+    (void)a4; (void)a5;
     return tt_SHELL32_CreateConfirmationInterrupt(nullptr, riid, ppv);
 }
 static WINAPI HRESULT tt_SHELL32_CreateDefaultOperationDataProvider(const GUID *riid, void **ppv)
 {
     return tt_SHELL32_CreateConfirmationInterrupt(nullptr, riid, ppv);
 }
-static WINAPI HRESULT tt_SHELL32_CreateQosRecorder(const GUID *riid, void **ppv)
+static WINAPI HRESULT tt_SHELL32_CreateQosRecorder(const GUID *riid, void **ppv, void *a3)
 {
+    (void)a3;
     return tt_SHELL32_CreateConfirmationInterrupt(nullptr, riid, ppv);
 }
 static WINAPI HRESULT tt_SHELL32_CreateSharePointView(void *, const GUID *riid, void **ppv)
@@ -9333,8 +9372,9 @@ static WINAPI HRESULT tt_SHELL32_LegacyEnumTasks(tt::IUnknown *, const GUID *, v
 {
     return tt_SHELL32_EnumCommonTasks(nullptr, ppv);
 }
-static WINAPI HRESULT tt_SHELL32_Printers_CreateBindInfo(const WCHAR *pszPrinter, DWORD, void **ppv)
+static WINAPI HRESULT tt_SHELL32_Printers_CreateBindInfo(const WCHAR *pszPrinter, DWORD, void **ppv, void *a4, void *a5)
 {
+    (void)a4; (void)a5;
     if (!tt::com_clear(ppv)) return E_POINTER;
     if (!pszPrinter || !tt_mem_readable(pszPrinter, sizeof(WCHAR))) return E_INVALIDARG;
     auto cbc = TT_BUILTIN_FN("ole32", CreateBindCtx, HRESULT, DWORD, void **);

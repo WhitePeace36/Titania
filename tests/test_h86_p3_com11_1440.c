@@ -569,12 +569,12 @@ static void test_shell_ext(void)
 
     /* 5. shell32 Win26100 extensions */
     typedef HRESULT (WINAPI *fn_GetUndoMgr)(void **, BOOL);
-    typedef HRESULT (WINAPI *fn_RatingCond)(UINT, void **);
+    typedef HRESULT (WINAPI *fn_RatingCond)(UINT, void **, void *);
     typedef HRESULT (WINAPI *fn_GenAppID)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR **);
-    typedef HRESULT (WINAPI *fn_CreateQos)(const IID *, void **);
+    typedef HRESULT (WINAPI *fn_CreateQos)(const IID *, void **, void *);
     typedef HRESULT (WINAPI *fn_MsiCmd)(const WCHAR *, WCHAR *, DWORD *);
-    typedef HRESULT (WINAPI *fn_CplCat)(const VARIANT *, int *, UINT, UINT *);
-    typedef HRESULT (WINAPI *fn_CatEnum)(const void *, DWORD, const IID *, void **);
+    typedef HRESULT (WINAPI *fn_CplCat)(const VARIANT *, int *);
+    typedef HRESULT (WINAPI *fn_CatEnum)(const void *, DWORD, const IID *, void **, void *, void *, void *, void *, void *, void *, void *);
     fn_GetUndoMgr pUndo = (fn_GetUndoMgr)(void *)GetProcAddress(hShell, "SHELL32_SHGetThreadUndoManager");
     fn_RatingCond pRate = (fn_RatingCond)(void *)GetProcAddress(hShell, "SHELL32_SimpleRatingToFilterCondition");
     fn_GenAppID pGenId = (fn_GenAppID)(void *)GetProcAddress(hShell, "SHELL32_GenerateAppID");
@@ -605,10 +605,10 @@ static void test_shell_ext(void)
         }
     }
     if (pRate) {
-        CHECK(pRate(50, NULL) == E_POINTER, "SimpleRatingToFilterCondition(NULL)");
-        CHECK(pRate(50, (void **)g_ro_page) == E_POINTER, "SimpleRatingToFilterCondition(RO)");
+        CHECK(pRate(50, NULL, NULL) == E_POINTER, "SimpleRatingToFilterCondition(NULL)");
+        CHECK(pRate(50, (void **)g_ro_page, NULL) == E_POINTER, "SimpleRatingToFilterCondition(RO)");
         void *fc = NULL;
-        CHECK(pRate(50, &fc) == S_OK && fc != NULL, "SimpleRatingToFilterCondition(RW)");
+        CHECK(pRate(50, &fc, NULL) == S_OK && fc != NULL, "SimpleRatingToFilterCondition(RW)");
         if (fc) {
             check_qi_fault_safe("FilterCondition", (IUnknown *)fc, &kIID_IUnknown_t);
             ((IUnknown *)fc)->lpVtbl->Release((IUnknown *)fc);
@@ -621,10 +621,10 @@ static void test_shell_ext(void)
         if (aid) CoTaskMemFree(aid);
     }
     if (pQos) {
-        CHECK(pQos(&kIID_IUnknown_t, NULL) == E_POINTER, "CreateQosRecorder(NULL)");
-        CHECK(pQos(&kIID_IUnknown_t, (void **)g_ro_page) == E_POINTER, "CreateQosRecorder(RO)");
+        CHECK(pQos(&kIID_IUnknown_t, NULL, NULL) == E_POINTER, "CreateQosRecorder(NULL)");
+        CHECK(pQos(&kIID_IUnknown_t, (void **)g_ro_page, NULL) == E_POINTER, "CreateQosRecorder(RO)");
         void *q = NULL;
-        CHECK(pQos(&kIID_IUnknown_t, &q) == S_OK && q != NULL, "CreateQosRecorder(RW)");
+        CHECK(pQos(&kIID_IUnknown_t, &q, NULL) == S_OK && q != NULL, "CreateQosRecorder(RW)");
         if (q) ((IUnknown *)q)->lpVtbl->Release((IUnknown *)q);
     }
     if (pMsi) {
@@ -634,17 +634,14 @@ static void test_shell_ext(void)
     }
     if (pCpl) {
         VARIANT v; VariantInit(&v); v.vt = VT_I4; v.lVal = 3;
-        int sarr = 0x12345678;
-        CHECK(pCpl(&v, &sarr, 1, (UINT *)g_ro_page) == E_POINTER, "CPL_CategoryIdArrayFromVariant(pc=RO)");
-        CHECK(sarr == 0x12345678, "CPL_CategoryIdArrayFromVariant(pc=RO) non-clobber");
-        UINT scout = 0x99887766u;
-        CHECK(pCpl(&v, (int *)g_ro_page, 1, &scout) == E_INVALIDARG, "CPL_CategoryIdArrayFromVariant(arr=RO)");
-        CHECK(scout == 0x99887766u, "CPL_CategoryIdArrayFromVariant(arr=RO) non-clobber");
+        int out_v = 0;
+        CHECK(pCpl(&v, (int *)g_ro_page) == E_POINTER, "CPL_CategoryIdArrayFromVariant(out=RO)");
+        CHECK(pCpl(&v, &out_v) == S_OK && out_v == 3, "CPL_CategoryIdArrayFromVariant(out=RW)");
     }
     if (pCat) {
-        CHECK(pCat(NULL, 0, &kIID_IUnknown_t, (void **)g_ro_page) == E_POINTER, "SHCreateCategoryEnum(RO)");
+        CHECK(pCat(NULL, 0, &kIID_IUnknown_t, (void **)g_ro_page, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == E_POINTER, "SHCreateCategoryEnum(RO)");
         void *ce = NULL;
-        if (SUCCEEDED(pCat(NULL, 0, &kIID_IUnknown_t, &ce)) && ce) {
+        if (SUCCEEDED(pCat(NULL, 0, &kIID_IUnknown_t, &ce, NULL, NULL, NULL, NULL, NULL, NULL, NULL)) && ce) {
             EnumPtrVtbl *ev = *(EnumPtrVtbl **)ce;
             ULONG f = 0x13579BDFu;
             CHECK(ev->Next(ce, 1, (void **)g_ro_page, &f) == E_POINTER, "EmptyShellEnum::Next(rgelt=RO)");

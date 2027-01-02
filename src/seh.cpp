@@ -1929,8 +1929,11 @@ static bool frame_left(uintptr_t a, uintptr_t sp)
     bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
     if (has_sys && tt_wine_frame_root && tt_wine_frame_root + TT_WINE_FRAME_ROOT_SPAN > shi) shi = tt_wine_frame_root + TT_WINE_FRAME_ROOT_SPAN;
     bool has_ntb = tt_ntb_stack_bounds(&nlo, &nhi);
-    if (has_sys && sp >= slo && sp <= shi)
+    if (has_sys && sp >= slo && sp <= shi) {
+        if (has_ntb && a >= nlo && a <= nhi)
+            return a < tt_ntb_stack_cur;   /* unwound bridge frames invoked from SYSSTACK */
         return a >= slo && a <= shi && a < sp;
+    }
     if (has_ntb && sp >= nlo && sp <= nhi)
         return a >= nlo && a <= nhi && a < sp;
     if (lo && hi && !(sp >= lo && sp <= hi)) {

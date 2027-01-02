@@ -2,36 +2,9 @@
 # Windows' number is from a walk through its code. This list only gets shorter: repair the export, then take its line out.
 # dll	name	Windows	Titania	why it is left
 kernel32	RegisterConsoleVDM	36	44	import library: 44
-kernelbase	BaseCheckAppcompatCacheEx	36	24	import library: 24
-kernelbase	BasepCopyFileCallback	8	52	prototype not known, Windows by a walk
-kernelbase	BasepCopyFileExW	64	36	prototype not known, Windows by a walk
-kernelbase	CLOSE_LOCAL_HANDLE_INTERNAL	8	4	prototype not known, Windows by a walk
-kernelbase	GetHivePath	16	12	prototype not known, Windows by a walk
-kernelbase	GetRegistryExtensionFlags	4	0	prototype not known, Windows by a walk
-kernelbase	OpenRegKey	20	16	prototype not known, Windows by a walk
-kernelbase	ReplaceFileExInternal	32	24	prototype not known, Windows by a walk
 ntdll	RtlInitializeAffinityEx	4	12	prototype not known, Windows by a walk
 rpcrt4	NdrFullPointerInsertRefId	16	12	import library: 12
 rpcrt4	NdrFullPointerQueryPointer	20	16	import library: 16
 rpcrt4	NdrFullPointerQueryRefId	20	16	import library: 16
 shell32	#259	4	0	ordinal: Windows has another argument than Titania knows, or fewer
-shell32	SHCreateCategoryEnum	44	16	prototype not known, Windows by a walk
-shell32	SHELL32_CDBurn_GetLiveFSDiscInfo	12	8	prototype not known, Windows by a walk
-shell32	SHELL32_CDBurn_GetStagingPathOrNormalPath	8	12	prototype not known, Windows by a walk
-shell32	SHELL32_CDBurn_GetTaskInfo	20	12	prototype not known, Windows by a walk
-shell32	SHELL32_CDBurn_IsBlankDisc2	4	8	prototype not known, Windows by a walk
-shell32	SHELL32_CDBurn_IsLiveFS	8	4	prototype not known, Windows by a walk
-shell32	SHELL32_CFillPropertiesTask_CreateInstance	16	12	prototype not known, Windows by a walk
-shell32	SHELL32_CLibraryDropTarget_CreateInstance	16	12	prototype not known, Windows by a walk
-shell32	SHELL32_CLocationFolderUI_CreateInstance	16	12	prototype not known, Windows by a walk
-shell32	SHELL32_CPL_CategoryIdArrayFromVariant	8	16	prototype not known, Windows by a walk
-shell32	SHELL32_CopySecondaryTiles	4	8	prototype not known, Windows by a walk
-shell32	SHELL32_CreateConflictInterrupt	20	12	prototype not known, Windows by a walk
-shell32	SHELL32_CreateQosRecorder	12	8	prototype not known, Windows by a walk
-shell32	SHELL32_GetAppIDRoot	16	8	prototype not known, Windows by a walk
-shell32	SHELL32_GetRatingBucket	8	4	prototype not known, Windows by a walk
-shell32	SHELL32_NormalizeRating	8	4	prototype not known, Windows by a walk
-shell32	SHELL32_Printers_CreateBindInfo	20	12	prototype not known, Windows by a walk
-shell32	SHELL32_SimpleRatingToFilterCondition	12	8	prototype not known, Windows by a walk
-shell32	UsersLibrariesFolderUI_CreateInstance	16	12	prototype not known, Windows by a walk
 ucrtbase	_NLG_Return	12	0	prototype not known, Windows by a walk

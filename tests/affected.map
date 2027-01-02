@@ -31208,3 +31208,13 @@ src/comctl32.cpp                       ^test_h87_p3_com17_1440\b
 src/richedit.cpp                       ^test_h87_p3_com17_1440\b
 src/orpc.cpp                           ^test_h87_p3_com17_1440\b
 tests/test_h87_p3_com17_1440.c         ^test_h87_p3_com17_1440\b
+
+# test_h87_p0_abi2_1440: Bug Hunt 87 P0/P1 ABI2 (H87-AV-02 27 kernelbase/shell32 pops, H87-DLK-06 undo unwind, H87-AV-05 GuestScratch UnwindUndo)
+src/kernelbase_internal_ext.cpp        ^test_h87_p0_abi2_1440\b
+src/shell_ext.cpp                      ^test_h87_p0_abi2_1440\b
+include/titania.h                      ^test_h87_p0_abi2_1440\b
+src/seh_host_unwind.cpp                ^test_h87_p0_abi2_1440\b
+src/loader.cpp                         ^test_h87_p0_abi2_1440\b
+src/seh.cpp                            ^test_h87_p0_abi2_1440\b
+tools/stack_bytes_known.tsv            ^test_h87_p0_abi2_1440\b
+tests/test_h87_p0_abi2_1440.c          ^test_h87_p0_abi2_1440\b

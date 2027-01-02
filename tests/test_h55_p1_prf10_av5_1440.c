@@ -348,13 +348,13 @@ static void test_av05_adsldpc_inetcomm_shell(void)
     /* shell_ext: SHCreateCategoryEnum */
     HMODULE hsh = LoadLibraryA("shell32.dll");
     if (hsh) {
-        typedef HRESULT (WINAPI *pCatEnum)(const void *, DWORD, const GUID *, void **);
+        typedef HRESULT (WINAPI *pCatEnum)(const void *, DWORD, const GUID *, void **, void *, void *, void *, void *, void *, void *, void *);
         pCatEnum fnCat = (pCatEnum)GetProcAddress(hsh, "SHCreateCategoryEnum");
         if (fnCat) {
             IUnknown *unk = NULL;
-            CHECK(fnCat(NULL, 0, &IID_IUnknown, (void **)&unk) == S_OK && unk != NULL, "SHCreateCategoryEnum ok");
+            CHECK(fnCat(NULL, 0, &IID_IUnknown, (void **)&unk, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == S_OK && unk != NULL, "SHCreateCategoryEnum ok");
             if (unk) IUnknown_Release(unk);
-            CHECK(fnCat(NULL, 0, &IID_IUnknown, (void **)g_ro_page) == E_POINTER, "SHCreateCategoryEnum RO");
+            CHECK(fnCat(NULL, 0, &IID_IUnknown, (void **)g_ro_page, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == E_POINTER, "SHCreateCategoryEnum RO");
         }
     }
 }

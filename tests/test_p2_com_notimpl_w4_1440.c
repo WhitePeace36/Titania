@@ -1121,16 +1121,17 @@ static void test_shell_ext(void)
     }
 
     /* SHELL32_SimpleRatingToFilterCondition, CDBurn, factories */
-    typedef HRESULT (WINAPI *srfc_t)(UINT, void **);
-    typedef HRESULT (WINAPI *cdb_sp_t)(const void *, WCHAR *, UINT);
+    typedef HRESULT (WINAPI *srfc_t)(UINT, void **, void *);
+    typedef HRESULT (WINAPI *cdb_sp_t)(const void *, WCHAR *);
     typedef HRESULT (WINAPI *cdb_ci_t)(const WCHAR *, DWORD *, DWORD *);
     typedef HRESULT (WINAPI *ci_t)(IUnknown *, const GUID *, void **);
+    typedef HRESULT (WINAPI *ci4_t)(IUnknown *, const GUID *, void **, void *);
     typedef HRESULT (WINAPI *gcp_t)(const GUID *, const GUID *, void **);
     typedef HRESULT (WINAPI *uic_t)(const GUID *, const GUID *, void **);
     srfc_t pSrfc = (srfc_t)GetProcAddress(hsh, "SHELL32_SimpleRatingToFilterCondition");
     if (pSrfc) {
         IUnknown *fc = NULL;
-        CHECK(pSrfc(75, (void **)&fc) == S_OK && fc != NULL, "SimpleRatingToFilterCondition");
+        CHECK(pSrfc(75, (void **)&fc, NULL) == S_OK && fc != NULL, "SimpleRatingToFilterCondition");
         if (fc) IUnknown_Release(fc);
     }
     cdb_sp_t pSp = (cdb_sp_t)GetProcAddress(hsh, "SHELL32_CDBurn_GetStagingPathOrNormalPath");
@@ -1139,7 +1140,7 @@ static void test_shell_ext(void)
         GetTempPathW(MAX_PATH, tdir);
         PIDLIST_ABSOLUTE pidl = ILCreateFromPathW(tdir);
         if (pidl) {
-            CHECK(pSp(pidl, buf, MAX_PATH) == S_OK && buf[0] != 0, "CDBurn_GetStagingPathOrNormalPath");
+            CHECK(pSp(pidl, buf) == S_OK && buf[0] != 0, "CDBurn_GetStagingPathOrNormalPath");
             ILFree(pidl);
         }
     }
@@ -1152,13 +1153,13 @@ static void test_shell_ext(void)
 
     ci_t pCommon = (ci_t)GetProcAddress(hsh, "SHELL32_CCommonPlacesFolder_CreateInstance");
     ci_t pFdt = (ci_t)GetProcAddress(hsh, "SHELL32_CFSDropTarget_CreateInstance");
-    ci_t pTask = (ci_t)GetProcAddress(hsh, "SHELL32_CFillPropertiesTask_CreateInstance");
+    ci4_t pTask = (ci4_t)GetProcAddress(hsh, "SHELL32_CFillPropertiesTask_CreateInstance");
     ci_t pTc = (ci_t)GetProcAddress(hsh, "SHELL32_CTransferConfirmation_CreateInstance");
     if (pCommon) { IUnknown *u = NULL; CHECK(pCommon(NULL, &IID_IShellFolder, (void **)&u) == S_OK && u, "CCommonPlacesFolder"); if (u) IUnknown_Release(u); }
     if (pFdt) { IUnknown *u = NULL; CHECK(pFdt(NULL, &IID_IDropTarget, (void **)&u) == S_OK && u, "CFSDropTarget"); if (u) IUnknown_Release(u); }
     if (pTask) {
         ITask *t = NULL;
-        CHECK(pTask(NULL, &kIID_IRunnableTask, (void **)&t) == S_OK && t, "CFillPropertiesTask");
+        CHECK(pTask(NULL, &kIID_IRunnableTask, (void **)&t, NULL) == S_OK && t, "CFillPropertiesTask");
         if (t) {
             CHECK(t->v->Run(t) == S_OK && t->v->IsRunning(t) == 4, "CFillPropertiesTask Run -> FINISHED");
             t->v->Release(t);

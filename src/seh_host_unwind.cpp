@@ -657,6 +657,49 @@ extern "C" WINAPI __attribute__((noinline, cold)) tt_undo_list::entry *tt_undo_g
     tt_nosuspend_leave();
     return tt_undos.top;
 }
+extern "C" WINAPI __attribute__((noinline, cold, visibility("hidden"))) void *tt_guest_scratch_alloc_slow(size_t sz, uintptr_t frame, void *undo_slot)
+{
+    void *ptr = tt_heap_alloc(sz, true);
+    if (!ptr) return nullptr;
+    tt_undo_list::entry *t = tt_undos.top;
+    if (__builtin_expect(t >= tt_undos.limit || t[-1].frame <= frame, 0))
+        t = tt_undo_grow(frame, (uintptr_t)undo_slot);
+#if !TT_64
+    uintptr_t *rec = (uintptr_t *)undo_slot;
+    uintptr_t next = __builtin_expect(tt_process::bound_thread != nullptr, 1) ? tt_undo_chain() : 0;
+    rec[1] = (uintptr_t)tt_undo_record_handler;
+    rec[2] = frame;
+    if (__builtin_expect(next <= (uintptr_t)undo_slot, 0)) next = 0;
+    rec[0] = next;
+#endif
+    if (__builtin_expect(t != nullptr, 1)) {
+        *t = { frame, ptr, ::tt_heap_free, (uintptr_t)undo_slot, ++tt_unwind_seq, false, false
+#if !TT_64
+               , next, false
+#endif
+        };
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_undos.top = t + 1;
+    }
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+#if !TT_64
+    if (next) tt_undo_chain_set((uintptr_t)undo_slot);
+#endif
+    return ptr;
+}
+extern "C" WINAPI __attribute__((noinline, cold, visibility("hidden"))) void tt_guest_scratch_free_slow(void *ptr, void *undo_slot)
+{
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+#if !TT_64
+    uintptr_t *rec = (uintptr_t *)undo_slot;
+    if (rec[0]) tt_undo_chain_set(rec[0]);
+#endif
+    if (tt_undo_list::entry *t = tt_undos.top - 1; __builtin_expect(t->self == (uintptr_t)undo_slot, 1))
+        tt_undos.top = t;
+    else
+        tt_undo_back((uintptr_t)undo_slot, true);
+    if (ptr) tt_heap_free_ms(ptr);
+}
 extern "C" bool tt_pin_grow(void)
 {
     free_at_thread_end();

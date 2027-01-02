@@ -3044,15 +3044,33 @@ inline FnPtr builtin_fn(void *&cache, const char *dll, const char *sym) noexcept
 extern "C" WINAPI void *tt_ntb_guest_scratch(size_t sz, size_t align);   /* loader.cpp: guest-stack scratch inside tt_ntb_bridge */
 extern "C" WINAPI bool tt_ntb_on_stack_fn(uintptr_t sp);                 /* loader.cpp: sp is on host bridge stack */
 #endif
+extern "C" WINAPI __attribute__((visibility("hidden"))) void *tt_guest_scratch_alloc_slow(size_t sz, uintptr_t frame, void *undo_slot);
+extern "C" WINAPI __attribute__((visibility("hidden"))) void  tt_guest_scratch_free_slow(void *ptr, void *undo_slot);
 
 /* Guest-addressable scratch (< tt_probe_user_max()): uses tt_ntb_bridge's guest-stack scratch when
- * running on the host bridge stack, local stack on guest threads, and tt_heap_alloc fallback otherwise. */
+ * running on the host bridge stack, local stack on guest threads, and tt_heap_alloc fallback otherwise.
+ * Heap fallback registers an UnwindUndo entry out-of-line via tt_guest_scratch_{alloc,free}_slow (zero
+ * unwind overhead or codegen bloat on the stack fast path); public `heap` remains false so legacy
+ * caller-side UnwindUndo(gs.heap ? gs.get() : nullptr, ...) never double-free. */
 template <typename T>
 struct GuestScratch {
     T local;
     T *ptr;
     bool heap;
-    GuestScratch() noexcept : local{}, ptr(&local), heap(false) {
+private:
+    bool owned_heap_;
+#if !TT_64
+    uintptr_t undo_rec_[3];
+#endif
+    [[gnu::always_inline]] void *undo_slot_() noexcept {
+#if !TT_64
+        return undo_rec_;
+#else
+        return &owned_heap_;
+#endif
+    }
+public:
+    [[gnu::always_inline]] GuestScratch() noexcept : local{}, ptr(&local), heap(false), owned_heap_(false) {
 #ifdef __x86_64__
         if (void *gs = tt_ntb_guest_scratch(sizeof(T), alignof(T))) {
             ptr = (T *)gs;
@@ -3065,12 +3083,15 @@ struct GuestScratch {
 #ifdef __x86_64__
         on_host = on_host || tt_ntb_on_stack_fn(p);
 #endif
-        if (on_host || p > umax || umax - p < sizeof(T) - 1u) {
-            ptr = (T *)tt_heap_alloc(sizeof(T), true);
-            heap = (ptr != nullptr);
+        if (__builtin_expect(on_host || p > umax || umax - p < sizeof(T) - 1u, 0)) {
+            ptr = (T *)tt_guest_scratch_alloc_slow(sizeof(T), (uintptr_t)__builtin_frame_address(0), undo_slot_());
+            owned_heap_ = (ptr != nullptr);
         }
     }
-    ~GuestScratch() noexcept { if (heap && ptr) tt_heap_free(ptr); }
+    [[gnu::always_inline]] ~GuestScratch() noexcept {
+        if (__builtin_expect(owned_heap_, 0))
+            tt_guest_scratch_free_slow(ptr, undo_slot_());
+    }
     GuestScratch(const GuestScratch &) = delete;
     GuestScratch &operator=(const GuestScratch &) = delete;
     T *operator->() noexcept { return ptr; }

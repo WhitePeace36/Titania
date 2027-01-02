@@ -2879,6 +2879,7 @@ extern "C" WINAPI __attribute__((no_stack_protector, optimize("no-tree-loop-dist
     if (!h || !h->guest_rec) return nullptr;
     void *cur = tt_ntb_frame;
     if (!cur || ((uintptr_t)cur & 1) || cur != h->guest_rec) return nullptr;
+    if (__builtin_expect(tt_syscall_on_stack((uintptr_t)h->guest_rec), 0)) return nullptr;
     uintptr_t rec_aligned = (uintptr_t)h->guest_rec & ~(uintptr_t)15u;
     size_t a = align < 8u ? 8u : align;
     size_t off = (h->scratch_off + a - 1u) & ~(a - 1u);

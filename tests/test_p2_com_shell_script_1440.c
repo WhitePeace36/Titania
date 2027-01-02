@@ -980,20 +980,22 @@ static void test_shell_ext(void)
             CHECK(hr == S_OK && qa, "AssocElemCreateForKey hr=0x%lx", (unsigned long)hr);
             if (qa) IUnknown_Release(qa);
         }
-        typedef HRESULT (WINAPI *cat_t)(const VARIANT *, int *, UINT, UINT *);
+        typedef HRESULT (WINAPI *cat_t)(const VARIANT *, int *);
         cat_t cat = (cat_t)GetProcAddress(h_s32, "SHELL32_CPL_CategoryIdArrayFromVariant");
         if (cat) {
             VARIANT v; VariantInit(&v); v.vt = VT_BSTR; v.bstrVal = SysAllocString(L"1, 5, 9");
-            int arr[4] = { 0 }; UINT cnt = 0;
-            HRESULT hr = cat(&v, arr, 4, &cnt);
-            CHECK(hr == S_OK && cnt == 3 && arr[0] == 1 && arr[1] == 5 && arr[2] == 9, "CPL_CategoryIdArrayFromVariant cnt=%u", cnt);
-            /* Review finding #6: 32-bit cMax*sizeof(int) overflow & huge-digit clamping */
-            int small_buf[1] = { 0 };
-            CHECK(cat(&v, small_buf, 0x40000001u, &cnt) == E_INVALIDARG, "CPL_CategoryIdArrayFromVariant overflow rejected");
+            int val = 0;
+            HRESULT hr = cat(&v, &val);
+            CHECK(hr == S_OK && val == 1, "CPL_CategoryIdArrayFromVariant val=%d", val);
+            CHECK(cat(&v, NULL) == E_POINTER, "CPL_CategoryIdArrayFromVariant NULL rejected");
             VariantClear(&v);
-            v.vt = VT_BSTR; v.bstrVal = SysAllocString(L"999999999999999999999, -999999999999999999999");
-            CHECK(cat(&v, arr, 4, &cnt) == S_OK && cnt == 2 && arr[0] == INT_MAX && arr[1] == INT_MIN,
-                  "CPL_CategoryIdArrayFromVariant clamped (%d, %d)", arr[0], arr[1]);
+            v.vt = VT_BSTR; v.bstrVal = SysAllocString(L"999999999999999999999");
+            CHECK(cat(&v, &val) == S_OK && val == INT_MAX,
+                  "CPL_CategoryIdArrayFromVariant clamped max (%d)", val);
+            VariantClear(&v);
+            v.vt = VT_BSTR; v.bstrVal = SysAllocString(L"-999999999999999999999");
+            CHECK(cat(&v, &val) == S_OK && val == INT_MIN,
+                  "CPL_CategoryIdArrayFromVariant clamped min (%d)", val);
             VariantClear(&v);
         }
         typedef HRESULT (WINAPI *undo_t)(void **, BOOL);
