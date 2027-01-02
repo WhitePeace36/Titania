@@ -7101,7 +7101,7 @@ static WINAPI NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
 
     auto rollback_commit = [&]() {
         {
-            tt::ScopedWrLock l(st->lock);
+            tt::SysvScopedWrLock l(st->lock);
             for (UINT i = 0; i < d.NumAllocations; i++) {
                 auto ait = st->allocations.find(new_allocs[i]);
                 if (ait != st->allocations.end() && ait->second.device == d.hDevice && ait->second.resource == h_res)

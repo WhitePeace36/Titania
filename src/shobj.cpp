@@ -38,6 +38,7 @@
 #include "util/rwlock.h"
 #include "util/sd_tail.h"
 #include "util/try_alloc.h"
+#include "util/unflocked_mmap.h"
 #include "util/unwind_undo.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -930,24 +931,7 @@ void tt_shobj_notify(tt_object *o)
 
 static void *mmap_unflocked_page(int fd, bool eos_raw = false)
 {
-    /* H80-DLK-01: map a separate un-flocked OFD and close it immediately so vma->vm_file never
-     * pins the namespace flock(LOCK_SH) OFD past exit_files() (mmput_async_fn / delayed_fput). */
-    char p[40];
-    snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
-    int mfd = tt_open_eintr(p, O_RDWR | O_CLOEXEC);
-    int use_fd = mfd >= 0 ? mfd : fd;
-#ifdef __x86_64__
-    void *m = eos_raw
-        ? (void *)syscall(SYS_mmap, (void *)nullptr, (size_t)PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, use_fd, (off_t)0)
-        : mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, use_fd, 0);
-#else
-    (void)eos_raw;
-    void *m = mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, use_fd, 0);
-#endif
-    int e = m == MAP_FAILED ? errno : 0;
-    if (mfd >= 0) close(mfd);
-    if (m == MAP_FAILED) errno = e;
-    return m;
+    return tt::mmap_unflocked(fd, PAGE_SIZE_, PROT_READ | PROT_WRITE, 0, eos_raw);
 }
 bool tt_shobj_promote(tt_object *o)
 {

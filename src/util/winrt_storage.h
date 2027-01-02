@@ -9,6 +9,7 @@
 #include "call_refs.h"
 #include "com_box.h"
 #include "try_alloc.h"
+#include "sysv_lock.h"
 #include "unwind_undo.h"
 #include <algorithm>
 #include <pthread.h>
@@ -108,7 +109,7 @@ struct WinRtTxStream {
         tt::UnwindUndo close_u(nullptr, repush_closing, /*at_end=*/true);
         bool got = false;
         {
-            tt::ScopedLock lk(self->mu);
+            tt::SysvScopedLock lk(self->mu);
             if (self->borrows == 0 && self->retired && !self->closing) {
                 self->closing = self->retired;
                 self->retired = nullptr;
@@ -135,7 +136,7 @@ struct WinRtTxStream {
         }, /*at_end=*/true);
         tt::IInspectable *s = nullptr;
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             if (!closed && stream) {
                 s = stream;
                 ++borrows;
@@ -147,7 +148,7 @@ struct WinRtTxStream {
         bool ok = tt_probe_com_iface(s, 3, true);
         if (ok) { tt::AppCall app; s->AddRef(); }
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             if (borrows > 0) --borrows;
             borrow_undo.end();
         }
@@ -160,7 +161,7 @@ struct WinRtTxStream {
         tt::UnwindUndo close_u(nullptr, repush_closing, /*at_end=*/true);
         bool got = false;
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             closed = true;
             if (stream) {
                 if (borrows == 0 && !closing) { closing = stream; got = true; }
@@ -255,7 +256,7 @@ static inline HRESULT tt_winrt_iter_get_many(pthread_mutex_t &mu, size_t &idx,
             auto *r = static_cast<IterCursorRollback *>(p);
             if (!r) return;
             if (!tt_unwind_ending && r->active) {
-                tt::ScopedLock lk(*r->mu);
+                tt::SysvScopedLock lk(*r->mu);
                 if (*r->idx == r->end) *r->idx = r->start;
             }
             delete r;
@@ -269,7 +270,7 @@ static inline HRESULT tt_winrt_iter_get_many(pthread_mutex_t &mu, size_t &idx,
     refs.hold(rb, IterCursorRollback::rollback);
     size_t start = 0, take = 0;
     {
-        tt::ScopedLock lk(mu);
+        tt::SysvScopedLock lk(mu);
         start = idx < items.size() ? idx : items.size();
         take = std::min((size_t)cap, items.size() - start);
         idx = start + take;

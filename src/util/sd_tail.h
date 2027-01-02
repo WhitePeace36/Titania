@@ -11,6 +11,7 @@
 #include "nested_suspend.h"
 #include "fd_io.h"
 #include "rwlock.h"
+#include "sysv_lock.h"
 #include <sys/xattr.h>
 #include <vector>
 
@@ -112,7 +113,7 @@ struct tt_sd_tail_lock {
         tt_sd_tail_rdlock_ns(&st->rw);
         bool acquire = false;
         {
-            tt::ScopedLock l(st->rd_mu);
+            tt::SysvScopedLock l(st->rd_mu);
             size_t idx = ~(size_t)0;
             for (size_t i = 0; i < st->readers.size(); i++) {
                 const auto &e = st->readers[i];
@@ -154,7 +155,7 @@ struct tt_sd_tail_lock {
         }
         if (acquire) {
             bool got = set_blocking(F_RDLCK);
-            tt::ScopedLock l(st->rd_mu);
+            tt::SysvScopedLock l(st->rd_mu);
             size_t idx = find_gen(st->readers, rd_gen);
             if (idx != ~(size_t)0) {
                 st->readers[idx].acquiring = false;
@@ -173,7 +174,7 @@ struct tt_sd_tail_lock {
         if (is_wr) {
             if (ok) set(F_OFD_SETLK, F_UNLCK);
         } else if (ok && rd_gen) {
-            tt::ScopedLock l(st->rd_mu);
+            tt::SysvScopedLock l(st->rd_mu);
             size_t idx = find_gen(st->readers, rd_gen);
             if (idx != ~(size_t)0 && --st->readers[idx].refs == 0) {
                 st->readers.erase(st->readers.begin() + (ptrdiff_t)idx);

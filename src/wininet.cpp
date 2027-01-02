@@ -11216,7 +11216,7 @@ uintptr_t g_ac_next = 0x50000;
 AppCacheHandleObj *ac_get(void *h)
 {
     if (!h) return nullptr;
-    tt::ScopedLock lk(g_ac_mu);
+    tt::SysvScopedLock lk(g_ac_mu);
     AppCacheHandleObj *obj = nullptr;
     if (g_ac_handles) {
         auto it = g_ac_handles->find((uintptr_t)h);

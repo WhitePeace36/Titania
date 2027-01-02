@@ -27,6 +27,7 @@
  * recursive lock serialises DirectDraw (AcquireDDThreadLock takes it too).
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_lock.h"
 #include "util/rwlock.h"
 #include "util/unwind_undo.h"
@@ -545,7 +546,7 @@ void patch_rw_vtbl(void *obj, size_t nslots)
     static void **page = nullptr;
     static size_t used = 0, cap = 0;
     static std::unordered_map<void *, void *> *vt_map = nullptr;
-    tt::ScopedLock l(vt_lock);
+    tt::SysvScopedLock l(vt_lock);
     if (!vt_map) {
         vt_map = new (std::nothrow) std::unordered_map<void *, void *>();
         if (!vt_map) return;
@@ -648,6 +649,7 @@ struct DdLockGuard {
 };
 struct Guard : DdLockGuard {
     __attribute__((always_inline)) Guard() : DdLockGuard(&g_lock) {}
+    __attribute__((always_inline)) ~Guard() = default;
 };
 /* PlainLock equivalent for tt::CallMutex during at_end=true TerminateThread unwinds. */
 struct PlainDdLock {
@@ -1134,7 +1136,7 @@ struct SurfPin {
 };
 static bool surface_reg(Surface *s)
 {
-    tt::ScopedWrLock l(g_dd_live_lock);
+    tt::SysvScopedWrLock l(g_dd_live_lock);
     auto *sm = live_surfs(true);
     auto *tm = live_texs(true);
     if (!sm || !tm) return false;
@@ -1162,7 +1164,7 @@ fail:
 }
 static void surface_unreg(Surface *s)
 {
-    tt::ScopedWrLock l(g_dd_live_lock);
+    tt::SysvScopedWrLock l(g_dd_live_lock);
     if (auto *sm = live_surfs()) {
         for (int i = 0; i < 5; i++) sm->erase(static_cast<const ISurf *>(&s->ifs[i]));
         sm->erase(static_cast<const ISurf *>(&s->ex_inner_ifs[0]));
@@ -1212,13 +1214,13 @@ struct Palette final : public IPal {
     Palette() = default;
     bool publish()
     {
-        tt::ScopedWrLock l(g_dd_live_lock);
+        tt::SysvScopedWrLock l(g_dd_live_lock);
         auto *s = live_pals(true);
         if (!s || !tt::try_hash_insert_probe(*s)) return false;
         s->insert(static_cast<const IPal *>(this));
         return true;
     }
-    void unpublish() { tt::ScopedWrLock l(g_dd_live_lock); if (auto *s = live_pals()) s->erase(static_cast<const IPal *>(this)); }
+    void unpublish() { tt::SysvScopedWrLock l(g_dd_live_lock); if (auto *s = live_pals()) s->erase(static_cast<const IPal *>(this)); }
     ~Palette() { unpublish(); }
     bool try_addref()
     {
@@ -1275,13 +1277,13 @@ struct Clipper final : public IClip {
     Clipper() = default;
     bool publish()
     {
-        tt::ScopedWrLock l(g_dd_live_lock);
+        tt::SysvScopedWrLock l(g_dd_live_lock);
         auto *s = live_clips(true);
         if (!s || !tt::try_hash_insert_probe(*s)) return false;
         s->insert(static_cast<const IClip *>(this));
         return true;
     }
-    void unpublish() { tt::ScopedWrLock l(g_dd_live_lock); if (auto *s = live_clips()) s->erase(static_cast<const IClip *>(this)); }
+    void unpublish() { tt::SysvScopedWrLock l(g_dd_live_lock); if (auto *s = live_clips()) s->erase(static_cast<const IClip *>(this)); }
     ~Clipper() { unpublish(); }
     bool try_addref()
     {
@@ -6703,7 +6705,7 @@ static WINAPI __attribute__((noinline, cold)) ULONG clipper_release_last_cold(Cl
     LONG r = 0;
     bool should_delete = false;
     {
-        tt::ScopedWrLock l(g_dd_live_lock);
+        tt::SysvScopedWrLock l(g_dd_live_lock);
         auto *clips = live_clips();
         void *cur_vptr = nullptr;
         if (!clips || !clips->count(static_cast<const IClip *>(self)) || !tt_peek_ptr(self, &cur_vptr) || cur_vptr != self->orig_vptr) return 0;
@@ -8108,7 +8110,7 @@ static HRESULT WINAPI tt_D3DMalloc(void **p_return, size_t size)
     if (!p) return DDERR_OUTOFMEMORY;
     uint64_t gen = 0;
     {
-        tt::ScopedLock l(g_d3dim_alloc_mu);
+        tt::SysvScopedLock l(g_d3dim_alloc_mu);
         if (!tt::try_hash_insert_probe(g_d3dim_allocs)) {
             l.unlock();
             tt_heap_free(p);
@@ -8120,7 +8122,7 @@ static HRESULT WINAPI tt_D3DMalloc(void **p_return, size_t size)
     if (!tt_probe_poke_copy(p_return, &p, sizeof p)) {
         bool owned = false;
         {
-            tt::ScopedLock l(g_d3dim_alloc_mu);
+            tt::SysvScopedLock l(g_d3dim_alloc_mu);
             auto it = g_d3dim_allocs.find(p);
             if (it != g_d3dim_allocs.end() && it->second.gen == gen) {
                 g_d3dim_allocs.erase(it);
@@ -8160,7 +8162,7 @@ static HRESULT WINAPI tt_D3DRealloc(void **p_return, size_t size)
     }
     void *np = nullptr;
     {
-        tt::ScopedLock l(g_d3dim_alloc_mu);
+        tt::SysvScopedLock l(g_d3dim_alloc_mu);
         auto it = g_d3dim_allocs.find(old_p);
         if (it == g_d3dim_allocs.end()) return DDERR_INVALIDPARAMS;
         size_t old_sz = it->second.sz;
@@ -8181,7 +8183,7 @@ static HRESULT WINAPI tt_D3DRealloc(void **p_return, size_t size)
     if (!tt_probe_poke_copy(p_return, &np, sizeof np)) {
         bool owned = false;
         {
-            tt::ScopedLock l(g_d3dim_alloc_mu);
+            tt::SysvScopedLock l(g_d3dim_alloc_mu);
             owned = g_d3dim_allocs.erase(np) > 0;
         }
         if (owned) tt_heap_free(np);

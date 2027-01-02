@@ -138,7 +138,7 @@ static void fx_guest_unwind(void *p)
     for (;;) {
         Buffer *b = nullptr;
         {
-            tt::ScopedLock l(g_fx_drop_lock);
+            tt::SysvScopedLock l(g_fx_drop_lock);
             b = d->fx_drop_head;
             if (b) {
                 d->fx_drop_head = b->fx_drop_next;
@@ -849,7 +849,7 @@ WINAPI __attribute__((noinline, cold)) void ds_drain_retired_mta_cookies_slow(vo
     if (!self || tt_unwind_ending) return;
     if (!self->fx.empty()) {
         {
-            tt::ScopedLock l(self->dev->dsp_lock);
+            tt::SysvScopedLock l(self->dev->dsp_lock);
             for (FxSlot &s : self->fx) if (s.core()) s.core()->set_lock(nullptr);
         }
         tt::UnwindUndo retry(self, destroy, false, true);
@@ -1271,7 +1271,7 @@ void Buffer::mix_run(float *acc, UINT32 frames)
     }
     if (heard && produced < frames) memset(t + (size_t)produced * ch, 0, (size_t)(frames - produced) * ch * sizeof(float));
     if (!fx.empty()) {
-        tt::ScopedLock l(dev->dsp_lock);
+        tt::SysvScopedLock l(dev->dsp_lock);
         for (FxSlot &s : fx) if (s.core()) s.core()->process(t, frames);
     }
     for (unsigned o = 0; o < dev->ch; o++) {
@@ -1972,7 +1972,7 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         std::swap(fxdata, st->copy);
         fx_count = 0;
         {   /* a parameter change in progress on another thread ends first */
-            tt::ScopedLock dl(dev->dsp_lock);
+            tt::SysvScopedLock dl(dev->dsp_lock);
             for (FxSlot &s : st->slots) if (s.core()) s.core()->set_lock(nullptr);
         }
         dev->lock.unlock();
@@ -2125,7 +2125,7 @@ struct BufferConfig final : tt::Com<BufferConfig, IPersistStream_ds> {
         if (!loaded) return E_OUTOFMEMORY;
         HRESULT out_hr = tt_istream_read_all(stm, *loaded);
         if (out_hr == S_OK) {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             data.swap(*loaded);
             dirty = false;
             desc.dwValidData |= DMUS_OBJ_LOADED_;
@@ -2139,13 +2139,13 @@ struct BufferConfig final : tt::Com<BufferConfig, IPersistStream_ds> {
         tt::Box<tt::TryBuf> snap;
         if (!snap) return E_OUTOFMEMORY;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (!snap->append(data.data(), data.size())) return E_OUTOFMEMORY;
         }
         HRESULT out_hr = S_OK;
         if (snap->size() > 0)
             out_hr = tt_istream_write_exact(stm, snap->data(), snap->size(), nullptr, (HRESULT)0x80030070 /* STG_E_MEDIUMFULL */);
-        if (out_hr == S_OK && clear_dirty) { tt::ScopedLock l(lock); dirty = false; }
+        if (out_hr == S_OK && clear_dirty) { tt::SysvScopedLock l(lock); dirty = false; }
         return out_hr;
     }
     HRESULT WINAPI TT_NOSP GetSizeMax(uint64_t *size) override
@@ -2162,7 +2162,7 @@ struct BufferConfig final : tt::Com<BufferConfig, IPersistStream_ds> {
         if (out_sz < sizeof(DMUS_OBJECTDESC_ds)) return E_INVALIDARG;
         if (!tt_mem_writable(out, sizeof(DMUS_OBJECTDESC_ds))) return E_POINTER;
         DMUS_OBJECTDESC_ds snap;
-        { tt::ScopedLock l(lock); snap = desc; }
+        { tt::SysvScopedLock l(lock); snap = desc; }
         snap.dwSize = sizeof(DMUS_OBJECTDESC_ds);
         snap.guidClass = CLSID_DirectSoundBufferConfig;
         snap.dwValidData |= DMUS_OBJ_CLASS_;
@@ -2180,7 +2180,7 @@ struct BufferConfig final : tt::Com<BufferConfig, IPersistStream_ds> {
         bool stripped = (loc.dwValidData & ~SUPPORTED) != 0;
         if (stripped && !tt_mem_writable(&in->dwValidData, sizeof(keep))) return E_POINTER;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (keep & DMUS_OBJ_OBJECT_)   desc.guidObject = loc.guidObject;
             if (keep & DMUS_OBJ_NAME_)     { memcpy(desc.wszName, loc.wszName, sizeof(desc.wszName)); desc.wszName[63] = 0; }
             if (keep & DMUS_OBJ_CATEGORY_) { memcpy(desc.wszCategory, loc.wszCategory, sizeof(desc.wszCategory)); desc.wszCategory[63] = 0; }

@@ -1390,8 +1390,9 @@ static HRESULT WINAPI esi_move_next(void *T, uint8_t *has)
 {
     EmptyStrIter *m = (EmptyStrIter *)T;
     m->move_calls++;
-    /* Safety fuse at 100000 so test fails cleanly instead of hanging forever on golden */
-    *has = (m->move_calls < 100000) ? 1 : 0;
+    /* H68 removed the artificial 1024 iteration cap in collect_langs; return 3000 empty
+     * entries then stop so the test verifies unbounded empty-item iteration + cleanup. */
+    *has = (m->move_calls < 3000) ? 1 : 0;
     return S_OK;
 }
 static HRESULT WINAPI esi_get_many(void *T, uint32_t c, HSTRING_T *o, uint32_t *a) { (void)T; (void)c; (void)o; *a = 0; return S_OK; }
@@ -1437,7 +1438,9 @@ static void test_h14j_23_calendar_loop(void)
     EmptyStrIterable able = { g_esb_vtbl, 1, &it };
     void *cal = NULL;
     hr = pCreate(fac, &able, &cal);
-    CHECK(it.move_calls <= 2048, "H14J-23 Calendar collect_langs capped (moves=%d, want <= 2048)", it.move_calls);
+    CHECK(hr == S_OK && cal != NULL && it.move_calls == 3000 && it.refs == 1,
+          "H14J-23 Calendar collect_langs unbounded empty iteration (hr=0x%lx cal=%p moves=%d refs=%ld)",
+          (unsigned long)hr, cal, it.move_calls, (long)it.refs);
     if (cal) {
         ULONG (WINAPI *pCRel)(void *) = (ULONG (WINAPI *)(void *))(*(void ***)cal)[2];
         pCRel(cal);

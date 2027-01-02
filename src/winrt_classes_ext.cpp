@@ -32,6 +32,7 @@ uint32_t tt_winrt_classes_ext_retired_pending = 0;
 #include "util/guest_copy.h"
 #include "util/com_publish.h"
 #include "util/rwlock.h"
+#include "util/sysv_lock.h"
 /* Non-COMDAT wrappers so tt_peek_table relocs stay out of COMDAT class methods (H32-AV-05). */
 template <typename T>
 static inline __attribute__((always_inline)) bool wr_poke(T **dst, T *val)
@@ -42,7 +43,7 @@ static inline __attribute__((always_inline)) bool wr_poke(T **dst, T *val)
 static inline __attribute__((always_inline)) bool wr_poke(uint32_t *dst, uint32_t val) { return tt::com_poke_u32_ms(dst, val); }
 static inline __attribute__((always_inline)) bool wr_poke(int32_t *dst, int32_t val) { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(dst), static_cast<uint32_t>(val)); }
 template <typename T>
-static inline __attribute__((always_inline)) bool wr_poke(T *dst, T val) { return tt_probe_poke_copy(dst, &val, sizeof(val)); }
+static inline __attribute__((always_inline)) bool wr_poke(T *dst, T val) { return tt_poke_copy_ms(dst, &val, sizeof(val), nullptr); }
 template <typename T, typename O>
 static inline __attribute__((always_inline)) HRESULT wr_publish(T **out, O *o) { return tt::com_publish_owned(out, o); }
 static inline __attribute__((always_inline)) bool wr_poke_zero(void *dst, size_t n) { return tt_poke_zero_ms(dst, n, nullptr); }
@@ -3294,12 +3295,12 @@ public:
     HRESULT WINAPI GetChar16(WCHAR *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 0; if (type_ != PT_Char16) return TYPE_E_TYPEMISMATCH_; *v = scalar_.ch16; return S_OK; }
     HRESULT WINAPI GetBoolean(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 0; if (type_ != PT_Boolean) return TYPE_E_TYPEMISMATCH_; *v = scalar_.b; return S_OK; }
     HRESULT WINAPI GetString(HSTRING *v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; if (type_ != PT_String) return TYPE_E_TYPEMISMATCH_; return dup_hstring_out(hstr_, v); }
-    HRESULT WINAPI GetGuid(GUID *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; memset(v, 0, sizeof(*v)); if (type_ != PT_Guid) return TYPE_E_TYPEMISMATCH_; *v = scalar_.guid; return S_OK; }
-    HRESULT WINAPI GetDateTime(WinRtDateTime *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; memset(v, 0, sizeof(*v)); if (type_ != PT_DateTime) return TYPE_E_TYPEMISMATCH_; *v = scalar_.dt; return S_OK; }
-    HRESULT WINAPI GetTimeSpan(WinRtTimeSpan *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; memset(v, 0, sizeof(*v)); if (type_ != PT_TimeSpan) return TYPE_E_TYPEMISMATCH_; *v = scalar_.ts; return S_OK; }
-    HRESULT WINAPI GetPoint(WinRtPoint *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; memset(v, 0, sizeof(*v)); if (type_ != PT_Point) return TYPE_E_TYPEMISMATCH_; *v = scalar_.pt; return S_OK; }
-    HRESULT WINAPI GetSize(WinRtSize *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; memset(v, 0, sizeof(*v)); if (type_ != PT_Size) return TYPE_E_TYPEMISMATCH_; *v = scalar_.sz; return S_OK; }
-    HRESULT WINAPI GetRect(WinRtRect *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; memset(v, 0, sizeof(*v)); if (type_ != PT_Rect) return TYPE_E_TYPEMISMATCH_; *v = scalar_.rc; return S_OK; }
+    HRESULT WINAPI TT_NOSP GetGuid(GUID *v) override { if (!v) return E_POINTER; if (type_ != PT_Guid) return wr_poke(v, GUID{}) ? TYPE_E_TYPEMISMATCH_ : E_POINTER; return wr_poke(v, scalar_.guid) ? S_OK : E_POINTER; }
+    HRESULT WINAPI TT_NOSP GetDateTime(WinRtDateTime *v) override { if (!v) return E_POINTER; if (type_ != PT_DateTime) return wr_poke(v, WinRtDateTime{}) ? TYPE_E_TYPEMISMATCH_ : E_POINTER; return wr_poke(v, scalar_.dt) ? S_OK : E_POINTER; }
+    HRESULT WINAPI TT_NOSP GetTimeSpan(WinRtTimeSpan *v) override { if (!v) return E_POINTER; if (type_ != PT_TimeSpan) return wr_poke(v, WinRtTimeSpan{}) ? TYPE_E_TYPEMISMATCH_ : E_POINTER; return wr_poke(v, scalar_.ts) ? S_OK : E_POINTER; }
+    HRESULT WINAPI TT_NOSP GetPoint(WinRtPoint *v) override { if (!v) return E_POINTER; if (type_ != PT_Point) return wr_poke(v, WinRtPoint{}) ? TYPE_E_TYPEMISMATCH_ : E_POINTER; return wr_poke(v, scalar_.pt) ? S_OK : E_POINTER; }
+    HRESULT WINAPI TT_NOSP GetSize(WinRtSize *v) override { if (!v) return E_POINTER; if (type_ != PT_Size) return wr_poke(v, WinRtSize{}) ? TYPE_E_TYPEMISMATCH_ : E_POINTER; return wr_poke(v, scalar_.sz) ? S_OK : E_POINTER; }
+    HRESULT WINAPI TT_NOSP GetRect(WinRtRect *v) override { if (!v) return E_POINTER; if (type_ != PT_Rect) return wr_poke(v, WinRtRect{}) ? TYPE_E_TYPEMISMATCH_ : E_POINTER; return wr_poke(v, scalar_.rc) ? S_OK : E_POINTER; }
 
     HRESULT WINAPI GetUInt8Array(uint32_t *sz, uint8_t **v) override { return copy_pod_array(PT_UInt8Array, sz, v); }
     HRESULT WINAPI GetInt16Array(uint32_t *sz, int16_t **v) override { return copy_pod_array(PT_Int16Array, sz, v); }
@@ -10689,15 +10690,14 @@ class Direct3D11CaptureFrameImpl final : public IDirect3D11CaptureFrame_ {
                 HRESULT WINAPI get_Current(RectInt32_ *val) override { if (!tt_probe_write_obj(val)) return E_POINTER; if (!__atomic_load_n(&valid_, __ATOMIC_ACQUIRE)) { *val = {}; return E_BOUNDS; } *val = rect_; return S_OK; }
                 HRESULT WINAPI get_HasCurrent(uint8_t *val) override { if (!tt_probe_write_obj(val)) return E_POINTER; *val = __atomic_load_n(&valid_, __ATOMIC_ACQUIRE) ? 1 : 0; return S_OK; }
                 HRESULT WINAPI MoveNext(uint8_t *val) override { if (!tt_probe_write_obj(val)) return E_POINTER; __atomic_store_n(&valid_, 0, __ATOMIC_RELEASE); *val = 0; return S_OK; }
-                HRESULT WINAPI GetMany(uint32_t cap, RectInt32_ *items, uint32_t *actual) override
+                HRESULT WINAPI TT_NOSP GetMany(uint32_t cap, RectInt32_ *items, uint32_t *actual) override
                 {
-                    if (!tt_probe_write_obj(actual)) return E_POINTER;
-                    *actual = 0;
+                    if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
                     size_t bytes = 0;
-                    if (cap && (!tt::checked_mul((size_t)cap, sizeof(RectInt32_), &bytes) || !items || !tt_mem_writable(items, bytes))) return E_POINTER;
-                    if (cap) memset(items, 0, bytes);
+                    if (cap && (!tt::checked_mul((size_t)cap, sizeof(RectInt32_), &bytes) || !items || !zero_out(items, bytes))) return E_POINTER;
                     if (cap == 0 || !__atomic_exchange_n(&valid_, 0, __ATOMIC_ACQ_REL)) return S_OK;
-                    items[0] = rect_; *actual = 1; return S_OK;
+                    if (!wr_poke(&items[0], rect_) || !wr_poke(actual, 1u)) return E_POINTER;
+                    return S_OK;
                 }
             };
             struct SingleRectView final : IVectorView_<RectInt32_> {
@@ -10744,15 +10744,14 @@ class Direct3D11CaptureFrameImpl final : public IDirect3D11CaptureFrame_ {
                     bool eq = item.X == rect_.X && item.Y == rect_.Y && item.Width == rect_.Width && item.Height == rect_.Height;
                     *idx = 0; *found = eq ? 1 : 0; return S_OK;
                 }
-                HRESULT WINAPI GetMany(uint32_t start, uint32_t cap, RectInt32_ *items, uint32_t *actual) override
+                HRESULT WINAPI TT_NOSP GetMany(uint32_t start, uint32_t cap, RectInt32_ *items, uint32_t *actual) override
                 {
-                    if (!tt_probe_write_obj(actual)) return E_POINTER;
-                    *actual = 0;
+                    if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
                     size_t bytes = 0;
-                    if (cap && (!tt::checked_mul((size_t)cap, sizeof(RectInt32_), &bytes) || !items || !tt_mem_writable(items, bytes))) return E_POINTER;
-                    if (cap) memset(items, 0, bytes);
+                    if (cap && (!tt::checked_mul((size_t)cap, sizeof(RectInt32_), &bytes) || !items || !zero_out(items, bytes))) return E_POINTER;
                     if (start >= 1 || cap == 0) return S_OK;
-                    items[0] = rect_; *actual = 1; return S_OK;
+                    if (!wr_poke(&items[0], rect_) || !wr_poke(actual, 1u)) return E_POINTER;
+                    return S_OK;
                 }
             };
             auto *sv = new (std::nothrow) SingleRectView(RectInt32_{ 0, 0, sz.Width, sz.Height });
@@ -12428,8 +12427,8 @@ public:
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Management.Deployment.DeploymentResult", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI get_ErrorText(HSTRING *v) override { return make_hstring_out(u"AppX deployment not supported", v); }
-    HRESULT WINAPI get_ActivityId(GUID *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; memset(v, 0, sizeof(*v)); return S_OK; }
-    HRESULT WINAPI get_ExtendedErrorCode(HRESULT *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = ext_hr_; return S_OK; }
+    HRESULT WINAPI TT_NOSP get_ActivityId(GUID *v) override { return v && wr_poke(v, GUID{}) ? S_OK : E_POINTER; }
+    HRESULT WINAPI TT_NOSP get_ExtendedErrorCode(HRESULT *v) override { return v && wr_poke(v, ext_hr_) ? S_OK : E_POINTER; }
 };
 
 class DeploymentAsyncOpImpl final : public IAsyncOpProg_Deploy_ {
@@ -17574,7 +17573,7 @@ class OnlineIdTicketReqFactory final : public tt::IActivationFactory {
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
-        HRESULT WINAPI CreateOnlineIdServiceTicketRequest(HSTRING svc, HSTRING pol, IOnlineIdServiceTicketRequest_ **req) override
+        HRESULT WINAPI __attribute__((noinline)) CreateOnlineIdServiceTicketRequest(HSTRING svc, HSTRING pol, IOnlineIdServiceTicketRequest_ **req) override
         {
             if (!tt_probe_out_ptr((void **)req)) return E_POINTER;
             std::u16string s1, s2;
@@ -20430,7 +20429,7 @@ public:
                 if (pos_ == buf_.size()) { buf_ = tt::TryBuf{}; pos_ = 0; }
             }
         }
-        if (sz > 0) memcpy(v, tmp.data(), sz);
+        if (sz > 0 && !tt_poke_copy_ms(v, tmp.data(), sz, nullptr)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI ReadBuffer(uint32_t len, IBuffer_ **buffer) override
@@ -20490,8 +20489,7 @@ public:
         uint32_t bits = 0;
         HRESULT hr = ReadUInt32(&bits);
         if (hr < 0) return hr;
-        memcpy(v, &bits, sizeof(bits));
-        return S_OK;
+        return tt_poke_copy_ms(v, &bits, sizeof(bits), nullptr) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI ReadDouble(double *v) override
     {
@@ -20499,8 +20497,7 @@ public:
         uint64_t bits = 0;
         HRESULT hr = ReadUInt64(&bits);
         if (hr < 0) return hr;
-        memcpy(v, &bits, sizeof(bits));
-        return S_OK;
+        return tt_poke_copy_ms(v, &bits, sizeof(bits), nullptr) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI ReadString(uint32_t cu, HSTRING *v) override
     {
@@ -21401,30 +21398,30 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
     struct LockGuard {
         XmlDomLock *locks[4] = {};
         int count = 0;
-        explicit LockGuard(XmlDomLock *dl)
+        __attribute__((always_inline)) explicit LockGuard(XmlDomLock *dl)
         {
             if (dl) {
                 dl->addref();
-                tt_mutex_lock_ms(&dl->mu);
+                tt_mutex_lock_ns(&dl->mu);
                 locks[count++] = dl;
             }
         }
-        explicit LockGuard(XmlDomNodeImpl *n)
+        __attribute__((always_inline)) explicit LockGuard(XmlDomNodeImpl *n)
         {
             if (!n) return;
             for (;;) {
                 XmlDomLock *cand = pin_node_lock(n);
                 if (!cand) return;
-                tt_mutex_lock_ms(&cand->mu);
+                tt_mutex_lock_ns(&cand->mu);
                 if (__atomic_load_n(&n->dom_lock_, __ATOMIC_ACQUIRE) == cand) {
                     locks[count++] = cand;
                     return;
                 }
-                tt_mutex_unlock_ms(&cand->mu);
+                tt_mutex_unlock_ns(&cand->mu);
                 cand->release();
             }
         }
-        LockGuard(XmlDomLock *dl, XmlDomNodeImpl *n1, XmlDomNodeImpl *n2 = nullptr, XmlDomNodeImpl *n3 = nullptr)
+        __attribute__((always_inline)) LockGuard(XmlDomLock *dl, XmlDomNodeImpl *n1, XmlDomNodeImpl *n2 = nullptr, XmlDomNodeImpl *n3 = nullptr)
         {
             XmlDomNodeImpl *nodes[3] = { n1, n2, n3 };
             for (;;) {
@@ -21432,7 +21429,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
                 XmlDomLock *node_lks[3] = {};
                 int np = 0;
                 {
-                    tt::ScopedRdLock rl(g_xml_lock_rw);
+                    tt::SysvScopedRdLock rl(g_xml_lock_rw);
                     if (dl) { dl->addref(); pinned[np++] = dl; }
                     for (int i = 0; i < 3; ++i) {
                         if (nodes[i]) {
@@ -21452,7 +21449,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
                 for (int i = 0; i < nu; ++i)
                     for (int j = i + 1; j < nu; ++j)
                         if ((uintptr_t)uniq[j] < (uintptr_t)uniq[i]) std::swap(uniq[i], uniq[j]);
-                for (int i = 0; i < nu; ++i) tt_mutex_lock_ms(&uniq[i]->mu);
+                for (int i = 0; i < nu; ++i) tt_mutex_lock_ns(&uniq[i]->mu);
                 bool ok = true;
                 for (int i = 0; i < 3; ++i) {
                     if (nodes[i] && __atomic_load_n(&nodes[i]->dom_lock_, __ATOMIC_ACQUIRE) != node_lks[i]) {
@@ -21464,12 +21461,12 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
                     for (int i = 0; i < nu; ++i) locks[count++] = uniq[i];
                     return;
                 }
-                for (int i = nu - 1; i >= 0; --i) { tt_mutex_unlock_ms(&uniq[i]->mu); uniq[i]->release(); }
+                for (int i = nu - 1; i >= 0; --i) { tt_mutex_unlock_ns(&uniq[i]->mu); uniq[i]->release(); }
             }
         }
-        ~LockGuard()
+        __attribute__((always_inline)) ~LockGuard()
         {
-            for (int i = count - 1; i >= 0; --i) { tt_mutex_unlock_ms(&locks[i]->mu); locks[i]->release(); }
+            for (int i = count - 1; i >= 0; --i) { tt_mutex_unlock_ns(&locks[i]->mu); locks[i]->release(); }
         }
         LockGuard(const LockGuard &) = delete;
         LockGuard &operator=(const LockGuard &) = delete;

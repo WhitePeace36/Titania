@@ -45,6 +45,7 @@ static bool vk32_cb_is_secondary(VkCommandBuffer cb);
 #if defined(VK32_IMPLEMENTATION) && !defined(__x86_64__)
 #include "util/counting_bloom.h"
 #include "util/stack_room.h"
+#include "util/sysv_lock.h"
 static void *vk32_alloc(vk32_arena *a, size_t n)
 {
     if (n > SIZE_MAX - sizeof(vk32_chunk) - 31) { a->oom = true; return NULL; }
@@ -415,7 +416,7 @@ static vk32_gpl_info vk32_gpl_parse_info(VkDevice dev, const VkGraphicsPipelineC
                 uint64_t h = vk32_gpl_mix(dev, pipe);
                 vk32_gpl_shard &sh = vk32_gpl_shards[vk32_gpl_shard_idx(h)];
                 if (!sh.bloom.may_match_hash(h >> 4)) continue;
-                tt::ScopedRdLock rlk(sh.lock);
+                tt::SysvScopedRdLock rlk(sh.lock);
                 auto *m = vk32_gpl_map(sh, false);
                 if (m) {
                     auto it = m->find({ dev, pipe });
@@ -459,7 +460,7 @@ static void vk32_gpl_record(VkDevice dev, const VkGraphicsPipelineCreateInfo *in
         for (uint32_t sm = shard_mask; sm; sm &= sm - 1u) {
             uint32_t s = (uint32_t)__builtin_ctz(sm);
             vk32_gpl_shard &sh = vk32_gpl_shards[s];
-            tt::ScopedWrLock wlk(sh.lock);
+            tt::SysvScopedWrLock wlk(sh.lock);
             auto *m = vk32_gpl_map(sh, true);
             if (m) {
                 uint32_t old_sz = (uint32_t)m->size();
@@ -487,7 +488,7 @@ static void vk32_gpl_forget(VkDevice dev, VkPipeline p)
     uint64_t h = vk32_gpl_mix(dev, (uint64_t)p);
     vk32_gpl_shard &sh = vk32_gpl_shards[vk32_gpl_shard_idx(h)];
     if (!sh.bloom.may_match_hash(h >> 4)) return;
-    tt::ScopedWrLock wlk(sh.lock);
+    tt::SysvScopedWrLock wlk(sh.lock);
     auto *m = vk32_gpl_map(sh, false);
     if (m && m->erase({ dev, (uint64_t)p })) {
         sh.bloom.remove_hash_locked(h >> 4);
@@ -500,7 +501,7 @@ static void vk32_gpl_forget_device(VkDevice dev)
     for (uint32_t s = 0; s < VK32_GPL_SHARDS; s++) {
         vk32_gpl_shard &sh = vk32_gpl_shards[s];
         if (sh.bloom.empty()) continue;
-        tt::ScopedWrLock wlk(sh.lock);
+        tt::SysvScopedWrLock wlk(sh.lock);
         auto *m = vk32_gpl_map(sh, false);
         if (m) {
             uint32_t old_sz = (uint32_t)m->size();
@@ -566,7 +567,7 @@ static void vk32_cb_record(VkDevice dev, const VkCommandBufferAllocateInfo *ai, 
         for (uint32_t sm = shard_mask; sm; sm &= sm - 1u) {
             uint32_t s = (uint32_t)__builtin_ctz(sm);
             vk32_cb_shard &sh = vk32_sec_cb_shards[s];
-            tt::ScopedWrLock wlk(sh.lock);
+            tt::SysvScopedWrLock wlk(sh.lock);
             auto *m = vk32_sec_cb_map(sh, true);
             if (m) {
                 uint32_t old_sz = (uint32_t)m->size();
@@ -610,7 +611,7 @@ static void vk32_cb_forget(uint32_t count, const VkCommandBuffer *cbs)
         for (uint32_t sm = shard_mask; sm; sm &= sm - 1u) {
             uint32_t s = (uint32_t)__builtin_ctz(sm);
             vk32_cb_shard &sh = vk32_sec_cb_shards[s];
-            tt::ScopedWrLock wlk(sh.lock);
+            tt::SysvScopedWrLock wlk(sh.lock);
             auto *m = vk32_sec_cb_map(sh, false);
             if (m) {
                 uint32_t old_sz = (uint32_t)m->size();
@@ -632,7 +633,7 @@ static void vk32_cb_forget_owner(VkDevice dev, VkCommandPool pool, bool match_po
     for (uint32_t s = 0; s < VK32_CB_SHARDS; s++) {
         vk32_cb_shard &sh = vk32_sec_cb_shards[s];
         if (sh.bloom.empty()) continue;
-        tt::ScopedWrLock wlk(sh.lock);
+        tt::SysvScopedWrLock wlk(sh.lock);
         auto *m = vk32_sec_cb_map(sh, false);
         if (m) {
             uint32_t old_sz = (uint32_t)m->size();
@@ -658,7 +659,7 @@ static bool vk32_cb_is_secondary(VkCommandBuffer cb)
     uint64_t h = vk32_cb_mix(cb);
     vk32_cb_shard &sh = vk32_sec_cb_shards[vk32_cb_shard_idx(h)];
     if (!sh.bloom.may_match_hash(h >> 4)) return false;
-    tt::ScopedRdLock rlk(sh.lock);
+    tt::SysvScopedRdLock rlk(sh.lock);
     auto *m = vk32_sec_cb_map(sh, false);
     return m && m->find(cb) != m->end();
 }

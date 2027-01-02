@@ -25,6 +25,7 @@
 #include "endian.h"
 #include "retire_drain.h"
 #include "try_alloc.h"
+#include "sysv_lock.h"
 #include "unwind_lock.h"
 #include "unwind_undo.h"
 #include <pthread.h>
@@ -1297,7 +1298,7 @@ struct DecompPool {
         DWORD opid = __atomic_load_n(&owner_pid, __ATOMIC_ACQUIRE);
         if (opid != 0 && opid != tt_self_pid()) return;
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             __atomic_store_n(&shutting_down, true, __ATOMIC_RELEASE);
             for (auto &wp : slots) {
                 if (wp && wp->started) {
@@ -1337,7 +1338,7 @@ struct DecompPool {
         DecompScratch *sc = nullptr;
         DWORD opid = __atomic_load_n(&owner_pid, __ATOMIC_ACQUIRE);
         if (opid == 0 || opid == tt_self_pid()) {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             if (!shutting_down && !scratch_free.empty()) {
                 sc = scratch_free.back();
                 scratch_free.pop_back();
@@ -1351,7 +1352,7 @@ struct DecompPool {
         if (!sc) return;
         DWORD opid = __atomic_load_n(&owner_pid, __ATOMIC_ACQUIRE);
         if (opid == 0 || opid == tt_self_pid()) {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             uint32_t max_sc = hw_threads();
             if (!shutting_down && scratch_free.size() < max_sc &&
                 tt::try_vec_grow(scratch_free, scratch_free.size() + 1u)) {
@@ -1369,7 +1370,7 @@ struct DecompPool {
         DWORD pid = tt_self_pid();
         DWORD opid = __atomic_load_n(&owner_pid, __ATOMIC_ACQUIRE);
         if (opid != 0 && opid != pid) return false;
-        tt::ScopedLock lk(mu);
+        tt::SysvScopedLock lk(mu);
         if (shutting_down) return false;
         opid = __atomic_load_n(&owner_pid, __ATOMIC_RELAXED);
         if (opid == 0) __atomic_store_n(&owner_pid, pid, __ATOMIC_RELEASE);

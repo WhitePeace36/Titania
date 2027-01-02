@@ -26,6 +26,7 @@
 #include "hid.h"
 #include "joystick.h"
 #include "com_server.h"
+#include "util/sysv_lock.h"
 extern void tt_com_mta_retire_drop(bool drain_now);
 extern void tt_com_mta_drain_retired(void);
 #include "util/com_alloc.h"
@@ -647,7 +648,7 @@ struct Dev {
         tt::ComBoxNode<IInspectable> *box = nullptr;
         bool need_make = false;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (motor_made) {
                 box = motor;
                 if (box) box->pin();
@@ -662,7 +663,7 @@ struct Dev {
             tt::ComBoxNode<IInspectable> *created = tt::ComBoxNode<IInspectable>::adopt(raw_m);
             tt::ComBoxNode<IInspectable> *extra = nullptr;
             {
-                tt::ScopedLock l(lock);
+                tt::SysvScopedLock l(lock);
                 if (!motor_made) {
                     motor = created;
                     motor_made = true;
@@ -747,7 +748,7 @@ HRESULT add_handler(Handlers &h, tt::IUnknown *fn, EventRegistrationToken *t)
     bool poked = false;
     bool oom = false;
     {
-        tt::ScopedLock l(g_lock);
+        tt::SysvScopedLock l(g_lock);
         if (!tt::try_vec_grow(h.list, h.list.size() + 1)) {
             oom = true;
         } else {
@@ -774,7 +775,7 @@ WINAPI __attribute__((noinline)) HRESULT remove_handler(Handlers &h, EventRegist
 {
     WgiHandlerBox *box = nullptr;
     {
-        tt::ScopedLock l(g_lock);
+        tt::SysvScopedLock l(g_lock);
         const size_t n = h.list.size();
         auto *d = h.list.data();
         for (size_t i = 0; i < n; i++) {
@@ -1057,7 +1058,7 @@ public:
             out.RightThumbstickX = stick(p.rx); out.RightThumbstickY = stick(p.ry);
         }
         {
-            tt::ScopedLock l(d->snap_lock);
+            tt::SysvScopedLock l(d->snap_lock);
             if (!d->gp_snap_valid || (int32_t)(gen - d->gp_snap_gen) >= 0) {
                 uint32_t q = __atomic_load_n(&d->gp_snap_seq, __ATOMIC_RELAXED);
                 __atomic_store_n(&d->gp_snap_seq, q + 1u, __ATOMIC_RELAXED);
@@ -1213,7 +1214,7 @@ public:
             else atmp[i] = d->unit(abs, ax_codes[i]);
         }
         {
-            tt::ScopedLock lk(d->snap_lock);
+            tt::SysvScopedLock lk(d->snap_lock);
             if (!d->raw_snap_valid || (int32_t)(gen - d->raw_snap_gen) >= 0) {
                 uint32_t q = __atomic_load_n(&d->raw_snap_seq, __ATOMIC_RELAXED);
                 __atomic_store_n(&d->raw_snap_seq, q + 1u, __ATOMIC_RELAXED);
@@ -1339,7 +1340,7 @@ public:
             }
         }
         {
-            tt::ScopedLock lk(d->snap_lock);
+            tt::SysvScopedLock lk(d->snap_lock);
             if (!d->wheel_snap_valid || (int32_t)(gen - d->wheel_snap_gen) >= 0) {
                 uint32_t q = __atomic_load_n(&d->wheel_snap_seq, __ATOMIC_RELAXED);
                 __atomic_store_n(&d->wheel_snap_seq, q + 1u, __ATOMIC_RELAXED);
@@ -1409,7 +1410,7 @@ public:
             out.Throttle = a[ABS_THROTTLE].present ? d->unit(abs, ABS_THROTTLE) : 0;
         }
         {
-            tt::ScopedLock lk(d->snap_lock);
+            tt::SysvScopedLock lk(d->snap_lock);
             if (!d->stick_snap_valid || (int32_t)(gen - d->stick_snap_gen) >= 0) {
                 uint32_t q = __atomic_load_n(&d->stick_snap_seq, __ATOMIC_RELAXED);
                 __atomic_store_n(&d->stick_snap_seq, q + 1u, __ATOMIC_RELAXED);
@@ -1912,7 +1913,7 @@ void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, 
         }
         void abort(tt::UnwindUndo &create_u, tt::UnwindUndo &create_refs_u) {
             {
-                tt::ScopedLock l(g_lock);
+                tt::SysvScopedLock l(g_lock);
                 if (in_creating) {
                     erase_creating_locked(fid, dev);
                     in_creating = false;
@@ -1942,7 +1943,7 @@ void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, 
     tt::UnwindUndo create_u(cu, undo_creating_host, true);
     bool skip = false;
     {
-        tt::ScopedLock l(g_lock);
+        tt::SysvScopedLock l(g_lock);
         if (!dev_in_ctls_locked(dev)) skip = true;
         if (!skip) for (CustomCtl *cc : custom_ctls) if (!cc->pending_remove && cc->factory_id == fid && cc->dev == dev) { skip = true; break; }
         if (!skip) for (auto &p : custom_creating) if (p.first == fid && p.second == dev) { skip = true; break; }
@@ -2065,7 +2066,7 @@ void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, 
     tt::UnwindUndo added_u(au, undo_added_host, true);
     bool published = false;
     {
-        tt::ScopedLock l(g_lock);
+        tt::SysvScopedLock l(g_lock);
         erase_creating_locked(fid, dev);
         create_u.end();
         create_refs_u.end();
@@ -2097,7 +2098,7 @@ void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, 
     }
     bool remove_now = false;
     {
-        tt::ScopedLock l(g_lock);
+        tt::SysvScopedLock l(g_lock);
         cc->added_sent = true;
         if (cc->pending_remove) {
             remove_now = true;
@@ -2123,7 +2124,7 @@ HRESULT register_custom_factory(FactoryRegKind kind, ICustomGameControllerFactor
     if (!ml) { tt::com_release_safe(factory); return E_OUTOFMEMORY; }
     bool dup = false, oom = false;
     {
-        tt::ScopedLock l(g_lock);
+        tt::SysvScopedLock l(g_lock);
         for (auto &r : custom_regs) if (same_reg(r, reg)) { dup = true; break; }
         if (!dup) {
             size_t match_n = 0;
@@ -2204,7 +2205,7 @@ void fire(Handlers &h, IInspectable *obj)
     FireList *fl = new (std::nothrow) FireList();
     if (!fl) return;
     {
-        tt::ScopedLock l(g_lock);
+        tt::SysvScopedLock l(g_lock);
         if (tt::try_vec_grow(fl->fns, h.list.size())) {
             for (auto &e : h.list) { e.second->retain(); fl->fns.push_back(e.second); }
         }
@@ -2278,7 +2279,7 @@ void reconcile()
     ReconcileWork *rw = new (std::nothrow) ReconcileWork();
     if (!rw) return;
     {
-        tt::ScopedLock l(g_lock);
+        tt::SysvScopedLock l(g_lock);
         size_t out_i = 0;
         for (size_t i = 0; i < ctls.size(); i++) {
             bool still = false;
@@ -2411,7 +2412,7 @@ View *list_view(int k)
     std::vector<tt::ComBoxNode<IInspectable> *> snap;
     bool oom = false;
     {
-        tt::ScopedLock l(g_lock);
+        tt::SysvScopedLock l(g_lock);
         size_t need = 0;
         for (auto &c : ctls) if (c.box(k)) need++;
         if (need && !tt::try_vec_grow(snap, need)) oom = true;
@@ -2434,7 +2435,7 @@ View *list_view(int k)
 Dev *dev_from_controller(IGameController *gc)
 {
     void *id = safe_com_identity(gc);
-    tt::ScopedLock l(g_lock);
+    tt::SysvScopedLock l(g_lock);
     for (auto &c : ctls) {
         for (int k = 0; k < K_COUNT; k++)
             if (c.item(k) == id) { c.dev->addref(); return c.dev; }
@@ -2459,7 +2460,7 @@ HRESULT from_controller(int k, IGameController *gc, IInspectable **out)
     tt::UnwindUndo d_u(d, [](void *p) { if (p) static_cast<Dev *>(p)->release(); });
     tt::ComBoxNode<IInspectable> *hit = nullptr;
     {
-        tt::ScopedLock l(g_lock);
+        tt::SysvScopedLock l(g_lock);
         for (auto &c : ctls) if (c.dev == d) { if (tt::ComBoxNode<IInspectable> *b = c.box(k)) { b->pin(); hit = b; } break; }
     }
     HRESULT hr = S_OK;
@@ -2487,7 +2488,7 @@ HRESULT try_get_factory_controller(ICustomGameControllerFactory *factory, IGameC
     void *fid = safe_com_identity(factory);
     CustomCtl *hit = nullptr;
     {
-        tt::ScopedLock l(g_lock);
+        tt::SysvScopedLock l(g_lock);
         for (CustomCtl *cc : custom_ctls) {
             if (!cc->pending_remove && cc->dev == d && cc->factory_id == fid) {
                 cc->addref();   /* native atomic: never call guest AddRef() under g_lock */

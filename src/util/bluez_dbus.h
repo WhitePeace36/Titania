@@ -12,6 +12,7 @@
 #include "ascii.h"
 #include "guid.h"
 #include "try_alloc.h"
+#include "sysv_lock.h"
 #include <dirent.h>
 #include <net/if.h>
 #include <pthread.h>
@@ -434,7 +435,7 @@ inline bool tt_bluez_query_snapshot(tt_bt_snapshot &out, bool force_refresh = fa
 
     int64_t now = tt_bluez_mono_ms();
     if (!force_refresh) {
-        tt::ScopedLock lk(c.mu);
+        tt::SysvScopedLock lk(c.mu);
         if (now < c.expires_ms) {
             if (c.ok) out = c.snap;
             return c.ok;
@@ -445,7 +446,7 @@ inline bool tt_bluez_query_snapshot(tt_bt_snapshot &out, bool force_refresh = fa
     bool ok = tt_bluez_fetch_live(live);
     int64_t after = tt_bluez_mono_ms();
     {
-        tt::ScopedLock lk(c.mu);
+        tt::SysvScopedLock lk(c.mu);
         c.ok = ok;
         c.snap = ok ? live : tt_bt_snapshot{};
         c.expires_ms = after + (ok ? 1000 : 2000);

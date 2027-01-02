@@ -11,6 +11,7 @@
 #include "titania.h"
 #include "util/dib.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include "util/file_save.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
@@ -431,19 +432,9 @@ struct IGetFrame_ : tt::IUnknown {
 
 } // namespace tt_avifil_com
 
-namespace {
-using namespace tt_avifil_com;
+namespace tt_avifil_com {
 
 /* ================================================================== low-level helpers */
-
-struct MutexGuard {
-    pthread_mutex_t *m_;
-    explicit MutexGuard(pthread_mutex_t *m) : m_(m) { pthread_mutex_lock(m_); }
-    ~MutexGuard() { if (m_) pthread_mutex_unlock(m_); }
-    void unlock() { if (m_) { pthread_mutex_unlock(m_); m_ = nullptr; } }
-    MutexGuard(const MutexGuard &) = delete;
-    MutexGuard &operator=(const MutexGuard &) = delete;
-};
 
 static inline uint16_t rd_le16(const uint8_t *p) { return tt_rd16_le(p); }
 static inline uint32_t rd_le32(const uint8_t *p) { return tt_rd32_le(p); }
@@ -837,7 +828,7 @@ class AviFileImpl final : public IAVIFile_ {
         ULONG WINAPI Release() override
         {
             LONG r = __atomic_sub_fetch(&parent_->refs_, 1, __ATOMIC_ACQ_REL);
-            if (r == 0) delete parent_;
+            if (r == 0) TT_COM_COLD(delete parent_);
             return (ULONG)r;
         }
     };
@@ -865,7 +856,7 @@ class AviFileImpl final : public IAVIFile_ {
         {
             AviStreamImpl *s;
             {
-                MutexGuard lk(&parent_->mutex_);
+                tt::SysvScopedLock lk(parent_->mutex_);
                 if (parent_->streams_.empty() || parent_->streams_[0].deleted) return nullptr;
                 if (!parent_->streams_[0].stream_obj)
                     parent_->streams_[0].stream_obj = new (std::nothrow) AviStreamImpl(parent_, 0);
@@ -945,7 +936,7 @@ public:
     ~AviFileImpl()
     {
         {
-            MutexGuard lk(&mutex_);
+            tt::SysvScopedLock lk(mutex_);
             if (dirty_ && writable_ && fd_ >= 0) (void)flush_locked();
             reset_state_locked();
         }
@@ -1023,7 +1014,7 @@ HRESULT WINAPI AviFileImpl::PersistTearOff::GetClassID(GUID *pClassID)
     if (!pClassID || !tt_mem_writable(pClassID, sizeof(*pClassID))) return E_POINTER;
     bool is_wav = false;
     {
-        MutexGuard lk(&parent_->mutex_);
+        tt::SysvScopedLock lk(parent_->mutex_);
         is_wav = parent_->is_wav_;
     }
     *pClassID = is_wav ? CLSID_WAVFile_ : CLSID_AVIFile_;
@@ -1032,7 +1023,7 @@ HRESULT WINAPI AviFileImpl::PersistTearOff::GetClassID(GUID *pClassID)
 
 HRESULT WINAPI AviFileImpl::PersistTearOff::IsDirty()
 {
-    MutexGuard lk(&parent_->mutex_);
+    tt::SysvScopedLock lk(parent_->mutex_);
     return parent_->dirty_ ? S_OK : S_FALSE;
 }
 
@@ -1068,7 +1059,7 @@ HRESULT WINAPI AviFileImpl::PersistTearOff::Save(const WCHAR *pszFileName, BOOL 
         const WCHAR *fw = (const WCHAR *)fname_w.c_str();
         next_w.assign(fw, fw + fname_w.size() + 1u);
     }
-    MutexGuard lk(&parent_->mutex_);
+    tt::SysvScopedLock lk(parent_->mutex_);
     if (!pszFileName) {
         if (!parent_->writable_ || parent_->fd_ < 0) return AVIERR_READONLY_;
         return parent_->flush_locked();
@@ -1144,7 +1135,7 @@ HRESULT WINAPI AviFileImpl::PersistTearOff::GetCurFile(WCHAR **ppszFileName)
     std::vector<WCHAR> cur;
     bool oom = false;
     {
-        MutexGuard lk(&parent_->mutex_);
+        tt::SysvScopedLock lk(parent_->mutex_);
         if (!parent_->cur_file_w_.empty()) {
             if (!tt::try_vec_grow(cur, parent_->cur_file_w_.size())) oom = true;
             else cur.assign(parent_->cur_file_w_.begin(), parent_->cur_file_w_.end());
@@ -1279,7 +1270,7 @@ HRESULT AviFileImpl::open_file(const WCHAR *path, UINT mode, bool from_persist_l
     free(unix_path);
     next_w.assign(pw, pw + path_w.size() + 1u);
 
-    MutexGuard lk(&mutex_);
+    tt::SysvScopedLock lk(mutex_);
     reset_state_locked();
     fd_ = fd;
     file_size_ = (uint64_t)st.st_size;
@@ -2219,7 +2210,7 @@ HRESULT WINAPI AviFileImpl::Info(AVIFILEINFOW_ *pfi, LONG lSize)
     if ((size_t)lSize < sizeof(AVIFILEINFOW_)) return AVIERR_BUFFERTOOSMALL_;
     AVIFILEINFOW_ out{};
     {
-        MutexGuard lk(&mutex_);
+        tt::SysvScopedLock lk(mutex_);
         recompute_file_info_locked();
         out = file_info_;
     }
@@ -2235,7 +2226,7 @@ HRESULT WINAPI AviFileImpl::GetStream(IAVIStream_ **ppStream, DWORD fccType, LON
 
     AviStreamImpl *st = nullptr;
     {
-        MutexGuard lk(&mutex_);
+        tt::SysvScopedLock lk(mutex_);
         LONG seen = 0;
         for (size_t i = 0; i < streams_.size() && !st; i++) {
             if (streams_[i].deleted) continue;
@@ -2267,7 +2258,7 @@ HRESULT WINAPI AviFileImpl::CreateStream(IAVIStream_ **ppStream, AVISTREAMINFOW_
 
     AviStreamImpl *st;
     {
-        MutexGuard lk(&mutex_);
+        tt::SysvScopedLock lk(mutex_);
         if (!writable_) return AVIERR_READONLY_;
         if (streams_.size() >= AVI_RIFF_MAX_STREAMS) return AVIERR_MEMORY_;
         if (is_wav_ && in_info.fccType != STREAMTYPE_AUDIO) return AVIERR_UNSUPPORTED_;
@@ -2307,7 +2298,7 @@ HRESULT WINAPI AviFileImpl::WriteData(DWORD ckid, void *lpData, LONG cbData)
         if (!data.copy_from(lpData, (size_t)cbData)) return AVIERR_MEMORY_;
     }
 
-    MutexGuard lk(&mutex_);
+    tt::SysvScopedLock lk(mutex_);
     if (!writable_) return AVIERR_READONLY_;
 
     for (auto &ec : file_extra_) {
@@ -2337,7 +2328,7 @@ HRESULT WINAPI AviFileImpl::ReadData(DWORD ckid, void *lpData, LONG *lpcbData)
     LONG need = 0;
     AviBuf out;
     {
-        MutexGuard lk(&mutex_);
+        tt::SysvScopedLock lk(mutex_);
         for (const auto &ec : file_extra_) {
             if (ec.fcc == ckid) {
                 found = true;
@@ -2371,7 +2362,7 @@ HRESULT WINAPI AviFileImpl::ReadData(DWORD ckid, void *lpData, LONG *lpcbData)
 
 HRESULT WINAPI AviFileImpl::EndRecord()
 {
-    MutexGuard lk(&mutex_);
+    tt::SysvScopedLock lk(mutex_);
     if (!writable_) return AVIERR_READONLY_;
     dirty_ = true;
     return AVIERR_OK_;
@@ -2380,7 +2371,7 @@ HRESULT WINAPI AviFileImpl::EndRecord()
 HRESULT WINAPI AviFileImpl::DeleteStream(DWORD fccType, LONG lParam)
 {
     if (lParam < 0) return AVIERR_BADPARAM_;
-    MutexGuard lk(&mutex_);
+    tt::SysvScopedLock lk(mutex_);
     if (!writable_) return AVIERR_READONLY_;
 
     LONG seen = 0;
@@ -2470,7 +2461,7 @@ HRESULT WINAPI AviStreamImpl::Info(AVISTREAMINFOW_ *psi, LONG lSize)
     if ((size_t)lSize < sizeof(AVISTREAMINFOW_)) return AVIERR_BUFFERTOOSMALL_;
     AVISTREAMINFOW_ out{};
     {
-        MutexGuard lk(&file_->mutex_);
+        tt::SysvScopedLock lk(file_->mutex_);
         if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted)
             return AVIERR_BADHANDLE_;
         out = file_->streams_[stream_idx_].info;
@@ -2481,7 +2472,7 @@ HRESULT WINAPI AviStreamImpl::Info(AVISTREAMINFOW_ *psi, LONG lSize)
 
 LONG WINAPI AviStreamImpl::FindSample(LONG lPos, LONG lFlags)
 {
-    MutexGuard lk(&file_->mutex_);
+    tt::SysvScopedLock lk(file_->mutex_);
     if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted)
         return -1;
     const StreamData &s = file_->streams_[stream_idx_];
@@ -2564,7 +2555,7 @@ HRESULT WINAPI AviStreamImpl::ReadFormat(LONG lPos, void *lpFormat, LONG *lpcbFo
     AviBuf out;
     bool oom = false;
     {
-        MutexGuard lk(&file_->mutex_);
+        tt::SysvScopedLock lk(file_->mutex_);
         if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted)
             return AVIERR_BADHANDLE_;
         const StreamData &s = file_->streams_[stream_idx_];
@@ -2604,7 +2595,7 @@ HRESULT WINAPI AviStreamImpl::SetFormat(LONG lPos, void *lpFormat, LONG cbFormat
     AviBuf fmt;
     if (!fmt.copy_from(lpFormat, (size_t)cbFormat)) return AVIERR_MEMORY_;
 
-    MutexGuard lk(&file_->mutex_);
+    tt::SysvScopedLock lk(file_->mutex_);
     if (!file_->writable_) return AVIERR_READONLY_;
     if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted)
         return AVIERR_BADHANDLE_;
@@ -2655,7 +2646,7 @@ HRESULT WINAPI AviStreamImpl::Read(LONG lStart, LONG lSamples, void *lpBuffer, L
     size_t stream_total = 0;
     ScopedFd stream_fd;
     {
-        MutexGuard lk(&file_->mutex_);
+        tt::SysvScopedLock lk(file_->mutex_);
         if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted) {
             write_counts = true;
             hr = AVIERR_BADHANDLE_;
@@ -2926,7 +2917,7 @@ HRESULT WINAPI AviStreamImpl::Write(LONG lStart, LONG lSamples, void *lpBuffer, 
 
     LONG samples_written = lSamples;
     {
-        MutexGuard lk(&file_->mutex_);
+        tt::SysvScopedLock lk(file_->mutex_);
         if (!file_->writable_) return AVIERR_READONLY_;
         if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted)
             return AVIERR_BADHANDLE_;
@@ -3002,7 +2993,7 @@ HRESULT WINAPI AviStreamImpl::ReadData(DWORD fcc, void *lp, LONG *lpcb)
     LONG need = 0;
     AviBuf out;
     {
-        MutexGuard lk(&file_->mutex_);
+        tt::SysvScopedLock lk(file_->mutex_);
         if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted)
             return AVIERR_BADHANDLE_;
         const StreamData &s = file_->streams_[stream_idx_];
@@ -3054,7 +3045,7 @@ HRESULT WINAPI AviStreamImpl::WriteData(DWORD fcc, void *lp, LONG cb)
         if (!data.copy_from(lp, (size_t)cb)) return AVIERR_MEMORY_;
     }
 
-    MutexGuard lk(&file_->mutex_);
+    tt::SysvScopedLock lk(file_->mutex_);
     if (!file_->writable_) return AVIERR_READONLY_;
     if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted)
         return AVIERR_BADHANDLE_;
@@ -3088,7 +3079,7 @@ HRESULT WINAPI AviStreamImpl::SetInfo(AVISTREAMINFOW_ *lpInfo, LONG cbInfo)
     AVISTREAMINFOW_ in_info{};
     if (!tt_peek_copy(&in_info, lpInfo, sizeof in_info)) return AVIERR_BADPARAM_;
 
-    MutexGuard lk(&file_->mutex_);
+    tt::SysvScopedLock lk(file_->mutex_);
     if (!file_->writable_) return AVIERR_READONLY_;
     if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted)
         return AVIERR_BADHANDLE_;
@@ -3154,7 +3145,7 @@ public:
         if ((size_t)lSize < sizeof(AVISTREAMINFOW_)) return AVIERR_BUFFERTOOSMALL_;
         AVISTREAMINFOW_ out{};
         {
-            MutexGuard lk(&mutex_);
+            tt::SysvScopedLock lk(mutex_);
             out = info_;
         }
         if (!tt_poke_copy(psi, &out, sizeof(AVISTREAMINFOW_))) return AVIERR_BADPARAM_;
@@ -3162,7 +3153,7 @@ public:
     }
     LONG WINAPI FindSample(LONG lPos, LONG lFlags) override
     {
-        MutexGuard lk(&mutex_);
+        tt::SysvScopedLock lk(mutex_);
         if (info_.dwLength == 0) return -1;
         int64_t start = (int64_t)info_.dwStart;
         int64_t end = start + (int64_t)info_.dwLength;
@@ -3185,7 +3176,7 @@ public:
         bool oom = false;
         AviBuf out;
         {
-            MutexGuard lk(&mutex_);
+            tt::SysvScopedLock lk(mutex_);
             if (format_.size() > (size_t)INT32_MAX) oom = true;
             else {
                 need = (LONG)format_.size();
@@ -3219,7 +3210,7 @@ public:
         LONG out_bytes = 0, out_samples = 0;
         AviBuf buf;
         {
-            MutexGuard lk(&mutex_);
+            tt::SysvScopedLock lk(mutex_);
             int64_t start = (int64_t)info_.dwStart;
             int64_t end = start + (int64_t)info_.dwLength;
             if ((int64_t)lStart < start || (int64_t)lStart >= end) {
@@ -3393,10 +3384,10 @@ public:
         }
 
         size_t copy = std::min((size_t)lSize, sizeof fi);
-        return (copy == 0 || tt_poke_copy(pfi, &fi, copy)) ? AVIERR_OK_ : AVIERR_BADPARAM_;
+        return (copy == 0 || tt_poke_copy_ms(pfi, &fi, copy, nullptr)) ? AVIERR_OK_ : AVIERR_BADPARAM_;
     }
 
-    HRESULT WINAPI GetStream(IAVIStream_ **ppStream, DWORD fccType, LONG lParam) override
+    HRESULT WINAPI __attribute__((noinline)) GetStream(IAVIStream_ **ppStream, DWORD fccType, LONG lParam) override
     {
         if (!ppStream || !tt_mem_writable(ppStream, sizeof(*ppStream))) return AVIERR_BADPARAM_;
         *ppStream = nullptr;
@@ -3425,7 +3416,7 @@ public:
             }
         }
         if (!found) return AVIERR_NODATA_;
-        if (!tt_poke(ppStream, found)) {
+        if (!tt_poke_copy_ms(ppStream, &found, sizeof(found), nullptr)) {
             tt::com_release_safe(found);
             return AVIERR_BADPARAM_;
         }
@@ -3480,7 +3471,7 @@ class CompressedStreamImpl final : public IAVIStream_ {
 
     StreamBox *pin_src()
     {
-        MutexGuard lk(&mutex_);
+        tt::SysvScopedLock lk(mutex_);
         if (src_) src_->pin();
         return src_;
     }
@@ -3498,7 +3489,7 @@ public:
     ~CompressedStreamImpl()
     {
         StreamBox *s = nullptr;
-        { MutexGuard lk(&mutex_); s = src_; src_ = nullptr; }
+        { tt::SysvScopedLock lk(mutex_); s = src_; src_ = nullptr; }
         if (s) s->unpin();
         pthread_mutex_destroy(&mutex_);
         __atomic_sub_fetch(&g_live_objects, 1, __ATOMIC_RELAXED);
@@ -3537,7 +3528,7 @@ public:
         StreamBox *nb = new (std::nothrow) StreamBox(ns);
         if (!nb) { { tt::AppCall app; ns->Release(); } return AVIERR_MEMORY_; }
         StreamBox *old = nullptr;
-        { MutexGuard lk(&mutex_); old = src_; src_ = nb; }
+        { tt::SysvScopedLock lk(mutex_); old = src_; src_ = nb; }
         if (old) old->unpin();
         return AVIERR_OK_;
     }
@@ -4192,8 +4183,8 @@ public:
         }
 
         if (hr == AVIERR_OK_ || total_samples > 0) {
-            if (plBytes && !tt_poke(plBytes, total_bytes)) return AVIERR_BADPARAM_;
-            if (plSamples && !tt_poke(plSamples, total_samples)) return AVIERR_BADPARAM_;
+            if (plBytes && !tt_poke_copy_ms(plBytes, &total_bytes, sizeof(total_bytes), nullptr)) return AVIERR_BADPARAM_;
+            if (plSamples && !tt_poke_copy_ms(plSamples, &total_samples, sizeof(total_samples), nullptr)) return AVIERR_BADPARAM_;
             return total_samples > 0 ? AVIERR_OK_ : hr;
         }
         return hr;
@@ -5255,7 +5246,7 @@ HRESULT WINAPI AviGetFrameImpl::SetFormat(BITMAPINFOHEADER_ *lpbi, void *lpBits,
         }
     }
 
-    MutexGuard lk(&mutex_);
+    tt::SysvScopedLock lk(mutex_);
     src_fmt_ = std::move(fmt);
     src_bih_ = sbih;
     dst_bih_ = dbih;
@@ -5295,7 +5286,7 @@ void *WINAPI AviGetFrameImpl::GetFrame(LONG lPos)
     IAVIStream_ *st = stream_;
     if (!st) return nullptr;
     {
-        MutexGuard lk(&mutex_);
+        tt::SysvScopedLock lk(mutex_);
         if (!format_ready_ || !out_dib_) return nullptr;
         if (cached_valid_ && cached_pos_ == lPos) return out_dib_;
     }
@@ -5313,7 +5304,7 @@ void *WINAPI AviGetFrameImpl::GetFrame(LONG lPos)
     DWORD comp = 0;
     uint64_t gen = 0;
     {
-        MutexGuard lk(&mutex_);
+        tt::SysvScopedLock lk(mutex_);
         if (!format_ready_ || !out_dib_) return nullptr;
         comp = src_bih_.biCompression;
         gen = fmt_gen_;
@@ -5338,7 +5329,7 @@ void *WINAPI AviGetFrameImpl::GetFrame(LONG lPos)
         if (read_b > 0 && !pkt.copy_from(pkt_raw, (size_t)read_b)) return nullptr;
         if (pkt_raw) self_refs.undo(pkt_raw);
 
-        MutexGuard lk(&mutex_);
+        tt::SysvScopedLock lk(mutex_);
         if (!format_ready_ || !out_dib_ || fmt_gen_ != gen) return nullptr;
         size_t pal_bytes = (dst_bih_.biBitCount == 8) ? (palette_.size() * sizeof(RGBQUAD_)) : 0;
         uint8_t *dst_bits = out_dib_ + sizeof(BITMAPINFOHEADER_) + pal_bytes;
@@ -5376,7 +5367,7 @@ void *WINAPI AviGetFrameImpl::GetFrame(LONG lPos)
     {
         LONG last_pos = -1;
         {
-            MutexGuard lk(&mutex_);
+            tt::SysvScopedLock lk(mutex_);
             last_pos = last_ff_pos_;
         }
         bool need_flush = !(last_pos >= 0 && lPos == last_pos + 1);
@@ -5431,7 +5422,7 @@ void *WINAPI AviGetFrameImpl::GetFrame(LONG lPos)
         }
         if (!read_ok) return nullptr;
 
-        MutexGuard lk(&mutex_);
+        tt::SysvScopedLock lk(mutex_);
         if (!format_ready_ || !out_dib_ || fmt_gen_ != gen) return nullptr;
         if (!decode_ffmpeg_packets_locked(feed_from, lPos, need_flush, *pkts)) return nullptr;
         cached_pos_ = lPos;
@@ -5559,7 +5550,8 @@ static void init_kglobal()
     g_kglobal.GlobalFree   = tt_GlobalFree;
 }
 
-} // anonymous namespace
+} // namespace tt_avifil_com
+using namespace tt_avifil_com;
 
 /* ================================================================== Data exports */
 
@@ -5889,7 +5881,7 @@ static HRESULT WINAPI tt_AVIClearClipboard(void)
     }
     ClipFileBox *old = nullptr;
     {
-        MutexGuard lk(&g_clip_mutex);
+        tt::SysvScopedLock lk(g_clip_mutex);
         old = g_clip_file;
         g_clip_file = nullptr;
     }
@@ -5902,7 +5894,7 @@ static HRESULT WINAPI tt_AVIPutFileOnClipboard(IAVIFile_ *pfile)
     if (!pfile) {
         ClipFileBox *old = nullptr;
         {
-            MutexGuard lk(&g_clip_mutex);
+            tt::SysvScopedLock lk(g_clip_mutex);
             old = g_clip_file;
             g_clip_file = nullptr;
         }
@@ -5915,7 +5907,7 @@ static HRESULT WINAPI tt_AVIPutFileOnClipboard(IAVIFile_ *pfile)
     if (!nb) { { tt::AppCall app; pfile->Release(); } return AVIERR_MEMORY_; }
     ClipFileBox *old = nullptr;
     {
-        MutexGuard lk(&g_clip_mutex);
+        tt::SysvScopedLock lk(g_clip_mutex);
         old = g_clip_file;
         g_clip_file = nb;
     }
@@ -5929,7 +5921,7 @@ static HRESULT WINAPI tt_AVIGetFromClipboard(IAVIFile_ **ppfile)
     *ppfile = nullptr;
     ClipFileBox *box = nullptr;
     {
-        MutexGuard lk(&g_clip_mutex);
+        tt::SysvScopedLock lk(g_clip_mutex);
         if (!g_clip_file) return AVIERR_NODATA_;
         box = g_clip_file;
         box->pin();

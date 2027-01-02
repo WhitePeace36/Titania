@@ -43,6 +43,7 @@
 #include "util/guest_copy.h"
 #include "util/mb_tail.h"
 #include "util/try_alloc.h"
+#include "util/unflocked_mmap.h"
 #include "util/readlink_str.h"
 #include "util/display_guid.h"
 #include "util/gpu_name.h"
@@ -2677,27 +2678,16 @@ void map_gen(bool take_session_lock = true)
      * no mark, and what processes with registry.gen write until one without, or a new one, finishes it is lost) */
     if (!already) reg.gen_shut = fd < 0 && errno != EACCES && errno != EPERM;
     if (fd < 0) return;
-    auto gen_mmap = [](void *a, size_t n, int p, int f, int mfd, off_t o) -> void * {
+    bool eos_raw = false;
 #ifdef __x86_64__
-        if (::tt_anticheat_eos_game() || (::tt_eac_enabled() && getenv("EAC_LAUNCHERDIR") != nullptr))
-            return (void *)syscall(SYS_mmap, a, n, p, f, mfd, o);
+    eos_raw = ::tt_anticheat_eos_game() || (::tt_eac_enabled() && getenv("EAC_LAUNCHERDIR") != nullptr);
 #endif
-        return mmap(a, n, p, f, mfd, o);
-    };
     void *m = (void *)reg.gen;
     if (!already) {
         if (!tt_fd_fill(fd, 4096)) {
             m = MAP_FAILED;
         } else {
-            /* H82-DLK-06 #6: map via a separate un-flocked OFD so vma->vm_file never pins
-             * reg.gen_fd's flock(LOCK_SH) past exit_files() (mmput_async_fn / delayed_fput). */
-            char pbuf[40];
-            snprintf(pbuf, sizeof pbuf, "/proc/self/fd/%d", fd);
-            int mfd = (int)TEMP_FAILURE_RETRY(open(pbuf, O_RDWR | O_CLOEXEC));
-            m = gen_mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, mfd >= 0 ? mfd : fd, 0);
-            int map_err = m == MAP_FAILED ? errno : 0;
-            if (mfd >= 0) close(mfd);
-            if (m == MAP_FAILED) errno = map_err;
+            m = tt::mmap_unflocked(fd, 4096, PROT_READ | PROT_WRITE, 0, eos_raw);
         }
     }
     if (m == MAP_FAILED) { close(fd); return; }

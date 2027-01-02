@@ -11,6 +11,7 @@
 #include "titania.h"
 #include "com.h"
 #include "try_alloc.h"
+#include "sysv_lock.h"
 #include <pthread.h>
 #include <initializer_list>
 #include <new>
@@ -25,7 +26,7 @@ template <class T, class I> struct LiveSet {
     bool add(T *obj)
     {
         if (!obj) return false;
-        ScopedLock l(lock);
+        SysvScopedLock l(lock);
         const void *key = static_cast<const void *>(static_cast<I *>(obj));
         auto it = map.find(key);
         if (it != map.end()) {
@@ -49,7 +50,7 @@ template <class T, class I> struct LiveSet {
     }
     void remove(T *obj)
     {
-        ScopedLock l(lock);
+        SysvScopedLock l(lock);
         auto it = map.find(static_cast<const void *>(static_cast<I *>(obj)));
         if (it != map.end() && it->second == obj) map.erase(it);
     }

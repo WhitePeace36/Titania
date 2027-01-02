@@ -9,6 +9,7 @@
 #include "util/known_wait.h"
 #include "util/nested_suspend.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <math.h>
@@ -788,7 +789,7 @@ public:
     ~Buffer()
     {
         if (!fx.empty()) {   /* under the effects' lock: a parameter change in progress on another thread ends first */
-            tt::ScopedLock l(dev->dsp_lock);
+            tt::SysvScopedLock l(dev->dsp_lock);
             for (FxSlot &s : fx) if (s.core()) s.core()->set_lock(nullptr);
         }
         fx.clear();

@@ -9,6 +9,7 @@
 #include "titania.h"
 #include "nosuspend.h"
 #include "try_alloc.h"
+#include "sysv_lock.h"
 #include <atomic>
 #include <errno.h>
 #include <new>
@@ -84,7 +85,7 @@ struct HostWorkerPool {
         if (!fn) return false;
         tt::NoStop ns;
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             if (!tt::try_vec_grow(q, q.size() + 1u)) return false;
             q.push_back({ fn, arg });
             if (idle > 0) {
@@ -116,7 +117,7 @@ struct HostWorkerPool {
         pthread_attr_destroy(&a);
         if (!e) return true;
 
-        tt::ScopedLock lk(mu);
+        tt::SysvScopedLock lk(mu);
         for (size_t i = q.size(); i > q_head; ) {
             --i;
             if (q[i].fn == fn && q[i].arg == arg) {
@@ -142,7 +143,7 @@ inline HostWorkerPool *shared_http_reader_pool()
             pthread_mutex_init(&g_init_mu, nullptr);
         });
     });
-    tt::ScopedLock lk(g_init_mu);
+    tt::SysvScopedLock lk(g_init_mu);
     p = g_pool.load(std::memory_order_relaxed);
     if (!p) {
         p = new (std::nothrow) HostWorkerPool(128u << 10);

@@ -14,6 +14,7 @@
  * masking, fragments, ping/pong, the close handshake) is done here, as Windows' winhttp does it.
  */
 #include "http.h"
+#include "util/sysv_lock.h"
 #include "util/vm_probe.h"
 #define TT_BUILTIN_CACHED(dll, name) __extension__ ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 void tt_http_set_upload_size(tt_http_req *r, uint64_t optlen, DWORD total, bool allow_ignore_ff);   /* src/http.cpp */
@@ -208,7 +209,7 @@ uintptr_t hnext = 0x10000;
 void ensure_inited()
 {
     if (__builtin_expect(hmap_inited.load(std::memory_order_acquire), 1)) return;
-    tt::ScopedWrLock l(hmap_mu);
+    tt::SysvScopedWrLock l(hmap_mu);
     if (!hmap) hmap = new (std::nothrow) std::unordered_map<uintptr_t, whandle *>();
     if (hmap) hmap_inited.store(true, std::memory_order_release);
 }
@@ -233,7 +234,7 @@ href get_quiet(void *hh, int kind, DWORD *out_err)
     whandle *w = nullptr;
     bool inited = false;
     {
-        tt::ScopedRdLock l(hmap_mu);
+        tt::SysvScopedRdLock l(hmap_mu);
         inited = hmap != nullptr;
         if (hmap) {
             auto it = hmap->find((uintptr_t)hh);
@@ -260,7 +261,7 @@ whandle *detach(void *hh)
     whandle *w = nullptr;
     bool inited = false;
     {
-        tt::ScopedWrLock l(hmap_mu);
+        tt::SysvScopedWrLock l(hmap_mu);
         inited = (hmap != nullptr);
         if (hmap) {
             auto it = hmap->find((uintptr_t)hh);
@@ -343,7 +344,7 @@ void wh_local_free_wstr_secret(WCHAR *p)
 }
 void *publish(whandle *h)
 {
-    tt::ScopedWrLock l(hmap_mu);
+    tt::SysvScopedWrLock l(hmap_mu);
     if (!hmap) hmap = new (std::nothrow) std::unordered_map<uintptr_t, whandle *>();
     if (!hmap) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     hmap_inited.store(true, std::memory_order_release);
@@ -1372,7 +1373,7 @@ static WINAPI BOOL tt_WinHttpCheckPlatform(void) { return TRUE; }
     static int started = 0;
     if (__builtin_expect(__atomic_load_n(&started, __ATOMIC_ACQUIRE), 1)) return;
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    tt::ScopedLock lk(mu);
+    tt::SysvScopedLock lk(mu);
     if (__atomic_load_n(&started, __ATOMIC_RELAXED)) return;
     if (auto fn = (int (WINAPI *)(WORD, void *))TT_BUILTIN_CACHED("ws2_32", "WSAStartup")) {
         alignas(8) uint8_t wd[512];
@@ -1907,7 +1908,7 @@ struct WinHttpInlineStrand {
         tt_undo_left_below();
         void *st = tt_http_worker::inline_state_alloc();
         {
-            tt::ScopedLock hlk(h->mu);
+            tt::SysvScopedLock hlk(h->mu);
             if (!h->closing_worker) {
                 if (!h->worker) {
                     constexpr size_t hw_probe = sizeof(tt_http_worker) + (sizeof(std::function<void()>) > 512u ? sizeof(std::function<void()>) : 512u) + 32u * sizeof(void *);
@@ -3234,7 +3235,7 @@ struct ws_use {
     whandle *h; wsock *w = nullptr; bool ok = false, oom = false;
     explicit ws_use(whandle *hh) : h(hh)
     {
-        tt::ScopedLock l(h->mu);
+        tt::SysvScopedLock l(h->mu);
         bool alive = !__atomic_load_n(&h->closed, __ATOMIC_SEQ_CST) && (w = __atomic_load_n(&h->ws, __ATOMIC_ACQUIRE));
         if (alive) {
             if (!tt::try_vec_grow(h->ws_busy.tids, h->ws_busy.tids.size() + 1u)) { oom = true; return; }
@@ -3245,7 +3246,7 @@ struct ws_use {
     ~ws_use()
     {
         if (ok) {
-            tt::ScopedLock l(h->mu);
+            tt::SysvScopedLock l(h->mu);
             h->ws_busy.leave(tt_current()->tid);
             if (h->ws_busy.idle()) pthread_cond_broadcast(&h->ws_cv);
         }
@@ -3255,7 +3256,7 @@ static href get_socket(void *hh, DWORD *err)
 {
     whandle *w = nullptr;
     {
-        tt::ScopedRdLock l(hmap_mu);
+        tt::SysvScopedRdLock l(hmap_mu);
         if (hmap) {
             auto it = hmap->find((uintptr_t)hh);
             if (it != hmap->end() && !__atomic_load_n(&it->second->closed, __ATOMIC_ACQUIRE)) {
@@ -3376,7 +3377,7 @@ static void wh_drain_retired_ws(void)
     tt::UnwindUndo repush_u(nullptr, wh_repush_ws, /*at_end=*/true);
     WsAsyncUndo *list = nullptr;
     {
-        tt::ScopedLock lk(g_wh_ws_retire_mu);
+        tt::SysvScopedLock lk(g_wh_ws_retire_mu);
         list = g_wh_ws_retired;
         g_wh_ws_retired = nullptr;
         g_wh_ws_has_retired.store(0u, std::memory_order_release);
@@ -3697,7 +3698,7 @@ static void ws_close_handle(whandle *h)   /* blocked receives/sends end; after b
            the free). */
         bool abandoned = false;
         {
-            tt::ScopedLock l(h->mu);
+            tt::SysvScopedLock l(h->mu);
             for (;;) {
                 h->ws_busy.drop_ended([](pid_t) {});   /* (bug: a thread ended in a send or receive was waited for, for good) */
                 if (h->ws_busy.idle()) break;
@@ -4944,7 +4945,7 @@ static WINAPI BOOL tt_WinHttpReadDataEx(void *req, void *buf, DWORD len, DWORD *
     return tt_WinHttpReadData(req, buf, len, got);
 }
 
-static WINAPI void *tt_WinHttpProtocolCompleteUpgrade(void *req, DWORD_PTR ctx)
+static WINAPI __attribute__((noinline)) void *tt_WinHttpProtocolCompleteUpgrade(void *req, DWORD_PTR ctx)
 {
     href h = get(req, K_REQUEST);
     if (!h) return nullptr;
@@ -4982,7 +4983,7 @@ static WINAPI DWORD tt_WinHttpProtocolSend(void *s, uint64_t flags, void *buf, D
     }
     return ok ? 0 : ERROR_WINHTTP(30);
 }
-static WINAPI DWORD tt_WinHttpProtocolReceive(void *s, uint64_t flags, void *buf, DWORD len, DWORD *got)
+static WINAPI __attribute__((noinline)) DWORD tt_WinHttpProtocolReceive(void *s, uint64_t flags, void *buf, DWORD len, DWORD *got)
 {
     (void)flags;
     if (!buf || !len || !tt_mem_writable(buf, len) || !got || !tt_mem_writable(got, sizeof *got)) return ERROR_INVALID_PARAMETER;
