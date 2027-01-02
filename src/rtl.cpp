@@ -20,7 +20,7 @@ extern BOOL tt_gmh_ex_w_internal(DWORD flags, LPCWSTR name, HMODULE *out);
 #include "util/guid.h"
 #include "util/handle_rights.h"
 #include "util/filetime.h"
-#include "util/host_clock.h"
+#include "util/utf16.h"
 #include "util/pe_view.h"
 #include "util/time64.h"
 #include "util/unwind_undo.h"
@@ -1086,14 +1086,10 @@ static WINAPI NTSTATUS tt_RtlHashUnicodeString(const UNICODE_STRING *s, BOOLEAN 
     *out = h;
     return ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_RtlUnicodeToMultiByteN(char *dst, ULONG dlen, ULONG *written, const WCHAR *src, ULONG slen)
+static WINAPI __attribute__((noinline)) NTSTATUS rtl_u2mb_slow(
+    char *dst, ULONG dlen, ULONG *written, const WCHAR *src, ULONG wchars, ULONG prefix)
 {
-    if ((!dst && dlen) || (!src && slen)) return ST_INVALID_PARAMETER;
-    ULONG wchars = slen / 2u;
-    if (wchars > (ULONG)(INT_MAX / 4)) return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;
-    if (slen && !tt_probe_read_range(src, slen, &pst)) return pst;
-    if (written && !tt_probe_write_range(written, sizeof(*written), &pst)) return pst;
     int full = wchars ? tt_utf16_to_mb(tt_acp, src, (int)wchars, nullptr, 0) : 0;
     if (full < 0) return ST_NO_MEMORY;
     if ((ULONG)full <= dlen) {
@@ -1102,10 +1098,11 @@ static WINAPI NTSTATUS tt_RtlUnicodeToMultiByteN(char *dst, ULONG dlen, ULONG *w
             int got = tt_utf16_to_mb(tt_acp, src, (int)wchars, dst, full);
             if (got < 0) return ST_NO_MEMORY;
         }
-        if (written) *written = (ULONG)full;
+        if (written) *written = prefix + (ULONG)full;
         return ST_SUCCESS;
     }
-    std::string u((size_t)full, '\0');
+    std::string u;
+    if (!tt::try_str_reset_resize(u, (size_t)full)) return ST_NO_MEMORY;
     int got = tt_utf16_to_mb(tt_acp, src, (int)wchars, u.data(), full);
     if (got < 0) return ST_NO_MEMORY;
     size_t n = 0;
@@ -1132,16 +1129,56 @@ static WINAPI NTSTATUS tt_RtlUnicodeToMultiByteN(char *dst, ULONG dlen, ULONG *w
         if (!tt_probe_write_range(dst, n, &pst)) return pst;
         memcpy(dst, u.data(), n);
     }
-    if (written) *written = (ULONG)n;
+    if (written) *written = prefix + (ULONG)n;
     return ST_BUFFER_OVERFLOW;
 }
-static WINAPI NTSTATUS tt_RtlMultiByteToUnicodeN(WCHAR *dst, ULONG dlen, ULONG *written, const char *src, ULONG slen)
+static WINAPI TT_NOSP NTSTATUS tt_RtlUnicodeToMultiByteN(char *dst, ULONG dlen, ULONG *written, const WCHAR *src, ULONG slen)
 {
     if ((!dst && dlen) || (!src && slen)) return ST_INVALID_PARAMETER;
-    if (slen > 0x3FFFFFFFu) return ST_INVALID_PARAMETER;
+    ULONG wchars = slen / 2u;
+    if (wchars > (ULONG)(INT_MAX / 4)) return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;
     if (slen && !tt_probe_read_range(src, slen, &pst)) return pst;
     if (written && !tt_probe_write_range(written, sizeof(*written), &pst)) return pst;
+    if (!wchars) {
+        if (written) *written = 0;
+        return ST_SUCCESS;
+    }
+    if (__builtin_expect(tt_acp_ascii, 1)) {
+        if (!dlen) {
+            if (written) *written = 0;
+            return ST_BUFFER_OVERFLOW;
+        }
+        ULONG copy = wchars <= dlen ? wchars : dlen;
+        if (__builtin_expect((uintptr_t)dst - (uintptr_t)src >= (size_t)slen &&
+                             (uintptr_t)src - (uintptr_t)dst >= (size_t)copy, 1)) {
+            ULONG i = 0;
+            while (i < copy) {
+                if (__builtin_expect(src[i] >= 0x80u, 0))
+                    return rtl_u2mb_slow(dst + i, dlen - i, written, src + i, wchars - i, i);
+                ULONG page_rem = (ULONG)(4096u - ((uintptr_t)(dst + i) & 4095u));
+                ULONG chunk = copy - i;
+                if (chunk > page_rem) chunk = page_rem;
+                if (!tt_probe_write_range(dst + i, (size_t)chunk, &pst)) return pst;
+                ULONG end = i + chunk;
+                for (; end - i >= 8u && tt_ascii8_narrow(src + i, dst + i); i += 8u) {}
+                for (; i < end; i++) {
+                    WCHAR c = src[i];
+                    if (__builtin_expect(c >= 0x80u, 0))
+                        return rtl_u2mb_slow(dst + i, dlen - i, written, src + i, wchars - i, i);
+                    dst[i] = (char)c;
+                }
+            }
+            if (written) *written = copy;
+            return wchars > dlen ? ST_BUFFER_OVERFLOW : ST_SUCCESS;
+        }
+    }
+    return rtl_u2mb_slow(dst, dlen, written, src, wchars, 0);
+}
+static WINAPI __attribute__((noinline)) NTSTATUS rtl_mb2u_slow(
+    WCHAR *dst, ULONG dlen, ULONG *written, const char *src, ULONG slen, ULONG prefix_bytes)
+{
+    NTSTATUS pst = 0;
     int n = slen ? tt_mb_to_utf16(tt_acp, src, (int)slen, nullptr, 0) : 0;
     if (n < 0) return ST_NO_MEMORY;
     ULONG bytes = (ULONG)n * 2u;
@@ -1153,14 +1190,61 @@ static WINAPI NTSTATUS tt_RtlMultiByteToUnicodeN(WCHAR *dst, ULONG dlen, ULONG *
             int got = tt_mb_to_utf16(tt_acp, src, (int)slen, dst, n);
             if (got < 0) return ST_NO_MEMORY;
         } else {
-            std::u16string w((size_t)n, u'\0');
+            std::u16string w;
+            if (!tt::try_str_reset_resize(w, (size_t)n)) return ST_NO_MEMORY;
             int got = tt_mb_to_utf16(tt_acp, src, (int)slen, (WCHAR *)w.data(), n);
             if (got < 0) return ST_NO_MEMORY;
             memcpy(dst, w.data(), c);
         }
     }
-    if (written) *written = c;
+    if (written) *written = prefix_bytes + c;
     return c < bytes ? ST_BUFFER_OVERFLOW : ST_SUCCESS;
+}
+static WINAPI TT_NOSP NTSTATUS tt_RtlMultiByteToUnicodeN(WCHAR *dst, ULONG dlen, ULONG *written, const char *src, ULONG slen)
+{
+    if ((!dst && dlen) || (!src && slen)) return ST_INVALID_PARAMETER;
+    if (slen > 0x3FFFFFFFu) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (slen && !tt_probe_read_range(src, slen, &pst)) return pst;
+    if (written && !tt_probe_write_range(written, sizeof(*written), &pst)) return pst;
+    if (!slen) {
+        if (written) *written = 0;
+        return ST_SUCCESS;
+    }
+    if (__builtin_expect(tt_acp_ascii, 1)) {
+        ULONG max_wchars = dlen / 2u;
+        if (!max_wchars) {
+            if (written) *written = 0;
+            return ST_BUFFER_OVERFLOW;
+        }
+        ULONG copy = slen <= max_wchars ? slen : max_wchars;
+        size_t copy_bytes = (size_t)copy * sizeof(WCHAR);
+        if (__builtin_expect((uintptr_t)dst - (uintptr_t)src >= (size_t)slen &&
+                             (uintptr_t)src - (uintptr_t)dst >= copy_bytes, 1)) {
+            ULONG i = 0;
+            while (i < copy) {
+                if (__builtin_expect((unsigned char)src[i] >= 0x80u, 0))
+                    return rtl_mb2u_slow(dst + i, dlen - i * 2u, written, src + i, slen - i, i * 2u);
+                size_t page_rem_bytes = 4096u - ((uintptr_t)(dst + i) & 4095u);
+                ULONG page_rem = (ULONG)(page_rem_bytes / sizeof(WCHAR));
+                ULONG chunk = copy - i;
+                if (!page_rem) chunk = 1u;
+                else if (chunk > page_rem) chunk = page_rem;
+                if (!tt_probe_write_range(dst + i, (size_t)chunk * sizeof(WCHAR), &pst)) return pst;
+                ULONG end = i + chunk;
+                for (; end - i >= 8u && tt_ascii8_widen(src + i, dst + i); i += 8u) {}
+                for (; i < end; i++) {
+                    unsigned char c = (unsigned char)src[i];
+                    if (__builtin_expect(c >= 0x80u, 0))
+                        return rtl_mb2u_slow(dst + i, dlen - i * 2u, written, src + i, slen - i, i * 2u);
+                    dst[i] = (WCHAR)c;
+                }
+            }
+            if (written) *written = copy * 2u;
+            return slen > max_wchars ? ST_BUFFER_OVERFLOW : ST_SUCCESS;
+        }
+    }
+    return rtl_mb2u_slow(dst, dlen, written, src, slen, 0);
 }
 
 /* ================================================================== CRC32, GUIDs */
@@ -1533,31 +1617,70 @@ static WINAPI TT_NOSP BOOL tt_DosDateTimeToFileTime(WORD date, WORD time_, FILET
     set_ft(ft, (uint64_t)t);
     return TRUE;
 }
-/* the inverse of FileTimeToLocalFileTime: the current UTC offset */
-static WINAPI BOOL tt_LocalFileTimeToFileTime(const FILETIME *in, FILETIME *out)
-{
-    if (!in || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    set_ft(out, ft64(in) - (uint64_t)((int64_t)tt_local_offset(tt_host_clock(CLOCK_REALTIME).sec) * (int64_t)TICKS_PER_SEC));
-    return TRUE;
-}
-
 /* ================================================================== kernel32: misc */
 
-static WINAPI BOOL tt_GetComputerNameExA(int type, char *buf, DWORD *n)
+static WINAPI __attribute__((noinline)) BOOL get_computer_name_ex_a_slow(int type, char *buf, DWORD *n, DWORD cap)
 {
-    if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    WCHAR w[256]; DWORD wn = 256;
     typedef BOOL (WINAPI *gcne_t)(int, WCHAR *, DWORD *);
     static void *gcne_slot_ = nullptr;
     auto gcne = (gcne_t)tt_cached_builtin(&gcne_slot_, "kernel32", "GetComputerNameExW");
-    if (!gcne || !gcne(type, w, &wn)) return FALSE;
-    char u[1024];
-    int l = tt_utf16_to_acp(w, (int)wn, u, sizeof u);
-    if (l < 0) l = 0;
-    if (!buf || *n < (DWORD)l + 1) { *n = (DWORD)l + 1; tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
-    memcpy(buf, u, (size_t)l); buf[l] = 0;
-    *n = (DWORD)l;
+    if (!gcne) return FALSE;
+    WCHAR w_stack[256];
+    std::vector<WCHAR> w_heap;
+    WCHAR *wp = w_stack;
+    DWORD wn = 256;
+    if (!gcne(type, wp, &wn)) {
+        if (tt_get_last_error() != ERROR_MORE_DATA || !wn) return FALSE;
+        for (;;) {
+            if (!tt::try_vec_grow(w_heap, (size_t)wn)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            w_heap.resize((size_t)wn);
+            wp = w_heap.data();
+            DWORD req = wn;
+            if (gcne(type, wp, &req)) { wn = req; break; }
+            if (tt_get_last_error() != ERROR_MORE_DATA || req <= wn) return FALSE;
+            wn = req;
+        }
+    }
+    if (wn > (DWORD)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    int need = wn ? tt_utf16_to_acp(wp, (int)wn, nullptr, 0) : 0;
+    if (need < 0) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    DWORD l = (DWORD)need;
+    if (!buf || cap < l + 1u) {
+        DWORD out_n = l + 1u;
+        if (!tt_poke(n, out_n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        tt_set_last_error(ERROR_MORE_DATA);
+        return FALSE;
+    }
+    char u_stack[256];
+    std::vector<char> u_heap;
+    char *up = u_stack;
+    if ((size_t)l + 1u > sizeof u_stack) {
+        if (!tt::try_vec_grow(u_heap, (size_t)l + 1u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        u_heap.resize((size_t)l + 1u);
+        up = u_heap.data();
+    }
+    if (l) {
+        int got = tt_utf16_to_acp(wp, (int)wn, up, (int)l);
+        if (got < 0) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        l = (DWORD)got;
+    }
+    up[l] = '\0';
+    if (!tt_mem_writable(buf, (size_t)l + 1u) || !tt_mem_writable(n, sizeof *n)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (!tt_poke_copy(buf, up, (size_t)l + 1u) || !tt_poke(n, l)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
+}
+static WINAPI TT_NOSP BOOL tt_GetComputerNameExA(int type, char *buf, DWORD *n)
+{
+    if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD cap = 0;
+    if (!tt_peek_u32(n, &cap)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    return get_computer_name_ex_a_slow(type, buf, n, cap);
 }
 static bool process_handle(HANDLE h, tt::Ref &o, DWORD *rights, bool *other)
 {
@@ -1776,7 +1899,7 @@ TT_EXPORTS("ntdll", rtl,
     TT_X(RtlIsTextUnicode))
 TT_EXPORTS("advapi32", rtl_advapi, TT_X(IsTextUnicode))
 TT_EXPORTS("kernel32", rtl_k32,
-    TT_X(FileTimeToDosDateTime), TT_X(DosDateTimeToFileTime), TT_X(LocalFileTimeToFileTime), TT_X(GetComputerNameExA),
+    TT_X(FileTimeToDosDateTime), TT_X(DosDateTimeToFileTime), TT_X(GetComputerNameExA),
     TT_X(GetProcessWorkingSetSize), TT_X(GetProcessWorkingSetSizeEx), TT_X(SetProcessWorkingSetSize), TT_X(SetProcessWorkingSetSizeEx),
     TT_X(GetNumberFormatW), TT_X(GetNumberFormatEx), TT_X(GetCurrencyFormatW), TT_X(GetCurrencyFormatEx), TT_X(GetNumberFormatA),
     TT_X(GetCurrencyFormatA))

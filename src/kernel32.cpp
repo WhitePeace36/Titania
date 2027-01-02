@@ -546,6 +546,15 @@ static WINAPI TT_K32_NOSP BOOL tt_FileTimeToLocalFileTime(const FILETIME *in, FI
     out->dwLowDateTime = (DWORD)t; out->dwHighDateTime = (DWORD)(t >> 32);
     return TRUE;
 }
+/* the inverse of FileTimeToLocalFileTime: the current UTC offset */
+static WINAPI TT_K32_NOSP BOOL tt_LocalFileTimeToFileTime(const FILETIME *in, FILETIME *out)
+{
+    if (!in || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    uint64_t now = tt_kuser_system_time();
+    uint64_t t = (((uint64_t)in->dwHighDateTime << 32) | in->dwLowDateTime) - (uint64_t)local_gmtoff_100ns(now);
+    out->dwLowDateTime = (DWORD)t; out->dwHighDateTime = (DWORD)(t >> 32);
+    return TRUE;
+}
 static WINAPI TT_K32_NOSP LONG tt_CompareFileTime(const FILETIME *a, const FILETIME *b)
 {
     TT_LEAF();
@@ -2408,7 +2417,7 @@ TT_EXPORTS("kernel32", k32misc, TT_X(GetLastError), TT_X(SetLastError), TT_X(Res
     TT_X(GetThreadErrorMode), TT_X(SetThreadErrorMode), TT_X(RtlNtStatusToDosError), TT_X(QueryPerformanceCounter), TT_X(QueryPerformanceFrequency),
     TT_X(GetTickCount), TT_X(GetTickCount64), TT_X(timeGetTime), TT_X(GetSystemTimeAsFileTime), TT_X(GetSystemTimePreciseAsFileTime),
     TT_X(QueryInterruptTime), TT_X(QueryUnbiasedInterruptTime), TT_X(NtQuerySystemTime), TT_X(NtQueryPerformanceCounter), TT_X(GetSystemTime),
-    TT_X(GetLocalTime), TT_X(FileTimeToSystemTime), TT_X(SystemTimeToFileTime), TT_X(FileTimeToLocalFileTime), TT_X(CompareFileTime),
+    TT_X(GetLocalTime), TT_X(FileTimeToSystemTime), TT_X(SystemTimeToFileTime), TT_X(FileTimeToLocalFileTime), TT_X(LocalFileTimeToFileTime), TT_X(CompareFileTime),
     TT_X(GetTimeZoneInformation), TT_X(GetDynamicTimeZoneInformation), TT_X(GetTimeZoneInformationForYear),
     TT_X(GetDynamicTimeZoneInformationEffectiveYears), TT_X(MultiByteToWideChar), TT_X(WideCharToMultiByte), TT_X(CompareStringOrdinal),
     TT_X(RtlUpcaseUnicodeChar), TT_X(RtlDowncaseUnicodeChar), TT_X(CharUpperW), TT_X(CharLowerW), TT_X(CharUpperA), TT_X(CharLowerA), TT_X(lstrlenA),

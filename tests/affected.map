@@ -31623,3 +31623,8 @@ tests/test_h90_p1_wsi1_1440.c          ^test_h90_p1_wsi1_1440\b
 src/user32_geom.cpp                    ^test_h90_p1_perf1_1440\b
 src/user32.cpp                         ^test_h90_p1_perf1_1440\b
 tests/test_h90_p1_perf1_1440.c         ^test_h90_p1_perf1_1440\b
+
+# test_h90_p1_perf2_1440: Bug Hunt 90 P1+P2 perf2 (H90-PRF-02 RtlUnicodeToMultiByteN/RtlMultiByteToUnicodeN, H90-PRF-06 LocalFileTimeToFileTime, H90-AV-11 GetComputerNameExA)
+src/rtl.cpp                            ^test_h90_p1_perf2_1440\b
+src/kernel32.cpp                       ^test_h90_p1_perf2_1440\b
+tests/test_h90_p1_perf2_1440.c         ^test_h90_p1_perf2_1440\b
