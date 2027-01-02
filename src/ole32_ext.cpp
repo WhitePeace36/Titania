@@ -3665,7 +3665,7 @@ class DefaultHandler final : public IOleObject_, public IRunnableObject_, public
     /* Run: the server takes over the advises made while it was not running. One it refuses stays a held one. */
     void connect_data(UnkBox *server)
     {
-        IDataAdviseHolder_e *h = data_holder(false);
+        IDataAdviseHolder_e *h = data_holder<true>(false);
         tt::CallRefs refs;
         IDataObject_ *srv = h ? data_of(server) : nullptr;
         if (!srv) return;
@@ -3702,18 +3702,25 @@ class DefaultHandler final : public IOleObject_, public IRunnableObject_, public
         }
     }
 
+    template <bool Sysv = false>
     IDataAdviseHolder_e *data_holder(bool create)
     {
-        tt::ScopedLock l(lock_);
+        std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> l(lock_);
         if (!data_holder_ && create)
             api<HRESULT (WINAPI *)(IDataAdviseHolder_e **)>("ole32", "CreateDataAdviseHolder")(&data_holder_);
         return data_holder_;
     }
+    template <bool Sysv = false>
     UnkBox *snap_box(UnkBox *&slot)
     {
-        tt::ScopedLock l(lock_);
+        std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> l(lock_);
         if (slot) slot->pin();
         return slot;
+    }
+    bool is_running_sysv()
+    {
+        tt::SysvScopedLock l(lock_);
+        return delegate_ != nullptr;
     }
 public:
     DefaultHandler(const GUID &c, IClassFactory *cf, DataCache *cache) : clsid_(c), cache_(cache), cf_(cf) {}
@@ -3771,7 +3778,8 @@ public:
         }
         delete self;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    template <bool Sysv = false>
+    HRESULT qi_impl(const GUID &iid, void **out)
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
@@ -3783,7 +3791,7 @@ public:
         if (*piid == IID_IViewObject_e || *piid == IID_IViewObject2_e) { AddRef(); *out = static_cast<IViewObject2_ *>(this); return S_OK; }
         if (*piid == IID_IOleCache_e || *piid == IID_IOleCache2_e) { AddRef(); *out = static_cast<IOleCache2_ *>(this); return S_OK; }
         if (*piid == IID_IMarshal_e) { AddRef(); *out = static_cast<IMarshal_e *>(&marshal_); return S_OK; }
-        if (UnkBox *d = snap_box(delegate_)) {
+        if (UnkBox *d = snap_box<Sysv>(delegate_)) {
             HRESULT hr = E_NOINTERFACE;
             if (tt_probe_com_iface(d->ptr, 3, true)) { tt::AppCall app; hr = d->ptr->QueryInterface(*piid, out); }
             d->release();
@@ -3791,6 +3799,10 @@ public:
         }
         *out = nullptr;
         return E_NOINTERFACE;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi_impl<false>(iid, out);
     }
     ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI __attribute__((no_stack_protector)) Release() override
@@ -3865,7 +3877,7 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
-        if (!IsRunning()) return OLE_E_NOTRUNNING_;
+        if (!is_running_sysv()) return OLE_E_NOTRUNNING_;
         return cache_->QueryInterface(IID_IDataObject_e, (void **)out);
     }
     HRESULT WINAPI DoVerb(LONG, void *, tt::IUnknown *, LONG, HWND, const RECT_ *) override { return S_OK; }
@@ -3906,10 +3918,10 @@ public:
     {
         if (!sz) return E_POINTER;
         if (cache_->GetExtent(aspect, -1, nullptr, sz) == S_OK) return S_OK;
-        if (!IsRunning()) { sz->cx = 0; sz->cy = 0; return OLE_E_BLANK_; }
         SIZE_ s = {};
         {
             tt::SysvScopedLock l(lock_);
+            if (!delegate_) { l.unlock(); sz->cx = 0; sz->cy = 0; return OLE_E_BLANK_; }
             s = extent_;
         }
         *sz = s;
@@ -3917,7 +3929,7 @@ public:
     }
     HRESULT WINAPI Advise(tt::IUnknown *sink, DWORD *conn) override
     {
-        UnkBox *ah = snap_box(advise_holder_);
+        UnkBox *ah = snap_box<true>(advise_holder_);
         if (!ah) {
             tt::IUnknown *raw = nullptr;
             api<HRESULT (WINAPI *)(void **)>("ole32", "CreateOleAdviseHolder")((void **)&raw);
@@ -4067,10 +4079,10 @@ public:
     {
         if (!f || !s || !c) return E_INVALIDARG;
         tt::SelfPin<tt::IUnknown> pin(static_cast<IOleObject_ *>(this));
-        IDataAdviseHolder_e *h = data_holder(true);
+        IDataAdviseHolder_e *h = data_holder<true>(true);
         if (!h) return E_OUTOFMEMORY;
         tt::CallRefs refs;
-        UnkBox *d = snap_box(delegate_);
+        UnkBox *d = snap_box<true>(delegate_);
         if (d) refs.hold(d, [](void *p) { static_cast<UnkBox *>(p)->release(); });
         IDataObject_ *srv = data_of(d);
         if (d) refs.undo(d);
@@ -4082,7 +4094,7 @@ public:
     }
     HRESULT WINAPI DUnadvise(DWORD c) override
     {
-        IDataAdviseHolder_e *h = data_holder(false);
+        IDataAdviseHolder_e *h = data_holder<true>(false);
         if (!h) return OLE_E_NOCONNECTION_;
         HRESULT hr = h->Unadvise(c);
         DWORD remote = 0;
@@ -4094,7 +4106,7 @@ public:
         }
         if (found) {
             tt::CallRefs refs;
-            UnkBox *d = snap_box(delegate_);
+            UnkBox *d = snap_box<true>(delegate_);
             if (d) refs.hold(d, [](void *p) { static_cast<UnkBox *>(p)->release(); });
             if (IDataObject_ *srv = data_of(d)) {
                 refs.hold(srv, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
@@ -4120,10 +4132,10 @@ public:
     {
         if (!sz) return E_POINTER;
         if (cache_->GetExtent(a, l, td, sz) == S_OK) return S_OK;
-        if (!IsRunning()) { sz->cx = 0; sz->cy = 0; return OLE_E_BLANK_; }
         SIZE_ ex;
         {
             tt::SysvScopedLock lk(lock_);
+            if (!delegate_) { lk.unlock(); sz->cx = 0; sz->cy = 0; return OLE_E_BLANK_; }
             ex = extent_;
         }
         *sz = ex;
@@ -5103,7 +5115,7 @@ static WINAPI HRESULT tt_OleCreateEmbeddingHelper(const GUID *clsid, tt::IUnknow
         HRESULT rhr = h->Run(nullptr);
         if (rhr < 0) { h->Release(); return rhr; }
     }
-    HRESULT hr = h->QueryInterface(ig, out);
+    HRESULT hr = h->qi_impl<true>(ig, out);
     h->Release();
     return hr;
 }
@@ -5175,7 +5187,7 @@ static WINAPI HRESULT tt_OleCreateLink(IMoniker *mk, const GUID *iid, DWORD rend
     if (hr >= 0) {
         h->SetMoniker(1 /* OLEWHICHMK_OBJFULL */, mk);
         if (render == 2 && fmt) { DWORD c = 0; h->Cache(fmt, 0, &c); }
-        hr = h->QueryInterface(ig, out);
+        hr = h->qi_impl<true>(ig, out);
     }
     h->Release();
     return hr;
@@ -5251,7 +5263,7 @@ static WINAPI HRESULT tt_OleCreateStaticFromData(IDataObject_ *src, const GUID *
             h->SaveCompleted(nullptr);
             api<HRESULT (WINAPI *)(IStorage *, WORD, const WCHAR *)>("ole32", "WriteFmtUserTypeStg")(stg, chosen.cfFormat, nullptr);
             api<HRESULT (WINAPI *)(IStorage *, BOOL)>("ole32", "SetConvertStg")(stg, FALSE);
-            hr = h->QueryInterface(ig, out);
+            hr = h->qi_impl<true>(ig, out);
         }
     }
     h->Release();

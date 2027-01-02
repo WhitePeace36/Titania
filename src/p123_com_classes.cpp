@@ -4038,7 +4038,7 @@ HRESULT WINAPI XmlElemCollectionObj::EnumTearOff::Next(ULONG celt, VARIANT *rgVa
 HRESULT WINAPI XmlElemCollectionObj::EnumTearOff::Skip(ULONG celt)
 {
     size_t sz = owner_->parent_ ? owner_->parent_->snapshot_children().size() : 0;
-    tt::ScopedLock lk(mu_);
+    tt::SysvScopedLock lk(mu_);
     if (pos_ >= sz || (size_t)celt > sz - pos_) { pos_ = sz; return S_FALSE; }
     pos_ += celt;
     return S_OK;

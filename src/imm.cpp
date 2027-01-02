@@ -4539,12 +4539,18 @@ static void select_thread_imcs_for_layout(DWORD tid, void *old_hkl, void *new_hk
     release_snap();
 }
 
-bool tt_imm_is_installed_hkl(HANDLE hkl)
+template <bool Sysv>
+static inline bool imm_is_installed_hkl_impl(HANDLE hkl)
 {
     if (!hkl) return false;
     DWORD kl = (DWORD)(uintptr_t)hkl;
-    tt::ScopedLock l(imm_lock);
+    std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> l(imm_lock);
     return installed_imes.count(kl) != 0;
+}
+
+bool tt_imm_is_installed_hkl(HANDLE hkl)
+{
+    return imm_is_installed_hkl_impl<true>(hkl);
 }
 
 void tt_imm_on_layout_activated(HANDLE old_hkl, HANDLE new_hkl)
@@ -4561,7 +4567,7 @@ void tt_imm_on_layout_activated(HANDLE old_hkl, HANDLE new_hkl)
     select_thread_imcs_for_layout(tid, old_hkl, new_hkl, true, true);
 }
 
-extern "C" WINAPI bool tt_imm_is_installed_hkl_ms(HANDLE hkl) { return tt_imm_is_installed_hkl(hkl); }
+extern "C" WINAPI bool tt_imm_is_installed_hkl_ms(HANDLE hkl) { return imm_is_installed_hkl_impl<false>(hkl); }
 extern "C" WINAPI void tt_imm_on_layout_activated_ms(HANDLE old_hkl, HANDLE new_hkl) { tt_imm_on_layout_activated(old_hkl, new_hkl); }
 
 bool tt_imm_unload_hkl(HANDLE hkl)

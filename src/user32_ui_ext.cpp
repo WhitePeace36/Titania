@@ -1897,7 +1897,7 @@ static WINAPI HWND tt_GetTaskmanWindow(void) { tt::ScopedLock l(uext_lock); retu
 static WINAPI HWND tt_SetTaskmanWindow(HWND hwnd) { tt::ScopedLock l(uext_lock); g_taskman_hwnd = hwnd; uext_sync_hwnd_live_locked(); return hwnd; }
 extern "C" WINAPI HWND tt_get_shell_window_for_desk(int desk)
 {
-    tt::ScopedLock l(uext_lock);
+    tt::SysvScopedLock l(uext_lock);
     auto it = g_shell_hwnds.find(desk);
     if (it == g_shell_hwnds.end()) return nullptr;
     HWND h = it->second;

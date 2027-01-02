@@ -480,7 +480,7 @@ struct VirtualStreamImpl final : IStream_sat {
         if (!body_) return E_NOTIMPL;   /* Win11 26100, sweep218 stream2.MimeOleCreateVirtualStream.clone.* */
         VirtualStreamImpl *c = new (std::nothrow) VirtualStreamImpl();
         if (!c) return E_OUTOFMEMORY;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         bool ok = c->buf_.copy_from(buf_);
         c->pos_ = pos_;
         c->body_ = true;
@@ -5723,7 +5723,7 @@ struct EnumPStoreProvidersImpl final : IEnumPStoreProviders_sat {
         auto *c = new (std::nothrow) EnumPStoreProvidersImpl();
         if (!c) return E_OUTOFMEMORY;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             c->pos_ = pos_;
         }
         return tt::com_publish_owned(ppenum, static_cast<IEnumPStoreProviders_sat *>(c), c);

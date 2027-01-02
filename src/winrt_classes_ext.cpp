@@ -165,7 +165,7 @@ class AgileComPtr {
     {
         std::vector<T *> *drain = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (readers_ > 0) readers_--;
             if (r_undo) r_undo->end();
             if (readers_ == 0 && !retired_.empty()) {
@@ -219,7 +219,7 @@ public:
         if (incoming && !tt::com_addref_safe(incoming)) return;
         T *to_rel = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (ptr_ && readers_ > 0) {
                 if (!tt::try_vec_grow(retired_, retired_.size() + 1u)) {
                     to_rel = incoming;
@@ -240,7 +240,7 @@ public:
         tt::UnwindUndo r_undo(nullptr, end_read_cb, /*at_end=*/true);
         T *p = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             p = ptr_;
             if (p) {
                 readers_++;
@@ -274,7 +274,7 @@ public:
         tt::UnwindUndo r_undo(nullptr, end_read_cb, /*at_end=*/true);
         T *p = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             p = ptr_;
             if (p && readers_ > 0) {
                 if (!tt::try_vec_grow(retired_, retired_.size() + 1u))
@@ -533,7 +533,7 @@ public:
     void invalidate_from_owner()
     {
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             target_ = nullptr;
             strong_refs_ = nullptr;
         }
@@ -565,7 +565,7 @@ public:
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         tt::IUnknown *t = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (target_ && strong_refs_) {
                 LONG cur = __atomic_load_n(strong_refs_, __ATOMIC_ACQUIRE);
                 while (cur > 0 && !__atomic_compare_exchange_n(strong_refs_, &cur, cur + 1, false,
@@ -937,7 +937,7 @@ public:
         WinrtDelegateBox<IAsyncActionCompletedHandler_> *node = nullptr;
         int32_t st = (hr >= 0) ? 1 : 3;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             __atomic_store_n(&hr_, hr, __ATOMIC_RELEASE);
             __atomic_store_n(&status_, st, __ATOMIC_RELEASE);
             node = handler_node_;
@@ -984,7 +984,7 @@ public:
         bool already_done = false;
         bool dup = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (handler_assigned_) {
                 dup = true;
             } else {
@@ -1025,7 +1025,7 @@ public:
         refs.hold(this);
         WinrtDelegateBox<IAsyncActionCompletedHandler_> *node = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             node = handler_node_;
             if (node) node->retain();
         }
@@ -1394,7 +1394,7 @@ static inline bool wr_try_copy_u16(std::u16string &dst, const std::u16string &sr
 
 static inline bool wr_locked_copy_u16(pthread_mutex_t &mu, const std::u16string &src, std::u16string &dst) noexcept
 {
-    tt::ScopedLock l(mu);
+    tt::SysvScopedLock l(mu);
     return wr_try_copy_u16(dst, src);
 }
 
@@ -1458,7 +1458,7 @@ class StringVectorImpl final : public IVector_<HSTRING> {
             if (!tt_probe_out_ptr((void **)first)) return E_POINTER;
             std::vector<std::u16string> snap;
             {
-                tt::ScopedLock l(outer->mu_);
+                tt::SysvScopedLock l(outer->mu_);
                 if (!wr_try_copy_u16_vec(snap, outer->items_)) return E_OUTOFMEMORY;
             }
             auto *it = new (std::nothrow) StringIterator(std::move(snap));
@@ -1493,7 +1493,7 @@ public:
         if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
         std::u16string copy;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (index >= items_.size()) return E_BOUNDS;
             if (!wr_try_copy_u16(copy, items_[index])) return E_OUTOFMEMORY;
         }
@@ -1512,7 +1512,7 @@ public:
         if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
         std::vector<std::u16string> snap;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (!wr_try_copy_u16_vec(snap, items_)) return E_OUTOFMEMORY;
         }
         return wr_publish(value, new (std::nothrow) StringVectorView(std::move(snap)));
@@ -1526,7 +1526,7 @@ public:
         uint32_t hit_idx = 0;
         uint8_t hit = 0;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             for (size_t i = 0; i < items_.size(); ++i) {
                 if (items_[i] == needle) { hit_idx = (uint32_t)i; hit = 1; break; }
             }
@@ -1539,7 +1539,7 @@ public:
     {
         std::u16string s;
         if (!read_hstring_u16(value, s)) return E_INVALIDARG;
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (index >= items_.size()) return E_BOUNDS;
         items_[index] = std::move(s);
         return S_OK;
@@ -1548,7 +1548,7 @@ public:
     {
         std::u16string s;
         if (!read_hstring_u16(value, s)) return E_INVALIDARG;
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (index > items_.size()) return E_BOUNDS;
         if (!tt::try_vec_grow(items_, items_.size() + 1u)) return E_OUTOFMEMORY;
         items_.insert(items_.begin() + (ptrdiff_t)index, std::move(s));
@@ -1556,7 +1556,7 @@ public:
     }
     HRESULT WINAPI RemoveAt(uint32_t index) override
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (index >= items_.size()) return E_BOUNDS;
         items_.erase(items_.begin() + (ptrdiff_t)index);
         return S_OK;
@@ -1565,21 +1565,21 @@ public:
     {
         std::u16string s;
         if (!read_hstring_u16(value, s)) return E_INVALIDARG;
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (!tt::try_vec_grow(items_, items_.size() + 1u)) return E_OUTOFMEMORY;
         items_.push_back(std::move(s));
         return S_OK;
     }
     HRESULT WINAPI RemoveAtEnd() override
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (items_.empty()) return E_BOUNDS;
         items_.pop_back();
         return S_OK;
     }
     HRESULT WINAPI Clear() override
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         items_.clear();
         return S_OK;
     }
@@ -1590,7 +1590,7 @@ public:
         if (cap && (!tt::checked_mul((size_t)cap, sizeof(HSTRING), &bytes) || !val || !zero_out(val, bytes))) return E_POINTER;
         std::vector<std::u16string> snap;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (startIndex >= items_.size()) return S_OK;
             uint32_t avail = (uint32_t)(items_.size() - startIndex);
             uint32_t take = cap < avail ? cap : avail;
@@ -1629,7 +1629,7 @@ public:
             if (!read_hstring_u16(items[i], s)) return E_INVALIDARG;
             next.push_back(std::move(s));
         }
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         items_.swap(next);
         return S_OK;
     }
@@ -2264,7 +2264,7 @@ class DataWriterImpl final : public IDataWriter_ {
         HRESULT WINAPI Close() override
         {
             {
-                tt::ScopedLock l(outer->mu_);
+                tt::SysvScopedLock l(outer->mu_);
                 outer->closed_ = true;
                 outer->buf_ = tt::TryBuf{};
             }
@@ -2416,7 +2416,7 @@ public:
         if (valueSize > 0 && (!value || !tt_mem_readable(value, valueSize))) return E_POINTER;
         tt::TryBuf tmp;
         if (valueSize > 0 && !tmp.append(value, valueSize)) return E_OUTOFMEMORY;
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (closed_) return RO_E_CLOSED_;
         if (!tmp.size()) return S_OK;
         if (!can_append_locked(tmp.size())) return E_OUTOFMEMORY;
@@ -2429,7 +2429,7 @@ public:
         tt::TryBuf tmp;
         HRESULT hr = read_ibuffer_bytes(buffer, tmp);
         if (hr < 0) return hr;
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (closed_) return RO_E_CLOSED_;
         if (!tmp.size()) return S_OK;
         if (!can_append_locked(tmp.size())) return E_OUTOFMEMORY;
@@ -2502,7 +2502,7 @@ public:
         if (!read_hstring_u16(value, u)) return E_INVALIDARG;
         uint32_t cu = 0;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) return RO_E_CLOSED_;
             if (unicode_encoding_ == 1) {
                 size_t nb = 0;
@@ -2583,7 +2583,7 @@ public:
         if (!read_hstring_u16(value, u)) return E_INVALIDARG;
         int32_t enc = 0;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) return RO_E_CLOSED_;
             enc = unicode_encoding_;
         }
@@ -2612,7 +2612,7 @@ public:
         SelfPin self_pin(static_cast<IDataWriter_ *>(this));
         tt::IInspectable *stm = stream_.get(this);
         if (!stm) {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             return closed_ ? RO_E_CLOSED_ : (HRESULT)0x800710DD /* HRESULT_FROM_WIN32(ERROR_INVALID_OPERATION) */;
         }
         tt::CallRefs refs;
@@ -2622,7 +2622,7 @@ public:
         refs.hold(pending, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
         bool was_closed = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) was_closed = true;
             else pending->swap(buf_);
         }
@@ -2709,14 +2709,14 @@ public:
         SelfPin self_pin(static_cast<IDataWriter_ *>(this));
         tt::IInspectable *stm = stream_.get(this);
         if (!stm) {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             return closed_ ? RO_E_CLOSED_ : (HRESULT)0x800710DD /* HRESULT_FROM_WIN32(ERROR_INVALID_OPERATION) */;
         }
         tt::CallRefs refs;
         refs.hold(stm, [](void *p) { tt::com_release_safe(static_cast<tt::IInspectable *>(p)); });
         bool was_closed = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             was_closed = closed_;
         }
         if (was_closed) return RO_E_CLOSED_;
@@ -2767,7 +2767,7 @@ public:
         if (!tt_probe_out_ptr((void **)buffer)) return E_POINTER;
         BufferImpl *b = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) return RO_E_CLOSED_;
             tt::TryBuf tmp;
             tmp.swap(buf_);
@@ -2785,7 +2785,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)outputStream)) return E_POINTER;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) return RO_E_CLOSED_;
         }
         return stream_.detach_out(this, outputStream);
@@ -4318,7 +4318,7 @@ class ApplicationLanguagesFactory final : public tt::IActivationFactory {
             std::u16string s;
             if (!read_hstring_u16(value, s)) return E_INVALIDARG;
             if (!s.empty() && !is_well_formed_bcp47(s)) return E_INVALIDARG;
-            tt::ScopedLock l(g_app_lang_mu);
+            tt::SysvScopedLock l(g_app_lang_mu);
             g_app_lang_override = std::move(s);
             return S_OK;
         }
@@ -4834,7 +4834,7 @@ class CoreComponentInputSourceImpl final : public ICoreInputSourceBase_ {
             if (value) { tt::AppCall app; value->AddRef(); }
             tt::IUnknown *old = nullptr;
             {
-                tt::ScopedLock lk(outer->mu_);
+                tt::SysvScopedLock lk(outer->mu_);
                 old = outer->input_source_;
                 outer->input_source_ = value;
             }
@@ -4883,7 +4883,7 @@ public:
     }
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(CoreComponentInputSourceImpl *p) { destroy(p); }
     ~CoreComponentInputSourceImpl() { pthread_mutex_destroy(&mu_); }
-    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
+    [[gnu::noinline]] HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
@@ -4937,7 +4937,7 @@ public:
         { tt::AppCall app; handler->AddRef(); }
         bool oom = false;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!tt::try_vec_grow(handlers_, handlers_.size() + 1u)) oom = true;
             else handlers_.push_back({ tok, handler });
         }
@@ -5714,7 +5714,7 @@ class JsonObjectImpl final : public IJsonObject_ {
     {
         std::vector<IJsonValue_ *> *drain = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (readers_ > 0) readers_--;
             if (r_undo) r_undo->end();
             if (readers_ == 0 && !retired_.empty()) {
@@ -5743,7 +5743,7 @@ class JsonObjectImpl final : public IJsonObject_ {
         {
             std::u16string k;
             if (!read_hstring_u16(name, k)) return E_INVALIDARG;
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             auto it = index_.find(k);
             if (it != index_.end()) found = entries_[it->second].second;
             if (found) {
@@ -5815,7 +5815,7 @@ public:
         if (!sb) return E_OUTOFMEMORY;
         tt::UnwindUndo r_undo(nullptr, end_read_cb, /*at_end=*/true);
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             sb->snap = entries_;
             readers_++;
             r_undo.held(this);
@@ -5895,7 +5895,7 @@ public:
         IJsonValue_ *to_rel = nullptr;
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             auto it = index_.find(*k);
             if (it != index_.end()) {
                 IJsonValue_ *old = entries_[it->second].second;
@@ -5938,7 +5938,7 @@ public:
         IJsonValue_ *to_rel = nullptr;
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             auto it = index_.find(k);
             if (it != index_.end()) {
                 to_rel = entries_[it->second].second;
@@ -7195,7 +7195,7 @@ class CoreTextEditContextImpl final : public ICoreTextEditContext_ {
             if (!tt_probe_com_iface(h, 3, true)) return E_INVALIDARG;
             SelfPin self_pin(static_cast<ICoreTextEditContext_ *>(this));
             { tt::AppCall app; h->AddRef(); }
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (!tt::try_vec_grow(handlers_, handlers_.size() + 1)) {
                 l.unlock();
                 tt::com_release_safe(h);
@@ -7260,8 +7260,8 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_ICoreTextEditContext_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.UI.Text.Core.CoreTextEditContext", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI get_Name(HSTRING *v) override { std::u16string s; { tt::ScopedLock l(mu_); s = name_; } return make_hstring_u16_out(s, v); }
-    HRESULT WINAPI put_Name(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; tt::ScopedLock l(mu_); name_ = std::move(s); return S_OK; }
+    HRESULT WINAPI get_Name(HSTRING *v) override { std::u16string s; { tt::SysvScopedLock l(mu_); s = name_; } return make_hstring_u16_out(s, v); }
+    HRESULT WINAPI put_Name(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; tt::SysvScopedLock l(mu_); name_ = std::move(s); return S_OK; }
     HRESULT WINAPI get_InputScope(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = __atomic_load_n(&input_scope_, __ATOMIC_ACQUIRE); return S_OK; }
     HRESULT WINAPI put_InputScope(int32_t v) override { __atomic_store_n(&input_scope_, v, __ATOMIC_RELEASE); return S_OK; }
     HRESULT WINAPI get_IsReadOnly(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = __atomic_load_n(&is_read_only_, __ATOMIC_ACQUIRE); return S_OK; }
@@ -8803,7 +8803,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         int64_t t = next_event_token();
         bool oom = false;
         {
-            tt::ScopedLock l(c->mu);
+            tt::SysvScopedLock l(c->mu);
             if (!tt::try_vec_grow(list, list.size() + 1)) oom = true;
             else list.push_back({ t, box });
         }
@@ -8817,7 +8817,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         if (!tt_probe_poke_copy(&tok->value, &t, sizeof(t))) {
             HandlerBox *drop = nullptr;
             {
-                tt::ScopedLock l(c->mu);
+                tt::SysvScopedLock l(c->mu);
                 for (auto it = list.begin(); it != list.end(); ++it) {
                     if (it->token == t) { drop = it->box; list.erase(it); break; }
                 }
@@ -8835,7 +8835,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
     {
         HandlerBox *drop = nullptr;
         {
-            tt::ScopedLock l(c->mu);
+            tt::SysvScopedLock l(c->mu);
             for (auto it = list.begin(); it != list.end(); ++it) {
                 if (it->token == tok.value) { drop = it->box; list.erase(it); break; }
             }
@@ -8848,7 +8848,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         if (!snap) return;
         tt::UnwindUndo snap_u(snap, [](void *p) { delete static_cast<std::vector<HandlerBox *> *>(p); });
         {
-            tt::ScopedLock l(c->mu);
+            tt::SysvScopedLock l(c->mu);
             const auto &list = c->*member;
             if (tt::try_vec_grow(*snap, list.size())) {
                 for (const auto &e : list) {
@@ -8972,7 +8972,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
     {
         tt::UnwindUndo cb_undo(nullptr, end_worker_cb_plain, true);
         {
-            tt::ScopedLock l(core->mu);
+            tt::SysvScopedLock l(core->mu);
             if (core->destroyed) return;
             if (!tt_pin_add(&core->worker_cb_tid)) return;
             __atomic_store_n(&core->worker_cb_active, 1, __ATOMIC_RELEASE);
@@ -8987,7 +8987,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             sender->Release();
         }
         {
-            tt::ScopedLock l(core->mu);
+            tt::SysvScopedLock l(core->mu);
             tt_pin_drop(&core->worker_cb_tid);
             __atomic_store_n(&core->worker_cb_active, 0, __ATOMIC_RELEASE);
             pthread_cond_broadcast(&core->cv);
@@ -9020,7 +9020,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
 
         /* Wait for Start() to publish worker_thread/worker_tid before running callbacks */
         {
-            tt::ScopedLock l(core->mu);
+            tt::SysvScopedLock l(core->mu);
             while (!core->worker_ready && !core->stop_req && !core->destroyed && !tt_process_only_exiter())
                 tt_cond_wait_look(&core->cv, &core->mu);
         }
@@ -9028,7 +9028,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         /* Brief window so an immediate Stop() sees Started -> Stopped directly without racing EnumerationCompleted */
         bool stopped_early = false;
         {
-            tt::ScopedLock l(core->mu);
+            tt::SysvScopedLock l(core->mu);
             struct timespec now_ts{};
             clock_gettime(CLOCK_MONOTONIC, &now_ts);
             int64_t dl_ns = (int64_t)now_ts.tv_sec * 1000000000LL + now_ts.tv_nsec + 15000000LL;
@@ -9053,7 +9053,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
                     for (size_t i = 0; i < devs->size(); i++) {
                         auto *d = (*devs)[i];
                         bool abort = false;
-                        { tt::ScopedLock l(core->mu); abort = core->stop_req || core->destroyed; }
+                        { tt::SysvScopedLock l(core->mu); abort = core->stop_req || core->destroyed; }
                         if (!abort) fire_with_self(core, &Core::added, d);
                         drefs.undo(d);
                     }
@@ -9063,7 +9063,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             }
             bool do_enum_done = false;
             {
-                tt::ScopedLock l(core->mu);
+                tt::SysvScopedLock l(core->mu);
                 if (!core->stop_req && !core->destroyed) {
                     core->status = 2; /* EnumerationCompleted */
                     do_enum_done = true;
@@ -9071,7 +9071,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             }
             if (do_enum_done) fire_with_self(core, &Core::enum_done, nullptr);
             {
-                tt::ScopedLock l(core->mu);
+                tt::SysvScopedLock l(core->mu);
                 while (!core->stop_req && !core->destroyed && !tt_process_only_exiter())
                     tt_cond_wait_look(&core->cv, &core->mu);
             }
@@ -9079,7 +9079,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
 
         bool fire_stop = false;
         {
-            tt::ScopedLock l(core->mu);
+            tt::SysvScopedLock l(core->mu);
             core->status = 4; /* Stopped */
             fire_stop = !core->destroyed && !tt_process_only_exiter();
         }
@@ -9105,7 +9105,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             HANDLE h = nullptr;
             tt_object *h_obj = nullptr;
             {
-                tt::ScopedLock l(core_->mu);
+                tt::SysvScopedLock l(core_->mu);
                 core_->destroyed = true;
                 core_->stop_req = true;
                 h = core_->worker_thread;
@@ -9122,7 +9122,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             decltype(core_->enum_done) d_enum_done;
             decltype(core_->stopped) d_stopped;
             {
-                tt::ScopedLock l(core_->mu);
+                tt::SysvScopedLock l(core_->mu);
                 d_added.swap(core_->added);
                 d_updated.swap(core_->updated);
                 d_removed.swap(core_->removed);
@@ -9191,7 +9191,7 @@ public:
     [[gnu::noinline, gnu::cold]] static void WINAPI wait_worker_cb_cold(Core *c)
     {
         tt_undo_left();
-        tt::ScopedLock l(c->mu);
+        tt::SysvScopedLock l(c->mu);
         while (__atomic_load_n(&c->worker_cb_active, __ATOMIC_ACQUIRE) &&
                !tt_pin_count(&c->worker_cb_tid) && !tt_process_only_exiter())
             tt_cond_wait_look(&c->cv, &c->mu);
@@ -9256,7 +9256,7 @@ public:
         drain_retired_all();
         if (!tt_probe_write_obj(st)) return E_POINTER;
         int32_t s = 0;
-        { tt::ScopedLock l(core_->mu); s = core_->status; }
+        { tt::SysvScopedLock l(core_->mu); s = core_->status; }
         *st = s;
         return S_OK;
     }
@@ -9269,7 +9269,7 @@ public:
         tt::UnwindUndo prev_undo(nullptr, tt_retire_obj_at_end, /*at_end=*/true);
         tt::UnwindUndo start_undo(nullptr, abort_start_plain, /*at_end=*/true);
         {
-            tt::ScopedLock l(core_->mu);
+            tt::SysvScopedLock l(core_->mu);
             if (core_->status == 1 || core_->status == 2 || core_->status == 3)
                 return E_ILLEGAL_METHOD_CALL_;
             if (core_->ws_only) return E_INVALIDARG;
@@ -9295,7 +9295,7 @@ public:
             bool claimed = false;
             tt_object *prev_obj_drop = nullptr;
             {
-                tt::ScopedLock l(core_->mu);
+                tt::SysvScopedLock l(core_->mu);
                 if (core_->worker_thread == prev_h) {
                     core_->worker_thread = nullptr;
                     prev_obj_drop = core_->worker_thread_obj;
@@ -9347,7 +9347,7 @@ public:
             }
         } else {
             {
-                tt::ScopedLock l(core_->mu);
+                tt::SysvScopedLock l(core_->mu);
                 core_->worker_ready = true;
                 core_->status = 4;
                 pthread_cond_broadcast(&core_->cv);
@@ -9366,7 +9366,7 @@ public:
         DWORD tid = pGTID ? pGTID(th) : 0;
         HANDLE stale_h = nullptr;
         {
-            tt::ScopedLock l(core_->mu);
+            tt::SysvScopedLock l(core_->mu);
             core_->worker_ready = true;
             if (core_->destroyed) {
                 stale_h = th;
@@ -9399,7 +9399,7 @@ public:
         drain_retired_all();
         bool was_idle = false;
         {
-            tt::ScopedLock l(core_->mu);
+            tt::SysvScopedLock l(core_->mu);
             if (core_->status == 0 || core_->status == 4 || core_->status == 5) {
                 was_idle = true;
             } else {
@@ -10193,7 +10193,7 @@ public:
             return S_OK;
         std::vector<StoppedSlot *> snap;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (tt::try_vec_grow(snap, stopped_handlers_.size())) {
                 for (auto *s : stopped_handlers_) { s->retain(); snap.push_back(s); }
             }
@@ -10231,7 +10231,7 @@ public:
         slot->apt = tt_winrt_delegate_apt(sh);
         bool oom = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (!tt::try_vec_grow(stopped_handlers_, stopped_handlers_.size() + 1)) oom = true;
             else stopped_handlers_.push_back(slot);
         }
@@ -10241,7 +10241,7 @@ public:
         if (!tt_probe_poke_copy(t, &out_tok, sizeof(out_tok))) {
             StoppedSlot *old = nullptr;
             {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 for (auto it = stopped_handlers_.begin(); it != stopped_handlers_.end(); ++it) {
                     if ((*it)->tok == tok) { old = *it; stopped_handlers_.erase(it); break; }
                 }
@@ -10255,7 +10255,7 @@ public:
     {
         StoppedSlot *old = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             for (auto it = stopped_handlers_.begin(); it != stopped_handlers_.end(); ++it) {
                 if ((*it)->tok == t.value) { old = *it; stopped_handlers_.erase(it); break; }
             }
@@ -10581,7 +10581,7 @@ class WgcSurfaceImpl final : public IDirect3DSurface_wgc_ {
         HRESULT WINAPI Close() override
         {
             std::vector<uint8_t> drop;
-            { tt::ScopedLock l(o->mu_); o->closed_ = true; drop.swap(o->pixels_); }
+            { tt::SysvScopedLock l(o->mu_); o->closed_ = true; drop.swap(o->pixels_); }
             return S_OK;
         }
     } close_{ this };
@@ -10655,7 +10655,7 @@ class Direct3D11CaptureFrameImpl final : public IDirect3D11CaptureFrame_ {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             WgcSizeInt32_ sz{ 0, 0 };
             {
-                tt::ScopedLock l(o->mu_);
+                tt::SysvScopedLock l(o->mu_);
                 if (o->closed_) return RO_E_CLOSED_;
                 sz = o->size_;
             }
@@ -10912,7 +10912,7 @@ public:
         { tt::AppCall app; h->AddRef(); }
         bool ok = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (tt::try_vec_grow(closed_handlers_, closed_handlers_.size() + 1u)) {
                 closed_handlers_.push_back({ tok, h });
                 ok = true;
@@ -11258,7 +11258,7 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
                 s->release_deferred();
             }, /*at_end=*/true);
             {
-                tt::ScopedLock l(self->mu_);
+                tt::SysvScopedLock l(self->mu_);
                 while ((!self->dispatch_pending_ || self->dispatch_starting_) && !self->dispatch_stop_ && !tt_process_only_exiter())
                     tt_cond_wait_look(&self->dispatch_cv_, &self->mu_);
                 if (self->dispatch_stop_ || tt_process_only_exiter()) break;
@@ -11272,7 +11272,7 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
             self->dispatch_frame_arrived();
             bool stop = false;
             {
-                tt::ScopedLock l(self->mu_);
+                tt::SysvScopedLock l(self->mu_);
                 stop = self->dispatch_stop_;
             }
             ULONG rem = 0;
@@ -11285,7 +11285,7 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
             }
             if (rem == 0) {
                 {
-                    tt::ScopedLock l(self->mu_);
+                    tt::SysvScopedLock l(self->mu_);
                     self->closed_ = true;
                     self->dispatch_stop_ = true;
                     pthread_cond_broadcast(&self->dispatch_cv_);
@@ -11335,7 +11335,7 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
         for (;;) {
             Direct3D11CaptureFrameImpl *f = nullptr;
             {
-                tt::ScopedLock l(self->mu_);
+                tt::SysvScopedLock l(self->mu_);
                 if (self->queue_head_ < self->queue_.size()) f = self->queue_pop_locked();
             }
             if (!f) break;
@@ -11344,7 +11344,7 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
         for (;;) {
             WinrtDelegateBox<tt::IUnknown> *h = nullptr;
             {
-                tt::ScopedLock l(self->mu_);
+                tt::SysvScopedLock l(self->mu_);
                 if (!self->arrived_handlers_.empty()) {
                     h = self->arrived_handlers_.back().second;
                     self->arrived_handlers_.pop_back();
@@ -11355,7 +11355,7 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
         }
         tt::IInspectable *d = nullptr;
         {
-            tt::ScopedLock l(self->mu_);
+            tt::SysvScopedLock l(self->mu_);
             d = self->dev_;
             self->dev_ = nullptr;
         }
@@ -11367,7 +11367,7 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
     {
         HANDLE th = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             closed_ = true;
             dispatch_stop_ = true;
             pthread_cond_broadcast(&dispatch_cv_);
@@ -11514,7 +11514,7 @@ public:
         }, /*at_end=*/true);
         DispatchStartToken *tok = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_ || dispatch_stop_ || dispatch_thread_ || dispatch_starting_) return;
             tok = new (std::nothrow) DispatchStartToken{ this, 2, true, nullptr, nullptr, nullptr };
             if (!tok) return;
@@ -11537,7 +11537,7 @@ public:
         HANDLE stop_th = nullptr;
         bool defer_clear = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (th) {
                 if (dispatch_stop_ || closed_) {
                     stop_th = th;
@@ -11565,7 +11565,7 @@ public:
         if (stop_th) {
             wait_dispatcher_off_lock(stop_th, nullptr);
             if (defer_clear) {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 dispatch_starting_ = false;
                 tok->clear_starting = false;
                 pthread_cond_broadcast(&dispatch_cv_);
@@ -11587,7 +11587,7 @@ public:
     {
         int32_t fmt = 87;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) return false;
             fmt = fmt_;
             if (w <= 0) w = size_.Width;
@@ -11601,7 +11601,7 @@ public:
         Direct3D11CaptureFrameImpl *evicted = nullptr;
         Direct3D11CaptureFrameImpl *drop_closed = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) {
                 drop_closed = frame;
             } else {
@@ -11635,7 +11635,7 @@ public:
         if (!box.v) return;
         std::vector<WinrtDelegateBox<tt::IUnknown> *> &to_call = *box.v;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) return;
             if (!tt::try_vec_grow(to_call, arrived_handlers_.size())) return;
             for (const auto &kv : arrived_handlers_) {
@@ -11700,7 +11700,7 @@ public:
         {
             std::vector<Direct3D11CaptureFrameImpl *> drop_q;
             {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 if (closed_) {
                     was_closed = true;
                 } else {
@@ -11730,7 +11730,7 @@ public:
         if (!tt_probe_out_ptr((void **)result)) return E_POINTER;
         IDirect3D11CaptureFrame_ *f = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) return RO_E_CLOSED_;
             if (queue_count_locked() == 0) return S_OK;
             f = queue_pop_locked();
@@ -11753,7 +11753,7 @@ public:
         bool was_closed = false;
         bool oom = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) was_closed = true;
             else if (!tt::try_vec_grow(arrived_handlers_, arrived_handlers_.size() + 1)) oom = true;
             else arrived_handlers_.push_back({ tok, box });
@@ -11764,7 +11764,7 @@ public:
         if (!tt_probe_poke_copy(&t->value, &tok, sizeof(tok))) {
             WinrtDelegateBox<tt::IUnknown> *drop = nullptr;
             {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 for (auto it = arrived_handlers_.begin(); it != arrived_handlers_.end(); ++it) {
                     if (it->first == tok) { drop = it->second; arrived_handlers_.erase(it); break; }
                 }
@@ -11779,7 +11779,7 @@ public:
         drain_retired_pools();
         WinrtDelegateBox<tt::IUnknown> *drop = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             for (auto it = arrived_handlers_.begin(); it != arrived_handlers_.end(); ++it) {
                 if (it->first == t.value) { drop = it->second; arrived_handlers_.erase(it); break; }
             }
@@ -11794,7 +11794,7 @@ public:
         if (!item || !tt_probe_com_iface(item, 8, true)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IDirect3D11CaptureFramePool_ *>(this));
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) return RO_E_CLOSED_;
         }
         if (!tt::com_addref_safe(item)) return E_INVALIDARG;
@@ -11807,7 +11807,7 @@ public:
     {
         drain_retired_pools();
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         return closed_ ? RO_E_CLOSED_ : S_OK;
     }
 };
@@ -11845,7 +11845,7 @@ void GraphicsCaptureSessionImpl::destroy(void *p)
         self->close_session();
         Direct3D11CaptureFramePoolImpl *pool = nullptr;
         {
-            tt::ScopedLock l(self->mu_);
+            tt::SysvScopedLock l(self->mu_);
             pool = self->pool_;
             self->pool_ = nullptr;
         }
@@ -11853,7 +11853,7 @@ void GraphicsCaptureSessionImpl::destroy(void *p)
         Direct3D11CaptureFramePoolImpl::drain_retired_pools_public();
         IGraphicsCaptureItem_ *item = nullptr;
         {
-            tt::ScopedLock l(self->mu_);
+            tt::SysvScopedLock l(self->mu_);
             item = self->item_;
             self->item_ = nullptr;
         }
@@ -11871,7 +11871,7 @@ HRESULT GraphicsCaptureSessionImpl::close_session()
     int cfd = -1;
     std::string sp;
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         closed_ = true;
         started_ = false;
         if (portal_cancel_fd_ >= 0) {
@@ -11904,7 +11904,7 @@ HRESULT GraphicsCaptureSessionImpl::close_session()
     }
     if (!sp.empty()) tt_portal_screencast_close(sp);
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (closing_tid_ == me) {
             closing_ = false;
             closing_tid_ = 0;
@@ -12022,7 +12022,7 @@ HRESULT WINAPI GraphicsCaptureSessionImpl::StartCapture()
     Direct3D11CaptureFramePoolImpl *p = nullptr;
     WgcSizeInt32_ sz{ 640, 480 };
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (closed_) return RO_E_CLOSED_;
         if (started_) return S_OK;
         started_ = true;
@@ -12042,7 +12042,7 @@ HRESULT WINAPI GraphicsCaptureSessionImpl::StartCapture()
         int cfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
         bool was_closed = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) {
                 was_closed = true;
             } else {
@@ -12070,7 +12070,7 @@ HRESULT WINAPI GraphicsCaptureSessionImpl::StartCapture()
         return was_closed ? RO_E_CLOSED_ : S_OK;
     } else {
         bool was_closed = false;
-        { tt::ScopedLock l(mu_); was_closed = closed_; }
+        { tt::SysvScopedLock l(mu_); was_closed = closed_; }
         if (was_closed) return RO_E_CLOSED_;
         const char *th = getenv("TITANIA_TEST_HOOKS");
         const char *tw = getenv("TITANIA_TEST_WGC");
@@ -12499,7 +12499,7 @@ public:
         if (h && !nb) return E_OUTOFMEMORY;
         tt::ComBoxNode<tt::IUnknown> *old = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             old = progress_;
             progress_ = nb;
         }
@@ -12511,7 +12511,7 @@ public:
         if (!tt_probe_out_ptr((void **)h)) return E_POINTER;
         tt::ComBoxNode<tt::IUnknown> *b = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             b = progress_;
             if (b) b->pin();
         }
@@ -12531,14 +12531,14 @@ public:
         if (h && !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IAsyncOpProg_Deploy_ *>(this));
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (completed_assigned_) return E_ILLEGAL_DELEGATE_ASSIGNMENT_;
         }
         tt::ComBoxNode<IAsyncOpProgCompleted_Deploy_> *nb = h ? tt::ComBoxNode<IAsyncOpProgCompleted_Deploy_>::retain(h) : nullptr;
         if (h && !nb) return E_OUTOFMEMORY;
         bool already = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (completed_assigned_) {
                 already = true;
             } else {
@@ -12562,7 +12562,7 @@ public:
         if (!tt_probe_out_ptr((void **)h)) return E_POINTER;
         tt::ComBoxNode<IAsyncOpProgCompleted_Deploy_> *b = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             b = completed_;
             if (b) b->pin();
         }
@@ -12756,7 +12756,7 @@ public:
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         SelfPin self_pin(static_cast<IIterator_<tt::IInspectable *> *>(this));
         size_t i = 0;
-        { tt::ScopedLock l(mu_); i = idx_; }
+        { tt::SysvScopedLock l(mu_); i = idx_; }
         if (i >= items_.size()) return E_BOUNDS;
         tt::IInspectable *el = items_[i];
         if (el) { tt::AppCall app; el->AddRef(); }
@@ -12934,7 +12934,7 @@ static HRESULT pm_rename_item_impl(pthread_mutex_t &mu, std::u16string &path_ref
         if (mv((const WCHAR *)old_path.c_str(), (const WCHAR *)new_path.c_str(), option == 1 ? 1u : 0u)) {
             size_t np = new_path.find_last_of(u"\\/");
             std::u16string nn = (np == std::u16string::npos) ? new_path : new_path.substr(np + 1);
-            { tt::ScopedLock l(mu); path_ref = std::move(new_path); name_ref = std::move(nn); }
+            { tt::SysvScopedLock l(mu); path_ref = std::move(new_path); name_ref = std::move(nn); }
             hr = S_OK;
         } else {
             DWORD e = tt_get_last_error();
@@ -13106,7 +13106,7 @@ class StorageFileItemImpl final : public IStorageFile_pm_ {
         tt_hstring_delete(dp);
         std::u16string src_path, desired;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (!wr_try_copy_u16(src_path, path_) || !wr_try_copy_u16(desired, name_)) return E_OUTOFMEMORY;
         }
         if (newName) {
@@ -13121,7 +13121,7 @@ class StorageFileItemImpl final : public IStorageFile_pm_ {
             if (mv && mv((const WCHAR *)src_path.c_str(), (const WCHAR *)dst_path.c_str(), option == 1 ? 1u : 0u)) {
                 size_t sep = dst_path.find_last_of(u"\\/");
                 std::u16string nn = (sep == std::u16string::npos) ? dst_path : dst_path.substr(sep + 1);
-                { tt::ScopedLock l(mu_); path_ = std::move(dst_path); name_ = std::move(nn); }
+                { tt::SysvScopedLock l(mu_); path_ = std::move(dst_path); name_ = std::move(nn); }
                 hr = S_OK;
             } else {
                 DWORD e = tt_get_last_error();
@@ -13275,7 +13275,7 @@ public:
         if (mv && mv((const WCHAR *)src_path.c_str(), (const WCHAR *)dst_path.c_str(), 1u)) {
             size_t sep = dst_path.find_last_of(u"\\/");
             std::u16string nn = (sep == std::u16string::npos) ? dst_path : dst_path.substr(sep + 1);
-            { tt::ScopedLock l(mu_); path_ = std::move(dst_path); name_ = std::move(nn); }
+            { tt::SysvScopedLock l(mu_); path_ = std::move(dst_path); name_ = std::move(nn); }
             hr = S_OK;
         } else {
             hr = pm_hr_from_win32(tt_get_last_error() ? tt_get_last_error() : 2);
@@ -14062,7 +14062,7 @@ class PackageManagerImpl final : public IPackageManager_ {
             if (!full_name || !read_hstring_u16(full_name, fn) || fn.empty()) return E_INVALIDARG;
             bool found = false;
             {
-                tt::ScopedLock l(g_reg_pkgs_mu);
+                tt::SysvScopedLock l(g_reg_pkgs_mu);
                 for (const auto &e : reg_pkgs()) { if (tt_u16_ieq(e.full_name, fn)) { found = true; break; } }
             }
             DeploymentAsyncOpImpl *o = new (std::nothrow) DeploymentAsyncOpImpl(found ? S_OK : (HRESULT)0x80070490 /* ERROR_NOT_FOUND */);
@@ -14137,7 +14137,7 @@ public:
                     RegisteredPkgInfo info;
                     if (ok && parse_dev_manifest(rs, &info)) {
                         {
-                            tt::ScopedLock l(g_reg_pkgs_mu);
+                            tt::SysvScopedLock l(g_reg_pkgs_mu);
                             auto &v = reg_pkgs();
                             bool replaced = false;
                             bool oom = false;
@@ -14182,7 +14182,7 @@ public:
         std::u16string fn;
         if (!full_name || !read_hstring_u16(full_name, fn) || fn.empty()) return E_INVALIDARG;
         {
-            tt::ScopedLock l(g_reg_pkgs_mu);
+            tt::SysvScopedLock l(g_reg_pkgs_mu);
             auto &v = reg_pkgs();
             for (auto it = v.begin(); it != v.end(); ++it) {
                 if (tt_u16_ieq(it->full_name, fn)) { v.erase(it); break; }
@@ -14222,7 +14222,7 @@ public:
                     RegisteredPkgInfo info;
                     if (ok && parse_dev_manifest(rs, &info)) {
                         {
-                            tt::ScopedLock l(g_reg_pkgs_mu);
+                            tt::SysvScopedLock l(g_reg_pkgs_mu);
                             auto &v = reg_pkgs();
                             bool replaced = false;
                             bool oom = false;
@@ -14260,7 +14260,7 @@ public:
         RegisteredPkgInfo found;
         bool has_found = false;
         {
-            tt::ScopedLock l(g_reg_pkgs_mu);
+            tt::SysvScopedLock l(g_reg_pkgs_mu);
             for (const auto &e : reg_pkgs()) {
                 if (tt_u16_ieq(e.name, n) && tt_u16_ieq(e.publisher, p)) {
                     found = e;
@@ -14702,7 +14702,7 @@ class MediaTranscoderImpl final : public IMediaTranscoder_ {
             if (!tt_probe_com_iface(cfg, 3, true)) return E_INVALIDARG;
             { tt::AppCall app; cfg->AddRef(); }
         }
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (!tt::try_vec_grow(vec, vec.size() + 1)) {
             l.unlock();
             if (cfg) tt::com_release_safe(cfg);
@@ -14785,7 +14785,7 @@ public:
     HRESULT WINAPI ClearEffects() override
     {
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (audio_effects_.empty() && video_effects_.empty()) return S_OK;
         }
         tt::BoxVec<EffectDef> da, dv;
@@ -14794,7 +14794,7 @@ public:
         refs.hold(dv.v, drain_effects_cb);
         refs.hold(da.v, drain_effects_cb);
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             da.v->swap(audio_effects_);
             dv.v->swap(video_effects_);
         }
@@ -14931,8 +14931,8 @@ class MusicDisplayPropertiesImpl final : public IMusicDisplayProperties_ {
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
-        HRESULT WINAPI get_AlbumTitle(HSTRING *v) override { std::u16string s; { tt::ScopedLock l(outer->mu_); s = outer->album_title_; } return make_hstring_u16_out(s, v); }
-        HRESULT WINAPI put_AlbumTitle(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; tt::ScopedLock l(outer->mu_); outer->album_title_ = std::move(s); return S_OK; }
+        HRESULT WINAPI get_AlbumTitle(HSTRING *v) override { std::u16string s; { tt::SysvScopedLock l(outer->mu_); s = outer->album_title_; } return make_hstring_u16_out(s, v); }
+        HRESULT WINAPI put_AlbumTitle(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; tt::SysvScopedLock l(outer->mu_); outer->album_title_ = std::move(s); return S_OK; }
         HRESULT WINAPI get_TrackNumber(uint32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; uint32_t t = 0; { tt::ScopedLock l(outer->mu_); t = outer->track_; } *v = t; return S_OK; }
         HRESULT WINAPI put_TrackNumber(uint32_t v) override { tt::ScopedLock l(outer->mu_); outer->track_ = v; return S_OK; }
         HRESULT WINAPI get_Genres(IVector_<HSTRING> **v) override
@@ -14946,7 +14946,7 @@ class MusicDisplayPropertiesImpl final : public IMusicDisplayProperties_ {
     ~MusicDisplayPropertiesImpl() { if (genres_) genres_->Release(); pthread_mutex_destroy(&mu_); }
 public:
     MusicDisplayPropertiesImpl() { p2_.outer = this; genres_ = new (std::nothrow) StringVectorImpl(); }
-    void clear() { { tt::ScopedLock l(mu_); title_.clear(); album_artist_.clear(); artist_.clear(); album_title_.clear(); track_ = 0; } if (genres_) genres_->Clear(); }
+    void clear() { { tt::SysvScopedLock l(mu_); title_.clear(); album_artist_.clear(); artist_.clear(); album_title_.clear(); track_ = 0; } if (genres_) genres_->Clear(); }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -14962,12 +14962,12 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IMusicDisplayProperties_, &IID_IMusicDisplayProperties2_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Media.MusicDisplayProperties", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI get_Title(HSTRING *v) override { std::u16string s; { tt::ScopedLock l(mu_); s = title_; } return make_hstring_u16_out(s, v); }
-    HRESULT WINAPI put_Title(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; tt::ScopedLock l(mu_); title_ = std::move(s); return S_OK; }
-    HRESULT WINAPI get_AlbumArtist(HSTRING *v) override { std::u16string s; { tt::ScopedLock l(mu_); s = album_artist_; } return make_hstring_u16_out(s, v); }
-    HRESULT WINAPI put_AlbumArtist(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; tt::ScopedLock l(mu_); album_artist_ = std::move(s); return S_OK; }
-    HRESULT WINAPI get_Artist(HSTRING *v) override { std::u16string s; { tt::ScopedLock l(mu_); s = artist_; } return make_hstring_u16_out(s, v); }
-    HRESULT WINAPI put_Artist(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; tt::ScopedLock l(mu_); artist_ = std::move(s); return S_OK; }
+    HRESULT WINAPI get_Title(HSTRING *v) override { std::u16string s; { tt::SysvScopedLock l(mu_); s = title_; } return make_hstring_u16_out(s, v); }
+    HRESULT WINAPI put_Title(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; tt::SysvScopedLock l(mu_); title_ = std::move(s); return S_OK; }
+    HRESULT WINAPI get_AlbumArtist(HSTRING *v) override { std::u16string s; { tt::SysvScopedLock l(mu_); s = album_artist_; } return make_hstring_u16_out(s, v); }
+    HRESULT WINAPI put_AlbumArtist(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; tt::SysvScopedLock l(mu_); album_artist_ = std::move(s); return S_OK; }
+    HRESULT WINAPI get_Artist(HSTRING *v) override { std::u16string s; { tt::SysvScopedLock l(mu_); s = artist_; } return make_hstring_u16_out(s, v); }
+    HRESULT WINAPI put_Artist(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; tt::SysvScopedLock l(mu_); artist_ = std::move(s); return S_OK; }
 };
 
 TT_GUID(IID_IVideoDisplayProperties_,                    0x5609fdb1, 0x5d2d, 0x4872, 0x81,0x70, 0x45,0xde,0xe5,0xbc,0x2f,0x5c);
@@ -14992,7 +14992,7 @@ class VideoDisplayPropertiesImpl final : public IVideoDisplayProperties_ {
     std::u16string title_, subtitle_;
     ~VideoDisplayPropertiesImpl() { pthread_mutex_destroy(&mu_); }
 public:
-    void clear() { tt::ScopedLock l(mu_); title_.clear(); subtitle_.clear(); }
+    void clear() { tt::SysvScopedLock l(mu_); title_.clear(); subtitle_.clear(); }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -15007,10 +15007,10 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IVideoDisplayProperties_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Media.VideoDisplayProperties", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI get_Title(HSTRING *v) override { std::u16string s; { tt::ScopedLock l(mu_); s = title_; } return make_hstring_u16_out(s, v); }
-    HRESULT WINAPI put_Title(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; tt::ScopedLock l(mu_); title_ = std::move(s); return S_OK; }
-    HRESULT WINAPI get_Subtitle(HSTRING *v) override { std::u16string s; { tt::ScopedLock l(mu_); s = subtitle_; } return make_hstring_u16_out(s, v); }
-    HRESULT WINAPI put_Subtitle(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; tt::ScopedLock l(mu_); subtitle_ = std::move(s); return S_OK; }
+    HRESULT WINAPI get_Title(HSTRING *v) override { std::u16string s; { tt::SysvScopedLock l(mu_); s = title_; } return make_hstring_u16_out(s, v); }
+    HRESULT WINAPI put_Title(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; tt::SysvScopedLock l(mu_); title_ = std::move(s); return S_OK; }
+    HRESULT WINAPI get_Subtitle(HSTRING *v) override { std::u16string s; { tt::SysvScopedLock l(mu_); s = subtitle_; } return make_hstring_u16_out(s, v); }
+    HRESULT WINAPI put_Subtitle(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; tt::SysvScopedLock l(mu_); subtitle_ = std::move(s); return S_OK; }
 };
 
 class ImageDisplayPropertiesImpl final : public IImageDisplayProperties_ {
@@ -15019,7 +15019,7 @@ class ImageDisplayPropertiesImpl final : public IImageDisplayProperties_ {
     std::u16string title_, subtitle_;
     ~ImageDisplayPropertiesImpl() { pthread_mutex_destroy(&mu_); }
 public:
-    void clear() { tt::ScopedLock l(mu_); title_.clear(); subtitle_.clear(); }
+    void clear() { tt::SysvScopedLock l(mu_); title_.clear(); subtitle_.clear(); }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -15034,10 +15034,10 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IImageDisplayProperties_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Media.ImageDisplayProperties", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI get_Title(HSTRING *v) override { std::u16string s; { tt::ScopedLock l(mu_); s = title_; } return make_hstring_u16_out(s, v); }
-    HRESULT WINAPI put_Title(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; tt::ScopedLock l(mu_); title_ = std::move(s); return S_OK; }
-    HRESULT WINAPI get_Subtitle(HSTRING *v) override { std::u16string s; { tt::ScopedLock l(mu_); s = subtitle_; } return make_hstring_u16_out(s, v); }
-    HRESULT WINAPI put_Subtitle(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; tt::ScopedLock l(mu_); subtitle_ = std::move(s); return S_OK; }
+    HRESULT WINAPI get_Title(HSTRING *v) override { std::u16string s; { tt::SysvScopedLock l(mu_); s = title_; } return make_hstring_u16_out(s, v); }
+    HRESULT WINAPI put_Title(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; tt::SysvScopedLock l(mu_); title_ = std::move(s); return S_OK; }
+    HRESULT WINAPI get_Subtitle(HSTRING *v) override { std::u16string s; { tt::SysvScopedLock l(mu_); s = subtitle_; } return make_hstring_u16_out(s, v); }
+    HRESULT WINAPI put_Subtitle(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; tt::SysvScopedLock l(mu_); subtitle_ = std::move(s); return S_OK; }
 };
 
 class DisplayUpdaterImpl final : public ISystemMediaTransportControlsDisplayUpdater_ {
@@ -15085,8 +15085,8 @@ public:
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI get_Type(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = __atomic_load_n(&type_, __ATOMIC_ACQUIRE); return S_OK; }
     HRESULT WINAPI put_Type(int32_t v) override { if (v < 0 || v > 3) return E_INVALIDARG; __atomic_store_n(&type_, v, __ATOMIC_RELEASE); return S_OK; }
-    HRESULT WINAPI get_AppMediaId(HSTRING *v) override { std::u16string s; { tt::ScopedLock l(mu_); s = app_id_; } return make_hstring_u16_out(s, v); }
-    HRESULT WINAPI put_AppMediaId(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; tt::ScopedLock l(mu_); app_id_ = std::move(s); return S_OK; }
+    HRESULT WINAPI get_AppMediaId(HSTRING *v) override { std::u16string s; { tt::SysvScopedLock l(mu_); s = app_id_; } return make_hstring_u16_out(s, v); }
+    HRESULT WINAPI put_AppMediaId(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; tt::SysvScopedLock l(mu_); app_id_ = std::move(s); return S_OK; }
     HRESULT WINAPI get_Thumbnail(tt::IInspectable **v) override { return thumb_.get_out(this, v); }
     HRESULT WINAPI put_Thumbnail(tt::IInspectable *v) override { if (v && !tt_probe_com_iface(v, 3, true)) return E_INVALIDARG; thumb_.set(this, v); return S_OK; }
     HRESULT WINAPI get_MusicProperties(IMusicDisplayProperties_ **v) override
@@ -15115,7 +15115,7 @@ public:
     HRESULT WINAPI ClearAll() override
     {
         __atomic_store_n(&type_, 0, __ATOMIC_RELEASE);
-        { tt::ScopedLock l(mu_); app_id_.clear(); }
+        { tt::SysvScopedLock l(mu_); app_id_.clear(); }
         thumb_.set(this, nullptr);
         if (music_) music_->clear();
         if (video_) video_->clear();
@@ -15322,7 +15322,7 @@ class MediaPlayerImpl final : public IMediaPlayer_ {
             box->apt = tt_winrt_delegate_apt(h);
             bool oom = false;
             {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 if (!tt::try_vec_grow(vec, vec.size() + 1)) oom = true;
                 else vec.push_back({ tok, box });
             }
@@ -15339,7 +15339,7 @@ class MediaPlayerImpl final : public IMediaPlayer_ {
     {
         MpHandlerBox *drop = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             for (size_t i = 0; i < vec.size(); i++) {
                 if (vec[i].first == t.value) {
                     drop = vec[i].second;
@@ -15358,7 +15358,7 @@ class MediaPlayerImpl final : public IMediaPlayer_ {
         tt::UnwindUndo snap_u(snap, [](void *p) { delete static_cast<std::vector<MpHandlerBox *> *>(p); });
         bool ok = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             ok = tt::try_vec_grow(*snap, vec.size());
             if (ok) {
                 for (auto &kv : vec) {
@@ -15429,7 +15429,7 @@ class MediaPlayerImpl final : public IMediaPlayer_ {
             for (;;) {
                 MpHandlerBox *b = nullptr;
                 {
-                    tt::ScopedLock l(self->mu_);
+                    tt::SysvScopedLock l(self->mu_);
                     if (!self->opened_handlers_.empty()) {
                         b = self->opened_handlers_.back().second;
                         self->opened_handlers_.pop_back();
@@ -15520,7 +15520,7 @@ public:
         AddRef();
         self_ref.hold(this);
         bool chg = false;
-        { tt::ScopedLock l(mu_); if (state_ != 3) { state_ = 3 /* Playing */; chg = true; } }
+        { tt::SysvScopedLock l(mu_); if (state_ != 3) { state_ = 3 /* Playing */; chg = true; } }
         if (chg) fire_mp_handlers(state_handlers_);
         return S_OK;
     }
@@ -15530,7 +15530,7 @@ public:
         AddRef();
         self_ref.hold(this);
         bool chg = false;
-        { tt::ScopedLock l(mu_); if (state_ != 4) { state_ = 4 /* Paused */; chg = true; } }
+        { tt::SysvScopedLock l(mu_); if (state_ != 4) { state_ = 4 /* Paused */; chg = true; } }
         if (chg) fire_mp_handlers(state_handlers_);
         return S_OK;
     }
@@ -15541,7 +15541,7 @@ public:
         self_ref.hold(this);
         if (!uri) {
             bool chg = false;
-            { tt::ScopedLock l(mu_); uri_source_.clear(); if (state_ != 0) { state_ = 0; chg = true; } }
+            { tt::SysvScopedLock l(mu_); uri_source_.clear(); if (state_ != 0) { state_ = 0; chg = true; } }
             if (chg) fire_mp_handlers(state_handlers_);
             return S_OK;
         }
@@ -15564,7 +15564,7 @@ public:
         u_undo.end();
         tt::com_release_safe(u);
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             uri_source_ = std::move(abs);
             pos_.Duration = 0;
             state_ = auto_play_ ? 3 /* Playing */ : 4 /* Paused */;
@@ -15719,7 +15719,7 @@ class SpeechRecListConstraintImpl final : public ISpeechRecognitionListConstrain
         {
             std::u16string s;
             if (!read_hstring_u16(v, s)) return E_INVALIDARG;
-            tt::ScopedLock l(outer->mu_);
+            tt::SysvScopedLock l(outer->mu_);
             outer->tag_ = std::move(s);
             return S_OK;
         }
@@ -16013,7 +16013,7 @@ class ConstraintVectorImpl final : public IVector_<tt::IInspectable *> {
     {
         std::vector<tt::IInspectable *> *drain = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (readers_ > 0) readers_--;
             if (r_undo) r_undo->end();
             if (readers_ == 0 && !retired_.empty()) {
@@ -16039,7 +16039,7 @@ class ConstraintVectorImpl final : public IVector_<tt::IInspectable *> {
         if (!raw.v) return E_OUTOFMEMORY;
         tt::UnwindUndo r_undo(nullptr, end_read_cb, /*at_end=*/true);
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             size_t avail = start < items_.size() ? items_.size() - start : 0;
             size_t n = avail < cap ? avail : cap;
             if (n > 0) {
@@ -16162,7 +16162,7 @@ public:
         tt::IInspectable *old = nullptr;
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (idx >= items_.size()) hr = E_BOUNDS;
             else if (items_[idx] && readers_ && !tt::try_vec_grow(retired_, retired_.size() + 1u)) hr = E_OUTOFMEMORY;
             else { old = items_[idx]; items_[idx] = item; if (retire_locked(old)) old = nullptr; }
@@ -16178,7 +16178,7 @@ public:
         if (item) { tt::AppCall app; item->AddRef(); }
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (idx > items_.size()) hr = E_BOUNDS;
             else if (!tt::try_vec_grow(items_, items_.size() + 1u)) hr = E_OUTOFMEMORY;
             else items_.insert(items_.begin() + idx, item);
@@ -16191,7 +16191,7 @@ public:
         tt::IInspectable *old = nullptr;
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (idx >= items_.size()) hr = E_BOUNDS;
             else if (items_[idx] && readers_ && !tt::try_vec_grow(retired_, retired_.size() + 1u)) hr = E_OUTOFMEMORY;
             else { old = items_[idx]; items_.erase(items_.begin() + idx); if (retire_locked(old)) old = nullptr; }
@@ -16207,7 +16207,7 @@ public:
         if (item) { tt::AppCall app; item->AddRef(); }
         bool ok = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (tt::try_vec_grow(items_, items_.size() + 1u)) {
                 items_.push_back(item);
                 ok = true;
@@ -16220,7 +16220,7 @@ public:
     {
         tt::IInspectable *old = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (items_.empty()) return E_BOUNDS;
             if (items_.back() && readers_ && !tt::try_vec_grow(retired_, retired_.size() + 1u)) return E_OUTOFMEMORY;
             old = items_.back();
@@ -16235,7 +16235,7 @@ public:
         tt::Box<std::vector<tt::IInspectable *>, drain_inspectables> old;
         if (!old) return E_OUTOFMEMORY;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (readers_ && !items_.empty()) {
                 size_t need = 0;
                 if (!tt::checked_add(retired_.size(), items_.size(), &need) || !tt::try_vec_grow(retired_, need))
@@ -16293,7 +16293,7 @@ public:
             }
         }
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (readers_ && !items_.empty()) {
                 size_t need = 0;
                 if (!tt::checked_add(retired_.size(), items_.size(), &need) || !tt::try_vec_grow(retired_, need))
@@ -16395,10 +16395,10 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_ISpeechRecognizerUIOptions_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Media.SpeechRecognition.SpeechRecognizerUIOptions", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI get_ExampleText(HSTRING *v) override { std::u16string s; { tt::ScopedLock l(mu_); s = example_; } return make_hstring_u16_out(s, v); }
-    HRESULT WINAPI put_ExampleText(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; tt::ScopedLock l(mu_); example_ = std::move(s); return S_OK; }
-    HRESULT WINAPI get_AudiblePrompt(HSTRING *v) override { std::u16string s; { tt::ScopedLock l(mu_); s = prompt_; } return make_hstring_u16_out(s, v); }
-    HRESULT WINAPI put_AudiblePrompt(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; tt::ScopedLock l(mu_); prompt_ = std::move(s); return S_OK; }
+    HRESULT WINAPI get_ExampleText(HSTRING *v) override { std::u16string s; { tt::SysvScopedLock l(mu_); s = example_; } return make_hstring_u16_out(s, v); }
+    HRESULT WINAPI put_ExampleText(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; tt::SysvScopedLock l(mu_); example_ = std::move(s); return S_OK; }
+    HRESULT WINAPI get_AudiblePrompt(HSTRING *v) override { std::u16string s; { tt::SysvScopedLock l(mu_); s = prompt_; } return make_hstring_u16_out(s, v); }
+    HRESULT WINAPI put_AudiblePrompt(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; tt::SysvScopedLock l(mu_); prompt_ = std::move(s); return S_OK; }
     HRESULT WINAPI get_IsReadBackEnabled(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = __atomic_load_n(&readback_, __ATOMIC_ACQUIRE); return S_OK; }
     HRESULT WINAPI put_IsReadBackEnabled(uint8_t v) override { __atomic_store_n(&readback_, v ? 1 : 0, __ATOMIC_RELEASE); return S_OK; }
     HRESULT WINAPI get_ShowConfirmation(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = __atomic_load_n(&confirm_, __ATOMIC_ACQUIRE); return S_OK; }
@@ -17315,7 +17315,7 @@ class HolographicSpaceFactory final : public tt::IActivationFactory {
             struct WinSnap { std::vector<UsedWin> snap, dead; };
             WinSnap *ws = nullptr;
             {
-                tt::ScopedLock lk(outer->used_mu_);
+                tt::SysvScopedLock lk(outer->used_mu_);
                 if (!outer->used_windows_.empty()) {
                     ws = new (std::nothrow) WinSnap();
                     if (ws && tt::try_vec_grow(ws->snap, outer->used_windows_.size()))
@@ -17336,7 +17336,7 @@ class HolographicSpaceFactory final : public tt::IActivationFactory {
             bool dup = false, oom = false;
             uint64_t my_gen = 0;
             {
-                tt::ScopedLock lk(outer->used_mu_);
+                tt::SysvScopedLock lk(outer->used_mu_);
                 if (ws && !ws->dead.empty()) {
                     for (auto it = outer->used_windows_.begin(); it != outer->used_windows_.end(); ) {
                         bool is_dead = false;
@@ -17366,7 +17366,7 @@ class HolographicSpaceFactory final : public tt::IActivationFactory {
             HRESULT hr = sp ? sp->QueryInterface(id, out) : E_OUTOFMEMORY;
             if (sp) sp->Release();
             if (hr < 0) {
-                tt::ScopedLock lk(outer->used_mu_);
+                tt::SysvScopedLock lk(outer->used_mu_);
                 for (auto it = outer->used_windows_.begin(); it != outer->used_windows_.end(); ++it) {
                     if (it->hw == window && it->gen == my_gen) { outer->used_windows_.erase(it); break; }
                 }
@@ -19102,7 +19102,7 @@ class MemoryBufferReferenceImpl final : public IMemoryBufferReference_ {
             std::vector<std::pair<int64_t, WinrtDelegateBox<tt::IUnknown> *>> &fire = *box.v;
             MemoryBufferShared *drop = nullptr;
             {
-                tt::ScopedLock l(outer->mu_);
+                tt::SysvScopedLock l(outer->mu_);
                 if (!outer->closed_) {
                     outer->closed_ = true;
                     drop = outer->shared_;
@@ -19214,7 +19214,7 @@ public:
         bool oom = false;
         int64_t tok = 0;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) {
                 already_closed = true;
             } else if (!tt::try_vec_grow(handlers_, handlers_.size() + 1)) {
@@ -19237,7 +19237,7 @@ public:
         if (!tt_probe_poke_copy(cookie, &out_tok, sizeof(out_tok))) {
             WinrtDelegateBox<tt::IUnknown> *drop = nullptr;
             {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 for (auto it = handlers_.begin(); it != handlers_.end(); ++it) {
                     if (it->first == tok) { drop = it->second; handlers_.erase(it); break; }
                 }
@@ -19251,7 +19251,7 @@ public:
     {
         WinrtDelegateBox<tt::IUnknown> *drop = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             for (auto it = handlers_.begin(); it != handlers_.end(); ++it) {
                 if (it->first == cookie.value) { drop = it->second; handlers_.erase(it); break; }
             }
@@ -19312,7 +19312,7 @@ public:
         if (!tt_probe_out_ptr((void **)reference)) return E_POINTER;
         bool closed = false;
         if (shared_) {
-            tt::ScopedLock l(shared_->mu);
+            tt::SysvScopedLock l(shared_->mu);
             closed = shared_->closed;
         }
         auto *r = new (std::nothrow) MemoryBufferReferenceImpl(shared_, closed);
@@ -19891,7 +19891,7 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
             int64_t tok = 0;
             bool oom = false;
             {
-                tt::ScopedLock l(outer->mu_);
+                tt::SysvScopedLock l(outer->mu_);
                 if (!tt::try_vec_grow(outer->handlers_, outer->handlers_.size() + 1)) oom = true;
                 else {
                     tok = outer->next_tok_++;
@@ -19904,7 +19904,7 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
             if (!tt_probe_poke_copy(token, &out_tok, sizeof(out_tok))) {
                 ComRefBox<IMapChangedEventHandler_Raw_> *drop = nullptr;
                 {
-                    tt::ScopedLock l(outer->mu_);
+                    tt::SysvScopedLock l(outer->mu_);
                     for (auto it = outer->handlers_.begin(); it != outer->handlers_.end(); ++it) {
                         if (it->first == tok) { drop = it->second; outer->handlers_.erase(it); break; }
                     }
@@ -19918,7 +19918,7 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
         {
             ComRefBox<IMapChangedEventHandler_Raw_> *drop = nullptr;
             {
-                tt::ScopedLock l(outer->mu_);
+                tt::SysvScopedLock l(outer->mu_);
                 for (auto it = outer->handlers_.begin(); it != outer->handlers_.end(); ++it) {
                     if (it->first == token.value) { drop = it->second; outer->handlers_.erase(it); break; }
                 }
@@ -19946,7 +19946,7 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
         refs.hold(this);
         std::vector<ComRefBox<IMapChangedEventHandler_Raw_> *> snap;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (handlers_.empty()) return;
             if (!tt::try_vec_grow(snap, handlers_.size())) return;
             for (auto &kv : handlers_) {
@@ -19976,7 +19976,7 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
         std::vector<std::pair<std::u16string, Stored>> snap;
         uint64_t ver = 0;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             ver = __atomic_load_n(&version_, __ATOMIC_ACQUIRE);
             if (!tt::try_vec_grow(snap, items_.size())) return E_OUTOFMEMORY;
             for (const auto &kv : items_) snap.push_back({ kv.first, Traits::clone_stored(kv.second) });
@@ -20057,7 +20057,7 @@ public:
         Stored found{};
         bool hit = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             auto it = items_.find(k);
             if (it != items_.end()) {
                 found = Traits::clone_stored(it->second);
@@ -20091,7 +20091,7 @@ public:
         std::u16string k;
         if (!read_hstring_u16(key, k)) return E_INVALIDARG;
         uint8_t hit = 0;
-        { tt::ScopedLock l(mu_); hit = items_.find(k) != items_.end() ? 1 : 0; }
+        { tt::SysvScopedLock l(mu_); hit = items_.find(k) != items_.end() ? 1 : 0; }
         *found = hit;
         return S_OK;
     }
@@ -20100,7 +20100,7 @@ public:
         if (!tt_probe_out_ptr((void **)view)) return E_POINTER;
         uint64_t ver = 0;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             ver = __atomic_load_n(&version_, __ATOMIC_ACQUIRE);
         }
         auto *v = new (std::nothrow) MapView(this, ver);
@@ -20133,7 +20133,7 @@ public:
             bool had_old = false;
             bool oom = false;
             {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 auto it = items_.find(*k);
                 if (it != items_.end()) {
                     was_rep = true;
@@ -20167,7 +20167,7 @@ public:
         {
             Stored old{};
             {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 auto it = items_.find(*k);
                 if (it == items_.end()) return E_BOUNDS;
                 old = std::move(it->second);
@@ -20183,7 +20183,7 @@ public:
     {
         std::map<std::u16string, Stored> drops;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (items_.empty()) return S_OK;
             drops.swap(items_);
             __atomic_add_fetch(&version_, 1, __ATOMIC_ACQ_REL);
@@ -20421,7 +20421,7 @@ public:
         if (sz > 0 && (!v || !tt_mem_writable(v, sz))) return E_POINTER;
         tt::TryBuf tmp;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) return RO_E_CLOSED_;
             if (buf_.size() - pos_ < sz) return E_BOUNDS;
             if (sz > 0) {
@@ -20438,7 +20438,7 @@ public:
         if (!tt_probe_out_ptr((void **)buffer)) return E_POINTER;
         tt::TryBuf tmp;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) return RO_E_CLOSED_;
             if (buf_.size() - pos_ < len) return E_BOUNDS;
             if (len > 0 && !tmp.append(buf_.data() + pos_, len)) return E_OUTOFMEMORY;
@@ -20507,7 +20507,7 @@ public:
         tt::TryBuf utf8_raw;
         bool is_utf8 = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) return RO_E_CLOSED_;
             if (unicode_encoding_ == 1 || unicode_encoding_ == 2) {
                 size_t nb = 0;
@@ -20542,14 +20542,14 @@ public:
         refs.hold(this);
         tt::IInspectable *stm = stream_.get(this);
         if (!stm) {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             return closed_ ? RO_E_CLOSED_ : (HRESULT)0x800710DD;
         }
         refs.hold(stm, [](void *p) { tt::com_release_safe(static_cast<tt::IInspectable *>(p)); });
         int32_t opts = 0;
         bool is_closed = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             is_closed = closed_;
             opts = input_options_;
         }
@@ -20583,7 +20583,7 @@ public:
                     tt::TryBuf got;
                     if (read_ibuffer_bytes(res_buf, got) >= 0) {
                         nread = (uint32_t)got.size();
-                        tt::ScopedLock l(mu_);
+                        tt::SysvScopedLock l(mu_);
                         if (closed_) {
                             hr = RO_E_CLOSED_;
                         } else if (got.size()) {
@@ -20616,7 +20616,7 @@ public:
         if (!tt_probe_out_ptr((void **)buffer)) return E_POINTER;
         tt::TryBuf rem;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) return RO_E_CLOSED_;
             if (pos_ < buf_.size()) {
                 if (pos_ > 0) buf_.drop_front(pos_);
@@ -20633,7 +20633,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)inputStream)) return E_POINTER;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (closed_) return RO_E_CLOSED_;
         }
         return stream_.detach_out(this, inputStream);
@@ -21391,7 +21391,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
 
     static XmlDomLock *pin_node_lock(XmlDomNodeImpl *n)
     {
-        tt::ScopedRdLock rl(g_xml_lock_rw);
+        tt::SysvScopedRdLock rl(g_xml_lock_rw);
         XmlDomLock *l = __atomic_load_n(&n->dom_lock_, __ATOMIC_ACQUIRE);
         if (l) l->addref();
         return l;
@@ -21481,7 +21481,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         if (!tt::try_vec_grow(nodes, 1u)) {
             XmlDomLock *old = nullptr;
             {
-                tt::ScopedWrLock wl(g_xml_lock_rw);
+                tt::SysvScopedWrLock wl(g_xml_lock_rw);
                 if (root->dom_lock_ != target) {
                     target->addref();
                     old = root->dom_lock_;
@@ -21502,7 +21502,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             }
         }
         if (tt::try_vec_grow(old_locks, old_locks.size() + nodes.size())) {
-            tt::ScopedWrLock wl(g_xml_lock_rw);
+            tt::SysvScopedWrLock wl(g_xml_lock_rw);
             for (XmlDomNodeImpl *cur : nodes) {
                 if (cur->dom_lock_ != target) {
                     target->addref();
@@ -21519,7 +21519,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             XmlDomLock *batch[64];
             size_t nb = 0;
             {
-                tt::ScopedWrLock wl(g_xml_lock_rw);
+                tt::SysvScopedWrLock wl(g_xml_lock_rw);
                 while (idx < nodes.size() && nb < 64) {
                     XmlDomNodeImpl *cur = nodes[idx++];
                     if (cur->dom_lock_ != target) {
@@ -22053,7 +22053,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
 
     bool register_live()
     {
-        tt::ScopedLock l(g_xml_live_mu);
+        tt::SysvScopedLock l(g_xml_live_mu);
         auto &m = xml_live_map();
         const void *keys[8] = {
             static_cast<const void *>(static_cast<IXmlElement_dom_ *>(this)),
@@ -22078,7 +22078,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
     void unregister_live()
     {
         if (!registered_) return;
-        tt::ScopedLock l(g_xml_live_mu);
+        tt::SysvScopedLock l(g_xml_live_mu);
         auto &m = xml_live_map();
         m.erase(static_cast<const void *>(static_cast<IXmlElement_dom_ *>(this)));
         m.erase(static_cast<const void *>(&node_));
@@ -22301,7 +22301,7 @@ public:
     static XmlDomNodeImpl *acquire_iface(const void *p)
     {
         if (!p) return nullptr;
-        tt::ScopedLock l(g_xml_live_mu);
+        tt::SysvScopedLock l(g_xml_live_mu);
         auto &m = xml_live_map();
         auto it = m.find(p);
         if (it == m.end() || !it->second->try_addref()) return nullptr;
@@ -22571,7 +22571,7 @@ public:
         if (!r) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
+    [[gnu::noinline]] HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
     {
         if (type_ == XMLNT_Element) return winrt_iids_out(c, g, { &IID_IXmlElement_dom_, &IID_IXmlNode_dom_, &IID_IXmlNodeSerializer_dom_ });
         if (type_ == XMLNT_Attribute) return winrt_iids_out(c, g, { &IID_IXmlAttribute_dom_, &IID_IXmlNode_dom_, &IID_IXmlNodeSerializer_dom_ });
@@ -23109,7 +23109,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             if (!list) { for (auto *n : snap) n->Release(); return E_OUTOFMEMORY; }
             return tt::com_publish_owned(v, list);
         }
-        HRESULT WINAPI get_FirstChild(IXmlNode_dom_ **v) override
+        [[gnu::noinline]] HRESULT WINAPI get_FirstChild(IXmlNode_dom_ **v) override
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             XmlDomNodeImpl *got = nullptr;
@@ -24254,7 +24254,7 @@ public:
     {
         std::u16string s;
         if (!read_hstring_u16(value, s)) return E_INVALIDARG;
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         theme_key_ = std::move(s);
         return S_OK;
     }
@@ -24683,7 +24683,7 @@ static uint32_t query_pkg_reg_status(const std::u16string &sid, const std::u16st
     std::u16string lfull = tt_u16_ascii_lower(full);
     bool registered = false;
     {
-        tt::ScopedLock l(g_appx_mu);
+        tt::SysvScopedLock l(g_appx_mu);
         if (g_appx_state) {
             auto it = g_appx_state->packages.find(lfull);
             if (it != g_appx_state->packages.end() && it->second.registered) {
@@ -24708,7 +24708,7 @@ static bool query_family_registered(const std::u16string &sid, const std::u16str
     std::u16string ls = tt_u16_ascii_lower(sid);
     bool found = false;
     {
-        tt::ScopedLock l(g_appx_mu);
+        tt::SysvScopedLock l(g_appx_mu);
         if (g_appx_state) {
             if (g_appx_state->registered_families.count(ls + u"|" + lf) ||
                 g_appx_state->registered_families.count(u"|" + lf))
@@ -24888,7 +24888,7 @@ static WINAPI HRESULT tt_RadioDeviceCreate(const WCHAR *deviceId, void *callback
     if (!tt_read_guest_wstr(deviceId, id, SIZE_MAX, true)) return E_INVALIDARG;
     uintptr_t h = 0;
     {
-        tt::ScopedLock l(tt_winrt_ext::g_radio_mu);
+        tt::SysvScopedLock l(tt_winrt_ext::g_radio_mu);
         auto *st = tt_winrt_ext::ensure_radio_state_locked();
         if (!st) return E_OUTOFMEMORY;
         h = tt_winrt_ext::alloc_tagged_handle(tt_winrt_ext::g_radio_dev_seq, 0x52u, st->devices);
@@ -24938,7 +24938,7 @@ static WINAPI HRESULT tt_RadioDeviceStop(HANDLE radioHandle)
 static WINAPI HRESULT tt_RadioDeviceDelete(HANDLE radioHandle)
 {
     if (!radioHandle) return tt_winrt_ext::E_HANDLE_;
-    tt::ScopedLock l(tt_winrt_ext::g_radio_mu);
+    tt::SysvScopedLock l(tt_winrt_ext::g_radio_mu);
     if (!tt_winrt_ext::g_radio_state) return tt_winrt_ext::E_HANDLE_;
     if (tt_winrt_ext::g_radio_state->devices.erase((uintptr_t)radioHandle) == 0)
         return tt_winrt_ext::E_HANDLE_;
@@ -24950,7 +24950,7 @@ static WINAPI HRESULT tt_StartRadioMonitor(void *callback, void *context, HANDLE
     if (!tt_probe_out_ptr((void **)monitorHandle)) return E_POINTER;
     uintptr_t h = 0;
     {
-        tt::ScopedLock l(tt_winrt_ext::g_radio_mu);
+        tt::SysvScopedLock l(tt_winrt_ext::g_radio_mu);
         auto *st = tt_winrt_ext::ensure_radio_state_locked();
         if (!st) return E_OUTOFMEMORY;
         h = tt_winrt_ext::alloc_tagged_handle(tt_winrt_ext::g_radio_mon_seq, 0x53u, st->monitors);
@@ -24959,7 +24959,7 @@ static WINAPI HRESULT tt_StartRadioMonitor(void *callback, void *context, HANDLE
     }
     HANDLE out_h = (HANDLE)h;
     if (!tt_poke_copy(monitorHandle, &out_h, sizeof(out_h))) {
-        tt::ScopedLock l(tt_winrt_ext::g_radio_mu);
+        tt::SysvScopedLock l(tt_winrt_ext::g_radio_mu);
         if (tt_winrt_ext::g_radio_state) tt_winrt_ext::g_radio_state->monitors.erase(h);
         return E_POINTER;
     }
@@ -24969,7 +24969,7 @@ static WINAPI HRESULT tt_StartRadioMonitor(void *callback, void *context, HANDLE
 static WINAPI HRESULT tt_StopRadioMonitor(HANDLE monitorHandle)
 {
     if (!monitorHandle) return tt_winrt_ext::E_HANDLE_;
-    tt::ScopedLock l(tt_winrt_ext::g_radio_mu);
+    tt::SysvScopedLock l(tt_winrt_ext::g_radio_mu);
     if (!tt_winrt_ext::g_radio_state) return tt_winrt_ext::E_HANDLE_;
     if (tt_winrt_ext::g_radio_state->monitors.erase((uintptr_t)monitorHandle) == 0)
         return tt_winrt_ext::E_HANDLE_;
@@ -25040,7 +25040,7 @@ static WINAPI HRESULT tt_appx_IsPackageInstalled(const WCHAR *packageFullName, B
     std::u16string key = tt_u16_ascii_lower(full);
     bool installed = false;
     {
-        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
             auto it = tt_winrt_ext::g_appx_state->packages.find(key);
             if (it != tt_winrt_ext::g_appx_state->packages.end() && (it->second.registered || it->second.staged))
@@ -25063,7 +25063,7 @@ static WINAPI HRESULT tt_appx_AppxGetPackageInstalledLocation(const WCHAR *packa
     std::u16string lfull = tt_u16_ascii_lower(full);
     std::u16string path;
     {
-        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
             auto it = tt_winrt_ext::g_appx_state->packages.find(lfull);
             if (it != tt_winrt_ext::g_appx_state->packages.end() &&
@@ -25089,7 +25089,7 @@ static WINAPI HRESULT tt_appx_AppxGetStagedPackageFullNameFromFamilyName(const W
     if (!tt_read_guest_wstr(packageFamilyName, fam, 256, false) || fam.empty()) return E_INVALIDARG;
     std::u16string found;
     {
-        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
             for (const auto &kv : tt_winrt_ext::g_appx_state->packages) {
                 if ((kv.second.staged || kv.second.registered) && tt_u16_ieq(kv.second.family_name, fam)) {
@@ -25118,7 +25118,7 @@ static WINAPI HRESULT tt_appx_AppxIsStagedPackageStoreSigned(const WCHAR *packag
     bool found = false;
     bool store_signed = false;
     {
-        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
             auto it = tt_winrt_ext::g_appx_state->packages.find(lfull);
             if (it != tt_winrt_ext::g_appx_state->packages.end() && (it->second.staged || it->second.registered)) {
@@ -25160,7 +25160,7 @@ static WINAPI HRESULT tt_appx_GetPackageRegistrationStatusForUserAndDefaultAccou
     uint32_t u_st = tt_winrt_ext::query_pkg_reg_status(sid, full);
     uint32_t def_st = 0u;
     {
-        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
             auto it = tt_winrt_ext::g_appx_state->packages.find(lfull);
             if (it != tt_winrt_ext::g_appx_state->packages.end() &&
@@ -25193,7 +25193,7 @@ static WINAPI HRESULT tt_appx_GetMetadataRootForPackage(const WCHAR *packageFull
     std::u16string root;
     bool append_meta = false;
     {
-        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
             auto it = tt_winrt_ext::g_appx_state->packages.find(lfull);
             if (it != tt_winrt_ext::g_appx_state->packages.end() && (it->second.staged || it->second.registered)) {
@@ -25271,7 +25271,7 @@ static WINAPI HRESULT tt_appx_ClientGetAllPackagesToBeInstalledForUser(const WCH
     if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
     std::vector<std::u16string> pending;
     {
-        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
             for (const auto &kv : tt_winrt_ext::g_appx_state->packages) {
                 if (kv.second.staged && !kv.second.registered) {
@@ -25328,7 +25328,7 @@ static WINAPI HRESULT tt_appx_VerifyPackage(const WCHAR *packagePath, uint32_t f
     if (!tt_read_guest_wstr(packagePath, path, SIZE_MAX, false) || path.empty()) return E_INVALIDARG;
     std::u16string lpath = tt_u16_ascii_lower(path);
     {
-        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
             auto it = tt_winrt_ext::g_appx_state->packages.find(lpath);
             if (it != tt_winrt_ext::g_appx_state->packages.end() && (it->second.staged || it->second.registered))
@@ -25352,7 +25352,7 @@ static WINAPI HRESULT tt_appx_AppxStagePackage(
     std::u16string key = tt_u16_ascii_lower(uri);
     std::u16string fam = tt_winrt_ext::extract_family_name(uri);
     std::u16string def_loc = u"C:\\Program Files\\WindowsApps\\" + uri;
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
     auto *st = tt_winrt_ext::ensure_appx_state_locked();
     if (!st) return E_OUTOFMEMORY;
     auto pit = st->packages.find(key);
@@ -25380,7 +25380,7 @@ static WINAPI HRESULT tt_appx_AppxRegisterPackage(
     std::u16string fam = tt_winrt_ext::extract_family_name(path);
     std::u16string fam_key = u"|" + tt_u16_ascii_lower(fam);
     std::u16string def_loc = u"C:\\Program Files\\WindowsApps\\" + path;
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
     auto *st = tt_winrt_ext::ensure_appx_state_locked();
     if (!st) return E_OUTOFMEMORY;
     auto pit = st->packages.find(key);
@@ -25418,7 +25418,7 @@ static WINAPI HRESULT tt_appx_AppxPreRegisterPackage(const WCHAR *packageFullNam
     std::u16string fam = tt_winrt_ext::extract_family_name(full);
     std::u16string fam_key = tt_u16_ascii_lower(sid) + u"|" + tt_u16_ascii_lower(fam);
     std::u16string def_loc = u"C:\\Program Files\\WindowsApps\\" + full;
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
     auto *st = tt_winrt_ext::ensure_appx_state_locked();
     if (!st) return E_OUTOFMEMORY;
     auto pit = st->packages.find(key);
@@ -25463,7 +25463,7 @@ static WINAPI HRESULT tt_appx_AppxDestagePackage(const WCHAR *packageFullName)
     std::u16string full;
     if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
     std::u16string lfull = tt_u16_ascii_lower(full);
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
     if (!tt_winrt_ext::g_appx_state) return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
     if (tt_winrt_ext::g_appx_state->packages.erase(lfull) == 0)
         return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
@@ -25476,7 +25476,7 @@ static WINAPI HRESULT tt_appx_AppxRemovePackageForUserSid(const WCHAR *packageFu
     if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
     if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
     std::u16string lfull = tt_u16_ascii_lower(full);
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
     if (!tt_winrt_ext::g_appx_state) return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
     auto it = tt_winrt_ext::g_appx_state->packages.find(lfull);
     if (it == tt_winrt_ext::g_appx_state->packages.end()) return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
@@ -25496,7 +25496,7 @@ static WINAPI HRESULT tt_appx_AppxRemovePackageForAllUsers(const WCHAR *packageF
 {
     std::u16string full;
     if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
     if (!tt_winrt_ext::g_appx_state) return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
     if (tt_winrt_ext::g_appx_state->packages.erase(tt_u16_ascii_lower(full)) == 0)
         return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
@@ -25512,7 +25512,7 @@ static WINAPI HRESULT tt_appx_AppxRemoveAllPackagesForUserSid(const WCHAR *userS
 {
     std::u16string sid;
     if (!tt_read_guest_wstr(userSid, sid, 256, false) || sid.empty()) return E_INVALIDARG;
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
     if (tt_winrt_ext::g_appx_state) {
         for (auto &kv : tt_winrt_ext::g_appx_state->packages) {
             auto &u = kv.second.users;
@@ -25531,7 +25531,7 @@ static WINAPI HRESULT tt_appx_AppxAddPackageToAllUserStoreForPbr(const WCHAR *pa
     std::u16string key = tt_u16_ascii_lower(full);
     std::u16string fam = tt_winrt_ext::extract_family_name(full);
     std::u16string def_loc = u"C:\\Program Files\\WindowsApps\\" + full;
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
     auto *st = tt_winrt_ext::ensure_appx_state_locked();
     if (!st) return E_OUTOFMEMORY;
     auto pit = st->packages.find(key);
@@ -25554,7 +25554,7 @@ static WINAPI HRESULT tt_appx_AppxDeletePackageFiles(const WCHAR *packageFullNam
     bool oom = false;
     if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
     if (!tt_peek_guest_wstr(packagePath, path, true, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
     if (tt_winrt_ext::g_appx_state) tt_winrt_ext::g_appx_state->packages.erase(tt_u16_ascii_lower(full));
     return S_OK;
 }
@@ -25585,7 +25585,7 @@ static WINAPI HRESULT tt_appx_EnsurePackageFamilyIsRegisteredBeforeActivation(co
     if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
     std::u16string fam_key = tt_u16_ascii_lower(sid) + u"|" + tt_u16_ascii_lower(fam);
     {
-        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
             for (auto &kv : tt_winrt_ext::g_appx_state->packages) {
                 if ((kv.second.staged || kv.second.registered) && tt_u16_ieq(kv.second.family_name, fam)) {
@@ -25626,7 +25626,7 @@ static WINAPI HRESULT tt_appx_PreRegisterPackagesInContainer(const WCHAR *contai
         pp.full = std::move(full);
         prep.push_back(std::move(pp));
     }
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
     auto *st = tt_winrt_ext::ensure_appx_state_locked();
     if (!st) return E_OUTOFMEMORY;
     for (auto &pp : prep) {
@@ -25667,7 +25667,7 @@ static WINAPI HRESULT tt_appx_EnsurePackageFamiliesAreRegisteredInContainer(cons
     std::vector<std::u16string> fams;
     if (!tt_read_guest_wstr(containerId, cid, 256, false) || cid.empty()) return E_INVALIDARG;
     if (!tt_winrt_ext::read_wstr_array(familyNames, count, fams)) return E_INVALIDARG;
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
     auto *st = tt_winrt_ext::ensure_appx_state_locked();
     if (!st) return E_OUTOFMEMORY;
     for (const auto &fam : fams) {
@@ -25686,7 +25686,7 @@ static WINAPI HRESULT tt_appx_RemovePackageFromContainer(const WCHAR *containerI
     std::u16string cid, full;
     if (!tt_read_guest_wstr(containerId, cid, 256, false) || cid.empty()) return E_INVALIDARG;
     if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
     if (!tt_winrt_ext::g_appx_state) return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
     auto it = tt_winrt_ext::g_appx_state->packages.find(tt_u16_ascii_lower(full));
     if (it == tt_winrt_ext::g_appx_state->packages.end()) return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
@@ -25706,7 +25706,7 @@ static WINAPI HRESULT tt_appx_AppxCreateSharedLocalFolderForFamilyName(const WCH
         return tt_winrt_ext::hr_from_win32_ext(err ? err : 5u);
     if (!has_local) {
         std::u16string fam_key = tt_u16_ascii_lower(fam);
-        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
         auto *st = tt_winrt_ext::ensure_appx_state_locked();
         if (!st) return E_OUTOFMEMORY;
         auto it = st->shared_local_folders.find(fam_key);
@@ -25753,7 +25753,7 @@ static WINAPI HRESULT tt_appx_AppxDoesSharedLocalFolderExistForFamilyName(const 
     }
     bool found = false;
     {
-        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state && tt_winrt_ext::g_appx_state->shared_local_folders.count(tt_u16_ascii_lower(fam)))
             found = true;
     }
@@ -25841,7 +25841,7 @@ static WINAPI HRESULT tt_appx_GetBundleApplicablePackages(const WCHAR *bundlePat
     auto attrs = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(const WCHAR *), "kernel32", "GetFileAttributesW">();
     bool exists = (attrs && attrs((const WCHAR *)path.c_str()) != 0xFFFFFFFFu);
     if (!exists) {
-        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
             auto it = tt_winrt_ext::g_appx_state->packages.find(tt_u16_ascii_lower(path));
             if (it != tt_winrt_ext::g_appx_state->packages.end() && (it->second.staged || it->second.registered))
@@ -25886,7 +25886,7 @@ static WINAPI HRESULT tt_appx_RegisterNotificationForUser(
     std::u16string ltype = tt_u16_ascii_lower(type);
     uint64_t c = 0;
     {
-        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
         auto *st = tt_winrt_ext::ensure_appx_state_locked();
         if (!st || !tt::try_hash_insert_probe(st->notifications)) return E_OUTOFMEMORY;
         c = ++st->next_notif_cookie;
@@ -25895,7 +25895,7 @@ static WINAPI HRESULT tt_appx_RegisterNotificationForUser(
     if (!tt_probe_poke_copy(cookie, &c, sizeof(c))) {
         tt_winrt_ext::AppxNotificationEntry dropped;
         {
-            tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+            tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
             if (tt_winrt_ext::g_appx_state) {
                 auto it = tt_winrt_ext::g_appx_state->notifications.find(c);
                 if (it != tt_winrt_ext::g_appx_state->notifications.end()) {
@@ -25919,7 +25919,7 @@ static WINAPI HRESULT tt_appx_UnregisterNotificationForUser(const WCHAR *userSid
     std::u16string sid;
     if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
     if (cookie == 0) return E_INVALIDARG;
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
     if (!tt_winrt_ext::g_appx_state) return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
     auto it = tt_winrt_ext::g_appx_state->notifications.find(cookie);
     if (it == tt_winrt_ext::g_appx_state->notifications.end()) return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
@@ -25954,7 +25954,7 @@ static WINAPI HRESULT tt_appx_GetNotificationPayloadForUser(const WCHAR *userSid
     std::u16string found;
     bool oom = false;
     {
-        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
             auto it = tt_winrt_ext::g_appx_state->notif_payloads.find(k1);
             if (it == tt_winrt_ext::g_appx_state->notif_payloads.end())
@@ -25996,7 +25996,7 @@ static WINAPI HRESULT tt_appx_NotifyPackageStatusChanged(const WCHAR *packageFul
     std::u16string lfull = tt_u16_ascii_lower(full);
     std::u16string old_payload;
     {
-        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
         auto *st = tt_winrt_ext::ensure_appx_state_locked();
         if (!st) return E_OUTOFMEMORY;
         auto it = st->packages.find(lfull);
@@ -26022,7 +26022,7 @@ static WINAPI HRESULT tt_appx_UpdateAgentCreateDownload(const WCHAR *packageFull
     if (!tt_peek_guest_wstr(sourceUri, uri, true, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     uintptr_t h = 0;
     {
-        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
         auto *st = tt_winrt_ext::ensure_appx_state_locked();
         if (!st) return E_OUTOFMEMORY;
         h = tt_winrt_ext::alloc_tagged_handle(st->next_dl_seq, 0x41u, st->downloads);
@@ -26033,7 +26033,7 @@ static WINAPI HRESULT tt_appx_UpdateAgentCreateDownload(const WCHAR *packageFull
     if (!tt_poke_copy(downloadHandle, &out_h, sizeof(out_h))) {
         tt_winrt_ext::AppxDownloadEntry dropped;
         {
-            tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+            tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
             if (tt_winrt_ext::g_appx_state) {
                 auto it = tt_winrt_ext::g_appx_state->downloads.find(h);
                 if (it != tt_winrt_ext::g_appx_state->downloads.end()) {
@@ -26071,7 +26071,7 @@ static WINAPI HRESULT tt_appx_UpdateAgentGetDownloadRanges(HANDLE downloadHandle
     if (!downloadHandle) return tt_winrt_ext::E_HANDLE_;
     std::vector<tt_winrt_ext::AppxRange> copy;
     {
-        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
         if (!tt_winrt_ext::g_appx_state) return tt_winrt_ext::E_HANDLE_;
         auto it = tt_winrt_ext::g_appx_state->downloads.find((uintptr_t)downloadHandle);
         if (it == tt_winrt_ext::g_appx_state->downloads.end()) return tt_winrt_ext::E_HANDLE_;
@@ -26101,7 +26101,7 @@ static WINAPI HRESULT tt_appx_UpdateAgentFreeDownloadRanges(void *ranges)
 
 static WINAPI HRESULT tt_appx_UpdateAgentCancelAllDownloads(void)
 {
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
     if (tt_winrt_ext::g_appx_state) tt_winrt_ext::g_appx_state->downloads.clear();
     return S_OK;
 }
@@ -26113,7 +26113,7 @@ static WINAPI HRESULT tt_appx_UpdateDataSourceRegister(const WCHAR *sourceName, 
     if (!tt_read_guest_wstr(sourceName, name, 512, false) || name.empty()) return E_INVALIDARG;
     uintptr_t h = 0;
     {
-        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
         auto *st = tt_winrt_ext::ensure_appx_state_locked();
         if (!st) return E_OUTOFMEMORY;
         h = tt_winrt_ext::alloc_tagged_handle(st->next_ds_seq, 0x44u, st->datasources);
@@ -26124,7 +26124,7 @@ static WINAPI HRESULT tt_appx_UpdateDataSourceRegister(const WCHAR *sourceName, 
     if (!tt_poke_copy(dataSourceHandle, &out_h, sizeof(out_h))) {
         tt_winrt_ext::AppxDataSourceEntry dropped;
         {
-            tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+            tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
             if (tt_winrt_ext::g_appx_state) {
                 auto it = tt_winrt_ext::g_appx_state->datasources.find(h);
                 if (it != tt_winrt_ext::g_appx_state->datasources.end()) {
@@ -26191,7 +26191,7 @@ static WINAPI HRESULT tt_appx_RequestContentGroups(const WCHAR *packageFullName,
     std::u16string key = tt_u16_ascii_lower(full);
     bool updated = false;
     {
-        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
             auto it = tt_winrt_ext::g_appx_state->packages.find(key);
             if (it != tt_winrt_ext::g_appx_state->packages.end() && (it->second.staged || it->second.registered)) {
@@ -26339,7 +26339,7 @@ static WINAPI HRESULT tt_appx_CleanupProfileForUser(const WCHAR *userSid)
     std::u16string sid;
     if (!tt_read_guest_wstr(userSid, sid, 256, false) || sid.empty()) return E_INVALIDARG;
     std::u16string ls = tt_u16_ascii_lower(sid);
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
     if (tt_winrt_ext::g_appx_state) {
         for (auto &kv : tt_winrt_ext::g_appx_state->packages) {
             auto &u = kv.second.users;
@@ -26386,7 +26386,7 @@ static WINAPI HRESULT tt_appx_RepairPackageFileAcls(const WCHAR *packageFullName
     std::u16string full;
     if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
     {
-        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        tt::SysvScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
             auto it = tt_winrt_ext::g_appx_state->packages.find(tt_u16_ascii_lower(full));
             if (it != tt_winrt_ext::g_appx_state->packages.end() && (it->second.staged || it->second.registered)) {

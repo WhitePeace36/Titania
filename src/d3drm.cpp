@@ -1128,7 +1128,7 @@ public:
     DWORD cache_flags_ = 0;
 
     void detach_creator_locked();
-    tt::IUnknown *grab_creator_i1();
+    template <bool Sysv = false> tt::IUnknown *grab_creator_i1();
 
     struct I2 final : ID3DRMTexture2 {
         D3DRMTexture *t;
@@ -1272,6 +1272,7 @@ public:
         if (tt_guid_eq(g, IID_IDirect3DRMTexture3_)) { addref(); return tt_com_qi_publish_ref(out, &i3, &i3); }
         return CLASS_E_CLASSNOTAVAILABLE_;
     }
+    template <bool Sysv = false>
     HRESULT TT_NOSP init_image(D3DRMIMAGE_ *img)
     {
         D3DRMIMAGE_ in{};
@@ -1282,8 +1283,8 @@ public:
         } else {
             if (!in.palette || !in.palette_size) return D3DRMERR_BADOBJECT_;
         }
-        tt::IUnknown *rm_i1 = grab_creator_i1();
-        tt::ScopedLock l(st_.mu);
+        tt::IUnknown *rm_i1 = grab_creator_i1<Sysv>();
+        std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> l(st_.mu);
         if (inited_) {
             /* Windows leaks the AddRef on IDirect3DRM when InitFromImage is called on an
              * already-initialized texture (tested by Wine d3drm.c:3097-3125). */
@@ -1486,7 +1487,7 @@ public:
         DWORD rsz = pSz(mod, hr);
         const void *rp = pLk(hg);
         if (!rp || !rsz || !tt_mem_readable(rp, rsz)) return D3DRMERR_BADFILE_;
-        tt::IUnknown *rm_i1 = grab_creator_i1();
+        tt::IUnknown *rm_i1 = grab_creator_i1<true>();
         bool is_dib = ((uintptr_t)type == 2u /* RT_BITMAP */) || !(rsz >= 2 && ((const BYTE *)rp)[0] == 'B' && ((const BYTE *)rp)[1] == 'M');
         return init_from_bmp_bytes((const BYTE *)rp, rsz, is_dib, rm_i1);
     }
@@ -1495,7 +1496,7 @@ public:
         size_t slen = 0;
         if (!fn || !d3drm_peek_len(fn, &slen) || slen == 0)
             return from_load_tex ? D3DRMERR_FILENOTFOUND_ : D3DRMERR_BADOBJECT_;
-        tt::IUnknown *rm_i1 = grab_creator_i1();
+        tt::IUnknown *rm_i1 = grab_creator_i1<true>();
         {
             tt::SysvScopedLock l(st_.mu);
             if (inited_) {
@@ -1543,7 +1544,7 @@ public:
                 /* Windows leaks an AddRef on IDirect3DRM when InitFromSurface is called on an
                  * image-initialized texture (tested by Wine d3drm.c:7658-7664). */
                 l.unlock();
-                (void)grab_creator_i1();
+                (void)grab_creator_i1<true>();
                 return D3DRMERR_BADOBJECT_;
             }
         }
@@ -1555,7 +1556,7 @@ public:
             if (surface_) return D3DRMERR_BADOBJECT_;
             if (inited_) {
                 l.unlock();
-                (void)grab_creator_i1();
+                (void)grab_creator_i1<true>();
                 return D3DRMERR_BADOBJECT_;
             }
             old = std::move(surface_);
@@ -6502,6 +6503,14 @@ public:
         return hr;
     }
 
+    template <bool Sysv = false>
+    HRESULT init_dims(ULONG w, ULONG h)
+    {
+        if (!w || !h) return D3DRMERR_BADVALUE_;
+        std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> l(st_.mu);
+        width_ = w; height_ = h;
+        return D3DRM_OK_;
+    }
     struct I3 final : ID3DRMDevice3 {
         D3DRMDevice *d;
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return d->qi(iid, out); }
@@ -6509,7 +6518,7 @@ public:
         ULONG WINAPI Release() override { return d->release(); }
         HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override { if (o) return CLASS_E_NOAGGREGATION; return d->clone_impl(o, iid, out); }
         D3DRM_OBJ_METHODS(d->st_, this)
-        HRESULT WINAPI Init(ULONG w, ULONG h) override { if (!w || !h) return D3DRMERR_BADVALUE_; tt::ScopedLock l(d->st_.mu); d->width_ = w; d->height_ = h; return D3DRM_OK_; }
+        HRESULT WINAPI Init(ULONG w, ULONG h) override { return d->init_dims<false>(w, h); }
         HRESULT WINAPI InitFromD3D(tt::IUnknown *a, tt::IUnknown *b) override { return (a && b) ? D3DRM_OK_ : D3DRMERR_BADVALUE_; }
         HRESULT WINAPI InitFromClipper(tt::IUnknown *clip, GUID *, int w, int h) override
         {
@@ -7989,15 +7998,22 @@ public:
         HRESULT hr = w->QueryInterface(iid, out); w->Release(); return hr;
     }
     D3DRM_OBJ_METHODS(st_, this)
+    template <bool Sysv = false>
+    HRESULT init_wrap(DWORD type, D3DVALUE ox, D3DVALUE oy, D3DVALUE oz,
+                      D3DVALUE dx, D3DVALUE dy, D3DVALUE dz, D3DVALUE ux, D3DVALUE uy, D3DVALUE uz,
+                      D3DVALUE ou, D3DVALUE ov, D3DVALUE su, D3DVALUE sv)
+    {
+        if (type > 5) return D3DRMERR_BADVALUE_;
+        std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> l(st_.mu);
+        type_ = type; ox_ = ox; oy_ = oy; oz_ = oz; dx_ = dx; dy_ = dy; dz_ = dz;
+        ux_ = ux; uy_ = uy; uz_ = uz; ou_ = ou; ov_ = ov; su_ = su; sv_ = sv;
+        return D3DRM_OK_;
+    }
     HRESULT WINAPI Init(DWORD type, tt::IUnknown *, D3DVALUE ox, D3DVALUE oy, D3DVALUE oz,
                         D3DVALUE dx, D3DVALUE dy, D3DVALUE dz, D3DVALUE ux, D3DVALUE uy, D3DVALUE uz,
                         D3DVALUE ou, D3DVALUE ov, D3DVALUE su, D3DVALUE sv) override
     {
-        if (type > 5) return D3DRMERR_BADVALUE_;
-        tt::ScopedLock l(st_.mu);
-        type_ = type; ox_ = ox; oy_ = oy; oz_ = oz; dx_ = dx; dy_ = dy; dz_ = dz;
-        ux_ = ux; uy_ = uy; uz_ = uz; ou_ = ou; ov_ = ov; su_ = su; sv_ = sv;
-        return D3DRM_OK_;
+        return init_wrap<false>(type, ox, oy, oz, dx, dy, dz, ux, uy, uz, ou, ov, su, sv);
     }
     HRESULT WINAPI Apply(tt::IUnknown *obj) override { return obj ? D3DRM_OK_ : D3DRMERR_BADVALUE_; }
     HRESULT WINAPI ApplyRelative(tt::IUnknown *, tt::IUnknown *obj) override { return obj ? D3DRM_OK_ : D3DRMERR_BADVALUE_; }
@@ -8721,10 +8737,16 @@ public:
         HRESULT hr = u->QueryInterface(iid, out); u->Release(); return hr;
     }
     D3DRM_OBJ_METHODS(st_, this)
-    HRESULT WINAPI Init(D3DRMUSERVISUALCALLBACK_ cb, void *ctx) override
+    template <bool Sysv = false>
+    HRESULT init_uv(D3DRMUSERVISUALCALLBACK_ cb, void *ctx)
     {
         if (!cb) return D3DRMERR_BADVALUE_;
-        tt::ScopedLock l(st_.mu); cb_ = cb; ctx_ = ctx; return D3DRM_OK_;
+        std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> l(st_.mu);
+        cb_ = cb; ctx_ = ctx; return D3DRM_OK_;
+    }
+    HRESULT WINAPI Init(D3DRMUSERVISUALCALLBACK_ cb, void *ctx) override
+    {
+        return init_uv<false>(cb, ctx);
     }
 };
 
@@ -9121,7 +9143,7 @@ public:
         auto *t = new (std::nothrow) D3DRMTexture();
         if (!t) return E_OUTOFMEMORY;
         attach_texture(t);
-        HRESULT hr = t->init_image(img);
+        HRESULT hr = t->init_image<true>(img);
         if (hr != D3DRM_OK_) { t->release(); return hr; }
         if (!d3drm_poke(out, v3 ? (void *)&t->i3 : (void *)&t->i2)) { t->release(); return D3DRMERR_BADVALUE_; }
         return D3DRM_OK_;
@@ -9162,7 +9184,7 @@ public:
         if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
         auto *d = new (std::nothrow) D3DRMDevice();
         if (!d) return E_OUTOFMEMORY;
-        HRESULT hr = d->i3.Init(w, h);
+        HRESULT hr = d->init_dims<true>(w, h);
         if (hr != D3DRM_OK_) { d->release(); return hr; }
         attach_device(d);
         if (!d3drm_poke(out, (void *)&d->i3)) { d->release(); return E_INVALIDARG; }
@@ -9185,7 +9207,7 @@ public:
         if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
         auto *w = new (std::nothrow) D3DRMWrap();
         if (!w) return E_OUTOFMEMORY;
-        HRESULT hr = w->Init(type, ref, ox, oy, oz, dx, dy, dz, ux, uy, uz, ou, ov, su, sv);
+        HRESULT hr = w->init_wrap<true>(type, ox, oy, oz, dx, dy, dz, ux, uy, uz, ou, ov, su, sv);
         if (hr != D3DRM_OK_) { w->Release(); return hr; }
         if (!d3drm_poke(out, (void *)w)) { w->Release(); return E_INVALIDARG; }
         return D3DRM_OK_;
@@ -9195,7 +9217,7 @@ public:
         if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
         auto *u = new (std::nothrow) D3DRMUserVisual();
         if (!u) return E_OUTOFMEMORY;
-        HRESULT hr = u->Init(cb, ctx);
+        HRESULT hr = u->init_uv<true>(cb, ctx);
         if (hr != D3DRM_OK_) { u->Release(); return hr; }
         if (!d3drm_poke(out, (void *)u)) { u->Release(); return E_INVALIDARG; }
         return D3DRM_OK_;
@@ -9659,9 +9681,10 @@ void D3DRMTexture::detach_creator_locked()
         creator_ = nullptr;
     }
 }
+template <bool Sysv>
 tt::IUnknown *D3DRMTexture::grab_creator_i1()
 {
-    tt::ScopedLock l(g_d3drm_lock);
+    std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> l(g_d3drm_lock);
     if (!creator_ || !creator_->try_addref_i1()) return nullptr;
     return &creator_->i1;
 }

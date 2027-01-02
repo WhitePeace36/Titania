@@ -4887,7 +4887,7 @@ static WINAPI HRESULT tt_InitAppCerts(const void *pbCert, DWORD cbCert)
     if (!tt::try_alloc_probe(cbCert)) return E_OUTOFMEMORY;
     std::vector<BYTE> cert(cbCert);
     if (!tt_peek_copy(cert.data(), pbCert, cbCert)) return E_INVALIDARG;
-    tt::ScopedLock lk(g_drm_lock);
+    tt::SysvScopedLock lk(g_drm_lock);
     g_drm_app_cert = std::move(cert);
     return S_OK;
 }
