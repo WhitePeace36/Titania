@@ -8823,6 +8823,23 @@ TT_GUID(IID_IPersistFile_p2,                      0x0000010b, 0x0000, 0x0000, 0x
 /* ---- 8.1 EnumerableObjectCollection (IObjectCollection + IObjectArray + IEnumUnknown) ---- */
 
 class ObjectCollectionImpl final : public IObjectCollection_ {
+    struct CursorRollback {
+        pthread_mutex_t *mu;
+        size_t *pos;
+        size_t start;
+        size_t end;
+        static void rollback(void *p)
+        {
+            auto *r = static_cast<CursorRollback *>(p);
+            if (!r) return;
+            if (!tt_unwind_ending) {
+                tt::SysvScopedLock lk(*r->mu);
+                if (*r->pos == r->end) *r->pos = r->start;
+            }
+            delete r;
+        }
+    };
+
     struct EnumTearOff final : public IEnumUnknown_ {
         ObjectCollectionImpl *owner_;
         size_t pos_ = 0;
@@ -8833,40 +8850,76 @@ class ObjectCollectionImpl final : public IObjectCollection_ {
         HRESULT WINAPI Next(ULONG celt, tt::IUnknown **rgelt, ULONG *pceltFetched) override
         {
             if (celt > 1 && !pceltFetched) return E_INVALIDARG;
-            if (pceltFetched && !tt_probe_write_obj(pceltFetched)) return E_POINTER;
+            ULONG zero = 0;
+            if (pceltFetched && !tt_probe_poke_copy(pceltFetched, &zero, sizeof(zero))) return E_POINTER;
+            size_t bytes = 0;
             if (celt > 0) {
-                size_t bytes = 0;
-                if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(tt::IUnknown *), &bytes) || !tt_mem_writable(rgelt, bytes))
+                if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(tt::IUnknown *), &bytes) || !tt_mem_writable(rgelt, bytes) ||
+                    !tt_poke_zero(rgelt, bytes))
                     return E_POINTER;
             }
-            std::vector<ComBox *> out;
+            if (!celt) return S_OK;
+            tt::BoxVec<ComBox *> out;
+            tt::BoxVec<tt::IUnknown *> staged;
+            auto *rb = new (std::nothrow) CursorRollback{ &owner_->mu_, &pos_, 0, 0 };
+            if (!out.v || !staged.v || !rb) { delete rb; return E_OUTOFMEMORY; }
+            tt::CallRefs refs;
+            owner_->AddRef();
+            refs.hold(owner_, com_release_cb);
             pthread_mutex_lock(&owner_->mu_);
             size_t avail = pos_ < owner_->items_.size() ? owner_->items_.size() - pos_ : 0;
             size_t take = (size_t)celt < avail ? (size_t)celt : avail;
-            if (!tt::try_vec_grow(out, take)) {
+            if (!take) {
                 pthread_mutex_unlock(&owner_->mu_);
+                delete rb;
+                return S_FALSE;
+            }
+            if (!tt::try_vec_grow(*out.v, take) || !tt::try_vec_grow(*staged.v, take)) {
+                pthread_mutex_unlock(&owner_->mu_);
+                delete rb;
                 return E_OUTOFMEMORY;
             }
-            while (out.size() < take) {
+            size_t start = pos_;
+            while (out.v->size() < take) {
                 ComBox *b = owner_->items_[pos_++];
                 b->pin();
-                out.push_back(b);
+                out.v->push_back(b);
             }
+            rb->start = start;
+            rb->end = pos_;
             pthread_mutex_unlock(&owner_->mu_);
-            tt::CallRefs refs;
-            for (auto *b : out) refs.hold(b, combox_unpin_cb);
-            for (size_t i = 0; i < out.size(); i++) {
-                if (out[i]->ptr && guest_com_ok(out[i]->ptr, 3)) {
-                    guest_addref(out[i]->ptr);
-                    refs.hold(out[i]->ptr, guest_release_cb);
-                    rgelt[i] = out[i]->ptr;
+            refs.hold(rb, CursorRollback::rollback);
+            for (auto *b : *out.v) refs.hold(b, combox_unpin_cb);
+            for (size_t i = 0; i < out.v->size(); i++) {
+                tt::IUnknown *ptr = (*out.v)[i]->ptr;
+                if (ptr && guest_com_ok(ptr, 3)) {
+                    guest_addref(ptr);
+                    refs.hold(ptr, guest_release_cb);
+                    staged.v->push_back(ptr);
                 } else {
-                    rgelt[i] = nullptr;
+                    staged.v->push_back(nullptr);
                 }
             }
-            for (size_t i = 0; i < out.size(); i++) if (rgelt[i]) refs.give(rgelt[i]);
-            if (pceltFetched) *pceltFetched = (ULONG)out.size();
-            return out.size() == celt ? S_OK : S_FALSE;
+            ULONG fetched = (ULONG)staged.v->size();
+            size_t copy_bytes = staged.v->size() * sizeof(tt::IUnknown *);
+            bool ok = !pceltFetched || tt_poke_copy(pceltFetched, &fetched, sizeof(fetched));
+            bool poked_out = false;
+            if (ok && copy_bytes) {
+                poked_out = true;
+                ok = tt_poke_copy(rgelt, staged.v->data(), copy_bytes);
+            }
+            if (!ok) {
+                if (poked_out) {
+                    size_t wiped = 0;
+                    tt_poke_zero(rgelt, copy_bytes, &wiped);
+                }
+                if (pceltFetched) tt_poke_copy(pceltFetched, &zero, sizeof(zero));
+                return E_POINTER;
+            }
+            refs.give(rb);
+            delete rb;
+            for (tt::IUnknown *p : *staged.v) if (p) refs.give(p);
+            return fetched == celt ? S_OK : S_FALSE;
         }
         HRESULT WINAPI Skip(ULONG celt) override
         {
@@ -8919,44 +8972,74 @@ class ObjectCollectionImpl final : public IObjectCollection_ {
         HRESULT WINAPI Next(ULONG celt, const GUID &riid, void **rgelt, ULONG *pceltFetched) override
         {
             if (celt > 1 && !pceltFetched) return E_INVALIDARG;
-            if (pceltFetched) {
-                if (!tt_probe_write_obj(pceltFetched)) return E_POINTER;
-                *pceltFetched = 0;
-            }
+            ULONG zero = 0;
+            if (pceltFetched && !tt_probe_poke_copy(pceltFetched, &zero, sizeof(zero))) return E_POINTER;
             GUID id;
             if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+            size_t bytes = 0;
             if (celt > 0) {
-                size_t bytes = 0;
-                if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(void *), &bytes) || !tt_mem_writable(rgelt, bytes))
+                if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(void *), &bytes) || !tt_mem_writable(rgelt, bytes) ||
+                    !tt_poke_zero(rgelt, bytes))
                     return E_POINTER;
-                memset(rgelt, 0, bytes);
             }
-            std::vector<ComBox *> snap;
+            if (!celt) return S_OK;
+            tt::BoxVec<ComBox *> snap;
+            tt::BoxVec<void *> staged;
+            auto *rb = new (std::nothrow) CursorRollback{ &owner_->mu_, &pos_, 0, 0 };
+            if (!snap.v || !staged.v || !rb) { delete rb; return E_OUTOFMEMORY; }
+            tt::CallRefs refs;
+            owner_->AddRef();
+            refs.hold(owner_, com_release_cb);
             pthread_mutex_lock(&owner_->mu_);
             size_t avail = pos_ < owner_->items_.size() ? owner_->items_.size() - pos_ : 0;
             size_t take = (size_t)celt < avail ? (size_t)celt : avail;
-            if (!tt::try_vec_grow(snap, take)) {
+            if (!take) {
                 pthread_mutex_unlock(&owner_->mu_);
+                delete rb;
+                return S_FALSE;
+            }
+            if (!tt::try_vec_grow(*snap.v, take) || !tt::try_vec_grow(*staged.v, take)) {
+                pthread_mutex_unlock(&owner_->mu_);
+                delete rb;
                 return E_OUTOFMEMORY;
             }
-            while (snap.size() < take) {
+            size_t start = pos_;
+            while (snap.v->size() < take) {
                 ComBox *b = owner_->items_[pos_++];
                 b->pin();
-                snap.push_back(b);
+                snap.v->push_back(b);
             }
+            rb->start = start;
+            rb->end = pos_;
             pthread_mutex_unlock(&owner_->mu_);
-            tt::CallRefs refs;
-            for (auto *b : snap) refs.hold(b, combox_unpin_cb);
-            ULONG got = 0;
-            for (size_t i = 0; i < snap.size(); i++) {
+            refs.hold(rb, CursorRollback::rollback);
+            for (auto *b : *snap.v) refs.hold(b, combox_unpin_cb);
+            for (size_t i = 0; i < snap.v->size(); i++) {
                 void *qi_out = nullptr;
-                if (snap[i]->ptr && guest_qi(snap[i]->ptr, id, &qi_out) == S_OK && qi_out) {
+                if ((*snap.v)[i]->ptr && guest_qi((*snap.v)[i]->ptr, id, &qi_out) == S_OK && qi_out) {
                     refs.hold(qi_out, guest_release_cb);
-                    rgelt[got++] = qi_out;
+                    staged.v->push_back(qi_out);
                 }
             }
-            for (ULONG i = 0; i < got; i++) refs.give(rgelt[i]);
-            if (pceltFetched) *pceltFetched = got;
+            ULONG got = (ULONG)staged.v->size();
+            size_t copy_bytes = staged.v->size() * sizeof(void *);
+            bool ok = !pceltFetched || tt_poke_copy(pceltFetched, &got, sizeof(got));
+            bool poked_out = false;
+            if (ok && copy_bytes) {
+                poked_out = true;
+                ok = tt_poke_copy(rgelt, staged.v->data(), copy_bytes);
+            }
+            if (!ok) {
+                if (poked_out) {
+                    size_t wiped = 0;
+                    tt_poke_zero(rgelt, copy_bytes, &wiped);
+                }
+                if (pceltFetched) tt_poke_copy(pceltFetched, &zero, sizeof(zero));
+                return E_POINTER;
+            }
+            refs.give(rb);
+            delete rb;
+            for (void *p : *staged.v) refs.give(p);
             return got == celt ? S_OK : S_FALSE;
         }
         HRESULT WINAPI Skip(ULONG celt) override

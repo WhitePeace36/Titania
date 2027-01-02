@@ -1210,31 +1210,58 @@ public:
     HRESULT WINAPI Next(ULONG celt, IBackgroundCopyFile_ **rgelt, ULONG *pceltFetched) override
     {
         if (celt != 1 && !pceltFetched) return E_INVALIDARG;
-        if (pceltFetched && !tt_mem_writable(pceltFetched, sizeof(*pceltFetched))) return E_POINTER;
+        ULONG zero = 0;
+        if (pceltFetched && !tt_probe_poke_copy(pceltFetched, &zero, sizeof(zero))) return E_POINTER;
+        size_t rbytes = 0;
         if (celt > 0) {
-            size_t rbytes = 0;
             if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(*rgelt), &rbytes) || !tt_mem_writable(rgelt, rbytes))
                 return E_POINTER;
         }
         std::vector<std::shared_ptr<FileData>> batch;
+        size_t start = 0;
         {
             tt::SysvScopedLock l(mu_);
+            start = pos_;
             size_t avail = pos_ < items_.size() ? items_.size() - pos_ : 0;
             size_t take = std::min<size_t>(celt, avail);
             if (take && !tt::try_vec_grow(batch, take)) return E_OUTOFMEMORY;
             for (size_t i = 0; i < take; i++) batch.push_back(items_[pos_++]);
         }
-        ULONG fetched = 0;
+        std::vector<IBackgroundCopyFile_ *> staged;
+        if (!batch.empty() && !tt::try_vec_grow(staged, batch.size())) {
+            tt::SysvScopedLock l(mu_);
+            if (pos_ == start + batch.size()) pos_ = start;
+            return E_OUTOFMEMORY;
+        }
         for (size_t i = 0; i < batch.size(); i++) {
             auto *f = new (std::nothrow) BackgroundCopyFileImpl(job_, batch[i]);
             if (!f) {
-                for (ULONG k = 0; k < fetched; k++) { rgelt[k]->Release(); rgelt[k] = nullptr; }
-                if (pceltFetched) *pceltFetched = 0;
+                for (auto *p : staged) p->Release();
+                tt::SysvScopedLock l(mu_);
+                if (pos_ == start + batch.size()) pos_ = start;
                 return E_OUTOFMEMORY;
             }
-            rgelt[fetched++] = f;
+            staged.push_back(f);
         }
-        if (pceltFetched) *pceltFetched = fetched;
+        ULONG fetched = (ULONG)staged.size();
+        size_t copy_bytes = staged.size() * sizeof(*rgelt);
+        bool ok = !pceltFetched || tt_poke_copy(pceltFetched, &fetched, sizeof(fetched));
+        bool poked_out = false;
+        if (ok && copy_bytes) {
+            poked_out = true;
+            ok = tt_poke_copy(rgelt, staged.data(), copy_bytes);
+        }
+        if (!ok) {
+            if (poked_out) {
+                size_t wiped = 0;
+                tt_poke_zero(rgelt, copy_bytes, &wiped);
+            }
+            if (pceltFetched) tt_poke_copy(pceltFetched, &zero, sizeof(zero));
+            for (auto *p : staged) p->Release();
+            tt::SysvScopedLock l(mu_);
+            if (pos_ == start + batch.size()) pos_ = start;
+            return E_POINTER;
+        }
         return fetched == celt ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
@@ -3329,31 +3356,58 @@ public:
     HRESULT WINAPI Next(ULONG celt, IBackgroundCopyJob_ **rgelt, ULONG *pceltFetched) override
     {
         if (celt != 1 && !pceltFetched) return E_INVALIDARG;
-        if (pceltFetched && !tt_mem_writable(pceltFetched, sizeof(*pceltFetched))) return E_POINTER;
+        ULONG zero = 0;
+        if (pceltFetched && !tt_probe_poke_copy(pceltFetched, &zero, sizeof(zero))) return E_POINTER;
+        size_t rbytes = 0;
         if (celt > 0) {
-            size_t rbytes = 0;
             if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(*rgelt), &rbytes) || !tt_mem_writable(rgelt, rbytes))
                 return E_POINTER;
         }
         std::vector<std::shared_ptr<JobData>> batch;
+        size_t start = 0;
         {
             tt::SysvScopedLock l(mu_);
+            start = pos_;
             size_t avail = pos_ < items_.size() ? items_.size() - pos_ : 0;
             size_t take = std::min<size_t>(celt, avail);
             if (take && !tt::try_vec_grow(batch, take)) return E_OUTOFMEMORY;
             for (size_t i = 0; i < take; i++) batch.push_back(items_[pos_++]);
         }
-        ULONG fetched = 0;
+        std::vector<IBackgroundCopyJob_ *> staged;
+        if (!batch.empty() && !tt::try_vec_grow(staged, batch.size())) {
+            tt::SysvScopedLock l(mu_);
+            if (pos_ == start + batch.size()) pos_ = start;
+            return E_OUTOFMEMORY;
+        }
         for (size_t i = 0; i < batch.size(); i++) {
             auto *j = new (std::nothrow) BackgroundCopyJobImpl(batch[i]);
             if (!j) {
-                for (ULONG k = 0; k < fetched; k++) { rgelt[k]->Release(); rgelt[k] = nullptr; }
-                if (pceltFetched) *pceltFetched = 0;
+                for (auto *p : staged) p->Release();
+                tt::SysvScopedLock l(mu_);
+                if (pos_ == start + batch.size()) pos_ = start;
                 return E_OUTOFMEMORY;
             }
-            rgelt[fetched++] = j;
+            staged.push_back(j);
         }
-        if (pceltFetched) *pceltFetched = fetched;
+        ULONG fetched = (ULONG)staged.size();
+        size_t copy_bytes = staged.size() * sizeof(*rgelt);
+        bool ok = !pceltFetched || tt_poke_copy(pceltFetched, &fetched, sizeof(fetched));
+        bool poked_out = false;
+        if (ok && copy_bytes) {
+            poked_out = true;
+            ok = tt_poke_copy(rgelt, staged.data(), copy_bytes);
+        }
+        if (!ok) {
+            if (poked_out) {
+                size_t wiped = 0;
+                tt_poke_zero(rgelt, copy_bytes, &wiped);
+            }
+            if (pceltFetched) tt_poke_copy(pceltFetched, &zero, sizeof(zero));
+            for (auto *p : staged) p->Release();
+            tt::SysvScopedLock l(mu_);
+            if (pos_ == start + batch.size()) pos_ = start;
+            return E_POINTER;
+        }
         return fetched == celt ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override

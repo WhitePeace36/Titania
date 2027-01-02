@@ -2805,25 +2805,33 @@ static WINAPI NTSTATUS_ tt_BCryptRegisterProvider(const WCHAR *provider, ULONG f
     constexpr NTSTATUS_ ST_OBJECT_NAME_COLLISION_ = (NTSTATUS_)0xC0000035u;
     if (flags & ~CRYPT_OVERWRITE_) return ST_INVALID_PARAMETER;
     std::string prov_s;
-    if (!cng_read_wstr(provider, prov_s) || !reg || !tt_mem_readable(reg, sizeof(*reg)))
+    CRYPT_PROVIDER_REG_ reg_snap{};
+    if (!cng_read_wstr(provider, prov_s) || !reg || !tt_peek_copy(&reg_snap, reg, sizeof(reg_snap)))
         return ST_INVALID_PARAMETER;
     std::vector<std::string> aliases;
-    if (reg->cAliases > 0) {
+    if (reg_snap.cAliases > 0) {
         size_t abytes = 0;
-        if (reg->cAliases > 256 || !reg->rgpszAliases ||
-            !tt::checked_mul((size_t)reg->cAliases, sizeof(WCHAR *), &abytes) ||
-            !tt_mem_readable(reg->rgpszAliases, abytes))
+        if (!reg_snap.rgpszAliases ||
+            !tt::checked_mul((size_t)reg_snap.cAliases, sizeof(WCHAR *), &abytes) ||
+            !tt_mem_readable(reg_snap.rgpszAliases, abytes))
             return ST_INVALID_PARAMETER;
-        for (ULONG i = 0; i < reg->cAliases; i++) {
+        if (!tt::try_vec_grow(aliases, (size_t)reg_snap.cAliases)) return ST_NO_MEMORY;
+        for (ULONG i = 0; i < reg_snap.cAliases; i++) {
+            WCHAR *alias_ptr = nullptr;
+            if (!tt_peek_copy(&alias_ptr, reg_snap.rgpszAliases + i, sizeof(alias_ptr)))
+                return ST_INVALID_PARAMETER;
             std::string a;
-            if (!cng_read_wstr(reg->rgpszAliases[i], a)) return ST_INVALID_PARAMETER;
+            if (!cng_read_wstr(alias_ptr, a)) return ST_INVALID_PARAMETER;
             aliases.push_back(std::move(a));
         }
     }
     std::string img_um = "bcryptprimitives.dll";
-    if (reg->pUM && tt_mem_readable(reg->pUM, sizeof(CRYPT_IMAGE_REG_)) && reg->pUM->pszImage) {
-        std::string tmp;
-        if (cng_read_wstr(reg->pUM->pszImage, tmp)) img_um = std::move(tmp);
+    if (reg_snap.pUM) {
+        CRYPT_IMAGE_REG_ img_snap{};
+        if (tt_peek_copy(&img_snap, reg_snap.pUM, sizeof(img_snap)) && img_snap.pszImage) {
+            std::string tmp;
+            if (cng_read_wstr(img_snap.pszImage, tmp)) img_um = std::move(tmp);
+        }
     }
     std::string key = cng_upper(prov_s);
     auto &st = cng_cfg();

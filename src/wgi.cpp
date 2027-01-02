@@ -363,6 +363,7 @@ struct ViewIids { const GUID *view, *iterable, *iterator; const char16_t *name; 
 class View;
 class Iterator final : public tt::Com<Iterator, IIterator> {
     View *v_;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     UINT32 i_ = 0;
 public:
     explicit Iterator(View *v);
@@ -374,7 +375,7 @@ public:
     HRESULT WINAPI get_Current(IInspectable **v) override;
     HRESULT WINAPI TT_NOSP get_HasCurrent(BYTE *v) override;
     HRESULT WINAPI TT_NOSP MoveNext(BYTE *v) override;
-    HRESULT WINAPI GetMany(UINT32 cap, IInspectable **items, UINT32 *n) override;
+    HRESULT WINAPI TT_NOSP GetMany(UINT32 cap, IInspectable **items, UINT32 *n) override;
 };
 
 template <class T> inline bool zero_out(T **p) { return tt_poke(p, (T *)nullptr); }
@@ -471,7 +472,7 @@ public:
     }
 };
 Iterator::Iterator(View *v) : v_(v) { v_->AddRef(); }
-Iterator::~Iterator() { v_->Release(); }
+Iterator::~Iterator() { pthread_mutex_destroy(&mu_); v_->Release(); }
 HRESULT WINAPI TT_NOSP Iterator::QueryInterface(const GUID &iid, void **out)
 {
     GUID g{};
@@ -486,41 +487,92 @@ HRESULT WINAPI Iterator::GetIids(ULONG *c, GUID **g) { return tt_winrt_iids(c, g
 HRESULT WINAPI Iterator::get_Current(IInspectable **v)
 {
     if (!v || !tt_mem_writable(v, sizeof *v) || !tt_poke(v, (IInspectable *)nullptr)) return E_POINTER;
-    if (i_ >= v_->items.size()) return E_BOUNDS;
-    return wgi_out_ptr(v, v_->items[i_], true);
+    IInspectable *item = nullptr;
+    {
+        tt::ScopedLock l(mu_);
+        if (i_ >= v_->items.size()) return E_BOUNDS;
+        item = v_->items[i_];
+    }
+    return wgi_out_ptr(v, item, true);
 }
-HRESULT WINAPI TT_NOSP Iterator::get_HasCurrent(BYTE *v) { return wgi_poke_out(v, (BYTE)(i_ < v_->items.size())); }
+HRESULT WINAPI TT_NOSP Iterator::get_HasCurrent(BYTE *v)
+{
+    BYTE has = 0;
+    { tt::ScopedLock l(mu_); has = i_ < v_->items.size() ? 1 : 0; }
+    return wgi_poke_out(v, has);
+}
 HRESULT WINAPI TT_NOSP Iterator::MoveNext(BYTE *v)
 {
-    size_t next = i_ < v_->items.size() ? i_ + 1 : i_;
-    BYTE has = next < v_->items.size() ? 1 : 0;
-    if (!v || !tt_probe_poke_copy(v, &has, sizeof has)) return E_POINTER;
-    i_ = next;
+    if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+    BYTE has = 0;
+    UINT32 prev = 0, next = 0;
+    {
+        tt::ScopedLock l(mu_);
+        prev = i_;
+        next = i_ < v_->items.size() ? i_ + 1 : i_;
+        i_ = next;
+        has = next < v_->items.size() ? 1 : 0;
+    }
+    if (!tt_probe_poke_copy(v, &has, sizeof has)) {
+        tt::ScopedLock l(mu_);
+        if (i_ == next) i_ = prev;
+        return E_POINTER;
+    }
     return S_OK;
 }
-HRESULT WINAPI Iterator::GetMany(UINT32 cap, IInspectable **out, UINT32 *n)
+static HRESULT WINAPI __attribute__((noinline)) wgi_iter_get_many_staged(
+    View *v, pthread_mutex_t *mu, UINT32 *idx, UINT32 start, UINT32 take, IInspectable **out, UINT32 *n)
 {
-    if (!n || !tt_mem_writable(n, sizeof(*n)) || !tt_poke(n, (UINT32)0)) return E_POINTER;
+    std::vector<IInspectable *> staged;
+    if (!tt::try_vec_grow(staged, take)) {
+        tt::SysvScopedLock l(*mu);
+        if (*idx == start + take) *idx = start;
+        return E_OUTOFMEMORY;
+    }
+    for (UINT32 j = 0; j < take; j++) {
+        IInspectable *item = v->items[(size_t)start + j];
+        item->AddRef();
+        staged.push_back(item);
+    }
+    size_t copy_bytes = (size_t)take * sizeof(*out);
+    UINT32 zero = 0;
+    bool ok = tt_poke_copy(n, &take, sizeof(take));
+    bool poked_out = false;
+    if (ok) {
+        poked_out = true;
+        ok = tt_poke_copy(out, staged.data(), copy_bytes);
+    }
+    if (!ok) {
+        if (poked_out) {
+            size_t wiped = 0;
+            tt_poke_zero(out, copy_bytes, &wiped);
+        }
+        tt_poke_copy(n, &zero, sizeof(zero));
+        for (IInspectable *item : staged) item->Release();
+        tt::SysvScopedLock l(*mu);
+        if (*idx == start + take) *idx = start;
+        return E_POINTER;
+    }
+    return S_OK;
+}
+HRESULT WINAPI TT_NOSP Iterator::GetMany(UINT32 cap, IInspectable **out, UINT32 *n)
+{
+    UINT32 zero = 0;
+    if (!n || !tt_probe_poke_copy(n, &zero, sizeof(zero))) return E_POINTER;
     size_t bytes = 0;
     if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &bytes) || !tt_mem_writable(out, bytes) || !zero_out(out, bytes)))
         return E_POINTER;
-    UINT32 base = i_, k = 0;
-    for (; k < cap && i_ < v_->items.size(); k++, i_++) {
-        IInspectable *item = v_->items[i_];
-        item->AddRef();
-        if (!tt_poke(&out[k], item)) {
-            item->Release();
-            for (UINT32 j = 0; j < k; j++) { v_->items[base + j]->Release(); tt_poke(&out[j], (IInspectable *)nullptr); }
-            i_ = base;
-            return E_POINTER;
-        }
+    if (!cap) return S_OK;
+    UINT32 start = 0, take = 0;
+    {
+        tt::ScopedLock l(mu_);
+        start = i_;
+        size_t avail = i_ < v_->items.size() ? v_->items.size() - i_ : 0;
+        take = cap < avail ? cap : (UINT32)avail;
+        i_ = start + take;
     }
-    if (!tt_poke(n, k)) {
-        for (UINT32 j = 0; j < k; j++) { v_->items[base + j]->Release(); tt_poke(&out[j], (IInspectable *)nullptr); }
-        i_ = base;
-        return E_POINTER;
-    }
-    return S_OK;
+    if (!take) return S_OK;
+    return wgi_iter_get_many_staged(v_, &mu_, &i_, start, take, out, n);
 }
 
 const ViewIids vv_gamepad = { &IID_VV_Gamepad, &IID_IT_Gamepad, &IID_IR_Gamepad, u"Windows.Foundation.Collections.IVectorView`1<Windows.Gaming.Input.Gamepad>" };

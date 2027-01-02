@@ -102,19 +102,21 @@ static WINAPI DWORD tt_GetFriendlyNameOfCertA(const CERT_CONTEXT *pccert, char *
     return fn ? fn(pccert, 5 /* CERT_NAME_FRIENDLY_DISPLAY_TYPE */, 0, nullptr, pchBuffer, cchBuffer) : 0;
 }
 
-static WINAPI BOOL tt_CertViewPropertiesW(CERT_VIEWPROPERTIES_STRUCT_W_ *pCertViewInfo)
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_CertViewPropertiesW(CERT_VIEWPROPERTIES_STRUCT_W_ *pCertViewInfo)
 {
-    if (!pCertViewInfo || !tt_mem_readable(pCertViewInfo, sizeof *pCertViewInfo) ||
-        pCertViewInfo->dwSize != sizeof *pCertViewInfo || !pCertViewInfo->pCertContext)
+    CERT_VIEWPROPERTIES_STRUCT_W_ info;
+    if (!pCertViewInfo || !tt_peek_copy(&info, pCertViewInfo, sizeof info) ||
+        info.dwSize != sizeof info || !info.pCertContext)
         return fail(ERROR_INVALID_PARAMETER);
     TT_FIXME("CertViewPropertiesW(%p): non-interactive runtime\n", pCertViewInfo);
     return fail(ERROR_CANCELLED_);
 }
 
-static WINAPI BOOL tt_CertViewPropertiesA(CERT_VIEWPROPERTIES_STRUCT_A_ *pCertViewInfo)
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_CertViewPropertiesA(CERT_VIEWPROPERTIES_STRUCT_A_ *pCertViewInfo)
 {
-    if (!pCertViewInfo || !tt_mem_readable(pCertViewInfo, sizeof *pCertViewInfo) ||
-        pCertViewInfo->dwSize != sizeof *pCertViewInfo || !pCertViewInfo->pCertContext)
+    CERT_VIEWPROPERTIES_STRUCT_A_ info;
+    if (!pCertViewInfo || !tt_peek_copy(&info, pCertViewInfo, sizeof info) ||
+        info.dwSize != sizeof info || !info.pCertContext)
         return fail(ERROR_INVALID_PARAMETER);
     TT_FIXME("CertViewPropertiesA(%p): non-interactive runtime\n", pCertViewInfo);
     return fail(ERROR_CANCELLED_);
@@ -157,11 +159,12 @@ static WINAPI BOOL tt_CertTrustCertPolicy(PROV_DATA *pProvData, DWORD idxSigner,
     return s.dwError == 0;
 }
 
-static WINAPI LONG tt_CertTrustFinalPolicy(PROV_DATA *pProvData)
+static WINAPI __attribute__((no_stack_protector)) LONG tt_CertTrustFinalPolicy(PROV_DATA *pProvData)
 {
-    if (!pProvData || !tt_mem_readable(pProvData, sizeof *pProvData)) return (LONG)E_INVALIDARG_;
-    if (pProvData->dwFinalError != 0) return (LONG)pProvData->dwFinalError;
-    if (pProvData->csSigners == 0 || !pProvData->pasSigners) return (LONG)TRUST_E_NOSIGNATURE_;
+    PROV_DATA pd;
+    if (!pProvData || !tt_peek_copy(&pd, pProvData, sizeof pd)) return (LONG)E_INVALIDARG_;
+    if (pd.dwFinalError != 0) return (LONG)pd.dwFinalError;
+    if (pd.csSigners == 0 || !pd.pasSigners) return (LONG)TRUST_E_NOSIGNATURE_;
     return 0; /* S_OK */
 }
 
