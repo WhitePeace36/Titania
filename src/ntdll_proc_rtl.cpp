@@ -861,10 +861,10 @@ static WINAPI NTSTATUS tt_RtlRegisterSecureMemoryCacheCallback(SECURE_MEM_CB cal
     return tt_secure_mem_cache_register((void *)callback, false);
 }
 
-bool tt_secure_mem_cache_deregister(void *callback)
+[[gnu::noinline]] bool tt_secure_mem_cache_deregister(void *callback)
 {
     if (!callback) return false;
-    tt::ScopedLock l(g_sec_mem_lock);
+    tt::SysvScopedLock l(g_sec_mem_lock);
     for (auto it = g_sec_mem_cbs.begin(); it != g_sec_mem_cbs.end(); ++it) {
         if (it->cb == callback) {
             g_sec_mem_cbs.erase(it);
@@ -2671,6 +2671,7 @@ static WINAPI NTSTATUS tt_RtlSwitchedVVI(void *ver_info, ULONG type_mask, ULONG6
 
 static WINAPI NTSTATUS tt_RtlDeregisterSecureMemoryCacheCallback(SECURE_MEM_CB cb)
 {
+    if (!cb) return ST_NOT_FOUND_P;
     return tt_secure_mem_cache_deregister((void *)cb) ? ST_SUCCESS : ST_NOT_FOUND_P;
 }
 
@@ -3058,13 +3059,17 @@ static WINAPI void *tt_RtlCommitDebugInfo(void *buf, SIZE_T size)
     }
     return p;
 }
+[[gnu::noinline]] static void rtl_decommit_debug_info_sysv(void *p)
+{
+    bool owned = false;
+    { tt::SysvScopedLock l(g_rtl_dbg_mu); owned = (g_rtl_dbg_allocs.erase(p) != 0); }
+    if (owned) tt_heap_free(p);
+}
 static WINAPI void tt_RtlDeCommitDebugInfo(void *buf, void *p, SIZE_T size)
 {
     (void)buf; (void)size;
     if (!p) return;
-    bool owned = false;
-    { tt::ScopedLock l(g_rtl_dbg_mu); owned = (g_rtl_dbg_allocs.erase(p) != 0); }
-    if (owned) tt_heap_free(p);
+    rtl_decommit_debug_info_sysv(p);
 }
 static WINAPI NTSTATUS tt_RtlSetProcessDebugInformation(HANDLE pid, ULONG flags, void *buf)
 { (void)pid; (void)flags; (void)buf; return ST_SUCCESS; }

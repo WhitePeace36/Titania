@@ -1946,9 +1946,10 @@ public:
         if (res) tt_VariantInit(res);
         if (flags & 2 /* DISPATCH_PROPERTYGET */) {
             if (id == kDispidNormalFirst + 2) {
-                LONG v = 0; HRESULT hr = get_readyState(&v);
-                if (hr >= 0 && res) { res->vt = VT_I4; res->lVal = v; }
-                return hr;
+                LONG v = 0;
+                { tt::SysvScopedLock l(mu_); v = ready_state_; }
+                if (res) { res->vt = VT_I4; res->lVal = v; }
+                return S_OK;
             }
             if (id == kDispidNormalFirst + 4) {
                 BSTR b = nullptr; HRESULT hr = get_responseText(&b);
@@ -1956,9 +1957,14 @@ public:
                 return hr;
             }
             if (id == kDispidNormalFirst + 6) {
-                LONG v = 0; HRESULT hr = get_status(&v);
-                if (hr >= 0 && res) { res->vt = VT_I4; res->lVal = v; }
-                return hr;
+                LONG v = 0;
+                {
+                    tt::SysvScopedLock l(mu_);
+                    if (ready_state_ < 2) return E_FAIL;
+                    v = status_;
+                }
+                if (res) { res->vt = VT_I4; res->lVal = v; }
+                return S_OK;
             }
             if (id == kDispidNormalFirst + 7) {
                 BSTR b = nullptr; HRESULT hr = get_statusText(&b);
@@ -1966,9 +1972,10 @@ public:
                 return hr;
             }
             if (id == kDispidNormalFirst + 15) {
-                LONG v = 0; HRESULT hr = xhr2_.get_timeout(&v);
-                if (hr >= 0 && res) { res->vt = VT_I4; res->lVal = v; }
-                return hr;
+                LONG v = 0;
+                { tt::SysvScopedLock l(mu_); v = timeout_ms_; }
+                if (res) { res->vt = VT_I4; res->lVal = v; }
+                return S_OK;
             }
         }
         return DISP_E_MEMBERNOTFOUND;
@@ -1988,7 +1995,7 @@ public:
         tt_VariantInit(p);
         tt::TryBuf snap;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (ready_state_ < 3) return E_FAIL;
             if (!snap.append(resp_body_.data(), resp_body_.size())) return E_OUTOFMEMORY;
         }
@@ -3033,7 +3040,7 @@ public:
         std::string ct;
         bool has = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (has_content_type_) {
                 if (!tt::try_str_reserve(ct, content_type_.size())) return E_OUTOFMEMORY;
                 ct = content_type_;

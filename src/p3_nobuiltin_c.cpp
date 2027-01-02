@@ -432,15 +432,24 @@ static bool is_valid_runtime(JsRuntimeHandle h, JsRuntimeObj **out)
     return true;
 }
 
+template <bool Sysv = false>
 static bool is_valid_context(JsContextRef ref, JsContextObj **out)
 {
     if (!ref) return false;
     JsState &st = js_state();
-    tt::ScopedLock lk(st.mu);
-    auto *ctx = (JsContextObj *)ref;
-    if (st.contexts.find(ctx) == st.contexts.end() || ctx->magic != kJsContextMagic) return false;
-    *out = ctx;
-    return true;
+    if constexpr (Sysv) {
+        tt::SysvScopedLock lk(st.mu);
+        auto *ctx = (JsContextObj *)ref;
+        if (st.contexts.find(ctx) == st.contexts.end() || ctx->magic != kJsContextMagic) return false;
+        *out = ctx;
+        return true;
+    } else {
+        tt::ScopedLock lk(st.mu);
+        auto *ctx = (JsContextObj *)ref;
+        if (st.contexts.find(ctx) == st.contexts.end() || ctx->magic != kJsContextMagic) return false;
+        *out = ctx;
+        return true;
+    }
 }
 
 static bool is_valid_value(JsValueRef ref, JsValueObj **out)
@@ -3907,7 +3916,7 @@ public:
         ULONG r = (ULONG)ref_.fetch_sub(1) - 1u;
         if (r == 0) {
             JsContextObj *valid = nullptr;
-            if (ctx_ && is_valid_context(ctx_, &valid)) valid->enumerating_heap = false;
+            if (ctx_ && is_valid_context<true>(ctx_, &valid)) valid->enumerating_heap = false;
             delete this;
         }
         return r;

@@ -556,7 +556,12 @@ struct FontFaceReference final : tt::Com<FontFaceReference, IDWriteFontFaceRefer
 
 tt::ComPtr<FontFaceReference> as_font_face_ref(IDWriteFontFaceReference *r)
 {
-    return FontFaceReference::live().acquire(r);
+    if (!r) return {};
+    auto &ls = FontFaceReference::live();
+    tt::SysvScopedLock l(ls.lock);
+    auto it = ls.map.find(r);
+    if (it == ls.map.end() || !it->second->try_addref()) return {};
+    return tt::ComPtr<FontFaceReference>(it->second);
 }
 
 static bool axis_values_equal(const std::vector<DWRITE_FONT_AXIS_VALUE_> &a, const DWRITE_FONT_AXIS_VALUE_ *b, size_t bn)
@@ -1686,7 +1691,12 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
 
 tt::ComPtr<FontSet> as_font_set(IDWriteFontSet *fs)
 {
-    return font_set_live().acquire(fs);
+    if (!fs) return {};
+    auto &ls = font_set_live();
+    tt::SysvScopedLock l(ls.lock);
+    auto it = ls.map.find(fs);
+    if (it == ls.map.end() || !it->second->try_addref()) return {};
+    return tt::ComPtr<FontSet>(it->second);
 }
 
 /* ================================================================== IDWriteFontSetBuilder */

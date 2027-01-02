@@ -4191,7 +4191,7 @@ static WINAPI BOOL tt_CryptFreeOIDFunctionAddress(void *hfunc, DWORD flags)
     if (!hfunc) return TRUE;
     oid_func_addr *found = nullptr;
     {
-        tt::ScopedWrLock l(oid_lock);
+        tt::SysvScopedWrLock l(oid_lock);
         if (oid_addrs) {
             for (auto *a : *oid_addrs) {
                 if (a == hfunc && a->magic == 0x4144494F && !a->closed) {

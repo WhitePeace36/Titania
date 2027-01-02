@@ -796,11 +796,15 @@ static WINAPI DWORD tt_GetIfTable2Ex(int level, void **table)
     if ((unsigned)level > 2) return ERR_INVALID_PARAMETER;
     return tt_GetIfTable2(table);
 }
+[[gnu::noinline]] static void free_mib_table_sysv(void *p)
+{
+    { tt::SysvScopedLock l(g_mib_lock); if (!g_mib_tables.erase(p)) return; }
+    tt_heap_free(p);
+}
 static WINAPI void tt_FreeMibTable(void *p)
 {
     if (!p) return;
-    { tt::ScopedLock l(g_mib_lock); if (!g_mib_tables.erase(p)) return; }
-    tt_heap_free(p);
+    free_mib_table_sysv(p);
 }
 bool tt_net::find_if(const std::vector<ifc> &list, uint64_t luid, DWORD index, const ifc **out)
 {
@@ -2071,12 +2075,10 @@ static inline bool iphlp_shutting_down()
     auto fn = (BOOLEAN (WINAPI *)(void))tt_cached_builtin(&s, "ntdll", "RtlDllShutdownInProgress");
     return fn && fn();
 }
-static WINAPI BOOL tt_CancelIPChangeNotify(OV_ *ov)
+[[gnu::noinline]] static BOOL cancel_ip_change_notify_sysv(OV_ *ov)
 {
-    tt_set_last_error(0);
-    if (!ov) return FALSE;
     {
-        tt::ScopedLock l(note_lock);
+        tt::SysvScopedLock l(note_lock);
         bool found = false;
         for (std::vector<ip_waiter> *w : { &addr_waiters, &route_waiters }) {
             for (size_t k = 0; k < w->size(); k++) {
@@ -2099,11 +2101,17 @@ static WINAPI BOOL tt_CancelIPChangeNotify(OV_ *ov)
      * ERROR_OPERATION_ABORTED (bug: neither; a program waiting for its notification thread hung) */
     tt_overlapped_complete(nullptr, ov, 0xC0000120 /* STATUS_CANCELLED */, 0, false);
     {
-        tt::ScopedLock l(note_lock);
+        tt::SysvScopedLock l(note_lock);
         ip_completing.end(&note_cond);
         __atomic_sub_fetch(&ip_waiters_active, 1u, __ATOMIC_RELEASE);
     }
     return TRUE;
+}
+static WINAPI BOOL tt_CancelIPChangeNotify(OV_ *ov)
+{
+    tt_set_last_error(0);
+    if (!ov) return FALSE;
+    return cancel_ip_change_notify_sysv(ov);
 }
 /* LIFE-3: cancel and drain pending NotifyAddrChange / NotifyRouteChange / NSI requests of a dying thread
  * before its stack/OVERLAPPED can be freed (called from iocp.cpp tt_io_thread_exit). */

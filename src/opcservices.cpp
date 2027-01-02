@@ -858,7 +858,14 @@ public:
         bool same = (dst == this);
         PartContentStream *peer_raw = nullptr;
         if (!same) {
-            tt::ComPtr<PartContentStream> peer = PartContentStream::acquire(dst);
+            PartContentStream *raw = nullptr;
+            {
+                auto &ls = PartContentStream::live();
+                tt::SysvScopedLock l(ls.lock);
+                auto it = ls.map.find(dst);
+                if (it != ls.map.end() && it->second->try_addref()) raw = it->second;
+            }
+            tt::ComPtr<PartContentStream> peer(raw);
             if (peer && peer->buf_ == buf_) {
                 same = true;
                 peer_raw = peer.get();
@@ -1346,6 +1353,12 @@ public:
         return gen_;
     }
 
+    uint64_t generation_sysv()
+    {
+        tt::SysvScopedLock l(lock_);
+        return gen_;
+    }
+
     bool empty()
     {
         tt::SysvScopedLock l(lock_);
@@ -1648,7 +1661,7 @@ HRESULT WINAPI OpcRelationshipEnumObj::MovePrevious(BOOL *has_previous)
 HRESULT WINAPI OpcRelationshipEnumObj::GetCurrent(IOpcRelationship **relationship)
 {
     if (!probe_out(relationship)) return E_POINTER;
-    if (set_->generation() != gen_) return OPC_E_ENUM_COLLECTION_CHANGED_;
+    if (set_->generation_sysv() != gen_) return OPC_E_ENUM_COLLECTION_CHANGED_;
     if (pos_ < 0 || pos_ >= (int64_t)items_.size()) return OPC_E_ENUM_INVALID_POSITION_;
     auto *item = items_[(size_t)pos_];
     return tt::com_publish(relationship, static_cast<IOpcRelationship *>(item), item);
@@ -1657,7 +1670,7 @@ HRESULT WINAPI OpcRelationshipEnumObj::GetCurrent(IOpcRelationship **relationshi
 HRESULT WINAPI OpcRelationshipEnumObj::Clone(IOpcRelationshipEnumerator **enumerator)
 {
     if (!probe_out(enumerator)) return E_POINTER;
-    if (set_->generation() != gen_) return OPC_E_ENUM_COLLECTION_CHANGED_;
+    if (set_->generation_sysv() != gen_) return OPC_E_ENUM_COLLECTION_CHANGED_;
     std::vector<OpcRelationshipObj *> copy = items_;
     for (auto *r : copy) r->AddRef();
     auto *c = new (std::nothrow) OpcRelationshipEnumObj(set_, gen_, std::move(copy), pos_);
@@ -1838,6 +1851,12 @@ public:
     uint64_t generation()
     {
         tt::ScopedLock l(lock_);
+        return gen_;
+    }
+
+    uint64_t generation_sysv()
+    {
+        tt::SysvScopedLock l(lock_);
         return gen_;
     }
 
@@ -2033,7 +2052,7 @@ HRESULT WINAPI OpcPartEnumObj::MovePrevious(BOOL *has_previous)
 HRESULT WINAPI OpcPartEnumObj::GetCurrent(IOpcPart **part)
 {
     if (!probe_out(part)) return E_POINTER;
-    if (set_->generation() != gen_) return OPC_E_ENUM_COLLECTION_CHANGED_;
+    if (set_->generation_sysv() != gen_) return OPC_E_ENUM_COLLECTION_CHANGED_;
     if (pos_ < 0 || pos_ >= (int64_t)items_.size()) return OPC_E_ENUM_INVALID_POSITION_;
     auto *item = items_[(size_t)pos_];
     return tt::com_publish(part, static_cast<IOpcPart *>(item), item);
@@ -2042,7 +2061,7 @@ HRESULT WINAPI OpcPartEnumObj::GetCurrent(IOpcPart **part)
 HRESULT WINAPI OpcPartEnumObj::Clone(IOpcPartEnumerator **enumerator)
 {
     if (!probe_out(enumerator)) return E_POINTER;
-    if (set_->generation() != gen_) return OPC_E_ENUM_COLLECTION_CHANGED_;
+    if (set_->generation_sysv() != gen_) return OPC_E_ENUM_COLLECTION_CHANGED_;
     std::vector<OpcPartObj *> copy = items_;
     for (auto *p : copy) p->AddRef();
     auto *c = new (std::nothrow) OpcPartEnumObj(set_, gen_, std::move(copy), pos_);

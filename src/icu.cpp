@@ -16,6 +16,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/stack_room.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include <stdarg.h>
 #include <map>
@@ -177,7 +178,7 @@ template <> struct icu_thunk<&ucnv_setFromUCallBack> {
         std::unique_ptr<UcnvCbBridge> old_bridge;
         bool map_oom = false;
         {
-            tt::ScopedLock lk(g_ucnv_cb_lock);
+            tt::SysvScopedLock lk(g_ucnv_cb_lock);
             auto it = g_from_cb_map.find(converter);
             if (next_bridge) {
                 if (it != g_from_cb_map.end()) {
@@ -260,7 +261,7 @@ template <> struct icu_thunk<&ucnv_setToUCallBack> {
         std::unique_ptr<UcnvCbBridge> old_bridge;
         bool map_oom = false;
         {
-            tt::ScopedLock lk(g_ucnv_cb_lock);
+            tt::SysvScopedLock lk(g_ucnv_cb_lock);
             auto it = g_to_cb_map.find(converter);
             if (next_bridge) {
                 if (it != g_to_cb_map.end()) {
@@ -335,7 +336,7 @@ void clone_ucnv_cb_bridges(const UConverter *src, UConverter *dst)
     void *from_fn = nullptr, *to_fn = nullptr;
     const void *from_ctx = nullptr, *to_ctx = nullptr;
     {
-        tt::ScopedLock lk(g_ucnv_cb_lock);
+        tt::SysvScopedLock lk(g_ucnv_cb_lock);
         auto fit = g_from_cb_map.find(src);
         if (fit != g_from_cb_map.end() && fit->second) {
             from_fn = fit->second->win_fn;
@@ -373,7 +374,7 @@ template <> struct icu_thunk<&ucnv_close> {
     {
         ucnv_close(converter);
         if (converter) {
-            tt::ScopedLock lk(g_ucnv_cb_lock);
+            tt::SysvScopedLock lk(g_ucnv_cb_lock);
             g_from_cb_map.erase(converter);
             g_to_cb_map.erase(converter);
         }

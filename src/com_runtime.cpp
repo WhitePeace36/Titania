@@ -3831,7 +3831,7 @@ public:
         if (!obj) return E_INVALIDARG;
         bool found = false;
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             for (size_t i = 0; i < bound_.size(); i++)
                 if (bound_[i] == obj) { bound_.erase(bound_.begin() + (long)i); found = true; break; }
         }

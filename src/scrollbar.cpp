@@ -1453,16 +1453,24 @@ static WINAPI BOOL tt_FlatSB_SetScrollProp(HWND h, UINT p, INT_PTR v, BOOL r)
     if (r) { redraw(h, SB_HORZ); redraw(h, SB_VERT); }
     return TRUE;
 }
-static WINAPI BOOL tt_FlatSB_GetScrollPropPtr(HWND h, UINT p, INT_PTR *v)
+template <bool Sysv>
+static inline BOOL flat_sb_get_scroll_prop_ptr_impl(HWND h, UINT p, INT_PTR *v)
 {
     if (!v || !tt_window_get(h)) return FALSE;
     if (!flat_bloom.may_match((uintptr_t)h)) return FALSE;
     flat_sb f;
     {
-        tt::ScopedRdLock l(sb_lock);
-        auto it = flat_map.find(h);
-        if (it == flat_map.end()) return FALSE;
-        f = it->second;
+        if constexpr (Sysv) {
+            tt::SysvScopedRdLock l(sb_lock);
+            auto it = flat_map.find(h);
+            if (it == flat_map.end()) return FALSE;
+            f = it->second;
+        } else {
+            tt::ScopedRdLock l(sb_lock);
+            auto it = flat_map.find(h);
+            if (it == flat_map.end()) return FALSE;
+            f = it->second;
+        }
     }
     INT_PTR val = 0;
     switch (p) {
@@ -1482,11 +1490,15 @@ static WINAPI BOOL tt_FlatSB_GetScrollPropPtr(HWND h, UINT p, INT_PTR *v)
     }
     return tt_poke(v, val) ? TRUE : FALSE;
 }
+static WINAPI BOOL tt_FlatSB_GetScrollPropPtr(HWND h, UINT p, INT_PTR *v)
+{
+    return flat_sb_get_scroll_prop_ptr_impl<false>(h, p, v);
+}
 static WINAPI BOOL tt_FlatSB_GetScrollProp(HWND h, UINT p, int *v)
 {
     if (!v) return FALSE;
     INT_PTR val = 0;
-    if (!tt_FlatSB_GetScrollPropPtr(h, p, &val)) return FALSE;
+    if (!flat_sb_get_scroll_prop_ptr_impl<true>(h, p, &val)) return FALSE;
     return tt_poke(v, (int)val) ? TRUE : FALSE;
 }
 
