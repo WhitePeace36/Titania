@@ -31628,3 +31628,11 @@ tests/test_h90_p1_perf1_1440.c         ^test_h90_p1_perf1_1440\b
 src/rtl.cpp                            ^test_h90_p1_perf2_1440\b
 src/kernel32.cpp                       ^test_h90_p1_perf2_1440\b
 tests/test_h90_p1_perf2_1440.c         ^test_h90_p1_perf2_1440\b
+# test_h90_p1_perf3_1440: Bug Hunt 90 P2+P3 Hot-Path Perf Batch 3 (H90-PRF-07/09/10/12/16/17)
+src/ws2_32_ext.cpp                     ^test_h90_p1_perf3_1440\b
+src/winmm_wave.cpp                     ^test_h90_p1_perf3_1440\b
+src/user32_rawinput.cpp                ^test_h90_p1_perf3_1440\b
+src/msvcrt_str.cpp                     ^test_h90_p1_perf3_1440\b
+src/sync.cpp                           ^test_h90_p1_perf3_1440\b
+src/dcomp.cpp                          ^test_h90_p1_perf3_1440\b
+tests/test_h90_p1_perf3_1440.c         ^test_h90_p1_perf3_1440\b

@@ -651,18 +651,32 @@ static char ***env_first_ptr(CrtEnv<char> &) { CrtStrLowData *d = crt_str_low();
 static WCHAR ***env_first_ptr(CrtEnv<WCHAR> &) { CrtStrLowData *d = crt_str_low(); return d ? &d->crt_winitenv : nullptr; }
 #endif
 
-static size_t env_len(const char *s) { return strlen(s); }
-static size_t env_len(const WCHAR *s) { return wcslen16(s); }
-/* the Unicode case rule of the process environment (the host's towlower knows ASCII only) */
-static WCHAR env_up(WCHAR c)
+static inline __attribute__((always_inline)) size_t env_len(const char *s)
 {
-    if (c < 0x80) return c >= 'a' && c <= 'z' ? (WCHAR)(c - 32) : c;
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+static inline __attribute__((always_inline)) size_t env_len(const WCHAR *s)
+{
+    size_t n = 0;
+    while (rd16(s + n)) n++;
+    return n;
+}
+/* the Unicode case rule of the process environment (the host's towlower knows ASCII only) */
+static CDECL __attribute__((noinline, cold)) WCHAR env_up_nonascii_ms(WCHAR c)
+{
     tt_nls_case(nullptr, true, &c, 1, &c, 1);
     return c;
 }
+static inline __attribute__((always_inline)) WCHAR env_up(WCHAR c)
+{
+    if (__builtin_expect(c < 0x80, 1)) return c >= 'a' && c <= 'z' ? (WCHAR)(c - 32) : c;
+    return env_up_nonascii_ms(c);
+}
 /* names compare without case: ASCII inline, anything else as characters of the ANSI code page (Windows:
    _mbsnbicoll), in fixed buffers because the caller holds crt_env_lock. 1: "name=", 0: another entry, -1: e cannot be read */
-[[gnu::noinline]] static int env_name_eq_acp(const char *e, const char *n, size_t l)
+static CDECL __attribute__((noinline, cold)) int env_name_eq_acp_ms(const char *e, const char *n, size_t l)
 {
     char c[256]; WCHAR a[256], b[256];
     if (l > 255) return 0;
@@ -675,17 +689,17 @@ static WCHAR env_up(WCHAR c)
     for (int i = 0; i < na; i++) if (env_up(a[i]) != env_up(b[i])) return 0;
     return c[l] == '=';
 }
-static int env_name_eq(const char *e, const char *n, size_t l)
+static inline __attribute__((always_inline)) int env_name_eq(const char *e, const char *n, size_t l)
 {
     char c;
     for (const char *const end = n + l; n != end; e++, n++) {   /* (n has no NUL, so this ends at e's) */
         if (!tt_peek_char(e, &c)) return -1;
         const unsigned d = (unsigned char)c ^ (unsigned char)*n;
-        if (d && (d != 0x20 || (unsigned char)((c | 0x20) - 'a') > 'z' - 'a')) return (c | *n) & 0x80 ? env_name_eq_acp(e - (n - (end - l)), end - l, l) : 0;
+        if (d && (d != 0x20 || (unsigned char)((c | 0x20) - 'a') > 'z' - 'a')) return (c | *n) & 0x80 ? env_name_eq_acp_ms(e - (n - (end - l)), end - l, l) : 0;
     }
     return tt_peek_char(e, &c) ? c == '=' : -1;
 }
-static int env_name_eq(const WCHAR *e, const WCHAR *n, size_t l)
+static inline __attribute__((always_inline)) int env_name_eq(const WCHAR *e, const WCHAR *n, size_t l)
 {
     WCHAR c;
     for (const WCHAR *const end = n + l; n != end; e++, n++) {
@@ -719,7 +733,7 @@ template <class C> static C *env_keep(C *s)
     return d;
 }
 /* name's entry in the table v, or NULL */
-template <class C> static C *env_find(C *const *v, const C *name, size_t l)
+template <class C> static CDECL TT_NOSP C *env_find(C *const *v, const C *name, size_t l)
 {
     for (void *e;; v++) {
         C c;
@@ -876,6 +890,15 @@ static int env_put_u8(const char *s, bool wide, bool ucrt, bool raw_narrow = fal
     errno = ok ? saved : ENOMEM;
     return ok ? 0 : -1;
 }
+template <class C> static CDECL __attribute__((noinline, cold)) bool env_ensure_ms(CrtEnv<C> *t)
+{
+    tt::ScopedFastWrLock wl(crt_env_lock);
+    return env_ensure(*t);
+}
+static CDECL __attribute__((noinline, cold)) void env_raise_fault_ms(void)
+{
+    tt_raise_guest_fault(false);
+}
 /* the value of name: the pointer into the table (dup false, getenv) or a malloc'd copy made under the lock
    (the _s forms: another thread's _putenv frees the entry). The name is measured before the lock is taken, so a
    bad pointer faults in the caller's code while the runtime holds no lock. raise false: a table that cannot be read has nothing */
@@ -886,8 +909,7 @@ template <bool dup, bool raise = true, class C> [[gnu::always_inline]] static in
     if (!tp) return nullptr;
     for (;;) {
         if (__builtin_expect(!__atomic_load_n(tp, __ATOMIC_ACQUIRE), 0)) {
-            tt::ScopedFastWrLock wl(crt_env_lock);
-            if (!env_ensure(t)) return nullptr;
+            if (!env_ensure_ms(&t)) return nullptr;
         }
         C *r = nullptr;
         {
@@ -895,20 +917,35 @@ template <bool dup, bool raise = true, class C> [[gnu::always_inline]] static in
             C **v = __atomic_load_n(tp, __ATOMIC_ACQUIRE);   /* once: the program writes it without our lock */
             if (__builtin_expect(v != nullptr, 1)) r = env_find<C>(v, name, l);
             if ((uintptr_t)r + 1 > 1) {   /* neither NULL nor ENV_BAD */
-                if (!dup) return r + l + 1;
-                r = env_dup(r + l + 1);
+                if constexpr (!dup) return r + l + 1;
+                else r = env_dup(r + l + 1);
             }
         }
         if (__builtin_expect(r != ENV_BAD<C>, 1)) return r;
-        if (!raise) return nullptr;
-        tt_raise_guest_fault(false);
+        if constexpr (!raise) return nullptr;
+        env_raise_fault_ms();
     }
 }
-static __attribute__((noinline, cold)) void trace_env_w(const char *fn, const WCHAR *n, void *ra, const void *v)
+static CDECL __attribute__((noinline, cold)) void trace_env_a_ms(const char *fn, const char *n, void *ra, const void *v)
+{
+    tt_trace_env(fn, n, ra, v);
+}
+static CDECL __attribute__((noinline, cold)) void trace_env_w_ms(const char *fn, const WCHAR *n, void *ra, const void *v)
 {
     char *a = tt_w2u(n, -1);
     tt_trace_env(fn, a ? a : "", ra, v);
     free(a);
+}
+template <crt_dll D> static CDECL __attribute__((noinline, cold)) char *getenv_null_ms(void)
+{
+    crt_refuse<D>(EINVAL);
+    return nullptr;
+}
+static CDECL __attribute__((noinline, cold)) WCHAR *wgetenv_null_ms(void)
+{
+    tt_crt_invalid_parameter();
+    errno = EINVAL;
+    return nullptr;
 }
 char *tt_crt::env_dup_a(const char *n)
 {
@@ -919,7 +956,7 @@ char *tt_crt::env_dup_a(const char *n)
 WCHAR *tt_crt::env_dup_w(const WCHAR *n)
 {
     WCHAR *v = n ? env_value<true>(env_w, n) : nullptr;
-    if (__builtin_expect(tt_debug && n, 0)) trace_env_w("_wgetenv_s", n, __builtin_return_address(0), v);
+    if (__builtin_expect(tt_debug && n, 0)) trace_env_w_ms("_wgetenv_s", n, __builtin_return_address(0), v);
     return v;
 }
 /* the runtime's own readers (PATH, ComSpec, TMP, TZ): a copy, so another thread's _putenv cannot free it, and from
@@ -932,18 +969,18 @@ WCHAR *tt_crt::env_dup_for(const WCHAR *name, bool wide)
     free(n); free(v);
     return w;
 }
-template <crt_dll D> static CDECL char *tt_getenv(const char *n)
+template <crt_dll D> static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) char *tt_getenv(const char *n)
 {
-    if (!n) { crt_refuse<D>(EINVAL); return nullptr; }
+    if (__builtin_expect(!n, 0)) return getenv_null_ms<D>();
     char *v = env_value<false>(env_a, n);
-    if (__builtin_expect(tt_debug, 0)) tt_trace_env("getenv", n, __builtin_return_address(0), v);
+    if (__builtin_expect(tt_debug, 0)) trace_env_a_ms("getenv", n, __builtin_return_address(0), v);
     return v;
 }
-CDECL WCHAR *tt_crt::tt__wgetenv(const WCHAR *n)
+CDECL TT_NOSP WCHAR *tt_crt::tt__wgetenv(const WCHAR *n)
 {
-    if (!n) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
+    if (__builtin_expect(!n, 0)) return wgetenv_null_ms();
     WCHAR *v = env_value<false>(env_w, n);
-    if (__builtin_expect(tt_debug, 0)) trace_env_w("_wgetenv", n, __builtin_return_address(0), v);
+    if (__builtin_expect(tt_debug, 0)) trace_env_w_ms("_wgetenv", n, __builtin_return_address(0), v);
     return v;
 }
 /* getenv_s (UCRT common_getenv_s): a NULL length, or a buffer/size pair that disagrees, is an invalid parameter;

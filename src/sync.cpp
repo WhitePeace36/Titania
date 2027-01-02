@@ -3159,15 +3159,9 @@ static void tls_apc_flush(void)
         free(a);
     }
 }
-static struct tt_apc *apc_alloc(void)
+static WINAPI __attribute__((noinline, cold)) struct tt_apc *apc_alloc_slow_ms(void)
 {
-    struct tt_apc *a = tls_free_apcs;
-    if (__builtin_expect(a != nullptr, 1)) {
-        tls_free_apcs = a->next;
-        tls_free_apcs_n--;
-        memset(a, 0, sizeof *a);
-        return a;
-    }
+    struct tt_apc *a = nullptr;
     if (__atomic_load_n(&g_apc_pool.n, __ATOMIC_RELAXED) > 0) {
         apc_pool_lock();
         if ((a = g_apc_pool.head)) {
@@ -3178,6 +3172,17 @@ static struct tt_apc *apc_alloc(void)
     }
     if (a) { memset(a, 0, sizeof *a); return a; }
     return (struct tt_apc *)calloc(1, sizeof *a);
+}
+static struct tt_apc *apc_alloc(void)
+{
+    struct tt_apc *a = tls_free_apcs;
+    if (__builtin_expect(a != nullptr, 1)) {
+        tls_free_apcs = a->next;
+        tls_free_apcs_n--;
+        memset(a, 0, sizeof *a);
+        return a;
+    }
+    return apc_alloc_slow_ms();
 }
 static void apc_free(struct tt_apc *a)
 {
@@ -3291,7 +3296,9 @@ static TT_AI bool alert_take(tt_thread *t) { return __atomic_exchange_n(&t->user
 
 void tt_apc_drop_free(ULONG_PTR p) { free((void *)p); }
 void tt_sock_apc_kick(tt_thread *t);   /* ws2_32.cpp */
-static int apc_append(tt_thread *t, struct tt_apc **slot, struct tt_apc *a)   /* 0: t has ended; 2: it is the only one in the list */
+static WINAPI __attribute__((noinline, cold)) void apc_free_ms(struct tt_apc *a) { apc_free(a); }
+static WINAPI __attribute__((noinline, cold)) void ms_sock_apc_kick(tt_thread *t) { tt_sock_apc_kick(t); }
+static TT_AI int apc_append(tt_thread *t, struct tt_apc **slot, struct tt_apc *a)   /* 0: t has ended; 2: it is the only one in the list */
 {
     a->next = NULL; a->tail = a;
     apc_lock(t);
@@ -3301,6 +3308,31 @@ static int apc_append(tt_thread *t, struct tt_apc **slot, struct tt_apc *a)   /*
     else __atomic_store_n(slot, a, __ATOMIC_RELEASE);
     apc_unlock(t);
     return head ? 1 : 2;
+}
+/* 0-spill local user-APC enqueue for tt_QueueUserAPC (TLS-pooled fast path, cold WINAPI fallbacks). */
+static TT_AI bool queue_user_apc_local(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
+{
+    if (__builtin_expect(tt_apc_closed(t), 0)) return false;
+    struct tt_apc *a = tls_free_apcs;
+    if (__builtin_expect(a != nullptr, 1)) {
+        tls_free_apcs = a->next;
+        tls_free_apcs_n--;
+    } else {
+        a = apc_alloc_slow_ms();
+        if (__builtin_expect(!a, 0)) return false;
+    }
+    a->fn = fn;
+    a->arg = arg;
+    a->drop = nullptr;
+    a->held = 0;
+    if (__builtin_expect(!apc_append(t, &t->apcs, a), 0)) {
+        apc_free_ms(a);
+        return false;
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__builtin_expect(__atomic_load_n(&t->sock_wait, __ATOMIC_RELAXED) != 0, 0)) ms_sock_apc_kick(t);
+    tt_thread_wake(t);
+    return true;
 }
 /* first: whether it is the only one in the list */
 static struct tt_apc *queue_apc_link(tt_thread *t, struct tt_apc **slot, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg, void (*drop)(ULONG_PTR) = nullptr, uint32_t held = 0,
@@ -3463,7 +3495,7 @@ WINAPI void tt_thread_wake(tt_thread *t)
 {
     __atomic_add_fetch(&t->wake_seq, 1, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&t->wake_sleeping, __ATOMIC_SEQ_CST))
-        tt_futex_wake(&t->wake_seq, 1);
+        ms_futex_wake(&t->wake_seq, 1);
     if (__builtin_expect(__atomic_load_n(&t->msg_wake_fd1, __ATOMIC_RELAXED) != 0, 0)) thread_wake_fd(t);   /* orpc.cpp's STA wait */
 }
 /* Message-queue wake: only bumps wake_seq / wakes futex when the target thread is actually in a
@@ -5416,20 +5448,25 @@ WINAPI TT_NOSP NTSTATUS tt_signal_and_wait_nt(HANDLE sig, HANDLE w, bool alertab
     }
 }
 
-static WINAPI DWORD tt_QueueUserAPC(void (WINAPI *fn)(ULONG_PTR), HANDLE th, ULONG_PTR arg)
+static WINAPI __attribute__((noinline, cold)) DWORD ms_spawn_queue_start_apc(tt_object *t, void *fn, ULONG_PTR arg)
+{
+    extern DWORD tt_spawn_queue_start_apc(tt_object *t, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, bool user);
+    return tt_spawn_queue_start_apc(t, fn, arg, 0, 0, true);
+}
+static WINAPI TT_NOSP DWORD tt_QueueUserAPC(void (WINAPI *fn)(ULONG_PTR), HANDLE th, ULONG_PTR arg)
 {
     DWORD rights = 0;
     tt::Ref o = tt_ref_rights(th, TT_OBJ_THREAD, &rights);
-    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
-    if (!tt_rights_any(rights, 0x10 /* THREAD_SET_CONTEXT */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
-    if (!o->u.thread.t) {   /* another process's thread: only a child's primary thread before it starts (early-bird) */
-        extern DWORD tt_spawn_queue_start_apc(tt_object *t, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, bool user);
-        if (DWORD e = tt_spawn_queue_start_apc(o.get(), (void *)fn, arg, 0, 0, true)) { tt_set_last_error(e); return 0; }
+    if (__builtin_expect(!o, 0)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (__builtin_expect(!tt_rights_any(rights, 0x10 /* THREAD_SET_CONTEXT */), 0)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
+    tt_thread *t = o->u.thread.t;
+    if (__builtin_expect(!t, 0)) {   /* another process's thread: only a child's primary thread before it starts (early-bird) */
+        if (DWORD e = ms_spawn_queue_start_apc(o.get(), (void *)fn, arg)) { tt_set_last_error(e); return 0; }
         return 1;
     }
-    if (tt_apc_closed(o->u.thread.t)) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return 0; }   /* STATUS_UNSUCCESSFUL */
-    if (!tt_queue_apc(o->u.thread.t, fn, arg)) {
-        tt_set_last_error(tt_apc_closed(o->u.thread.t) ? 31 /* ERROR_GEN_FAILURE */ : ERROR_NOT_ENOUGH_MEMORY);
+    if (__builtin_expect(tt_apc_closed(t), 0)) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return 0; }   /* STATUS_UNSUCCESSFUL */
+    if (__builtin_expect(!queue_user_apc_local(t, fn, arg), 0)) {
+        tt_set_last_error(tt_apc_closed(t) ? 31 /* ERROR_GEN_FAILURE */ : ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
     return 1;

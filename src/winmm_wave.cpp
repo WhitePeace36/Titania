@@ -90,7 +90,7 @@ constexpr const PROPERTYKEY &PKEY_Device_FriendlyName_ = tt_wasapi::PKEY_Device_
 constexpr int eRender_ = tt_wasapi::eRender, eCapture_ = tt_wasapi::eCapture;
 
 #define WAVE_API(dll, name, ...) ({ static void *tt_cb_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
-BOOL k32_set_event(HANDLE h) { static void *s = nullptr; return ((BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s, "kernel32", "SetEvent"))(h); }
+static WINAPI __attribute__((no_stack_protector)) BOOL k32_set_event(HANDLE h) { static void *s = nullptr; return ((BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s, "kernel32", "SetEvent"))(h); }
 BOOL k32_close_handle(HANDLE h) { static void *s = nullptr; return ((BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s, "kernel32", "CloseHandle"))(h); }
 DWORD k32_wait_single(HANDLE h, DWORD ms) { static void *s = nullptr; return ((DWORD (WINAPI *)(HANDLE, DWORD))tt_cached_builtin(&s, "kernel32", "WaitForSingleObject"))(h, ms); }
 BOOL u32_post_msg(HANDLE h, UINT m, WPARAM w, LPARAM l) { static void *s = nullptr; return ((BOOL (WINAPI *)(HANDLE, UINT, WPARAM, LPARAM))tt_cached_builtin(&s, "user32", "PostMessageW"))(h, m, w, l); }
@@ -195,7 +195,7 @@ void hdr_refresh(queued &q)   /* lock held; a freed header keeps its last copy *
     if (tt_peek_copy(&s, q.hdr, sizeof s)) q = { q.hdr, s.lpData, s.dwBufferLength, s.dwFlags, s.dwLoops, s.dwBytesRecorded };
 }
 /* takes a header for the queue (lock held) */
-MMRESULT hdr_take(WAVEHDR_ *hdr, bool in)
+static inline __attribute__((always_inline)) MMRESULT hdr_take(WAVEHDR_ *hdr, bool in)
 {
     uint32_t f;
     if (!tt_peek_u32(&hdr->dwFlags, &f)) return MMSYSERR_INVALPARAM;
@@ -206,6 +206,99 @@ MMRESULT hdr_take(WAVEHDR_ *hdr, bool in)
         return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;
 }
+/* Non-clamped fault-safe range probes (0-spill inline tt_peek_table; also safe for host-heap/stack internal callers on non-LAA i386). */
+static inline __attribute__((always_inline)) bool wave_probe_writable(void *p, size_t n)
+{
+    if (!n) return true;
+    uintptr_t a = (uintptr_t)p;
+    if (__builtin_expect(!a, 0)) return false;
+    uintptr_t last = a + n - 1u;
+    if (__builtin_expect(last < a, 0)) return false;
+    for (;;) {
+        if (__builtin_expect(!tt_touch_write_byte((void *)a), 0)) return false;
+        if ((a | 4095u) >= last) return true;
+        a = (a | 4095u) + 1u;
+    }
+}
+static inline __attribute__((always_inline)) bool wave_probe_readable(const void *p, size_t n)
+{
+    if (!n) return true;
+    uintptr_t a = (uintptr_t)p;
+    if (__builtin_expect(!a, 0)) return false;
+    uintptr_t last = a + n - 1u;
+    if (__builtin_expect(last < a, 0)) return false;
+    for (;;) {
+        uint8_t b;
+        if (__builtin_expect(!tt_peek_u8((const void *)a, &b), 0)) return false;
+        if ((a | 4095u) >= last) return true;
+        a = (a | 4095u) + 1u;
+    }
+}
+/* Dynamically-growing power-of-2 ring for queued wave headers: 0-spill steady-state push_back, cold WINAPI grow. */
+struct WaveRing {
+    static constexpr size_t INLINE_CAP = 16;
+    queued inline_buf[INLINE_CAP];
+    queued *buf = inline_buf;
+    size_t cap = INLINE_CAP;
+    size_t head = 0;
+    size_t count = 0;
+
+    WaveRing() = default;
+    ~WaveRing() { if (buf != inline_buf) free(buf); }
+    WaveRing(const WaveRing &) = delete;
+    WaveRing &operator=(const WaveRing &) = delete;
+
+    bool empty() const { return count == 0; }
+    size_t size() const { return count; }
+    queued &front() { return buf[head]; }
+    const queued &front() const { return buf[head]; }
+    queued &operator[](size_t i) { return buf[(head + i) & (cap - 1)]; }
+    const queued &operator[](size_t i) const { return buf[(head + i) & (cap - 1)]; }
+
+    static WINAPI __attribute__((noinline, cold)) bool grow_slow(WaveRing *r)
+    {
+        size_t ncap = 0, bytes = 0;
+        if (!tt::checked_mul(r->cap, (size_t)2u, &ncap) ||
+            !tt::checked_mul(ncap, sizeof(queued), &bytes) ||
+            !tt::can_alloc_hw(bytes))
+            return false;
+        queued *nb = (queued *)malloc(bytes);
+        if (!nb) return false;
+        const size_t first = r->cap - r->head;
+        const size_t n1 = r->count < first ? r->count : first;
+        memcpy(nb, r->buf + r->head, n1 * sizeof(queued));
+        if (r->count > n1) memcpy(nb + n1, r->buf, (r->count - n1) * sizeof(queued));
+        if (r->buf != r->inline_buf) free(r->buf);
+        r->buf = nb;
+        r->cap = ncap;
+        r->head = 0;
+        return true;
+    }
+    __attribute__((always_inline)) bool ensure_one()
+    {
+        if (__builtin_expect(count < cap, 1)) return true;
+        return grow_slow(this);
+    }
+    __attribute__((always_inline)) void push_back_unchecked(const queued &v)
+    {
+        buf[(head + count) & (cap - 1)] = v;
+        count++;
+    }
+    void pop_front()
+    {
+        head = (head + 1) & (cap - 1);
+        count--;
+    }
+    void erase_at(size_t idx)
+    {
+        if (idx == 0) { pop_front(); return; }
+        const size_t mask = cap - 1;
+        for (size_t i = idx; i + 1 < count; i++)
+            buf[(head + i) & mask] = buf[(head + i + 1) & mask];
+        count--;
+    }
+    void clear() { head = 0; count = 0; }
+};
 /* returns a header to the program (lock held); one it has freed is still reported with its callback */
 void hdr_done(WAVEHDR_ *hdr)
 {
@@ -230,7 +323,7 @@ struct wave_out {
     pthread_mutex_t ctrl_lock = PTHREAD_MUTEX_INITIALIZER;   /* serializes WASAPI Start/Stop/Reset; order: ctrl_lock -> lock */
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-    std::deque<queued> queue;                /* written, not yet completed (WHDR_INQUEUE) */
+    WaveRing queue;                          /* written, not yet completed (WHDR_INQUEUE) */
     size_t cur = 0;                          /* index into queue of the header being copied */
     DWORD cur_off = 0;                       /* bytes of queue[cur] already copied */
     std::deque<std::pair<WAVEHDR_ *, uint64_t>> pending;   /* fully copied: completes at that byte position */
@@ -646,9 +739,8 @@ void pump(wave_out *w, std::vector<WAVEHDR_ *> &done)
         WAVEHDR_ *h = w->pending.front().first;
         w->pending.pop_front();
         /* pending headers are copied and outside any running loop: they sit before w->cur */
-        for (auto it = w->queue.begin(); it != w->queue.end(); ++it) if (it->hdr == h) {
-            size_t idx = (size_t)(it - w->queue.begin());
-            w->queue.erase(it);
+        for (size_t idx = 0; idx < w->queue.size(); idx++) if (w->queue[idx].hdr == h) {
+            w->queue.erase_at(idx);
             if (idx < w->cur) w->cur--;
             if (w->loop_start != (size_t)-1 && w->loop_start > idx) w->loop_start--;
             break;
@@ -1142,21 +1234,21 @@ static WINAPI MMRESULT tt_waveOutUnprepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT s
     tt::ScopedLock l(w->lock);
     return hdr_unprepare(hdr);
 }
-static WINAPI MMRESULT tt_waveOutWrite(HANDLE h, WAVEHDR_ *hdr, UINT size)
+static WINAPI TT_NOSP MMRESULT tt_waveOutWrite(HANDLE h, WAVEHDR_ *hdr, UINT size)
 {
-    if (!hdr || size < sizeof(WAVEHDR_) || !tt_mem_writable(hdr, sizeof(WAVEHDR_))) return MMSYSERR_INVALPARAM;
+    if (!hdr || size < sizeof(WAVEHDR_) || !wave_probe_writable(hdr, sizeof(WAVEHDR_))) return MMSYSERR_INVALPARAM;
     WAVEHDR_ s;
     if (!tt_peek_copy(&s, hdr, sizeof s)) return MMSYSERR_INVALPARAM;
     if (!(s.dwFlags & WHDR_PREPARED)) return WAVERR_UNPREPARED;
     WaveOutUse u(h);
     wave_out *w = u.get();
-    if (MMRESULT r = check_hdr(w, hdr, size)) return r;
-    if (s.dwBufferLength && (!s.lpData || !tt_vm_buf_readable(s.lpData, s.dwBufferLength))) return MMSYSERR_INVALPARAM;
+    if (!w) return MMSYSERR_INVALHANDLE;
+    if (s.dwBufferLength && (!s.lpData || !wave_probe_readable(s.lpData, s.dwBufferLength))) return MMSYSERR_INVALPARAM;
     {
-        tt::SysvScopedLock l(w->lock);
-        if (!wave_deque_can_push(w->queue)) return MMSYSERR_NOMEM;
+        tt::ScopedLock l(w->lock);
+        if (!w->queue.ensure_one()) return MMSYSERR_NOMEM;
         if (MMRESULT r = hdr_take(hdr, false)) return r;
-        w->queue.push_back({ hdr, s.lpData, s.dwBufferLength, s.dwFlags, s.dwLoops });
+        w->queue.push_back_unchecked({ hdr, s.lpData, s.dwBufferLength, s.dwFlags, s.dwLoops });
     }
     k32_set_event(w->event);
     return MMSYSERR_NOERROR;
@@ -1212,7 +1304,7 @@ static WINAPI MMRESULT wave_out_reset_impl(HANDLE h)
         {
             tt::SysvScopedLock l(w->lock);
             bool done_ok = tt::try_vec_grow(*done, w->queue.size());
-            for (auto &q : w->queue) { hdr_done(q.hdr); if (done_ok) done->push_back(q.hdr); }
+            for (size_t i = 0; i < w->queue.size(); i++) { hdr_done(w->queue[i].hdr); if (done_ok) done->push_back(w->queue[i].hdr); }
             w->queue.clear(); w->pending.clear();
             w->cur = 0; w->cur_off = 0; w->copied_bytes = 0; w->held = 0; w->loop_start = (size_t)-1; w->break_loop = false;
             w->dec_pos = w->dec_frames = 0;
@@ -1458,7 +1550,7 @@ struct wave_in {
     pthread_mutex_t ctrl_lock = PTHREAD_MUTEX_INITIALIZER;   /* serializes WASAPI Start/Stop/Reset; order: ctrl_lock -> lock */
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-    std::deque<queued> queue;      /* added, not yet returned (WHDR_INQUEUE), filled in order */
+    WaveRing queue;                /* added, not yet returned (WHDR_INQUEUE), filled in order */
     uint64_t bytes = 0;            /* recorded since the last reset (waveInGetPosition) */
     bool started = false, quit = false, self_close = false, worker_done = false;
     bool lost = false;             /* the device went away: the worker renews the stream */
@@ -1869,21 +1961,21 @@ static WINAPI MMRESULT tt_waveInUnprepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT si
     tt::ScopedLock l(w->lock);
     return hdr_unprepare(hdr);
 }
-static WINAPI MMRESULT tt_waveInAddBuffer(HANDLE h, WAVEHDR_ *hdr, UINT size)
+static WINAPI TT_NOSP MMRESULT tt_waveInAddBuffer(HANDLE h, WAVEHDR_ *hdr, UINT size)
 {
-    if (!hdr || size < sizeof(WAVEHDR_) || !tt_mem_writable(hdr, sizeof(WAVEHDR_))) return MMSYSERR_INVALPARAM;
+    if (!hdr || size < sizeof(WAVEHDR_) || !wave_probe_writable(hdr, sizeof(WAVEHDR_))) return MMSYSERR_INVALPARAM;
     WAVEHDR_ s;
     if (!tt_peek_copy(&s, hdr, sizeof s)) return MMSYSERR_INVALPARAM;
     if (!(s.dwFlags & WHDR_PREPARED)) return WAVERR_UNPREPARED;
     WaveInUse u(h);
     wave_in *w = u.get();
     if (!w) return MMSYSERR_INVALHANDLE;
-    if (s.dwBufferLength && (!s.lpData || !tt_vm_buf_writable(s.lpData, s.dwBufferLength))) return MMSYSERR_INVALPARAM;
+    if (s.dwBufferLength && (!s.lpData || !wave_probe_writable(s.lpData, s.dwBufferLength))) return MMSYSERR_INVALPARAM;
     {
-        tt::SysvScopedLock l(w->lock);
-        if (!wave_deque_can_push(w->queue)) return MMSYSERR_NOMEM;
+        tt::ScopedLock l(w->lock);
+        if (!w->queue.ensure_one()) return MMSYSERR_NOMEM;
         if (MMRESULT r = hdr_take(hdr, true)) return r;
-        w->queue.push_back({ hdr, s.lpData, s.dwBufferLength, s.dwFlags, s.dwLoops });
+        w->queue.push_back_unchecked({ hdr, s.lpData, s.dwBufferLength, s.dwFlags, s.dwLoops });
     }
     k32_set_event(w->event);
     return MMSYSERR_NOERROR;
@@ -1955,7 +2047,7 @@ static WINAPI MMRESULT tt_waveInReset(HANDLE h)
             size_t want = 0;
             if (tt::checked_add(done->size(), w->queue.size(), &want))
                 (void)tt::try_vec_grow(*done, want);
-            for (auto &q : w->queue) in_complete(q.hdr, *done);
+            for (size_t i = 0; i < w->queue.size(); i++) in_complete(w->queue[i].hdr, *done);
             w->queue.clear();
             w->bytes = 0;
         }

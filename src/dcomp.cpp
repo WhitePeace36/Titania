@@ -6179,15 +6179,23 @@ HRESULT WINAPI core_surface_from_hwnd(Core *c, HWND h, tt::IUnknown **out)
     return S_OK;
 }
 
+/* TITANIA_DCOMP=0: no DirectComposition, as before topic 107 (Chromium then presents to its window itself) */
+static bool dcomp_enabled()
+{
+    static const bool enabled = [] {
+        const char *env = getenv("TITANIA_DCOMP");
+        return !env || strcmp(env, "0") != 0;
+    }();
+    return enabled;
+}
+
 /* the rendering device: an IDXGIDevice (DCompositionCreateDevice) or any IUnknown that is one (2/3); NULL: none */
 HRESULT create(tt::IUnknown *dev, const GUID *iid, void **out, bool is_v2_or_3 = false)
 {
     if (!zero_out(out)) return E_INVALIDARG;
     GUID req{};
     if (!iid || !dcomp_read(iid, &req)) return E_INVALIDARG;
-    /* TITANIA_DCOMP=0: no DirectComposition, as before topic 107 (Chromium then presents to its window itself) */
-    const char *env = getenv("TITANIA_DCOMP");
-    if (env && !strcmp(env, "0")) return E_NOTIMPL;
+    if (!dcomp_enabled()) return E_NOTIMPL;
     if (!(req == IID_IUnknown || req == IID_IDCompositionDesktopDevice || req == IID_IDCompositionDevice2 ||
           req == IID_IDCompositionDevice3 || req == IID_IDCompositionDevice))
         return E_NOINTERFACE;
@@ -6219,8 +6227,7 @@ HRESULT create(tt::IUnknown *dev, const GUID *iid, void **out, bool is_v2_or_3 =
  * D3D12 driver; review 107 R-L7) */
 void tt_dcomp_attach(void)
 {
-    const char *env = getenv("TITANIA_DCOMP");
-    if (!env || strcmp(env, "0")) factory_hook();
+    if (dcomp_enabled()) factory_hook();
 }
 void tt_dcomp_window_changed(void) { wake_animator(); }
 void tt_dcomp_hook_glass_d3d(void) { hook_glass_d3d(); }
@@ -6526,8 +6533,7 @@ static WINAPI HRESULT tt_DCompositionCreateSurfaceHandle(DWORD desiredAccess, vo
         sa_p = &sa;
         if (sa_own.check(sa_p) != 0) return E_INVALIDARG;
     }
-    const char *env = getenv("TITANIA_DCOMP");
-    if (!env || strcmp(env, "0")) factory_hook();
+    if (dcomp_enabled()) factory_hook();
     DcompSurfaceHandleState *st = new (std::nothrow) DcompSurfaceHandleState {
         desiredAccess, __atomic_fetch_add(&next_surface_handle_id, 1, __ATOMIC_RELAXED), nullptr
     };

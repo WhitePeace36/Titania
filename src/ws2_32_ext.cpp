@@ -517,7 +517,125 @@ void tt_ws2::addr_note_disarm(tt_object *o)
 {
     if (tt_iphlp_off_addr_change(addr_changed, o)) tt_object_release(o);
 }
-static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, WSAOV *ov, void *cb)
+extern WINAPI tt_object *tt_handle_get_ms(HANDLE h, int type, DWORD *access_out);
+extern WINAPI void tt_object_destroy_ms(tt_object *o);
+
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
+#if TT_64
+extern "C" {
+WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall3_ms(long nr, long a1, long a2, long a3);
+}
+static WINAPI __attribute__((noinline, cold)) void ext_nosuspend_leave_slow(void) { tt_nosuspend_leave_slow(); }
+static inline __attribute__((always_inline)) void ext_nosuspend_leave(void)
+{
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (__builtin_expect(--tt_nosuspend == 0, 1)) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0)) ext_nosuspend_leave_slow();
+    }
+}
+static inline __attribute__((always_inline)) void ext_obj_release(tt_object *o)
+{
+    if (__builtin_expect(__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0, 0))
+        tt_object_destroy_ms(o);
+}
+struct ext_sref_fast {
+    tt_sock *s = nullptr;
+    tt_object *o;
+    int fd;
+    tt_thread *owner;
+    int slot;
+    uintptr_t mark;
+    __attribute__((always_inline)) bool acquire(SOCKET h)
+    {
+        if (__builtin_expect(__atomic_load_n(&wsa_started, __ATOMIC_RELAXED) <= 0 || in_blocking.get(), 0))
+            return false;
+        tt_object *obj = tt_handle_get_ms((HANDLE)h, TT_OBJ_FILE, nullptr);
+        if (__builtin_expect(!obj, 0)) return false;
+        tt_sock *sk = __atomic_load_n(&obj->u.file.sock, __ATOMIC_ACQUIRE);
+        tt_thread *me = sock_me;
+        if (__builtin_expect(!sk || !me, 0)) {
+            ext_obj_release(obj);
+            return false;
+        }
+        pin_table *pt = (pin_table *)me->sock_pins;
+        uintptr_t mk = (uintptr_t)this;
+        if (__builtin_expect(!pt || pt->n >= pt->cap || (pt->n && pt->low < mk), 0)) {
+            ext_obj_release(obj);
+            return false;
+        }
+        tt_nosuspend_enter();
+        __atomic_add_fetch(&sk->inflight, 1, __ATOMIC_SEQ_CST);
+        int sl = (int)pt->n++;
+        pt->r[sl] = { sk, obj, mk };
+        if (mk < pt->low) pt->low = mk;
+        ext_nosuspend_leave();
+        int f = __atomic_load_n(&obj->u.file.fd, __ATOMIC_SEQ_CST);
+        o = obj; s = sk; fd = f; owner = me; slot = sl; mark = mk;
+        if (__builtin_expect(f < 0, 0)) { release(); return false; }
+        return true;
+    }
+    __attribute__((always_inline)) void release()
+    {
+        if (!s) return;
+        tt_nosuspend_enter();
+        bool mine = true;
+        pin_table *pt = (pin_table *)owner->sock_pins;
+        if (__builtin_expect(pt && (uint32_t)slot < pt->n && pt->r[slot].pin == s && pt->r[slot].mark == mark, 1)) {
+            pt->r[slot].pin = nullptr;
+            while (pt->n && !pt->r[pt->n - 1].pin) pt->n--;
+            if (!pt->n) pt->low = UINTPTR_MAX;
+        } else {
+            mine = false;
+        }
+        if (__builtin_expect(mine, 1)) {
+            if (__builtin_expect(__atomic_sub_fetch(&s->inflight, 1, __ATOMIC_SEQ_CST) == 0 &&
+                                 __atomic_load_n(&s->nretired, __ATOMIC_SEQ_CST) != 0, 0))
+                sref_close_retired_ms(s);
+        }
+        ext_nosuspend_leave();
+        if (__builtin_expect(mine, 1)) ext_obj_release(o);
+        s = nullptr;
+    }
+    void transfer_to(sref &dst)
+    {
+        dst.o = tt::Ref(o);
+        dst.s = s;
+        dst.fd = fd;
+        dst.pin = s;
+        dst.owner = owner;
+        dst.slot = slot;
+        dst.mark = mark;
+        s = nullptr;
+    }
+    __attribute__((always_inline)) ~ext_sref_fast() { release(); }
+};
+#else
+struct ext_sref_fast {
+    tt_sock *s = nullptr;
+    void transfer_to(sref &) {}
+};
+#endif
+
+static inline bool ext_sref_take(sref &r, SOCKET h, ext_sref_fast *rf)
+{
+    if (rf && rf->s) { rf->transfer_to(r); return true; }
+    return r.get(h);
+}
+
+static inline bool wsa_guid_eq(const WS_GUID &a, const WS_GUID &b)
+{
+    if (a.Data1 != b.Data1 || a.Data2 != b.Data2 || a.Data3 != b.Data3) return false;
+    uint64_t x, y;
+    memcpy(&x, a.Data4, 8);
+    memcpy(&y, b.Data4, 8);
+    return x == y;
+}
+
+static WINAPI __attribute__((noinline)) int wsa_ioctl_slow(SOCKET h, DWORD code, void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, WSAOV *ov, void *cb)
 {
     tt::KeepErrno keep_errno;
     sref r; if (!r.get(h)) return SOCKET_ERROR;
@@ -882,121 +1000,95 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
 
 /* ------------------------------------------------------------------ WSAEventSelect */
 
+static WINAPI TT_NOSP int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, WSAOV *ov, void *cb)
+{
+#if TT_64
+    if (__builtin_expect(!ov, 1)) {
+        const bool is_fionbio = (code == FIONBIO_W);
+        const bool is_fion_out = (code == FIONREAD_W || code == SIOCATMARK_W);
+        const bool is_ext_fn = (code == 0xC8000006u);
+        const bool is_base = (code == 0x48000022u || code == 0x4800001Bu || code == 0x4800001Cu || code == 0x4800001Du);
+        if (__builtin_expect(is_fionbio || is_fion_out || is_ext_fn || is_base, 1)) {
+            ext_sref_fast r;
+            if (__builtin_expect(r.acquire(h), 1)) {
+                if (__builtin_expect(!ret || !user_writable(ret, sizeof *ret), 0)) {
+                    r.release(); set_wsa(WSAEFAULT); return SOCKET_ERROR;
+                }
+                if (__builtin_expect((code & 0x80000000u) && in && !user_readable(in, inl), 0)) {
+                    r.release(); set_wsa(WSAEFAULT); return SOCKET_ERROR;
+                }
+                if (__builtin_expect((code & 0x40000000u) && out && !user_writable(out, outl), 0)) {
+                    r.release(); set_wsa(WSAEFAULT); return SOCKET_ERROR;
+                }
+                if (is_fionbio) {
+                    if (__builtin_expect(!in || inl < 4, 0)) { r.release(); set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+                    ULONG v = 0;
+                    if (__builtin_expect(!tt_peek_copy(&v, in, sizeof v), 0)) { r.release(); set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+                    r.release();
+                    DWORD z = 0;
+                    if (__builtin_expect(!tt_poke_copy(ret, &z, sizeof z), 0)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+                    if (tt_ioctlsocket(h, (LONG)code, &v)) return SOCKET_ERROR;
+                    return 0;
+                }
+                if (is_fion_out) {
+                    if (__builtin_expect(!out || outl < 4, 0)) { r.release(); set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+                    r.release();
+                    DWORD z = 0;
+                    if (__builtin_expect(!tt_poke_copy(ret, &z, sizeof z), 0)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+                    ULONG v = 0;
+                    if (tt_ioctlsocket(h, (LONG)code, &v)) return SOCKET_ERROR;
+                    if (__builtin_expect(!tt_poke_copy(out, &v, sizeof v), 0)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+                    DWORD four = 4;
+                    if (__builtin_expect(!tt_poke_copy(ret, &four, sizeof four), 0)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+                    return 0;
+                }
+                if (is_ext_fn) {
+                    if (__builtin_expect(!in || inl < sizeof(WS_GUID) || !out || outl < sizeof(void *), 0)) {
+                        r.release(); set_wsa(WSAEFAULT); return SOCKET_ERROR;
+                    }
+                    WS_GUID g;
+                    if (__builtin_expect(!tt_peek_copy(&g, in, sizeof g), 0)) {
+                        r.release(); set_wsa(WSAEFAULT); return SOCKET_ERROR;
+                    }
+                    r.release();
+                    for (const auto &e : ext_fns) {
+                        if (wsa_guid_eq(e.g, g)) {
+                            void *fn = e.fn;
+                            if (__builtin_expect(!tt_poke_copy(out, &fn, sizeof fn), 0)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+                            DWORD n = (DWORD)sizeof(void *);
+                            if (__builtin_expect(!tt_poke_copy(ret, &n, sizeof n), 0)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+                            wsa_error = 0; tt_set_last_error(0);
+                            return 0;
+                        }
+                    }
+                    set_wsa(WSAEINVAL);
+                    return SOCKET_ERROR;
+                }
+                r.release();
+                if (__builtin_expect(!out || outl < sizeof(SOCKET), 0)) {
+                    DWORD z = 0; (void)tt_poke_copy(ret, &z, sizeof z);
+                    set_wsa(WSAEFAULT);
+                    return SOCKET_ERROR;
+                }
+                if (__builtin_expect(!tt_poke_copy(out, &h, sizeof h), 0)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+                DWORD n = (DWORD)sizeof(SOCKET);
+                if (__builtin_expect(!tt_poke_copy(ret, &n, sizeof n), 0)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+                wsa_error = 0; tt_set_last_error(0);
+                return 0;
+            }
+        }
+    }
+#endif
+    return wsa_ioctl_slow(h, code, in, inl, out, outl, ret, ov, cb);
+}
+
 typedef struct { LONG lNetworkEvents; int iErrorCode[10]; } WSANETWORKEVENTS_;
 
-extern WINAPI tt_object *tt_handle_get_ms(HANDLE h, int type, DWORD *access_out);
-extern WINAPI void tt_object_destroy_ms(tt_object *o);
-
-#ifndef TT_NOSP
-#define TT_NOSP __attribute__((no_stack_protector))
-#endif
 static HANDLE (WINAPI *g_wsa_create_event)(void *, BOOL, BOOL, LPCSTR);
 static BOOL (WINAPI *g_wsa_set_event)(HANDLE);
 static BOOL (WINAPI *g_wsa_reset_event)(HANDLE);
 static DWORD (WINAPI *g_wsa_wfmoex)(DWORD, const HANDLE *, BOOL, DWORD, BOOL);
 static BOOL (WINAPI *g_wsa_is_window)(HWND);
-
-#if TT_64
-extern "C" {
-WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall3_ms(long nr, long a1, long a2, long a3);
-}
-static WINAPI __attribute__((noinline, cold)) void ext_nosuspend_leave_slow(void) { tt_nosuspend_leave_slow(); }
-static inline __attribute__((always_inline)) void ext_nosuspend_leave(void)
-{
-    __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    if (__builtin_expect(--tt_nosuspend == 0, 1)) {
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        if (__builtin_expect(tt_suspend_pending != 0, 0)) ext_nosuspend_leave_slow();
-    }
-}
-static inline __attribute__((always_inline)) void ext_obj_release(tt_object *o)
-{
-    if (__builtin_expect(__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0, 0))
-        tt_object_destroy_ms(o);
-}
-struct ext_sref_fast {
-    tt_sock *s = nullptr;
-    tt_object *o;
-    int fd;
-    tt_thread *owner;
-    int slot;
-    uintptr_t mark;
-    __attribute__((always_inline)) bool acquire(SOCKET h)
-    {
-        if (__builtin_expect(__atomic_load_n(&wsa_started, __ATOMIC_RELAXED) <= 0 || in_blocking.get(), 0))
-            return false;
-        tt_object *obj = tt_handle_get_ms((HANDLE)h, TT_OBJ_FILE, nullptr);
-        if (__builtin_expect(!obj, 0)) return false;
-        tt_sock *sk = __atomic_load_n(&obj->u.file.sock, __ATOMIC_ACQUIRE);
-        tt_thread *me = sock_me;
-        if (__builtin_expect(!sk || !me, 0)) {
-            ext_obj_release(obj);
-            return false;
-        }
-        pin_table *pt = (pin_table *)me->sock_pins;
-        uintptr_t mk = (uintptr_t)this;
-        if (__builtin_expect(!pt || pt->n >= pt->cap || (pt->n && pt->low < mk), 0)) {
-            ext_obj_release(obj);
-            return false;
-        }
-        tt_nosuspend_enter();
-        __atomic_add_fetch(&sk->inflight, 1, __ATOMIC_SEQ_CST);
-        int sl = (int)pt->n++;
-        pt->r[sl] = { sk, obj, mk };
-        if (mk < pt->low) pt->low = mk;
-        ext_nosuspend_leave();
-        int f = __atomic_load_n(&obj->u.file.fd, __ATOMIC_SEQ_CST);
-        o = obj; s = sk; fd = f; owner = me; slot = sl; mark = mk;
-        if (__builtin_expect(f < 0, 0)) { release(); return false; }
-        return true;
-    }
-    __attribute__((always_inline)) void release()
-    {
-        if (!s) return;
-        tt_nosuspend_enter();
-        bool mine = true;
-        pin_table *pt = (pin_table *)owner->sock_pins;
-        if (__builtin_expect(pt && (uint32_t)slot < pt->n && pt->r[slot].pin == s && pt->r[slot].mark == mark, 1)) {
-            pt->r[slot].pin = nullptr;
-            while (pt->n && !pt->r[pt->n - 1].pin) pt->n--;
-            if (!pt->n) pt->low = UINTPTR_MAX;
-        } else {
-            mine = false;
-        }
-        if (__builtin_expect(mine, 1)) {
-            if (__builtin_expect(__atomic_sub_fetch(&s->inflight, 1, __ATOMIC_SEQ_CST) == 0 &&
-                                 __atomic_load_n(&s->nretired, __ATOMIC_SEQ_CST) != 0, 0))
-                sref_close_retired_ms(s);
-        }
-        ext_nosuspend_leave();
-        if (__builtin_expect(mine, 1)) ext_obj_release(o);
-        s = nullptr;
-    }
-    void transfer_to(sref &dst)
-    {
-        dst.o = tt::Ref(o);
-        dst.s = s;
-        dst.fd = fd;
-        dst.pin = s;
-        dst.owner = owner;
-        dst.slot = slot;
-        dst.mark = mark;
-        s = nullptr;
-    }
-    __attribute__((always_inline)) ~ext_sref_fast() { release(); }
-};
-#else
-struct ext_sref_fast {
-    tt_sock *s = nullptr;
-    void transfer_to(sref &) {}
-};
-#endif
-
-static inline bool ext_sref_take(sref &r, SOCKET h, ext_sref_fast *rf)
-{
-    if (rf && rf->s) { rf->transfer_to(r); return true; }
-    return r.get(h);
-}
 
 static WINAPI __attribute__((noinline, cold)) int wsa_event_select_slow(SOCKET h, HANDLE ev, LONG mask, ext_sref_fast *rf, tt_object *ev_obj)
 {

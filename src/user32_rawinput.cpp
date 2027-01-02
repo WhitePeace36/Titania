@@ -845,18 +845,44 @@ static WINAPI INT_PTR tt_TitaniaXmTest(int what, HWND h, const void *in, UINT n,
 static WINAPI BOOL tt_TitaniaTestSlept(int ms) { if (!test_hooks_on()) return FALSE; __atomic_store_n(&tt_suspend_test_ms, ms, __ATOMIC_RELAXED); return TRUE; }
 static WINAPI int tt_TitaniaTestQueues(void) { return test_hooks_on() ? __atomic_load_n(&queues_live, __ATOMIC_RELAXED) : -1; }
 typedef struct { HANDLE hDevice; DWORD dwType; } RAWINPUTDEVICELIST;
-/* raw input devices: the mouse (1), the keyboard (2) and every game controller as a HID device
- * (RAW_JOY_BASE + its joystick id), named like Windows names them (XInput pads with "IG_") */
-static WINAPI UINT tt_GetRawInputDeviceList(RAWINPUTDEVICELIST *l, UINT *n, UINT sz)
+/* Compact cached joystick ID list keyed by tt_joy_hotplug_gen() so steady-state GetRawInputDeviceList
+ * polls avoid per-call tt_joy_list_buf heap allocs and xi.lock contention (H90-PRF-10). */
+static pthread_mutex_t raw_joy_ids_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool raw_joy_ids_valid = false;
+static uint64_t raw_joy_ids_gen = 0;
+static std::vector<uint32_t> raw_joy_ids;
+static WINAPI __attribute__((noinline, cold)) bool raw_joy_ids_refresh(uint64_t gen)
 {
-    if (sz != sizeof(RAWINPUTDEVICELIST)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
-    NTSTATUS pst = 0;
-    UINT cap = 0;
-    if (!n || !tt_peek_copy(&cap, n, sizeof cap) || !tt_probe_write_range(n, sizeof *n, &pst)) {
-        tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        uint64_t g0 = gen;
+        tt_joy_list_buf js;
+        if (js.oom) return false;
+        uint64_t g1 = tt_joy_hotplug_gen();
+        if (g1 != g0 && attempt < 3) { gen = g1; continue; }
+        std::vector<uint32_t> ids;
+        if (js.n > 0) {
+            if (!tt::try_vec_grow(ids, (size_t)js.n)) return false;
+            for (int i = 0; i < js.n; i++) ids.push_back(js[i].id);
+        }
+        tt::SysvScopedLock lk(raw_joy_ids_lock);
+        if (!raw_joy_ids_valid || g0 > raw_joy_ids_gen) {
+            raw_joy_ids = std::move(ids);
+            raw_joy_ids_gen = g0;
+            raw_joy_ids_valid = true;
+        }
+        return true;
     }
-    tt_joy_list_buf js;
-    UINT count = 2 + (UINT)js.n;
+    return true;
+}
+static WINAPI __attribute__((noinline, cold)) UINT raw_device_list_large(RAWINPUTDEVICELIST *l, UINT *n, UINT cap)
+{
+    std::vector<uint32_t> ids;
+    {
+        tt::SysvScopedLock lk(raw_joy_ids_lock);
+        if (!tt::try_vec_grow(ids, raw_joy_ids.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return (UINT)-1; }
+        ids = raw_joy_ids;
+    }
+    UINT count = 2 + (UINT)ids.size();
     if (!l) {
         if (!tt_poke_copy(n, &count, sizeof count)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
         return 0;
@@ -866,18 +892,67 @@ static WINAPI UINT tt_GetRawInputDeviceList(RAWINPUTDEVICELIST *l, UINT *n, UINT
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return (UINT)-1;
     }
-    RAWINPUTDEVICELIST sbuf[32];
-    std::unique_ptr<RAWINPUTDEVICELIST[]> hbuf;
-    RAWINPUTDEVICELIST *out = sbuf;
-    if (count > 32) {
-        hbuf.reset(new (std::nothrow) RAWINPUTDEVICELIST[count]);
-        if (!hbuf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return (UINT)-1; }
-        out = hbuf.get();
+    std::unique_ptr<RAWINPUTDEVICELIST[]> hbuf(new (std::nothrow) RAWINPUTDEVICELIST[count]);
+    if (!hbuf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return (UINT)-1; }
+    hbuf[0] = (RAWINPUTDEVICELIST){ (HANDLE)1, 0 /* RIM_TYPEMOUSE */ };
+    hbuf[1] = (RAWINPUTDEVICELIST){ (HANDLE)2, 1 /* RIM_TYPEKEYBOARD */ };
+    for (size_t i = 0; i < ids.size(); i++) hbuf[2 + i] = (RAWINPUTDEVICELIST){ (HANDLE)(uintptr_t)(RAW_JOY_BASE + ids[i]), 2 /* RIM_TYPEHID */ };
+    if (!tt_poke_copy(l, hbuf.get(), (size_t)count * sizeof *hbuf.get())) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+    return count;
+}
+/* raw input devices: the mouse (1), the keyboard (2) and every game controller as a HID device
+ * (RAW_JOY_BASE + its joystick id), named like Windows names them (XInput pads with "IG_") */
+static WINAPI __attribute__((no_stack_protector)) UINT tt_GetRawInputDeviceList(RAWINPUTDEVICELIST *l, UINT *n, UINT sz)
+{
+    if (sz != sizeof(RAWINPUTDEVICELIST)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
+    NTSTATUS pst = 0;
+    UINT cap = 0;
+    if (!n || !tt_peek_copy(&cap, n, sizeof cap) || !tt_probe_write_range(n, sizeof *n, &pst)) {
+        tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1;
     }
-    out[0] = (RAWINPUTDEVICELIST){ (HANDLE)1, 0 /* RIM_TYPEMOUSE */ };
-    out[1] = (RAWINPUTDEVICELIST){ (HANDLE)2, 1 /* RIM_TYPEKEYBOARD */ };
-    for (int i = 0; i < js.n; i++) out[2 + i] = (RAWINPUTDEVICELIST){ (HANDLE)(uintptr_t)(RAW_JOY_BASE + js[i].id), 2 /* RIM_TYPEHID */ };
-    if (!tt_poke_copy(l, out, (size_t)count * sizeof *out)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+    RAWINPUTDEVICELIST sbuf[32];
+    UINT count = 0;
+    for (int tries = 0; ; tries++) {
+        uint64_t gen = tt_joy_hotplug_gen();
+        bool need_refresh = false;
+        bool too_many = false;
+        {
+            tt::ScopedLock lk(raw_joy_ids_lock);
+            if (__builtin_expect(!raw_joy_ids_valid || raw_joy_ids_gen != gen, 0)) {
+                need_refresh = true;
+            } else {
+                const size_t jn = raw_joy_ids.size();
+                count = 2u + (UINT)jn;
+                if (l && cap >= count) {
+                    if (__builtin_expect(count > 32u, 0)) {
+                        too_many = true;
+                    } else {
+                        sbuf[0] = (RAWINPUTDEVICELIST){ (HANDLE)1, 0 /* RIM_TYPEMOUSE */ };
+                        sbuf[1] = (RAWINPUTDEVICELIST){ (HANDLE)2, 1 /* RIM_TYPEKEYBOARD */ };
+                        const uint32_t *jp = raw_joy_ids.data();
+                        for (size_t i = 0; i < jn; i++)
+                            sbuf[2 + i] = (RAWINPUTDEVICELIST){ (HANDLE)(uintptr_t)(RAW_JOY_BASE + jp[i]), 2 /* RIM_TYPEHID */ };
+                    }
+                }
+            }
+        }
+        if (__builtin_expect(!need_refresh, 1)) {
+            if (__builtin_expect(too_many, 0)) return raw_device_list_large(l, n, cap);
+            break;
+        }
+        if (!raw_joy_ids_refresh(gen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return (UINT)-1; }
+        if (__builtin_expect(tries >= 3, 0)) return raw_device_list_large(l, n, cap);
+    }
+    if (!l) {
+        if (!tt_poke_copy(n, &count, sizeof count)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+        return 0;
+    }
+    if (cap < count) {
+        if (!tt_poke_copy(n, &count, sizeof count)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return (UINT)-1;
+    }
+    if (!tt_poke_copy(l, sbuf, (size_t)count * sizeof *sbuf)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
     return count;
 }
 struct raw_guid { uint32_t d1; uint16_t d2, d3; uint8_t d4[8]; };
@@ -907,7 +982,7 @@ static bool raw_pnp_instance(const raw_guid &cls, char *out, size_t n)
  * that hides one (bug: the list of all devices was built for each GetRawInputDeviceInfo) */
 static pthread_mutex_t raw_names_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct { tt_si_source src; tt_si_file_id nodes; char name[256]; } raw_names[2];
-static bool raw_device_name(HANDLE dev, char *out, size_t n)
+static bool raw_device_name(HANDLE dev, char *out, size_t n, const tt_joy_info *loaded_j = nullptr)
 {
     uintptr_t v = (uintptr_t)dev;
     if (v == 1 || v == 2) {
@@ -938,9 +1013,14 @@ static bool raw_device_name(HANDLE dev, char *out, size_t n)
         return true;
     }
     if (v < RAW_JOY_BASE) return false;
-    std::unique_ptr<tt_joy_info> j(new (std::nothrow) tt_joy_info{});
-    if (!j || !tt_joy_info_of((uint32_t)(v - RAW_JOY_BASE), j.get())) return false;
-    tt_joy_hid_path(j.get(), out, n);
+    std::unique_ptr<tt_joy_info> owned;
+    const tt_joy_info *ji = loaded_j;
+    if (!ji) {
+        owned.reset(new (std::nothrow) tt_joy_info{});
+        if (!owned || !tt_joy_info_of((uint32_t)(v - RAW_JOY_BASE), owned.get())) return false;
+        ji = owned.get();
+    }
+    tt_joy_hid_path(ji, out, n);
     /* raw input names are upper case up to the instance part, as on Windows ("\\?\HID#VID_..&PID_..&IG_00#..."):
      * SDL looks for "IG_" there to recognise XInput pads */
     int hashes = 0;
@@ -957,8 +1037,9 @@ static WINAPI UINT raw_device_info(HANDLE dev, UINT cmd, void *data, UINT *size,
     uintptr_t v = (uintptr_t)dev;
     bool joy = false;
     raw_pad_ref pad;
+    std::unique_ptr<tt_joy_info> j;
     if (v >= RAW_JOY_BASE) {
-        std::unique_ptr<tt_joy_info> j(new (std::nothrow) tt_joy_info{});
+        j.reset(new (std::nothrow) tt_joy_info{});
         if (j && tt_joy_info_of((uint32_t)(v - RAW_JOY_BASE), j.get())) {
             joy = true;
             if (cmd != 0x20000007) { pad = raw_pad_of(*j, cmd == 0x20000005); joy = pad != nullptr; }   /* unplugged this moment */
@@ -967,7 +1048,7 @@ static WINAPI UINT raw_device_info(HANDLE dev, UINT cmd, void *data, UINT *size,
     if (v != 1 && v != 2 && !joy) { tt_set_last_error(ERROR_INVALID_HANDLE); return (UINT)-1; }
     if (cmd == 0x20000007 /* RIDI_DEVICENAME */) {                  /* size in characters */
         char name[256] = {};
-        if (!raw_device_name(dev, name, sizeof name)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (UINT)-1; }
+        if (!raw_device_name(dev, name, sizeof name, j.get())) { tt_set_last_error(ERROR_INVALID_HANDLE); return (UINT)-1; }
         UINT need = (UINT)strlen(name) + 1;
         if (!data || cap < need) {
             if (!tt_poke_copy(size, &need, sizeof need)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
