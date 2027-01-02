@@ -31542,3 +31542,8 @@ src/file.cpp                           ^test_h89_p2_perf3_1440\b
 src/ntdll.cpp                          ^test_h89_p2_perf3_1440\b
 src/ws2_32_sock.cpp                    ^test_h89_p2_perf3_1440\b
 tests/test_h89_p2_perf3_1440.c         ^test_h89_p2_perf3_1440\b
+src/mfsource.cpp                       ^test_h88_p3_com39_1440\b
+src/mfbuffer.cpp                       ^test_h88_p3_com39_1440\b
+src/mf_video_classes.cpp               ^test_h88_p3_com39_1440\b
+src/mfdxgi.cpp                         ^test_h88_p3_com39_1440\b
+tests/test_h88_p3_com39_1440.c         ^test_h88_p3_com39_1440\b

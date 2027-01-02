@@ -13,6 +13,7 @@
 #include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/com_cold.h"
+#include "util/com_publish.h"
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
@@ -162,8 +163,7 @@ public:
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetService(const GUID &, const GUID &, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         return E_NOTIMPL;
     }
 };
@@ -197,6 +197,18 @@ public:
         dst += (size_t)dpitch * height_; src += (size_t)spitch * height_;
         for (UINT i = 0; i < height_; i++) memcpy(dst + (size_t)i * (dpitch / 2), src + (size_t)i * (spitch / 2), width_ / 2);
     }
+    bool copy_image_safe(BYTE *dst, UINT dpitch, const BYTE *src, UINT spitch) const
+    {
+        UINT rows = height_;
+        if (!planar420_) rows = width_ ? plane_size_ / width_ : 0;
+        for (UINT i = 0; i < rows; i++)
+            if (!tt_poke_copy(dst + (size_t)i * dpitch, src + (size_t)i * spitch, width_)) return false;
+        if (!planar420_) return true;
+        dst += (size_t)dpitch * height_; src += (size_t)spitch * height_;
+        for (UINT i = 0; i < height_; i++)
+            if (!tt_poke_copy(dst + (size_t)i * (dpitch / 2), src + (size_t)i * (spitch / 2), width_ / 2)) return false;
+        return true;
+    }
     HRESULT lock2d(DWORD flags, BYTE **scan0, LONG *pitch, BYTE **start, DWORD *len)
     {
         if (!scan0 || !pitch || !tt_mem_writable(scan0, sizeof(*scan0)) || !tt_mem_writable(pitch, sizeof(*pitch))) return E_POINTER;
@@ -217,8 +229,12 @@ public:
             st = data_;
             mx = max_;
         }
-        if (!tt_poke(scan0, s0) || !tt_poke(pitch, p) ||
-            (start && !tt_poke(start, st)) || (len && !tt_poke(len, mx))) {
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pitch), (uint32_t)p) ||
+            (len && !tt::com_poke_u32_ms(len, mx)) ||
+            (start && !tt::com_poke_ptr_ms(reinterpret_cast<void **>(start), st)) ||
+            !tt::com_poke_ptr_ms(reinterpret_cast<void **>(scan0), s0)) {
+            if (start) (void)tt::com_clear(start);
+            (void)tt::com_clear(scan0);
             unlock2d();
             return E_POINTER;
         }
@@ -232,15 +248,16 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (guid_eq(*piid, IID_IMF2DBuffer) || guid_eq(*piid, IID_IMF2DBuffer2)) { *out = &twod_; AddRef(); return S_OK; }
-        if (guid_eq(*piid, IID_IMFGetService)) { *out = &svc_; AddRef(); return S_OK; }
-        return qi(*piid, out, { &IID_IMFMediaBuffer });
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (guid_eq(g, IID_IMF2DBuffer) || guid_eq(g, IID_IMF2DBuffer2))
+            return tt::com_publish(out, static_cast<IMF2DBuffer2_ *>(&twod_), this);
+        if (guid_eq(g, IID_IMFGetService))
+            return tt::com_publish(out, static_cast<IMFGetService_ *>(&svc_), this);
+        return qi(g, out, { &IID_IMFMediaBuffer });
     }
     /* the contiguous image: the memory itself when the rows are packed top-down, else a copy that
      * Unlock writes back */
@@ -265,7 +282,9 @@ public:
             d = linear_ ? linear_ : data_;
             ps = plane_size_;
         }
-        if (!tt_poke(data, d) || (max && !tt_poke(max, ps)) || (cur && !tt_poke(cur, ps))) {
+        if ((max && !tt::com_poke_u32_ms(max, ps)) || (cur && !tt::com_poke_u32_ms(cur, ps)) ||
+            !tt::com_poke_ptr_ms(reinterpret_cast<void **>(data), d)) {
+            (void)tt::com_clear(data);
             Unlock();
             return E_POINTER;
         }
@@ -282,15 +301,15 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetCurrentLength(DWORD *len) override { if (!len || !tt_poke(len, cur_)) return E_POINTER; return S_OK; }
+    HRESULT WINAPI GetCurrentLength(DWORD *len) override { return tt::com_poke_u32_ms(len, cur_) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetCurrentLength(DWORD len) override { if (len > max_) return E_INVALIDARG; cur_ = len; return S_OK; }
-    HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len || !tt_poke(len, max_)) return E_POINTER; return S_OK; }
+    HRESULT WINAPI GetMaxLength(DWORD *len) override { return tt::com_poke_u32_ms(len, max_) ? S_OK : E_POINTER; }
 };
 
-HRESULT WINAPI TwoD::QueryInterface(const GUID &iid, void **out) { return b->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP TwoD::QueryInterface(const GUID &iid, void **out) { return b->QueryInterface(iid, out); }
 ULONG WINAPI TwoD::AddRef() { return b->AddRef(); }
 ULONG WINAPI TwoD::Release() { return b->Release(); }
-HRESULT WINAPI GetService2D::QueryInterface(const GUID &iid, void **out) { return b->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP GetService2D::QueryInterface(const GUID &iid, void **out) { return b->QueryInterface(iid, out); }
 ULONG WINAPI GetService2D::AddRef() { return b->AddRef(); }
 ULONG WINAPI GetService2D::Release() { return b->Release(); }
 HRESULT WINAPI TwoD::Lock2D(BYTE **scan0, LONG *pitch)
@@ -301,9 +320,8 @@ HRESULT WINAPI TwoD::Lock2D(BYTE **scan0, LONG *pitch)
 HRESULT WINAPI TwoD::Unlock2D() { return b->unlock2d(); }
 HRESULT WINAPI TwoD::GetScanline0AndPitch(BYTE **scan0, LONG *pitch)
 {
-    if (!scan0 || !pitch || !tt_mem_writable(scan0, sizeof(*scan0)) || !tt_mem_writable(pitch, sizeof(*pitch))) return E_POINTER;
-    *scan0 = nullptr;
-    *pitch = 0;
+    if (!pitch || !tt_probe_write_obj(pitch) || !tt::com_clear(scan0)) return E_POINTER;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pitch), 0u)) return E_POINTER;
     BYTE *s0 = nullptr;
     LONG p = 0;
     bool locked = false;
@@ -316,11 +334,16 @@ HRESULT WINAPI TwoD::GetScanline0AndPitch(BYTE **scan0, LONG *pitch)
         }
     }
     if (!locked) return HRESULT_ERROR_WAS_UNLOCKED;
-    if (!tt_poke(scan0, s0) || !tt_poke(pitch, p)) return E_POINTER;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pitch), (uint32_t)p) ||
+        !tt::com_poke_ptr_ms(reinterpret_cast<void **>(scan0), s0)) {
+        (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pitch), 0u);
+        (void)tt::com_clear(scan0);
+        return E_POINTER;
+    }
     return S_OK;
 }
-HRESULT WINAPI TwoD::IsContiguousFormat(BOOL *contiguous) { if (!contiguous || !tt_poke(contiguous, (BOOL)FALSE)) return E_POINTER; return S_OK; }
-HRESULT WINAPI TwoD::GetContiguousLength(DWORD *len) { if (!len || !tt_poke(len, b->plane_size_)) return E_POINTER; return S_OK; }
+HRESULT WINAPI TwoD::IsContiguousFormat(BOOL *contiguous) { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(contiguous), (uint32_t)FALSE) ? S_OK : E_POINTER; }
+HRESULT WINAPI TwoD::GetContiguousLength(DWORD *len) { return tt::com_poke_u32_ms(len, b->plane_size_) ? S_OK : E_POINTER; }
 HRESULT WINAPI TwoD::ContiguousCopyTo(BYTE *dst, DWORD len)
 {
     if (!dst) return E_POINTER;
@@ -331,10 +354,10 @@ HRESULT WINAPI TwoD::ContiguousCopyTo(BYTE *dst, DWORD len)
     HRESULT hr = b->lock2d(LOCK_READ, &p, &pitch, &start, nullptr);
     if (hr < 0) return hr;
     unlock_undo.held(b);
-    b->copy_image(dst, b->width_, start, b->pitch_);
+    if (!b->copy_image_safe(dst, b->width_, start, b->pitch_)) hr = E_POINTER;
     unlock_undo.end();
     b->unlock2d();
-    return S_OK;
+    return hr;
 }
 HRESULT WINAPI TwoD::ContiguousCopyFrom(const BYTE *src, DWORD len)
 {
@@ -346,10 +369,10 @@ HRESULT WINAPI TwoD::ContiguousCopyFrom(const BYTE *src, DWORD len)
     HRESULT hr = b->lock2d(LOCK_WRITE, &p, &pitch, &start, nullptr);
     if (hr < 0) return hr;
     unlock_undo.held(b);
-    b->copy_image(start, b->pitch_, src, b->width_);
+    if (!b->copy_image_safe(start, b->pitch_, src, b->width_)) hr = E_POINTER;
     unlock_undo.end();
     b->unlock2d();
-    return S_OK;
+    return hr;
 }
 HRESULT WINAPI TwoD::Lock2DSize(DWORD flags, BYTE **scan0, LONG *pitch, BYTE **start, DWORD *len)
 {
@@ -391,8 +414,12 @@ HRESULT WINAPI TwoD::Copy2DTo(IMF2DBuffer2_ *dst)
         }
         if (fits && n && (!dstart || !tt_mem_writable(dstart, n))) fits = false;
         if (!fits) hr = E_INVALIDARG;
-        else if (same) b->copy_image(dstart, (UINT)adp, sstart, b->pitch_);
-        else for (UINT i = 0; i < b->height_; i++) memcpy(d + (LONGLONG)dp * i, s + (LONGLONG)sp * i, b->width_);   /* flips: RGB only */
+        else if (same) { if (!b->copy_image_safe(dstart, (UINT)adp, sstart, b->pitch_)) hr = E_POINTER; }
+        else {
+            for (UINT i = 0; i < b->height_; i++) {
+                if (!tt_poke_copy(d + (LONGLONG)dp * i, s + (LONGLONG)sp * i, b->width_)) { hr = E_POINTER; break; }
+            }
+        }
         refs.undo(dst);
     }
     refs.undo(b);
@@ -402,7 +429,7 @@ HRESULT WINAPI TwoD::Copy2DTo(IMF2DBuffer2_ *dst)
 
 HRESULT tt_mf_create_2d_buffer(DWORD width, DWORD height, DWORD code, bool bottom_up, IMFMediaBuffer_ **out)
 {
-    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     bool yuv = false;
     UINT stride = tt_mf_video_stride(code, width, &yuv);
     if (!stride) return MF_E_INVALIDMEDIATYPE;
@@ -436,8 +463,7 @@ HRESULT tt_mf_create_2d_buffer(DWORD width, DWORD height, DWORD code, bool botto
     b->max_ = (DWORD)max; b->plane_size_ = (DWORD)plane;
     b->width_ = stride; b->height_ = height; b->pitch_ = (UINT)pitch;
     b->bottom_up_ = bottom_up; b->planar420_ = planar;
-    if (!tt_poke(out, static_cast<IMFMediaBuffer_ *>(b))) { b->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<IMFMediaBuffer_ *>(b), b);
 }
 
 static WINAPI HRESULT tt_MFCreate2DMediaBuffer(DWORD width, DWORD height, DWORD code, BOOL bottom_up, IMFMediaBuffer_ **out)
@@ -456,17 +482,14 @@ static HRESULT create_aligned_mem_buf(DWORD len, DWORD align, IMFMediaBuffer_ **
     static void *s_create = nullptr;
     aligned_t create = (aligned_t)tt_cached_builtin(&s_create, "mfplat", "MFCreateAlignedMemoryBuffer");
     HRESULT hr = create ? create(len, align - 1, &b) : tt_mf_create_memory_buffer(len, &b);
-    if (hr >= 0 && !tt_poke(out, b)) {
-        if (b) b->Release();
-        return E_POINTER;
-    }
+    if (hr >= 0) return tt::com_publish_owned(out, b);
     return hr;
 }
 
 static WINAPI HRESULT tt_MFCreateMediaBufferFromMediaType(IMFMediaType_ *type, LONGLONG duration, DWORD min_length, DWORD align,
                                                           IMFMediaBuffer_ **out)
 {
-    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (!type || !tt_probe_com_slots(type, { 7, 8, 10, 33 })) return E_INVALIDARG;
     GUID major, sub;
     HRESULT hr;
@@ -1002,15 +1025,15 @@ public:
         }
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (guid_eq(*piid, IID_IMFVideoSampleAllocatorCallback)) { *out = &callback_; AddRef(); return S_OK; }
-        if (ex_) return qi(*piid, out, { &IID_IMFVideoSampleAllocator, &IID_IMFVideoSampleAllocatorEx });
-        return qi(*piid, out, { &IID_IMFVideoSampleAllocator });
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (guid_eq(g, IID_IMFVideoSampleAllocatorCallback))
+            return tt::com_publish(out, static_cast<IMFVideoSampleAllocatorCallback_ *>(&callback_), this);
+        if (ex_) return qi(g, out, { &IID_IMFVideoSampleAllocator, &IID_IMFVideoSampleAllocatorEx });
+        return qi(g, out, { &IID_IMFVideoSampleAllocator });
     }
     HRESULT WINAPI SetDirectXManager(tt::IUnknown *manager) override
     {
@@ -1131,8 +1154,7 @@ public:
     }
     HRESULT WINAPI AllocateSample(IMFSample_ **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        if (!tt_poke(out, (IMFSample_ *)nullptr)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         for (;;) {
             DevHold *ah = new (std::nothrow) DevHold{};
             if (!ah) return E_OUTOFMEMORY;
@@ -1200,13 +1222,13 @@ public:
                 if (retry) continue;
                 return MF_E_NOT_INITIALIZED;
             }
-            if (hr >= 0 && !tt_poke(out, s)) { s->Release(); return E_POINTER; }
+            if (hr >= 0) return tt::com_publish_owned(out, s);
             return hr;
         }
     }
 };
 
-HRESULT WINAPI AllocCallback::QueryInterface(const GUID &iid, void **out) { return a->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP AllocCallback::QueryInterface(const GUID &iid, void **out) { return a->QueryInterface(iid, out); }
 ULONG WINAPI AllocCallback::AddRef() { return a->AddRef(); }
 ULONG WINAPI TT_NOSP AllocCallback::Release() { return a->Release(); }
 HRESULT WINAPI AllocCallback::SetCallback(IMFVideoSampleAllocatorNotify_ *notify)
@@ -1230,16 +1252,15 @@ HRESULT WINAPI AllocCallback::GetFreeSampleCount(LONG *n)
     if (!tt_mem_writable(n, sizeof(*n))) return E_POINTER;
     LONG cnt;
     { tt::ScopedLock l(a->lock_); cnt = (LONG)a->free_.size(); }
-    if (!tt_poke(n, cnt)) return E_POINTER;
-    return S_OK;
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), (uint32_t)cnt) ? S_OK : E_POINTER;
 }
-HRESULT WINAPI Tracking::QueryInterface(const GUID &iid, void **out)
+HRESULT WINAPI TT_NOSP Tracking::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-    if (guid_eq(*piid, IID_IUnknown) || guid_eq(*piid, IID_IMFAsyncCallback)) { *out = this; AddRef(); return S_OK; }
+    if (!tt::com_clear(out)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+    if (guid_eq(g, IID_IUnknown) || guid_eq(g, IID_IMFAsyncCallback))
+        return tt::com_publish(out, static_cast<IMFAsyncCallback_ *>(this), this);
     return E_NOINTERFACE;
 }
 ULONG WINAPI Tracking::AddRef() { return a->AddRef(); }
@@ -1301,7 +1322,7 @@ public:
     HRESULT WINAPI Lock2D(BYTE **scanline0, LONG *pitch) override;
     HRESULT WINAPI Unlock2D() override;
     HRESULT WINAPI GetScanline0AndPitch(BYTE **scanline0, LONG *pitch) override;
-    HRESULT WINAPI IsContiguousFormat(BOOL *contiguous) override { if (!contiguous || !tt_poke(contiguous, (BOOL)FALSE)) return E_POINTER; return S_OK; }
+    HRESULT WINAPI IsContiguousFormat(BOOL *contiguous) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(contiguous), (uint32_t)FALSE) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetContiguousLength(DWORD *len) override;
     HRESULT WINAPI ContiguousCopyTo(BYTE *dst, DWORD len) override;
     HRESULT WINAPI ContiguousCopyFrom(const BYTE *src, DWORD len) override;
@@ -1419,31 +1440,16 @@ public:
         uint64_t total = buffer_bytes64((UINT)pitch);
         return total > 0xFFFFFFFFu ? 0xFFFFFFFFu : (DWORD)total;
     }
-    void copy_planes(BYTE *dst, UINT dpitch, const BYTE *src, UINT spitch) const
+    bool copy_planes_safe(BYTE *dst, UINT dpitch, const BYTE *src, UINT spitch) const
     {
         UINT rows = planar420_ ? height_ : (width_ ? plane_size_ / width_ : 0);
-        for (UINT i = 0; i < rows; i++) memcpy(dst + (size_t)i * dpitch, src + (size_t)i * spitch, width_);
-        if (!planar420_) return;
+        for (UINT i = 0; i < rows; i++)
+            if (!tt_poke_copy(dst + (size_t)i * dpitch, src + (size_t)i * spitch, width_)) return false;
+        if (!planar420_) return true;
         dst += (size_t)dpitch * height_; src += (size_t)spitch * height_;
-        for (UINT i = 0; i < height_; i++) memcpy(dst + (size_t)i * (dpitch / 2), src + (size_t)i * (spitch / 2), width_ / 2);
-    }
-    void copy_to_linear(BYTE *dst, const BYTE *src, UINT spitch) const
-    {
-        if (bottom_up_) {
-            for (UINT i = 0; i < height_; i++)
-                memcpy(dst + (size_t)i * width_, src + (size_t)(height_ - 1 - i) * spitch, width_);
-        } else {
-            copy_planes(dst, width_, src, spitch);
-        }
-    }
-    void copy_from_linear(BYTE *dst, UINT dpitch, const BYTE *src) const
-    {
-        if (bottom_up_) {
-            for (UINT i = 0; i < height_; i++)
-                memcpy(dst + (size_t)(height_ - 1 - i) * dpitch, src + (size_t)i * width_, width_);
-        } else {
-            copy_planes(dst, dpitch, src, width_);
-        }
+        for (UINT i = 0; i < height_; i++)
+            if (!tt_poke_copy(dst + (size_t)i * (dpitch / 2), src + (size_t)i * (spitch / 2), width_ / 2)) return false;
+        return true;
     }
     bool copy_to_linear_safe(BYTE *dst, const BYTE *src, UINT spitch) const
     {
@@ -1553,8 +1559,12 @@ public:
             }
         }
         DWORD out_len = len ? buffer_bytes(out_rect.Pitch) : 0;
-        if (!tt_poke(scan0, (BYTE *)out_rect.pBits) || !tt_poke(pitch, (LONG)out_rect.Pitch) ||
-            (start && !tt_poke(start, (BYTE *)out_rect.pBits)) || (len && !tt_poke(len, out_len))) {
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pitch), (uint32_t)(LONG)out_rect.Pitch) ||
+            (len && !tt::com_poke_u32_ms(len, out_len)) ||
+            (start && !tt::com_poke_ptr_ms(reinterpret_cast<void **>(start), out_rect.pBits)) ||
+            !tt::com_poke_ptr_ms(reinterpret_cast<void **>(scan0), out_rect.pBits)) {
+            if (start) (void)tt::com_clear(start);
+            (void)tt::com_clear(scan0);
             unlock2d();
             if (need_lock) { ref_undo.back(); ref_undo.end(); Release(); }
             return E_POINTER;
@@ -1603,15 +1613,16 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (guid_eq(*piid, IID_IMF2DBuffer) || guid_eq(*piid, IID_IMF2DBuffer2)) { *out = &twod_; AddRef(); return S_OK; }
-        if (guid_eq(*piid, IID_IMFGetService)) { *out = &svc_; AddRef(); return S_OK; }
-        return qi(*piid, out, { &IID_IMFMediaBuffer });
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (guid_eq(g, IID_IMF2DBuffer) || guid_eq(g, IID_IMF2DBuffer2))
+            return tt::com_publish(out, static_cast<IMF2DBuffer2_ *>(&twod_), this);
+        if (guid_eq(g, IID_IMFGetService))
+            return tt::com_publish(out, static_cast<IMFGetService_ *>(&svc_), this);
+        return qi(g, out, { &IID_IMFMediaBuffer });
     }
     HRESULT WINAPI Lock(BYTE **data, DWORD *max, DWORD *cur) override
     {
@@ -1655,8 +1666,7 @@ public:
                 { tt::AppCall app; hr = surface_->LockRect(&r, nullptr, 0); }
                 if (hr >= 0) {
                     surf_undo.held(surface_);
-                    if (!bits_bounds_ok(r.pBits, r.Pitch)) hr = E_FAIL;
-                    else copy_to_linear(buf, (const BYTE *)r.pBits, (UINT)r.Pitch);
+                    if (!bits_bounds_ok(r.pBits, r.Pitch) || !copy_to_linear_safe(buf, (const BYTE *)r.pBits, (UINT)r.Pitch)) hr = E_FAIL;
                     surf_undo.end();
                     unlock_rect(surface_);
                 }
@@ -1687,7 +1697,9 @@ public:
                 return hr;
             }
         }
-        if ((max && !tt_poke(max, plane_size_)) || (cur && !tt_poke(cur, plane_size_)) || !tt_poke(data, out_ptr)) {
+        if ((max && !tt::com_poke_u32_ms(max, plane_size_)) || (cur && !tt::com_poke_u32_ms(cur, plane_size_)) ||
+            !tt::com_poke_ptr_ms(reinterpret_cast<void **>(data), out_ptr)) {
+            (void)tt::com_clear(data);
             Unlock();
             if (need_lock) { ref_undo.back(); ref_undo.end(); Release(); }
             return E_POINTER;
@@ -1726,8 +1738,7 @@ public:
         { tt::AppCall app; hr = surface_->LockRect(&r, nullptr, 0); }
         if (hr >= 0) {
             surf_undo.held(surface_);
-            if (bits_bounds_ok(r.pBits, r.Pitch)) copy_from_linear((BYTE *)r.pBits, (UINT)r.Pitch, buf);
-            else hr = E_FAIL;
+            if (!bits_bounds_ok(r.pBits, r.Pitch) || !copy_from_linear_safe((BYTE *)r.pBits, (UINT)r.Pitch, buf)) hr = E_FAIL;
             surf_undo.end();
             unlock_rect(surface_);
         }
@@ -1745,12 +1756,12 @@ public:
         Release();
         return hr;
     }
-    HRESULT WINAPI GetCurrentLength(DWORD *len) override { if (!len || !tt_poke(len, __atomic_load_n(&cur_, __ATOMIC_RELAXED))) return E_POINTER; return S_OK; }
+    HRESULT WINAPI GetCurrentLength(DWORD *len) override { return tt::com_poke_u32_ms(len, __atomic_load_n(&cur_, __ATOMIC_RELAXED)) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetCurrentLength(DWORD len) override { __atomic_store_n(&cur_, len, __ATOMIC_RELAXED); return S_OK; }   /* Windows does not clamp to max */
-    HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len || !tt_poke(len, plane_size_)) return E_POINTER; return S_OK; }
+    HRESULT WINAPI GetMaxLength(DWORD *len) override { return tt::com_poke_u32_ms(len, plane_size_) ? S_OK : E_POINTER; }
 };
 
-HRESULT WINAPI D3D9TwoD::QueryInterface(const GUID &iid, void **out) { return b->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP D3D9TwoD::QueryInterface(const GUID &iid, void **out) { return b->QueryInterface(iid, out); }
 ULONG WINAPI D3D9TwoD::AddRef() { return b->AddRef(); }
 ULONG WINAPI D3D9TwoD::Release() { return b->Release(); }
 HRESULT WINAPI D3D9TwoD::Lock2D(BYTE **scan0, LONG *pitch)
@@ -1761,9 +1772,8 @@ HRESULT WINAPI D3D9TwoD::Lock2D(BYTE **scan0, LONG *pitch)
 HRESULT WINAPI D3D9TwoD::Unlock2D() { return b->unlock2d(); }
 HRESULT WINAPI D3D9TwoD::GetScanline0AndPitch(BYTE **scan0, LONG *pitch)
 {
-    if (!scan0 || !pitch || !tt_mem_writable(scan0, sizeof(*scan0)) || !tt_mem_writable(pitch, sizeof(*pitch))) return E_POINTER;
-    *scan0 = nullptr;
-    *pitch = 0;
+    if (!pitch || !tt_probe_write_obj(pitch) || !tt::com_clear(scan0)) return E_POINTER;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pitch), 0u)) return E_POINTER;
     BYTE *s0 = nullptr;
     LONG p = 0;
     bool locked = false;
@@ -1776,10 +1786,15 @@ HRESULT WINAPI D3D9TwoD::GetScanline0AndPitch(BYTE **scan0, LONG *pitch)
         }
     }
     if (!locked) return HRESULT_ERROR_WAS_UNLOCKED;
-    if (!tt_poke(scan0, s0) || !tt_poke(pitch, p)) return E_POINTER;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pitch), (uint32_t)p) ||
+        !tt::com_poke_ptr_ms(reinterpret_cast<void **>(scan0), s0)) {
+        (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pitch), 0u);
+        (void)tt::com_clear(scan0);
+        return E_POINTER;
+    }
     return S_OK;
 }
-HRESULT WINAPI D3D9TwoD::GetContiguousLength(DWORD *len) { if (!len || !tt_poke(len, b->plane_size_)) return E_POINTER; return S_OK; }
+HRESULT WINAPI D3D9TwoD::GetContiguousLength(DWORD *len) { return tt::com_poke_u32_ms(len, b->plane_size_) ? S_OK : E_POINTER; }
 HRESULT WINAPI D3D9TwoD::ContiguousCopyTo(BYTE *dst, DWORD len)
 {
     if (!dst) return E_POINTER;
@@ -1844,7 +1859,7 @@ HRESULT WINAPI D3D9TwoD::Copy2DTo(IMF2DBuffer2_ *dst)
             UINT udp = (UINT)dp;
             uint64_t need = b->buffer_bytes64(udp);
             if (udp < b->width_ || need == 0 || need > n) hr = E_INVALIDARG;
-            else b->copy_planes(dstart, udp, sstart, (UINT)sp);
+            else if (!b->copy_planes_safe(dstart, udp, sstart, (UINT)sp)) hr = E_POINTER;
         } else if (dp < 0) {
             if (b->planar420_ || (uint64_t)b->plane_size_ != (uint64_t)b->width_ * b->height_ || dp == (LONG)0x80000000L) {
                 hr = E_INVALIDARG;
@@ -1855,8 +1870,9 @@ HRESULT WINAPI D3D9TwoD::Copy2DTo(IMF2DBuffer2_ *dst)
                     (uint64_t)(d - dstart) + b->width_ > n) {
                     hr = E_INVALIDARG;
                 } else {
-                    for (UINT i = 0; i < b->height_; i++)
-                        memcpy(d - (size_t)adp * i, s + (size_t)(UINT)sp * i, b->width_);
+                    for (UINT i = 0; i < b->height_; i++) {
+                        if (!tt_poke_copy(d - (size_t)adp * i, s + (size_t)(UINT)sp * i, b->width_)) { hr = E_POINTER; break; }
+                    }
                 }
             }
         } else {
@@ -1877,22 +1893,28 @@ HRESULT WINAPI D3D9TwoD::Copy2DTo(IMF2DBuffer2_ *dst)
     return hr;
 }
 
-HRESULT WINAPI D3D9Service::QueryInterface(const GUID &iid, void **out) { return b->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP D3D9Service::QueryInterface(const GUID &iid, void **out) { return b->QueryInterface(iid, out); }
 ULONG WINAPI D3D9Service::AddRef() { return b->AddRef(); }
 ULONG WINAPI D3D9Service::Release() { return b->Release(); }
 HRESULT WINAPI D3D9Service::GetService(const GUID &service, const GUID &iid, void **out)
 {
-    if (!out || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     GUID svc_g{}, iid_g{};
     if (!tt_probe_guid_ref(service, &svc_g) || !tt_probe_guid_ref(iid, &iid_g)) return E_INVALIDARG;
-    if (guid_eq(svc_g, MR_BUFFER_SERVICE)) return with_sg(iid_g, [&](const GUID &g) { tt::AppCall app; return b->surface_->QueryInterface(g, out); });
+    if (guid_eq(svc_g, MR_BUFFER_SERVICE)) {
+        tt::SelfPin<D3D9SurfaceBuffer> pin(b);
+        void *res = nullptr;
+        HRESULT hr = with_sg(iid_g, [&](const GUID &g) { tt::AppCall app; return b->surface_->QueryInterface(g, &res); });
+        if (hr < 0) return hr;
+        return tt::com_publish_guest_owned(out, res);
+    }
     return MF_E_UNSUPPORTED_SERVICE;
 }
 }   /* namespace */
 
 static WINAPI HRESULT tt_MFCreateDXSurfaceBuffer(const GUID *riid, tt::IUnknown *surface, BOOL bottom_up, IMFMediaBuffer_ **out)
 {
-    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     GUID iid;
     if (!riid || !tt_probe_read_guid(riid, &iid) || !surface) return E_INVALIDARG;
     if (!tt_probe_com_iface(surface, 3, true)) return E_INVALIDARG;
@@ -1935,13 +1957,12 @@ static WINAPI HRESULT tt_MFCreateDXSurfaceBuffer(const GUID *riid, tt::IUnknown 
     b->bottom_up_ = bottom_up && !yuv;
     b->planar420_ = desc.Format == fcc('Y','V','1','2') || desc.Format == fcc('I','4','2','0') || desc.Format == fcc('I','Y','U','V') ||
                     desc.Format == fcc('I','M','C','2') || desc.Format == fcc('I','M','C','4') || desc.Format == fcc('N','V','1','1');
-    if (!tt_poke(out, static_cast<IMFMediaBuffer_ *>(b))) { b->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<IMFMediaBuffer_ *>(b), b);
 }
 
 static HRESULT create_allocator(bool ex, const GUID *iid, void **out)
 {
-    if (!tt_probe_out_ptr(out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     GUID g;
     if (!iid || !tt_probe_read_guid(iid, &g)) return E_INVALIDARG;
     Allocator *a = new (std::nothrow) Allocator(ex);

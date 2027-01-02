@@ -16,6 +16,7 @@
 #include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/com_cold.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -172,37 +173,57 @@ public:
     }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!tt_probe_out_ptr(out)) return E_POINTER;
-        GUID g;
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
         if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
         return qi(g, out, { &IID_IMFDXGIDeviceManager });
     }
     HRESULT WINAPI CloseDeviceHandle(HANDLE h) override { return h_.close(h); }
     HRESULT WINAPI GetVideoService(HANDLE h, const GUID &iid, void **out) override
     {
-        if (!tt_probe_out_ptr(out)) return E_POINTER;
-        GUID g;
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
         if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        tt::SelfPin<DeviceManager> self_pin(this);
         tt::IUnknown *d = nullptr;
         HRESULT hr = h_.device(h, &d);
         if (hr < 0) return hr;
         tt::UnwindUndo d_undo(d, unwind_d3d_release);
-        { tt::AppCall app; hr = d->QueryInterface(g, out); }   /* ID3D11Device, ID3D11VideoDevice (DXVK), IDXGIDevice, ... */
+        void *res = nullptr;
+        if (StackGuid sg(g); sg) { tt::AppCall app; hr = d->QueryInterface(sg, &res); }   /* ID3D11Device, ID3D11VideoDevice (DXVK), IDXGIDevice, ... */
+        else hr = E_OUTOFMEMORY;
         d_undo.end();
         { tt::AppCall app; d->Release(); }
-        return hr;
+        if (hr < 0) return hr;
+        return tt::com_publish_guest_owned(out, res);
     }
     HRESULT WINAPI LockDevice(HANDLE h, const GUID &iid, void **out, BOOL block) override
     {
-        if (!tt_probe_out_ptr(out)) return E_POINTER;
-        GUID g;
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
         if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
-        return h_.lock(h, block, g, out);
+        tt::SelfPin<DeviceManager> self_pin(this);
+        void *res = nullptr;
+        HRESULT hr = h_.lock(h, block, g, &res);
+        if (hr < 0) return hr;
+        if (!tt::com_poke_ptr_ms(out, res)) {
+            (void)h_.unlock(h);
+            if (res) tt::com_release_safe(static_cast<tt::IUnknown *>(res));
+            return E_POINTER;
+        }
+        return hr;
     }
-    HRESULT WINAPI OpenDeviceHandle(HANDLE *h) override
+    HRESULT WINAPI TT_NOSP OpenDeviceHandle(HANDLE *h) override
     {
-        if (!tt_probe_write_obj(h)) return E_POINTER;
-        return h_.open(h);
+        if (!h || !tt::com_clear(h)) return E_POINTER;
+        HANDLE hv = nullptr;
+        HRESULT hr = h_.open(&hv);
+        if (hr < 0) return hr;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(h), hv)) {
+            (void)h_.close(hv);
+            return E_POINTER;
+        }
+        return S_OK;
     }
     HRESULT WINAPI ResetDevice(tt::IUnknown *device, UINT t) override
     {
@@ -270,21 +291,28 @@ static inline void tex_pool_drain_retired(void)
         tex_pool_drain_retired_slow();
 }
 
-static WINAPI HRESULT tt_MFCreateDXGIDeviceManager(UINT *token, IMFDXGIDeviceManager_ **out)
+static WINAPI TT_NOSP HRESULT tt_MFCreateDXGIDeviceManager(UINT *token, IMFDXGIDeviceManager_ **out)
 {
-    if (!tt_probe_write_obj(token) || !tt_probe_out_ptr((void **)out)) return E_POINTER;
+    if (!token || !out || !tt_probe_write_obj(token) || !tt::com_clear(out)) return E_POINTER;
     tex_pool_drain_retired();
     DeviceManager *m = new (std::nothrow) DeviceManager(new_token());
     if (!m) return E_OUTOFMEMORY;
-    *token = m->token;
-    *out = m;
+    UINT prev_tok = 0;
+    bool have_prev = tt_probe_peek_copy(&prev_tok, token, sizeof(prev_tok));
+    if (!tt::com_poke_u32_ms(token, m->token) ||
+        !tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IMFDXGIDeviceManager_ *>(m))) {
+        if (have_prev) (void)tt::com_poke_u32_ms(token, prev_tok);
+        (void)tt::com_clear(out);
+        m->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
+static WINAPI HRESULT tt_MFUnlockDXGIDeviceManager(void);
 static WINAPI HRESULT tt_MFLockDXGIDeviceManager(UINT *token, IMFDXGIDeviceManager_ **out)
 {
     tex_pool_drain_retired();
-    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
-    if (token && !tt_probe_write_obj(token)) return E_POINTER;
+    if ((token && !tt_probe_write_obj(token)) || !tt::com_clear(out)) return E_POINTER;
     SharedMgrBox *box = nullptr;
     {
         tt::SysvScopedLock l(shared_lock);
@@ -315,8 +343,16 @@ static WINAPI HRESULT tt_MFLockDXGIDeviceManager(UINT *token, IMFDXGIDeviceManag
     m->AddRef();
     UINT tok = m->token;
     box->unpin();
-    *out = m;
-    if (token) *token = tok;
+    UINT prev_tok = 0;
+    bool have_prev = token && tt_probe_peek_copy(&prev_tok, token, sizeof(prev_tok));
+    if ((token && !tt::com_poke_u32_ms(token, tok)) ||
+        !tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IMFDXGIDeviceManager_ *>(m))) {
+        if (have_prev) (void)tt::com_poke_u32_ms(token, prev_tok);
+        (void)tt::com_clear(out);
+        m->Release();
+        (void)tt_MFUnlockDXGIDeviceManager();
+        return E_POINTER;
+    }
     return S_OK;
 }
 static WINAPI HRESULT tt_MFUnlockDXGIDeviceManager(void)
@@ -375,13 +411,6 @@ bool tt_mf_dxgi_layout(UINT format, UINT w, UINT h, UINT *row_bytes, UINT *rows)
 }
 
 static UINT mip_dim(UINT v, UINT mip) { return (mip < 32 && (v >> mip)) ? (v >> mip) : 1; }
-
-/* rows of a mapped subresource: planar formats put the chroma rows right after the luma rows */
-static void copy_rows(BYTE *dst, UINT dpitch, const BYTE *src, UINT spitch, UINT row_bytes, UINT rows)
-{
-    if (dpitch == spitch && spitch == row_bytes) { memcpy(dst, src, (size_t)row_bytes * rows); return; }
-    for (UINT y = 0; y < rows; y++) memcpy(dst + (size_t)y * dpitch, src + (size_t)y * spitch, row_bytes);
-}
 
 static bool poke_rows(BYTE *dst, UINT dpitch, const BYTE *src, UINT spitch, UINT row_bytes, UINT rows)
 {
@@ -682,7 +711,7 @@ public:
     HRESULT WINAPI Lock2D(BYTE **scanline0, LONG *pitch) override;
     HRESULT WINAPI Unlock2D() override;
     HRESULT WINAPI GetScanline0AndPitch(BYTE **scanline0, LONG *pitch) override;
-    HRESULT WINAPI IsContiguousFormat(BOOL *contiguous) override { if (!tt_probe_write_obj(contiguous)) return E_POINTER; *contiguous = FALSE; return S_OK; }
+    HRESULT WINAPI IsContiguousFormat(BOOL *contiguous) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(contiguous), (uint32_t)FALSE) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetContiguousLength(DWORD *len) override;
     HRESULT WINAPI ContiguousCopyTo(BYTE *dst, DWORD len) override;
     HRESULT WINAPI ContiguousCopyFrom(const BYTE *src, DWORD len) override;
@@ -1222,13 +1251,21 @@ public:
                 out_scan0 = (BYTE *)map_.pData;
                 out_pitch = (LONG)map_.RowPitch;
                 out_len = map_.RowPitch * rows_;
-                if (!tt_poke(scan0, out_scan0) || !tt_poke(pitch, out_pitch) ||
-                    (start && !tt_poke(start, out_scan0)) || (len && !tt_poke(len, out_len)))
-                    return E_POINTER;
                 lock_flags_ |= flags;
                 locks_++;
-                return S_OK;
             }
+        }
+        if (!need_map) {
+            if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pitch), (uint32_t)out_pitch) ||
+                (len && !tt::com_poke_u32_ms(len, out_len)) ||
+                (start && !tt::com_poke_ptr_ms(reinterpret_cast<void **>(start), out_scan0)) ||
+                !tt::com_poke_ptr_ms(reinterpret_cast<void **>(scan0), out_scan0)) {
+                if (start) (void)tt::com_clear(start);
+                (void)tt::com_clear(scan0);
+                unlock2d();
+                return E_POINTER;
+            }
+            return S_OK;
         }
         if (need_map) {
             HRESULT hr = map(flags);
@@ -1241,8 +1278,12 @@ public:
                 out_scan0 = (BYTE *)map_.pData;
                 out_pitch = (LONG)map_.RowPitch;
                 out_len = map_.RowPitch * rows_;
-                if (!tt_poke(scan0, out_scan0) || !tt_poke(pitch, out_pitch) ||
-                    (start && !tt_poke(start, out_scan0)) || (len && !tt_poke(len, out_len))) {
+                if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pitch), (uint32_t)out_pitch) ||
+                    (len && !tt::com_poke_u32_ms(len, out_len)) ||
+                    (start && !tt::com_poke_ptr_ms(reinterpret_cast<void **>(start), out_scan0)) ||
+                    !tt::com_poke_ptr_ms(reinterpret_cast<void **>(scan0), out_scan0)) {
+                    if (start) (void)tt::com_clear(start);
+                    (void)tt::com_clear(scan0);
                     unmap(0);
                     hr = E_POINTER;
                 }
@@ -1309,11 +1350,12 @@ public:
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!tt_probe_out_ptr(out)) return E_POINTER;
-        GUID g;
-        if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
-        if (g == IID_IMF2DBuffer || g == IID_IMF2DBuffer2) { *out = &twod_; AddRef(); return S_OK; }
-        if (g == IID_IMFDXGIBuffer) { *out = &dxgi_; AddRef(); return S_OK; }
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (g == IID_IMF2DBuffer || g == IID_IMF2DBuffer2)
+            return tt::com_publish(out, static_cast<IMF2DBuffer2_ *>(&twod_), this);
+        if (g == IID_IMFDXGIBuffer)
+            return tt::com_publish(out, static_cast<IMFDXGIBuffer_ *>(&dxgi_), this);
         return qi(g, out, { &IID_IMFMediaBuffer });
     }
     HRESULT WINAPI Lock(BYTE **data, DWORD *max, DWORD *cur) override
@@ -1322,6 +1364,7 @@ public:
             return E_POINTER;
         pthread_t self_tid = pthread_self();
         DWORD out_sz = size();
+        BYTE *reuse_ptr = nullptr;
         tt::UnwindUndo ref_undo(nullptr, release_map_unwind);
         tt::UnwindUndo map_undo(nullptr, finish_map_host_unwind, true);
         bool need_map = false;
@@ -1333,10 +1376,8 @@ public:
             }
             if (mapping_) return MF_E_SHUTDOWN;
             if (linear_ptr_) {
-                if (!tt_poke(data, linear_ptr_) || (max && !tt_poke(max, out_sz)) || (cur && !tt_poke(cur, out_sz)))
-                    return E_POINTER;
+                reuse_ptr = linear_ptr_;
                 locks_++;
-                return S_OK;
             } else {
                 if (locks_) return MF_E_INVALIDREQUEST;   /* locked with Lock2D */
                 mapping_ = true;
@@ -1347,6 +1388,15 @@ public:
                 map_undo.held(this);
                 need_map = true;
             }
+        }
+        if (!need_map) {
+            if ((max && !tt::com_poke_u32_ms(max, out_sz)) || (cur && !tt::com_poke_u32_ms(cur, out_sz)) ||
+                !tt::com_poke_ptr_ms(reinterpret_cast<void **>(data), reuse_ptr)) {
+                (void)tt::com_clear(data);
+                Unlock();
+                return E_POINTER;
+            }
+            return S_OK;
         }
         if (need_map) {
             HRESULT hr = map(LOCK_READWRITE);
@@ -1373,15 +1423,21 @@ public:
                             else { linear_buf_ = nb; linear_cap_ = need; }
                         }
                         if (hr >= 0) {
-                            copy_rows(linear_buf_, row_bytes_, (BYTE *)map_.pData, map_.RowPitch, row_bytes_, rows_);
-                            lin_ptr = linear_buf_;
-                            lin_direct = false;
+                            if (!poke_rows(linear_buf_, row_bytes_, (BYTE *)map_.pData, map_.RowPitch, row_bytes_, rows_)) {
+                                unmap(0);
+                                hr = E_FAIL;
+                            } else {
+                                lin_ptr = linear_buf_;
+                                lin_direct = false;
+                            }
                         }
                     }
                 }
             }
             if (hr >= 0) {
-                if (!tt_poke(data, lin_ptr) || (max && !tt_poke(max, out_sz)) || (cur && !tt_poke(cur, out_sz))) {
+                if ((max && !tt::com_poke_u32_ms(max, out_sz)) || (cur && !tt::com_poke_u32_ms(cur, out_sz)) ||
+                    !tt::com_poke_ptr_ms(reinterpret_cast<void **>(data), lin_ptr)) {
+                    (void)tt::com_clear(data);
                     unmap(0);
                     hr = E_POINTER;
                 }
@@ -1439,8 +1495,22 @@ public:
                 bool dirty = false;
                 BYTE *dst = (BYTE *)map_.pData;
                 const BYTE *src = linear_buf_;
+                BYTE chk[512];
                 for (UINT y = 0; y < rows_; y++, dst += map_.RowPitch, src += row_bytes_) {
-                    if (memcmp(dst, src, row_bytes_) != 0) { memcpy(dst, src, row_bytes_); dirty = true; }
+                    bool row_diff = false;
+                    for (UINT off = 0; off < row_bytes_; ) {
+                        UINT take = row_bytes_ - off;
+                        if (take > sizeof(chk)) take = (UINT)sizeof(chk);
+                        if (!tt_peek_copy(chk, dst + off, take) || memcmp(chk, src + off, take) != 0) {
+                            row_diff = true;
+                            break;
+                        }
+                        off += take;
+                    }
+                    if (row_diff) {
+                        if (!tt_poke_copy(dst, src, row_bytes_)) { dirty = false; break; }
+                        dirty = true;
+                    }
                 }
                 upload = dirty ? LOCK_READWRITE : LOCK_READ;
             }
@@ -1458,9 +1528,9 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetCurrentLength(DWORD *len) override { if (!tt_probe_write_obj(len)) return E_POINTER; *len = cur_; return S_OK; }
+    HRESULT WINAPI GetCurrentLength(DWORD *len) override { return tt::com_poke_u32_ms(len, cur_) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetCurrentLength(DWORD len) override { cur_ = len; return S_OK; }   /* not checked against the maximum, as Windows */
-    HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!tt_probe_write_obj(len)) return E_POINTER; *len = size(); return S_OK; }
+    HRESULT WINAPI GetMaxLength(DWORD *len) override { return tt::com_poke_u32_ms(len, size()) ? S_OK : E_POINTER; }
 };
 
 HRESULT WINAPI TT_NOSP TwoD::QueryInterface(const GUID &iid, void **out) { return b->QueryInterface(iid, out); }
@@ -1474,7 +1544,8 @@ HRESULT WINAPI TwoD::Lock2D(BYTE **scan0, LONG *pitch)
 HRESULT WINAPI TwoD::Unlock2D() { return b->unlock2d(); }
 HRESULT WINAPI TwoD::GetScanline0AndPitch(BYTE **scan0, LONG *pitch)
 {
-    if (!tt_probe_write_obj(scan0) || !tt_probe_write_obj(pitch)) return E_POINTER;
+    if (!pitch || !tt_probe_write_obj(pitch) || !tt::com_clear(scan0)) return E_POINTER;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pitch), 0u)) return E_POINTER;
     BYTE *out_scan0 = nullptr;
     LONG out_pitch = 0;
     bool locked = false;
@@ -1486,14 +1557,19 @@ HRESULT WINAPI TwoD::GetScanline0AndPitch(BYTE **scan0, LONG *pitch)
             out_pitch = (LONG)b->map_.RowPitch;
         }
     }
-    if (!locked) { *scan0 = nullptr; *pitch = 0; return HRESULT_ERROR_WAS_UNLOCKED; }
-    *scan0 = out_scan0; *pitch = out_pitch;
+    if (!locked) return HRESULT_ERROR_WAS_UNLOCKED;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pitch), (uint32_t)out_pitch) ||
+        !tt::com_poke_ptr_ms(reinterpret_cast<void **>(scan0), out_scan0)) {
+        (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pitch), 0u);
+        (void)tt::com_clear(scan0);
+        return E_POINTER;
+    }
     return S_OK;
 }
 static void unwind_unlock2d(void *o) { if (o) ((DxgiBuffer *)o)->unlock2d(); }
 static void unwind_dst_unlock2d(void *o) { if (o) { tt::AppCall app; ((IMF2DBuffer2_ *)o)->Unlock2D(); } }
 
-HRESULT WINAPI TwoD::GetContiguousLength(DWORD *len) { if (!tt_probe_write_obj(len)) return E_POINTER; *len = b->size(); return S_OK; }
+HRESULT WINAPI TwoD::GetContiguousLength(DWORD *len) { return tt::com_poke_u32_ms(len, b->size()) ? S_OK : E_POINTER; }
 HRESULT WINAPI TwoD::ContiguousCopyTo(BYTE *dst, DWORD len)
 {
     if (!dst) return E_POINTER;
@@ -1506,10 +1582,10 @@ HRESULT WINAPI TwoD::ContiguousCopyTo(BYTE *dst, DWORD len)
     HRESULT hr = b->lock2d(LOCK_READ, &p, &pitch, nullptr, nullptr);
     if (hr < 0) return hr;
     unlock_undo.held(b);
-    copy_rows(dst, b->row_bytes_, p, (UINT)pitch, b->row_bytes_, b->rows_);
+    if (!poke_rows(dst, b->row_bytes_, p, (UINT)pitch, b->row_bytes_, b->rows_)) hr = E_POINTER;
     unlock_undo.end();
     b->unlock2d();
-    return S_OK;
+    return hr;
 }
 HRESULT WINAPI TwoD::ContiguousCopyFrom(const BYTE *src, DWORD len)
 {
@@ -1523,10 +1599,10 @@ HRESULT WINAPI TwoD::ContiguousCopyFrom(const BYTE *src, DWORD len)
     HRESULT hr = b->lock2d(LOCK_WRITE, &p, &pitch, nullptr, nullptr);
     if (hr < 0) return hr;
     unlock_undo.held(b);
-    copy_rows(p, (UINT)pitch, src, b->row_bytes_, b->row_bytes_, b->rows_);
+    if (!poke_rows(p, (UINT)pitch, src, b->row_bytes_, b->row_bytes_, b->rows_)) hr = E_POINTER;
     unlock_undo.end();
     b->unlock2d();
-    return S_OK;
+    return hr;
 }
 HRESULT WINAPI TwoD::Lock2DSize(DWORD flags, BYTE **scan0, LONG *pitch, BYTE **start, DWORD *len)
 {
@@ -1561,8 +1637,8 @@ HRESULT WINAPI TwoD::Copy2DTo(IMF2DBuffer2_ *dst)
                 hr = E_INVALIDARG;
             } else if (!tt_mem_writable(d, (size_t)need)) {
                 hr = E_POINTER;
-            } else {
-                copy_rows(d, udp, s, (UINT)sp, b->row_bytes_, b->rows_);
+            } else if (!poke_rows(d, udp, s, (UINT)sp, b->row_bytes_, b->rows_)) {
+                hr = E_POINTER;
             }
         } else if (dp < 0) {
             if (b->planar_ || dp == (LONG)0x80000000L) {
@@ -1600,22 +1676,25 @@ ULONG WINAPI DxgiIface::AddRef() { return b->AddRef(); }
 ULONG WINAPI DxgiIface::Release() { return b->Release(); }
 HRESULT WINAPI DxgiIface::GetResource(const GUID &iid, void **out)
 {
-    if (!tt_probe_out_ptr(out)) return E_POINTER;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-    GUID g = *piid;
+    if (!tt::com_clear(out)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
     tt::SelfPin<DxgiBuffer> self_pin(b);
     if (!tt_probe_com_iface(b->tex_, 3, true)) return E_NOINTERFACE;
     b->flush_pending_sync();
-    tt::AppCall app;
-    return tt_d3d::unk(b->tex_)->QueryInterface(g, out);
+    void *res = nullptr;
+    HRESULT hr = E_OUTOFMEMORY;
+    if (StackGuid sg(g); sg) { tt::AppCall app; hr = tt_d3d::unk(b->tex_)->QueryInterface(sg, &res); }
+    if (hr < 0) return hr;
+    return tt::com_publish_guest_owned(out, res);
 }
-HRESULT WINAPI DxgiIface::GetSubresourceIndex(UINT *index) { if (!tt_probe_write_obj(index)) return E_POINTER; *index = b->sub_; return S_OK; }
+HRESULT WINAPI DxgiIface::GetSubresourceIndex(UINT *index) { return tt::com_poke_u32_ms(index, b->sub_) ? S_OK : E_POINTER; }
 HRESULT WINAPI DxgiIface::GetUnknown(const GUID &key, const GUID &iid, void **out)
 {
-    if (!tt_probe_out_ptr(out)) return E_POINTER;
-    GUID k, g;
+    if (!tt::com_clear(out)) return E_POINTER;
+    GUID k{}, g{};
     if (!tt_probe_guid_ref(key, &k) || !tt_probe_guid_ref(iid, &g)) return E_POINTER;
+    tt::SelfPin<DxgiBuffer> self_pin(b);
     tt::ComBoxPin<tt::IUnknown> sp;
     {
         tt::SysvScopedLock l(b->lock_);
@@ -1626,9 +1705,11 @@ HRESULT WINAPI DxgiIface::GetUnknown(const GUID &key, const GUID &iid, void **ou
     }
     if (!sp) return MF_E_NOT_FOUND;
     if (!tt_probe_com_iface(sp.get(), 3, true)) return E_NOINTERFACE;
-    HRESULT hr;
-    { tt::AppCall app; hr = sp->QueryInterface(g, out); }
-    return hr;
+    void *res = nullptr;
+    HRESULT hr = E_OUTOFMEMORY;
+    if (StackGuid sg(g); sg) { tt::AppCall app; hr = sp->QueryInterface(sg, &res); }
+    if (hr < 0) return hr;
+    return tt::com_publish_guest_owned(out, res);
 }
 HRESULT WINAPI DxgiIface::SetUnknown(const GUID &key, tt::IUnknown *unk)
 {
@@ -1670,7 +1751,7 @@ HRESULT WINAPI DxgiIface::SetUnknown(const GUID &key, tt::IUnknown *unk)
 HRESULT tt_mf_create_dxgi_buffer(tt::IUnknown *surface, UINT sub, bool bottom_up, IMFMediaBuffer_ **out)
 {
     (void)bottom_up;   /* Lock2D returns the top row first either way, as Windows */
-    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     void *qi_fn = nullptr;
     if (!surface || !tt_peek_com_slot(surface, 0, &qi_fn, true)) return E_INVALIDARG;
     void *tex = nullptr;
@@ -1699,13 +1780,12 @@ HRESULT tt_mf_create_dxgi_buffer(tt::IUnknown *surface, UINT sub, bool bottom_up
     b->row_bytes_ = row_bytes;
     b->rows_ = rows;
     b->planar_ = (d.Format == DXGI_NV12_ || d.Format == DXGI_P010_);
-    if (!tt_poke(out, static_cast<IMFMediaBuffer_ *>(b))) { b->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<IMFMediaBuffer_ *>(b), b);
 }
 
 HRESULT tt_mf_create_d3d12_buffer(tt::IUnknown *resource, UINT sub, UINT w, UINT h, UINT format, IMFMediaBuffer_ **out)
 {
-    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (!resource) return E_POINTER;
     if (!tt_probe_com_iface(resource, 3, true)) return E_INVALIDARG;
     UINT row_bytes = 0, rows = 0;
@@ -1723,15 +1803,14 @@ HRESULT tt_mf_create_d3d12_buffer(tt::IUnknown *resource, UINT sub, UINT w, UINT
     b->row_bytes_ = row_bytes;
     b->rows_ = rows;
     b->planar_ = (format == DXGI_NV12_ || format == DXGI_P010_);
-    if (!tt_poke(out, static_cast<IMFMediaBuffer_ *>(b))) { b->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<IMFMediaBuffer_ *>(b), b);
 }
 
 HRESULT tt_mf_texture_pool_buffer_ex(TtTexturePool *p, void *device, UINT w, UINT h, UINT format, UINT bind, UINT misc,
                                      const BYTE *data, UINT pitch, IMFMediaBuffer_ **out, UINT usage)
 {
     tex_pool_drain_retired();
-    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (!p) return E_OUTOFMEMORY;
     UINT row_bytes = 0, rows = 0;
     if (!tt_mf_dxgi_layout(format, w, h, &row_bytes, &rows)) return MF_E_INVALIDMEDIATYPE;
@@ -1831,8 +1910,7 @@ HRESULT tt_mf_texture_pool_buffer_ex(TtTexturePool *p, void *device, UINT w, UIN
     b->sync_pending_ = sync_pending;
     p->ref();
     b->pool_ = p;
-    if (!tt_poke(out, static_cast<IMFMediaBuffer_ *>(b))) { b->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<IMFMediaBuffer_ *>(b), b);
 }
 
 HRESULT tt_mf_texture_pool_buffer(TtTexturePool *p, void *device, UINT w, UINT h, UINT format, UINT bind,
@@ -1843,7 +1921,7 @@ HRESULT tt_mf_texture_pool_buffer(TtTexturePool *p, void *device, UINT w, UINT h
 
 static HRESULT create_d3d12_surface_buffer(tt::IUnknown *surface, UINT sub, IMFMediaBuffer_ **out)
 {
-    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (!surface) return E_POINTER;
     if (!tt_probe_com_iface(surface, 3, true)) return E_INVALIDARG;
     void *res = nullptr;
@@ -1878,14 +1956,13 @@ static HRESULT create_d3d12_surface_buffer(tt::IUnknown *surface, UINT sub, IMFM
     b->row_bytes_ = row_bytes;
     b->rows_ = rows;
     b->planar_ = (d.Format == DXGI_NV12_ || d.Format == DXGI_P010_);
-    if (!tt_poke(out, static_cast<IMFMediaBuffer_ *>(b))) { b->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<IMFMediaBuffer_ *>(b), b);
 }
 
 static WINAPI HRESULT tt_MFCreateDXGISurfaceBuffer(const GUID *iid, tt::IUnknown *surface, UINT sub, BOOL bottom_up, IMFMediaBuffer_ **out)
 {
     tex_pool_drain_retired();
-    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     GUID g;
     if (!tt_probe_read_guid(iid, &g)) return E_INVALIDARG;
     if (g == IID_ID3D11Texture2D) {
