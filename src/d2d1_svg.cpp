@@ -11,6 +11,7 @@
 #include "util/base64.h"
 #include "util/box_vec.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/file_url.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -682,26 +683,18 @@ template <class D, class I> struct AttrT : Com<D, I>, AttrBase {
     void publish() { live_reg_obj(static_cast<ID2D1SvgAttribute *>(this), static_cast<AttrBase *>(this), static_cast<D *>(this), ObjKind::SvgAttr); }
     void unpublish() { live_unreg(static_cast<ID2D1SvgAttribute *>(this)); }
     ~AttrT() { unpublish(); life_unref(life); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        HRESULT hr = this->qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1SvgAttribute, &D::iid });
-        if (QiScope *qs = t_qi_top.get(); SUCCEEDED(hr) && out && *out && qs) {
-            const GUID *piid = tt_refiid_ptr(iid);
-            if (piid && *piid == IID_ID2D1SvgAttribute) { qs->token = *out; qs->net_refs = 1; }
-        }
-        return hr;
+        return this->qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1SvgAttribute, &D::iid }, &IID_ID2D1SvgAttribute);
     }
     void WINAPI TT_NOSP GetFactory(ID2D1Factory **f) override
     {
-        if (!f || !tt_mem_writable(f, sizeof *f)) return;
-        ID2D1Factory *fac = factory_iface(life->f);
-        factory_addref(life->f);
-        if (!tt_probe_poke_copy(f, &fac, sizeof fac)) factory_release(life->f);
+        (void)tt::com_publish(f, factory_iface(life->f));
     }
     void WINAPI GetElement(ID2D1SvgElement **e) override;
     HRESULT WINAPI Clone(ID2D1SvgAttribute **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         D *c = nullptr;
         {
             FLock l(life->f);
@@ -709,7 +702,8 @@ template <class D, class I> struct AttrT : Com<D, I>, AttrBase {
             if (!c) return E_OUTOFMEMORY;
             if (!c->val.copy_from(static_cast<D *>(this)->val)) { c->Release(); return E_OUTOFMEMORY; }
         }
-        return d2d_publish_out(out, c);
+        c->publish();
+        return tt::com_publish_owned(out, static_cast<ID2D1SvgAttribute *>(c), c);
     }
 };
 /* vectors of the attribute objects: start may be the end (appends) */
@@ -772,7 +766,7 @@ struct Paint final : AttrT<Paint, ID2D1SvgPaint> {
     void WINAPI TT_NOSP GetColor(D2D1_COLOR_F *c) override
     {
         if (!c) return;
-        D2D1_COLOR_F tmp;
+        D2D1_COLOR_F tmp{};
         { FLock l(life->f); tmp = val.color; }
         (void)svg_poke_copy(c, &tmp, sizeof tmp);
     }
@@ -889,8 +883,7 @@ struct PathData final : AttrT<PathData, ID2D1SvgPathData> {
     UINT32 WINAPI GetCommandsCount() override { FLock l(life->f); return (UINT32)val.c.size(); }
     HRESULT WINAPI CreatePathGeometry(UINT32 fill, ID2D1PathGeometry1 **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         if (fill > D2D1_FILL_MODE_WINDING) return E_INVALIDARG;
         ID2D1PathGeometry1 *res = nullptr;
         HRESULT hr;
@@ -898,8 +891,9 @@ struct PathData final : AttrT<PathData, ID2D1SvgPathData> {
             FLock l(life->f);
             hr = build_path(life->f, val, fill, &res);
         }
-        if (SUCCEEDED(hr)) *out = res;
-        return hr;
+        if (FAILED(hr)) return hr;
+        HRESULT phr = tt::com_publish_owned(out, res);
+        return FAILED(phr) ? phr : hr;
     }
 };
 static AttrBase *new_attr(DocLife *l, Kind k)   /* NULL: out of memory */
@@ -1054,21 +1048,14 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
         }
         return release_slow();
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        HRESULT hr = qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1SvgElement });
-        if (QiScope *qs = t_qi_top.get(); SUCCEEDED(hr) && out && *out && qs) {
-            const GUID *piid = tt_refiid_ptr(iid);
-            if (piid && *piid == IID_ID2D1SvgElement) { qs->token = *out; qs->net_refs = 1; }
-        }
-        return hr;
+        static constexpr const GUID *const k_iids[] = { &IID_ID2D1Resource_, &IID_ID2D1SvgElement };
+        return d2d_qi_ms(static_cast<ID2D1SvgElement *>(this), tt_refiid_ptr(iid), out, k_iids, 2, &IID_ID2D1SvgElement);
     }
     void WINAPI TT_NOSP GetFactory(ID2D1Factory **f) override
     {
-        if (!f || !tt_mem_writable(f, sizeof *f)) return;
-        ID2D1Factory *fac = factory_iface(life->f);
-        factory_addref(life->f);
-        if (!tt_probe_poke_copy(f, &fac, sizeof fac)) factory_release(life->f);
+        (void)tt::com_publish(f, factory_iface(life->f));
     }
     void WINAPI GetDocument(ID2D1SvgDocument **d) override;
     HRESULT WINAPI GetTagName(WCHAR *s, UINT32 n) override
@@ -1079,14 +1066,12 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
     }
     UINT32 WINAPI GetTagNameLength() override { FLock l(life->f); return wlen(tag); }
     BOOL WINAPI IsTextContent() override { return text_tag(tag); }
-    static void give(Elem *e, ID2D1SvgElement **out) { if (e) e->AddRef(); *out = e; }
     void WINAPI GetParent(ID2D1SvgElement **p) override
     {
         if (!p || !tt_mem_writable(p, sizeof *p)) return;
         Elem *res = nullptr;
         { FLock l(life->f); res = parent; if (res) res->AddRef(); }
-        ID2D1SvgElement *out_p = res;
-        if (!tt_probe_poke_copy(p, &out_p, sizeof out_p) && res) res->Release();
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(p), static_cast<ID2D1SvgElement *>(res)) && res) res->Release();
     }
     BOOL WINAPI HasChildren() override { FLock l(life->f); return !kids.empty(); }
     void WINAPI GetFirstChild(ID2D1SvgElement **c) override
@@ -1094,16 +1079,14 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
         if (!c || !tt_mem_writable(c, sizeof *c)) return;
         Elem *res = nullptr;
         { FLock l(life->f); res = kids.empty() ? nullptr : kids.front(); if (res) res->AddRef(); }
-        ID2D1SvgElement *out_c = res;
-        if (!tt_probe_poke_copy(c, &out_c, sizeof out_c) && res) res->Release();
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(c), static_cast<ID2D1SvgElement *>(res)) && res) res->Release();
     }
     void WINAPI GetLastChild(ID2D1SvgElement **c) override
     {
         if (!c || !tt_mem_writable(c, sizeof *c)) return;
         Elem *res = nullptr;
         { FLock l(life->f); res = kids.empty() ? nullptr : kids.back(); if (res) res->AddRef(); }
-        ID2D1SvgElement *out_c = res;
-        if (!tt_probe_poke_copy(c, &out_c, sizeof out_c) && res) res->Release();
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(c), static_cast<ID2D1SvgElement *>(res)) && res) res->Release();
     }
     size_t index_of(ID2D1SvgElement *e) const
     {
@@ -1112,8 +1095,7 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
     }
     HRESULT sibling(ID2D1SvgElement *ref, ID2D1SvgElement **out, int dir)
     {
-        ID2D1SvgElement *z = nullptr;
-        if (!out || !tt_mem_writable(out, sizeof *out) || !tt_probe_poke_copy(out, &z, sizeof z)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         Elem *res = nullptr;
         {
             FLock l(life->f);
@@ -1121,7 +1103,11 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
             if (i == SIZE_MAX) return E_INVALIDARG;
             if (i + dir < kids.size()) { res = kids[i + dir]; if (res) res->AddRef(); }
         }
-        return d2d_poke_published(out, res);
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<ID2D1SvgElement *>(res))) {
+            if (res) res->Release();
+            return E_POINTER;
+        }
+        return S_OK;
     }
     HRESULT WINAPI GetPreviousChild(ID2D1SvgElement *ref, ID2D1SvgElement **c) override { return sibling(ref, c, -1); }
     HRESULT WINAPI GetNextChild(ID2D1SvgElement *ref, ID2D1SvgElement **c) override { return sibling(ref, c, 1); }
@@ -1192,15 +1178,13 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
             found = a != nullptr;
             inh = a && !a->obj && a->val == "inherit";
         }
-        if (inherited) {
-            BOOL v = inh ? TRUE : FALSE;
-            (void)tt_probe_poke_copy(inherited, &v, sizeof v);
-        }
+        if (inherited) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(inherited), inh ? TRUE : FALSE);
         return found;
     }
     UINT32 WINAPI GetSpecifiedAttributeCount() override { FLock l(life->f); return (UINT32)attrs.size(); }
     HRESULT WINAPI GetSpecifiedAttributeName(UINT32 i, WCHAR *s, UINT32 n, BOOL *inherited) override
     {
+        if (inherited && !tt_mem_writable(inherited, sizeof *inherited)) return E_INVALIDARG;
         std::string nm;
         bool inh = false;
         {
@@ -1209,15 +1193,14 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
             nm = attrs[i].name;
             inh = !attrs[i].obj && attrs[i].val == "inherit";
         }
-        if (inherited) {
-            BOOL v = inh ? TRUE : FALSE;
-            (void)tt_probe_poke_copy(inherited, &v, sizeof v);
-        }
-        return to_w(nm, s, n);
+        HRESULT hr = to_w(nm, s, n);
+        if (FAILED(hr)) return hr;
+        if (inherited && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(inherited), inh ? TRUE : FALSE)) return E_INVALIDARG;
+        return S_OK;
     }
     HRESULT WINAPI GetSpecifiedAttributeNameLength(UINT32 i, UINT32 *len, BOOL *inherited) override
     {
-        if (!len || !tt_mem_writable(len, sizeof *len)) return E_INVALIDARG;
+        if (!len || !tt_mem_writable(len, sizeof *len) || (inherited && !tt_mem_writable(inherited, sizeof *inherited))) return E_INVALIDARG;
         UINT32 lval = 0;
         bool inh = false;
         {
@@ -1226,11 +1209,9 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
             inh = !attrs[i].obj && attrs[i].val == "inherit";
             lval = wlen(attrs[i].name);
         }
-        if (inherited) {
-            BOOL v = inh ? TRUE : FALSE;
-            (void)tt_probe_poke_copy(inherited, &v, sizeof v);
-        }
-        return tt_probe_poke_copy(len, &lval, sizeof lval) ? S_OK : E_INVALIDARG;
+        if (!tt::com_poke_u32_ms(len, lval)) return E_INVALIDARG;
+        if (inherited && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(inherited), inh ? TRUE : FALSE)) return E_INVALIDARG;
+        return S_OK;
     }
     HRESULT WINAPI RemoveAttribute(const WCHAR *name) override
     {
@@ -1306,7 +1287,7 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
     }
     HRESULT WINAPI GetAttributeObj(const WCHAR *name, const GUID *iid, void **out) override
     {
-        if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         std::string n;
         GUID g{};
         if (!from_w(name, n) || !iid || !tt_probe_peek_copy(&g, iid, sizeof g)) return E_INVALIDARG;
@@ -1327,8 +1308,9 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
         std::string n;
         if (!from_w(name, n)) return E_INVALIDARG;
         Kind k = kind_of(n);
-        if (k > K_VIEWBOX || !(type == k || (k == K_NUM && type == POD_LENGTH)) || size != pod_size(type) || !v || !tt_mem_writable(v, size)) return E_INVALIDARG;
         Pod p;
+        memset(&p, 0, sizeof p);
+        if (k > K_VIEWBOX || !(type == k || (k == K_NUM && type == POD_LENGTH)) || size != pod_size(type) || size > sizeof p || !v || !tt_mem_writable(v, size)) return E_INVALIDARG;
         {
             FLock l(life->f);
             const Attr *a = find(n);
@@ -1359,15 +1341,14 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
         if (!len || !tt_mem_writable(len, sizeof *len)) return E_INVALIDARG;
         std::string nm;
         if (!from_w(name, nm) || type > STR_ID) {
-            UINT32 zero = 0;
-            (void)tt_probe_poke_copy(len, &zero, sizeof zero);
+            (void)tt::com_poke_u32_ms(len, 0);
             return E_INVALIDARG;
         }
         std::string s;
         HRESULT hr;
         { FLock l(life->f); hr = string_of_locked(nm, type, s); }
         UINT32 out_len = SUCCEEDED(hr) ? wlen(s) : 0;   /* Win11: 0 on failure */
-        if (!tt_probe_poke_copy(len, &out_len, sizeof out_len)) return E_INVALIDARG;
+        if (!tt::com_poke_u32_ms(len, out_len)) return E_INVALIDARG;
         return hr;
     }
 };
@@ -1376,8 +1357,7 @@ template <class D, class I> void WINAPI AttrT<D, I>::GetElement(ID2D1SvgElement 
     if (!e || !tt_mem_writable(e, sizeof *e)) return;
     Elem *res = nullptr;
     { FLock l(life->f); res = elem; if (res) res->AddRef(); }
-    ID2D1SvgElement *out_e = res;
-    if (!tt_probe_poke_copy(e, &out_e, sizeof out_e) && res) res->Release();
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(e), static_cast<ID2D1SvgElement *>(res)) && res) res->Release();
 }
 struct ElemPin {
     Elem *p = nullptr;
@@ -1444,10 +1424,7 @@ struct Doc final : ID2D1SvgDocument {
     }
     void WINAPI TT_NOSP GetFactory(ID2D1Factory **f) override
     {
-        if (!f) return;
-        ID2D1Factory *fac = factory_iface(life->f);
-        factory_addref(life->f);
-        if (!tt_probe_poke_copy(f, &fac, sizeof fac)) factory_release(life->f);
+        (void)tt::com_publish(f, factory_iface(life->f));
     }
     HRESULT WINAPI SetViewportSize(D2D1_SIZE_F s) override
     {
@@ -1458,7 +1435,7 @@ struct Doc final : ID2D1SvgDocument {
     }
     D2D1_SIZE_F *WINAPI TT_NOSP GetViewportSize(D2D1_SIZE_F *ret) override
     {
-        D2D1_SIZE_F tmp;
+        D2D1_SIZE_F tmp{};
         { FLock l(life->f); tmp = vp; }
         if (ret) (void)tt_probe_poke_copy(ret, &tmp, sizeof tmp);
         return ret;
@@ -1484,8 +1461,7 @@ struct Doc final : ID2D1SvgDocument {
         if (!r || !tt_mem_writable(r, sizeof *r)) return;
         Elem *res = nullptr;
         { FLock l(life->f); res = root; if (res) res->AddRef(); }
-        ID2D1SvgElement *out_r = res;
-        if (!tt_probe_poke_copy(r, &out_r, sizeof out_r) && res) res->Release();
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(r), static_cast<ID2D1SvgElement *>(res)) && res) res->Release();
     }
     static Elem *find_id(Elem *e, const std::string &id, bool *oom)
     {
@@ -1511,21 +1487,24 @@ struct Doc final : ID2D1SvgDocument {
     }
     HRESULT WINAPI FindElementById(const WCHAR *id, ID2D1SvgElement **e) override
     {
-        ID2D1SvgElement *z = nullptr;
-        if (!e || !tt_mem_writable(e, sizeof *e) || !tt_probe_poke_copy(e, &z, sizeof z)) return E_POINTER;
+        if (!tt::com_clear(e)) return E_POINTER;
         std::string s;
         if (!from_w(id, s)) return E_INVALIDARG;
         Elem *res = nullptr;
         bool oom = false;
         { FLock l(life->f); res = find_id(root, s, &oom); if (res) res->AddRef(); }
         if (oom) return E_OUTOFMEMORY;
-        return d2d_poke_published(e, res);
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(e), static_cast<ID2D1SvgElement *>(res))) {
+            if (res) res->Release();
+            return E_POINTER;
+        }
+        return S_OK;
     }
     HRESULT WINAPI Serialize(tt::IUnknown *stream, ID2D1SvgElement *subtree) override;
     HRESULT WINAPI Deserialize(tt::IUnknown *stream, ID2D1SvgElement **subtree) override;
     HRESULT WINAPI CreatePaint(UINT32 type, const D2D1_COLOR_F *c, const WCHAR *id, ID2D1SvgPaint **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out) || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         bool need_color = type == PAINT_COLOR || type == PAINT_URI_COLOR;
         D2D1_COLOR_F color = {};
         std::string s;
@@ -1537,38 +1516,39 @@ struct Doc final : ID2D1SvgDocument {
         p->val.type = type;
         if (need_color) p->val.color = color;
         p->val.id = std::move(s);
-        return d2d_publish_out(out, p);
+        p->publish();
+        return tt::com_publish_owned(out, p);
     }
     HRESULT WINAPI CreateStrokeDashArray(const D2D1_SVG_LENGTH *d, UINT32 n, ID2D1SvgStrokeDashArray **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         Dashes *o = new (std::nothrow) Dashes(life);
         if (!o) return E_OUTOFMEMORY;
         HRESULT hr = o->UpdateDashesL(d, n, 0);
         if (FAILED(hr)) { o->Release(); return hr; }
-        return d2d_publish_out(out, o);
+        o->publish();
+        return tt::com_publish_owned(out, o);
     }
     HRESULT WINAPI CreatePointCollection(const D2D1_POINT_2F *p, UINT32 n, ID2D1SvgPointCollection **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         Points *o = new (std::nothrow) Points(life);
         if (!o) return E_OUTOFMEMORY;
         HRESULT hr = o->UpdatePoints(p, n, 0);
         if (FAILED(hr)) { o->Release(); return hr; }
-        return d2d_publish_out(out, o);
+        o->publish();
+        return tt::com_publish_owned(out, o);
     }
     HRESULT WINAPI CreatePathData(const FLOAT *d, UINT32 nd, const UINT32 *c, UINT32 nc, ID2D1SvgPathData **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         PathData *o = new (std::nothrow) PathData(life);
         if (!o) return E_OUTOFMEMORY;
         HRESULT hr = o->UpdateSegmentData(d, nd, 0);
         if (SUCCEEDED(hr)) hr = o->UpdateCommands(c, nc, 0);
         if (FAILED(hr)) { o->Release(); return hr; }
-        return d2d_publish_out(out, o);
+        o->publish();
+        return tt::com_publish_owned(out, o);
     }
 };
 
@@ -1577,7 +1557,7 @@ void WINAPI TT_NOSP Elem::GetDocument(ID2D1SvgDocument **d)
     if (!d || !tt_mem_writable(d, sizeof *d)) return;
     ID2D1SvgDocument *res = nullptr;
     { FLock l(life->f); res = life->doc; if (res) res->AddRef(); }
-    if (!tt_probe_poke_copy(d, &res, sizeof res) && res) res->Release();
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(d), res) && res) res->Release();
 }
 HRESULT Elem::can_adopt(Elem *c)
 {
@@ -1626,8 +1606,7 @@ HRESULT WINAPI Elem::ReplaceChild(ID2D1SvgElement *nc, ID2D1SvgElement *old)
 }
 HRESULT WINAPI Elem::CreateChild(const WCHAR *tag_, ID2D1SvgElement **c)
 {
-    if (!c || !tt_mem_writable(c, sizeof *c)) return E_POINTER;
-    *c = nullptr;
+    if (!tt::com_clear(c)) return E_POINTER;
     std::string t;
     if (!from_w(tag_, t) || !known_tag(t)) return E_INVALIDARG;
     Elem *e = nullptr;
@@ -1641,8 +1620,7 @@ HRESULT WINAPI Elem::CreateChild(const WCHAR *tag_, ID2D1SvgElement **c)
         e->AddRef();
         e->publish();
     }
-    ID2D1SvgElement *out_e = e;
-    if (!tt_probe_poke_copy(c, &out_e, sizeof out_e)) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(c), static_cast<ID2D1SvgElement *>(e))) {
         bool detached = false;
         {
             FLock l(life->f);
@@ -1659,6 +1637,8 @@ HRESULT WINAPI Elem::CreateChild(const WCHAR *tag_, ID2D1SvgElement **c)
 }
 
 /* ---- XML ---- */
+static void svg_heap_free_unwind(void *x) { if (x && !tt_unwind_ending) tt_heap_free(x); }
+static void svg_trybuf_delete_unwind(void *p) { if (p && !tt_unwind_ending) delete static_cast<tt::TryBuf *>(p); }
 TT_GUID(IID_SvgSeqStream_, 0x0c733a30, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
 TT_GUID(IID_SvgIStream_, 0x0000000c, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 static SvgStream *qi_svg_stream(tt::IUnknown *u)
@@ -1667,7 +1647,7 @@ static SvgStream *qi_svg_stream(tt::IUnknown *u)
     struct QiStage { GUID iid_seq, iid_stm; SvgStream *s; };
     auto *qs = static_cast<QiStage *>(tt_heap_alloc(sizeof(QiStage), true));
     if (!qs) return nullptr;
-    tt::UnwindUndo qs_undo(qs, tt_heap_free);
+    tt::UnwindUndo qs_undo(qs, svg_heap_free_unwind);
     qs->iid_seq = IID_SvgSeqStream_;
     qs->iid_stm = IID_SvgIStream_;
     {
@@ -1692,7 +1672,7 @@ static HRESULT read_stream(tt::IUnknown *u, tt::TryBuf &out)
 {
     SvgStream *s = qi_svg_stream(u);
     if (!s) return E_INVALIDARG;
-    tt::UnwindUndo s_undo(s, [](void *p) { tt::com_release_safe(static_cast<SvgStream *>(p)); });
+    tt::UnwindUndo s_undo(s, [](void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<SvgStream *>(p)); });
     HRESULT hr = tt_istream_read_all(s, out);
     s_undo.end();
     tt::com_release_safe(s);
@@ -1875,25 +1855,25 @@ HRESULT WINAPI Doc::Serialize(tt::IUnknown *stream, ID2D1SvgElement *subtree)
 }
 HRESULT WINAPI Doc::Deserialize(tt::IUnknown *stream, ID2D1SvgElement **subtree)
 {
-    if (!subtree || !tt_mem_writable(subtree, sizeof *subtree)) return E_POINTER;
-    *subtree = nullptr;
+    if (!tt::com_clear(subtree)) return E_POINTER;
     if (!stream) return E_INVALIDARG;
     tt::SelfPin<ID2D1SvgDocument> self_pin(this);
     auto *xml = new (std::nothrow) tt::TryBuf();
     if (!xml) return E_OUTOFMEMORY;
-    tt::UnwindUndo xml_undo(xml, [](void *p) { delete (tt::TryBuf *)p; });
+    tt::UnwindUndo xml_undo(xml, svg_trybuf_delete_unwind);
     HRESULT hr = read_stream(stream, *xml);
     Elem *e = nullptr;
     if (SUCCEEDED(hr)) hr = parse_xml(life, xml->data(), xml->size(), &e);
     xml_undo.end();
     delete xml;
-    return d2d_poke_published(subtree, e, hr);
+    if (FAILED(hr)) { if (e) e->Release(); return hr; }
+    HRESULT phr = tt::com_publish_owned(subtree, static_cast<ID2D1SvgElement *>(e), e);
+    return FAILED(phr) ? phr : hr;
 }
 
 HRESULT svg_create_document(Factory *f, tt::IUnknown *stream, D2D1_SIZE_F vp, tt::IUnknown **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (!(vp.width > 0 && vp.height > 0) || !isfinite(vp.width) || !isfinite(vp.height)) return E_INVALIDARG;   /* Win11: {0,0} too */
     tt::UnwindUndo f_undo(nullptr, [](void *p) { if (p && !tt_unwind_ending) factory_release((Factory *)p); });
     factory_addref(f);
@@ -1901,7 +1881,7 @@ HRESULT svg_create_document(Factory *f, tt::IUnknown *stream, D2D1_SIZE_F vp, tt
     struct FPinEnd { Factory *f; tt::UnwindUndo &u; ~FPinEnd() { u.back(); u.end(); factory_release(f); } } f_end{ f, f_undo };
     auto *xml = new (std::nothrow) tt::TryBuf();
     if (!xml) return E_OUTOFMEMORY;
-    tt::UnwindUndo xml_undo(xml, [](void *p) { delete (tt::TryBuf *)p; });
+    tt::UnwindUndo xml_undo(xml, svg_trybuf_delete_unwind);
     HRESULT hr = stream ? read_stream(stream, *xml) : S_OK;
     if (FAILED(hr)) { xml_undo.end(); delete xml; return hr; }
     DocLife *life = new (std::nothrow) DocLife{ 1, nullptr, f };
@@ -1916,7 +1896,8 @@ HRESULT svg_create_document(Factory *f, tt::IUnknown *stream, D2D1_SIZE_F vp, tt
     delete xml;
     if (FAILED(hr)) { if (root) root->Release(); d->Release(); return hr; }
     d->root = root;
-    return d2d_publish_out(out, d);
+    d->publish();
+    return tt::com_publish_owned(out, static_cast<tt::IUnknown *>(d), d);
 }
 
 /* ---- drawing ---- */

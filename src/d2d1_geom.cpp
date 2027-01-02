@@ -8,6 +8,7 @@
 #include "d2d1_internal.h"
 #include "util/box_vec.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/try_alloc.h"
@@ -895,11 +896,11 @@ struct StrokeStyle final : Com<StrokeStyle, ID2D1StrokeStyle1> {
     void publish() { live_reg_obj(static_cast<ID2D1StrokeStyle1 *>(this), this, this, ObjKind::StrokeStyle); }
     void unpublish() { live_unreg(static_cast<ID2D1StrokeStyle1 *>(this)); }
     ~StrokeStyle() { unpublish(); factory_release(factory); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_ID2D1Resource, &IID_ID2D1StrokeStyle, &IID_ID2D1StrokeStyle1 });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory_iface(factory); ((tt::IUnknown *)*f)->AddRef(); }
+    void WINAPI TT_NOSP GetFactory(ID2D1Factory **f) override { (void)tt::com_publish(f, factory_iface(factory)); }
     UINT32 WINAPI GetStartCap() override { return p.start_cap; }
     UINT32 WINAPI GetEndCap() override { return p.end_cap; }
     UINT32 WINAPI GetDashCap() override { return p.dash_cap; }
@@ -936,7 +937,9 @@ struct StrokeStyle final : Com<StrokeStyle, ID2D1StrokeStyle1> {
         case D2D1_DASH_STYLE_CUSTOM: src = p.dashes.data(); break;
         default: have = 0; break;
         }
-        for (UINT32 i = 0; i < n; i++) d[i] = (i < have && src) ? src[i] : 0.0f;
+        UINT32 copy_n = src ? (have < n ? have : n) : 0;
+        if (copy_n && !d2d_poke_copy_ms(d, src, (size_t)copy_n * sizeof(FLOAT))) return;
+        if (copy_n < n) (void)tt_poke_zero(d + copy_n, (size_t)(n - copy_n) * sizeof(FLOAT));
     }
     UINT32 WINAPI GetStrokeTransformType() override { return p.transform_type; }
 };
@@ -950,7 +953,7 @@ bool stroke_props_of(ID2D1StrokeStyle *s, StrokeProps *out)
 }
 HRESULT create_stroke_style(Factory *f, const D2D1_STROKE_STYLE_PROPERTIES1 &p, const FLOAT *dashes, UINT32 n, ID2D1StrokeStyle1 **out)
 {
-    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (p.startCap > 3 || p.endCap > 3 || p.dashCap > 3 || p.lineJoin > 3 || p.dashStyle > 5 || p.transformType > 2) return E_INVALIDARG;
     size_t dbytes = 0;
     if (p.dashStyle == D2D1_DASH_STYLE_CUSTOM) {
@@ -966,8 +969,11 @@ HRESULT create_stroke_style(Factory *f, const D2D1_STROKE_STYLE_PROPERTIES1 &p, 
         s->p.dashes.resize(n);
         if (!tt_peek_copy(s->p.dashes.data(), dashes, dbytes)) { delete s; return E_INVALIDARG; }
     }
-    return d2d_publish_out(out, s);
+    s->publish();
+    return tt::com_publish_owned(out, s);
 }
+
+static void geom_heap_free_unwind(void *x) { if (x && !tt_unwind_ending) tt_heap_free(x); }
 
 namespace {
 static HRESULT emit_path(const Path &path, const Mat *xf, bool lines_only, float tol, ID2D1SimplifiedGeometrySink *sink, bool widen_fill = false)
@@ -1001,7 +1007,7 @@ static HRESULT emit_path(const Path &path, const Mat *xf, bool lines_only, float
                         }
                     }
                     if (gpts) {
-                        tt::UnwindUndo g_undo(gpts, tt_heap_free);
+                        tt::UnwindUndo g_undo(gpts, geom_heap_free_unwind);
                         {
                             tt::AppCall ac;
                             if (cur_flags != base_flags) { sink->SetSegmentFlags(base_flags); cur_flags = base_flags; }
@@ -1047,7 +1053,7 @@ void emit_loops(const std::vector<Poly> &loops, ID2D1SimplifiedGeometrySink *sin
     size_t cb = 0;
     D2D1_POINT_2F *gpts = (max_pts && tt::checked_mul(max_pts, sizeof(D2D1_POINT_2F), &cb))
         ? (D2D1_POINT_2F *)tt_heap_alloc(cb, false) : nullptr;
-    tt::UnwindUndo g_undo(gpts, [](void *x) { if (x) tt_heap_free(x); });
+    tt::UnwindUndo g_undo(gpts, geom_heap_free_unwind);
     { tt::AppCall ac; sink->SetFillMode(D2D1_FILL_MODE_ALTERNATE); }
     for (const Poly &p : loops) {
         if (p.p.empty()) continue;
@@ -1103,7 +1109,7 @@ template <class D, class I> struct Geom : Com<D, I> {
         this->AddRef();
         return tt_com_qi_publish_ref(out, static_cast<I *>(this), static_cast<I *>(this));
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory_iface(core.factory); ((tt::IUnknown *)*f)->AddRef(); }
+    void WINAPI TT_NOSP GetFactory(ID2D1Factory **f) override { (void)tt::com_publish(f, factory_iface(core.factory)); }
     HRESULT WINAPI GetBounds(const D2D1_MATRIX_3X2_F *xf, D2D1_RECT_F *bounds) override
     {
         core.sync();
@@ -1112,8 +1118,9 @@ template <class D, class I> struct Geom : Com<D, I> {
         if (!bounds || !tt_mem_writable(bounds, sizeof(*bounds)) || !read_xf(xf, &m)) return E_INVALIDARG;
         std::vector<Poly> polys;
         flatten(core.path, m, 0.05f, polys, false);
-        poly_bounds(polys, bounds);
-        return S_OK;
+        D2D1_RECT_F b{};
+        poly_bounds(polys, &b);
+        return d2d_poke_copy_ms(bounds, &b, sizeof b) ? S_OK : E_INVALIDARG;
     }
     HRESULT widened(FLOAT width, ID2D1StrokeStyle *style, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, std::vector<Poly> &out)
     {
@@ -1142,19 +1149,19 @@ template <class D, class I> struct Geom : Com<D, I> {
         std::vector<Poly> polys;
         HRESULT hr = widened(width, style, xf, tol, polys);
         if (FAILED(hr)) return hr;
-        poly_bounds(polys, bounds);
-        return S_OK;
+        D2D1_RECT_F b{};
+        poly_bounds(polys, &b);
+        return d2d_poke_copy_ms(bounds, &b, sizeof b) ? S_OK : E_INVALIDARG;
     }
     virtual float stroke_hit_tol(float tol) const { return tol > 0 ? tol : 0.25f; }
     HRESULT WINAPI StrokeContainsPoint(D2D1_POINT_2F p, FLOAT width, ID2D1StrokeStyle *style, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, BOOL *contains) override
     {
-        if (!contains || !tt_mem_writable(contains, sizeof(*contains))) return E_INVALIDARG;
-        *contains = FALSE;
+        if (!contains || !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(contains), FALSE)) return E_INVALIDARG;
         std::vector<Poly> polys;
         HRESULT hr = widened(width, style, xf, tol, polys);
         if (FAILED(hr)) return hr;
-        *contains = polys_contain(polys, true, { p.x, p.y }, stroke_hit_tol(tol));
-        return S_OK;
+        BOOL res = polys_contain(polys, true, { p.x, p.y }, stroke_hit_tol(tol)) ? TRUE : FALSE;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(contains), (uint32_t)res) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI FillContainsPoint(D2D1_POINT_2F p, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, BOOL *contains) override
     {
@@ -1164,8 +1171,8 @@ template <class D, class I> struct Geom : Com<D, I> {
         if (!contains || !tt_mem_writable(contains, sizeof(*contains)) || !read_xf(xf, &m)) return E_INVALIDARG;
         std::vector<Poly> polys;
         flatten(core.path, m, tol > 0 ? tol : 0.25f, polys, false);
-        *contains = polys_contain(polys, core.path.fill_mode == D2D1_FILL_MODE_WINDING, { p.x, p.y }, tol > 0 ? tol : 0.25f);
-        return S_OK;
+        BOOL res = polys_contain(polys, core.path.fill_mode == D2D1_FILL_MODE_WINDING, { p.x, p.y }, tol > 0 ? tol : 0.25f) ? TRUE : FALSE;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(contains), (uint32_t)res) ? S_OK : E_INVALIDARG;
     }
     static void area(const GeometryImpl &g, const D2D1_MATRIX_3X2_F *xf, float tol, Filled &out, bool pow2 = false)
     {
@@ -1187,8 +1194,7 @@ template <class D, class I> struct Geom : Com<D, I> {
     HRESULT WINAPI CompareWithGeometry(ID2D1Geometry *g, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, UINT32 *rel) override
     {
         core.sync();
-        bool rel_ok = rel && tt_mem_writable(rel, sizeof(*rel));
-        if (rel_ok) *rel = D2D1_GEOMETRY_RELATION_UNKNOWN;
+        bool rel_ok = rel && tt::com_poke_u32_ms(rel, D2D1_GEOMETRY_RELATION_UNKNOWN);
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
         if (!rel_ok) return E_INVALIDARG;
         tt::SelfPin<tt::IUnknown> self_pin(static_cast<ID2D1Geometry *>(this));
@@ -1196,7 +1202,10 @@ template <class D, class I> struct Geom : Com<D, I> {
         HRESULT hr = other_area(g, xf, tol, b);
         if (FAILED(hr)) return hr;
         area(core, nullptr, tol, a);
-        return compare(a, b, rel);
+        UINT32 out_rel = D2D1_GEOMETRY_RELATION_UNKNOWN;
+        hr = compare(a, b, &out_rel);
+        if (FAILED(hr)) return hr;
+        return tt::com_poke_u32_ms(rel, out_rel) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI Simplify(UINT32 option, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1SimplifiedGeometrySink *sink) override
     {
@@ -1232,7 +1241,7 @@ template <class D, class I> struct Geom : Com<D, I> {
             }
         }
         if (gt) {
-            tt::UnwindUndo g_undo(gt, tt_heap_free);
+            tt::UnwindUndo g_undo(gt, geom_heap_free_unwind);
             { tt::AppCall ac; sink->AddTriangles(gt, (UINT32)nt); }
             g_undo.end();
             tt_heap_free(gt);
@@ -1294,8 +1303,8 @@ template <class D, class I> struct Geom : Com<D, I> {
         double sum = 0;
         for (const Poly &p : core.simple ? a.polys : loops) sum += signed_area(p.p);
         if (!isfinite(sum)) return D2DERR_BAD_NUMBER;   /* a simple shape with points that are not (finite floats cannot overflow a double here) */
-        *area = (FLOAT)fabs(sum);
-        return S_OK;
+        FLOAT val = (FLOAT)fabs(sum);
+        return d2d_poke_copy_ms(area, &val, sizeof val) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI ComputeLength(const D2D1_MATRIX_3X2_F *xf, FLOAT tol, FLOAT *length) override
     {
@@ -1310,8 +1319,7 @@ template <class D, class I> struct Geom : Com<D, I> {
             for (size_t i = 1; i < p.p.size(); i++) L += len(p.p[i] - p.p[i - 1]);
             if (p.closed && p.p.size() > 1) L += len(p.p[0] - p.p.back());
         }
-        *length = L;
-        return S_OK;
+        return d2d_poke_copy_ms(length, &L, sizeof L) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI ComputePointAtLength(FLOAT length, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, D2D1_POINT_2F *point, D2D1_POINT_2F *tangent) override
     {
@@ -1337,16 +1345,18 @@ template <class D, class I> struct Geom : Com<D, I> {
                 last = p.p[i];
                 if (left <= L) {
                     Pt q = p.p[i - 1] + dir * left;
-                    if (point) *point = { q.x, q.y };
-                    if (tangent) *tangent = { dir.x, dir.y };
+                    D2D1_POINT_2F out_pt = { q.x, q.y }, out_tan = { dir.x, dir.y };
+                    if (point && !d2d_poke_copy_ms(point, &out_pt, sizeof out_pt)) return E_INVALIDARG;
+                    if (tangent && !d2d_poke_copy_ms(tangent, &out_tan, sizeof out_tan)) return E_INVALIDARG;
                     return S_OK;
                 }
                 left -= L;
             }
         }
         if (!any) last = polys.empty() || polys[0].p.empty() ? Pt{ 0, 0 } : polys[0].p[0];
-        if (point) *point = { last.x, last.y };   /* past the end: the end point */
-        if (tangent) *tangent = { dir.x, dir.y };
+        D2D1_POINT_2F out_pt = { last.x, last.y }, out_tan = { dir.x, dir.y };
+        if (point && !d2d_poke_copy_ms(point, &out_pt, sizeof out_pt)) return E_INVALIDARG;   /* past the end: the end point */
+        if (tangent && !d2d_poke_copy_ms(tangent, &out_tan, sizeof out_tan)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI Widen(FLOAT width, ID2D1StrokeStyle *style, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1SimplifiedGeometrySink *sink) override
@@ -1363,7 +1373,7 @@ template <class D, class I> struct Geom : Com<D, I> {
         if (max_pts && !tt::checked_mul(max_pts, sizeof(D2D1_POINT_2F), &cb)) return E_OUTOFMEMORY;
         auto *gpts = max_pts ? (D2D1_POINT_2F *)tt_heap_alloc(cb, false) : nullptr;
         if (max_pts && !gpts) return E_OUTOFMEMORY;
-        tt::UnwindUndo g_undo(gpts, [](void *x) { if (x) tt_heap_free(x); });
+        tt::UnwindUndo g_undo(gpts, geom_heap_free_unwind);
         { tt::AppCall ac; sink->SetFillMode(D2D1_FILL_MODE_WINDING); }
         for (const Poly &p : *polys.v) {
             if (p.p.size() < 3) continue;
@@ -1424,10 +1434,22 @@ struct GroupGeometry final : Geom<GroupGeometry, ID2D1GeometryGroup> {
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1GeometryGroup }); }
     UINT32 WINAPI GetFillMode() override { return fill; }
     UINT32 WINAPI GetSourceGeometryCount() override { return (UINT32)src.size(); }
-    void WINAPI GetSourceGeometries(ID2D1Geometry **g, UINT32 n) override
+    void WINAPI TT_NOSP GetSourceGeometries(ID2D1Geometry **g, UINT32 n) override
     {
         if (!g || !n || !tt_probe_write_array(g, n, sizeof(*g))) return;
-        for (UINT32 i = 0; i < n; i++) { g[i] = i < src.size() ? src[i] : nullptr; if (g[i]) g[i]->AddRef(); }
+        for (UINT32 i = 0; i < n; i++) {
+            ID2D1Geometry *item = i < src.size() ? src[i] : nullptr;
+            if (item) item->AddRef();
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(g + i), item)) {
+                for (UINT32 j = 0; j < i; j++)
+                    (void)tt::com_poke_ptr_ms(reinterpret_cast<void **>(g + j), nullptr);
+                if (item) item->Release();
+                for (UINT32 j = 0; j < i; j++) {
+                    if (j < src.size() && src[j]) src[j]->Release();
+                }
+                return;
+            }
+        }
     }
 };
 struct XformGeometry final : Geom<XformGeometry, ID2D1TransformedGeometry> {
@@ -1471,8 +1493,8 @@ struct XformGeometry final : Geom<XformGeometry, ID2D1TransformedGeometry> {
         delete self;
     }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1TransformedGeometry }); }
-    void WINAPI GetSourceGeometry(ID2D1Geometry **g) override { if (!g || !tt_mem_writable(g, sizeof *g)) return; *g = src; src->AddRef(); }
-    void WINAPI GetTransform(D2D1_MATRIX_3X2_F *out) override { if (out && tt_mem_writable(out, sizeof *out)) *out = m; }
+    void WINAPI TT_NOSP GetSourceGeometry(ID2D1Geometry **g) override { (void)tt::com_publish(g, src); }
+    void WINAPI TT_NOSP GetTransform(D2D1_MATRIX_3X2_F *out) override { if (out) (void)d2d_poke_copy_ms(out, &m, sizeof m); }
 };
 
 struct PathGeometry;
@@ -1729,7 +1751,7 @@ struct PathGeometry final : Geom<PathGeometry, ID2D1PathGeometry1> {
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1PathGeometry, &IID_ID2D1PathGeometry1 }); }
     HRESULT WINAPI Open(ID2D1GeometrySink **out) override
     {
-        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         Sink *s = nullptr;
         {
             FLock l(core.factory);
@@ -1741,8 +1763,7 @@ struct PathGeometry final : Geom<PathGeometry, ID2D1PathGeometry1> {
             s->path = &core.path;
             state = 1;
         }
-        ID2D1GeometrySink *res = s;
-        if (!tt_probe_poke_copy(out, &res, sizeof(res))) {
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<ID2D1GeometrySink *>(s))) {
             {
                 FLock l(core.factory);
                 s->closed = true;
@@ -1758,26 +1779,28 @@ struct PathGeometry final : Geom<PathGeometry, ID2D1PathGeometry1> {
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
         if (!sink || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
         tt::SelfPin<tt::IUnknown> self_pin(static_cast<ID2D1Geometry *>(this));
-        emit_path(core.path, nullptr, false, 0, sink);
-        return S_OK;
+        return emit_path(core.path, nullptr, false, 0, sink);
     }
-    HRESULT WINAPI GetSegmentCount(UINT32 *n) override
+    HRESULT WINAPI TT_NOSP GetSegmentCount(UINT32 *n) override
     {
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
-        if (!n || !tt_poke(n, segments)) return E_INVALIDARG;
+        if (!n || !tt::com_poke_u32_ms(n, segments)) return E_INVALIDARG;
         return S_OK;
     }
-    HRESULT WINAPI GetFigureCount(UINT32 *n) override
+    HRESULT WINAPI TT_NOSP GetFigureCount(UINT32 *n) override
     {
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
-        if (!n || !tt_poke(n, (UINT32)core.path.figs.size())) return E_INVALIDARG;
+        if (!n || !tt::com_poke_u32_ms(n, (UINT32)core.path.figs.size())) return E_INVALIDARG;
         return S_OK;
     }
-    HRESULT WINAPI ComputePointAndSegmentAtLength(FLOAT len_, UINT32 start, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, D2D1_POINT_DESCRIPTION *d) override
+    HRESULT WINAPI TT_NOSP ComputePointAndSegmentAtLength(FLOAT len_, UINT32 start, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, D2D1_POINT_DESCRIPTION *d) override
     {
         (void)start;
-        if (!d || !tt_poke_zero(d, sizeof *d)) return E_INVALIDARG;
-        return ComputePointAtLength(len_, xf, tol, &d->point, &d->unitTangentVector);
+        if (!d || !tt_mem_writable(d, sizeof *d)) return E_INVALIDARG;
+        D2D1_POINT_DESCRIPTION desc = {};
+        HRESULT hr = ComputePointAtLength(len_, xf, tol, &desc.point, &desc.unitTangentVector);
+        if (FAILED(hr)) return hr;
+        return d2d_poke_copy_ms(d, &desc, sizeof desc) ? S_OK : E_INVALIDARG;
     }
 };
 
@@ -1819,34 +1842,42 @@ static bool try_copy_figure(const Figure &src, Figure &dst)
 }
 HRESULT create_rect_geometry(Factory *f, const D2D1_RECT_F &r, ID2D1RectangleGeometry **out)
 {
+    if (!tt::com_clear(out)) return E_POINTER;
     auto *g = new (std::nothrow) RectGeometry(f, r);
     if (!g) return E_OUTOFMEMORY;
     if (!try_path_rect(g->core.path, r)) { g->Release(); return E_OUTOFMEMORY; }
-    return d2d_publish_out(out, g);
+    g->publish();
+    return tt::com_publish_owned(out, g);
 }
 HRESULT create_rounded_rect_geometry(Factory *f, const D2D1_ROUNDED_RECT &r, ID2D1RoundedRectangleGeometry **out)
 {
+    if (!tt::com_clear(out)) return E_POINTER;
     auto *g = new (std::nothrow) RoundedRectGeometry(f, r);
     if (!g) return E_OUTOFMEMORY;
     if (!try_path_rounded_rect(g->core.path, r)) { g->Release(); return E_OUTOFMEMORY; }
-    return d2d_publish_out(out, g);
+    g->publish();
+    return tt::com_publish_owned(out, g);
 }
 HRESULT create_ellipse_geometry(Factory *f, const D2D1_ELLIPSE &e, ID2D1EllipseGeometry **out)
 {
+    if (!tt::com_clear(out)) return E_POINTER;
     auto *g = new (std::nothrow) EllipseGeometry(f, e);
     if (!g) return E_OUTOFMEMORY;
     if (!try_path_ellipse(g->core.path, e)) { g->Release(); return E_OUTOFMEMORY; }
-    return d2d_publish_out(out, g);
+    g->publish();
+    return tt::com_publish_owned(out, g);
 }
 HRESULT create_path_geometry(Factory *f, ID2D1PathGeometry1 **out)
 {
+    if (!tt::com_clear(out)) return E_POINTER;
     auto *g = new (std::nothrow) PathGeometry(f);
     if (!g) return E_OUTOFMEMORY;
-    return d2d_publish_out(out, g);
+    g->publish();
+    return tt::com_publish_owned(out, g);
 }
 HRESULT create_geometry_group(Factory *f, UINT32 fill, ID2D1Geometry **g, UINT32 n, ID2D1GeometryGroup **out)
 {
-    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (fill > 1 || (n && !g)) return E_INVALIDARG;
     size_t gbytes = 0;
     if (n && !tt::checked_mul((size_t)n, sizeof(*g), &gbytes)) return E_OUTOFMEMORY;
@@ -1872,11 +1903,12 @@ HRESULT create_geometry_group(Factory *f, UINT32 fill, ID2D1Geometry **g, UINT32
         }
         if (!grp->src.push_back(static_cast<ID2D1Geometry *>(gi->self))) { geometry_release(gi); grp->Release(); return E_OUTOFMEMORY; }
     }
-    return d2d_publish_out(out, grp);
+    grp->publish();
+    return tt::com_publish_owned(out, grp);
 }
 HRESULT create_transformed_geometry(Factory *f, ID2D1Geometry *src, const D2D1_MATRIX_3X2_F &m, ID2D1TransformedGeometry **out)
 {
-    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     GeometryImpl *gi = geometry_impl(src);
     if (!gi) return E_INVALIDARG;
     if (gi->factory != f) { geometry_release(gi); return D2DERR_WRONG_FACTORY; }
@@ -1897,7 +1929,8 @@ HRESULT create_transformed_geometry(Factory *f, ID2D1Geometry *src, const D2D1_M
         x->synced = 1;
     }
     geometry_release(gi);
-    return d2d_publish_out(out, x);
+    x->publish();
+    return tt::com_publish_owned(out, x);
 }
 
 struct PathSink { Sink *s; };

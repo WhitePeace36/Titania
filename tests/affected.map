@@ -31572,3 +31572,8 @@ src/p3_zero_empty.cpp                  ^test_h89_p3_com44_1440\b
 src/shell32_menu.cpp                   ^test_h89_p3_com44_1440\b
 src/fusion.cpp                         ^test_h89_p3_com44_1440\b
 tests/test_h89_p3_com44_1440.c         ^test_h89_p3_com44_1440\b
+# test_h89_p3_com45_1440: Bug Hunt 89 P3 COM45 (H84-AV-12 Wave 45 Final D2D1 COM Fault-Safety Sweep)
+src/d2d1_geom.cpp                      ^test_h89_p3_com45_1440\b
+src/d2d1_svg.cpp                       ^test_h89_p3_com45_1440\b
+src/d2d1_list.cpp                      ^test_h89_p3_com45_1440\b
+tests/test_h89_p3_com45_1440.c         ^test_h89_p3_com45_1440\b

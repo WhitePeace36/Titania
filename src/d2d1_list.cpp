@@ -75,12 +75,8 @@ static void cmdlist_drain(CommandList *self)
 void CommandList::destroy(void *p)
 {
     auto *self = static_cast<CommandList *>(p);
-    if (!self) return;
+    if (!self || tt_unwind_ending) return;
     self->unpublish();
-    if (tt_unwind_ending) {
-        delete self;
-        return;
-    }
     /* H81-DLK-04: pin & unlock any held FLock across BOTH refs drain and dev->Release()
      * (and before constructing UnwindUndo) so Device::destroy never runs under Factory::lock. */
     Factory *f = t_flock_factory.get();
@@ -209,14 +205,19 @@ HRESULT CommandList::clear(const D2D1_COLOR_F *c)
 }
 HRESULT CommandList::glyphs(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *desc, ID2D1Brush *b, UINT32 measuring)
 {
-    if (!run || !run->fontFace || !run->glyphCount) return S_OK;   /* like drawing it */
-    if (!run->glyphIndices) return E_INVALIDARG;
-    IDWriteFontFace *face = run->fontFace;
+    if (!run) return S_OK;   /* like drawing it */
+    DWRITE_GLYPH_RUN rsnap;
+    memset(&rsnap, 0, sizeof rsnap);
+    if (!tt_probe_peek_copy(&rsnap, run, sizeof rsnap)) return E_INVALIDARG;
+    if (!rsnap.fontFace || !rsnap.glyphCount) return S_OK;
+    if (!rsnap.glyphIndices) return E_INVALIDARG;
+    IDWriteFontFace *face = rsnap.fontFace;
     if (!tt_probe_com_slots(face, { 8, 10, 14 }, true)) return E_INVALIDARG;
     /* the runs and their arrays in one block, the arrays by falling alignment */
     struct Block { DWRITE_GLYPH_RUN run; DWRITE_GLYPH_RUN_DESCRIPTION desc; };
-    size_t n = run->glyphCount, chars = 0, map = 0, loc = 0;
-    DWRITE_GLYPH_RUN_DESCRIPTION dsnap = {};
+    size_t n = rsnap.glyphCount, chars = 0, map = 0, loc = 0;
+    DWRITE_GLYPH_RUN_DESCRIPTION dsnap;
+    memset(&dsnap, 0, sizeof dsnap);
     if (desc) {
         if (!tt_peek_copy(&dsnap, desc, sizeof dsnap)) return E_INVALIDARG;
         chars = dsnap.string ? dsnap.stringLength : 0;
@@ -228,9 +229,9 @@ HRESULT CommandList::glyphs(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, c
         }
     }
     size_t idx_bytes = 0, adv_bytes = 0, off_bytes = 0, str_bytes = 0, map_bytes = 0;
-    if (!tt::checked_mul(n, sizeof(UINT16), &idx_bytes) || !tt_mem_readable(run->glyphIndices, idx_bytes) ||
-        (run->glyphAdvances && (!tt::checked_mul(n, sizeof(FLOAT), &adv_bytes) || !tt_mem_readable(run->glyphAdvances, adv_bytes))) ||
-        (run->glyphOffsets && (!tt::checked_mul(n, sizeof(DWRITE_GLYPH_OFFSET), &off_bytes) || !tt_mem_readable(run->glyphOffsets, off_bytes))) ||
+    if (!tt::checked_mul(n, sizeof(UINT16), &idx_bytes) || !tt_mem_readable(rsnap.glyphIndices, idx_bytes) ||
+        (rsnap.glyphAdvances && (!tt::checked_mul(n, sizeof(FLOAT), &adv_bytes) || !tt_mem_readable(rsnap.glyphAdvances, adv_bytes))) ||
+        (rsnap.glyphOffsets && (!tt::checked_mul(n, sizeof(DWRITE_GLYPH_OFFSET), &off_bytes) || !tt_mem_readable(rsnap.glyphOffsets, off_bytes))) ||
         (chars && (!tt::checked_mul(chars, sizeof(WCHAR), &str_bytes) || !tt_mem_readable(dsnap.string, str_bytes))) ||
         (map && (!tt::checked_mul(map, sizeof(UINT16), &map_bytes) || !tt_mem_readable(dsnap.clusterMap, map_bytes))))
         return E_INVALIDARG;
@@ -247,6 +248,7 @@ HRESULT CommandList::glyphs(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, c
     if (!raw) return E_OUTOFMEMORY;
     uint8_t *p = raw;
     Block *k = (Block *)p;
+    memset(k, 0, sizeof *k);
     p += sizeof *k;
     auto copy = [&p](auto *&field, size_t count) -> bool {
         if (!field) return true;
@@ -256,7 +258,7 @@ HRESULT CommandList::glyphs(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, c
         p += bytes;
         return true;
     };
-    k->run = *run;
+    k->run = rsnap;
     bool ok = copy(k->run.glyphOffsets, n) && copy(k->run.glyphAdvances, n) && copy(k->run.glyphIndices, n);
     if (ok && desc) {
         k->desc = dsnap;
@@ -269,9 +271,11 @@ HRESULT CommandList::glyphs(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, c
     {
         FUnlock u(dev->factory, /*defer_drain=*/true);
         tt::UnwindUndo self_u(static_cast<ID2D1CommandList *>(this), [](void *p) {
-            if (p) static_cast<ID2D1CommandList *>(p)->Release();
+            if (p && !tt_unwind_ending) static_cast<ID2D1CommandList *>(p)->Release();
         });
-        tt::UnwindUndo raw_u(raw, free);
+        tt::UnwindUndo raw_u(raw, [](void *p) {
+            if (p && !tt_unwind_ending) free(p);
+        });
         tt::UnwindUndo face_u(nullptr, [](void *p) {
             if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p));
         });
@@ -478,9 +482,15 @@ HRESULT CommandList::push_layer(const D2D1_LAYER_PARAMETERS &p, ID2D1Layer *laye
     auto *block = (D2D1_LAYER_PARAMETERS *)malloc(sizeof p);
     if (!block) return E_OUTOFMEMORY;
     blocks.push_back(block);
-    *block = p;
-    keep(p.geometricMask);
+    memset(block, 0, sizeof *block);
+    block->contentBounds = p.contentBounds;
+    block->geometricMask = p.geometricMask;
+    block->maskAntialiasMode = p.maskAntialiasMode;
+    block->maskTransform = p.maskTransform;
+    block->opacity = p.opacity;
     block->opacityBrush = (ID2D1Brush *)ob;
+    block->layerOptions = p.layerOptions;
+    keep(p.geometricMask);
     ListOp &o = add(ListOp::PUSH_LAYER);
     o.o[0] = block; o.o[1] = keep(layer);
     open.push_back(ListOp::PUSH_LAYER);
@@ -595,9 +605,9 @@ static HRESULT sink_glyphs_guest(ID2D1CommandSink *k, const ListOp &o)
         !tt::checked_add(sizeof(Block), glyph_bytes, &total) ||
         !tt::checked_add(total, text_bytes, &total))
         return E_OUTOFMEMORY;
-    uint8_t *raw = (uint8_t *)tt_heap_alloc(total, false);
+    uint8_t *raw = (uint8_t *)tt_heap_alloc(total, true);
     if (!raw) return E_OUTOFMEMORY;
-    tt::UnwindUndo raw_undo(raw, tt_heap_free);
+    tt::UnwindUndo raw_undo(raw, [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); });
     uint8_t *p = raw;
     Block *bk = (Block *)p;
     p += sizeof *bk;
@@ -626,7 +636,7 @@ static HRESULT sink_glyphs_guest(ID2D1CommandSink *k, const ListOp &o)
 }
 static HRESULT sink_op(ID2D1CommandSink *k, const ListOp &o, tt::CallRefs *refs)
 {
-    D2D1_RECT_F sr0, sr1;
+    D2D1_RECT_F sr0 = {}, sr1 = {};
     const D2D1_RECT_F *r0 = o.has0 ? (refs ? &(sr0 = o.r[0]) : &o.r[0]) : nullptr;
     const D2D1_RECT_F *r1 = o.has1 ? (refs ? &(sr1 = o.r[1]) : &o.r[1]) : nullptr;
     auto *b1 = (ID2D1Brush *)o.o[1];
@@ -652,11 +662,12 @@ static HRESULT sink_op(ID2D1CommandSink *k, const ListOp &o, tt::CallRefs *refs)
         break;
     default: break;
     }
-    D2D1_MATRIX_3X2_F sm;
-    D2D1_COLOR_F sc;
-    D2D1_POINT_2F sp0;
-    D2D1_MATRIX_4X4_F spersp;
+    D2D1_MATRIX_3X2_F sm = {};
+    D2D1_COLOR_F sc = {};
+    D2D1_POINT_2F sp0 = {};
+    D2D1_MATRIX_4X4_F spersp = {};
     D2D1_LAYER_PARAMETERS slp;
+    memset(&slp, 0, sizeof slp);
     if (refs) {
         if (o.op == ListOp::TRANSFORM) sm = o.m;
         else if (o.op == ListOp::CLEAR) sc = o.c;
@@ -800,7 +811,7 @@ struct Measure final : SinkT<Measure> {
         HRESULT hr;
         {
             FUnlock u(factory, /*defer_drain=*/true);
-            tt::UnwindUndo ps_u(ps, [](void *p) { path_sink_release((PathSink *)p); });
+            tt::UnwindUndo ps_u(ps, [](void *p) { if (p && !tt_unwind_ending) path_sink_release((PathSink *)p); });
             u.drain();
             {
                 tt::AppCall ac;
@@ -1197,7 +1208,7 @@ HRESULT list_bounds(CommandList *l, const Mat &world, float dpix, float dpiy, D2
         if (auto *bv = tl_list_bounds.peek(); bv && bv->size() > st->active_prev) bv->pop_back();
         pin_release(static_cast<ID2D1CommandList *>(finished));
         if (st->frames.empty()) {
-            *out = done;
+            if (!d2d_poke_copy_ms(out, &done, sizeof done)) hr = E_INVALIDARG;
             break;
         }
         BoundsFrame &parent = st->frames.back();

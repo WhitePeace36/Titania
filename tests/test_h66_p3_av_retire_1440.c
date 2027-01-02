@@ -163,14 +163,14 @@ static void test_d2d1_svg(BYTE *noacc, BYTE *ro)
         inh = 99;
         CHECK(((spec_name_t)SLOT(rect, EL_SPEC_NAME))(rect, 0, buf, 32, &inh) == S_OK && wcscmp(buf, L"color") == 0 && inh == FALSE,
               "GetSpecifiedAttributeName(0 valid)");
-        buf[0] = 0;
-        CHECK(((spec_name_t)SLOT(rect, EL_SPEC_NAME))(rect, 0, buf, 32, (BOOL *)ro) == S_OK && wcscmp(buf, L"color") == 0,
+        buf[0] = 0x5A;
+        CHECK(((spec_name_t)SLOT(rect, EL_SPEC_NAME))(rect, 0, buf, 32, (BOOL *)ro) == E_INVALIDARG && buf[0] == 0x5A,
               "GetSpecifiedAttributeName(ro inherited)");
-        buf[0] = 0;
-        CHECK(((spec_name_t)SLOT(rect, EL_SPEC_NAME))(rect, 1, buf, 32, (BOOL *)noacc) == S_OK && wcscmp(buf, L"fill") == 0,
+        buf[0] = 0x5A;
+        CHECK(((spec_name_t)SLOT(rect, EL_SPEC_NAME))(rect, 1, buf, 32, (BOOL *)noacc) == E_INVALIDARG && buf[0] == 0x5A,
               "GetSpecifiedAttributeName(noacc inherited)");
-        buf[0] = 0;
-        CHECK(((spec_name_t)SLOT(rect, EL_SPEC_NAME))(rect, 1, buf, 32, (BOOL *)(noacc - 2)) == S_OK && wcscmp(buf, L"fill") == 0,
+        buf[0] = 0x5A;
+        CHECK(((spec_name_t)SLOT(rect, EL_SPEC_NAME))(rect, 1, buf, 32, (BOOL *)(noacc - 2)) == E_INVALIDARG && buf[0] == 0x5A,
               "GetSpecifiedAttributeName(straddle inherited)");
 
         /* GetSpecifiedAttributeNameLength: valid + bad len + bad inherited */
@@ -185,10 +185,10 @@ static void test_d2d1_svg(BYTE *noacc, BYTE *ro)
         CHECK(((spec_name_len_t)SLOT(rect, EL_SPEC_NAME_LEN))(rect, 0, (UINT32 *)(noacc - 2), NULL) == E_INVALIDARG,
               "GetSpecifiedAttributeNameLength(straddle len)");
         alen = 99;
-        CHECK(((spec_name_len_t)SLOT(rect, EL_SPEC_NAME_LEN))(rect, 1, &alen, (BOOL *)ro) == S_OK && alen == 4,
+        CHECK(((spec_name_len_t)SLOT(rect, EL_SPEC_NAME_LEN))(rect, 1, &alen, (BOOL *)ro) == E_INVALIDARG && alen == 99,
               "GetSpecifiedAttributeNameLength(ro inherited)");
         alen = 99;
-        CHECK(((spec_name_len_t)SLOT(rect, EL_SPEC_NAME_LEN))(rect, 1, &alen, (BOOL *)noacc) == S_OK && alen == 4,
+        CHECK(((spec_name_len_t)SLOT(rect, EL_SPEC_NAME_LEN))(rect, 1, &alen, (BOOL *)noacc) == E_INVALIDARG && alen == 99,
               "GetSpecifiedAttributeNameLength(noacc inherited)");
 
         /* GetAttributeValueLength: valid + error zeroes len + bad len */
