@@ -105,7 +105,7 @@ extern volatile int shutdown_in_progress;
 extern bool spawn_service;
 void susp_ctx_lock(tt_thread *t);
 void susp_ctx_unlock(tt_thread *t);
-bool suspend_begin(tt_thread *t, uint32_t *gen);
+bool suspend_begin(tt_thread *t, uint32_t *gen, bool wake_look = true);
 extern pthread_mutex_t suspend_lock;
 bool suspend_signal(tt_thread *t);
 WINAPI DWORD suspend_thread(tt_thread *t, bool locked, DWORD *err = NULL);

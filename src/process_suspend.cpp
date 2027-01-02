@@ -3268,7 +3268,7 @@ void tt_stop_self(void) { if (tt_thread_has_teb()) stop_signal(tt_current(), tru
  * place for what ends with a suspension (ResumeThread, the end of a debugger's freeze, TerminateThread). */
 void tt_process::susp_release(tt_thread *t)
 {
-    if (t->dr7 && !t->suspended) tt_dr_ran(t);
+    if (__atomic_load_n(&t->dr7, __ATOMIC_SEQ_CST) && !t->suspended) tt_dr_ran(t);
     t->susp_slow = false;   /* (the next suspension waits for its stop again) */
     const uint32_t prev_req = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
     const bool had_pending = (int32_t)(__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE) - prev_req) < 0;
@@ -3299,13 +3299,15 @@ WINAPI DWORD tt_process::resume_thread(tt_thread *t)
         pthread_mutex_lock(&suspend_lock);
         /* TerminateThread may have ended it while this waited: its stop stays (bug: the ended thread ran on, on a freed stack) */
         if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&suspend_lock); return 0; }
-        int c = __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) - t->dbg_frozen;   /* (a debugger's freeze is no suspension) */
+        int c = t->user_susp;   /* (a debugger's freeze or context pin is no suspension) */
         if (c > 0) {
             DWORD prev_all = (DWORD)c + (t->suspended ? 1 : 0);
-            bool wake_kuser = (c == 1 && !t->dbg_frozen && __atomic_load_n(&t->susp_dirty, __ATOMIC_ACQUIRE));
-            if (__atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) susp_release(t);
+            __atomic_sub_fetch(&t->user_susp, 1, __ATOMIC_RELEASE);
+            bool dirty = __atomic_load_n(&t->susp_dirty, __ATOMIC_ACQUIRE);
+            bool rel = (__atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0);
+            if (rel) susp_release(t);
             pthread_mutex_unlock(&suspend_lock);
-            if (wake_kuser) tt_kuser_woke();
+            if (rel && dirty) tt_kuser_woke();
             return prev_all;
         }
         /* (still under the lock: a context call on a thread that has not started sees it started or not) */
@@ -3427,10 +3429,10 @@ void tt_special_apc_tick(void) {}
 #endif
 /* The three steps of a suspension, under suspend_lock. begin: one more on the count; true if the thread has
  * to be stopped by a signal for it (gen: the request it has to acknowledge). */
-bool tt_process::suspend_begin(tt_thread *t, uint32_t *gen)
+bool tt_process::suspend_begin(tt_thread *t, uint32_t *gen, bool wake_look)
 {
     int prev_susp = __atomic_fetch_add(&t->susp_count, 1, __ATOMIC_ACQ_REL);
-    tt_look_wake();
+    if (wake_look) tt_look_wake();
     if (prev_susp != 0 || t->suspended) {
         if (t->suspended) return false;
         asleep_stop *a = asleep_find(t);
@@ -3551,12 +3553,15 @@ WINAPI DWORD tt_process::suspend_thread(tt_thread *t, bool locked, DWORD *err)
          * its end) must not be followed by a stop that nobody can lift (ResumeThread refuses ended threads) */
         if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&suspend_lock); return fail(ERROR_ACCESS_DENIED); }
     }
-    DWORD prev = (DWORD)(t->susp_count - t->dbg_frozen) + (t->suspended ? 1 : 0);   /* (a debugger's freeze is no suspension) */
-    if (prev >= 127) { if (!locked) pthread_mutex_unlock(&suspend_lock); return fail(156 /* ERROR_SIGNAL_REFUSED */); }   /* MAXIMUM_SUSPEND_COUNT */
+    DWORD prev = (DWORD)(t->user_susp > 0 ? t->user_susp : 0) + (t->suspended ? 1 : 0);
+    if (!locked && prev >= 127) { pthread_mutex_unlock(&suspend_lock); return fail(156 /* ERROR_SIGNAL_REFUSED */); }   /* MAXIMUM_SUSPEND_COUNT */
+    const bool first_stop = !locked && __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) == 0 && !t->suspended;
+    if (locked) __atomic_add_fetch(&t->ctx_pins, 1, __ATOMIC_RELEASE);
+    else __atomic_add_fetch(&t->user_susp, 1, __ATOMIC_RELEASE);
     uint32_t gen;
-    if (suspend_begin(t, &gen)) {
+    if (suspend_begin(t, &gen, !locked)) {
         if (t == bound_thread) { pthread_mutex_unlock(&suspend_lock); stop_signal(t, true, true); return prev; }   /* sleeps here until resumed */
-        const bool sleeps = !locked && prev == 0 && asleep_stop_it(t);   /* (locked: TerminateThread takes it apart) */
+        const bool sleeps = first_stop && asleep_stop_it(t);   /* (locked: TerminateThread takes it apart) */
         bool signalled = sleeps || suspend_signal(t);
         if (signalled && !sleeps) {
             tt_thread_ref(t);
@@ -3568,6 +3573,8 @@ WINAPI DWORD tt_process::suspend_thread(tt_thread *t, bool locked, DWORD *err)
         if (!signalled || (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) &&
                            (int32_t)(__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE) - gen) < 0)) {
             if (!signalled || __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE) == gen) {
+                if (locked) { if (t->ctx_pins > 0) __atomic_sub_fetch(&t->ctx_pins, 1, __ATOMIC_RELEASE); }
+                else if (t->user_susp > 0) __atomic_sub_fetch(&t->user_susp, 1, __ATOMIC_RELEASE);
                 if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0 &&
                     __atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) susp_release(t);
             }
@@ -3576,7 +3583,7 @@ WINAPI DWORD tt_process::suspend_thread(tt_thread *t, bool locked, DWORD *err)
         }
     }
     if (!locked) pthread_mutex_unlock(&suspend_lock);
-    if (t == main_thread && tt_spawn_info)
+    if (!locked && t == main_thread && tt_spawn_info)
         __atomic_fetch_or(&tt_spawn_info->flags, TT_SPAWN_EXT_SUSPENDED, __ATOMIC_RELEASE);
     return prev;
 }
@@ -4060,14 +4067,15 @@ static void ymm_xfer(tt_thread *t, tt_ymm *ymm, bool set)
     if (!set) { ymm->state = t->susp_ymm ? 1 : 0; if (ymm->state) memcpy(ymm->h, t->susp_ymmh, 256); }
     else if (ymm->state) { memcpy(t->susp_ymmh, ymm->h, 256); t->susp_ymm = 3; }
 }
-static void resume_thread_locked(tt_thread *t, bool *wake_kuser_out)
+static void unpin_ctx_locked(tt_thread *t, bool *wake_kuser_out)
 {
-    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return;
-    int c = __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) - t->dbg_frozen;
-    if (c > 0) {
-        if (wake_kuser_out && c == 1 && !t->dbg_frozen && __atomic_load_n(&t->susp_dirty, __ATOMIC_ACQUIRE))
-            *wake_kuser_out = true;
-        if (__atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) susp_release(t);
+    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) || t->ctx_pins <= 0) return;
+    __atomic_sub_fetch(&t->ctx_pins, 1, __ATOMIC_RELEASE);
+    bool dirty = __atomic_load_n(&t->susp_dirty, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0 &&
+        __atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (wake_kuser_out && dirty) *wake_kuser_out = true;
+        susp_release(t);
     }
 }
 struct TempResumeRetire {
@@ -4161,7 +4169,7 @@ static void temp_resume_undo(void *p)
         bool wake_kuser = false;
         {
             tt::PlainLock pl(suspend_lock);
-            resume_thread_locked(t, &wake_kuser);
+            unpin_ctx_locked(t, &wake_kuser);
         }
         rn->wake_kuser = wake_kuser;
     }
@@ -4199,7 +4207,7 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
             undo.end();
             tt_nosuspend_leave();
             tt_thread *thr = rn ? rn->t : nullptr;
-            if (thr) resume_thread_locked(thr, &wake_kuser);
+            if (thr) unpin_ctx_locked(thr, &wake_kuser);
             pthread_mutex_unlock(&suspend_lock);
             if (wake_kuser) tt_kuser_woke();
             if (thr) tt_thread_unref(thr);
@@ -4218,107 +4226,95 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
             return 0;
         }
     }
-    /* Created suspended and not started yet: its initial context, which a SetThreadContext changes for the start
-     * (thread_trampoline). (Bug: both calls failed with ERROR_NOT_SUPPORTED; before that, with a SuspendThread
-     * on top, they waited 250 ms and read a context that was never allocated.) */
-    if (t->suspended || t->dbg_gate) {   /* (dbg_gate: held before its start by a debugger's freeze, freeze_gate) */
-        tt_thread_id(t);   /* it has bound: its stack is known */
-        DWORD f = c->ContextFlags;
-        CONTEXT local;
-        if (set) local = *c;
+    if (!__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE)) tt_thread_id(t);   /* it has bound: its stack and tid are known */
+    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return ERROR_ACCESS_DENIED;
+    tt_temp_resume_drain_retired();
+    TempResumeRetire *rn = temp_resume_node_alloc();
+    if (!rn) return ERROR_NOT_ENOUGH_MEMORY;
+    DWORD f = c->ContextFlags;
+    CONTEXT mine;
+    if (set) mine = *c;
+    pthread_mutex_lock(&suspend_lock);
+    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&suspend_lock);
+        temp_resume_node_free(rn);
+        return ERROR_ACCESS_DENIED;
+    }
+    /* Created suspended or held at freeze_gate before its start: its initial context, which a SetThreadContext
+     * changes for the start (thread_trampoline). Checked under suspend_lock so freeze_gate cannot slip past. */
+    if ((t->suspended && __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE) == START_SUSPENDED) || t->dbg_gate) {
         bool oom = false;
-        pthread_mutex_lock(&suspend_lock);
-        bool unstarted = !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) &&
-                         ((t->suspended && __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE) == START_SUSPENDED) || t->dbg_gate);
-        if (unstarted) {
-            CONTEXT init, *s = t->init_ctx;
-            if (!s) { initial_context(t, &init); s = &init; }
+        CONTEXT init, *s = t->init_ctx;
+        if (!s) { initial_context(t, &init); s = &init; }
+        extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
+        if (!set) {
+            mine = *s;
+            ymm_xfer(t, ymm, false);
+        } else if (!t->init_ctx && !(t->init_ctx = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15))) {
+            oom = true;
+        } else {
+            if (s == &init) *t->init_ctx = init;
+            DWORD all = t->init_ctx->ContextFlags;
+            DWORD sf = (f & CONTEXT_ARCH) == CONTEXT_ARCH ? (f & ~(DWORD)0xF8000040u) : 0;   /* Set without this architecture's bit applies nothing and succeeds */
+#ifdef __x86_64__
+            DWORD prev_mx = t->init_ctx->MxCsr, prev_fmx = t->init_ctx->FltSave.MxCsr;
+#endif
+            if (sf) tt_context_copy(t->init_ctx, &mine, sf);
+#ifdef __x86_64__
+            if ((sf & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT)
+                sync_mxcsr_set(t->init_ctx, &mine, prev_mx, prev_fmx);
+#endif
+            if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) ymm_xfer(t, ymm, true);   /* loaded at its start (thread_trampoline) */
+            t->init_ctx->ContextFlags = all;
+        }
+        pthread_mutex_unlock(&suspend_lock);
+        temp_resume_node_free(rn);
+        if (oom) return ERROR_NOT_ENOUGH_MEMORY;
+        if (!set) {
             extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
-            if (!set) {
-                local = *s;
-                ymm_xfer(t, ymm, false);
-            }
-            else if (!t->init_ctx && !(t->init_ctx = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15))) {
-                unstarted = false;
-                oom = true;
-            }
-            else {
-                if (s == &init) *t->init_ctx = init;
-                DWORD all = t->init_ctx->ContextFlags;
-                DWORD sf = (f & CONTEXT_ARCH) == CONTEXT_ARCH ? (f & ~(DWORD)0xF8000040u) : 0;   /* Set without this architecture's bit applies nothing and succeeds */
+            if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(c, &mine, f & ~(DWORD)0x40 /* the XSTATE part: ymm */);
 #ifdef __x86_64__
-                DWORD prev_mx = t->init_ctx->MxCsr, prev_fmx = t->init_ctx->FltSave.MxCsr;
+            if ((f & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) c->FltSave.MxCsr = c->MxCsr;
 #endif
-                if (sf) tt_context_copy(t->init_ctx, &local, sf);
-#ifdef __x86_64__
-                if ((sf & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT)
-                    sync_mxcsr_set(t->init_ctx, &local, prev_mx, prev_fmx);
-#endif
-                if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) ymm_xfer(t, ymm, true);   /* loaded at its start (thread_trampoline) */
-                t->init_ctx->ContextFlags = all;
-            }
+            c->ContextFlags = apply_exception_request_flags(f, 0x08000000u /* CONTEXT_EXCEPTION_ACTIVE */);
         }
-        pthread_mutex_unlock(&suspend_lock);
-        if (unstarted) {
-            if (!set) {
-                extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
-                if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(c, &local, f & ~(DWORD)0x40 /* the XSTATE part: ymm */);
-#ifdef __x86_64__
-                if ((f & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) c->FltSave.MxCsr = c->MxCsr;
-#endif
-                c->ContextFlags = apply_exception_request_flags(f, 0x08000000u /* CONTEXT_EXCEPTION_ACTIVE */);
-            }
-            return 0;
-        }
-        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return ERROR_ACCESS_DENIED;   /* terminated before it ran */
-        if (oom || t->suspended) return ERROR_NOT_ENOUGH_MEMORY;
+        return 0;
     }
-    if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) {
-        if (t->suspended) return ERROR_NOT_SUPPORTED;   /* not started */
-        if (t->finished) return ERROR_ACCESS_DENIED;
-        tt_temp_resume_drain_retired();
-        TempResumeRetire *rn = temp_resume_node_alloc();
-        if (!rn) return ERROR_NOT_ENOUGH_MEMORY;
+    if (t->suspended) {
+        pthread_mutex_unlock(&suspend_lock);
+        temp_resume_node_free(rn);
+        return ERROR_NOT_SUPPORTED;
+    }
+    /* Always acquire an internal ctx_pins stop under suspend_lock: prevents unlocked susp_count TOCTOU between
+     * concurrent Get/SetThreadContext or ResumeThread callers, and succeeds even at 127 user suspensions. */
+    __atomic_add_fetch(&t->ctx_pins, 1, __ATOMIC_RELEASE);
+    uint32_t gen = 0;
+    bool need_wait = suspend_begin(t, &gen, /*wake_look=*/false);
+    if (__builtin_expect(!__atomic_load_n(&t->susp_ctx, __ATOMIC_ACQUIRE), 0)) susp_alloc(t);
+    bool signalled = !need_wait || suspend_signal(t);
+    if (signalled) temp_guard.arm_locked(t, rn);
+    if (need_wait && signalled) {
+        tt_thread_ref(t);
+        pthread_mutex_unlock(&suspend_lock);
+        suspend_wait(t, gen, tt_monotonic_100ns_ms(), 0);
         pthread_mutex_lock(&suspend_lock);
-        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
-            pthread_mutex_unlock(&suspend_lock);
-            temp_resume_node_free(rn);
-            return ERROR_ACCESS_DENIED;
-        }
-        DWORD prev = (DWORD)(t->susp_count - t->dbg_frozen) + (t->suspended ? 1 : 0);
-        if (prev >= 127) {
-            pthread_mutex_unlock(&suspend_lock);
-            temp_resume_node_free(rn);
-            return 156 /* ERROR_SIGNAL_REFUSED */;
-        }
-        uint32_t gen = 0;
-        bool need_wait = suspend_begin(t, &gen);
-        bool signalled = !need_wait || suspend_signal(t);
-        if (signalled) temp_guard.arm_locked(t, rn);
-        if (need_wait && signalled) {
-            tt_thread_ref(t);
-            pthread_mutex_unlock(&suspend_lock);
-            suspend_wait(t, gen, tt_monotonic_100ns_ms(), 0);
-            pthread_mutex_lock(&suspend_lock);
-            tt_thread_unref(t);
-        }
-        if (!signalled || (need_wait && __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) &&
-                           (int32_t)(__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE) - gen) < 0)) {
-            if (!signalled) {
-                if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0 &&
-                    __atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) susp_release(t);
-                pthread_mutex_unlock(&suspend_lock);
-                temp_resume_node_free(rn);
-            } else {
-                pthread_mutex_unlock(&suspend_lock);
-                temp_guard.disarm();
-            }
-            return ERROR_ACCESS_DENIED;
-        }
-        pthread_mutex_unlock(&suspend_lock);
-        if (t == main_thread && tt_spawn_info)
-            __atomic_fetch_or(&tt_spawn_info->flags, TT_SPAWN_EXT_SUSPENDED, __ATOMIC_RELEASE);
+        tt_thread_unref(t);
     }
+    if (!signalled || (need_wait && __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) &&
+                       (int32_t)(__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE) - gen) < 0)) {
+        if (!signalled) {
+            if (t->ctx_pins > 0) __atomic_sub_fetch(&t->ctx_pins, 1, __ATOMIC_RELEASE);
+            if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0 &&
+                __atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) susp_release(t);
+            pthread_mutex_unlock(&suspend_lock);
+            temp_resume_node_free(rn);
+        } else {
+            pthread_mutex_unlock(&suspend_lock);
+            temp_guard.disarm();
+        }
+        return ERROR_ACCESS_DENIED;
+    }
+    pthread_mutex_unlock(&suspend_lock);
     /* Created suspended and not started yet: it has no registers of its own so far. (Bug: with a SuspendThread
      * on top of CREATE_SUSPENDED the call waited 250 ms and then read a context that was never allocated.) */
     if (t->suspended || !__atomic_load_n(&t->susp_ctx, __ATOMIC_ACQUIRE)) return ERROR_NOT_SUPPORTED;
@@ -4351,9 +4347,6 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
         __atomic_sub_fetch(&g_susp_in_waiters, 1u, __ATOMIC_SEQ_CST);
         tt_nosuspend_leave();
     }
-    DWORD f = c->ContextFlags;
-    CONTEXT mine;
-    if (set) mine = *c;
     DWORD err = 0;
     DWORD exc_active = 0;
     pthread_mutex_lock(&suspend_lock);

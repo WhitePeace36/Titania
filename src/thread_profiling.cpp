@@ -264,7 +264,7 @@ WINAPI NTSTATUS tt_RtlReadThreadProfilingData(HANDLE h, ULONG flags, PERF_DATA *
         if (prof_switches_split(s->t, &v, &nv)) {
             total = v + nv;
             __atomic_store_n(&s->seen, total, __ATOMIC_RELAXED);
-            if (__atomic_load_n(&s->t->susp_in, __ATOMIC_RELAXED) || __atomic_load_n(&s->t->susp_count, __ATOMIC_RELAXED) > 0)
+            if (__atomic_load_n(&s->t->user_susp, __ATOMIC_RELAXED) > 0 || __atomic_load_n(&s->t->suspended, __ATOMIC_RELAXED))
                 wait_bits |= 1ull << 5;    /* Suspended */
             if (__atomic_load_n(&s->t->msg_waiting, __ATOMIC_RELAXED))
                 wait_bits |= 1ull << 13;   /* WrUserRequest */

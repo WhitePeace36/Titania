@@ -31716,3 +31716,15 @@ src/dshow_base.cpp                     ^test_h91_p2_perf7_1440\b
 src/formatmsg.cpp                      ^test_h91_p2_perf7_1440\b
 src/orpc.cpp                           ^test_h91_p2_perf7_1440\b
 tests/test_h91_p2_perf7_1440.c         ^test_h91_p2_perf7_1440\b
+# test_cod_cw_ctxpin_1440: Cold War concurrent GetThreadContext / TempResume ctx_pins race & SIB-CTX-01..09 siblings
+include/titania.h                      ^test_cod_cw_ctxpin_1440\b
+src/process_internal.h                 ^test_cod_cw_ctxpin_1440\b
+src/process_suspend.cpp                ^test_cod_cw_ctxpin_1440\b
+src/process_thread.cpp                 ^test_cod_cw_ctxpin_1440\b
+src/process.cpp                        ^test_cod_cw_ctxpin_1440\b
+src/ntdll.cpp                          ^test_cod_cw_ctxpin_1440\b
+src/kernel32_ext.cpp                   ^test_cod_cw_ctxpin_1440\b
+src/dbghelp.cpp                        ^test_cod_cw_ctxpin_1440\b
+src/debugapi.cpp                       ^test_cod_cw_ctxpin_1440\b
+src/thread_profiling.cpp               ^test_cod_cw_ctxpin_1440\b
+tests/test_cod_cw_ctxpin_1440.c        ^test_cod_cw_ctxpin_1440\b

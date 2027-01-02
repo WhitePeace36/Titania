@@ -630,8 +630,10 @@ typedef struct alignas(64) tt_thread {
     volatile int finished;
     int suspended;                  /* created with CREATE_SUSPENDED */
     uint32_t resume_futex;
-    int susp_count;                 /* SuspendThread count on a running thread (futex word), + dbg_frozen */
+    int susp_count;                 /* total active stops on a running thread (user_susp + dbg_frozen + ctx_pins) */
+    int user_susp;                  /* user SuspendThread / NtSuspendProcess count (suspend_lock; lockless atomic-readable) */
     int dbg_frozen;                 /* 1: one stop of susp_count is a debugger's freeze of the process (suspend_lock) */
+    int ctx_pins;                   /* internal Get/SetThreadContext stops included in susp_count (suspend_lock) */
     int dbg_gate;                   /* 1: held by that freeze before its start (process.cpp freeze_gate; suspend_lock) */
     uint32_t susp_ack;              /* futex: the last suspend request (susp_req) the stopped thread acknowledged */
     uint32_t susp_req;              /* suspend request generation */

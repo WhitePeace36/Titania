@@ -6350,9 +6350,12 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_info_thread_impl(HAND
         }
         if (cls == 24) { uint8_t mp = __atomic_load_n(&t->mem_priority, __ATOMIC_RELAXED); v = mp ? mp - 1u : 5u; }   /* ThreadPagePriority */
         else if (cls == 33) v = (ULONG)__atomic_load_n(&t->ideal_cpu, __ATOMIC_RELAXED) << 16;   /* PROCESSOR_NUMBER { Group 0, Number } */
-        else if (cls == 35) {   /* ThreadSuspendCount: SuspendThread's (a debugger's freeze is none) plus CREATE_SUSPENDED's */
-            int c = __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) - __atomic_load_n(&t->dbg_frozen, __ATOMIC_RELAXED);
-            v = t->finished ? 0 : (ULONG)(c > 0 ? c : 0) + (__atomic_load_n(&t->suspended, __ATOMIC_RELAXED) ? 1u : 0u);
+        else if (cls == 35) {   /* ThreadSuspendCount: SuspendThread's (a debugger's freeze or context pin is none) plus CREATE_SUSPENDED's */
+            extern bool tt_is_main_thread(const tt_thread *t);
+            extern bool tt_spawn_main_is_suspended(void);
+            int c = __atomic_load_n(&t->user_susp, __ATOMIC_ACQUIRE);
+            bool init_susp = __atomic_load_n(&t->suspended, __ATOMIC_RELAXED) || (tt_is_main_thread(t) && tt_spawn_main_is_suspended());
+            v = __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) ? 0u : (ULONG)(c > 0 ? c : 0) + (init_susp ? 1u : 0u);
         } else if (cls == 42) v = __atomic_load_n(&t->dyn_code_optout, __ATOMIC_RELAXED);   /* ThreadDynamicCodePolicyInfo */
         /* 16 ThreadIsIoPending: Titania's I/O never depends on the issuing thread (GetThreadIOPendingFlag): 0 */
         if (!tt_poke_copy(b, &v, 4)) return ST_ACCESS_VIOLATION;

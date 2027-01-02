@@ -3342,8 +3342,8 @@ void tt_dr_set(tt_thread *t, const CONTEXT *c)
 #endif
     for (int i = 0; i < 4; i++) __atomic_store_n(&t->dr[i], dr[i], __ATOMIC_RELEASE);
     __atomic_store_n(&t->dr6, dr6, __ATOMIC_RELEASE);
-    __atomic_store_n(&t->dr7, dr7, __ATOMIC_RELEASE);
-    if (!t->suspended && __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) tt_dr_ran(t);   /* (else when it goes on) */
+    __atomic_store_n(&t->dr7, dr7, __ATOMIC_SEQ_CST);
+    if (!t->suspended && __atomic_load_n(&t->susp_count, __ATOMIC_SEQ_CST) <= 0) tt_dr_ran(t);   /* (else when it goes on) */
 }
 void tt_dr_get(tt_thread *t, CONTEXT *c)
 {

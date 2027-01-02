@@ -2055,8 +2055,11 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                 tt::SysvScopedRdLock rlk(tt_threads_lock);
                 for (tt_thread *t = tt_threads; t; t = t->next) {
                     if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) continue;
-                    int sc = __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE);
-                    WORD total_susp = (WORD)((t->suspended ? 1 : 0) + (sc > 0 ? sc : 0));
+                    extern bool tt_is_main_thread(const tt_thread *t);
+                    extern bool tt_spawn_main_is_suspended(void);
+                    int sc = __atomic_load_n(&t->user_susp, __ATOMIC_ACQUIRE);
+                    bool init_susp = __atomic_load_n(&t->suspended, __ATOMIC_RELAXED) || (tt_is_main_thread(t) && tt_spawn_main_is_suspended());
+                    WORD total_susp = (WORD)((init_susp ? 1 : 0) + (sc > 0 ? sc : 0));
                     void *sa = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
                     if (!tt::try_vec_grow(list, list.size() + 1)) {
                         rlk.unlock();

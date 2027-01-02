@@ -4128,6 +4128,8 @@ static void thread_create_sd_kill_locked(tt_object *o)
                 }
                 t->suspended = 0;
                 t->dbg_frozen = 0;
+                t->ctx_pins = 0;
+                __atomic_store_n(&t->user_susp, 0, __ATOMIC_RELEASE);
                 tt_futex_wake(&t->resume_futex, 1);
                 if (__atomic_exchange_n(&t->susp_count, 0, __ATOMIC_ACQ_REL) > 0) susp_release(t);
             }

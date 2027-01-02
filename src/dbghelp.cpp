@@ -7546,7 +7546,6 @@ void read_stack_remote(HANDLE p, thread_dump &t, ULONG64 sp, ULONG64 base)
 {
     if (p && p != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(p)) return;
     typedef HANDLE (WINAPI *ot_t)(DWORD, BOOL, DWORD);
-    typedef DWORD (WINAPI *sr_t)(HANDLE);
     std::vector<tt_rthread_ent> ids;
     for (uint32_t skip = 0;;) {   /* its Windows threads, in pages */
         tt_rthread_ent page[63]; uint32_t n = 63;
@@ -7564,9 +7563,7 @@ void read_stack_remote(HANDLE p, thread_dump &t, ULONG64 sp, ULONG64 base)
         tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
         alignas(16) CONTEXT c = {};
         c.ContextFlags = TT_64 ? 0x10001Fu : 0x1003Fu;   /* CONTEXT_ALL */
-        bool susp = API("kernel32", "SuspendThread", sr_t)(h) != (DWORD)-1;
-        bool got = susp && tt_nt_get_context_thread_internal(h, &c) == 0;
-        if (susp) API("kernel32", "ResumeThread", sr_t)(h);
+        bool got = tt_nt_get_context_thread_internal(h, &c) == 0;
         if (got && names && o && tt_thread_obj_remote(o.get())) {
             std::string s;
             names = !tt_rthread_value(o.get(), false, TT_RT_NAME, s);
@@ -7840,7 +7837,6 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
         }
         if (std::find(ids.begin(), ids.end(), self_tid) == ids.end()) ids.push_back(self_tid);
         typedef HANDLE (WINAPI *ot_t)(DWORD, BOOL, DWORD);
-        typedef DWORD (WINAPI *sr_t)(HANDLE);
         for (DWORD id : ids) {
             thread_dump &t = md_box->tmp_thr;
             t = thread_dump(); t.id = id;
@@ -7879,11 +7875,9 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
                 CONTEXT &c = md_box->tmp_ctx;
                 memset(&c, 0, sizeof c);
                 c.ContextFlags = TT_64 ? 0x10001Fu : 0x1003Fu;          /* CONTEXT_ALL */
-                if (API("kernel32", "SuspendThread", sr_t)(h) == (DWORD)-1) { if (h_ref) tt_handle_close_if(h, h_ref.get()); continue; }
                 bool got = tt_nt_get_context_thread_internal(h, &c) == 0;
                 t.ctx = c;
                 if (got) stack_base = read_stack_base(tbi.TebBaseAddress);
-                API("kernel32", "ResumeThread", sr_t)(h);
                 if (!got) { if (h_ref) tt_handle_close_if(h, h_ref.get()); continue; }
             }
             if (h_ref) tt_handle_close_if(h, h_ref.get());
