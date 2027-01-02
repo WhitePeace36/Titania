@@ -902,11 +902,12 @@ class Transform final : public IMFTransform_ {
                tt_guid_eq(*info_->clsid, CLSID_CWMVDecMediaObject) ||
                tt_guid_eq(*info_->clsid, CLSID_CResamplerMediaObject);
     }
-    void reset_stream(tt::CallRefs &refs)
+    IMFSample_ *take_raw_locked() { IMFSample_ *r = raw_; raw_ = nullptr; return r; }
+    IMFSample_ *reset_stream_locked()
     {
         if (has_pending_ && frame_) av.av_frame_unref(frame_);
         has_pending_ = false;
-        release_raw(refs);
+        IMFSample_ *drop_raw = take_raw_locked();
         mp3_pos_ = 0;
         mp3_first_ = true;
         wma_first_pkt_.clear();
@@ -929,9 +930,10 @@ class Transform final : public IMFTransform_ {
         h264_vis_w_ = h264_vis_h_ = h264_aligned_w_ = h264_aligned_h_ = 0;
         video_next_ts_ = 0;
         if (wmv_last_frame_) av.av_frame_unref(wmv_last_frame_);
+        return drop_raw;
     }
     void release_raw(tt::CallRefs &refs) { if (raw_) { refs.hold(raw_, guest_rel_unk); raw_ = nullptr; } }
-    void close_decoder(tt::CallRefs &refs) { reset_stream(refs); if (dec_) av.avcodec_free_context(&dec_); }
+    IMFSample_ *close_decoder_locked() { IMFSample_ *r = reset_stream_locked(); if (dec_) av.avcodec_free_context(&dec_); return r; }
 
     HRESULT open_decoder(IMFMediaType_ *t)
     {
@@ -2486,11 +2488,8 @@ public:
                     IMFMediaType_ *mt = nullptr;
                     HRESULT hr = tt_mf_create_media_type(&mt);
                     if (hr < 0 || !mt) { ret = hr < 0 ? hr : E_OUTOFMEMORY; break; }
-                    refs.hold(mt);
-                    held = true;
                     vp_in = in_box_;
                     vp_in->pin();
-                    refs.hold(vp_in, rel_mt_box);
                     res = mt;
                     break;
                 }
@@ -2767,7 +2766,13 @@ public:
             } while (0);
         }
         if (drop) drop->Release();
-        if (vp_in) { tt::AppCall app; vp_in->ptr->CopyAllItems(res); }
+        if (vp_in) {
+            refs.hold(res);
+            held = true;
+            refs.hold(vp_in, rel_mt_box);
+            tt::AppCall app;
+            vp_in->ptr->CopyAllItems(res);
+        }
         if (ret < 0) { if (res && !held) res->Release(); return ret; }
         if (res && !held) refs.hold(res);
         if (!tt_poke(type, res)) return E_POINTER;
@@ -2796,18 +2801,21 @@ public:
         bool keep_user = is_videoproc() && type && !(flags & MFT_SET_TYPE_TEST_ONLY);
         if (keep_user) { { tt::AppCall app; user_type->AddRef(); } refs.hold(user_type, guest_rel_unk); }
         HRESULT res = S_OK;
+        IMFSample_ *drop_raw = nullptr;
+        tt::ComBoxNode<IMFMediaType_> *drop_in_box = nullptr;
+        IMFMediaType_ *drop_out = nullptr, *drop_out_ref = nullptr, *drop_geom = nullptr;
         {
             UnwindLock l(lock_);
             if (!type) {
                 if (!(flags & MFT_SET_TYPE_TEST_ONLY)) {
-                    close_decoder(refs);
-                    if (in_box_) { refs.hold(in_box_, rel_mt_box); in_box_ = nullptr; }
+                    drop_raw = close_decoder_locked();
+                    drop_in_box = in_box_; in_box_ = nullptr;
                     in_ = nullptr;
                     in_sample_size_ = 0;
                     has_dmo_in_mt_ = false;
                     dmo_in_fmt_ = tt::TryBuf();
-                    if (out_ && !is_resampler()) { refs.hold(out_); out_ = nullptr; out_sample_size_ = 0; custom_out_ = CY_NONE; }
-                    if (out_ref_ && !is_resampler()) { refs.hold(out_ref_); out_ref_ = nullptr; }
+                    if (out_ && !is_resampler()) { drop_out = out_; out_ = nullptr; out_sample_size_ = 0; custom_out_ = CY_NONE; }
+                    if (out_ref_ && !is_resampler()) { drop_out_ref = out_ref_; out_ref_ = nullptr; }
                 }
             } else {
                 GUID major, sub;
@@ -2875,7 +2883,7 @@ public:
                                 TtAvOut o; IMFMediaType_ *full = nullptr;
                                 if (tt_av_output_type(type, type, &o, &full) >= 0 && full) {
                                     full->GetUINT32(MF_MT_SAMPLE_SIZE, &new_in_sz);
-                                    refs.hold(full);
+                                    full->Release();
                                 }
                             }
                         }
@@ -2899,13 +2907,13 @@ public:
                         TtAvOut o; IMFMediaType_ *full;
                         if (tt_av_output_type(type, type, &o, &full) < 0) return MF_E_INVALIDMEDIATYPE;
                         full->GetUINT32(MF_MT_SAMPLE_SIZE, &new_in_sz);
-                        refs.hold(full);
+                        full->Release();
                     }
                 }
                 if (flags & MFT_SET_TYPE_TEST_ONLY) {
                     if (compressed()) { AVCodecID c = tt_av_codec_of(major, sub); if (c != AV_CODEC_ID_NONE && !av.avcodec_find_decoder(c)) res = MF_E_INVALIDMEDIATYPE; }
                 } else {
-                    close_decoder(refs);
+                    drop_raw = close_decoder_locked();
                     if (compressed()) res = open_decoder(type);
                     if (res >= 0) {
                         IMFMediaType_ *t = nullptr;
@@ -2946,7 +2954,7 @@ public:
                         auto *in_nb = t ? new (std::nothrow) tt::ComBoxNode<IMFMediaType_>(t) : nullptr;
                         if (!t || !in_nb || tt_mf_create_media_type(&geom) < 0 || !geom) {
                             delete in_nb;
-                            if (t && !is_videoproc()) refs.hold(t);
+                            if (t && !is_videoproc()) t->Release();
                             res = E_OUTOFMEMORY;
                         } else {
                             if (is_videoproc()) refs.give(user_type);
@@ -2974,17 +2982,17 @@ public:
                                 t->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &new_sr);
                                 if (tt_guid_eq(old_sub, sub) && old_ch == new_ch && old_sr == new_sr) keep_out = true;
                             }
-                            if (in_box_) refs.hold(in_box_, rel_mt_box);
+                            drop_in_box = in_box_;
                             in_box_ = in_nb;
                             in_ = t;
                             in_sample_size_ = new_in_sz;
                             has_dmo_in_mt_ = false;
                             dmo_in_fmt_ = tt::TryBuf();
-                            if (geometry_) refs.hold(geometry_);
+                            drop_geom = geometry_;
                             geometry_ = geom;
                             if (out_ && !keep_out) {
-                                refs.hold(out_); out_ = nullptr; out_sample_size_ = 0; custom_out_ = CY_NONE;
-                                if (out_ref_) { refs.hold(out_ref_); out_ref_ = nullptr; }
+                                drop_out = out_; out_ = nullptr; out_sample_size_ = 0; custom_out_ = CY_NONE;
+                                if (out_ref_) { drop_out_ref = out_ref_; out_ref_ = nullptr; }
                                 has_dmo_out_mt_ = false;
                                 dmo_out_fmt_ = tt::TryBuf();
                             }
@@ -2996,6 +3004,11 @@ public:
                 }
             }
         }
+        if (drop_raw) refs.hold(drop_raw, guest_rel_unk);
+        if (drop_in_box) refs.hold(drop_in_box, rel_mt_box);
+        if (drop_geom) refs.hold(drop_geom);
+        if (drop_out) refs.hold(drop_out);
+        if (drop_out_ref) refs.hold(drop_out_ref, guest_rel_unk);
         return res;
     }
     HRESULT WINAPI SetOutputType(DWORD id, IMFMediaType_ *user_type, DWORD flags) override
@@ -3021,12 +3034,13 @@ public:
             read_aperture(in_snap->ptr, &src_x, &src_y, &src_w, &src_h);
         }
         HRESULT res = S_OK;
+        IMFMediaType_ *drop_out = nullptr, *drop_out_ref = nullptr;
         {
             UnwindLock l(lock_);
             if (!type) {
                 if (!(flags & MFT_SET_TYPE_TEST_ONLY)) {
-                    if (out_) { refs.hold(out_); out_ = nullptr; }
-                    if (out_ref_) { refs.hold(out_ref_); out_ref_ = nullptr; }
+                    drop_out = out_; out_ = nullptr;
+                    drop_out_ref = out_ref_; out_ref_ = nullptr;
                     out_sample_size_ = 0;
                     has_dmo_out_mt_ = false;
                     dmo_out_fmt_ = tt::TryBuf();
@@ -3119,7 +3133,7 @@ public:
                         if (hr < 0) return hr;
                     }
                 }
-                if (flags & MFT_SET_TYPE_TEST_ONLY) { if (full) refs.hold(full); }
+                if (flags & MFT_SET_TYPE_TEST_ONLY) { if (full) full->Release(); }
                 else {
                     UINT32 new_out_sz = 0;
                     if (full) full->GetUINT32(MF_MT_SAMPLE_SIZE, &new_out_sz);
@@ -3138,7 +3152,7 @@ public:
                         IMFMediaType_ *copy = nullptr;
                         res = tt_mf_create_media_type(&copy);
                         if (res < 0 || !copy) {
-                            if (full) refs.hold(full);
+                            if (full) full->Release();
                             res = res < 0 ? res : E_OUTOFMEMORY;
                         } else {
                             type->CopyAllItems(copy);
@@ -3147,7 +3161,7 @@ public:
                                 if (copy->GetUINT32(MF_MT_AVG_BIT_ERROR_RATE, &tmp) < 0) copy->SetUINT32(MF_MT_AVG_BIT_ERROR_RATE, 0);
                                 copy->SetUINT32(MF_MT_COMPRESSED, 0);
                             }
-                            if (full) refs.hold(full);
+                            if (full) full->Release();
                             stored = copy;
                         }
                     } else {
@@ -3201,9 +3215,9 @@ public:
                             if (out_->GetGUID(MF_MT_SUBTYPE, &old_sub) >= 0 && !tt_guid_eq(old_sub, sub))
                                 h264_out_change_pending_ = true;
                         }
-                        if (out_) refs.hold(out_);
+                        drop_out = out_;
                         out_ = stored;
-                        if (out_ref_) { refs.hold(out_ref_); out_ref_ = nullptr; }
+                        drop_out_ref = out_ref_; out_ref_ = nullptr;
                         if (is_h264dec()) refs.give(out_ref_ = user_type);
                         has_dmo_out_mt_ = false;
                         dmo_out_fmt_ = tt::TryBuf();
@@ -3230,6 +3244,8 @@ public:
                 }
             }
         }
+        if (drop_out) refs.hold(drop_out);
+        if (drop_out_ref) refs.hold(drop_out_ref, guest_rel_unk);
         return res;
     }
     HRESULT WINAPI GetInputCurrentType(DWORD id, IMFMediaType_ **type) override
@@ -3363,22 +3379,26 @@ public:
             if (old_mgr) old_mgr->release();
             return S_OK;
         }
-        tt::CallRefs refs;
-        tt::UnwindLock l(lock_);
-        switch (msg) {
-        case MFT_MESSAGE_COMMAND_FLUSH: reset_stream(refs); return S_OK;
-        case MFT_MESSAGE_COMMAND_DRAIN:
-            if (dec_ && !draining_) {
-                if (is_wmvdec() && !output_ready()) return S_OK;
-                if (!((is_mp3dec() || is_wmadec()) && raw_)) av.avcodec_send_packet(dec_, nullptr);
-                draining_ = true;
-            } else if (!dec_ && !draining_) {
-                draining_ = true;
-                swr_flushed_ = false;
+        IMFSample_ *drop_raw = nullptr;
+        {
+            tt::UnwindLock l(lock_);
+            switch (msg) {
+            case MFT_MESSAGE_COMMAND_FLUSH: drop_raw = reset_stream_locked(); break;
+            case MFT_MESSAGE_COMMAND_DRAIN:
+                if (dec_ && !draining_) {
+                    if (is_wmvdec() && !output_ready()) return S_OK;
+                    if (!((is_mp3dec() || is_wmadec()) && raw_)) av.avcodec_send_packet(dec_, nullptr);
+                    draining_ = true;
+                } else if (!dec_ && !draining_) {
+                    draining_ = true;
+                    swr_flushed_ = false;
+                }
+                return S_OK;
+            default: return S_OK;   /* NOTIFY_BEGIN/END_STREAMING, START/END_OF_STREAM, COMMAND_MARKER... */
             }
-            return S_OK;
-        default: return S_OK;   /* NOTIFY_BEGIN/END_STREAMING, START/END_OF_STREAM, COMMAND_MARKER... */
         }
+        if (drop_raw) tt::com_release_safe(drop_raw);
+        return S_OK;
     }
     HRESULT WINAPI ProcessInput(DWORD id, IMFSample_ *sample, DWORD flags) override
     {
@@ -3519,9 +3539,10 @@ public:
                 tt::UnwindLock l(lock_);
                 if (!in_) return MF_E_TRANSFORM_TYPE_NOT_SET;
                 if (!dst && is_h264dec() && !d3d_mgr_) return E_INVALIDARG;
-                if (d3d_mgr_) { snap_mgr = d3d_mgr_; snap_mgr->pin(); refs.hold(snap_mgr, [](void *m) { ((tt::ComBoxNode<IMFDXGIDeviceManager_> *)m)->release(); }); }
+                if (d3d_mgr_) { snap_mgr = d3d_mgr_; snap_mgr->pin(); }
                 if (out_) out_->GetGUID(MF_MT_SUBTYPE, &snap_out_sub);
             }
+            if (snap_mgr) refs.hold(snap_mgr, [](void *m) { ((tt::ComBoxNode<IMFDXGIDeviceManager_> *)m)->release(); });
             if (dst && !tt_probe_com_iface(dst, 42, true)) return E_INVALIDARG;
             IMFMediaBuffer_ *dst_buf = nullptr;
             IMF2DBuffer_ *dst_2d = nullptr;

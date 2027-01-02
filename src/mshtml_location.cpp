@@ -4112,17 +4112,14 @@ public:
     {
         tt::CallRefs refs;
         IMshtmlDocumentHost *dead = nullptr;
+        IMshtmlDocumentHost *rel = nullptr;
         {
             tt::ScopedLock l(mu_);
             dead = host_;
-            if (host_ && !weak_host_) {
-                IMshtmlDocumentHost *h = host_;
-                host_ = nullptr;
-                refs.hold(h, [](void *p) { if (!tt_unwind_ending) static_cast<IMshtmlDocumentHost *>(p)->host_release(); });
-            } else {
-                host_ = nullptr;
-            }
+            if (host_ && !weak_host_) rel = host_;
+            host_ = nullptr;
         }
+        if (rel) refs.hold(rel, [](void *p) { if (!tt_unwind_ending) static_cast<IMshtmlDocumentHost *>(p)->host_release(); });
         erase_host_history(dead);
         clear_expandos();
     }

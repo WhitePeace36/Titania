@@ -29,6 +29,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
+#include "util/guest_scratch.h"
 #include "util/guid.h"
 #include "util/io_threads.h"
 #include "util/vm_probe.h"
@@ -2205,9 +2206,13 @@ public:
             raw_bottom_up_ = false; next_raw_bottom_up_ = false;
         }
         if (windowed()) {
+            RecursiveUnwindUnlock unl;
+            unl.unlock(&lock_);
             if (!hwnd_) create_window();
-            if (!hwnd_) return E_FAIL;
-            size_window();
+            bool have_hwnd = hwnd_ != nullptr;
+            if (have_hwnd) size_window();
+            unl.relock();
+            if (!have_hwnd) return E_FAIL;
         }
         return S_OK;
     }
@@ -2237,34 +2242,43 @@ public:
     }
     void disconnected() override
     {
-        free_surfaces7();
-        IDirect3DSurface9_ *old_staging = nullptr;
-        ApBox *term_alloc = nullptr;
-        DWORD_PTR term_id = 0;
-        DsrRefPtr<Surfaces9Box> old_surfs9;
         {
-            tt::ScopedLock p(present_lock_);
-            ap_connected_ = false;
-            old_surfs9.swap(surfaces9_);
-            if (alloc9_box_ && surfaces_) { term_alloc = alloc9_box_; term_alloc->pin(); term_id = alloc_id_; surfaces_ = 0; alloc9_terminated_ = true; }
-            old_staging = staging_; staging_ = nullptr;
+            tt::ScopedLock l(frame_lock_);
+            conn_sub_ = {};
+            frame_.clear();
+            raw_frame_.clear();
+            next_raw_.clear();
+            raw_sub_ = {}; next_raw_sub_ = {};
+            raw_stride_ = 0; next_raw_stride_ = 0;
+            raw_src_h_ = 0; next_raw_src_h_ = 0;
+            raw_bottom_up_ = false; next_raw_bottom_up_ = false;
+            have_next_ = false;
         }
-        old_surfs9.reset();
-        if (term_alloc) {
-            static_cast<IVMRSurfaceAllocator9_ *>(term_alloc->p)->TerminateDevice(term_id);
-            term_alloc->unpin();
+        RecursiveUnwindUnlock unl;
+        unl.unlock(&lock_);
+        free_surfaces7();
+        {
+            tt::CallRefs refs;
+            IDirect3DSurface9_ *old_staging = nullptr;
+            ApBox *term_alloc = nullptr;
+            DWORD_PTR term_id = 0;
+            DsrRefPtr<Surfaces9Box> old_surfs9;
+            {
+                tt::ScopedLock p(present_lock_);
+                ap_connected_ = false;
+                old_surfs9.swap(surfaces9_);
+                if (alloc9_box_ && surfaces_) { term_alloc = alloc9_box_; term_alloc->pin(); term_id = alloc_id_; surfaces_ = 0; alloc9_terminated_ = true; }
+                old_staging = staging_; staging_ = nullptr;
+            }
+            if (old_staging) refs.hold(old_staging, [](void *x) { tt::com_release_safe(static_cast<IDirect3DSurface9_ *>(x)); });
+            if (term_alloc) refs.hold(term_alloc, [](void *x) { static_cast<ApBox *>(x)->unpin(); });
+            old_surfs9.reset();
+            if (term_alloc) {
+                auto *a9 = static_cast<IVMRSurfaceAllocator9_ *>(term_alloc->p);
+                if (tt_probe_com_slots(a9, { 4 })) { tt::AppCall app; a9->TerminateDevice(term_id); }
+            }
         }
-        if (old_staging) old_staging->Release();
-        tt::ScopedLock l(frame_lock_);
-        conn_sub_ = {};
-        frame_.clear();
-        raw_frame_.clear();
-        next_raw_.clear();
-        raw_sub_ = {}; next_raw_sub_ = {};
-        raw_stride_ = 0; next_raw_stride_ = 0;
-        raw_src_h_ = 0; next_raw_src_h_ = 0;
-        raw_bottom_up_ = false; next_raw_bottom_up_ = false;
-        have_next_ = false;
+        unl.relock();
     }
 
     /* ---- frames ---- */
@@ -2721,14 +2735,19 @@ public:
     HRESULT on_pause() override
     {
         if (state_ == State_Stopped) aborted_.store(false, std::memory_order_relaxed);
-        if (state_ == State_Stopped && windowed() && hwnd_ && autoshow_ && in_->connected() && !w32.IsWindowVisible(hwnd_))
-            w32.ShowWindow(hwnd_, 1 /* SW_SHOWNORMAL */);
+        HWND show_h = (state_ == State_Stopped && windowed() && hwnd_ && autoshow_ && in_->connected()) ? hwnd_ : nullptr;
+        if (show_h) {
+            RecursiveUnwindUnlock unl;
+            unl.unlock(&lock_);
+            if (!w32.IsWindowVisible(show_h)) w32.ShowWindow(show_h, 1 /* SW_SHOWNORMAL */);
+            unl.relock();
+            if (state_ != State_Stopped) return S_OK;
+        }
         return Renderer::on_pause();
     }
     void started() override
     {
-        if (windowed() && hwnd_ && autoshow_ && in_->connected() && !w32.IsWindowVisible(hwnd_))
-            w32.ShowWindow(hwnd_, 1 /* SW_SHOWNORMAL */);
+        HWND show_h = (windowed() && hwnd_ && autoshow_ && in_->connected()) ? hwnd_ : nullptr;
         ApBox *pres = nullptr;
         DWORD_PTR id = 0;
         ApBox *p7 = nullptr;
@@ -2738,32 +2757,65 @@ public:
             if (presenter_box_ && !presenting_) { pres = presenter_box_; pres->pin(); id = alloc_id_; presenting_ = true; }
             if (pres7_box_ && !presenting7_) { p7 = pres7_box_; p7->pin(); id7 = alloc7_id_; presenting7_ = true; }
         }
-        if (pres) { static_cast<IVMRImagePresenter9_ *>(pres->p)->StartPresenting(id); pres->unpin(); }
-        if (p7) { static_cast<IVMRImagePresenter7_ *>(p7->p)->StartPresenting(id7); p7->unpin(); }
+        if (show_h || pres || p7) {
+            RecursiveUnwindUnlock unl;
+            unl.unlock(&lock_);
+            {
+                tt::CallRefs refs;
+                if (pres) refs.hold(pres, [](void *x) { static_cast<ApBox *>(x)->unpin(); });
+                if (p7) refs.hold(p7, [](void *x) { static_cast<ApBox *>(x)->unpin(); });
+                if (show_h && !w32.IsWindowVisible(show_h)) w32.ShowWindow(show_h, 1 /* SW_SHOWNORMAL */);
+                if (pres) {
+                    auto *p9 = static_cast<IVMRImagePresenter9_ *>(pres->p);
+                    if (tt_probe_com_slots(p9, { 3 })) { tt::AppCall app; p9->StartPresenting(id); }
+                }
+                if (p7) {
+                    auto *pr7 = static_cast<IVMRImagePresenter7_ *>(p7->p);
+                    if (tt_probe_com_slots(pr7, { 3 })) { tt::AppCall app; pr7->StartPresenting(id7); }
+                }
+            }
+            unl.relock();
+        }
     }
     void stopped() override
     {
+        ApBox *pres = nullptr;
+        DWORD_PTR id = 0;
+        ApBox *p7 = nullptr;
+        DWORD_PTR id7 = 0;
         {
-            ApBox *pres = nullptr;
-            DWORD_PTR id = 0;
-            ApBox *p7 = nullptr;
-            DWORD_PTR id7 = 0;
-            {
-                tt::ScopedLock p(present_lock_);
-                if (presenter_box_ && presenting_) { pres = presenter_box_; pres->pin(); id = alloc_id_; presenting_ = false; }
-                if (pres7_box_ && presenting7_) { p7 = pres7_box_; p7->pin(); id7 = alloc7_id_; presenting7_ = false; }
+            tt::ScopedLock p(present_lock_);
+            if (presenter_box_ && presenting_) { pres = presenter_box_; pres->pin(); id = alloc_id_; presenting_ = false; }
+            if (pres7_box_ && presenting7_) { p7 = pres7_box_; p7->pin(); id7 = alloc7_id_; presenting7_ = false; }
+        }
+        {
+            tt::ScopedLock l(frame_lock_);
+            /* Win11: the VMRs keep the last frame (GetCurrentImage, repaints) after a stop, the Video Renderer drops it */
+            if (kind_ != KIND_VMR7 && kind_ != KIND_VMR9) {
+                frame_.clear();
+                raw_frame_.clear();
             }
-            if (pres) { static_cast<IVMRImagePresenter9_ *>(pres->p)->StopPresenting(id); pres->unpin(); }
-            if (p7) { static_cast<IVMRImagePresenter7_ *>(p7->p)->StopPresenting(id7); p7->unpin(); }
+            next_raw_.clear();
+            have_next_ = false;
         }
-        tt::ScopedLock l(frame_lock_);
-        /* Win11: the VMRs keep the last frame (GetCurrentImage, repaints) after a stop, the Video Renderer drops it */
-        if (kind_ != KIND_VMR7 && kind_ != KIND_VMR9) {
-            frame_.clear();
-            raw_frame_.clear();
+        if (pres || p7) {
+            RecursiveUnwindUnlock unl;
+            unl.unlock(&lock_);
+            {
+                tt::CallRefs refs;
+                if (pres) refs.hold(pres, [](void *x) { static_cast<ApBox *>(x)->unpin(); });
+                if (p7) refs.hold(p7, [](void *x) { static_cast<ApBox *>(x)->unpin(); });
+                if (pres) {
+                    auto *p9 = static_cast<IVMRImagePresenter9_ *>(pres->p);
+                    if (tt_probe_com_slots(p9, { 4 })) { tt::AppCall app; p9->StopPresenting(id); }
+                }
+                if (p7) {
+                    auto *pr7 = static_cast<IVMRImagePresenter7_ *>(p7->p);
+                    if (tt_probe_com_slots(pr7, { 4 })) { tt::AppCall app; pr7->StopPresenting(id7); }
+                }
+            }
+            unl.relock();
         }
-        next_raw_.clear();
-        have_next_ = false;
     }
 
     /* ---- renderless (VMR-9 and VMR-7 allocator-presenter) ---- */
@@ -3551,34 +3603,40 @@ LRESULT WINAPI video_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 static inline HRESULT dsr_poke_long(LONG *p, LONG v) { return tt_poke(p, v) ? S_OK : E_POINTER; }
 static inline HRESULT dsr_poke_dword(DWORD *p, DWORD v) { return tt_poke(p, v) ? S_OK : E_POINTER; }
 static inline HRESULT dsr_poke_oahwnd(OAHWND *p, OAHWND v) { return tt_poke(p, v) ? S_OK : E_POINTER; }
+static WINAPI [[gnu::noinline, gnu::cold]] HRESULT put_caption_empty(HWND hwnd)
+{
+    tt::GuestScratch<WCHAR> empty;
+    if (!empty) return E_OUTOFMEMORY;
+    *empty.get() = 0;
+    tt::UnwindUndo eu(empty.heap ? (void *)empty.get() : nullptr, [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); });
+    w32.SetWindowTextW(hwnd, empty.get());
+    eu.end();
+    return S_OK;
+}
 HRESULT VideoWindowImpl::put_Caption(BSTR v)
 {
     if (!r->hwnd_ || !r->connected_()) return VFW_E_NOT_CONNECTED;
-    w32.SetWindowTextW(r->hwnd_, v ? v : (const WCHAR *)u"");
+    if (!v) return put_caption_empty(r->hwnd_);
+    w32.SetWindowTextW(r->hwnd_, v);
     return S_OK;
 }
 HRESULT VideoWindowImpl::get_Caption(BSTR *v)
 {
     VW_CHECK(v);
-    WCHAR sbuf[256];
-    int n = w32.GetWindowTextW(r->hwnd_, sbuf, 256);
-    if (n < 255) {
-        BSTR b = tt_alloc_bstr(sbuf, (size_t)(n > 0 ? n : 0));
-        if (!b) return E_OUTOFMEMORY;
-        if (!tt_poke_copy(v, &b, sizeof b)) { tt_SysFreeString(b); return E_POINTER; }
-        return S_OK;
-    }
-    std::vector<WCHAR> dbuf;
-    size_t cap = 512;
+    tt::GuestScratchBuf gbuf;
+    size_t cap = 256;
+    int n = 0;
     for (;;) {
-        if (!tt::try_vec_grow(dbuf, cap)) return E_OUTOFMEMORY;
-        dbuf.resize(cap);
-        n = w32.GetWindowTextW(r->hwnd_, dbuf.data(), (int)cap);
+        size_t bytes = 0;
+        if (!tt::checked_mul(cap, sizeof(WCHAR), &bytes) || !gbuf.alloc(bytes)) return E_OUTOFMEMORY;
+        auto *wbuf = reinterpret_cast<WCHAR *>(gbuf.get());
+        wbuf[0] = 0;
+        n = w32.GetWindowTextW(r->hwnd_, wbuf, (int)cap);
         if (n < (int)cap - 1 || cap >= (size_t)INT_MAX) break;
         cap = cap <= (size_t)INT_MAX / 2 ? cap * 2 : (size_t)INT_MAX;
     }
     size_t len = n > 0 ? ((size_t)n < cap - 1 ? (size_t)n : cap - 1) : 0;
-    BSTR b = tt_alloc_bstr(dbuf.data(), len);
+    BSTR b = tt_alloc_bstr(reinterpret_cast<const WCHAR *>(gbuf.get()), len);
     if (!b) return E_OUTOFMEMORY;
     if (!tt_poke_copy(v, &b, sizeof b)) { tt_SysFreeString(b); return E_POINTER; }
     return S_OK;
@@ -4752,12 +4810,10 @@ HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, I
         if (!r) return E_FAIL;
         tt::ScopedLock p(r->present_lock_);
         dev_b = r->dev_box_;
-        if (dev_b) {
-            dev_b->pin();
-            refs.hold(dev_b, [](void *x) { static_cast<VideoRenderer::ApBox *>(x)->unpin(); });
-        }
+        if (dev_b) dev_b->pin();
     }
     if (!dev_b) return E_FAIL;
+    refs.hold(dev_b, [](void *x) { static_cast<VideoRenderer::ApBox *>(x)->unpin(); });
     /* Win11: fewer buffers than MinBuffers allocates none and succeeds (checked after device presence) */
     if (req_n < loc.MinBuffers) { DWORD z = 0; tt_poke_copy(n, &z, sizeof z); return S_OK; }
     size_t s_bytes = 0;
@@ -5366,7 +5422,9 @@ HRESULT MixerControl9::GetProcAmpControlRange(DWORD id, void *rng)
 HRESULT VideoRenderer::DDrawVideoStub::GetSwitches(DWORD *sw)
 {
     if (!sw || !tt_mem_writable(sw, sizeof(*sw))) return E_POINTER;
-    *sw = ds::locked_copy(r_->lock_, r_->ddv_switches_);
+    DWORD v;
+    { tt::UnwindLock l(r_->lock_); v = r_->ddv_switches_; }
+    *sw = v;
     return S_OK;
 }
 HRESULT VideoRenderer::DDrawVideoStub::SetSwitches(DWORD sw)

@@ -933,8 +933,13 @@ public:
     int deliver_audio(AVFrame *f, LONGLONG t);
 };
 
+struct SplitterIo {
+    IAsyncReader_ *reader = nullptr;
+    LONGLONG pos = 0;
+    LONGLONG len = 0;
+};
 struct RetiredAv {
-    Splitter *splitter = nullptr;
+    SplitterIo io_st{};
     AVFormatContext *fmt = nullptr;
     AVIOContext *io = nullptr;
     RetiredAv *next = nullptr;
@@ -986,8 +991,7 @@ public:
     SplitIn *in_;
     SplitSeeking seeking_{ this };
     std::vector<SplitOut *> outs_, dead_;
-    IAsyncReader_ *reader_ = nullptr;
-    LONGLONG io_pos_ = 0, io_len_ = 0;
+    SplitterIo io_st_{};
     AVFormatContext *fmt_ = nullptr;
     AVIOContext *io_ = nullptr;
     LONGLONG t0_ = 0;                       /* the container's start time (100 ns) */
@@ -1027,8 +1031,8 @@ public:
     {
         if (demux_pkt_) av.av_packet_free(&demux_pkt_);
         tt_av_close(&fmt_, &io_);
-        if (IAsyncReader_ *r = reader_) {
-            reader_ = nullptr;
+        if (IAsyncReader_ *r = io_st_.reader) {
+            io_st_.reader = nullptr;
             tt::com_release_safe(r);
         }
     }
@@ -1036,58 +1040,51 @@ public:
     {
         auto *r = static_cast<RetiredAv *>(p);
         if (!r || !tt_unwind_ending) return;
-        Splitter *s = r->splitter;
-        r->splitter = nullptr;
-        if (s) {
-            r->fmt = s->fmt_; s->fmt_ = nullptr;
-            r->io = s->io_; s->io_ = nullptr;
-            if (r->io) r->io->opaque = nullptr;
-        }
+        if (r->io) r->io->opaque = nullptr;
         dshow_av_push_list(r);
     }
     static void open_unwind_seh(void *p)
     {
         auto *r = static_cast<RetiredAv *>(p);
         if (!r || tt_unwind_ending) return;
-        Splitter *s = r->splitter;
-        r->splitter = nullptr;
+        tt_av_close(&r->fmt, &r->io);
         delete r;
-        if (s) s->close();
     }
     static int io_read(void *opaque, uint8_t *buf, int n)
     {
-        Splitter *s = (Splitter *)opaque;
-        if (!s || !s->reader_ || !tt_probe_com_slots(s->reader_, { 7 })) return AVERROR(EIO);
+        SplitterIo *s = (SplitterIo *)opaque;
+        if (!s || !s->reader || !tt_probe_com_slots(s->reader, { 7 })) return AVERROR(EIO);
         if (n <= 0) return 0;
-        if (s->io_pos_ >= s->io_len_) return AVERROR_EOF;
-        LONG len = (LONG)(s->io_len_ - s->io_pos_ < n ? s->io_len_ - s->io_pos_ : n);
+        if (s->pos >= s->len) return AVERROR_EOF;
+        LONG len = (LONG)(s->len - s->pos < n ? s->len - s->pos : n);
         /* Stage in <2 GiB guest heap so non-LAA i386 guest SyncRead never sees host av_malloc memory. */
         BYTE *gbuf = static_cast<BYTE *>(tt_heap_alloc((size_t)len, false));
         if (!gbuf) return AVERROR(ENOMEM);
         tt::UnwindUndo gbuf_undo(gbuf, [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); });
         HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = s->reader_->SyncRead(s->io_pos_, len, gbuf); }
+        { tt::AppCall app; hr = s->reader->SyncRead(s->pos, len, gbuf); }
         if (hr == S_OK) memcpy(buf, gbuf, (size_t)len);
         gbuf_undo.end();
         tt_heap_free(gbuf);
         if (hr < 0) return AVERROR(EIO);
         if (hr != S_OK) return AVERROR_EOF;   /* short: the file shrank, the buffer holds no valid count */
-        s->io_pos_ += len;
+        s->pos += len;
         return len;
     }
     static int64_t io_seek(void *opaque, int64_t off, int whence)
     {
-        Splitter *s = (Splitter *)opaque;
+        SplitterIo *s = (SplitterIo *)opaque;
         if (!s) return -1;
-        if (whence & AVSEEK_SIZE) return s->io_len_;
+        if (whence & AVSEEK_SIZE) return s->len;
         whence &= ~AVSEEK_FORCE;
-        if (whence == SEEK_CUR) off += s->io_pos_;
-        else if (whence == SEEK_END) off += s->io_len_;
+        if (whence == SEEK_CUR) off += s->pos;
+        else if (whence == SEEK_END) off += s->len;
         if (off < 0) return -1;
-        s->io_pos_ = off;
+        s->pos = off;
         return off;
     }
-    HRESULT open(IAsyncReader_ *r)
+    /* Called off lock_ from SplitIn::on_connect; relocks only to verify peer/state and publish. */
+    HRESULT open(IAsyncReader_ *r, IPin_ *peer, tt::CallMutexTempUnlock &unl, tt::CallRefs &refs)
     {
         if (!r || !tt_probe_com_slots(r, { 7, 8 })) return VFW_E_TYPE_NOT_ACCEPTED;
         if (!tt_av_load()) return VFW_E_TYPE_NOT_ACCEPTED;
@@ -1104,45 +1101,51 @@ public:
         }
         if (lhr < 0 || total_len < 0) return VFW_E_TYPE_NOT_ACCEPTED;
         dshow_av_drain_retired();
-        if (reader_) close();
-        io_len_ = total_len;
-        { tt::AppCall app; r->AddRef(); }
-        reader_ = r;
-        io_pos_ = 0;
-        fmt_ = av.avformat_alloc_context();
-        unsigned char *buf = fmt_ ? (unsigned char *)av.av_malloc(65536) : nullptr;
-        io_ = buf ? av.avio_alloc_context(buf, 65536, 0, this, io_read, nullptr, io_seek) : nullptr;
-        if (!io_) {
-            if (buf) av.av_free(buf);
-            if (fmt_) av.avformat_free_context(fmt_);
-            fmt_ = nullptr;
-            close();
-            return E_OUTOFMEMORY;
-        }
         RetiredAv *rav = new (std::nothrow) RetiredAv();
-        if (!rav) {
-            av.av_free(io_->buffer);
-            av.avio_context_free(&io_);
-            av.avformat_free_context(fmt_);
-            fmt_ = nullptr;
-            close();
+        if (!rav) return E_OUTOFMEMORY;
+        rav->io_st.reader = r;
+        rav->io_st.pos = 0;
+        rav->io_st.len = total_len;
+        rav->fmt = av.avformat_alloc_context();
+        unsigned char *buf = rav->fmt ? (unsigned char *)av.av_malloc(65536) : nullptr;
+        rav->io = buf ? av.avio_alloc_context(buf, 65536, 0, &rav->io_st, io_read, nullptr, io_seek) : nullptr;
+        if (!rav->io) {
+            if (buf) av.av_free(buf);
+            if (rav->fmt) av.avformat_free_context(rav->fmt);
+            delete rav;
             return E_OUTOFMEMORY;
         }
-        rav->splitter = this;
-        fmt_->pb = io_;
-        fmt_->flags |= AVFMT_FLAG_CUSTOM_IO;
+        rav->fmt->pb = rav->io;
+        rav->fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
         tt::UnwindUndo open_undo_seh(rav, open_unwind_seh, /*at_end=*/false);
         tt::UnwindUndo open_undo_end(rav, open_unwind_end, /*at_end=*/true);
-        if (av.avformat_open_input(&fmt_, nullptr, nullptr, nullptr) < 0) { open_undo_end.end(); open_undo_seh.end(); delete rav; fmt_ = nullptr; close(); return VFW_E_UNSUPPORTED_STREAM; }
-        if (av.avformat_find_stream_info(fmt_, nullptr) < 0) { open_undo_end.end(); open_undo_seh.end(); delete rav; close(); return VFW_E_UNSUPPORTED_STREAM; }
+        if (av.avformat_open_input(&rav->fmt, nullptr, nullptr, nullptr) < 0) {
+            open_undo_end.end(); open_undo_seh.end();
+            rav->fmt = nullptr;
+            tt_av_close(&rav->fmt, &rav->io);
+            delete rav;
+            return VFW_E_UNSUPPORTED_STREAM;
+        }
+        if (av.avformat_find_stream_info(rav->fmt, nullptr) < 0) {
+            open_undo_end.end(); open_undo_seh.end();
+            tt_av_close(&rav->fmt, &rav->io);
+            delete rav;
+            return VFW_E_UNSUPPORTED_STREAM;
+        }
         open_undo_end.end();
         open_undo_seh.end();
-        delete rav;
-        t0_ = fmt_->start_time != AV_NOPTS_VALUE ? fmt_->start_time * 10 : 0;
-        duration_ = fmt_->duration != AV_NOPTS_VALUE ? fmt_->duration * 10 : 0;
+        LONGLONG st_t0 = rav->fmt->start_time != AV_NOPTS_VALUE ? rav->fmt->start_time * 10 : 0;
+        LONGLONG st_dur = rav->fmt->duration != AV_NOPTS_VALUE ? rav->fmt->duration * 10 : 0;
+        std::vector<SplitOut *> staged_outs;
+        auto cleanup_staged = [&]() {
+            for (auto *x : staged_outs) { x->reset(); delete x; }
+            staged_outs.clear();
+            tt_av_close(&rav->fmt, &rav->io);
+            delete rav;
+        };
         int nv = 0, na = 0;
-        for (unsigned i = 0; i < fmt_->nb_streams; i++) {
-            AVStream *st = fmt_->streams[i];
+        for (unsigned i = 0; i < rav->fmt->nb_streams; i++) {
+            AVStream *st = rav->fmt->streams[i];
             AVCodecParameters *cp = st->codecpar;
             if (st->disposition & AV_DISPOSITION_ATTACHED_PIC) continue;
             bool v = cp->codec_type == AVMEDIA_TYPE_VIDEO, a = cp->codec_type == AVMEDIA_TYPE_AUDIO;
@@ -1158,19 +1161,51 @@ public:
             name[j] = 0;
             constexpr size_t so_probe = sizeof(SplitOut) + 512u + 32u * sizeof(void *);
             SplitOut *o = tt::try_alloc_probe(so_probe) ? new (std::nothrow) SplitOut(this, (int)i, st, name) : nullptr;
-            if (!o || !tt::try_vec_grow(outs_, outs_.size() + 1u) || !tt::try_vec_grow(pins_, pins_.size() + 1u)) {
+            if (!o || !tt::try_vec_grow(staged_outs, staged_outs.size() + 1u)) {
                 delete o;
-                for (auto *x : outs_) { x->reset(); delete x; }
-                outs_.clear();
-                pins_.resize(1);
-                close();
+                cleanup_staged();
                 return E_OUTOFMEMORY;
             }
-            outs_.push_back(o);
-            pins_.push_back(o);
+            staged_outs.push_back(o);
         }
-        if (outs_.empty()) { close(); return VFW_E_UNSUPPORTED_STREAM; }
-        stop_ = duration_;
+        if (staged_outs.empty()) { cleanup_staged(); return VFW_E_UNSUPPORTED_STREAM; }
+        AVPacket *old_pkt = nullptr;
+        AVFormatContext *old_fmt = nullptr;
+        AVIOContext *old_io = nullptr;
+        IAsyncReader_ *old_reader = nullptr;
+        HRESULT pub_hr = S_OK;
+        unl.relock();
+        if (in_->peer_ != peer || state_ != State_Stopped) {
+            pub_hr = VFW_E_NOT_CONNECTED;
+        } else if (!tt::try_vec_grow(outs_, outs_.size() + staged_outs.size()) ||
+                   !tt::try_vec_grow(pins_, pins_.size() + staged_outs.size())) {
+            pub_hr = E_OUTOFMEMORY;
+        } else {
+            old_pkt = demux_pkt_; demux_pkt_ = nullptr;
+            old_fmt = fmt_; fmt_ = rav->fmt; rav->fmt = nullptr;
+            old_io = io_; io_ = rav->io; rav->io = nullptr;
+            old_reader = io_st_.reader;
+            io_st_ = rav->io_st;
+            io_->opaque = &io_st_;
+            t0_ = st_t0;
+            duration_ = st_dur;
+            stop_ = st_dur;
+            for (auto *o : staged_outs) {
+                outs_.push_back(o);
+                pins_.push_back(o);
+            }
+            staged_outs.clear();
+        }
+        unl.unlock(&lock_);
+        if (pub_hr < 0) {
+            cleanup_staged();
+            return pub_hr;
+        }
+        refs.give(r);
+        delete rav;
+        if (old_pkt) av.av_packet_free(&old_pkt);
+        tt_av_close(&old_fmt, &old_io);
+        if (old_reader) tt::com_release_safe(old_reader);
         return S_OK;
     }
     /* on_disconnect (lock_ held): refs/box made and dropped, and the peers disconnected, off lock_ */
@@ -1190,9 +1225,15 @@ public:
             streams_.clear();
             stop_gen_++;
             pins_.resize(1);
-            if (IAsyncReader_ *r = reader_) { reader_ = nullptr; refs.hold(r, [](void *p) { tt::com_release_safe((IAsyncReader_ *)p); }); }
-            close();
+            IAsyncReader_ *old_r = io_st_.reader;
+            io_st_.reader = nullptr;
+            AVPacket *old_pkt = demux_pkt_; demux_pkt_ = nullptr;
+            AVFormatContext *old_fmt = fmt_; fmt_ = nullptr;
+            AVIOContext *old_io = io_; io_ = nullptr;
             unl.unlock(&lock_);
+            if (old_r) refs.hold(old_r, [](void *p) { tt::com_release_safe((IAsyncReader_ *)p); });
+            if (old_pkt) av.av_packet_free(&old_pkt);
+            tt_av_close(&old_fmt, &old_io);
             if (ok) {
                 for (auto *o : *detached.v) {
                     IPin_ *peer = nullptr;
@@ -2135,7 +2176,7 @@ void SplitOut::thread(void *p)
     if (eos) o->deliver_eos();
 }
 
-/* lock_ held (ReceiveConnection): the reader's reference is taken and dropped off lock_, open() runs under it */
+/* lock_ held (ReceiveConnection): reader QI and open() run off lock_; relocks only to publish */
 HRESULT SplitIn::on_connect(IPin_ *peer)
 {
     if (!peer || !tt_probe_com_slots(peer, {})) return E_POINTER;
@@ -2154,9 +2195,7 @@ HRESULT SplitIn::on_connect(IPin_ *peer)
             if (!tt_probe_com_slots(r, { 7, 8 })) {
                 hr = VFW_E_TYPE_NOT_ACCEPTED;
             } else {
-                unl.relock();
-                hr = peer_ != peer || filter_->state_ != State_Stopped ? VFW_E_NOT_CONNECTED : ((Splitter *)filter_)->open(r);
-                unl.unlock(&filter_->lock_);
+                hr = ((Splitter *)filter_)->open(r, peer, unl, refs);
             }
         }
     }

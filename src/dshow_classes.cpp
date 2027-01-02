@@ -3917,7 +3917,11 @@ public:
             const auto *bi = (const BITMAPINFOHEADER_ *)bih.data();
             DWORD fcc = bi->biCompression ? bi->biCompression : snap.subtype.d1;
             if (!fcc || fcc == 3) return S_FALSE;
-            return vfw_decompress_query(fcc, bi, nullptr) ? S_OK : S_FALSE;
+            ds::BaseFilter::RecursiveUnwindUnlock unl;
+            unl.unlock(&filter_->lock_);
+            bool ok = vfw_decompress_query(fcc, bi, nullptr);
+            unl.relock();
+            return ok ? S_OK : S_FALSE;
         }
         if (in_fmt_kind_ == 4) {
             if (snap.formattype != FORMAT_VideoInfo || !snap.pbFormat || snap.cbFormat < sizeof(VIDEOINFOHEADER_) ||
@@ -3935,11 +3939,16 @@ public:
                     if (fn_open && fn_send && fn_close) {
                         VfwBuf bih;
                         if (!vfw_format_copy(&snap, bih)) return S_FALSE;
+                        ds::BaseFilter::RecursiveUnwindUnlock unl;
+                        unl.unlock(&filter_->lock_);
+                        LONG_PTR res = -1;
                         void *hic = fn_open(0x63646976u /* 'vidc' */, fcc, 1 /* ICMODE_COMPRESS */);
-                        if (!hic) return S_FALSE;
-                        LONG_PTR res = fn_send(hic, 0x4006u /* ICM_COMPRESS_QUERY */, (uintptr_t)bih.data(), 0);
-                        fn_close(hic);
-                        if (res != 0) return S_FALSE;
+                        if (hic) {
+                            res = fn_send(hic, 0x4006u /* ICM_COMPRESS_QUERY */, (uintptr_t)bih.data(), 0);
+                            fn_close(hic);
+                        }
+                        unl.relock();
+                        if (!hic || res != 0) return S_FALSE;
                     }
                 }
             }
@@ -5272,17 +5281,44 @@ public:
         if (!vfw_hic_) return;
         void *hic = vfw_hic_;
         bool ex = vfw_ex_;
+        vfw_send_t send_fn = vfw_send_;
+        vfw_close_t close_fn = vfw_close_;
         vfw_hic_ = nullptr;
+        tt::CallMutexTempUnlock vul;
+        vul.unlock(&vfw_mu_);
+        ds::BaseFilter::RecursiveUnwindUnlock unl;
+        unl.unlock(&lock_);
         {
             tt::AppCall app;
-            vfw_send_(hic, ex ? 0x403fu /* ICM_DECOMPRESSEX_END */ : 0x400eu /* ICM_DECOMPRESS_END */, 0, 0);
-            vfw_close_(hic);
+            if (send_fn) send_fn(hic, ex ? 0x403fu /* ICM_DECOMPRESSEX_END */ : 0x400eu /* ICM_DECOMPRESS_END */, 0, 0);
+            if (close_fn) close_fn(hic);
         }
+        unl.relock();
+        vul.relock();
     }
     void vfw_close()
     {
-        tt::UnwindLock vl(vfw_mu_);
-        vfw_close_locked();
+        void *hic = nullptr;
+        bool ex = false;
+        vfw_send_t send_fn = nullptr;
+        vfw_close_t close_fn = nullptr;
+        {
+            tt::UnwindLock vl(vfw_mu_);
+            hic = vfw_hic_;
+            ex = vfw_ex_;
+            send_fn = vfw_send_;
+            close_fn = vfw_close_;
+            vfw_hic_ = nullptr;
+        }
+        if (!hic) return;
+        ds::BaseFilter::RecursiveUnwindUnlock unl;
+        unl.unlock(&lock_);
+        {
+            tt::AppCall app;
+            if (send_fn) send_fn(hic, ex ? 0x403fu /* ICM_DECOMPRESSEX_END */ : 0x400eu /* ICM_DECOMPRESS_END */, 0, 0);
+            if (close_fn) close_fn(hic);
+        }
+        unl.relock();
     }
     /* ACM Wrapper: persistent msacm32 stream open across samples until Stop/disconnect/destroy. */
     typedef UINT (WINAPI *acm_open_t)(HANDLE *, HANDLE, const void *, const void *, const void *, DWORD_PTR, DWORD_PTR, DWORD);
@@ -5301,19 +5337,46 @@ public:
     void acm_close_locked()
     {
         HANDLE has = acm_has_;
+        acm_close_t close_fn = acm_close_fn_;
         acm_has_ = nullptr;
         acm_in_fmt_.clear();
         acm_out_fmt_.clear();
         acm_started_ = false;
-        if (has && acm_close_fn_) {
-            tt::AppCall app;
-            acm_close_fn_(has, 0);
+        if (has && close_fn) {
+            tt::CallMutexTempUnlock aul;
+            aul.unlock(&acm_mu_);
+            ds::BaseFilter::RecursiveUnwindUnlock unl;
+            unl.unlock(&lock_);
+            {
+                tt::AppCall app;
+                close_fn(has, 0);
+            }
+            unl.relock();
+            aul.relock();
         }
     }
     void acm_close()
     {
-        tt::UnwindLock al(acm_mu_);
-        acm_close_locked();
+        HANDLE has = nullptr;
+        acm_close_t close_fn = nullptr;
+        {
+            tt::UnwindLock al(acm_mu_);
+            has = acm_has_;
+            close_fn = acm_close_fn_;
+            acm_has_ = nullptr;
+            acm_in_fmt_.clear();
+            acm_out_fmt_.clear();
+            acm_started_ = false;
+        }
+        if (has && close_fn) {
+            ds::BaseFilter::RecursiveUnwindUnlock unl;
+            unl.unlock(&lock_);
+            {
+                tt::AppCall app;
+                close_fn(has, 0);
+            }
+            unl.relock();
+        }
     }
     bool acm_open_locked(const std::vector<BYTE> &in_fmt, const std::vector<BYTE> &out_fmt)
     {
@@ -10823,8 +10886,9 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
         tt::ScopedLock l(*qs->qpin_->lock_);
         if (qs->pending_) qs->qpin_->complete_locked(qs, E_FAIL);
     };
-    /* LIFO on SEH unwind: u_complete (off tt_nosuspend) -> u_state -> frefs (pin_release off tt_nosuspend).
+    /* LIFO on SEH unwind: u_complete (off tt_nosuspend) -> u_state -> u_pin (pin_release off tt_nosuspend).
      * On TerminateThread: only u_state (at_end=true, pure lock+state+broadcast, zero guest/Win32 calls) runs. */
+    tt::UnwindUndo u_pin(nullptr, [](void *p) { if (p && !tt_unwind_ending) static_cast<AMQueuedSample *>(p)->pin_release(); }, false);
     tt::UnwindUndo u_state(nullptr, checkout_state_unwound, true);
     tt::UnwindUndo u_complete(nullptr, checkout_complete_unwound, false);
     pthread_mutex_lock(lock_);
@@ -10851,7 +10915,7 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
         s->snapshot_rect(rc);
         s->checked_out_ = true;
         s->pin_addref();
-        frefs.hold(s, [](void *p) { static_cast<AMQueuedSample *>(p)->pin_release(); });
+        u_pin.held(s);
         u_state.held(s);
         u_complete.held(s);
         pthread_mutex_unlock(lock_);
@@ -10864,7 +10928,7 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
         s->checked_out_ = false;
         u_complete.end();
         u_state.end();
-        frefs.give(s);
+        u_pin.end();
         release_s = s;
         if (s->pending_) {
             if (chr >= 0) {
@@ -11962,7 +12026,6 @@ public:
                             expose_mt = !ds->mt_sent_;
                             rc_dst = ds->rect_;
                             ds->ref_internal();
-                            ds_ref.hold(ds);
                             u_state.held(ds);
                             pal = owner_->palette_;
                             break;
@@ -11972,6 +12035,7 @@ public:
                     tt_cond_wait_look(&owner_->pin_.cv_, &owner_->lock_);
                 }
             }
+            ds_ref.hold(ds);
             auto abort_checkout = [&](HRESULT err) -> HRESULT {
                 {
                     tt::ScopedLock l(owner_->lock_);
@@ -16813,7 +16877,10 @@ public:
     HRESULT check_type(const AM_MEDIA_TYPE *mt) override
     {
         if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
+        ds::BaseFilter::RecursiveUnwindUnlock unl;
+        unl.unlock(&filter_->lock_);
         HRESULT hr = wrapper_->with_dmo({ 8 }, [&](IMediaObject_ *mo) { return mo->SetInputType(stream_idx_, mt, 1 /* DMO_SET_TYPEF_TEST_ONLY */); });
+        unl.relock();
         return hr == S_OK ? S_OK : S_FALSE;
     }
     HRESULT get_type(int i, AM_MEDIA_TYPE *mt) override
@@ -16834,9 +16901,39 @@ public:
         props->cbAlign = (LONG)(align > (DWORD)INT32_MAX ? (DWORD)INT32_MAX : align);
         return S_OK;
     }
-    HRESULT on_connect(IPin_ *) override
+    HRESULT on_connect(IPin_ *peer) override
     {
-        HRESULT hr = wrapper_->with_dmo({ 8 }, [&](IMediaObject_ *mo) { return mo->SetInputType(stream_idx_, &mt_, 0); });
+        AM_MEDIA_TYPE snap = mt_;
+        snap.pUnk = nullptr;
+        snap.pbFormat = nullptr;
+        BYTE *fmt_copy = nullptr;
+        if (snap.cbFormat && mt_.pbFormat) {
+            fmt_copy = static_cast<BYTE *>(tt_heap_alloc(snap.cbFormat, false));
+            if (!fmt_copy) return E_OUTOFMEMORY;
+            memcpy(fmt_copy, mt_.pbFormat, snap.cbFormat);
+            snap.pbFormat = fmt_copy;
+        } else {
+            snap.cbFormat = 0;
+        }
+        HRESULT hr = VFW_E_TYPE_NOT_ACCEPTED;
+        ds::BaseFilter::RecursiveUnwindUnlock unl;
+        unl.unlock(&filter_->lock_);
+        {
+            tt::UnwindUndo fu(fmt_copy, [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); });
+            hr = wrapper_->with_dmo({ 8 }, [&](IMediaObject_ *mo) { return mo->SetInputType(stream_idx_, &snap, 0); });
+            fu.end();
+            if (fmt_copy) tt_heap_free(fmt_copy);
+        }
+        unl.relock();
+        if (peer_ != peer || filter_->state_ != State_Stopped) {
+            if (hr == S_OK) {
+                unl.unlock(&filter_->lock_);
+                AM_MEDIA_TYPE empty{};
+                wrapper_->with_dmo({ 8 }, [&](IMediaObject_ *mo) { return mo->SetInputType(stream_idx_, &empty, 2 /* DMO_SET_TYPEF_CLEAR */); });
+                unl.relock();
+            }
+            return VFW_E_NOT_CONNECTED;
+        }
         return hr == S_OK ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
     }
     HRESULT WINAPI Disconnect() override
@@ -17934,6 +18031,7 @@ public:
 
     DVDNavigatorFilter() : SafeBaseFilter(CLSID_DVDNavigator)
     {
+        if (!tt::try_vec_grow(pins_, pins_.size() + 3u)) return;
         if (auto *p = new (std::nothrow) GenericOutPin(this, DSW("Video"), nullptr, MEDIATYPE_Video, GUID_NULL_)) pins_.push_back(p);
         if (auto *p = new (std::nothrow) GenericOutPin(this, DSW("AC3"), nullptr, MEDIATYPE_Audio, GUID_NULL_)) pins_.push_back(p);
         if (auto *p = new (std::nothrow) GenericOutPin(this, DSW("SubPicture"), nullptr, MEDIATYPE_Video, GUID_NULL_)) pins_.push_back(p);

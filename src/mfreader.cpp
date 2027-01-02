@@ -230,9 +230,9 @@ template <class R> void async_worker(void *p)
     }, /*at_end=*/true);
     {
         tt::NoStop ns;
-        refs.hold(r);
         w_undo.held((void *)r);
     }
+    refs.hold(r);
     for (;;) {
         ReadRequest q;
         {
@@ -1103,23 +1103,29 @@ public:
         bool want_dec_mft = false, is_video = false;
         HRESULT res = S_OK;
         tt::UnwindUndo free_o(nullptr, [](void *p) { if (p && !tt_unwind_ending) delete (TtAvOut *)p; });
+        auto rel_mt = [](void *p) { if (p && !tt_unwind_ending) static_cast<IMFMediaType_ *>(p)->Release(); };
+        tt::UnwindUndo native_u(nullptr, rel_mt);
+        tt::UnwindUndo t_u(nullptr, rel_mt);
+        IMFMediaType_ *native_copy = nullptr;
+        IMFMediaType_ *t = nullptr;
+        bool t_adopted = false;
         {
             UnwindLock iol(io_lock_);   /* io_lock_ -> lock_ order */
+            do {
             Stream *s = stream(index);
-            if (!s) return MF_E_INVALIDSTREAMNUMBER;
-            IMFMediaType_ *native_copy = nullptr;
-            if (HRESULT nhr = tt_mf_create_media_type(&native_copy); nhr < 0) return nhr;
-            refs.hold(native_copy);
+            if (!s) { res = MF_E_INVALIDSTREAMNUMBER; break; }
+            if (HRESULT nhr = tt_mf_create_media_type(&native_copy); nhr < 0) { res = nhr; break; }
+            native_u.held(native_copy);
             {
                 UnwindLock l(lock_);
                 s->native->CopyAllItems(native_copy);
             }
             GUID major, sub, nmajor, nsub;
             if (with_sg(MF_MT_MAJOR_TYPE, [&](const GUID &g) { tt::AppCall app; return type->GetGUID(g, &major); }) < 0 ||
-                with_sg(MF_MT_SUBTYPE, [&](const GUID &g) { tt::AppCall app; return type->GetGUID(g, &sub); }) < 0) return MF_E_INVALIDMEDIATYPE;
+                with_sg(MF_MT_SUBTYPE, [&](const GUID &g) { tt::AppCall app; return type->GetGUID(g, &sub); }) < 0) { res = MF_E_INVALIDMEDIATYPE; break; }
             native_copy->GetGUID(MF_MT_MAJOR_TYPE, &nmajor);
             native_copy->GetGUID(MF_MT_SUBTYPE, &nsub);
-            if (!tt_guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
+            if (!tt_guid_eq(major, nmajor)) { res = MF_E_INVALIDMEDIATYPE; break; }
             UINT bind = 0, misc = 0;
             bool has_bind = false, has_misc = false;
             if (dxgi_ && tt_guid_eq(major, MFMediaType_Video)) {
@@ -1127,26 +1133,25 @@ public:
                 if (with_sg(MF_SA_D3D11_BINDFLAGS, [&](const GUID &g) { tt::AppCall app; return type->GetUINT32(g, &b32); }) >= 0 && b32) { bind = b32; has_bind = true; }
                 has_misc = tt_mf_d3d11_shared_misc(type, &misc);
             }
-            IMFMediaType_ *t = nullptr;
             bool same_native = tt_guid_eq(sub, nsub);
             if (same_native && tt_guid_eq(major, MFMediaType_Audio))
                 same_native = audio_params_match_native(type, native_copy);
             bool new_decode = false;
             if (same_native) {   /* the native type */
-                if (tt_mf_create_media_type(&t) < 0 || !t) return E_OUTOFMEMORY;
-                refs.hold(t);
+                if (tt_mf_create_media_type(&t) < 0 || !t) { res = E_OUTOFMEMORY; break; }
+                t_u.held(t);
                 if (tt_guid_eq(major, MFMediaType_Audio)) native_copy->CopyAllItems(t);
                 { tt::AppCall app; type->CopyAllItems(t); }
                 s->swr_flushed = false;
             } else {
                 TtAvOut *o = new (std::nothrow) TtAvOut;
-                if (!o) return E_OUTOFMEMORY;
+                if (!o) { res = E_OUTOFMEMORY; break; }
                 free_o.held(o);
                 HRESULT hr;
                 { tt::AppCall app; hr = tt_av_output_type(type, native_copy, o, &t); }
                 free_o.end();
-                if (hr < 0) { delete o; return hr; }
-                if (t) refs.hold(t);
+                if (hr < 0) { delete o; res = hr; break; }
+                if (t) t_u.held(t);
                 if (!s->dec && !s->raw) {   /* a decoder for this stream */
                     AVCodecParameters *cp = s->st->codecpar;
                     const AVCodec *codec = av.avcodec_find_decoder(cp->codec_id);
@@ -1177,22 +1182,25 @@ public:
                 if (has_misc) misc_flags_ = misc;
                 drop = s->current;
                 s->current = t;
-                if (t) refs.give(t);
+                if (t) { t_u.end(); t_adopted = true; }
                 expected_cur = t;
                 drop_mft = s->dec_mft;
                 s->dec_mft = nullptr;
                 if (want_dec_mft) {
-                    if (s->native && tt_mf_create_media_type(&native_ref) >= 0 && native_ref) {
-                        refs.hold(native_ref);
+                    if (s->native && tt_mf_create_media_type(&native_ref) >= 0 && native_ref)
                         s->native->CopyAllItems(native_ref);
-                    }
-                    if (s->current && tt_mf_create_media_type(&cur_ref) >= 0 && cur_ref) {
-                        refs.hold(cur_ref);
+                    if (s->current && tt_mf_create_media_type(&cur_ref) >= 0 && cur_ref)
                         s->current->CopyAllItems(cur_ref);
-                    }
                 }
             }
+            } while (0);
         }
+        native_u.end();
+        t_u.end();
+        if (native_copy) native_copy->Release();
+        if (t && !t_adopted) t->Release();
+        if (native_ref) refs.hold(native_ref);
+        if (cur_ref) refs.hold(cur_ref);
         if (drop) drop->Release();
         if (drop_mft) drop_mft->drop();
         if (res >= 0 && want_dec_mft && native_ref && cur_ref) {
@@ -1793,8 +1801,8 @@ public:
             if (got < 0) return false;
         } else return false;
         if (raw.size() < 44 || memcmp(raw.data(), "RIFF", 4) || memcmp(raw.data() + 8, "WAVE", 4)) return false;
-        WORD fmt_tag = 0, ch = 0, align = 0, bits = 0;
-        DWORD rate = 0, bps = 0;
+        WORD fmt_tag = 0, ch = 0, align = 0, bits = 0, valid_bps = 0;
+        DWORD rate = 0, bps = 0, ch_mask = 0;
         bool have_fmt = false, have_data = false;
         size_t off = 12;
         while (off + 8 <= raw.size()) {
@@ -1809,6 +1817,20 @@ public:
                 memcpy(&bps, raw.data() + body + 8, 4);
                 memcpy(&align, raw.data() + body + 12, 2);
                 memcpy(&bits, raw.data() + body + 14, 2);
+                valid_bps = 0;
+                ch_mask = 0;
+                if (fmt_tag == 0xFFFEu && csz >= 40) {
+                    WORD cb_ext = 0;
+                    memcpy(&cb_ext, raw.data() + body + 16, 2);
+                    if (cb_ext >= 22) {
+                        memcpy(&valid_bps, raw.data() + body + 18, 2);
+                        memcpy(&ch_mask, raw.data() + body + 20, 4);
+                        GUID sg{};
+                        memcpy(&sg, raw.data() + body + 24, 16);
+                        if (tt_guid_eq(sg, MFAudioFormat_PCM)) fmt_tag = 1;
+                        else if (tt_guid_eq(sg, MFAudioFormat_Float)) fmt_tag = 3;
+                    }
+                }
                 bool ok_bits = (fmt_tag == 3) ? (bits == 32 || bits == 64)
                                               : (fmt_tag == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32));
                 uint32_t min_align = (uint32_t)ch * (uint32_t)(bits / 8u);
@@ -1857,6 +1879,8 @@ public:
         nat->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, bits);
         nat->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
         nat->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, 1);
+        if (ch_mask) nat->SetUINT32(MF_MT_AUDIO_CHANNEL_MASK, ch_mask);
+        if (valid_bps && valid_bps <= bits) nat->SetUINT32(MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, valid_bps);
         nat->CopyAllItems(cur);
         if (attrs) {
             IMFSourceReaderCallback_ *cb = nullptr;

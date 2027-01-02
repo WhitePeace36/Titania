@@ -1439,16 +1439,16 @@ public:
         }
         return S_OK;
     }
-    /* takes io_lock -> lock; drops lock across mf->SetCurrentPosition */
+    /* takes io_lock -> lock; drops both across rdr_ref.hold and mf->SetCurrentPosition */
     HRESULT seek(LONGLONG start, LONGLONG dur)
     {
         if (start < 0 || dur < 0) return E_INVALIDARG;
         tt::CallRefs rdr_ref;
-        tt::UnwindLock io(io_lock);
         bool ok = false;
         IMFSourceReader_ *rdr = nullptr;
         uint64_t ogen = 0;
         {
+            tt::UnwindLock io(io_lock);
             tt::UnwindLock l(lock);
             if (!is_open()) return NS_E_INVALID_REQUEST;
             /* never read or seeked: already at the start (a source that cannot seek still plays from 0) */
@@ -1466,6 +1466,7 @@ public:
             static const GUID null_guid = {};
             { tt::AppCall app; ok = rdr->SetCurrentPosition(null_guid, pv) >= 0; }
         }
+        tt::UnwindLock io(io_lock);
         tt::UnwindLock l(lock);
         if (!is_open() || open_gen != ogen) return NS_E_INVALID_REQUEST;
         range_start = start;

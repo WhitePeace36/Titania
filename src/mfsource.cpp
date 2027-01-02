@@ -3386,6 +3386,7 @@ public:
             drop.reqs.clear();
             bool done = false;
             tt::CallRefs tok_guard;
+            tt::UnwindUndo tok_u((void *)nullptr, [](void *o) { if (o && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(o)); });
             tt::UnwindUndo io_u((void *)nullptr, io_leave, /*at_end=*/true);
             {
                 tt::UnwindLock iol(src->io_lock_);
@@ -3399,9 +3400,9 @@ public:
                     else { req = s->requests.front(); s->requests.pop_front(); }
                 }
                 if (!done) {
-                    if (req.token) tok_guard.hold(req.token, [](void *o) { tt::com_release_safe(static_cast<tt::IUnknown *>(o)); });
+                    if (req.token) tok_u.held(req.token);
                     src->deliver_io(s, req, drop, tok_guard, io_u);
-                    if (req.token) tok_guard.give(req.token);
+                    tok_u.end();
                 }
             }
             if (drop.token || drop.smp || !drop.reqs.empty()) {

@@ -4532,11 +4532,16 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
             DdHic *old_hic = nullptr;
             HANDLE old_pal = nullptr;
             drawdib_commit_begin_locked(dd, hdc, wFlags, prep, draw_refs, &old_hic, &old_pal);
-            if (old_hic) draw_refs.hold(old_hic, [](void *p) { static_cast<DdHic *>(p)->release(); });
-            if (old_pal) draw_refs.hold(old_pal, [](void *p) {
-                auto del_obj = VFW_API("gdi32", "DeleteObject", BOOL (WINAPI *)(HANDLE));
-                if (del_obj) del_obj(p);
-            });
+            if (old_hic || old_pal) {
+                tt::CallMutexTempUnlock unl;
+                unl.unlock(&dd->op_mtx);
+                if (old_hic) draw_refs.hold(old_hic, [](void *p) { static_cast<DdHic *>(p)->release(); });
+                if (old_pal) draw_refs.hold(old_pal, [](void *p) {
+                    auto del_obj = VFW_API("gdi32", "DeleteObject", BOOL (WINAPI *)(HANDLE));
+                    if (del_obj) del_obj(p);
+                });
+                unl.relock();
+            }
         }
 
         do {
@@ -4555,41 +4560,55 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
             size_t out_img_bytes = 0;
             if (!dib_image_bytes(out_bi, &out_img_bytes)) break;
 
-            uint8_t *frame_raw = (uint8_t *)tt_heap_alloc(out_img_bytes, true);
-            if (!frame_raw) break;
-            draw_refs.hold(frame_raw, [](void *p) { tt_heap_free(p); });
+            DdHic *cur_hic = dd->hic_obj;
+            if (cur_hic) cur_hic->addref();
+            const size_t in_size = eff_bi->biSizeImage;
+            const size_t eff_hdr_sz = !bi_snap.empty() ? bi_snap.size() : in_hdr.size();
+            uint8_t *frame_raw = nullptr;
             int64_t t_decomp = 0;
-            if (DdHic *cur_hic = dd->hic_obj) {
-                cur_hic->addref();
-                draw_refs.hold(cur_hic, [](void *p) { static_cast<DdHic *>(p)->release(); });
-                /* the codec works on a copy; without a size (0) on the program's picture itself */
-                const size_t in_size = eff_bi->biSizeImage;
-                if (!tt_mem_readable(lpBits, in_size ? in_size : 1u)) break;
-                uint8_t *data_raw = in_size ? (uint8_t *)tt_heap_alloc(in_size, false) : nullptr;
-                if (in_size && !data_raw) break;
-                if (data_raw) draw_refs.hold(data_raw, [](void *p) { tt_heap_free(p); });
-                if (in_size && !tt_peek_copy(data_raw, lpBits, in_size)) break;
-                size_t eff_hdr_sz = !bi_snap.empty() ? bi_snap.size() : in_hdr.size();
-                size_t eff_aligned = (eff_hdr_sz + 7u) & ~size_t(7u);
-                uint8_t *g_hdrs = (uint8_t *)tt_heap_alloc(eff_aligned + out_hdr.size(), false);
-                if (!g_hdrs) break;
-                draw_refs.hold(g_hdrs, [](void *p) { tt_heap_free(p); });
-                memcpy(g_hdrs, eff_bi, eff_hdr_sz);
-                memcpy(g_hdrs + eff_aligned, out_bi, out_hdr.size());
-                auto *g_in_bi = (BITMAPINFOHEADER_ *)g_hdrs;
-                auto *g_out_bi = (BITMAPINFOHEADER_ *)(g_hdrs + eff_aligned);
-                int64_t td0 = monotonic_ms();
-                DWORD ic_flags = 0;
-                if (wFlags & DDF_HURRYUP_) ic_flags |= ICDECOMPRESS_HURRYUP_;
-                if (wFlags & DDF_NOTKEYFRAME_) ic_flags |= ICDECOMPRESS_NOTKEYFRAME_;
-                DWORD dr = (DWORD)ICERR_ERROR_;
-                {
-                    tt::CallMutexTempUnlock unl;
-                    unl.unlock(&dd->op_mtx);
-                    { tt::CallOut app; dr = tt_ICDecompress(cur_hic->hic, ic_flags, g_in_bi, in_size ? data_raw : lpBits, g_out_bi, frame_raw); }
-                    unl.relock();
+            DWORD dr = (DWORD)ICERR_OK_;
+            bool work_ok = false;
+            {
+                tt::CallMutexTempUnlock unl;
+                unl.unlock(&dd->op_mtx);
+                if (cur_hic) draw_refs.hold(cur_hic, [](void *p) { static_cast<DdHic *>(p)->release(); });
+                frame_raw = (uint8_t *)tt_heap_alloc(out_img_bytes, true);
+                if (frame_raw) {
+                    draw_refs.hold(frame_raw, [](void *p) { tt_heap_free(p); });
+                    if (cur_hic) {
+                        /* the codec works on a copy; without a size (0) on the program's picture itself */
+                        if (tt_mem_readable(lpBits, in_size ? in_size : 1u)) {
+                            uint8_t *data_raw = in_size ? (uint8_t *)tt_heap_alloc(in_size, false) : nullptr;
+                            if (!in_size || data_raw) {
+                                if (data_raw) draw_refs.hold(data_raw, [](void *p) { tt_heap_free(p); });
+                                if (!in_size || tt_peek_copy(data_raw, lpBits, in_size)) {
+                                    size_t eff_aligned = (eff_hdr_sz + 7u) & ~size_t(7u);
+                                    uint8_t *g_hdrs = (uint8_t *)tt_heap_alloc(eff_aligned + out_hdr.size(), false);
+                                    if (g_hdrs) {
+                                        draw_refs.hold(g_hdrs, [](void *p) { tt_heap_free(p); });
+                                        memcpy(g_hdrs, eff_bi, eff_hdr_sz);
+                                        memcpy(g_hdrs + eff_aligned, out_bi, out_hdr.size());
+                                        auto *g_in_bi = (BITMAPINFOHEADER_ *)g_hdrs;
+                                        auto *g_out_bi = (BITMAPINFOHEADER_ *)(g_hdrs + eff_aligned);
+                                        int64_t td0 = monotonic_ms();
+                                        DWORD ic_flags = 0;
+                                        if (wFlags & DDF_HURRYUP_) ic_flags |= ICDECOMPRESS_HURRYUP_;
+                                        if (wFlags & DDF_NOTKEYFRAME_) ic_flags |= ICDECOMPRESS_NOTKEYFRAME_;
+                                        { tt::CallOut app; dr = tt_ICDecompress(cur_hic->hic, ic_flags, g_in_bi, in_size ? data_raw : lpBits, g_out_bi, frame_raw); }
+                                        t_decomp = monotonic_ms() - td0;
+                                        work_ok = true;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        work_ok = tt_peek_copy(frame_raw, lpBits, out_img_bytes);
+                    }
                 }
-                t_decomp = monotonic_ms() - td0;
+                unl.relock();
+            }
+            if (!work_ok) break;
+            if (cur_hic) {
                 if (dr == (DWORD)ICERR_DONTDRAW_) {
                     dd->timing.timeCount++;
                     dd->timing.timeDecompress += (LONG)t_decomp;
@@ -4598,8 +4617,6 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
                     break;
                 }
                 if (dr != ICERR_OK_) break;
-            } else {
-                if (!tt_peek_copy(frame_raw, lpBits, out_img_bytes)) break;
             }
 
             if (!dd->bi_out_buf.assign(out_hdr.data(), out_hdr.size())) break;

@@ -2586,9 +2586,7 @@ public:
     }
     HRESULT WINAPI __attribute__((no_stack_protector)) GetClockCharacteristics(DWORD *caps) override
     {
-        if (!caps) return E_POINTER;
-        *caps = 2 /* MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ */ | (device_ ? 0 : 8 /* IS_SYSTEM_CLOCK */);
-        return S_OK;
+        return caps && tt_poke(caps, (DWORD)(2 /* MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ */ | (device_ ? 0 : 8 /* IS_SYSTEM_CLOCK */))) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI TT_NOSP GetCorrelatedTime(DWORD reserved, LONGLONG *clock, LONGLONG *system) override
     {
@@ -2605,19 +2603,25 @@ public:
         *clock = c;
         return S_OK;
     }
-    HRESULT WINAPI GetContinuityKey(DWORD *key) override { if (!key) return E_POINTER; *key = 0; return S_OK; }
-    HRESULT WINAPI GetState(DWORD reserved, DWORD *state) override { (void)reserved; if (!state) return E_POINTER; *state = state_; return S_OK; }
+    HRESULT WINAPI GetContinuityKey(DWORD *key) override { return key && tt_poke(key, (DWORD)0) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetState(DWORD reserved, DWORD *state) override { (void)reserved; return state && tt_poke(state, state_) ? S_OK : E_POINTER; }
     HRESULT WINAPI __attribute__((no_stack_protector)) GetProperties(MFCLOCK_PROPERTIES_ *p) override
     {
         if (!p) return E_POINTER;
-        memset(p, 0, sizeof *p);
-        p->qwCorrelationRate = 0;
-        p->qwClockFrequency = 10000000;   /* MFCLOCK_FREQUENCY_HNS */
-        p->dwClockTolerance = 50000;       /* MFCLOCK_TOLERANCE_UNKNOWN */
-        p->dwClockJitter = 1;
+        MFCLOCK_PROPERTIES_ prop{};
+        prop.qwCorrelationRate = 0;
+        prop.qwClockFrequency = 10000000;   /* MFCLOCK_FREQUENCY_HNS */
+        prop.dwClockTolerance = 50000;       /* MFCLOCK_TOLERANCE_UNKNOWN */
+        prop.dwClockJitter = 1;
+        return tt_poke_copy(p, &prop, sizeof prop) ? S_OK : E_POINTER;
+    }
+    HRESULT WINAPI GetUnderlyingClock(IMFClock_ **out) override
+    {
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        AddRef();
+        if (!tt_poke(out, static_cast<IMFClock_ *>(this))) { Release(); return E_POINTER; }
         return S_OK;
     }
-    HRESULT WINAPI GetUnderlyingClock(IMFClock_ **out) override { if (!out) return E_POINTER; *out = this; AddRef(); return S_OK; }
 };
 HRESULT WINAPI TimeSourceSink::QueryInterface(const GUID &iid, void **out) { return owner->QueryInterface(iid, out); }
 ULONG WINAPI TimeSourceSink::AddRef() { return owner->AddRef(); }
@@ -2875,8 +2879,8 @@ public:
         tt::AppCall app;
         return s->GetCorrelatedTime(reserved, clock, system);
     }
-    HRESULT WINAPI GetContinuityKey(DWORD *key) override { if (!key) return E_POINTER; *key = 0; return S_OK; }
-    HRESULT WINAPI GetState(DWORD reserved, DWORD *state) override { (void)reserved; if (!state) return E_POINTER; *state = state_; return S_OK; }
+    HRESULT WINAPI GetContinuityKey(DWORD *key) override { return key && tt_poke(key, (DWORD)0) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetState(DWORD reserved, DWORD *state) override { (void)reserved; return state && tt_poke(state, state_) ? S_OK : E_POINTER; }
     HRESULT WINAPI __attribute__((no_stack_protector)) GetProperties(MFCLOCK_PROPERTIES_ *p) override
     {
         if (!p) return E_POINTER;
@@ -7885,33 +7889,70 @@ class StandardQualityManager final : public IMFQualityManager_ {
         pthread_cond_broadcast(&self->clock_sync_cv_);
         tt_mutex_unlock_plain(&self->lock_);
     }
+    static void drain_clock_vec(void *p)
+    {
+        auto *vec = static_cast<std::vector<IMFPresentationClock_ *> *>(p);
+        if (!vec) return;
+        if (!tt_unwind_ending && !vec->empty()) {
+            tt::UnwindUndo retry(vec, drain_clock_vec, false, true);
+            while (!vec->empty()) {
+                IMFPresentationClock_ *c = vec->back();
+                vec->pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(c);
+            }
+            retry.end();
+        }
+        delete vec;
+    }
+    void drain_deferred_releases_oom()
+    {
+        for (;;) {
+            IMFPresentationClock_ *c = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                if (!deferred_releases_.empty()) { c = deferred_releases_.back(); deferred_releases_.pop_back(); }
+            }
+            if (!c) break;
+            tt::com_release_safe(c);
+        }
+    }
     void sync_clock_sink()
     {
         uint64_t me = tt_fiber_id();
-        std::vector<IMFPresentationClock_ *> rel;
+        auto *rel = new (std::nothrow) std::vector<IMFPresentationClock_ *>();
+        tt::UnwindUndo rel_u(rel, drain_clock_vec, false, true);
         bool entered = false;
+        bool busy = false;
         tt::UnwindUndo pin_undo((void *)nullptr, [](void *p) { if (p) static_cast<StandardQualityManager *>(p)->Release(); });
         tt::UnwindUndo sync_undo((void *)nullptr, unwind_clock_sync, /*at_end=*/true);
         {
             tt::ScopedLock l(lock_);
             while (clock_syncing_ && !tt_process_only_exiter()) {
-                if (clock_sync_owner_ == me) return;
+                if (clock_sync_owner_ == me) { busy = true; break; }
                 tt_cond_wait_look(&clock_sync_cv_, &lock_);
             }
-            if (clock_syncing_) return;
-            if (sink_clock_ == clock_) {
-                rel.swap(deferred_releases_);
-            } else {
-                clock_syncing_ = true;
-                clock_sync_owner_ = me;
-                AddRef();
-                pin_undo.held(this);
-                sync_undo.held(this);
-                entered = true;
+            if (!busy && clock_syncing_) busy = true;
+            if (!busy) {
+                if (sink_clock_ == clock_) {
+                    if (rel) rel->swap(deferred_releases_);
+                } else {
+                    clock_syncing_ = true;
+                    clock_sync_owner_ = me;
+                    AddRef();
+                    pin_undo.held(this);
+                    sync_undo.held(this);
+                    entered = true;
+                }
             }
         }
+        if (busy) {
+            if (rel) { rel_u.end(); delete rel; }
+            return;
+        }
         if (!entered) {
-            for (auto *c : rel) if (c) { tt::AppCall app; c->Release(); }
+            if (rel) { rel_u.end(); drain_clock_vec(rel); }
+            else drain_deferred_releases_oom();
             return;
         }
         for (;;) {
@@ -7922,7 +7963,7 @@ class StandardQualityManager final : public IMFQualityManager_ {
                     clock_syncing_ = false;
                     clock_sync_owner_ = 0;
                     sync_undo.end();
-                    rel.swap(deferred_releases_);
+                    if (rel) rel->swap(deferred_releases_);
                     pthread_cond_broadcast(&clock_sync_cv_);
                     break;
                 }
@@ -7937,10 +7978,8 @@ class StandardQualityManager final : public IMFQualityManager_ {
             if (detach) { tt::AppCall app; detach->RemoveClockStateSink(&sink_); }
             else if (attach) { tt::AppCall app; attach->AddClockStateSink(&sink_); }
         }
-        {
-            tt::CallRefs refs;
-            for (auto *c : rel) if (c) refs.hold(c, [](void *p) { tt::com_release_safe(static_cast<IMFPresentationClock_ *>(p)); });
-        }
+        if (rel) { rel_u.end(); drain_clock_vec(rel); }
+        else drain_deferred_releases_oom();
         pin_undo.end();
         Release();
     }

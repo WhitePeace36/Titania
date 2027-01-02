@@ -9,6 +9,7 @@
 #include "dshow.h"
 #include "com.h"
 #include "oaidl.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -1777,46 +1778,47 @@ HRESULT InputPin::ReceiveConnection(IPin_ *connector, const AM_MEDIA_TYPE *mt)
     refs.hold(mt_local, [](void *p) { auto *m = (AM_MEDIA_TYPE *)p; AM_MEDIA_TYPE tmp = *m; delete m; mt_free(&tmp); });
     HRESULT mhr = mt_copy(mt_local, mt);
     if (mhr < 0) return mhr;
+    HRESULT chk = check_type(mt_local);
+    if (chk != S_OK) return chk < 0 ? chk : VFW_E_TYPE_NOT_ACCEPTED;
     DShowRef drop, failed;
     AM_MEDIA_TYPE old_mt = {};
     HRESULT hr = S_OK;
+    DShowBox *keep_box = nullptr;
+    tt::UnwindUndo keep_u(nullptr, unpin_dshow_box);
     tt::CallEntry u(connect_unwound);
     {
         tt::UnwindLock l(filter_->lock_);
         if (peer_) hr = VFW_E_ALREADY_CONNECTED;
         else if (filter_->state_ != State_Stopped) hr = VFW_E_NOT_STOPPED;
+        else if (auto pbox = slot_make(connector); !pbox) hr = E_OUTOFMEMORY;
         else {
-            HRESULT chk = check_type(mt_local);
-            if (chk != S_OK) hr = chk < 0 ? chk : VFW_E_TYPE_NOT_ACCEPTED;
-            else if (auto pbox = slot_make(connector); !pbox) hr = E_OUTOFMEMORY;
-            else {
-                DShowBox *keep_box = pbox.node();
-                {
-                    tt::NoStop ns;
-                    refs.give(connector);
-                    refs.give(mt_local);
-                    keep_box->pin();
-                    refs.hold(keep_box, unpin_dshow_box);
-                    mt_ = *mt_local;
-                    peer_ = connector;
-                    drop = slot_swap(&peer_, std::move(pbox));
-                    u.held(static_cast<BasePin *>(this));
+            keep_box = pbox.node();
+            {
+                tt::NoStop ns;
+                refs.give(connector);
+                refs.give(mt_local);
+                keep_box->pin();
+                keep_u.held(keep_box);
+                mt_ = *mt_local;
+                peer_ = connector;
+                drop = slot_swap(&peer_, std::move(pbox));
+                u.held(static_cast<BasePin *>(this));
+            }
+            delete mt_local;
+            hr = on_connect(connector);
+            {
+                tt::NoStop ns;
+                if (hr < 0 && peer_ == connector) {
+                    peer_ = nullptr;
+                    failed = slot_take(&peer_);
+                    old_mt = mt_; memset(&mt_, 0, sizeof mt_);
                 }
-                delete mt_local;
-                hr = on_connect(connector);
-                {
-                    tt::NoStop ns;
-                    if (hr < 0 && peer_ == connector) {
-                        peer_ = nullptr;
-                        failed = slot_take(&peer_);
-                        old_mt = mt_; memset(&mt_, 0, sizeof mt_);
-                    }
-                    u.held(nullptr);
-                }
+                u.held(nullptr);
             }
         }
     }
     u.pop();
+    if (keep_box) { keep_u.end(); keep_box->unpin(); }
     if (old_mt.pUnk) weak_drain(&mt_);
     mt_free(&old_mt);
     failed.reset();
@@ -1974,14 +1976,34 @@ HRESULT BaseFilter::QueryInterface(const GUID &iid, void **out)
     }
     return inner_qi(iid, out);
 }
-static void pin_and_call_alloc(IMemAllocator_ *a, bool commit, tt::CallRefs &refs)
+static void call_output_allocs_locked(BaseFilter *self, bool commit, tt::CallRefs &refs)
 {
-    if (!a || !tt_probe_com_slots(a, { commit ? 5u : 6u })) return;
-    if (!tt::com_addref_safe(a)) return;
-    refs.hold(a, [](void *p) { tt::com_release_safe((IMemAllocator_ *)p); });
-    tt::AppCall app;
-    if (commit) a->Commit();
-    else a->Decommit();
+    BaseFilter::RecursiveUnwindUnlock unl;
+    unl.unlock(&self->lock_);
+    {
+        tt::BoxVec<OutputPin *> opins;
+        if (opins.v) {
+            unl.relock();
+            for (BasePin *p : self->pins_) {
+                if (p->dir_ == PINDIR_OUTPUT && ((OutputPin *)p)->alloc_) {
+                    if (tt::try_vec_grow(*opins.v, opins.v->size() + 1u))
+                        opins.v->push_back((OutputPin *)p);
+                }
+            }
+            unl.unlock(&self->lock_);
+            for (OutputPin *op : *opins.v) {
+                IMemAllocator_ *a = weak_addref(&self->lock_, &op->alloc_, &op->alloc_);
+                if (!a) continue;
+                refs.hold(a, [](void *p) { tt::com_release_safe((IMemAllocator_ *)p); });
+                if (tt_probe_com_slots(a, { commit ? 5u : 6u })) {
+                    tt::AppCall app;
+                    if (commit) a->Commit();
+                    else a->Decommit();
+                }
+            }
+        }
+    }
+    unl.relock();
 }
 static __thread tt::UnwindUndo *g_ds_stop_undo = nullptr;
 static void renderer_stop_unwound(void *r)
@@ -2006,9 +2028,8 @@ HRESULT BaseFilter::Stop()
     tt::UnwindLock l(lock_);
     if (state_ == State_Stopped) return S_OK;
     /* inactive pins: blocked GetBuffer calls fail, streaming threads end */
-    for (BasePin *p : pins_) {
-        if (p->dir_ == PINDIR_OUTPUT) pin_and_call_alloc(((OutputPin *)p)->alloc_, false, refs);
-    }
+    call_output_allocs_locked(this, false, refs);
+    if (state_ == State_Stopped) return S_OK;
     HRESULT hr = on_stop();
     state_ = State_Stopped;
     cond_broadcast();
@@ -2019,16 +2040,14 @@ static HRESULT base_filter_pause_locked(BaseFilter *self, tt::CallRefs &refs)
     if (self->state_ == State_Paused) return self->intermediate() == S_OK ? S_OK : S_FALSE;
     const FILTER_STATE was = self->state_;
     bool from_stop = was == State_Stopped;
-    if (from_stop)
-        for (BasePin *p : self->pins_) {
-            if (p->dir_ == PINDIR_OUTPUT) pin_and_call_alloc(((OutputPin *)p)->alloc_, true, refs);
-        }
+    if (from_stop) {
+        call_output_allocs_locked(self, true, refs);
+        if (self->state_ != was) return S_OK;
+    }
     HRESULT hr = self->on_pause();
     if (hr < 0) {   /* the state stays as it was (strmbase: only a successful transition changes it) */
-        if (from_stop)
-            for (BasePin *p : self->pins_) {
-                if (p->dir_ == PINDIR_OUTPUT) pin_and_call_alloc(((OutputPin *)p)->alloc_, false, refs);
-            }
+        if (from_stop && self->state_ == State_Stopped)
+            call_output_allocs_locked(self, false, refs);
         return hr;
     }
     if (self->state_ != was) return hr;   /* on_pause dropped lock_ and another transition won */

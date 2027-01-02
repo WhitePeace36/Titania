@@ -15522,13 +15522,43 @@ class BscMarshalProxy final : public IBindStatusCallbackEx_ {
         return hr;
     }
 
+    static void drain_held_vec(void *p)
+    {
+        auto *vec = static_cast<std::vector<tt::IUnknown *> *>(p);
+        if (!vec) return;
+        if (!tt_unwind_ending && !vec->empty()) {
+            tt::UnwindUndo retry(vec, drain_held_vec, false, true);
+            while (!vec->empty()) {
+                tt::IUnknown *u = vec->back();
+                vec->pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(u);
+            }
+            retry.end();
+        }
+        delete vec;
+    }
+
     void release_held_unks()
     {
-        std::vector<tt::IUnknown *> drop;
-        pthread_mutex_lock(&lock_);
-        drop.swap(held_unks_);
-        pthread_mutex_unlock(&lock_);
-        for (tt::IUnknown *u : drop) if (u && tt_probe_com_slots(u, { 2 }, false)) { tt::AppCall app; u->Release(); }
+        auto *drop = new (std::nothrow) std::vector<tt::IUnknown *>();
+        if (drop) {
+            tt::UnwindUndo du(drop, drain_held_vec, false, true);
+            pthread_mutex_lock(&lock_);
+            drop->swap(held_unks_);
+            pthread_mutex_unlock(&lock_);
+            du.end();
+            drain_held_vec(drop);
+            return;
+        }
+        for (;;) {
+            tt::IUnknown *u = nullptr;
+            pthread_mutex_lock(&lock_);
+            if (!held_unks_.empty()) { u = held_unks_.back(); held_unks_.pop_back(); }
+            pthread_mutex_unlock(&lock_);
+            if (!u) break;
+            tt::com_release_safe(u);
+        }
     }
 
 public:

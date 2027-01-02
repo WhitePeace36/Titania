@@ -3265,11 +3265,29 @@ public:
             return E_OUTOFMEMORY;
         }
         refs.give(e);
-        *out = e;
+        if (!tt_poke(out, static_cast<IMFMediaEngine_ *>(e))) {
+            e->Shutdown();
+            e->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
-    HRESULT WINAPI CreateTimeRange(IMFMediaTimeRange_ **out) override { if (!out) return E_POINTER; TimeRange *r = new (std::nothrow) TimeRange; if (!r) { *out = nullptr; return E_OUTOFMEMORY; } *out = r; return S_OK; }
-    HRESULT WINAPI CreateError(IMFMediaError_ **out) override { if (!out) return E_POINTER; MediaError *e = new (std::nothrow) MediaError; if (!e) { *out = nullptr; return E_OUTOFMEMORY; } *out = e; return S_OK; }
+    HRESULT WINAPI CreateTimeRange(IMFMediaTimeRange_ **out) override
+    {
+        if (!out || !tt_probe_out_ptr((void **)out)) return E_POINTER;
+        TimeRange *r = new (std::nothrow) TimeRange;
+        if (!r) { (void)tt_poke(out, (IMFMediaTimeRange_ *)nullptr); return E_OUTOFMEMORY; }
+        if (!tt_poke(out, static_cast<IMFMediaTimeRange_ *>(r))) { r->Release(); return E_POINTER; }
+        return S_OK;
+    }
+    HRESULT WINAPI CreateError(IMFMediaError_ **out) override
+    {
+        if (!out || !tt_probe_out_ptr((void **)out)) return E_POINTER;
+        MediaError *e = new (std::nothrow) MediaError;
+        if (!e) { (void)tt_poke(out, (IMFMediaError_ *)nullptr); return E_OUTOFMEMORY; }
+        if (!tt_poke(out, static_cast<IMFMediaError_ *>(e))) { e->Release(); return E_POINTER; }
+        return S_OK;
+    }
     HRESULT WINAPI CreateMediaSourceExtension(DWORD flags, IMFAttributes_ *attrs, tt::IUnknown **out) override
     {
         return tt_mf_ifaces::create_media_source_extension(flags, attrs, tt_mf_ifaces::IID_IMFMediaSourceExtension, (void **)out);

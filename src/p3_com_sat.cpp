@@ -2765,15 +2765,46 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
         if (old_raw) old_raw->unpin();
         return S_OK;
     }
+    static void drain_entry_map(void *p)
+    {
+        auto *m = static_cast<decltype(entries) *>(p);
+        if (!m) return;
+        if (!tt_unwind_ending && !m->empty()) {
+            tt::UnwindUndo retry(m, drain_entry_map, false, true);
+            while (!m->empty()) {
+                auto it = m->begin();
+                InspBox *b = it->second.detach();
+                m->erase(it);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (b) b->unpin();
+            }
+            retry.end();
+        }
+        delete m;
+    }
     HRESULT WINAPI Clear() override
     {
-        tt::CallRefs refs;
-        tt::ScopedLock l(lock);
-        for (auto &kv : entries) {
-            if (kv.second)
-                refs.hold(kv.second.detach(), [](void *p) { static_cast<InspBox *>(p)->unpin(); });
+        if (auto *drop = new (std::nothrow) decltype(entries)()) {
+            tt::UnwindUndo du(drop, drain_entry_map, false, true);
+            {
+                tt::ScopedLock l(lock);
+                drop->swap(entries);
+            }
+            du.end();
+            drain_entry_map(drop);
+            return S_OK;
         }
-        entries.clear();
+        for (;;) {
+            InspBox *b = nullptr;
+            {
+                tt::ScopedLock l(lock);
+                if (entries.empty()) break;
+                auto it = entries.begin();
+                b = it->second.detach();
+                entries.erase(it);
+            }
+            if (b) b->unpin();
+        }
         return S_OK;
     }
 };

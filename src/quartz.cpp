@@ -1355,11 +1355,9 @@ public:
             Entry *e = find(filter);
             if (!e) return S_OK;
             pin_box = e->box;
-            if (pin_box) {
-                pin_box->pin();
-                refs.hold(pin_box, unpin_filter_box_undo);
-            }
+            if (pin_box) pin_box->pin();
         }
+        if (pin_box) refs.hold(pin_box, unpin_filter_box_undo);
         /* Windows leaves the filter's state alone, and keeps it in the graph when a pin cannot be disconnected
          * (bug: it was stopped first, so a paused graph lost a running filter's state) */
         if (HRESULT hr = disconnect_all(filter, true); hr < 0)
@@ -1921,12 +1919,12 @@ public:
                     for (size_t idx = filters_.size(); idx-- > 0; ) {
                         if (filters_[idx].box && !has_filter(visited, filters_[idx].f)) {
                             filters_[idx].box->pin();
-                            refs.hold(filters_[idx].box, unpin_filter_box_undo);
                             existing.v->push_back(filters_[idx].box);
                         }
                     }
                 }
             }
+            for (auto *eb : *existing.v) refs.hold(eb, unpin_filter_box_undo);
             for (auto *eb : *existing.v) {
                 IBaseFilter_ *f = eb->f;
                 if (!has_filter_locked(f)) continue;
@@ -2264,11 +2262,11 @@ public:
             for (auto &e : filters_) {
                 if (e.box && e.f != self) {
                     e.box->pin();
-                    frefs.hold(e.box, unpin_filter_box_undo);
                     snap.v->push_back(e.box);
                 }
             }
         }
+        for (auto *b : *snap.v) frefs.hold(b, unpin_filter_box_undo);
         for (auto *b : *snap.v) {
             if (has_filter_locked(b->f) && connect_to_filter(pin, b->f, nullptr) >= 0) return S_OK;
         }
@@ -2648,15 +2646,15 @@ public:
         if (drop_nb) nb->unpin();
         return ret;
     }
-    /* the renderers' IMediaSeeking (referenced), the most recently added first like Windows.
+    /* the renderers' IMediaSeeking (referenced, held in refs), the most recently added first like Windows.
      * Runs strictly outside lock_. */
-    std::vector<IMediaSeeking_ *> seekers()
+    void seekers(tt::BoxVec<IMediaSeeking_ *> &out, tt::CallRefs &refs)
     {
-        std::vector<IMediaSeeking_ *> v;
+        if (!out.v) return;
+        out.v->clear();
         BoxList boxes;
         LONG ver = 0;
         snapshot_filter_boxes(boxes.v, &ver);
-        tt::CallRefs refs;
         for (auto *b : boxes.v) {
             if (!is_renderer_filter(b->f)) continue;
             ComBoxQ *sb = filter_seek_box(b->f);
@@ -2666,18 +2664,16 @@ public:
             {
                 tt::UnwindUndo sb_u(sb, [](void *p) { if (p && !tt_unwind_ending) static_cast<ComBoxQ *>(p)->unpin(); });
                 ok = tt::com_addref_safe(s);
-                if (ok) refs.hold(s, [](void *p) { tt::com_release_safe(static_cast<IMediaSeeking_ *>(p)); });
+                if (ok) refs.hold(s, release_com_safe_undo);
                 sb_u.back();
                 sb_u.end();
                 sb->unpin();
             }
             if (ok) {
-                if (tt::try_vec_grow(v, v.size() + 1)) v.push_back(s);
+                if (tt::try_vec_grow(*out.v, out.v->size() + 1u)) out.v->push_back(s);
                 else break;
             }
         }
-        for (IMediaSeeking_ *s : v) refs.give(s);
-        return v;
     }
     bool is_renderer_filter(IBaseFilter_ *f)
     {
@@ -3968,11 +3964,19 @@ HRESULT Seeking::GetCapabilities(DWORD *caps)
 {
     if (!caps) return null_arg_fault(1);
     if (!tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
-    std::vector<IMediaSeeking_ *> s = g->seekers();
-    DWORD c = s.empty() ? 0 : 0xFFFFFFFF;
-    for (auto *x : s) { DWORD v = 0; if (x->GetCapabilities(&v) >= 0) c &= v; else c = 0; }
+    tt::CallRefs refs;
+    tt::BoxVec<IMediaSeeking_ *> s;
+    g->seekers(s, refs);
+    DWORD c = (!s.v || s.v->empty()) ? 0 : 0xFFFFFFFF;
+    if (s.v) {
+        for (auto *x : *s.v) {
+            DWORD v = 0;
+            HRESULT hr;
+            { tt::AppCall ac; hr = x->GetCapabilities(&v); }
+            if (hr >= 0) c &= v; else c = 0;
+        }
+    }
     *caps = c;
-    for (auto *x : s) x->Release();
     return S_OK;
 }
 TT_NOSP HRESULT Seeking::CheckCapabilities(DWORD *caps)
@@ -4004,12 +4008,17 @@ HRESULT Seeking::IsFormatSupported(const GUID *fmt)
     }
     if (!fmt || !tt_mem_readable(fmt, sizeof(*fmt))) return E_POINTER;
     if (*fmt == TIME_FORMAT_MEDIA_TIME) return S_OK;
-    std::vector<IMediaSeeking_ *> s = g->seekers();
+    tt::CallRefs refs;
+    tt::BoxVec<IMediaSeeking_ *> s;
+    g->seekers(s, refs);
     HRESULT ret = S_FALSE;
-    for (auto *x : s) {
-        if (x->IsFormatSupported(fmt) == S_OK) { ret = S_OK; break; }
+    if (s.v) {
+        for (auto *x : *s.v) {
+            HRESULT hr;
+            { tt::AppCall ac; hr = x->IsFormatSupported(fmt); }
+            if (hr == S_OK) { ret = S_OK; break; }
+        }
     }
-    for (auto *x : s) x->Release();
     return ret;
 }
 HRESULT Seeking::SetTimeFormat(const GUID *fmt)
@@ -4020,9 +4029,12 @@ HRESULT Seeking::SetTimeFormat(const GUID *fmt)
     if (target == TIME_FORMAT_MEDIA_TIME) {
         tt::StackGuid fmt_mt(TIME_FORMAT_MEDIA_TIME);
         if (!fmt_mt) return E_OUTOFMEMORY;
-        std::vector<IMediaSeeking_ *> s = g->seekers();
-        for (auto *x : s) { tt::AppCall ac; x->SetTimeFormat(fmt_mt.ptr()); }
-        for (auto *x : s) x->Release();
+        {
+            tt::CallRefs refs;
+            tt::BoxVec<IMediaSeeking_ *> s;
+            g->seekers(s, refs);
+            if (s.v) for (auto *x : *s.v) { tt::AppCall ac; x->SetTimeFormat(fmt_mt.ptr()); }
+        }
         tt::CallLock l(&g->lock_);
         g->time_format_ = TIME_FORMAT_MEDIA_TIME;
         return S_OK;
@@ -4034,22 +4046,23 @@ HRESULT Seeking::SetTimeFormat(const GUID *fmt)
     tt::StackGuid fmt_target(target);
     tt::StackGuid fmt_mt(TIME_FORMAT_MEDIA_TIME);
     if (!fmt_target || !fmt_mt) return E_OUTOFMEMORY;
-    std::vector<IMediaSeeking_ *> s = g->seekers();
-    if (s.empty()) return E_NOTIMPL;
-    size_t winner = s.size();
-    for (size_t i = 0; i < s.size(); ++i) {
-        HRESULT shr;
-        { tt::AppCall ac; shr = s[i]->SetTimeFormat(fmt_target.ptr()); }
-        if (shr == S_OK) { winner = i; break; }
+    {
+        tt::CallRefs refs;
+        tt::BoxVec<IMediaSeeking_ *> s;
+        g->seekers(s, refs);
+        if (!s.v || s.v->empty()) return E_NOTIMPL;
+        auto &sv = *s.v;
+        size_t winner = sv.size();
+        for (size_t i = 0; i < sv.size(); ++i) {
+            HRESULT shr;
+            { tt::AppCall ac; shr = sv[i]->SetTimeFormat(fmt_target.ptr()); }
+            if (shr == S_OK) { winner = i; break; }
+        }
+        if (winner == sv.size()) return E_FAIL;
+        for (size_t i = 0; i < sv.size(); ++i) {
+            if (i != winner) { tt::AppCall ac; sv[i]->SetTimeFormat(fmt_mt.ptr()); }
+        }
     }
-    if (winner == s.size()) {
-        for (auto *x : s) x->Release();
-        return E_FAIL;
-    }
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (i != winner) { tt::AppCall ac; s[i]->SetTimeFormat(fmt_mt.ptr()); }
-    }
-    for (auto *x : s) x->Release();
     tt::CallLock l(&g->lock_);
     g->time_format_ = target;
     return S_OK;
@@ -4060,18 +4073,22 @@ static WINAPI HRESULT seek_longest(Graph *g, LONGLONG *out, HRESULT (*get)(IMedi
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = 0;   /* Windows zeroes it even when no filter can answer (wave_982) */
-    std::vector<IMediaSeeking_ *> s = g->seekers();
+    tt::CallRefs refs;
+    tt::BoxVec<IMediaSeeking_ *> s;
+    g->seekers(s, refs);
     HRESULT ret = E_NOTIMPL;
     LONGLONG best = 0;
-    for (auto *x : s) {
-        LONGLONG v = 0;
-        HRESULT hr = get(x, &v);
-        if (hr == E_NOTIMPL) continue;
-        if (hr < 0) { ret = hr; break; }
-        if (ret != S_OK || v > best) best = v;
-        ret = S_OK;
+    if (s.v) {
+        for (auto *x : *s.v) {
+            LONGLONG v = 0;
+            HRESULT hr;
+            { tt::AppCall ac; hr = get(x, &v); }
+            if (hr == E_NOTIMPL) continue;
+            if (hr < 0) { ret = hr; break; }
+            if (ret != S_OK || v > best) best = v;
+            ret = S_OK;
+        }
     }
-    for (auto *x : s) x->Release();
     if (ret == S_OK) *out = best;
     return ret;
 }
@@ -4127,9 +4144,16 @@ HRESULT Seeking::GetCurrentPosition(LONGLONG *cur)
         if (st > 0) pos += (LONGLONG)(st * rate);
     } else {   /* no clock: what the renderers' upstream has delivered (stopped: the cached position, Windows) */
         tt::CallRefs refs;
-        std::vector<IMediaSeeking_ *> s = g->seekers();
-        for (auto *x : s) refs.hold(x, release_com_safe_undo);
-        for (auto *x : s) { LONGLONG v; if (x->GetCurrentPosition(&v) >= 0 && v > pos) pos = v; }
+        tt::BoxVec<IMediaSeeking_ *> s;
+        g->seekers(s, refs);
+        if (s.v) {
+            for (auto *x : *s.v) {
+                LONGLONG v;
+                HRESULT hr;
+                { tt::AppCall ac; hr = x->GetCurrentPosition(&v); }
+                if (hr >= 0 && v > pos) pos = v;
+            }
+        }
     }
     LONGLONG stop = 0;
     bool complete;
@@ -4166,8 +4190,10 @@ HRESULT Seeking::SetPositions(LONGLONG *cur, DWORD cf, LONGLONG *stop, DWORD sf)
     DWORD cpos = cf & AM_SEEKING_PositioningBitsMask, spos = sf & AM_SEEKING_PositioningBitsMask;
     if ((cpos && !cur) || (spos && !stop) || seek_ptr_bad(cur, cf) || seek_ptr_bad(stop, sf)) return E_POINTER;
     if (cpos == AM_SEEKING_IncrementalPositioning) return E_INVALIDARG;
-    std::vector<IMediaSeeking_ *> s = g->seekers();
-    if (s.empty()) return E_NOTIMPL;
+    tt::CallRefs refs;
+    tt::BoxVec<IMediaSeeking_ *> s;
+    g->seekers(s, refs);
+    if (!s.v || s.v->empty()) return E_NOTIMPL;
     LONGLONG newcur = 0;
     if (cpos) {
         LONGLONG now = 0;
@@ -4196,9 +4222,10 @@ HRESULT Seeking::SetPositions(LONGLONG *cur, DWORD cf, LONGLONG *stop, DWORD sf)
     DWORD sfl = (sf & ~(DWORD)AM_SEEKING_PositioningBitsMask) | (spos ? (DWORD)AM_SEEKING_AbsolutePositioning : 0);
     LONGLONG rc = newcur, rs = newstop, got = newcur;
     HRESULT ret = E_NOTIMPL;
-    for (auto *x : s) {
+    for (auto *x : *s.v) {
         LONGLONG c = rc, st = rs;
-        HRESULT hr = x->SetPositions(&c, cfl, &st, sfl);
+        HRESULT hr;
+        { tt::AppCall ac; hr = x->SetPositions(&c, cfl, &st, sfl); }
         if (hr == E_NOTIMPL) continue;
         if (hr < 0) { ret = hr; break; }
         ret = S_OK;
@@ -4220,7 +4247,6 @@ HRESULT Seeking::SetPositions(LONGLONG *cur, DWORD cf, LONGLONG *stop, DWORD sf)
         if (cur && (cf & AM_SEEKING_ReturnTime)) *cur = rc;
         if (stop && (sf & AM_SEEKING_ReturnTime)) *stop = rs;
     }
-    for (auto *x : s) x->Release();
     return ret;
 }
 HRESULT Seeking::GetPositions(LONGLONG *cur, LONGLONG *stop)
@@ -4233,14 +4259,18 @@ HRESULT Seeking::GetPositions(LONGLONG *cur, LONGLONG *stop)
 HRESULT Seeking::GetAvailable(LONGLONG *early, LONGLONG *late)
 {
     if ((early && !tt_mem_writable(early, sizeof(*early))) || (late && !tt_mem_writable(late, sizeof(*late)))) return E_POINTER;
-    std::vector<IMediaSeeking_ *> s = g->seekers();
-    if (s.empty()) return E_NOTIMPL;
+    tt::CallRefs refs;
+    tt::BoxVec<IMediaSeeking_ *> s;
+    g->seekers(s, refs);
+    if (!s.v || s.v->empty()) return E_NOTIMPL;
     HRESULT ret = E_NOTIMPL;
     LONGLONG e = 0, lt = 0;
     bool have = false;
-    for (auto *x : s) {
+    for (auto *x : *s.v) {
         LONGLONG xe = 0, xl = 0;
-        if (x->GetAvailable(early ? &xe : nullptr, late ? &xl : nullptr) >= 0) {
+        HRESULT hr;
+        { tt::AppCall ac; hr = x->GetAvailable(early ? &xe : nullptr, late ? &xl : nullptr); }
+        if (hr >= 0) {
             if (!have) { e = xe; lt = xl; have = true; }
             else { if (xe > e) e = xe; if (xl < lt) lt = xl; }
             ret = S_OK;
@@ -4250,26 +4280,33 @@ HRESULT Seeking::GetAvailable(LONGLONG *early, LONGLONG *late)
         if (early) *early = e;
         if (late) *late = lt;
     }
-    for (auto *x : s) x->Release();
     return ret;
 }
 HRESULT Seeking::GetPreroll(LONGLONG *p)
 {
     if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
-    std::vector<IMediaSeeking_ *> s = g->seekers();
-    if (s.empty()) return E_NOTIMPL;
+    tt::CallRefs refs;
+    tt::BoxVec<IMediaSeeking_ *> s;
+    g->seekers(s, refs);
+    if (!s.v || s.v->empty()) return E_NOTIMPL;
     HRESULT ret = E_NOTIMPL;
     LONGLONG best = 0;
-    for (auto *x : s) { LONGLONG v = 0; if (x->GetPreroll(&v) >= 0) { if (ret < 0 || v > best) best = v; ret = S_OK; } }
+    for (auto *x : *s.v) {
+        LONGLONG v = 0;
+        HRESULT hr;
+        { tt::AppCall ac; hr = x->GetPreroll(&v); }
+        if (hr >= 0) { if (ret < 0 || v > best) best = v; ret = S_OK; }
+    }
     if (ret >= 0) *p = best;
-    for (auto *x : s) x->Release();
     return ret;
 }
 HRESULT Seeking::SetRate(double rate)
 {
     if (rate == 0.0) return E_INVALIDARG;
-    std::vector<IMediaSeeking_ *> s = g->seekers(), s2;
-    if (s.empty()) {
+    tt::CallRefs refs;
+    tt::BoxVec<IMediaSeeking_ *> s, s2;
+    g->seekers(s, refs);
+    if (!s.v || s.v->empty()) {
         tt::CallLock l(&g->lock_);
         return rate == g->rate_ ? S_OK : E_NOTIMPL;
     }
@@ -4286,23 +4323,30 @@ HRESULT Seeking::SetRate(double rate)
     GetCurrentPosition(&pos);
     if (was_running) g->pause();
     HRESULT ret = S_OK;
-    for (auto *x : s) { HRESULT hr = x->SetRate(rate); if (hr < 0) ret = hr; }
+    for (auto *x : *s.v) {
+        HRESULT hr;
+        { tt::AppCall ac; hr = x->SetRate(rate); }
+        if (hr < 0) ret = hr;
+    }
     if (ret >= 0) {
         {
             tt::CallLock l(&g->lock_);
             g->rate_ = rate;
         }
         if (was != State_Stopped) {
-            s2 = g->seekers();
-            for (auto *x : s2) { LONGLONG p = pos, st = 0; x->SetPositions(&p, AM_SEEKING_AbsolutePositioning, &st, 0); }
+            g->seekers(s2, refs);
+            if (s2.v) {
+                for (auto *x : *s2.v) {
+                    LONGLONG p = pos, st = 0;
+                    { tt::AppCall ac; x->SetPositions(&p, AM_SEEKING_AbsolutePositioning, &st, 0); }
+                }
+            }
             tt::CallLock l(&g->lock_);
             g->seg_start_ = pos;
             g->pause_stream_ = 0;
         }
     }
     if (was_running && !g->stopped()) g->run();
-    for (auto *x : s) x->Release();
-    for (auto *x : s2) x->Release();
     return ret;
 }
 HRESULT Seeking::GetRate(double *rate)

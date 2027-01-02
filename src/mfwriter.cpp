@@ -1762,17 +1762,42 @@ public:
     /* Flush on the worker: the samples not yet given to the sink, and a new encoder (its buffered
      * frames, the resampler and the FIFO are dropped); the timestamps written stay the floor */
 #endif
+    static void drain_sample_deque(void *p)
+    {
+        auto *dq = static_cast<std::deque<IMFSample_ *> *>(p);
+        if (!dq) return;
+        if (!tt_unwind_ending && !dq->empty()) {
+            tt::UnwindUndo retry(dq, drain_sample_deque, false, true);
+            while (!dq->empty()) {
+                IMFSample_ *smp = dq->back();
+                dq->pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (smp) tt::com_release_safe(smp);
+            }
+            retry.end();
+        }
+        delete dq;
+    }
     void flush_stream(Stream *s)
     {
-        {
-            auto rel_s = [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); };
-            tt::CallRefs refs;
+        if (auto *drop = new (std::nothrow) std::deque<IMFSample_ *>()) {
+            tt::UnwindUndo du(drop, drain_sample_deque, false, true);
             {
                 tt::ScopedLock l(lock_);
-                while (!s->out.empty()) {
-                    if (s->out.back()) refs.hold(s->out.back(), rel_s);
+                drop->swap(s->out);
+            }
+            du.end();
+            drain_sample_deque(drop);
+        } else {
+            for (;;) {
+                IMFSample_ *smp = nullptr;
+                {
+                    tt::ScopedLock l(lock_);
+                    if (s->out.empty()) break;
+                    smp = s->out.back();
                     s->out.pop_back();
                 }
+                if (smp) tt::com_release_safe(smp);
             }
         }
         if (s->sink && tt_probe_com_iface(s->sink, 13, true)) { tt::AppCall app; s->sink->Flush(); }

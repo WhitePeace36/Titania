@@ -713,8 +713,8 @@ HRESULT try_open_wave_source(IMFByteStream_ *bs, IMFMediaSource_ **out)
     if (memcmp(riff, "RIFF", 4) || memcmp(riff + 8, "WAVE", 4)) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
 
     bool have_fmt = false, have_data = false;
-    WORD tag = 0, ch = 0, ba = 0, bits = 0;
-    DWORD rate = 0, avg_bps = 0;
+    WORD tag = 0, ch = 0, ba = 0, bits = 0, valid_bps = 0;
+    DWORD rate = 0, avg_bps = 0, ch_mask = 0;
     QWORD data_off = 0, data_size = 0;
     QWORD pos = 12;
     while (len >= 8 && pos <= len - 8) {
@@ -725,14 +725,25 @@ HRESULT try_open_wave_source(IMFByteStream_ *bs, IMFMediaSource_ **out)
         DWORD csz = read_le32(chdr + 4);
         QWORD payload = pos + 8;
         if (!memcmp(chdr, "fmt ", 4) && csz >= 16 && len - payload >= 16) {
-            uint8_t fmt[16];
-            if (bs_read_exact(bs, fmt, 16) < 0) break;
+            uint8_t fmt[40] = {};
+            size_t want = (csz >= 40 && len - payload >= 40) ? 40 : 16;
+            if (bs_read_exact(bs, fmt, want) < 0) break;
             tag = read_le16(fmt + 0);
             ch = read_le16(fmt + 2);
             rate = read_le32(fmt + 4);
             avg_bps = read_le32(fmt + 8);
             ba = read_le16(fmt + 12);
             bits = read_le16(fmt + 14);
+            valid_bps = 0;
+            ch_mask = 0;
+            if (tag == 0xFFFEu && want >= 40 && read_le16(fmt + 16) >= 22) {
+                valid_bps = read_le16(fmt + 18);
+                ch_mask = read_le32(fmt + 20);
+                GUID sg{};
+                memcpy(&sg, fmt + 24, 16);
+                if (tt_guid_eq(sg, MFAudioFormat_PCM)) tag = 1;
+                else if (tt_guid_eq(sg, MFAudioFormat_Float)) tag = 3;
+            }
             have_fmt = true;
         } else if (!memcmp(chdr, "data", 4)) {
             data_off = payload;
@@ -774,6 +785,8 @@ HRESULT try_open_wave_source(IMFByteStream_ *bs, IMFMediaSource_ **out)
     mt->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, ba);
     mt->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, avg_bps);
     mt->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+    if (ch_mask) mt->SetUINT32(MF_MT_AUDIO_CHANNEL_MASK, ch_mask);
+    if (valid_bps && valid_bps <= bits) mt->SetUINT32(MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, valid_bps);
 
     IMFStreamDescriptor_ *sd = nullptr;
     hr = tt_mf_create_stream_descriptor(0, 1, &mt, &sd);
@@ -1229,22 +1242,26 @@ public:
             return;
         }
         typedef tt::ComBox<IMFPMediaPlayerCallback_> CbRef;
-        tt::CallRefs refs;
-        CbRef *cb;
+        tt::CallRefs self_ref;
+        tt::CallRefs cb_ref;
+        CbRef *cb = new (std::nothrow) CbRef();
+        if (!cb) return;
+        cb_ref.hold(cb, [](void *p) {
+            if (tt_unwind_ending) return;
+            auto *b = static_cast<CbRef *>(p);
+            CbRef local(std::move(*b));
+            delete b;
+        });
+        bool have_self = false;
         {
             tt::ScopedLock l(lock_);
-            if (shutdown_ || !callback_) return;
-            if (!try_add_app_ref()) return;
-            refs.hold(this);
-            cb = new (std::nothrow) CbRef(callback_);
-            if (!cb) return;
-            refs.hold(cb, [](void *p) {
-                if (tt_unwind_ending) return;
-                auto *b = static_cast<CbRef *>(p);
-                CbRef local(std::move(*b));
-                delete b;
-            });
+            if (!shutdown_ && callback_ && try_add_app_ref()) {
+                have_self = true;
+                *cb = callback_;
+            }
         }
+        if (!have_self) return;
+        self_ref.hold(this);
         { tt::AppCall app; cb->get()->OnMediaPlayerEvent(&q.ev.header); }
     }
     static void delivered(void *self)
@@ -1258,23 +1275,31 @@ public:
     static void deliver(MediaPlayer *p)
     {
         tt::CallRefs refs;
+        bool live = false;
         {
             tt::ScopedLock l(live_players_lock);
-            if (!live_players.count(p)) return;
-            p->ref();   /* it leaves live_players before its last reference goes */
-            refs.hold(p, [](void *o) { ((MediaPlayer *)o)->unref(); });
+            if (live_players.count(p)) {
+                p->ref();   /* it leaves live_players before its last reference goes */
+                live = true;
+            }
         }
+        if (!live) return;
+        refs.hold(p, [](void *o) { ((MediaPlayer *)o)->unref(); });
         QueuedEvent q;
+        bool have_ev = false;
         {
             tt::ScopedLock l(p->lock_);
-            if (p->delivering_) { p->held_++; return; }
-            if (p->events_.empty()) return;
-            q = p->events_.front();
-            p->events_.pop_front();
-            p->delivering_ = true;
-            refs.hold(p, delivered);
-            if (q.item) refs.hold(q.item);
+            if (p->delivering_) { p->held_++; }
+            else if (!p->events_.empty()) {
+                q = p->events_.front();
+                p->events_.pop_front();
+                p->delivering_ = true;
+                have_ev = true;
+            }
         }
+        if (!have_ev) return;
+        refs.hold(p, delivered);
+        if (q.item) refs.hold(q.item);
         p->call_back(q);
     }
 
