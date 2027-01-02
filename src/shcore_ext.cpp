@@ -355,7 +355,7 @@ struct CompletedBoolOp final : IAsyncOpBool_ {
     uint32_t id = g_async_id.fetch_add(1, std::memory_order_relaxed);
     HRESULT hr;
     BYTE result;
-    bool closed = false;
+    std::atomic<bool> closed{false};
     bool completed_set = false;
     ComSlot<IAsyncCompletedHandler_> completed;
     AsyncInfoTearOff<CompletedBoolOp> info{this};
@@ -372,17 +372,16 @@ struct CompletedBoolOp final : IAsyncOpBool_ {
         delete self;
     }
 
-    bool is_closed()
+    bool is_closed() const
     {
-        tt::ScopedLock g(mu);
-        return closed;
+        return closed.load(std::memory_order_acquire);
     }
     void close_op()
     {
         tt::ComBoxNode<IAsyncCompletedHandler_> *rel_c = nullptr;
         {
             tt::ScopedLock g(mu);
-            closed = true;
+            closed.store(true, std::memory_order_release);
             rel_c = completed.take();
         }
         if (rel_c) rel_c->release();
@@ -475,7 +474,7 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     uint32_t id = g_async_id.fetch_add(1, std::memory_order_relaxed);
     HRESULT hr;
-    bool closed = false;
+    std::atomic<bool> closed{false};
     bool completed_set = false;
     ComSlot<IBuffer_> result;
     ComSlot<tt::IUnknown> progress;
@@ -507,10 +506,9 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
         delete self;
     }
 
-    bool is_closed()
+    bool is_closed() const
     {
-        tt::ScopedLock g(mu);
-        return closed;
+        return closed.load(std::memory_order_acquire);
     }
     void close_op()
     {
@@ -520,7 +518,7 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
         tt::ComBoxNode<IAsyncCompletedHandler_> *rel_c = nullptr;
         {
             tt::ScopedLock g(mu);
-            closed = true;
+            closed.store(true, std::memory_order_release);
             rel_r = result.take();
             rel_p = progress.take();
             rel_c = completed.take();
@@ -671,7 +669,7 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
     uint32_t id = g_async_id.fetch_add(1, std::memory_order_relaxed);
     HRESULT hr;
     uint32_t result;
-    bool closed = false;
+    std::atomic<bool> closed{false};
     bool completed_set = false;
     ComSlot<tt::IUnknown> progress;
     ComSlot<IAsyncCompletedHandler_> completed;
@@ -690,10 +688,9 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
         delete self;
     }
 
-    bool is_closed()
+    bool is_closed() const
     {
-        tt::ScopedLock g(mu);
-        return closed;
+        return closed.load(std::memory_order_acquire);
     }
     void close_op()
     {
@@ -702,7 +699,7 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
         tt::ComBoxNode<IAsyncCompletedHandler_> *rel_c = nullptr;
         {
             tt::ScopedLock g(mu);
-            closed = true;
+            closed.store(true, std::memory_order_release);
             rel_p = progress.take();
             rel_c = completed.take();
         }
@@ -1194,7 +1191,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
     bool can_read = true;
     bool can_write = true;
     bool is_file = false;
-    bool closed = false;
+    std::atomic<bool> closed{false};
     bool unpublished = false;
 
     struct InputTearOff final : IInputStream_ {
@@ -1239,7 +1236,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
             tt::ComBoxNode<IStream_> *to_rel = nullptr;
             {
                 tt::ScopedLock g(p->mu);
-                p->closed = true;
+                p->closed.store(true, std::memory_order_release);
                 to_rel = p->stm.take();
             }
             if (to_rel) to_rel->release();
@@ -1555,20 +1552,14 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
     HRESULT WINAPI get_CanRead(BYTE *value) override
     {
         if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
-        tt::ScopedLock g(mu);
-        if (closed) return RO_E_CLOSED_;
-        BYTE v = can_read ? 1 : 0;
-        g.unlock();
-        return sh_poke_u8(value, v) ? S_OK : E_POINTER;
+        if (closed.load(std::memory_order_acquire)) return RO_E_CLOSED_;
+        return sh_poke_u8(value, can_read ? (BYTE)1 : (BYTE)0) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_CanWrite(BYTE *value) override
     {
         if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
-        tt::ScopedLock g(mu);
-        if (closed) return RO_E_CLOSED_;
-        BYTE v = can_write ? 1 : 0;
-        g.unlock();
-        return sh_poke_u8(value, v) ? S_OK : E_POINTER;
+        if (closed.load(std::memory_order_acquire)) return RO_E_CLOSED_;
+        return sh_poke_u8(value, can_write ? (BYTE)1 : (BYTE)0) ? S_OK : E_POINTER;
     }
 
     HRESULT read_async(IBuffer_ *buffer, uint32_t count, uint32_t /*options*/, IAsyncOpProgBuf_ **op)
@@ -1864,7 +1855,15 @@ struct StreamOverRas final : IStream_ {
         }
         return false;
     }
-    static tt::ComPtr<StreamOverRas> acquire(const void *p) { return live().acquire(p); }
+    static tt::ComPtr<StreamOverRas> acquire(const void *p)
+    {
+        if (!p) return {};
+        auto &ls = live();
+        tt::SysvScopedLock l(ls.lock);
+        auto it = ls.map.find(p);
+        if (it == ls.map.end() || !it->second->try_addref()) return {};
+        return tt::ComPtr<StreamOverRas>(it->second);
+    }
 
     /* Adopts caller's already-owned reference to r (no guest AddRef inside new). */
     explicit StreamOverRas(IRandomAccessStream_ *r, const void *from = nullptr) : ras(r), origin(from ? from : r) {}

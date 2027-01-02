@@ -6092,7 +6092,7 @@ static WINAPI DWORD tt_SnmpEncodeMsg(HANDLE sess, HANDLE src, HANDLE dst, HANDLE
     WinSnmpPdu pcopy;
     {
         auto &st = wsnmp_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!st.sessions.count(sess)) { st.last_error = SNMPAPI_SESSION_INVALID_; return SNMPAPI_FAILURE_; }
         if (src && !st.entities.count(src)) { wsnmp_set_err_locked(st, sess, SNMPAPI_ENTITY_INVALID_); return SNMPAPI_FAILURE_; }
         if (dst && !st.entities.count(dst)) { wsnmp_set_err_locked(st, sess, SNMPAPI_ENTITY_INVALID_); return SNMPAPI_FAILURE_; }
@@ -6105,7 +6105,7 @@ static WINAPI DWORD tt_SnmpEncodeMsg(HANDLE sess, HANDLE src, HANDLE dst, HANDLE
     }
     auto enc_oom = [&]() -> DWORD {
         auto &st = wsnmp_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
         return SNMPAPI_FAILURE_;
     };
@@ -9658,10 +9658,11 @@ static HRESULT ndf_alloc_incident(HANDLE *ph)
     return 0;
 }
 
+template <bool Sysv = false>
 static bool ndf_valid(HANDLE h)
 {
     auto &st = ndf_state();
-    tt::ScopedLock lk(st.mu);
+    std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> lk(st.mu);
     return st.incidents.count(h) > 0;
 }
 
@@ -9731,7 +9732,7 @@ static WINAPI HRESULT tt_NdfExecuteDiagnosis(HANDLE h, HANDLE hwnd)
 static WINAPI HRESULT tt_NdfDiagnoseIncident(HANDLE h, ULONG *pCount, void **ppRootCause, DWORD wait, DWORD flags)
 {
     (void)wait; (void)flags;
-    if (!ndf_valid(h)) return HR_E_INVALIDARG_;
+    if (!ndf_valid<true>(h)) return HR_E_INVALIDARG_;
     if (pCount && !tt_mem_writable(pCount, 4)) return HR_E_POINTER_;
     if (ppRootCause && !tt_mem_writable(ppRootCause, sizeof(*ppRootCause))) return HR_E_POINTER_;
     if (pCount && !wsd_poke_u32(pCount, 0u)) return HR_E_POINTER_;
@@ -9745,7 +9746,7 @@ static WINAPI HRESULT tt_NdfRepairIncidentEx(HANDLE h, void *repair, DWORD wait,
 static WINAPI HRESULT tt_NdfGetTraceFile(HANDLE h, WCHAR **ppPath)
 {
     if (ppPath && !tt::com_clear(ppPath)) return HR_E_POINTER_;
-    return ndf_valid(h) ? HR_E_FAIL_ : HR_E_INVALIDARG_;
+    return ndf_valid<true>(h) ? HR_E_FAIL_ : HR_E_INVALIDARG_;
 }
 static void ndf_rundll_common(const char *kind, HANDLE hwnd, const WCHAR *cmd, int show)
 {
@@ -9760,7 +9761,8 @@ static void ndf_rundll_common(const char *kind, HANDLE hwnd, const WCHAR *cmd, i
         ? tt_NdfCreateWebIncident((const WCHAR *)cmdline.c_str(), &h)
         : tt_NdfCreateConnectivityIncident(&h);
     if (hr == 0 && h) {
-        tt_NdfExecuteDiagnosis(h, hwnd);
+        (void)hwnd;
+        (void)ndf_valid<true>(h);
         tt_NdfCloseIncident(h);
         tt_set_last_error(ERROR_SUCCESS);
     } else {
@@ -10431,7 +10433,7 @@ static WINAPI DWORD tt_CompressPhoneNumber(const WCHAR *uncompressed, WCHAR *com
     return ERROR_SUCCESS;
 }
 
-static WINAPI DWORD tt_MprAdminBufferFree(void *p)
+static WINAPI __attribute__((noinline)) DWORD tt_MprAdminBufferFree(void *p)
 {
     if (!p) return ERROR_SUCCESS;
     bool owned = false;
@@ -10856,13 +10858,12 @@ static WINAPI DWORD tt_MprConfigTransportDelete(HANDLE hSrv, HANDLE hTrans)
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
     return sit->second.transports.erase(hTrans) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
 }
-static WINAPI DWORD tt_MprConfigTransportGetHandle(HANDLE hSrv, DWORD tid, HANDLE *phTrans)
+template <class LockT>
+static inline __attribute__((always_inline)) DWORD mpr_find_transport_handle(HANDLE hSrv, DWORD tid, HANDLE *phTrans)
 {
-    if (!phTrans || !tt_mem_writable(phTrans, sizeof(*phTrans))) return ERROR_INVALID_PARAMETER;
-    *phTrans = nullptr;
     HANDLE found = nullptr;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); LockT lk(st.mu);
         auto sit = st.servers.find(hSrv);
         if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
         for (const auto &kv : sit->second.transports) {
@@ -10872,6 +10873,12 @@ static WINAPI DWORD tt_MprConfigTransportGetHandle(HANDLE hSrv, DWORD tid, HANDL
     if (!found) return 902u /* ERROR_UNKNOWN_PROTOCOL_ID */;
     *phTrans = found;
     return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_MprConfigTransportGetHandle(HANDLE hSrv, DWORD tid, HANDLE *phTrans)
+{
+    if (!phTrans || !tt_mem_writable(phTrans, sizeof(*phTrans))) return ERROR_INVALID_PARAMETER;
+    *phTrans = nullptr;
+    return mpr_find_transport_handle<tt::ScopedLock>(hSrv, tid, phTrans);
 }
 static WINAPI DWORD tt_MprConfigTransportSetInfo(HANDLE hSrv, HANDLE hTrans, const BYTE *gInfo, DWORD gSz,
                                                  const BYTE *cInfo, DWORD cSz, const WCHAR *dllPath)
@@ -10906,7 +10913,7 @@ static WINAPI DWORD tt_MprAdminTransportSetInfo(HANDLE hSrv, DWORD tid, const BY
                                                 const BYTE *cInfo, DWORD cSz)
 {
     HANDLE th = nullptr;
-    DWORD rc = tt_MprConfigTransportGetHandle(hSrv, tid, &th);
+    DWORD rc = mpr_find_transport_handle<tt::SysvScopedLock>(hSrv, tid, &th);
     if (rc != ERROR_SUCCESS) return rc;
     return tt_MprConfigTransportSetInfo(hSrv, th, gInfo, gSz, cInfo, cSz, nullptr);
 }
@@ -10973,7 +10980,7 @@ static WINAPI DWORD tt_MprAdminTransportGetInfo(HANDLE hSrv, DWORD tid, BYTE **p
                                                 BYTE **ppC, DWORD *pCSz)
 {
     HANDLE th = nullptr;
-    DWORD rc = tt_MprConfigTransportGetHandle(hSrv, tid, &th);
+    DWORD rc = mpr_find_transport_handle<tt::SysvScopedLock>(hSrv, tid, &th);
     if (rc != ERROR_SUCCESS) return rc;
     return tt_MprConfigTransportGetInfo(hSrv, th, ppG, pGSz, ppC, pCSz, nullptr);
 }
@@ -11253,13 +11260,12 @@ static WINAPI DWORD tt_MprAdminInterfaceTransportRemove(HANDLE hSrv, HANDLE hIf,
     }
     return ERR_NOT_FOUND_;
 }
-static WINAPI DWORD tt_MprConfigInterfaceTransportGetHandle(HANDLE hSrv, HANDLE hIf, DWORD tid, HANDLE *phIfTrans)
+template <class LockT>
+static inline __attribute__((always_inline)) DWORD mpr_find_if_transport_handle(HANDLE hSrv, HANDLE hIf, DWORD tid, HANDLE *phIfTrans)
 {
-    if (!phIfTrans || !tt_mem_writable(phIfTrans, sizeof(*phIfTrans))) return ERROR_INVALID_PARAMETER;
-    *phIfTrans = nullptr;
     HANDLE found = nullptr;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); LockT lk(st.mu);
         auto sit = st.servers.find(hSrv);
         if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
         auto iit = sit->second.interfaces.find(hIf);
@@ -11271,6 +11277,12 @@ static WINAPI DWORD tt_MprConfigInterfaceTransportGetHandle(HANDLE hSrv, HANDLE 
     if (!found) return ERR_NOT_FOUND_;
     *phIfTrans = found;
     return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_MprConfigInterfaceTransportGetHandle(HANDLE hSrv, HANDLE hIf, DWORD tid, HANDLE *phIfTrans)
+{
+    if (!phIfTrans || !tt_mem_writable(phIfTrans, sizeof(*phIfTrans))) return ERROR_INVALID_PARAMETER;
+    *phIfTrans = nullptr;
+    return mpr_find_if_transport_handle<tt::ScopedLock>(hSrv, hIf, tid, phIfTrans);
 }
 static WINAPI DWORD tt_MprConfigInterfaceTransportGetInfo(HANDLE hSrv, HANDLE hIf, HANDLE hIfTrans, BYTE **ppInfo, DWORD *pSz)
 {
@@ -11305,7 +11317,7 @@ static WINAPI DWORD tt_MprConfigInterfaceTransportGetInfo(HANDLE hSrv, HANDLE hI
 static WINAPI DWORD tt_MprAdminInterfaceTransportGetInfo(HANDLE hSrv, HANDLE hIf, DWORD tid, BYTE **ppInfo, DWORD *pSz)
 {
     HANDLE th = nullptr;
-    DWORD rc = tt_MprConfigInterfaceTransportGetHandle(hSrv, hIf, tid, &th);
+    DWORD rc = mpr_find_if_transport_handle<tt::SysvScopedLock>(hSrv, hIf, tid, &th);
     if (rc != ERROR_SUCCESS) return rc;
     return tt_MprConfigInterfaceTransportGetInfo(hSrv, hIf, th, ppInfo, pSz);
 }
@@ -11331,7 +11343,7 @@ static WINAPI DWORD tt_MprConfigInterfaceTransportSetInfo(HANDLE hSrv, HANDLE hI
 static WINAPI DWORD tt_MprAdminInterfaceTransportSetInfo(HANDLE hSrv, HANDLE hIf, DWORD tid, const BYTE *info, DWORD sz)
 {
     HANDLE th = nullptr;
-    DWORD rc = tt_MprConfigInterfaceTransportGetHandle(hSrv, hIf, tid, &th);
+    DWORD rc = mpr_find_if_transport_handle<tt::SysvScopedLock>(hSrv, hIf, tid, &th);
     if (rc != ERROR_SUCCESS) return rc;
     return tt_MprConfigInterfaceTransportSetInfo(hSrv, hIf, th, info, sz);
 }
@@ -12032,7 +12044,7 @@ static WINAPI DWORD tt_MprAdminUserReadProfFlags(HANDLE hUser, DWORD *pFlags)
     if (!pFlags || !tt_mem_writable(pFlags, 4)) return ERROR_INVALID_PARAMETER;
     DWORD fl = 0;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         auto it = st.open_users.find(hUser);
         if (it == st.open_users.end()) return ERROR_INVALID_HANDLE;
         auto uit = st.users.find(it->second);
