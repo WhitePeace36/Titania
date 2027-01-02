@@ -7,6 +7,7 @@
 #include "util/fiber_tls.h"
 #include "util/code_ptr.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -497,11 +498,14 @@ template <class I> HRESULT PropsT<I>::GetValue(UINT32 i, UINT32 type, BYTE *v, U
         return S_OK;
     }
     if ((type != T_UNKNOWN && type != e->type) || n != e->size) { if (n) (void)tt_poke_zero(v, n); return E_INVALIDARG; }
-    if (n && !tt_probe_poke_copy(v, e->b, n)) return E_INVALIDARG;
     if (is_iface_prop(e->type) && e->color) {
-        if (e->name == "WicBitmapSource") {
+        BYTE val[sizeof(e->b)];
+        if (n) memcpy(val, e->b, n);
+        bool is_wic = (e->name == "WicBitmapSource");
+        tt::IUnknown *added = nullptr;
+        if (is_wic) {
             auto *hbox = new (std::nothrow) std::shared_ptr<WicSrcHold>();
-            if (!hbox) { if (n) (void)tt_poke_zero(v, n); return E_OUTOFMEMORY; }
+            if (!hbox) return E_OUTOFMEMORY;
             {
                 tt::SysvScopedLock l(g_bmpsrc_lock);
                 auto it = g_bmpsrc_map.find(static_cast<const void *>(this));
@@ -519,7 +523,7 @@ template <class I> HRESULT PropsT<I>::GetValue(UINT32 i, UINT32 type, BYTE *v, U
             unl.drain();
             if (*hbox && (*hbox)->src) {
                 tt::IUnknown *src = (*hbox)->src;
-                if (tt_probe_com_iface(src, 3, true)) { tt::AppCall ac; src->AddRef(); }
+                if (tt_probe_com_iface(src, 3, true)) { tt::AppCall ac; src->AddRef(); added = src; }
             }
             hu.end();
             {
@@ -528,9 +532,19 @@ template <class I> HRESULT PropsT<I>::GetValue(UINT32 i, UINT32 type, BYTE *v, U
                 if (hold && !tt_unwind_ending) hold.reset();
             }
         } else {
-            reinterpret_cast<tt::IUnknown *>(e->color)->AddRef();
+            added = reinterpret_cast<tt::IUnknown *>(e->color);
+            added->AddRef();
         }
+        if (n && !tt_probe_poke_copy(v, val, n)) {
+            if (added) {
+                if (is_wic) { FUnlock unl(t_flock_factory.get()); tt_com_release_safe_ms(added); }
+                else added->Release();
+            }
+            return E_INVALIDARG;
+        }
+        return S_OK;
     }
+    if (n && !tt_probe_poke_copy(v, e->b, n)) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -568,7 +582,7 @@ static bool describe(Bag *b, const Entry &e)
 }
 template <class I> HRESULT PropsT<I>::GetSubProperties(UINT32 i, ID2D1Properties **out)
 {
-    if (out && !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
+    if (out && !tt::com_clear(out)) return E_POINTER;
     Entry *e = find(i);
     if (!e) return D2DERR_INVALID_PROPERTY;
     if (!e->prop && e->list.empty() && e->type != T_ARRAY) return D2DERR_NO_SUBPROPERTIES;
@@ -601,9 +615,7 @@ template <class I> HRESULT PropsT<I>::GetSubProperties(UINT32 i, ID2D1Properties
         if (ok) { b->entries.push_back(std::move(en)); b->own = 1; }
     } else ok = describe(b, *e);
     if (!ok) { b->Release(); return E_OUTOFMEMORY; }
-    ID2D1Properties *res = b;
-    if (!tt_probe_poke_copy(out, &res, sizeof(res))) { b->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<ID2D1Properties *>(b), b);
 }
 
 /* ---- the effect ---- */
@@ -764,18 +776,20 @@ ULONG TT_NOSP Effect::Release()
     if (__builtin_expect(!r, 0)) { effect_release_last_cold(this); return 0; }
     return r;
 }
-HRESULT Effect::QueryInterface(const GUID &iid, void **out)
+HRESULT TT_NOSP Effect::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-    if (*piid == IID_IUnknown || *piid == IID_ID2D1Effect || *piid == IID_ID2D1Properties) *out = static_cast<ID2D1Effect *>(this);
-    else if (*piid == IID_ID2D1Image || *piid == IID_ID2D1Resource_) *out = &output;
+    if (!tt::com_clear(out)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_POINTER;
+    void *iface = nullptr;
+    if (g == IID_IUnknown || g == IID_ID2D1Effect || g == IID_ID2D1Properties) iface = static_cast<ID2D1Effect *>(this);
+    else if (g == IID_ID2D1Image || g == IID_ID2D1Resource_) iface = &output;
     else return E_NOINTERFACE;
-    AddRef();
-    if (QiScope *qs = t_qi_top.get(); *piid == IID_ID2D1Image && qs) { qs->token = &output; qs->net_refs = 1; }
-    return S_OK;
+    HRESULT hr = tt::com_publish(out, iface, this);
+    if (SUCCEEDED(hr)) {
+        if (QiScope *qs = t_qi_top.get(); g == IID_ID2D1Image && qs) { qs->token = &output; qs->net_refs = 1; }
+    }
+    return hr;
 }
 /* a value of the program: only numbers, fields that exist, and the documented range */
 static bool value_ok(const Entry &e, const BYTE *v)
@@ -1063,14 +1077,14 @@ HRESULT Effect::SetInputCount(UINT32 n)
 }
 void Effect::GetInput(UINT32 i, ID2D1Image **img)
 {
-    if (!img || !tt_mem_writable(img, sizeof *img)) return;
+    if (!tt::com_clear(img)) return;
     ID2D1Image *res = nullptr;
     {
         FLock l(dev->factory);
         res = i < inputs.size() ? inputs[i] : nullptr;
         if (res) res->AddRef();
     }
-    *img = res;
+    if (res) (void)tt::com_publish_owned(img, res);
 }
 /* ---- custom effects (ID2D1Factory1::RegisterEffectFromString / ID2D1EffectImpl) ---- */
 TT_GUID(IID_ID2D1EffectImpl_,      0xa248fd3f, 0x3e6c, 0x4e63, 0x9f, 0x03, 0x7f, 0x68, 0xec, 0xc9, 0x1d, 0xb9);
@@ -1827,9 +1841,8 @@ public:
     }
     HRESULT WINAPI TT_NOSP SetPixelShader(const GUID &id, UINT32 opts) override
     {
-        const GUID *pid = tt_refiid_ptr(id);
-        if (!pid || !tt_mem_readable(pid, sizeof(GUID)) || opts > 1u) return E_INVALIDARG;
-        GUID g = *pid;
+        GUID g{};
+        if (opts > 1u || !tt_probe_read_guid(tt_refiid_ptr(id), &g)) return E_INVALIDARG;
         FLock l(dev_->factory);
         if (!shader_loaded_locked(g)) return (HRESULT)0x80070490u;
         ps_id_ = g; has_ps_ = true; pixel_opts_ = opts;
@@ -1910,9 +1923,8 @@ public:
     }
     HRESULT WINAPI TT_NOSP SetComputeShader(const GUID &id) override
     {
-        const GUID *pid = tt_refiid_ptr(id);
-        if (!pid || !tt_mem_readable(pid, sizeof(GUID))) return E_INVALIDARG;
-        GUID g = *pid;
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(id), &g)) return E_INVALIDARG;
         FLock l(dev_->factory);
         if (!shader_loaded_locked(g)) return (HRESULT)0x80070490u;
         cs_id_ = g; has_cs_ = true;
@@ -2349,9 +2361,8 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1VertexBuffer_ }); }
     HRESULT WINAPI Map(BYTE **out, UINT32 size) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-        if (size > size_) return E_INVALIDARG;
-        return tt_probe_poke_copy(out, &data_, sizeof(*out)) ? S_OK : E_INVALIDARG;
+        if (!out || size > size_) return E_INVALIDARG;
+        return tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), data_) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI Unmap() override { return S_OK; }
 };
@@ -2383,17 +2394,14 @@ public:
     HRESULT WINAPI GetMaximumSupportedFeatureLevel(const UINT32 *levels, UINT32 count, UINT32 *max_level) override;
     HRESULT WINAPI CreateTransformNodeFromEffect(tt::IUnknown *effect, tt::IUnknown **out) override
     {
-        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         if (!effect) return E_INVALIDARG;
         ID2D1Effect *ef = nullptr;
         if (auto e = effect_of(effect)) {
             if (e->dev->factory != dev_->factory) return D2DERR_WRONG_FACTORY;
             ef = e.get();
             auto *tn = new (std::nothrow) EffectTransformNodeImpl(ef);
-            if (!tn) return E_OUTOFMEMORY;
-            tt::IUnknown *res = tn;
-            if (!tt_probe_poke_copy(out, &res, sizeof(res))) { tn->Release(); return E_POINTER; }
-            return S_OK;
+            return tt::com_publish_owned(out, static_cast<tt::IUnknown *>(tn), tn);
         }
         if (CustomEffect *ce = custom_effect_pin(effect)) {
             ID2D1Effect *cef = reinterpret_cast<ID2D1Effect *>(ce);
@@ -2403,61 +2411,53 @@ public:
             }
             auto *tn = new (std::nothrow) EffectTransformNodeImpl(cef);
             cef->Release();
-            if (!tn) return E_OUTOFMEMORY;
-            tt::IUnknown *res = tn;
-            if (!tt_probe_poke_copy(out, &res, sizeof(res))) { tn->Release(); return E_POINTER; }
-            return S_OK;
+            return tt::com_publish_owned(out, static_cast<tt::IUnknown *>(tn), tn);
         }
         return E_INVALIDARG;
     }
     HRESULT WINAPI CreateBlendTransform(UINT32 num_inputs, const void *desc, tt::IUnknown **out) override
     {
-        if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
+        if (!tt::com_clear(out)) return E_INVALIDARG;
         if (!num_inputs || !desc) return E_INVALIDARG;
         D2D1_BLEND_DESC_ bd{};
         if (!tt_probe_peek_copy(&bd, desc, sizeof(bd))) return E_INVALIDARG;
         auto *t = new (std::nothrow) BlendTransformImpl(num_inputs, bd);
         if (!t) return E_OUTOFMEMORY;
-        tt::IUnknown *res = t;
-        if (!tt_probe_poke_copy(out, &res, sizeof(res))) { t->Release(); return E_INVALIDARG; }
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<tt::IUnknown *>(t))) { t->Release(); return E_INVALIDARG; }
         return S_OK;
     }
     HRESULT WINAPI CreateBorderTransform(UINT32 mx, UINT32 my, tt::IUnknown **out) override
     {
-        if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
+        if (!tt::com_clear(out)) return E_INVALIDARG;
         auto *t = new (std::nothrow) BorderTransformImpl(mx, my);
         if (!t) return E_OUTOFMEMORY;
-        tt::IUnknown *res = t;
-        if (!tt_probe_poke_copy(out, &res, sizeof(res))) { t->Release(); return E_INVALIDARG; }
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<tt::IUnknown *>(t))) { t->Release(); return E_INVALIDARG; }
         return S_OK;
     }
     HRESULT WINAPI CreateOffsetTransform(D2D1_POINT_2L_ offset, tt::IUnknown **out) override
     {
-        if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
+        if (!tt::com_clear(out)) return E_INVALIDARG;
         auto *t = new (std::nothrow) OffsetTransformImpl(offset);
         if (!t) return E_OUTOFMEMORY;
-        tt::IUnknown *res = t;
-        if (!tt_probe_poke_copy(out, &res, sizeof(res))) { t->Release(); return E_INVALIDARG; }
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<tt::IUnknown *>(t))) { t->Release(); return E_INVALIDARG; }
         return S_OK;
     }
     HRESULT WINAPI CreateBoundsAdjustmentTransform(const void *rc, tt::IUnknown **out) override
     {
-        if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
+        if (!tt::com_clear(out)) return E_INVALIDARG;
         if (!rc) return E_INVALIDARG;
         D2D1_RECT_L_ r{};
         if (!tt_probe_peek_copy(&r, rc, sizeof(r))) return E_INVALIDARG;
         auto *t = new (std::nothrow) BoundsAdjustmentTransformImpl(r);
         if (!t) return E_OUTOFMEMORY;
-        tt::IUnknown *res = t;
-        if (!tt_probe_poke_copy(out, &res, sizeof(res))) { t->Release(); return E_INVALIDARG; }
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<tt::IUnknown *>(t))) { t->Release(); return E_INVALIDARG; }
         return S_OK;
     }
     HRESULT load_shader_common(const GUID &id, const BYTE *buf, UINT32 size, UINT16 stage)
     {
-        const GUID *pid = tt_refiid_ptr(id);
-        if (!pid || !tt_mem_readable(pid, sizeof(GUID))) return E_INVALIDARG;
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(id), &g)) return E_INVALIDARG;
         if (!buf || !size || !tt_mem_readable(buf, size)) return E_INVALIDARG;
-        GUID g = *pid;
         Device *d = dev_;
         d->AddRef();
         tt::UnwindUndo dev_u(static_cast<ID2D1Device7 *>(d), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
@@ -2470,7 +2470,8 @@ public:
         if (found) { dev_u.end(); d->Release(); return S_OK; }
         tt::BoxVec<BYTE> copy;
         if (!copy.v || !tt::try_vec_grow(*copy.v, size)) { dev_u.end(); d->Release(); return E_OUTOFMEMORY; }
-        copy.v->assign(buf, buf + size);
+        copy.v->resize(size);
+        if (!tt_probe_peek_copy(copy.v->data(), buf, size)) { dev_u.end(); d->Release(); return E_INVALIDARG; }
         if (!dxbc_is_stage(copy.v->data(), size, stage)) { dev_u.end(); d->Release(); return E_INVALIDARG; }
         void *ps = nullptr;
         if (stage == 0 && d->dev) {
@@ -2501,9 +2502,8 @@ public:
     HRESULT WINAPI LoadComputeShader(const GUID &id, const BYTE *buf, UINT32 size) override { return load_shader_common(id, buf, size, 5); }
     BOOL WINAPI TT_NOSP IsShaderLoaded(const GUID &id) override
     {
-        const GUID *pid = tt_refiid_ptr(id);
-        if (!pid || !tt_mem_readable(pid, sizeof(GUID))) return FALSE;
-        GUID g = *pid;
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(id), &g)) return FALSE;
         FLock l(dev_->factory);
         for (const auto &s : dev_->loaded_shaders) if (s.id == g) return TRUE;
         return FALSE;
@@ -2647,6 +2647,7 @@ public:
         }
         auto *vb = new (std::nothrow) VertexBufferImpl(buf, props.byteWidth);
         if (!vb) { tt_heap_free(buf); return E_OUTOFMEMORY; }
+        bool inserted_id = false;
         if (has_id) {
             tt::IUnknown *existing = nullptr;
             bool oom = false;
@@ -2659,6 +2660,7 @@ public:
                 } else if (tt::try_hash_insert_probe(vb_list)) {
                     vb_list.emplace(id, vb);
                     vb->AddRef();
+                    inserted_id = true;
                 } else {
                     oom = true;
                 }
@@ -2669,17 +2671,29 @@ public:
             }
             if (existing) {
                 vb->Release();
-                if (!tt_probe_poke_copy(out, &existing, sizeof existing)) { existing->Release(); return E_INVALIDARG; }
+                if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), existing)) { existing->Release(); return E_INVALIDARG; }
                 return S_OK;
             }
         }
-        tt::IUnknown *vb_out = static_cast<tt::IUnknown *>(vb);
-        if (!tt_probe_poke_copy(out, &vb_out, sizeof vb_out)) { vb->Release(); return E_INVALIDARG; }
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<tt::IUnknown *>(vb))) {
+            bool erased = false;
+            if (inserted_id) {
+                FLock l(dev_->factory);
+                auto it = vb_list.find(id);
+                if (it != vb_list.end() && it->second == vb) {
+                    vb_list.erase(it);
+                    erased = true;
+                }
+            }
+            if (erased) vb->Release();
+            vb->Release();
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI FindVertexBuffer(const GUID *resource_id, tt::IUnknown **out) override
     {
-        if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
+        if (!tt::com_clear(out)) return E_INVALIDARG;
         GUID id{};
         if (!resource_id || !tt_probe_peek_copy(&id, resource_id, sizeof(GUID))) return E_INVALIDARG;
         tt::IUnknown *found = nullptr;
@@ -2690,7 +2704,7 @@ public:
             if (it != vb_list.end()) { found = it->second; found->AddRef(); }
         }
         if (found) {
-            if (!tt_probe_poke_copy(out, &found, sizeof(found))) { found->Release(); return E_INVALIDARG; }
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), found)) { found->Release(); return E_INVALIDARG; }
             return S_OK;
         }
         return (HRESULT)0x80070490u; /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
@@ -2738,15 +2752,14 @@ class CustomEffect final : public PropsT<ID2D1Effect> {
 public:
     struct Output final : ID2D1Image {
         CustomEffect *e;
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return e->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return e->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return e->AddRef(); }
         ULONG WINAPI TT_NOSP Release() override { return e->Release(); }
         void WINAPI GetFactory(ID2D1Factory **f) override
         {
             if (!f) return;
             ID2D1Factory *fac = e->dev->factory;
-            fac->AddRef();
-            if (!tt_poke_copy(f, &fac, sizeof fac)) fac->Release();
+            (void)tt::com_publish(f, fac);
         }
     } output;
     LONG refs = 1;
@@ -2917,18 +2930,20 @@ public:
         }
         return false;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_IUnknown || *piid == IID_ID2D1Effect || *piid == IID_ID2D1Properties) *out = static_cast<ID2D1Effect *>(this);
-        else if (*piid == IID_ID2D1Image || *piid == IID_ID2D1Resource_) *out = &output;
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_POINTER;
+        void *iface = nullptr;
+        if (g == IID_IUnknown || g == IID_ID2D1Effect || g == IID_ID2D1Properties) iface = static_cast<ID2D1Effect *>(this);
+        else if (g == IID_ID2D1Image || g == IID_ID2D1Resource_) iface = &output;
         else return E_NOINTERFACE;
-        AddRef();
-        if (QiScope *qs = t_qi_top.get(); *piid == IID_ID2D1Image && qs) { qs->token = &output; qs->net_refs = 1; }
-        return S_OK;
+        HRESULT hr = tt::com_publish(out, iface, this);
+        if (SUCCEEDED(hr)) {
+            if (QiScope *qs = t_qi_top.get(); g == IID_ID2D1Image && qs) { qs->token = &output; qs->net_refs = 1; }
+        }
+        return hr;
     }
     ULONG WINAPI AddRef() override
     {
@@ -3073,7 +3088,7 @@ public:
                 if (i != P_CACHED) { pending_change |= 1u; dirty_all = true; dirty.clear(); }
             }
         }
-        if (old_unk) { tt::AppCall ac; old_unk->Release(); }
+        if (old_unk) tt_com_release_safe_ms(old_unk);
         return nu_pre ? E_INVALIDARG : S_OK;
     }
     HRESULT WINAPI GetValue(UINT32 i, UINT32 type, BYTE *v, UINT32 n) override
@@ -3101,11 +3116,20 @@ public:
         BYTE dummy = 0;
         BYTE *dst = n ? tmp.get() : &dummy;
         HRESULT hr;
+        bool is_iface = false;
         {
             FLock l(dev->factory);
+            if (Entry *e = find(i)) is_iface = is_iface_prop(e->type);
             hr = PropsT<ID2D1Effect>::GetValue(i, type, dst, n);
         }
-        if (n && (SUCCEEDED(hr) || hr == E_INVALIDARG) && !tt_poke_copy(v, tmp.get(), n)) return E_INVALIDARG;
+        if (n && (SUCCEEDED(hr) || hr == E_INVALIDARG) && !tt_poke_copy(v, tmp.get(), n)) {
+            if (SUCCEEDED(hr) && is_iface && n >= sizeof(tt::IUnknown *)) {
+                tt::IUnknown *leaked = nullptr;
+                memcpy(&leaked, tmp.get(), sizeof(leaked));
+                if (leaked) safe_guest_release(leaked);
+            }
+            return E_INVALIDARG;
+        }
         return hr;
     }
     HRESULT WINAPI GetSubProperties(UINT32 i, ID2D1Properties **out) override
@@ -3278,7 +3302,6 @@ public:
     {
         if (!img || !tt_mem_writable(img, sizeof(*img))) return;
         tt::SelfPin<tt::IUnknown> self_pin(static_cast<ID2D1Effect *>(this));
-        ID2D1Image *z = nullptr;
         ImgPin ref_pin;
         {
             FLock l(dev->factory);
@@ -3290,18 +3313,16 @@ public:
         ID2D1Image *res = (ref_pin.p && ref_pin.p->img) ? ref_pin.p->img : nullptr;
         if (res) {
             { tt::AppCall ac; res->AddRef(); }
-            if (!tt_probe_poke_copy(img, &res, sizeof res)) safe_guest_release(res);
+            (void)tt::com_publish_guest_owned(img, res);
         } else {
-            (void)tt_probe_poke_copy(img, &z, sizeof z);
+            (void)tt::com_clear(img);
         }
     }
     UINT32 WINAPI GetInputCount() override { FLock l(dev->factory); return (UINT32)inputs.size(); }
     void WINAPI GetOutput(ID2D1Image **img) override
     {
         if (!img) return;
-        ID2D1Image *out_img = &output;
-        AddRef();
-        if (!tt_poke_copy(img, &out_img, sizeof out_img)) Release();
+        (void)tt::com_publish(img, static_cast<ID2D1Image *>(&output), this);
     }
 };
 
@@ -3435,9 +3456,8 @@ HRESULT WINAPI Factory::RegisterEffectFromStream(const GUID &clsid, tt::IUnknown
 }
 HRESULT WINAPI Factory::UnregisterEffect(const GUID &clsid)
 {
-    const GUID *pclsid = tt_refiid_ptr(clsid);
-    if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID))) return E_INVALIDARG;
-    GUID g = *pclsid;
+    GUID g{};
+    if (!tt_probe_read_guid(tt_refiid_ptr(clsid), &g)) return E_INVALIDARG;
     FLock l(this);
     auto *reg = static_cast<CustomRegistry *>(custom_effects);
     if (!reg) return D2DERR_EFFECT_IS_NOT_REGISTERED;
@@ -3452,11 +3472,9 @@ HRESULT WINAPI Factory::UnregisterEffect(const GUID &clsid)
 
 HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out, std::shared_ptr<VertexBufferCache> vb_cache)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    const GUID *pclsid = tt_refiid_ptr(clsid);
-    if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID))) return E_INVALIDARG;
-    GUID g = *pclsid;
+    if (!tt::com_clear(out)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_read_guid(tt_refiid_ptr(clsid), &g)) return E_INVALIDARG;
     if (const EffectDesc *k = desc_of(g)) {
         auto *e = new (std::nothrow) Effect(d, *k);
         if (!e) return E_OUTOFMEMORY;
@@ -3465,8 +3483,7 @@ HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out, std::sha
             return E_OUTOFMEMORY;
         }
         e->publish();
-        if (!tt_poke(out, static_cast<tt::IUnknown *>(e))) { e->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, static_cast<tt::IUnknown *>(static_cast<ID2D1Effect *>(e)), e);
     }
     struct CreateState {
         std::shared_ptr<CustomEffectDesc> cd;
@@ -3516,7 +3533,7 @@ HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out, std::sha
     { tt::AppCall ac; hr = impl->Initialize(ectx, graph); }
     if (FAILED(hr)) return hr;
     ce->publish();
-    if (!tt_poke(out, static_cast<tt::IUnknown *>(static_cast<ID2D1Effect *>(ce)))) return E_POINTER;
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<tt::IUnknown *>(static_cast<ID2D1Effect *>(ce)))) return E_POINTER;
     ce_pin.detach();
     return S_OK;
 }
@@ -3542,17 +3559,16 @@ HRESULT Factory::GetRegisteredEffects(GUID *out, UINT32 n, UINT32 *returned, UIN
     }
     if (!list.empty() && !tt_probe_poke_copy(out, list.data(), list.size() * sizeof(GUID))) return E_INVALIDARG;
     UINT32 ret_n = (UINT32)list.size();
-    if (returned && !tt_poke<false>(returned, ret_n)) return E_INVALIDARG;
-    if (registered && !tt_poke<false>(registered, total)) return E_INVALIDARG;
+    if (returned && !tt::com_poke_u32_ms(returned, ret_n)) return E_INVALIDARG;
+    if (registered && !tt::com_poke_u32_ms(registered, total)) return E_INVALIDARG;
     return out && list.size() < total ? D2DERR_INSUFFICIENT_BUFFER : S_OK;
 }
 /* Windows' object has the types and sub-properties of an effect, but no values, and is one per effect */
 HRESULT Factory::GetEffectProperties(const GUID &clsid, tt::IUnknown **out)
 {
-    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
-    const GUID *pclsid = tt_refiid_ptr(clsid);
+    if (!tt::com_clear(out)) return E_POINTER;
     GUID g{};
-    if (!pclsid || !tt_probe_peek_copy(&g, pclsid, sizeof(GUID))) return E_INVALIDARG;
+    if (!tt_probe_read_guid(tt_refiid_ptr(clsid), &g)) return E_INVALIDARG;
     const EffectDesc *d = desc_of(g);
     if (d) {
         tt::IUnknown *res = nullptr;
@@ -3574,8 +3590,7 @@ HRESULT Factory::GetEffectProperties(const GUID &clsid, tt::IUnknown **out)
             p->AddRef();
             res = p;
         }
-        if (!tt_probe_poke_copy(out, &res, sizeof(res))) { res->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, res);
     }
     std::shared_ptr<CustomEffectDesc> cd;
     {
@@ -3619,9 +3634,7 @@ HRESULT Factory::GetEffectProperties(const GUID &clsid, tt::IUnknown **out)
     b->entries.push_back(std::move(e));
     if (!try_make_entry(e, P_MAX_INPUTS, "MaxInputs", T_UINT32, cd->max_inputs)) { b->Release(); return E_OUTOFMEMORY; }
     b->entries.push_back(std::move(e));
-    tt::IUnknown *res = b;
-    if (!tt_probe_poke_copy(out, &res, sizeof(res))) { b->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<tt::IUnknown *>(b), b);
 }
 
 static CustomEffect *custom_effect_pin(tt::IUnknown *o)
