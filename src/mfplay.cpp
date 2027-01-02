@@ -1103,9 +1103,9 @@ public:
         return false;
     }
 
-    bool is_shutdown()
+    template <bool Sysv = false> bool is_shutdown()
     {
-        tt::ScopedLock l(lock_);
+        std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> l(lock_);
         return shutdown_;
     }
 
@@ -3247,7 +3247,7 @@ ULONG WINAPI TT_NOSP PlayerPropertyStore::Release() { return player_->Release();
 HRESULT WINAPI PlayerPropertyStore::GetCount(DWORD *cProps)
 {
     if (!cProps) return E_POINTER;
-    if (player_->is_shutdown()) return MF_E_SHUTDOWN;
+    if (player_->is_shutdown<true>()) return MF_E_SHUTDOWN;
     IPropertyStore_mfp *ps = player_->ensure_props();
     if (!ps) return E_NOTIMPL;
     HRESULT hr = ps->GetCount(cProps);
@@ -3257,7 +3257,7 @@ HRESULT WINAPI PlayerPropertyStore::GetCount(DWORD *cProps)
 HRESULT WINAPI PlayerPropertyStore::GetAt(DWORD iProp, PROPERTYKEY *pkey)
 {
     if (!pkey) return E_POINTER;
-    if (player_->is_shutdown()) return MF_E_SHUTDOWN;
+    if (player_->is_shutdown<true>()) return MF_E_SHUTDOWN;
     IPropertyStore_mfp *ps = player_->ensure_props();
     if (!ps) return E_NOTIMPL;
     HRESULT hr = ps->GetAt(iProp, pkey);
@@ -3267,7 +3267,7 @@ HRESULT WINAPI PlayerPropertyStore::GetAt(DWORD iProp, PROPERTYKEY *pkey)
 HRESULT WINAPI PlayerPropertyStore::GetValue(const PROPERTYKEY *key, PROPVARIANT *pv)
 {
     if (!key || !pv) return E_POINTER;
-    if (player_->is_shutdown()) return MF_E_SHUTDOWN;
+    if (player_->is_shutdown<true>()) return MF_E_SHUTDOWN;
     IPropertyStore_mfp *ps = player_->ensure_props();
     if (!ps) return E_NOTIMPL;
     HRESULT hr = ps->GetValue(key, pv);
@@ -3277,7 +3277,7 @@ HRESULT WINAPI PlayerPropertyStore::GetValue(const PROPERTYKEY *key, PROPVARIANT
 HRESULT WINAPI PlayerPropertyStore::SetValue(const PROPERTYKEY *key, const PROPVARIANT *pv)
 {
     if (!key || !pv) return E_POINTER;
-    if (player_->is_shutdown()) return MF_E_SHUTDOWN;
+    if (player_->is_shutdown<true>()) return MF_E_SHUTDOWN;
     IPropertyStore_mfp *ps = player_->ensure_props();
     if (!ps) return E_NOTIMPL;
     HRESULT hr = ps->SetValue(key, pv);
@@ -3286,7 +3286,7 @@ HRESULT WINAPI PlayerPropertyStore::SetValue(const PROPERTYKEY *key, const PROPV
 }
 HRESULT WINAPI PlayerPropertyStore::Commit()
 {
-    if (player_->is_shutdown()) return MF_E_SHUTDOWN;
+    if (player_->is_shutdown<true>()) return MF_E_SHUTDOWN;
     IPropertyStore_mfp *ps = player_->ensure_props();
     if (!ps) return E_NOTIMPL;
     HRESULT hr = ps->Commit();
@@ -3311,7 +3311,7 @@ HRESULT WINAPI SessionCallback::Invoke(IMFAsyncResult_ *r)
     if (!session_ || session_->EndGetEvent(r, &ev) < 0 || !ev) return S_OK;
     MediaEventType t = 0;
     ev->GetType(&t);
-    if (t != MESessionClosed && !player_->is_shutdown())
+    if (t != MESessionClosed && !player_->is_shutdown<true>())
         session_->BeginGetEvent(this, nullptr);
     Cmd c;
     c.kind = C_SESSION_EVENT;
@@ -3472,7 +3472,7 @@ HRESULT WINAPI MediaItem::GetMediaPlayer(IMFPMediaPlayer_ **ppMediaPlayer)
 HRESULT WINAPI MediaItem::GetURL(WCHAR **ppwszURL)
 {
     if (!tt::com_clear(ppwszURL)) return E_POINTER;
-    if (player_->is_shutdown()) return MF_E_SHUTDOWN;
+    if (player_->is_shutdown<true>()) return MF_E_SHUTDOWN;
     std::u16string url_copy;
     {
         tt::SysvScopedLock l(lock_);
@@ -3594,7 +3594,7 @@ HRESULT MediaItem::inspect_streams(const GUID &want_major, BOOL *pfHas, BOOL *pf
 {
     if (!pfHas && !pfSelected) return E_POINTER;
     if ((pfHas && !tt_probe_write_obj(pfHas)) || (pfSelected && !tt_probe_write_obj(pfSelected))) return E_POINTER;
-    if (player_->is_shutdown()) return MF_E_SHUTDOWN;
+    if (player_->is_shutdown<true>()) return MF_E_SHUTDOWN;
     tt::ComBox<IMFPresentationDescriptor_> pd_tmp;
     {
         tt::SysvScopedLock l(lock_);
@@ -3673,7 +3673,7 @@ HRESULT WINAPI TT_NOSP MediaItem::GetDuration(const GUID *guidPositionType, PROP
 HRESULT WINAPI MediaItem::GetNumberOfStreams(DWORD *pdwStreamCount)
 {
     if (!tt_probe_write_obj(pdwStreamCount)) return E_POINTER;
-    if (player_->is_shutdown()) return MF_E_SHUTDOWN;
+    if (player_->is_shutdown<true>()) return MF_E_SHUTDOWN;
     tt::ComBox<IMFPresentationDescriptor_> pd_tmp;
     { tt::SysvScopedLock l(lock_); pd_tmp = pd_; }
     tt::ComBoxPin<IMFPresentationDescriptor_> pd(std::move(pd_tmp));
@@ -3687,7 +3687,7 @@ HRESULT WINAPI MediaItem::GetNumberOfStreams(DWORD *pdwStreamCount)
 HRESULT WINAPI MediaItem::GetStreamSelection(DWORD dwStreamIndex, BOOL *pfEnabled)
 {
     if (!tt_probe_write_obj(pfEnabled)) return E_POINTER;
-    if (player_->is_shutdown()) return MF_E_SHUTDOWN;
+    if (player_->is_shutdown<true>()) return MF_E_SHUTDOWN;
     tt::ComBox<IMFPresentationDescriptor_> pd_tmp;
     { tt::SysvScopedLock l(lock_); pd_tmp = pd_; }
     tt::ComBoxPin<IMFPresentationDescriptor_> pd(std::move(pd_tmp));
@@ -3704,7 +3704,7 @@ HRESULT WINAPI MediaItem::GetStreamSelection(DWORD dwStreamIndex, BOOL *pfEnable
 }
 HRESULT WINAPI MediaItem::SetStreamSelection(DWORD dwStreamIndex, BOOL fEnabled)
 {
-    if (player_->is_shutdown()) return MF_E_SHUTDOWN;
+    if (player_->is_shutdown<true>()) return MF_E_SHUTDOWN;
     tt::ComBox<IMFPresentationDescriptor_> pd_tmp;
     { tt::SysvScopedLock l(lock_); pd_tmp = pd_; }
     tt::ComBoxPin<IMFPresentationDescriptor_> pd(std::move(pd_tmp));
@@ -3716,7 +3716,7 @@ HRESULT WINAPI MediaItem::GetStreamAttribute(DWORD dwStreamIndex, const GUID *gu
 {
     GUID key;
     if (!guidMFAttribute || !pvValue || !tt_probe_read_guid(guidMFAttribute, &key) || !tt_probe_write_obj(pvValue)) return E_POINTER;
-    if (player_->is_shutdown()) return MF_E_SHUTDOWN;
+    if (player_->is_shutdown<true>()) return MF_E_SHUTDOWN;
     tt::ComBox<IMFPresentationDescriptor_> pd_tmp;
     { tt::SysvScopedLock l(lock_); pd_tmp = pd_; }
     tt::ComBoxPin<IMFPresentationDescriptor_> pd(std::move(pd_tmp));
@@ -3738,7 +3738,7 @@ HRESULT WINAPI MediaItem::GetPresentationAttribute(const GUID *guidMFAttribute, 
 {
     GUID key;
     if (!guidMFAttribute || !pvValue || !tt_probe_read_guid(guidMFAttribute, &key) || !tt_probe_write_obj(pvValue)) return E_POINTER;
-    if (player_->is_shutdown()) return MF_E_SHUTDOWN;
+    if (player_->is_shutdown<true>()) return MF_E_SHUTDOWN;
     tt::ComBox<IMFPresentationDescriptor_> pd_tmp;
     { tt::SysvScopedLock l(lock_); pd_tmp = pd_; }
     tt::ComBoxPin<IMFPresentationDescriptor_> pd(std::move(pd_tmp));
@@ -3760,7 +3760,7 @@ HRESULT WINAPI MediaItem::GetCharacteristics(DWORD *pCharacteristics)
 }
 HRESULT WINAPI MediaItem::SetStreamSink(DWORD dwStreamIndex, tt::IUnknown *pMediaSink)
 {
-    if (player_->is_shutdown()) return MF_E_SHUTDOWN;
+    if (player_->is_shutdown<true>()) return MF_E_SHUTDOWN;
     if (pMediaSink && !tt_probe_com_iface(pMediaSink, 3, true)) return E_INVALIDARG;
     tt::SelfPin<MediaItem> self_pin(this);
     tt::ComBox<tt::IUnknown> next, old;
@@ -3793,7 +3793,7 @@ HRESULT WINAPI MediaItem::SetStreamSink(DWORD dwStreamIndex, tt::IUnknown *pMedi
 HRESULT WINAPI MediaItem::GetMetadata(IPropertyStore_mfp **ppMetadataStore)
 {
     if (!tt::com_clear(ppMetadataStore)) return E_POINTER;
-    if (player_->is_shutdown()) return MF_E_SHUTDOWN;
+    if (player_->is_shutdown<true>()) return MF_E_SHUTDOWN;
     tt::ComBox<IPropertyStore_mfp> snap;
     {
         tt::SysvScopedLock l(lock_);

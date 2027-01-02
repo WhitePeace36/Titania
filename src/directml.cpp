@@ -38,6 +38,16 @@
 
 namespace tt_dml {
 
+template <class T> static inline tt::ComPtr<T> acquire_live(const void *p)
+{
+    if (!p) return {};
+    auto &ls = T::live();
+    tt::SysvScopedLock l(ls.lock);
+    auto it = ls.map.find(p);
+    if (it == ls.map.end() || !it->second->try_addref()) return {};
+    return tt::ComPtr<T>(it->second);
+}
+
 using UINT32 = uint32_t;
 using INT32  = int32_t;
 using UINT16 = uint16_t;
@@ -2010,7 +2020,7 @@ public:
             next.reserve(operatorCount);
         }
         for (UINT32 i = 0; i < operatorCount; ++i) {
-            auto co = DmlCompiledOperator::acquire(snap[i]);
+            auto co = acquire_live<DmlCompiledOperator>(snap[i]);
             if (!co || co->device() != dev_) return E_INVALIDARG;
             next.push_back(std::move(co));
         }
@@ -2262,11 +2272,11 @@ public:
             DML_BINDING_TABLE_DESC d = {};
             if (!tt_peek_copy(&d, desc, sizeof(d))) { recycle_bind_state(st); return E_POINTER; }
             if (d.Dispatchable) {
-                auto co = DmlCompiledOperator::acquire(d.Dispatchable);
+                auto co = acquire_live<DmlCompiledOperator>(d.Dispatchable);
                 if (co) {
                     next_disp = tt::ComBox<tt::IUnknown>::retain(static_cast<IDMLCompiledOperator *>(co.get()));
                 } else {
-                    auto init = DmlOperatorInitializer::acquire(d.Dispatchable);
+                    auto init = acquire_live<DmlOperatorInitializer>(d.Dispatchable);
                     if (!init) { recycle_bind_state(st); return E_INVALIDARG; }
                     next_disp = tt::ComBox<tt::IUnknown>::retain(static_cast<IDMLOperatorInitializer *>(init.get()));
                 }
@@ -2538,7 +2548,7 @@ public:
         GUID iid = {};
         if (!tt_probe_guid_ref(riid, &iid)) return E_POINTER;
         if (flags & ~DML_EXECUTION_FLAG_VALID_MASK) return E_INVALIDARG;
-        auto live_op = DmlOperator::acquire(op);
+        auto live_op = acquire_live<DmlOperator>(op);
         if (!live_op || live_op->device() != this) return E_INVALIDARG;
         auto *co = new (std::nothrow) DmlCompiledOperator(this, live_op->spec(), flags);
         if (!co) return E_OUTOFMEMORY;
@@ -2609,7 +2619,7 @@ public:
         for (UINT32 i = 0; i < count; ++i) {
             IDMLPageable *p = nullptr;
             if (!tt_peek_copy(&p, ppObjects + i, sizeof(p))) return E_INVALIDARG;
-            if (!p || (!DmlCompiledOperator::acquire(p) && !DmlOperatorInitializer::acquire(p)))
+            if (!p || (!acquire_live<DmlCompiledOperator>(p) && !acquire_live<DmlOperatorInitializer>(p)))
                 return E_INVALIDARG;
         }
         return S_OK;
@@ -2711,7 +2721,7 @@ public:
                 DML_OPERATOR_GRAPH_NODE_DESC opnd = {};
                 if (!nd.Desc || !tt_peek_copy(&opnd, nd.Desc, sizeof(opnd)))
                     return E_INVALIDARG;
-                auto live_op = DmlOperator::acquire(opnd.Operator);
+                auto live_op = acquire_live<DmlOperator>(opnd.Operator);
                 if (!live_op || live_op->device() != this) return E_INVALIDARG;
                 plan.nodes[i].is_constant = false;
                 plan.nodes[i].spec = live_op->spec();
@@ -3218,13 +3228,13 @@ void WINAPI DmlCommandRecorder::RecordDispatch(tt::IUnknown *commandList, IDMLDi
                                                                      IDMLBindingTable *bindings)
 {
     if (!tt_probe_com_iface(commandList, 3, true)) return;
-    auto bt = DmlBindingTable::acquire(bindings);
+    auto bt = acquire_live<DmlBindingTable>(bindings);
     if (!bt) return;
 
     /* OperatorInitializer requires no persistent state setup for our CPU kernels */
-    if (DmlOperatorInitializer::acquire(dispatchable)) return;
+    if (acquire_live<DmlOperatorInitializer>(dispatchable)) return;
 
-    auto co = DmlCompiledOperator::acquire(dispatchable);
+    auto co = acquire_live<DmlCompiledOperator>(dispatchable);
     if (!co) return;
 
     auto *st = alloc_dispatch_state();

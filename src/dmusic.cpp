@@ -4836,7 +4836,15 @@ public:
 
     static LONG safe_volume_of(IDirectMusicAudioPath_ *ap)
     {
-        tt::ComPtr<DirectMusicAudioPathObj> o = live().acquire(ap);
+        if (!ap) return 0;
+        DirectMusicAudioPathObj *raw = nullptr;
+        {
+            auto &ls = live();
+            tt::SysvScopedLock l(ls.lock);
+            auto it = ls.map.find(ap);
+            if (it != ls.map.end() && it->second->try_addref()) raw = it->second;
+        }
+        tt::ComPtr<DirectMusicAudioPathObj> o(raw);
         return o ? o->get_volume() : 0;
     }
 
@@ -4918,7 +4926,11 @@ public:
     IDirectMusicAudioPath_ *raw_audiopath() const { return audiopath_.get(); }
     void set_seek(MUSIC_TIME_ s) { tt::SysvScopedLock l(mtx_); seek_ = s; }
     void mark_finished() { tt::SysvScopedLock l(mtx_); finished_ = true; }
-    bool is_finished() { tt::ScopedLock l(mtx_); return finished_; }
+    template <bool Sysv = false> bool is_finished()
+    {
+        std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> l(mtx_);
+        return finished_;
+    }
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
@@ -5287,13 +5299,14 @@ public:
         if (!put_guest(pmtLength, len)) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI SetLength(MUSIC_TIME_ mtLength) override
+    template <bool Sysv = false> HRESULT set_length_impl(MUSIC_TIME_ mtLength)
     {
         if (mtLength < 0) return E_INVALIDARG;
-        tt::ScopedLock l(mtx_);
+        std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> l(mtx_);
         length_ = mtLength;
         return S_OK;
     }
+    HRESULT WINAPI SetLength(MUSIC_TIME_ mtLength) override { return set_length_impl<false>(mtLength); }
     HRESULT WINAPI TT_NOSP GetRepeats(DWORD *pdwRepeats) override
     {
         if (!pdwRepeats || !tt_mem_writable(pdwRepeats, sizeof(DWORD))) return E_POINTER;
@@ -6253,7 +6266,7 @@ private:
         tt::UnwindUndo spawn_undo(nullptr, undo_player_spawn, /*at_end=*/true);
         {
             tt::SysvScopedLock l(mtx_);
-            if (!inited_ || st->is_finished() || !tt::try_vec_grow(active_plays_, active_plays_.size() + 1)) return;
+            if (!inited_ || st->is_finished<true>() || !tt::try_vec_grow(active_plays_, active_plays_.size() + 1)) return;
             active_plays_.push_back(std::move(play));
             if (!player_thr_ && !player_spawning_ && !player_stop_) {
                 tok = new (std::nothrow) PlayerSpawnToken();
@@ -7180,13 +7193,13 @@ public:
         if (!(flags & (DMUS_PMSGF_REFTIME_ | DMUS_PMSGF_MUSICTIME_))) return E_INVALIDARG;
         if ((flags & DMUS_PMSGF_MUSICTIME_) && !(flags & DMUS_PMSGF_REFTIME_)) {
             REFERENCE_TIME rt = 0;
-            if (MusicToReferenceTime(snap.mtTime, &rt) >= 0) {
+            if (music_to_reftime_impl<true>(snap.mtTime, &rt) >= 0) {
                 if (!put_guest(&pPMSG->rtTime, rt)) return E_POINTER;
                 flags |= DMUS_PMSGF_REFTIME_;
             }
         } else if ((flags & DMUS_PMSGF_REFTIME_) && !(flags & DMUS_PMSGF_MUSICTIME_)) {
             MUSIC_TIME_ mt = 0;
-            if (ReferenceToMusicTime(snap.rtTime, &mt) >= 0) {
+            if (reftime_to_music_impl<true>(snap.rtTime, &mt) >= 0) {
                 if (!put_guest(&pPMSG->mtTime, mt)) return E_POINTER;
                 flags |= DMUS_PMSGF_MUSICTIME_;
             }
@@ -7238,13 +7251,13 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI TT_NOSP MusicToReferenceTime(MUSIC_TIME_ mtTime, REFERENCE_TIME *prtTime) override
+    template <bool Sysv = false> HRESULT music_to_reftime_impl(MUSIC_TIME_ mtTime, REFERENCE_TIME *prtTime)
     {
         if (!prtTime || !tt_mem_writable(prtTime, sizeof(REFERENCE_TIME))) return E_POINTER;
         if (!put_guest(prtTime, (REFERENCE_TIME)0)) return E_POINTER;
         REFERENCE_TIME base = 0;
         {
-            tt::ScopedLock l(mtx_);
+            std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> l(mtx_);
             if (!inited_) return DMUS_E_NO_MASTER_CLOCK_;
             base = start_rt_;
         }
@@ -7252,13 +7265,17 @@ public:
         REFERENCE_TIME out = base + mul_div_i64((int64_t)mtTime, 5000000, (int64_t)DMUS_PPQ_);
         return put_guest(prtTime, out) ? S_OK : E_POINTER;
     }
-    HRESULT WINAPI TT_NOSP ReferenceToMusicTime(REFERENCE_TIME rtTime, MUSIC_TIME_ *pmtTime) override
+    HRESULT WINAPI TT_NOSP MusicToReferenceTime(MUSIC_TIME_ mtTime, REFERENCE_TIME *prtTime) override
+    {
+        return music_to_reftime_impl<false>(mtTime, prtTime);
+    }
+    template <bool Sysv = false> HRESULT reftime_to_music_impl(REFERENCE_TIME rtTime, MUSIC_TIME_ *pmtTime)
     {
         if (!pmtTime || !tt_mem_writable(pmtTime, sizeof(MUSIC_TIME_))) return E_POINTER;
         if (!put_guest(pmtTime, (MUSIC_TIME_)0)) return E_POINTER;
         REFERENCE_TIME base = 0;
         {
-            tt::ScopedLock l(mtx_);
+            std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> l(mtx_);
             if (!inited_) return DMUS_E_NO_MASTER_CLOCK_;
             base = start_rt_;
         }
@@ -7269,6 +7286,10 @@ public:
         rem += (rem >= 0) ? 2500000 : -2500000;
         MUSIC_TIME_ out = (MUSIC_TIME_)(q * (int64_t)DMUS_PPQ_ + rem / 5000000);
         return put_guest(pmtTime, out) ? S_OK : E_POINTER;
+    }
+    HRESULT WINAPI TT_NOSP ReferenceToMusicTime(REFERENCE_TIME rtTime, MUSIC_TIME_ *pmtTime) override
+    {
+        return reftime_to_music_impl<false>(rtTime, pmtTime);
     }
     HRESULT WINAPI IsPlaying(IDirectMusicSegment8_ *pSegment, IDirectMusicSegmentState8_ *pSegState) override
     {
@@ -8085,7 +8106,7 @@ public:
         if (!pStyle) return E_POINTER;
         auto *seg = new (std::nothrow) DirectMusicSegmentObj();
         if (!seg) return E_OUTOFMEMORY;
-        (void)seg->SetLength((MUSIC_TIME_)(std::max<WORD>(1, wNumMeasures) * DMUS_PPQ_ * 4));
+        (void)seg->set_length_impl<true>((MUSIC_TIME_)(std::max<WORD>(1, wNumMeasures) * DMUS_PPQ_ * 4));
         return tt::com_publish_owned(ppSegment, static_cast<IDirectMusicSegment8_ *>(seg), seg);
     }
     HRESULT WINAPI ComposeTransition(IDirectMusicSegment8_ *, IDirectMusicSegment8_ *, MUSIC_TIME_, WORD, DWORD, IDirectMusicChordMap_ *, IDirectMusicSegment8_ **ppTransSeg) override
@@ -8118,7 +8139,7 @@ public:
         if (!tt_probe_out_ptr((void **)ppTemplate)) return E_POINTER;
         auto *seg = new (std::nothrow) DirectMusicSegmentObj(CLSID_DirectMusicTemplate_);
         if (!seg) return E_OUTOFMEMORY;
-        (void)seg->SetLength((MUSIC_TIME_)(std::max<WORD>(1, wNumMeasures) * DMUS_PPQ_ * 4));
+        (void)seg->set_length_impl<true>((MUSIC_TIME_)(std::max<WORD>(1, wNumMeasures) * DMUS_PPQ_ * 4));
         return tt::com_publish_owned(ppTemplate, static_cast<IDirectMusicSegment8_ *>(seg), seg);
     }
     HRESULT WINAPI ChangeChordMap(IDirectMusicSegment8_ *pSeg, BOOL, IDirectMusicChordMap_ *pCM) override
@@ -9421,17 +9442,21 @@ public:
         return dup ? S_FALSE : S_OK;
     }
 
-    HRESULT WINAPI ReleaseObject(IDirectMusicObject_ *pObject) override
+    template <bool Sysv = false> HRESULT release_object_impl(IDirectMusicObject_ *pObject)
     {
         if (!pObject) return E_POINTER;
         ComRef<IDirectMusicObject_> rem;
         {
-            tt::ScopedLock l(mtx_);
+            std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> l(mtx_);
             for (auto &e : cache_) {
                 if (e.obj.get() == pObject) { rem = std::move(e.obj); break; }
             }
         }
         return rem ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI ReleaseObject(IDirectMusicObject_ *pObject) override
+    {
+        return release_object_impl<false>(pObject);
     }
 
     HRESULT WINAPI ClearCache(const GUID *rguidClass) override
@@ -9514,7 +9539,7 @@ public:
         HRESULT qhr = dm_qi_local(pObject, IID_IDirectMusicObject_, (void **)&dmobj);
         if (qhr < 0 || !dmobj) return S_FALSE;
         refs.hold(dmobj, dm_callref_release);
-        return ReleaseObject(dmobj);
+        return release_object_impl<true>(dmobj);
     }
 
     HRESULT WINAPI LoadObjectFromFile(const GUID *rguidClassID, const GUID *iidInterfaceID, WCHAR *pwzFilePath, void **ppObject) override

@@ -3483,14 +3483,21 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI FindNextProxy() override
+    template <bool Sysv = false> [[gnu::always_inline]] HRESULT find_next_proxy_impl()
     {
-        tt::ScopedLock l(lock_);
+        std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> l(lock_);
         if (list_.empty() || current_ + 1 >= list_.size()) return E_NO_MORE_ITEMS_;
         current_++;
         return S_OK;
     }
-    HRESULT WINAPI RegisterProxyResult(HRESULT hr) override { tt::ScopedLock l(lock_); last_result_ = hr; return S_OK; }
+    template <bool Sysv = false> [[gnu::always_inline]] HRESULT register_proxy_result_impl(HRESULT hr)
+    {
+        std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> l(lock_);
+        last_result_ = hr;
+        return S_OK;
+    }
+    HRESULT WINAPI FindNextProxy() override { return find_next_proxy_impl<false>(); }
+    HRESULT WINAPI RegisterProxyResult(HRESULT hr) override { return register_proxy_result_impl<false>(hr); }
     HRESULT WINAPI GetCurrentProxy(WCHAR *buf, DWORD *cch) override
     {
         if (!cch) return E_POINTER;
@@ -3929,7 +3936,7 @@ class TwoDOnOneDBuffer final : public tt::Com<TwoDOnOneDBuffer, IMFMediaBuffer_>
             BYTE *base = nullptr;
             HRESULT hr = o->lock_base(&base, false);
             if (hr >= 0) {
-                refs.hold(o, [](void *q) { static_cast<TwoDOnOneDBuffer *>(q)->Unlock(); });
+                refs.hold(o, [](void *q) { static_cast<TwoDOnOneDBuffer *>(q)->unlock_impl<true>(); });
                 BYTE *snap = (BYTE *)tt_heap_alloc(o->total_bytes_ ? o->total_bytes_ : 1, false);
                 if (!snap) return E_OUTOFMEMORY;
                 tt::UnwindUndo snap_undo(snap, tt_heap_free, false);
@@ -4044,18 +4051,18 @@ public:
             if (cur) { tt::SysvScopedLock l(lock_); cl = cur_len_; }
             DWORD tb = total_bytes_;
             if ((max && !tt_poke(max, tb)) || (cur && !tt_poke(cur, cl)) || !tt_poke(data, base)) {
-                Unlock();
+                unlock_impl<true>();
                 return E_POINTER;
             }
         }
         return hr;
     }
-    HRESULT WINAPI TT_NOSP Unlock() override
+    template <bool Sysv = false> [[gnu::always_inline]] HRESULT unlock_impl()
     {
         tt::CallRefs refs;
         GuestObjRef<IMFMediaBuffer_> *ref = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> l(lock_);
             if (lock_count_ == 0) return S_OK;
             if (--lock_count_ == 0) locked_base_ = nullptr;
             ref = inner_;
@@ -4066,6 +4073,7 @@ public:
         { tt::AppCall app; hr = ref->ptr->Unlock(); }
         return hr;
     }
+    HRESULT WINAPI TT_NOSP Unlock() override { return unlock_impl<false>(); }
     HRESULT WINAPI GetCurrentLength(DWORD *len) override
     {
         if (!len || !tt_mem_writable(len, sizeof *len)) return E_POINTER;
@@ -4354,15 +4362,8 @@ public:
         if (!dh(cur, h_, cur, &dup, 0, FALSE, 2u /* DUPLICATE_SAME_ACCESS */)) return nullptr;
         return dup;
     }
-    HRESULT WINAPI Read(BYTE *buf, ULONG n, ULONG *got) override
+    [[gnu::noinline]] HRESULT WINAPI read_nonzero(BYTE *buf, ULONG n, ULONG *got)
     {
-        if (!got || !tt_mem_writable(got, sizeof *got) || !tt_poke(got, (ULONG)0)) return E_POINTER;
-        if (n && (!buf || !tt_mem_writable(buf, n))) return E_POINTER;
-        if (!(caps_ & 0x1u)) return E_ACCESSDENIED_;
-        if (n == 0) {
-            tt::ScopedLock l(lock_);
-            return (closed_ || !h_) ? E_HANDLE_ : S_OK;
-        }
         handle_io_drain_retired();
         auto rf = (BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *))tt_mfx_fn("kernel32", "ReadFile");
         auto gor = (BOOL (WINAPI *)(HANDLE, HandleIoOv *, DWORD *, BOOL))tt_mfx_fn("kernel32", "GetOverlappedResult");
@@ -4431,12 +4432,24 @@ public:
         if (!tt_poke(got, total)) return E_POINTER;
         return hr;
     }
+    template <bool Sysv = false> [[gnu::always_inline]] HRESULT read_dispatch(BYTE *buf, ULONG n, ULONG *got)
+    {
+        if (!got || !tt_mem_writable(got, sizeof *got) || !tt_poke(got, (ULONG)0)) return E_POINTER;
+        if (n && (!buf || !tt_mem_writable(buf, n))) return E_POINTER;
+        if (!(caps_ & 0x1u)) return E_ACCESSDENIED_;
+        if (n == 0) {
+            std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> l(lock_);
+            return (closed_ || !h_) ? E_HANDLE_ : S_OK;
+        }
+        return read_nonzero(buf, n, got);
+    }
+    [[gnu::noinline]] HRESULT WINAPI Read(BYTE *buf, ULONG n, ULONG *got) override { return read_dispatch<false>(buf, n, got); }
     HRESULT WINAPI BeginRead(BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
         if (!cb || !tt_probe_com_iface(cb, 5, true)) return E_POINTER;
         if (state && !tt_probe_com_iface(state, 3, true)) return E_INVALIDARG;
         ULONG got = 0;
-        HRESULT hr = Read(buf, n, &got);
+        HRESULT hr = read_dispatch<true>(buf, n, &got);
         IoResultObj *io = new (std::nothrow) IoResultObj(got);
         if (!io) return E_OUTOFMEMORY;
         if (!io->publish()) { io->Release(); return E_OUTOFMEMORY; }
@@ -4465,15 +4478,8 @@ public:
         if (have_xfer && !tt_poke(got, xfer)) return E_POINTER;
         return st;
     }
-    HRESULT WINAPI Write(const BYTE *buf, ULONG n, ULONG *wr) override
+    [[gnu::noinline]] HRESULT WINAPI write_nonzero(const BYTE *buf, ULONG n, ULONG *wr)
     {
-        if (!wr || !tt_mem_writable(wr, sizeof *wr) || !tt_poke(wr, (ULONG)0)) return E_POINTER;
-        if (n && (!buf || !tt_mem_readable(buf, n))) return E_POINTER;
-        if (!(caps_ & 0x2u)) return E_ACCESSDENIED_;
-        if (n == 0) {
-            tt::ScopedLock l(lock_);
-            return (closed_ || !h_) ? E_HANDLE_ : S_OK;
-        }
         handle_io_drain_retired();
         auto wf = (BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *))tt_mfx_fn("kernel32", "WriteFile");
         auto gor = (BOOL (WINAPI *)(HANDLE, HandleIoOv *, DWORD *, BOOL))tt_mfx_fn("kernel32", "GetOverlappedResult");
@@ -4540,12 +4546,24 @@ public:
         if (!tt_poke(wr, total)) return E_POINTER;
         return hr;
     }
+    template <bool Sysv = false> [[gnu::always_inline]] HRESULT write_dispatch(const BYTE *buf, ULONG n, ULONG *wr)
+    {
+        if (!wr || !tt_mem_writable(wr, sizeof *wr) || !tt_poke(wr, (ULONG)0)) return E_POINTER;
+        if (n && (!buf || !tt_mem_readable(buf, n))) return E_POINTER;
+        if (!(caps_ & 0x2u)) return E_ACCESSDENIED_;
+        if (n == 0) {
+            std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> l(lock_);
+            return (closed_ || !h_) ? E_HANDLE_ : S_OK;
+        }
+        return write_nonzero(buf, n, wr);
+    }
+    [[gnu::noinline]] HRESULT WINAPI Write(const BYTE *buf, ULONG n, ULONG *wr) override { return write_dispatch<false>(buf, n, wr); }
     HRESULT WINAPI BeginWrite(const BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
         if (!cb || !tt_probe_com_iface(cb, 5, true)) return E_POINTER;
         if (state && !tt_probe_com_iface(state, 3, true)) return E_INVALIDARG;
         ULONG wr = 0;
-        HRESULT hr = Write(buf, n, &wr);
+        HRESULT hr = write_dispatch<true>(buf, n, &wr);
         IoResultObj *io = new (std::nothrow) IoResultObj(wr);
         if (!io) return E_OUTOFMEMORY;
         if (!io->publish()) { io->Release(); return E_OUTOFMEMORY; }
@@ -5422,8 +5440,8 @@ class SocketByteStream final : public tt::Com<SocketByteStream, IMFByteStream_> 
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI FindFirstProxy(const WCHAR *h, const WCHAR *u, BOOL r) override { ProxyLocator *p = o->ensure_proxy(); return p ? p->FindFirstProxy(h, u, r) : E_OUTOFMEMORY; }
-        HRESULT WINAPI FindNextProxy() override { ProxyLocator *p = o->ensure_proxy(); return p ? p->FindNextProxy() : E_OUTOFMEMORY; }
-        HRESULT WINAPI RegisterProxyResult(HRESULT hr) override { ProxyLocator *p = o->ensure_proxy(); return p ? p->RegisterProxyResult(hr) : E_OUTOFMEMORY; }
+        HRESULT WINAPI FindNextProxy() override { ProxyLocator *p = o->ensure_proxy(); return p ? p->find_next_proxy_impl<true>() : E_OUTOFMEMORY; }
+        HRESULT WINAPI RegisterProxyResult(HRESULT hr) override { ProxyLocator *p = o->ensure_proxy(); return p ? p->register_proxy_result_impl<true>(hr) : E_OUTOFMEMORY; }
         HRESULT WINAPI GetCurrentProxy(WCHAR *b, DWORD *c) override { ProxyLocator *p = o->ensure_proxy(); return p ? p->GetCurrentProxy(b, c) : E_OUTOFMEMORY; }
         HRESULT WINAPI Clone(IMFNetProxyLocator_ **out) override { ProxyLocator *p = o->ensure_proxy(); return p ? p->Clone(out) : E_OUTOFMEMORY; }
     };
@@ -5480,13 +5498,14 @@ public:
         }
         return mfx_poke_bool(eos, v) ? S_OK : E_POINTER;
     }
-    HRESULT WINAPI Read(BYTE *buf, ULONG n, ULONG *got) override
+    template <bool Sysv = false> [[gnu::always_inline]] HRESULT read_impl(BYTE *buf, ULONG n, ULONG *got)
     {
+        using Lock = std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock>;
         if (got && !tt::com_poke_u32_ms(got, 0u)) return E_POINTER;
         if (n && (!buf || !tt_mem_writable(buf, n))) return E_POINTER;
         SOCKET_mfx s;
         {
-            tt::ScopedLock l(lock_);
+            Lock l(lock_);
             if (closed_) return MF_E_SHUTDOWN;
             s = sock_;
         }
@@ -5496,16 +5515,17 @@ public:
         int want = n > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)n;
         int r = fn_recv(s, (char *)buf, want, 0);
         if (r < 0) return wsa_error();
-        if (r == 0) { tt::ScopedLock l(lock_); eof_ = true; }
+        if (r == 0) { Lock l(lock_); eof_ = true; }
         if (got && !tt::com_poke_u32_ms(got, (ULONG)r)) return E_POINTER;
         return S_OK;
     }
+    [[gnu::noinline]] HRESULT WINAPI Read(BYTE *buf, ULONG n, ULONG *got) override { return read_impl<false>(buf, n, got); }
     HRESULT WINAPI BeginRead(BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
         if (!cb || !tt_probe_com_iface(cb, 5, true)) return E_POINTER;
         if (state && !tt_probe_com_iface(state, 3, true)) return E_INVALIDARG;
         ULONG got = 0;
-        HRESULT hr = Read(buf, n, &got);
+        HRESULT hr = read_impl<true>(buf, n, &got);
         auto *io = new (std::nothrow) IoRes(got);
         if (!io) return E_OUTOFMEMORY;
         if (!io->publish()) { io->Release(); return E_OUTOFMEMORY; }
@@ -5529,19 +5549,26 @@ public:
         HRESULT ghr;
         { tt::AppCall app; ghr = r->GetObject(&u); }
         if (ghr >= 0 && u) {
-            auto io = IoRes::acquire(u);
+            IoRes *raw = nullptr;
+            {
+                auto &ls = IoRes::live();
+                tt::SysvScopedLock l(ls.lock);
+                auto it = ls.map.find(u);
+                if (it != ls.map.end() && it->second->try_addref()) raw = it->second;
+            }
+            tt::ComPtr<IoRes> io(raw);
             tt::com_release_safe(u);
             if (io && !tt::com_poke_u32_ms(got, io->transferred)) return E_POINTER;
         }
         return S_OK;
     }
-    HRESULT WINAPI Write(const BYTE *buf, ULONG n, ULONG *wr) override
+    template <bool Sysv = false> [[gnu::always_inline]] HRESULT write_impl(const BYTE *buf, ULONG n, ULONG *wr)
     {
         if (wr && !tt::com_poke_u32_ms(wr, 0u)) return E_POINTER;
         if (n && (!buf || !tt_mem_readable(buf, n))) return E_POINTER;
         SOCKET_mfx s;
         {
-            tt::ScopedLock l(lock_);
+            std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> l(lock_);
             if (closed_) return MF_E_SHUTDOWN;
             s = sock_;
         }
@@ -5554,12 +5581,13 @@ public:
         if (wr && !tt::com_poke_u32_ms(wr, (ULONG)r)) return E_POINTER;
         return S_OK;
     }
+    [[gnu::noinline]] HRESULT WINAPI Write(const BYTE *buf, ULONG n, ULONG *wr) override { return write_impl<false>(buf, n, wr); }
     HRESULT WINAPI BeginWrite(const BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
         if (!cb || !tt_probe_com_iface(cb, 5, true)) return E_POINTER;
         if (state && !tt_probe_com_iface(state, 3, true)) return E_INVALIDARG;
         ULONG wr = 0;
-        HRESULT hr = Write(buf, n, &wr);
+        HRESULT hr = write_impl<true>(buf, n, &wr);
         auto *io = new (std::nothrow) IoRes(wr);
         if (!io) return E_OUTOFMEMORY;
         if (!io->publish()) { io->Release(); return E_OUTOFMEMORY; }
