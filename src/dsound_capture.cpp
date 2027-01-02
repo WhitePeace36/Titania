@@ -4,6 +4,7 @@
 #include "com_server.h"
 #include "util/code_ptr.h"
 #include "util/com_alloc.h"
+#include "util/com_publish.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/unwind_undo.h"
@@ -218,49 +219,62 @@ public:
         if (zero) iface_down();
         return r;
     }
-    HRESULT WINAPI GetCaps(DSCBCAPS *c) override
+    HRESULT WINAPI TT_NOSP GetCaps(DSCBCAPS *c) override
     {
-        if (!c || c->dwSize < sizeof(DSCBCAPS)) return DSERR_INVALIDPARAM;
-        c->dwFlags = flags;
-        c->dwBufferBytes = len;
-        c->dwReserved = 0;
-        return DS_OK_;
+        DWORD sz = 0;
+        if (!c || !tt_peek_copy(&sz, &c->dwSize, sizeof(sz)) || sz < sizeof(DSCBCAPS)) return DSERR_INVALIDPARAM;
+        DSCBCAPS out_c = {};
+        out_c.dwSize = sz;
+        out_c.dwFlags = flags;
+        out_c.dwBufferBytes = len;
+        out_c.dwReserved = 0;
+        return tt_poke_copy(c, &out_c, sizeof(out_c)) ? DS_OK_ : DSERR_INVALIDPARAM;
     }
-    HRESULT WINAPI GetCurrentPosition(DWORD *capture, DWORD *read) override
+    [[gnu::noinline]] DWORD WINAPI TT_NOSP read_pos_locked()
     {
-        DWORD p;
-        {
-            tt::ScopedLock l(lock);
-            p = pos;
-        }
-        if (capture) *capture = p;
-        if (read) *read = p;
+        tt::ScopedLock l(lock);
+        return pos;
+    }
+    HRESULT WINAPI TT_NOSP GetCurrentPosition(DWORD *capture, DWORD *read) override
+    {
+        if ((capture && !tt_mem_writable(capture, sizeof(*capture))) ||
+            (read && !tt_mem_writable(read, sizeof(*read))))
+            return DSERR_INVALIDPARAM;
+        DWORD p = read_pos_locked();
+        if (capture && !tt::com_poke_u32_ms(capture, p)) return DSERR_INVALIDPARAM;
+        if (read && !tt::com_poke_u32_ms(read, p)) return DSERR_INVALIDPARAM;
         return DS_OK_;
     }
     HRESULT WINAPI TT_NOSP GetFormat(WAVEFORMATEX *f, DWORD size, DWORD *written) override
     {
         return get_format(wfx.data(), (DWORD)wfx.size(), f, size, written);
     }
-    HRESULT WINAPI GetStatus(DWORD *s) override
+    HRESULT WINAPI TT_NOSP GetStatus(DWORD *s) override
     {
-        if (!s) return DSERR_INVALIDPARAM;
+        if (!s || !tt_mem_writable(s, sizeof(*s))) return DSERR_INVALIDPARAM;
         DWORD st;
         {
             tt::ScopedLock l(lock);
             st = capturing ? DSCBSTATUS_CAPTURING | (looping ? (DWORD)DSCBSTATUS_LOOPING : 0u) : 0u;
         }
-        *s = st;
-        return DS_OK_;
+        return tt::com_poke_u32_ms(s, st) ? DS_OK_ : DSERR_INVALIDPARAM;
     }
     HRESULT WINAPI Initialize(IDirectSoundCapture *, const DSCBUFFERDESC *) override { return DSERR_ALREADYINITIALIZED; }
-    HRESULT WINAPI Lock(DWORD offset, DWORD bytes, void **p1, DWORD *n1, void **p2, DWORD *n2, DWORD lflags) override
+    HRESULT WINAPI TT_NOSP Lock(DWORD offset, DWORD bytes, void **p1, DWORD *n1, void **p2, DWORD *n2, DWORD lflags) override
     {
         if (!p1 || !n1) return DSERR_INVALIDPARAM;
         if (lflags & DSCBLOCK_ENTIREBUFFER) bytes = len;
         if (offset >= len || !bytes || bytes > len) return DSERR_INVALIDPARAM;
-        *p1 = mem + offset;
-        if (bytes <= len - offset) { *n1 = bytes; if (p2) *p2 = nullptr; if (n2) *n2 = 0; }
-        else { *n1 = len - offset; if (p2) *p2 = mem; if (n2) *n2 = bytes - *n1; }
+        if (!tt_mem_writable(p1, sizeof(*p1)) || !tt_mem_writable(n1, sizeof(*n1)) ||
+            (p2 && !tt_mem_writable(p2, sizeof(*p2))) || (n2 && !tt_mem_writable(n2, sizeof(*n2))))
+            return DSERR_INVALIDPARAM;
+        void *v1 = mem + offset;
+        DWORD s1 = bytes <= len - offset ? bytes : len - offset;
+        void *v2 = bytes <= len - offset ? nullptr : mem;
+        DWORD s2 = bytes <= len - offset ? 0 : bytes - s1;
+        if (!tt::com_poke_ptr_ms(p1, v1) || !tt::com_poke_u32_ms(n1, s1) ||
+            (p2 && !tt::com_poke_ptr_ms(p2, v2)) || (n2 && !tt::com_poke_u32_ms(n2, s2)))
+            return DSERR_INVALIDPARAM;
         return DS_OK_;
     }
     HRESULT WINAPI Start(DWORD sflags) override
@@ -319,7 +333,7 @@ public:
     }
     HRESULT WINAPI GetObjectInPath(const GUID &, DWORD, const GUID &, void **out) override
     {
-        if (!out) return DSERR_INVALIDPARAM;
+        if (!tt::com_clear(out)) return DSERR_INVALIDPARAM;
         return DSERR_CONTROLUNAVAIL;   /* capture buffers carry no effects */
     }
     HRESULT WINAPI GetFXStatus(DWORD count, DWORD *status) override
@@ -389,9 +403,15 @@ public:
     {
         ds_drain_retired_mta_cookies();
         if (mm) return DSERR_ALREADYINITIALIZED;
-        HRESULT hr = find_endpoint(1 /* eCapture */, g, &mm, &guid);
+        GUID g_copy = {};
+        const GUID *pg = nullptr;
+        if (g) {
+            if (!tt_probe_read_guid(g, &g_copy)) return DSERR_INVALIDPARAM;
+            pg = &g_copy;
+        }
+        HRESULT hr = find_endpoint(1 /* eCapture */, pg, &mm, &guid);
         if (hr != DS_OK_) return hr;
-        role = default_role(1, g);
+        role = default_role(1, pg);
         IAudioClient_ *c = nullptr;
         WAVEFORMATEX *mf = nullptr;
         if (mm->Activate(IID_IAudioClient_, 1, nullptr, (void **)&c) == S_OK) {
@@ -415,7 +435,7 @@ public:
     HRESULT WINAPI CreateCaptureBuffer(const DSCBUFFERDESC *desc, IDirectSoundCaptureBuffer **out, tt::IUnknown *outer) override
     {
         if (outer) return DSERR_NOAGGREGATION;
-        if (!desc || !out || !tt_poke_zero(out, sizeof(*out))) return DSERR_INVALIDPARAM;
+        if (!desc || !tt::com_clear(out)) return DSERR_INVALIDPARAM;
         if (!mm) return DSERR_UNINITIALIZED;
         DWORD dsz = 0;
         if (!tt_peek_copy(&dsz, &desc->dwSize, sizeof(dsz))) return DSERR_INVALIDPARAM;
@@ -462,8 +482,10 @@ public:
         if (hr != S_OK) { CaptureBuffer::destroy(b); return DSERR_BADFORMAT; }
         b->thread = start_thread([](void *p) WINAPI -> DWORD { tt_mmcss_scope mmcss("Capture"); ((CaptureBuffer *)p)->run(); return 0; }, b);
         if (!b->thread) { CaptureBuffer::destroy(b); return DSERR_NODRIVER; }
-        IDirectSoundCaptureBuffer *pb = b;
-        if (!tt_poke_copy(out, &pb, sizeof pb)) { CaptureBuffer::destroy(b); return DSERR_INVALIDPARAM; }
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IDirectSoundCaptureBuffer *>(b))) {
+            CaptureBuffer::destroy(b);
+            return DSERR_INVALIDPARAM;
+        }
         return DS_OK_;
     }
 };
@@ -524,18 +546,26 @@ public:
         if (ds) return DSERR_ALREADYINITIALIZED;
         if (!cdesc || !rdesc || !cbuf || !rbuf ||
             !tt_mem_writable(cbuf, sizeof(*cbuf)) || !tt_mem_writable(rbuf, sizeof(*rbuf))) return E_INVALIDARG;
-        IDirectSoundCaptureBuffer *czero = nullptr;
-        IDirectSoundBuffer *rzero = nullptr;
-        if (!tt_probe_poke_copy(cbuf, &czero, sizeof(czero)) || !tt_probe_poke_copy(rbuf, &rzero, sizeof(rzero))) return E_INVALIDARG;
+        if (!tt::com_clear(cbuf) || !tt::com_clear(rbuf)) return E_INVALIDARG;
+        GUID cg_copy = {}, rg_copy = {};
+        const GUID *pcg = nullptr, *prg = nullptr;
+        if (cg) {
+            if (!tt_probe_read_guid(cg, &cg_copy)) return E_INVALIDARG;
+            pcg = &cg_copy;
+        }
+        if (rg) {
+            if (!tt_probe_read_guid(rg, &rg_copy)) return E_INVALIDARG;
+            prg = &rg_copy;
+        }
         DSound *r = new (std::nothrow) DSound(true, this);
         if (!r) return DSERR_OUTOFMEMORY;
         DSoundCapture *c = new (std::nothrow) DSoundCapture(this);
         if (!c) { DSound::destroy(r); return DSERR_OUTOFMEMORY; }
         IDirectSoundBuffer *rb = nullptr;
         IDirectSoundCaptureBuffer *cb = nullptr;
-        HRESULT hr = r->Initialize(rg);
+        HRESULT hr = r->Initialize(prg);
         if (hr == DS_OK_) hr = r->SetCooperativeLevel(hwnd, level);
-        if (hr == DS_OK_) hr = c->Initialize(cg);
+        if (hr == DS_OK_) hr = c->Initialize(pcg);
         if (hr == DS_OK_) hr = c->CreateCaptureBuffer(cdesc, &cb, nullptr);
         if (hr >= 0) hr = r->CreateSoundBuffer(rdesc, &rb, nullptr);
         void *rb8 = nullptr, *cb8 = nullptr;
@@ -553,9 +583,10 @@ public:
         IDirectSoundBuffer *rb_out = (IDirectSoundBuffer *)rb8;
         IDirectSoundCaptureBuffer *cb_out = (IDirectSoundCaptureBuffer *)cb8;
         ds = r; dsc = c;
-        if (!tt_probe_poke_copy(rbuf, &rb_out, sizeof(rb_out)) || !tt_probe_poke_copy(cbuf, &cb_out, sizeof(cb_out))) {
-            tt_probe_poke_copy(rbuf, &rzero, sizeof(rzero));
-            tt_probe_poke_copy(cbuf, &czero, sizeof(czero));
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(rbuf), rb_out) ||
+            !tt::com_poke_ptr_ms(reinterpret_cast<void **>(cbuf), cb_out)) {
+            (void)tt::com_clear(rbuf);
+            (void)tt::com_clear(cbuf);
             ds = nullptr; dsc = nullptr;
             rb_out->Release();
             cb_out->Release();
@@ -789,9 +820,7 @@ public:
         GUID ps{};
         if (!tt_probe_read_guid(tt_refiid_ptr(set), &ps)) return E_POINTER;
         if (ps != DSPROPSETID_DirectSoundDevice || id < 1 || id > 8) return E_PROP_ID_UNSUPPORTED_;
-        ULONG sup = 1;   /* KSPROPERTY_SUPPORT_GET: read only */
-        if (!tt_probe_poke_copy(support, &sup, sizeof(sup))) return E_POINTER;
-        return S_OK;
+        return tt::com_poke_u32_ms(support, 1u /* KSPROPERTY_SUPPORT_GET: read only */) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI Set(const GUID &set, ULONG id, void *, ULONG, void *, ULONG) override
     {
@@ -806,9 +835,7 @@ public:
         if (ps != DSPROPSETID_DirectSoundDevice || id < 1 || id > 8) return E_PROP_ID_UNSUPPORTED_;
         static const ULONG sizes[9] = { 0, sizeof(WaveMapA), sizeof(Desc1), sizeof(EnumData), sizeof(WaveMapW), sizeof(DescA), sizeof(DescW),
                                         sizeof(EnumData), sizeof(EnumData) };
-        if (ret) {
-            if (!tt_mem_writable(ret, sizeof(*ret)) || !tt_probe_poke_copy(ret, &sizes[id], sizeof(*ret))) return E_POINTER;
-        }
+        if (ret && !tt::com_poke_u32_ms(ret, sizes[id])) return E_POINTER;
         if (!data || ndata < sizes[id]) return E_INVALIDARG;
         bool writes_data = (id == 1 || id == 2 || id == 4 || id == 5 || id == 6);
         if (writes_data ? !tt_mem_writable(data, sizes[id]) : !tt_mem_readable(data, sizes[id])) return E_INVALIDARG;
@@ -996,16 +1023,19 @@ TT_COM_CLASS(DirectSoundFullDuplex, CLSID_DirectSoundFullDuplex, create_fd)
 static HRESULT ds_create(const GUID *guid, IDirectSound **out, tt::IUnknown *outer, bool v8)
 {
     ds_drain_retired_mta_cookies();
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return DSERR_INVALIDPARAM;
-    IDirectSound *zero = nullptr;
-    if (!tt_poke_copy(out, &zero, sizeof(zero))) return DSERR_INVALIDPARAM;
+    if (!tt::com_clear(out)) return DSERR_INVALIDPARAM;
     if (outer) return DSERR_NOAGGREGATION;
+    GUID g_copy = {};
+    const GUID *pg = nullptr;
+    if (guid) {
+        if (!tt_probe_read_guid(guid, &g_copy)) return DSERR_INVALIDPARAM;
+        pg = &g_copy;
+    }
     DSound *d = new (std::nothrow) DSound(v8);
     if (!d) return DSERR_OUTOFMEMORY;
-    HRESULT hr = d->Initialize(guid);
+    HRESULT hr = d->Initialize(pg);
     if (hr != DS_OK_) { d->Release(); return hr; }
-    IDirectSound *iface = d;
-    if (!tt_poke_copy(out, &iface, sizeof(iface))) { d->Release(); return DSERR_INVALIDPARAM; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IDirectSound *>(d))) { d->Release(); return DSERR_INVALIDPARAM; }
     return DS_OK_;
 }
 static WINAPI HRESULT tt_DirectSoundCreate(const GUID *guid, IDirectSound **out, tt::IUnknown *outer) { return ds_create(guid, out, outer, false); }
@@ -1031,14 +1061,12 @@ static HRESULT dsc_create(const GUID *guid, IDirectSoundCapture **out, tt::IUnkn
     /* aggregation is refused before the result is touched (Wine's Windows-verified capture.c test_COM;
      * bug: the pointer was cleared) */
     if (outer) return DSERR_NOAGGREGATION;
-    IDirectSoundCapture *zero = nullptr;
-    if (!tt_poke_copy(out, &zero, sizeof(zero))) return DSERR_INVALIDPARAM;
+    if (!tt::com_clear(out)) return DSERR_INVALIDPARAM;
     DSoundCapture *c = new (std::nothrow) DSoundCapture();
     if (!c) return DSERR_OUTOFMEMORY;
     HRESULT hr = c->Initialize(guid);
     if (hr != DS_OK_) { c->Release(); return hr; }
-    IDirectSoundCapture *iface = c;
-    if (!tt_poke_copy(out, &iface, sizeof(iface))) { c->Release(); return DSERR_INVALIDPARAM; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IDirectSoundCapture *>(c))) { c->Release(); return DSERR_INVALIDPARAM; }
     return DS_OK_;
 }
 static WINAPI HRESULT tt_DirectSoundCaptureCreate(const GUID *guid, IDirectSoundCapture **out, tt::IUnknown *outer) { return dsc_create(guid, out, outer); }
@@ -1049,14 +1077,10 @@ static WINAPI HRESULT tt_DirectSoundFullDuplexCreate(const GUID *cg, const GUID 
 {
     ds_drain_retired_mta_cookies();
     if (!out || !tt_mem_writable(out, sizeof(*out))) return DSERR_INVALIDPARAM;
-    IDirectSoundFullDuplex *zero = nullptr;
-    if (!tt_poke_copy(out, &zero, sizeof(zero))) return DSERR_INVALIDPARAM;
     if (outer) return DSERR_NOAGGREGATION;
     if (!cbuf || !rbuf || !tt_mem_writable(cbuf, sizeof(*cbuf)) || !tt_mem_writable(rbuf, sizeof(*rbuf)))
         return DSERR_INVALIDPARAM;
-    IDirectSoundCaptureBuffer *czero = nullptr;
-    IDirectSoundBuffer *rzero = nullptr;
-    if (!tt_poke_copy(cbuf, &czero, sizeof(czero)) || !tt_poke_copy(rbuf, &rzero, sizeof(rzero)))
+    if (!tt::com_clear(out) || !tt::com_clear(cbuf) || !tt::com_clear(rbuf))
         return DSERR_INVALIDPARAM;
     FullDuplex *f = new (std::nothrow) FullDuplex();
     if (!f) return DSERR_OUTOFMEMORY;
@@ -1064,13 +1088,12 @@ static WINAPI HRESULT tt_DirectSoundFullDuplexCreate(const GUID *cg, const GUID 
     IDirectSoundBuffer *rb_local = nullptr;
     HRESULT hr = f->Initialize(cg, rg, cdesc, rdesc, hwnd, level, &cb_local, &rb_local);
     if (hr != DS_OK_) { f->Release(); return hr; }
-    IDirectSoundFullDuplex *iface = f;
-    if (!tt_poke_copy(out, &iface, sizeof(iface)) ||
-        !tt_poke_copy(cbuf, &cb_local, sizeof(cb_local)) ||
-        !tt_poke_copy(rbuf, &rb_local, sizeof(rb_local))) {
-        tt_poke_copy(out, &zero, sizeof(zero));
-        tt_poke_copy(cbuf, &czero, sizeof(czero));
-        tt_poke_copy(rbuf, &rzero, sizeof(rzero));
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IDirectSoundFullDuplex *>(f)) ||
+        !tt::com_poke_ptr_ms(reinterpret_cast<void **>(cbuf), cb_local) ||
+        !tt::com_poke_ptr_ms(reinterpret_cast<void **>(rbuf), rb_local)) {
+        (void)tt::com_clear(out);
+        (void)tt::com_clear(cbuf);
+        (void)tt::com_clear(rbuf);
         if (rb_local) rb_local->Release();
         if (cb_local) cb_local->Release();
         f->Release();
@@ -1082,23 +1105,26 @@ static WINAPI HRESULT tt_DirectSoundFullDuplexCreate(const GUID *cg, const GUID 
 static WINAPI HRESULT tt_GetDeviceID(const GUID *src, GUID *dst)
 {
     ds_drain_retired_mta_cookies();
-    if (!src || !dst || !tt_mem_readable(src, sizeof(*src)) || !tt_mem_writable(dst, sizeof(*dst)))
+    if (!src || !dst || !tt_mem_writable(dst, sizeof(*dst)))
         return DSERR_INVALIDPARAM;
-    const GUID want = *src;
+    GUID want = {};
+    if (!tt_probe_read_guid(src, &want)) return DSERR_INVALIDPARAM;
     if (want == GUID_NULL_) return DSERR_NODRIVER;
     int flow = -1;
     if (want == DSDEVID_DefaultPlayback || want == DSDEVID_DefaultVoicePlayback) flow = 0;
     else if (want == DSDEVID_DefaultCapture || want == DSDEVID_DefaultVoiceCapture) flow = 1;
     IMMDevice_ *d = nullptr;
+    GUID resolved = {};
     HRESULT hr = DSERR_NODRIVER;
     if (flow >= 0) {
-        hr = find_endpoint(flow, &want, &d, dst);
+        hr = find_endpoint(flow, &want, &d, &resolved);
     } else {
-        hr = find_endpoint(0, &want, &d, dst);
-        if (hr != DS_OK_) hr = find_endpoint(1, &want, &d, dst);
+        hr = find_endpoint(0, &want, &d, &resolved);
+        if (hr != DS_OK_) hr = find_endpoint(1, &want, &d, &resolved);
     }
     if (d) d->Release();
-    return hr == DS_OK_ ? DS_OK_ : DSERR_NODRIVER;
+    if (hr != DS_OK_) return DSERR_NODRIVER;
+    return tt_probe_poke_copy(dst, &resolved, sizeof(resolved)) ? DS_OK_ : DSERR_INVALIDPARAM;
 }
 static WINAPI HRESULT tt_ds_DllCanUnloadNow(void)
 {

@@ -3,12 +3,14 @@
 #include "com.h"
 #include "ole32_storage.h"
 #include "util/com_alloc.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/call_refs.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/istream_read.h"
 #include "util/read_once.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/try_alloc.h"
@@ -864,15 +866,13 @@ struct DmoState {
     /* whether wf is a format the effects take (Waves reverb: no 8-bit) */
     bool acceptable(const DMO_MEDIA_TYPE *mt, WAVEFORMATEX *out = nullptr) const
     {
-        if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return false;
         DMO_MEDIA_TYPE m = {};
-        tt_read_once(m, mt);
+        if (!mt || !tt_probe_peek_copy(&m, mt, sizeof(m))) return false;
         if (m.majortype != MEDIATYPE_Audio_ || (m.subtype != MEDIASUBTYPE_PCM_ && m.subtype != MEDIASUBTYPE_IEEE_FLOAT_) ||
-            m.formattype != FORMAT_WaveFormatEx_ || !m.pbFormat || m.cbFormat < sizeof(WAVEFORMATEX) ||
-            !tt_mem_readable(m.pbFormat, sizeof(WAVEFORMATEX)))
+            m.formattype != FORMAT_WaveFormatEx_ || !m.pbFormat || m.cbFormat < sizeof(WAVEFORMATEX))
             return false;
         WAVEFORMATEX f = {};
-        tt_read_once(f, m.pbFormat);
+        if (!tt_probe_peek_copy(&f, m.pbFormat, sizeof(f))) return false;
         if (f.wFormatTag == 1 /* PCM */) { if (f.wBitsPerSample != 8 && f.wBitsPerSample != 16) return false; }
         else if (f.wFormatTag == 3 /* IEEE float */) { if (f.wBitsPerSample != 32) return false; }
         else return false;
@@ -886,19 +886,24 @@ struct DmoState {
         if (out) *out = f;
         return true;
     }
-    static HRESULT fill(DMO_MEDIA_TYPE *mt, const WAVEFORMATEX &f)
+    [[gnu::noinline]] static HRESULT WINAPI TT_NOSP fill(DMO_MEDIA_TYPE *mt, const WAVEFORMATEX &f)
     {
+        if (!mt || !tt_mem_writable(mt, sizeof(*mt))) return E_POINTER;
         BYTE *fmt = (BYTE *)tt_CoTaskMemAlloc(sizeof f);   /* CoTaskMemAlloc: MoFreeMediaType frees it */
         if (!fmt) return E_OUTOFMEMORY;
         memcpy(fmt, &f, sizeof f);
-        memset(mt, 0, sizeof *mt);
-        mt->majortype = MEDIATYPE_Audio_;
-        mt->subtype = f.wFormatTag == 3 ? MEDIASUBTYPE_IEEE_FLOAT_ : MEDIASUBTYPE_PCM_;
-        mt->bFixedSizeSamples = TRUE;
-        mt->lSampleSize = f.nBlockAlign;
-        mt->formattype = FORMAT_WaveFormatEx_;
-        mt->cbFormat = sizeof f;
-        mt->pbFormat = fmt;
+        DMO_MEDIA_TYPE local = {};
+        local.majortype = MEDIATYPE_Audio_;
+        local.subtype = f.wFormatTag == 3 ? MEDIASUBTYPE_IEEE_FLOAT_ : MEDIASUBTYPE_PCM_;
+        local.bFixedSizeSamples = TRUE;
+        local.lSampleSize = f.nBlockAlign;
+        local.formattype = FORMAT_WaveFormatEx_;
+        local.cbFormat = sizeof f;
+        local.pbFormat = fmt;
+        if (!tt_poke_copy(mt, &local, sizeof(local))) {
+            tt_CoTaskMemFree(fmt);
+            return E_POINTER;
+        }
         return S_OK;
     }
     /* runs the effect in place over whole frames of data in the input format (zero: the input is
@@ -923,7 +928,7 @@ struct DmoState {
             else if (bps == 2) for (size_t i = 0; i < n; i++) { int16_t v; memcpy(&v, p + 2 * i, 2); x[i] = v / 32768.0f; }
             else memcpy(x, p, n * 4);
             if (l) {
-                tt::ScopedLock lg(*l);
+                tt::SysvScopedLock lg(*l);
                 core->process(x, k);
             } else {
                 core->process(x, k);
@@ -973,38 +978,34 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return st->owner->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return st->owner->AddRef(); }
     ULONG WINAPI Release() override { return st->owner->Release(); }
-    HRESULT WINAPI GetStreamCount(DWORD *in, DWORD *out) override
+    HRESULT WINAPI TT_NOSP GetStreamCount(DWORD *in, DWORD *out) override
     {
-        if (!in || !out) return E_POINTER;
-        *in = *out = 1;
+        if (!in || !out || !tt_mem_writable(in, sizeof(*in)) || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (!tt::com_poke_u32_ms(in, 1u) || !tt::com_poke_u32_ms(out, 1u)) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI GetInputStreamInfo(DWORD i, DWORD *flags) override
+    HRESULT WINAPI TT_NOSP GetInputStreamInfo(DWORD i, DWORD *flags) override
     {
         if (i) return DMO_E_INVALIDSTREAMINDEX;
-        if (!flags) return E_POINTER;
-        *flags = 0x1 | 0x4;   /* DMO_INPUT_STREAMF_WHOLE_SAMPLES | FIXED_SAMPLE_SIZE */
-        return S_OK;
+        return tt::com_poke_u32_ms(flags, 0x1u | 0x4u /* DMO_INPUT_STREAMF_WHOLE_SAMPLES | FIXED_SAMPLE_SIZE */) ? S_OK : E_POINTER;
     }
-    HRESULT WINAPI GetOutputStreamInfo(DWORD i, DWORD *flags) override
+    HRESULT WINAPI TT_NOSP GetOutputStreamInfo(DWORD i, DWORD *flags) override
     {
         if (i) return DMO_E_INVALIDSTREAMINDEX;
-        if (!flags) return E_POINTER;
-        *flags = 0x1 | 0x4;   /* DMO_OUTPUT_STREAMF_WHOLE_SAMPLES | FIXED_SAMPLE_SIZE */
-        return S_OK;
+        return tt::com_poke_u32_ms(flags, 0x1u | 0x4u /* DMO_OUTPUT_STREAMF_WHOLE_SAMPLES | FIXED_SAMPLE_SIZE */) ? S_OK : E_POINTER;
     }
     /* the preferred types: partial PCM, then partial float (the output: the input type once set) */
-    HRESULT WINAPI GetInputType(DWORD i, DWORD type, DMO_MEDIA_TYPE *mt) override
+    HRESULT WINAPI TT_NOSP GetInputType(DWORD i, DWORD type, DMO_MEDIA_TYPE *mt) override
     {
         if (i) return DMO_E_INVALIDSTREAMINDEX;
         if (type >= 2) return DMO_E_NO_MORE_ITEMS;
         if (!mt) return S_OK;
-        memset(mt, 0, sizeof *mt);
-        mt->majortype = MEDIATYPE_Audio_;
-        mt->subtype = type ? MEDIASUBTYPE_IEEE_FLOAT_ : MEDIASUBTYPE_PCM_;
-        return S_OK;
+        DMO_MEDIA_TYPE out = {};
+        out.majortype = MEDIATYPE_Audio_;
+        out.subtype = type ? MEDIASUBTYPE_IEEE_FLOAT_ : MEDIASUBTYPE_PCM_;
+        return tt_probe_poke_copy(mt, &out, sizeof(out)) ? S_OK : E_POINTER;
     }
-    HRESULT WINAPI GetOutputType(DWORD i, DWORD type, DMO_MEDIA_TYPE *mt) override
+    HRESULT WINAPI TT_NOSP GetOutputType(DWORD i, DWORD type, DMO_MEDIA_TYPE *mt) override
     {
         if (i) return DMO_E_INVALIDSTREAMINDEX;
         WAVEFORMATEX f;
@@ -1072,7 +1073,7 @@ public:
         st->out = st->in; st->out_set = true;
         return S_OK;
     }
-    HRESULT WINAPI GetInputCurrentType(DWORD i, DMO_MEDIA_TYPE *mt) override
+    HRESULT WINAPI TT_NOSP GetInputCurrentType(DWORD i, DMO_MEDIA_TYPE *mt) override
     {
         if (i) return DMO_E_INVALIDSTREAMINDEX;
         if (!mt) return E_POINTER;
@@ -1084,7 +1085,7 @@ public:
         }
         return DmoState::fill(mt, f);
     }
-    HRESULT WINAPI GetOutputCurrentType(DWORD i, DMO_MEDIA_TYPE *mt) override
+    HRESULT WINAPI TT_NOSP GetOutputCurrentType(DWORD i, DMO_MEDIA_TYPE *mt) override
     {
         if (i) return DMO_E_INVALIDSTREAMINDEX;
         if (!mt) return E_POINTER;
@@ -1099,27 +1100,32 @@ public:
     HRESULT WINAPI GetInputSizeInfo(DWORD i, DWORD *size, DWORD *lookahead, DWORD *align) override
     {
         if (i) return DMO_E_INVALIDSTREAMINDEX;
-        if (!size || !lookahead || !align) return E_POINTER;
+        if (!size || !lookahead || !align ||
+            !tt_mem_writable(size, sizeof(*size)) || !tt_mem_writable(lookahead, sizeof(*lookahead)) ||
+            !tt_mem_writable(align, sizeof(*align)))
+            return E_POINTER;
         DWORD sz;
         {
             tt::UnwindLock l(st->m);
             if (!st->in_set) return DMO_E_TYPE_NOT_SET;
             sz = st->in.nBlockAlign;
         }
-        *size = sz; *lookahead = 0; *align = 1;
+        if (!tt::com_poke_u32_ms(size, sz) || !tt::com_poke_u32_ms(lookahead, 0u) || !tt::com_poke_u32_ms(align, 1u))
+            return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetOutputSizeInfo(DWORD i, DWORD *size, DWORD *align) override
     {
         if (i) return DMO_E_INVALIDSTREAMINDEX;
-        if (!size || !align) return E_POINTER;
+        if (!size || !align || !tt_mem_writable(size, sizeof(*size)) || !tt_mem_writable(align, sizeof(*align)))
+            return E_POINTER;
         DWORD sz;
         {
             tt::UnwindLock l(st->m);
             if (!st->out_set) return DMO_E_TYPE_NOT_SET;
             sz = st->out.nBlockAlign;
         }
-        *size = sz; *align = 1;
+        if (!tt::com_poke_u32_ms(size, sz) || !tt::com_poke_u32_ms(align, 1u)) return E_POINTER;
         return S_OK;
     }
     /* no latency to bound: the effects process in place */
@@ -1146,9 +1152,8 @@ public:
     HRESULT WINAPI TT_NOSP GetInputStatus(DWORD i, DWORD *flags) override
     {
         if (i) return DMO_E_INVALIDSTREAMINDEX;
-        if (!flags) return E_POINTER;
-        *flags = __atomic_load_n(&st->held, __ATOMIC_ACQUIRE) ? 0 : DMO_INPUT_STATUSF_ACCEPT_DATA;
-        return S_OK;
+        DWORD f = __atomic_load_n(&st->held, __ATOMIC_ACQUIRE) ? 0u : DMO_INPUT_STATUSF_ACCEPT_DATA;
+        return tt::com_poke_u32_ms(flags, f) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI ProcessInput(DWORD i, IMediaBuffer *buf, DWORD flags, REFERENCE_TIME, REFERENCE_TIME) override
     {
@@ -1183,7 +1188,8 @@ public:
     /* copies what fits of the held input into the output buffer and processes it there */
     [[gnu::noinline]] HRESULT WINAPI process_output_body(DMO_OUTPUT_DATA_BUFFER *bufs)
     {
-        IMediaBuffer *in_buf = nullptr, *out_buf = bufs[0].pBuffer;
+        IMediaBuffer *in_buf = nullptr, *out_buf = nullptr;
+        if (!tt_probe_peek_copy(&out_buf, &bufs[0].pBuffer, sizeof(out_buf))) return E_POINTER;
         uint64_t gen = 0;
         tt::CallRefs refs;
         if (st->inner) { st->inner->AddRef(); refs.hold(st->inner); }
@@ -1325,19 +1331,17 @@ public:
         }
         st->return_scratch(scratch);
         if (rel_held) refs.hold(rel_held, [](void *p) { tt::AppCall a; ((IMediaBuffer *)p)->Release(); });
-        DWORD st_inc = DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE;
-        if (incomplete && !tt_probe_poke_copy(&bufs[0].dwStatus, &st_inc, sizeof(st_inc))) return E_POINTER;
+        if (incomplete && !tt::com_poke_u32_ms(&bufs[0].dwStatus, DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE)) return E_POINTER;
         if (set_len) { tt::AppCall a; out_buf->SetLength(new_dlen); }
         return hr;
     }
     HRESULT WINAPI ProcessOutput(DWORD flags, DWORD count, DMO_OUTPUT_DATA_BUFFER *bufs, DWORD *status) override
     {
         (void)flags;
-        static const DWORD zero = 0;
-        if (__builtin_expect(!status || !tt_probe_poke_copy(status, &zero, sizeof(zero)), 0)) return E_POINTER;
+        if (__builtin_expect(!tt::com_poke_u32_ms(status, 0u), 0)) return E_POINTER;
         if (__builtin_expect(count != 1, 0)) return E_INVALIDARG;
         if (__builtin_expect(!bufs || !tt_mem_writable(bufs, sizeof(*bufs)), 0)) return E_POINTER;
-        if (__builtin_expect(!tt_probe_poke_copy(&bufs[0].dwStatus, &zero, sizeof(zero)), 0)) return E_POINTER;
+        if (__builtin_expect(!tt::com_poke_u32_ms(&bufs[0].dwStatus, 0u), 0)) return E_POINTER;
         return process_output_body(bufs);
     }
     HRESULT WINAPI Lock(LONG) override { return S_OK; }
@@ -1389,7 +1393,7 @@ public:
     }
     HRESULT WINAPI Clone(IMediaObjectInPlace **out) override
     {
-        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         tt::IUnknown *o = nullptr;
         HRESULT hr = st->clone(st->owner, &o);
         if (hr != S_OK) return hr;
@@ -1422,11 +1426,7 @@ public:
         hr = o->QueryInterface(IID_IMediaObjectInPlace_, (void **)&cloned);
         o->Release();
         if (hr != S_OK) return hr;
-        if (!tt_probe_poke_copy(out, &cloned, sizeof(cloned))) {
-            cloned->Release();
-            return E_POINTER;
-        }
-        return S_OK;
+        return tt::com_publish_owned(out, cloned);
     }
     HRESULT WINAPI TT_NOSP GetLatency(REFERENCE_TIME *lat) override
     {
@@ -1452,9 +1452,14 @@ public:
             DsGuard l(st->pm);
             st->get(st->owner, w);
         }
-        if (st->params[i].type == MPT_FLOAT_) memcpy(v, &w[i], 4);
-        else *v = (float)(int32_t)w[i];
-        return S_OK;
+        uint32_t bits;
+        if (st->params[i].type == MPT_FLOAT_) {
+            bits = w[i];
+        } else {
+            float fv = (float)(int32_t)w[i];
+            memcpy(&bits, &fv, sizeof(bits));
+        }
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), bits) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI TT_NOSP SetParam(DWORD i, float v) override
     {
@@ -1482,10 +1487,7 @@ public:
     ULONG WINAPI Release() override { return st->owner->Release(); }
     HRESULT WINAPI TT_NOSP GetParamCount(DWORD *n) override
     {
-        if (!n) return E_POINTER;
-        DWORD count = st->nparams;
-        if (!tt_poke_copy(n, &count, sizeof count)) return E_POINTER;
-        return S_OK;
+        return tt::com_poke_u32_ms(n, st->nparams) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI TT_NOSP GetParamInfo(DWORD i, MP_PARAMINFO_ *info) override
     {
@@ -1504,7 +1506,7 @@ public:
     /* "label\0unit\0" (plus the names of enumerated values), CoTaskMemAlloc'd */
     HRESULT WINAPI GetParamText(DWORD i, WCHAR **text) override
     {
-        if (!tt_probe_out_ptr((void **)text)) return E_POINTER;
+        if (!tt::com_clear(text)) return E_POINTER;
         if (i >= st->nparams) return E_INVALIDARG;
         const ParamDesc &d = st->params[i];
         size_t ll = strlen(d.label), ul = strlen(d.unit);
@@ -1514,7 +1516,7 @@ public:
         memset(t, 0, sz);
         for (size_t k = 0; k < ll; k++) t[k] = (WCHAR)d.label[k];
         for (size_t k = 0; k < ul; k++) t[ll + 1 + k] = (WCHAR)d.unit[k];
-        if (!tt_poke_copy(text, &t, sizeof t)) {
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(text), t)) {
             tt_CoTaskMemFree(t);
             return E_POINTER;
         }
@@ -1522,9 +1524,7 @@ public:
     }
     HRESULT WINAPI TT_NOSP GetNumTimeFormats(DWORD *n) override
     {
-        DWORD one = 1;
-        if (!n || !tt_poke_copy(n, &one, sizeof one)) return E_POINTER;
-        return S_OK;
+        return tt::com_poke_u32_ms(n, 1u) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetSupportedTimeFormat(DWORD i, GUID *fmt) override
     {
@@ -1536,9 +1536,8 @@ public:
     HRESULT WINAPI TT_NOSP GetCurrentTimeFormat(GUID *fmt, DWORD *unit) override
     {
         if (!fmt || !unit) return E_POINTER;
-        DWORD z = 0;
         if (!tt_mem_writable(fmt, sizeof(GUID)) || !tt_mem_writable(unit, sizeof(DWORD))) return E_POINTER;
-        if (!tt_poke_copy(fmt, &GUID_TIME_REFERENCE_, sizeof(GUID)) || !tt_poke_copy(unit, &z, sizeof z)) return E_POINTER;
+        if (!tt_poke_copy(fmt, &GUID_TIME_REFERENCE_, sizeof(GUID)) || !tt::com_poke_u32_ms(unit, 0u)) return E_POINTER;
         return S_OK;
     }
 };
@@ -1560,11 +1559,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return st->owner->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return st->owner->AddRef(); }
     ULONG WINAPI Release() override { return st->owner->Release(); }
-    HRESULT WINAPI GetClassID(GUID *pClassID) override
+    HRESULT WINAPI TT_NOSP GetClassID(GUID *pClassID) override
     {
-        if (!pClassID || !tt_mem_writable(pClassID, sizeof(GUID))) return E_POINTER;
-        *pClassID = st->clsid;
-        return S_OK;
+        return (pClassID && tt_probe_poke_copy(pClassID, &st->clsid, sizeof(GUID))) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI IsDirty() override { return S_FALSE; }
     /* the parameters as the DSFX structure has them (how dsdmo.dll writes them is not recorded) */
@@ -1589,11 +1586,10 @@ public:
         { DsGuard l(st->pm); st->get(st->owner, w); }
         return tt_istream_write_exact(pStm, w, size, nullptr, E_FAIL, false, true);
     }
-    HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) override
+    HRESULT WINAPI TT_NOSP GetSizeMax(ULONGLONG *pcbSize) override
     {
-        if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(ULONGLONG))) return E_POINTER;
-        *pcbSize = (ULONGLONG)st->nparams * sizeof(uint32_t);
-        return S_OK;
+        ULONGLONG sz = (ULONGLONG)st->nparams * sizeof(uint32_t);
+        return (pcbSize && tt_probe_poke_copy(pcbSize, &sz, sizeof(sz))) ? S_OK : E_POINTER;
     }
 };
 
@@ -1613,8 +1609,7 @@ struct DmoParts {
         if (!r) return E_NOINTERFACE;
         if (outer && !tt::com_outer_slot_ok(outer, 1)) return E_FAIL;
         st.owner->AddRef();
-        *out = r;
-        return S_OK;
+        return tt_com_qi_publish_ref(out, r, st.owner);
     }
 };
 template <class P> const ParamDesc *param_table(const GUID &clsid, DWORD *n)
@@ -1669,13 +1664,11 @@ public:
     }
     HRESULT WINAPI TT_NOSP inner_qi(const GUID &id, void **out)
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
-        const GUID *pid = tt_refiid_ptr(id);
-        if (!pid || !tt_mem_readable(pid, sizeof(GUID))) return E_POINTER;
-        HRESULT hr = dmo.answer(*pid, this->outer(), out);
+        GUID g = {};
+        if (!tt_com_qi_begin(tt_refiid_ptr(id), out, &g)) return E_POINTER;
+        HRESULT hr = dmo.answer(g, this->outer(), out);
         if (hr != E_NOINTERFACE) return hr;
-        return this->qi(*pid, out, { iid });
+        return this->qi(g, out, { iid });
     }
     static HRESULT WINAPI TT_NOSP dmo_set(tt::IUnknown *o, const uint32_t *w)
     {
@@ -1693,21 +1686,25 @@ public:
     }
     HRESULT WINAPI TT_NOSP apply(const P *p)
     {
-        if (!p) return E_POINTER;
-        P copy = *p;
+        P copy;
+        if (!p || !tt_probe_peek_copy(&copy, p, sizeof(copy))) return E_POINTER;
         if (!Core::valid(copy)) return E_INVALIDARG;
+        commit_dsp_ms(&core, core.dev_lock(), &copy);
+        return S_OK;
+    }
+    [[gnu::noinline]] HRESULT WINAPI TT_NOSP set_all_body(const P *p)
+    {
+        P copy;
+        if (__builtin_expect(!tt_probe_peek_copy(&copy, p, sizeof(copy)), 0)) return E_POINTER;
+        if (!Core::valid(copy)) return E_INVALIDARG;
+        DsGuard g(dmo.st.pm);
         commit_dsp_ms(&core, core.dev_lock(), &copy);
         return S_OK;
     }
     HRESULT WINAPI TT_NOSP SetAllParameters(const P *p) override
     {
-        if (!p) return E_POINTER;
-        P copy = *p;
-        __asm__("" : "+m"(copy));
-        if (!Core::valid(copy)) return E_INVALIDARG;
-        DsGuard g(dmo.st.pm);
-        commit_dsp_ms(&core, core.dev_lock(), &copy);
-        return S_OK;
+        if (__builtin_expect(!p, 0)) return E_POINTER;
+        return set_all_body(p);
     }
     HRESULT WINAPI TT_NOSP GetAllParameters(P *p) override
     {
@@ -1717,8 +1714,7 @@ public:
             DsGuard g(dmo.st.pm);
             copy = core.p;
         }
-        *p = copy;
-        return S_OK;
+        return tt_probe_poke_copy(p, &copy, sizeof(copy)) ? S_OK : E_POINTER;
     }
 };
 class I3DL2Obj final : public tt::AggCom<I3DL2Obj, IDirectSoundFXI3DL2Reverb> {
@@ -1756,13 +1752,11 @@ public:
     }
     HRESULT WINAPI TT_NOSP inner_qi(const GUID &id, void **out)
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
-        const GUID *pid = tt_refiid_ptr(id);
-        if (!pid || !tt_mem_readable(pid, sizeof(GUID))) return E_POINTER;
-        HRESULT hr = dmo.answer(*pid, outer(), out);
+        GUID g = {};
+        if (!tt_com_qi_begin(tt_refiid_ptr(id), out, &g)) return E_POINTER;
+        HRESULT hr = dmo.answer(g, outer(), out);
         if (hr != E_NOINTERFACE) return hr;
-        return qi(*pid, out, { &IID_IDirectSoundFXI3DL2Reverb });
+        return qi(g, out, { &IID_IDirectSoundFXI3DL2Reverb });
     }
     static HRESULT WINAPI TT_NOSP dmo_set(tt::IUnknown *o, const uint32_t *w)
     {
@@ -1780,17 +1774,16 @@ public:
     }
     HRESULT WINAPI TT_NOSP apply(const DSFXI3DL2Reverb *p)
     {
-        if (!p) return E_POINTER;
-        DSFXI3DL2Reverb copy = *p;
+        DSFXI3DL2Reverb copy;
+        if (!p || !tt_probe_peek_copy(&copy, p, sizeof(copy))) return E_POINTER;
         if (!I3DL2Core::valid(copy)) return E_INVALIDARG;
         commit_dsp_ms(&core, core.dev_lock(), &copy, -1);
         return S_OK;
     }
     HRESULT WINAPI TT_NOSP SetAllParameters(const DSFXI3DL2Reverb *p) override
     {
-        if (!p) return E_POINTER;
-        DSFXI3DL2Reverb copy = *p;
-        __asm__("" : "+m"(copy));
+        DSFXI3DL2Reverb copy;
+        if (!p || !tt_probe_peek_copy(&copy, p, sizeof(copy))) return E_POINTER;
         if (!I3DL2Core::valid(copy)) return E_INVALIDARG;
         DsGuard g(dmo.st.pm);
         commit_dsp_ms(&core, core.dev_lock(), &copy, -1);
@@ -1804,8 +1797,7 @@ public:
             DsGuard g(dmo.st.pm);
             copy = core.p;
         }
-        *p = copy;
-        return S_OK;
+        return tt_probe_poke_copy(p, &copy, sizeof(copy)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI TT_NOSP SetPreset(DWORD preset) override
     {
@@ -1819,11 +1811,10 @@ public:
         if (!preset) return E_POINTER;
         DWORD v;
         { DsGuard g(dmo.st.pm); v = core.preset; }
-        *preset = v;
-        return S_OK;
+        return tt::com_poke_u32_ms(preset, v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetQuality(LONG q) override { if (q < 0 || q > 3) return E_INVALIDARG; core.quality = q; return S_OK; }
-    HRESULT WINAPI GetQuality(LONG *q) override { if (!q) return E_POINTER; *q = core.quality; return S_OK; }
+    HRESULT WINAPI TT_NOSP GetQuality(LONG *q) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(q), static_cast<uint32_t>(core.quality)) ? S_OK : E_POINTER; }
 };
 
 template <class Core, class P> HRESULT make_fx(const GUID *iid, const GUID &clsid, tt::IUnknown **obj, FxCore **core)
@@ -1859,20 +1850,18 @@ HRESULT create_fx(const GUID &clsid, tt::IUnknown **obj, FxCore **core)
 
 HRESULT create_fx_com_dispatch(const GUID &clsid, tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-    *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-    if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
-    if (clsid == GUID_DSFX_STANDARD_GARGLE) return tt::finish_agg(new (std::nothrow) FxObj<GargleCore, DSFXGargle>(&IID_IDirectSoundFXGargle, clsid), outer, *piid, out);
-    if (clsid == GUID_DSFX_STANDARD_CHORUS) return tt::finish_agg(new (std::nothrow) FxObj<ModCore<false>, DSFXChorus>(&IID_IDirectSoundFXChorus, clsid), outer, *piid, out);
-    if (clsid == GUID_DSFX_STANDARD_FLANGER) return tt::finish_agg(new (std::nothrow) FxObj<ModCore<true>, DSFXFlanger>(&IID_IDirectSoundFXFlanger, clsid), outer, *piid, out);
-    if (clsid == GUID_DSFX_STANDARD_ECHO) return tt::finish_agg(new (std::nothrow) FxObj<EchoCore, DSFXEcho>(&IID_IDirectSoundFXEcho, clsid), outer, *piid, out);
-    if (clsid == GUID_DSFX_STANDARD_DISTORTION) return tt::finish_agg(new (std::nothrow) FxObj<DistortionCore, DSFXDistortion>(&IID_IDirectSoundFXDistortion, clsid), outer, *piid, out);
-    if (clsid == GUID_DSFX_STANDARD_COMPRESSOR) return tt::finish_agg(new (std::nothrow) FxObj<CompressorCore, DSFXCompressor>(&IID_IDirectSoundFXCompressor, clsid), outer, *piid, out);
-    if (clsid == GUID_DSFX_STANDARD_PARAMEQ) return tt::finish_agg(new (std::nothrow) FxObj<ParamEqCore, DSFXParamEq>(&IID_IDirectSoundFXParamEq, clsid), outer, *piid, out);
-    if (clsid == GUID_DSFX_WAVES_REVERB) return tt::finish_agg(new (std::nothrow) FxObj<WavesCore, DSFXWavesReverb>(&IID_IDirectSoundFXWavesReverb, clsid), outer, *piid, out);
-    if (clsid == GUID_DSFX_STANDARD_I3DL2REVERB) return tt::finish_agg(new (std::nothrow) I3DL2Obj(), outer, *piid, out);
+    GUID g = {};
+    if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+    if (outer && !(g == IID_IUnknown)) return E_NOINTERFACE;
+    if (clsid == GUID_DSFX_STANDARD_GARGLE) return tt::finish_agg(new (std::nothrow) FxObj<GargleCore, DSFXGargle>(&IID_IDirectSoundFXGargle, clsid), outer, g, out);
+    if (clsid == GUID_DSFX_STANDARD_CHORUS) return tt::finish_agg(new (std::nothrow) FxObj<ModCore<false>, DSFXChorus>(&IID_IDirectSoundFXChorus, clsid), outer, g, out);
+    if (clsid == GUID_DSFX_STANDARD_FLANGER) return tt::finish_agg(new (std::nothrow) FxObj<ModCore<true>, DSFXFlanger>(&IID_IDirectSoundFXFlanger, clsid), outer, g, out);
+    if (clsid == GUID_DSFX_STANDARD_ECHO) return tt::finish_agg(new (std::nothrow) FxObj<EchoCore, DSFXEcho>(&IID_IDirectSoundFXEcho, clsid), outer, g, out);
+    if (clsid == GUID_DSFX_STANDARD_DISTORTION) return tt::finish_agg(new (std::nothrow) FxObj<DistortionCore, DSFXDistortion>(&IID_IDirectSoundFXDistortion, clsid), outer, g, out);
+    if (clsid == GUID_DSFX_STANDARD_COMPRESSOR) return tt::finish_agg(new (std::nothrow) FxObj<CompressorCore, DSFXCompressor>(&IID_IDirectSoundFXCompressor, clsid), outer, g, out);
+    if (clsid == GUID_DSFX_STANDARD_PARAMEQ) return tt::finish_agg(new (std::nothrow) FxObj<ParamEqCore, DSFXParamEq>(&IID_IDirectSoundFXParamEq, clsid), outer, g, out);
+    if (clsid == GUID_DSFX_WAVES_REVERB) return tt::finish_agg(new (std::nothrow) FxObj<WavesCore, DSFXWavesReverb>(&IID_IDirectSoundFXWavesReverb, clsid), outer, g, out);
+    if (clsid == GUID_DSFX_STANDARD_I3DL2REVERB) return tt::finish_agg(new (std::nothrow) I3DL2Obj(), outer, g, out);
     return REGDB_E_CLASSNOTREG;
 }
 
@@ -1959,11 +1948,11 @@ TT_COM_CLASS_AGG(DSFX_I3DL2Reverb, GUID_DSFX_STANDARD_I3DL2REVERB, create_fx_com
 TT_COM_CLASS_AGG(DSFX_WavesReverb, GUID_DSFX_WAVES_REVERB, create_fx_com_agg<GUID_DSFX_WAVES_REVERB>)
 
 extern WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
-static WINAPI HRESULT tt_dsdmo_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
+static WINAPI TT_NOSP HRESULT tt_dsdmo_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-    *out = nullptr;
-    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID)))
+    if (!tt::com_clear(out)) return E_POINTER;
+    GUID cg = {}, ig = {};
+    if (!tt_probe_read_guid(clsid, &cg) || !tt_probe_read_guid(iid, &ig))
         return E_INVALIDARG;
     static const GUID *const kFxClsids[] = {
         &GUID_DSFX_STANDARD_GARGLE, &GUID_DSFX_STANDARD_CHORUS, &GUID_DSFX_STANDARD_FLANGER,
@@ -1971,7 +1960,7 @@ static WINAPI HRESULT tt_dsdmo_DllGetClassObject(const GUID *clsid, const GUID *
         &GUID_DSFX_STANDARD_PARAMEQ, &GUID_DSFX_STANDARD_I3DL2REVERB, &GUID_DSFX_WAVES_REVERB,
     };
     for (const GUID *g : kFxClsids) {
-        if (*clsid == *g) return tt_com_builtin_class_object(*clsid, *iid, out);
+        if (cg == *g) return tt_com_builtin_class_object(cg, ig, out);
     }
     return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
 }

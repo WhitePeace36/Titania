@@ -22,6 +22,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_cold.h"
+#include "util/com_publish.h"
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
@@ -335,7 +336,7 @@ inline bool fill_filter_range(UINT setting, DXVA2_ValueRange_ *r)
     return true;
 }
 
-inline bool zero_out(void *p) { void *z = nullptr; return tt_probe_poke_copy(p, &z, sizeof(z)); }
+inline __attribute__((always_inline)) bool zero_out(void *p) { return tt_probe_out_ptr(static_cast<void **>(p)); }
 
 constexpr UINT DXVA2_MAX_BUFFER_TYPE_ = 7;
 
@@ -392,19 +393,19 @@ public:
     }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !zero_out(out)) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID iid_copy = {};
-        if (!piid || !tt_probe_peek_copy(&iid_copy, piid, sizeof(GUID))) return E_INVALIDARG;
-        return qi(iid_copy, out, { &IID_IDirectXVideoDecoder });
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &iid_copy)) return E_INVALIDARG;
+        if (iid_copy == IID_IUnknown || iid_copy == IID_IDirectXVideoDecoder) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<IDirectXVideoDecoder_ *>(this), static_cast<IDirectXVideoDecoder_ *>(this));
+        }
+        return E_NOINTERFACE;
     }
     HRESULT WINAPI GetVideoDecoderService(IDirectXVideoDecoderService_ **ppService) override
     {
-        if (!ppService || !zero_out(ppService)) return E_POINTER;
-        IDirectXVideoDecoderService_ *svc = service_;
-        svc->AddRef();
-        if (!tt_probe_poke_copy(ppService, &svc, sizeof(svc))) { svc->Release(); return E_POINTER; }
-        return S_OK;
+        if (!tt::com_clear(ppService)) return E_POINTER;
+        return tt::com_publish(ppService, service_, service_);
     }
     static void free_rt_arr(void *p)
     {
@@ -432,9 +433,8 @@ public:
         if (pConfig && !tt_mem_writable(pConfig, sizeof(*pConfig))) return E_POINTER;
         if (pDecoderRenderTargets && !tt_mem_writable(pDecoderRenderTargets, sizeof(*pDecoderRenderTargets))) return E_POINTER;
         if (pNumSurfaces && !tt_mem_writable(pNumSurfaces, sizeof(*pNumSurfaces))) return E_POINTER;
-        UINT z_num = 0;
         if (pDecoderRenderTargets && !zero_out(pDecoderRenderTargets)) return E_POINTER;
-        if (pNumSurfaces && !tt_probe_poke_copy(pNumSurfaces, &z_num, sizeof(z_num))) return E_POINTER;
+        if (pNumSurfaces && !tt::com_poke_u32_ms(pNumSurfaces, 0u)) return E_POINTER;
         if (pDecoderRenderTargets && !pNumSurfaces) return E_POINTER;
 
         tt::CallRefs self; AddRef(); self.hold(this);
@@ -465,10 +465,12 @@ public:
             if (pDeviceGuid)           ok = ok && tt_probe_poke_copy(pDeviceGuid, &guid_, sizeof(guid_));
             if (pVideoDesc)            ok = ok && tt_probe_poke_copy(pVideoDesc, &desc_, sizeof(desc_));
             if (pConfig)               ok = ok && tt_probe_poke_copy(pConfig, &cfg_, sizeof(cfg_));
-            if (pNumSurfaces)          ok = ok && tt_probe_poke_copy(pNumSurfaces, &n, sizeof(n));
-            if (pDecoderRenderTargets) ok = ok && tt_probe_poke_copy(pDecoderRenderTargets, &arr, sizeof(arr));
+            if (pNumSurfaces)          ok = ok && tt::com_poke_u32_ms(pNumSurfaces, n);
+            if (pDecoderRenderTargets) ok = ok && tt::com_poke_ptr_ms(reinterpret_cast<void **>(pDecoderRenderTargets), arr);
         }
         if (!ok) {
+            if (pNumSurfaces) (void)tt::com_poke_u32_ms(pNumSurfaces, 0u);
+            if (pDecoderRenderTargets) (void)tt::com_clear(pDecoderRenderTargets);
             undo.end();
             free_rt_arr(arr);
             return E_POINTER;
@@ -482,8 +484,7 @@ public:
             !tt_mem_writable(ppBuffer, sizeof(*ppBuffer)) ||
             !tt_mem_writable(pBufferSize, sizeof(*pBufferSize)))
             return E_POINTER;
-        UINT zsz = 0;
-        if (!zero_out(ppBuffer) || !tt_probe_poke_copy(pBufferSize, &zsz, sizeof(zsz)))
+        if (!zero_out(ppBuffer) || !tt::com_poke_u32_ms(pBufferSize, 0u))
             return E_POINTER;
         if (BufferType > DXVA2_MAX_BUFFER_TYPE_) return E_INVALIDARG;
         void *ptr = nullptr;
@@ -507,9 +508,10 @@ public:
         }
         if (!tt_mem_writable(ppBuffer, sizeof(*ppBuffer)) ||
             !tt_mem_writable(pBufferSize, sizeof(*pBufferSize)) ||
-            !tt_probe_poke_copy(ppBuffer, &ptr, sizeof(ptr)) ||
-            !tt_probe_poke_copy(pBufferSize, &sz, sizeof(sz))) {
-            (void)zero_out(ppBuffer);
+            !tt::com_poke_ptr_ms(ppBuffer, ptr) ||
+            !tt::com_poke_u32_ms(pBufferSize, sz)) {
+            (void)tt::com_clear(ppBuffer);
+            (void)tt::com_poke_u32_ms(pBufferSize, 0u);
             tt::SysvScopedLock l(lock_);
             bufs_[BufferType].locked = false;
             return E_POINTER;
@@ -536,8 +538,7 @@ public:
     }
     HRESULT WINAPI TT_NOSP EndFrame(HANDLE *pHandleComplete) override
     {
-        HANDLE zh = nullptr;
-        if (pHandleComplete && !tt_probe_poke_copy(pHandleComplete, &zh, sizeof(zh)))
+        if (pHandleComplete && !tt::com_clear(pHandleComplete))
             return E_POINTER;
         tt::ScopedLock l(lock_);
         if (!in_frame_) return E_FAIL;
@@ -623,19 +624,19 @@ public:
     }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !zero_out(out)) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID iid_copy = {};
-        if (!piid || !tt_probe_peek_copy(&iid_copy, piid, sizeof(GUID))) return E_INVALIDARG;
-        return qi(iid_copy, out, { &IID_IDirectXVideoProcessor });
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &iid_copy)) return E_INVALIDARG;
+        if (iid_copy == IID_IUnknown || iid_copy == IID_IDirectXVideoProcessor) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<IDirectXVideoProcessor_ *>(this), static_cast<IDirectXVideoProcessor_ *>(this));
+        }
+        return E_NOINTERFACE;
     }
     HRESULT WINAPI GetVideoProcessorService(IDirectXVideoProcessorService_ **ppService) override
     {
-        if (!ppService || !zero_out(ppService)) return E_POINTER;
-        IDirectXVideoProcessorService_ *svc = service_;
-        svc->AddRef();
-        if (!tt_probe_poke_copy(ppService, &svc, sizeof(svc))) { svc->Release(); return E_POINTER; }
-        return S_OK;
+        if (!tt::com_clear(ppService)) return E_POINTER;
+        return tt::com_publish(ppService, service_, service_);
     }
     HRESULT WINAPI GetCreationParameters(GUID *pDeviceGuid, DXVA2_VideoDesc_ *pVideoDesc,
                                          UINT *pRenderTargetFormat, UINT *pMaxNumSubStreams) override
@@ -647,33 +648,35 @@ public:
         if (pMaxNumSubStreams && !tt_mem_writable(pMaxNumSubStreams, sizeof(*pMaxNumSubStreams))) return E_POINTER;
         if ((pDeviceGuid && !tt_probe_poke_copy(pDeviceGuid, &guid_, sizeof(guid_))) ||
             (pVideoDesc && !tt_probe_poke_copy(pVideoDesc, &desc_, sizeof(desc_))) ||
-            (pRenderTargetFormat && !tt_probe_poke_copy(pRenderTargetFormat, &rt_fmt_, sizeof(rt_fmt_))) ||
-            (pMaxNumSubStreams && !tt_probe_poke_copy(pMaxNumSubStreams, &max_substreams_, sizeof(max_substreams_))))
+            (pRenderTargetFormat && !tt::com_poke_u32_ms(pRenderTargetFormat, rt_fmt_)) ||
+            (pMaxNumSubStreams && !tt::com_poke_u32_ms(pMaxNumSubStreams, max_substreams_)))
             return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI GetVideoProcessorCaps(DXVA2_VideoProcessorCaps_ *pCaps) override
+    HRESULT WINAPI TT_NOSP GetVideoProcessorCaps(DXVA2_VideoProcessorCaps_ *pCaps) override
     {
         if (!pCaps || !tt_mem_writable(pCaps, sizeof(*pCaps))) return E_POINTER;
-        fill_sw_vp_caps(pCaps);
-        return S_OK;
+        DXVA2_VideoProcessorCaps_ c = {};
+        fill_sw_vp_caps(&c);
+        return tt_probe_poke_copy(pCaps, &c, sizeof(c)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetProcAmpRange(UINT ProcAmpCap, DXVA2_ValueRange_ *pRange) override
     {
         if (!pRange || !tt_mem_writable(pRange, sizeof(*pRange))) return E_POINTER;
         return sw_vp_procamp_range(ProcAmpCap);
     }
-    HRESULT WINAPI GetFilterPropertyRange(UINT FilterSetting, DXVA2_ValueRange_ *pRange) override
+    HRESULT WINAPI TT_NOSP GetFilterPropertyRange(UINT FilterSetting, DXVA2_ValueRange_ *pRange) override
     {
         if (!pRange || !tt_mem_writable(pRange, sizeof(*pRange))) return E_POINTER;
-        return fill_filter_range(FilterSetting, pRange) ? S_OK : E_INVALIDARG;
+        DXVA2_ValueRange_ r = {};
+        if (!fill_filter_range(FilterSetting, &r)) return E_INVALIDARG;
+        return tt_probe_poke_copy(pRange, &r, sizeof(r)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI VideoProcessBlt(void *pRenderTarget, const DXVA2_VideoProcessBltParams_ *pBltParams,
                                    const DXVA2_VideoSample_ *pSamples, UINT NumSamples,
                                    HANDLE *pHandleComplete) override
     {
-        HANDLE zh = nullptr;
-        if (pHandleComplete && !tt_probe_poke_copy(pHandleComplete, &zh, sizeof(zh)))
+        if (pHandleComplete && !tt::com_clear(pHandleComplete))
             return E_POINTER;
         if (!pRenderTarget || !pBltParams) return E_POINTER;
         if (!probe_com_unk(pRenderTarget)) return E_INVALIDARG;
@@ -728,7 +731,12 @@ namespace {
 HRESULT create_surfaces_staged(void *dev, UINT w, UINT h, UINT total, UINT fmt, UINT pool,
                                bool rt_only, bool rt_fallback, void **out, HANDLE *shared)
 {
-    auto *staged = static_cast<StagedSurfaces *>(calloc(1, sizeof(StagedSurfaces) + (size_t)total * sizeof(void *)));
+    size_t items_bytes = 0, alloc_bytes = 0;
+    if (!tt::checked_mul((size_t)total, sizeof(void *), &items_bytes) ||
+        !tt::checked_add(sizeof(StagedSurfaces), items_bytes, &alloc_bytes) ||
+        !tt::try_alloc_probe(alloc_bytes))
+        return E_OUTOFMEMORY;
+    auto *staged = static_cast<StagedSurfaces *>(calloc(1, alloc_bytes));
     if (!staged) return E_OUTOFMEMORY;
     tt::UnwindUndo staged_undo(staged, dxva2_free_staged);
     for (UINT i = 0; i < total; i++) {
@@ -747,7 +755,7 @@ HRESULT create_surfaces_staged(void *dev, UINT w, UINT h, UINT total, UINT fmt, 
         staged->items[staged->count++] = surf;
     }
     staged_undo.end();
-    if (!tt_poke_copy(out, staged->items, (size_t)total * sizeof(void *))) {
+    if (!tt_poke_copy(out, staged->items, items_bytes)) {
         dxva2_free_staged(staged);
         return E_POINTER;
     }
@@ -758,29 +766,29 @@ HRESULT create_surfaces_staged(void *dev, UINT w, UINT h, UINT total, UINT fmt, 
 HRESULT create_surfaces(void *dev, UINT w, UINT h, UINT n, UINT fmt, UINT pool, DWORD type, void **out, HANDLE *shared)
 {
     if (!out) return E_POINTER;
-    /* bounds n + 1 before it sizes the memset (and the caller's array cannot be that large anyway) */
-    if (n >= 0xFFFF || type > DXVA2_VideoSoftwareRenderTarget) return E_INVALIDARG;
-    if (!tt_mem_writable(out, (size_t)(n + 1) * sizeof(*out))) return E_POINTER;
+    if (n == UINT32_MAX || type > DXVA2_VideoSoftwareRenderTarget) return E_INVALIDARG;
+    UINT total = n + 1u;
+    size_t out_bytes = 0;
+    if (!tt::checked_mul((size_t)total, sizeof(*out), &out_bytes) || !tt_mem_writable(out, out_bytes)) return E_POINTER;
     if (shared && n) return E_INVALIDARG;   /* one shared handle names one surface */
     if (shared && !tt_mem_writable(shared, sizeof(*shared))) return E_POINTER;
-    if (!tt_poke_zero(out, (size_t)(n + 1) * sizeof(*out))) return E_POINTER;
-    return create_surfaces_staged(dev, w, h, n + 1, fmt, pool, false,
+    if (!tt_poke_zero(out, out_bytes)) return E_POINTER;
+    return create_surfaces_staged(dev, w, h, total, fmt, pool, false,
                                   type == DXVA2_VideoProcessorRenderTarget, out, shared);
 }
 /* "no GUIDs": an empty CoTaskMemAlloc-style list */
 HRESULT no_guids(UINT *count, GUID **guids)
 {
     if (!count || !guids || !tt_mem_writable(count, sizeof(*count)) || !tt_mem_writable(guids, sizeof(*guids))) return E_POINTER;
-    *count = 0;
-    *guids = nullptr;
+    if (!tt::com_poke_u32_ms(count, 0u) || !tt::com_clear(guids)) return E_POINTER;
     return S_OK;
 }
 HRESULT no_formats(UINT *count, UINT **formats)
 {
     if (count && !tt_mem_writable(count, sizeof(*count))) return E_POINTER;
     if (formats && !tt_mem_writable(formats, sizeof(*formats))) return E_POINTER;
-    if (count) *count = 0;
-    if (formats) *formats = nullptr;
+    if (count && !tt::com_poke_u32_ms(count, 0u)) return E_POINTER;
+    if (formats && !tt::com_clear(formats)) return E_POINTER;
     return E_INVALIDARG;   /* the GUID is none of this device's */
 }
 
@@ -817,11 +825,10 @@ public:
     void grab() { AddRef(); }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IDirectXVideoAccelerationService || *piid == IID_IDirectXVideoDecoderService) {
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g = {};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IDirectXVideoAccelerationService || g == IID_IDirectXVideoDecoderService) {
             AddRef();
             return tt_com_qi_publish_ref(out, static_cast<IDirectXVideoDecoderService_ *>(this), static_cast<IDirectXVideoDecoderService_ *>(this));
         }
@@ -844,10 +851,9 @@ public:
     }
     HRESULT WINAPI CreateVideoDecoder(const GUID &g, const void *desc, const void *config, void **rts, UINT n, void **decoder) override
     {
-        if (!decoder || !tt_mem_writable(decoder, sizeof(*decoder)) || !tt_poke(decoder, (void *)nullptr)) return E_POINTER;
-        const GUID *pg = tt_refiid_ptr(g);
+        if (!tt::com_clear(decoder)) return E_POINTER;
         GUID g_copy = {};
-        if (!pg || !tt_peek_copy(&g_copy, pg, sizeof(GUID)) || !desc || !config || !rts || !n)
+        if (!tt_probe_read_guid(tt_refiid_ptr(g), &g_copy) || !desc || !config || !rts || !n)
             return E_INVALIDARG;
         size_t rts_bytes = 0, staged_bytes = 0;
         if (!tt::checked_mul((size_t)n, sizeof(void *), &rts_bytes)) return E_POINTER;
@@ -858,7 +864,7 @@ public:
             !tt_mem_readable(rts, rts_bytes))
             return E_POINTER;
         if (!vd.SampleWidth || !vd.SampleHeight || !vd.Format) return E_INVALIDARG;
-        if (!tt::checked_add(sizeof(StagedSurfaces), rts_bytes, &staged_bytes)) return E_OUTOFMEMORY;
+        if (!tt::checked_add(sizeof(StagedSurfaces), rts_bytes, &staged_bytes) || !tt::try_alloc_probe(staged_bytes)) return E_OUTOFMEMORY;
         tt::CallRefs self; AddRef(); self.hold(this);
         auto *staged = static_cast<StagedSurfaces *>(calloc(1, staged_bytes));
         if (!staged) return E_OUTOFMEMORY;
@@ -875,9 +881,7 @@ public:
         auto *d = new (std::nothrow) tt_dxva2::VideoDecoder(this, g_copy, vd, cfg, staged);
         staged_undo.end();
         if (!d) { dxva2_free_staged(staged); return E_OUTOFMEMORY; }
-        void *res = static_cast<tt_dxva2::IDirectXVideoDecoder_ *>(d);
-        if (!tt_poke_copy(decoder, &res, sizeof(res))) { d->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(decoder, static_cast<tt_dxva2::IDirectXVideoDecoder_ *>(d), d);
     }
 };
 
@@ -920,12 +924,14 @@ public:
     void grab() { AddRef(); }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_IDirectXVideoMemoryConfiguration) { *out = &mem_config_; AddRef(); return S_OK; }
-        if (*piid == IID_IUnknown || *piid == IID_IDirectXVideoAccelerationService || *piid == IID_IDirectXVideoProcessorService) {
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g = {};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_POINTER;
+        if (g == IID_IDirectXVideoMemoryConfiguration) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<IDirectXVideoMemoryConfiguration_ *>(&mem_config_), static_cast<IDirectXVideoProcessorService_ *>(this));
+        }
+        if (g == IID_IUnknown || g == IID_IDirectXVideoAccelerationService || g == IID_IDirectXVideoProcessorService) {
             AddRef();
             return tt_com_qi_publish_ref(out, static_cast<IDirectXVideoProcessorService_ *>(this), static_cast<IDirectXVideoProcessorService_ *>(this));
         }
@@ -944,19 +950,15 @@ public:
     {
         if (!count || !guids || !tt_mem_writable(count, sizeof(*count)) || !tt_mem_writable(guids, sizeof(*guids)))
             return E_POINTER;
-        *count = 0;
-        *guids = nullptr;
-        if (!desc || !tt_mem_readable(desc, sizeof(tt_dxva2::DXVA2_VideoDesc_))) return E_INVALIDARG;
-        tt_dxva2::DXVA2_VideoDesc_ vd = {};
-        memcpy(&vd, desc, sizeof(vd));
+        if (!tt::com_poke_u32_ms(count, 0u) || !tt_dxva2::zero_out(guids)) return E_POINTER;
+        tt_dxva2::DXVA2_VideoDesc_ vd;
+        if (!desc || !tt_probe_peek_copy(&vd, desc, sizeof(vd))) return E_INVALIDARG;
         if (!sw_vp_input_ok(vd.Format)) return S_OK;
         GUID *out = (GUID *)tt_CoTaskMemAlloc(sizeof(GUID));
         if (!out) return E_OUTOFMEMORY;
         *out = DXVA2_VideoProcSoftwareDevice_;
-        UINT one = 1;
-        if (!tt_poke_copy(count, &one, sizeof(one)) || !tt_poke_copy(guids, &out, sizeof(out))) {
-            UINT zero = 0;
-            tt_poke_copy(count, &zero, sizeof(zero));
+        if (!tt::com_poke_u32_ms(count, 1u) || !tt::com_poke_ptr_ms(reinterpret_cast<void **>(guids), out)) {
+            (void)tt::com_poke_u32_ms(count, 0u);
             tt_CoTaskMemFree(out);
             return E_POINTER;
         }
@@ -966,23 +968,19 @@ public:
     {
         if (!count || !formats || !tt_mem_writable(count, sizeof(*count)) || !tt_mem_writable(formats, sizeof(*formats)))
             return E_POINTER;
-        *count = 0;
-        *formats = nullptr;
-        const GUID *pg = tt_refiid_ptr(g);
-        if (!pg || !tt_mem_readable(pg, sizeof(GUID)) || !desc || !tt_mem_readable(desc, sizeof(tt_dxva2::DXVA2_VideoDesc_)))
+        if (!tt::com_poke_u32_ms(count, 0u) || !tt_dxva2::zero_out(formats)) return E_POINTER;
+        GUID g_copy;
+        tt_dxva2::DXVA2_VideoDesc_ vd;
+        if (!tt_probe_read_guid(tt_refiid_ptr(g), &g_copy) || !desc || !tt_probe_peek_copy(&vd, desc, sizeof(vd)))
             return E_INVALIDARG;
-        if (!(*pg == DXVA2_VideoProcSoftwareDevice_)) return E_INVALIDARG;
-        tt_dxva2::DXVA2_VideoDesc_ vd = {};
-        memcpy(&vd, desc, sizeof(vd));
+        if (!(g_copy == DXVA2_VideoProcSoftwareDevice_)) return E_INVALIDARG;
         if (!sw_vp_input_ok(vd.Format)) return E_FAIL;
         UINT *out = (UINT *)tt_CoTaskMemAlloc(2 * sizeof(UINT));
         if (!out) return E_OUTOFMEMORY;
         out[0] = 22u; /* D3DFMT_X8R8G8B8 */
         out[1] = 21u; /* D3DFMT_A8R8G8B8 */
-        UINT two = 2;
-        if (!tt_poke_copy(count, &two, sizeof(two)) || !tt_poke_copy(formats, &out, sizeof(out))) {
-            UINT zero = 0;
-            tt_poke_copy(count, &zero, sizeof(zero));
+        if (!tt::com_poke_u32_ms(count, 2u) || !tt::com_poke_ptr_ms(reinterpret_cast<void **>(formats), out)) {
+            (void)tt::com_poke_u32_ms(count, 0u);
             tt_CoTaskMemFree(out);
             return E_POINTER;
         }
@@ -992,46 +990,45 @@ public:
     HRESULT WINAPI TT_NOSP GetVideoProcessorCaps(const GUID &g, const void *desc, UINT rt, void *caps) override
     {
         if (!caps || !tt_mem_writable(caps, sizeof(tt_dxva2::DXVA2_VideoProcessorCaps_))) return E_POINTER;
-        const GUID *pg = tt_refiid_ptr(g);
-        if (!pg || !tt_mem_readable(pg, sizeof(GUID)) || !desc || !tt_mem_readable(desc, sizeof(tt_dxva2::DXVA2_VideoDesc_)) || !rt)
+        GUID g_copy;
+        tt_dxva2::DXVA2_VideoDesc_ vd;
+        if (!tt_probe_read_guid(tt_refiid_ptr(g), &g_copy) || !desc || !tt_probe_peek_copy(&vd, desc, sizeof(vd)) || !rt)
             return E_INVALIDARG;
-        tt_dxva2::DXVA2_VideoDesc_ vd = {};
-        memcpy(&vd, desc, sizeof(vd));
-        if (!(*pg == DXVA2_VideoProcSoftwareDevice_) || !vd.SampleWidth || !vd.SampleHeight || !vd.Format)
+        if (!(g_copy == DXVA2_VideoProcSoftwareDevice_) || !vd.SampleWidth || !vd.SampleHeight || !vd.Format)
             return E_INVALIDARG;
-        tt_dxva2::fill_sw_vp_caps((tt_dxva2::DXVA2_VideoProcessorCaps_ *)caps);
-        return S_OK;
+        tt_dxva2::DXVA2_VideoProcessorCaps_ c;
+        tt_dxva2::fill_sw_vp_caps(&c);
+        return tt_probe_poke_copy(caps, &c, sizeof(c)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI TT_NOSP GetProcAmpRange(const GUID &g, const void *desc, UINT rt, UINT cap, void *range) override
     {
         if (!range || !tt_mem_writable(range, sizeof(tt_dxva2::DXVA2_ValueRange_))) return E_POINTER;
-        const GUID *pg = tt_refiid_ptr(g);
-        if (!pg || !tt_mem_readable(pg, sizeof(GUID)) || !desc || !tt_mem_readable(desc, sizeof(tt_dxva2::DXVA2_VideoDesc_)) || !rt)
-            return E_INVALIDARG;
+        GUID g_copy = {};
         tt_dxva2::DXVA2_VideoDesc_ vd = {};
-        memcpy(&vd, desc, sizeof(vd));
-        if (!(*pg == DXVA2_VideoProcSoftwareDevice_) || !vd.SampleWidth || !vd.SampleHeight || !vd.Format)
+        if (!tt_probe_read_guid(tt_refiid_ptr(g), &g_copy) || !desc || !tt_probe_peek_copy(&vd, desc, sizeof(vd)) || !rt)
+            return E_INVALIDARG;
+        if (!(g_copy == DXVA2_VideoProcSoftwareDevice_) || !vd.SampleWidth || !vd.SampleHeight || !vd.Format)
             return E_INVALIDARG;
         return tt_dxva2::sw_vp_procamp_range(cap);
     }
     HRESULT WINAPI TT_NOSP GetFilterPropertyRange(const GUID &g, const void *desc, UINT rt, UINT setting, void *range) override
     {
         if (!range || !tt_mem_writable(range, sizeof(tt_dxva2::DXVA2_ValueRange_))) return E_POINTER;
-        const GUID *pg = tt_refiid_ptr(g);
-        if (!pg || !tt_mem_readable(pg, sizeof(GUID)) || !desc || !tt_mem_readable(desc, sizeof(tt_dxva2::DXVA2_VideoDesc_)) || !rt)
-            return E_INVALIDARG;
+        GUID g_copy = {};
         tt_dxva2::DXVA2_VideoDesc_ vd = {};
-        memcpy(&vd, desc, sizeof(vd));
-        if (!(*pg == DXVA2_VideoProcSoftwareDevice_) || !vd.SampleWidth || !vd.SampleHeight || !vd.Format)
+        if (!tt_probe_read_guid(tt_refiid_ptr(g), &g_copy) || !desc || !tt_probe_peek_copy(&vd, desc, sizeof(vd)) || !rt)
             return E_INVALIDARG;
-        return tt_dxva2::fill_filter_range(setting, (tt_dxva2::DXVA2_ValueRange_ *)range) ? S_OK : E_INVALIDARG;
+        if (!(g_copy == DXVA2_VideoProcSoftwareDevice_) || !vd.SampleWidth || !vd.SampleHeight || !vd.Format)
+            return E_INVALIDARG;
+        tt_dxva2::DXVA2_ValueRange_ r = {};
+        if (!tt_dxva2::fill_filter_range(setting, &r)) return E_INVALIDARG;
+        return tt_probe_poke_copy(range, &r, sizeof(r)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI CreateVideoProcessor(const GUID &g, const void *desc, UINT rt, UINT substreams, void **proc) override
     {
-        if (!proc || !tt_mem_writable(proc, sizeof(*proc)) || !tt_poke(proc, (void *)nullptr)) return E_POINTER;
-        const GUID *pg = tt_refiid_ptr(g);
+        if (!tt::com_clear(proc)) return E_POINTER;
         GUID g_copy = {};
-        if (!pg || !tt_peek_copy(&g_copy, pg, sizeof(GUID)) || !desc || !rt || substreams > 15) return E_INVALIDARG;
+        if (!tt_probe_read_guid(tt_refiid_ptr(g), &g_copy) || !desc || !rt || substreams > 15) return E_INVALIDARG;
         tt_dxva2::DXVA2_VideoDesc_ vd = {};
         if (!tt_probe_peek_copy(&vd, desc, sizeof(vd))) return E_POINTER;
         if (!(g_copy == DXVA2_VideoProcSoftwareDevice_) || !vd.SampleWidth || !vd.SampleHeight || !vd.Format)
@@ -1040,20 +1037,20 @@ public:
         if (!tt::com_addref_safe(dev_)) return E_INVALIDARG;
         auto *p = new (std::nothrow) tt_dxva2::VideoProcessor(this, dev_, g_copy, vd, rt, substreams);
         if (!p) { tt::com_release_safe(dev_); return E_OUTOFMEMORY; }
-        void *res = static_cast<tt_dxva2::IDirectXVideoProcessor_ *>(p);
-        if (!tt_poke_copy(proc, &res, sizeof(res))) { p->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(proc, static_cast<tt_dxva2::IDirectXVideoProcessor_ *>(p), p);
     }
 };
-HRESULT WINAPI MemConfigIface::QueryInterface(const GUID &iid, void **out) { return ps_->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP MemConfigIface::QueryInterface(const GUID &iid, void **out) { return ps_->QueryInterface(iid, out); }
 ULONG WINAPI MemConfigIface::AddRef() { return ps_->AddRef(); }
 ULONG WINAPI TT_NOSP MemConfigIface::Release() { return ps_->Release(); }
-HRESULT WINAPI MemConfigIface::GetAvailableSurfaceTypeByIndex(DWORD idx, DWORD *type)
+HRESULT WINAPI TT_NOSP MemConfigIface::GetAvailableSurfaceTypeByIndex(DWORD idx, DWORD *type)
 {
     if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
-    if (idx == 0) { *type = DXVA2_VideoProcessorRenderTarget; return S_OK; }
-    if (idx == 1) { *type = 2 /* DXVA2_SurfaceType_D3DRenderTargetTexture */; return S_OK; }
-    return DXVA2_MF_E_NO_MORE_TYPES_;
+    DWORD val;
+    if (idx == 0) val = DXVA2_VideoProcessorRenderTarget;
+    else if (idx == 1) val = 2 /* DXVA2_SurfaceType_D3DRenderTargetTexture */;
+    else return DXVA2_MF_E_NO_MORE_TYPES_;
+    return tt::com_poke_u32_ms(type, val) ? S_OK : E_POINTER;
 }
 HRESULT WINAPI MemConfigIface::SetSurfaceType(DWORD type)
 {
@@ -1064,31 +1061,24 @@ HRESULT WINAPI MemConfigIface::SetSurfaceType(DWORD type)
 
 HRESULT create_service(tt::IUnknown *dev, const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    if (!tt::com_clear(out)) return E_POINTER;
+    GUID g = {};
+    if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
     /* single inheritance: the object pointer is each of its interfaces */
-    if (*piid == IID_IDirectXVideoDecoderService) {
+    if (g == IID_IDirectXVideoDecoderService) {
         if (!tt_probe_com_slots(dev, {})) return E_INVALIDARG;
         auto *s = make_d3d_svc<DecoderService>(dev);
-        if (!s) return E_OUTOFMEMORY;
-        void *res = static_cast<IDirectXVideoDecoderService_ *>(s);
-        if (!tt_poke_copy(out, &res, sizeof(res))) { s->Release(); return E_POINTER; }
-    } else if (*piid == IID_IDirectXVideoProcessorService || *piid == IID_IDirectXVideoAccelerationService) {
+        return tt::com_publish_owned(out, static_cast<IDirectXVideoDecoderService_ *>(s), s);
+    } else if (g == IID_IDirectXVideoProcessorService || g == IID_IDirectXVideoAccelerationService) {
+        if (!tt_probe_com_slots(dev, {})) return E_INVALIDARG;
+        auto *s = make_d3d_svc<ProcessorService>(dev);
+        return tt::com_publish_owned(out, static_cast<IDirectXVideoProcessorService_ *>(s), s);
+    } else if (g == IID_IDirectXVideoMemoryConfiguration) {
         if (!tt_probe_com_slots(dev, {})) return E_INVALIDARG;
         auto *s = make_d3d_svc<ProcessorService>(dev);
         if (!s) return E_OUTOFMEMORY;
-        void *res = static_cast<IDirectXVideoProcessorService_ *>(s);
-        if (!tt_poke_copy(out, &res, sizeof(res))) { s->Release(); return E_POINTER; }
-    } else if (*piid == IID_IDirectXVideoMemoryConfiguration) {
-        if (!tt_probe_com_slots(dev, {})) return E_INVALIDARG;
-        auto *s = make_d3d_svc<ProcessorService>(dev);
-        if (!s) return E_OUTOFMEMORY;
-        void *res = &s->mem_config_;
-        if (!tt_poke_copy(out, &res, sizeof(res))) { s->Release(); return E_POINTER; }
+        return tt::com_publish_owned(out, &s->mem_config_, s);
     } else return E_NOINTERFACE;
-    return S_OK;
 }
 }   /* namespace */
 
@@ -1162,11 +1152,14 @@ public:
     }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID iid_copy = {};
-        if (!piid || !tt_peek_copy(&iid_copy, piid, sizeof(GUID))) return E_INVALIDARG;
-        return qi(iid_copy, out, { &IID_IDirect3DDeviceManager9 });
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &iid_copy)) return E_INVALIDARG;
+        if (iid_copy == IID_IUnknown || iid_copy == IID_IDirect3DDeviceManager9) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<IDirect3DDeviceManager9_ *>(this), static_cast<IDirect3DDeviceManager9_ *>(this));
+        }
+        return E_NOINTERFACE;
     }
     HRESULT WINAPI ResetDevice(tt::IUnknown *device, UINT t) override
     {
@@ -1181,24 +1174,61 @@ public:
         clear_services();
         return S_OK;
     }
-    HRESULT WINAPI OpenDeviceHandle(HANDLE *h) override
+    HRESULT WINAPI TT_NOSP OpenDeviceHandle(HANDLE *h) override
     {
-        if (!h || !tt_mem_writable(h, sizeof(*h))) return E_POINTER;
-        return h_.open(h);
+        if (!h) return E_POINTER;
+        if (!tt_probe_out_ptr(h)) return E_POINTER;
+        HANDLE local = nullptr;
+        HRESULT hr = h_.open(&local);
+        if (hr < 0) return hr;
+        if (!tt::com_poke_ptr_ms(h, local)) {
+            (void)h_.close(local);
+            return E_POINTER;
+        }
+        return S_OK;
     }
     HRESULT WINAPI CloseDeviceHandle(HANDLE h) override { tt::SelfPin<DeviceManager9> self(this); return h_.close(h); }
     HRESULT WINAPI TestDevice(HANDLE h) override { return h_.test(h); }
     HRESULT WINAPI LockDevice(HANDLE h, void **dev, BOOL block) override
     {
-        if (!dev || !tt_mem_writable(dev, sizeof(*dev)) || !tt_poke(dev, (void *)nullptr)) return E_POINTER;
+        if (!tt::com_clear(dev)) return E_POINTER;
         tt::CallRefs self; AddRef(); self.hold(this);
         tt::IUnknown *state = nullptr;
-        HRESULT hr = h_.lock(h, block, IID_IDirect3DDevice9_, dev, &state);
+        void *local_dev = nullptr;
+        HRESULT hr = h_.lock(h, block, IID_IDirect3DDevice9_, &local_dev, &state);
+        struct LockUnlockCtx { VideoDeviceHandles *vh; HANDLE h; };
+        LockUnlockCtx *uctx = nullptr;
+        if (hr >= 0 && state) {
+            uctx = new (std::nothrow) LockUnlockCtx{ &h_, h };
+            if (!uctx) {
+                (void)h_.unlock(h, nullptr);
+                tt::UnwindUndo dev_u(local_dev, dxva2_release_undo);
+                tt::com_release_safe(state);
+                dev_u.end();
+                if (local_dev) tt::com_release_safe(tt_d3d::unk(local_dev));
+                return E_OUTOFMEMORY;
+            }
+        }
+        tt::UnwindUndo unlock_undo(uctx, [](void *p) {
+            auto *c = static_cast<LockUnlockCtx *>(p);
+            if (!c) return;
+            (void)c->vh->unlock(c->h, nullptr);
+            if (!tt_unwind_ending) delete c;
+        }, /*at_end=*/true);
+        tt::UnwindUndo dev_undo(local_dev, dxva2_release_undo);
         if (state) {
             tt::UnwindUndo st_undo(state, dxva2_release_undo);
             d3d9_state_block_apply(state);   /* undo what others drew with since */
             st_undo.end();
             tt::com_release_safe(state);
+        }
+        dev_undo.end();
+        unlock_undo.end();
+        delete uctx;
+        if (hr >= 0 && !tt::com_poke_ptr_ms(dev, local_dev)) {
+            (void)h_.unlock(h, nullptr);
+            if (local_dev) tt::com_release_safe(tt_d3d::unk(local_dev));
+            return E_POINTER;
         }
         return hr;
     }
@@ -1224,10 +1254,9 @@ public:
     }
     HRESULT WINAPI GetVideoService(HANDLE h, const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID iid_copy = {};
-        if (!piid || !tt_peek_copy(&iid_copy, piid, sizeof(GUID))) return E_INVALIDARG;
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &iid_copy)) return E_INVALIDARG;
         tt::CallRefs self; AddRef(); self.hold(this);
         tt::IUnknown *d = nullptr;
         HRESULT hr = h_.device(h, &d);
@@ -1266,7 +1295,7 @@ public:
             d_undo.end();
             tt::com_release_safe(d);
             void *res = static_cast<IDirectXVideoDecoderService_ *>(ds);
-            if (!tt_poke_copy(out, &res, sizeof(res))) {
+            if (!tt::com_poke_ptr_ms(out, res)) {
                 ds_undo.end();
                 ds->Release();
                 return E_POINTER;
@@ -1311,7 +1340,7 @@ public:
             hr = ps->QueryInterface(iid_copy, &res);
             ps_undo.end();
             ps->Release();
-            if (hr >= 0 && !tt_poke_copy(out, &res, sizeof(res))) {
+            if (hr >= 0 && !tt::com_poke_ptr_ms(out, res)) {
                 tt::com_release_safe(static_cast<tt::IUnknown *>(res));
                 return E_POINTER;
             }
@@ -1336,14 +1365,13 @@ static WINAPI __attribute__((noinline, cold)) UINT devmgr_seed_init(void)
 }
 static WINAPI HRESULT tt_DXVA2CreateDirect3DDeviceManager9(UINT *token, IDirect3DDeviceManager9_ **out)
 {
-    if (!token || !out || !tt_mem_writable(token, sizeof(*token)) || !tt_mem_writable(out, sizeof(*out)) ||
-        !tt_poke(out, (IDirect3DDeviceManager9_ *)nullptr))
+    if (!token || !out || !tt_mem_writable(token, sizeof(*token)) || !tt::com_clear(out))
         return E_POINTER;
     UINT seed = __atomic_load_n(&g_devmgr_seed, __ATOMIC_RELAXED);
     if (__builtin_expect(!seed, 0)) seed = devmgr_seed_init();
     DeviceManager9 *m = new (std::nothrow) DeviceManager9(seed + __atomic_add_fetch(&next_token, 1, __ATOMIC_RELAXED));
     if (!m) return E_OUTOFMEMORY;
-    if (!tt_poke(token, m->token) || !tt_poke(out, static_cast<IDirect3DDeviceManager9_ *>(m))) {
+    if (!tt::com_poke_u32_ms(token, m->token) || !tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IDirect3DDeviceManager9_ *>(m))) {
         m->Release();
         return E_POINTER;
     }
@@ -1353,10 +1381,7 @@ extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *)
 
 static WINAPI HRESULT tt_DXVA2CreateVideoService(tt::IUnknown *dev, const GUID *iid, void **out)
 {
-    if (out) {
-        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-    }
+    if (out && !tt::com_clear(out)) return E_POINTER;
     if (!dev) {
         /* Win11 26100 dxva2.dll dereferences pDD directly (STATUS_ACCESS_VIOLATION). */
         ULONG_PTR info[2] = { 0, 0 };
@@ -1420,7 +1445,7 @@ static WINAPI BOOL tt_GetNumberOfPhysicalMonitorsFromHMONITOR(HMONITOR m, DWORD 
     if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(n, sizeof(*n))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (!valid_monitor(m)) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
-    *n = 1;
+    if (!tt::com_poke_u32_ms(n, 1u)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_GetPhysicalMonitorsFromHMONITOR(HMONITOR m, DWORD size, PHYSICAL_MONITOR_ *out)
@@ -1459,9 +1484,7 @@ static WINAPI HRESULT tt_GetNumberOfPhysicalMonitorsFromIDirect3DDevice9(tt::IUn
     if (!dev || !n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
     HMONITOR m = device_monitor(dev);
     if (!valid_monitor(m)) return E_INVALIDARG;
-    DWORD one = 1;
-    if (!tt_poke_copy(n, &one, sizeof(one))) return E_POINTER;
-    return S_OK;
+    return tt::com_poke_u32_ms(n, 1u) ? S_OK : E_POINTER;
 }
 static WINAPI HRESULT tt_GetPhysicalMonitorsFromIDirect3DDevice9(tt::IUnknown *dev, DWORD size, PHYSICAL_MONITOR_ *out)
 {
@@ -1480,12 +1503,16 @@ static WINAPI BOOL tt_DestroyPhysicalMonitor(HANDLE h)
     tt_set_last_error(ERROR_GRAPHICS_INVALID_PHYSICAL_MONITOR_HANDLE_);
     return FALSE;
 }
-static WINAPI BOOL tt_DestroyPhysicalMonitors(DWORD size, PHYSICAL_MONITOR_ *a)
+static WINAPI TT_NOSP BOOL tt_DestroyPhysicalMonitors(DWORD size, PHYSICAL_MONITOR_ *a)
 {
     if (!size || !a) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_probe_read_array(a, size, sizeof(*a))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     BOOL ok = TRUE;
-    for (DWORD i = 0; i < size; i++) ok &= tt_DestroyPhysicalMonitor(a[i].hPhysicalMonitor);
+    for (DWORD i = 0; i < size; i++) {
+        HANDLE h = nullptr;
+        if (!tt_peek_copy(&h, &a[i].hPhysicalMonitor, sizeof(h))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        ok &= tt_DestroyPhysicalMonitor(h);
+    }
     return ok;
 }
 
@@ -1734,11 +1761,12 @@ public:
     HRESULT WINAPI CreateVideoSurface(UINT w, UINT h, UINT fmt, UINT pool, DWORD, UINT type, UINT num_surfaces,
                                       void **surfaces, HANDLE *shared) override
     {
-        if (!num_surfaces || num_surfaces > 0xFFFF || type > 2 || !w || !h) return E_INVALIDARG;
+        if (!num_surfaces || type > 2 || !w || !h) return E_INVALIDARG;
         if (shared && num_surfaces > 1) return E_INVALIDARG;
         if (shared && !tt_mem_writable(shared, sizeof(*shared))) return E_POINTER;
-        if (!surfaces || !tt_mem_writable(surfaces, (size_t)num_surfaces * sizeof(*surfaces)) ||
-            !tt_poke_zero(surfaces, (size_t)num_surfaces * sizeof(*surfaces)))
+        size_t out_bytes = 0;
+        if (!surfaces || !tt::checked_mul((size_t)num_surfaces, sizeof(*surfaces), &out_bytes) ||
+            !tt_mem_writable(surfaces, out_bytes) || !tt_poke_zero(surfaces, out_bytes))
             return E_POINTER;
         tt::SelfPin<DxvahdDevice> self(this);
         if (type == 1 /* VIDEO_INPUT_PRIVATE */ && has_plugin_ && cbs_.ProposeVideoPrivateFormat) {
@@ -1820,11 +1848,9 @@ public:
     }
     HRESULT WINAPI CreateVideoProcessor(const GUID *vp_guid, IDXVAHD_VideoProcessor_ **vp) override
     {
-        if (vp) {
-            if (!tt_mem_writable(vp, sizeof(*vp))) return E_POINTER;
-            *vp = nullptr;
-        }
-        if (!vp_guid || !vp || !tt_mem_readable(vp_guid, sizeof(*vp_guid))) return E_POINTER;
+        if (vp && !tt_dxva2::zero_out(vp)) return E_POINTER;
+        GUID g = {};
+        if (!vp || !tt_probe_read_guid(vp_guid, &g)) return E_POINTER;
         tt::SelfPin<DxvahdDevice> self(this);
         HANDLE sw_vp = nullptr;
         UINT max_streams = DXVAHD_MAX_STREAMS_;
@@ -1839,16 +1865,14 @@ public:
             { tt::AppCall app; hr = cbs_.CreateVideoProcessor(sw_dev_, vp_guid, &sw_vp); }
             if (hr < 0) return hr;
         } else {
-            if (!(*vp_guid == DXVA2_VideoProcSoftwareDevice_)) return E_INVALIDARG;
+            if (!(g == DXVA2_VideoProcSoftwareDevice_)) return E_INVALIDARG;
         }
         auto *p = new (std::nothrow) DxvahdVideoProcessor(this, sw_vp, max_streams);
         if (!p) {
             if (has_plugin_ && cbs_.DestroyVideoProcessor && sw_vp) { tt::AppCall app; cbs_.DestroyVideoProcessor(sw_vp); }
             return E_OUTOFMEMORY;
         }
-        IDXVAHD_VideoProcessor_ *res = p;
-        if (!tt_poke_copy(vp, &res, sizeof(res))) { p->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(vp, static_cast<IDXVAHD_VideoProcessor_ *>(p), p);
     }
 };
 
@@ -1883,10 +1907,9 @@ HRESULT WINAPI TT_NOSP DxvahdVideoProcessor::SetVideoProcessBltState(UINT state,
     tt::SelfPin<DxvahdVideoProcessor> self(this);
     if (state == 1000 /* PRIVATE */) {
         if (size != sizeof(DXVAHD_BLT_STATE_PRIVATE_DATA_)) return E_INVALIDARG;
-        if (!tt_mem_readable(data, size)) return E_POINTER;
-        if (!dev_->has_plugin_) return E_INVALIDARG;
         DXVAHD_BLT_STATE_PRIVATE_DATA_ priv = {};
-        memcpy(&priv, data, sizeof(priv));
+        if (!tt_probe_peek_copy(&priv, data, sizeof(priv))) return E_POINTER;
+        if (!dev_->has_plugin_) return E_INVALIDARG;
         tt::AppCall app;
         return dev_->cbs_.SetVideoProcessBltState(sw_vp_, state, size, &priv);
     }
@@ -1900,33 +1923,28 @@ HRESULT WINAPI TT_NOSP DxvahdVideoProcessor::SetVideoProcessBltState(UINT state,
     switch (state) {
     case 0 /* TARGET_RECT */:
         if (size != sizeof(target_rect)) return E_INVALIDARG;
-        if (!tt_mem_readable(data, size)) return E_POINTER;
-        memcpy(&target_rect, data, sizeof(target_rect));
+        if (!tt_probe_peek_copy(&target_rect, data, sizeof(target_rect))) return E_POINTER;
         local_data = &target_rect;
         break;
     case 1 /* BACKGROUND_COLOR */:
         if (size != sizeof(bg_color)) return E_INVALIDARG;
-        if (!tt_mem_readable(data, size)) return E_POINTER;
-        memcpy(&bg_color, data, sizeof(bg_color));
+        if (!tt_probe_peek_copy(&bg_color, data, sizeof(bg_color))) return E_POINTER;
         local_data = &bg_color;
         break;
     case 2 /* OUTPUT_COLOR_SPACE */:
         if (size != sizeof(out_cs)) return E_INVALIDARG;
-        if (!tt_mem_readable(data, size)) return E_POINTER;
-        memcpy(&out_cs, data, sizeof(out_cs));
+        if (!tt_probe_peek_copy(&out_cs, data, sizeof(out_cs))) return E_POINTER;
         local_data = &out_cs;
         break;
     case 3 /* ALPHA_FILL */:
         if (size != sizeof(alpha_fill)) return E_INVALIDARG;
-        if (!tt_mem_readable(data, size)) return E_POINTER;
-        memcpy(&alpha_fill, data, sizeof(alpha_fill));
+        if (!tt_probe_peek_copy(&alpha_fill, data, sizeof(alpha_fill))) return E_POINTER;
         if (alpha_fill.Mode > 3 || (alpha_fill.Mode == 3 && alpha_fill.StreamNumber >= max_streams_)) return E_INVALIDARG;
         local_data = &alpha_fill;
         break;
     case 4 /* CONSTRICTION */:
         if (size != sizeof(constriction)) return E_INVALIDARG;
-        if (!tt_mem_readable(data, size)) return E_POINTER;
-        memcpy(&constriction, data, sizeof(constriction));
+        if (!tt_probe_peek_copy(&constriction, data, sizeof(constriction))) return E_POINTER;
         if (constriction.Enable && (constriction.Size.cx <= 0 || constriction.Size.cy <= 0)) return E_INVALIDARG;
         local_data = &constriction;
         break;
@@ -1998,10 +2016,9 @@ HRESULT WINAPI DxvahdVideoProcessor::SetVideoProcessStreamState(UINT stream, UIN
     tt::SelfPin<DxvahdVideoProcessor> self(this);
     if (state == 1000 /* PRIVATE */) {
         if (size != sizeof(DXVAHD_STREAM_STATE_PRIVATE_DATA_)) return E_INVALIDARG;
-        if (!tt_mem_readable(data, size)) return E_POINTER;
-        if (!dev_->has_plugin_) return E_INVALIDARG;
         DXVAHD_STREAM_STATE_PRIVATE_DATA_ priv = {};
-        memcpy(&priv, data, sizeof(priv));
+        if (!tt_probe_peek_copy(&priv, data, sizeof(priv))) return E_POINTER;
+        if (!dev_->has_plugin_) return E_INVALIDARG;
         tt::AppCall app;
         return dev_->cbs_.SetVideoProcessStreamState(sw_vp_, stream, state, size, &priv);
     }
@@ -2022,78 +2039,66 @@ HRESULT WINAPI DxvahdVideoProcessor::SetVideoProcessStreamState(UINT stream, UIN
     switch (state) {
     case 0 /* D3DFORMAT */:
         if (size != sizeof(fmt)) return E_INVALIDARG;
-        if (!tt_mem_readable(data, size)) return E_POINTER;
-        memcpy(&fmt, data, sizeof(fmt));
+        if (!tt_probe_peek_copy(&fmt, data, sizeof(fmt))) return E_POINTER;
         local_data = &fmt;
         break;
     case 1 /* FRAME_FORMAT */:
         if (size != sizeof(frame_fmt)) return E_INVALIDARG;
-        if (!tt_mem_readable(data, size)) return E_POINTER;
-        memcpy(&frame_fmt, data, sizeof(frame_fmt));
+        if (!tt_probe_peek_copy(&frame_fmt, data, sizeof(frame_fmt))) return E_POINTER;
         if (frame_fmt.FrameFormat > 2) return E_INVALIDARG;
         local_data = &frame_fmt;
         break;
     case 2 /* INPUT_COLOR_SPACE */:
         if (size != sizeof(color_space)) return E_INVALIDARG;
-        if (!tt_mem_readable(data, size)) return E_POINTER;
-        memcpy(&color_space, data, sizeof(color_space));
+        if (!tt_probe_peek_copy(&color_space, data, sizeof(color_space))) return E_POINTER;
         local_data = &color_space;
         break;
     case 3 /* OUTPUT_RATE */:
         if (size != sizeof(output_rate)) return E_INVALIDARG;
-        if (!tt_mem_readable(data, size)) return E_POINTER;
-        memcpy(&output_rate, data, sizeof(output_rate));
+        if (!tt_probe_peek_copy(&output_rate, data, sizeof(output_rate))) return E_POINTER;
         if (output_rate.OutputRate > 2) return E_INVALIDARG;
         local_data = &output_rate;
         break;
     case 4 /* SOURCE_RECT */:
         if (size != sizeof(src_rect)) return E_INVALIDARG;
-        if (!tt_mem_readable(data, size)) return E_POINTER;
-        memcpy(&src_rect, data, sizeof(src_rect));
+        if (!tt_probe_peek_copy(&src_rect, data, sizeof(src_rect))) return E_POINTER;
         local_data = &src_rect;
         break;
     case 5 /* DESTINATION_RECT */:
         if (size != sizeof(dst_rect)) return E_INVALIDARG;
-        if (!tt_mem_readable(data, size)) return E_POINTER;
-        memcpy(&dst_rect, data, sizeof(dst_rect));
+        if (!tt_probe_peek_copy(&dst_rect, data, sizeof(dst_rect))) return E_POINTER;
         local_data = &dst_rect;
         break;
     case 6 /* ALPHA */:
         if (size != sizeof(alpha)) return E_INVALIDARG;
-        if (!tt_mem_readable(data, size)) return E_POINTER;
-        memcpy(&alpha, data, sizeof(alpha));
+        if (!tt_probe_peek_copy(&alpha, data, sizeof(alpha))) return E_POINTER;
         if (alpha.Enable && !(alpha.Alpha >= 0.0f && alpha.Alpha <= 1.0f)) return E_INVALIDARG;
         local_data = &alpha;
         break;
     case 7 /* PALETTE */:
         if (size != sizeof(palette)) return E_INVALIDARG;
-        if (!tt_mem_readable(data, size)) return E_POINTER;
-        memcpy(&palette, data, sizeof(palette));
+        if (!tt_probe_peek_copy(&palette, data, sizeof(palette))) return E_POINTER;
         if (palette.Count > 256 || (palette.Count && !palette.pEntries)) return E_INVALIDARG;
         if (palette.Count) {
-            if (!tt_mem_readable(palette.pEntries, (size_t)palette.Count * sizeof(DWORD))) return E_POINTER;
-            memcpy(pal_buf, palette.pEntries, (size_t)palette.Count * sizeof(DWORD));
+            if (!tt_probe_peek_copy(pal_buf, palette.pEntries, (size_t)palette.Count * sizeof(DWORD))) return E_POINTER;
             palette.pEntries = pal_buf;
         }
         local_data = &palette;
         break;
     case 8 /* LUMA_KEY */:
         if (size != sizeof(luma_key)) return E_INVALIDARG;
-        if (!tt_mem_readable(data, size)) return E_POINTER;
-        memcpy(&luma_key, data, sizeof(luma_key));
+        if (!tt_probe_peek_copy(&luma_key, data, sizeof(luma_key))) return E_POINTER;
         local_data = &luma_key;
         break;
     case 9 /* ASPECT_RATIO */:
         if (size != sizeof(aspect)) return E_INVALIDARG;
-        if (!tt_mem_readable(data, size)) return E_POINTER;
-        memcpy(&aspect, data, sizeof(aspect));
+        if (!tt_probe_peek_copy(&aspect, data, sizeof(aspect))) return E_POINTER;
         local_data = &aspect;
         break;
     case 100: case 101: case 102: case 103: case 104: case 105: case 106: {
         UINT idx = state - 100;
         if (size != sizeof(filter_data)) return E_INVALIDARG;
-        if (!tt_mem_readable(data, size)) return E_POINTER;
-        memcpy(&filter_data, data, sizeof(filter_data));
+        if (!tt_probe_peek_copy(&filter_data, data, sizeof(filter_data))) return E_POINTER;
         if (!dev_->has_plugin_) {
             DXVAHD_FILTER_RANGE_DATA_ r;
             if (!dxvahd_builtin_filter_range(idx, &r)) return E_INVALIDARG;
@@ -2245,7 +2250,7 @@ HRESULT WINAPI DxvahdVideoProcessor::VideoProcessBltHD(void *out_surface, UINT o
     if (!snap) return E_OUTOFMEMORY;
     refs.hold(snap, [](void *p) { delete[] static_cast<Snap *>(p); });
     for (UINT i = 0; i < stream_count; i++) {
-        memcpy(&snap[i].s, streams + i, sizeof *streams);
+        if (!tt_probe_peek_copy(&snap[i].s, streams + i, sizeof *streams)) return E_POINTER;
         if (snap[i].s.Enable && !snap[i].s.pInputSurface) return E_INVALIDARG;
         if (snap[i].s.PastFrames && !snap[i].s.ppPastSurfaces) return E_INVALIDARG;
         if (snap[i].s.FutureFrames && !snap[i].s.ppFutureSurfaces) return E_INVALIDARG;
@@ -2292,14 +2297,10 @@ HRESULT WINAPI DxvahdVideoProcessor::VideoProcessBltHD(void *out_surface, UINT o
 static WINAPI HRESULT tt_DXVAHD_CreateDevice(tt::IUnknown *d3d_dev, const DXVAHD_CONTENT_DESC_ *desc, UINT usage,
                                              PDXVAHDSW_Plugin_ plugin, IDXVAHD_Device_ **out)
 {
-    if (out) {
-        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-    }
+    if (out && !tt::com_clear(out)) return E_POINTER;
     if (!d3d_dev || !desc || !out) return E_POINTER;
-    if (!tt_mem_readable(desc, sizeof(*desc))) return E_POINTER;
     DXVAHD_CONTENT_DESC_ snap = {};
-    memcpy(&snap, desc, sizeof(snap));
+    if (!tt_probe_peek_copy(&snap, desc, sizeof(snap))) return E_POINTER;
     if (usage > 2 || snap.InputFrameFormat > 2) return E_INVALIDARG;
     if (plugin && !tt_code_callable((const void *)plugin)) return E_INVALIDARG;
     if (!tt_probe_com_slots(d3d_dev, {})) return E_INVALIDARG;
@@ -2339,9 +2340,7 @@ static WINAPI HRESULT tt_DXVAHD_CreateDevice(tt::IUnknown *d3d_dev, const DXVAHD
         return E_OUTOFMEMORY;
     }
     d_undo.end();
-    IDXVAHD_Device_ *res = dev;
-    if (!tt_poke_copy(out, &res, sizeof(res))) { dev->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<IDXVAHD_Device_ *>(dev), dev);
 }
 
 /* ================================================================== Output Protection Manager (OPM)
@@ -2350,14 +2349,12 @@ static WINAPI HRESULT tt_DXVAHD_CreateDevice(tt::IUnknown *d3d_dev, const DXVAHD
 
 static WINAPI HRESULT tt_OPMGetVideoOutputsFromHMONITOR(HMONITOR m, UINT vos, ULONG *num_out, void ***array_out)
 {
-    if (num_out) {
-        if (!tt_mem_writable(num_out, sizeof(*num_out))) return E_POINTER;
-        *num_out = 0;
-    }
-    if (array_out) {
-        if (!tt_mem_writable(array_out, sizeof(*array_out))) return E_POINTER;
-        *array_out = nullptr;
-    }
+    if ((num_out && !tt_mem_writable(num_out, sizeof(*num_out))) ||
+        (array_out && !tt_mem_writable(array_out, sizeof(*array_out))))
+        return E_POINTER;
+    if ((num_out && !tt::com_poke_u32_ms(num_out, 0u)) ||
+        (array_out && !tt::com_clear(array_out)))
+        return E_POINTER;
     if (!num_out || !array_out) return E_POINTER;
     if (vos > 2 || !valid_monitor(m)) return E_INVALIDARG;
     return vos == 0 ? ERROR_GRAPHICS_COPP_NOT_SUPPORTED_ : ERROR_GRAPHICS_OPM_NOT_SUPPORTED_;
@@ -2365,14 +2362,12 @@ static WINAPI HRESULT tt_OPMGetVideoOutputsFromHMONITOR(HMONITOR m, UINT vos, UL
 
 static WINAPI HRESULT tt_OPMGetVideoOutputsFromIDirect3DDevice9Object(tt::IUnknown *dev, UINT vos, ULONG *num_out, void ***array_out)
 {
-    if (num_out) {
-        if (!tt_mem_writable(num_out, sizeof(*num_out))) return E_POINTER;
-        *num_out = 0;
-    }
-    if (array_out) {
-        if (!tt_mem_writable(array_out, sizeof(*array_out))) return E_POINTER;
-        *array_out = nullptr;
-    }
+    if ((num_out && !tt_mem_writable(num_out, sizeof(*num_out))) ||
+        (array_out && !tt_mem_writable(array_out, sizeof(*array_out))))
+        return E_POINTER;
+    if ((num_out && !tt::com_poke_u32_ms(num_out, 0u)) ||
+        (array_out && !tt::com_clear(array_out)))
+        return E_POINTER;
     if (!dev || !num_out || !array_out) return E_POINTER;
     if (vos > 2) return E_INVALIDARG;
     if (!tt_probe_com_slots(dev, {})) return E_INVALIDARG;

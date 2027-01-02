@@ -17,9 +17,15 @@
 #include "util/com_slots.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "com.h"
+#include "util/com_publish.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "oleauto.h"
 #include "netlist.h"
 #include "orpc.h"
@@ -139,14 +145,9 @@ WINAPI long tt_com_apartment(void);   /* misc.cpp */
 
 namespace {
 
-bool poke_out(void *p, const void *src, size_t n)
-{
-    return p && tt_mem_writable(p, n) && tt_poke_copy(p, src, n);
-}
-
 #define DISPATCH_INFO_STUBS                                                                                                  \
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { UINT z = 0; return poke_out(n, &z, sizeof z) ? S_OK : E_POINTER; }   \
-    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { if (ti && !tt_probe_out_ptr((void **)ti)) return E_POINTER; return E_NOTIMPL; } \
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return tt::com_poke_u32_ms(n, 0u) ? S_OK : E_POINTER; }              \
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { if (ti && !tt::com_clear(ti)) return E_POINTER; return E_NOTIMPL; } \
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
 #define DISPATCH_STUBS                                                                                                       \
     DISPATCH_INFO_STUBS                                                                                                      \
@@ -179,22 +180,25 @@ class Connection final : public tt::Com<Connection, INetworkConnection> {
 public:
     tt_netlist_if i;
     explicit Connection(const tt_netlist_if &n) : i(n) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!tt_probe_out_ptr(out)) return E_POINTER;
-        const GUID *p = tt_refiid_ptr(iid);
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID g = {};
-        if (!p || !tt_mem_readable(p, sizeof(GUID)) || !tt_probe_peek_copy(&g, p, sizeof g)) return E_INVALIDARG;
-        return qi(g, out, { &IID_IDispatch_nlm, &IID_INetworkConnection });
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IDispatch_nlm || g == IID_INetworkConnection) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<INetworkConnection *>(this), static_cast<INetworkConnection *>(this));
+        }
+        return E_NOINTERFACE;
     }
     DISPATCH_STUBS
     HRESULT WINAPI GetNetwork(INetwork **out) override;
-    HRESULT WINAPI get_IsConnectedToInternet(VARIANT_BOOL *b) override { VARIANT_BOOL v = vb(i.connectivity & TT_NLM_INTERNET); return poke_out(b, &v, sizeof v) ? S_OK : E_POINTER; }
-    HRESULT WINAPI get_IsConnected(VARIANT_BOOL *b) override { VARIANT_BOOL v = VARIANT_TRUE; return poke_out(b, &v, sizeof v) ? S_OK : E_POINTER; }
-    HRESULT WINAPI GetConnectivity(int *c) override { int v = (int)i.connectivity; return poke_out(c, &v, sizeof v) ? S_OK : E_POINTER; }
-    HRESULT WINAPI GetConnectionId(GUID *id) override { GUID g = connection_id(i); return poke_out(id, &g, sizeof g) ? S_OK : E_POINTER; }
-    HRESULT WINAPI GetAdapterId(GUID *id) override { return poke_out(id, i.guid, 16) ? S_OK : E_POINTER; }
-    HRESULT WINAPI GetDomainType(int *t) override { int v = 0 /* NLM_DOMAIN_TYPE_NON_DOMAIN_NETWORK */; return poke_out(t, &v, sizeof v) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_IsConnectedToInternet(VARIANT_BOOL *b) override { VARIANT_BOOL v = vb(i.connectivity & TT_NLM_INTERNET); return tt_probe_poke_copy(b, &v, sizeof v) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_IsConnected(VARIANT_BOOL *b) override { VARIANT_BOOL v = VARIANT_TRUE; return tt_probe_poke_copy(b, &v, sizeof v) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetConnectivity(int *c) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(c), i.connectivity) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetConnectionId(GUID *id) override { GUID g = connection_id(i); return tt_probe_poke_copy(id, &g, sizeof g) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetAdapterId(GUID *id) override { return tt_probe_poke_copy(id, i.guid, 16) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetDomainType(int *t) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(t), 0u /* NLM_DOMAIN_TYPE_NON_DOMAIN_NETWORK */) ? S_OK : E_POINTER; }
 };
 
 template <class T, class Item, class Elem> class Enum final : public tt::Com<Enum<T, Item, Elem>, T> {
@@ -202,20 +206,23 @@ template <class T, class Item, class Elem> class Enum final : public tt::Com<Enu
     const GUID *iid_;
 public:
     Enum(std::vector<tt_netlist_if> l, const GUID *iid) : l_(static_cast<std::vector<tt_netlist_if> &&>(l)), iid_(iid) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!tt_probe_out_ptr(out)) return E_POINTER;
-        const GUID *p = tt_refiid_ptr(iid);
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID g = {};
-        if (!p || !tt_mem_readable(p, sizeof(GUID)) || !tt_probe_peek_copy(&g, p, sizeof g)) return E_INVALIDARG;
-        return this->qi(g, out, { &IID_IDispatch_nlm, iid_ });
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IDispatch_nlm || g == *iid_) {
+            this->AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<T *>(this), static_cast<T *>(this));
+        }
+        return E_NOINTERFACE;
     }
     DISPATCH_INFO_STUBS
     /* an IEnumVARIANT of the items (VT_DISPATCH): .NET's foreach over the tlbimp'd IEnumerable (bug: E_NOTIMPL
      * threw a COMException) */
     HRESULT WINAPI get__NewEnum(IUnknown **out) override
     {
-        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         std::vector<VARIANT> v;
         if (!tt::try_vec_grow(v, l_.size())) return E_OUTOFMEMORY;
         for (const tt_netlist_if &i : l_) {
@@ -224,13 +231,11 @@ public:
                 for (VARIANT &x : v) x.pdispVal->Release();
                 return E_OUTOFMEMORY;
             }
-            VARIANT x; tt_VariantInit(&x); x.vt = VT_DISPATCH; x.pdispVal = el; v.push_back(x);
+            VARIANT x = {}; tt_VariantInit(&x); x.vt = VT_DISPATCH; x.pdispVal = el; v.push_back(x);
         }
         IUnknown *en = new (std::nothrow) SnapEnum<VARIANT>(v, &IID_IEnumVARIANT_nlm);
         for (VARIANT &x : v) x.pdispVal->Release();
-        if (!en) return E_OUTOFMEMORY;
-        if (!poke_out(out, &en, sizeof en)) { en->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, en);
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
@@ -240,8 +245,8 @@ public:
         HRESULT hr = get__NewEnum(&u);
         if (hr < 0) return hr;
         if (!res) { u->Release(); return S_OK; }
-        VARIANT v; tt_VariantInit(&v); v.vt = VT_UNKNOWN; v.punkVal = u;
-        if (!poke_out(res, &v, sizeof v)) { u->Release(); return E_POINTER; }
+        VARIANT v = {}; tt_VariantInit(&v); v.vt = VT_UNKNOWN; v.punkVal = u;
+        if (!tt_probe_poke_copy(res, &v, sizeof v)) { u->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI Next(ULONG n, Item **out, ULONG *fetched) override
@@ -254,37 +259,28 @@ public:
         const size_t todo = (size_t)n < left ? (size_t)n : left;
         std::vector<Item *> tmp;
         if (!tt::try_vec_grow(tmp, todo)) return E_OUTOFMEMORY;
-        ULONG k = 0;
-        for (; k < n && pos_ < l_.size(); k++, pos_++) {
-            Item *el = new (std::nothrow) Elem(l_[pos_]);
+        for (size_t k = 0; k < todo; k++) {
+            Item *el = new (std::nothrow) Elem(l_[pos_ + k]);
             if (!el) {
                 for (Item *p : tmp) p->Release();
-                tt_poke_zero(out, (size_t)n * sizeof(Item *));
-                pos_ -= k;
-                if (fetched) { ULONG z = 0; (void)poke_out(fetched, &z, sizeof z); }
+                if (n) (void)tt_poke_zero(out, (size_t)n * sizeof(Item *));
+                if (fetched) (void)tt::com_poke_u32_ms(fetched, 0u);
                 return E_OUTOFMEMORY;
-            }
-            if (!poke_out(out + k, &el, sizeof el)) {
-                el->Release();
-                for (Item *p : tmp) p->Release();
-                pos_ -= k;
-                if (fetched) { ULONG z = 0; (void)poke_out(fetched, &z, sizeof z); }
-                return E_POINTER;
             }
             tmp.push_back(el);
         }
-        if (k < n && !tt_poke_zero(out + k, (size_t)(n - k) * sizeof(Item *))) {
+        bool ok = true;
+        if (todo && !tt_poke_copy(out, tmp.data(), todo * sizeof(Item *))) ok = false;
+        if (ok && todo < (size_t)n && !tt_poke_zero(out + todo, ((size_t)n - todo) * sizeof(Item *))) ok = false;
+        if (ok && fetched && !tt::com_poke_u32_ms(fetched, (uint32_t)todo)) ok = false;
+        if (!ok) {
+            if (n) (void)tt_poke_zero(out, (size_t)n * sizeof(Item *));
+            if (fetched) (void)tt::com_poke_u32_ms(fetched, 0u);
             for (Item *p : tmp) p->Release();
-            pos_ -= k;
-            if (fetched) { ULONG z = 0; (void)poke_out(fetched, &z, sizeof z); }
             return E_POINTER;
         }
-        if (fetched && !poke_out(fetched, &k, sizeof k)) {
-            for (Item *p : tmp) p->Release();
-            pos_ -= k;
-            return E_POINTER;
-        }
-        return k == n ? S_OK : S_FALSE;
+        pos_ += todo;
+        return todo == (size_t)n ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG n) override
     {
@@ -295,13 +291,11 @@ public:
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumOf<Item> **out) override
     {
-        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         Enum *e = new (std::nothrow) Enum(l_, iid_);
         if (!e) return E_OUTOFMEMORY;
         e->pos_ = pos_;
-        IEnumOf<Item> *p = e;
-        if (!poke_out(out, &p, sizeof p)) { e->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, static_cast<IEnumOf<Item> *>(e), e);
     }
 };
 typedef Enum<IEnumNetworkConnections, INetworkConnection, Connection> ConnEnum;
@@ -313,22 +307,25 @@ public:
     int category = 0;   /* NLM_NETWORK_CATEGORY_PUBLIC: a new network's default */
     uint64_t created;
     explicit Network(const tt_netlist_if &n) : i(n), name(n.name), desc(n.name), created(filetime_now()) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!tt_probe_out_ptr(out)) return E_POINTER;
-        const GUID *p = tt_refiid_ptr(iid);
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID g = {};
-        if (!p || !tt_mem_readable(p, sizeof(GUID)) || !tt_probe_peek_copy(&g, p, sizeof g)) return E_INVALIDARG;
-        return qi(g, out, { &IID_IDispatch_nlm, &IID_INetwork });
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IDispatch_nlm || g == IID_INetwork) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<INetwork *>(this), static_cast<INetwork *>(this));
+        }
+        return E_NOINTERFACE;
     }
     DISPATCH_STUBS
     static HRESULT str_out(const std::string &s, BSTR *out)
     {
-        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         tt::U16 w(s.c_str());
         BSTR b = tt_SysAllocString(w);
         if (!b) return E_OUTOFMEMORY;
-        if (!poke_out(out, &b, sizeof b)) { tt_SysFreeString(b); return E_POINTER; }
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), b)) { tt_SysFreeString(b); return E_POINTER; }
         return S_OK;
     }
     static HRESULT str_in(BSTR s, std::string &to)
@@ -337,29 +334,29 @@ public:
         DWORD blen = 0;
         if (!tt_peek_copy(&blen, (const BYTE *)s - 4, sizeof blen)) return E_POINTER;
         UINT len = blen / 2;
-        if (!len || len > 255) return E_INVALIDARG;
-        WCHAR buf[256];
-        if (!tt_peek_copy(buf, s, (size_t)len * sizeof(WCHAR))) return E_POINTER;
-        buf[len] = 0;
+        if (!len) return E_INVALIDARG;
+        std::u16string buf;
+        bool oom = false;
+        if (!tt_peek_guest_wstr_n(s, len, buf, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
         if (!buf[0]) return E_INVALIDARG;
-        tt::U8 u(buf);
+        tt::U8 u(reinterpret_cast<const WCHAR *>(buf.c_str()));
         if (!u.c_str()) return E_OUTOFMEMORY;
-        to = u.c_str();
+        size_t ulen = strlen(u.c_str());
+        if (!tt::try_str_reserve(to, ulen)) return E_OUTOFMEMORY;
+        to.assign(u.c_str(), ulen);
         return S_OK;
     }
     HRESULT WINAPI GetName(BSTR *out) override { return str_out(name, out); }
     HRESULT WINAPI SetName(BSTR s) override { return str_in(s, name); }
     HRESULT WINAPI GetDescription(BSTR *out) override { return str_out(desc, out); }
     HRESULT WINAPI SetDescription(BSTR s) override { return str_in(s, desc); }
-    HRESULT WINAPI GetNetworkId(GUID *id) override { GUID g = network_id(i); return poke_out(id, &g, sizeof g) ? S_OK : E_POINTER; }
-    HRESULT WINAPI GetDomainType(int *t) override { int v = 0; return poke_out(t, &v, sizeof v) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetNetworkId(GUID *id) override { GUID g = network_id(i); return tt_probe_poke_copy(id, &g, sizeof g) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetDomainType(int *t) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(t), 0u) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetNetworkConnections(IEnumNetworkConnections **out) override
     {
-        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         IEnumNetworkConnections *en = new (std::nothrow) ConnEnum(std::vector<tt_netlist_if>{ i }, &IID_IEnumNetworkConnections);
-        if (!en) return E_OUTOFMEMORY;
-        if (!poke_out(out, &en, sizeof en)) { en->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, en);
     }
     HRESULT WINAPI GetTimeCreatedAndConnected(DWORD *cl, DWORD *ch, DWORD *ol, DWORD *oh) override
     {
@@ -368,24 +365,22 @@ public:
             !tt_mem_writable(ol, sizeof *ol) || !tt_mem_writable(oh, sizeof *oh))
             return E_POINTER;
         DWORD lo = (DWORD)created, hi = (DWORD)(created >> 32);
-        if (!poke_out(cl, &lo, sizeof lo) || !poke_out(ol, &lo, sizeof lo) ||
-            !poke_out(ch, &hi, sizeof hi) || !poke_out(oh, &hi, sizeof hi))
+        if (!tt::com_poke_u32_ms(cl, lo) || !tt::com_poke_u32_ms(ol, lo) ||
+            !tt::com_poke_u32_ms(ch, hi) || !tt::com_poke_u32_ms(oh, hi))
             return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI get_IsConnectedToInternet(VARIANT_BOOL *b) override { VARIANT_BOOL v = vb(i.connectivity & TT_NLM_INTERNET); return poke_out(b, &v, sizeof v) ? S_OK : E_POINTER; }
-    HRESULT WINAPI get_IsConnected(VARIANT_BOOL *b) override { VARIANT_BOOL v = VARIANT_TRUE; return poke_out(b, &v, sizeof v) ? S_OK : E_POINTER; }
-    HRESULT WINAPI GetConnectivity(int *c) override { int v = (int)i.connectivity; return poke_out(c, &v, sizeof v) ? S_OK : E_POINTER; }
-    HRESULT WINAPI GetCategory(int *c) override { return poke_out(c, &category, sizeof category) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_IsConnectedToInternet(VARIANT_BOOL *b) override { VARIANT_BOOL v = vb(i.connectivity & TT_NLM_INTERNET); return tt_probe_poke_copy(b, &v, sizeof v) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_IsConnected(VARIANT_BOOL *b) override { VARIANT_BOOL v = VARIANT_TRUE; return tt_probe_poke_copy(b, &v, sizeof v) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetConnectivity(int *c) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(c), i.connectivity) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetCategory(int *c) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(c), static_cast<uint32_t>(category)) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetCategory(int c) override { if (c < 0 || c > 2) return E_INVALIDARG; category = c; return S_OK; }
 };
 HRESULT WINAPI Connection::GetNetwork(INetwork **out)
 {
-    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     INetwork *net = new (std::nothrow) Network(i);
-    if (!net) return E_OUTOFMEMORY;
-    if (!poke_out(out, &net, sizeof net)) { net->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, net);
 }
 typedef Enum<IEnumNetworks, INetwork, Network> NetEnum;
 
@@ -406,7 +401,7 @@ struct event { int what; GUID id; int c; };   /* what: 0 ConnectivityChanged, 1 
 struct delivery { SinkBox *box; DWORD cookie; int kind; int32_t apt; std::vector<event> ev; };
 bool registered(DWORD cookie)
 {
-    tt::ScopedLock l(ev_lock);
+    tt::SysvScopedLock l(ev_lock);
     for (const sink &k : sinks) if (k.cookie == cookie) return true;
     return false;
 }
@@ -415,7 +410,7 @@ void unadvise_ended(DWORD cookie)   /* a sink whose apartment ended without Unad
 {
     SinkBox *gone = nullptr;
     {
-        tt::ScopedLock l(ev_lock);
+        tt::SysvScopedLock l(ev_lock);
         for (size_t j = 0; j < sinks.size(); j++)
             if (sinks[j].cookie == cookie) { gone = sinks[j].box; sinks.erase(sinks.begin() + (long)j); break; }
     }
@@ -489,7 +484,7 @@ void on_change(void *)
     std::vector<event> ev[EV_KINDS];
     std::vector<sink> s;
     {
-        tt::ScopedLock l(ev_lock);
+        tt::SysvScopedLock l(ev_lock);
         std::vector<tt_netlist_if> before;
         before.swap(last);
         last.swap(next_last);
@@ -541,9 +536,7 @@ public:
     }
     HRESULT WINAPI GetCost(DWORD *cost, void *) override
     {
-        if (!cost || !tt_mem_writable(cost, sizeof *cost) || !tt_poke(cost, (DWORD)1 /* NLM_CONNECTION_COST_UNRESTRICTED */))
-            return E_POINTER;
-        return S_OK;
+        return tt::com_poke_u32_ms(cost, 1u /* NLM_CONNECTION_COST_UNRESTRICTED */) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetDataPlanStatus(void *status, void *) override
     {
@@ -590,13 +583,16 @@ struct ConnSnapEnum final : tt::Com<ConnSnapEnum, IEnumBase<CONNECTDATA_>> {
         if (!r) destroy(this);
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &i, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **out) override
     {
-        if (!tt_probe_out_ptr(out)) return E_POINTER;
-        const GUID *p = tt_refiid_ptr(i);
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID g = {};
-        if (!p || !tt_mem_readable(p, sizeof(GUID)) || !tt_peek_copy(&g, p, sizeof g)) return E_INVALIDARG;
-        return this->qi(g, out, { &IID_IEnumConnections_nlm });
+        if (!tt_probe_read_guid(tt_refiid_ptr(i), &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IEnumConnections_nlm) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<IEnumBase<CONNECTDATA_> *>(this), static_cast<IEnumBase<CONNECTDATA_> *>(this));
+        }
+        return E_NOINTERFACE;
     }
     HRESULT WINAPI Next(ULONG n, CONNECTDATA_ *out, ULONG *got) override
     {
@@ -637,10 +633,12 @@ struct ConnSnapEnum final : tt::Com<ConnSnapEnum, IEnumBase<CONNECTDATA_>> {
         this->AddRef();
         tt::UnwindUndo undo(rb, Rollback::cleanup, false);
         auto fail_rollback = [&](HRESULT hr) -> HRESULT {
+            ULONG wrote = rb->count;
             rb->drain();
             undo.end();
             delete rb;
-            if (got) { ULONG zero = 0; (void)tt_poke_copy(got, &zero, sizeof zero); }
+            if (wrote) (void)tt_poke_zero(out, (size_t)wrote * sizeof(CONNECTDATA_));
+            if (got) (void)tt::com_poke_u32_ms(got, 0u);
             this->Release();
             return hr;
         };
@@ -648,10 +646,13 @@ struct ConnSnapEnum final : tt::Com<ConnSnapEnum, IEnumBase<CONNECTDATA_>> {
             const Entry &e = items[rb->base + k];
             if (!tt::com_addref_safe(e.box->ptr)) return fail_rollback((HRESULT)0x8000FFFF /* E_UNEXPECTED */);
             rb->count++;
-            CONNECTDATA_ cd{ e.box->ptr, e.cookie };
+            CONNECTDATA_ cd;
+            memset(&cd, 0, sizeof(cd));
+            cd.unk = e.box->ptr;
+            cd.cookie = e.cookie;
             if (!tt_poke_copy(out + k, &cd, sizeof(cd))) return fail_rollback(E_POINTER);
         }
-        if (got && !tt_poke_copy(got, &rb->count, sizeof rb->count)) return fail_rollback(E_POINTER);
+        if (got && !tt::com_poke_u32_ms(got, rb->count)) return fail_rollback(E_POINTER);
         undo.end();
         const ULONG next_at = rb->base + rb->count;
         const HRESULT hr = rb->count == n ? S_OK : S_FALSE;
@@ -670,15 +671,13 @@ struct ConnSnapEnum final : tt::Com<ConnSnapEnum, IEnumBase<CONNECTDATA_>> {
     HRESULT WINAPI Reset() override { at = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumBase<CONNECTDATA_> **out) override
     {
-        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         auto *c = new (std::nothrow) ConnSnapEnum();
         if (!c) return E_OUTOFMEMORY;
         if (!tt::try_vec_grow(c->items, items.size())) { c->Release(); return E_OUTOFMEMORY; }
         for (const Entry &e : items) { e.box->pin(); c->items.push_back(e); }
         c->at = at;
-        IEnumBase<CONNECTDATA_> *p = c;
-        if (!poke_out(out, &p, sizeof p)) { c->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, static_cast<IEnumBase<CONNECTDATA_> *>(c), c);
     }
 };
 
@@ -689,21 +688,18 @@ public:
     Point(tt::IUnknown *o, int kind) : outer_(o), kind_(kind) {}
     ULONG WINAPI AddRef() override { return outer_->AddRef(); }
     ULONG WINAPI Release() override { return outer_->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!tt_probe_out_ptr(out)) return E_POINTER;
-        const GUID *p = tt_refiid_ptr(iid);
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID g = {};
-        if (!p || !tt_mem_readable(p, sizeof(GUID)) || !tt_peek_copy(&g, p, sizeof g)) return E_INVALIDARG;
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
         if (g == IID_IUnknown || g == IID_IConnectionPoint_nlm) {
             AddRef();
-            void *res = static_cast<IConnectionPoint *>(this);
-            if (!poke_out(out, &res, sizeof res)) { Release(); return E_POINTER; }
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<IConnectionPoint *>(this), static_cast<IConnectionPoint *>(this));
         }
         return E_NOINTERFACE;
     }
-    HRESULT WINAPI GetConnectionInterface(GUID *iid) override { return poke_out(iid, event_iids[kind_], sizeof(GUID)) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetConnectionInterface(GUID *iid) override { return tt_probe_poke_copy(iid, event_iids[kind_], sizeof(GUID)) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetConnectionPointContainer(IConnectionPointContainer **out) override
     {
         if (!out) return E_POINTER;
@@ -711,10 +707,7 @@ public:
     }
     HRESULT WINAPI Advise(tt::IUnknown *s, DWORD *cookie) override
     {
-        if (cookie) {
-            DWORD zero = 0;
-            if (!tt_poke_copy(cookie, &zero, sizeof zero)) return E_POINTER;
-        }
+        if (cookie && !tt::com_poke_u32_ms(cookie, 0u)) return E_POINTER;
         if (!s || !cookie) return E_POINTER;
         if (!tt_probe_com_slots(s, {})) return CONNECT_E_CANNOTCONNECT;
         tt::CallRefs refs;
@@ -742,7 +735,7 @@ public:
         DWORD assigned = 0;
         bool start = false, oom = false;
         {
-            tt::ScopedLock l(ev_lock);
+            tt::SysvScopedLock l(ev_lock);
             if (!tt::try_vec_grow(sinks, sinks.size() + 1)) {
                 oom = true;
             } else {
@@ -754,7 +747,7 @@ public:
         }
         if (oom) return E_OUTOFMEMORY;
         if (start) tt_iphlp_listen(on_change, nullptr);
-        if (!tt_poke_copy(cookie, &assigned, sizeof assigned)) {
+        if (!tt::com_poke_u32_ms(cookie, assigned)) {
             unadvise_ended(assigned);
             return E_POINTER;
         }
@@ -764,7 +757,7 @@ public:
     {
         SinkBox *box = nullptr;
         {
-            tt::ScopedLock l(ev_lock);
+            tt::SysvScopedLock l(ev_lock);
             for (size_t k = 0; k < sinks.size(); k++)
                 if (sinks[k].cookie == cookie && sinks[k].kind == kind_) { box = sinks[k].box; sinks.erase(sinks.begin() + (long)k); break; }
         }
@@ -774,12 +767,12 @@ public:
     }
     HRESULT WINAPI EnumConnections(tt::IUnknown **out) override
     {
-        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         auto *en = new (std::nothrow) ConnSnapEnum();
         if (!en) return E_OUTOFMEMORY;
         bool oom = false;
         {
-            tt::ScopedLock l(ev_lock);
+            tt::SysvScopedLock l(ev_lock);
             size_t need = 0;
             for (const sink &k : sinks) if (k.kind == kind_) need++;
             if (!tt::try_vec_grow(en->items, need)) {
@@ -789,9 +782,7 @@ public:
             }
         }
         if (oom) { en->Release(); return E_OUTOFMEMORY; }
-        tt::IUnknown *res = en;
-        if (!poke_out(out, &res, sizeof res)) { en->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, static_cast<tt::IUnknown *>(en), en);
     }
 };
 class Container final : public IConnectionPointContainer {
@@ -808,28 +799,21 @@ public:
     }
     HRESULT WINAPI EnumConnectionPoints(tt::IUnknown **out) override
     {
-        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         std::vector<tt::IUnknown *> v;
         if (!tt::try_vec_grow(v, (size_t)EV_KINDS)) return E_OUTOFMEMORY;
         for (int k = 0; k < EV_KINDS; k++) v.push_back(&pts_[k]);
         tt::IUnknown *en = new (std::nothrow) SnapEnum<tt::IUnknown *>(v, &IID_IEnumConnectionPoints_nlm);
-        if (!en) return E_OUTOFMEMORY;
-        if (!poke_out(out, &en, sizeof en)) { en->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, en);
     }
     HRESULT WINAPI FindConnectionPoint(const GUID &iid, IConnectionPoint **out) override
     {
-        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
-        const GUID *p = tt_refiid_ptr(iid);
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID g = {};
-        if (!p || !tt_mem_readable(p, sizeof(GUID)) || !tt_peek_copy(&g, p, sizeof g)) return E_INVALIDARG;
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
         for (int k = 0; k < EV_KINDS; k++)
-            if (g == *event_iids[k]) {
-                pts_[k].AddRef();
-                IConnectionPoint *cp = &pts_[k];
-                if (!poke_out(out, &cp, sizeof cp)) { pts_[k].Release(); return E_POINTER; }
-                return S_OK;
-            }
+            if (g == *event_iids[k])
+                return tt::com_publish(out, &pts_[k], &pts_[k]);
         return CONNECT_E_NOCONNECTION;
     }
 };
@@ -840,72 +824,63 @@ class Manager final : public tt::Com<Manager, INetworkListManager> {
     CostManager cost_mgr_;
 public:
     Manager() : cpc_(this), cost_mgr_(this) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!tt_probe_out_ptr(out)) return E_POINTER;
-        const GUID *p = tt_refiid_ptr(iid);
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID g = {};
-        if (!p || !tt_mem_readable(p, sizeof(GUID)) || !tt_peek_copy(&g, p, sizeof g)) return E_INVALIDARG;
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
         if (g == IID_IConnectionPointContainer_nlm) {
             AddRef();
-            void *res = static_cast<IConnectionPointContainer *>(&cpc_);
-            if (!poke_out(out, &res, sizeof res)) { Release(); return E_POINTER; }
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<IConnectionPointContainer *>(&cpc_), static_cast<INetworkListManager *>(this));
         }
         if (g == IID_INetworkCostManager) {
             AddRef();
-            void *res = static_cast<INetworkCostManager *>(&cost_mgr_);
-            if (!poke_out(out, &res, sizeof res)) { Release(); return E_POINTER; }
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<INetworkCostManager *>(&cost_mgr_), static_cast<INetworkListManager *>(this));
         }
-        return qi(g, out, { &IID_IDispatch_nlm, &IID_INetworkListManager });
+        if (g == IID_IUnknown || g == IID_IDispatch_nlm || g == IID_INetworkListManager) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<INetworkListManager *>(this), static_cast<INetworkListManager *>(this));
+        }
+        return E_NOINTERFACE;
     }
     DISPATCH_STUBS
     HRESULT WINAPI GetNetworks(int flags, IEnumNetworks **out) override
     {
-        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         if (flags & ~3) return E_INVALIDARG;
         /* NLM_ENUM_NETWORK_CONNECTED (1) / DISCONNECTED (2) / ALL (3): no disconnected network is remembered */
         IEnumNetworks *en = new (std::nothrow) NetEnum((flags & 1) ? tt_netlist_connected() : std::vector<tt_netlist_if>{}, &IID_IEnumNetworks);
-        if (!en) return E_OUTOFMEMORY;
-        if (!poke_out(out, &en, sizeof en)) { en->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, en);
     }
     HRESULT WINAPI GetNetwork(GUID id, INetwork **out) override
     {
-        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         for (const tt_netlist_if &i : tt_netlist_connected())
             if (network_id(i) == id) {
                 INetwork *net = new (std::nothrow) Network(i);
-                if (!net) return E_OUTOFMEMORY;
-                if (!poke_out(out, &net, sizeof net)) { net->Release(); return E_POINTER; }
-                return S_OK;
+                return tt::com_publish_owned(out, net);
             }
         return E_INVALIDARG;
     }
     HRESULT WINAPI GetNetworkConnections(IEnumNetworkConnections **out) override
     {
-        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         IEnumNetworkConnections *en = new (std::nothrow) ConnEnum(tt_netlist_connected(), &IID_IEnumNetworkConnections);
-        if (!en) return E_OUTOFMEMORY;
-        if (!poke_out(out, &en, sizeof en)) { en->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, en);
     }
     HRESULT WINAPI GetNetworkConnection(GUID id, INetworkConnection **out) override
     {
-        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         for (const tt_netlist_if &i : tt_netlist_connected())
             if (connection_id(i) == id) {
                 INetworkConnection *conn = new (std::nothrow) Connection(i);
-                if (!conn) return E_OUTOFMEMORY;
-                if (!poke_out(out, &conn, sizeof conn)) { conn->Release(); return E_POINTER; }
-                return S_OK;
+                return tt::com_publish_owned(out, conn);
             }
         return E_INVALIDARG;
     }
-    HRESULT WINAPI IsConnectedToInternet(VARIANT_BOOL *b) override { VARIANT_BOOL v = vb(total(tt_netlist_connected()) & TT_NLM_INTERNET); return poke_out(b, &v, sizeof v) ? S_OK : E_POINTER; }
-    HRESULT WINAPI IsConnected(VARIANT_BOOL *b) override { VARIANT_BOOL v = vb(!tt_netlist_connected().empty()); return poke_out(b, &v, sizeof v) ? S_OK : E_POINTER; }
-    HRESULT WINAPI GetConnectivity(int *c) override { int v = (int)total(tt_netlist_connected()); return poke_out(c, &v, sizeof v) ? S_OK : E_POINTER; }
+    HRESULT WINAPI IsConnectedToInternet(VARIANT_BOOL *b) override { VARIANT_BOOL v = vb(total(tt_netlist_connected()) & TT_NLM_INTERNET); return tt_probe_poke_copy(b, &v, sizeof v) ? S_OK : E_POINTER; }
+    HRESULT WINAPI IsConnected(VARIANT_BOOL *b) override { VARIANT_BOOL v = vb(!tt_netlist_connected().empty()); return tt_probe_poke_copy(b, &v, sizeof v) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetConnectivity(int *c) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(c), total(tt_netlist_connected())) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetSimulatedProfileInfo(void *info) override { return info ? S_OK : E_POINTER; }
     HRESULT WINAPI ClearSimulatedProfileInfo() override { return S_OK; }
 };
@@ -925,10 +900,9 @@ TT_COM_CLASS(NetworkListManager, CLSID_NetworkListManager, create_manager)
 WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 static WINAPI HRESULT tt_netprofm_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    if (!tt_probe_out_ptr(out)) return E_POINTER;
-    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
+    if (!tt::com_clear(out)) return E_POINTER;
     GUID c = {}, i = {};
-    if (!tt_peek_copy(&c, clsid, sizeof c) || !tt_peek_copy(&i, iid, sizeof i)) return E_INVALIDARG;
+    if (!tt_probe_read_guid(clsid, &c) || !tt_probe_read_guid(iid, &i)) return E_INVALIDARG;
     if (!(c == CLSID_NetworkListManager)) return CLASS_E_CLASSNOTAVAILABLE;
     return tt_com_builtin_class_object(c, i, out);
 }

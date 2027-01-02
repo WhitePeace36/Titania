@@ -22,6 +22,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_cold.h"
+#include "util/com_publish.h"
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
@@ -311,14 +312,18 @@ public:
         }
         return E_NOINTERFACE;
     }
-    HRESULT WINAPI GetActivateResult(HRESULT *hr, tt::IUnknown **out) override
+    HRESULT WINAPI TT_NOSP GetActivateResult(HRESULT *hr, tt::IUnknown **out) override
     {
         if (!hr || !out) return E_POINTER;
         if (!__atomic_load_n(&done, __ATOMIC_ACQUIRE)) return E_ILLEGAL_METHOD_CALL;   /* before the completion */
-        if (!tt_mem_writable(hr, sizeof(*hr)) || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *hr = result;
-        *out = iface;
-        if (iface) iface->AddRef();
+        if (!tt_mem_writable(hr, sizeof(*hr)) || !tt_probe_out_ptr((void **)out)) return E_POINTER;
+        tt::IUnknown *u = iface;
+        if (u) u->AddRef();
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(hr), static_cast<uint32_t>(result)) ||
+            !tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), u)) {
+            if (u) tt_com_release_safe_ms(u);
+            return E_POINTER;
+        }
         return S_OK;
     }
     void run()
@@ -386,10 +391,7 @@ static WINAPI HRESULT tt_ActivateAudioInterfaceAsync(const WCHAR *path, const GU
                                                      IActivateAudioInterfaceCompletionHandler *handler,
                                                      IActivateAudioInterfaceAsyncOperation **op_out)
 {
-    if (op_out) {
-        if (!tt_mem_writable(op_out, sizeof(*op_out))) return E_POINTER;
-        *op_out = nullptr;
-    }
+    if (op_out && !tt::com_clear(op_out)) return E_POINTER;
     if (!iid || !op_out) return E_POINTER;
     if (!path || !handler) return E_INVALIDARG;
     {
@@ -435,6 +437,7 @@ static WINAPI HRESULT tt_ActivateAudioInterfaceAsync(const WCHAR *path, const GU
             params_copy.blob.pBlobData = nullptr;
             if (cb) {
                 if (!src || !tt_mem_readable(src, cb)) { init_undo.end(); delete init; return E_POINTER; }
+                if (!tt::try_alloc_probe(cb)) { init_undo.end(); delete init; return E_OUTOFMEMORY; }
                 init->blob = (BYTE *)malloc(cb);
                 if (!init->blob) { init_undo.end(); delete init; return E_OUTOFMEMORY; }
                 if (!tt_peek_copy(init->blob, src, cb)) { init_undo.end(); delete init; return E_POINTER; }
@@ -456,14 +459,14 @@ static WINAPI HRESULT tt_ActivateAudioInterfaceAsync(const WCHAR *path, const GU
         op->params = params_copy;
         op->params_p = &op->params;
     }
-    if (!tt_poke(op_out, static_cast<IActivateAudioInterfaceAsyncOperation *>(op))) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(op_out), static_cast<IActivateAudioInterfaceAsyncOperation *>(op))) {
         op->Release();
         return E_POINTER;
     }
     op->AddRef();   /* the work item's */
     typedef BOOL (WINAPI *quwi_fn)(DWORD (WINAPI *)(void *), void *, ULONG);
     if (!MMDEV_API("kernel32", "QueueUserWorkItem", quwi_fn)(activate_work, op, 0)) {
-        tt_poke(op_out, (IActivateAudioInterfaceAsyncOperation *)nullptr);
+        (void)tt::com_clear(op_out);
         op->Release(); op->Release();
         return E_OUTOFMEMORY;
     }
@@ -475,12 +478,9 @@ static WINAPI HRESULT tt_ActivateAudioInterfaceAsync(const WCHAR *path, const GU
 WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 static WINAPI HRESULT tt_mmdevapi_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(*clsid)) || !tt_mem_readable(iid, sizeof(*iid))) return E_POINTER;
-    GUID cg, ig;
-    memcpy(&cg, clsid, sizeof(cg));
-    memcpy(&ig, iid, sizeof(ig));
+    if (!tt::com_clear(out)) return E_POINTER;
+    GUID cg{}, ig{};
+    if (!tt_probe_read_guid(clsid, &cg) || !tt_probe_read_guid(iid, &ig)) return E_POINTER;
     if (!(cg == CLSID_MMDeviceEnumerator_)) return CLASS_E_CLASSNOTAVAILABLE;
     HRESULT hr = tt_com_builtin_class_object(cg, ig, out);
     return hr == REGDB_E_CLASSNOTREG ? CLASS_E_CLASSNOTAVAILABLE : hr;
@@ -509,11 +509,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMMDeviceActivator_ }); }
     HRESULT WINAPI Activate(const GUID &iid, IMMDevice_ *dev, PROPVARIANT *params, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID g = {};
-        if (!piid || !tt_peek_copy(&g, piid, sizeof(g)) || !dev || !tt_probe_com_slots(dev, { 3 }, false)) return E_POINTER;
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g) || !dev || !tt_probe_com_slots(dev, { 3 }, false)) return E_POINTER;
         tt::AppCall app;
         return dev->Activate(g, 0x17 /* CLSCTX_ALL */, params, out);
     }
@@ -523,7 +521,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IClassFactory }); }
     HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
     {
-        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         if (outer) return CLASS_E_NOAGGREGATION;
         auto *a = new (std::nothrow) AudioSesActivator();
         if (!a) return E_OUTOFMEMORY;
@@ -543,7 +541,7 @@ bool audioses_clsid_ok(const GUID &g)
 } // namespace
 static WINAPI HRESULT tt_audioses_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    if (!tt_probe_out_ptr(out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     GUID cg{}, ig{};
     if (!tt_probe_read_guid(clsid, &cg) || !tt_probe_read_guid(iid, &ig)) return E_POINTER;
     if (!audioses_clsid_ok(cg)) return CLASS_E_CLASSNOTAVAILABLE;
@@ -807,10 +805,13 @@ static WINAPI DWORD tt_midMessage(UINT dev, UINT msg, DWORD_PTR user, DWORD_PTR 
             tt::NoStop ns;
             drv_midi_register(m, &m_undo);
         }
-        *(DWORD_PTR *)user = (DWORD_PTR)m;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(user), m)) {
+            drv_midi_drop_open(m, &m_undo);
+            return MMSYSERR_INVALPARAM_;
+        }
         DWORD r = MMDEV_API("winmm", "midiInOpen", UINT (WINAPI *)(HANDLE *, UINT, DWORD_PTR, DWORD_PTR, DWORD))(
             &m->out, dev, (DWORD_PTR)drv_midi_cb, (DWORD_PTR)m, CALLBACK_FUNCTION_ | (DWORD)(p2 & ~(DWORD_PTR)CALLBACK_TYPEMASK_));
-        if (r) { tt_poke((DWORD_PTR *)user, (DWORD_PTR)0); drv_midi_drop_open(m, &m_undo); }
+        if (r) { (void)tt::com_clear(reinterpret_cast<void **>(user)); drv_midi_drop_open(m, &m_undo); }
         else drv_midi_release(m, &m_undo);
         return r;
     }
@@ -864,10 +865,13 @@ static WINAPI DWORD tt_modMessage(UINT dev, UINT msg, DWORD_PTR user, DWORD_PTR 
             drv_midi_register(m, &m_undo);
         }
         /* stored before winmm's MOM_OPEN arrives: the program may send from its callback */
-        *(DWORD_PTR *)user = (DWORD_PTR)m;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(user), m)) {
+            drv_midi_drop_open(m, &m_undo);
+            return MMSYSERR_INVALPARAM_;
+        }
         DWORD r = MMDEV_API("winmm", "midiOutOpen", UINT (WINAPI *)(HANDLE *, UINT, DWORD_PTR, DWORD_PTR, DWORD))(
             &m->out, dev, (DWORD_PTR)drv_midi_cb, (DWORD_PTR)m, CALLBACK_FUNCTION_ | (DWORD)(p2 & ~(DWORD_PTR)CALLBACK_TYPEMASK_));
-        if (r) { tt_poke((DWORD_PTR *)user, (DWORD_PTR)0); drv_midi_drop_open(m, &m_undo); }
+        if (r) { (void)tt::com_clear(reinterpret_cast<void **>(user)); drv_midi_drop_open(m, &m_undo); }
         else drv_midi_release(m, &m_undo);
         return r;
     }
@@ -923,8 +927,20 @@ TT_EXPORTS("audioses", audioses,
 
 namespace {
 
-HRESULT class_name(const char16_t *n, HSTRING *out) { if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER; return tt_hstring_create(n, out); }
-HRESULT trust(int *t) { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; *t = 0; /* BaseTrust */ return S_OK; }
+[[gnu::noinline]] HRESULT WINAPI TT_NOSP poke_hstring(const char16_t *s, HSTRING *out)
+{
+    if (!tt::com_clear(out)) return E_POINTER;
+    HSTRING hs = nullptr;
+    HRESULT hr = tt_hstring_create(s, &hs);
+    if (hr < 0) return hr;
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), hs)) {
+        tt_hstring_delete(hs);
+        return E_POINTER;
+    }
+    return S_OK;
+}
+HRESULT class_name(const char16_t *n, HSTRING *out) { return poke_hstring(n, out); }
+HRESULT trust(int *t) { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(t), 0u /* BaseTrust */) ? S_OK : E_POINTER; }
 
 /* the default endpoint's device interface path; no default endpoint: an empty string */
 bool try_interface_path(int flow, const WCHAR *id, std::u16string &out)
@@ -948,8 +964,7 @@ bool try_interface_path(int flow, const WCHAR *id, std::u16string &out)
 
 HRESULT default_id(int flow, int role, HSTRING *out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (role != 0 /* Default */ && role != 1 /* Communications */) return E_INVALIDARG;
     IMMDeviceEnumerator_ *en = enumerator();
     if (!en) return E_OUTOFMEMORY;
@@ -961,18 +976,17 @@ HRESULT default_id(int flow, int role, HSTRING *out)
     bool ok = try_interface_path(flow, id, s);
     tt_CoTaskMemFree(id);
     if (!ok) return E_OUTOFMEMORY;
-    return s.empty() ? S_OK : tt_hstring_create(s.c_str(), out);
+    return s.empty() ? S_OK : poke_hstring(s.c_str(), out);
 }
 
 HRESULT selector(int kind, HSTRING *out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     static const char16_t *const sels[3] = {
         u"System.Devices.InterfaceClassGuid:=\"{E6327CAD-DCEC-4949-AE8A-991E976A79D2}\" AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True",
         u"System.Devices.InterfaceClassGuid:=\"{2EEF81BE-33FA-4800-9670-1CD474972C3F}\" AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True",
         u"System.Devices.InterfaceClassGuid:=\"{E5323777-F976-4F5B-9B55-B94699C46E44}\" AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True",
     };
-    return tt_hstring_create(sels[kind], out);
+    return poke_hstring(sels[kind], out);
 }
 
 class ChangedArgs final : public tt::Com<ChangedArgs, IDefaultAudioDeviceChangedEventArgs> {
@@ -987,8 +1001,8 @@ public:
         return class_name(flow_ ? u"Windows.Media.Devices.DefaultAudioCaptureDeviceChangedEventArgs" : u"Windows.Media.Devices.DefaultAudioRenderDeviceChangedEventArgs", n);
     }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI get_Id(HSTRING *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = nullptr; return id_.empty() ? S_OK : tt_hstring_create(id_.c_str(), v); }
-    HRESULT WINAPI get_Role(int *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = role_; return S_OK; }
+    HRESULT WINAPI get_Id(HSTRING *v) override { if (!tt::com_clear(v)) return E_POINTER; return id_.empty() ? S_OK : poke_hstring(id_.c_str(), v); }
+    HRESULT WINAPI get_Role(int *v) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), static_cast<uint32_t>(role_)) ? S_OK : E_POINTER; }
 };
 
 /* handler lists per direction; tokens are unique across both */
@@ -1144,7 +1158,7 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IActivationFactory, &IID_IMediaDeviceStatics }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (out) tt_probe_out_ptr((void **)out); return E_NOTIMPL; }   /* a static class */
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (out && !tt::com_clear(out)) return E_POINTER; return E_NOTIMPL; }   /* a static class */
 } media_device;
 
 HRESULT get_media_device(const GUID &iid, void **out) { return media_device.QueryInterface(iid, out); }

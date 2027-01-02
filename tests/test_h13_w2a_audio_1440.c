@@ -524,7 +524,7 @@ static void test_h13a11_mmdevapi(void)
     WCHAR *long_path = (WCHAR *)two_pages;
     for (int i = 0; i < 4096; i++) long_path[i] = L'A';
     hr = fn_act(long_path, &IID_IAudioClient, NULL, &ah.iface, &op);
-    CHECK(hr == E_INVALIDARG && op == NULL, "H13A-11: ActivateAudioInterfaceAsync(4096 non-NUL) hr=0x%08lx", (unsigned long)hr);
+    CHECK(hr == E_POINTER && op == NULL, "H13A-11: ActivateAudioInterfaceAsync(4096 non-NUL) hr=0x%08lx", (unsigned long)hr);
     /* Short valid path right before the guard page (NUL at index 4095) */
     const WCHAR *dev_render = L"{e6327cad-dcec-4949-ae8a-991e976a79d2}";
     size_t dlen = wcslen(dev_render);

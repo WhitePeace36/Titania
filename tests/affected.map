@@ -31484,3 +31484,11 @@ src/loader.cpp                         ^test_h89_p2_perf2_1440\b
 src/gdi.cpp                            ^test_h89_p2_perf2_1440\b
 src/gdi_text.cpp                       ^test_h89_p2_perf2_1440\b
 tests/test_h89_p2_perf2_1440.c         ^test_h89_p2_perf2_1440\b
+
+# test_h88_p3_com35_1440: Bug Hunt 88 Wave 35 H84-AV-12 COM fault-safety & H87-PRF-06 SysvScopedLock sweep (dxva2, dsound_fx, dsound_capture, mmdevapi, netprofm)
+src/dxva2.cpp                          ^test_h88_p3_com35_1440\b
+src/dsound_fx.cpp                      ^test_h88_p3_com35_1440\b
+src/dsound_capture.cpp                 ^test_h88_p3_com35_1440\b
+src/mmdevapi.cpp                       ^test_h88_p3_com35_1440\b
+src/netprofm.cpp                       ^test_h88_p3_com35_1440\b
+tests/test_h88_p3_com35_1440.c         ^test_h88_p3_com35_1440\b
