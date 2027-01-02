@@ -1005,38 +1005,125 @@ void tt_zone_set(uint32_t kind, const void *zone)
     else zone_apply(z);   /* a prefix that cannot be written: for this process only */
     tt_kuser_zone_changed();
 }
-static WINAPI DWORD tt_GetTimeZoneInformation(TIME_ZONE_INFORMATION *tz)
+/* Lock-free seqlock snapshot for GetTimeZoneInformation / GetDynamicTimeZoneInformation:
+ * invalidated immediately by tt_zone_changes (tt_tz_invalidate_cache / tt_zone_set), tt_tz_is_set,
+ * cross-process registry.gen zone_page->changes, or after 1 s (aligned with kuser.cpp). */
+struct tz_fast_snap {
+    uint32_t seq;                         /* 0 = empty, odd = writing, even = stable */
+    uint32_t zone_gen;                    /* tt_zone_changes when built */
+    uint32_t zone_seen_snap;              /* zone_seen when built */
+    uint32_t tz_override_active;          /* tt_tz_is_set when built */
+    DWORD tz_id;                          /* TIME_ZONE_ID_* */
+    const uint32_t *zone_page_changes;    /* &tt_reg_zone_page()->changes (or nullptr) */
+    alignas(8) uint64_t valid_from_ft;    /* UTC FILETIME (100ns) when built */
+    alignas(8) uint64_t valid_until_ft;   /* valid_from_ft + 1s (10000000 ticks) */
+    DYNAMIC_TIME_ZONE_INFORMATION dtz;    /* prefix dtz.tz == TIME_ZONE_INFORMATION */
+};
+static tz_fast_snap g_tz_snap;
+static pthread_mutex_t g_tz_snap_lock = PTHREAD_MUTEX_INITIALIZER;
+static_assert(sizeof(TIME_ZONE_INFORMATION) % 4 == 0 && sizeof(DYNAMIC_TIME_ZONE_INFORMATION) % 4 == 0, "tz dword size");
+static TT_K32_AI void tz_snap_store_u64(uint64_t *p, uint64_t v)
 {
-    if (!tz) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
-    if (!tt_mem_writable(tz, sizeof *tz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (DWORD)-1; }
-    TIME_ZONE_INFORMATION local = {};
-    tt_zone_look();
-    DWORD res;
-    if (tt_get_tz_override(&local)) res = tt_tz_id_now();
-    else {
-        const char *tz_env = host_zone_look();
-        int64_t now = tt_host_clock(CLOCK_REALTIME).sec; struct tm tm = {}; tt_localtime64(now, &tm);
-        res = zone_for_year(tm.tm_year + 1900, &local, nullptr, &now, &tm.tm_gmtoff, tz_env);
-    }
-    if (!tt_poke_copy(tz, &local, sizeof local)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (DWORD)-1; }
-    return res;
+#ifdef __i386__
+    uint32_t *h = (uint32_t *)p;
+    __atomic_store_n(h, (uint32_t)v, __ATOMIC_RELAXED);
+    __atomic_store_n(h + 1, (uint32_t)(v >> 32), __ATOMIC_RELAXED);
+#else
+    __atomic_store_n(p, v, __ATOMIC_RELAXED);
+#endif
 }
-static WINAPI DWORD tt_GetDynamicTimeZoneInformation(DYNAMIC_TIME_ZONE_INFORMATION *dtz)
+static WINAPI __attribute__((noinline, cold)) DWORD tz_get_slow_ms(void *out, bool dynamic)
 {
-    if (!dtz) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
-    if (!tt_mem_writable(dtz, sizeof *dtz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (DWORD)-1; }
-    DYNAMIC_TIME_ZONE_INFORMATION local = {};
     tt_zone_look();
-    DWORD res;
-    if (tt_get_dtz_override(&local)) res = local.DynamicDaylightTimeDisabled ? 0 /* TIME_ZONE_ID_UNKNOWN */ : set_zone_id(local.tz);
-    else if (tt_get_tz_override(&local.tz)) res = set_zone_id(local.tz);
+    const bool ov0 = __atomic_load_n(&tt_tz_is_set, __ATOMIC_ACQUIRE);
+    const char *tz_env = ov0 ? nullptr : host_zone_look();
+    const uint32_t gen = __atomic_load_n(&tt_zone_changes, __ATOMIC_ACQUIRE);
+    const uint32_t zseen = __atomic_load_n(&zone_seen, __ATOMIC_ACQUIRE);
+    const tt_zone_page *zp = tt_reg_zone_page();
+    const bool ov = __atomic_load_n(&tt_tz_is_set, __ATOMIC_ACQUIRE);
+    const uint64_t now_ft = tt_kuser_system_time();
+    DYNAMIC_TIME_ZONE_INFORMATION d = {};
+    DWORD id;
+    if (tt_get_dtz_override(&d)) id = d.DynamicDaylightTimeDisabled ? 0u /* TIME_ZONE_ID_UNKNOWN */ : set_zone_id(d.tz);
+    else if (tt_get_tz_override(&d.tz)) id = set_zone_id(d.tz);
     else {
-        const char *tz_env = host_zone_look();
+        if (!tz_env) tz_env = host_zone_look();
         int64_t now = tt_host_clock(CLOCK_REALTIME).sec; struct tm tm = {}; tt_localtime64(now, &tm);
-        res = zone_for_year(tm.tm_year + 1900, &local.tz, local.TimeZoneKeyName, &now, &tm.tm_gmtoff, tz_env);
+        id = zone_for_year(tm.tm_year + 1900, &d.tz, d.TimeZoneKeyName, &now, &tm.tm_gmtoff, tz_env);
     }
-    if (!tt_poke_copy(dtz, &local, sizeof local)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (DWORD)-1; }
-    return res;
+    {
+        tt::SysvScopedLock l(g_tz_snap_lock);
+        if (__atomic_load_n(&tt_zone_changes, __ATOMIC_SEQ_CST) == gen &&
+            __atomic_load_n(&tt_tz_is_set, __ATOMIC_ACQUIRE) == ov &&
+            (!zp || __atomic_load_n(&zp->changes, __ATOMIC_ACQUIRE) == zseen)) {
+            uint32_t s = __atomic_load_n(&g_tz_snap.seq, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_tz_snap.seq, s + 1u, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            __atomic_store_n(&g_tz_snap.zone_gen, gen, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_tz_snap.zone_seen_snap, zseen, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_tz_snap.tz_override_active, ov ? 1u : 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_tz_snap.tz_id, id, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_tz_snap.zone_page_changes, zp ? &zp->changes : nullptr, __ATOMIC_RELAXED);
+            tz_snap_store_u64(&g_tz_snap.valid_from_ft, now_ft);
+            tz_snap_store_u64(&g_tz_snap.valid_until_ft, now_ft + 10000000ull);
+            const uint32_t *src = (const uint32_t *)&d;
+            uint32_t *dst = (uint32_t *)&g_tz_snap.dtz;
+            for (size_t i = 0; i < sizeof(d) / 4; i++) __atomic_store_n(dst + i, src[i], __ATOMIC_RELAXED);
+            __atomic_store_n(&g_tz_snap.seq, s + 2u, __ATOMIC_RELEASE);
+        }
+    }
+    const size_t sz = dynamic ? sizeof(DYNAMIC_TIME_ZONE_INFORMATION) : sizeof(TIME_ZONE_INFORMATION);
+    if (!tt_poke_copy(out, &d, sz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (DWORD)-1; }
+    return id;
+}
+template <typename T> static TT_K32_AI bool tz_try_fast(T *out_local, DWORD *id_out)
+{
+    uint32_t s1 = __atomic_load_n(&g_tz_snap.seq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(s1 == 0 || (s1 & 1u), 0)) return false;
+    uint32_t gen = __atomic_load_n(&g_tz_snap.zone_gen, __ATOMIC_RELAXED);
+    uint32_t zseen = __atomic_load_n(&g_tz_snap.zone_seen_snap, __ATOMIC_RELAXED);
+    uint32_t ov = __atomic_load_n(&g_tz_snap.tz_override_active, __ATOMIC_RELAXED);
+    DWORD id = __atomic_load_n(&g_tz_snap.tz_id, __ATOMIC_RELAXED);
+    const uint32_t *zpc = __atomic_load_n(&g_tz_snap.zone_page_changes, __ATOMIC_RELAXED);
+    uint64_t vfrom = tsc_field(&g_tz_snap.valid_from_ft);
+    uint64_t vuntil = tsc_field(&g_tz_snap.valid_until_ft);
+    if (__builtin_expect(gen != __atomic_load_n(&tt_zone_changes, __ATOMIC_ACQUIRE) ||
+                         (ov != 0) != __atomic_load_n(&tt_tz_is_set, __ATOMIC_ACQUIRE), 0))
+        return false;
+    uint64_t now_ft = tt_kuser_system_time();
+    if (__builtin_expect(now_ft < vfrom || now_ft >= vuntil, 0)) return false;
+    const uint32_t *src = (const uint32_t *)&g_tz_snap.dtz;
+    uint32_t *dst = (uint32_t *)out_local;
+    for (size_t i = 0; i < sizeof(T) / 4; i++) dst[i] = __atomic_load_n(src + i, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__builtin_expect(__atomic_load_n(&g_tz_snap.seq, __ATOMIC_RELAXED) != s1, 0)) return false;
+    if (__builtin_expect(zpc && __atomic_load_n(zpc, __ATOMIC_ACQUIRE) != zseen, 0)) return false;
+    *id_out = id;
+    return true;
+}
+static WINAPI TT_K32_NOSP DWORD tt_GetTimeZoneInformation(TIME_ZONE_INFORMATION *tz)
+{
+    if (__builtin_expect(!tz, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
+    if (__builtin_expect(!tt_mem_writable(tz, sizeof *tz), 0)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (DWORD)-1; }
+    TIME_ZONE_INFORMATION local;
+    DWORD res;
+    if (__builtin_expect(tz_try_fast(&local, &res), 1)) {
+        if (__builtin_expect(!tt_poke_copy(tz, &local, sizeof local), 0)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (DWORD)-1; }
+        return res;
+    }
+    return tz_get_slow_ms(tz, false);
+}
+static WINAPI TT_K32_NOSP DWORD tt_GetDynamicTimeZoneInformation(DYNAMIC_TIME_ZONE_INFORMATION *dtz)
+{
+    if (__builtin_expect(!dtz, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
+    if (__builtin_expect(!tt_mem_writable(dtz, sizeof *dtz), 0)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (DWORD)-1; }
+    DYNAMIC_TIME_ZONE_INFORMATION local;
+    DWORD res;
+    if (__builtin_expect(tz_try_fast(&local, &res), 1)) {
+        if (__builtin_expect(!tt_poke_copy(dtz, &local, sizeof local), 0)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (DWORD)-1; }
+        return res;
+    }
+    return tz_get_slow_ms(dtz, true);
 }
 /* the rules for one year: the host zone's (dtz NULL, or its key name) from the host's tz database; another
  * zone's from its Time Zones key (Dynamic DST, src/timezones.cpp); a key the registry lacks keeps the rules
@@ -1519,8 +1606,9 @@ static WINAPI TT_K32_NOSP __attribute__((optimize("no-tree-loop-distribute-patte
 static void debug_string(const char *u)   /* UTF-8 */
 {
     tt_log("OutputDebugString: %s%s", u ? u : "(null)", (u && *u && u[strlen(u) - 1] == '\n') ? "" : "\n");
+    static const bool relay_on = getenv("TITANIA_RELAY") != nullptr;
     static int dumps;
-    if (getenv("TITANIA_RELAY") && dumps++ < 3) { extern void tt_relay_dump(int n); tt_relay_dump(60); }
+    if (relay_on && dumps++ < 3) { extern void tt_relay_dump(int n); tt_relay_dump(60); }
 }
 /* with a debugger attached the string reaches it (OUTPUT_DEBUG_STRING_EVENT, debugapi.cpp) */
 static __attribute__((noinline)) bool ods_debugger(LPCSTR a, LPCWSTR w) { return tt_dbg_output(a, w); }

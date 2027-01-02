@@ -474,6 +474,8 @@ static WINAPI HRESULT tt_ConvertPerformanceCounterToAuxiliaryCounter(ULONGLONG p
 static pthread_mutex_t g_time_adj_lock = PTHREAD_MUTEX_INITIALIZER;
 static DWORD g_time_adj = 156250;
 static BOOL g_time_adj_disabled = TRUE;
+extern "C" { alignas(8) uint64_t tt_time_adj_packed = 156250ull | (1ull << 32); }
+static_assert(alignof(tt_time_adj_packed) >= 8, "tt_time_adj_packed must be 8-byte aligned");
 
 static WINAPI BOOL tt_SetSystemTimeAdjustment(DWORD adjustment, BOOL disable)
 {
@@ -484,6 +486,7 @@ static WINAPI BOOL tt_SetSystemTimeAdjustment(DWORD adjustment, BOOL disable)
     tt::ScopedLock lk(g_time_adj_lock);
     g_time_adj_disabled = disable ? TRUE : FALSE;
     if (!disable) g_time_adj = adjustment;
+    __atomic_store_n(&tt_time_adj_packed, (uint64_t)g_time_adj | ((uint64_t)(uint32_t)g_time_adj_disabled << 32), __ATOMIC_RELEASE);
     return TRUE;
 }
 

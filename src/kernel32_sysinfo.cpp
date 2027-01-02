@@ -101,19 +101,19 @@ static WINAPI __attribute__((no_stack_protector)) void tt_GetNativeSystemInfo(SY
     system_info_init_ms(si, true);
 }
 /* the clock advances 15.625 ms per tick by default, reflecting any SetSystemTimeAdjustment update */
-static WINAPI BOOL tt_GetSystemTimeAdjustment(DWORD *adj, DWORD *incr, BOOL *disabled)
+extern "C" uint64_t tt_time_adj_packed;
+static WINAPI TT_NOSP BOOL tt_GetSystemTimeAdjustment(DWORD *adj, DWORD *incr, BOOL *disabled)
 {
-    extern void tt_get_system_time_adjustment_state(DWORD *adj, BOOL *disabled);
     if ((adj && !tt_mem_writable(adj, sizeof *adj)) ||
         (incr && !tt_mem_writable(incr, sizeof *incr)) ||
         (disabled && !tt_mem_writable(disabled, sizeof *disabled))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    DWORD cur_adj = 156250;
+    uint64_t st = __atomic_load_n(&tt_time_adj_packed, __ATOMIC_ACQUIRE);
+    DWORD cur_adj = (DWORD)st;
     DWORD cur_incr = 156250;
-    BOOL cur_dis = TRUE;
-    tt_get_system_time_adjustment_state(&cur_adj, &cur_dis);
+    BOOL cur_dis = (BOOL)(st >> 32);
     if ((adj && !tt_poke_copy(adj, &cur_adj, sizeof cur_adj)) ||
         (incr && !tt_poke_copy(incr, &cur_incr, sizeof cur_incr)) ||
         (disabled && !tt_poke_copy(disabled, &cur_dis, sizeof cur_dis))) {
@@ -269,49 +269,148 @@ template <class V> static WINAPI void fill_version(V *v, DWORD sz, DWORD base, c
     }
     if (told) { v->dwMajorVersion = told->major; v->dwMinorVersion = told->minor; v->dwBuildNumber = told->build; }
 }
-/* GetVersionEx: only the two sizes of the structure, else ERROR_INSUFFICIENT_BUFFER, as Windows */
-static WINAPI BOOL tt_GetVersionExA(OSVERSIONINFOEXA *v)
+static inline __attribute__((always_inline)) void zero_dwords(void *p, size_t bytes)
 {
-    if (!v) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    DWORD sz = 0;
-    if (!tt_peek_u32(&v->dwOSVersionInfoSize, &sz)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    DWORD base = offsetof(OSVERSIONINFOEXA, wSP);
-    if (sz != base && sz != sizeof *v) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!tt_mem_writable(v, sz)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    volatile uint32_t *d = (volatile uint32_t *)p;
+    for (size_t i = 0; i < bytes / 4; i++) d[i] = 0;
+}
+static inline __attribute__((always_inline)) bool read_peb_version_fast(
+    DWORD *maj, DWORD *min, DWORD *bld, DWORD *plat, USHORT *csd)
+{
+    uint8_t *teb = tt_teb();
+    uint8_t *peb = teb ? *(uint8_t *volatile *)(teb + TEB_Peb) : tt_peb;
+    uint32_t pm, pn, pp;
+    uint16_t pb, pc;
+    if (__builtin_expect(peb != nullptr && peb == tt_peb &&
+                         tt_peek_u32(peb + PEB_OSMajorVersion, &pm) &&
+                         tt_peek_u32(peb + PEB_OSMinorVersion, &pn) &&
+                         tt_peek_u16(peb + PEB_OSBuildNumber, &pb) &&
+                         tt_peek_u16(peb + PEB_OSBuildNumber + 2 /* PEB.OSCSDVersion */, &pc) &&
+                         tt_peek_u32(peb + PEB_OSPlatformId, &pp), 1)) {
+        *maj = pm; *min = pn; *bld = pb; *plat = pp; *csd = pc;
+        return true;
+    }
+    return false;
+}
+static inline __attribute__((always_inline)) bool read_kuser_version_fast(DWORD *maj, DWORD *min, DWORD *bld)
+{
+    if (__builtin_expect(__atomic_load_n(&tt_kuser_mapped, __ATOMIC_ACQUIRE), 1)) {
+        uint32_t km, kn, kb;
+        if (__builtin_expect(tt_peek_u32((const void *)(uintptr_t)0x7FFE026Cu, &km) &&
+                             tt_peek_u32((const void *)(uintptr_t)0x7FFE0270u, &kn) &&
+                             tt_peek_u32((const void *)(uintptr_t)0x7FFE0260u, &kb), 1)) {
+            *maj = km; *min = kn; *bld = kb;
+            return true;
+        }
+    }
+    return false;
+}
+template <class V> static inline __attribute__((always_inline)) bool fill_version_fast(V *v, DWORD sz, DWORD base)
+{
+    DWORD maj, min, bld, plat;
+    USHORT csd;
+    if (__builtin_expect(!read_peb_version_fast(&maj, &min, &bld, &plat, &csd), 0)) return false;
+    WORD suite = 0x100u;
+    BYTE prod = 1;
+    if (sz >= sizeof *v) {
+        if (__builtin_expect(!__atomic_load_n(&tt_kuser_mapped, __ATOMIC_ACQUIRE), 0)) return false;
+        uint32_t sm = 0x100u, pt = 1u;
+        uint8_t valid = 0;
+        if (!tt_peek_u32((const void *)(uintptr_t)0x7FFE02D0u, &sm)) sm = 0x100u;
+        if (!tt_peek_u8((const void *)(uintptr_t)0x7FFE0268u, &valid) || !valid ||
+            !tt_peek_u32((const void *)(uintptr_t)0x7FFE0264u, &pt)) pt = 1u;
+        suite = (WORD)sm;
+        prod = (BYTE)pt;
+    }
+    zero_dwords(v, sz >= sizeof *v ? sizeof *v : base);
+    v->dwOSVersionInfoSize = sz;
+    v->dwMajorVersion = maj;
+    v->dwMinorVersion = min;
+    v->dwBuildNumber  = bld;
+    v->dwPlatformId   = plat;
+    if (sz >= sizeof *v) {
+        v->wSP[0] = (WORD)(csd >> 8);
+        v->wSP[1] = (WORD)(csd & 0xFFu);
+        v->wSuiteMask = suite;
+        v->wProductType = prod;
+    }
+    return true;
+}
+static_assert(sizeof(OSVERSIONINFOEXA) % 4 == 0 && offsetof(OSVERSIONINFOEXA, wSP) % 4 == 0, "OSVERSIONINFOEXA dword");
+static_assert(sizeof(OSVERSIONINFOEXW) % 4 == 0 && offsetof(OSVERSIONINFOEXW, wSP) % 4 == 0, "OSVERSIONINFOEXW dword");
+static WINAPI __attribute__((noinline, cold)) BOOL get_version_ex_a_slow_ms(OSVERSIONINFOEXA *v, DWORD sz, const void *ra)
+{
     OSVERSIONINFOEXA local;
-    fill_version(&local, sz, base, tt_version_told_to(__builtin_return_address(0)));
+    fill_version(&local, sz, offsetof(OSVERSIONINFOEXA, wSP), tt_version_told_to(ra));
     if (!tt_poke_copy(v, &local, sz)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL tt_GetVersionExW(OSVERSIONINFOEXW *v)
+static WINAPI __attribute__((noinline, cold)) BOOL get_version_ex_w_slow_ms(OSVERSIONINFOEXW *v, DWORD sz, const void *ra)
 {
-    if (!v) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    DWORD sz = 0;
-    if (!tt_peek_u32(&v->dwOSVersionInfoSize, &sz)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    DWORD base = offsetof(OSVERSIONINFOEXW, wSP);
-    if (sz != base && sz != sizeof *v) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!tt_mem_writable(v, sz)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     OSVERSIONINFOEXW local;
-    fill_version(&local, sz, base, tt_version_told_to(__builtin_return_address(0)));
+    fill_version(&local, sz, offsetof(OSVERSIONINFOEXW, wSP), tt_version_told_to(ra));
     if (!tt_poke_copy(v, &local, sz)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
+}
+static WINAPI __attribute__((noinline, cold)) NTSTATUS rtl_get_version_slow_ms(OSVERSIONINFOEXW *v, DWORD sz, DWORD fill_sz)
+{
+    OSVERSIONINFOEXW local;
+    fill_version(&local, fill_sz, offsetof(OSVERSIONINFOEXW, wSP), nullptr);
+    local.dwOSVersionInfoSize = sz;
+    if (!tt_poke_copy(v, &local, fill_sz)) return (NTSTATUS)0xC0000005;
+    return 0;
+}
+/* GetVersionEx: only the two sizes of the structure, else ERROR_INSUFFICIENT_BUFFER, as Windows */
+static WINAPI TT_NOSP BOOL tt_GetVersionExA(OSVERSIONINFOEXA *v)
+{
+    if (__builtin_expect(!v, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD sz = 0;
+    if (__builtin_expect(!tt_peek_u32(&v->dwOSVersionInfoSize, &sz), 0)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    DWORD base = offsetof(OSVERSIONINFOEXA, wSP);
+    if (__builtin_expect(sz != base && sz != sizeof *v, 0)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (__builtin_expect(!tt_mem_writable(v, sz), 0)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    OSVERSIONINFOEXA local;
+    if (__builtin_expect(__atomic_load_n(&tt_told_version.major, __ATOMIC_RELAXED) == 0 &&
+                         fill_version_fast(&local, sz, base), 1)) {
+        if (__builtin_expect(!tt_poke_copy(v, &local, sz), 0)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        return TRUE;
+    }
+    return get_version_ex_a_slow_ms(v, sz, __builtin_return_address(0));
+}
+static WINAPI TT_NOSP BOOL tt_GetVersionExW(OSVERSIONINFOEXW *v)
+{
+    if (__builtin_expect(!v, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD sz = 0;
+    if (__builtin_expect(!tt_peek_u32(&v->dwOSVersionInfoSize, &sz), 0)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    DWORD base = offsetof(OSVERSIONINFOEXW, wSP);
+    if (__builtin_expect(sz != base && sz != sizeof *v, 0)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (__builtin_expect(!tt_mem_writable(v, sz), 0)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    OSVERSIONINFOEXW local;
+    if (__builtin_expect(__atomic_load_n(&tt_told_version.major, __ATOMIC_RELAXED) == 0 &&
+                         fill_version_fast(&local, sz, base), 1)) {
+        if (__builtin_expect(!tt_poke_copy(v, &local, sz), 0)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        return TRUE;
+    }
+    return get_version_ex_w_slow_ms(v, sz, __builtin_return_address(0));
 }
 /* RtlGetVersion: always succeeds and fills the base structure, whatever the size says (as Wine; programs pass a zeroed
  * RTL_OSVERSIONINFOW without its size and ignore the status); the Ex fields only for exactly the Ex size (as
  * Windows/ReactOS), never anything past the Ex structure. The size field keeps what the caller wrote. */
-static WINAPI NTSTATUS tt_RtlGetVersion(OSVERSIONINFOEXW *v)
+static WINAPI TT_NOSP NTSTATUS tt_RtlGetVersion(OSVERSIONINFOEXW *v)
 {
-    if (!v) return (NTSTATUS)0xC000000D;
+    if (__builtin_expect(!v, 0)) return (NTSTATUS)0xC000000D;
     DWORD sz = 0;
-    if (!tt_peek_u32(&v->dwOSVersionInfoSize, &sz)) return (NTSTATUS)0xC0000005;
+    if (__builtin_expect(!tt_peek_u32(&v->dwOSVersionInfoSize, &sz), 0)) return (NTSTATUS)0xC0000005;
     DWORD base = offsetof(OSVERSIONINFOEXW, wSP);
     DWORD fill_sz = sz == sizeof *v ? sz : base;
-    if (!tt_mem_writable(v, fill_sz)) return (NTSTATUS)0xC0000005;
+    if (__builtin_expect(!tt_mem_writable(v, fill_sz), 0)) return (NTSTATUS)0xC0000005;
     OSVERSIONINFOEXW local;
-    fill_version(&local, fill_sz, base, nullptr);
-    local.dwOSVersionInfoSize = sz;
-    if (!tt_poke_copy(v, &local, fill_sz)) return (NTSTATUS)0xC0000005;
-    return 0;
+    if (__builtin_expect(fill_version_fast(&local, fill_sz, base), 1)) {
+        local.dwOSVersionInfoSize = sz;
+        if (__builtin_expect(!tt_poke_copy(v, &local, fill_sz), 0)) return (NTSTATUS)0xC0000005;
+        return 0;
+    }
+    return rtl_get_version_slow_ms(v, sz, fill_sz);
 }
 static WINAPI __attribute__((noinline, cold)) DWORD get_version_slow_ms(const void *ra)
 {
@@ -429,10 +528,25 @@ static WINAPI BOOL tt_VerifyVersionInfoW(OSVERSIONINFOEXW_ *v, DWORD types, ULON
 /* RtlVerifyVersionInfo: the same comparison as an NTSTATUS (the .NET Framework's clr.dll and WPF ask it; the missing
  * export returned 0 = success for every version, so a check for a newer Windows passed) */
 static WINAPI NTSTATUS tt_RtlVerifyVersionInfo(OSVERSIONINFOEXW_ *v, DWORD types, ULONGLONG mask) { return verify_version(v, types, mask, nullptr); }
-static WINAPI void tt_RtlGetNtVersionNumbers(DWORD *maj, DWORD *min, DWORD *build)
+static WINAPI __attribute__((noinline, cold)) void rtl_get_nt_version_numbers_slow_ms(DWORD *maj, DWORD *min, DWORD *build)
 {
     DWORD v_maj = 0, v_min = 0, v_bld = 0;
     read_kuser_version(&v_maj, &v_min, &v_bld);
+    v_bld |= 0xF0000000u;
+    if (maj && !tt_mem_writable(maj, sizeof *maj)) { raise_write_av(maj); return; }
+    if (min && !tt_mem_writable(min, sizeof *min)) { raise_write_av(min); return; }
+    if (build && !tt_mem_writable(build, sizeof *build)) { raise_write_av(build); return; }
+    if (maj && !tt_poke_copy(maj, &v_maj, sizeof v_maj)) { raise_write_av(maj); return; }
+    if (min && !tt_poke_copy(min, &v_min, sizeof v_min)) { raise_write_av(min); return; }
+    if (build && !tt_poke_copy(build, &v_bld, sizeof v_bld)) { raise_write_av(build); return; }
+}
+static WINAPI TT_NOSP void tt_RtlGetNtVersionNumbers(DWORD *maj, DWORD *min, DWORD *build)
+{
+    DWORD v_maj, v_min, v_bld;
+    if (__builtin_expect(!read_kuser_version_fast(&v_maj, &v_min, &v_bld), 0)) {
+        rtl_get_nt_version_numbers_slow_ms(maj, min, build);
+        return;
+    }
     v_bld |= 0xF0000000u;
     if (maj && !tt_mem_writable(maj, sizeof *maj)) { raise_write_av(maj); return; }
     if (min && !tt_mem_writable(min, sizeof *min)) { raise_write_av(min); return; }
@@ -445,10 +559,28 @@ static WINAPI void tt_RtlGetNtVersionNumbers(DWORD *maj, DWORD *min, DWORD *buil
  * KUSER_SHARED_DATA + UBR), the family DEVICEFAMILYINFOENUM_DESKTOP and the device form DEVICEFAMILYDEVICEFORM_UNKNOWN (a PC
  * whose firmware names no form). NULL outputs are skipped, as on Windows. Chromium's setup and base::win::OSInfo
  * check the family and crash on a missing export. */
-static WINAPI void tt_RtlGetDeviceFamilyInfoEnum(ULONGLONG *uap, DWORD *family, DWORD *form)
+static WINAPI __attribute__((noinline, cold)) void rtl_get_device_family_info_slow_ms(ULONGLONG *uap, DWORD *family, DWORD *form)
 {
     DWORD v_maj = 0, v_min = 0, v_bld = 0;
     read_kuser_version(&v_maj, &v_min, &v_bld);
+    ULONGLONG v_uap = ((ULONGLONG)(v_maj & 0xFFFFu) << 48) | ((ULONGLONG)(v_min & 0xFFFFu) << 32) |
+                      ((ULONGLONG)(v_bld & 0xFFFFu) << 16) | (ULONGLONG)TT_WIN_UBR;
+    DWORD v_family = 3;   /* DEVICEFAMILYINFOENUM_DESKTOP */
+    DWORD v_form = 0;     /* DEVICEFAMILYDEVICEFORM_UNKNOWN */
+    if (uap && !tt_mem_writable(uap, sizeof *uap)) { raise_write_av(uap); return; }
+    if (family && !tt_mem_writable(family, sizeof *family)) { raise_write_av(family); return; }
+    if (form && !tt_mem_writable(form, sizeof *form)) { raise_write_av(form); return; }
+    if (uap && !tt_poke_copy(uap, &v_uap, sizeof v_uap)) { raise_write_av(uap); return; }
+    if (family && !tt_poke_copy(family, &v_family, sizeof v_family)) { raise_write_av(family); return; }
+    if (form && !tt_poke_copy(form, &v_form, sizeof v_form)) { raise_write_av(form); return; }
+}
+static WINAPI TT_NOSP void tt_RtlGetDeviceFamilyInfoEnum(ULONGLONG *uap, DWORD *family, DWORD *form)
+{
+    DWORD v_maj, v_min, v_bld;
+    if (__builtin_expect(!read_kuser_version_fast(&v_maj, &v_min, &v_bld), 0)) {
+        rtl_get_device_family_info_slow_ms(uap, family, form);
+        return;
+    }
     ULONGLONG v_uap = ((ULONGLONG)(v_maj & 0xFFFFu) << 48) | ((ULONGLONG)(v_min & 0xFFFFu) << 32) |
                       ((ULONGLONG)(v_bld & 0xFFFFu) << 16) | (ULONGLONG)TT_WIN_UBR;
     DWORD v_family = 3;   /* DEVICEFAMILYINFOENUM_DESKTOP */
