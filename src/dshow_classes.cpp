@@ -11231,17 +11231,19 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
         break;
     }
     pthread_mutex_unlock(lock_);
+    tt::CallRefs qrefs;
+    IPin_ *peer_raw = nullptr;
+    if (peer_snap && !hold_shared(qrefs, std::move(peer_snap), &peer_raw)) peer_raw = nullptr;
     if (release_s) release_s->pin_release();
-    if (delivered && f && thr >= 0 && peer_snap) {
+    if (delivered && f && thr >= 0 && peer_raw) {
         REFERENCE_TIME now = 0;
         HRESULT chr = E_FAIL;
         { tt::AppCall app; chr = f->GetCurrentStreamTime(&now); }
-        if (chr == S_OK && tt_probe_com_iface(peer_snap.get(), 3, true)) {
+        if (chr == S_OK && tt_probe_com_iface(peer_raw, 3, true)) {
             IQualityControl_ *qc = nullptr;
             HRESULT qhr;
-            qhr = ds_qi(peer_snap, IID_IQualityControl, (void **)&qc);
+            qhr = ds_qi(peer_raw, IID_IQualityControl, (void **)&qc);
             if (qhr >= 0 && qc) {
-                tt::CallRefs qrefs;
                 qrefs.hold(qc, [](void *p) { tt::com_release_safe((IQualityControl_ *)p); });
                 if (tt_probe_com_slots(qc, { 3 })) {
                     Quality_ q{};
@@ -13240,6 +13242,21 @@ public:
             if (g == IID_IUnknown || g == IID_IEnumPins) return ds_publish_ref(out, static_cast<IEnumPins_ *>(this));
             return E_NOINTERFACE;
         }
+        static void drop_pin_vec_unwind(void *p)
+        {
+            auto *v = static_cast<std::vector<IPin_ *> *>(p);
+            if (!v) return;
+            if (!tt_unwind_ending) {
+                tt::UnwindUndo retry(v, drop_pin_vec_unwind);
+                while (!v->empty()) {
+                    IPin_ *item = v->back();
+                    v->pop_back();
+                    if (item) tt::com_release_safe(item);
+                }
+                retry.end();
+            }
+            delete v;
+        }
         HRESULT WINAPI Next(ULONG n, IPin_ **out, ULONG *got) override
         {
             if (!out) return E_POINTER;
@@ -13251,15 +13268,7 @@ public:
             tt::SelfPin self_pin(this);
             auto *staged = new (std::nothrow) std::vector<IPin_ *>();
             if (!staged) return E_OUTOFMEMORY;
-            tt::UnwindUndo staged_undo(staged, [](void *p) {
-                auto *v = static_cast<std::vector<IPin_ *> *>(p);
-                while (!v->empty()) {
-                    IPin_ *item = v->back();
-                    v->pop_back();
-                    if (item && !tt_unwind_ending) tt::com_release_safe(item);
-                }
-                delete v;
-            });
+            tt::UnwindUndo staged_undo(staged, drop_pin_vec_unwind);
             size_t start = 0, take = 0;
             {
                 tt::ScopedLock l(lock_);
@@ -13287,15 +13296,12 @@ public:
                 ok = false;
             }
             if (!ok) {
-                while (!staged->empty()) {
-                    IPin_ *item = staged->back();
-                    staged->pop_back();
-                    if (item) tt::com_release_safe(item);
+                {
+                    tt::ScopedLock l(lock_);
+                    if (pos_ == start + take) pos_ = start;
                 }
                 staged_undo.end();
-                delete staged;
-                tt::ScopedLock l(lock_);
-                if (pos_ == start + take) pos_ = start;
+                drop_pin_vec_unwind(staged);
                 return E_POINTER;
             }
             staged_undo.end();
@@ -18633,16 +18639,41 @@ struct TimelineMtBox {
     LONG refs = 1;
     AM_MEDIA_TYPE mt = {};
     void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(TimelineMtBox *b)
+    {
+        AM_MEDIA_TYPE tmp = b->mt;
+        delete b;
+        if (!tt_unwind_ending) safe_mt_free(&tmp);
+    }
     void unpin()
     {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            safe_mt_free(&mt);
-            delete this;
-        }
+        if (__builtin_expect(__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0, 0))
+            destroy_cold(this);
     }
 };
 
 class AMTimelineObjImpl final : public tt::Com<AMTimelineObjImpl, IAMTimelineObj_> {
+    LONG own_refs_ = 1;
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<AMTimelineObjImpl *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(self, destroy);
+            if (TimelineMtBox *g = self->group_mt_) {
+                self->group_mt_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                g->unpin();
+            }
+            if (TimelineMtBox *s = self->smart_recomp_mt_) {
+                self->smart_recomp_mt_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                s->unpin();
+            }
+            retry.end();
+        }
+        delete self;
+    }
 public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     DWORD type_;
@@ -18664,9 +18695,14 @@ public:
     AMTimelineObjImpl(DWORD t, void *tl) : type_(t), timeline_(tl) {}
     ~AMTimelineObjImpl()
     {
-        if (group_mt_) group_mt_->unpin();
-        if (smart_recomp_mt_) smart_recomp_mt_->unpin();
         pthread_mutex_destroy(&lock_);
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
     }
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
@@ -18983,14 +19019,13 @@ HRESULT WINAPI AMTimelineGroupTearOff::SetSmartRecompressFormat(LONG *fmt)
     if (old) old->unpin();
     return S_OK;
 }
-HRESULT WINAPI AMTimelineGroupTearOff::GetSmartRecompressFormat(LONG **f)
+[[gnu::noinline]] static HRESULT get_smart_recomp_body(AMTimelineObjImpl *owner, LONG **f)
 {
-    if (!zero_out(f)) return E_POINTER;
     TimelineMtBox *b = nullptr;
-    pthread_mutex_lock(&owner_->lock_);
-    b = owner_->smart_recomp_mt_;
+    pthread_mutex_lock(&owner->lock_);
+    b = owner->smart_recomp_mt_;
     if (b) b->pin();
-    pthread_mutex_unlock(&owner_->lock_);
+    pthread_mutex_unlock(&owner->lock_);
     if (!b) return S_OK;
     auto *out = (SCompFmt0_ds *)co_zalloc(sizeof(SCompFmt0_ds));
     if (!out) { b->unpin(); return E_OUTOFMEMORY; }
@@ -19000,6 +19035,11 @@ HRESULT WINAPI AMTimelineGroupTearOff::GetSmartRecompressFormat(LONG **f)
     if (hr < 0) { tt_CoTaskMemFree(out); return hr; }
     if (!ds_poke_ptr(f, &out->nFormatId)) { safe_mt_free(&out->MediaType); tt_CoTaskMemFree(out); return E_POINTER; }
     return S_OK;
+}
+HRESULT WINAPI TT_NOSP AMTimelineGroupTearOff::GetSmartRecompressFormat(LONG **f)
+{
+    if (!zero_out(f)) return E_POINTER;
+    return get_smart_recomp_body(owner_, f);
 }
 HRESULT WINAPI TT_NOSP AMTimelineGroupTearOff::IsSmartRecompressFormatSet(BOOL *s)
 {
@@ -19078,6 +19118,14 @@ public:
         tt::CallRefs refs;
         AddRef();
         refs.hold(static_cast<IAMTimeline_ *>(this));
+        auto *sp_box = new (std::nothrow) std::shared_ptr<IAMTimelineObj_>(std::move(sp));
+        if (!sp_box) return E_OUTOFMEMORY;
+        refs.hold(sp_box, [](void *x) {
+            auto *p = static_cast<std::shared_ptr<IAMTimelineObj_> *>(x);
+            if (!p || tt_unwind_ending) return;
+            std::shared_ptr<IAMTimelineObj_> tmp(std::move(*p));
+            delete p;
+        });
         IAMTimelineGroup_ *grp = nullptr;
         HRESULT qhr;
         qhr = ds_qi(group, IID_IAMTimelineGroup_, (void **)&grp);
@@ -19090,7 +19138,7 @@ public:
         {
             tt::ScopedLock l(lock_);
             if (tt::try_vec_grow(groups_, groups_.size() + 1u)) {
-                groups_.push_back(std::move(sp));
+                groups_.push_back(std::move(*sp_box));
                 added = true;
             }
         }
@@ -20839,6 +20887,21 @@ public:
         if (g == IID_IUnknown || g == IID_IEnumConnections_wmp) return ds_publish_ref(out, static_cast<IEnumConnections_wmp *>(this));
         return E_NOINTERFACE;
     }
+    static void drop_conn_vec_unwind(void *p)
+    {
+        auto *v = static_cast<std::vector<CONNECTDATA_wmp> *>(p);
+        if (!v) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(v, drop_conn_vec_unwind);
+            while (!v->empty()) {
+                tt::IUnknown *u = v->back().pUnk;
+                v->pop_back();
+                if (u) tt::com_release_safe(u);
+            }
+            retry.end();
+        }
+        delete v;
+    }
     HRESULT WINAPI Next(ULONG n, CONNECTDATA_wmp *out, ULONG *got) override
     {
         if (!out) return E_POINTER;
@@ -20850,15 +20913,7 @@ public:
         tt::SelfPin self_pin(this);
         auto *buf = new (std::nothrow) std::vector<CONNECTDATA_wmp>();
         if (!buf) return E_OUTOFMEMORY;
-        tt::UnwindUndo buf_undo(buf, [](void *p) {
-            auto *v = static_cast<std::vector<CONNECTDATA_wmp> *>(p);
-            while (!v->empty()) {
-                tt::IUnknown *u = v->back().pUnk;
-                v->pop_back();
-                if (u && !tt_unwind_ending) tt::com_release_safe(u);
-            }
-            delete v;
-        });
+        tt::UnwindUndo buf_undo(buf, drop_conn_vec_unwind);
         size_t start = 0, take = 0;
         {
             tt::ScopedLock l(lock_);
@@ -20889,15 +20944,12 @@ public:
             ok = false;
         }
         if (!ok) {
-            while (!buf->empty()) {
-                tt::IUnknown *u = buf->back().pUnk;
-                buf->pop_back();
-                if (u) tt::com_release_safe(u);
+            {
+                tt::ScopedLock l(lock_);
+                if (pos_ == start + take) pos_ = start;
             }
             buf_undo.end();
-            delete buf;
-            tt::ScopedLock l(lock_);
-            if (pos_ == start + take) pos_ = start;
+            drop_conn_vec_unwind(buf);
             return E_POINTER;
         }
         buf_undo.end();

@@ -1633,7 +1633,12 @@ struct LookupWork { IMFAsyncResult_ *result; HostLookup *lookup; };
 void run_lookup(void *ctx)
 {
     LookupWork *w = (LookupWork *)ctx;
+    IMFAsyncResult_ *result = w->result;
     HostLookup *l = w->lookup;
+    delete w;
+    tt::CallRefs refs;
+    refs.hold(l);
+    refs.hold(result);
     const Ws2 &ws = ws2();
     HRESULT hr = E_FAIL;
     if (ws.ok) {
@@ -1653,11 +1658,8 @@ void run_lookup(void *ctx)
         if (res) ws.FreeAddrInfoW(res);
     }
     __atomic_store_n(&l->status, hr, __ATOMIC_RELEASE);
-    w->result->SetStatus(hr);
-    tt_mf_invoke(w->result);
-    w->result->Release();
-    l->Release();
-    delete w;
+    result->SetStatus(hr);
+    tt_mf_invoke(result);
 }
 }   /* namespace */
 

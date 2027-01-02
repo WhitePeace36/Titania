@@ -576,10 +576,7 @@ class ClipData final : public IDataObject_ {
     }
 public:
     ClipData() = default;
-    ~ClipData()
-    {
-        if (latched_) latched_->unpin();
-    }
+    ~ClipData() = default;
     bool try_addref()
     {
         LONG cur = __atomic_load_n(&cd_refs_, __ATOMIC_RELAXED);
@@ -598,7 +595,10 @@ public:
                 tt::ScopedLock lk(clip_lock);
                 if (cached_clip_data == this) cached_clip_data = nullptr;
             }
+            ClipBox *b = latched_;
+            latched_ = nullptr;
             delete this;
+            if (b && !tt_unwind_ending) b->unpin();
         });
         return (ULONG)r;
     }

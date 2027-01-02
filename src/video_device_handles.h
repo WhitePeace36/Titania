@@ -20,13 +20,6 @@ class VideoDeviceHandles {
         tt::IUnknown *p;
         explicit DevBox(tt::IUnknown *u) : p(u) {}
         void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
-        void unpin()
-        {
-            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                if (p) p->Release();
-                delete this;
-            }
-        }
     };
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t unlocked_ = PTHREAD_COND_INITIALIZER;

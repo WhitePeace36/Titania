@@ -19959,10 +19959,14 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             }
             /* Check active JS `with` objects first */
             if (!vbs && st) {
-                std::vector<ComBox<IDispatch>> wstack;
+                tt::BoxVec<ComBox<IDispatch>> wstack_b;
+                if (!wstack_b.v) return E_OUTOFMEMORY;
+                auto &wstack = *wstack_b.v;
                 pthread_mutex_lock(&st->mu);
-                wstack = st->js_with_stack;
+                bool ok = tt::try_vec_grow(wstack, st->js_with_stack.size());
+                if (ok) wstack = st->js_with_stack;
                 pthread_mutex_unlock(&st->mu);
+                if (!ok) return E_OUTOFMEMORY;
                 for (size_t wi = wstack.size(); wi > 0; wi--) {
                     IDispatch *wd = wstack[wi - 1]->ptr;
                     void *raw_w = nullptr;

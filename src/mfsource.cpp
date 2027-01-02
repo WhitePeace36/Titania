@@ -841,9 +841,10 @@ class StreamByteStream final : public tt::Com<StreamByteStream, IMFByteStream_> 
         HRESULT cr = tt_mf_create_async_result(c, cb, state, &r);
         c->Release();
         if (cr < 0 || !r) return cr < 0 ? cr : E_OUTOFMEMORY;
+        tt::CallRefs refs;
+        refs.hold(r);
         r->SetStatus(hr);
         tt_mf_invoke(r);
-        r->Release();
         return S_OK;
     }
     struct AsyncIoJob {
@@ -858,16 +859,21 @@ class StreamByteStream final : public tt::Com<StreamByteStream, IMFByteStream_> 
     static void run_io_job(void *p)
     {
         AsyncIoJob *j = (AsyncIoJob *)p;
-        ULONG done = 0;
-        HRESULT hr = j->write ? j->self->Write(j->wbuf, j->n, &done) : j->self->Read(j->rbuf, j->n, &done);
-        j->self->complete(hr, done, j->cb, j->state);
-        {
-            tt::AppCall app;
-            j->cb->Release();
-            if (j->state) j->state->Release();
-        }
-        j->self->Release();
+        StreamByteStream *self = j->self;
+        BYTE *rbuf = j->rbuf;
+        const BYTE *wbuf = j->wbuf;
+        ULONG n = j->n;
+        IMFAsyncCallback_ *cb = j->cb;
+        tt::IUnknown *state = j->state;
+        bool write = j->write;
         delete j;
+        tt::CallRefs refs;
+        refs.hold(self);
+        if (state) refs.hold(state, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+        if (cb) refs.hold(cb, [](void *x) { tt::com_release_safe(static_cast<IMFAsyncCallback_ *>(x)); });
+        ULONG done = 0;
+        HRESULT hr = write ? self->Write(wbuf, n, &done) : self->Read(rbuf, n, &done);
+        self->complete(hr, done, cb, state);
     }
     explicit StreamByteStream(IStream_ *s) : s_(s) {}
 public:
@@ -1765,8 +1771,8 @@ static WINAPI HRESULT tt_MFBeginCreateFile(DWORD access, DWORD mode, DWORD flags
         if (!tt::try_vec_grow(create_jobs, create_jobs.size() + 1)) {
             l.unlock();
             free(j->path);
-            r->Release();
             delete j;
+            r->Release();
             return E_OUTOFMEMORY;
         }
         create_jobs.push_back(j);
@@ -1789,8 +1795,8 @@ static WINAPI HRESULT tt_MFBeginCreateFile(DWORD access, DWORD mode, DWORD flags
             }
             if (owned) {
                 free(j->path);
-                r->Release();
                 delete j;
+                r->Release();
             }
             return E_POINTER;
         }

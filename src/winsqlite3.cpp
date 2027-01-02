@@ -1956,25 +1956,27 @@ static void sysv_vtab_mod_dtor(void *p)
 {
     auto *mw = static_cast<ModWrap *>(p);
     if (!mw) return;
-    std::vector<FuncCtx *> fcs;
     {
-        tt::SysvScopedLock lk(g_vtab_mutex);
-        for (auto it = g_vtab_map.begin(); it != g_vtab_map.end(); ) {
-            if (it->second == mw) it = g_vtab_map.erase(it);
-            else ++it;
+        std::vector<FuncCtx *> fcs;
+        {
+            tt::SysvScopedLock lk(g_vtab_mutex);
+            for (auto it = g_vtab_map.begin(); it != g_vtab_map.end(); ) {
+                if (it->second == mw) it = g_vtab_map.erase(it);
+                else ++it;
+            }
+            for (auto it = g_vtab_cursor_map.begin(); it != g_vtab_cursor_map.end(); ) {
+                if (it->second == mw) it = g_vtab_cursor_map.erase(it);
+                else ++it;
+            }
+            fcs.swap(mw->find_func_ctxs);
         }
-        for (auto it = g_vtab_cursor_map.begin(); it != g_vtab_cursor_map.end(); ) {
-            if (it->second == mw) it = g_vtab_cursor_map.erase(it);
-            else ++it;
-        }
-        fcs.swap(mw->find_func_ctxs);
-    }
-    if (!fcs.empty()) {
-        tt::SysvScopedLock lk(g_func_ctx_mutex);
-        for (FuncCtx *fc : fcs) {
-            g_func_ctx_set.erase(fc);
-            tt::kill_magic(fc->magic);
-            delete fc;
+        if (!fcs.empty()) {
+            tt::SysvScopedLock lk(g_func_ctx_mutex);
+            for (FuncCtx *fc : fcs) {
+                g_func_ctx_set.erase(fc);
+                tt::kill_magic(fc->magic);
+                delete fc;
+            }
         }
     }
     GuestDestructor d = mw->guest_dtor;

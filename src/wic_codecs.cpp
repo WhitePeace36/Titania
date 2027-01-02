@@ -2815,6 +2815,22 @@ HRESULT WINAPI FrameEncodeBlockWriter::GetEnumerator(IEnumUnknown_ **e)
     en_undo.end();
     return S_OK;
 }
+static void drain_writers(void *p)
+{
+    auto *v = static_cast<FalliblePtrList<IWICMetadataWriter_> *>(p);
+    if (!v) return;
+    if (!tt_unwind_ending && !v->empty()) {
+        tt::UnwindUndo retry(v, drain_writers);
+        while (!v->empty()) {
+            auto *w = v->back();
+            v->pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (w) tt::com_release_safe(w);
+        }
+        retry.end();
+    }
+    delete v;
+}
 HRESULT WINAPI FrameEncodeBlockWriter::InitializeFromBlockReader(IWICMetadataBlockReader_ *r)
 {
     if (!tt_probe_com_slots(r, { 3, 4, 5 })) return E_INVALIDARG;
@@ -2832,14 +2848,7 @@ HRESULT WINAPI FrameEncodeBlockWriter::InitializeFromBlockReader(IWICMetadataBlo
     if (n > 1024u && !tt::try_alloc_probe(writer_bytes)) return E_OUTOFMEMORY;
     auto *next = new (std::nothrow) FalliblePtrList<IWICMetadataWriter_>();
     if (!next) return E_OUTOFMEMORY;
-    tt::UnwindUndo next_undo(next, [](void *p) {
-        auto *v = (FalliblePtrList<IWICMetadataWriter_> *)p;
-        for (auto *w : *v) if (w) tt::com_release_safe(w);
-        delete v;
-    });
-    auto release_vec = [](FalliblePtrList<IWICMetadataWriter_> *v) {
-        for (auto *&w : *v) { IWICMetadataWriter_ *cur = w; w = nullptr; if (cur) tt::com_release_safe(cur); }
-    };
+    tt::UnwindUndo next_undo(next, drain_writers);
     if (n && !next->reserve(std::min<UINT>(n, 256u))) {
         next_undo.end();
         delete next;
@@ -2857,9 +2866,8 @@ HRESULT WINAPI FrameEncodeBlockWriter::InitializeFromBlockReader(IWICMetadataBlo
                 if (mw) mw->Release();
                 mr_undo.end();
                 tt::com_release_safe(mr);
-                release_vec(next);
                 next_undo.end();
-                delete next;
+                drain_writers(next);
                 return E_OUTOFMEMORY;
             }
             if (SUCCEEDED(whr) && mw) {
@@ -2867,9 +2875,8 @@ HRESULT WINAPI FrameEncodeBlockWriter::InitializeFromBlockReader(IWICMetadataBlo
                     mw->Release();
                     mr_undo.end();
                     tt::com_release_safe(mr);
-                    release_vec(next);
                     next_undo.end();
-                    delete next;
+                    drain_writers(next);
                     return E_OUTOFMEMORY;
                 }
             }
@@ -2878,9 +2885,8 @@ HRESULT WINAPI FrameEncodeBlockWriter::InitializeFromBlockReader(IWICMetadataBlo
         }
     }
     fe->f->meta_writers.swap(*next);
-    release_vec(next);
     next_undo.end();
-    delete next;
+    drain_writers(next);
     return S_OK;
 }
 HRESULT WINAPI FrameEncodeBlockWriter::GetWriterByIndex(UINT i, IWICMetadataWriter_ **w)

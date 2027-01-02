@@ -3352,6 +3352,7 @@ void PresentationClock::poll_proc(void *arg)
                 tt_program_call prog;
                 tt::CallRefs refs;
                 for (ClockTimerKey *k : to_release) refs.hold(k);
+                std::vector<ClockTimerKey *>().swap(to_release);
             }
             pthread_mutex_lock(&c->lock_);
             continue;
@@ -3425,15 +3426,21 @@ void PresentationClock::poll_proc(void *arg)
             {
                 tt_program_call prog;
                 tt::CallRefs refs;
-                for (ClockTimerKey *k : to_release) refs.hold(k);
                 for (ClockTimerKey *k : due) refs.hold(k);
-                for (ClockTimerKey *k : to_release) refs.undo(k);
-                if (!due.empty()) {
-                    std::sort(due.begin(), due.end(), [rate](ClockTimerKey *a, ClockTimerKey *b) {
+                tt::BoxVec<ClockTimerKey *> due_b;
+                if (due_b.v && !due.empty()) due_b.v->swap(due);
+                if (!to_release.empty()) {
+                    tt::CallRefs drop_refs;
+                    for (ClockTimerKey *k : to_release) drop_refs.hold(k);
+                    std::vector<ClockTimerKey *>().swap(to_release);
+                }
+                auto &fire = (due_b.v && !due_b.v->empty()) ? *due_b.v : due;
+                if (!fire.empty()) {
+                    std::sort(fire.begin(), fire.end(), [rate](ClockTimerKey *a, ClockTimerKey *b) {
                         if (a->target != b->target) return rate < 0.0f ? (a->target > b->target) : (a->target < b->target);
                         return a->order < b->order;
                     });
-                    for (ClockTimerKey *k : due) {
+                    for (ClockTimerKey *k : fire) {
                         if (!__atomic_load_n(&k->cancelled, __ATOMIC_ACQUIRE)) {
                             IMFAsyncCallback_ *cb = k->cb.get();
                             if (cb) {
@@ -9003,8 +9010,9 @@ class NamedPropertyStore final : public tt::Com<NamedPropertyStore, INamedProper
         void unpin()
         {
             if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                prop_clear(&val);
+                PROPVARIANT v = val;
                 delete this;
+                if (!tt_unwind_ending) prop_clear(&v);
             }
         }
     };
@@ -9012,6 +9020,7 @@ class NamedPropertyStore final : public tt::Com<NamedPropertyStore, INamedProper
         std::u16string name;
         PropBox *val;
     };
+    LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<Entry> entries_;
 
@@ -9027,12 +9036,33 @@ class NamedPropertyStore final : public tt::Com<NamedPropertyStore, INamedProper
         if (nul != std::u16string::npos) out->resize(nul);
         return true;
     }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<NamedPropertyStore *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->entries_.empty()) {
+                PropBox *b = self->entries_.back().val;
+                self->entries_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (b) b->unpin();
+            }
+            retry.end();
+        }
+        delete self;
+    }
 public:
     ~NamedPropertyStore()
     {
-        for (auto &e : entries_) if (e.val) e.val->unpin();
-        entries_.clear();
         pthread_mutex_destroy(&lock_);
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {

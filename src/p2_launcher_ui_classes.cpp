@@ -3070,8 +3070,15 @@ class DirectManipulationContentImpl final : public IDirectManipulationContent_ {
 
     ~DirectManipulationContentImpl()
     {
-        if (tag_box_) tag_box_->unpin();
         pthread_mutex_destroy(&mu_);
+    }
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<DirectManipulationContentImpl *>(p);
+        ComBox *tb = self->tag_box_;
+        self->tag_box_ = nullptr;
+        delete self;
+        if (tb && !tt_unwind_ending) tb->unpin();
     }
 
 public:
@@ -3092,7 +3099,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) TT_COM_DELETE_THIS();
+        if (!r) TT_COM_DESTROY_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI GetContentRect(RECT_ *size) override
@@ -5378,8 +5385,23 @@ class ACLMultiImpl final : public IACList_ {
 
     ~ACLMultiImpl()
     {
-        for (auto *b : items_) if (b) b->unpin();
         pthread_mutex_destroy(&mu_);
+    }
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<ACLMultiImpl *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->items_.empty()) {
+                ComBox *b = self->items_.back();
+                self->items_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (b) b->unpin();
+            }
+            retry.end();
+        }
+        delete self;
     }
 
 public:
@@ -5408,7 +5430,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) TT_COM_DELETE_THIS();
+        if (!r) TT_COM_DESTROY_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI Expand(const WCHAR *pszExpand) override
@@ -6785,20 +6807,54 @@ private:
 
     ~NameSpaceTreeControlImpl()
     {
-        if (hwnd_tv_ && orig_tv_proc_) {
-            auto iw = lookup_api<BOOL (WINAPI *)(HWND), "user32", "IsWindow">();
-            auto swl = lookup_api<LONG_PTR (WINAPI *)(HWND, int, LONG_PTR), "user32", "SetWindowLongPtrW">();
-            if (swl && (!iw || iw(hwnd_tv_)))
-                swl(hwnd_tv_, -4 /* GWLP_WNDPROC */, (LONG_PTR)orig_tv_proc_);
-        }
-        erase_tv_owner(this);
-        destroy_host_hwnd(hwnd_host_);
-        hwnd_host_ = nullptr;
-        hwnd_tv_ = nullptr;
-        if (events_box_) events_box_->unpin();
-        if (drop_handler_box_) drop_handler_box_->unpin();
-        for (auto &n : nodes_) if (n.box) n.box->unpin();
         pthread_mutex_destroy(&mu_);
+    }
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<NameSpaceTreeControlImpl *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(self, destroy);
+            if (self->hwnd_tv_ && self->orig_tv_proc_) {
+                HWND htv = self->hwnd_tv_;
+                auto op = self->orig_tv_proc_;
+                self->hwnd_tv_ = nullptr;
+                self->orig_tv_proc_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                auto iw = lookup_api<BOOL (WINAPI *)(HWND), "user32", "IsWindow">();
+                auto swl = lookup_api<LONG_PTR (WINAPI *)(HWND, int, LONG_PTR), "user32", "SetWindowLongPtrW">();
+                if (swl && (!iw || iw(htv)))
+                    swl(htv, -4 /* GWLP_WNDPROC */, (LONG_PTR)op);
+            }
+            erase_tv_owner(self);
+            if (self->hwnd_host_) {
+                HWND hh = self->hwnd_host_;
+                self->hwnd_host_ = nullptr;
+                self->hwnd_tv_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                destroy_host_hwnd(hh);
+            }
+            if (ComBox *eb = self->events_box_) {
+                self->events_box_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                eb->unpin();
+            }
+            if (ComBox *db = self->drop_handler_box_) {
+                self->drop_handler_box_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                db->unpin();
+            }
+            while (!self->nodes_.empty()) {
+                ComBox *b = self->nodes_.back().box;
+                self->nodes_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (b) b->unpin();
+            }
+            retry.end();
+        } else {
+            erase_tv_owner(self);
+        }
+        delete self;
     }
 
 public:
@@ -6822,7 +6878,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) TT_COM_DELETE_THIS();
+        if (!r) TT_COM_DESTROY_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI Initialize(HWND hwndParent, RECT_ *prc, DWORD nsctsFlags) override
@@ -8362,8 +8418,24 @@ class ShellBrowserWindowImpl final : public IWebBrowser2_ {
     std::map<std::u16string, VariantBox *> props_;
     ~ShellBrowserWindowImpl()
     {
-        for (auto &kv : props_) if (kv.second) kv.second->unpin();
         pthread_mutex_destroy(&mu_);
+    }
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<ShellBrowserWindowImpl *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->props_.empty()) {
+                auto it = self->props_.begin();
+                VariantBox *b = it->second;
+                self->props_.erase(it);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (b) b->unpin();
+            }
+            retry.end();
+        }
+        delete self;
     }
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -8381,7 +8453,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DESTROY_THIS(); return (ULONG)r; }
     TT_DISPATCH_BOILERPLATE
     HRESULT WINAPI GoBack() override { return S_OK; }
     HRESULT WINAPI GoForward() override { return S_OK; }
@@ -8936,8 +9008,23 @@ class ObjectCollectionImpl final : public IObjectCollection_ {
 
     ~ObjectCollectionImpl()
     {
-        for (auto *b : items_) if (b) b->unpin();
         pthread_mutex_destroy(&mu_);
+    }
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<ObjectCollectionImpl *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(self, destroy);
+            while (!self->items_.empty()) {
+                ComBox *b = self->items_.back();
+                self->items_.pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (b) b->unpin();
+            }
+            retry.end();
+        }
+        delete self;
     }
 
 public:
@@ -8963,7 +9050,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) TT_COM_DELETE_THIS();
+        if (!r) TT_COM_DESTROY_THIS();
         return (ULONG)r;
     }
 
@@ -11002,6 +11089,7 @@ private:
         pthread_mutex_unlock(&mu_);
         tt::CallRefs refs;
         for (auto &kv : drop) if (kv.second) refs.hold(kv.second, combox_unpin_cb);
+        drop.clear();
         if (old_view) {
             ComBoxPin ov_pin(old_view);
             if (old_view->ptr && guest_com_ok(old_view->ptr, 11)) {
@@ -11014,10 +11102,30 @@ private:
 
     ~ExplorerBrowserImpl()
     {
-        destroy_impl();
-        for (auto &kv : toolbars_) if (kv.second) kv.second->unpin();
-        if (site_) site_->unpin();
         pthread_mutex_destroy(&mu_);
+    }
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<ExplorerBrowserImpl *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(self, destroy);
+            self->destroy_impl();
+            while (!self->toolbars_.empty()) {
+                auto it = self->toolbars_.begin();
+                ComBox *b = it->second;
+                self->toolbars_.erase(it);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (b) b->unpin();
+            }
+            if (ComBox *sb = self->site_) {
+                self->site_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                sb->unpin();
+            }
+            retry.end();
+        }
+        delete self;
     }
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -11065,7 +11173,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DESTROY_THIS(); return (ULONG)r; }
     HRESULT WINAPI Initialize(HWND hwndParent, const RECT_ *prc, const FOLDERSETTINGS_ *pfs) override
     {
         if (!hwndParent || !tt_probe_read_obj(prc)) return E_INVALIDARG;
@@ -11588,8 +11696,15 @@ class NewMenuImpl final : public IShellExtInit_p2 {
     std::u16string path_;
     ~NewMenuImpl()
     {
-        if (site_) site_->unpin();
         pthread_mutex_destroy(&mu_);
+    }
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<NewMenuImpl *>(p);
+        ComBox *sb = self->site_;
+        self->site_ = nullptr;
+        delete self;
+        if (sb && !tt_unwind_ending) sb->unpin();
     }
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -11612,7 +11727,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DESTROY_THIS(); return (ULONG)r; }
     HRESULT WINAPI Initialize(const void *pidlFolder, tt::IUnknown *, HANDLE) override
     {
         if (!pidlFolder) return E_INVALIDARG;
@@ -12882,9 +12997,23 @@ class TxtPreviewHandlerImpl final : public IPreviewHandler {
 
     ~TxtPreviewHandlerImpl()
     {
-        Unload();
-        if (site_) site_->unpin();
         pthread_mutex_destroy(&mu_);
+    }
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<TxtPreviewHandlerImpl *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(self, destroy);
+            if (self->preview_hwnd_ || self->stream_) self->Unload();
+            if (ComBox *sb = self->site_) {
+                self->site_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                sb->unpin();
+            }
+            retry.end();
+        }
+        delete self;
     }
 
 public:
@@ -12911,7 +13040,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DESTROY_THIS(); return (ULONG)r; }
     HRESULT WINAPI SetWindow(HWND hwnd, const RECT_ *rect) override
     {
         if (!hwnd || !rect || !tt_probe_read_obj(rect)) return E_INVALIDARG;
@@ -12957,10 +13086,10 @@ public:
         hw = preview_hwnd_;
         preview_hwnd_ = nullptr;
         pthread_mutex_unlock(&mu_);
+        ComBoxPin old_pin(old_s);
         if (hw) {
             if (auto dw = lookup_api<BOOL (WINAPI *)(HWND), "user32", "DestroyWindow">()) dw(hw);
         }
-        if (old_s) old_s->unpin();
         return S_OK;
     }
     HRESULT WINAPI SetFocus() override
@@ -16287,12 +16416,19 @@ class VirtualShellFolderImpl final : public IShellFolder2_vsf {
 
     ~VirtualShellFolderImpl()
     {
-        if (target_sf_box_) target_sf_box_->unpin();
         if (pidl_) {
             auto fn_free = lookup_api<void (WINAPI *)(void *), "shell32", "ILFree">();
             if (fn_free) fn_free(pidl_);
         }
         pthread_mutex_destroy(&mu_);
+    }
+    static void destroy(void *p)
+    {
+        auto *self = static_cast<VirtualShellFolderImpl *>(p);
+        ComBox *tb = self->target_sf_box_;
+        self->target_sf_box_ = nullptr;
+        delete self;
+        if (tb && !tt_unwind_ending) tb->unpin();
     }
 
 public:
@@ -16320,7 +16456,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DESTROY_THIS(); return (ULONG)r; }
     const char16_t *virtual_display_name() const
     {
         if (clsid_ == CLSID_Printers_) return u"Printers";

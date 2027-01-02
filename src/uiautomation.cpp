@@ -1260,24 +1260,23 @@ struct UiaEventSub {
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) TT_COM_COLD({
             ProviderHolder *rph = root_prov_holder;
-            auto *ev = com_ev_handler;
-            auto *pr = com_prop_handler;
-            auto *st = com_struct_handler;
-            auto *fo = com_focus_handler;
-            auto *te = com_textedit_handler;
-            auto *ch = com_changes_handler;
-            auto *no = com_notif_handler;
-            auto *at = com_activetext_handler;
+            tt::IUnknown *h = com_ev_handler ? static_cast<tt::IUnknown *>(com_ev_handler)
+                            : com_prop_handler ? static_cast<tt::IUnknown *>(com_prop_handler)
+                            : com_struct_handler ? static_cast<tt::IUnknown *>(com_struct_handler)
+                            : com_focus_handler ? static_cast<tt::IUnknown *>(com_focus_handler)
+                            : com_textedit_handler ? static_cast<tt::IUnknown *>(com_textedit_handler)
+                            : com_changes_handler ? static_cast<tt::IUnknown *>(com_changes_handler)
+                            : com_notif_handler ? static_cast<tt::IUnknown *>(com_notif_handler)
+                                                : static_cast<tt::IUnknown *>(com_activetext_handler);
             delete this;
-            if (rph) rph->release();
-            tt::com_release_safe(ev);
-            tt::com_release_safe(pr);
-            tt::com_release_safe(st);
-            tt::com_release_safe(fo);
-            tt::com_release_safe(te);
-            tt::com_release_safe(ch);
-            tt::com_release_safe(no);
-            tt::com_release_safe(at);
+            if (!tt_unwind_ending) {
+                tt::UnwindUndo h_undo(h, [](void *p) {
+                    if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p));
+                });
+                if (rph) rph->release();
+                h_undo.end();
+                if (h) tt::com_release_safe(h);
+            }
         });
     }
 };
@@ -3455,16 +3454,21 @@ static void uia_cleanup_dispatch(void *p)
 {
     auto *ds = static_cast<DispatchCleanup *>(p);
     if (!ds) return;
-    if (ds->cur_tr) { auto *x = ds->cur_tr; ds->cur_tr = nullptr; x->Release(); }
-    if (ds->cur_el) { auto *x = ds->cur_el; ds->cur_el = nullptr; x->Release(); }
-    if (ds->cur_sa) { auto *x = ds->cur_sa; ds->cur_sa = nullptr; sa_destroy(x); }
-    if (ds->cur_bstr) { auto x = ds->cur_bstr; ds->cur_bstr = nullptr; tt_SysFreeString(x); }
-    if (ds->has_var) { ds->has_var = false; tt_VariantClear(&ds->cur_var); }
-    for (size_t i = ds->next; i < ds->targets.size(); ++i) {
-        ds->next = i + 1;
-        ds->targets[i]->release();
+    if (!tt_unwind_ending) {
+        tt::UnwindUndo retry(ds, uia_cleanup_dispatch);
+        if (ds->cur_tr) { auto *x = ds->cur_tr; ds->cur_tr = nullptr; x->Release(); }
+        if (ds->cur_el) { auto *x = ds->cur_el; ds->cur_el = nullptr; x->Release(); }
+        if (ds->cur_sa) { auto *x = ds->cur_sa; ds->cur_sa = nullptr; sa_destroy(x); }
+        if (ds->cur_bstr) { auto x = ds->cur_bstr; ds->cur_bstr = nullptr; tt_SysFreeString(x); }
+        if (ds->has_var) { ds->has_var = false; tt_VariantClear(&ds->cur_var); }
+        while (ds->next < ds->targets.size()) {
+            UiaEventSub *sub = ds->targets[ds->next++];
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (sub) sub->release();
+        }
+        if (ds->sender_node) { void *sn = ds->sender_node; ds->sender_node = nullptr; tt_UiaNodeRelease(sn); }
+        retry.end();
     }
-    if (ds->sender_node) { void *sn = ds->sender_node; ds->sender_node = nullptr; tt_UiaNodeRelease(sn); }
     delete ds;
 }
 
@@ -3847,7 +3851,16 @@ static void uia_release_subs(void *p)
 {
     auto *v = static_cast<std::vector<UiaEventSub *> *>(p);
     if (!v) return;
-    for (UiaEventSub *s : *v) s->release();
+    if (!tt_unwind_ending) {
+        tt::UnwindUndo retry(v, uia_release_subs);
+        while (!v->empty()) {
+            UiaEventSub *s = v->back();
+            v->pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (s) s->release();
+        }
+        retry.end();
+    }
     delete v;
 }
 

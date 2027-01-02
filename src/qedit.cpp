@@ -166,8 +166,27 @@ public:
     {
         mt_free(&want_);
         free(buf_);
-        if (cb_) cb_->unpin();
+        pthread_mutex_destroy(&cb_lock_);
     }
+    static void destroy_want_and_cb(void *p)
+    {
+        auto *self = static_cast<Grabber *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy_want_and_cb);
+        if (self->want_.pbFormat || self->want_.pUnk) {
+            AM_MEDIA_TYPE mt = self->want_;
+            memset(&self->want_, 0, sizeof self->want_);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            mt_free(&mt);
+        }
+        if (GrabCbBox *cb = self->cb_) {
+            self->cb_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            cb->unpin();
+        }
+        retry.end();
+    }
+    void destroy() override { destroy_want_and_cb(this); }
     HRESULT query_extra(const GUID &iid, void **out) override
     {
         if (iid == IID_ISampleGrabber) { AddRef(); *out = static_cast<ISampleGrabber_ *>(&sg_); return S_OK; }

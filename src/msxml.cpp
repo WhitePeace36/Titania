@@ -2454,9 +2454,22 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
             std::vector<Entry> items;
             size_t pos = 0;
             explicit EnumConnImpl(std::vector<Entry> v, size_t p = 0) : items(std::move(v)), pos(p) {}
-            ~EnumConnImpl()
+            ~EnumConnImpl() = default;
+            [[gnu::noinline, gnu::cold]] static void destroy(void *p)
             {
-                for (auto &e : items) if (e.box) e.box->unpin();
+                auto *self = static_cast<EnumConnImpl *>(p);
+                if (!self) return;
+                if (!tt_unwind_ending) {
+                    tt::UnwindUndo retry(self, destroy);
+                    while (!self->items.empty()) {
+                        SiteBox *b = self->items.back().box;
+                        self->items.pop_back();
+                        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                        if (b) b->unpin();
+                    }
+                    retry.end();
+                }
+                delete self;
             }
             HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **out) override
             {
@@ -2468,7 +2481,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
                 return E_NOINTERFACE;
             }
             ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-            ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
+            ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return (ULONG)r; }
             HRESULT WINAPI Next(ULONG celt, CONNECTDATA_ *rgcd, ULONG *fetched) override
             {
                 if (fetched && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(fetched), 0u)) return E_POINTER;
@@ -10273,8 +10286,8 @@ struct XslTemplate final : IXSLTemplate {
         if (__builtin_expect(!r, 0)) TT_COM_COLD({
             IXMLDOMNode *old = NULL;
             { LOCK; old = detach_locked(); }
-            if (old) old->Release();
             delete this;
+            if (old && !tt_unwind_ending) old->Release();
         });
         return (ULONG)r;
     }
@@ -10776,7 +10789,6 @@ struct XslProcessor final : IXSLProcessor {
                 st = NULL;
             }
         }
-        std::string out_bytes;
         BSTR doc_xml = NULL;
         HRESULT hr = S_OK;
         bool done_direct = false;
@@ -10844,34 +10856,38 @@ struct XslProcessor final : IXSLProcessor {
             delete epg;
             if (oom) return E_OUTOFMEMORY;
         }
-        std::shared_ptr<CompiledSheet> sheet_snap;
+        struct TransformState {
+            std::shared_ptr<CompiledSheet> sheet_snap;
+            std::vector<XslParam> params_snap;
+            std::string mode_snap, mode_uri_snap, out_bytes;
+            std::shared_ptr<xmlDoc> in_copy;
+        };
+        tt::Box<TransformState> ts;
+        if (!ts) return E_OUTOFMEMORY;
         XsltRun cfg_snap = {};
-        std::vector<XslParam> params_snap;
-        std::string mode_snap, mode_uri_snap;
-        std::shared_ptr<xmlDoc> in_copy;
         {
             DocMultiLock in_lock(nullptr, nullptr, inp.ptr);
             LOCK;
             if (!tpl->compiled || !tpl->compiled->st) return E_FAIL;
             xmlNodePtr in = unwrap_locked(inp.ptr);
             if (!in) return E_FAIL;
-            sheet_snap = tpl->compiled;
+            ts->sheet_snap = tpl->compiled;
             cfg_snap = tpl->cfg;
-            params_snap = params;
-            mode_snap = mode;
-            mode_uri_snap = mode_uri;
-            in_copy = xsl_clone_node_doc(in);
-            if (!in_copy) return E_OUTOFMEMORY;
+            ts->params_snap = params;
+            ts->mode_snap = mode;
+            ts->mode_uri_snap = mode_uri;
+            ts->in_copy = xsl_clone_node_doc(in);
+            if (!ts->in_copy) return E_OUTOFMEMORY;
         }
         /* Run XSLT completely unlocked on the cloned input document so guest IDispatch extension
          * callbacks (addObject) never execute under Document::mu or msx_misc_lock. */
         if (out_doc) {
-            hr = xslt_transform(sheet_snap->st, (xmlNodePtr)in_copy.get(), cfg_snap, params_snap, &doc_xml, NULL, &mode_snap, &mode_uri_snap, ext_snap.v);
+            hr = xslt_transform(ts->sheet_snap->st, (xmlNodePtr)ts->in_copy.get(), cfg_snap, ts->params_snap, &doc_xml, NULL, &ts->mode_snap, &ts->mode_uri_snap, ext_snap.v);
         } else if (st || out_is_resp) {
-            hr = xslt_transform(sheet_snap->st, (xmlNodePtr)in_copy.get(), cfg_snap, params_snap, NULL, &out_bytes, &mode_snap, &mode_uri_snap, ext_snap.v);
+            hr = xslt_transform(ts->sheet_snap->st, (xmlNodePtr)ts->in_copy.get(), cfg_snap, ts->params_snap, NULL, &ts->out_bytes, &ts->mode_snap, &ts->mode_uri_snap, ext_snap.v);
         } else {
             BSTR s = NULL;
-            hr = xslt_transform(sheet_snap->st, (xmlNodePtr)in_copy.get(), cfg_snap, params_snap, &s, NULL, &mode_snap, &mode_uri_snap, ext_snap.v);
+            hr = xslt_transform(ts->sheet_snap->st, (xmlNodePtr)ts->in_copy.get(), cfg_snap, ts->params_snap, &s, NULL, &ts->mode_snap, &ts->mode_uri_snap, ext_snap.v);
             if (hr >= 0) {
                 LOCK;
                 tt_SysFreeString(outstr);
@@ -10888,17 +10904,17 @@ struct XslProcessor final : IXSLProcessor {
             if (hr >= 0) { VARIANT_BOOL b; hr = out_doc->loadXML(doc_xml, &b); }
             if (hr >= 0) { { LOCK; state = 4; } if (!msx_poke_u16(ok, static_cast<uint16_t>(VARIANT_TRUE))) return E_POINTER; }
         } else if (st && hr >= 0) {
-            if (!out_bytes.empty() && write_stream_all(st, out_bytes) < 0) hr = E_FAIL;
+            if (!ts->out_bytes.empty() && write_stream_all(st, ts->out_bytes) < 0) hr = E_FAIL;
             if (hr >= 0) { { LOCK; state = 4; } if (!msx_poke_u16(ok, static_cast<uint16_t>(VARIANT_TRUE))) return E_POINTER; }
         } else if (out_is_resp && out_ref && hr >= 0) {
             typedef SAFEARRAY *(WINAPI *create_fn)(VARTYPE, UINT, SAFEARRAYBOUND *);
             static void *create_slot_;
             create_fn const sa_create = (create_fn)tt_cached_builtin(&create_slot_, "oleaut32", "SafeArrayCreate");
-            SAFEARRAYBOUND bnd = { (ULONG)out_bytes.size(), 0 };
+            SAFEARRAYBOUND bnd = { (ULONG)ts->out_bytes.size(), 0 };
             SAFEARRAY *sa = sa_create ? sa_create(VT_UI1, 1, &bnd) : NULL;
             if (!sa) return E_OUTOFMEMORY;
             refs.hold(sa, destroy_sa_safe);
-            if (!out_bytes.empty() && sa->pvData) memcpy(sa->pvData, out_bytes.data(), out_bytes.size());
+            if (!ts->out_bytes.empty() && sa->pvData) memcpy(sa->pvData, ts->out_bytes.data(), ts->out_bytes.size());
             VARIANT arg; tt_VariantInit(&arg);
             arg.vt = VT_ARRAY | VT_UI1;
             arg.parray = sa;

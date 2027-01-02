@@ -2013,6 +2013,27 @@ public:
         if (!ok) { drop_unsent_box(box); return E_OUTOFMEMORY; }
         return S_OK;
     }
+    struct DrainSlots {
+        Slot *slots;
+        size_t n;
+    };
+    [[gnu::noinline, gnu::cold]] static void drain_slots(void *p)
+    {
+        auto *st = static_cast<DrainSlots *>(p);
+        if (!st) return;
+        if (!tt_unwind_ending && st->n) {
+            tt::UnwindUndo retry(st, drain_slots);
+            while (st->n) {
+                tt_mfattr::UnkBox *b = st->slots[--st->n].box;
+                st->slots[st->n].box = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (b) b->unpin();
+            }
+            retry.end();
+        }
+        free(st->slots);
+        delete st;
+    }
     HRESULT WINAPI RemoveAllElements() override
     {
         Slot *drop = nullptr;
@@ -2022,8 +2043,13 @@ public:
             drop = slots_; drop_n = nslots_;
             slots_ = nullptr; nslots_ = cap_ = 0; count_ = 0;
         }
-        for (size_t k = 0; k < drop_n; k++) if (drop[k].box) drop[k].box->unpin();
-        free(drop);
+        if (!drop_n) { free(drop); return S_OK; }
+        if (auto *st = new (std::nothrow) DrainSlots{ drop, drop_n }) {
+            drain_slots(st);
+        } else {
+            for (size_t k = 0; k < drop_n; k++) if (drop[k].box) drop[k].box->unpin();
+            free(drop);
+        }
         return S_OK;
     }
 };
@@ -2067,7 +2093,9 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromWaveFormatEx(IMFMediaType_ *type, co
     bool ext = wfx_s.wFormatTag == 0xFFFE /* WAVE_FORMAT_EXTENSIBLE */;
     WAVEFORMATEXTENSIBLE_ ext_s = {};
     if (ext) {
-        if (size < sizeof(WAVEFORMATEXTENSIBLE_) || !tt_peek_copy(&ext_s, wfx, sizeof(ext_s))) return E_INVALIDARG;
+        if (cb_extra < sizeof(WAVEFORMATEXTENSIBLE_) - sizeof(WAVEFORMATEX_) ||
+            size < sizeof(WAVEFORMATEXTENSIBLE_) || !tt_peek_copy(&ext_s, wfx, sizeof(ext_s)))
+            return E_INVALIDARG;
         sub = ext_s.SubFormat;
     }
     size_t extra = ext ? 0 : cb_extra;
@@ -2075,10 +2103,8 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromWaveFormatEx(IMFMediaType_ *type, co
     if (extra) {
         if (!extra_b.v || !tt::try_vec_grow(*extra_b.v, extra)) return E_OUTOFMEMORY;
         extra_b.v->resize(extra);
-        if (!tt_peek_copy(extra_b.v->data(), (const BYTE *)(wfx + 1), extra)) {
-            extra_b.v->clear();
-            extra = 0;
-        }
+        if (!tt_peek_copy(extra_b.v->data(), (const BYTE *)(wfx + 1), extra))
+            return E_INVALIDARG;
     }
     { tt::AppCall app; type->DeleteAllItems(); }
     if (mf_set_guid(type, MF_MT_MAJOR_TYPE, MFMediaType_Audio) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
