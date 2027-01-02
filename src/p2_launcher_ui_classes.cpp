@@ -102,13 +102,47 @@ LRESULT tt_call_proc_raw(LRESULT (WINAPI *p)(HWND, UINT, WPARAM, LPARAM), HWND h
 
 namespace tt_p2_ui {
 
-template <typename T> static inline bool p2_poke(T *dst, T v) { return tt_probe_poke_copy(dst, &v, sizeof(v)); }
-template <class OutT, class ObjT> static inline HRESULT p2_publish_com(OutT **out, ObjT *obj)
+static inline __attribute__((always_inline)) void p2_release_nospill(tt::IUnknown *u)
+{
+    using RelFn = ULONG (WINAPI *)(void *);
+    void *p = u;
+    __asm__("" : "+r"(p));
+    (*reinterpret_cast<RelFn const *const *>(p))[2](p);
+}
+template <typename T> static inline __attribute__((always_inline)) bool p2_poke(T *dst, T v)
+{
+    if (!dst) return false;
+    if constexpr (std::is_pointer_v<T>) {
+#ifdef __x86_64__
+        return tt_probe_poke_u64(dst, reinterpret_cast<uintptr_t>(v));
+#else
+        return tt_probe_poke_u32(dst, reinterpret_cast<uintptr_t>(v));
+#endif
+    } else if constexpr (sizeof(T) == 4 && std::is_trivially_copyable_v<T>) {
+        uint32_t u = 0;
+        memcpy(&u, &v, 4);
+        return tt_probe_poke_u32(dst, u);
+    } else
+        return tt_probe_poke_copy(dst, &v, sizeof(v));
+}
+template <class OutT, class IfaceT, class OwnerT>
+static inline __attribute__((always_inline)) HRESULT p2_addref_poke(OutT **out, IfaceT *iface, OwnerT *owner, HRESULT ok_hr = S_OK)
+{
+    owner->AddRef();
+    if (!p2_poke(out, static_cast<OutT *>(iface))) {
+        p2_release_nospill(static_cast<tt::IUnknown *>(iface));
+        return E_POINTER;
+    }
+    return ok_hr;
+}
+template <class OutT, class ObjT> static inline __attribute__((always_inline)) HRESULT p2_publish_com(OutT **out, ObjT *obj, HRESULT ok_hr = S_OK)
 {
     if (!obj) return E_OUTOFMEMORY;
-    OutT *iface = obj;
-    if (!p2_poke(out, iface)) { obj->Release(); return E_POINTER; }
-    return S_OK;
+    if (!p2_poke(out, static_cast<OutT *>(obj))) {
+        p2_release_nospill(static_cast<tt::IUnknown *>(obj));
+        return E_POINTER;
+    }
+    return ok_hr;
 }
 [[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
 static bool p2_poke_copy_done(void *dst, const void *src, size_t n, size_t *done) { return tt_poke_copy(dst, src, n, done); }
@@ -695,7 +729,6 @@ struct P2OleObjectTearOff final : public IOleObject_ {
     HRESULT WINAPI EnumAdvise(void **pp) override
     {
         if (!tt_probe_out_ptr(pp)) return E_POINTER;
-        *pp = nullptr;
         IOleAdviseHolder_p2 *h = ensure_adv_holder();
         if (!h) return E_OUTOFMEMORY;
         tt::CallRefs refs;
@@ -1115,14 +1148,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IUIAnimationTransition_) {
-            AddRef();
-            *ppv = static_cast<IUIAnimationTransition_ *>(this);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IUIAnimationTransition_ *>(this), this);
         }
         if (id == IID_IUIAnimationTransition2_) {
-            AddRef();
-            *ppv = static_cast<IUIAnimationTransition2_ *>(&trans2_);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IUIAnimationTransition2_ *>(&trans2_), this);
         }
         return E_NOINTERFACE;
     }
@@ -1506,14 +1535,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IUIAnimationVariable_) {
-            AddRef();
-            *ppv = static_cast<IUIAnimationVariable_ *>(this);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IUIAnimationVariable_ *>(this), this);
         }
         if (id == IID_IUIAnimationVariable2_) {
-            AddRef();
-            *ppv = static_cast<IUIAnimationVariable2_ *>(&var2_);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IUIAnimationVariable2_ *>(&var2_), this);
         }
         return E_NOINTERFACE;
     }
@@ -1587,12 +1612,8 @@ public:
         if (b) b->pin();
         pthread_mutex_unlock(&mu_);
         ComBoxPin pin(b);
-        IUIAnimationStoryboard_ *sb = nullptr;
-        if (b && b->ptr) {
-            b->ptr->AddRef();
-            sb = static_cast<IUIAnimationStoryboard_ *>(b->ptr);
-        }
-        *storyboard = sb;
+        if (b && b->ptr)
+            return p2_addref_poke(storyboard, static_cast<IUIAnimationStoryboard_ *>(b->ptr), b->ptr);
         return S_OK;
     }
     HRESULT WINAPI SetLowerBound(double bound) override
@@ -1869,14 +1890,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IUIAnimationStoryboard_) {
-            AddRef();
-            *ppv = static_cast<IUIAnimationStoryboard_ *>(this);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IUIAnimationStoryboard_ *>(this), this);
         }
         if (id == IID_IUIAnimationStoryboard2_) {
-            AddRef();
-            *ppv = static_cast<IUIAnimationStoryboard2_ *>(&sb2_);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IUIAnimationStoryboard2_ *>(&sb2_), this);
         }
         return E_NOINTERFACE;
     }
@@ -2413,14 +2430,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IUIAnimationManager_) {
-            AddRef();
-            *ppv = static_cast<IUIAnimationManager_ *>(this);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IUIAnimationManager_ *>(this), this);
         }
         if (id == IID_IUIAnimationManager2_) {
-            AddRef();
-            *ppv = static_cast<IUIAnimationManager2_ *>(&mgr2_);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IUIAnimationManager2_ *>(&mgr2_), this);
         }
         return E_NOINTERFACE;
     }
@@ -2449,8 +2462,7 @@ public:
         v->addref_internal(); /* internal table ref */
         vars_.push_back(v);
         pthread_mutex_unlock(&mu_);
-        *variable = v;
-        return S_OK;
+        return p2_publish_com(variable, v);
     }
     HRESULT WINAPI ScheduleTransition(IUIAnimationVariable_ *variable, IUIAnimationTransition_ *transition, double timeNow) override
     {
@@ -2481,8 +2493,7 @@ public:
         sb->addref_internal(); /* internal table ref */
         storyboards_.push_back(sb);
         pthread_mutex_unlock(&mu_);
-        *storyboard = sb;
-        return S_OK;
+        return p2_publish_com(storyboard, sb);
     }
     HRESULT WINAPI FinishAllStoryboards(double completionDeadline) override
     {
@@ -2568,8 +2579,7 @@ public:
             v->Release();
         }
         if (!found) return E_FAIL;
-        *variable = found;
-        return S_OK;
+        return p2_publish_com(variable, found);
     }
     HRESULT WINAPI GetStoryboardFromTag(tt::IUnknown *object, UINT32 id, IUIAnimationStoryboard_ **storyboard) override
     {
@@ -2592,8 +2602,7 @@ public:
             s->Release();
         }
         if (!found) return E_FAIL;
-        *storyboard = found;
-        return S_OK;
+        return p2_publish_com(storyboard, found);
     }
     HRESULT WINAPI GetStatus(int32_t *status) override
     {
@@ -2739,9 +2748,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IUIAnimationTimer_) {
-            AddRef();
-            *ppv = static_cast<IUIAnimationTimer_ *>(this);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IUIAnimationTimer_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -2812,9 +2819,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IUIAnimationTransitionFactory_) {
-            AddRef();
-            *ppv = static_cast<IUIAnimationTransitionFactory_ *>(this);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IUIAnimationTransitionFactory_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -2865,9 +2870,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IUIAnimationTransitionLibrary_) {
-            AddRef();
-            *ppv = static_cast<IUIAnimationTransitionLibrary_ *>(this);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IUIAnimationTransitionLibrary_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -3076,9 +3079,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDirectManipulationContent_) {
-            AddRef();
-            *ppv = static_cast<IDirectManipulationContent_ *>(this);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IDirectManipulationContent_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -3226,9 +3227,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDirectManipulationViewport_) {
-            AddRef();
-            *ppv = static_cast<IDirectManipulationViewport_ *>(this);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IDirectManipulationViewport_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -3437,9 +3436,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDirectManipulationUpdateManager_) {
-            AddRef();
-            *ppv = static_cast<IDirectManipulationUpdateManager_ *>(this);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IDirectManipulationUpdateManager_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -3517,9 +3514,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDirectManipulationManager_ || id == IID_IDirectManipulationManager2_) {
-            AddRef();
-            *ppv = static_cast<IDirectManipulationManager2_ *>(this);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IDirectManipulationManager2_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -3606,9 +3601,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDirectManipulationCompositor_) {
-            AddRef();
-            *ppv = static_cast<IDirectManipulationCompositor_ *>(this);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IDirectManipulationCompositor_ *>(this), this);
         }
         return tt_com_qi_ftm(this, id, ppv, true);
     }
@@ -3798,7 +3791,7 @@ class ActiveIMMAppImpl final : public IActiveIMMApp_ {
             if (!tt_probe_out_ptr(ppv)) return E_POINTER;
             GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
             static constexpr GUID kIID = { 0x08c03412, 0xf96b, 0x11d0, { 0xa4, 0x75, 0x00, 0xaa, 0x00, 0x6b, 0xcc, 0x59 } };
-            if (id == IID_IUnknown || id == kIID) { AddRef(); *ppv = this; return S_OK; }
+            if (id == IID_IUnknown || id == kIID) { return p2_addref_poke(ppv, this, this); }
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -3887,7 +3880,7 @@ class ActiveIMMAppImpl final : public IActiveIMMApp_ {
             if (!tt_probe_out_ptr(ppv)) return E_POINTER;
             GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
             static constexpr GUID kIID = { 0x4955dd31, 0xb159, 0x11d0, { 0x8f, 0xcf, 0x00, 0xaa, 0x00, 0x6b, 0xcc, 0x59 } };
-            if (id == IID_IUnknown || id == kIID) { AddRef(); *ppv = this; return S_OK; }
+            if (id == IID_IUnknown || id == kIID) { return p2_addref_poke(ppv, this, this); }
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -3973,7 +3966,7 @@ class ActiveIMMAppImpl final : public IActiveIMMApp_ {
             if (!tt_probe_out_ptr(ppv)) return E_POINTER;
             GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
             static constexpr GUID kIID = { 0x09b5eab0, 0xf997, 0x11d1, { 0x93, 0xd4, 0x00, 0x60, 0xb0, 0x67, 0xb8, 0x6e } };
-            if (id == IID_IUnknown || id == kIID) { AddRef(); *ppv = this; return S_OK; }
+            if (id == IID_IUnknown || id == kIID) { return p2_addref_poke(ppv, this, this); }
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -4054,14 +4047,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IActiveIMMApp_) {
-            AddRef();
-            *ppv = static_cast<IActiveIMMApp_ *>(this);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IActiveIMMApp_ *>(this), this);
         }
         if (id == IID_IActiveIMMMessagePumpOwner_) {
-            AddRef();
-            *ppv = static_cast<IActiveIMMMessagePumpOwner_ *>(&pump_);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IActiveIMMMessagePumpOwner_ *>(&pump_), this);
         }
         return E_NOINTERFACE;
     }
@@ -4701,9 +4690,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IAccPropServices_) {
-            AddRef();
-            *ppv = static_cast<IAccPropServices_ *>(this);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IAccPropServices_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -4778,8 +4765,11 @@ public:
         w->hwnd = (uint64_t)(uintptr_t)hwnd;
         w->idObject = idObject;
         w->idChild = idChild;
-        *ppIDString = (BYTE *)w;
-        *pdwIDStringLen = (DWORD)sizeof(HwndIdentityWire);
+        DWORD len = (DWORD)sizeof(HwndIdentityWire);
+        if (!p2_poke(pdwIDStringLen, len) || !p2_poke(ppIDString, (BYTE *)w)) {
+            tt_CoTaskMemFree(w);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI DecomposeHwndIdentityString(const BYTE *pIDString, DWORD dwIDStringLen, HWND *phwnd, DWORD *pidObject, DWORD *pidChild) override
@@ -4830,8 +4820,11 @@ public:
         w->magic = 2u;
         w->hmenu = (uint64_t)(uintptr_t)hmenu;
         w->idChild = idChild;
-        *ppIDString = (BYTE *)w;
-        *pdwIDStringLen = (DWORD)sizeof(HmenuIdentityWire);
+        DWORD len = (DWORD)sizeof(HmenuIdentityWire);
+        if (!p2_poke(pdwIDStringLen, len) || !p2_poke(ppIDString, (BYTE *)w)) {
+            tt_CoTaskMemFree(w);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI DecomposeHmenuIdentityString(const BYTE *pIDString, DWORD dwIDStringLen, HANDLE *phmenu, DWORD *pidChild) override
@@ -4898,9 +4891,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IUIAutomationRegistrar_) {
-            AddRef();
-            *ppv = static_cast<IUIAutomationRegistrar_ *>(this);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IUIAutomationRegistrar_ *>(this), this);
         }
         return tt_com_qi_ftm(this, id, ppv);
     }
@@ -5395,24 +5386,16 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IACList_) {
-            AddRef();
-            *ppv = static_cast<IACList_ *>(this);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IACList_ *>(this), this);
         }
         if (id == IID_IObjMgr_) {
-            AddRef();
-            *ppv = static_cast<IObjMgr_ *>(&objmgr_);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IObjMgr_ *>(&objmgr_), this);
         }
         if (id == IID_IEnumString_) {
-            AddRef();
-            *ppv = static_cast<IEnumString_ *>(&enumstr_);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IEnumString_ *>(&enumstr_), this);
         }
         if (id == IID_IPersist_) {
-            AddRef();
-            *ppv = static_cast<IPersist_ *>(&persist_);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IPersist_ *>(&persist_), this);
         }
         return E_NOINTERFACE;
     }
@@ -5518,14 +5501,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IACList_ || id == IID_IACList2_) {
-            AddRef();
-            *ppv = static_cast<IACList2_ *>(this);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IACList2_ *>(this), this);
         }
         if (id == IID_IEnumString_) {
-            AddRef();
-            *ppv = static_cast<IEnumString_ *>(&enumstr_);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IEnumString_ *>(&enumstr_), this);
         }
         return E_NOINTERFACE;
     }
@@ -5575,9 +5554,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IRunnableTask_) {
-            AddRef();
-            *ppv = static_cast<IRunnableTask_ *>(this);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IRunnableTask_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -5750,19 +5727,13 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IProgressDialog_) {
-            AddRef();
-            *ppv = static_cast<IProgressDialog_ *>(this);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IProgressDialog_ *>(this), this);
         }
         if (id == IID_IOperationsProgressDialog) {
-            AddRef();
-            *ppv = static_cast<IOperationsProgressDialog *>(&ops_prog_);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IOperationsProgressDialog *>(&ops_prog_), this);
         }
         if (id == IID_IOleWindow_) {
-            AddRef();
-            *ppv = static_cast<IOleWindow_ *>(&olewin_);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IOleWindow_ *>(&olewin_), this);
         }
         return E_NOINTERFACE;
     }
@@ -5903,7 +5874,7 @@ public:
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_ITaskbarList_ || id == IID_ITaskbarList2_ ||
             id == IID_ITaskbarList3_ || id == IID_ITaskbarList4_) {
-            AddRef(); *ppv = static_cast<ITaskbarList4_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<ITaskbarList4_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -5973,7 +5944,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IShellItemArray_p2) {
-            AddRef(); *ppv = static_cast<IShellItemArray_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IShellItemArray_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -6031,7 +6002,7 @@ public:
             GUID id;
             if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
             static constexpr GUID kIID_IEnumShellItems = { 0x70629033, 0xe363, 0x4a28, { 0xa5, 0x67, 0x0d, 0xb7, 0x80, 0x06, 0xe6, 0xd7 } };
-            if (id == IID_IUnknown || id == kIID_IEnumShellItems) { AddRef(); *ppv = this; return S_OK; }
+            if (id == IID_IUnknown || id == kIID_IEnumShellItems) { return p2_addref_poke(ppv, this, this); }
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -6832,13 +6803,13 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_INameSpaceTreeControl_ || id == IID_INameSpaceTreeControl2_) {
-            AddRef(); *ppv = static_cast<INameSpaceTreeControl2_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<INameSpaceTreeControl2_ *>(this), this);
         }
         if (id == IID_IOleWindow_) {
-            AddRef(); *ppv = static_cast<IOleWindow_ *>(&ow_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IOleWindow_ *>(&ow_), this);
         }
         if (id == IID_IDropTarget_p2) {
-            AddRef(); *ppv = static_cast<IDropTarget_p2 *>(&dt_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IDropTarget_p2 *>(&dt_), this);
         }
         return E_NOINTERFACE;
     }
@@ -7662,9 +7633,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_ISharedBitmap_) {
-            AddRef();
-            *ppv = static_cast<ISharedBitmap_ *>(this);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<ISharedBitmap_ *>(this), this);
         }
         return tt_com_qi_ftm(this, id, ppv);
     }
@@ -7789,9 +7758,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IThumbnailCache_) {
-            AddRef();
-            *ppv = static_cast<IThumbnailCache_ *>(this);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IThumbnailCache_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -7867,13 +7834,13 @@ public:
         if (dim == 0) return HRESULT_ERROR_NOT_FOUND_;
         if (cxyRequestedThumbSize) dim = cxyRequestedThumbSize > 1024u ? 1024u : cxyRequestedThumbSize;
 
-        if (pOutFlags) *pOutFlags = 1; /* WTS_LOWQUALITY / cached */
+        if (pOutFlags && !p2_poke(pOutFlags, (DWORD)1)) return E_POINTER; /* WTS_LOWQUALITY / cached */
         if (ppvThumb) {
             auto *sb = new (std::nothrow) SharedBitmapImpl();
             if (!sb) return E_OUTOFMEMORY;
             HANDLE hbm = create_dib(dim);
             if (hbm) sb->InitializeBitmap(hbm, 2);
-            *ppvThumb = sb;
+            return p2_publish_com(ppvThumb, sb);
         }
         return S_OK;
     }
@@ -8103,7 +8070,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_IScriptErrorList_) {
-            AddRef(); *ppv = static_cast<IScriptErrorList_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IScriptErrorList_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -8175,10 +8142,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_ISearchAssistantOC_) {
-            AddRef(); *ppv = static_cast<ISearchAssistantOC_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<ISearchAssistantOC_ *>(this), this);
         }
         if (id == IID_ISearchContext) {
-            AddRef(); *ppv = static_cast<ISearchContext *>(&ctx_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<ISearchContext *>(&ctx_), this);
         }
         return E_NOINTERFACE;
     }
@@ -8206,7 +8173,7 @@ public:
             if (!tt_probe_out_ptr(ppv)) return E_POINTER;
             GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
             static constexpr GUID kIID_ISearches = { 0x47c922a2, 0x3dd5, 0x11d2, { 0xbf, 0x8b, 0x00, 0xc0, 0x4f, 0xb9, 0x36, 0x61 } };
-            if (id == IID_IUnknown || id == IID_IDispatch_ || id == kIID_ISearches) { AddRef(); *ppv = this; return S_OK; }
+            if (id == IID_IUnknown || id == IID_IDispatch_ || id == kIID_ISearches) { return p2_addref_poke(ppv, this, this); }
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -8335,7 +8302,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_INewWindowManager) {
-            AddRef(); *ppv = static_cast<INewWindowManager *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<INewWindowManager *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -8390,10 +8357,10 @@ public:
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_IWebBrowser_ ||
             id == IID_IWebBrowserApp_ || id == IID_IWebBrowser2_ || id == orpc::IID_TitaniaInprocProxy /* Explorer's on Windows */) {
-            AddRef(); *ppv = static_cast<IWebBrowser2_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IWebBrowser2_ *>(this), this);
         }
         if (id == IID_INewWindowManager) {
-            AddRef(); *ppv = static_cast<INewWindowManager *>(&nwm_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<INewWindowManager *>(&nwm_), this);
         }
         return E_NOINTERFACE;
     }
@@ -8414,8 +8381,8 @@ public:
     HRESULT WINAPI Refresh() override { return S_OK; }
     HRESULT WINAPI Refresh2(VARIANT *) override { return S_OK; }
     HRESULT WINAPI Stop() override { return S_OK; }
-    HRESULT WINAPI get_Application(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; AddRef(); *p = this; return S_OK; }
-    HRESULT WINAPI get_Parent(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; AddRef(); *p = this; return S_OK; }
+    HRESULT WINAPI get_Application(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return p2_addref_poke(p, this, this); }
+    HRESULT WINAPI get_Parent(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return p2_addref_poke(p, this, this); }
     HRESULT WINAPI get_Container(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return E_NOINTERFACE; }
     HRESULT WINAPI get_Document(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
     HRESULT WINAPI get_TopLevelContainer(VARIANT_BOOL *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = VARIANT_TRUE; return S_OK; }
@@ -8568,10 +8535,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_IShellFavoritesNameSpace_ || id == IID_IShellNameSpace_) {
-            AddRef(); *ppv = static_cast<IShellNameSpace_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IShellNameSpace_ *>(this), this);
         }
         if (id == IID_IOleObject_) {
-            AddRef(); *ppv = static_cast<IOleObject_ *>(&ole_obj_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IOleObject_ *>(&ole_obj_), this);
         }
         return E_NOINTERFACE;
     }
@@ -8667,7 +8634,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_IShellUIHelper_) {
-            AddRef(); *ppv = static_cast<IShellUIHelper_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IShellUIHelper_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -8966,19 +8933,13 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IObjectArray_ || id == IID_IObjectCollection_) {
-            AddRef();
-            *ppv = static_cast<IObjectCollection_ *>(this);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IObjectCollection_ *>(this), this);
         }
         if (id == IID_IEnumUnknown_) {
-            AddRef();
-            *ppv = static_cast<IEnumUnknown_ *>(&enum_unk_);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IEnumUnknown_ *>(&enum_unk_), this);
         }
         if (id == IID_IEnumObjects) {
-            AddRef();
-            *ppv = static_cast<IEnumObjects *>(&enum_objs_);
-            return S_OK;
+            return p2_addref_poke(ppv, static_cast<IEnumObjects *>(&enum_objs_), this);
         }
         return E_NOINTERFACE;
     }
@@ -9161,7 +9122,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IActiveDesktop_) {
-            AddRef(); *ppv = static_cast<IActiveDesktop_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IActiveDesktop_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -9453,7 +9414,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IApplicationAssociationRegistration_) {
-            AddRef(); *ppv = static_cast<IApplicationAssociationRegistration_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IApplicationAssociationRegistration_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -9562,7 +9523,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IApplicationDestinations_) {
-            AddRef(); *ppv = static_cast<IApplicationDestinations_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IApplicationDestinations_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -9596,7 +9557,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IApplicationDocumentLists_) {
-            AddRef(); *ppv = static_cast<IApplicationDocumentLists_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IApplicationDocumentLists_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -9647,7 +9608,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_ICustomDestinationList_) {
-            AddRef(); *ppv = static_cast<ICustomDestinationList_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<ICustomDestinationList_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -9761,12 +9722,11 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
             }
             if (ppwszString) {
                 if (!tt_probe_out_ptr((void **)ppwszString)) return E_POINTER;
-                *ppwszString = nullptr;
                 if (flags && !sel.empty()) {
                     WCHAR *buf = (WCHAR *)tt_CoTaskMemAlloc((sel.size() + 1) * sizeof(WCHAR));
                     if (!buf) return E_OUTOFMEMORY;
                     memcpy(buf, sel.c_str(), (sel.size() + 1) * sizeof(WCHAR));
-                    *ppwszString = buf;
+                    if (!p2_poke(ppwszString, buf)) { tt_CoTaskMemFree(buf); return E_POINTER; }
                 }
             }
             return S_OK;
@@ -10211,13 +10171,13 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IAutoComplete_ || id == IID_IAutoComplete2_) {
-            AddRef(); *ppv = static_cast<IAutoComplete2_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IAutoComplete2_ *>(this), this);
         }
         if (id == IID_IAutoCompleteDropDown_) {
-            AddRef(); *ppv = static_cast<IAutoCompleteDropDown_ *>(&dd_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IAutoCompleteDropDown_ *>(&dd_), this);
         }
         if (id == IID_IDispatch_) {
-            AddRef(); *ppv = static_cast<IDispatch *>(&disp_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IDispatch *>(&disp_), this);
         }
         return E_NOINTERFACE;
     }
@@ -10527,7 +10487,6 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
         HRESULT WINAPI QueryService(const GUID &guidService, const GUID &riid, void **ppv) override
         {
             if (!tt_probe_out_ptr(ppv)) return E_POINTER;
-            *ppv = nullptr;
             GUID svc, id;
             if (!tt_probe_guid_ref(guidService, &svc) || !tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
             if (svc == IID_INewWindowManager || id == IID_INewWindowManager) {
@@ -10643,7 +10602,7 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
                 GUID id;
                 if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
                 static constexpr GUID kIID_EnumCP = { 0xb196b285, 0xbab4, 0x101a, { 0xb6, 0x9c, 0x00, 0xaa, 0x00, 0x34, 0x1d, 0x07 } };
-                if (id == IID_IUnknown || id == kIID_EnumCP) { AddRef(); *ppv = this; return S_OK; }
+                if (id == IID_IUnknown || id == kIID_EnumCP) { return p2_addref_poke(ppv, this, this); }
                 return E_NOINTERFACE;
             }
             ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -10674,7 +10633,7 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
             if (!tt_probe_out_ptr(pp)) return E_POINTER;
             return p2_publish_com(pp, new (std::nothrow) EmptyEnumCP());
         }
-        HRESULT WINAPI FindConnectionPoint(const GUID &, void **pp) override { if (tt_probe_out_ptr(pp)) *pp = nullptr; return (HRESULT)0x80040200 /* CONNECT_E_NOCONNECTION */; }
+        HRESULT WINAPI FindConnectionPoint(const GUID &, void **pp) override { (void)tt_probe_out_ptr(pp); return (HRESULT)0x80040200 /* CONNECT_E_NOCONNECTION */; }
     };
     struct DockingWinTearOff final : public IDockingWindow {
         ExplorerBrowserImpl *owner_;
@@ -11051,41 +11010,41 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IExplorerBrowser_) {
-            AddRef(); *ppv = static_cast<IExplorerBrowser_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IExplorerBrowser_ *>(this), this);
         }
         if (id == IID_IShellBrowser_p2 || id == IID_IOleWindow_) {
-            AddRef(); *ppv = static_cast<IShellBrowser_p2 *>(&sb_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IShellBrowser_p2 *>(&sb_), this);
         }
         static const GUID kIID_CDB  = { 0x000214f1, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
         static const GUID kIID_CDB2 = { 0x10339516, 0x2894, 0x11d2, { 0x90, 0x39, 0x00, 0xc0, 0x4f, 0x8e, 0xeb, 0x3e } };
         static const GUID kIID_CDB3 = { 0xc8ad25a1, 0x3294, 0x41ee, { 0x81, 0x65, 0x71, 0x17, 0x4b, 0xd0, 0x1c, 0x57 } };
         static const GUID kIID_SP   = { 0x6d5140c1, 0x7436, 0x11ce, { 0x80, 0x34, 0x00, 0xaa, 0x00, 0x60, 0x09, 0xfa } };
         if (id == kIID_CDB || id == kIID_CDB2 || id == kIID_CDB3) {
-            AddRef(); *ppv = static_cast<ICommDlgBrowser3_p2 *>(&cdb_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<ICommDlgBrowser3_p2 *>(&cdb_), this);
         }
         if (id == kIID_SP) {
-            AddRef(); *ppv = static_cast<IServiceProvider_p2 *>(&sp_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IServiceProvider_p2 *>(&sp_), this);
         }
         if (id == IID_IObjectWithSite_p2) {
-            AddRef(); *ppv = static_cast<IObjectWithSite_p2 *>(&site_if_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IObjectWithSite_p2 *>(&site_if_), this);
         }
         if (id == IID_IInputObject_p2) {
-            AddRef(); *ppv = static_cast<IInputObject_p2 *>(&input_if_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IInputObject_p2 *>(&input_if_), this);
         }
         if (id == IID_IConnectionPointContainer_p2) {
-            AddRef(); *ppv = static_cast<IConnectionPointContainer_p2 *>(&cpc_if_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IConnectionPointContainer_p2 *>(&cpc_if_), this);
         }
         if (id == IID_IPersist_) {
-            AddRef(); *ppv = static_cast<IPersist_ *>(&persist_if_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IPersist_ *>(&persist_if_), this);
         }
         if (id == IID_IDockingWindow) {
-            AddRef(); *ppv = static_cast<IDockingWindow *>(&dw_if_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IDockingWindow *>(&dw_if_), this);
         }
         if (id == IID_IDockingWindowFrame) {
-            AddRef(); *ppv = static_cast<IDockingWindowFrame *>(&dwf_if_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IDockingWindowFrame *>(&dwf_if_), this);
         }
         if (id == IID_IPreviewHandlerFrame) {
-            AddRef(); *ppv = static_cast<IPreviewHandlerFrame *>(&phf_if_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IPreviewHandlerFrame *>(&phf_if_), this);
         }
         return E_NOINTERFACE;
     }
@@ -11623,16 +11582,16 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IShellExtInit_p2) {
-            AddRef(); *ppv = static_cast<IShellExtInit_p2 *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IShellExtInit_p2 *>(this), this);
         }
         if (id == IID_IContextMenu_p2 || id == IID_IContextMenu2_p2 || id == IID_IContextMenu3_p2) {
-            AddRef(); *ppv = static_cast<IContextMenu3_p2 *>(&cm_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IContextMenu3_p2 *>(&cm_), this);
         }
         if (id == IID_IObjectWithSite_p2) {
-            AddRef(); *ppv = static_cast<IObjectWithSite_p2 *>(&site_if_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IObjectWithSite_p2 *>(&site_if_), this);
         }
         if (id == IID_IPersist_) {
-            AddRef(); *ppv = static_cast<IPersist_ *>(&persist_if_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IPersist_ *>(&persist_if_), this);
         }
         return E_NOINTERFACE;
     }
@@ -11942,7 +11901,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IFileOperation_) {
-            AddRef(); *ppv = static_cast<IFileOperation_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IFileOperation_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -12679,7 +12638,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IApplicationActivationManager || (server_ && id == orpc::IID_TitaniaInprocProxy)) {
-            AddRef(); *ppv = static_cast<IApplicationActivationManager *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IApplicationActivationManager *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -12774,7 +12733,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IQueryCancelAutoPlay) {
-            AddRef(); *ppv = static_cast<IQueryCancelAutoPlay *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IQueryCancelAutoPlay *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -12919,19 +12878,19 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IPreviewHandler) {
-            AddRef(); *ppv = static_cast<IPreviewHandler *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IPreviewHandler *>(this), this);
         }
         if (id == IID_IPreviewHandlerVisuals) {
-            AddRef(); *ppv = static_cast<IPreviewHandlerVisuals *>(&visuals_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IPreviewHandlerVisuals *>(&visuals_), this);
         }
         if (id == IID_IObjectWithSite_p2) {
-            AddRef(); *ppv = static_cast<IObjectWithSite_p2 *>(&site_if_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IObjectWithSite_p2 *>(&site_if_), this);
         }
         if (id == IID_IInitializeWithFile_ph) {
-            AddRef(); *ppv = static_cast<IInitializeWithFile_ph *>(&init_file_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IInitializeWithFile_ph *>(&init_file_), this);
         }
         if (id == IID_IInitializeWithStream_ph) {
-            AddRef(); *ppv = static_cast<IInitializeWithStream_ph *>(&init_stream_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IInitializeWithStream_ph *>(&init_stream_), this);
         }
         return E_NOINTERFACE;
     }
@@ -13483,7 +13442,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IKnownFolder_) {
-            AddRef(); *ppv = static_cast<IKnownFolder_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IKnownFolder_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -13505,7 +13464,6 @@ public:
     HRESULT WINAPI GetPath(DWORD dwFlags, WCHAR **ppszPath) override
     {
         if (!tt_probe_out_ptr((void **)ppszPath)) return E_POINTER;
-        *ppszPath = nullptr;
         if (is_custom_) {
             HRESULT hr = HRESULT_ERROR_FILE_NOT_FOUND_;
             tt_custom_kf_get_path(&id_, dwFlags, ppszPath, &hr);
@@ -13601,7 +13559,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IKnownFolderManager_) {
-            AddRef(); *ppv = static_cast<IKnownFolderManager_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IKnownFolderManager_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -13654,8 +13612,11 @@ public:
         GUID *arr = (GUID *)tt_CoTaskMemAlloc(bytes ? bytes : sizeof(GUID));
         if (!arr) return E_OUTOFMEMORY;
         if (bytes) memcpy(arr, ids.data(), bytes);
-        *ppKFId = arr;
-        *pCount = (UINT)ids.size();
+        UINT cnt = (UINT)ids.size();
+        if (!p2_poke(pCount, cnt) || !p2_poke(ppKFId, arr)) {
+            tt_CoTaskMemFree(arr);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetFolder(const GUID &rfid, IKnownFolder_ **ppkf) override
@@ -13665,10 +13626,7 @@ public:
         if (!tt_probe_guid_ref(rfid, &id)) return E_INVALIDARG;
         for (const auto &kf : kKnownFolders) {
             if (kf.id == id) {
-                auto *obj = make_builtin(kf);
-                if (!obj) return E_OUTOFMEMORY;
-                *ppkf = obj;
-                return S_OK;
+                return p2_publish_com(ppkf, make_builtin(kf));
             }
         }
         pthread_mutex_lock(&g_kf_mu);
@@ -13676,10 +13634,7 @@ public:
         if (it != g_custom_kfs.end()) {
             auto cf = it->second;
             pthread_mutex_unlock(&g_kf_mu);
-            auto *obj = make_custom(id, cf);
-            if (!obj) return E_OUTOFMEMORY;
-            *ppkf = obj;
-            return S_OK;
+            return p2_publish_com(ppkf, make_custom(id, cf));
         }
         pthread_mutex_unlock(&g_kf_mu);
         return HRESULT_ERROR_FILE_NOT_FOUND_;
@@ -13692,10 +13647,7 @@ public:
         std::u16string low = to_lower_u16(nm);
         for (const auto &kf : kKnownFolders) {
             if (to_lower_u16(kf.name) == low || (low == u"documents" && kf.csidl == 0x05)) {
-                auto *obj = make_builtin(kf);
-                if (!obj) return E_OUTOFMEMORY;
-                *ppkf = obj;
-                return S_OK;
+                return p2_publish_com(ppkf, make_builtin(kf));
             }
         }
         pthread_mutex_lock(&g_kf_mu);
@@ -13704,10 +13656,7 @@ public:
                 GUID id = kv.first.g;
                 auto cf = kv.second;
                 pthread_mutex_unlock(&g_kf_mu);
-                auto *obj = make_custom(id, cf);
-                if (!obj) return E_OUTOFMEMORY;
-                *ppkf = obj;
-                return S_OK;
+                return p2_publish_com(ppkf, make_custom(id, cf));
             }
         }
         pthread_mutex_unlock(&g_kf_mu);
@@ -13797,10 +13746,7 @@ public:
                     tt_CoTaskMemFree(p);
                     std::u16string lkp = normalize_kf_path(std::move(kp));
                     if (lkp == ltarget) {
-                        auto *obj = make_builtin(kf);
-                        if (!obj) return E_OUTOFMEMORY;
-                        *ppkf = obj;
-                        return S_OK;
+                        return p2_publish_com(ppkf, make_builtin(kf));
                     }
                     if (mode == 1 /* FFFP_NEARESTPARENTMATCH */ && ltarget.size() > lkp.size() &&
                         ltarget.compare(0, lkp.size(), lkp) == 0 && ltarget[lkp.size()] == u'\\') {
@@ -13855,10 +13801,7 @@ public:
         for (const auto &kv : custom_snap) {
             std::u16string lkp = normalize_kf_path(kv.second.second);
             if (lkp == ltarget) {
-                auto *obj = make_custom(kv.first, kv.second.first);
-                if (!obj) return E_OUTOFMEMORY;
-                *ppkf = obj;
-                return S_OK;
+                return p2_publish_com(ppkf, make_custom(kv.first, kv.second.first));
             }
             if (mode == 1 /* FFFP_NEARESTPARENTMATCH */ && ltarget.size() > lkp.size() &&
                 ltarget.compare(0, lkp.size(), lkp) == 0 && ltarget[lkp.size()] == u'\\') {
@@ -13873,9 +13816,7 @@ public:
 
         if (has_best) {
             auto *obj = best_builtin ? make_builtin(*best_builtin) : make_custom(best_custom_id, best_custom);
-            if (!obj) return E_OUTOFMEMORY;
-            *ppkf = obj;
-            return S_OK;
+            return p2_publish_com(ppkf, obj);
         }
         return HRESULT_ERROR_FILE_NOT_FOUND_;
     }
@@ -13889,10 +13830,7 @@ public:
     }
     HRESULT WINAPI Redirect(const GUID &rfid, HWND, DWORD flags, const WCHAR *pszTargetPath, UINT, const GUID *, WCHAR **ppszError) override
     {
-        if (ppszError) {
-            if (!tt_probe_out_ptr((void **)ppszError)) return E_POINTER;
-            *ppszError = nullptr;
-        }
+        if (ppszError && !tt_probe_out_ptr((void **)ppszError)) return E_POINTER;
         GUID id;
         if (!tt_probe_guid_ref(rfid, &id)) return E_INVALIDARG;
         std::u16string target;
@@ -14031,10 +13969,10 @@ public:
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         static constexpr GUID kIID_ITypeComp = { 0x00020403, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
         if (id == IID_IUnknown || id == IID_ITypeInfo_p2) {
-            AddRef(); *ppv = static_cast<ITypeInfo_p2 *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<ITypeInfo_p2 *>(this), this);
         }
         if (id == kIID_ITypeComp) {
-            AddRef(); *ppv = &tc_; return S_OK;
+            return p2_addref_poke(ppv, &tc_, this);
         }
         return E_NOINTERFACE;
     }
@@ -14490,7 +14428,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_IShellLinkDual_p2 || id == IID_IShellLinkDual2_p2) {
-            AddRef(); *ppv = static_cast<IShellLinkDual2_p2 *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IShellLinkDual2_p2 *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -14689,7 +14627,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_FolderItemVerb_p2) {
-            AddRef(); *ppv = static_cast<FolderItemVerb_p2 *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<FolderItemVerb_p2 *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -14706,9 +14644,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
         if (!parent_) return S_FALSE;
-        parent_->AddRef();
-        *p = parent_;
-        return S_OK;
+        return p2_addref_poke(p, parent_, parent_);
     }
     HRESULT WINAPI get_Name(BSTR *pbs) override
     {
@@ -14745,7 +14681,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_FolderItemVerbs_p2) {
-            AddRef(); *ppv = static_cast<FolderItemVerbs_p2 *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<FolderItemVerbs_p2 *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -14768,9 +14704,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
         if (!parent_) return S_FALSE;
-        parent_->AddRef();
-        *p = parent_;
-        return S_OK;
+        return p2_addref_poke(p, parent_, parent_);
     }
     HRESULT WINAPI Item(VARIANT index, FolderItemVerb_p2 **ppid) override
     {
@@ -14795,7 +14729,7 @@ public:
             GUID id;
             if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
             static constexpr GUID kIID_IEnumVARIANT = { 0x00020404, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
-            if (id == IID_IUnknown || id == kIID_IEnumVARIANT) { AddRef(); *ppv = this; return S_OK; }
+            if (id == IID_IUnknown || id == kIID_IEnumVARIANT) { return p2_addref_poke(ppv, this, this); }
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -14896,7 +14830,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_FolderItem_p2 || id == IID_FolderItem2_p2) {
-            AddRef(); *ppv = static_cast<FolderItem2_p2 *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<FolderItem2_p2 *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -14913,9 +14847,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER;
         if (!parent_) return E_FAIL;
-        parent_->AddRef();
-        *ppid = parent_;
-        return S_OK;
+        return p2_addref_poke(ppid, parent_, parent_);
     }
     HRESULT WINAPI get_Name(BSTR *pbs) override
     {
@@ -15025,7 +14957,7 @@ class ShellFolderItemsImpl final : public FolderItems3_p2 {
             GUID id;
             if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
             if (id == IID_IUnknown || id == IID_IEnumVARIANT_p2) {
-                AddRef(); *ppv = static_cast<IEnumVARIANT_p2 *>(this); return S_OK;
+                return p2_addref_poke(ppv, static_cast<IEnumVARIANT_p2 *>(this), this);
             }
             return E_NOINTERFACE;
         }
@@ -15110,8 +15042,7 @@ class ShellFolderItemsImpl final : public FolderItems3_p2 {
             EnumImpl *e = new (std::nothrow) EnumImpl(owner_);
             if (!e) return E_OUTOFMEMORY;
             e->pos_ = p;
-            *pp = e;
-            return S_OK;
+            return p2_publish_com(pp, e);
         }
     };
 
@@ -15176,7 +15107,7 @@ public:
         /* XP..Win11 26100: FolderItems exposes FolderItems and FolderItems3, not FolderItems2 (shelldispatch.c:509) */
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_FolderItems_p2 ||
             id == IID_FolderItems3_p2) {
-            AddRef(); *ppv = static_cast<FolderItems3_p2 *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<FolderItems3_p2 *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -15203,9 +15134,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER;
         if (!parent_) return S_FALSE;
-        parent_->AddRef();
-        *ppid = static_cast<IDispatch *>(parent_);
-        return S_OK;
+        return p2_addref_poke(ppid, static_cast<IDispatch *>(parent_), parent_);
     }
     HRESULT WINAPI Item(VARIANT index, FolderItem_p2 **ppid) override
     {
@@ -15323,7 +15252,7 @@ public:
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_Folder_p2 ||
             id == IID_Folder2_p2 || id == IID_Folder3_p2) {
-            AddRef(); *ppv = static_cast<Folder3_p2 *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<Folder3_p2 *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -15351,19 +15280,15 @@ public:
                 a = expected;
             }
         }
-        a->AddRef();
-        *ppid = a;
-        return S_OK;
+        return p2_addref_poke(ppid, a, a);
     }
     HRESULT WINAPI get_Parent(IDispatch **ppid) override
     {
         if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER;
         Folder_p2 *pf = nullptr;
         HRESULT hr = get_ParentFolder(&pf);
-        if (hr == S_OK && pf) {
-            *ppid = static_cast<IDispatch *>(pf);
-            return S_OK;
-        }
+        if (hr == S_OK && pf)
+            return p2_publish_com(ppid, pf);
         return hr;
     }
     HRESULT WINAPI get_ParentFolder(Folder_p2 **ppsf) override
@@ -15601,7 +15526,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_IShellDispatch_ || id == IID_IShellDispatch2_) {
-            AddRef(); *ppv = static_cast<IShellDispatch2_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IShellDispatch2_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -15624,8 +15549,8 @@ public:
         return S_OK;
     }
     TT_DISPATCH_BY_NAME(IShellDispatch2_, kIShellDispatch2T)
-    HRESULT WINAPI get_Application(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; AddRef(); *p = this; return S_OK; }
-    HRESULT WINAPI get_Parent(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; AddRef(); *p = this; return S_OK; }
+    HRESULT WINAPI get_Application(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return p2_addref_poke(p, this, this); }
+    HRESULT WINAPI get_Parent(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return p2_addref_poke(p, this, this); }
     HRESULT WINAPI NameSpace(VARIANT vDir, IDispatch **p) override
     {
         if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
@@ -15869,13 +15794,13 @@ public:
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_IShellFolderViewDual_ ||
             id == IID_IShellFolderViewDual2_ || id == IID_IShellFolderViewDual3_) {
-            AddRef(); *ppv = static_cast<IShellFolderViewDual_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IShellFolderViewDual_ *>(this), this);
         }
         if (is_oc_ && id == IID_IPersist_) {
-            AddRef(); *ppv = static_cast<IPersist_ *>(&persist_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IPersist_ *>(&persist_), this);
         }
         if (is_oc_ && id == IID_IOleObject_) {
-            AddRef(); *ppv = static_cast<IOleObject_ *>(&ole_obj_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IOleObject_ *>(&ole_obj_), this);
         }
         return E_NOINTERFACE;
     }
@@ -15913,7 +15838,7 @@ public:
         if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
         return p2_publish_com(p, new (std::nothrow) ShellDispatchImpl());
     }
-    HRESULT WINAPI get_Parent(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; AddRef(); *p = this; return S_OK; }
+    HRESULT WINAPI get_Parent(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return p2_addref_poke(p, this, this); }
     HRESULT WINAPI get_Folder(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
     HRESULT WINAPI SelectedItems(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
     HRESULT WINAPI get_FocusedItem(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
@@ -16030,7 +15955,7 @@ class ShellItemComImpl final : public IShellItem_ {
             void *cloned = (p && fn_clone) ? fn_clone(p) : nullptr;
             pthread_mutex_unlock(&owner_->mu_);
             if (!cloned) return E_FAIL;
-            *ppidl = cloned;
+            if (!p2_poke(ppidl, cloned)) { tt_CoTaskMemFree(cloned); return E_POINTER; }
             return S_OK;
         }
     };
@@ -16059,13 +15984,13 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IShellItem_) {
-            AddRef(); *ppv = static_cast<IShellItem_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IShellItem_ *>(this), this);
         }
         if (id == IID_IPersist_ || id == IID_IPersistIDList_) {
-            AddRef(); *ppv = static_cast<IPersistIDList_ *>(&persist_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IPersistIDList_ *>(&persist_), this);
         }
         if (id == IID_IPersistStream_) {
-            AddRef(); *ppv = static_cast<IPersistStream_ *>(&pstm_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IPersistStream_ *>(&pstm_), this);
         }
         return tt_com_qi_ftm(this, id, ppv);
     }
@@ -16190,14 +16115,13 @@ class VirtualShellFolderImpl final : public IShellFolder2_vsf {
         HRESULT WINAPI GetCurFolder(void **ppidl) override
         {
             if (!tt_probe_out_ptr(ppidl)) return E_POINTER;
-            *ppidl = nullptr;
             pthread_mutex_lock(&owner_->mu_);
             void *p = owner_->pidl_;
             auto fn_clone = lookup_api<void *(WINAPI *)(const void *), "shell32", "ILClone">();
             void *cloned = (p && fn_clone) ? fn_clone(p) : nullptr;
             pthread_mutex_unlock(&owner_->mu_);
             if (!cloned) return S_FALSE;
-            *ppidl = cloned;
+            if (!p2_poke(ppidl, cloned)) { tt_CoTaskMemFree(cloned); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI InitializeEx(void *, const void *pidlRoot, const void *) override { return Initialize(pidlRoot); }
@@ -16366,16 +16290,16 @@ public:
         static const GUID kIID_PF3 = { 0xcef04fdf, 0xfe72, 0x11d2, { 0x87, 0xa5, 0x00, 0xc0, 0x4f, 0x68, 0x37, 0xcf } };
         static const GUID kIID_PPB = { 0x37d84f60, 0x42cb, 0x11ce, { 0x81, 0x35, 0x00, 0xaa, 0x00, 0x4b, 0xb8, 0x51 } };
         if (id == IID_IUnknown || id == IID_IShellFolder_ || id == kIID_SF2) {
-            AddRef(); *ppv = static_cast<IShellFolder2_vsf *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IShellFolder2_vsf *>(this), this);
         }
         if (id == IID_IPersistFolder_ || id == IID_IPersistFolder2_ || id == kIID_PF3 ||
             (id == IID_IPersist_ && !(clsid_ == CLSID_Printers_))) {
-            AddRef(); *ppv = static_cast<IPersistFolder3_vsf *>(&persist_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IPersistFolder3_vsf *>(&persist_), this);
         }
         if (clsid_ == CLSID_FolderShortcut_) {
-            if (id == kIID_PPB)            { AddRef(); *ppv = static_cast<IPersistPropertyBag_vsf *>(&propbag_); return S_OK; }
-            if (id == IID_IPersistStream_) { AddRef(); *ppv = static_cast<IPersistStream_ *>(&pstm_); return S_OK; }
-            if (id == IID_IPersistFile_)   { AddRef(); *ppv = static_cast<IPersistFile_ *>(&pfile_); return S_OK; }
+            if (id == kIID_PPB)            { return p2_addref_poke(ppv, static_cast<IPersistPropertyBag_vsf *>(&propbag_), this); }
+            if (id == IID_IPersistStream_) { return p2_addref_poke(ppv, static_cast<IPersistStream_ *>(&pstm_), this); }
+            if (id == IID_IPersistFile_)   { return p2_addref_poke(ppv, static_cast<IPersistFile_ *>(&pfile_), this); }
         }
         return E_NOINTERFACE;
     }
@@ -16395,7 +16319,7 @@ public:
             if (!tt_probe_out_ptr(ppv)) return E_POINTER;
             GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
             static constexpr GUID kIID = { 0x0e700be1, 0x9db6, 0x11d1, { 0xa1, 0xce, 0x00, 0xc0, 0x4f, 0xd7, 0x5d, 0x13 } };
-            if (id == IID_IUnknown || id == kIID) { AddRef(); *ppv = this; return S_OK; }
+            if (id == IID_IUnknown || id == kIID) { return p2_addref_poke(ppv, this, this); }
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -16475,7 +16399,6 @@ public:
     HRESULT WINAPI CreateViewObject(HWND hwnd, const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
-        *ppv = nullptr;
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         static const GUID kIID_CM = { 0x000214e4, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
@@ -16653,7 +16576,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IPersist_) {
-            AddRef(); *ppv = static_cast<IPersist_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IPersist_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -16757,10 +16680,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
         if (id == IID_IAdvertisingManagerStatics_) {
-            AddRef(); *ppv = static_cast<IAdvertisingManagerStatics_ *>(&statics_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IAdvertisingManagerStatics_ *>(&statics_), this);
         }
         return E_NOINTERFACE;
     }
@@ -16794,7 +16717,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IAnalyticsVersionInfo_) {
-            AddRef(); *ppv = static_cast<IAnalyticsVersionInfo_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IAnalyticsVersionInfo_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -16842,10 +16765,7 @@ class AnalyticsInfoFactory final : public tt::IActivationFactory {
         HRESULT WINAPI get_VersionInfo(IAnalyticsVersionInfo_ **value) override
         {
             if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
-            auto *vi = new (std::nothrow) AnalyticsVersionInfoImpl();
-            if (!vi) return E_OUTOFMEMORY;
-            *value = vi;
-            return S_OK;
+            return p2_publish_com(value, new (std::nothrow) AnalyticsVersionInfoImpl());
         }
         HRESULT WINAPI get_DeviceForm(HSTRING *value) override { return winrt_make_hstring_out(u"Desktop", value); }
     };
@@ -16861,10 +16781,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
         if (id == IID_IAnalyticsInfoStatics_) {
-            AddRef(); *ppv = static_cast<IAnalyticsInfoStatics_ *>(&statics_); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IAnalyticsInfoStatics_ *>(&statics_), this);
         }
         return E_NOINTERFACE;
     }
@@ -16939,11 +16859,11 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IApplicationViewStatics_)  { AddRef(); *ppv = static_cast<IApplicationViewStatics_ *>(&s1_); return S_OK; }
-        if (id == IID_IApplicationViewStatics2_) { AddRef(); *ppv = static_cast<IApplicationViewStatics2_ *>(&s2_); return S_OK; }
-        if (id == IID_IApplicationViewStatics3_) { AddRef(); *ppv = static_cast<IApplicationViewStatics3_ *>(&s3_); return S_OK; }
+        if (id == IID_IApplicationViewStatics_)  { return p2_addref_poke(ppv, static_cast<IApplicationViewStatics_ *>(&s1_), this); }
+        if (id == IID_IApplicationViewStatics2_) { return p2_addref_poke(ppv, static_cast<IApplicationViewStatics2_ *>(&s2_), this); }
+        if (id == IID_IApplicationViewStatics3_) { return p2_addref_poke(ppv, static_cast<IApplicationViewStatics3_ *>(&s3_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -17021,7 +16941,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_ICoreApplicationView_) {
-            AddRef(); *ppv = static_cast<ICoreApplicationView_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<ICoreApplicationView_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -17091,10 +17011,7 @@ class CoreApplicationFactory final : public tt::IActivationFactory {
         HRESULT WINAPI GetCurrentView(ICoreApplicationView_ **v) override
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-            auto *cv = new (std::nothrow) CoreApplicationViewImpl();
-            if (!cv) return E_OUTOFMEMORY;
-            *v = cv;
-            return S_OK;
+            return p2_publish_com(v, new (std::nothrow) CoreApplicationViewImpl());
         }
         struct IFrameworkView_p2 : tt::IInspectable {
             virtual HRESULT WINAPI Initialize(ICoreApplicationView_ *appView) = 0;
@@ -17211,11 +17128,11 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_ICoreApplication_)         { AddRef(); *ppv = static_cast<ICoreApplication_ *>(&core_); return S_OK; }
-        if (id == IID_ICoreApplicationExit_)     { AddRef(); *ppv = static_cast<ICoreApplicationExit_ *>(&exit_); return S_OK; }
-        if (id == IID_ICoreApplicationUseCount_) { AddRef(); *ppv = static_cast<ICoreApplicationUseCount_ *>(&use_); return S_OK; }
+        if (id == IID_ICoreApplication_)         { return p2_addref_poke(ppv, static_cast<ICoreApplication_ *>(&core_), this); }
+        if (id == IID_ICoreApplicationExit_)     { return p2_addref_poke(ppv, static_cast<ICoreApplicationExit_ *>(&exit_), this); }
+        if (id == IID_ICoreApplicationUseCount_) { return p2_addref_poke(ppv, static_cast<ICoreApplicationUseCount_ *>(&use_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -17308,7 +17225,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IDataTransferManager_) {
-            AddRef(); *ppv = static_cast<IDataTransferManager_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IDataTransferManager_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -17354,10 +17271,7 @@ class DataTransferManagerFactory final : public tt::IActivationFactory {
         HRESULT WINAPI GetForCurrentView(IDataTransferManager_ **res) override
         {
             if (!tt_probe_out_ptr((void **)res)) return E_POINTER;
-            auto *obj = new (std::nothrow) DataTransferManagerImpl();
-            if (!obj) return E_OUTOFMEMORY;
-            *res = obj;
-            return S_OK;
+            return p2_publish_com(res, new (std::nothrow) DataTransferManagerImpl());
         }
     };
     struct Stat2 final : public WinrtTearOffBase<IDataTransferManagerStatics2_, DataTransferManagerFactory> {
@@ -17378,11 +17292,11 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IDataTransferManagerInterop_)  { AddRef(); *ppv = static_cast<IDataTransferManagerInterop_ *>(&interop_); return S_OK; }
-        if (id == IID_IDataTransferManagerStatics_)  { AddRef(); *ppv = static_cast<IDataTransferManagerStatics_ *>(&s1_); return S_OK; }
-        if (id == IID_IDataTransferManagerStatics2_) { AddRef(); *ppv = static_cast<IDataTransferManagerStatics2_ *>(&s2_); return S_OK; }
+        if (id == IID_IDataTransferManagerInterop_)  { return p2_addref_poke(ppv, static_cast<IDataTransferManagerInterop_ *>(&interop_), this); }
+        if (id == IID_IDataTransferManagerStatics_)  { return p2_addref_poke(ppv, static_cast<IDataTransferManagerStatics_ *>(&s1_), this); }
+        if (id == IID_IDataTransferManagerStatics2_) { return p2_addref_poke(ppv, static_cast<IDataTransferManagerStatics2_ *>(&s2_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -17417,7 +17331,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IEasClientDeviceInformation_) {
-            AddRef(); *ppv = static_cast<IEasClientDeviceInformation_ *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<IEasClientDeviceInformation_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -17502,7 +17416,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return p2_addref_poke(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -17514,10 +17428,7 @@ public:
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override
     {
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
-        auto *obj = new (std::nothrow) EasClientDeviceInformationImpl();
-        if (!obj) return E_OUTOFMEMORY;
-        *out = obj;
-        return S_OK;
+        return p2_publish_com(out, new (std::nothrow) EasClientDeviceInformationImpl());
     }
 };
 
@@ -17834,16 +17745,13 @@ static const GUID g_msctfp_clsid_null = {};
 
 static WINAPI void tt_msctfp_GetProxyDllInfo(const void ***ppProxyFileInfo, const GUID **ppClsid)
 {
-    if (ppProxyFileInfo && tt_mem_writable(ppProxyFileInfo, sizeof(*ppProxyFileInfo)))
-        *ppProxyFileInfo = g_msctfp_proxy_list;
-    if (ppClsid && tt_mem_writable(ppClsid, sizeof(*ppClsid)))
-        *ppClsid = &g_msctfp_clsid_null;
+    if (ppProxyFileInfo) (void)p2_poke(ppProxyFileInfo, (const void **)g_msctfp_proxy_list);
+    if (ppClsid) (void)p2_poke(ppClsid, &g_msctfp_clsid_null);
 }
 
 static WINAPI HRESULT tt_msctfp_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt_probe_out_ptr(ppv)) return E_POINTER;
     if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
         return E_INVALIDARG;
     return (HRESULT)0x80040111u; /* CLASS_E_CLASSNOTAVAILABLE */
@@ -17876,8 +17784,7 @@ extern "C" void tt_p2_launcher_ui_window_destroyed(HWND h)
 
 static WINAPI HRESULT tt_tiptsf_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt_probe_out_ptr(ppv)) return E_POINTER;
     if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
         return E_INVALIDARG;
     return (HRESULT)0x80040111u; /* CLASS_E_CLASSNOTAVAILABLE */
