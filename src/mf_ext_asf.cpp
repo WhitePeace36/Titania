@@ -28,6 +28,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <pthread.h>
 #include <time.h>
 #include <deque>
@@ -396,14 +397,14 @@ public:
     StreamConfig() = default;
     bool publish()
     {
-        tt::ScopedLock l(stream_cfg_live_lock);
+        tt::SysvScopedLock l(stream_cfg_live_lock);
         if (!tt::try_hash_insert_probe(live_stream_configs)) return false;
         live_stream_configs.insert(static_cast<IMFASFStreamConfig_ *>(this));
         return true;
     }
     void unreg()
     {
-        tt::ScopedLock l(stream_cfg_live_lock);
+        tt::SysvScopedLock l(stream_cfg_live_lock);
         live_stream_configs.erase(static_cast<IMFASFStreamConfig_ *>(this));
     }
     [[gnu::noinline, gnu::cold]] static void destroy(void *p)
@@ -644,7 +645,7 @@ public:
 StreamConfig *acquire_own_stream_config(IMFASFStreamConfig_ *p)
 {
     if (!p) return nullptr;
-    tt::ScopedLock l(stream_cfg_live_lock);
+    tt::SysvScopedLock l(stream_cfg_live_lock);
     if (!live_stream_configs.count(p)) return nullptr;
     StreamConfig *c = static_cast<StreamConfig *>(p);
     return c->try_addref() ? c : nullptr;
@@ -1488,14 +1489,14 @@ public:
     ContentInfo() = default;
     bool publish()
     {
-        tt::ScopedLock l(content_info_live_lock);
+        tt::SysvScopedLock l(content_info_live_lock);
         if (!tt::try_hash_insert_probe(live_content_infos)) return false;
         live_content_infos[static_cast<IMFASFContentInfo_ *>(this)] = this;
         return true;
     }
     void unreg()
     {
-        tt::ScopedLock l(content_info_live_lock);
+        tt::SysvScopedLock l(content_info_live_lock);
         live_content_infos.erase(static_cast<IMFASFContentInfo_ *>(this));
     }
     [[gnu::noinline, gnu::cold]] static void destroy(void *p)
@@ -1548,11 +1549,11 @@ public:
     }
     /* ---- for the splitter, multiplexer, indexer and sinks */
     Profile *profile() { tt::ScopedLock l(lock_); if (profile_) profile_->grab_ref(); return profile_; }
-    FileProps props() { tt::ScopedLock l(lock_); return fp_; }
-    QWORD header_size() { tt::ScopedLock l(lock_); return header_size_; }
+    FileProps props() { tt::SysvScopedLock l(lock_); return fp_; }
+    QWORD header_size() { tt::SysvScopedLock l(lock_); return header_size_; }
     DWORD packet_size()
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (fp_.max_packet) return fp_.max_packet;
         UINT p = 0;
         if (profile_ && profile_->GetUINT32(MF_ASFPROFILE_MAXPACKETSIZE, &p) >= 0 && p >= MIN_PACKET_SIZE && p <= MAX_PACKET_SIZE) return p;
@@ -1561,7 +1562,7 @@ public:
     /* the multiplexer's results (End): packet count and durations */
     void set_stats(QWORD packets, QWORD play_100ns, QWORD send_100ns, DWORD packet_size, bool broadcast)
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         fp_.packets = packets;
         fp_.play_duration = play_100ns;
         fp_.send_duration = send_100ns;
@@ -1571,7 +1572,7 @@ public:
     void set_profile_owned(Profile *p)
     {
         Profile *old;
-        { tt::ScopedLock l(lock_); old = profile_; profile_ = p; }
+        { tt::SysvScopedLock l(lock_); old = profile_; profile_ = p; }
         if (old) old->Release();
     }
 
@@ -1591,7 +1592,7 @@ public:
         uint32_t objects = 0;
         FileProps fp;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (guid_eq(fp_.file_id, GUID_NULL_)) {   /* a new file: identity and creation time once */
                 typedef HRESULT (WINAPI *guid_t)(GUID *);
                 guid_t create_guid = (guid_t)tt_mfx_fn("mfplat", "MFCreateGuid");
@@ -1665,7 +1666,7 @@ public:
         if (!o.ok) return E_OUTOFMEMORY;
         memcpy(o.v.data() + file_size_at, &file_size, 8);
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             fp_.max_bitrate = br32;
             fp_.file_size = file_size;
             header_size_ = o.v.size();
@@ -1728,7 +1729,7 @@ public:
         if (hr < 0) { prof->Release(); return hr; }
         Profile *old;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             old = profile_;
             profile_ = prof;
             fp_ = fp;
@@ -1942,7 +1943,7 @@ public:
         if (stream > MAX_STREAM_NUMBER) return MF_E_INVALIDSTREAMNUMBER;
         ObjRef<IPropertyStore_mfx> *ref = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             auto it = stores_.find(stream);
             if (it != stores_.end()) { ref = it->second; ref->grab(); }
         }
@@ -1970,7 +1971,7 @@ public:
         tt::UnwindUndo ref_u((void *)nullptr, [](void *x) { if (x && !tt_unwind_ending) static_cast<ObjRef<IPropertyStore_mfx> *>(x)->drop(); });
         bool oom = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             auto it = stores_.find(stream);
             if (it != stores_.end()) {
                 ref = it->second;
@@ -2059,7 +2060,7 @@ HRESULT make_pd(Profile *prof, const FileProps *fp, QWORD header_size, IMFPresen
     return S_OK;
 }
 
-HRESULT WINAPI ContentInfo::GeneratePresentationDescriptor(IMFPresentationDescriptor_ **out)
+HRESULT WINAPI __attribute__((noinline)) ContentInfo::GeneratePresentationDescriptor(IMFPresentationDescriptor_ **out)
 {
     if (!probe_out_ptr((void **)out)) return E_POINTER;
     Profile *p = profile();
@@ -2074,7 +2075,7 @@ HRESULT WINAPI ContentInfo::GeneratePresentationDescriptor(IMFPresentationDescri
 ContentInfo *our_content_info(IMFASFContentInfo_ *ci)
 {
     if (!ci) return nullptr;
-    tt::ScopedLock l(content_info_live_lock);
+    tt::SysvScopedLock l(content_info_live_lock);
     auto it = live_content_infos.find(ci);
     if (it == live_content_infos.end()) return nullptr;
     return it->second->try_addref() ? it->second : nullptr;
@@ -3340,14 +3341,14 @@ public:
     ReadResult() = default;
     bool publish()
     {
-        tt::ScopedLock l(read_result_live_lock);
+        tt::SysvScopedLock l(read_result_live_lock);
         if (!tt::try_hash_insert_probe(live_read_results)) return false;
         live_read_results.insert(static_cast<tt::IUnknown *>(this));
         return true;
     }
     void unreg()
     {
-        tt::ScopedLock l(read_result_live_lock);
+        tt::SysvScopedLock l(read_result_live_lock);
         live_read_results.erase(static_cast<tt::IUnknown *>(this));
     }
     ~ReadResult() { unreg(); }
@@ -3373,7 +3374,7 @@ public:
 ReadResult *acquire_own_read_result(tt::IUnknown *obj)
 {
     if (!obj) return nullptr;
-    tt::ScopedLock l(read_result_live_lock);
+    tt::SysvScopedLock l(read_result_live_lock);
     if (!live_read_results.count(obj)) return nullptr;
     ReadResult *rr = static_cast<ReadResult *>(obj);
     return rr->try_addref() ? rr : nullptr;
@@ -3600,7 +3601,7 @@ public:
         }
         HRESULT hr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             hr = guid_eq(major, major_) && guid_eq(sub, sub_) ? S_OK : MF_E_INVALIDMEDIATYPE;
         }
         return hr;
@@ -3623,7 +3624,7 @@ public:
         ObjRef<IMFMediaType_> *next = new (std::nothrow) ObjRef<IMFMediaType_>(copy);
         if (!next) { copy->Release(); return E_OUTOFMEMORY; }
         ObjRef<IMFMediaType_> *old;
-        { tt::ScopedLock l(lock_); old = type_; type_ = next; }
+        { tt::SysvScopedLock l(lock_); old = type_; type_ = next; }
         if (old) old->drop();
         return S_OK;
     }
@@ -3632,7 +3633,7 @@ public:
         if (!probe_out_ptr((void **)out)) return E_POINTER;
         ObjRef<IMFMediaType_> *t = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             t = type_;
             if (t) t->grab();
         }
@@ -3825,7 +3826,7 @@ class AsfSink final : public IMFFinalizableMediaSink_ {
             std::vector<std::vector<uint8_t>> drop;
             bool need_drain = false;
             {
-                tt::ScopedLock l(self->lock_);
+                tt::SysvScopedLock l(self->lock_);
                 if (self->write_hr_ < 0) {
                     while (!self->out_.empty() && tt::try_vec_grow(drop, drop.size() + 1u)) {
                         drop.push_back(std::move(self->out_.front()));
@@ -3838,7 +3839,7 @@ class AsfSink final : public IMFFinalizableMediaSink_ {
             while (need_drain) {
                 std::vector<uint8_t> one;
                 {
-                    tt::ScopedLock l(self->lock_);
+                    tt::SysvScopedLock l(self->lock_);
                     if (self->out_.empty()) break;
                     one = std::move(self->out_.front());
                     self->out_.pop_front();
@@ -3847,7 +3848,7 @@ class AsfSink final : public IMFFinalizableMediaSink_ {
         }, /*at_end=*/false);
         tt::UnwindUndo write_undo((void *)nullptr, unwind_writing, /*at_end=*/true);
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (writing_) {
                 l.unlock();
                 bs_undo.end();
@@ -3862,7 +3863,7 @@ class AsfSink final : public IMFFinalizableMediaSink_ {
         tt::UnwindUndo chunk_undo(chunk, [](void *p) { delete static_cast<std::vector<uint8_t> *>(p); }, /*at_end=*/false);
         for (;;) {
             if (!chunk) {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 write_hr_ = E_OUTOFMEMORY;
                 out_.clear();
                 writing_ = false;
@@ -3873,7 +3874,7 @@ class AsfSink final : public IMFFinalizableMediaSink_ {
             }
             chunk->clear();
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (out_.empty() || write_hr_ < 0) {
                     out_.clear();
                     writing_ = false;
@@ -3887,7 +3888,7 @@ class AsfSink final : public IMFFinalizableMediaSink_ {
             }
             HRESULT hr = write_all(bs, chunk->data(), chunk->size());
             size_t sz = chunk->size();
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (hr < 0) write_hr_ = hr;
             else written_ += sz;
         }
@@ -3915,7 +3916,7 @@ public:
         if (ci_) {
             bool reg_ok = ci_->publish();
             if (reg_ok) {
-                tt::ScopedLock l(content_info_live_lock);
+                tt::SysvScopedLock l(content_info_live_lock);
                 if (!tt::try_hash_insert_probe(live_content_infos)) {
                     reg_ok = false;
                 } else {
@@ -3936,7 +3937,7 @@ public:
         if (!self->unreg_done_) {
             self->unreg_done_ = true;
             if (self->ci_) {
-                tt::ScopedLock l(content_info_live_lock);
+                tt::SysvScopedLock l(content_info_live_lock);
                 live_content_infos.erase(static_cast<IMFASFContentInfo_ *>(&self->ci_tearoff_));
             }
         }
@@ -3958,7 +3959,7 @@ public:
     ~AsfSink()
     {
         if (!unreg_done_ && ci_) {
-            tt::ScopedLock l(content_info_live_lock);
+            tt::SysvScopedLock l(content_info_live_lock);
             live_content_infos.erase(static_cast<IMFASFContentInfo_ *>(&ci_tearoff_));
         }
         pthread_cond_destroy(&idle_);
@@ -4013,7 +4014,7 @@ public:
         if (!n) return E_POINTER;
         DWORD cnt = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shut_) return MF_E_SHUTDOWN;
             HRESULT hr = ensure_locked();
             if (hr < 0 && hr != MF_E_NOT_INITIALIZED) return hr;
@@ -4027,7 +4028,7 @@ public:
         if (!probe_out_ptr((void **)out)) return E_POINTER;
         AsfStreamSink *ss = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shut_) return MF_E_SHUTDOWN;
             HRESULT hr = ensure_locked();
             if (hr < 0 && hr != MF_E_NOT_INITIALIZED) return hr;
@@ -4043,7 +4044,7 @@ public:
         if (!probe_out_ptr((void **)out)) return E_POINTER;
         AsfStreamSink *found = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shut_) return MF_E_SHUTDOWN;
             HRESULT hr = ensure_locked();
             if (hr < 0 && hr != MF_E_NOT_INITIALIZED) return hr;
@@ -4077,7 +4078,7 @@ public:
         if (!tt_unwind_ending) {
             ObjRef<IMFPresentationClock_> *clear_ref = nullptr;
             if (!reg) {
-                tt::ScopedLock l(sink->lock_);
+                tt::SysvScopedLock l(sink->lock_);
                 if (sink->clock_ == n) { clear_ref = sink->clock_; sink->clock_ = nullptr; }
             }
             if (clear_ref) {
@@ -4104,7 +4105,7 @@ public:
         }
         ObjRef<IMFPresentationClock_> *old = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shut_) {
                 l.unlock();
                 delete undo_ctx;
@@ -4130,7 +4131,7 @@ public:
         bool undo = false;
         ObjRef<IMFPresentationClock_> *clear_ref = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (hr < 0) {
                 if (clock_ == next) { clear_ref = clock_; clock_ = nullptr; }
             } else if (shut_ || clock_ != next) {
@@ -4150,7 +4151,7 @@ public:
         if (!probe_out_ptr((void **)out)) return E_POINTER;
         ObjRef<IMFPresentationClock_> *c = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shut_) return MF_E_SHUTDOWN;
             if (!clock_) return MF_E_NO_CLOCK;
             c = clock_;
@@ -4176,7 +4177,7 @@ public:
         std::vector<AsfStreamSink *> streams;
         ObjRef<IMFPresentationClock_> *clock = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shut_) return MF_E_SHUTDOWN;
             shut_ = true;
             pthread_cond_broadcast(&idle_);
@@ -4204,7 +4205,7 @@ public:
         QWORD packets, play, send;
         DWORD psize;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shut_) return MF_E_SHUTDOWN;
             if (finalized_) return MF_E_INVALIDREQUEST;
             HRESULT hr = ensure_locked();
@@ -4220,7 +4221,7 @@ public:
         size_t hlen = 0;
         QWORD wr = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             while ((writing_ || (!out_.empty() && write_hr_ >= 0)) && !shut_ && !tt_process_only_exiter())
                 tt_cond_wait_look(&idle_, &lock_);
             is_shut = shut_;
@@ -4282,7 +4283,7 @@ public:
         tt::UnwindUndo work_u(work.get(), unwind_delete_extract_work);
         bool audio;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shut_) return MF_E_SHUTDOWN;
             if (finalized_) return MF_E_INVALIDREQUEST;
             HRESULT hr = ensure_locked();
@@ -4296,7 +4297,7 @@ public:
         HRESULT hr = extract_sample(sample, number, 0, work->exts, audio, &work->s);   /* the program's sample, unlocked */
         if (hr < 0) return hr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shut_) return MF_E_SHUTDOWN;
             if (finalized_) return MF_E_INVALIDREQUEST;
             hr = mux_.add(work->s);
@@ -4313,7 +4314,7 @@ public:
         tt::SelfPin<AsfSink> self_pin(this);
         std::vector<AsfStreamSink *> streams;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shut_) return;
             ensure_locked();
             streams = streams_;

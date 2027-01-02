@@ -45,6 +45,7 @@
 #include "util/unwind_undo.h"
 #include "com.h"
 #include "util/k32_alloc.h"
+#include "util/sysv_lock.h"
 
 extern int tt_sync_folder(const char *path); /* process_env.cpp */
 
@@ -1644,7 +1645,7 @@ static WINAPI HANDLE tt_WIMCreateFile(const WCHAR *path, DWORD desired_access, D
     DWORD res_val = created ? WIM_CREATED_NEW_ : WIM_OPENED_EXISTING_;
     uintptr_t hval = 0;
     {
-        tt::ScopedLock l(wim_lock);
+        tt::SysvScopedLock l(wim_lock);
         if (!tt::try_alloc_probe(sizeof(decltype(wim_handles)::value_type) + sizeof(void *) * 4u + 64u)) {
             l.unlock();
             obj.reset();
@@ -1659,7 +1660,7 @@ static WINAPI HANDLE tt_WIMCreateFile(const WCHAR *path, DWORD desired_access, D
     if (creation_result && !tt_probe_poke_copy(creation_result, &res_val, sizeof(res_val))) {
         std::unique_ptr<WimHandleObj> dead;
         {
-            tt::ScopedLock l(wim_lock);
+            tt::SysvScopedLock l(wim_lock);
             auto it = wim_handles.find(hval);
             if (it != wim_handles.end()) {
                 dead = std::move(it->second);
@@ -1678,7 +1679,7 @@ static WINAPI HANDLE tt_WIMCreateFile(const WCHAR *path, DWORD desired_access, D
 static WINAPI BOOL tt_WIMCloseHandle(HANDLE h)
 {
     if (!h) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt::ScopedLock l(wim_lock);
+    tt::SysvScopedLock l(wim_lock);
     auto it = wim_handles.find((uintptr_t)h);
     if (it == wim_handles.end()) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -1694,7 +1695,7 @@ static WINAPI DWORD tt_WIMRegisterMessageCallback(HANDLE wim, void *callback, vo
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return WIM_INVALID_CB;
     }
-    tt::ScopedLock l(wim_lock);
+    tt::SysvScopedLock l(wim_lock);
     std::vector<WimCallbackEntry> *vec = &wim_global_callbacks;
     if (wim) {
         auto it = wim_handles.find((uintptr_t)wim);
@@ -1721,7 +1722,7 @@ static WINAPI DWORD tt_WIMRegisterMessageCallback(HANDLE wim, void *callback, vo
 
 static WINAPI BOOL tt_WIMUnregisterMessageCallback(HANDLE wim, void *callback)
 {
-    tt::ScopedLock l(wim_lock);
+    tt::SysvScopedLock l(wim_lock);
     std::vector<WimCallbackEntry> *vec = &wim_global_callbacks;
     if (wim) {
         auto it = wim_handles.find((uintptr_t)wim);
@@ -1797,7 +1798,7 @@ static WINAPI BOOL tt_WIMGetImageInformation(HANDLE wim, void **pp_info, DWORD *
     size_t xml_sz = 0;
     bool oom = false;
     {
-        tt::ScopedLock l(wim_lock);
+        tt::SysvScopedLock l(wim_lock);
         auto it = wim_handles.find((uintptr_t)wim);
         if (it == wim_handles.end() || !it->second->arch) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -1868,7 +1869,7 @@ static WINAPI BOOL tt_WIMSetTemporaryPath(HANDLE wim, const WCHAR *path)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock l(wim_lock);
+    tt::SysvScopedLock l(wim_lock);
     auto it = wim_handles.find((uintptr_t)wim);
     if (it == wim_handles.end() || !it->second->arch) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -1891,7 +1892,7 @@ static WINAPI BOOL tt_WIMGetAttributes(HANDLE wim, WIM_INFO_ *info, DWORD cb_inf
     }
     WIM_INFO_ out{};
     {
-        tt::ScopedLock l(wim_lock);
+        tt::SysvScopedLock l(wim_lock);
         auto it = wim_handles.find((uintptr_t)wim);
         if (it == wim_handles.end() || !it->second->arch) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -1934,7 +1935,7 @@ static WINAPI BOOL tt_WIMSetImageInformation(HANDLE wim, void *info, DWORD cb_in
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock l(wim_lock);
+    tt::SysvScopedLock l(wim_lock);
     auto it = wim_handles.find((uintptr_t)wim);
     if (it == wim_handles.end() || !it->second->arch) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -1985,7 +1986,7 @@ static WINAPI BOOL tt_WIMSetReferenceFile(HANDLE wim, const WCHAR *path, DWORD f
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock l(wim_lock);
+    tt::SysvScopedLock l(wim_lock);
     auto it = wim_handles.find((uintptr_t)wim);
     if (it == wim_handles.end() || !it->second->arch) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -2002,7 +2003,7 @@ static WINAPI BOOL tt_WIMSetReferenceFile(HANDLE wim, const WCHAR *path, DWORD f
 
 static WINAPI BOOL tt_WIMSetBootImage(HANDLE wim, DWORD index)
 {
-    tt::ScopedLock l(wim_lock);
+    tt::SysvScopedLock l(wim_lock);
     auto it = wim_handles.find((uintptr_t)wim);
     if (it == wim_handles.end() || !it->second->arch) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -2028,7 +2029,7 @@ static WINAPI HANDLE tt_WIMLoadImage(HANDLE wim, DWORD index)
     std::vector<WimEntry> entries;
     u16str snapped_xml;
     {
-        tt::ScopedLock l(wim_lock);
+        tt::SysvScopedLock l(wim_lock);
         auto it = wim_handles.find((uintptr_t)wim);
         if (it == wim_handles.end() || !it->second->arch || it->second->kind != WimHandleObj::FILE_H) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -2092,7 +2093,7 @@ static WINAPI HANDLE tt_WIMLoadImage(HANDLE wim, DWORD index)
             img->img_xml_sz = sz;
         }
     }
-    tt::ScopedLock l(wim_lock);
+    tt::SysvScopedLock l(wim_lock);
     if (!tt::try_alloc_probe(sizeof(decltype(wim_handles)::value_type) + 64u)) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
@@ -2170,7 +2171,7 @@ static WINAPI BOOL tt_WIMApplyImage(HANDLE image, const WCHAR *path, DWORD flags
         if (st->dst_root.empty()) { err = ERROR_PATH_NOT_FOUND; ok = false; }
     }
     if (ok) {
-        tt::ScopedLock l(wim_lock);
+        tt::SysvScopedLock l(wim_lock);
         auto it = wim_handles.find((uintptr_t)image);
         if (it == wim_handles.end() || !it->second->arch || it->second->kind != WimHandleObj::IMAGE_H) {
             err = ERROR_INVALID_HANDLE;
@@ -2234,7 +2235,7 @@ static WINAPI BOOL tt_WIMApplyImage(HANDLE image, const WCHAR *path, DWORD flags
                     int rfd = -1; WIM_HEADER_ rhdr{}; WIM_RESHDR_DISK_SHORT_ rsh{};
                     bool found = false;
                     {
-                        tt::ScopedLock l(wim_lock);
+                        tt::SysvScopedLock l(wim_lock);
                         found = wim_find_resource(*st->arch, e.hash, rfd, rhdr, rsh);
                     }
                     if (!found) { err = 11 /* ERROR_BAD_FORMAT */; ok = false; break; }
@@ -2407,7 +2408,7 @@ static WINAPI HANDLE tt_WIMCaptureImage(HANDLE wim, const WCHAR *path, DWORD fla
         }
     }
     if (scan_ok) {
-        tt::ScopedLock l(wim_lock);
+        tt::SysvScopedLock l(wim_lock);
         auto it = wim_handles.find((uintptr_t)wim);
         if (it == wim_handles.end() || !it->second->arch || it->second->kind != WimHandleObj::FILE_H) {
             scan_err = ERROR_INVALID_HANDLE;
@@ -2445,7 +2446,7 @@ static WINAPI HANDLE tt_WIMCaptureImage(HANDLE wim, const WCHAR *path, DWORD fla
     uint64_t total_bytes = 0;
     DWORD file_cnt = 0, dir_cnt = 0;
     {
-        tt::ScopedLock l(wim_lock);
+        tt::SysvScopedLock l(wim_lock);
         std::vector<WIM_RESHDR_DISK_LONG_> saved_lookup;
         std::vector<u16str> saved_xmls;
         if (!tt::try_vec_grow(saved_lookup, arch->lookup.size()) ||
@@ -2593,7 +2594,7 @@ static WINAPI BOOL tt_WIMCommitImageHandle(HANDLE image, DWORD flags, HANDLE *ne
         if (!tt_mem_writable(new_image, sizeof(HANDLE))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         *new_image = nullptr;
     }
-    tt::ScopedLock l(wim_lock);
+    tt::SysvScopedLock l(wim_lock);
     auto it = wim_handles.find((uintptr_t)image);
     if (it == wim_handles.end() || !it->second->arch || it->second->kind != WimHandleObj::IMAGE_H) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -2708,7 +2709,7 @@ static WINAPI HANDLE tt_WIMCreateImageFile(HANDLE wim, const WCHAR *file_path, D
     WimEntry found_ent{};
     bool found = false;
     {
-        tt::ScopedLock l(wim_lock);
+        tt::SysvScopedLock l(wim_lock);
         auto it = wim_handles.find((uintptr_t)wim);
         if (it == wim_handles.end() || !it->second->arch || it->second->kind != WimHandleObj::IMAGE_H) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -2729,7 +2730,7 @@ static WINAPI HANDLE tt_WIMCreateImageFile(HANDLE wim, const WCHAR *file_path, D
         int rfd = -1; WIM_HEADER_ rhdr{}; WIM_RESHDR_DISK_SHORT_ rsh{};
         bool rfound = false;
         {
-            tt::ScopedLock l(wim_lock);
+            tt::SysvScopedLock l(wim_lock);
             rfound = wim_find_resource(*arch, found_ent.hash, rfd, rhdr, rsh);
         }
         if (!rfound) { tt_set_last_error(11 /* ERROR_BAD_FORMAT */); return nullptr; }
@@ -2743,7 +2744,7 @@ static WINAPI HANDLE tt_WIMCreateImageFile(HANDLE wim, const WCHAR *file_path, D
     fh->arch = std::move(arch);
     fh->file_data = std::move(fdata);
     fh->file_pos = 0;
-    tt::ScopedLock l(wim_lock);
+    tt::SysvScopedLock l(wim_lock);
     if (!tt::try_alloc_probe(sizeof(decltype(wim_handles)::value_type) + 64u)) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
@@ -2758,7 +2759,7 @@ static WINAPI HANDLE tt_WIMCreateImageFile(HANDLE wim, const WCHAR *file_path, D
 static WINAPI BOOL tt_WIMDeleteImage(HANDLE wim, DWORD index)
 {
     if (!index) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt::ScopedLock l(wim_lock);
+    tt::SysvScopedLock l(wim_lock);
     auto it = wim_handles.find((uintptr_t)wim);
     if (it == wim_handles.end() || !it->second->arch || it->second->kind != WimHandleObj::FILE_H) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -2823,7 +2824,7 @@ static WINAPI BOOL tt_WIMEnumImageFiles(HANDLE image, void *enum_file, void *cb,
     auto *st = new (std::nothrow) WimEnumState();
     if (!st) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     {
-        tt::ScopedLock l(wim_lock);
+        tt::SysvScopedLock l(wim_lock);
         auto it = wim_handles.find((uintptr_t)image);
         if (it == wim_handles.end() || !it->second->arch || it->second->kind != WimHandleObj::IMAGE_H) {
             l.unlock();
@@ -2899,7 +2900,7 @@ static WINAPI BOOL tt_WIMExportImage(HANDLE image, HANDLE dst_wim, DWORD flags)
     std::vector<WimEntry> entries;
     u16str img_xml;
     {
-        tt::ScopedLock l(wim_lock);
+        tt::SysvScopedLock l(wim_lock);
         auto it_s = wim_handles.find((uintptr_t)image);
         auto it_d = wim_handles.find((uintptr_t)dst_wim);
         if (it_s == wim_handles.end() || !it_s->second->arch || it_s->second->kind != WimHandleObj::IMAGE_H ||
@@ -2921,7 +2922,7 @@ static WINAPI BOOL tt_WIMExportImage(HANDLE image, HANDLE dst_wim, DWORD flags)
             return FALSE;
         }
     }
-    tt::ScopedLock l(wim_lock);
+    tt::SysvScopedLock l(wim_lock);
     for (const auto &e : entries) {
         if (e.is_dir() || wim_hash_is_zero(e.hash)) continue;
         bool dup = false;
@@ -3001,7 +3002,7 @@ static WINAPI BOOL tt_WIMExtractImagePath(HANDLE image, const WCHAR *image_path,
     WimEntry target{};
     bool found = false;
     {
-        tt::ScopedLock l(wim_lock);
+        tt::SysvScopedLock l(wim_lock);
         auto it = wim_handles.find((uintptr_t)image);
         if (it == wim_handles.end() || !it->second->arch || it->second->kind != WimHandleObj::IMAGE_H) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -3022,7 +3023,7 @@ static WINAPI BOOL tt_WIMExtractImagePath(HANDLE image, const WCHAR *image_path,
         int rfd = -1; WIM_HEADER_ rhdr{}; WIM_RESHDR_DISK_SHORT_ rsh{};
         bool rfound = false;
         {
-            tt::ScopedLock l(wim_lock);
+            tt::SysvScopedLock l(wim_lock);
             rfound = wim_find_resource(*arch, target.hash, rfd, rhdr, rsh);
         }
         if (!rfound) { tt_set_last_error(11 /* ERROR_BAD_FORMAT */); return FALSE; }
@@ -3063,7 +3064,7 @@ static WINAPI HANDLE tt_WIMFindFirstImageFile(HANDLE image, const WCHAR *file_pa
     std::vector<WimEntry> matches;
     std::shared_ptr<WimArchive> arch;
     {
-        tt::ScopedLock l(wim_lock);
+        tt::SysvScopedLock l(wim_lock);
         auto it = wim_handles.find((uintptr_t)image);
         if (it == wim_handles.end() || !it->second->arch || it->second->kind != WimHandleObj::IMAGE_H) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -3091,7 +3092,7 @@ static WINAPI HANDLE tt_WIMFindFirstImageFile(HANDLE image, const WCHAR *file_pa
     fh->arch = std::move(arch);
     fh->entries = std::move(matches);
     fh->find_pos = 1;
-    tt::ScopedLock l(wim_lock);
+    tt::SysvScopedLock l(wim_lock);
     if (!tt::try_alloc_probe(sizeof(decltype(wim_handles)::value_type) + 64u)) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
@@ -3111,7 +3112,7 @@ static WINAPI BOOL tt_WIMFindNextImageFile(HANDLE find_handle, void *find_data)
     }
     WIM_FIND_DATA_ fd{};
     {
-        tt::ScopedLock l(wim_lock);
+        tt::SysvScopedLock l(wim_lock);
         auto it = wim_handles.find((uintptr_t)find_handle);
         if (it == wim_handles.end() || it->second->kind != WimHandleObj::FIND_H) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -3276,7 +3277,7 @@ static WINAPI BOOL tt_WIMReadImageFile(HANDLE file, void *buf, DWORD to_read, DW
     tt::TryBuf chunk;
     size_t take = 0;
     {
-        tt::ScopedLock l(wim_lock);
+        tt::SysvScopedLock l(wim_lock);
         auto it = wim_handles.find((uintptr_t)file);
         if (it == wim_handles.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         if (it->second->kind != WimHandleObj::IMGFILE_H) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -3333,7 +3334,7 @@ static WINAPI BOOL tt_WIMSplitFile(HANDLE wim, const WCHAR *part_path, int64_t *
     std::vector<WIM_RESHDR_DISK_LONG_> slook;
     u16str xml;
     {
-        tt::ScopedLock l(wim_lock);
+        tt::SysvScopedLock l(wim_lock);
         auto it = wim_handles.find((uintptr_t)wim);
         if (it == wim_handles.end() || !it->second->arch || it->second->kind != WimHandleObj::FILE_H) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -4652,7 +4653,7 @@ static WINAPI DWORD tt_NetrJobAdd(const WCHAR *server, const AT_INFO_ *info, DWO
         return ERROR_INVALID_PARAMETER;
     DWORD id = 0;
     {
-        tt::ScopedLock l(mstask_lock);
+        tt::SysvScopedLock l(mstask_lock);
         if (!tt::try_alloc_probe(sizeof(decltype(at_jobs)::value_type) + 64u))
             return ERROR_NOT_ENOUGH_MEMORY;
         id = next_at_job_id++;
@@ -4667,7 +4668,7 @@ static WINAPI DWORD tt_NetrJobAdd(const WCHAR *server, const AT_INFO_ *info, DWO
         at_jobs[id] = std::move(rec);
     }
     if (!tt_probe_poke_copy(job_id, &id, sizeof id)) {
-        tt::ScopedLock l(mstask_lock);
+        tt::SysvScopedLock l(mstask_lock);
         at_jobs.erase(id);
         return ERROR_INVALID_PARAMETER;
     }
@@ -4678,7 +4679,7 @@ static WINAPI DWORD tt_NetrJobDel(const WCHAR *server, DWORD min_id, DWORD max_i
 {
     if (!is_local_server_name(server)) return ERROR_INVALID_PARAMETER;
     if (min_id > max_id) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock l(mstask_lock);
+    tt::SysvScopedLock l(mstask_lock);
     bool removed = false;
     for (auto it = at_jobs.lower_bound(min_id); it != at_jobs.end() && it->first <= max_id; ) {
         it = at_jobs.erase(it);
@@ -4700,7 +4701,7 @@ static WINAPI DWORD tt_NetrJobEnum(const WCHAR *server, AT_ENUM_CONTAINER_ *cont
     DWORD start_id = resume ? *resume : 0;
     std::vector<AtJobRecord> snap;
     {
-        tt::ScopedLock l(mstask_lock);
+        tt::SysvScopedLock l(mstask_lock);
         for (const auto &kv : at_jobs) {
             if (kv.first > start_id) {
                 AtJobRecord rec;
@@ -4778,7 +4779,7 @@ static WINAPI DWORD tt_NetrJobGetInfo(const WCHAR *server, DWORD job_id, AT_INFO
     *pp_info = nullptr;
     AtJobRecord rec;
     {
-        tt::ScopedLock l(mstask_lock);
+        tt::SysvScopedLock l(mstask_lock);
         auto it = at_jobs.find(job_id);
         if (it == at_jobs.end()) return APE_AT_ID_NOT_FOUND_;
         rec = it->second;
@@ -4925,7 +4926,7 @@ struct MsTaskTriggerImpl final : tt::Com<MsTaskTriggerImpl, ITaskTrigger_> {
         clean.Reserved1 = 0;
         clean.Reserved2 = 0;
         clean.wRandomMinutesInterval = 0;
-        tt::ScopedLock l(mstask_lock);
+        tt::SysvScopedLock l(mstask_lock);
         if (idx_ >= rec_->triggers.size()) return E_FAIL;
         rec_->triggers[idx_] = clean;
         rec_->dirty = true;
@@ -4970,7 +4971,7 @@ struct MsTaskTriggerImpl final : tt::Com<MsTaskTriggerImpl, ITaskTrigger_> {
         if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
         TASK_TRIGGER_ t = {};
         {
-            tt::ScopedLock l(mstask_lock);
+            tt::SysvScopedLock l(mstask_lock);
             if (idx_ >= rec_->triggers.size()) return E_INVALIDARG;
             t = rec_->triggers[idx_];
         }
@@ -5067,7 +5068,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
             u16str w;
             if (!probe_wstr(pszFileName, w) || w.empty()) return E_INVALIDARG;
             if (!mstask_file_exists(w)) return (HRESULT)0x80070002u /* ERROR_FILE_NOT_FOUND */;
-            tt::ScopedLock l(mstask_lock);
+            tt::SysvScopedLock l(mstask_lock);
             owner_->rec_->cur_file = std::move(w);
             owner_->rec_->dirty = false;
             owner_->rec_->saved = true;
@@ -5081,7 +5082,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
                 if (mstask_file_exists(target)) return (HRESULT)0x80070050u /* ERROR_FILE_EXISTS */;
                 if (!mstask_write_job_file(target)) return E_FAIL;
                 if (fRemember) {
-                    tt::ScopedLock l(mstask_lock);
+                    tt::SysvScopedLock l(mstask_lock);
                     if (!try_mstask_canonical_name(owner_->rec_->name, key)) return E_OUTOFMEMORY;
                     if (!key.empty()) {
                         auto sit = mstask_store.find(key);
@@ -5100,14 +5101,14 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
                 return S_OK;
             }
             {
-                tt::ScopedLock l(mstask_lock);
+                tt::SysvScopedLock l(mstask_lock);
                 if (!try_assign_u16(target, owner_->rec_->cur_file) ||
                     !try_mstask_canonical_name(owner_->rec_->name, key))
                     return E_OUTOFMEMORY;
             }
             if (target.empty()) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
             if (!mstask_write_job_file(target)) return E_FAIL;
-            tt::ScopedLock l(mstask_lock);
+            tt::SysvScopedLock l(mstask_lock);
             if (!key.empty()) {
                 auto sit = mstask_store.find(key);
                 if (sit == mstask_store.end()) {
@@ -5128,7 +5129,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
             if (!tt_probe_out_ptr((void **)ppszFileName)) return E_POINTER;
             u16str f;
             {
-                tt::ScopedLock l(mstask_lock);
+                tt::SysvScopedLock l(mstask_lock);
                 if (!try_assign_u16(f, owner_->rec_->cur_file)) return E_OUTOFMEMORY;
             }
             WCHAR *res = co_dup_u16(f);
@@ -5181,7 +5182,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     static MsTaskImpl *try_acquire(IScheduledWorkItem_ *item)
     {
         if (!item) return nullptr;
-        tt::ScopedLock l(live_lock());
+        tt::SysvScopedLock l(live_lock());
         auto &s = live_set();
         if (s.find(static_cast<void *>(item)) == s.end()) return nullptr;
         auto *ti = static_cast<MsTaskImpl *>(item);
@@ -5191,7 +5192,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     explicit MsTaskImpl(MsTaskRecPtr r) : rec_(std::move(r))
     {
         mstask_dll_refs++;
-        tt::ScopedLock l(live_lock());
+        tt::SysvScopedLock l(live_lock());
         auto &ls = live_set();
         if (tt::try_hash_insert_probe(ls))
             ls.insert(static_cast<void *>(static_cast<IScheduledWorkItem_ *>(this)));
@@ -5199,7 +5200,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     ~MsTaskImpl()
     {
         {
-            tt::ScopedLock l(live_lock());
+            tt::SysvScopedLock l(live_lock());
             live_set().erase(static_cast<void *>(static_cast<IScheduledWorkItem_ *>(this)));
         }
         mstask_dll_refs--;
@@ -5240,7 +5241,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         WORD idx = 0;
         MsTaskTriggerImpl *tr = nullptr;
         {
-            tt::ScopedLock l(mstask_lock);
+            tt::SysvScopedLock l(mstask_lock);
             if (rec_->triggers.size() >= 65535) return E_OUTOFMEMORY;
             idx = (WORD)rec_->triggers.size();
             if (!tt::try_vec_grow(rec_->triggers, rec_->triggers.size() + 1u)) return E_OUTOFMEMORY;
@@ -5255,7 +5256,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     }
     HRESULT WINAPI DeleteTrigger(WORD idx) override
     {
-        tt::ScopedLock l(mstask_lock);
+        tt::SysvScopedLock l(mstask_lock);
         if (idx >= rec_->triggers.size()) return (HRESULT)0x80041309u /* SCHED_E_TRIGGER_NOT_FOUND */;
         rec_->triggers.erase(rec_->triggers.begin() + idx);
         rec_->dirty = true;
@@ -5274,7 +5275,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
         *pp = nullptr;
         {
-            tt::ScopedLock l(mstask_lock);
+            tt::SysvScopedLock l(mstask_lock);
             if (idx >= rec_->triggers.size()) return (HRESULT)0x80041309u /* SCHED_E_TRIGGER_NOT_FOUND */;
         }
         auto *tr = new (std::nothrow) MsTaskTriggerImpl(this, rec_, idx);
@@ -5305,7 +5306,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         DWORD flags = 0;
         std::vector<TASK_TRIGGER_> trigs;
         {
-            tt::ScopedLock l(mstask_lock);
+            tt::SysvScopedLock l(mstask_lock);
             flags = rec_->flags;
             trigs = rec_->triggers;
         }
@@ -5386,24 +5387,24 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         return (HRESULT)0x00041303u /* SCHED_S_TASK_HAS_NOT_RUN */;
     }
     HRESULT WINAPI SetComment(const WCHAR *s) override
-    { u16str w; if (s && !probe_wstr(s, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->comment = std::move(w); rec_->dirty = true; return S_OK; }
+    { u16str w; if (s && !probe_wstr(s, w)) return E_INVALIDARG; tt::SysvScopedLock l(mstask_lock); rec_->comment = std::move(w); rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetComment(WCHAR **pp) override
     {
         if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
         u16str s;
-        { tt::ScopedLock l(mstask_lock); if (!try_assign_u16(s, rec_->comment)) return E_OUTOFMEMORY; }
+        { tt::SysvScopedLock l(mstask_lock); if (!try_assign_u16(s, rec_->comment)) return E_OUTOFMEMORY; }
         WCHAR *res = co_dup_u16(s);
         if (!res) return E_OUTOFMEMORY;
         if (!tt_probe_poke_copy(pp, &res, sizeof(res))) { tt_CoTaskMemFree(res); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI SetCreator(const WCHAR *s) override
-    { u16str w; if (s && !probe_wstr(s, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->creator = std::move(w); rec_->dirty = true; return S_OK; }
+    { u16str w; if (s && !probe_wstr(s, w)) return E_INVALIDARG; tt::SysvScopedLock l(mstask_lock); rec_->creator = std::move(w); rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetCreator(WCHAR **pp) override
     {
         if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
         u16str s;
-        { tt::ScopedLock l(mstask_lock); if (!try_assign_u16(s, rec_->creator)) return E_OUTOFMEMORY; }
+        { tt::SysvScopedLock l(mstask_lock); if (!try_assign_u16(s, rec_->creator)) return E_OUTOFMEMORY; }
         WCHAR *res = co_dup_u16(s);
         if (!res) return E_OUTOFMEMORY;
         if (!tt_probe_poke_copy(pp, &res, sizeof(res))) { tt_CoTaskMemFree(res); return E_POINTER; }
@@ -5419,7 +5420,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
             tmp.resize(cb);
             if (!tt_probe_peek_copy(tmp.data(), data, cb)) return E_INVALIDARG;
         }
-        tt::ScopedLock l(mstask_lock);
+        tt::SysvScopedLock l(mstask_lock);
         rec_->work_item_data = std::move(tmp);
         rec_->dirty = true;
         return S_OK;
@@ -5432,7 +5433,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         if (!tt_probe_poke_copy(pcb, &z_cb, sizeof(z_cb))) return E_INVALIDARG;
         std::vector<BYTE> data;
         {
-            tt::ScopedLock l(mstask_lock);
+            tt::SysvScopedLock l(mstask_lock);
             if (!tt::try_vec_grow(data, rec_->work_item_data.size())) return E_OUTOFMEMORY;
             data.assign(rec_->work_item_data.begin(), rec_->work_item_data.end());
         }
@@ -5454,15 +5455,15 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     HRESULT WINAPI SetErrorRetryInterval(WORD n) override { (void)n; return E_NOTIMPL; }
     HRESULT WINAPI GetErrorRetryInterval(WORD *n) override { if (!n || !tt_mem_writable(n, sizeof(WORD))) return E_INVALIDARG; return E_NOTIMPL; }
     HRESULT WINAPI SetFlags(DWORD f) override { tt::ScopedLock l(mstask_lock); rec_->flags = f & 0x7FFFu; rec_->dirty = true; return S_OK; }
-    HRESULT WINAPI GetFlags(DWORD *f) override { if (!f) return E_INVALIDARG; DWORD v = 0; { tt::ScopedLock l(mstask_lock); v = rec_->flags; } return tt_probe_poke_copy(f, &v, sizeof(v)) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI GetFlags(DWORD *f) override { if (!f) return E_INVALIDARG; DWORD v = 0; { tt::SysvScopedLock l(mstask_lock); v = rec_->flags; } return tt_probe_poke_copy(f, &v, sizeof(v)) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetAccountInformation(const WCHAR *acct, const WCHAR *pwd) override
-    { (void)pwd; u16str w; if (acct && !probe_wstr(acct, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->account = std::move(w); rec_->has_account = true; rec_->dirty = true; return S_OK; }
+    { (void)pwd; u16str w; if (acct && !probe_wstr(acct, w)) return E_INVALIDARG; tt::SysvScopedLock l(mstask_lock); rec_->account = std::move(w); rec_->has_account = true; rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetAccountInformation(WCHAR **pp) override
     {
         if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
         u16str acct;
         {
-            tt::ScopedLock l(mstask_lock);
+            tt::SysvScopedLock l(mstask_lock);
             if (!rec_->has_account) return (HRESULT)0x80070002u /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */;
             if (!try_assign_u16(acct, rec_->account)) return E_OUTOFMEMORY;
         }
@@ -5504,7 +5505,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
                 }
             }
         }
-        tt::ScopedLock l(mstask_lock);
+        tt::SysvScopedLock l(mstask_lock);
         rec_->app_name = std::move(w);
         rec_->dirty = true;
         return S_OK;
@@ -5513,31 +5514,31 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     {
         if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
         u16str s;
-        { tt::ScopedLock l(mstask_lock); if (!try_assign_u16(s, rec_->app_name)) return E_OUTOFMEMORY; }
+        { tt::SysvScopedLock l(mstask_lock); if (!try_assign_u16(s, rec_->app_name)) return E_OUTOFMEMORY; }
         WCHAR *res = co_dup_u16(s);
         if (!res) return E_OUTOFMEMORY;
         if (!tt_probe_poke_copy(pp, &res, sizeof(res))) { tt_CoTaskMemFree(res); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI SetParameters(const WCHAR *s) override
-    { u16str w; if (s && !probe_wstr(s, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->params = std::move(w); rec_->dirty = true; return S_OK; }
+    { u16str w; if (s && !probe_wstr(s, w)) return E_INVALIDARG; tt::SysvScopedLock l(mstask_lock); rec_->params = std::move(w); rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetParameters(WCHAR **pp) override
     {
         if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
         u16str s;
-        { tt::ScopedLock l(mstask_lock); if (!try_assign_u16(s, rec_->params)) return E_OUTOFMEMORY; }
+        { tt::SysvScopedLock l(mstask_lock); if (!try_assign_u16(s, rec_->params)) return E_OUTOFMEMORY; }
         WCHAR *res = co_dup_u16(s);
         if (!res) return E_OUTOFMEMORY;
         if (!tt_probe_poke_copy(pp, &res, sizeof(res))) { tt_CoTaskMemFree(res); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI SetWorkingDirectory(const WCHAR *s) override
-    { u16str w; if (s && !probe_wstr(s, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->work_dir = std::move(w); rec_->dirty = true; return S_OK; }
+    { u16str w; if (s && !probe_wstr(s, w)) return E_INVALIDARG; tt::SysvScopedLock l(mstask_lock); rec_->work_dir = std::move(w); rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetWorkingDirectory(WCHAR **pp) override
     {
         if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
         u16str s;
-        { tt::ScopedLock l(mstask_lock); if (!try_assign_u16(s, rec_->work_dir)) return E_OUTOFMEMORY; }
+        { tt::SysvScopedLock l(mstask_lock); if (!try_assign_u16(s, rec_->work_dir)) return E_OUTOFMEMORY; }
         WCHAR *res = co_dup_u16(s);
         if (!res) return E_OUTOFMEMORY;
         if (!tt_probe_poke_copy(pp, &res, sizeof(res))) { tt_CoTaskMemFree(res); return E_POINTER; }
@@ -5562,14 +5563,14 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
     HRESULT WINAPI SetTargetComputer(const WCHAR *comp) override
     {
         if (!comp) {
-            tt::ScopedLock l(mstask_lock);
+            tt::SysvScopedLock l(mstask_lock);
             computer_.clear();
             return S_OK;
         }
         u16str w;
         if (!probe_wstr(comp, w)) return E_INVALIDARG;
         if (!is_local_server_name(comp)) return (HRESULT)0x80070035u /* ERROR_BAD_NETPATH */;
-        tt::ScopedLock l(mstask_lock);
+        tt::SysvScopedLock l(mstask_lock);
         computer_ = std::move(w);
         return S_OK;
     }
@@ -5578,7 +5579,7 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
         if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
         u16str name;
         {
-            tt::ScopedLock l(mstask_lock);
+            tt::SysvScopedLock l(mstask_lock);
             if (!try_assign_u16(name, computer_)) return E_OUTOFMEMORY;
         }
         if (name.empty()) {
@@ -5600,7 +5601,7 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
         struct SnapEntry { u16str key, name, cur_file; };
         std::vector<SnapEntry> snap;
         {
-            tt::ScopedLock l(mstask_lock);
+            tt::SysvScopedLock l(mstask_lock);
             if (!tt::try_vec_grow(snap, mstask_store.size())) return E_OUTOFMEMORY;
             for (const auto &kv : mstask_store) {
                 SnapEntry se;
@@ -5617,7 +5618,7 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
             else names.push_back(e.name);
         }
         if (!stale.empty()) {
-            tt::ScopedLock l(mstask_lock);
+            tt::SysvScopedLock l(mstask_lock);
             for (const auto &k : stale) mstask_store.erase(k);
         }
         auto *e = new (std::nothrow) MsEnumWorkItemsImpl(std::move(names));
@@ -5633,14 +5634,14 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
         u16str key = mstask_canonical_name(w);
         u16str path = mstask_job_path(w);
         if (!mstask_file_exists(path)) {
-            tt::ScopedLock l(mstask_lock);
+            tt::SysvScopedLock l(mstask_lock);
             mstask_store.erase(key);
             return (HRESULT)0x80070002u /* ERROR_FILE_NOT_FOUND */;
         }
         u16str stripped = mstask_strip_job_ext(w);
         MsTaskRecPtr rec;
         {
-            tt::ScopedLock l(mstask_lock);
+            tt::SysvScopedLock l(mstask_lock);
             auto it = mstask_store.find(key);
             if (it != mstask_store.end()) {
                 rec = it->second;
@@ -5672,7 +5673,7 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
         u16str path = mstask_job_path(w);
         bool had_mem = false;
         {
-            tt::ScopedLock l(mstask_lock);
+            tt::SysvScopedLock l(mstask_lock);
             auto it = mstask_store.find(key);
             if (it != mstask_store.end()) {
                 mstask_store.erase(it);
@@ -5696,7 +5697,7 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
         u16str path = mstask_job_path(w);
         if (mstask_file_exists(path)) return (HRESULT)0x80070050u /* ERROR_FILE_EXISTS */;
         {
-            tt::ScopedLock l(mstask_lock);
+            tt::SysvScopedLock l(mstask_lock);
             mstask_store.erase(key);
         }
         MsTaskRecPtr rec(new (std::nothrow) MsTaskRecord());
@@ -5724,7 +5725,7 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
         if (mstask_file_exists(path)) return (HRESULT)0x80070050u /* ERROR_FILE_EXISTS */;
         u16str stripped = mstask_strip_job_ext(w);
         if (!mstask_write_job_file(path)) return E_FAIL;
-        tt::ScopedLock l(mstask_lock);
+        tt::SysvScopedLock l(mstask_lock);
         auto sit = mstask_store.find(key);
         if (sit == mstask_store.end() && !tt::try_alloc_probe(sizeof(decltype(mstask_store)::value_type) + 64u))
             return E_OUTOFMEMORY;
@@ -5843,7 +5844,7 @@ static WINAPI HRESULT tt_SetNetScheduleAccountInformation(const WCHAR *server, c
     if (server && !probe_wstr(server, srv)) return E_INVALIDARG;
     if (account && !probe_wstr(account, acc)) return E_INVALIDARG;
     if (password && !probe_wstr(password, pwd)) return E_INVALIDARG;
-    tt::ScopedLock l(mstask_lock);
+    tt::SysvScopedLock l(mstask_lock);
     mstask_ns_account = std::move(acc);
     return S_OK;
 }
@@ -5854,7 +5855,7 @@ static WINAPI HRESULT tt_GetNetScheduleAccountInformation(const WCHAR *server, D
     if (server && !probe_wstr(server, srv)) return E_INVALIDARG;
     u16str acc;
     {
-        tt::ScopedLock l(mstask_lock);
+        tt::SysvScopedLock l(mstask_lock);
         if (!try_assign_u16(acc, mstask_ns_account)) return E_OUTOFMEMORY;
     }
     return copy_u16_to_guest_buf(acc, cc_account, wsz_account);
@@ -5880,7 +5881,7 @@ static WINAPI HRESULT tt_SASetAccountInformation(const WCHAR *server, const WCHA
     if (account && !probe_wstr(account, acc)) return E_INVALIDARG;
     if (password && !probe_wstr(password, pwd)) return E_INVALIDARG;
     u16str jkey = canonical_job_key(job);
-    tt::ScopedLock l(mstask_lock);
+    tt::SysvScopedLock l(mstask_lock);
     auto it = mstask_job_accounts.find(jkey);
     if (it != mstask_job_accounts.end()) it->second = std::move(acc);
     else {
@@ -5899,7 +5900,7 @@ static WINAPI HRESULT tt_SAGetAccountInformation(const WCHAR *server, const WCHA
     u16str jkey = canonical_job_key(job);
     u16str acc;
     {
-        tt::ScopedLock l(mstask_lock);
+        tt::SysvScopedLock l(mstask_lock);
         auto it = mstask_job_accounts.find(jkey);
         if (it == mstask_job_accounts.end()) return (HRESULT)0x80070002u; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
         if (!try_assign_u16(acc, it->second)) return E_OUTOFMEMORY;

@@ -44,6 +44,7 @@
 #include "util/sent_text.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
@@ -1335,7 +1336,7 @@ static UINT drop_files(HANDLE drop, UINT want, std::u16string *file, POINT *pt, 
     return k;
 }
 /* DragQueryFile: 0xFFFFFFFF counts the files; no buffer gives the length of file i, else it is copied */
-static WINAPI UINT tt_DragQueryFileW(HANDLE drop, UINT i, LPWSTR buf, UINT n)
+static WINAPI __attribute__((noinline)) UINT tt_DragQueryFileW(HANDLE drop, UINT i, LPWSTR buf, UINT n)
 {
     std::u16string f;
     UINT c = drop_files(drop, i, &f, nullptr, nullptr);
@@ -1355,7 +1356,7 @@ static WINAPI UINT tt_DragQueryFileW(HANDLE drop, UINT i, LPWSTR buf, UINT n)
     }
     return k;
 }
-static WINAPI UINT tt_DragQueryFileA(HANDLE drop, UINT i, LPSTR buf, UINT n)
+static WINAPI __attribute__((noinline)) UINT tt_DragQueryFileA(HANDLE drop, UINT i, LPSTR buf, UINT n)
 {
     std::u16string f;
     UINT c = drop_files(drop, i, &f, nullptr, nullptr);
@@ -1542,7 +1543,7 @@ static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
         if (!d || !tt_mem_readable(d, sizeof(APPBARDATA_))) return 0;
         memcpy(&in, d, sizeof in);
         if (in.cbSize < sizeof(APPBARDATA_) || !in.hWnd || !tt_window_get(in.hWnd)) return 0;
-        tt::ScopedLock l(appbar_lock);
+        tt::SysvScopedLock l(appbar_lock);
         for (const auto &e : appbar_list) if (e.hWnd == in.hWnd) return 0;
         if (!tt::try_vec_grow(appbar_list, appbar_list.size() + 1)) return 0;
         appbar_list.push_back({ in.hWnd, in.uCallbackMessage, 0, { 0, 0, 0, 0 }, false });
@@ -1556,7 +1557,7 @@ static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
         if (in.cbSize < sizeof(APPBARDATA_)) return 0;
         std::vector<std::pair<HWND, UINT>> notify;
         {
-            tt::ScopedLock l(appbar_lock);
+            tt::SysvScopedLock l(appbar_lock);
             for (auto it = appbar_list.begin(); it != appbar_list.end(); ++it) {
                 if (it->hWnd == in.hWnd) {
                     bool was_pos = it->positioned;
@@ -1594,7 +1595,7 @@ static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
         rc.bottom = std::clamp<LONG>(rc.bottom, set_pos ? rc.top : 0, h);
         std::vector<std::pair<HWND, UINT>> notify;
         {
-            tt::ScopedLock l(appbar_lock);
+            tt::SysvScopedLock l(appbar_lock);
             appbar_adjust_rect_locked(hwnd, edge, rc, w, h, set_pos);
             if (set_pos) {
                 bool changed = false;
@@ -1856,7 +1857,7 @@ static WINAPI ULONG tt_SHChangeNotifyRegister(HWND h, int src, LONG ev, UINT msg
     }
     std::vector<shcn_reg> fresh;
     if (!tt::try_vec_grow(fresh, fresh.size() + 1)) return 0;
-    tt::ScopedLock l(shcn_lock);
+    tt::SysvScopedLock l(shcn_lock);
     HWND rh = reg.hwnd;
     auto hit = shcn_by_hwnd.find(rh);
     if (hit == shcn_by_hwnd.end()) {
@@ -1881,7 +1882,7 @@ static WINAPI ULONG tt_SHChangeNotifyRegister(HWND h, int src, LONG ev, UINT msg
 static WINAPI BOOL tt_SHChangeNotifyDeregister(ULONG id)
 {
     if (!id) return FALSE;
-    tt::ScopedLock l(shcn_lock);
+    tt::SysvScopedLock l(shcn_lock);
     auto iit = shcn_id_hwnd.find(id);
     if (iit == shcn_id_hwnd.end()) return FALSE;
     HWND rh = iit->second;
@@ -1915,7 +1916,7 @@ static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const v
     struct target_t { HWND hwnd; UINT msg; bool new_delivery; };
     std::vector<target_t> targets;
     {
-        tt::ScopedLock l(shcn_lock);
+        tt::SysvScopedLock l(shcn_lock);
         for (auto it = shcn_by_hwnd.begin(); it != shcn_by_hwnd.end();) {
             if (!tt_window_get(it->first)) {
                 for (const shcn_reg &r : it->second) shcn_id_hwnd.erase(r.id);
@@ -2047,7 +2048,7 @@ static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const v
         }
         shcn_async_pkt *evicted = nullptr;
         {
-            tt::ScopedLock l(shcn_lock);
+            tt::SysvScopedLock l(shcn_lock);
             size_t idx = shcn_ring_head++ % SHCN_RING_SIZE;
             evicted = shcn_ring[idx];
             shcn_ring[idx] = pkt;
@@ -2102,7 +2103,7 @@ static void win_prop_drop_gone()
     if (__atomic_load_n(&win_prop_count, __ATOMIC_ACQUIRE) == 0) return;
     std::vector<win_prop_entry> foreign, gone;
     {
-        tt::ScopedLock l(win_prop_lock);
+        tt::SysvScopedLock l(win_prop_lock);
         for (const auto &kv : win_prop_stores) {
             if (!kv.second.win && tt::try_vec_grow(foreign, foreign.size() + 1))
                 foreign.push_back(kv.second);
@@ -2116,7 +2117,7 @@ static void win_prop_drop_gone()
     if (gone.empty()) return;
     std::vector<PropStoreBox *> dead;
     {
-        tt::ScopedLock l(win_prop_lock);
+        tt::SysvScopedLock l(win_prop_lock);
         for (const win_prop_entry &g : gone) {
             auto it = win_prop_stores.find(g.hwnd);
             if (it != win_prop_stores.end() && !it->second.win && it->second.thread == g.thread) {
@@ -2147,7 +2148,7 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
     PropStoreBox *store = nullptr;
     PropStoreBox *stale = nullptr;
     {
-        tt::ScopedLock l(win_prop_lock);
+        tt::SysvScopedLock l(win_prop_lock);
         auto it = win_prop_stores.find(h);
         if (it != win_prop_stores.end()) {
             if (it->second.win != w) {
@@ -2193,7 +2194,7 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
     bool alive = false, oom = false;
     PropStoreBox *stale2 = nullptr;
     {
-        tt::ScopedLock l(win_prop_lock);
+        tt::SysvScopedLock l(win_prop_lock);
         alive = (tt_window_get(h) == w);
         if (alive) {
             auto it = win_prop_stores.find(h);
@@ -3021,7 +3022,7 @@ struct AgileRef final : IAgileReference_ {
         bool need_marshal = false;
         tt::UnwindUndo marshal_undo(nullptr, unwind_marshaling, /*at_end=*/true);
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             while (marshaling && !tt_process_only_exiter()) tt_cond_wait_look(&cv, &mu);
             if (marshaling) return (HRESULT)0x80004004; /* E_ABORT */
             if (!stream) {
@@ -3042,7 +3043,7 @@ struct AgileRef final : IAgileReference_ {
                 : agile_marshal_to_stream(origin_iid, obj, &marg.stream);
             IStream_ *drop_extra = nullptr;
             {
-                tt::ScopedLock l(mu);
+                tt::SysvScopedLock l(mu);
                 if (mhr >= 0 && marg.stream) {
                     if (!stream) stream = marg.stream;
                     else drop_extra = marg.stream;
@@ -3214,7 +3215,7 @@ void ux_theme_unref(ux_theme *t)
 ux_theme *ux_theme_ref(HANDLE h)
 {
     if (!h) return nullptr;
-    tt::ScopedLock l(ux_theme_lock);
+    tt::SysvScopedLock l(ux_theme_lock);
     auto it = ux_live_themes.find((ux_theme *)h);
     if (it == ux_live_themes.end()) return nullptr;
     __atomic_add_fetch(&(*it)->refs, 1, __ATOMIC_ACQ_REL);
@@ -3344,7 +3345,7 @@ HANDLE ux_open_theme(HWND h, LPCWSTR classes, DWORD flags, UINT dpi)
     }
     bool disabled = false, has_subapp = false;
     {
-        tt::ScopedLock l(ux_theme_lock);
+        tt::SysvScopedLock l(ux_theme_lock);
         if (w) ux_window_subapp_state(h, w, &disabled, &has_subapp);
         if (disabled) {
             tt_set_last_error(0x80070490u /* E_PROP_ID_UNSUPPORTED */);
@@ -3363,7 +3364,7 @@ HANDLE ux_open_theme(HWND h, LPCWSTR classes, DWORD flags, UINT dpi)
         return nullptr;
     }
     {
-        tt::ScopedLock l(ux_theme_lock);
+        tt::SysvScopedLock l(ux_theme_lock);
         bool need_win_slot = (w != nullptr && ux_win_themes.find(h) == ux_win_themes.end());
         size_t n1 = 0, n2 = 0, total = 0;
         if (!tt::hash_insert_probe_bytes(ux_live_themes, &n1) ||
@@ -4077,7 +4078,7 @@ static WINAPI HRESULT tt_CloseThemeData(HANDLE h)
     if (!h) return E_HANDLE_;
     ux_theme *t = nullptr;
     {
-        tt::ScopedLock l(ux_theme_lock);
+        tt::SysvScopedLock l(ux_theme_lock);
         auto it = ux_live_themes.find((ux_theme *)h);
         if (it == ux_live_themes.end()) return E_HANDLE_;
         t = *it;
@@ -4114,7 +4115,7 @@ static WINAPI HRESULT tt_SetWindowTheme(HWND h, LPCWSTR app, LPCWSTR id)
     if (tt_window *w = tt_window_get(h)) {
         bool disable = app && !app0 && id && !id0;
         bool has_subapp = app && app0 != 0;
-        tt::ScopedLock l(ux_theme_lock);
+        tt::SysvScopedLock l(ux_theme_lock);
         if (!disable && !has_subapp) ux_subapp_wins.erase(h);
         else {
             auto it = ux_subapp_wins.find(h);
@@ -4289,7 +4290,7 @@ static pthread_mutex_t paint_lock = PTHREAD_MUTEX_INITIALIZER;
 static paint_buffer *paint_buf_ref(HANDLE h, bool take = false)
 {
     paint_buffer *b = nullptr;
-    tt::ScopedLock l(paint_lock);
+    tt::SysvScopedLock l(paint_lock);
     auto it = paint_live.find((paint_buffer *)h);
     if (h && it != paint_live.end()) {
         b = *it;
@@ -4378,7 +4379,7 @@ static WINAPI HANDLE tt_BeginBufferedPaint(HDC target, const RECT *rc, int forma
     if (pp && (pps.dwFlags & 1 /* BPPF_ERASE */)) memset(b->bits, 0, (size_t)w * h * 4);
     bool pushed = false;
     {
-        tt::ScopedLock l(paint_lock);
+        tt::SysvScopedLock l(paint_lock);
         if (tt::try_hash_insert_probe(paint_live)) {
             b->refs = 2; /* 1 table ref + 1 pin ref across poke to prevent pointer-reuse ABA */
             paint_live.insert(b);
@@ -4394,7 +4395,7 @@ static WINAPI HANDLE tt_BeginBufferedPaint(HDC target, const RECT *rc, int forma
     if (!tt_probe_poke_copy(out, &mem, sizeof mem)) {
         bool owned = false;
         {
-            tt::ScopedLock l(paint_lock);
+            tt::SysvScopedLock l(paint_lock);
             auto it = paint_live.find(b);
             if (it != paint_live.end()) { paint_live.erase(it); owned = true; }
         }
@@ -4555,7 +4556,7 @@ static void paint_anim_sweep_dead(void)
     if (__atomic_load_n(&anim_live_count, __ATOMIC_ACQUIRE) == 0) return;
     std::vector<paint_anim *> dead;
     {
-        tt::ScopedLock l(anim_lock);
+        tt::SysvScopedLock l(anim_lock);
         for (auto it = anim_by_hwnd.begin(); it != anim_by_hwnd.end();) {
             auto &v = it->second;
             size_t keep = 0;
@@ -4662,7 +4663,7 @@ static WINAPI HANDLE tt_BeginBufferedAnimation(HWND w, HDC target, const RECT *r
     bool oom = !tt::try_vec_grow(fresh, 1);
     if (!oom) {
         fresh.push_back(a);
-        tt::ScopedLock l(anim_lock);
+        tt::SysvScopedLock l(anim_lock);
         auto hit = anim_by_hwnd.find(w);
         if (hit == anim_by_hwnd.end()) {
             if (!tt::try_hash_insert_probe(anim_by_hwnd)) {
@@ -4708,7 +4709,7 @@ static WINAPI HRESULT tt_EndBufferedAnimation(HANDLE h, BOOL update)
     std::vector<paint_anim *> dead;
     bool keep_running = false;
     {
-        tt::ScopedLock l(anim_lock);
+        tt::SysvScopedLock l(anim_lock);
         auto it = anim_to_hwnd.find((paint_anim *)h);
         if (it == anim_to_hwnd.end() || it->first->ended) { tt_set_last_error(0); return (HRESULT)0x80004005u /* E_FAIL */; }
         a = it->first;
@@ -4775,7 +4776,7 @@ static WINAPI BOOL tt_BufferedPaintRenderAnimation(HWND w, HDC dc)
     tt_window *win = tt_window_get(w);
     paint_anim *a = nullptr;
     {
-        tt::ScopedLock l(anim_lock);
+        tt::SysvScopedLock l(anim_lock);
         auto hit = anim_by_hwnd.find(w);
         if (hit != anim_by_hwnd.end()) {
             for (paint_anim *cand : hit->second) {
@@ -4803,7 +4804,7 @@ static WINAPI BOOL tt_BufferedPaintRenderAnimation(HWND w, HDC dc)
     if (finished) {
         bool removed = false;
         {
-            tt::ScopedLock l(anim_lock);
+            tt::SysvScopedLock l(anim_lock);
             removed = anim_erase_locked(a);
         }
         if (removed) paint_anim_unref(a);
@@ -4818,7 +4819,7 @@ static WINAPI HRESULT tt_BufferedPaintStopAllAnimations(HWND w)
     if (__atomic_load_n(&anim_live_count, __ATOMIC_ACQUIRE) == 0) return 0;
     std::vector<paint_anim *> dead;
     {
-        tt::ScopedLock l(anim_lock);
+        tt::SysvScopedLock l(anim_lock);
         auto hit = anim_by_hwnd.find(w);
         if (hit != anim_by_hwnd.end()) {
             auto &v = hit->second;
@@ -5087,7 +5088,7 @@ static WINAPI HRESULT tt_EnableThemeDialogTexture(HWND w, DWORD f)
     DWORD need_mode = 0;
     bool oom = false;
     {
-        tt::ScopedLock l(ux_theme_lock);
+        tt::SysvScopedLock l(ux_theme_lock);
         auto it = ux_dlg_textures.find(w);
         if (it != ux_dlg_textures.end() && it->second.win != win) {
             if (it->second.brush || it->second.bmp) {
@@ -5126,7 +5127,7 @@ static WINAPI HRESULT tt_EnableThemeDialogTexture(HWND w, DWORD f)
         ux_make_dlg_brush(need_mode, &new_br, &new_bmp);
         bool stored = false;
         {
-            tt::ScopedLock l(ux_theme_lock);
+            tt::SysvScopedLock l(ux_theme_lock);
             auto it = ux_dlg_textures.find(w);
             if (it != ux_dlg_textures.end() && it->second.win == win && it->second.active &&
                 ux_dlg_brush_mode(it->second.flags) == need_mode && !it->second.brush) {
@@ -5143,7 +5144,7 @@ BOOL tt_ux_is_dialog_texture_enabled(HWND w)
     tt_window *win = w ? tt_window_get(w) : nullptr;
     if (!win) return FALSE;
     if (__atomic_load_n(&ux_hwnd_count, __ATOMIC_ACQUIRE) == 0) return FALSE;
-    tt::ScopedLock l(ux_theme_lock);
+    tt::SysvScopedLock l(ux_theme_lock);
     auto it = ux_dlg_textures.find(w);
     if (it != ux_dlg_textures.end() && it->second.win == win)
         return (it->second.flags && !(it->second.flags & 1u)) ? TRUE : FALSE;
@@ -5156,7 +5157,7 @@ static void ux_refresh_dlg_brush(HWND w, bool activate)
     if (__atomic_load_n(&ux_hwnd_count, __ATOMIC_ACQUIRE) == 0) return;
     DWORD need_mode = 0;
     {
-        tt::ScopedLock l(ux_theme_lock);
+        tt::SysvScopedLock l(ux_theme_lock);
         auto it = ux_dlg_textures.find(w);
         if (it != ux_dlg_textures.end() && it->second.win == win) {
             ux_dlg_tex &e = it->second;
@@ -5175,7 +5176,7 @@ static void ux_refresh_dlg_brush(HWND w, bool activate)
     HANDLE new_br = nullptr, new_bmp = nullptr, old_br = nullptr, old_bmp = nullptr;
     ux_make_dlg_brush(need_mode, &new_br, &new_bmp);
     {
-        tt::ScopedLock l(ux_theme_lock);
+        tt::SysvScopedLock l(ux_theme_lock);
         bool stored = false;
         auto it = ux_dlg_textures.find(w);
         if (it != ux_dlg_textures.end() && it->second.win == win && it->second.active &&
@@ -5198,7 +5199,7 @@ HANDLE tt_ux_dialog_ctlcolor(HWND dlg, UINT msg, HDC hdc, HWND child)
     if (__atomic_load_n(&ux_hwnd_count, __ATOMIC_ACQUIRE) == 0) return nullptr;
     HANDLE br = nullptr;
     {
-        tt::ScopedLock l(ux_theme_lock);
+        tt::SysvScopedLock l(ux_theme_lock);
         auto it = ux_dlg_textures.find(dlg);
         if (it != ux_dlg_textures.end() && it->second.win == win) {
             if (it->second.active && ux_dlg_brush_mode(it->second.flags)) br = it->second.brush;
@@ -5243,7 +5244,7 @@ extern "C" void tt_shell_window_destroyed(HWND h)
     if (__builtin_expect(__atomic_load_n(&appbar_count, __ATOMIC_ACQUIRE) != 0, 0)) {
         std::vector<std::pair<HWND, UINT>> appbar_notify;
         {
-            tt::ScopedLock l(appbar_lock);
+            tt::SysvScopedLock l(appbar_lock);
             for (auto it = appbar_list.begin(); it != appbar_list.end(); ++it) {
                 if (it->hWnd == h) {
                     bool was_pos = it->positioned;
@@ -5263,7 +5264,7 @@ extern "C" void tt_shell_window_destroyed(HWND h)
         appbar_notify_list(appbar_notify);
     }
     if (__builtin_expect(__atomic_load_n(&shcn_count, __ATOMIC_ACQUIRE) != 0, 0)) {
-        tt::ScopedLock l(shcn_lock);
+        tt::SysvScopedLock l(shcn_lock);
         auto it = shcn_by_hwnd.find(h);
         if (it != shcn_by_hwnd.end()) {
             for (const shcn_reg &r : it->second) shcn_id_hwnd.erase(r.id);
@@ -5274,7 +5275,7 @@ extern "C" void tt_shell_window_destroyed(HWND h)
     if (__builtin_expect(__atomic_load_n(&ux_hwnd_count, __ATOMIC_ACQUIRE) != 0, 0)) {
         HANDLE dead_br = nullptr, dead_bmp = nullptr;
         {
-            tt::ScopedLock l(ux_theme_lock);
+            tt::SysvScopedLock l(ux_theme_lock);
             ux_win_themes.erase(h);
             ux_subapp_wins.erase(h);
             auto it = ux_dlg_textures.find(h);
@@ -5290,7 +5291,7 @@ extern "C" void tt_shell_window_destroyed(HWND h)
     if (__builtin_expect(__atomic_load_n(&win_prop_count, __ATOMIC_ACQUIRE) != 0, 0)) {
         PropStoreBox *dead_store = nullptr;
         {
-            tt::ScopedLock l(win_prop_lock);
+            tt::SysvScopedLock l(win_prop_lock);
             auto it = win_prop_stores.find(h);
             if (it != win_prop_stores.end()) {
                 dead_store = it->second.store;
@@ -5303,7 +5304,7 @@ extern "C" void tt_shell_window_destroyed(HWND h)
     if (__builtin_expect(__atomic_load_n(&anim_live_count, __ATOMIC_ACQUIRE) != 0, 0)) {
         std::vector<paint_anim *> dead_anims;
         {
-            tt::ScopedLock l(anim_lock);
+            tt::SysvScopedLock l(anim_lock);
             auto it = anim_by_hwnd.find(h);
             if (it != anim_by_hwnd.end()) {
                 dead_anims.swap(it->second);
@@ -5341,7 +5342,7 @@ static WINAPI HANDLE tt_GetWindowTheme(HWND w)
         return nullptr;
     }
     if (__atomic_load_n(&ux_hwnd_count, __ATOMIC_ACQUIRE) == 0) return nullptr;
-    tt::ScopedLock l(ux_theme_lock);
+    tt::SysvScopedLock l(ux_theme_lock);
     auto it = ux_win_themes.find(w);
     if (it == ux_win_themes.end()) return nullptr;
     if (it->second.win != win) {
@@ -5794,7 +5795,7 @@ class StdAccessible final : public IAccessible_acc {
     AccEnumVariantTearOff enum_var_{ this };
     AccServiceProviderTearOff svc_prov_{ this };
 
-    static bool is_self(const AccVar_ &v)
+    static __attribute__((noinline)) bool is_self(const AccVar_ &v)
     {
         AccVar_ cur = v;
         if (cur.vt == (VT_VARIANT | 0x4000 /* VT_BYREF */)) {
@@ -5814,7 +5815,7 @@ public:
     LONG objid() const { return objid_; }
     ULONG &enum_idx() { return enum_idx_; }
 
-    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI __attribute__((noinline)) TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         GUID g{};
@@ -6377,7 +6378,7 @@ public:
         tt::AppCall app;
         return self->inner_->QueryInterface(*pg, out);
     }
-    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI __attribute__((noinline)) TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         GUID g{};
@@ -6748,7 +6749,7 @@ static WINAPI LRESULT tt_LresultFromObject(const GUID *riid, WPARAM wParam, tt::
         }
     }
     if (!tok && dir.empty()) {
-        tt::ScopedLock l(acc_lres_lock);
+        tt::SysvScopedLock l(acc_lres_lock);
         if (tt::try_hash_insert_probe(acc_lres_table)) {
             for (int tries = 0; tries < 256; tries++) {
                 uint32_t cand = next_cand();
@@ -6775,7 +6776,7 @@ static WINAPI HRESULT tt_ObjectFromLresult(LRESULT lResult, const GUID *riid, WP
     tt::TryBuf bytes;
     bool found = false;
     {
-        tt::ScopedLock l(acc_lres_lock);
+        tt::SysvScopedLock l(acc_lres_lock);
         auto it = acc_lres_table.find(lResult);
         if (it != acc_lres_table.end()) {
             bytes = std::move(it->second);
@@ -7334,7 +7335,7 @@ static WINAPI HRESULT tt_AccSetRunningUtilityState(HWND hwndApp, DWORD dwUtility
     tt_window *w = hwndApp ? tt_window_get(hwndApp) : nullptr;
     if (!w) return E_INVALIDARG_;
     if (dwUtilityStateMask & ~0x3u) return E_INVALIDARG_; /* ANRUS_ON_SCREEN_KEYBOARD_ACTIVE | ANRUS_TOUCH_MODIFICATION_ACTIVE */
-    tt::ScopedLock l(acc_util_lock);
+    tt::SysvScopedLock l(acc_util_lock);
     bool found = false;
     size_t keep = 0;
     for (size_t i = 0; i < acc_util_state.size(); i++) {
@@ -7365,7 +7366,7 @@ static WINAPI HRESULT tt_AccGetRunningUtilityState(HWND hwndApp, DWORD dwUtility
     }
     DWORD st = 0;
     {
-        tt::ScopedLock l(acc_util_lock);
+        tt::SysvScopedLock l(acc_util_lock);
         size_t keep = 0;
         for (size_t i = 0; i < acc_util_state.size(); i++) {
             if (tt_window_get(acc_util_state[i].hwnd) != acc_util_state[i].win) continue;
@@ -7465,7 +7466,7 @@ static WINAPI HRESULT tt_SetCurrentProcessExplicitAppUserModelID(const WCHAR *id
     memcpy(copy, tmp.c_str(), (n + 1) * sizeof(WCHAR));
     WCHAR *old = nullptr;
     {
-        tt::ScopedLock lk(appid_lock);
+        tt::SysvScopedLock lk(appid_lock);
         old = explicit_appid_owned;
         explicit_appid_owned = copy;
         if (RTL_USER_PROCESS_PARAMETERS *p = process_params(true)) {
@@ -7490,7 +7491,7 @@ static WINAPI HRESULT tt_GetCurrentProcessExplicitAppUserModelID(WCHAR **out)
     std::u16string snap;
     bool have = false;
     {
-        tt::ScopedLock lk(appid_lock);
+        tt::SysvScopedLock lk(appid_lock);
         RTL_USER_PROCESS_PARAMETERS *p = process_params();
         DWORD flags = 0;
         void *buf = nullptr;
@@ -7757,7 +7758,7 @@ struct MultiQueryAssociations final : tt::Com<MultiQueryAssociations, tt_shell_e
     }
     bool snapshot(std::vector<tt::ComPtr<tt_shell_ext_com::IQueryAssociations_se_>> &out)
     {
-        tt::ScopedLock lk(lock);
+        tt::SysvScopedLock lk(lock);
         size_t bytes = 0;
         if (items.empty()) return true;
         if (items.size() > out.max_size() || !tt::checked_mul(items.size(), sizeof(items[0]), &bytes) || !tt::try_alloc_probe(bytes))
@@ -7776,7 +7777,7 @@ struct MultiQueryAssociations final : tt::Com<MultiQueryAssociations, tt_shell_e
         next.reserve(1);
         next.push_back(std::move(one));
         {
-            tt::ScopedLock lk(lock);
+            tt::SysvScopedLock lk(lock);
             old.swap(items);
             items.swap(next);
         }
@@ -8112,7 +8113,7 @@ struct UndoUnitsEnum final : IEnumOleUndoUnits_se_ {
         tt::UnwindUndo b_undo(batch, rel_batch);
         bool oom = false;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             size_t take = std::min<size_t>((size_t)cElt, items_.size() - idx_);
             if (take && !tt::try_vec_grow(*batch, take)) {
                 oom = true;
@@ -8179,7 +8180,7 @@ struct UndoUnitsEnum final : IEnumOleUndoUnits_se_ {
         std::vector<UnitNode *> copy;
         size_t cur_idx = 0;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!items_.empty() && !tt::try_vec_grow(copy, items_.size())) return E_OUTOFMEMORY;
             for (UnitNode *n : items_) {
                 if (n) n->pin();
@@ -8270,7 +8271,7 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
         self_refs.hold(this);
         ParentNode *outer = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!enabled_) return S_OK;
             if (!open_.empty()) {
                 outer = open_.back();
@@ -8287,7 +8288,7 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
         if (!node) return E_OUTOFMEMORY;
         bool oom = false;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!enabled_) {
                 /* released off-lock below */
             } else if (!open_.empty()) {
@@ -8318,7 +8319,7 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
         ParentNode *top = nullptr;
         bool is_top = false;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!enabled_) return S_OK;
             if (open_.empty()) return E_INVALIDARG;
             top = open_.back();
@@ -8342,7 +8343,7 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
         self_refs.hold(this);
         ParentNode *par = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!enabled_) return S_OK;
             if (!open_.empty()) {
                 par = open_.back();
@@ -8372,7 +8373,7 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
         });
         bool oom = false, disabled = false;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!enabled_) {
                 disabled = true;
             } else if (!open_.empty()) {
@@ -8426,7 +8427,7 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
         ParentNode *par = nullptr;
         int mode = 0; /* 1=disabled, 2=none open, 3=parent open */
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!enabled_) mode = 1;
             else if (open_.empty()) mode = 2;
             else { mode = 3; par = open_.back(); par->pin(); }
@@ -8452,7 +8453,7 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
         tt::UnwindUndo dp_u(dp, free_dp);
         HRESULT err = S_OK;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!open_.empty()) {
                 err = (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
             } else if (!pUU) {
@@ -8505,7 +8506,7 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
         tt::UnwindUndo run_u(run, free_run);
         HRESULT err = S_OK;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             auto &stk = is_redo ? redo_ : undo_;
             if (!open_.empty() || state_ != Base) {
                 err = (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
@@ -8549,7 +8550,7 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
         run_u.end();
         delete run;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             state_ = Base;
             state_u.end();
         }
@@ -8563,7 +8564,7 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
         *pp = nullptr;
         std::vector<UnitNode *> snap;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             const auto &stk = is_redo ? redo_ : undo_;
             if (!stk.empty() && !tt::try_vec_grow(snap, stk.size())) return E_OUTOFMEMORY;
             /* OLE Undo enumerators yield most-recent (top of stack) first */
@@ -8592,7 +8593,7 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
         self_refs.hold(this);
         UnitNode *top = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             const auto &stk = is_redo ? redo_ : undo_;
             if (stk.empty()) return E_FAIL;
             top = stk.back();
@@ -8644,7 +8645,7 @@ static WINAPI HANDLE tt_PifMgr_OpenProperties(const WCHAR *pszApp, const WCHAR *
     if (!pszApp || !tt_mem_readable(pszApp, sizeof(WCHAR))) return nullptr;
     uintptr_t h = (__atomic_fetch_add(&g_pif_seq, 1, __ATOMIC_RELAXED) << 2) | 1u;
     {
-        tt::ScopedLock lk(g_pif_lock);
+        tt::SysvScopedLock lk(g_pif_lock);
         if (tt::try_hash_insert_probe(g_pif_map)) g_pif_map.emplace(h, PifEntry_{});
         else h = 0;
     }
@@ -8666,7 +8667,7 @@ static WINAPI int tt_PifMgr_GetProperties(HANDLE hProps, const char *pszGroup, v
     int ret = 0;
     std::vector<uint8_t> snap;
     {
-        tt::ScopedLock lk(g_pif_lock);
+        tt::SysvScopedLock lk(g_pif_lock);
         auto it = g_pif_map.find((uintptr_t)hProps);
         if (it != g_pif_map.end()) {
             auto pit = it->second.props.find(key);
@@ -8706,7 +8707,7 @@ static WINAPI int tt_PifMgr_SetProperties(HANDLE hProps, const char *pszGroup, c
     if (!tt_peek_copy(v.data(), lpProps, (size_t)cbProps)) return 0;
     int ret = 0;
     {
-        tt::ScopedLock lk(g_pif_lock);
+        tt::SysvScopedLock lk(g_pif_lock);
         auto it = g_pif_map.find((uintptr_t)hProps);
         if (it != g_pif_map.end()) {
             auto pit = it->second.props.find(key);
@@ -8725,7 +8726,7 @@ static WINAPI HANDLE tt_PifMgr_CloseProperties(HANDLE hProps, UINT flOpt)
 {
     (void)flOpt;
     if (!hProps) return nullptr;
-    tt::ScopedLock lk(g_pif_lock);
+    tt::SysvScopedLock lk(g_pif_lock);
     g_pif_map.erase((uintptr_t)hProps);
     return nullptr;
 }

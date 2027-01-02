@@ -24,6 +24,7 @@
 #include "util/guest_probe.h"
 #include "util/muldiv64.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <limits>
 #include <new>
@@ -337,7 +338,7 @@ static WINAPI LSERR msls_obj_create_ils(void *pols, void *plsc, const void *plsc
     if (!o) return lserrOutOfMemory;
     bool ok = false;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         if (tt::try_hash_insert_probe(g_ils_objs)) {
             g_ils_objs.insert(o);
             ok = true;
@@ -347,7 +348,7 @@ static WINAPI LSERR msls_obj_create_ils(void *pols, void *plsc, const void *plsc
     if (!tt_poke(ppilsobj, (void *)o)) {
         bool erased = false;
         {
-            tt::ScopedLock lk(g_msls_lock);
+            tt::SysvScopedLock lk(g_msls_lock);
             if (g_ils_objs.erase(o)) { o->magic = 0; erased = true; }
         }
         if (erased) delete o;
@@ -359,7 +360,7 @@ static WINAPI LSERR msls_obj_destroy_ils(void *pilsobj)
 {
     auto *o = (BuiltinIlsObj *)pilsobj;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         if (!o || !g_ils_objs.erase(o)) return lserrInvalidParameter;
         o->magic = 0;
     }
@@ -373,7 +374,7 @@ static WINAPI LSERR msls_obj_set_doc(void *pilsobj, const void *plsdn)
     tt::ScopedLock lk(g_msls_lock);
     return (o && g_ils_objs.count(o) && o->magic == 0x494C534Fu) ? lserrNone : lserrInvalidParameter;
 }
-static WINAPI LSERR msls_obj_create_ln(void *pilsobj, void **pplnobj)
+static WINAPI __attribute__((no_stack_protector)) LSERR msls_obj_create_ln(void *pilsobj, void **pplnobj)
 {
     auto *o = (BuiltinIlsObj *)pilsobj;
     if (!pplnobj || !tt_mem_writable(pplnobj, sizeof(*pplnobj))) return lserrNullOutputParameter;
@@ -406,7 +407,7 @@ static WINAPI LSERR msls_obj_destroy_ln(void *plnobj)
 {
     auto *ln = (BuiltinLnObj *)plnobj;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         if (!ln || !g_ln_objs.erase(ln)) return lserrInvalidParameter;
         ln->magic = 0;
     }
@@ -621,7 +622,7 @@ static WINAPI LSERR tt_LsCreateContext(const void *plsci, void **pplsc)
     if (!ctx) return lserrOutOfMemory;
     bool ok = false;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         if (tt::try_hash_insert_probe(g_contexts)) {
             g_contexts.insert(ctx);
             ok = true;
@@ -631,7 +632,7 @@ static WINAPI LSERR tt_LsCreateContext(const void *plsci, void **pplsc)
     if (!tt_poke(pplsc, (void *)ctx)) {
         bool erased = false;
         {
-            tt::ScopedLock lk(g_msls_lock);
+            tt::SysvScopedLock lk(g_msls_lock);
             if (g_contexts.erase(ctx)) { ctx->magic = 0; erased = true; }
         }
         if (erased) delete ctx;
@@ -645,7 +646,7 @@ static WINAPI LSERR tt_LsDestroyContext(void *plsc)
     if (!plsc) return lserrNone;   /* Win11 26100: NULL context is a no-op */
     LsContext *to_del = nullptr;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsContext *ctx = valid_ctx_locked(plsc);
         if (!ctx) return lserrInvalidContext;
         if (ctx->active_lines > 0 || ctx->active_sublines > 0 || !ctx->subline_stack.empty()) return lserrContextInUse;
@@ -663,7 +664,7 @@ static WINAPI LSERR tt_LsSetDoc(void *plsc, BOOL fDisplay, BOOL fPresEqualRef, c
     LSDEVRES_ res = *plsdevres;
     if (res.dxrInch == 0 || res.dyrInch == 0 || (fDisplay && (res.dxpInch == 0 || res.dypInch == 0)))
         return lserrInvalidDeviceResolution;
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     LsContext *ctx = valid_ctx_locked(plsc);
     if (!ctx) return lserrInvalidContext;
     ctx->f_display = fDisplay;
@@ -679,7 +680,7 @@ static WINAPI LSERR tt_LsSetBreaking(void *plsc, DWORD cBrkClasses, const void *
         return lserrInvalidParameter;
     if (cBrkCond && (!rgbrkcond || !tt_mem_readable(rgbrkcond, cBrkCond)))
         return lserrInvalidParameter;
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     LsContext *ctx = valid_ctx_locked(plsc);
     if (!ctx) return lserrInvalidContext;
     ctx->brk_classes = cBrkClasses;
@@ -693,7 +694,7 @@ static WINAPI LSERR tt_LsSetCompression(void *plsc, DWORD cPriorities, DWORD cMo
         return lserrInvalidParameter;
     if (cCompCond && (!rgcompcond || !tt_mem_readable(rgcompcond, cCompCond)))
         return lserrInvalidParameter;
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     LsContext *ctx = valid_ctx_locked(plsc);
     if (!ctx) return lserrInvalidContext;
     ctx->comp_priorities = cPriorities;
@@ -708,7 +709,7 @@ static WINAPI LSERR tt_LsSetExpansion(void *plsc, DWORD cModWidthClasses, const 
         return lserrInvalidParameter;
     if (cExpanCond && (!rgexpancond || !tt_mem_readable(rgexpancond, cExpanCond)))
         return lserrInvalidParameter;
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     LsContext *ctx = valid_ctx_locked(plsc);
     if (!ctx) return lserrInvalidContext;
     ctx->expan_classes = cModWidthClasses;
@@ -720,7 +721,7 @@ static WINAPI LSERR tt_LsSetModWidthPairs(void *plsc, DWORD cModWidthClasses, co
     size_t cells = 0;
     if (cModWidthClasses && (!rgmodwidth || !tt::checked_mul((size_t)cModWidthClasses, (size_t)cModWidthClasses, &cells) || !tt_mem_readable(rgmodwidth, cells)))
         return lserrInvalidParameter;
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     LsContext *ctx = valid_ctx_locked(plsc);
     if (!ctx) return lserrInvalidContext;
     ctx->modwidth_classes = cModWidthClasses;
@@ -750,7 +751,7 @@ static WINAPI LSERR tt_LsCreateLine(void *plsc, LSCP cpFirst, LONG duaColumn,
 
     LSERR ins_err = lserrNone;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsContext *ctx = valid_ctx_locked(plsc);
         if (!ctx) {
             ins_err = lserrInvalidContext;
@@ -794,7 +795,7 @@ static WINAPI LSERR tt_LsCreateLine(void *plsc, LSCP cpFirst, LONG duaColumn,
     if (poke_err != lserrNone) {
         bool erased = false;
         {
-            tt::ScopedLock lk(g_msls_lock);
+            tt::SysvScopedLock lk(g_msls_lock);
             if (g_lines.erase(line)) {
                 if (line->main_subline) destroy_subline_locked(line->main_subline);
                 if (valid_ctx_locked(plsc) && line->ctx->active_lines > 0) line->ctx->active_lines--;
@@ -812,7 +813,7 @@ static WINAPI LSERR tt_LsDestroyLine(void *plsc, void *plsline)
 {
     LsLine *to_del = nullptr;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsContext *ctx = valid_ctx_locked(plsc);
         if (!ctx) return lserrInvalidContext;
         LsLine *line = valid_line_locked(plsline);
@@ -833,7 +834,7 @@ static WINAPI LSERR tt_LsDisplayLine(void *plsline, const LSPOINT_ *pptorg, UINT
     (void)kdispmode;
     if (!pptorg || !tt_mem_readable(pptorg, sizeof(LSPOINT_))) return lserrInvalidParameter;
     if (prectClip && !tt_mem_readable(prectClip, sizeof(LSRECT_))) return lserrInvalidParameter;
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     LsLine *line = valid_line_locked(plsline);
     if (!line) return lserrInvalidLine;
     if (line->main_subline) line->main_subline->done_display = true;
@@ -844,13 +845,13 @@ static WINAPI LSERR tt_LsEnumLine(void *plsline, BOOL fReverseOrder, BOOL fGeome
 {
     (void)fReverseOrder;
     if (fGeometryNeeded && (!pptorg || !tt_mem_readable(pptorg, sizeof(LSPOINT_)))) return lserrInvalidParameter;
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     return valid_line_locked(plsline) ? lserrNone : lserrInvalidLine;
 }
 
 static WINAPI LSERR tt_LsModifyLineHeight(void *plsc, void *plsline, LONG dvpAbove, LONG dvpAscent, LONG dvpDescent, LONG dvpBelow)
 {
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     LsContext *ctx = valid_ctx_locked(plsc);
     if (!ctx) return lserrInvalidContext;
     LsLine *line = valid_line_locked(plsline);
@@ -868,7 +869,7 @@ static WINAPI LSERR tt_LsQueryFLineEmpty(void *plsline, BOOL *pfEmpty)
     if (!pfEmpty || !tt_mem_writable(pfEmpty, sizeof(*pfEmpty))) return lserrNullOutputParameter;
     BOOL empty = TRUE;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsLine *line = valid_line_locked(plsline);
         if (!line) return lserrInvalidLine;
         empty = (!line->main_subline || line->main_subline->dnodes.empty()) ? TRUE : FALSE;
@@ -886,7 +887,7 @@ static WINAPI LSERR tt_LsQueryLineDup(void *plsline, LONG *pdupStart, LONG *pdup
         return lserrNullOutputParameter;
     LONG s = 0, lim = 0, tr = 0;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsLine *line = valid_line_locked(plsline);
         if (!line) return lserrInvalidLine;
         s = line->dup_start;
@@ -908,7 +909,7 @@ static WINAPI LSERR tt_LsGetLineDur(void *plsc, void *plsline, LONG *pdurInclTra
         return lserrNullOutputParameter;
     LONG incl = 0, excl = 0;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsContext *ctx = valid_ctx_locked(plsc);
         if (!ctx) return lserrInvalidContext;
         LsLine *line = valid_line_locked(plsline);
@@ -929,7 +930,7 @@ static WINAPI LSERR tt_LsGetMinDurBreaks(void *plsc, void *plsline, LONG *pdurMi
         return lserrNullOutputParameter;
     LONG min_i = 0, min_e = 0;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsContext *ctx = valid_ctx_locked(plsc);
         if (!ctx) return lserrInvalidContext;
         LsLine *line = valid_line_locked(plsline);
@@ -956,7 +957,7 @@ static LSERR query_subline_cp_impl(LsSubline *sub, LSCP cpQuery, DWORD nDepthMax
     LSQOUT_ q = {};
     LSTEXTCELL_ cell = {};
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         if (!valid_subline_locked(sub)) return lserrInvalidSubline;
         q.plssubl = sub;
         q.cpFirstSubline = sub->cp_first;
@@ -1008,7 +1009,7 @@ static LSERR query_subline_pt_impl(LsSubline *sub, const LSPOINTUV_ *ptQuery, DW
     LSQOUT_ q = {};
     LSTEXTCELL_ cell = {};
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         if (!valid_subline_locked(sub)) return lserrInvalidSubline;
         q.plssubl = sub;
         q.cpFirstSubline = sub->cp_first;
@@ -1047,7 +1048,7 @@ static WINAPI LSERR tt_LsQueryLineCpPpoint(void *plsline, LSCP cpQuery, DWORD nD
 {
     LsSubline *sub = nullptr;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsLine *line = valid_line_locked(plsline);
         if (!line) return lserrInvalidLine;
         sub = line->main_subline;
@@ -1059,7 +1060,7 @@ static WINAPI LSERR tt_LsQueryLinePointPcp(void *plsline, const LSPOINTUV_ *ptQu
 {
     LsSubline *sub = nullptr;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsLine *line = valid_line_locked(plsline);
         if (!line) return lserrInvalidLine;
         sub = line->main_subline;
@@ -1073,7 +1074,7 @@ static WINAPI LSERR tt_LsQueryTextCellDetails(void *plsline, const void *pdobj, 
 {
     (void)pdobj; (void)cpStartCell;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         if (!valid_line_locked(plsline)) return lserrInvalidLine;
     }
     size_t cb = 0;
@@ -1110,7 +1111,7 @@ static WINAPI LSERR tt_LsCreateSubline(void *plsc, LSCP cpFirst, LONG urColumnMa
     if (!sub) return lserrOutOfMemory;
     LSERR ins_err = lserrNone;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsContext *ctx = valid_ctx_locked(plsc);
         if (!ctx) {
             ins_err = lserrInvalidContext;
@@ -1163,7 +1164,7 @@ static WINAPI LSERR tt_LsFinishCurrentSubline(void *plsc, void **pplssubl)
 
 static WINAPI LSERR tt_LsDestroySubline(void *plssubl)
 {
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     LsSubline *sub = valid_subline_locked(plssubl);
     if (!sub) return lserrInvalidSubline;
     if (sub->is_line_main) return lserrWrongSublineState;
@@ -1192,7 +1193,7 @@ static WINAPI LSERR tt_LsFetchAppendToCurrentSubline(void *plsc, DWORD lsdcp, co
     OBJDIM_ dim = {};
     LSERR ins_err = lserrNone;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsContext *ctx = valid_ctx_locked(plsc);
         if (!ctx) ins_err = lserrInvalidContext;
         else if (ctx->subline_stack.empty()) ins_err = lserrWrongSublineState;
@@ -1224,7 +1225,7 @@ static WINAPI LSERR tt_LsFetchAppendToCurrentSubline(void *plsc, DWORD lsdcp, co
         if (pplsdnLast) (void)tt_poke(pplsdnLast, (void *)nullptr);
         bool erased = false;
         {
-            tt::ScopedLock lk(g_msls_lock);
+            tt::SysvScopedLock lk(g_msls_lock);
             if (g_dnodes.erase(dn)) {
                 if (valid_subline_locked(dn->subline)) {
                     auto &v = dn->subline->dnodes;
@@ -1265,7 +1266,7 @@ static WINAPI LSERR tt_LsAppendRunToCurrentSubline(void *plsc, void *plsrun, con
     if (!dn) return lserrOutOfMemory;
     LSERR ins_err = lserrNone;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsContext *ctx = valid_ctx_locked(plsc);
         if (!ctx) ins_err = lserrInvalidContext;
         else if (ctx->subline_stack.empty()) ins_err = lserrWrongSublineState;
@@ -1284,7 +1285,7 @@ static WINAPI LSERR tt_LsAppendRunToCurrentSubline(void *plsc, void *plsrun, con
     if (!tt_poke(pfmtr, (DWORD)0)) {
         bool erased = false;
         {
-            tt::ScopedLock lk(g_msls_lock);
+            tt::SysvScopedLock lk(g_msls_lock);
             if (g_dnodes.erase(dn)) {
                 if (valid_subline_locked(dn->subline)) {
                     auto &v = dn->subline->dnodes;
@@ -1304,7 +1305,7 @@ static WINAPI LSERR tt_LsAppendRunToCurrentSubline(void *plsc, void *plsrun, con
 static WINAPI LSERR tt_LsResetRMInCurrentSubline(void *plsc, LONG urColumnMax)
 {
     if (urColumnMax < 0) return lserrInvalidParameter;
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     LsContext *ctx = valid_ctx_locked(plsc);
     if (!ctx) return lserrInvalidContext;
     if (ctx->subline_stack.empty()) return lserrWrongSublineState;
@@ -1317,7 +1318,7 @@ static WINAPI LSERR tt_LsDisplaySubline(void *plssubl, const LSPOINT_ *pptorg, U
     (void)kdispmode;
     if (!pptorg || !tt_mem_readable(pptorg, sizeof(LSPOINT_))) return lserrInvalidParameter;
     if (prectClip && !tt_mem_readable(prectClip, sizeof(LSRECT_))) return lserrInvalidParameter;
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     LsSubline *sub = valid_subline_locked(plssubl);
     if (!sub) return lserrInvalidSubline;
     sub->done_display = true;
@@ -1328,7 +1329,7 @@ static WINAPI LSERR tt_LsEnumSubline(void *plssubl, BOOL fReverseOrder, BOOL fGe
 {
     (void)fReverseOrder;
     if (fGeometryNeeded && (!pptorg || !tt_mem_readable(pptorg, sizeof(LSPOINT_)))) return lserrInvalidParameter;
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     return valid_subline_locked(plssubl) ? lserrNone : lserrInvalidSubline;
 }
 
@@ -1344,7 +1345,7 @@ static WINAPI LSERR tt_LsQueryPointPcpSubline(void *plssubl, const LSPOINTUV_ *p
 
 static WINAPI LSERR tt_LsMatchPresSubline(void *plssubl)
 {
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     LsSubline *sub = valid_subline_locked(plssubl);
     if (!sub) return lserrInvalidSubline;
     sub->done_pres = true;
@@ -1355,7 +1356,7 @@ static WINAPI LSERR tt_LsCompressSubline(void *plssubl, LONG lPriority, LONG dur
 {
     (void)lPriority;
     if (durTarget < 0) return lserrInvalidParameter;
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     LsSubline *sub = valid_subline_locked(plssubl);
     if (!sub) return lserrInvalidSubline;
     if (sub->dup > durTarget) sub->dup = durTarget;
@@ -1366,7 +1367,7 @@ static WINAPI LSERR tt_LsExpandSubline(void *plssubl, DWORD kjust, LONG durTarge
 {
     (void)kjust;
     if (durTarget < 0) return lserrInvalidParameter;
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     LsSubline *sub = valid_subline_locked(plssubl);
     if (!sub) return lserrInvalidSubline;
     if (sub->dup < durTarget) sub->dup = durTarget;
@@ -1382,7 +1383,7 @@ static WINAPI LSERR tt_LsSqueezeSubline(void *plssubl, LONG durTarget, BOOL *pfS
     BOOL ok = FALSE;
     LONG extra = 0;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsSubline *sub = valid_subline_locked(plssubl);
         if (!sub) return lserrInvalidSubline;
         if (sub->objdim.dur <= durTarget) {
@@ -1402,7 +1403,7 @@ static WINAPI LSERR tt_LsTruncateSubline(void *plssubl, LONG urColumnMax, LSCP *
     if (urColumnMax < 0) return lserrInvalidParameter;
     LSCP cp = 0;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsSubline *sub = valid_subline_locked(plssubl);
         if (!sub) return lserrInvalidSubline;
         cp = sub->cp_lim;
@@ -1431,7 +1432,7 @@ static LSERR find_break_subline_impl(void *plssubl, BOOL fFirstOnLine, LSCP cpTr
     LSCP cp = cpTruncate;
     OBJDIM_ dim = {};
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsSubline *sub = valid_subline_locked(plssubl);
         if (!sub) return lserrInvalidSubline;
         if (cp < sub->cp_first) cp = sub->cp_first;
@@ -1470,7 +1471,7 @@ static WINAPI LSERR tt_LsSetBreakSubline(void *plssubl, DWORD brkkind, DWORD nBr
     if (nBreakRecord && (!rgBreakRecord || !tt_mem_writable(rgBreakRecord, sizeof(DWORD)))) return lserrInvalidParameter;
     if (pnActualBreakRecord && !tt_mem_writable(pnActualBreakRecord, sizeof(DWORD))) return lserrInvalidParameter;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         if (!valid_subline_locked(plssubl)) return lserrInvalidSubline;
     }
     if (pnActualBreakRecord) *pnActualBreakRecord = 0;
@@ -1482,7 +1483,7 @@ static WINAPI LSERR tt_LsGetSpecialEffectsSubline(void *plssubl, UINT *pEffectsF
     if (!pEffectsFlags || !tt_mem_writable(pEffectsFlags, sizeof(UINT))) return lserrNullOutputParameter;
     UINT fx = 0;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsSubline *sub = valid_subline_locked(plssubl);
         if (!sub) return lserrInvalidSubline;
         fx = sub->effects;
@@ -1502,7 +1503,7 @@ static WINAPI LSERR tt_LsdnFinishRegular(void *plsc, DWORD lsdcp, void *plsrun, 
     if (!dn) return lserrOutOfMemory;
     LSERR ins_err = lserrNone;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsContext *ctx = valid_ctx_locked(plsc);
         if (!ctx) ins_err = lserrInvalidContext;
         else if (ctx->subline_stack.empty()) ins_err = lserrWrongSublineState;
@@ -1533,7 +1534,7 @@ static WINAPI LSERR tt_LsdnFinishRegularAddAdvancePen(void *plsc, DWORD lsdcp, v
     if (!pen) return lserrOutOfMemory;
     LSERR ins_err = lserrNone;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsContext *ctx = valid_ctx_locked(plsc);
         if (!ctx || ctx->subline_stack.empty()) ins_err = lserrInvalidContext;
         else {
@@ -1560,7 +1561,7 @@ static WINAPI LSERR tt_LsdnFinishByPen(void *plsc, DWORD lsdcp, void *plsrun, vo
     if (!pen) return lserrOutOfMemory;
     LSERR ins_err = lserrNone;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsContext *ctx = valid_ctx_locked(plsc);
         if (!ctx) ins_err = lserrInvalidContext;
         else if (ctx->subline_stack.empty()) ins_err = lserrWrongSublineState;
@@ -1595,7 +1596,7 @@ static WINAPI LSERR tt_LsdnFinishBySubline(void *plsc, DWORD lsdcp, void *plsrun
     if (!tt::try_vec_grow(dn->child_sublines, 1u)) { delete dn; return lserrOutOfMemory; }
     LSERR ins_err = lserrNone;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsContext *ctx = valid_ctx_locked(plsc);
         LsSubline *child = ctx ? valid_subline_locked(plssubl) : nullptr;
         if (!ctx) ins_err = lserrInvalidContext;
@@ -1634,7 +1635,7 @@ static WINAPI LSERR tt_LsdnFinishByOneChar(void *plsc, LONG dur, const void *pls
 static WINAPI LSERR tt_LsdnFinishDelete(void *plsc, DWORD lsdcp)
 {
     (void)lsdcp;
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     LsContext *ctx = valid_ctx_locked(plsc);
     if (!ctx) return lserrInvalidContext;
     if (ctx->subline_stack.empty()) return lserrWrongSublineState;
@@ -1651,7 +1652,7 @@ static WINAPI LSERR tt_LsdnFinishDelete(void *plsc, DWORD lsdcp)
 static WINAPI LSERR tt_LsdnFinishDeleteAll(void *plsc, DWORD lsdcp)
 {
     (void)lsdcp;
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     LsContext *ctx = valid_ctx_locked(plsc);
     if (!ctx) return lserrInvalidContext;
     if (ctx->subline_stack.empty()) return lserrWrongSublineState;
@@ -1666,7 +1667,7 @@ static WINAPI LSERR tt_LsdnFinishDeleteAll(void *plsc, DWORD lsdcp)
 
 static WINAPI LSERR tt_LsdnDistribute(void *plsc, void *plsdnFirst, void *plsdnLast, LONG dupDistribute)
 {
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     LsContext *ctx = valid_ctx_locked(plsc);
     if (!ctx) return lserrInvalidContext;
     LsDnode *d1 = valid_dnode_locked(plsdnFirst);
@@ -1691,7 +1692,7 @@ static WINAPI LSERR tt_LsdnGetCurTabInfo(void *plsc, LSTABINFO_ *plstabinfo)
     if (!plstabinfo || !tt_mem_writable(plstabinfo, sizeof(LSTABINFO_))) return lserrNullOutputParameter;
     LSTABINFO_ info = {};
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsContext *ctx = valid_ctx_locked(plsc);
         if (!ctx) return lserrInvalidContext;
         if (!ctx->tab_pending) return lserrCurrentDnodeIsNotTab;
@@ -1706,7 +1707,7 @@ static WINAPI LSERR tt_LsdnGetDup(void *plsc, void *plsdn, LONG *pdup)
     if (!pdup || !tt_mem_writable(pdup, sizeof(LONG))) return lserrNullOutputParameter;
     LONG dup = 0;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsContext *ctx = valid_ctx_locked(plsc);
         if (!ctx) return lserrInvalidContext;
         LsDnode *d = valid_dnode_locked(plsdn);
@@ -1722,7 +1723,7 @@ static WINAPI LSERR tt_LsdnGetFormatDepth(void *plsc, DWORD *pnDepthFormatLine)
     if (!pnDepthFormatLine || !tt_mem_writable(pnDepthFormatLine, sizeof(DWORD))) return lserrNullOutputParameter;
     DWORD depth = 0;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsContext *ctx = valid_ctx_locked(plsc);
         if (!ctx) return lserrInvalidContext;
         depth = (DWORD)ctx->subline_stack.size();
@@ -1733,7 +1734,7 @@ static WINAPI LSERR tt_LsdnGetFormatDepth(void *plsc, DWORD *pnDepthFormatLine)
 
 static WINAPI LSERR tt_LsdnModifyParaEnding(void *plsc, DWORD endr)
 {
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     LsContext *ctx = valid_ctx_locked(plsc);
     if (!ctx) return lserrInvalidContext;
     ctx->para_ending = endr;
@@ -1745,7 +1746,7 @@ static WINAPI LSERR tt_LsdnQueryObjDimRange(void *plsc, void *plsdnFirst, void *
     if (!pobjdim || !tt_mem_writable(pobjdim, sizeof(OBJDIM_))) return lserrNullOutputParameter;
     OBJDIM_ acc = {};
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsContext *ctx = valid_ctx_locked(plsc);
         if (!ctx) return lserrInvalidContext;
         LsDnode *d1 = valid_dnode_locked(plsdnFirst);
@@ -1776,7 +1777,7 @@ static WINAPI LSERR tt_LsdnQueryPenNode(void *plsc, void *plsdn, LONG *pdvp, LON
         return lserrNullOutputParameter;
     LONG dvp = 0, dur = 0, dvr = 0;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsContext *ctx = valid_ctx_locked(plsc);
         if (!ctx) return lserrInvalidContext;
         LsDnode *d = valid_dnode_locked(plsdn);
@@ -1796,7 +1797,7 @@ static WINAPI LSERR tt_LsdnResetObjDim(void *plsc, void *plsdn, const OBJDIM_ *p
 {
     if (!pobjdim || !tt_mem_readable(pobjdim, sizeof(OBJDIM_))) return lserrInvalidParameter;
     OBJDIM_ dim = *pobjdim;
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     LsContext *ctx = valid_ctx_locked(plsc);
     if (!ctx) return lserrInvalidContext;
     LsDnode *d = valid_dnode_locked(plsdn);
@@ -1809,7 +1810,7 @@ static WINAPI LSERR tt_LsdnResetObjDim(void *plsc, void *plsdn, const OBJDIM_ *p
 
 static WINAPI LSERR tt_LsdnResetPenNode(void *plsc, void *plsdn, LONG dvp, LONG dur, LONG dvr)
 {
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     LsContext *ctx = valid_ctx_locked(plsc);
     if (!ctx) return lserrInvalidContext;
     LsDnode *d = valid_dnode_locked(plsdn);
@@ -1825,7 +1826,7 @@ static WINAPI LSERR tt_LsdnResetPenNode(void *plsc, void *plsdn, LONG dvp, LONG 
 
 static WINAPI LSERR tt_LsdnResolvePrevTab(void *plsc)
 {
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     LsContext *ctx = valid_ctx_locked(plsc);
     if (!ctx) return lserrInvalidContext;
     ctx->tab_pending = false;
@@ -1834,7 +1835,7 @@ static WINAPI LSERR tt_LsdnResolvePrevTab(void *plsc)
 
 static WINAPI LSERR tt_LsdnSetAbsBaseLine(void *plsc, LONG vaAdvance)
 {
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     LsContext *ctx = valid_ctx_locked(plsc);
     if (!ctx) return lserrInvalidContext;
     ctx->abs_baseline = vaAdvance;
@@ -1843,7 +1844,7 @@ static WINAPI LSERR tt_LsdnSetAbsBaseLine(void *plsc, LONG vaAdvance)
 
 static WINAPI LSERR tt_LsdnSetRigidDup(void *plsc, void *plsdn, LONG dup)
 {
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     LsContext *ctx = valid_ctx_locked(plsc);
     if (!ctx) return lserrInvalidContext;
     LsDnode *d = valid_dnode_locked(plsdn);
@@ -1856,7 +1857,7 @@ static WINAPI LSERR tt_LsdnSetRigidDup(void *plsc, void *plsdn, LONG dup)
 
 static WINAPI LSERR tt_LsdnSkipCurTab(void *plsc)
 {
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     LsContext *ctx = valid_ctx_locked(plsc);
     if (!ctx) return lserrInvalidContext;
     ctx->tab_pending = false;
@@ -1879,7 +1880,7 @@ static WINAPI LSERR tt_LsdnSubmitSublines(void *plsc, void *plsdn, DWORD cSublin
         if (!tt_probe_peek_copy(tmp.data(), rgplssubl, cb)) return lserrInvalidParameter;
     }
 
-    tt::ScopedLock lk(g_msls_lock);
+    tt::SysvScopedLock lk(g_msls_lock);
     LsContext *ctx = valid_ctx_locked(plsc);
     if (!ctx) return lserrInvalidContext;
     LsDnode *d = valid_dnode_locked(plsdn);
@@ -1904,7 +1905,7 @@ static WINAPI LSERR tt_LssbFDoneDisplay(void *plssubl, BOOL *pfDoneDisplay)
     if (!pfDoneDisplay || !tt_mem_writable(pfDoneDisplay, sizeof(BOOL))) return lserrNullOutputParameter;
     BOOL done = FALSE;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsSubline *sub = valid_subline_locked(plssubl);
         if (!sub) return lserrInvalidSubline;
         done = sub->done_display ? TRUE : FALSE;
@@ -1918,7 +1919,7 @@ static WINAPI LSERR tt_LssbFDonePresSubline(void *plssubl, BOOL *pfDonePres)
     if (!pfDonePres || !tt_mem_writable(pfDonePres, sizeof(BOOL))) return lserrNullOutputParameter;
     BOOL done = FALSE;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsSubline *sub = valid_subline_locked(plssubl);
         if (!sub) return lserrInvalidSubline;
         done = sub->done_pres ? TRUE : FALSE;
@@ -1932,7 +1933,7 @@ static WINAPI LSERR tt_LssbFIsSublineEmpty(void *plssubl, BOOL *pfEmpty)
     if (!pfEmpty || !tt_mem_writable(pfEmpty, sizeof(BOOL))) return lserrNullOutputParameter;
     BOOL empty = TRUE;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsSubline *sub = valid_subline_locked(plssubl);
         if (!sub) return lserrInvalidSubline;
         empty = sub->dnodes.empty() ? TRUE : FALSE;
@@ -1946,7 +1947,7 @@ static WINAPI LSERR tt_LssbGetDupSubline(void *plssubl, LONG *pdup)
     if (!pdup || !tt_mem_writable(pdup, sizeof(LONG))) return lserrNullOutputParameter;
     LONG dup = 0;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsSubline *sub = valid_subline_locked(plssubl);
         if (!sub) return lserrInvalidSubline;
         dup = sub->dup;
@@ -1960,7 +1961,7 @@ static WINAPI LSERR tt_LssbGetDurTrailInSubline(void *plssubl, LONG *pdurTrail)
     if (!pdurTrail || !tt_mem_writable(pdurTrail, sizeof(LONG))) return lserrNullOutputParameter;
     LONG tr = 0;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsSubline *sub = valid_subline_locked(plssubl);
         if (!sub) return lserrInvalidSubline;
         tr = sub->dur_trail;
@@ -1974,7 +1975,7 @@ static WINAPI LSERR tt_LssbGetDurTrailWithPensInSubline(void *plssubl, LONG *pdu
     if (!pdurTrail || !tt_mem_writable(pdurTrail, sizeof(LONG))) return lserrNullOutputParameter;
     LONG tr = 0;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsSubline *sub = valid_subline_locked(plssubl);
         if (!sub) return lserrInvalidSubline;
         tr = sub->dur_trail_pens;
@@ -1988,7 +1989,7 @@ static WINAPI LSERR tt_LssbGetNumberDnodesInSubline(void *plssubl, DWORD *pcDnod
     if (!pcDnodes || !tt_mem_writable(pcDnodes, sizeof(DWORD))) return lserrNullOutputParameter;
     DWORD cnt = 0;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsSubline *sub = valid_subline_locked(plssubl);
         if (!sub) return lserrInvalidSubline;
         cnt = (DWORD)sub->dnodes.size();
@@ -2005,7 +2006,7 @@ static WINAPI LSERR tt_LssbGetObjDimSubline(void *plssubl, LSTFLOW *plstflow, OB
     LSTFLOW tf = 0;
     OBJDIM_ dim = {};
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsSubline *sub = valid_subline_locked(plssubl);
         if (!sub) return lserrInvalidSubline;
         tf = sub->lstflow;
@@ -2023,7 +2024,7 @@ static WINAPI LSERR tt_LssbGetPlsrunsFromSubline(void *plssubl, DWORD cDnodes, v
         return lserrNullOutputParameter;
     std::vector<void *> runs;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsSubline *sub = valid_subline_locked(plssubl);
         if (!sub) return lserrInvalidSubline;
         if (cDnodes < sub->dnodes.size()) return lserrInvalidParameter;
@@ -2040,7 +2041,7 @@ static WINAPI LSERR tt_LssbGetVisibleDcpInSubline(void *plssubl, DWORD *pdcp)
     if (!pdcp || !tt_mem_writable(pdcp, sizeof(DWORD))) return lserrNullOutputParameter;
     DWORD dcp = 0;
     {
-        tt::ScopedLock lk(g_msls_lock);
+        tt::SysvScopedLock lk(g_msls_lock);
         LsSubline *sub = valid_subline_locked(plssubl);
         if (!sub) return lserrInvalidSubline;
         dcp = (DWORD)(sub->cp_lim - sub->cp_first);

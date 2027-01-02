@@ -38,6 +38,7 @@
 #include "util/sized_read.h"
 #include "util/try_alloc.h"
 #include "util/io_threads.h"
+#include "util/sysv_lock.h"
 extern void tt_devenum_delete_custom_devnode_prop(DWORD dn, const void *fmtid_16, DWORD pid);   /* devenum.cpp */
 #include <algorithm>
 #include <atomic>
@@ -295,7 +296,7 @@ std::string guid_to_str(const GUID_ &g)
 }
 
 /* Validate DEVINST against devenum.cpp via CM_Get_Device_ID_Size */
-bool validate_devinst(DEVINST dn)
+static __attribute__((noinline)) bool validate_devinst(DEVINST dn)
 {
     if (!dn) return false;
     typedef CONFIGRET (WINAPI *fn_t)(ULONG *, DEVINST, ULONG);
@@ -448,7 +449,7 @@ static WINAPI CONFIGRET tt_CM_Create_Range_List(RANGE_LIST *prlh, ULONG ulFlags)
 {
     if (!prlh || !tt_mem_writable(prlh, sizeof(*prlh))) return CR_INVALID_POINTER;
     if (ulFlags) return CR_INVALID_FLAG;
-    tt::ScopedLock l(g_range_lock);
+    tt::SysvScopedLock l(g_range_lock);
     uint32_t id = 0;
     for (uint32_t tries = 0; tries < 0xFFFFu; tries++) {
         uint32_t cand = g_next_range_id++;
@@ -465,7 +466,7 @@ static WINAPI CONFIGRET tt_CM_Create_Range_List(RANGE_LIST *prlh, ULONG ulFlags)
     if (!tt_probe_poke_copy(prlh, &out_rlh, sizeof out_rlh)) {
         RangeListObj *doomed = nullptr;
         {
-            tt::ScopedLock gl(g_range_lock);
+            tt::SysvScopedLock gl(g_range_lock);
             auto it = g_ranges.find(id);
             if (it != g_ranges.end() && it->second == obj) {
                 doomed = it->second;
@@ -483,7 +484,7 @@ static WINAPI CONFIGRET tt_CM_Free_Range_List(RANGE_LIST rlh, ULONG ulFlags)
     if (ulFlags) return CR_INVALID_FLAG;
     RangeListObj *obj = nullptr;
     {
-        tt::ScopedLock l(g_range_lock);
+        tt::SysvScopedLock l(g_range_lock);
         if (!rlh || rlh > 0xFFFFu) return CR_INVALID_RANGE_LIST;
         auto it = g_ranges.find((uint32_t)rlh);
         if (it == g_ranges.end()) return CR_INVALID_RANGE_LIST;
@@ -498,7 +499,7 @@ static WINAPI CONFIGRET tt_CM_Add_Range(DWORDLONG ullStartValue, DWORDLONG ullEn
 {
     if (ulFlags & ~CM_ADD_RANGE_BITS) return CR_INVALID_FLAG;
     if (ullStartValue > ullEndValue) return CR_INVALID_RANGE;
-    tt::ScopedLock l(g_range_lock);
+    tt::SysvScopedLock l(g_range_lock);
     RangeListObj *obj = range_of_locked(rlh);
     if (!obj) return CR_INVALID_RANGE_LIST;
     if ((ulFlags & CM_ADD_RANGE_DONOTADDIFCONFLICT) && intervals_overlap(obj->ranges, ullStartValue, ullEndValue))
@@ -514,7 +515,7 @@ static WINAPI CONFIGRET tt_CM_Delete_Range(DWORDLONG ullStartValue, DWORDLONG ul
 {
     if (ulFlags) return CR_INVALID_FLAG;
     if (ullStartValue > ullEndValue) return CR_INVALID_RANGE;
-    tt::ScopedLock l(g_range_lock);
+    tt::SysvScopedLock l(g_range_lock);
     RangeListObj *obj = range_of_locked(rlh);
     if (!obj) return CR_INVALID_RANGE_LIST;
     std::vector<Interval> out;
@@ -535,7 +536,7 @@ static WINAPI CONFIGRET tt_CM_Delete_Range(DWORDLONG ullStartValue, DWORDLONG ul
 static WINAPI CONFIGRET tt_CM_Dup_Range_List(RANGE_LIST rlhOld, RANGE_LIST rlhNew, ULONG ulFlags)
 {
     if (ulFlags) return CR_INVALID_FLAG;
-    tt::ScopedLock l(g_range_lock);
+    tt::SysvScopedLock l(g_range_lock);
     RangeListObj *src = range_of_locked(rlhOld);
     RangeListObj *dst = range_of_locked(rlhNew);
     if (!src || !dst) return CR_INVALID_RANGE_LIST;
@@ -552,7 +553,7 @@ static WINAPI CONFIGRET tt_CM_First_Range(RANGE_LIST rlh, DWORDLONG *pullStart, 
         !tt_mem_writable(preElement, sizeof(*preElement)))
         return CR_INVALID_POINTER;
     if (ulFlags) return CR_INVALID_FLAG;
-    tt::ScopedLock l(g_range_lock);
+    tt::SysvScopedLock l(g_range_lock);
     RangeListObj *obj = range_of_locked(rlh);
     if (!obj) return CR_INVALID_RANGE_LIST;
     if (obj->ranges.empty()) {
@@ -580,7 +581,7 @@ static WINAPI CONFIGRET tt_CM_Next_Range(RANGE_ELEMENT *preElement, DWORDLONG *p
     uint32_t id = 0;
     size_t idx = 0;
     if (!decode_range_elem(*preElement, id, idx)) return CR_FAILURE;
-    tt::ScopedLock l(g_range_lock);
+    tt::SysvScopedLock l(g_range_lock);
     RangeListObj *obj = range_of_locked((RANGE_LIST)id);
     if (!obj) {
         l.unlock();
@@ -605,7 +606,7 @@ static WINAPI CONFIGRET tt_CM_Test_Range_Available(DWORDLONG ullStartValue, DWOR
 {
     if (ulFlags) return CR_INVALID_FLAG;
     if (ullStartValue > ullEndValue) return CR_INVALID_RANGE;
-    tt::ScopedLock l(g_range_lock);
+    tt::SysvScopedLock l(g_range_lock);
     RangeListObj *obj = range_of_locked(rlh);
     if (!obj) return CR_INVALID_RANGE_LIST;
     return intervals_overlap(obj->ranges, ullStartValue, ullEndValue) ? CR_FAILURE : CR_SUCCESS;
@@ -617,7 +618,7 @@ static WINAPI CONFIGRET tt_CM_Find_Range(DWORDLONG *pullStart, DWORDLONG ullStar
     if (!pullStart || !tt_mem_writable(pullStart, sizeof(*pullStart))) return CR_INVALID_POINTER;
     if (ulFlags) return CR_INVALID_FLAG;
     if (ulLength == 0 || ullStart > ullEnd) return CR_INVALID_RANGE;
-    tt::ScopedLock l(g_range_lock);
+    tt::SysvScopedLock l(g_range_lock);
     RangeListObj *obj = range_of_locked(rlh);
     if (!obj) return CR_INVALID_RANGE_LIST;
 
@@ -650,7 +651,7 @@ static WINAPI CONFIGRET tt_CM_Intersect_Range_List(RANGE_LIST rlhOld1, RANGE_LIS
                                                    RANGE_LIST rlhNew, ULONG ulFlags)
 {
     if (ulFlags) return CR_INVALID_FLAG;
-    tt::ScopedLock l(g_range_lock);
+    tt::SysvScopedLock l(g_range_lock);
     RangeListObj *a = range_of_locked(rlhOld1);
     RangeListObj *b = range_of_locked(rlhOld2);
     RangeListObj *dst = range_of_locked(rlhNew);
@@ -675,7 +676,7 @@ static WINAPI CONFIGRET tt_CM_Invert_Range_List(RANGE_LIST rlhOld, RANGE_LIST rl
                                                 DWORDLONG ullMaxValue, ULONG ulFlags)
 {
     if (ulFlags) return CR_INVALID_FLAG;
-    tt::ScopedLock l(g_range_lock);
+    tt::SysvScopedLock l(g_range_lock);
     RangeListObj *src = range_of_locked(rlhOld);
     RangeListObj *dst = range_of_locked(rlhNew);
     if (!src || !dst) return CR_INVALID_RANGE_LIST;
@@ -703,7 +704,7 @@ static WINAPI CONFIGRET tt_CM_Merge_Range_List(RANGE_LIST rlhOld1, RANGE_LIST rl
                                                RANGE_LIST rlhNew, ULONG ulFlags)
 {
     if (ulFlags & ~CM_ADD_RANGE_BITS) return CR_INVALID_FLAG;
-    tt::ScopedLock l(g_range_lock);
+    tt::SysvScopedLock l(g_range_lock);
     RangeListObj *a = range_of_locked(rlhOld1);
     RangeListObj *b = range_of_locked(rlhOld2);
     RangeListObj *dst = range_of_locked(rlhNew);
@@ -823,7 +824,7 @@ static WINAPI CONFIGRET tt_CM_Add_Empty_Log_Conf_Ex(LOG_CONF *plcLogConf, DEVINS
     obj->type = type;
     obj->priority = Priority;
 
-    tt::ScopedLock l(g_lc_lock);
+    tt::SysvScopedLock l(g_lc_lock);
     auto dkey = std::make_pair(dnDevInst, type);
     auto dit = g_dev_logconfs.find(dkey);
     if ((dit == g_dev_logconfs.end() &&
@@ -854,7 +855,7 @@ static WINAPI CONFIGRET tt_CM_Add_Empty_Log_Conf_Ex(LOG_CONF *plcLogConf, DEVINS
     LOG_CONF out_lc = alloc_lc_handle_locked(obj, true);
     l.unlock();
     if (!tt_poke(plcLogConf, out_lc)) {
-        tt::ScopedLock rl(g_lc_lock);
+        tt::SysvScopedLock rl(g_lc_lock);
         auto hit = g_lc_handles.find(out_lc);
         if (hit != g_lc_handles.end()) {
             LogConfObj *o = hit->second;
@@ -886,7 +887,7 @@ static WINAPI CONFIGRET tt_CM_Free_Log_Conf_Ex(LOG_CONF lcLogConfToBeFreed, ULON
 {
     CM_LOCAL_ONLY(hMachine);
     if (ulFlags) return CR_INVALID_FLAG;
-    tt::ScopedLock l(g_lc_lock);
+    tt::SysvScopedLock l(g_lc_lock);
     auto it = g_lc_handles.find(lcLogConfToBeFreed);
     if (it == g_lc_handles.end()) return CR_INVALID_LOG_CONF;
     LogConfObj *obj = it->second;
@@ -914,7 +915,7 @@ static WINAPI CONFIGRET tt_CM_Free_Log_Conf(LOG_CONF lcLogConfToBeFreed, ULONG u
 
 static WINAPI CONFIGRET tt_CM_Free_Log_Conf_Handle(LOG_CONF lcLogConf)
 {
-    tt::ScopedLock l(g_lc_lock);
+    tt::SysvScopedLock l(g_lc_lock);
     auto it = g_lc_handles.find(lcLogConf);
     if (it == g_lc_handles.end()) return CR_INVALID_LOG_CONF;
     LogConfObj *obj = it->second;
@@ -931,7 +932,7 @@ static WINAPI CONFIGRET tt_CM_Get_First_Log_Conf_Ex(LOG_CONF *plcLogConf, DEVINS
     if (plcLogConf && !tt_mem_writable(plcLogConf, sizeof(*plcLogConf))) return CR_INVALID_POINTER;
     if ((ulFlags & ~LOG_CONF_BITS) || ulFlags >= NUM_LOG_CONF) return CR_INVALID_FLAG;
     if (!validate_devinst(dnDevInst)) return CR_INVALID_DEVNODE;
-    tt::ScopedLock l(g_lc_lock);
+    tt::SysvScopedLock l(g_lc_lock);
     auto dit = g_dev_logconfs.find({ dnDevInst, ulFlags });
     if (dit == g_dev_logconfs.end() || dit->second.empty()) return CR_NO_MORE_LOG_CONF;
     LOG_CONF out_lc = plcLogConf ? alloc_lc_handle_locked(dit->second[0]) : 0;
@@ -949,7 +950,7 @@ static WINAPI CONFIGRET tt_CM_Get_First_Log_Conf(LOG_CONF *plcLogConf, DEVINST d
     return tt_CM_Get_First_Log_Conf_Ex(plcLogConf, dnDevInst, ulFlags, NULL);
 }
 
-static WINAPI CONFIGRET tt_CM_Get_Next_Log_Conf_Ex(LOG_CONF *plcLogConf, LOG_CONF lcLogConf,
+static WINAPI __attribute__((noinline)) CONFIGRET tt_CM_Get_Next_Log_Conf_Ex(LOG_CONF *plcLogConf, LOG_CONF lcLogConf,
                                                    ULONG ulFlags, HMACHINE hMachine)
 {
     CM_LOCAL_ONLY(hMachine);
@@ -1017,7 +1018,7 @@ static WINAPI CONFIGRET tt_CM_Add_Res_Des_Ex(RES_DES *prdResDes, LOG_CONF lcLogC
     data.resize(ResourceLen);
     if (!tt_peek_copy(data.data(), ResourceData, ResourceLen)) return CR_INVALID_POINTER;
 
-    tt::ScopedLock l(g_lc_lock);
+    tt::SysvScopedLock l(g_lc_lock);
     auto it = g_lc_handles.find(lcLogConf);
     if (it == g_lc_handles.end() || it->second->removed) return CR_INVALID_LOG_CONF;
     LogConfObj *lc = it->second;
@@ -1036,7 +1037,7 @@ static WINAPI CONFIGRET tt_CM_Add_Res_Des_Ex(RES_DES *prdResDes, LOG_CONF lcLogC
     RES_DES out_rd = prdResDes ? alloc_rd_handle_locked(rd, true) : 0;
     l.unlock();
     if (prdResDes && !tt_poke(prdResDes, out_rd)) {
-        tt::ScopedLock rl(g_lc_lock);
+        tt::SysvScopedLock rl(g_lc_lock);
         auto hit = g_rd_handles.find(out_rd);
         if (hit != g_rd_handles.end() && hit->second == rd) {
             ResDesObj *r = hit->second;
@@ -1076,7 +1077,7 @@ static WINAPI CONFIGRET tt_CM_Modify_Res_Des_Ex(RES_DES *prdResDes, RES_DES rdRe
     data.resize(ResourceLen);
     if (!tt_peek_copy(data.data(), ResourceData, ResourceLen)) return CR_INVALID_POINTER;
 
-    tt::ScopedLock l(g_lc_lock);
+    tt::SysvScopedLock l(g_lc_lock);
     auto it = g_rd_handles.find(rdResDes);
     if (it == g_rd_handles.end() || it->second->removed) return CR_INVALID_RES_DES;
     if (!tt::try_hash_insert_probe(g_rd_handles)) return CR_OUT_OF_MEMORY;
@@ -1086,7 +1087,7 @@ static WINAPI CONFIGRET tt_CM_Modify_Res_Des_Ex(RES_DES *prdResDes, RES_DES rdRe
     RES_DES out_rd = alloc_rd_handle_locked(rd, true);
     l.unlock();
     if (!tt_poke(prdResDes, out_rd)) {
-        tt::ScopedLock rl(g_lc_lock);
+        tt::SysvScopedLock rl(g_lc_lock);
         auto hit = g_rd_handles.find(out_rd);
         if (hit != g_rd_handles.end() && hit->second == rd) {
             ResDesObj *r = hit->second;
@@ -1110,7 +1111,7 @@ static WINAPI CONFIGRET tt_CM_Free_Res_Des_Ex(RES_DES *prdResDes, RES_DES rdResD
     CM_LOCAL_ONLY(hMachine);
     if (!prdResDes || !tt_mem_writable(prdResDes, sizeof(*prdResDes))) return CR_INVALID_POINTER;
     if (ulFlags) return CR_INVALID_FLAG;
-    tt::ScopedLock l(g_lc_lock);
+    tt::SysvScopedLock l(g_lc_lock);
     auto it = g_rd_handles.find(rdResDes);
     if (it == g_rd_handles.end() || it->second->removed) return CR_INVALID_RES_DES;
     ResDesObj *rd = it->second;
@@ -1132,7 +1133,7 @@ static WINAPI CONFIGRET tt_CM_Free_Res_Des_Ex(RES_DES *prdResDes, RES_DES rdResD
                                : (RES_DES)alloc_lc_handle_locked(lc, true);
     l.unlock();
     if (!tt_poke(prdResDes, out_rd)) {
-        tt::ScopedLock rl(g_lc_lock);
+        tt::SysvScopedLock rl(g_lc_lock);
         auto rit = g_rd_handles.find(out_rd);
         if (rit != g_rd_handles.end()) {
             ResDesObj *r = rit->second;
@@ -1160,7 +1161,7 @@ static WINAPI CONFIGRET tt_CM_Free_Res_Des(RES_DES *prdResDes, RES_DES rdResDes,
 
 static WINAPI CONFIGRET tt_CM_Free_Res_Des_Handle(RES_DES rdResDes)
 {
-    tt::ScopedLock l(g_lc_lock);
+    tt::SysvScopedLock l(g_lc_lock);
     auto it = g_rd_handles.find(rdResDes);
     if (it != g_rd_handles.end()) {
         ResDesObj *rd = it->second;
@@ -1188,7 +1189,7 @@ static WINAPI CONFIGRET tt_CM_Get_Next_Res_Des_Ex(RES_DES *prdResDes, RES_DES rd
     if (prdResDes && !tt_mem_writable(prdResDes, sizeof(*prdResDes))) return CR_INVALID_POINTER;
     if (pResourceID && !tt_mem_writable(pResourceID, sizeof(*pResourceID))) return CR_INVALID_POINTER;
     if (ulFlags) return CR_INVALID_FLAG;
-    tt::ScopedLock l(g_lc_lock);
+    tt::SysvScopedLock l(g_lc_lock);
     LogConfObj *lc = nullptr;
     size_t start_idx = 0;
 
@@ -1259,7 +1260,7 @@ static WINAPI CONFIGRET tt_CM_Get_Res_Des_Data_Ex(RES_DES rdResDes, void *Buffer
     if (ulFlags > 2u) return CR_INVALID_FLAG;
     std::vector<BYTE> copy;
     {
-        tt::ScopedLock l(g_lc_lock);
+        tt::SysvScopedLock l(g_lc_lock);
         auto it = g_rd_handles.find(rdResDes);
         if (it == g_rd_handles.end() || it->second->removed) return CR_INVALID_RES_DES;
         const auto &d = it->second->data;
@@ -1328,7 +1329,7 @@ CONFIGRET find_conflicting_devnodes(DEVINST self_dn, RESOURCEID id, const BYTE *
         if (!tt_peek_copy(local_data.data(), data, len)) return CR_INVALID_POINTER;
     }
     const BYTE *dptr = local_data.empty() ? nullptr : local_data.data();
-    tt::ScopedLock l(g_lc_lock);
+    tt::SysvScopedLock l(g_lc_lock);
     for (const auto &kv : g_dev_logconfs) {
         DEVINST other_dn = kv.first.first;
         ULONG lc_type = kv.first.second;
@@ -1409,7 +1410,7 @@ static WINAPI CONFIGRET tt_CM_Query_Resource_Conflict_List(CONFLICT_LIST *pclCon
         if (!get_devinst_id_w(dn, e.desc)) e.desc = u"Conflicting Device";
         cl->items.push_back(std::move(e));
     }
-    tt::ScopedLock l(g_lc_lock);
+    tt::SysvScopedLock l(g_lc_lock);
     if (!tt::try_hash_insert_probe(g_conflict_handles)) {
         l.unlock();
         delete cl;
@@ -1423,7 +1424,7 @@ static WINAPI CONFIGRET tt_CM_Query_Resource_Conflict_List(CONFLICT_LIST *pclCon
     if (!tt_poke(pclConflictList, h)) {
         ConflictListObj *drop = nullptr;
         {
-            tt::ScopedLock rl(g_lc_lock);
+            tt::SysvScopedLock rl(g_lc_lock);
             auto hit = g_conflict_handles.find(h);
             if (hit != g_conflict_handles.end() && hit->second == cl) {
                 drop = hit->second;
@@ -1440,7 +1441,7 @@ static WINAPI CONFIGRET tt_CM_Free_Resource_Conflict_Handle(CONFLICT_LIST clConf
 {
     ConflictListObj *cl = nullptr;
     {
-        tt::ScopedLock l(g_lc_lock);
+        tt::SysvScopedLock l(g_lc_lock);
         auto it = g_conflict_handles.find(clConflictList);
         if (it == g_conflict_handles.end()) return CR_INVALID_CONFLICT_LIST;
         cl = it->second;
@@ -1472,7 +1473,7 @@ static WINAPI CONFIGRET tt_CM_Get_Resource_Conflict_DetailsW(CONFLICT_LIST clCon
     if (mask & ~CM_CDMASK_VALID) return CR_INVALID_FLAG;
     ConflictEntry e;
     {
-        tt::ScopedLock l(g_lc_lock);
+        tt::SysvScopedLock l(g_lc_lock);
         auto it = g_conflict_handles.find(clConflictList);
         if (it == g_conflict_handles.end()) return CR_INVALID_CONFLICT_LIST;
         if (ulIndex >= it->second->items.size()) return CR_INVALID_INDEX;
@@ -1500,7 +1501,7 @@ static WINAPI CONFIGRET tt_CM_Get_Resource_Conflict_DetailsA(CONFLICT_LIST clCon
     if (mask & ~CM_CDMASK_VALID) return CR_INVALID_FLAG;
     ConflictEntry e;
     {
-        tt::ScopedLock l(g_lc_lock);
+        tt::SysvScopedLock l(g_lc_lock);
         auto it = g_conflict_handles.find(clConflictList);
         if (it == g_conflict_handles.end()) return CR_INVALID_CONFLICT_LIST;
         if (ulIndex >= it->second->items.size()) return CR_INVALID_INDEX;
@@ -1616,7 +1617,7 @@ CONFIGRET get_hw_prof_flags_impl(const std::u16string &inst_id, ULONG profile, U
     if (profile > MAX_CONFIG_VALUE) return CR_INVALID_DATA;
     ULONG eff_prof = profile ? profile : 1;
     HwProfKey_ key{ eff_prof, upper_u16(inst_id) };
-    tt::ScopedLock l(g_state_lock);
+    tt::SysvScopedLock l(g_state_lock);
     auto it = g_hwprof_flags.find(key);
     ULONG val = (it != g_hwprof_flags.end()) ? it->second : 0;
     l.unlock();
@@ -1633,7 +1634,7 @@ CONFIGRET set_hw_prof_flags_impl(const std::u16string &inst_id, ULONG config, UL
     if (ulValue & ~CSCONFIGFLAG_BITS) return CR_INVALID_DATA;
     ULONG eff_prof = config ? config : 1;
     HwProfKey_ key{ eff_prof, upper_u16(inst_id) };
-    tt::ScopedLock l(g_state_lock);
+    tt::SysvScopedLock l(g_state_lock);
     auto it = g_hwprof_flags.find(key);
     if (ulValue == 0) {
         if (it != g_hwprof_flags.end()) g_hwprof_flags.erase(it);
@@ -1756,7 +1757,7 @@ static WINAPI CONFIGRET tt_CM_Enable_DevNode_Ex(DEVINST dnDevInst, ULONG ulFlags
     CM_LOCAL_ONLY(hMachine);
     if (ulFlags) return CR_INVALID_FLAG;
     if (!validate_devinst(dnDevInst)) return CR_INVALID_DEVNODE;
-    tt::ScopedLock l(g_state_lock);
+    tt::SysvScopedLock l(g_state_lock);
     g_dev_disabled.erase(dnDevInst);
     g_dev_problems.erase(dnDevInst);
     return CR_SUCCESS;
@@ -1769,7 +1770,7 @@ static WINAPI CONFIGRET tt_CM_Disable_DevNode_Ex(DEVINST dnDevInst, ULONG ulFlag
     CM_LOCAL_ONLY(hMachine);
     if (ulFlags & ~CM_DISABLE_VALID_BITS) return CR_INVALID_FLAG;
     if (!validate_devinst(dnDevInst)) return CR_INVALID_DEVNODE;
-    tt::ScopedLock l(g_state_lock);
+    tt::SysvScopedLock l(g_state_lock);
     if (g_dev_disabled.find(dnDevInst) == g_dev_disabled.end()) {
         if (!tt::try_hash_insert_probe(g_dev_disabled)) return CR_OUT_OF_MEMORY;
         g_dev_disabled.insert(dnDevInst);
@@ -2070,7 +2071,7 @@ static WINAPI CONFIGRET tt_CM_Set_DevNode_Problem_Ex(DEVINST dnDevInst, ULONG ul
     CM_LOCAL_ONLY(hMachine);
     if (ulFlags & ~CM_SET_DEVNODE_PROBLEM_BITS) return CR_INVALID_FLAG;
     if (!validate_devinst(dnDevInst)) return CR_INVALID_DEVNODE;
-    tt::ScopedLock l(g_state_lock);
+    tt::SysvScopedLock l(g_state_lock);
     auto it = g_dev_problems.find(dnDevInst);
     if (it != g_dev_problems.end() && it->second != 0 && ulProblem != 0 && !(ulFlags & CM_SET_DEVNODE_PROBLEM_OVERRIDE))
         return CR_FAILURE;
@@ -2366,7 +2367,7 @@ static WINAPI CONFIGRET tt_CM_Set_DevNode_Property_ExW(DEVINST dnDevInst, const 
     }
     std::u16string id = u16_lower_ascii(devinst_to_id_u16(dnDevInst));
     if (!id.empty()) {
-        tt::ScopedLock l(g_dq_lock);
+        tt::SysvScopedLock l(g_dq_lock);
         set_custom_prop_locked(3 /* DevObjectTypeDevice */, id, k, 0, {}, PropertyType,
                                nullptr, 0, &local_buf);
     }
@@ -2397,7 +2398,7 @@ static WINAPI CONFIGRET tt_CM_Set_Class_Property_ExW(const GUID_ *ClassGUID, con
         if (!tt_peek_copy(local_buf.data(), PropertyBuffer, PropertyBufferSize)) return CR_INVALID_POINTER;
     }
     DWORD otype = (ulFlags & 1u) ? 4u /* DeviceInterfaceClass */ : 7u /* DeviceInstallerClass */;
-    tt::ScopedLock l(g_dq_lock);
+    tt::SysvScopedLock l(g_dq_lock);
     set_custom_prop_locked(otype, u16_lower_ascii(format_guid_u16(g)), k, 0, {}, PropertyType,
                            nullptr, 0, &local_buf);
     return CR_SUCCESS;
@@ -2426,7 +2427,7 @@ static WINAPI CONFIGRET tt_CM_Set_Device_Interface_Property_ExW(const WCHAR *psz
         local_buf.resize(PropertyBufferSize);
         if (!tt_peek_copy(local_buf.data(), PropertyBuffer, PropertyBufferSize)) return CR_INVALID_POINTER;
     }
-    tt::ScopedLock l(g_dq_lock);
+    tt::SysvScopedLock l(g_dq_lock);
     set_custom_prop_locked(1 /* DevObjectTypeDeviceInterface */, u16_lower_ascii(iface), k, 0, {}, PropertyType,
                            nullptr, 0, &local_buf);
     return CR_SUCCESS;
@@ -2464,7 +2465,7 @@ static WINAPI CONFIGRET tt_CM_Register_Device_Interface_ExW(DEVINST dnDevInst, c
         return CR_INVALID_POINTER;
 
     std::u16string low = u16_lower_ascii(path);
-    tt::ScopedLock l(g_dq_lock);
+    tt::SysvScopedLock l(g_dq_lock);
     auto it = g_reg_interfaces.find(low);
     if (it == g_reg_interfaces.end()) {
         if (!tt::try_alloc_probe(sizeof(std::pair<const std::u16string, RegisteredDevIface>) + 64u))
@@ -2521,7 +2522,7 @@ static WINAPI CONFIGRET tt_CM_Unregister_Device_Interface_ExW(const WCHAR *pszDe
     if (ulFlags != 0) return CR_INVALID_FLAG;
     std::u16string path;
     if (!probe_read_wstr(pszDeviceInterface, path) || path.empty()) return CR_INVALID_POINTER;
-    tt::ScopedLock l(g_dq_lock);
+    tt::SysvScopedLock l(g_dq_lock);
     auto it = g_reg_interfaces.find(u16_lower_ascii(path));
     if (it == g_reg_interfaces.end()) return CR_NO_SUCH_DEVICE_INTERFACE;
     g_reg_interfaces.erase(it);
@@ -2748,7 +2749,7 @@ static WINAPI CONFIGRET tt_CM_Add_Driver_Package_ExW(const WCHAR *inf_path, cons
 
     std::string key = upper_ascii(inf_u8);
     {
-        tt::ScopedLock lk(g_drvpkg_lock);
+        tt::SysvScopedLock lk(g_drvpkg_lock);
         auto it = g_drvpkgs.find(key);
         if (it == g_drvpkgs.end()) {
             if (!tt::try_hash_insert_probe(g_drvpkgs)) return CR_OUT_OF_MEMORY;
@@ -2777,7 +2778,7 @@ static WINAPI CONFIGRET tt_CM_Delete_Driver_Package_ExW(const WCHAR *inf_path, c
     StagedDriverPkg pkg;
     bool found = false;
     {
-        tt::ScopedLock lk(g_drvpkg_lock);
+        tt::SysvScopedLock lk(g_drvpkg_lock);
         auto it = g_drvpkgs.find(key);
         if (it != g_drvpkgs.end()) {
             pkg = std::move(it->second);
@@ -2857,7 +2858,7 @@ static WINAPI DWORD tt_CM_RestoreAll_DefaultPowerSchemes(DWORD *pError)
 {
     if (pError && !tt_mem_writable(pError, sizeof(*pError))) return ERROR_INVALID_PARAMETER;
     {
-        tt::ScopedLock lk(g_cm_power_lock);
+        tt::SysvScopedLock lk(g_cm_power_lock);
         g_cm_active_power_scheme = { 0x381b4222u, 0xf694u, 0x41f0u, { 0x96u, 0x85u, 0xffu, 0x5bu, 0xb2u, 0x60u, 0xdfu, 0x2eu } };
     }
     if (pError) {
@@ -2875,7 +2876,7 @@ static WINAPI DWORD tt_CM_Restore_DefaultPowerScheme(const GUID_ *scheme, DWORD 
         return ERROR_INVALID_PARAMETER;
     }
     {
-        tt::ScopedLock lk(g_cm_power_lock);
+        tt::SysvScopedLock lk(g_cm_power_lock);
         g_cm_active_power_scheme = g;
     }
     if (pError) {
@@ -2893,7 +2894,7 @@ static WINAPI DWORD tt_CM_Set_ActiveScheme(const GUID_ *scheme, DWORD *pError)
         return ERROR_INVALID_PARAMETER;
     }
     if (scheme) {
-        tt::ScopedLock lk(g_cm_power_lock);
+        tt::SysvScopedLock lk(g_cm_power_lock);
         g_cm_active_power_scheme = g;
     }
     if (pError) {
@@ -2984,7 +2985,7 @@ static WINAPI CONFIGRET tt_CMP_RegisterNotification(HANDLE hRecipient, void *lpv
         return CR_INVALID_DATA;
     (void)hRecipient;
     (void)dwFlags;
-    tt::ScopedLock lk(g_cmp_notify_lock);
+    tt::SysvScopedLock lk(g_cmp_notify_lock);
     if (!tt::try_hash_insert_probe(g_cmp_notifies))
         return CR_OUT_OF_MEMORY;
     uintptr_t tok = (uintptr_t)(0x434D4E00u + (g_cmp_notify_seq++ & 0x00FFFFFFu));
@@ -2992,7 +2993,7 @@ static WINAPI CONFIGRET tt_CMP_RegisterNotification(HANDLE hRecipient, void *lpv
     g_cmp_notifies.insert(tok);
     lk.unlock();
     if (!tt_poke(phDevNotify, (HANDLE)tok)) {
-        tt::ScopedLock lk2(g_cmp_notify_lock);
+        tt::SysvScopedLock lk2(g_cmp_notify_lock);
         g_cmp_notifies.erase(tok);
         return CR_INVALID_POINTER;
     }
@@ -3001,7 +3002,7 @@ static WINAPI CONFIGRET tt_CMP_RegisterNotification(HANDLE hRecipient, void *lpv
 static WINAPI CONFIGRET tt_CMP_UnregisterNotification(HANDLE hDevNotify)
 {
     if (!hDevNotify) return CR_INVALID_DATA;
-    tt::ScopedLock lk(g_cmp_notify_lock);
+    tt::SysvScopedLock lk(g_cmp_notify_lock);
     auto it = g_cmp_notifies.find((uintptr_t)hDevNotify);
     if (it == g_cmp_notifies.end()) return CR_INVALID_DATA;
     g_cmp_notifies.erase(it);
@@ -3410,7 +3411,7 @@ static void fetch_object_props(DWORD obj_type, const std::u16string &id, bool al
     std::u16string id_low = u16_lower_ascii(id);
     std::vector<StoredDevProp> custom;
     {
-        tt::ScopedLock l(g_dq_lock);
+        tt::SysvScopedLock l(g_dq_lock);
         auto it = g_custom_obj_props.find({ obj_type, id_low });
         if (it != g_custom_obj_props.end()) custom = it->second;
     }
@@ -3599,7 +3600,7 @@ static void enumerate_ids_for_type(DWORD obj_type, std::vector<std::u16string> &
                 if (idx == UINT32_MAX) break;
             }
         }
-        tt::ScopedLock l(g_dq_lock);
+        tt::SysvScopedLock l(g_dq_lock);
         for (const auto &kv : g_reg_interfaces) {
             if (kv.second.enabled) push_unique(kv.second.path);
         }
@@ -3617,7 +3618,7 @@ static void enumerate_ids_for_type(DWORD obj_type, std::vector<std::u16string> &
         }
     }
     /* Include any objects that had custom properties attached via DevSetObjectProperties */
-    tt::ScopedLock l(g_dq_lock);
+    tt::SysvScopedLock l(g_dq_lock);
     for (const auto &kv : g_custom_obj_props) {
         if (kv.first.first == obj_type) push_unique(kv.first.second);
     }
@@ -3770,7 +3771,7 @@ static WINAPI HRESULT tt_DevGetObjectsEx(DWORD type, ULONG flags, ULONG props_le
         }
     }
     {
-        tt::ScopedLock l(g_dq_lock);
+        tt::SysvScopedLock l(g_dq_lock);
         if (!tt::try_hash_insert_probe(g_dq_alloc_objs)) {
             l.unlock();
             for (size_t j = 0; j < found.size(); j++) { tt_heap_free((void *)arr[j].pszObjectId); free_materialized_props(arr[j].cPropertyCount, arr[j].pProperties); }
@@ -3785,7 +3786,7 @@ static WINAPI HRESULT tt_DevGetObjectsEx(DWORD type, ULONG flags, ULONG props_le
         ULONG owned_len = 0;
         bool owned = false;
         {
-            tt::ScopedLock l(g_dq_lock);
+            tt::SysvScopedLock l(g_dq_lock);
             auto it = g_dq_alloc_objs.find(arr);
             if (it != g_dq_alloc_objs.end()) {
                 owned_len = it->second;
@@ -3815,7 +3816,7 @@ static WINAPI void tt_DevFreeObjects(ULONG len, const DEV_OBJECT_ *objs)
     if (!objs) return;
     ULONG real_len = 0;
     {
-        tt::ScopedLock l(g_dq_lock);
+        tt::SysvScopedLock l(g_dq_lock);
         auto it = g_dq_alloc_objs.find(objs);
         if (it == g_dq_alloc_objs.end()) return;
         real_len = it->second;
@@ -3869,7 +3870,7 @@ static WINAPI HRESULT tt_DevGetObjectPropertiesEx(DWORD type, const WCHAR *id, U
     ULONG local_len = 0;
     if (!materialize_props(out_props, &local_buf, &local_len)) return E_OUTOFMEMORY;
     if (local_buf) {
-        tt::ScopedLock l(g_dq_lock);
+        tt::SysvScopedLock l(g_dq_lock);
         if (!tt::try_hash_insert_probe(g_dq_alloc_props)) {
             l.unlock();
             free_materialized_props(local_len, local_buf);
@@ -3882,7 +3883,7 @@ static WINAPI HRESULT tt_DevGetObjectPropertiesEx(DWORD type, const WCHAR *id, U
             ULONG owned_len = 0;
             bool owned = false;
             {
-                tt::ScopedLock l(g_dq_lock);
+                tt::SysvScopedLock l(g_dq_lock);
                 auto it = g_dq_alloc_props.find(local_buf);
                 if (it != g_dq_alloc_props.end()) {
                     owned_len = it->second;
@@ -3909,7 +3910,7 @@ static WINAPI void tt_DevFreeObjectProperties(ULONG len, const DEVPROPERTY_ *pro
     if (!props) return;
     ULONG real_len = 0;
     {
-        tt::ScopedLock l(g_dq_lock);
+        tt::SysvScopedLock l(g_dq_lock);
         auto it = g_dq_alloc_props.find(props);
         if (it == g_dq_alloc_props.end()) return;
         real_len = it->second;
@@ -3978,7 +3979,7 @@ static WINAPI HRESULT tt_DevSetObjectProperties(DWORD type, const WCHAR *id, ULO
     HRESULT hr = stage_dev_props_from_guest(props_len, props, staged);
     if (hr != S_OK) return hr;
     std::u16string id_low = u16_lower_ascii(id_str);
-    tt::ScopedLock l(g_dq_lock);
+    tt::SysvScopedLock l(g_dq_lock);
     for (auto &sp : staged) {
         set_custom_prop_locked(type, id_low, sp.key, sp.store, sp.locale, sp.type,
                                nullptr, 0, &sp.data);
@@ -4100,7 +4101,7 @@ static void WINAPI dq_worker_cb(void *tp_instance, void *data)
     auto *ctx = (DevQueryCtx *)data;
     tt::UnwindUndo worker_undo(ctx, dq_worker_unwind, true);
     {
-        tt::ScopedLock l(ctx->mu);
+        tt::SysvScopedLock l(ctx->mu);
         (void)tt_pin_add(&ctx->worker_tid);
         ctx->worker_tid = tt_current() ? tt_current()->tid : 0;
     }
@@ -4114,7 +4115,7 @@ static void WINAPI dq_worker_cb(void *tp_instance, void *data)
 
             for (const auto &obj : *found) {
                 {
-                    tt::ScopedLock l(ctx->mu);
+                    tt::SysvScopedLock l(ctx->mu);
                     if (ctx->state == DQ_STATE_CLOSED) break;
                 }
                 const DEVPROPERTY_ *props = nullptr;
@@ -4122,7 +4123,7 @@ static void WINAPI dq_worker_cb(void *tp_instance, void *data)
                 {
                     tt::NoSuspend ns;
                     if (!materialize_props(obj.props, &props, &plen)) continue;
-                    tt::ScopedLock l(ctx->mu);
+                    tt::SysvScopedLock l(ctx->mu);
                     ctx->active_props = props;
                     ctx->active_props_len = plen;
                 }
@@ -4153,7 +4154,7 @@ static void WINAPI dq_worker_cb(void *tp_instance, void *data)
                 {
                     tt::NoSuspend ns;
                     {
-                        tt::ScopedLock l(ctx->mu);
+                        tt::SysvScopedLock l(ctx->mu);
                         ctx->active_props = nullptr;
                         ctx->active_props_len = 0;
                     }
@@ -4165,7 +4166,7 @@ static void WINAPI dq_worker_cb(void *tp_instance, void *data)
 
     bool closed = false;
     {
-        tt::ScopedLock l(ctx->mu);
+        tt::SysvScopedLock l(ctx->mu);
         closed = (ctx->state == DQ_STATE_CLOSED);
         if (!closed) ctx->state = DQ_STATE_ENUM_COMPLETE;
     }
@@ -4187,7 +4188,7 @@ static void WINAPI dq_worker_cb(void *tp_instance, void *data)
         {
             tt::NoSuspend ns;
             {
-                tt::ScopedLock l(ctx->mu);
+                tt::SysvScopedLock l(ctx->mu);
                 if ((ctx->flags & DQ_FLAG_ASYNC_CLOSE) && ctx->state == DQ_STATE_CLOSED && !ctx->close_notified) {
                     ctx->close_notified = true;
                     send_closed = true;
@@ -4276,7 +4277,7 @@ static HRESULT create_object_query_impl(DWORD type, std::vector<std::u16string> 
     }
 
     {
-        tt::ScopedLock l(g_dq_handles_lock);
+        tt::SysvScopedLock l(g_dq_handles_lock);
         if (!tt::try_hash_insert_probe(g_dq_handles)) {
             l.unlock();
             delete ctx;
@@ -4288,7 +4289,7 @@ static HRESULT create_object_query_impl(DWORD type, std::vector<std::u16string> 
     if (!tt_probe_poke_copy(devquery, &out_h, sizeof out_h)) {
         bool owned = false;
         {
-            tt::ScopedLock l(g_dq_handles_lock);
+            tt::SysvScopedLock l(g_dq_handles_lock);
             owned = g_dq_handles.erase(ctx) != 0;
         }
         if (owned) delete ctx;
@@ -4397,7 +4398,7 @@ static WINAPI void tt_DevCloseObjectQuery(HANDLE query)
     tt_undo_left();
     auto *ctx = (DevQueryCtx *)query;
     {
-        tt::ScopedLock l(g_dq_handles_lock);
+        tt::SysvScopedLock l(g_dq_handles_lock);
         auto it = g_dq_handles.find(ctx);
         if (it == g_dq_handles.end()) return;
         g_dq_handles.erase(it);
@@ -4405,7 +4406,7 @@ static WINAPI void tt_DevCloseObjectQuery(HANDLE query)
     bool async_close = (ctx->flags & DQ_FLAG_ASYNC_CLOSE) != 0;
     bool need_close_cb = false;
     {
-        tt::ScopedLock l(ctx->mu);
+        tt::SysvScopedLock l(ctx->mu);
         ctx->state = DQ_STATE_CLOSED;
         if (!async_close) {
             while (!ctx->worker_done && !tt_pin_count(&ctx->worker_tid) && !tt_process_only_exiter())
@@ -4474,7 +4475,7 @@ static WINAPI HRESULT tt_SwDeviceCreate(const WCHAR *enumerator, const WCHAR *pa
             return E_OUTOFMEMORY;
         }
         {
-            tt::ScopedLock l(g_sw_lock);
+            tt::SysvScopedLock l(g_sw_lock);
             if (!tt::try_hash_insert_probe(g_sw_devices)) {
                 l.unlock();
                 delete inst_box;
@@ -4492,7 +4493,7 @@ static WINAPI HRESULT tt_SwDeviceCreate(const WCHAR *enumerator, const WCHAR *pa
         }
         if (!staged.empty()) {
             std::u16string id_low = u16_lower_ascii(inst_id_local);
-            tt::ScopedLock l(g_dq_lock);
+            tt::SysvScopedLock l(g_dq_lock);
             for (auto &sp : staged) {
                 set_custom_prop_locked(3 /* DevObjectTypeDevice */, id_low, sp.key, sp.store, sp.locale, sp.type,
                                        nullptr, 0, &sp.data);
@@ -4502,7 +4503,7 @@ static WINAPI HRESULT tt_SwDeviceCreate(const WCHAR *enumerator, const WCHAR *pa
     }
     struct InstGuard { std::u16string *p; ~InstGuard() { delete p; } } inst_guard{ inst_box };
     if (!tt_poke(out_handle, h)) {
-        tt::ScopedLock l(g_sw_lock);
+        tt::SysvScopedLock l(g_sw_lock);
         g_sw_devices.erase(h);
         return E_INVALIDARG;
     }
@@ -4552,7 +4553,7 @@ static WINAPI HRESULT tt_SwDevicePropertySet(HANDLE hSwDevice, ULONG prop_count,
         return E_INVALIDARG;
     std::u16string id;
     {
-        tt::ScopedLock l(g_sw_lock);
+        tt::SysvScopedLock l(g_sw_lock);
         auto it = g_sw_devices.find(hSwDevice);
         if (it == g_sw_devices.end()) return E_HANDLE;
         id = it->second.instance_id;
@@ -4577,7 +4578,7 @@ static WINAPI HRESULT tt_SwDeviceInterfaceRegister(HANDLE hSwDevice, const GUID_
 
     std::u16string inst;
     {
-        tt::ScopedLock l(g_sw_lock);
+        tt::SysvScopedLock l(g_sw_lock);
         auto it = g_sw_devices.find(hSwDevice);
         if (it == g_sw_devices.end()) return E_HANDLE;
         inst = it->second.instance_id;
@@ -4596,7 +4597,7 @@ static WINAPI HRESULT tt_SwDeviceInterfaceRegister(HANDLE hSwDevice, const GUID_
     }
     {
         std::u16string path_low = u16_lower_ascii(path);
-        tt::ScopedLock l(g_dq_lock);
+        tt::SysvScopedLock l(g_dq_lock);
         if (g_reg_interfaces.find(path_low) == g_reg_interfaces.end() &&
             !tt::try_alloc_probe(sizeof(RegisteredDevIface) + (path_low.size() + 1u) * sizeof(char16_t) + 128u)) {
             l.unlock();
@@ -4612,7 +4613,7 @@ static WINAPI HRESULT tt_SwDeviceInterfaceRegister(HANDLE hSwDevice, const GUID_
     if (out_iface_id) {
         bool tracked = false;
         {
-            tt::ScopedLock l(g_sw_lock);
+            tt::SysvScopedLock l(g_sw_lock);
             if (tt::try_hash_insert_probe(g_sw_allocs)) {
                 g_sw_allocs.insert(mem);
                 tracked = true;
@@ -4625,7 +4626,7 @@ static WINAPI HRESULT tt_SwDeviceInterfaceRegister(HANDLE hSwDevice, const GUID_
         if (!tt_poke(out_iface_id, mem)) {
             bool owned = false;
             {
-                tt::ScopedLock l(g_sw_lock);
+                tt::SysvScopedLock l(g_sw_lock);
                 owned = g_sw_allocs.erase(mem) != 0;
             }
             if (owned) free(mem);
@@ -4640,10 +4641,10 @@ static WINAPI HRESULT tt_SwDeviceInterfaceSetState(HANDLE hSwDevice, const WCHAR
     std::u16string path;
     if (!iface_id || !probe_read_wstr(iface_id, path) || path.empty()) return E_INVALIDARG;
     {
-        tt::ScopedLock l(g_sw_lock);
+        tt::SysvScopedLock l(g_sw_lock);
         if (g_sw_devices.find(hSwDevice) == g_sw_devices.end()) return E_HANDLE;
     }
-    tt::ScopedLock l(g_dq_lock);
+    tt::SysvScopedLock l(g_dq_lock);
     auto it = g_reg_interfaces.find(u16_lower_ascii(path));
     if (it == g_reg_interfaces.end()) return (HRESULT)0x80070002u;
     it->second.enabled = (enabled != FALSE);
@@ -4663,7 +4664,7 @@ static WINAPI HRESULT tt_SwDeviceInterfacePropertySet(HANDLE hSwDevice, const WC
 static WINAPI void tt_SwMemFree(void *pMem)
 {
     if (!pMem) return;
-    tt::ScopedLock l(g_sw_lock);
+    tt::SysvScopedLock l(g_sw_lock);
     auto it = g_sw_allocs.find(pMem);
     if (it != g_sw_allocs.end()) {
         g_sw_allocs.erase(it);
@@ -4753,7 +4754,7 @@ bool tt_cfgmgr_get_custom_devnode_prop(const char *inst_id_utf8, const void *fmt
     DEVPROPKEY_ want{};
     memcpy(&want.fmtid, fmtid_16, sizeof(want.fmtid));
     want.pid = pid;
-    tt::ScopedLock l(g_dq_lock);
+    tt::SysvScopedLock l(g_dq_lock);
     auto it = g_custom_obj_props.find({ 3u /* DevObjectTypeDevice */, id_low });
     if (it == g_custom_obj_props.end()) return false;
     for (const auto &cp : it->second) {
@@ -4775,7 +4776,7 @@ void tt_cfgmgr_collect_custom_devnode_prop_keys(const char *inst_id_utf8,
     if (id_low.empty()) return;
     std::vector<DEVPROPKEY_> keys;
     {
-        tt::ScopedLock l(g_dq_lock);
+        tt::SysvScopedLock l(g_dq_lock);
         auto it = g_custom_obj_props.find({ 3u /* DevObjectTypeDevice */, id_low });
         if (it == g_custom_obj_props.end()) return;
         for (const auto &cp : it->second) {
@@ -4796,7 +4797,7 @@ bool tt_cfgmgr_delete_custom_devnode_prop(const char *inst_id_utf8, const void *
     DEVPROPKEY_ want{};
     memcpy(&want.fmtid, fmtid_16, sizeof(want.fmtid));
     want.pid = pid;
-    tt::ScopedLock l(g_dq_lock);
+    tt::SysvScopedLock l(g_dq_lock);
     auto mit = g_custom_obj_props.find({ 3u /* DevObjectTypeDevice */, id_low });
     if (mit == g_custom_obj_props.end()) return false;
     auto &vec = mit->second;

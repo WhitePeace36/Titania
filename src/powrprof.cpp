@@ -30,6 +30,7 @@
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include "com.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -604,7 +605,7 @@ DWORD read_value_impl(HANDLE root, const GUID *scheme, const GUID *sub, const GU
         return ERROR_INVALID_PARAMETER;
     DWORD val = 0;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         DWORD err = lookup_setting_locked(root, has_scheme ? &sg : nullptr, has_sub ? &subg : nullptr, setg, ac, &val);
         if (err) return err;
     }
@@ -622,7 +623,7 @@ DWORD write_index_impl(HANDLE root, const GUID *scheme, const GUID *sub, const G
     if (root || !pwr_peek_guid(scheme, &sg) || !pwr_peek_guid(setting, &setg) ||
         !pwr_peek_opt_guid(sub, &has_sub, &subg))
         return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     int si = scheme_index_locked(&sg);
     if (si < 0) return ERROR_FILE_NOT_FOUND;
     if (pwr_ext().custom_schemes.count(sg)) {
@@ -728,7 +729,7 @@ static WINAPI LONG tt_NtPowerInformation(int level, void *in, ULONG inl, void *o
         }
         bool snap_hit = false;
         {
-            tt::ScopedRdLock lk(g_cpufreq_lock);
+            tt::SysvScopedRdLock lk(g_cpufreq_lock);
             if (g_cpufreq_snap.size() == (size_t)n && (now - g_cpufreq_snap_ms) < kCpuFreqTtlMs) {
                 memcpy(dst, g_cpufreq_snap.data(), need);
                 snap_hit = true;
@@ -743,7 +744,7 @@ static WINAPI LONG tt_NtPowerInformation(int level, void *in, ULONG inl, void *o
             int cur_fd = -1, lim_fd = -1;
             bool hit = false;
             {
-                tt::ScopedRdLock lk(g_cpufreq_lock);
+                tt::SysvScopedRdLock lk(g_cpufreq_lock);
                 if ((size_t)i < g_cpufreq_slots.size() && g_cpufreq_slots[i].inited && g_cpufreq_slots[i].host_cpu == host_cpu) {
                     mx = g_cpufreq_slots[i].max_khz;
                     cur_fd = g_cpufreq_slots[i].cur_fd;
@@ -762,7 +763,7 @@ static WINAPI LONG tt_NtPowerInformation(int level, void *in, ULONG inl, void *o
                 lim_fd = tt_open_eintr(path, O_RDONLY | O_CLOEXEC);
                 int drop_cur = -1, drop_lim = -1;
                 {
-                    tt::ScopedWrLock lk(g_cpufreq_lock);
+                    tt::SysvScopedWrLock lk(g_cpufreq_lock);
                     bool can_store = (size_t)i < g_cpufreq_slots.size();
                     if (!can_store && tt::try_vec_grow(g_cpufreq_slots, (size_t)n)) {
                         g_cpufreq_slots.resize((size_t)n);
@@ -802,7 +803,7 @@ static WINAPI LONG tt_NtPowerInformation(int level, void *in, ULONG inl, void *o
             dst[i] = info;
         }
         {
-            tt::ScopedWrLock lk(g_cpufreq_lock);
+            tt::SysvScopedWrLock lk(g_cpufreq_lock);
             if (tt::try_vec_grow(g_cpufreq_snap, (size_t)n)) {
                 g_cpufreq_snap.assign(dst, dst + n);
                 g_cpufreq_snap_ms = now;
@@ -822,7 +823,7 @@ static WINAPI LONG tt_NtPowerInformation(int level, void *in, ULONG inl, void *o
         static uint64_t seen_bias_100ns = 0, last_sleep_it = 0, last_wake_it = 0;
         ULONGLONG val = 0;
         {
-            tt::ScopedLock lk(sleep_lock);
+            tt::SysvScopedLock lk(sleep_lock);
             if (s.bias_100ns > 0) {
                 if (s.bias_100ns > seen_bias_100ns) {
                     uint64_t delta = s.bias_100ns - seen_bias_100ns;
@@ -957,7 +958,7 @@ static WINAPI BOOLEAN tt_GetActivePwrScheme(UINT *puiID)
     }
     UINT id = 0;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         if (!init_power_state_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         id = g_active_legacy_id;
     }
@@ -973,7 +974,7 @@ static WINAPI BOOLEAN tt_ReadGlobalPwrPolicy(GLOBAL_POWER_POLICY_ *pGlobal)
     }
     GLOBAL_POWER_POLICY_ snap{};
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         if (!init_power_state_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         snap = g_global_policy;
     }
@@ -989,7 +990,7 @@ static WINAPI BOOLEAN tt_WriteGlobalPwrPolicy(GLOBAL_POWER_POLICY_ *pGlobal)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     if (!init_power_state_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     g_global_policy = copy;
     return TRUE;
@@ -1003,7 +1004,7 @@ static WINAPI BOOLEAN tt_ReadPwrScheme(UINT uiID, POWER_POLICY_ *pPowerPolicy)
     }
     POWER_POLICY_ snap{};
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         if (!init_power_state_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         auto it = g_legacy_schemes.find(uiID);
         if (it == g_legacy_schemes.end()) {
@@ -1042,7 +1043,7 @@ static WINAPI BOOLEAN tt_WritePwrScheme(UINT *puiID, LPWSTR lpszName, LPWSTR lps
 
     UINT out_id = in_id;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         if (!init_power_state_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         if (out_id == (UINT)-1 /* NEWSCHEME */) {
             out_id = 0;
@@ -1061,7 +1062,7 @@ static WINAPI BOOLEAN tt_WritePwrScheme(UINT *puiID, LPWSTR lpszName, LPWSTR lps
 
 static WINAPI BOOLEAN tt_DeletePwrScheme(UINT uiIndex)
 {
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     if (!init_power_state_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (uiIndex == g_active_legacy_id) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
@@ -1083,7 +1084,7 @@ static WINAPI BOOLEAN tt_SetActivePwrScheme(UINT uiID, GLOBAL_POWER_POLICY_ *lpG
     POWER_POLICY_ pcopy{};
     if (lpPower && pwr_ok) pcopy = *lpPower;
 
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     if (!init_power_state_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     auto it = g_legacy_schemes.find(uiID);
     if (it == g_legacy_schemes.end()) {
@@ -1109,7 +1110,7 @@ static WINAPI BOOLEAN tt_GetCurrentPowerPolicies(GLOBAL_POWER_POLICY_ *pGlobal, 
     GLOBAL_POWER_POLICY_ gsnap{};
     POWER_POLICY_ psnap{};
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         if (!init_power_state_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         gsnap = g_global_policy;
         auto it = g_legacy_schemes.find(g_active_legacy_id);
@@ -1131,7 +1132,7 @@ static WINAPI BOOLEAN tt_ReadProcessorPwrScheme(UINT uiID, MACHINE_PROCESSOR_POW
     }
     MACHINE_PROCESSOR_POWER_POLICY_ snap{};
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         if (!init_power_state_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         auto it = g_legacy_schemes.find(uiID);
         if (it == g_legacy_schemes.end()) {
@@ -1151,7 +1152,7 @@ static WINAPI BOOLEAN tt_WriteProcessorPwrScheme(UINT uiID, MACHINE_PROCESSOR_PO
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     if (!init_power_state_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     auto it = g_legacy_schemes.find(uiID);
     if (it == g_legacy_schemes.end()) {
@@ -1176,7 +1177,7 @@ static WINAPI BOOLEAN tt_EnumPwrSchemes(PWRSCHEMESENUMPROC_ lpfn, LPARAM lParam)
     tt::UnwindUndo undo(box, [](void *p) { delete (EnumSchemesBox *)p; });
     bool oom = false;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         if (!init_power_state_locked() || !tt::try_vec_grow(box->snapshot, g_legacy_schemes.size())) {
             oom = true;
         } else {
@@ -1256,7 +1257,7 @@ static WINAPI DWORD tt_PowerGetActiveScheme(HANDLE root, GUID **out)
     if (!out || !tt_mem_writable(out, sizeof(*out))) return ERROR_INVALID_PARAMETER;
     GUID cur;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         cur = g_active_scheme_guid;
     }
     GUID *p = (GUID *)tt_local_alloc(sizeof(GUID), false);
@@ -1273,7 +1274,7 @@ static WINAPI DWORD tt_PowerSetActiveScheme(HANDLE root, const GUID *scheme)
 {
     GUID sg{};
     if (root || !pwr_peek_guid(scheme, &sg)) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     int idx = scheme_index_locked(&sg);
     if (idx < 0) return ERROR_FILE_NOT_FOUND;
     g_active_scheme_guid = sg;
@@ -1298,7 +1299,7 @@ static WINAPI DWORD tt_PowerReadACValueIndex(HANDLE root, const GUID *scheme, co
         return ERROR_INVALID_PARAMETER;
     DWORD val = 0;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         DWORD err = lookup_setting_locked(root, has_scheme ? &sg : nullptr, has_sub ? &subg : nullptr, setg, true, &val);
         if (err) return err;
     }
@@ -1316,7 +1317,7 @@ static WINAPI DWORD tt_PowerReadDCValueIndex(HANDLE root, const GUID *scheme, co
         return ERROR_INVALID_PARAMETER;
     DWORD val = 0;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         DWORD err = lookup_setting_locked(root, has_scheme ? &sg : nullptr, has_sub ? &subg : nullptr, setg, false, &val);
         if (err) return err;
     }
@@ -1337,7 +1338,7 @@ static WINAPI DWORD tt_PowerEnumerate(HANDLE root, const GUID *scheme, const GUI
     std::vector<GUID> items;
     if (spec == 16 /* ACCESS_SCHEME */) {
         items = { GUID_BALANCED, GUID_HIGH_PERF, GUID_POWER_SAVER };
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         auto &cs = pwr_ext().custom_schemes;
         if (!tt::try_vec_grow(items, items.size() + cs.size())) return ERROR_NOT_ENOUGH_MEMORY;
         for (const auto &kv : cs) items.push_back(kv.first);
@@ -1375,7 +1376,7 @@ static WINAPI DWORD tt_PowerReadFriendlyName(HANDLE root, const GUID *scheme, co
     PwrBuf snap;
     bool found = false;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         auto &tm = pwr_ext().text_meta;
         auto it = tm.find({ sg, subg, setg });
         if (it == tm.end() && has_scheme && (has_sub || has_set))
@@ -1425,7 +1426,7 @@ static int pwr_register_and_publish(PwrNotifyEntry *e, void *reg_handle_slot, in
 {
     uint64_t my_gen = 0;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         if (!tt::try_hash_insert_probe(g_live_pwr_notify)) {
             uint32_t lid = e->listener;
             lk.unlock();
@@ -1446,7 +1447,7 @@ static int pwr_register_and_publish(PwrNotifyEntry *e, void *reg_handle_slot, in
         bool owned = false;
         uint32_t lid = 0;
         {
-            tt::ScopedLock lk(g_pwr_lock);
+            tt::SysvScopedLock lk(g_pwr_lock);
             auto it = g_live_pwr_notify.find(e);
             if (it != g_live_pwr_notify.end() && (*it)->gen == my_gen) {
                 lid = e->listener;
@@ -1488,7 +1489,7 @@ static WINAPI DWORD tt_PowerUnregisterSuspendResumeNotification(HANDLE h)
     if (!h) return ERROR_INVALID_PARAMETER;
     auto *e = (PwrNotifyEntry *)h;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         auto it = g_live_pwr_notify.find(e);
         if (it == g_live_pwr_notify.end()) return ERROR_INVALID_PARAMETER;
         if (e->magic != PWR_NOTIFY_MAGIC || e->kind != 1) return ERROR_INVALID_HANDLE;
@@ -1528,7 +1529,7 @@ static WINAPI DWORD tt_PowerSettingUnregisterNotification(HANDLE h)
     if (!h) return ERROR_INVALID_PARAMETER;
     auto *e = (PwrNotifyEntry *)h;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         auto it = g_live_pwr_notify.find(e);
         if (it == g_live_pwr_notify.end()) return ERROR_INVALID_PARAMETER;
         if (e->magic != PWR_NOTIFY_MAGIC || e->kind != 2) return ERROR_INVALID_HANDLE;
@@ -1569,7 +1570,7 @@ static WINAPI HRESULT tt_PowerUnregisterFromEffectivePowerModeNotifications(void
     if (!h) return E_INVALIDARG;
     auto *e = (PwrNotifyEntry *)h;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         auto it = g_live_pwr_notify.find(e);
         if (it == g_live_pwr_notify.end() || e->magic != PWR_NOTIFY_MAGIC || e->kind != 3)
             return E_INVALIDARG;
@@ -1609,7 +1610,7 @@ static HANDLE pwr_alloc_handle_locked(uint32_t kind)
 static DWORD pwr_close_handle(HANDLE h, uint32_t kind)
 {
     if (!h) return ERROR_INVALID_HANDLE;
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     auto &ex = pwr_ext();
     auto it = ex.handles.find(h);
     if (it == ex.handles.end() || it->second != kind) return ERROR_INVALID_HANDLE;
@@ -1641,7 +1642,7 @@ static WINAPI BOOLEAN tt_DevicePowerEnumDevices(ULONG query_index, ULONG interp_
     }
     bool open = false, wake_enabled = false;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         open = pwr_ext().device_power_open;
         wake_enabled = pwr_ext().acpi_wake_enabled;
     }
@@ -1689,7 +1690,7 @@ static WINAPI DWORD tt_DevicePowerSetDeviceState(const WCHAR *desc, ULONG flags,
     constexpr ULONG HWID_FLAG  = 0x80000000u; /* DEVICEPOWER_HARDWAREID */
     ULONG op = flags & ~HWID_FLAG;
     if (op != SET_WAKE && op != CLEAR_WAKE) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     pwr_ext().acpi_wake_enabled = (op == SET_WAKE);
     return ERROR_SUCCESS;
 }
@@ -1735,7 +1736,7 @@ static WINAPI DWORD tt_PowerDeleteScheme(HANDLE root, const GUID *scheme)
 {
     GUID sg{};
     if (root || !pwr_peek_guid(scheme, &sg)) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     if (guid_eq(sg, g_active_scheme_guid)) return ERROR_INVALID_PARAMETER;
     if (!pwr_ext().custom_schemes.erase(sg)) return ERROR_FILE_NOT_FOUND;
     auto of = [&](const auto &kv) { return guid_eq(kv.first.scheme, sg); };
@@ -1759,7 +1760,7 @@ static WINAPI DWORD tt_PowerDuplicateScheme(HANDLE root, const GUID *src, GUID *
     }
     DWORD err = ERROR_SUCCESS;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         /* a scheme of its own: it names the built-in one it comes from, not its source. Bug: chains, in which a cycle (A from
          * B, B from A again) or a ninth copy was "Balanced", and a copy was lost with its source */
         int si = scheme_index_locked(&from);
@@ -1827,7 +1828,7 @@ static WINAPI DWORD tt_PowerImportPowerScheme(HANDLE root, const WCHAR *path, GU
 }
 static WINAPI DWORD tt_PowerRestoreDefaultPowerSchemes(void)
 {
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     g_active_scheme_guid = GUID_BALANCED;
     g_active_legacy_id = 0;
     pwr_ext().custom_schemes.clear();
@@ -1863,7 +1864,7 @@ static WINAPI DWORD tt_PowerGetActualOverlayScheme(GUID *out)
     if (!out || !tt_mem_writable(out, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
     GUID snap{};
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         snap = pwr_ext().active_overlay;
     }
     return tt_poke_copy(out, &snap, sizeof snap) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
@@ -1873,7 +1874,7 @@ static WINAPI DWORD tt_PowerSetActiveOverlayScheme(const GUID *overlay)
 {
     GUID g{};
     if (!pwr_peek_guid(overlay, &g)) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     pwr_ext().active_overlay = g;
     return ERROR_SUCCESS;
 }
@@ -1909,7 +1910,7 @@ static WINAPI DWORD tt_PowerGetUserConfiguredACPowerMode(GUID *out)
     if (!out || !tt_mem_writable(out, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
     GUID snap{};
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         snap = pwr_ext().ac_power_mode;
     }
     return tt_poke_copy(out, &snap, sizeof snap) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
@@ -1919,7 +1920,7 @@ static WINAPI DWORD tt_PowerGetUserConfiguredDCPowerMode(GUID *out)
     if (!out || !tt_mem_writable(out, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
     GUID snap{};
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         snap = pwr_ext().dc_power_mode;
     }
     return tt_poke_copy(out, &snap, sizeof snap) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
@@ -1928,7 +1929,7 @@ static WINAPI DWORD tt_PowerSetUserConfiguredACPowerMode(const GUID *mode)
 {
     GUID g{};
     if (!pwr_peek_guid(mode, &g)) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     pwr_ext().ac_power_mode = g;
     return ERROR_SUCCESS;
 }
@@ -1936,7 +1937,7 @@ static WINAPI DWORD tt_PowerSetUserConfiguredDCPowerMode(const GUID *mode)
 {
     GUID g{};
     if (!pwr_peek_guid(mode, &g)) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     pwr_ext().dc_power_mode = g;
     return ERROR_SUCCESS;
 }
@@ -1999,7 +2000,7 @@ static WINAPI DWORD tt_PowerCreateSetting(HANDLE root, const GUID *sub, const GU
     GUID subg{}, setg{};
     if (root || !pwr_peek_guid(sub, &subg) || !pwr_peek_guid(setting, &setg))
         return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     if (!pwr_map_ensure(pwr_ext().meta, std::pair<GUID, GUID>{ subg, setg })) return ERROR_NOT_ENOUGH_MEMORY;
     return ERROR_SUCCESS;
 }
@@ -2008,7 +2009,7 @@ static WINAPI DWORD tt_PowerCreatePossibleSetting(HANDLE root, const GUID *sub, 
     GUID subg{}, setg{};
     if (root || !pwr_peek_guid(sub, &subg) || !pwr_peek_guid(setting, &setg))
         return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     if (!pwr_possible_ensure(subg, setg, idx)) return ERROR_NOT_ENOUGH_MEMORY;
     return ERROR_SUCCESS;
 }
@@ -2017,7 +2018,7 @@ static WINAPI DWORD tt_PowerRemovePowerSetting(const GUID *sub, const GUID *sett
     GUID subg{}, setg{};
     if (!pwr_peek_guid(sub, &subg) || !pwr_peek_guid(setting, &setg))
         return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     return pwr_ext().meta.erase({ subg, setg }) > 0 ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
 }
 static WINAPI DWORD tt_PowerEnumerateSettings(void *a, void *b)
@@ -2027,7 +2028,7 @@ static WINAPI BOOLEAN tt_PowerIsSettingRangeDefined(const GUID *sub, const GUID 
     bool has_sub = false;
     GUID subg{}, setg{};
     if (!pwr_peek_guid(setting, &setg) || !pwr_peek_opt_guid(sub, &has_sub, &subg)) return FALSE;
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     auto it = pwr_ext().meta.find({ subg, setg });
     if (it != pwr_ext().meta.end()) return it->second.range_set ? TRUE : FALSE;
     return TRUE;
@@ -2075,7 +2076,7 @@ static WINAPI DWORD tt_PowerWriteFriendlyName(HANDLE root, const GUID *scheme, c
     PwrBuf staged;
     DWORD err = staged.stage_guest(buf, size);
     if (err) return err;
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     auto *tm = pwr_map_ensure(pwr_ext().text_meta, PwrSchemeKey{ sg, subg, setg });
     if (!tm) return ERROR_NOT_ENOUGH_MEMORY;
     tm->friendly = std::move(staged);
@@ -2094,7 +2095,7 @@ static WINAPI DWORD tt_PowerReadDescription(HANDLE root, const GUID *scheme, con
     PwrBuf snap;
     bool found = false;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         auto &tm = pwr_ext().text_meta;
         auto it = tm.find({ sg, subg, setg });
         if (it == tm.end() && has_scheme && (has_sub || has_set))
@@ -2119,7 +2120,7 @@ static WINAPI DWORD tt_PowerWriteDescription(HANDLE root, const GUID *scheme, co
     PwrBuf staged;
     DWORD err = staged.stage_guest(buf, size);
     if (err) return err;
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     auto *tm = pwr_map_ensure(pwr_ext().text_meta, PwrSchemeKey{ sg, subg, setg });
     if (!tm) return ERROR_NOT_ENOUGH_MEMORY;
     tm->desc = std::move(staged);
@@ -2137,7 +2138,7 @@ static WINAPI DWORD tt_PowerReadIconResourceSpecifier(HANDLE root, const GUID *s
         return ERROR_INVALID_PARAMETER;
     PwrBuf snap;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         auto &tm = pwr_ext().text_meta;
         auto it = tm.find({ sg, subg, setg });
         if (it == tm.end() && has_scheme && (has_sub || has_set))
@@ -2159,7 +2160,7 @@ static WINAPI DWORD tt_PowerWriteIconResourceSpecifier(HANDLE root, const GUID *
     PwrBuf staged;
     DWORD err = staged.stage_guest(buf, size);
     if (err) return err;
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     auto *tm = pwr_map_ensure(pwr_ext().text_meta, PwrSchemeKey{ sg, subg, setg });
     if (!tm) return ERROR_NOT_ENOUGH_MEMORY;
     tm->icon = std::move(staged);
@@ -2174,7 +2175,7 @@ static WINAPI DWORD tt_PowerReadPossibleDescription(HANDLE root, const GUID *sub
         return ERROR_INVALID_PARAMETER;
     PwrBuf snap;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         auto it = pwr_ext().meta.find({ subg, setg });
         if (it == pwr_ext().meta.end()) return ERROR_FILE_NOT_FOUND;
         auto pit = it->second.possible.find(idx);
@@ -2193,7 +2194,7 @@ static WINAPI DWORD tt_PowerWritePossibleDescription(HANDLE root, const GUID *su
     PwrBuf staged;
     DWORD err = staged.stage_guest(buf, size);
     if (err) return err;
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     auto *pv = pwr_possible_ensure(subg, setg, idx);
     if (!pv) return ERROR_NOT_ENOUGH_MEMORY;
     pv->desc = std::move(staged);
@@ -2208,7 +2209,7 @@ static WINAPI DWORD tt_PowerReadPossibleFriendlyName(HANDLE root, const GUID *su
         return ERROR_INVALID_PARAMETER;
     PwrBuf snap;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         auto it = pwr_ext().meta.find({ subg, setg });
         if (it == pwr_ext().meta.end()) return ERROR_FILE_NOT_FOUND;
         auto pit = it->second.possible.find(idx);
@@ -2227,7 +2228,7 @@ static WINAPI DWORD tt_PowerWritePossibleFriendlyName(HANDLE root, const GUID *s
     PwrBuf staged;
     DWORD err = staged.stage_guest(buf, size);
     if (err) return err;
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     auto *pv = pwr_possible_ensure(subg, setg, idx);
     if (!pv) return ERROR_NOT_ENOUGH_MEMORY;
     pv->friendly = std::move(staged);
@@ -2245,7 +2246,7 @@ static WINAPI DWORD tt_PowerReadPossibleValue(HANDLE root, const GUID *sub, cons
     ULONG tval = 0;
     PwrBuf snap;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         auto it = pwr_ext().meta.find({ subg, setg });
         if (it == pwr_ext().meta.end()) return ERROR_FILE_NOT_FOUND;
         auto pit = it->second.possible.find(idx);
@@ -2266,7 +2267,7 @@ static WINAPI DWORD tt_PowerWritePossibleValue(HANDLE root, const GUID *sub, con
     PwrBuf staged;
     DWORD err = staged.stage_guest(buf, size);
     if (err) return err;
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     auto *pv = pwr_possible_ensure(subg, setg, idx);
     if (!pv) return ERROR_NOT_ENOUGH_MEMORY;
     pv->type = type;
@@ -2307,7 +2308,7 @@ static WINAPI DWORD tt_PowerReadSettingAttributes(const GUID *sub, const GUID *s
     bool has_sub = false;
     GUID subg{}, setg{};
     if (!pwr_peek_guid(setting, &setg) || !pwr_peek_opt_guid(sub, &has_sub, &subg)) return 0;
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     auto it = pwr_ext().meta.find({ subg, setg });
     return it != pwr_ext().meta.end() ? it->second.attributes : 0;
 }
@@ -2316,7 +2317,7 @@ static WINAPI DWORD tt_PowerWriteSettingAttributes(const GUID *sub, const GUID *
     bool has_sub = false;
     GUID subg{}, setg{};
     if (!pwr_peek_guid(setting, &setg) || !pwr_peek_opt_guid(sub, &has_sub, &subg)) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     auto *m = pwr_map_ensure(pwr_ext().meta, std::pair<GUID, GUID>{ subg, setg });
     if (!m) return ERROR_NOT_ENOUGH_MEMORY;
     m->attributes = attrs;
@@ -2331,7 +2332,7 @@ static WINAPI DWORD tt_PowerReadValueMin(HANDLE root, const GUID *sub, const GUI
         return ERROR_INVALID_PARAMETER;
     DWORD v = 0;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         auto it = pwr_ext().meta.find({ subg, setg });
         v = it != pwr_ext().meta.end() ? it->second.val_min : 0u;
     }
@@ -2343,7 +2344,7 @@ static WINAPI DWORD tt_PowerWriteValueMin(HANDLE root, const GUID *sub, const GU
     GUID subg{}, setg{};
     if (root || !pwr_peek_guid(setting, &setg) || !pwr_peek_opt_guid(sub, &has_sub, &subg))
         return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     auto *m = pwr_map_ensure(pwr_ext().meta, std::pair<GUID, GUID>{ subg, setg });
     if (!m) return ERROR_NOT_ENOUGH_MEMORY;
     m->val_min = v; m->range_set = true;
@@ -2358,7 +2359,7 @@ static WINAPI DWORD tt_PowerReadValueMax(HANDLE root, const GUID *sub, const GUI
         return ERROR_INVALID_PARAMETER;
     DWORD v = 0xFFFFFFFFu;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         auto it = pwr_ext().meta.find({ subg, setg });
         v = it != pwr_ext().meta.end() ? it->second.val_max : 0xFFFFFFFFu;
     }
@@ -2370,7 +2371,7 @@ static WINAPI DWORD tt_PowerWriteValueMax(HANDLE root, const GUID *sub, const GU
     GUID subg{}, setg{};
     if (root || !pwr_peek_guid(setting, &setg) || !pwr_peek_opt_guid(sub, &has_sub, &subg))
         return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     auto *m = pwr_map_ensure(pwr_ext().meta, std::pair<GUID, GUID>{ subg, setg });
     if (!m) return ERROR_NOT_ENOUGH_MEMORY;
     m->val_max = v; m->range_set = true;
@@ -2385,7 +2386,7 @@ static WINAPI DWORD tt_PowerReadValueIncrement(HANDLE root, const GUID *sub, con
         return ERROR_INVALID_PARAMETER;
     DWORD v = 1u;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         auto it = pwr_ext().meta.find({ subg, setg });
         v = it != pwr_ext().meta.end() ? it->second.val_inc : 1u;
     }
@@ -2397,7 +2398,7 @@ static WINAPI DWORD tt_PowerWriteValueIncrement(HANDLE root, const GUID *sub, co
     GUID subg{}, setg{};
     if (root || !pwr_peek_guid(setting, &setg) || !pwr_peek_opt_guid(sub, &has_sub, &subg))
         return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     auto *m = pwr_map_ensure(pwr_ext().meta, std::pair<GUID, GUID>{ subg, setg });
     if (!m) return ERROR_NOT_ENOUGH_MEMORY;
     m->val_inc = v; m->range_set = true;
@@ -2412,7 +2413,7 @@ static WINAPI DWORD tt_PowerReadValueUnitsSpecifier(HANDLE root, const GUID *sub
     PwrBuf snap;
     bool found = false;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         auto it = pwr_ext().meta.find({ subg, setg });
         if (it != pwr_ext().meta.end() && !it->second.units.empty()) {
             if (!it->second.units.clone(snap)) return ERROR_NOT_ENOUGH_MEMORY;
@@ -2431,7 +2432,7 @@ static WINAPI DWORD tt_PowerWriteValueUnitsSpecifier(HANDLE root, const GUID *su
     PwrBuf staged;
     DWORD err = staged.stage_guest(buf, size);
     if (err) return err;
-    tt::ScopedLock lk(g_pwr_lock);
+    tt::SysvScopedLock lk(g_pwr_lock);
     auto *m = pwr_map_ensure(pwr_ext().meta, std::pair<GUID, GUID>{ subg, setg });
     if (!m) return ERROR_NOT_ENOUGH_MEMORY;
     m->units = std::move(staged);
@@ -2450,7 +2451,7 @@ static WINAPI DWORD tt_PowerRegisterEnvironmentalMonitor(const void *params, HAN
         return ERROR_INVALID_PARAMETER;
     HANDLE h = nullptr;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         h = pwr_alloc_handle_locked(1u);
     }
     if (!h) return ERROR_NOT_ENOUGH_MEMORY;
@@ -2480,7 +2481,7 @@ static WINAPI DWORD tt_PowerRegisterLimitsPolicy(const void *params, HANDLE *out
         return ERROR_INVALID_PARAMETER;
     HANDLE h = nullptr;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         h = pwr_alloc_handle_locked(2u);
     }
     if (!h) return ERROR_NOT_ENOUGH_MEMORY;
@@ -2494,7 +2495,7 @@ static WINAPI DWORD tt_PowerRegisterLimitsMitigation(const void *params, HANDLE 
         return ERROR_INVALID_PARAMETER;
     HANDLE h = nullptr;
     {
-        tt::ScopedLock lk(g_pwr_lock);
+        tt::SysvScopedLock lk(g_pwr_lock);
         h = pwr_alloc_handle_locked(3u);
     }
     if (!h) return ERROR_NOT_ENOUGH_MEMORY;

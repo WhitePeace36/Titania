@@ -19,6 +19,7 @@
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/xml_esc.h"
+#include "util/sysv_lock.h"
 #include <stdint.h>
 #include <string.h>
 #include <algorithm>
@@ -531,7 +532,7 @@ static ULONG drm_alloc_handle_locked(DrmHandleRec rec)
 static void drm_rollback_handle(ULONG h)
 {
     if (!h) return;
-    tt::ScopedLock g(g_msdrm_lock);
+    tt::SysvScopedLock g(g_msdrm_lock);
     g_msdrm_handles.erase(h);
 }
 
@@ -810,7 +811,7 @@ static WINAPI HRESULT tt_DRMSetGlobalOptions(UINT eGlobalOptions, void *pvdata, 
     if (dwlen > 0 && (!pvdata || !tt_mem_readable(pvdata, dwlen))) return E_INVALIDARG;
     DWORD val = 1u;
     if (pvdata && dwlen >= sizeof(DWORD) && !tt_peek_copy(&val, pvdata, sizeof(val))) return E_INVALIDARG;
-    tt::ScopedLock g(g_msdrm_lock);
+    tt::SysvScopedLock g(g_msdrm_lock);
     if (eGlobalOptions == 0u) g_msdrm_global_opt_winhttp = val;
     else g_msdrm_global_opt_ssp = val;
     return S_OK;
@@ -861,7 +862,7 @@ static WINAPI HRESULT tt_DRMInitEnvironment(UINT eSecurityProviderType, UINT eSp
     DRMENVHANDLE_ hEnv = 0;
     DRMHANDLE_ hLib = 0;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         DrmHandleRec er{};
         er.kind = DrmHandleKind::Env;
         er.env = env;
@@ -889,7 +890,7 @@ static WINAPI HRESULT tt_DRMInitEnvironment(UINT eSecurityProviderType, UINT eSp
 static WINAPI HRESULT tt_DRMCloseEnvironmentHandle(DRMENVHANDLE_ hEnv)
 {
     if (hEnv == 0u) return E_INVALIDARG;
-    tt::ScopedLock g(g_msdrm_lock);
+    tt::SysvScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hEnv);
     if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::Env)
         return E_DRM_INVALID_HANDLE_;
@@ -912,7 +913,7 @@ static WINAPI HRESULT tt_DRMDuplicateEnvironmentHandle(DRMENVHANDLE_ hToCopy, DR
     if (!phCopy || !tt_mem_writable(phCopy, sizeof(DRMENVHANDLE_))) return E_INVALIDARG;
     DRMENVHANDLE_ out = 0;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hToCopy);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::Env)
             return E_DRM_INVALID_HANDLE_;
@@ -943,7 +944,7 @@ static WINAPI HRESULT tt_DRMRegisterRevocationList(DRMENVHANDLE_ hEnv, WCHAR *ws
 {
     std::u16string rl;
     if (!tt_read_guest_wstr(wszRevocationList, rl, kUnboundedStr, true)) return E_INVALIDARG;
-    tt::ScopedLock g(g_msdrm_lock);
+    tt::SysvScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hEnv);
     if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::Env)
         return E_DRM_INVALID_HANDLE_;
@@ -959,7 +960,7 @@ static WINAPI HRESULT tt_DRMGetEnvironmentInfo(DRMENVHANDLE_ handle, WCHAR *wszA
     if (!peEncoding || !tt_mem_writable(peEncoding, sizeof(UINT)) || !pcBuffer) return E_INVALIDARG;
     std::shared_ptr<DrmEnvObj> env;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(handle);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::Env)
             return E_DRM_INVALID_HANDLE_;
@@ -985,7 +986,7 @@ static WINAPI HRESULT tt_DRMGetTime(DRMENVHANDLE_ hEnv, UINT eTimerIdType, SYSTE
     if (!poTimeObject || !tt_mem_writable(poTimeObject, sizeof(SYSTEMTIME_))) return E_INVALIDARG;
     if (eTimerIdType > 1u) return E_INVALIDARG;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hEnv);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::Env)
             return E_DRM_INVALID_HANDLE_;
@@ -1002,7 +1003,7 @@ static WINAPI HRESULT tt_DRMGetTime(DRMENVHANDLE_ hEnv, UINT eTimerIdType, SYSTE
 static WINAPI HRESULT tt_DRMRegisterProtectedWindow(DRMENVHANDLE_ hEnv, HWND hwnd)
 {
     if (!hwnd) return E_INVALIDARG;
-    tt::ScopedLock g(g_msdrm_lock);
+    tt::SysvScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hEnv);
     if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::Env)
         return E_DRM_INVALID_HANDLE_;
@@ -1025,7 +1026,7 @@ static WINAPI HRESULT tt_DRMIsWindowProtected(HWND hwnd, BOOL *pfProtected)
     if (!hwnd || !pfProtected || !tt_mem_writable(pfProtected, sizeof(BOOL))) return E_INVALIDARG;
     BOOL prot = FALSE;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_protected_hwnds.find((uintptr_t)hwnd);
         if (it != g_msdrm_protected_hwnds.end() && it->second > 0) prot = TRUE;
     }
@@ -1043,7 +1044,7 @@ static WINAPI HRESULT tt_DRMLoadLibrary(DRMENVHANDLE_ hEnv, UINT eSpecification,
         return E_INVALIDARG;
     DRMHANDLE_ out = 0;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hEnv);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::Env)
             return E_DRM_INVALID_HANDLE_;
@@ -1070,7 +1071,7 @@ static WINAPI HRESULT tt_DRMGetProcAddress(DRMHANDLE_ hLibrary, WCHAR *wszProcNa
     std::u16string proc;
     if (!tt_read_guest_wstr(wszProcName, proc, kUnboundedStr, false) || proc.empty()) return E_INVALIDARG;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hLibrary);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::Library)
             return E_DRM_INVALID_HANDLE_;
@@ -1084,7 +1085,7 @@ static WINAPI HRESULT tt_DRMGetProcAddress(DRMHANDLE_ hLibrary, WCHAR *wszProcNa
 static WINAPI HRESULT tt_DRMCloseHandle(DRMHANDLE_ handle)
 {
     if (handle == 0u) return E_INVALIDARG;
-    tt::ScopedLock g(g_msdrm_lock);
+    tt::SysvScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(handle);
     if (it == g_msdrm_handles.end() || !drm_is_generic_handle(it->second.kind))
         return E_DRM_INVALID_HANDLE_;
@@ -1097,7 +1098,7 @@ static WINAPI HRESULT tt_DRMDuplicateHandle(DRMHANDLE_ hToCopy, DRMHANDLE_ *phCo
     if (!phCopy || !tt_mem_writable(phCopy, sizeof(DRMHANDLE_))) return E_INVALIDARG;
     DRMHANDLE_ out = 0;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hToCopy);
         if (it == g_msdrm_handles.end() || !drm_is_generic_handle(it->second.kind))
             return E_DRM_INVALID_HANDLE_;
@@ -1128,7 +1129,7 @@ static WINAPI HRESULT tt_DRMCreateEnablingPrincipal(DRMENVHANDLE_ hEnv, DRMHANDL
 
     DRMHANDLE_ out = 0;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto eit = g_msdrm_handles.find(hEnv);
         auto lit = g_msdrm_handles.find(hLibrary);
         if (eit == g_msdrm_handles.end() || eit->second.kind != DrmHandleKind::Env ||
@@ -1158,7 +1159,7 @@ static WINAPI HRESULT tt_DRMAttest(DRMHANDLE_ hEnablingPrincipal, WCHAR *wszData
     if (eType > 1u || !pcStrLen) return E_INVALIDARG;
     std::shared_ptr<DrmPrincipalObj> pr;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hEnablingPrincipal);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::EnablingPrincipal)
             return E_DRM_INVALID_HANDLE_;
@@ -1282,7 +1283,7 @@ static WINAPI HRESULT tt_DRMCreateBoundLicense(DRMENVHANDLE_ hEnv, DRMBOUNDLICEN
 
     DRMHANDLE_ out = 0, err_h = 0;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto eit = g_msdrm_handles.find(hEnv);
         if (eit == g_msdrm_handles.end() || eit->second.kind != DrmHandleKind::Env)
             return E_DRM_INVALID_HANDLE_;
@@ -1308,7 +1309,7 @@ static WINAPI HRESULT tt_DRMCreateBoundLicense(DRMENVHANDLE_ hEnv, DRMBOUNDLICEN
     }
     if (!tt_poke_copy(phBoundLicense, &out, sizeof(out)) ||
         (phErrorLog && !tt_poke_copy(phErrorLog, &err_h, sizeof(err_h)))) {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         g_msdrm_handles.erase(out);
         if (err_h) g_msdrm_handles.erase(err_h);
         return E_INVALIDARG;
@@ -1325,7 +1326,7 @@ static WINAPI HRESULT tt_DRMGetBoundLicenseAttributeCount(DRMHANDLE_ hQueryRoot,
         return E_INVALIDARG;
     std::shared_ptr<DrmBoundNode> node;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hQueryRoot);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::BoundLicense)
             return E_DRM_INVALID_HANDLE_;
@@ -1348,7 +1349,7 @@ static WINAPI HRESULT tt_DRMGetBoundLicenseAttribute(DRMHANDLE_ hQueryRoot, WCHA
         return E_INVALIDARG;
     std::shared_ptr<DrmBoundNode> node;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hQueryRoot);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::BoundLicense)
             return E_DRM_INVALID_HANDLE_;
@@ -1366,7 +1367,7 @@ static WINAPI HRESULT tt_DRMGetBoundLicenseObjectCount(DRMHANDLE_ hQueryRoot, WC
         return E_INVALIDARG;
     std::shared_ptr<DrmBoundNode> node;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hQueryRoot);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::BoundLicense)
             return E_DRM_INVALID_HANDLE_;
@@ -1388,7 +1389,7 @@ static WINAPI HRESULT tt_DRMGetBoundLicenseObject(DRMHANDLE_ hQueryRoot, WCHAR *
         return E_INVALIDARG;
     DRMHANDLE_ out = 0;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hQueryRoot);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::BoundLicense)
             return E_DRM_INVALID_HANDLE_;
@@ -1421,7 +1422,7 @@ static HRESULT drm_create_crypto(DRMHANDLE_ hBoundLicense, WCHAR *wszRight, DRMH
         return E_INVALIDARG;
     DRMHANDLE_ out = 0;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto bit = g_msdrm_handles.find(hBoundLicense);
         if (bit == g_msdrm_handles.end() || bit->second.kind != DrmHandleKind::BoundLicense)
             return E_DRM_INVALID_HANDLE_;
@@ -1469,7 +1470,7 @@ static HRESULT drm_run_crypto(DRMHANDLE_ hCryptoProvider, UINT iPosition, UINT c
     if (cNumInBytes > 0 && (!pbInData || !tt_mem_readable(pbInData, cNumInBytes))) return E_INVALIDARG;
     std::shared_ptr<DrmCryptoObj> cr;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hCryptoProvider);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::CryptoProvider)
             return E_DRM_INVALID_HANDLE_;
@@ -1537,7 +1538,7 @@ static WINAPI HRESULT tt_DRMGetInfo(DRMHANDLE_ handle, WCHAR *wszAttribute, UINT
         return E_INVALIDARG;
     DrmHandleRec rec{};
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(handle);
         if (it == g_msdrm_handles.end() || !drm_is_generic_handle(it->second.kind))
             return E_DRM_INVALID_HANDLE_;
@@ -1587,7 +1588,7 @@ static WINAPI HRESULT tt_DRMCreateClientSession(DRMCALLBACK_ pfnCallback, UINT u
 
     DRMHSESSION_ out = 0;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         sess->machine_activated = g_msdrm_machine_activated;
         DrmHandleRec rec{};
         rec.kind = DrmHandleKind::ClientSession;
@@ -1611,7 +1612,7 @@ static WINAPI HRESULT tt_DRMCreateLicenseStorageSession(DRMENVHANDLE_ hEnv, DRMH
 
     DRMHSESSION_ out = 0;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto eit = g_msdrm_handles.find(hEnv);
         auto lit = g_msdrm_handles.find(hDefaultLibrary);
         auto cit = g_msdrm_handles.find(hClient);
@@ -1641,7 +1642,7 @@ static WINAPI HRESULT tt_DRMCreateLicenseStorageSession(DRMENVHANDLE_ hEnv, DRMH
 static WINAPI HRESULT tt_DRMCloseSession(DRMHSESSION_ hSession)
 {
     if (hSession == 0u) return E_INVALIDARG;
-    tt::ScopedLock g(g_msdrm_lock);
+    tt::SysvScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hSession);
     if (it == g_msdrm_handles.end() || !drm_is_session_handle(it->second.kind))
         return E_DRM_INVALID_HANDLE_;
@@ -1654,7 +1655,7 @@ static WINAPI HRESULT tt_DRMDuplicateSession(DRMHSESSION_ hSessionIn, DRMHSESSIO
     if (!phSessionOut || !tt_mem_writable(phSessionOut, sizeof(DRMHSESSION_))) return E_INVALIDARG;
     DRMHSESSION_ out = 0;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hSessionIn);
         if (it == g_msdrm_handles.end() || !drm_is_session_handle(it->second.kind))
             return E_DRM_INVALID_HANDLE_;
@@ -1683,7 +1684,7 @@ static WINAPI HRESULT tt_DRMActivate(DRMHSESSION_ hClient, UINT uFlags, UINT uLa
     DRMCALLBACK_ cb = nullptr;
     UINT msg = 0u /* DRM_MSG_ACTIVATE_MACHINE */;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hClient);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::ClientSession)
             return E_DRM_INVALID_HANDLE_;
@@ -1725,7 +1726,7 @@ static WINAPI HRESULT tt_DRMGetServiceLocation(DRMHSESSION_ hClient, UINT uServi
     std::u16string il;
     if (!tt_read_guest_wstr(wszIssuanceLicense, il, kUnboundedStr, true)) return E_INVALIDARG;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hClient);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::ClientSession)
             return E_DRM_INVALID_HANDLE_;
@@ -1752,7 +1753,7 @@ static WINAPI HRESULT tt_DRMAddLicense(DRMHSESSION_ hLicenseStorage, UINT uFlags
     if (uFlags > 1u) return E_INVALIDARG;
     std::u16string lic;
     if (!tt_read_guest_wstr(wszLicense, lic, kUnboundedStr, false) || lic.empty()) return E_INVALIDARG;
-    tt::ScopedLock g(g_msdrm_lock);
+    tt::SysvScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hLicenseStorage);
     if (it == g_msdrm_handles.end() || !drm_is_session_handle(it->second.kind))
         return E_DRM_INVALID_HANDLE_;
@@ -1774,7 +1775,7 @@ static WINAPI HRESULT tt_DRMDeleteLicense(DRMHSESSION_ hSession, WCHAR *wszLicen
 {
     std::u16string lid;
     if (!tt_read_guest_wstr(wszLicenseId, lid, kUnboundedStr, false) || lid.empty()) return E_INVALIDARG;
-    tt::ScopedLock g(g_msdrm_lock);
+    tt::SysvScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hSession);
     if (it == g_msdrm_handles.end() || !drm_is_session_handle(it->second.kind))
         return E_DRM_INVALID_HANDLE_;
@@ -1805,7 +1806,7 @@ static WINAPI HRESULT tt_DRMEnumerateLicense(DRMHSESSION_ hSession, UINT uFlags,
     std::u16string out_data;
     BOOL shared = FALSE;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hSession);
         if (it == g_msdrm_handles.end() || !drm_is_session_handle(it->second.kind))
             return E_DRM_INVALID_HANDLE_;
@@ -1833,7 +1834,7 @@ static WINAPI HRESULT tt_DRMAcquireLicense(DRMHSESSION_ hSession, UINT uFlags, W
         return E_INVALIDARG;
     DRMCALLBACK_ cb = nullptr;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hSession);
         if (it == g_msdrm_handles.end() || !drm_is_session_handle(it->second.kind))
             return E_DRM_INVALID_HANDLE_;
@@ -1852,7 +1853,7 @@ static WINAPI HRESULT tt_DRMAcquireAdvisories(DRMHSESSION_ hLicenseStorage, WCHA
         return E_INVALIDARG;
     DRMCALLBACK_ cb = nullptr;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hLicenseStorage);
         if (it == g_msdrm_handles.end() || !drm_is_session_handle(it->second.kind))
             return E_DRM_INVALID_HANDLE_;
@@ -1872,7 +1873,7 @@ static WINAPI HRESULT tt_DRMAcquireIssuanceLicenseTemplate(DRMHSESSION_ hClient,
     if (!tt_read_guest_wstr(wszURL, url, kUnboundedStr, true)) return E_INVALIDARG;
     DRMCALLBACK_ cb = nullptr;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hClient);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::ClientSession)
             return E_DRM_INVALID_HANDLE_;
@@ -1886,7 +1887,7 @@ static WINAPI HRESULT tt___AddMachineCertToLicenseStore(DRMHSESSION_ hSession, W
 {
     std::u16string cert;
     if (!tt_read_guest_wstr(wszCert, cert, kUnboundedStr, false) || cert.empty()) return E_INVALIDARG;
-    tt::ScopedLock g(g_msdrm_lock);
+    tt::SysvScopedLock g(g_msdrm_lock);
     if (hSession != 0) {
         auto it = g_msdrm_handles.find(hSession);
         if (it == g_msdrm_handles.end() || !drm_is_session_handle(it->second.kind))
@@ -1913,7 +1914,7 @@ static WINAPI HRESULT tt___AddMachineCertToLicenseStore(DRMHSESSION_ hSession, W
 static WINAPI HRESULT tt_DRMClosePubHandle(DRMPUBHANDLE_ hPub)
 {
     if (hPub == 0u) return E_INVALIDARG;
-    tt::ScopedLock g(g_msdrm_lock);
+    tt::SysvScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hPub);
     if (it == g_msdrm_handles.end() || !drm_is_pub_handle(it->second.kind))
         return E_DRM_INVALID_HANDLE_;
@@ -1926,7 +1927,7 @@ static WINAPI HRESULT tt_DRMDuplicatePubHandle(DRMPUBHANDLE_ hPubIn, DRMPUBHANDL
     if (!phPubOut || !tt_mem_writable(phPubOut, sizeof(DRMPUBHANDLE_))) return E_INVALIDARG;
     DRMPUBHANDLE_ out = 0;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hPubIn);
         if (it == g_msdrm_handles.end() || !drm_is_pub_handle(it->second.kind))
             return E_DRM_INVALID_HANDLE_;
@@ -1955,7 +1956,7 @@ static WINAPI HRESULT tt_DRMCreateUser(WCHAR *wszUserName, WCHAR *wszUserId, WCH
 
     DRMPUBHANDLE_ out = 0;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         DrmHandleRec rec{};
         rec.kind = DrmHandleKind::User;
         rec.user = std::move(u);
@@ -1972,7 +1973,7 @@ static WINAPI HRESULT tt_DRMGetUserInfo(DRMPUBHANDLE_ hUser, UINT *puUserNameLen
 {
     std::shared_ptr<DrmUserObj> u;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hUser);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::User)
             return E_DRM_INVALID_HANDLE_;
@@ -2024,7 +2025,7 @@ static WINAPI HRESULT tt_DRMCreateRight(WCHAR *wszRightName, SYSTEMTIME_ *pstFro
 
     DRMPUBHANDLE_ out = 0;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         DrmHandleRec rec{};
         rec.kind = DrmHandleKind::Right;
         rec.right = std::move(r);
@@ -2040,7 +2041,7 @@ static WINAPI HRESULT tt_DRMGetRightInfo(DRMPUBHANDLE_ hRight, UINT *puRightName
 {
     std::shared_ptr<DrmRightObj> r;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hRight);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::Right)
             return E_DRM_INVALID_HANDLE_;
@@ -2061,7 +2062,7 @@ static WINAPI HRESULT tt_DRMGetRightExtendedInfo(DRMPUBHANDLE_ hRight, UINT uInd
 {
     std::pair<std::u16string, std::u16string> kv;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hRight);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::Right)
             return E_DRM_INVALID_HANDLE_;
@@ -2092,7 +2093,7 @@ static WINAPI HRESULT tt_DRMCreateIssuanceLicense(SYSTEMTIME_ *pstTimeFrom, SYST
 
     DRMPUBHANDLE_ out = 0;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         if (hOwner != 0) {
             auto oit = g_msdrm_handles.find(hOwner);
             if (oit == g_msdrm_handles.end() || oit->second.kind != DrmHandleKind::User)
@@ -2117,7 +2118,7 @@ static WINAPI HRESULT tt_DRMCreateIssuanceLicense(SYSTEMTIME_ *pstTimeFrom, SYST
 static WINAPI HRESULT tt_DRMAddRightWithUser(DRMPUBHANDLE_ hIssuanceLicense, DRMPUBHANDLE_ hRight,
                                              DRMPUBHANDLE_ hUser)
 {
-    tt::ScopedLock g(g_msdrm_lock);
+    tt::SysvScopedLock g(g_msdrm_lock);
     auto iit = g_msdrm_handles.find(hIssuanceLicense);
     auto rit = g_msdrm_handles.find(hRight);
     auto uit = g_msdrm_handles.find(hUser);
@@ -2137,7 +2138,7 @@ static WINAPI HRESULT tt_DRMAddRightWithUser(DRMPUBHANDLE_ hIssuanceLicense, DRM
 
 static WINAPI HRESULT tt_DRMClearAllRights(DRMPUBHANDLE_ hIssuanceLicense)
 {
-    tt::ScopedLock g(g_msdrm_lock);
+    tt::SysvScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hIssuanceLicense);
     if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::IssuanceLicense)
         return E_DRM_INVALID_HANDLE_;
@@ -2151,7 +2152,7 @@ static WINAPI HRESULT tt_DRMGetUsers(DRMPUBHANDLE_ hIssuanceLicense, UINT uIndex
     if (!phUser || !tt_mem_writable(phUser, sizeof(DRMPUBHANDLE_))) return E_INVALIDARG;
     DRMPUBHANDLE_ out = 0;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hIssuanceLicense);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::IssuanceLicense)
             return E_DRM_INVALID_HANDLE_;
@@ -2173,7 +2174,7 @@ static WINAPI HRESULT tt_DRMGetUserRights(DRMPUBHANDLE_ hIssuanceLicense, DRMPUB
     if (!phRight || !tt_mem_writable(phRight, sizeof(DRMPUBHANDLE_))) return E_INVALIDARG;
     DRMPUBHANDLE_ out = 0;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto iit = g_msdrm_handles.find(hIssuanceLicense);
         auto uit = g_msdrm_handles.find(hUser);
         if (iit == g_msdrm_handles.end() || iit->second.kind != DrmHandleKind::IssuanceLicense ||
@@ -2211,7 +2212,7 @@ static WINAPI HRESULT tt_DRMSetMetaData(DRMPUBHANDLE_ hIssuanceLicense, WCHAR *w
         !tt_read_guest_wstr(wszContentType, ct, kUnboundedStr, true) ||
         !tt_read_guest_wstr(wszContentName, cn, kUnboundedStr, true))
         return E_INVALIDARG;
-    tt::ScopedLock g(g_msdrm_lock);
+    tt::SysvScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hIssuanceLicense);
     if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::IssuanceLicense)
         return E_DRM_INVALID_HANDLE_;
@@ -2235,7 +2236,7 @@ static WINAPI HRESULT tt_DRMGetMetaData(DRMPUBHANDLE_ hIssuanceLicense,
 {
     std::u16string cid, cidt, sku, skut, ct, cn;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hIssuanceLicense);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::IssuanceLicense)
             return E_DRM_INVALID_HANDLE_;
@@ -2262,7 +2263,7 @@ static WINAPI HRESULT tt_DRMSetApplicationSpecificData(DRMPUBHANDLE_ hIssuanceLi
     if (!tt_read_guest_wstr(wszName, name, kUnboundedStr, false) || name.empty() ||
         (!fDelete && (!tt_read_guest_wstr(wszValue, val, kUnboundedStr, true))))
         return E_INVALIDARG;
-    tt::ScopedLock g(g_msdrm_lock);
+    tt::SysvScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hIssuanceLicense);
     if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::IssuanceLicense)
         return E_DRM_INVALID_HANDLE_;
@@ -2286,7 +2287,7 @@ static WINAPI HRESULT tt_DRMGetApplicationSpecificData(DRMPUBHANDLE_ hIssuanceLi
 {
     std::pair<std::u16string, std::u16string> kv;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hIssuanceLicense);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::IssuanceLicense)
             return E_DRM_INVALID_HANDLE_;
@@ -2305,7 +2306,7 @@ static WINAPI HRESULT tt_DRMSetNameAndDescription(DRMPUBHANDLE_ hIssuanceLicense
     if (!fDelete && (!tt_read_guest_wstr(wszName, name, kUnboundedStr, false) || name.empty() ||
                      !tt_read_guest_wstr(wszDescription, desc, kUnboundedStr, false)))
         return E_INVALIDARG;
-    tt::ScopedLock g(g_msdrm_lock);
+    tt::SysvScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hIssuanceLicense);
     if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::IssuanceLicense)
         return E_DRM_INVALID_HANDLE_;
@@ -2329,7 +2330,7 @@ static WINAPI HRESULT tt_DRMGetNameAndDescription(DRMPUBHANDLE_ hIssuanceLicense
 {
     DrmNameDescEntry entry{};
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hIssuanceLicense);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::IssuanceLicense)
             return E_DRM_INVALID_HANDLE_;
@@ -2360,7 +2361,7 @@ static WINAPI HRESULT tt_DRMSetRevocationPoint(DRMPUBHANDLE_ hIssuanceLicense, B
             return E_INVALIDARG;
         if (!drm_read_opt_duration(pstFrequency, &freq, &has_freq)) return E_DRM_INVALID_TIMEINFO_;
     }
-    tt::ScopedLock g(g_msdrm_lock);
+    tt::SysvScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hIssuanceLicense);
     if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::IssuanceLicense)
         return E_DRM_INVALID_HANDLE_;
@@ -2389,7 +2390,7 @@ static WINAPI HRESULT tt_DRMGetRevocationPoint(DRMPUBHANDLE_ hIssuanceLicense,
     std::u16string id, idt, url, name, pk;
     SYSTEMTIME_ freq{};
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hIssuanceLicense);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::IssuanceLicense)
             return E_DRM_INVALID_HANDLE_;
@@ -2441,7 +2442,7 @@ static WINAPI HRESULT tt_DRMSetUsagePolicy(DRMPUBHANDLE_ hIssuanceLicense, UINT 
         e.digest.resize(cbDigest);
         if (!tt_peek_copy(e.digest.data(), pbDigest, cbDigest)) return E_INVALIDARG;
     }
-    tt::ScopedLock g(g_msdrm_lock);
+    tt::SysvScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hIssuanceLicense);
     if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::IssuanceLicense)
         return E_DRM_INVALID_HANDLE_;
@@ -2468,7 +2469,7 @@ static WINAPI HRESULT tt_DRMGetUsagePolicy(DRMPUBHANDLE_ hIssuanceLicense, UINT 
 {
     DrmUsagePolicyEntry e{};
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hIssuanceLicense);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::IssuanceLicense)
             return E_DRM_INVALID_HANDLE_;
@@ -2508,7 +2509,7 @@ static WINAPI HRESULT tt_DRMGetIntervalTime(DRMPUBHANDLE_ hIssuanceLicense, UINT
     if (!pcDays || !tt_mem_writable(pcDays, sizeof(UINT))) return E_INVALIDARG;
     UINT days = 0;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hIssuanceLicense);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::IssuanceLicense)
             return E_DRM_INVALID_HANDLE_;
@@ -2535,7 +2536,7 @@ static WINAPI HRESULT tt_DRMGetIssuanceLicenseInfo(DRMPUBHANDLE_ hIssuanceLicens
     BOOL official = FALSE;
     std::shared_ptr<DrmUserObj> owner;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hIssuanceLicense);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::IssuanceLicense)
             return E_DRM_INVALID_HANDLE_;
@@ -2556,7 +2557,7 @@ static WINAPI HRESULT tt_DRMGetIssuanceLicenseInfo(DRMPUBHANDLE_ hIssuanceLicens
     if (phOwner) {
         DRMPUBHANDLE_ owner_h = 0;
         if (owner) {
-            tt::ScopedLock g(g_msdrm_lock);
+            tt::SysvScopedLock g(g_msdrm_lock);
             DrmHandleRec orec{};
             orec.kind = DrmHandleKind::User;
             orec.user = std::move(owner);
@@ -2578,7 +2579,7 @@ static WINAPI HRESULT tt_DRMGetIssuanceLicenseTemplate(DRMPUBHANDLE_ hIssuanceLi
     if (!puIssuanceLicenseTemplateLength) return E_INVALIDARG;
     std::u16string xml;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hIssuanceLicense);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::IssuanceLicense)
             return E_DRM_INVALID_HANDLE_;
@@ -2592,7 +2593,7 @@ static WINAPI HRESULT tt_DRMGetOwnerLicense(DRMPUBHANDLE_ hIssuanceLicense, UINT
     if (!puLength) return E_INVALIDARG;
     std::u16string ol;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hIssuanceLicense);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::IssuanceLicense)
             return E_DRM_INVALID_HANDLE_;
@@ -2618,7 +2619,7 @@ static WINAPI HRESULT tt_DRMGetSignedIssuanceLicense(DRMENVHANDLE_ hEnv, DRMPUBH
 
     std::u16string signed_xml;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto eit = g_msdrm_handles.find(hEnv);
         auto iit = g_msdrm_handles.find(hIssuanceLicense);
         if (eit == g_msdrm_handles.end() || eit->second.kind != DrmHandleKind::Env ||
@@ -2672,7 +2673,7 @@ static WINAPI HRESULT tt_DRMParseUnboundLicense(WCHAR *wszCertificate, DRMQUERYH
 
     DRMQUERYHANDLE_ out = 0;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         DrmHandleRec rec{};
         rec.kind = DrmHandleKind::QueryNode;
         rec.query = std::move(root);
@@ -2686,7 +2687,7 @@ static WINAPI HRESULT tt_DRMParseUnboundLicense(WCHAR *wszCertificate, DRMQUERYH
 static WINAPI HRESULT tt_DRMCloseQueryHandle(DRMQUERYHANDLE_ hQuery)
 {
     if (hQuery == 0u) return E_INVALIDARG;
-    tt::ScopedLock g(g_msdrm_lock);
+    tt::SysvScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hQuery);
     if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::QueryNode)
         return E_DRM_INVALID_HANDLE_;
@@ -2703,7 +2704,7 @@ static WINAPI HRESULT tt_DRMGetUnboundLicenseObjectCount(DRMQUERYHANDLE_ hQueryR
         return E_INVALIDARG;
     std::shared_ptr<DrmXmlNode> node;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hQueryRoot);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::QueryNode)
             return E_DRM_INVALID_HANDLE_;
@@ -2725,7 +2726,7 @@ static WINAPI HRESULT tt_DRMGetUnboundLicenseObject(DRMQUERYHANDLE_ hQueryRoot, 
         return E_INVALIDARG;
     DRMQUERYHANDLE_ out = 0;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hQueryRoot);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::QueryNode)
             return E_DRM_INVALID_HANDLE_;
@@ -2757,7 +2758,7 @@ static WINAPI HRESULT tt_DRMGetUnboundLicenseAttributeCount(DRMQUERYHANDLE_ hQue
         return E_INVALIDARG;
     std::shared_ptr<DrmXmlNode> node;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hQueryRoot);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::QueryNode)
             return E_DRM_INVALID_HANDLE_;
@@ -2783,7 +2784,7 @@ static WINAPI HRESULT tt_DRMGetUnboundLicenseAttribute(DRMQUERYHANDLE_ hQueryRoo
         return E_INVALIDARG;
     std::shared_ptr<DrmXmlNode> node;
     {
-        tt::ScopedLock g(g_msdrm_lock);
+        tt::SysvScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hQueryRoot);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::QueryNode)
             return E_DRM_INVALID_HANDLE_;
@@ -3437,7 +3438,7 @@ static WINAPI DWORD tt_RasUserGetManualDial(HWND hwndParent, BOOL bLogon, BOOL *
     if (!pbEnabled || !tt_mem_writable(pbEnabled, sizeof(BOOL))) return ERROR_INVALID_PARAMETER;
     BOOL en = FALSE;
     {
-        tt::ScopedLock g(g_rasdlg_lock);
+        tt::SysvScopedLock g(g_rasdlg_lock);
         en = g_rasdlg_manual_dial ? TRUE : FALSE;
     }
     return tt_poke_copy(pbEnabled, &en, sizeof(en)) ? 0u : ERROR_INVALID_PARAMETER;
@@ -3478,7 +3479,7 @@ static WINAPI DWORD tt_RasSrvIsServiceRunning(BOOL *pfRunning)
     if (!pfRunning || !tt_mem_writable(pfRunning, sizeof(BOOL))) return ERROR_INVALID_PARAMETER;
     BOOL running = FALSE;
     {
-        tt::ScopedLock g(g_rasdlg_lock);
+        tt::SysvScopedLock g(g_rasdlg_lock);
         running = (g_rassrv_initialized && g_rassrv_running) ? TRUE : FALSE;
     }
     return tt_poke_copy(pfRunning, &running, sizeof(running)) ? 0u : ERROR_INVALID_PARAMETER;
@@ -3586,7 +3587,7 @@ static WINAPI DWORD tt_RasWizGetUserInputConnectionName(void *pvData, WCHAR *psz
         return ERROR_INVALID_PARAMETER;
     std::u16string name;
     {
-        tt::ScopedLock g(g_rasdlg_lock);
+        tt::SysvScopedLock g(g_rasdlg_lock);
         name = g_raswiz_entry_name;
     }
     if (name.size() > RAS_MAX_ENTRY_NAME_) name.resize(RAS_MAX_ENTRY_NAME_);
@@ -3600,7 +3601,7 @@ static WINAPI DWORD tt_RasWizSetEntryName(DWORD dwFlags, void *pvData, const WCH
     if (!tt_read_guest_wstr(pszName, name, RAS_MAX_ENTRY_NAME_ + 1, false) ||
         name.empty() || name.size() > RAS_MAX_ENTRY_NAME_)
         return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock g(g_rasdlg_lock);
+    tt::SysvScopedLock g(g_rasdlg_lock);
     g_raswiz_entry_name = std::move(name);
     return 0u;
 }

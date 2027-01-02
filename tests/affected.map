@@ -30789,3 +30789,16 @@ tests/test_h85_p3_com5_1440.c          ^test_h85_p3_com5_1440\b
 src/dcomp.cpp                          ^test_h85_p3_com7_1440\b
 src/d2d1_target.cpp                    ^test_h85_p3_com7_1440\b
 tests/test_h85_p3_com7_1440.c          ^test_h85_p3_com7_1440\b
+src/cfgmgr32_ext.cpp                   ^test_h85_p3_perf8_1440\b
+src/setupapi_inf.cpp                   ^test_h85_p3_perf8_1440\b
+src/p2_inst_ext.cpp                    ^test_h85_p3_perf8_1440\b
+src/shell_ext.cpp                      ^test_h85_p3_perf8_1440\b
+src/dbgeng.cpp                         ^test_h85_p3_perf8_1440\b
+src/netapi32.cpp                       ^test_h85_p3_perf8_1440\b
+src/iphlpapi.cpp                       ^test_h85_p3_perf8_1440\b
+src/mf_ext_asf.cpp                     ^test_h85_p3_perf8_1440\b
+src/msls31.cpp                         ^test_h85_p3_perf8_1440\b
+src/powrprof.cpp                       ^test_h85_p3_perf8_1440\b
+src/p4_doc_satellites.cpp              ^test_h85_p3_perf8_1440\b
+src/security.cpp                       ^test_h85_p3_perf8_1440\b
+tests/test_h85_p3_perf8_1440.c         ^test_h85_p3_perf8_1440\b

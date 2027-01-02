@@ -51,6 +51,7 @@
 #include "util/dump_union.h"
 #include "util/nl_dump.h"
 #include "util/win_id.h"
+#include "util/sysv_lock.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <ifaddrs.h>
@@ -168,7 +169,7 @@ static int g_ifc_watch_fd = -2;
 static pthread_mutex_t g_ifc_watch_init_mu = PTHREAD_MUTEX_INITIALIZER;
 static WINAPI __attribute__((noinline, cold)) int ifc_watch_open_slow()
 {
-    tt::ScopedLock l(g_ifc_watch_init_mu);
+    tt::SysvScopedLock l(g_ifc_watch_init_mu);
     int cur = __atomic_load_n(&g_ifc_watch_fd, __ATOMIC_ACQUIRE);
     if (cur != -2) return cur;
     int f = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_ROUTE);
@@ -210,7 +211,7 @@ static std::shared_ptr<const std::vector<ifc>> interfaces_shared()
         pthread_cond_broadcast(&ifc_cache_cv);
     }, /*at_end=*/true);
     {
-        tt::ScopedLock l(ifc_cache_lock);
+        tt::SysvScopedLock l(ifc_cache_lock);
         for (;;) {
             uint32_t dg = __atomic_load_n(&ifc_dirty_gen, __ATOMIC_ACQUIRE);
             if (ifc_cache_list && ifc_cache_ms && ifc_clean_gen == dg && (live || ifc_now_ms() - ifc_cache_ms < IFC_TTL_MS))
@@ -231,7 +232,7 @@ static std::shared_ptr<const std::vector<ifc>> interfaces_shared()
     if (!fresh) {
         std::shared_ptr<const std::vector<ifc>> fallback;
         {
-            tt::ScopedLock l(ifc_cache_lock);
+            tt::SysvScopedLock l(ifc_cache_lock);
             ifc_refreshing = false;
             ifc_undo.end();
             pthread_cond_broadcast(&ifc_cache_cv);
@@ -307,7 +308,7 @@ static std::shared_ptr<const std::vector<ifc>> interfaces_shared()
     gateways(list);
     std::shared_ptr<const std::vector<ifc>> out = fresh;
     {
-        tt::ScopedLock l(ifc_cache_lock);
+        tt::SysvScopedLock l(ifc_cache_lock);
         /* a scan that began before the cached one (older target) does not replace it */
         if (!ifc_cache_ms || (int32_t)(target - ifc_clean_gen) >= 0) {
             ifc_cache_list = out;
@@ -350,7 +351,7 @@ std::vector<sockaddr_storage> tt_net::dns_servers()
     off_t prev_size = 0;
     ino_t prev_ino = 0;
     {
-        tt::ScopedLock l(g_resolv_dns_cache.lock);
+        tt::SysvScopedLock l(g_resolv_dns_cache.lock);
         if (g_resolv_dns_cache.checked_ms && (now <= g_resolv_dns_cache.checked_ms || now - g_resolv_dns_cache.checked_ms < 1000u)) {
             if (tt::try_vec_grow(out, g_resolv_dns_cache.servers.size()))
                 out.assign(g_resolv_dns_cache.servers.begin(), g_resolv_dns_cache.servers.end());
@@ -367,7 +368,7 @@ std::vector<sockaddr_storage> tt_net::dns_servers()
     if (have_cache && has_file == prev_has &&
         (!has_file || (st.st_mtim.tv_sec == prev_mtim.tv_sec && st.st_mtim.tv_nsec == prev_mtim.tv_nsec &&
                        st.st_size == prev_size && st.st_ino == prev_ino))) {
-        tt::ScopedLock l(g_resolv_dns_cache.lock);
+        tt::SysvScopedLock l(g_resolv_dns_cache.lock);
         if (now > g_resolv_dns_cache.checked_ms) g_resolv_dns_cache.checked_ms = now;
         if (tt::try_vec_grow(out, g_resolv_dns_cache.servers.size()))
             out.assign(g_resolv_dns_cache.servers.begin(), g_resolv_dns_cache.servers.end());
@@ -412,7 +413,7 @@ std::vector<sockaddr_storage> tt_net::dns_servers()
     std::vector<sockaddr_storage> cache_copy, old_servers;
     if (tt::try_vec_grow(cache_copy, out.size())) {
         cache_copy.assign(out.begin(), out.end());
-        tt::ScopedLock l(g_resolv_dns_cache.lock);
+        tt::SysvScopedLock l(g_resolv_dns_cache.lock);
         old_servers.swap(g_resolv_dns_cache.servers);
         g_resolv_dns_cache.servers.swap(cache_copy);
         g_resolv_dns_cache.has_file = has_file;
@@ -760,7 +761,7 @@ static std::unordered_set<void *> g_mib_tables;
 static bool mib_track(void *p)
 {
     if (!p) return false;
-    tt::ScopedLock l(g_mib_lock);
+    tt::SysvScopedLock l(g_mib_lock);
     if (!tt::try_hash_insert_probe(g_mib_tables)) return false;
     g_mib_tables.insert(p);
     return true;
@@ -1516,7 +1517,7 @@ void sub_call(mib_sub *s, void *row, int type)
     /* an exception out of the initial notification (on the program's thread): CancelMibChangeNotify2 waited for good */
     tt::UnwindUndo running_unwind(nullptr, [](void *p) { if (p) { tt_mutex_lock_plain(&note_lock); done((mib_sub *)p); tt_mutex_unlock_plain(&note_lock); } }, true);
     {
-        tt::ScopedLock l(note_lock);
+        tt::SysvScopedLock l(note_lock);
         if (s->cancelled || !tt_pin_add(s)) return;
         s->running++;
         running_unwind.held(s);
@@ -1527,7 +1528,7 @@ void sub_call(mib_sub *s, void *row, int type)
         else if (s->kind == 4) ((hint_cb)s->cb)(s->ctx, ConnectivityHint_{ s->level, 1 /* NetworkConnectivityCostHintUnrestricted */, 0, 0, 0, 0 });
         else ((mib_cb)s->cb)(s->ctx, row, type);
     }
-    tt::ScopedLock l(note_lock);
+    tt::SysvScopedLock l(note_lock);
     done(s);
     running_unwind.end();
 }
@@ -1536,7 +1537,7 @@ void call_subs(int kind, int type, const ifc *i, const sockaddr_storage *addr = 
 {
     std::vector<mib_sub *> now;
     {
-        tt::ScopedLock l(note_lock);
+        tt::SysvScopedLock l(note_lock);
         size_t want = 0;
         for (mib_sub *s : subs) if (s->kind == kind) want++;
         if (want && tt::try_vec_grow(now, want)) {
@@ -1560,7 +1561,7 @@ void call_subs(int kind, int type, const ifc *i, const sockaddr_storage *addr = 
         }
         sub_call(sp, i ? row : nullptr, type);
     }
-    tt::ScopedLock l(note_lock);
+    tt::SysvScopedLock l(note_lock);
     for (mib_sub *sp : now) sub_unref_locked(sp);
 }
 const ifc *find_index(const std::vector<ifc> &l, unsigned index)
@@ -1636,7 +1637,7 @@ void drain_retired_note()
     mib_sub *slist = nullptr;
     monitor_start *mlist = nullptr;
     {
-        tt::ScopedLock l(note_lock);
+        tt::SysvScopedLock l(note_lock);
         slist = retired_subs;
         __atomic_store_n(&retired_subs, (mib_sub *)nullptr, __ATOMIC_RELEASE);
         repush_s.held(slist);
@@ -1683,7 +1684,7 @@ void *monitor_ho_thread(void *)
     for (;;) {
         monitor_start *ms = nullptr;
         {
-            tt::ScopedLock l(monitor_ho_lock);
+            tt::SysvScopedLock l(monitor_ho_lock);
             while (!monitor_ho_head) pthread_cond_wait(&monitor_ho_cv, &monitor_ho_lock);
             ms = monitor_ho_head;
             monitor_ho_head = ms->ho_next;
@@ -1703,7 +1704,7 @@ void *monitor_ho_thread(void *)
             if (ms->fd >= 0) close(ms->fd);
             delete ms;
             if (tt_process_is_terminating()) break;
-            tt::ScopedLock l(note_lock);
+            tt::SysvScopedLock l(note_lock);
             while (monitor_state == 1 && !tt_process_is_terminating() && !tt_process_only_exiter())
                 pthread_cond_wait(&note_cond, &note_lock);
             monitor_state = 0;   /* the next caller tries again */
@@ -1716,7 +1717,7 @@ void *monitor_ho_thread(void *)
 void ensure_monitor_handover()
 {
     if (__atomic_load_n(&monitor_ho_started, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock l(monitor_ho_lock);
+    tt::SysvScopedLock l(monitor_ho_lock);
     if (monitor_ho_started || tt_process_is_terminating() || tt_process_only_exiter()) return;
     pthread_t t;
     pthread_attr_t a;
@@ -1852,7 +1853,7 @@ WINAPI DWORD monitor(void *arg)
             return change || route;
         };
         {
-            tt::ScopedLock l(note_lock);
+            tt::SysvScopedLock l(note_lock);
             if (change) {
                 for (auto it = addr_waiters.begin(); it != addr_waiters.end(); ) {
                     if (!tt::try_vec_grow(ip_done, ip_done.size() + 1)) break;
@@ -1889,7 +1890,7 @@ WINAPI DWORD monitor(void *arg)
         if (!ip_done.empty() || !nsi_done.empty()) {
             for (OV_ *ov : ip_done) tt_overlapped_complete(nullptr, ov, 0, 0, false);
             for (OV_ *ov : nsi_done) tt_overlapped_complete(nullptr, ov, 0, 0, false);
-            tt::ScopedLock l(note_lock);
+            tt::SysvScopedLock l(note_lock);
             if (!ip_done.empty()) ip_completing.end(&note_cond);
             if (!nsi_done.empty()) nsi_completing.end(&note_cond);
             __atomic_sub_fetch(&ip_waiters_active, (uint32_t)(ip_done.size() + nsi_done.size()), __ATOMIC_RELEASE);
@@ -1923,7 +1924,7 @@ WINAPI DWORD monitor(void *arg)
     replaced.end();
     close(fd);
     delete ms;
-    tt::ScopedLock l(note_lock);
+    tt::SysvScopedLock l(note_lock);
     while (monitor_state == 1 && !tt_process_only_exiter()) tt_cond_wait_look(&note_cond, &note_lock);
     monitor_state = 0;   /* the next caller starts another (bug: notifications stopped for good) */
     pthread_cond_broadcast(&note_cond);
@@ -1939,7 +1940,7 @@ void start_monitor()
     {
         struct unstoppable { bool on = false; ~unstoppable() { if (on) tt_nosuspend_leave(); } } starting;
         {
-            tt::ScopedLock l(note_lock);
+            tt::SysvScopedLock l(note_lock);
             while (monitor_state == 1 && !tt_process_only_exiter()) tt_cond_wait_look(&note_cond, &note_lock);
             if (monitor_state == 2 || tt_process_only_exiter()) return;
             monitor_state = 1;
@@ -1951,7 +1952,7 @@ void start_monitor()
          * hold the loader lock, which a new thread needs. */
         monitor_start *ms = new (std::nothrow) monitor_start{ socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE), {}, {}, {} };
         if (!ms) {
-            tt::ScopedLock l(note_lock);
+            tt::SysvScopedLock l(note_lock);
             monitor_state = 0;
             pthread_cond_broadcast(&note_cond);
             return;
@@ -1969,13 +1970,13 @@ void start_monitor()
         th = bound ? tt_thread_create_internal(64 << 10, monitor, ms, 0, nullptr, &err) : NULL;
         if (th) {
             ho = tt::handle(th, TT_OBJ_THREAD);
-            tt::ScopedLock l(note_lock);
+            tt::SysvScopedLock l(note_lock);
             if (monitor_state == 1) monitor_state = 2;   /* (0: ended already, no successor) */
             pthread_cond_broadcast(&note_cond);
         } else {
             if (ms->fd >= 0) close(ms->fd);
             delete ms;
-            tt::ScopedLock l(note_lock);
+            tt::SysvScopedLock l(note_lock);
             monitor_state = 0;   /* (no socket, or the handle table full: no thread started) the next call tries again */
             pthread_cond_broadcast(&note_cond);
         }
@@ -1984,7 +1985,7 @@ void start_monitor()
 }
 HANDLE notify_handle()   /* the handle NotifyAddrChange hands out: a manual-reset event nobody signals */
 {
-    tt::ScopedLock l(note_lock);
+    tt::SysvScopedLock l(note_lock);
     if (!note_handle) {
         tt_object *o = tt_object_new(TT_OBJ_EVENT);
         if (!o) return NULL;   /* out of memory: the next call tries again */
@@ -2015,7 +2016,7 @@ DWORD notify(std::vector<ip_waiter> &w, HANDLE *h, OV_ *ov)
         if (!tt_poke(h, nh)) return ERR_INVALID_PARAMETER;
     }
     {
-        tt::ScopedLock l(note_lock);
+        tt::SysvScopedLock l(note_lock);
         if (!tt::try_vec_grow(w, w.size() + 1)) return ERR_NOT_ENOUGH_MEMORY;
         tt_overlapped_start(&start);   /* the event is cleared as the request starts (bug: a set one stayed set) */
         tt_ov_store(ov, 0x103, 0);
@@ -2030,13 +2031,13 @@ static WINAPI DWORD tt_NotifyAddrChange(HANDLE *h, OV_ *ov) { return notify(addr
 void tt_iphlp_on_addr_change(void (*fn)(void *), void *ctx)
 {
     start_monitor();
-    tt::ScopedLock l(note_lock);
+    tt::SysvScopedLock l(note_lock);
     if (tt::try_vec_grow(addr_hooks, addr_hooks.size() + 1))
         addr_hooks.push_back({ fn, ctx });
 }
 bool tt_iphlp_off_addr_change(void (*fn)(void *), void *ctx)
 {
-    tt::ScopedLock l(note_lock);
+    tt::SysvScopedLock l(note_lock);
     auto it = std::find(addr_hooks.begin(), addr_hooks.end(), std::make_pair(fn, ctx));
     if (it == addr_hooks.end()) return false;
     addr_hooks.erase(it);
@@ -2045,7 +2046,7 @@ bool tt_iphlp_off_addr_change(void (*fn)(void *), void *ctx)
 void tt_iphlp_listen(void (*fn)(void *), void *ctx)
 {
     start_monitor();
-    tt::ScopedLock l(note_lock);
+    tt::SysvScopedLock l(note_lock);
     if (tt::try_vec_grow(listeners, listeners.size() + 1))
         listeners.push_back({ fn, ctx });
 }
@@ -2113,7 +2114,7 @@ void tt_iphlp_thread_gone(uint64_t serial)
         OV_ *ip_batch[64], *nsi_batch[64];
         size_t n_ip = 0, n_nsi = 0;
         {
-            tt::ScopedLock l(note_lock);
+            tt::SysvScopedLock l(note_lock);
             /* Drain any in-flight completions FIRST before removing waiters so no concurrent CancelIPChangeNotify /
              * nsi_cancel_change can observe both "missing from list" and "under_way == 0" while our cancel is pending. */
             if (!iphlp_shutting_down()) {
@@ -2139,7 +2140,7 @@ void tt_iphlp_thread_gone(uint64_t serial)
         for (size_t k = 0; k < n_ip; k++) tt_overlapped_complete(nullptr, ip_batch[k], 0xC0000120 /* STATUS_CANCELLED */, 0, false);
         for (size_t k = 0; k < n_nsi; k++) tt_overlapped_complete(nullptr, nsi_batch[k], 0xC0000120 /* STATUS_CANCELLED */, 0, false);
         {
-            tt::ScopedLock l(note_lock);
+            tt::SysvScopedLock l(note_lock);
             if (n_ip) ip_completing.end(&note_cond);
             if (n_nsi) nsi_completing.end(&note_cond);
             __atomic_sub_fetch(&ip_waiters_active, (uint32_t)(n_ip + n_nsi), __ATOMIC_RELEASE);
@@ -2160,7 +2161,7 @@ static DWORD subscribe(int kind, ULONG family, void *cb, void *ctx, BOOLEAN init
     if (!tt_poke(out, (HANDLE)s)) { delete s; return ERR_INVALID_PARAMETER; }
     tt::UnwindUndo on_unwind(nullptr, [](void *p) { if (p) { tt_mutex_lock_plain(&note_lock); sub_unref_locked((mib_sub *)p); tt_mutex_unlock_plain(&note_lock); } }, true);
     {
-        tt::ScopedLock l(note_lock);
+        tt::SysvScopedLock l(note_lock);
         if (!tt::try_vec_grow(subs, subs.size() + 1)) {
             l.unlock();
             (void)tt_poke(out, (HANDLE)nullptr);
@@ -2174,7 +2175,7 @@ static DWORD subscribe(int kind, ULONG family, void *cb, void *ctx, BOOLEAN init
     if (initial) {
         /* Windows delivers MibInitialNotification synchronously on the calling thread before returning. */
         sub_call(s, nullptr, 3 /* MibInitialNotification */);
-        tt::ScopedLock l(note_lock);
+        tt::SysvScopedLock l(note_lock);
         sub_unref_locked(s);
         on_unwind.end();
     }
@@ -2194,7 +2195,7 @@ static WINAPI DWORD tt_CancelMibChangeNotify2(HANDLE h)
     if (iph26_cancel_notify(h)) { tt_set_last_error(0); return NO_ERROR_; }
     tt_undo_left();
     drain_retired_note();
-    tt::ScopedLock l(note_lock);
+    tt::SysvScopedLock l(note_lock);
     for (size_t k = 0; k < subs.size(); k++)
         if ((HANDLE)subs[k] == h) {
             mib_sub *s = subs[k];
@@ -2433,7 +2434,7 @@ void find_owners(std::vector<conn> &v)
 
     OwnerSnap *snap = nullptr;
     {
-        tt::ScopedLock l(lk);
+        tt::SysvScopedLock l(lk);
         if (cache) {
             cache->refs.fetch_add(1, std::memory_order_relaxed);
             snap = cache;
@@ -2497,7 +2498,7 @@ void find_owners(std::vector<conn> &v)
 
     OwnerSnap *drop = ns;
     {
-        tt::ScopedLock l(lk);
+        tt::SysvScopedLock l(lk);
         if ((full && (!cache || ns->owned_at >= cache->owned_at)) || (!full && cache == snap)) {
             drop = cache;
             cache = ns;
@@ -3095,7 +3096,7 @@ unsigned tt_net::proc_sys_uint(const char *fmt, const std::string &ifname, unsig
     uint64_t now = ifc_now_ms();
     if (!now) now = 1;
     {
-        tt::ScopedLock l(g_proc_sys_lock);
+        tt::SysvScopedLock l(g_proc_sys_lock);
         if (g_proc_sys_ms && g_proc_sys_gen == gen && (now <= g_proc_sys_ms || now - g_proc_sys_ms < 1000u)) {
             for (const ProcSysEntry &e : g_proc_sys_cache)
                 if (e.path.size() == (size_t)plen && memcmp(e.path.data(), p, (size_t)plen) == 0)
@@ -3112,7 +3113,7 @@ unsigned tt_net::proc_sys_uint(const char *fmt, const std::string &ifname, unsig
     if (tt::try_str_reserve(key, (size_t)plen)) {
         key.assign(p, (size_t)plen);
         std::vector<ProcSysEntry> drop;
-        tt::ScopedLock l(g_proc_sys_lock);
+        tt::SysvScopedLock l(g_proc_sys_lock);
         if (!g_proc_sys_ms || (int32_t)(gen - g_proc_sys_gen) >= 0) {
             if (!g_proc_sys_ms || (int32_t)(gen - g_proc_sys_gen) > 0 ||
                 (now >= g_proc_sys_ms && now - g_proc_sys_ms >= 1000u)) {
@@ -4604,7 +4605,7 @@ bool icmp_rx_ensure_started()
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, [] { pthread_atfork(nullptr, nullptr, icmp_rx_atfork_child); });
     if (__atomic_load_n(&icmp_rx_started, __ATOMIC_ACQUIRE) == 1) return true;
-    tt::ScopedLock sl(icmp_rx_start_mu);
+    tt::SysvScopedLock sl(icmp_rx_start_mu);
     int st = __atomic_load_n(&icmp_rx_started, __ATOMIC_ACQUIRE);
     if (st == 1) return true;
     if (st == 2 || __atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) || tt_process_is_terminating()) return false;
@@ -4617,7 +4618,7 @@ bool icmp_rx_ensure_started()
     ev.data.ptr = nullptr;
     if (epoll_ctl(ep, EPOLL_CTL_ADD, wf, &ev) != 0) { close(wf); close(ep); return false; }
     {
-        tt::ScopedLock lk(icmp_rx_mu);
+        tt::SysvScopedLock lk(icmp_rx_mu);
         icmp_rx_epfd = ep;
         icmp_rx_wake_fd = wf;
         icmp_rx_wake_pending = false;
@@ -4642,14 +4643,14 @@ bool icmp_rx_ensure_started()
     pthread_attr_destroy(&a);
     if (rc != 0) {
         {
-            tt::ScopedLock lk(icmp_rx_mu);
+            tt::SysvScopedLock lk(icmp_rx_mu);
             icmp_rx_epfd = -1;
             icmp_rx_wake_fd = -1;
         }
         close(wf); close(ep);
         return false;
     }
-    tt::ScopedLock lk(icmp_rx_mu);
+    tt::SysvScopedLock lk(icmp_rx_mu);
     if (__atomic_load_n(&icmp_rx_started, __ATOMIC_ACQUIRE) == 0)
         __atomic_store_n(&icmp_rx_started, 1, __ATOMIC_RELEASE);
     return __atomic_load_n(&icmp_rx_started, __ATOMIC_ACQUIRE) == 1;
@@ -4657,7 +4658,7 @@ bool icmp_rx_ensure_started()
 bool icmp_rx_submit(echo_job *j)
 {
     if (!icmp_rx_ensure_started()) return false;
-    tt::ScopedLock lk(icmp_rx_mu);
+    tt::SysvScopedLock lk(icmp_rx_mu);
     if (__atomic_load_n(&icmp_rx_started, __ATOMIC_ACQUIRE) != 1) return false;
     j->next = j->prev = nullptr;
     if (icmp_rx_q_tail) icmp_rx_q_tail->next = j; else icmp_rx_q_head = j;
@@ -4677,7 +4678,7 @@ static icmp_h *icmp_acquire(HANDLE h, int fam)
 {
     icmp_h *i = (icmp_h *)h;
     if (!h || h == (HANDLE)(LONG_PTR)-1) return nullptr;
-    tt::ScopedLock gl(g_icmp_lock);
+    tt::SysvScopedLock gl(g_icmp_lock);
     if (!g_icmp_handles.count(i) || i->magic != ICMP_MAGIC || i->family != fam) return nullptr;
     __atomic_add_fetch(&i->refs, 1, __ATOMIC_RELAXED);
     return i;
@@ -4688,7 +4689,7 @@ static WINAPI HANDLE icmp_create(int fam)
     if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     bool inserted = false;
     {
-        tt::ScopedLock gl(g_icmp_lock);
+        tt::SysvScopedLock gl(g_icmp_lock);
         if (tt::try_hash_insert_probe(g_icmp_handles)) {
             g_icmp_handles.insert(h);
             inserted = true;
@@ -4709,9 +4710,9 @@ static WINAPI BOOL tt_IcmpCloseHandle(HANDLE h)
 {
     icmp_h *i = (icmp_h *)h;
     {
-        tt::ScopedLock gl(g_icmp_lock);
+        tt::SysvScopedLock gl(g_icmp_lock);
         if (!h || h == (HANDLE)(LONG_PTR)-1 || !g_icmp_handles.erase(i)) { tt_set_last_error(ERR_INVALID_PARAMETER); return FALSE; }
-        tt::ScopedLock l(i->mu);
+        tt::SysvScopedLock l(i->mu);
         i->closing = true;
     }
     /* Win11: IcmpCloseHandle returns immediately; in-flight async IcmpSendEcho2 completes and frees via refs */
@@ -4793,7 +4794,7 @@ static DWORD send_echo(int fam, HANDLE h, HANDLE event, void *apc, void *apc_ctx
         echo_job *j = new (std::nothrow) echo_job();
         if (!j) { if (ev_obj) tt_object_release(ev_obj); tt_set_last_error(ERR_NOT_ENOUGH_MEMORY); trace_echo(0, ERR_NOT_ENOUGH_MEMORY); return 0; }
         {
-            tt::ScopedLock l(ih->mu);
+            tt::SysvScopedLock l(ih->mu);
             if (ih->closing) {
                 if (ev_obj) tt_object_release(ev_obj);
                 delete j;
@@ -4821,7 +4822,7 @@ static DWORD send_echo(int fam, HANDLE h, HANDLE event, void *apc, void *apc_ctx
         return 0;
     }
     {
-        tt::ScopedLock l(ih->mu);
+        tt::SysvScopedLock l(ih->mu);
         if (ih->closing) { tt_set_last_error(ERR_INVALID_PARAMETER); trace_echo(0, ERR_INVALID_PARAMETER); return 0; }
     }
     echo_result e = do_echo(fam, src, dst, req_snap.data(), reqlen, opt_use, timeout);
@@ -4974,7 +4975,7 @@ static WINAPI DWORD tt_PfCreateInterface(DWORD name, int in, int out, BOOL tmp, 
 static WINAPI DWORD tt_PfDeleteInterface(HANDLE h)
 {
     if (!h) return 6 /* ERROR_INVALID_HANDLE */;
-    tt::ScopedLock l(pf_lock);
+    tt::SysvScopedLock l(pf_lock);
     auto it = pf_ifaces.find(h);
     if (it == pf_ifaces.end()) return 6 /* ERROR_INVALID_HANDLE */;
     pf_ifaces.erase(it);
@@ -5586,7 +5587,7 @@ static WINAPI DWORD tt_SetSessionCompartmentId(ULONG session_id, DWORD compartme
 {
     if (compartment_id == 0) return ERR_INVALID_PARAMETER;
     if (compartment_id != 1) return ERR_NOT_FOUND;
-    tt::ScopedLock l(session_comp_lock);
+    tt::SysvScopedLock l(session_comp_lock);
     session_compartments.erase(session_id);
     return NO_ERROR_;
 }
@@ -5657,7 +5658,7 @@ DWORD nsi_request_change(uint32_t mod_tag, uint32_t table, void *ovr_p, HANDLE *
     HANDLE ev = *(HANDLE volatile *)&ov->hEvent;   /* a bad pointer faults here, not under the lock (fatal) */
     OV_ start = {}; start.hEvent = ev;
     {
-        tt::ScopedLock l(note_lock);
+        tt::SysvScopedLock l(note_lock);
         for (const nsi_waiter &w : nsi_waiters)
             if (w.ov == ov) return ERR_INVALID_PARAMETER;
         if (!tt::try_vec_grow(nsi_waiters, nsi_waiters.size() + 1)) return ERR_NOT_ENOUGH_MEMORY;
@@ -5675,7 +5676,7 @@ DWORD nsi_cancel_change(void *ovr_p)
     if (!ovr_p) return ERR_NOT_FOUND;
     OV_ *ov = (OV_ *)ovr_p;
     {
-        tt::ScopedLock l(note_lock);
+        tt::SysvScopedLock l(note_lock);
         bool found = false;
         for (size_t k = 0; k < nsi_waiters.size(); k++) {
             if (nsi_waiters[k].ov == ov) {
@@ -5693,7 +5694,7 @@ DWORD nsi_cancel_change(void *ovr_p)
     }
     tt_overlapped_complete(nullptr, ov, 0xC0000120 /* STATUS_CANCELLED */, 0, false);
     {
-        tt::ScopedLock l(note_lock);
+        tt::SysvScopedLock l(note_lock);
         nsi_completing.end(&note_cond);
         __atomic_sub_fetch(&ip_waiters_active, 1u, __ATOMIC_RELEASE);
     }
@@ -5721,7 +5722,7 @@ DWORD create_port_res(std::vector<port_reservation> &tbl, USHORT start_net, USHO
     uint32_t start = ntohs(start_net);
     if (start == 0 || count == 0 || start + (uint32_t)count > 65536u) return ERR_INVALID_PARAMETER;
     uint32_t end = start + (uint32_t)count;
-    tt::ScopedLock l(port_res_lock);
+    tt::SysvScopedLock l(port_res_lock);
     for (const port_reservation &r : tbl) {
         uint32_t re = (uint32_t)r.start_host + (uint32_t)r.count;
         if (start < re && (uint32_t)r.start_host < end) return 183 /* ERROR_ALREADY_EXISTS */;
@@ -5753,7 +5754,7 @@ WINAPI DWORD delete_port_res(std::vector<port_reservation> &tbl, USHORT start_ne
 {
     uint32_t start = ntohs(start_net);
     if (start == 0 || count == 0 || start + (uint32_t)count > 65536u) return ERR_INVALID_PARAMETER;
-    tt::ScopedLock l(port_res_lock);
+    tt::SysvScopedLock l(port_res_lock);
     for (size_t i = 0; i < tbl.size(); i++) {
         if (tbl[i].start_host == (uint16_t)start && tbl[i].count == count) {
             tbl.erase(tbl.begin() + (long)i);
@@ -6371,7 +6372,7 @@ static WINAPI DWORD tt_SetBlockRoutes(void *routes, DWORD count, DWORD flags)
         next.resize(count);
         memcpy(next.data(), routes, bytes);
     }
-    tt::ScopedLock l(g_iphlp_extra_lock);
+    tt::SysvScopedLock l(g_iphlp_extra_lock);
     g_block_routes = std::move(next);
     return NO_ERROR_;
 }
@@ -6748,7 +6749,7 @@ static WINAPI DWORD tt_ConvertCompartmentGuidToId(const IP_GUID *guid, DWORD *id
     if (!tt_peek_copy(&g, guid, sizeof g)) return ERR_INVALID_PARAMETER;
     DWORD found = 1;   /* (k_primary_comp_guid, and any that is not known) */
     if (memcmp(&g, &k_primary_comp_guid, sizeof g) != 0) {
-        tt::ScopedLock l(g_iphlp_extra_lock);
+        tt::SysvScopedLock l(g_iphlp_extra_lock);
         if (g_compartments)
             for (const auto &kv : *g_compartments) if (memcmp(&kv.second.guid, &g, sizeof g) == 0) { found = kv.first; break; }
     }
@@ -6779,7 +6780,7 @@ static WINAPI DWORD tt_CreateCompartment(const void *row)
     if (!row || !tt_mem_readable(row, 20)) return ERR_INVALID_PARAMETER;
     IP_GUID g = {};
     if (!tt_peek_copy(&g, row, sizeof g)) return ERR_INVALID_PARAMETER;
-    tt::ScopedLock l(g_iphlp_extra_lock);
+    tt::SysvScopedLock l(g_iphlp_extra_lock);
     if (!g_compartments) g_compartments = new (std::nothrow) std::map<DWORD, IpCompartmentObj>;
     if (!g_compartments || !tt::try_alloc_probe(sizeof(std::pair<const DWORD, IpCompartmentObj>) + 64u))
         return ERROR_NOT_ENOUGH_MEMORY;
@@ -6792,7 +6793,7 @@ static WINAPI DWORD tt_DeleteCompartment(const void *row)
     if (!row || !tt_mem_readable(row, 20)) return ERR_INVALID_PARAMETER;
     IP_GUID g = {};
     if (!tt_peek_copy(&g, row, sizeof g)) return ERR_INVALID_PARAMETER;
-    tt::ScopedLock l(g_iphlp_extra_lock);
+    tt::SysvScopedLock l(g_iphlp_extra_lock);
     if (g_compartments) {
         for (auto it = g_compartments->begin(); it != g_compartments->end(); ++it) {
             if (memcmp(&it->second.guid, &g, sizeof g) == 0) { g_compartments->erase(it); return NO_ERROR_; }
@@ -6804,14 +6805,14 @@ static DWORD publish_iph_handle(std::set<uintptr_t> *&set, void **out)
 {
     uintptr_t h = 0;
     {
-        tt::ScopedLock l(g_iphlp_extra_lock);
+        tt::SysvScopedLock l(g_iphlp_extra_lock);
         if (!set) set = new (std::nothrow) std::set<uintptr_t>;
         if (!set || !tt::try_alloc_probe(64)) return ERROR_NOT_ENOUGH_MEMORY;
         h = g_iph26_next++;
         set->insert(h);
     }
     if (!tt_poke(out, (void *)h)) {
-        tt::ScopedLock l(g_iphlp_extra_lock);
+        tt::SysvScopedLock l(g_iphlp_extra_lock);
         if (set) set->erase(h);
         return ERR_INVALID_PARAMETER;
     }
@@ -6826,13 +6827,13 @@ static WINAPI DWORD tt_OpenCompartment(const IP_GUID *guid, HANDLE *out)
 }
 static WINAPI DWORD tt_CloseCompartment(HANDLE h)
 {
-    tt::ScopedLock l(g_iphlp_extra_lock);
+    tt::SysvScopedLock l(g_iphlp_extra_lock);
     if (!g_comp_handles || !g_comp_handles->erase((uintptr_t)h)) return 6u /* ERROR_INVALID_HANDLE */;
     return NO_ERROR_;
 }
 static bool iph26_cancel_notify(HANDLE h)
 {
-    tt::ScopedLock l(g_iphlp_extra_lock);
+    tt::SysvScopedLock l(g_iphlp_extra_lock);
     if (g_comp_notify_handles && g_comp_notify_handles->erase((uintptr_t)h) > 0) return true;
     return false;
 }
@@ -6935,7 +6936,7 @@ static WINAPI DWORD tt_RegisterInterfaceTimestampConfigChange(void (WINAPI *cb)(
 }
 static WINAPI void tt_UnregisterInterfaceTimestampConfigChange(HANDLE nh)
 {
-    tt::ScopedLock l(g_iphlp_extra_lock);
+    tt::SysvScopedLock l(g_iphlp_extra_lock);
     if (g_ts_notify_handles) g_ts_notify_handles->erase((uintptr_t)nh);
 }
 static WINAPI DWORD tt_NotifyIfTimestampConfigChange(void *ctx, void (WINAPI *cb)(void *), HANDLE *nh)
@@ -6951,7 +6952,7 @@ static WINAPI DWORD tt_GetDnsSettings(DnsSettings_ *s)
     std::string host, dom, srch;
     uint64_t fl = 0;
     {
-        tt::ScopedLock l(g_iphlp_extra_lock);
+        tt::SysvScopedLock l(g_iphlp_extra_lock);
         host = g_dns_cfg_host; dom = g_dns_cfg_domain; srch = g_dns_cfg_search; fl = g_dns_cfg_flags;
     }
     if (host.empty()) host = tt_fp::dns_host_name();
@@ -6968,7 +6969,7 @@ static WINAPI DWORD tt_SetDnsSettings(const DnsSettings_ *s)
     if (!iph_read_wstr(s->hostname, host) || !iph_read_wstr(s->domain, dom) || !iph_read_wstr(s->searchlist, srch))
         return ERR_INVALID_PARAMETER;
     const uint64_t flags = s->flags;   /* (not under the lock) */
-    tt::ScopedLock l(g_iphlp_extra_lock);
+    tt::SysvScopedLock l(g_iphlp_extra_lock);
     g_dns_cfg_host = std::move(host);
     g_dns_cfg_domain = std::move(dom);
     g_dns_cfg_search = std::move(srch);
@@ -7075,7 +7076,7 @@ static WINAPI DWORD tt_CreateFlVirtualInterface(const void *row)
     if (!tt::try_vec_grow(raw, sizeof snap)) return ERROR_NOT_ENOUGH_MEMORY;
     raw.assign(snap, snap + sizeof snap);
     uint64_t luid = 0; memcpy(&luid, snap, 8);
-    tt::ScopedLock l(g_iphlp_extra_lock);
+    tt::SysvScopedLock l(g_iphlp_extra_lock);
     if (!g_fl_vifs) g_fl_vifs = new (std::nothrow) std::map<uint64_t, FlVirtIfEntry>;
     if (!g_fl_vifs) return ERROR_NOT_ENOUGH_MEMORY;
     auto it = g_fl_vifs->find(luid);
@@ -7092,7 +7093,7 @@ static WINAPI DWORD tt_DeleteFlVirtualInterface(const void *row)
 {
     uint64_t luid = 0;
     if (!row || !tt_peek_copy(&luid, row, 8)) return ERR_INVALID_PARAMETER;
-    tt::ScopedLock l(g_iphlp_extra_lock);
+    tt::SysvScopedLock l(g_iphlp_extra_lock);
     return (g_fl_vifs && g_fl_vifs->erase(luid) > 0) ? NO_ERROR_ : 1168u /* ERROR_NOT_FOUND */;
 }
 static WINAPI DWORD tt_SetFlVirtualInterface(const void *row) { return tt_CreateFlVirtualInterface(row); }
@@ -7103,7 +7104,7 @@ static WINAPI DWORD tt_GetFlVirtualInterface(void *row)
     BYTE out[64] = {};
     size_t n = 0;
     {
-        tt::ScopedLock l(g_iphlp_extra_lock);
+        tt::SysvScopedLock l(g_iphlp_extra_lock);
         if (!g_fl_vifs) return 1168u;
         auto it = g_fl_vifs->find(luid);
         if (it == g_fl_vifs->end()) return 1168u;
@@ -7176,7 +7177,7 @@ static WINAPI DWORD tt_InternalGetIPPhysicalInterfaceForDestination(const void *
 }
 static WINAPI void tt_CloseGetIPPhysicalInterfaceForDestination(void *handle)
 {
-    tt::ScopedLock l(g_iphlp_extra_lock);
+    tt::SysvScopedLock l(g_iphlp_extra_lock);
     if (g_phys_if_handles) g_phys_if_handles->erase((uintptr_t)handle);
 }
 static WINAPI DWORD tt_InternalGetRtcSlotInformation(void *a, void *b, void *c)
