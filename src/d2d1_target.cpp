@@ -2545,8 +2545,9 @@ static HRESULT rt_create_bitmap(RT *r, D2D1_SIZE_U size, const void *data, UINT3
         }
         HRESULT thr;
         {
-            FUnlock unl(r->factory);
+            FUnlock unl(r->factory, /*defer_drain=*/true);
             tt::UnwindUndo b_u(static_cast<ID2D1Bitmap1 *>(b), [](void *p) { static_cast<ID2D1Bitmap1 *>(p)->Release(); });
+            unl.drain();
             thr = d3d::create_tex2d(r->dev->dev, &td, nullptr, &b->tex);
             if (SUCCEEDED(thr) && (td.BindFlags & d3d::BIND_SHADER_RESOURCE)) thr = d3d::create_srv(r->dev->dev, b->tex, &b->srv);
             if (SUCCEEDED(thr) && (td.BindFlags & d3d::BIND_RENDER_TARGET)) thr = d3d::create_rtv(r->dev->dev, b->tex, &b->rtv);

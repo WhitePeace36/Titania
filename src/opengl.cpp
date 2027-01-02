@@ -3338,13 +3338,14 @@ static void release_current_locked(glsurf **late_s = nullptr, EGLSurface *late_s
     glsurf_unref_locked(od);
     glsurf_unref_locked(or_);
 }
-static void drop_current(void);
+static void drop_current(bool skip_egl_ops = false);
 /* process.cpp: the calling thread ends (before its handle is signalled). Its current context is released, as
  * opengl32 does at thread detach (bug: the context stayed owned by the dead thread id: wglDeleteContext and
  * wglMakeCurrent elsewhere failed with ERROR_BUSY for good). No SetLastError: the TEB may be going. */
 void tt_gl_thread_exit(void)
 {
-    if (temp_swap_bound) {
+    bool was_temp_swap = temp_swap_bound;
+    if (was_temp_swap) {
         temp_swap_bound = false;
         if (dpy != EGL_NO_DISPLAY && h_eglMakeCurrent) {
             if (h_eglBindAPI) h_eglBindAPI(EGL_OPENGL_API);
@@ -3352,7 +3353,7 @@ void tt_gl_thread_exit(void)
         }
     }
     if (!cur_ctx) return;
-    drop_current();
+    drop_current(was_temp_swap);
 }
 static WINAPI TT_NOSP bool valid_dc(HDC dc);
 static bool fmts_compatible(int fa, int fb)
@@ -3363,10 +3364,12 @@ static bool fmts_compatible(int fa, int fb)
     return a.dbl == b.dbl && a.color_bits == b.color_bits && a.alpha == b.alpha &&
            a.depth == b.depth && a.stencil == b.stencil && a.samples == b.samples;
 }
-static void drop_current(void)
+static void drop_current(bool skip_egl_ops)
 {
-    if (cur_ctx && cur_ctx->is_peer) gl_flush_peer_to_surf();
-    if (cur_ctx && !cur_ctx->is_peer && cur_draw) gl_drain_cross_swap_if_pending();
+    if (!skip_egl_ops) {
+        if (cur_ctx && cur_ctx->is_peer) gl_flush_peer_to_surf();
+        if (cur_ctx && !cur_ctx->is_peer && cur_draw) gl_drain_cross_swap_if_pending();
+    }
     glsurf *was_bound = (cur_ctx && !cur_ctx->is_peer) ? cur_draw : nullptr;
     if (cur_ctx) {
         h_eglBindAPI(cur_ctx->api);

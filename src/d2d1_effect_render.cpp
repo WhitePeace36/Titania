@@ -2466,8 +2466,9 @@ void Device::fx_charge(double fetches, size_t bytes)
         submit();
         this->AddRef();
         {
-            FUnlock unl(factory);
+            FUnlock unl(factory, /*defer_drain=*/true);
             tt::UnwindUndo self_u(static_cast<ID2D1Device7 *>(this), [](void *p) { if (p) static_cast<ID2D1Device7 *>(p)->Release(); });
+            unl.drain();
             {
                 OwnCtxLock cl(this);
                 d3d::flush(ctx);   /* a submission of its own on the GPU, not one with what comes next */

@@ -1409,8 +1409,9 @@ HRESULT bitmap_create(Device *d, D2D1_SIZE_U size, const void *data, UINT32 pitc
         d3d::SUBRESOURCE_DATA init = { data, pitch, 0 };
         HRESULT hr;
         {
-            FUnlock unl(d->factory);
+            FUnlock unl(d->factory, /*defer_drain=*/true);
             tt::UnwindUndo b_u(static_cast<ID2D1Bitmap1 *>(b), [](void *p) { static_cast<ID2D1Bitmap1 *>(p)->Release(); });
+            unl.drain();
             hr = d3d::create_tex2d(d->dev, &td, data ? &init : nullptr, &b->tex);
             if (SUCCEEDED(hr) && (td.BindFlags & d3d::BIND_SHADER_RESOURCE)) hr = d3d::create_srv(d->dev, b->tex, &b->srv);
             if (SUCCEEDED(hr) && (td.BindFlags & d3d::BIND_RENDER_TARGET)) hr = d3d::create_rtv(d->dev, b->tex, &b->rtv);
@@ -1429,8 +1430,9 @@ HRESULT bitmap_wrap(Device *d, void *tex, D2D1_PIXEL_FORMAT pf, float dx, float 
     Bitmap *b = nullptr;
     HRESULT hr = S_OK;
     {
-        FUnlock unl(d->factory);
+        FUnlock unl(d->factory, /*defer_drain=*/true);
         tt::UnwindUndo d_u(static_cast<ID2D1Device7 *>(d), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
+        unl.drain();
         d3d::TEX2D_DESC td = {};
         d3d::tex_desc(tex, &td);
         if (pf.format == DXGI_FORMAT_UNKNOWN_) pf.format = td.Format;
