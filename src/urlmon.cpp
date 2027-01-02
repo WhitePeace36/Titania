@@ -9448,7 +9448,9 @@ static HRESULT bind_object_via_protocol(ttcom::IMoniker *moniker, ttcom::IBindCt
     }
 
     HRESULT hr = sink->result_hr();
-    std::u16string mime = sink->mime();
+    tt::Box<std::u16string> mime;
+    if (!mime) return E_OUTOFMEMORY_;
+    *mime = sink->mime();
     bind->set_cached_body(sink->take_body());
     sink_pin_guard.drop();
     refs.undo(sink);
@@ -9457,7 +9459,7 @@ static HRESULT bind_object_via_protocol(ttcom::IMoniker *moniker, ttcom::IBindCt
     tt::IUnknown *obj = nullptr;
     if (SUCCEEDED(hr)) {
         GUID clsid = {};
-        if (!clsid_from_mime(mime, &clsid)) {
+        if (!clsid_from_mime(*mime, &clsid)) {
             hr = (HRESULT)0x80040154 /* REGDB_E_CLASSNOTREG */;
         } else {
             auto cci = reinterpret_cast<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **)>(UM_API("ole32", "CoCreateInstance"));
@@ -9471,8 +9473,9 @@ static HRESULT bind_object_via_protocol(ttcom::IMoniker *moniker, ttcom::IBindCt
                 if (SUCCEEDED(mhr) && mp) {
                     refs.hold(mp, um_rel_unk);
                     if (tt_probe_com_slots(mp, { 3 }, false)) {
-                        if (!mime.empty()) um_mp_put(mp, 0 /* MIMETYPEPROP */, mime);
-                        um_mp_put(mp, 2 /* CLASSIDPROP */, tt_guid_format_w(clsid));
+                        if (!mime->empty()) um_mp_put(mp, 0 /* MIMETYPEPROP */, *mime);
+                        *mime = tt_guid_format_w(clsid);
+                        um_mp_put(mp, 2 /* CLASSIDPROP */, *mime);
                     }
                     refs.undo(mp);
                 }
@@ -11150,7 +11153,18 @@ HRESULT combine_uris_impl(IUri_ *base, IUri_ *rel, DWORD dwCombineFlags, IUri_ *
     if (!tt_probe_com_slots(base, { 3, 6, 23 }, false) || !tt_probe_com_slots(rel, { 3, 6, 23 }, false))
         return E_INVALIDARG_;
 
-    std::u16string b_scheme, b_host, b_user, b_pass, b_path, b_query;
+    struct CombineUriStrings {
+        std::u16string b_scheme, b_host, b_user, b_pass, b_path, b_query, b_url, r_url, b_abs;
+        std::u16string r_scheme, r_host, r_user, r_pass, r_path, r_query, r_frag, abs, raw;
+    };
+    tt::Box<CombineUriStrings> s;
+    if (!s) return E_OUTOFMEMORY_;
+    auto &b_scheme = s->b_scheme;
+    auto &b_host = s->b_host;
+    auto &b_user = s->b_user;
+    auto &b_pass = s->b_pass;
+    auto &b_path = s->b_path;
+    auto &b_query = s->b_query;
     bool b_has_scheme = iuri_get_str(base, Uri_PROPERTY_SCHEME_NAME_, b_scheme);
     if (b_has_scheme) {
         if (IInternetProtocolInfo_um *pinfo = find_protocol_info(b_scheme)) {
@@ -11158,15 +11172,9 @@ HRESULT combine_uris_impl(IUri_ *base, IUri_ *rel, DWORD dwCombineFlags, IUri_ *
             refs.hold(pinfo, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
             if (tt_probe_com_slots(pinfo, { 4 }, false)) {
                 GuestBuf gb, gr, gcbuf;
-                {
-                    std::u16string b_url, r_url;
-                    if (!iuri_get_str(base, Uri_PROPERTY_ABSOLUTE_URI_, b_url)) iuri_get_str(base, Uri_PROPERTY_RAW_URI_, b_url);
-                    if (!iuri_get_str(rel, Uri_PROPERTY_RAW_URI_, r_url)) iuri_get_str(rel, Uri_PROPERTY_DISPLAY_URI_, r_url);
-                    if (!gb.set_w(b_url) || !gr.set_w(r_url) || !gcbuf.alloc(2085 * sizeof(WCHAR))) return E_OUTOFMEMORY_;
-                }
-                GuestBuf gsc;
-                if (!gsc.set_w(b_scheme)) return E_OUTOFMEMORY_;
-                std::u16string().swap(b_scheme);
+                if (!iuri_get_str(base, Uri_PROPERTY_ABSOLUTE_URI_, s->b_url)) iuri_get_str(base, Uri_PROPERTY_RAW_URI_, s->b_url);
+                if (!iuri_get_str(rel, Uri_PROPERTY_RAW_URI_, s->r_url)) iuri_get_str(rel, Uri_PROPERTY_DISPLAY_URI_, s->r_url);
+                if (!gb.set_w(s->b_url) || !gr.set_w(s->r_url) || !gcbuf.alloc(2085 * sizeof(WCHAR))) return E_OUTOFMEMORY_;
                 gcbuf.w()[0] = 0;
                 DWORD clen = 0;
                 HRESULT phr = INET_E_DEFAULT_ACTION_;
@@ -11179,12 +11187,17 @@ HRESULT combine_uris_impl(IUri_ *base, IUri_ *rel, DWORD dwCombineFlags, IUri_ *
                     return tt_CreateUri(gcbuf.w(), cf | Uri_CREATE_ALLOW_RELATIVE_, 0, ppOut);
                 }
                 if (phr != INET_E_DEFAULT_ACTION_ && FAILED(phr)) return phr;
-                read_guest_wstr(gsc.w(), b_scheme);
             }
         }
     }
 
-    std::u16string r_scheme, r_host, r_user, r_pass, r_path, r_query, r_frag;
+    auto &r_scheme = s->r_scheme;
+    auto &r_host = s->r_host;
+    auto &r_user = s->r_user;
+    auto &r_pass = s->r_pass;
+    auto &r_path = s->r_path;
+    auto &r_query = s->r_query;
+    auto &r_frag = s->r_frag;
     bool r_has_scheme = iuri_get_str(rel, Uri_PROPERTY_SCHEME_NAME_, r_scheme);
     bool r_has_host = iuri_get_str(rel, Uri_PROPERTY_HOST_, r_host);
     bool r_has_user = iuri_get_str(rel, Uri_PROPERTY_USER_NAME_, r_user);
@@ -11204,7 +11217,8 @@ HRESULT combine_uris_impl(IUri_ *base, IUri_ *rel, DWORD dwCombineFlags, IUri_ *
 
     /* If rel has a scheme, it overrides base */
     if (r_has_scheme) {
-        std::u16string abs, raw;
+        auto &abs = s->abs;
+        auto &raw = s->raw;
         if (!iuri_get_str(rel, Uri_PROPERTY_ABSOLUTE_URI_, abs)) iuri_get_str(rel, Uri_PROPERTY_DISPLAY_URI_, abs);
         bool have_raw = iuri_get_str(rel, Uri_PROPERTY_RAW_URI_, raw);
         if (dwCombineFlags & URL_UNESCAPE_) abs = percent_decode_str(abs, !(dwCombineFlags & URL_DONT_ESCAPE_EXTRA_INFO_));
@@ -11228,6 +11242,11 @@ HRESULT combine_uris_impl(IUri_ *base, IUri_ *rel, DWORD dwCombineFlags, IUri_ *
     DWORD b_port = 0;
     { tt::AppCall app; base->HasProperty(Uri_PROPERTY_PORT_, &b_has_port); }
     if (b_has_port) { tt::AppCall app; base->GetPort(&b_port); }
+    bool b_has_slashes = false;
+    if (b_has_scheme && (iuri_get_str(base, Uri_PROPERTY_ABSOLUTE_URI_, s->b_abs) || iuri_get_str(base, Uri_PROPERTY_DISPLAY_URI_, s->b_abs))) {
+        if (s->b_abs.size() >= b_scheme.size() + 3 && s->b_abs.compare(b_scheme.size(), 3, u"://") == 0)
+            b_has_slashes = true;
+    }
 
     DWORD sid = b_has_scheme ? scheme_id_from_name(tt_u16_ascii_lower(b_scheme)) : URL_SCHEME_UNKNOWN_;
     std::u16string t_scheme = b_scheme;
@@ -11312,13 +11331,6 @@ HRESULT combine_uris_impl(IUri_ *base, IUri_ *rel, DWORD dwCombineFlags, IUri_ *
 
     DWORD def_port = 0;
     bool has_def_port = default_port_for_scheme(sid, &def_port);
-
-    std::u16string b_abs;
-    bool b_has_slashes = false;
-    if (b_has_scheme && (iuri_get_str(base, Uri_PROPERTY_ABSOLUTE_URI_, b_abs) || iuri_get_str(base, Uri_PROPERTY_DISPLAY_URI_, b_abs))) {
-        if (b_abs.size() >= b_scheme.size() + 3 && b_abs.compare(b_scheme.size(), 3, u"://") == 0)
-            b_has_slashes = true;
-    }
 
     std::u16string out;
     if (b_has_scheme) { out += t_scheme; out.push_back(':'); }

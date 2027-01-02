@@ -4044,9 +4044,12 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             }
             tt::UnwindUndo h_u(h, [](void *x) { static_cast<IMshtmlDocumentHost *>(x)->host_release_inner(); });
             bool ie9 = h->host_get_document_mode() >= 9.0f;
-            std::vector<EventChainNode> chain;
-            chain.push_back(EventChainNode{ o_->ev_store_, static_cast<IDispatch *>(o_), false });
-            HRESULT hr = tt_mshtml_dispatch_dom_event_on_chain(chain, evt, h, ie9, pfResult);
+            tt::BoxVec<EventChainNode> chain;
+            HRESULT hr = E_OUTOFMEMORY;
+            if (chain.v && tt::try_vec_grow(*chain.v, 1u)) {
+                chain.v->push_back(EventChainNode{ o_->ev_store_, static_cast<IDispatch *>(o_), false });
+                hr = tt_mshtml_dispatch_dom_event_on_chain(*chain.v, evt, h, ie9, pfResult);
+            }
             h_u.end();
             h->host_release_inner();
             return hr;

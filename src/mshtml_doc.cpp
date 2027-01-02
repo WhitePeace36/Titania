@@ -8,6 +8,7 @@
 #include "mshtml_internal.h"
 #include "mshtml_text.h"
 #include "util/ascii.h"
+#include "util/box_vec.h"
 #include "util/str_conv.h"
 #include "util/com_box.h"
 #include "util/com_cold.h"
@@ -941,9 +942,10 @@ public:
         {
             UnwindHostPinDc pin(e_->host_);
             bool ie9 = tt_mshtml_dom_get_document_mode(e_->tree_) >= 9.0f;
-            std::vector<EventChainNode> chain;
-            chain.push_back(EventChainNode{ e_->host_->host_doc_event_store(), e_->host_->host_raw_dispatch(), true });
-            return tt_mshtml_fire_event_on_chain(chain, bstrEventName, pvarEventObject, e_->host_, ie9, p);
+            tt::BoxVec<EventChainNode> chain;
+            if (!chain.v || !tt::try_vec_grow(*chain.v, 1)) return E_OUTOFMEMORY;
+            chain.v->push_back(EventChainNode{ e_->host_->host_doc_event_store(), e_->host_->host_raw_dispatch(), true });
+            return tt_mshtml_fire_event_on_chain(*chain.v, bstrEventName, pvarEventObject, e_->host_, ie9, p);
         }
         HRESULT WINAPI createRenderStyle(BSTR, void **p) override { return tt::com_clear(p) ? E_NOTIMPL : E_POINTER; }
         HRESULT WINAPI put_oncontrolselect(VARIANT) override { return S_OK; }
@@ -1170,14 +1172,15 @@ public:
         {
             UnwindHostPinDc pin(e_->host_);
             bool ie9 = tt_mshtml_dom_get_document_mode(e_->tree_) >= 9.0f;
-            std::vector<EventChainNode> chain;
-            chain.push_back(EventChainNode{ e_->host_->host_doc_event_store(), e_->host_->host_raw_dispatch(), true });
+            tt::BoxVec<EventChainNode> chain;
+            if (!chain.v || !tt::try_vec_grow(*chain.v, 2)) return E_OUTOFMEMORY;
+            chain.v->push_back(EventChainNode{ e_->host_->host_doc_event_store(), e_->host_->host_raw_dispatch(), true });
             void *win_raw = nullptr;
             if (e_->host_->host_get_parent_window(&win_raw) >= 0 && win_raw) {
-                chain.push_back(EventChainNode{ e_->host_->host_win_event_store(), static_cast<IDispatch *>(win_raw), false });
+                chain.v->push_back(EventChainNode{ e_->host_->host_win_event_store(), static_cast<IDispatch *>(win_raw), false });
             }
             tt::UnwindUndo win_u(win_raw, [](void *x) { if (x) safe_guest_release_dc(static_cast<tt::IUnknown *>(x)); });
-            HRESULT hr = tt_mshtml_dispatch_dom_event_on_chain(chain, evt, e_->host_, ie9, p);
+            HRESULT hr = tt_mshtml_dispatch_dom_event_on_chain(*chain.v, evt, e_->host_, ie9, p);
             win_u.end();
             if (win_raw) safe_guest_release_dc(static_cast<tt::IUnknown *>(win_raw));
             return hr;

@@ -31662,3 +31662,13 @@ src/shell32_pidl.cpp                   ^test_h90_p1_dlk1_1440\b
 src/upnp.cpp                           ^test_h90_p1_dlk1_1440\b
 src/d2d1.cpp                           ^test_h90_p1_dlk1_1440\b
 tests/test_h90_p1_dlk1_1440.c          ^test_h90_p1_dlk1_1440\b
+# test_h90_p1_dlk2_1440: Bug Hunt 90 P1+P2 SEH-Unwind Leak Batch 2 (H90-DLK-05/06/07/08/11)
+src/mshtml_dom.cpp                     ^test_h90_p1_dlk2_1440\b
+src/mshtml_doc.cpp                     ^test_h90_p1_dlk2_1440\b
+src/mshtml_location.cpp                ^test_h90_p1_dlk2_1440\b
+src/urlmon.cpp                         ^test_h90_p1_dlk2_1440\b
+src/p2_web_ext.cpp                     ^test_h90_p1_dlk2_1440\b
+src/richedit.cpp                       ^test_h90_p1_dlk2_1440\b
+src/odbc32.cpp                         ^test_h90_p1_dlk2_1440\b
+src/wintrust_cat.cpp                   ^test_h90_p1_dlk2_1440\b
+tests/test_h90_p1_dlk2_1440.c          ^test_h90_p1_dlk2_1440\b

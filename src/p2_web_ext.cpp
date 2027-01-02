@@ -25,6 +25,7 @@
 #include "util/peek_len.h"
 #include "util/call_refs.h"
 #include "util/ascii.h"
+#include "util/box_vec.h"
 #include "util/file_url.h"
 #include "util/oleaut_decl.h"
 #include "util/str_conv.h"
@@ -1725,41 +1726,47 @@ static HRESULT host_html_doc_window(HWND hwndParent, const std::u16string &url,
     });
     if (dlg && sw && nCmdShow == 0 /* SW_HIDE */) sw(dlg, 0);
 
-    std::u16string html;
-    if (read_local_html_file(url, html) && !html.empty()) {
+    BSTR html_bstr = nullptr;
+    {
+        std::u16string html;
+        if (read_local_html_file(url, html) && !html.empty())
+            html_bstr = tt_alloc_bstr(html);
+    }
+    if (html_bstr) {
         using fn_sac = SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG);
         using fn_sad = HRESULT (WINAPI *)(SAFEARRAY *);
         using fn_sap = HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *);
         auto sac = API_WEB("oleaut32", "SafeArrayCreateVector", fn_sac);
         auto sad = API_WEB("oleaut32", "SafeArrayDestroy", fn_sad);
         auto sap = API_WEB("oleaut32", "SafeArrayPutElement", fn_sap);
-        if (sac && sad && sap) {
-            SAFEARRAY *sa = sac(VT_VARIANT, 0, 1);
-            if (sa) {
-                tt::UnwindUndo sa_u(sa, [](void *p) {
-                    if (auto fn = API_WEB("oleaut32", "SafeArrayDestroy", HRESULT (WINAPI *)(SAFEARRAY *)))
-                        fn(static_cast<SAFEARRAY *>(p));
-                });
-                VARIANT v{}; tt_VariantInit(&v);
-                v.vt = VT_BSTR;
-                v.bstrVal = tt_alloc_bstr(html);
-                LONG i0 = 0;
-                if (v.bstrVal) {
-                    sap(sa, &i0, &v);
-                    tt_VariantClear(&v);
-                    void *doc_write = nullptr, *doc_close = nullptr;
-                    if (tt_peek_com_slot(doc, 59, &doc_write)) {
-                        tt::AppCall app;
-                        reinterpret_cast<HRESULT (WINAPI *)(tt::IUnknown *, SAFEARRAY *)>(doc_write)(doc, sa); /* write */
-                    }
-                    if (tt_peek_com_slot(doc, 62, &doc_close)) {
-                        tt::AppCall app;
-                        reinterpret_cast<HRESULT (WINAPI *)(tt::IUnknown *)>(doc_close)(doc); /* close */
-                    }
-                }
-                sa_u.end();
-                sad(sa);
+        SAFEARRAY *sa = (sac && sad && sap) ? sac(VT_VARIANT, 0, 1) : nullptr;
+        if (sa) {
+            tt::UnwindUndo sa_u(sa, [](void *p) {
+                if (auto fn = API_WEB("oleaut32", "SafeArrayDestroy", HRESULT (WINAPI *)(SAFEARRAY *)))
+                    fn(static_cast<SAFEARRAY *>(p));
+            });
+            VARIANT v{}; tt_VariantInit(&v);
+            v.vt = VT_BSTR;
+            v.bstrVal = html_bstr;
+            LONG i0 = 0;
+            sap(sa, &i0, &v);
+            tt_VariantClear(&v);
+            void *doc_write = nullptr, *doc_close = nullptr;
+            if (tt_peek_com_slot(doc, 59, &doc_write)) {
+                tt::AppCall app;
+                reinterpret_cast<HRESULT (WINAPI *)(tt::IUnknown *, SAFEARRAY *)>(doc_write)(doc, sa); /* write */
             }
+            if (tt_peek_com_slot(doc, 62, &doc_close)) {
+                tt::AppCall app;
+                reinterpret_cast<HRESULT (WINAPI *)(tt::IUnknown *)>(doc_close)(doc); /* close */
+            }
+            sa_u.end();
+            sad(sa);
+        } else {
+            VARIANT v{}; tt_VariantInit(&v);
+            v.vt = VT_BSTR;
+            v.bstrVal = html_bstr;
+            tt_VariantClear(&v);
         }
     }
 
@@ -1815,9 +1822,26 @@ static WINAPI HRESULT tt_ShowHTMLDialog(HWND hwndParent, ttcom::IMoniker *pMk, v
         tt_VariantInit(static_cast<VARIANT *>(pvarArgOut));
     }
     if (!pMk || !tt_probe_com_slots(pMk, {20}, false)) return E_INVALIDARG_;
-    std::u16string opts;
+    int w = 640, h = 480;
     if (pchOptions) {
+        std::u16string opts;
         if (!read_guest_wstr_web(pchOptions, opts)) return E_INVALIDARG_;
+        std::u16string lo = tt_u16_ascii_lower(opts);
+        auto parse_px = [&](const char16_t *k, int &dst) {
+            size_t p = lo.find(k);
+            if (p != std::u16string::npos) {
+                p += std::char_traits<char16_t>::length(k);
+                while (p < lo.size() && (lo[p] == u':' || lo[p] == u' ')) p++;
+                int64_t val = 0;
+                while (p < lo.size() && lo[p] >= u'0' && lo[p] <= u'9') {
+                    if (val < 1000000) val = val * 10 + (int64_t)(lo[p] - u'0');
+                    p++;
+                }
+                if (val > 0) dst = (int)std::min<int64_t>(val, 32767);
+            }
+        };
+        parse_px(u"dialogwidth", w);
+        parse_px(u"dialogheight", h);
     }
 
     auto cbc = API_WEB("ole32", "CreateBindCtx", HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **));
@@ -1828,12 +1852,13 @@ static WINAPI HRESULT tt_ShowHTMLDialog(HWND hwndParent, ttcom::IMoniker *pMk, v
     WCHAR *dn = nullptr;
     HRESULT hr;
     { tt::AppCall app; hr = pMk->GetDisplayName(bc, nullptr, &dn); }
-    std::u16string url;
+    tt::Box<std::u16string> url;
     if (dn) {
-        read_guest_wstr_web(dn, url);
+        if (url) read_guest_wstr_web(dn, *url);
         tt_CoTaskMemFree(dn);
     }
     if (FAILED(hr)) return hr;
+    if (!url) return E_OUTOFMEMORY_;
 
     const char *wd = getenv("WAYLAND_DISPLAY");
     bool headless = (!wd || !*wd || strncmp(wd, "titania-none-", 13) == 0);
@@ -1846,24 +1871,7 @@ static WINAPI HRESULT tt_ShowHTMLDialog(HWND hwndParent, ttcom::IMoniker *pMk, v
             return E_INVALIDARG_;
         has_in = true;
     }
-    int w = 640, h = 480;
-    auto parse_px = [&](const char16_t *k, int &dst) {
-        std::u16string lo = tt_u16_ascii_lower(opts);
-        size_t p = lo.find(k);
-        if (p != std::u16string::npos) {
-            p += std::char_traits<char16_t>::length(k);
-            while (p < lo.size() && (lo[p] == u':' || lo[p] == u' ')) p++;
-            int64_t val = 0;
-            while (p < lo.size() && lo[p] >= u'0' && lo[p] <= u'9') {
-                if (val < 1000000) val = val * 10 + (int64_t)(lo[p] - u'0');
-                p++;
-            }
-            if (val > 0) dst = (int)std::min<int64_t>(val, 32767);
-        }
-    };
-    parse_px(u"dialogwidth", w);
-    parse_px(u"dialogheight", h);
-    return host_html_doc_window(hwndParent, url, has_in ? &vin : nullptr,
+    return host_html_doc_window(hwndParent, *url, has_in ? &vin : nullptr,
                                 static_cast<VARIANT *>(pvarArgOut), true, w, h, 5 /* SW_SHOW */);
 }
 
@@ -1871,27 +1879,30 @@ static WINAPI HRESULT tt_RunHTMLApplication(HINSTANCE hinst, HINSTANCE hPrevInst
 {
     (void)hinst; (void)hPrevInst;
     if (!szCmdLine) return S_OK;
-    std::string cmd;
-    if (!read_guest_astr_web(szCmdLine, cmd)) return E_INVALIDARG_;
-    /* Trim leading whitespace and optional surrounding quotes */
-    size_t i = 0;
-    while (i < cmd.size() && (cmd[i] == ' ' || cmd[i] == '\t')) i++;
-    if (i >= cmd.size()) return S_OK;
-    std::string path;
-    if (cmd[i] == '"') {
-        size_t q = cmd.find('"', i + 1);
-        path = (q == std::string::npos) ? cmd.substr(i + 1) : cmd.substr(i + 1, q - i - 1);
-    } else {
-        size_t sp = cmd.find_first_of(" \t", i);
-        path = (sp == std::string::npos) ? cmd.substr(i) : cmd.substr(i, sp - i);
+    tt::Box<std::u16string> wpath;
+    {
+        std::string cmd;
+        if (!read_guest_astr_web(szCmdLine, cmd)) return E_INVALIDARG_;
+        /* Trim leading whitespace and optional surrounding quotes */
+        size_t i = 0;
+        while (i < cmd.size() && (cmd[i] == ' ' || cmd[i] == '\t')) i++;
+        if (i >= cmd.size()) return S_OK;
+        std::string path;
+        if (cmd[i] == '"') {
+            size_t q = cmd.find('"', i + 1);
+            path = (q == std::string::npos) ? cmd.substr(i + 1) : cmd.substr(i + 1, q - i - 1);
+        } else {
+            size_t sp = cmd.find_first_of(" \t", i);
+            path = (sp == std::string::npos) ? cmd.substr(i) : cmd.substr(i, sp - i);
+        }
+        if (path.empty()) return S_OK;
+        if (!wpath) return E_OUTOFMEMORY_;
+        if (!acp_to_u16_web(path, *wpath)) return E_INVALIDARG_;
     }
-    if (path.empty()) return S_OK;
-    std::u16string wpath;
-    if (!acp_to_u16_web(path, wpath)) return E_INVALIDARG_;
     auto gfa = API_WEB("kernel32", "GetFileAttributesW", DWORD (WINAPI *)(const WCHAR *));
-    if (gfa && gfa(reinterpret_cast<const WCHAR *>(wpath.c_str())) == 0xFFFFFFFFu)
+    if (gfa && gfa(reinterpret_cast<const WCHAR *>(wpath->c_str())) == 0xFFFFFFFFu)
         return (HRESULT)0x80070002; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
-    return host_html_doc_window(nullptr, wpath, nullptr, nullptr, false, 800, 600, nCmdShow);
+    return host_html_doc_window(nullptr, *wpath, nullptr, nullptr, false, 800, 600, nCmdShow);
 }
 
 static WINAPI void tt_PrintHTML(HWND hwnd, HINSTANCE handle, const char *cmdline, INT show)

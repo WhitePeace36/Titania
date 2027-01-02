@@ -7,6 +7,7 @@
 #include "mshtml_internal.h"
 #include "mshtml_text.h"
 #include "util/ascii.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/str_conv.h"
 #include "util/com_box.h"
@@ -2438,7 +2439,6 @@ public:
      * longjmp unwinds it (no destructor runs then) */
     struct ChainGuard {
         tt::CallRefs refs;
-        std::vector<DomNode *> nodes;
         IMshtmlDocumentHost *host = nullptr;
         void *win = nullptr;
         __attribute__((always_inline)) ChainGuard() {}
@@ -2447,40 +2447,46 @@ public:
 
     void build_event_chain(ChainGuard &g, std::vector<EventChainNode> &chain, bool include_window = true)
     {
-        bool attached = false;
-        DomTreeLock _tlk(this);
-        DomNode *cur = this;
-        while (cur) {
-            if (cur->type_ == DOM_NODE_DOCUMENT) { attached = true; break; }
-            if (cur == _tlk->root_) { attached = true; break; }
-            if (!tt::try_vec_grow(g.nodes, g.nodes.size() + 1)) break;
-            cur->add_ref();
-            g.refs.hold(cur);
-            g.nodes.push_back(cur);
-            cur = cur->parent_;
-        }
-        if (attached && (g.host = _tlk->try_lock_host_locked())) g.hold_host(g.host);
-        _tlk.unlock();
+        {
+            std::vector<DomNode *> nodes;
+            bool attached = false;
+            DomTreeLock _tlk(this);
+            DomNode *cur = this;
+            while (cur) {
+                if (cur->type_ == DOM_NODE_DOCUMENT) { attached = true; break; }
+                if (cur == _tlk->root_) { attached = true; break; }
+                if (!tt::try_vec_grow(nodes, nodes.size() + 1)) break;
+                cur->add_ref();
+                g.refs.hold(cur);
+                nodes.push_back(cur);
+                cur = cur->parent_;
+            }
+            if (attached && (g.host = _tlk->try_lock_host_locked())) g.hold_host(g.host);
+            _tlk.unlock();
 
-        for (DomNode *n : g.nodes) {
-            chain.push_back(EventChainNode{ n->ev_store_, static_cast<IDispatch *>(&n->elem_), false,
-                                            &DomNode::node_get_inline_event_attr, n });
+            for (DomNode *n : nodes) {
+                if (!tt::try_vec_grow(chain, chain.size() + 1)) break;
+                chain.push_back(EventChainNode{ n->ev_store_, static_cast<IDispatch *>(&n->elem_), false,
+                                                &DomNode::node_get_inline_event_attr, n });
+            }
         }
         if (g.host) {
-            chain.push_back(EventChainNode{ g.host->host_doc_event_store(), g.host->host_raw_dispatch(), true });
+            if (tt::try_vec_grow(chain, chain.size() + 1))
+                chain.push_back(EventChainNode{ g.host->host_doc_event_store(), g.host->host_raw_dispatch(), true });
             const bool win_ok = include_window && g.host->host_get_parent_window(&g.win) >= 0;
             if (g.win) g.refs.hold(static_cast<tt::IUnknown *>(g.win));
-            if (win_ok && g.win) {
+            if (win_ok && g.win && tt::try_vec_grow(chain, chain.size() + 1)) {
                 chain.push_back(EventChainNode{ tt_mshtml_window_event_store(g.win), tt_mshtml_window_raw_dispatch(g.win), false });
             }
         }
     }
 
-    bool dispatch_simple_event(const std::u16string &ev_name, EventKind kind, bool bubbles, bool cancelable)
+    bool dispatch_simple_event(std::u16string_view ev_name, EventKind kind, bool bubbles, bool cancelable)
     {
         ChainGuard g;
-        std::vector<EventChainNode> chain;
-        build_event_chain(g, chain, true);
+        tt::BoxVec<EventChainNode> chain;
+        if (!chain.v) return true;
+        build_event_chain(g, *chain.v, true);
         IMshtmlDocumentHost *ev_host = g.host;
         IMshtmlDocumentHost *extra_host = nullptr;
         if (!ev_host) {
@@ -2491,9 +2497,13 @@ public:
             ev_host = extra_host;
         }
         /* on the heap, held by g.refs too: a local shared_ptr would keep the event (and its target) for good after an unwind */
-        auto *evp = new (std::nothrow) std::shared_ptr<EventData>(tt_mshtml_make_event_data(ev_name, kind, bubbles, cancelable, true));
+        auto *evp = new (std::nothrow) std::shared_ptr<EventData>();
         if (!evp) return true;
         g.refs.hold(evp, dom_drop_sp_box<EventData>);
+        {
+            std::u16string ev_s(ev_name);
+            *evp = tt_mshtml_make_event_data(ev_s, kind, bubbles, cancelable, true);
+        }
         const std::shared_ptr<EventData> &ev = *evp;
         if (!ev) return true;
         bool attached = false;
@@ -2502,7 +2512,7 @@ public:
         _tlk.unlock();
         tt::IUnknown *src = (ev_name == u"load" && name_ == u"IMG" && !attached) ? nullptr : static_cast<IDispatch *>(&elem_);
         tt_mshtml_event_set_src_and_target(ev, src, static_cast<IDispatch *>(&elem_));
-        return tt_mshtml_dispatch_event(ev, chain, ev_host, false, is_ie9_mode());
+        return tt_mshtml_dispatch_event(ev, *chain.v, ev_host, false, is_ie9_mode());
     }
 
     static void drop_node_vec(void *p)
@@ -3287,9 +3297,10 @@ public:
         HRESULT WINAPI dispatchEvent(void *evt, VARIANT_BOOL *p) override
         {
             ChainGuard g;
-            std::vector<EventChainNode> chain;
-            n_->build_event_chain(g, chain, true);
-            return tt_mshtml_dispatch_dom_event_on_chain(chain, evt, g.host, n_->is_ie9_mode(), p);
+            tt::BoxVec<EventChainNode> chain;
+            if (!chain.v) return E_OUTOFMEMORY;
+            n_->build_event_chain(g, *chain.v, true);
+            return tt_mshtml_dispatch_dom_event_on_chain(*chain.v, evt, g.host, n_->is_ie9_mode(), p);
         }
     };
 
@@ -3870,9 +3881,10 @@ public:
         HRESULT WINAPI fireEvent(BSTR bstrEventName, VARIANT *pvarEventObject, VARIANT_BOOL *p) override
         {
             ChainGuard g;
-            std::vector<EventChainNode> chain;
-            n_->build_event_chain(g, chain, false);
-            return tt_mshtml_fire_event_on_chain(chain, bstrEventName, pvarEventObject, g.host, n_->is_ie9_mode(), p);
+            tt::BoxVec<EventChainNode> chain;
+            if (!chain.v) return E_OUTOFMEMORY;
+            n_->build_event_chain(g, *chain.v, false);
+            return tt_mshtml_fire_event_on_chain(*chain.v, bstrEventName, pvarEventObject, g.host, n_->is_ie9_mode(), p);
         }
         HRESULT WINAPI put_onresizestart(VARIANT) override { return S_OK; }
         HRESULT WINAPI get_onresizestart(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
@@ -14706,23 +14718,25 @@ void tt_mshtml_dom_fire_body_onload(const std::shared_ptr<DomTree> &tree)
     if (body) refs.hold(body);
     bool ie9 = tt_mshtml_dom_get_document_mode(tree) >= 9.0f;
     void *win = nullptr;
-    std::vector<EventChainNode> chain;
-    if (body) {
-        chain.push_back(EventChainNode{ body->ev_store_, static_cast<IDispatch *>(&body->elem_), false,
-                                        &DomNode::node_get_inline_event_attr, body });
+    tt::BoxVec<EventChainNode> chain;
+    if (!chain.v) return;
+    if (body && tt::try_vec_grow(*chain.v, chain.v->size() + 1)) {
+        chain.v->push_back(EventChainNode{ body->ev_store_, static_cast<IDispatch *>(&body->elem_), false,
+                                           &DomNode::node_get_inline_event_attr, body });
     }
     if (host->host_get_parent_window(&win) >= 0 && win) {
         refs.hold(static_cast<tt::IUnknown *>(win));
-        chain.push_back(EventChainNode{ tt_mshtml_window_event_store(win), tt_mshtml_window_raw_dispatch(win), false });
+        if (tt::try_vec_grow(*chain.v, chain.v->size() + 1))
+            chain.v->push_back(EventChainNode{ tt_mshtml_window_event_store(win), tt_mshtml_window_raw_dispatch(win), false });
     }
-    if (!chain.empty()) {
+    if (!chain.v->empty()) {
         auto *evp = new (std::nothrow) std::shared_ptr<EventData>(tt_mshtml_make_event_data(u"load", EventKind::Event, false, false, true));
         if (evp) {
             refs.hold(evp, dom_drop_sp_box<EventData>);
             if (*evp) {
                 tt::IUnknown *tgt = body ? static_cast<tt::IUnknown *>(&body->elem_) : static_cast<tt::IUnknown *>(win);
                 tt_mshtml_event_set_src_and_target(*evp, tgt, tgt);
-                tt_mshtml_dispatch_event(*evp, chain, host, false, ie9);
+                tt_mshtml_dispatch_event(*evp, *chain.v, host, false, ie9);
             }
         }
     }

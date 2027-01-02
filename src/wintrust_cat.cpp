@@ -5,6 +5,7 @@
  */
 #include "crypt_int.h"
 #include "util/ascii.h"
+#include "util/box_vec.h"
 #include "util/code_ptr.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
@@ -1954,13 +1955,16 @@ static WINAPI BOOL tt_WintrustGetDefaultForUsage(DWORD dwAction, const char *psz
     if (!tt_mem_writable(psUsage, sizeof *psUsage) || psUsage->cbStruct != sizeof *psUsage)
         return fail(ERROR_INVALID_PARAMETER);
 
-    std::vector<WCHAR> path = u2w(std::string("Software\\Microsoft\\Cryptography\\Providers\\Trust\\Usages\\") + oid_str);
     auto ropen = (reg_open_t)WT_BUILTIN("advapi32", "RegOpenKeyExW");
     auto rclose = (reg_close_t)WT_BUILTIN("advapi32", "RegCloseKey");
     if (!ropen || !rclose) return fail(ERROR_CALL_NOT_IMPLEMENTED);
 
     HANDLE k = nullptr;
-    LONG r = ropen((HANDLE)(ULONG_PTR)0x80000002 /* HKLM */, path.data(), 0, 0x20019 /* KEY_READ */, &k);
+    LONG r = 0;
+    {
+        std::vector<WCHAR> path = u2w(std::string("Software\\Microsoft\\Cryptography\\Providers\\Trust\\Usages\\") + oid_str);
+        r = ropen((HANDLE)(ULONG_PTR)0x80000002 /* HKLM */, path.data(), 0, 0x20019 /* KEY_READ */, &k);
+    }
     if (r != 0) {
         /* Fallback built-in defaults matching Windows Softpub registration */
         GUID_ def_guid{};
@@ -1995,16 +1999,18 @@ static WINAPI BOOL tt_WintrustGetDefaultForUsage(DWORD dwAction, const char *psz
     if (dwAction == DWACTION_ALLOCANDFILL_) psUsage->gActionID = parsed_guid;
 
     if (has_dll && has_fn) {
-        std::string dll_u = w2u(dll_w);
-        std::string fn_u = w2u(fn_w);
-        const char *dll_base = dll_u.c_str();
-        for (const char *p = dll_base; *p; p++) if (*p == '\\' || *p == '/') dll_base = p + 1;
-        bool is_builtin_wt = !strcasecmp(dll_base, "wintrust.dll") || !strcasecmp(dll_base, "softpub.dll");
-        /* Fast path for built-in wintrust/softpub default callbacks */
-        if (is_builtin_wt && fn_u == "SoftpubLoadDefUsageCallData")
-            return tt_SoftpubLoadDefUsageCallData(oid_str.c_str(), psUsage);
-        if (is_builtin_wt && fn_u == "SoftpubFreeDefUsageCallData")
-            return tt_SoftpubFreeDefUsageCallData(oid_str.c_str(), psUsage);
+        {
+            std::string dll_u = w2u(dll_w);
+            std::string fn_u = w2u(fn_w);
+            const char *dll_base = dll_u.c_str();
+            for (const char *p = dll_base; *p; p++) if (*p == '\\' || *p == '/') dll_base = p + 1;
+            bool is_builtin_wt = !strcasecmp(dll_base, "wintrust.dll") || !strcasecmp(dll_base, "softpub.dll");
+            /* Fast path for built-in wintrust/softpub default callbacks */
+            if (is_builtin_wt && fn_u == "SoftpubLoadDefUsageCallData")
+                return tt_SoftpubLoadDefUsageCallData(oid_str.c_str(), psUsage);
+            if (is_builtin_wt && fn_u == "SoftpubFreeDefUsageCallData")
+                return tt_SoftpubFreeDefUsageCallData(oid_str.c_str(), psUsage);
+        }
         typedef HANDLE (WINAPI *loadlib_t)(const WCHAR *);
         typedef void *(WINAPI *getproc_t)(HANDLE, const char *);
         typedef BOOL (WINAPI *freelib_t)(HANDLE);
@@ -2013,24 +2019,29 @@ static WINAPI BOOL tt_WintrustGetDefaultForUsage(DWORD dwAction, const char *psz
         auto fn_proc = (getproc_t)WT_BUILTIN("kernel32", "GetProcAddress");
         auto fn_free = (freelib_t)WT_BUILTIN("kernel32", "FreeLibrary");
         if (fn_load && fn_proc) {
+            struct DefUsageStrings {
+                std::string oid;
+                std::string fn;
+            };
+            tt::Box<DefUsageStrings> strs;
+            if (!strs) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            strs->oid = std::move(oid_str);
+            strs->fn = w2u(fn_w);
+            std::string().swap(oid_str);
             HANDLE mod = fn_load(dll_w);
             if (!mod) return fail(ERROR_MOD_NOT_FOUND);
-            auto cb = (defusage_cb_t)fn_proc(mod, fn_u.c_str());
-            if (!cb || !tt_code_callable((const void *)cb)) {
-                if (fn_free) fn_free(mod);
-                return fail(ERROR_PROC_NOT_FOUND);
-            }
-            char oid_buf[512];
-            snprintf(oid_buf, sizeof oid_buf, "%s", oid_str.c_str());
-            oid_str.clear(); oid_str.shrink_to_fit();
-            dll_u.clear(); dll_u.shrink_to_fit();
-            fn_u.clear(); fn_u.shrink_to_fit();
             tt::UnwindUndo mod_undo(mod, [](void *p) {
                 if (auto f = (freelib_t)WT_BUILTIN("kernel32", "FreeLibrary")) f((HANDLE)p);
             }, false);
+            auto cb = (defusage_cb_t)fn_proc(mod, strs->fn.c_str());
+            if (!cb || !tt_code_callable((const void *)cb)) {
+                mod_undo.end();
+                if (fn_free) fn_free(mod);
+                return fail(ERROR_PROC_NOT_FOUND);
+            }
             /* Invoke guest callback unlocked */
             BOOL ok;
-            { tt::AppCall app; ok = cb(oid_buf, psUsage); }
+            { tt::AppCall app; ok = cb(strs->oid.c_str(), psUsage); }
             DWORD saved = tt_get_last_error();
             mod_undo.end();
             if (fn_free) fn_free(mod);

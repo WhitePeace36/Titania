@@ -4799,20 +4799,22 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
     HRESULT hr = 0; /* S_OK */
     switch (msg) {
     case 0x000C: { /* WM_SETTEXT */
-        const char *a = (const char *)lp;
-        char first_ch = 0;
-        std::string rtf_buf;
-        if (a && re_peek(a, &first_ch) && first_ch == '{' && tt_peek_guest_astr(a, rtf_buf) &&
-            rtf_buf.size() >= 5 && is_rtf(rtf_buf.data(), std::min<size_t>(rtf_buf.size(), 6))) {
-            load_rtf(e, rtf_buf.data(), rtf_buf.size(), false, false);
-        } else {
-            doc nd;
-            {
-                std::u16string t;
-                if (lp && !tt_peek_guest_wstr((const WCHAR *)lp, t)) { res = 0; break; }
-                nd = text_doc(e, t);
+        {
+            const char *a = (const char *)lp;
+            char first_ch = 0;
+            std::string rtf_buf;
+            if (a && re_peek(a, &first_ch) && first_ch == '{' && tt_peek_guest_astr(a, rtf_buf) &&
+                rtf_buf.size() >= 5 && is_rtf(rtf_buf.data(), std::min<size_t>(rtf_buf.size(), 6))) {
+                load_rtf(e, rtf_buf.data(), rtf_buf.size(), false, false);
+            } else {
+                doc nd;
+                {
+                    std::u16string t;
+                    if (lp && !tt_peek_guest_wstr((const WCHAR *)lp, t)) { res = 0; break; }
+                    nd = text_doc(e, t);
+                }
+                set_document(e, std::move(nd), false);
             }
-            set_document(e, std::move(nd), false);
         }
         e->modified = false;
         if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxViewChange)) { tt::AppCall app; fn(s->host, TRUE); }

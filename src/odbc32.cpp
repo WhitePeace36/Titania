@@ -20,6 +20,7 @@
     tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); \
 })
 #include "util/ascii.h"
+#include "util/box_vec.h"
 #include "util/fd_io.h"
 #include "util/file_save.h"
 #include "util/str_conv.h"
@@ -5833,8 +5834,8 @@ static void config_dsn_unwind(void *p)
 }
 
 static BOOL sql_config_data_source_impl(
-    HWND hwndParent, WORD fRequest, std::u16string drv,
-    bool has_attrs, std::vector<std::u16string> attrs,
+    HWND hwndParent, WORD fRequest, std::u16string &&drv_in,
+    bool has_attrs, std::vector<std::u16string> &&attrs_in,
     LPCWSTR guest_drv_w, LPCWSTR guest_attrs_w);
 
 static WINAPI BOOL tt_SQLConfigDataSourceW(HWND hwndParent, WORD fRequest, LPCWSTR lpszDriver, LPCWSTR lpszAttributes)
@@ -5866,10 +5867,24 @@ static WINAPI BOOL tt_SQLConfigDataSourceW(HWND hwndParent, WORD fRequest, LPCWS
 }
 
 static BOOL sql_config_data_source_impl(
-    HWND hwndParent, WORD fRequest, std::u16string drv,
-    bool has_attrs, std::vector<std::u16string> attrs,
+    HWND hwndParent, WORD fRequest, std::u16string &&drv_in,
+    bool has_attrs, std::vector<std::u16string> &&attrs_in,
     LPCWSTR guest_drv_w, LPCWSTR guest_attrs_w)
 {
+    struct ConfigDsnArgs {
+        std::u16string drv;
+        std::vector<std::u16string> attrs;
+    };
+    tt::Box<ConfigDsnArgs> args;
+    if (!args) {
+        inst_push_error(ODBC_ERROR_OUT_OF_MEM_, u"Out of memory");
+        return FALSE;
+    }
+    args->drv = std::move(drv_in);
+    args->attrs = std::move(attrs_in);
+    auto &drv = args->drv;
+    auto &attrs = args->attrs;
+
     /* Check if driver has a loadable Setup DLL with ConfigDSNW/ConfigDSN */
     std::u16string setup_dll;
     {
@@ -5892,8 +5907,8 @@ static BOOL sql_config_data_source_impl(
         std::string dll_u8 = tt_u16_to_utf8(setup_dll);
         DWORD err = 0;
         tt_module *mod = tt_load_library(dll_u8.c_str(), &err);
-        dll_u8.clear(); dll_u8.shrink_to_fit();
-        setup_dll.clear(); setup_dll.shrink_to_fit();
+        std::string().swap(dll_u8);
+        std::u16string().swap(setup_dll);
         if (mod) {
             auto *u = new (std::nothrow) ConfigDsnUnwind{ mod->base, nullptr, 0, false };
             if (!u) {
