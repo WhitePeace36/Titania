@@ -53,7 +53,7 @@
 #include "util/code_ptr.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
-#include "util/com_slots.h"
+#include "util/com_publish.h"
 #include "util/crc32.h"
 #include "util/endian.h"
 #include "util/guid.h"
@@ -498,6 +498,7 @@ static bool WINAPI TT_NOSP __attribute__((noinline, noipa)) dcomp_copy_in(void *
 }
 template <class T> inline bool dcomp_read(const T *p, T *out) { return dcomp_copy_in(out, p, sizeof(T)); }
 template <class T> inline bool dcomp_read_ref(const T &r, T *out) { return dcomp_read(dcomp_ref_ptr(r), out); }
+template <class T> static inline __attribute__((always_inline)) bool zero_out(T **out) { return __builtin_expect(out != nullptr, 1) && tt::com_clear(out); }
 static bool dcomp_vtable_ok(const void *obj)
 {
     void *vptr = nullptr, *fn0 = nullptr, *fn1 = nullptr, *fn2 = nullptr;
@@ -555,7 +556,7 @@ inline void dcomp_drain_retired_chains()
 struct QiScratch { GUID g; void *res; };
 HRESULT qi(void *o, const GUID &iid, void **out)
 {
-    if (!out || !tt_poke(out, (void *)NULL)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (!o) return E_POINTER;
     auto fn = vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(o, 0);
     if (!fn) return E_NOINTERFACE;
@@ -574,7 +575,7 @@ HRESULT qi(void *o, const GUID &iid, void **out)
         res = sc->res;
         sc_u.end();
     }
-    if (res && !tt_poke(out, res)) {
+    if (res && !tt::com_poke_ptr_ms(out, res)) {
         rel(res);
         return E_POINTER;
     }
@@ -1051,14 +1052,12 @@ struct SwapChain final : IDXGISwapChain4_ {
     }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_poke(out, (void *)NULL)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID gid;
         if (!dcomp_read_ref(iid, &gid)) return E_POINTER;
         if (gid == IID_IUnknown || gid == IID_IDXGIObject || gid == IID_IDXGIDeviceSubObject || gid == IID_IDXGISwapChain || gid == IID_IDXGISwapChain1
             || gid == IID_IDXGISwapChain2 || gid == IID_IDXGISwapChain3 || gid == IID_IDXGISwapChain4) {
-            AddRef();
-            if (!tt_poke(out, static_cast<void *>(static_cast<IDXGISwapChain4_ *>(this)))) { Release(); return E_POINTER; }
-            return S_OK;
+            return tt::com_publish(out, static_cast<IDXGISwapChain4_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -1155,9 +1154,9 @@ struct SwapChain final : IDXGISwapChain4_ {
             }
         }
         if (oom) return E_OUTOFMEMORY;
-        if (!found) return tt_poke(n, (UINT)0) ? DXGI_ERROR_NOT_FOUND_ : E_INVALIDARG;
-        if (!d) return tt_poke(n, need) ? S_OK : E_INVALIDARG;
-        if (cap < need) return tt_poke(n, need) ? (HRESULT)0x887A0003 /* DXGI_ERROR_MORE_DATA */ : E_INVALIDARG;
+        if (!found) return tt::com_poke_u32_ms(n, 0u) ? DXGI_ERROR_NOT_FOUND_ : E_INVALIDARG;
+        if (!d) return tt::com_poke_u32_ms(n, need) ? S_OK : E_INVALIDARG;
+        if (cap < need) return tt::com_poke_u32_ms(n, need) ? (HRESULT)0x887A0003 /* DXGI_ERROR_MORE_DATA */ : E_INVALIDARG;
         if (need && !tt_mem_writable(d, need)) {
             if (box) box->unpin();
             return E_INVALIDARG;
@@ -1174,8 +1173,8 @@ struct SwapChain final : IDXGISwapChain4_ {
                 tt::AppCall app;
                 u->AddRef();
             }
-            if (!tt_poke_copy(d, &u, sizeof(void *)) || !tt_poke(n, need)) {
-                (void)tt_poke_zero(d, sizeof(void *));
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(d), u) || !tt::com_poke_u32_ms(n, need)) {
+                (void)tt::com_clear(reinterpret_cast<void **>(d));
                 if (dcomp_vtable_ok(u)) {
                     tt::AppCall app;
                     u->Release();
@@ -1189,20 +1188,20 @@ struct SwapChain final : IDXGISwapChain4_ {
             return S_OK;
         } else {
             if (need && !tt_poke_copy(d, bytes.get(), need)) return E_INVALIDARG;
-            if (!tt_poke(n, need)) return E_INVALIDARG;
+            if (!tt::com_poke_u32_ms(n, need)) return E_INVALIDARG;
         }
         return S_OK;
     }
     HRESULT WINAPI TT_NOSP GetParent(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return E_INVALIDARG;
+        if (!zero_out(out)) return E_INVALIDARG;
         GUID gid;
         if (!dcomp_read_ref(iid, &gid)) return E_INVALIDARG;
         return qi_guest(factory, gid, out);
     }
     HRESULT WINAPI TT_NOSP GetDevice(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return E_INVALIDARG;
+        if (!zero_out(out)) return E_INVALIDARG;
         GUID gid;
         if (!dcomp_read_ref(iid, &gid)) return E_INVALIDARG;
         return qi_guest(d12 ? d12->queue : com_ptr(dev), gid, out);
@@ -1318,7 +1317,7 @@ struct SwapChain final : IDXGISwapChain4_ {
     HRESULT WINAPI Present1(UINT sync, UINT flags, const PresentParams *p) override { return present(sync, flags, p); }   /* (NULL: everything, as DXVK takes it) */
     HRESULT WINAPI TT_NOSP GetBuffer(UINT i, const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return E_INVALIDARG;
+        if (!zero_out(out)) return E_INVALIDARG;
         GUID gid;
         if (!dcomp_read_ref(iid, &gid)) return E_INVALIDARG;
         ComNode *buf = NULL;
@@ -1345,9 +1344,9 @@ struct SwapChain final : IDXGISwapChain4_ {
     HRESULT WINAPI SetFullscreenState(BOOL fs, void *) override { return fs ? DXGI_ERROR_INVALID_CALL_ : S_OK; }
     HRESULT WINAPI GetFullscreenState(BOOL *fs, void **output_) override
     {
-        if ((fs && !tt_mem_writable(fs, sizeof(*fs))) || (output_ && !tt_mem_writable(output_, sizeof(*output_)))) return E_INVALIDARG;
-        if (output_ && !tt_poke(output_, (void *)NULL)) return E_INVALIDARG;
-        if (fs && !tt_poke(fs, (BOOL)FALSE)) return E_INVALIDARG;
+        if (fs && !tt_mem_writable(fs, sizeof(*fs))) return E_INVALIDARG;
+        if (output_ && !tt::com_clear(output_)) return E_INVALIDARG;
+        if (fs && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(fs), 0u)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI TT_NOSP GetDesc(SwapDesc *d) override
@@ -1450,7 +1449,7 @@ struct SwapChain final : IDXGISwapChain4_ {
     HRESULT WINAPI ResizeTarget(const ModeDesc *) override { return DXGI_ERROR_INVALID_CALL_; }   /* no window */
     HRESULT WINAPI GetContainingOutput(void **out) override
     {
-        if (out && (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL))) return E_INVALIDARG;
+        if (out && !tt::com_clear(out)) return E_INVALIDARG;
         return DXGI_ERROR_INVALID_CALL_;
     }
     HRESULT WINAPI TT_NOSP GetFrameStatistics(SwapStats *s) override
@@ -1462,8 +1461,7 @@ struct SwapChain final : IDXGISwapChain4_ {
     }
     HRESULT WINAPI GetLastPresentCount(UINT *n) override
     {
-        if (!n || !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG;
-        return tt_poke(n, __atomic_load_n(&presents, __ATOMIC_RELAXED)) ? S_OK : E_INVALIDARG;
+        return tt::com_poke_u32_ms(n, __atomic_load_n(&presents, __ATOMIC_RELAXED)) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI TT_NOSP GetDesc1(SwapDesc1 *d) override
     {
@@ -1475,24 +1473,24 @@ struct SwapChain final : IDXGISwapChain4_ {
     HRESULT WINAPI GetFullscreenDesc(void *) override { return DXGI_ERROR_INVALID_CALL_; }
     HRESULT WINAPI GetHwnd(HWND *h) override
     {
-        if (h && (!tt_mem_writable(h, sizeof(*h)) || !tt_poke(h, (HWND)NULL))) return E_INVALIDARG;
+        if (h && !tt::com_clear(h)) return E_INVALIDARG;
         return DXGI_ERROR_INVALID_CALL_;
     }
     HRESULT WINAPI GetCoreWindow(const GUID &, void **out) override
     {
-        if (out && (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL))) return E_INVALIDARG;
+        if (out && !tt::com_clear(out)) return E_INVALIDARG;
         return DXGI_ERROR_INVALID_CALL_;
     }
     BOOL WINAPI IsTemporaryMonoSupported() override { return FALSE; }
     HRESULT WINAPI GetRestrictToOutput(void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return E_INVALIDARG;
+        if (!tt::com_clear(out)) return E_INVALIDARG;
         tt::SelfPin<SwapChain> pin(this);
         void *o = output;
         if (o) {
             ref(o);
             tt::UnwindUndo o_u(o, d11_rel_unwind);
-            if (!tt_poke(out, o)) { o_u.end(); rel(o); return E_INVALIDARG; }
+            if (!tt::com_poke_ptr_ms(out, o)) { o_u.end(); rel(o); return E_INVALIDARG; }
             o_u.end();
         }
         return S_OK;
@@ -1513,10 +1511,10 @@ struct SwapChain final : IDXGISwapChain4_ {
     }
     HRESULT WINAPI GetRotation(UINT *r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(*r))) return E_INVALIDARG;
+        if (!r) return E_INVALIDARG;
         UINT v;
         { Lock l; v = rotation; }
-        return tt_poke(r, v) ? S_OK : E_INVALIDARG;
+        return tt::com_poke_u32_ms(r, v) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI SetSourceSize(UINT w, UINT h) override
     {
@@ -1530,7 +1528,7 @@ struct SwapChain final : IDXGISwapChain4_ {
         if (!w || !h || !tt_mem_writable(w, sizeof *w) || !tt_mem_writable(h, sizeof *h)) return E_INVALIDARG;
         UINT sw, sh;
         { Lock l; sw = src_w; sh = src_h; }
-        return (tt_poke(w, sw) && tt_poke(h, sh)) ? S_OK : E_INVALIDARG;
+        return (tt::com_poke_u32_ms(w, sw) && tt::com_poke_u32_ms(h, sh)) ? S_OK : E_INVALIDARG;
     }
     void release_waitable()
     {
@@ -1566,7 +1564,7 @@ struct SwapChain final : IDXGISwapChain4_ {
         if (!(desc.flags & 0x40)) return DXGI_ERROR_INVALID_CALL_;
         UINT v;
         { Lock l; v = latency; }
-        return tt_poke(n, v) ? S_OK : E_INVALIDARG;
+        return tt::com_poke_u32_ms(n, v) ? S_OK : E_INVALIDARG;
     }
     static HANDLE WINAPI TT_NOSP __attribute__((noinline)) dup_waitable(HANDLE w)
     {
@@ -1615,7 +1613,7 @@ struct SwapChain final : IDXGISwapChain4_ {
             tt_display_hdr_info hi; tt_display_monitor_hdr(0, &hi);
             flags = 1u | (hi.hdr_enabled ? 2u : 0u);
         }
-        return tt_poke(support, flags) ? S_OK : E_INVALIDARG;
+        return tt::com_poke_u32_ms(support, flags) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI TT_NOSP SetColorSpace1(UINT cs) override
     {
@@ -1871,22 +1869,16 @@ struct FactoryMedia final : IDXGIFactoryMedia_ {
     }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID gid;
         if (!dcomp_read_ref(iid, &gid)) return E_POINTER;
-        if (gid == IID_IDXGIFactoryMedia) {
-            AddRef();
-            if (!tt_poke(out, static_cast<void *>(static_cast<IDXGIFactoryMedia_ *>(this)))) {
-                Release();
-                return E_POINTER;
-            }
-            return S_OK;
-        }
+        if (gid == IID_IDXGIFactoryMedia)
+            return tt::com_publish(out, static_cast<IDXGIFactoryMedia_ *>(this), this);
         return qi_delegate_cold(this, &iid, out);
     }
     HRESULT WINAPI CreateSwapChainForCompositionSurfaceHandle(tt::IUnknown *device, HANDLE hSurface, const SwapDesc1 *d, void *output, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return DXGI_ERROR_INVALID_CALL_;
+        if (!tt::com_clear(out)) return DXGI_ERROR_INVALID_CALL_;
         tt::RetireObjPin obj_pin;
         DcompSurfaceHandleState *st = NULL;
         if (hSurface) {
@@ -1915,7 +1907,7 @@ struct FactoryMedia final : IDXGIFactoryMedia_ {
                 sc->Release();
             }
         }
-        if (hr >= 0 && sc_out && !tt_probe_poke_copy(out, &sc_out, sizeof(sc_out))) {
+        if (hr >= 0 && sc_out && !tt::com_poke_ptr_ms(out, sc_out)) {
             sc_u.end();
             safe_rel(sc_out);
             obj_pin.reset();
@@ -1927,7 +1919,7 @@ struct FactoryMedia final : IDXGIFactoryMedia_ {
     }
     HRESULT WINAPI CreateDecodeSwapChainForCompositionSurfaceHandle(tt::IUnknown *, HANDLE, const void *, void *, void *, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         return E_NOTIMPL;
     }
 };
@@ -1935,7 +1927,7 @@ HRESULT WINAPI hk_factory_qi(void *factory, const GUID &iid, void **out)
 {
     GUID gid;
     if (dcomp_read_ref(iid, &gid) && gid == IID_IDXGIFactoryMedia) {
-        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         FactoryMedia *fm = new (std::nothrow) FactoryMedia(nullptr);
         if (!fm) return E_OUTOFMEMORY;
         tt::UnwindUndo fm_u(fm, [](void *p) { if (p && !tt_unwind_ending) static_cast<FactoryMedia *>(p)->Release(); });
@@ -1943,7 +1935,7 @@ HRESULT WINAPI hk_factory_qi(void *factory, const GUID &iid, void **out)
             ref(factory);
             fm->factory = factory;
         }
-        if (!tt_poke(out, static_cast<void *>(static_cast<IDXGIFactoryMedia_ *>(fm)))) {
+        if (!tt::com_poke_ptr_ms(out, static_cast<IDXGIFactoryMedia_ *>(fm))) {
             fm_u.end();
             fm->Release();
             return E_POINTER;
@@ -1958,7 +1950,7 @@ HRESULT WINAPI hk_factory_qi(void *factory, const GUID &iid, void **out)
 }
 HRESULT WINAPI hk_create_for_composition(void *factory, tt::IUnknown *device, const SwapDesc1 *d, void *output, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return DXGI_ERROR_INVALID_CALL_;
+    if (!zero_out(out)) return DXGI_ERROR_INVALID_CALL_;
     if (!device || !d) return DXGI_ERROR_INVALID_CALL_;
     SwapDesc1 desc = {};
     if (!dcomp_read(d, &desc)) return DXGI_ERROR_INVALID_CALL_;
@@ -2002,7 +1994,7 @@ HRESULT WINAPI hk_create_for_composition(void *factory, tt::IUnknown *device, co
     if (desc.flags & 0x40) sc->waitable = DCOMP_K32("CreateSemaphoreW", HANDLE (WINAPI *)(void *, LONG, LONG, const WCHAR *))(NULL, 1, 16, NULL);
     if ((desc.flags & 0x40) && !sc->waitable) { sc_undo.end(); sc->Release(); return E_OUTOFMEMORY; }
     sc->publish();
-    if (!tt_poke(out, static_cast<void *>(static_cast<IDXGISwapChain4_ *>(sc)))) {
+    if (!tt::com_poke_ptr_ms(out, static_cast<IDXGISwapChain4_ *>(sc))) {
         sc_undo.end();
         sc->Release();
         return E_INVALIDARG;
@@ -2480,7 +2472,7 @@ HRESULT WINAPI core_surface(Core *c, void *d3d, UINT w, UINT h, UINT fmt, UINT a
 HRESULT WINAPI core_surface_factory(Core *c, tt::IUnknown *dev, void **out);
 HRESULT WINAPI core_clip(Core *c, IDCompRectClip **out);
 HRESULT WINAPI core_target(Core *c, HWND h, BOOL topmost, IDCompTarget **out);
-HRESULT WINAPI core_surface_from_handle(Core *c, HANDLE h, tt::IUnknown **out);
+HRESULT WINAPI __attribute__((noinline)) core_surface_from_handle(Core *c, HANDLE h, tt::IUnknown **out);
 HRESULT WINAPI core_surface_from_hwnd(Core *c, HWND h, tt::IUnknown **out);
 enum XKind { X_TRANSLATE, X_SCALE, X_ROTATE, X_SKEW, X_MATRIX, X_GROUP };
 enum FilterKind {
@@ -2557,15 +2549,14 @@ struct DeviceV1 final : IDCompDevice1 {
     HRESULT WINAPI CreateSurfaceFromHwnd(HWND h, tt::IUnknown **out) override { return core_surface_from_hwnd(core, h, out); }
     HRESULT WINAPI CheckDeviceState(BOOL *valid) override
     {
-        if (!valid || !tt_mem_writable(valid, sizeof(*valid)) || !tt_poke(valid, (BOOL)TRUE)) return E_INVALIDARG;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(valid), 1u) ? S_OK : E_INVALIDARG;
     }
 };
 #undef TT_DEV2_COMMON
 
 HRESULT WINAPI TT_NOSP core_qi(Core *c, const GUID &iid, void **out)
 {
-    if (!out || !tt_poke(out, static_cast<void *>(NULL))) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     const GUID *piid = dcomp_ref_ptr(iid);
     GUID gid;
     if (!piid || !tt_peek_copy(&gid, piid, sizeof gid)) return E_POINTER;
@@ -2575,7 +2566,7 @@ HRESULT WINAPI TT_NOSP core_qi(Core *c, const GUID &iid, void **out)
     else if (gid == IID_IDCompositionDevice) r = c->v1;
     if (!r) return E_NOINTERFACE;   /* IDCompositionDevice4 and later: not offered */
     __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
-    if (!tt_poke(out, r)) {
+    if (!tt::com_poke_ptr_ms(out, r)) {
         if (!__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL)) core_release(c);
         return E_POINTER;
     }
@@ -2616,15 +2607,13 @@ static HRESULT WINAPI __attribute__((noinline)) dcomp_obj_follow_ms(Core *c, Val
 static HRESULT WINAPI TT_NOSP __attribute__((noinline)) dcomp_obj_answer_ms(
     tt::IUnknown *self, const GUID *piid, void **out, const GUID *const *iids, size_t n)
 {
-    if (!out || !tt_poke(out, static_cast<void *>(NULL))) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     GUID gid;
     if (!piid || !tt_peek_copy(&gid, piid, sizeof gid)) return E_POINTER;
     bool m = gid == IID_IUnknown;
     for (size_t i = 0; !m && i < n; i++) m = (gid == *iids[i]);
     if (!m) return E_NOINTERFACE;
-    self->AddRef();
-    if (!tt_poke(out, static_cast<void *>(self))) { self->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish(out, self);
 }
 
 /* ------------------------------------------------------------------ objects of a device */
@@ -2734,7 +2723,7 @@ struct Surface final : Obj<IDCompVirtualSurface, DCompKind::Surface> {
     }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID gid;
         if (!dcomp_read_ref(iid, &gid)) return E_POINTER;
         if (!virt && gid == IID_IDCompositionVirtualSurface) return E_NOINTERFACE;
@@ -2771,7 +2760,7 @@ void *make_texture(void *d3d, void *ctx, UINT w, UINT h, UINT fmt, void *from)
 }
 HRESULT WINAPI Surface::BeginDraw(const RECT *r, const GUID &iid, void **out, POINT *offset)
 {
-    if (!out || !offset || !tt_mem_writable(out, sizeof *out) || !tt_mem_writable(offset, sizeof *offset) || !tt_poke(out, (void *)NULL)) return E_INVALIDARG;
+    if (!offset || !tt_mem_writable(offset, sizeof *offset) || !tt::com_clear(out)) return E_INVALIDARG;
     GUID gid;
     if (!dcomp_read_ref(iid, &gid)) return E_INVALIDARG;
     RECT ur{};
@@ -2830,8 +2819,8 @@ HRESULT WINAPI Surface::BeginDraw(const RECT *r, const GUID &iid, void **out, PO
             return hr;
         }
         POINT pt = { 0, 0 };   /* sparse draw texture covers u directly */
-        if (!tt_poke(out, res) || !tt_poke_copy(offset, &pt, sizeof pt)) {
-            (void)tt_poke(out, (void *)NULL);
+        if (!tt::com_poke_ptr_ms(out, res) || !tt_poke_copy(offset, &pt, sizeof pt)) {
+            (void)tt::com_clear(out);
             if (res && dcomp_vtable_ok(res)) rel(res);
             drop_dt.end();
             rel(dt);
@@ -2864,8 +2853,8 @@ HRESULT WINAPI Surface::BeginDraw(const RECT *r, const GUID &iid, void **out, PO
         return hr;
     }
     POINT pt = { u.left, u.top };   /* the whole texture is the surface: drawing goes at the rectangle's place */
-    if (!tt_poke(out, res) || !tt_poke_copy(offset, &pt, sizeof pt)) {
-        (void)tt_poke(out, (void *)NULL);
+    if (!tt::com_poke_ptr_ms(out, res) || !tt_poke_copy(offset, &pt, sizeof pt)) {
+        (void)tt::com_clear(out);
         if (res && dcomp_vtable_ok(res)) rel(res);
         SysvLock l;
         drawing = false;
@@ -3152,13 +3141,13 @@ struct SurfaceFactory final : Obj<IDCompSurfaceFactory, DCompKind::SurfaceFactor
 };
 HRESULT WINAPI core_surface_factory(Core *c, tt::IUnknown *dev, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return E_INVALIDARG;
+    if (!zero_out(out)) return E_INVALIDARG;
     void *d3d = NULL;
     if (!dev || !dcomp_vtable_ok(dev) || qi_guest(dev, IID_ID3D11Device, &d3d) < 0 || !d3d) return E_INVALIDARG;   /* as DCompositionCreateDevice2: only D3D11 rendering devices */
     auto *sf = new (std::nothrow) SurfaceFactory(c, d3d);
     if (!sf) { rel(d3d); return E_OUTOFMEMORY; }
     sf->publish();
-    if (!tt_poke(out, static_cast<void *>(static_cast<IDCompSurfaceFactory *>(sf)))) {
+    if (!tt::com_poke_ptr_ms(out, static_cast<IDCompSurfaceFactory *>(sf))) {
         sf->Release();
         return E_INVALIDARG;
     }
@@ -6082,25 +6071,25 @@ HRESULT WINAPI TT_NOSP core_stats(FrameStats *s)
 }
 HRESULT WINAPI core_visual(Core *c, IDCompVisual **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IDCompVisual *)NULL)) return E_INVALIDARG;
+    if (!zero_out(out)) return E_INVALIDARG;
     auto *v = new (std::nothrow) Visual(c);
     if (!v) return E_OUTOFMEMORY;
     v->publish();
-    if (!tt_poke(out, static_cast<IDCompVisual *>(v))) { v->Release(); return E_INVALIDARG; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IDCompVisual *>(v))) { v->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 HRESULT WINAPI core_clip(Core *c, IDCompRectClip **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IDCompRectClip *)NULL)) return E_INVALIDARG;
+    if (!zero_out(out)) return E_INVALIDARG;
     auto *rc = new (std::nothrow) RectClip(c);
     if (!rc) return E_OUTOFMEMORY;
     rc->publish();
-    if (!tt_poke(out, static_cast<IDCompRectClip *>(rc))) { rc->Release(); return E_INVALIDARG; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IDCompRectClip *>(rc))) { rc->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 HRESULT WINAPI core_surface(Core *c, void *d3d, UINT w, UINT h, UINT fmt, UINT alpha, bool virt, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return E_INVALIDARG;
+    if (!zero_out(out)) return E_INVALIDARG;
     /* B8G8R8A8, R8G8B8A8, R16G16B16A16_FLOAT, R10G10B10A2 as on Windows; alpha: unspecified, premultiplied, ignore */
     if (fmt != 87 && fmt != 28 && fmt != 10 && fmt != 24) return E_INVALIDARG;
     if (alpha > 3 || alpha == 2 /* STRAIGHT */) return E_INVALIDARG;
@@ -6122,7 +6111,7 @@ HRESULT WINAPI core_surface(Core *c, void *d3d, UINT w, UINT h, UINT fmt, UINT a
     if (!s->d3d || (t && !s->tex)) { s->Release(); return E_OUTOFMEMORY; }
     s->w = w; s->h = h; s->fmt = fmt; s->virt = virt; s->alpha = alpha;
     s->publish();
-    if (!tt_poke(out, static_cast<void *>(static_cast<IDCompVirtualSurface *>(s)))) {
+    if (!tt::com_poke_ptr_ms(out, static_cast<IDCompVirtualSurface *>(s))) {
         s->Release();
         return E_INVALIDARG;
     }
@@ -6130,7 +6119,7 @@ HRESULT WINAPI core_surface(Core *c, void *d3d, UINT w, UINT h, UINT fmt, UINT a
 }
 HRESULT WINAPI core_target(Core *c, HWND h, BOOL topmost, IDCompTarget **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IDCompTarget *)NULL)) return E_INVALIDARG;
+    if (!tt::com_clear(out)) return E_INVALIDARG;
     tt_window *w = tt_window_get(h);
     if (!w || w->destroyed) return h && tt_xwin_owner(h, NULL) ? E_ACCESSDENIED_ : E_INVALIDARG;   /* another process's window, or none */
     Target *t = NULL;
@@ -6144,12 +6133,12 @@ HRESULT WINAPI core_target(Core *c, HWND h, BOOL topmost, IDCompTarget **out)
         t->publish();
         targets.push_back(t);
     }
-    if (!tt_poke(out, static_cast<IDCompTarget *>(t))) { t->Release(); return E_INVALIDARG; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IDCompTarget *>(t))) { t->Release(); return E_INVALIDARG; }
     return S_OK;
 }
-HRESULT WINAPI core_surface_from_handle(Core *c, HANDLE h, tt::IUnknown **out)
+HRESULT WINAPI __attribute__((noinline)) core_surface_from_handle(Core *c, HANDLE h, tt::IUnknown **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (tt::IUnknown *)NULL)) return E_POINTER;
+    if (!zero_out(out)) return E_POINTER;
     if (!h) return (HRESULT)0x80070006;   /* E_HANDLE */
     tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
     if (!o || o->u.custom.kind != DCOMP_SURFACE_HANDLE_KIND || !o->u.custom.data)
@@ -6158,21 +6147,17 @@ HRESULT WINAPI core_surface_from_handle(Core *c, HANDLE h, tt::IUnknown **out)
     if (!hc) return E_OUTOFMEMORY;
     o.release();   /* ownership of the object reference transferred to hc */
     hc->publish();
-    if (!tt_poke(out, static_cast<tt::IUnknown *>(hc))) {
-        hc->Release();
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<tt::IUnknown *>(hc), hc);
 }
 HRESULT WINAPI core_surface_from_hwnd(Core *c, HWND h, tt::IUnknown **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (tt::IUnknown *)NULL)) return E_INVALIDARG;
+    if (!zero_out(out)) return E_INVALIDARG;
     tt_window *w = tt_window_get(h);
     if (!h || !w || w->destroyed) return h && tt_xwin_owner(h, NULL) ? E_ACCESSDENIED_ : E_INVALIDARG;
     HwndSurfaceContent *hs = new (std::nothrow) HwndSurfaceContent(c, h);
     if (!hs) return E_OUTOFMEMORY;
     hs->publish();
-    if (!tt_poke(out, static_cast<tt::IUnknown *>(hs))) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<tt::IUnknown *>(hs))) {
         hs->Release();
         return E_INVALIDARG;
     }
@@ -6182,7 +6167,7 @@ HRESULT WINAPI core_surface_from_hwnd(Core *c, HWND h, tt::IUnknown **out)
 /* the rendering device: an IDXGIDevice (DCompositionCreateDevice) or any IUnknown that is one (2/3); NULL: none */
 HRESULT create(tt::IUnknown *dev, const GUID *iid, void **out, bool is_v2_or_3 = false)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return E_INVALIDARG;
+    if (!zero_out(out)) return E_INVALIDARG;
     GUID req{};
     if (!iid || !dcomp_read(iid, &req)) return E_INVALIDARG;
     /* TITANIA_DCOMP=0: no DirectComposition, as before topic 107 (Chromium then presents to its window itself) */
@@ -6236,7 +6221,7 @@ static __attribute__((noinline)) int64_t dcomp_test_h46_animator_due_seh()
     struct H46Mock final : tt::IUnknown {
         int idx, jump_val;
         H46Mock(int i, int jv) : idx(i), jump_val(jv) {}
-        HRESULT WINAPI QueryInterface(const GUID &, void **o) override { if (o) *o = NULL; return E_NOINTERFACE; }
+        HRESULT WINAPI QueryInterface(const GUID &, void **o) override { if (o) (void)tt::com_clear(o); return E_NOINTERFACE; }
         ULONG WINAPI AddRef() override { return 1; }
         ULONG WINAPI Release() override
         {
@@ -6308,7 +6293,7 @@ static __attribute__((noinline)) int64_t dcomp_test_h46_drop_item_vec()
     struct H46VecMock final : tt::IUnknown {
         int idx, jump_val;
         H46VecMock(int i, int jv) : idx(i), jump_val(jv) {}
-        HRESULT WINAPI QueryInterface(const GUID &, void **o) override { if (o) *o = NULL; return E_NOINTERFACE; }
+        HRESULT WINAPI QueryInterface(const GUID &, void **o) override { if (o) (void)tt::com_clear(o); return E_NOINTERFACE; }
         ULONG WINAPI AddRef() override { return 1; }
         ULONG WINAPI Release() override
         {
@@ -6378,7 +6363,7 @@ static __attribute__((noinline)) int64_t dcomp_test_h25_compose_longjmp()
     struct MockTex final : tt::IUnknown {
         int which;
         explicit MockTex(int w) : which(w) {}
-        HRESULT WINAPI QueryInterface(const GUID &, void **o) override { if (o) *o = NULL; return E_NOINTERFACE; }
+        HRESULT WINAPI QueryInterface(const GUID &, void **o) override { if (o) (void)tt::com_clear(o); return E_NOINTERFACE; }
         ULONG WINAPI AddRef() override { return 1; }
         ULONG WINAPI Release() override
         {
@@ -6513,7 +6498,7 @@ struct DcompSecAttr { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHa
 static WINAPI HRESULT tt_DCompositionCreateSurfaceHandle(DWORD desiredAccess, void *securityAttributes, HANDLE *surfaceHandle)
 {
     dcomp_drain_retired_chains();
-    if (!surfaceHandle || !tt_mem_writable(surfaceHandle, sizeof(HANDLE)) || !tt_poke(surfaceHandle, (HANDLE)NULL)) return E_INVALIDARG;
+    if (!tt::com_clear(surfaceHandle)) return E_INVALIDARG;
     /* ACCESS_SYSTEM_SECURITY (0x01000000) requires SeSecurityPrivilege -> HRESULT_FROM_NT(STATUS_PRIVILEGE_NOT_HELD). */
     if (desiredAccess & 0x01000000u) return (HRESULT)0xD0000061u;
     if (!desiredAccess || (desiredAccess & ~COMPOSITIONOBJECT_ALL_ACCESS_) != 0) return E_INVALIDARG;
@@ -6552,7 +6537,7 @@ static WINAPI HRESULT tt_DCompositionCreateSurfaceHandle(DWORD desiredAccess, vo
     tt::Ref hold(tt_object_try_ref(o) ? o : nullptr);
     HANDLE h = tt_handle_alloc_sa(o, sa_p);
     if (!h) { tt_object_release(o); return E_OUTOFMEMORY; }
-    if (!tt_poke_copy(surfaceHandle, &h, sizeof(h))) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(surfaceHandle), h)) {
         tt_handle_close_if(h, hold.get());
         return E_POINTER;
     }
@@ -6599,14 +6584,14 @@ static WINAPI HRESULT tt_dcomp_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_dcomp_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
     (void)rclsid; (void)riid;
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv)) || !tt_poke(ppv, (void *)nullptr)) return E_POINTER;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     return (HRESULT)0x80040111u /* CLASS_E_CLASSNOTAVAILABLE */;
 }
 
 static WINAPI HRESULT tt_dcomp_DllGetActivationFactory(void *activatableClassId, void **factory)
 {
     (void)activatableClassId;
-    if (!factory || !tt_mem_writable(factory, sizeof(*factory)) || !tt_poke(factory, (void *)nullptr)) return E_POINTER;
+    if (!tt::com_clear(factory)) return E_POINTER;
     return (HRESULT)0x80040111u /* CLASS_E_CLASSNOTAVAILABLE */;
 }
 
@@ -6674,14 +6659,11 @@ struct DCompEffectObj final : IDCompEffectBlob {
     }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID gid;
         if (!dcomp_read_ref(iid, &gid)) return E_INVALIDARG;
-        if (tt_guid_eq(gid, IID_IUnknown) || tt_guid_eq(gid, IID_ID3D10Blob_dc) || tt_guid_eq(gid, IID_IDCompEffectDesc_dc)) {
-            AddRef();
-            if (!tt_poke(out, static_cast<void *>(static_cast<IDCompEffectBlob *>(this)))) { Release(); return E_POINTER; }
-            return S_OK;
-        }
+        if (tt_guid_eq(gid, IID_IUnknown) || tt_guid_eq(gid, IID_ID3D10Blob_dc) || tt_guid_eq(gid, IID_IDCompEffectDesc_dc))
+            return tt::com_publish(out, static_cast<IDCompEffectBlob *>(this), this);
         return E_NOINTERFACE;
     }
     bool try_grab()
@@ -6723,14 +6705,11 @@ struct DCompSerBlob final : IDCompEffectBlob {
     explicit DCompSerBlob(GuestBlobBuf &&d) : data_(std::move(d)) {}
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID gid;
         if (!dcomp_read_ref(iid, &gid)) return E_INVALIDARG;
-        if (tt_guid_eq(gid, IID_IUnknown) || tt_guid_eq(gid, IID_ID3D10Blob_dc)) {
-            AddRef();
-            if (!tt_poke(out, static_cast<void *>(static_cast<IDCompEffectBlob *>(this)))) { Release(); return E_POINTER; }
-            return S_OK;
-        }
+        if (tt_guid_eq(gid, IID_IUnknown) || tt_guid_eq(gid, IID_ID3D10Blob_dc))
+            return tt::com_publish(out, static_cast<IDCompEffectBlob *>(this), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_RELAXED); }
@@ -6758,7 +6737,7 @@ DCompEffectObj *dcomp_pin_effect(void *p)
 
 static WINAPI HRESULT tt_CreateEffectDescription(void *a1, void **ppOut)
 {
-    if (!ppOut || !tt_mem_writable(ppOut, sizeof(*ppOut)) || !tt_poke(ppOut, (void *)nullptr)) return E_POINTER;
+    if (!tt::com_clear(ppOut)) return E_POINTER;
     static const char kDefaultHlsl[] = "float4 main(float4 pos : SV_POSITION) : SV_TARGET { return float4(1,1,1,1); }";
     GuestBlobBuf src;
     if (!a1) {
@@ -6771,13 +6750,12 @@ static WINAPI HRESULT tt_CreateEffectDescription(void *a1, void **ppOut)
     }
     auto *obj = new (std::nothrow) DCompEffectObj(std::move(src), {}, 0u);
     if (!obj || !obj->register_live()) { if (obj) obj->Release(); return E_OUTOFMEMORY; }
-    if (!tt_poke(ppOut, static_cast<void *>(static_cast<IDCompEffectBlob *>(obj)))) { obj->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(ppOut, static_cast<IDCompEffectBlob *>(obj), obj);
 }
 
 static WINAPI HRESULT tt_CompileEffectDescription(void *a1, void **ppOut)
 {
-    if (!ppOut || !tt_mem_writable(ppOut, sizeof(*ppOut)) || !tt_poke(ppOut, (void *)nullptr)) return E_POINTER;
+    if (!tt::com_clear(ppOut)) return E_POINTER;
     DCompEffectObj *src_obj = dcomp_pin_effect(a1);
     if (!src_obj) return E_INVALIDARG;
     tt::CallRefs refs;
@@ -6828,13 +6806,12 @@ static WINAPI HRESULT tt_CompileEffectDescription(void *a1, void **ppOut)
 
     auto *out_obj = new (std::nothrow) DCompEffectObj(std::move(*hlsl), std::move(*dxbc), 1u);
     if (!out_obj || !out_obj->register_live()) { if (out_obj) out_obj->Release(); return E_OUTOFMEMORY; }
-    if (!tt_poke(ppOut, static_cast<void *>(static_cast<IDCompEffectBlob *>(out_obj)))) { out_obj->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(ppOut, static_cast<IDCompEffectBlob *>(out_obj), out_obj);
 }
 
 static WINAPI HRESULT tt_SerializeEffectDescription(void *a1, void **ppOut)
 {
-    if (!ppOut || !tt_mem_writable(ppOut, sizeof(*ppOut)) || !tt_poke(ppOut, (void *)nullptr)) return E_POINTER;
+    if (!zero_out(ppOut)) return E_POINTER;
     DCompEffectObj *obj = dcomp_pin_effect(a1);
     if (!obj) return E_INVALIDARG;
     size_t hlen = obj->hlsl_.size(), dlen = obj->dxbc_.size();
@@ -6860,14 +6837,12 @@ static WINAPI HRESULT tt_SerializeEffectDescription(void *a1, void **ppOut)
     tt_wr32_le(wire.data() + 20, crc);
 
     auto *blob = new (std::nothrow) DCompSerBlob(std::move(wire));
-    if (!blob) return E_OUTOFMEMORY;
-    if (!tt_poke(ppOut, static_cast<void *>(static_cast<IDCompEffectBlob *>(blob)))) { blob->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(ppOut, static_cast<IDCompEffectBlob *>(blob), blob);
 }
 
 static WINAPI HRESULT tt_DeserializeEffectDescription(void *a1, void **ppOut)
 {
-    if (!ppOut || !tt_mem_writable(ppOut, sizeof(*ppOut)) || !tt_poke(ppOut, (void *)nullptr)) return E_POINTER;
+    if (!tt::com_clear(ppOut)) return E_POINTER;
     if (!a1 || !tt_probe_com_slots(a1, { 3, 4 }, false)) return E_INVALIDARG;
     void *bp = nullptr;
     SIZE_T bsz = 0;
@@ -6904,8 +6879,7 @@ static WINAPI HRESULT tt_DeserializeEffectDescription(void *a1, void **ppOut)
         return E_OUTOFMEMORY;
     auto *obj = new (std::nothrow) DCompEffectObj(std::move(hlsl), std::move(dxbc), flags);
     if (!obj || !obj->register_live()) { if (obj) obj->Release(); return E_OUTOFMEMORY; }
-    if (!tt_poke(ppOut, static_cast<void *>(static_cast<IDCompEffectBlob *>(obj)))) { obj->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(ppOut, static_cast<IDCompEffectBlob *>(obj), obj);
 }
 
 TT_EXPORTS("dcomp", dcomp,
