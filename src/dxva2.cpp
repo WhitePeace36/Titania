@@ -29,7 +29,9 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/plain_lock.h"
 #include "util/read_once.h"
+#include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "mf_d3d.h"
@@ -1095,6 +1097,93 @@ struct IDirect3DDeviceManager9_ : tt::IUnknown {
 };
 
 namespace {
+struct LockUnlockCtx {
+    VideoDeviceHandles *vh;
+    HANDLE h;
+    LockUnlockCtx *next;
+};
+pthread_mutex_t g_lock_ctx_mu = PTHREAD_MUTEX_INITIALIZER;
+LockUnlockCtx *g_lock_ctx_retired = nullptr;
+void dxva2_drain_lock_ctxs(void);
+TT_RETIRE_DRAIN_HOOK(g_dxva2_lock_ctx_drain_hook, dxva2_drain_lock_ctxs)
+void lock_ctx_retire(LockUnlockCtx *c)
+{
+    if (!c) return;
+    c->vh = nullptr;
+    c->h = nullptr;
+    tt::PlainLock l(g_lock_ctx_mu);
+    c->next = g_lock_ctx_retired;
+    __atomic_store_n(&g_lock_ctx_retired, c, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_dxva2_lock_ctx_drain_hook);
+}
+void lock_ctx_repush(void *p)
+{
+    auto *list = static_cast<LockUnlockCtx *>(p);
+    if (!list) return;
+    LockUnlockCtx *tail = list;
+    while (tail->next) tail = tail->next;
+    tt::PlainLock l(g_lock_ctx_mu);
+    tail->next = g_lock_ctx_retired;
+    __atomic_store_n(&g_lock_ctx_retired, list, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_dxva2_lock_ctx_drain_hook);
+}
+void dxva2_drain_lock_ctxs(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_lock_ctx_retired, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_dxva2_lock_ctx_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, lock_ctx_repush, /*at_end=*/true);
+    LockUnlockCtx *list = nullptr;
+    {
+        tt::SysvScopedLock l(g_lock_ctx_mu);
+        list = g_lock_ctx_retired;
+        __atomic_store_n(&g_lock_ctx_retired, (LockUnlockCtx *)nullptr, __ATOMIC_RELAXED);
+        repush.held(list);
+    }
+    while (list) {
+        LockUnlockCtx *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next;
+            cur->next = nullptr;
+            repush.held(list);
+        }
+        delete cur;
+    }
+    repush.end();
+}
+[[gnu::noinline]] LockUnlockCtx *lock_ctx_alloc(VideoDeviceHandles *vh, HANDLE h)
+{
+    LockUnlockCtx *c = nullptr;
+    if (__atomic_load_n(&g_lock_ctx_retired, __ATOMIC_ACQUIRE)) {
+        tt::SysvScopedLock l(g_lock_ctx_mu);
+        if (g_lock_ctx_retired) {
+            c = g_lock_ctx_retired;
+            __atomic_store_n(&g_lock_ctx_retired, c->next, __ATOMIC_RELAXED);
+        }
+    }
+    if (!c) c = new (std::nothrow) LockUnlockCtx{};
+    if (c) { c->vh = vh; c->h = h; c->next = nullptr; }
+    return c;
+}
+void dxva2_unlock_at_end(void *p)
+{
+    auto *c = static_cast<LockUnlockCtx *>(p);
+    if (!c) return;
+    VideoDeviceHandles *vh = c->vh;
+    HANDLE hh = c->h;
+    lock_ctx_retire(c);
+    if (vh) vh->unlock_at_end(hh);
+}
+void dxva2_drain_unlock(void *p)
+{
+    if (!p || tt_unwind_ending) return;
+    dxva2_drain_lock_ctxs();
+    static_cast<VideoDeviceHandles *>(p)->drain_retired();
+}
+
 class DeviceManager9 final : public tt::Com<DeviceManager9, IDirect3DDeviceManager9_> {
     LONG own_refs_ = 1;
     VideoDeviceHandles h_{true};   /* locked per handle, not per thread */
@@ -1196,10 +1285,9 @@ public:
         tt::IUnknown *state = nullptr;
         void *local_dev = nullptr;
         HRESULT hr = h_.lock(h, block, IID_IDirect3DDevice9_, &local_dev, &state);
-        struct LockUnlockCtx { VideoDeviceHandles *vh; HANDLE h; };
         LockUnlockCtx *uctx = nullptr;
         if (hr >= 0 && state) {
-            uctx = new (std::nothrow) LockUnlockCtx{ &h_, h };
+            uctx = lock_ctx_alloc(&h_, h);
             if (!uctx) {
                 (void)h_.unlock(h, nullptr);
                 tt::UnwindUndo dev_u(local_dev, dxva2_release_undo);
@@ -1209,12 +1297,8 @@ public:
                 return E_OUTOFMEMORY;
             }
         }
-        tt::UnwindUndo unlock_undo(uctx, [](void *p) {
-            auto *c = static_cast<LockUnlockCtx *>(p);
-            if (!c) return;
-            (void)c->vh->unlock(c->h, nullptr);
-            if (!tt_unwind_ending) delete c;
-        }, /*at_end=*/true);
+        tt::UnwindUndo drain_undo(uctx ? &h_ : nullptr, dxva2_drain_unlock);
+        tt::UnwindUndo unlock_undo(uctx, dxva2_unlock_at_end, /*at_end=*/true);
         tt::UnwindUndo dev_undo(local_dev, dxva2_release_undo);
         if (state) {
             tt::UnwindUndo st_undo(state, dxva2_release_undo);
@@ -1223,7 +1307,11 @@ public:
             tt::com_release_safe(state);
         }
         dev_undo.end();
-        unlock_undo.end();
+        {
+            tt::NoStop ns;
+            unlock_undo.end();
+            drain_undo.end();
+        }
         delete uctx;
         if (hr >= 0 && !tt::com_poke_ptr_ms(dev, local_dev)) {
             (void)h_.unlock(h, nullptr);

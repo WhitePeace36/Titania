@@ -31758,3 +31758,10 @@ src/hnetcfg.cpp                        ^test_h91_p0_av3_1440\b
 src/oleclip.cpp                        ^test_h91_p0_av3_1440\b
 src/p2_launcher_ui_classes.cpp         ^test_h91_p0_av3_1440\b
 tests/test_h91_p0_av3_1440.c           ^test_h91_p0_av3_1440\b
+# test_h91_p0_dlk1_1440: Bug Hunt 91 P0+P1 (H91-DLK-01 dxva2 LockDevice unlock_at_end + H91-DLK-02 user32_hooks drain_gone_hooks)
+src/dxva2.cpp                          ^test_h91_p0_dlk1_1440\b
+src/video_device_handles.cpp           ^test_h91_p0_dlk1_1440\b
+src/video_device_handles.h             ^test_h91_p0_dlk1_1440\b
+src/user32_hooks.cpp                   ^test_h91_p0_dlk1_1440\b
+tests/test_h91_p0_dlk1_1440.c          ^test_h91_p0_dlk1_1440\b
+tests/test_h91_p0_dlk1_hook_dll.c      ^test_h91_p0_dlk1_1440\b

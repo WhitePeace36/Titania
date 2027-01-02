@@ -24,11 +24,12 @@ class VideoDeviceHandles {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t unlocked_ = PTHREAD_COND_INITIALIZER;
     DevBox *device_ = nullptr;
-    struct Slot { unsigned flags; tt::IUnknown *state; uint64_t gen; uint64_t lock_gen; };   /* flags: H_*, 0 = free; state: saved by unlock */
+    struct Slot { unsigned flags; tt::IUnknown *state; tt::IUnknown *retired_state; uint64_t gen; uint64_t lock_gen; };   /* flags: H_*, 0 = free; state: saved by unlock */
     std::vector<Slot> handles_;        /* handle i+1 */
     uint64_t next_gen_ = 0;
     unsigned locks_ = 0;               /* handles locked by locking_tid_ (at most 1 per handle) */
     DWORD locking_tid_ = 0;
+    bool has_retired_ = false;
     const bool per_handle_;
 
     Slot *handle(HANDLE h);
@@ -47,5 +48,9 @@ public:
     HRESULT lock(HANDLE h, BOOL block, const GUID &iid, void **out, tt::IUnknown **state = nullptr);
     /* E_HANDLE_INVALID, E_INVALIDARG when not locked; on success keeps state (may be null) for the next lock */
     HRESULT unlock(HANDLE h, tt::IUnknown *state = nullptr);
+    /* Host-only unlock for at_end=true UnwindUndo (PlainLock only; retires any saved state without calling guest COM) */
+    void unlock_at_end(HANDLE h);
+    /* Releases states retired by unlock_at_end outside tt_unwind_ending/tt_nosuspend */
+    void drain_retired();
     void reset(tt::IUnknown *dev);                  /* takes over the caller's reference */
 };

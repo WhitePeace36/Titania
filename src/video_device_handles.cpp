@@ -101,9 +101,18 @@ VideoDeviceHandles::~VideoDeviceHandles()
             {
                 tt::UnwindUndo rearm(d, run);
                 while (!d->handles.empty()) {
-                    tt::IUnknown *st = d->handles.back().state;
+                    auto &back = d->handles.back();
+                    if (tt::IUnknown *st = back.state) {
+                        back.state = nullptr;
+                        tt::com_release_safe(st);
+                        continue;
+                    }
+                    if (tt::IUnknown *rst = back.retired_state) {
+                        back.retired_state = nullptr;
+                        tt::com_release_safe(rst);
+                        continue;
+                    }
                     d->handles.pop_back();
-                    if (st) tt::com_release_safe(st);
                 }
                 if (DevBox *cur = d->device) {
                     d->device = nullptr;
@@ -119,7 +128,10 @@ VideoDeviceHandles::~VideoDeviceHandles()
         d->device = dev;
         Drain::run(d);
     } else {
-        for (auto &s : hs) if (s.state) { tt::IUnknown *st = s.state; s.state = nullptr; tt::com_release_safe(st); }
+        for (auto &s : hs) {
+            if (s.state) { tt::IUnknown *st = s.state; s.state = nullptr; tt::com_release_safe(st); }
+            if (s.retired_state) { tt::IUnknown *rst = s.retired_state; s.retired_state = nullptr; tt::com_release_safe(rst); }
+        }
         unpin_dev(dev);
     }
 }
@@ -143,10 +155,10 @@ HRESULT VideoDeviceHandles::open(HANDLE *h)
         tt::SysvScopedLock l(lock_);
         if (!device_) return E_NOT_INITIALIZED;
         for (size_t i = 0; i < handles_.size(); i++)
-            if (!handles_[i].flags) { handles_[i] = { H_OPEN, nullptr, ++next_gen_, 0 }; res = (HANDLE)(uintptr_t)(i + 1); break; }
+            if (!handles_[i].flags && !handles_[i].retired_state) { handles_[i] = { H_OPEN, nullptr, nullptr, ++next_gen_, 0 }; res = (HANDLE)(uintptr_t)(i + 1); break; }
         if (!res) {
             if (!tt::try_vec_grow(handles_, handles_.size() + 1u)) return E_OUTOFMEMORY;
-            handles_.push_back({ H_OPEN, nullptr, ++next_gen_, 0 });
+            handles_.push_back({ H_OPEN, nullptr, nullptr, ++next_gen_, 0 });
             res = (HANDLE)(uintptr_t)handles_.size();
         }
     }
@@ -155,18 +167,29 @@ HRESULT VideoDeviceHandles::open(HANDLE *h)
 }
 HRESULT VideoDeviceHandles::close(HANDLE h)
 {
-    tt::IUnknown *state;
+    drain_retired();
+    tt::IUnknown *state = nullptr, *retired = nullptr;
     {
         tt::SysvScopedLock l(lock_);
         Slot *s = handle(h);
         if (!s || !(s->flags & H_OPEN)) return E_HANDLE_INVALID;
         unlock_handle(s);   /* closing unlocks */
         state = s->state;
-        *s = { 0, nullptr, 0, 0 };
-        while (!handles_.empty() && !handles_.back().flags) handles_.pop_back();
+        retired = s->retired_state;
+        *s = { 0, nullptr, nullptr, 0, 0 };
+        while (!handles_.empty() && !handles_.back().flags && !handles_.back().retired_state) handles_.pop_back();
         pthread_cond_broadcast(&unlocked_);
     }
-    if (state) tt::com_release_safe(state);   /* outside lock_: the device is not called under it */
+    if (state && retired) {
+        tt::UnwindUndo ru(retired, [](void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+        tt::com_release_safe(state);
+        ru.end();
+        tt::com_release_safe(retired);
+    } else if (state) {
+        tt::com_release_safe(state);   /* outside lock_: the device is not called under it */
+    } else if (retired) {
+        tt::com_release_safe(retired);
+    }
     return S_OK;
 }
 HRESULT VideoDeviceHandles::test(HANDLE h)
@@ -180,6 +203,7 @@ HRESULT VideoDeviceHandles::test(HANDLE h)
 HRESULT VideoDeviceHandles::device(HANDLE h, tt::IUnknown **dev)
 {
     *dev = nullptr;
+    drain_retired();
     DevBox *b = nullptr;
     tt::UnwindUndo pin_u(nullptr, [](void *p) { if (p) unpin_dev(static_cast<DevBox *>(p)); });
     {
@@ -207,6 +231,7 @@ HRESULT VideoDeviceHandles::device(HANDLE h, tt::IUnknown **dev)
 HRESULT VideoDeviceHandles::lock(HANDLE h, BOOL block, const GUID &iid, void **out, tt::IUnknown **state)
 {
     if (state) *state = nullptr;
+    drain_retired();
     struct LockUndo {
         VideoDeviceHandles *self;
         HANDLE h;
@@ -385,7 +410,7 @@ HRESULT VideoDeviceHandles::lock(HANDLE h, BOOL block, const GUID &iid, void **o
 }
 HRESULT VideoDeviceHandles::unlock(HANDLE h, tt::IUnknown *state)
 {
-    tt::IUnknown *old;
+    tt::IUnknown *old = nullptr, *old_retired = nullptr;
     {
         tt::SysvScopedLock l(lock_);
         Slot *s = handle(h);
@@ -393,10 +418,56 @@ HRESULT VideoDeviceHandles::unlock(HANDLE h, tt::IUnknown *state)
         if (!(s->flags & H_LOCKED)) return E_INVALIDARG;
         unlock_handle(s);
         old = s->state;
+        old_retired = s->retired_state;
         s->state = state;
+        s->retired_state = nullptr;
     }
-    if (old) tt::com_release_safe(old);
+    if (old && old_retired) {
+        tt::UnwindUndo ru(old_retired, [](void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+        tt::com_release_safe(old);
+        ru.end();
+        tt::com_release_safe(old_retired);
+    } else if (old) {
+        tt::com_release_safe(old);
+    } else if (old_retired) {
+        tt::com_release_safe(old_retired);
+    }
+    drain_retired();
     return S_OK;
+}
+void VideoDeviceHandles::unlock_at_end(HANDLE h)
+{
+    tt::PlainLock l(lock_);
+    Slot *s = handle(h);
+    if (!s || !(s->flags & H_LOCKED)) return;
+    unlock_handle(s);
+    if (s->state && !s->retired_state) {
+        s->retired_state = s->state;
+        s->state = nullptr;
+        __atomic_store_n(&has_retired_, true, __ATOMIC_RELEASE);
+    }
+}
+void VideoDeviceHandles::drain_retired()
+{
+    if (__builtin_expect(!__atomic_load_n(&has_retired_, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_unwind_ending || tt_nosuspend != 0, 0)) return;
+    for (;;) {
+        tt::IUnknown *st = nullptr;
+        {
+            tt::SysvScopedLock l(lock_);
+            if (!__atomic_load_n(&has_retired_, __ATOMIC_RELAXED)) return;
+            for (auto &s : handles_) {
+                if (s.retired_state) { st = s.retired_state; s.retired_state = nullptr; break; }
+            }
+            if (!st) {
+                while (!handles_.empty() && !handles_.back().flags && !handles_.back().retired_state)
+                    handles_.pop_back();
+                __atomic_store_n(&has_retired_, false, __ATOMIC_RELEASE);
+                return;
+            }
+        }
+        tt::com_release_safe(st);
+    }
 }
 void VideoDeviceHandles::reset(tt::IUnknown *dev)
 {
@@ -408,7 +479,10 @@ void VideoDeviceHandles::reset(tt::IUnknown *dev)
     {
         tt::SysvScopedLock l(lock_);
         size_t nstates = 0;
-        for (auto &s : handles_) if (s.state) nstates++;
+        for (auto &s : handles_) {
+            if (s.state) nstates++;
+            if (s.retired_state) nstates++;
+        }
         bool can_batch = !nstates || tt::try_vec_grow(states, nstates);
         for (auto &s : handles_) {
             if (s.flags) { s.flags |= H_INVALID; s.flags &= ~H_LOCKED; }
@@ -416,7 +490,12 @@ void VideoDeviceHandles::reset(tt::IUnknown *dev)
                 if (can_batch) { states.push_back(s.state); s.state = nullptr; }
                 else more_states = true;
             }
+            if (s.retired_state) {
+                if (can_batch) { states.push_back(s.retired_state); s.retired_state = nullptr; }
+                else more_states = true;
+            }
         }
+        if (!more_states) __atomic_store_n(&has_retired_, false, __ATOMIC_RELEASE);
         locks_ = 0; locking_tid_ = 0;
         old = device_;
         device_ = nb;
@@ -430,7 +509,9 @@ void VideoDeviceHandles::reset(tt::IUnknown *dev)
                 tt::SysvScopedLock l(lock_);
                 for (auto &s : handles_) {
                     if ((s.flags & H_INVALID) && s.state) { st = s.state; s.state = nullptr; break; }
+                    if (s.retired_state) { st = s.retired_state; s.retired_state = nullptr; break; }
                 }
+                if (!st) __atomic_store_n(&has_retired_, false, __ATOMIC_RELEASE);
             }
             if (!st) break;
             tt::com_release_safe(st);

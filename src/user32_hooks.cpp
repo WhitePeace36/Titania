@@ -125,9 +125,23 @@ static tt_hook *hook_hold_locked(tt_hook *from, int id, const tt_thread *me)
 struct ll_sent;
 static ll_sent *retired_ll_sent;
 static void ll_sent_drain_retired(void);
+static __attribute__((noinline)) void drain_gone_hooks(void *p)
+{
+    if (!p || tt_unwind_ending) return;
+    tt_hook *h = static_cast<tt_hook *>(p);
+    while (h) {
+        tt_hook *next = h->next;
+        tt::UnwindUndo next_u(next, drain_gone_hooks);
+        HMODULE mod = h->mod;
+        free(h);
+        if (mod) TT_BUILTIN_FN("kernel32", FreeLibrary, BOOL, HMODULE)(mod);
+        next_u.end();
+        h = next;
+    }
+}
 static __attribute__((noinline)) void hooks_reap(void)
 {
-    if (!tt_thread_has_teb_ms()) return;
+    if (tt_unwind_ending || !tt_thread_has_teb_ms()) return;
     ll_sent_drain_retired();
     tt_shm_ensure_init();
     tt_hook *gone = NULL;
@@ -152,11 +166,7 @@ static __attribute__((noinline)) void hooks_reap(void)
         }
         if (changed) mask_update_locked();
     }
-    while (tt_hook *h = gone) {
-        gone = h->next;
-        if (h->mod) TT_BUILTIN_FN("kernel32", FreeLibrary, BOOL, HMODULE)(h->mod);
-        free(h);
-    }
+    drain_gone_hooks(gone);
 }
 static void hook_put_disarm(tt_hook *h, tt::UnwindUndo *u)
 {
