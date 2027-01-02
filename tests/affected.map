@@ -31590,3 +31590,12 @@ tests/test_h89_p3_com47_1440.c         ^test_h89_p3_com47_1440\b
 # test_h89_p2_winrt2_1440: Bug Hunt 89 P2 #7 (winrt_classes_ext.cpp GetMany fault-safety & rollback sweep)
 src/winrt_classes_ext.cpp              ^test_h89_p2_winrt2_1440\b
 tests/test_h89_p2_winrt2_1440.c        ^test_h89_p2_winrt2_1440\b
+# test_vrr_present_mode_1440: VRR-aware dynamic Vulkan present mode selection
+src/display.cpp                        ^test_vrr_present_mode_1440\b
+src/vblank.cpp                         ^test_vrr_present_mode_1440\b
+src/wayland.cpp                        ^test_vrr_present_mode_1440\b
+src/wayland_surface.cpp                ^test_vrr_present_mode_1440\b
+src/wayland_internal.h                 ^test_vrr_present_mode_1440\b
+src/user32_display.cpp                 ^test_vrr_present_mode_1440\b
+src/vulkan.cpp                         ^test_vrr_present_mode_1440\b
+tests/test_vrr_present_mode_1440.c     ^test_vrr_present_mode_1440\b

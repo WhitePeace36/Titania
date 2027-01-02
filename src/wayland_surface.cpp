@@ -2976,6 +2976,7 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
                      !ww->pending_resizing && !ww->cfg_resizing && !ww->pending_tiled &&
                      !ww->cfg_tiled && !ww->cfg_maximized;
     ww->cfg_resizing = ww->pending_resizing;
+    bool fs_changed = (ww->cfg_fullscreen != ww->pending_fs);
     ww->cfg_fullscreen = ww->pending_fs;
     /* Do not clobber requested ww->fullscreen with an earlier pre-request configure while fs_req is unsettled. */
     if (!ww->fs_req || settled) ww->fullscreen = ww->pending_fs;
@@ -3078,8 +3079,18 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
                    w ? w->hwnd : NULL, ww->pending_w, ww->pending_h, (int)ww->pending_fs, (int)ww->pending_max,
                    ww->surf_w, ww->surf_h, ww->app_w, ww->app_h, (int)ww->fullscreen, settled);
     }
+    bool vrr_rearm = fs_changed && (ww->vk_surface || ww->vk_extras);
+    bool vrr_has_pres = wl.presentation != NULL;
+    void *vrr_out = ww->out_last;
+    if (vrr_rearm) ww->vrr_rearm_left = 2;
     bool inhibit_changed = update_inhibit_locked(ww);
     tt_wl_unlock();
+    if (vrr_rearm) {
+        extern void tt_wl_pres_rearm_now(bool force);
+        extern void tt_vblank_vrr_invalidate_drm(void *wl_output);
+        if (vrr_has_pres) tt_wl_pres_rearm_now(true);
+        else tt_vblank_vrr_invalidate_drm(vrr_out);
+    }
     wl_mark_flush();
     if (inhibit_changed || activated_now || suspended_changed) flush();
     if (suspended_changed) tt_xembed_relayout();

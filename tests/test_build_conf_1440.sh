@@ -534,21 +534,33 @@ for f in packaging/corelibs.sh packaging/ffmpeg.sh packaging/vkd3d.sh packaging/
     fi
 done
 
-# 11. Default Vulkan present mode patches (SyncInterval >= 1: MAILBOX -> FIFO; == 0: IMMEDIATE -> MAILBOX -> FIFO)
+# 11. VRR-aware dynamic Vulkan present mode patches:
+#     VRR ON:  SyncInterval == 0 -> IMMEDIATE -> FIFO (skip MAILBOX); SyncInterval >= 1 -> FIFO
+#     VRR OFF: SyncInterval == 0 -> IMMEDIATE -> MAILBOX -> FIFO;     SyncInterval >= 1 -> MAILBOX -> FIFO
 grep -qx '0005-titania-default-mailbox-present-mode.patch' "$top/patches/dxvk/series" \
     || fail "DXVK series missing 0005-titania-default-mailbox-present-mode.patch"
 grep -qx '0003-titania-default-mailbox-present-mode.patch' "$top/patches/vkd3d-proton/series" \
     || fail "vkd3d-proton series missing 0003-titania-default-mailbox-present-mode.patch"
 dxvk_pm_patch="$top/patches/dxvk/0005-titania-default-mailbox-present-mode.patch"
 vkd3d_pm_patch="$top/patches/vkd3d-proton/0003-titania-default-mailbox-present-mode.patch"
-grep -q 'desired\[numDesired++\] = VK_PRESENT_MODE_MAILBOX_KHR;' "$dxvk_pm_patch" \
-    || fail "DXVK present mode patch missing MAILBOX default for SyncInterval >= 1"
+grep -q 'titania_surface_vrr_active' "$dxvk_pm_patch" \
+    || fail "DXVK present mode patch missing titania_surface_vrr_active query"
+grep -q 'tearFree != Tristate::Auto || !vrrActive' "$dxvk_pm_patch" \
+    || fail "DXVK present mode patch must skip MAILBOX on SyncInterval==0 when VRR is active"
+grep -q 'tearFree == Tristate::Auto && !vrrActive' "$dxvk_pm_patch" \
+    || fail "DXVK present mode patch missing VRR-aware MAILBOX/FIFO switch for SyncInterval >= 1"
 grep -q 'tearFree == Tristate::False' "$dxvk_pm_patch" \
     || fail "DXVK present mode patch must preserve dxvk.tearFree=False override"
-grep -q 'locked_present_mode = has_mailbox ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR;' "$vkd3d_pm_patch" \
-    || fail "vkd3d-proton present mode patch missing MAILBOX -> FIFO default for SyncInterval >= 1"
-grep -q 'unlocked_present_mode = has_immediate ? VK_PRESENT_MODE_IMMEDIATE_KHR : chain->present.locked_present_mode;' "$vkd3d_pm_patch" \
-    || fail "vkd3d-proton present mode patch missing IMMEDIATE -> MAILBOX -> FIFO default for SyncInterval == 0"
+grep -q 'm_hasDynamicVrr' "$dxvk_pm_patch" \
+    || fail "DXVK present mode patch missing dynamic VRR mode switching"
+grep -q 'titania_surface_vrr_active' "$vkd3d_pm_patch" \
+    || fail "vkd3d-proton present mode patch missing titania_surface_vrr_active query"
+grep -q 'dxgi_vk_swap_chain_pick_present_mode' "$vkd3d_pm_patch" \
+    || fail "vkd3d-proton present mode patch missing VRR-aware present mode picker"
+grep -q '(!vrr_active && has_mailbox) ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR;' "$vkd3d_pm_patch" \
+    || fail "vkd3d-proton present mode patch missing VRR ON->FIFO / VRR OFF->MAILBOX fallback"
+grep -q 'dynamic_present_mode_count' "$vkd3d_pm_patch" \
+    || fail "vkd3d-proton present mode patch missing dynamic 4-mode compatibility check"
 grep -q 'if (!chain->present.override_present_mode)' "$vkd3d_pm_patch" \
     || fail "vkd3d-proton present mode patch must preserve VKD3D_SWAPCHAIN_PRESENT_MODE override"
 for pair in "dxvk:$top/deps/.work/dxvk" "vkd3d-proton:$top/deps/.work/vkd3d-proton"; do

@@ -250,6 +250,7 @@ struct tt_wl_window {
     struct tt_wl_window *pres_prev, *pres_next;
     bool pres_queued;
     bool pres_anchored;            /* fb_content has received at least one presented event */
+    uint8_t vrr_rearm_left;        /* short 250 ms feedback probes after fullscreen/output/swapchain change */
     struct wl_output *out_last;    /* the output entered last and not left since */
     struct wl_output *outs[16];    /* entered wl_outputs (stable pointers across monitor hotplug/primary swaps) */
     int nouts;

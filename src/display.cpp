@@ -393,6 +393,93 @@ static bool drm_connector_vrr(const std::string &conn)
     return capable;
 }
 
+static bool drm_find_prop_u64(int fd, uint32_t obj_id, uint32_t obj_type, const char *prop_name, uint64_t *val_out)
+{
+    uint32_t stack_ids[64];
+    uint64_t stack_vals[64];
+    std::vector<uint32_t> heap_ids;
+    std::vector<uint64_t> heap_vals;
+    uint32_t *ids = stack_ids;
+    uint64_t *vals = stack_vals;
+    uint32_t cap = 64;
+    drm_mode_obj_get_properties q = {};
+    q.obj_id = obj_id;
+    q.obj_type = obj_type;
+    q.props_ptr = (uint64_t)(uintptr_t)ids;
+    q.prop_values_ptr = (uint64_t)(uintptr_t)vals;
+    q.count_props = cap;
+    if (tt_drm_ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &q) != 0)
+        return false;
+    if (q.count_props > cap) {
+        cap = q.count_props;
+        if (!tt::try_vec_grow(heap_ids, cap) || !tt::try_vec_grow(heap_vals, cap))
+            return false;
+        heap_ids.resize(cap);
+        heap_vals.resize(cap);
+        ids = heap_ids.data();
+        vals = heap_vals.data();
+        q.props_ptr = (uint64_t)(uintptr_t)ids;
+        q.prop_values_ptr = (uint64_t)(uintptr_t)vals;
+        q.count_props = cap;
+        if (tt_drm_ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &q) != 0)
+            return false;
+    }
+    uint32_t n = q.count_props < cap ? q.count_props : cap;
+    for (uint32_t k = 0; k < n; k++) {
+        drm_mode_get_property gp = {};
+        gp.prop_id = ids[k];
+        if (!tt_drm_ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &gp) && !strncmp(gp.name, prop_name, sizeof gp.name)) {
+            if (val_out) *val_out = vals[k];
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Read-only DRM CRTC VRR_ENABLED probe for a Wayland output name (e.g. "DP-1"): 1 on, 0 off, -1 unknown.
+ * Also supports synthetic <TITANIA_DRM_ROOT>/<conn>/vrr_enabled for headless/sandboxed tests. */
+int tt_display_connector_vrr_enabled(const char *output_name)
+{
+    if (!output_name || !*output_name) return -1;
+    std::string conn = find_connector(output_name);
+    if (conn.empty()) return -1;
+    const char *root = drm_root();
+    char b[32] = { 0 };
+    if (read_file(std::string(root) + "/" + conn + "/vrr_enabled", b, sizeof b - 1))
+        return atoi(b) > 0 ? 1 : 0;
+    if (drm_root_override()) return -1;
+    const char *dash = strchr(conn.c_str(), '-');
+    if (!dash || dash - conn.c_str() > 16) return -1;
+    if (!read_file(std::string(root) + "/" + conn + "/connector_id", b, sizeof b - 1)) return -1;
+    unsigned cid = (unsigned)strtoul(b, NULL, 10);
+    if (!cid) return -1;
+    char devnode[64];
+    snprintf(devnode, sizeof devnode, "/dev/dri/%.*s", (int)(dash - conn.c_str()), conn.c_str());
+    int fd = tt_open_eintr(devnode, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    uint32_t crtc_id = 0;
+    uint64_t prop_val = 0;
+    if (drm_find_prop_u64(fd, cid, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID", &prop_val)) {
+        crtc_id = (uint32_t)prop_val;
+    } else {
+        drm_mode_get_connector gc = {};
+        gc.connector_id = cid;
+        if (!tt_drm_ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &gc) && gc.encoder_id) {
+            drm_mode_get_encoder ge = {};
+            ge.encoder_id = gc.encoder_id;
+            if (!tt_drm_ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &ge))
+                crtc_id = ge.crtc_id;
+        }
+    }
+    int res = 0;
+    if (crtc_id) {
+        if (drm_find_prop_u64(fd, crtc_id, DRM_MODE_OBJECT_CRTC, "VRR_ENABLED", &prop_val))
+            res = prop_val ? 1 : 0;
+    }
+    close(fd);
+    return res;
+}
+
 /* last: what was read before, null after a change of the monitors. The variable refresh rate is asked again only with another
  * EDID: closing /dev/dri/cardN can take 13 to 17 ms, a lost frame */
 static void read_monitor(int i, tt_display_mon *m, const tt_display_mon *last)

@@ -54,6 +54,43 @@ void tt_user_on_window_monitor(HWND h, int mon_id)
     }
     __atomic_store_n(&win_real_mon[idx], (gen << 16) | (((uint32_t)mon_id & 0xFFFu) + 1u), __ATOMIC_RELEASE);
 }
+/* Lock-free, 0-spill per-window VRR query (0 = fixed refresh, 1 = VRR active). */
+extern WINAPI tt_monitor *tt_wl_monitor_fast_ms(uint32_t mon_id, bool has_id, int mon_idx);
+extern WINAPI uint32_t tt_vblank_vrr_active_ms(void *wl_output, const char *output_name);
+WINAPI TT_NOSP uint32_t tt_hwnd_vrr_active_ms(HWND h)
+{
+    uint32_t mon_id = 0;
+    bool has_id = false;
+    int mon_idx = -1;
+    if (h) {
+        int idx = tt_xwin_index(h);
+        if (idx >= 0) {
+            uint32_t rm = __atomic_load_n(&win_real_mon[idx], __ATOMIC_ACQUIRE);
+            if (rm && (rm >> 16) == ((uint32_t)(uintptr_t)h >> 16)) {
+                mon_id = (rm & 0xFFFFu) - 1u;
+                has_id = true;
+            } else if (tt_window *w = window_get_inline(h)) {
+                for (int d = 0; w && tt_is_child(w) && w->parent && d < 64; d++)
+                    w = window_get_inline(w->parent);
+                if (w) {
+                    int ti = tt_xwin_index(w->hwnd);
+                    if (ti >= 0) {
+                        uint32_t trm = __atomic_load_n(&win_real_mon[ti], __ATOMIC_ACQUIRE);
+                        if (trm && (trm >> 16) == ((uint32_t)(uintptr_t)w->hwnd >> 16)) {
+                            mon_id = (trm & 0xFFFFu) - 1u;
+                            has_id = true;
+                        }
+                    }
+                    if (!has_id && __atomic_load_n(&w->fullscreen, __ATOMIC_RELAXED))
+                        mon_idx = __atomic_load_n(&w->fs_monitor, __ATOMIC_RELAXED);
+                }
+            }
+        }
+    }
+    tt_monitor *m = tt_wl_monitor_fast_ms(mon_id, has_id, mon_idx);
+    if (!m) return 0u;
+    return tt_vblank_vrr_active_ms(__atomic_load_n(&m->output, __ATOMIC_ACQUIRE), m->name);
+}
 int tt_user32::window_monitor(const tt_window *w, bool *on_screen)
 {
     bool non_inter = tt_thread_has_teb() && !is_interactive_winsta();

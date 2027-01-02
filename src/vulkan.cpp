@@ -1590,6 +1590,39 @@ typedef struct { VkStructureType sType; const void *pNext; VkFlags flags; void *
 struct vk_surface_entry { VkSurfaceKHR surface; HWND hwnd; bool wayland, remote; void *wls; struct tt_wl_window *ww; struct tt_wl_child *child; uint32_t min_w, min_h, max_w, max_h; bool blend; uint8_t d3d; };
 static std::vector<vk_surface_entry> surfaces;
 static int surfaces_live = 0;
+struct surf_vrr_slot { uint32_t seq; VkSurfaceKHR surf; HWND hwnd; };
+static surf_vrr_slot surf_vrr_cache[32];
+static uint32_t surf_vrr_overflow;
+static void surf_vrr_cache_insert_locked(VkSurfaceKHR s, HWND h)
+{
+    for (auto &sl : surf_vrr_cache) {
+        if (sl.surf == VK_NULL_HANDLE) {
+            uint32_t sq = __atomic_load_n(&sl.seq, __ATOMIC_RELAXED);
+            __atomic_store_n(&sl.seq, sq + 1u, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            sl.surf = s;
+            sl.hwnd = h;
+            __atomic_store_n(&sl.seq, sq + 2u, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+    __atomic_add_fetch(&surf_vrr_overflow, 1u, __ATOMIC_RELEASE);
+}
+static void surf_vrr_cache_erase_locked(VkSurfaceKHR s)
+{
+    for (auto &sl : surf_vrr_cache) {
+        if (sl.surf == s) {
+            uint32_t sq = __atomic_load_n(&sl.seq, __ATOMIC_RELAXED);
+            __atomic_store_n(&sl.seq, sq + 1u, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            sl.surf = VK_NULL_HANDLE;
+            sl.hwnd = NULL;
+            __atomic_store_n(&sl.seq, sq + 2u, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+    if (surf_vrr_overflow) __atomic_sub_fetch(&surf_vrr_overflow, 1u, __ATOMIC_RELEASE);
+}
 /* dcomp.cpp: the surface this thread makes next for h shows what is below its transparent pixels (a DirectComposition
  * tree does, a swapchain on a window never: programs are only offered VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR). DXVK makes the
  * surface inside CreateSwapChainForHwnd, and destroys and makes it again on the same thread when it was lost: the
@@ -1640,10 +1673,11 @@ static bool surface_map(VkSurfaceKHR s, HWND h, void *wls, struct tt_wl_window *
     tt::SysvScopedLock l(vk_lock);
     vk_surface_entry ent = { s, h, wls != NULL, remote, wls, ww, child, 0, 0, 0, 0, h && h == blend_next, d3d };
     for (auto &e : surfaces) {
-        if (!e.surface) { e = ent; __atomic_add_fetch(&surfaces_live, 1, __ATOMIC_RELEASE); return true; }
+        if (!e.surface) { e = ent; surf_vrr_cache_insert_locked(s, h); __atomic_add_fetch(&surfaces_live, 1, __ATOMIC_RELEASE); return true; }
     }
     if (!tt::try_vec_grow(surfaces, surfaces.size() + 1u)) return false;
     surfaces.push_back(ent);
+    surf_vrr_cache_insert_locked(s, h);
     __atomic_add_fetch(&surfaces_live, 1, __ATOMIC_RELEASE);
     return true;
 }
@@ -1686,7 +1720,36 @@ void tt_vk_window_destroyed(HWND hwnd)
     if (changed) tt_wl_flush();
 }
 static HWND surface_hwnd(VkSurfaceKHR s) { tt::SysvScopedLock l(vk_lock); for (const auto &e : surfaces) if (e.surface == s) return e.hwnd; return NULL; }
-static bool surface_unmap(VkSurfaceKHR s, void **wls_out = NULL, struct tt_wl_window **ww_out = NULL, struct tt_wl_child **child_out = NULL) { tt::SysvScopedLock l(vk_lock); for (auto &e : surfaces) if (e.surface == s) { if (wls_out) *wls_out = e.wls; if (ww_out) *ww_out = e.ww; if (child_out) *child_out = e.child; if (e.blend) blend_next = e.hwnd; e = {}; __atomic_sub_fetch(&surfaces_live, 1, __ATOMIC_RELEASE); return true; } return false; }
+static bool surface_unmap(VkSurfaceKHR s, void **wls_out = NULL, struct tt_wl_window **ww_out = NULL, struct tt_wl_child **child_out = NULL) { tt::SysvScopedLock l(vk_lock); for (auto &e : surfaces) if (e.surface == s) { if (wls_out) *wls_out = e.wls; if (ww_out) *ww_out = e.ww; if (child_out) *child_out = e.child; if (e.blend) blend_next = e.hwnd; e = {}; surf_vrr_cache_erase_locked(s); __atomic_sub_fetch(&surfaces_live, 1, __ATOMIC_RELEASE); return true; } return false; }
+extern WINAPI uint32_t tt_hwnd_vrr_active_ms(HWND h);
+extern void tt_wl_vrr_rearm_window(struct tt_wl_window *ww);
+static VKT_WINAPI __attribute__((noinline, cold)) uint32_t vk_surface_vrr_slow_ms(VkSurfaceKHR s)
+{
+    HWND h = surface_hwnd(s);
+    return h ? tt_hwnd_vrr_active_ms(h) : 0u;
+}
+/* Lock-free, 0-spill VRR query by VkSurfaceKHR (0 = fixed refresh, 1 = VRR active). */
+static VKT_WINAPI __attribute__((no_stack_protector)) uint32_t tt_vk_titania_surface_vrr_active(VkSurfaceKHR s)
+{
+    if (!s) return 0u;
+    bool contend = false;
+    for (const auto &sl : surf_vrr_cache) {
+        uint32_t sq = __atomic_load_n(&sl.seq, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(sq & 1u, 0)) { contend = true; continue; }
+        VkSurfaceKHR cs = sl.surf;
+        if (cs != s) continue;
+        HWND h = sl.hwnd;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__builtin_expect(__atomic_load_n(&sl.seq, __ATOMIC_RELAXED) == sq, 1))
+            return h ? tt_hwnd_vrr_active_ms(h) : 0u;
+        contend = true;
+    }
+    if (__builtin_expect(contend || __atomic_load_n(&surf_vrr_overflow, __ATOMIC_ACQUIRE) != 0, 0))
+        return vk_surface_vrr_slow_ms(s);
+    return 0u;
+}
+static uint32_t vk_host_surface_vrr_active(VkSurfaceKHR s) { return tt_vk_titania_surface_vrr_active(s); }
+static uint32_t vk_host_hwnd_vrr_active(HWND h) { return tt_hwnd_vrr_active_ms(h); }
 /* a local surface (Wayland or headless) whose HWND is not (or no longer) a live window, or whose
  * kept wl_surface was orphaned by DestroyWindow: Windows drivers create a surface for a NULL or
  * dead HWND, then report it lost to capability queries and refuse swapchains on it */
@@ -8528,6 +8591,11 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
         }
         __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
     }
+    if (!canceled && r == VK_SUCCESS && hwnd) {
+        tt_window *top = vk_top_level(tt_window_get(hwnd));
+        if (tt_wl_window *ww = top ? __atomic_load_n(&top->wl, __ATOMIC_ACQUIRE) : NULL)
+            tt_wl_vrr_rearm_window(ww);
+    }
     if (canceled) {
         if (canceled == 1) {
             if (ramp) vk_gamma_free(ramp);
@@ -13322,8 +13390,16 @@ static PFN_vkVoidFunction guest_thunk(const tt_vk_func *f)
 static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetInstanceProcAddr(VkInstance inst, const char *name)
 {
     char nbuf[256];
-    if (!vk_copy_proc_name(name, nbuf, sizeof nbuf) || !vk_load()) return NULL;
+    if (!vk_copy_proc_name(name, nbuf, sizeof nbuf)) return NULL;
     name = nbuf;
+    if (!strcmp(name, "titania_hwnd_vrr_active")) return (PFN_vkVoidFunction)(void *)tt_hwnd_vrr_active_ms;
+    if (!strcmp(name, "titania_surface_vrr_active")) {
+        if (!inst) return (PFN_vkVoidFunction)(void *)tt_vk_titania_surface_vrr_active;
+        tt::SysvScopedLock l(vk_lock);
+        for (const auto &e : *live_instances()) if (e.inst == inst) return (PFN_vkVoidFunction)(void *)tt_vk_titania_surface_vrr_active;
+        return NULL;
+    }
+    if (!vk_load()) return NULL;
     if (!strcmp(name, "vkGetInstanceProcAddr")) return (PFN_vkVoidFunction)(void *)tt_vk_vkGetInstanceProcAddr;
     PFN_vkVoidFunction w = win32_func(name);
     if (!w) w = win32_dev_func(name, NULL);
@@ -14109,7 +14185,10 @@ extern "C" PFN_vkVoidFunction tt_vk_host_gdpa(VkDevice dev, const char *name)
 
 extern "C" PFN_vkVoidFunction tt_vk_host_gipa(VkInstance inst, const char *name)
 {
-    if (!name || !vk_load()) return NULL;
+    if (!name) return NULL;
+    if (!strcmp(name, "titania_hwnd_vrr_active")) return (PFN_vkVoidFunction)(void *)vk_host_hwnd_vrr_active;
+    if (!strcmp(name, "titania_surface_vrr_active")) return (PFN_vkVoidFunction)(void *)vk_host_surface_vrr_active;
+    if (!vk_load()) return NULL;
     if (!strcmp(name, "vkGetInstanceProcAddr")) return (PFN_vkVoidFunction)tt_vk_host_gipa;
     if (!strcmp(name, "vkCreateInstance")) return (PFN_vkVoidFunction)vk_host_create_instance;
     PFN_vkVoidFunction host = NULL;
