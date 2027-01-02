@@ -70,7 +70,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ rsa_crypt_ms(cng_akey *k, bool
 static WINAPI TT_NOSP __attribute__((noinline)) NTSTATUS_ bcrypt_crypt_ms(bool enc, void *k, BYTE *in, ULONG cbin, void *pad, BYTE *iv, ULONG cbiv, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
 {
     DWORD magic = 0;
-    cng_obj *o = obj_get_any<MAGIC_KEY, MAGIC_AKEY>(k, &magic);
+    cng_obj *o = obj_get_any<MAGIC_KEY, MAGIC_AKEY, 0, 0, false>(k, &magic);
     if (!o) return ST_INVALID_HANDLE;
     if (__builtin_expect(magic == MAGIC_KEY, 1)) {
         ref<cng_key> x((cng_key *)o);

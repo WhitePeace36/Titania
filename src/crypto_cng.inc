@@ -92,23 +92,23 @@ bool publish(cng_obj *o, DWORD magic)
     return true;
 }
 /* a counted reference to the object behind h if it is a live object of that type */
-template <class T> T *obj_get(void *h, DWORD magic)
+template <class T, bool Sysv = true> T *obj_get(void *h, DWORD magic)
 {
     if (small_handle(h) || ((uintptr_t)h & 3)) return nullptr;
     CngShard &sh = cng_shard(h);
-    CryptoRdLock l(sh.lock);
+    std::conditional_t<Sysv, tt::SysvScopedRdLock, CryptoRdLock> l(sh.lock);
     if (!sh.set || !sh.set->count(h)) return nullptr;
     T *o = (T *)h;
     if (o->magic.load(std::memory_order_acquire) != magic) return nullptr;
     if (!o->immortal) o->refs.fetch_add(1, std::memory_order_relaxed);
     return o;
 }
-template <DWORD M1, DWORD M2 = 0, DWORD M3 = 0, DWORD M4 = 0>
+template <DWORD M1, DWORD M2 = 0, DWORD M3 = 0, DWORD M4 = 0, bool Sysv = true>
 cng_obj *obj_get_any(void *h, DWORD *magic_out)
 {
     if (small_handle(h) || ((uintptr_t)h & 3)) return nullptr;
     CngShard &sh = cng_shard(h);
-    CryptoRdLock l(sh.lock);
+    std::conditional_t<Sysv, tt::SysvScopedRdLock, CryptoRdLock> l(sh.lock);
     if (!sh.set || !sh.set->count(h)) return nullptr;
     cng_obj *o = (cng_obj *)h;
     DWORD m = o->magic.load(std::memory_order_acquire);
@@ -367,7 +367,7 @@ cng_alg *pseudo_alg(uintptr_t v)
     return pseudo_defs[v >> 4].v == v ? pseudo_algs[v >> 4] : nullptr;
 }
 /* an algorithm handle: an opened provider or a pseudo-handle (no reference needed for those) */
-static WINAPI TT_NOSP __attribute__((noinline)) cng_alg *alg_get(void *h) { return small_handle(h) ? pseudo_alg((uintptr_t)h) : obj_get<cng_alg>(h, MAGIC_ALG); }
+static WINAPI TT_NOSP __attribute__((noinline)) cng_alg *alg_get(void *h) { return small_handle(h) ? pseudo_alg((uintptr_t)h) : obj_get<cng_alg, false>(h, MAGIC_ALG); }
 
 /* ---- legacy algorithms: OpenSSL's legacy provider in a private library context, loaded on first need */
 const EVP_MD *md_of(int h)

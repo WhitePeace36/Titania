@@ -1866,27 +1866,27 @@ public:
         case 2:  return ret_bstr(get_Description(&b), b);
         case 3:  return ret_bstr(get_ApplicationName(&b), b);
         case 4:  return ret_bstr(get_ServiceName(&b), b);
-        case 5:  return ret_long(get_Protocol(&lv), lv);
+        case 5:  lv = read<true>([](const RuleData &d) { return d.protocol; }); return ret_long(S_OK, lv);
         case 6:  return ret_bstr(get_LocalPorts(&b), b);
         case 7:  return ret_bstr(get_RemotePorts(&b), b);
         case 8:  return ret_bstr(get_LocalAddresses(&b), b);
         case 9:  return ret_bstr(get_RemoteAddresses(&b), b);
         case 10: return ret_bstr(get_IcmpTypesAndCodes(&b), b);
-        case 11: { NET_FW_RULE_DIRECTION d = NET_FW_RULE_DIR_IN; HRESULT hr = get_Direction(&d); lv = (LONG)d; return ret_long(hr, lv); }
+        case 11: lv = (LONG)read<true>([](const RuleData &d) { return d.direction; }); return ret_long(S_OK, lv);
         case 12: if (!res) return S_OK; tt_VariantInit(res); return get_Interfaces(res);
         case 13: return ret_bstr(get_InterfaceTypes(&b), b);
-        case 14: return ret_bool(get_Enabled(&bv), bv);
+        case 14: bv = vbool(read<true>([](const RuleData &d) { return d.enabled; })); return ret_bool(S_OK, bv);
         case 15: return ret_bstr(get_Grouping(&b), b);
-        case 16: return ret_long(get_Profiles(&lv), lv);
-        case 17: return ret_bool(get_EdgeTraversal(&bv), bv);
-        case 18: { NET_FW_ACTION a = NET_FW_ACTION_ALLOW; HRESULT hr = get_Action(&a); lv = (LONG)a; return ret_long(hr, lv); }
-        case 19: return ret_long(get_EdgeTraversalOptions(&lv), lv);
+        case 16: lv = read<true>([](const RuleData &d) { return d.profiles; }); return ret_long(S_OK, lv);
+        case 17: bv = vbool(read<true>([](const RuleData &d) { return d.edge_traversal; })); return ret_bool(S_OK, bv);
+        case 18: lv = (LONG)read<true>([](const RuleData &d) { return d.action; }); return ret_long(S_OK, lv);
+        case 19: lv = read<true>([](const RuleData &d) { return d.edge_options; }); return ret_long(S_OK, lv);
         case 20: return ret_bstr(get_LocalAppPackageId(&b), b);
         case 21: return ret_bstr(get_LocalUserOwner(&b), b);
         case 22: return ret_bstr(get_LocalUserAuthorizedList(&b), b);
         case 23: return ret_bstr(get_RemoteUserAuthorizedList(&b), b);
         case 24: return ret_bstr(get_RemoteMachineAuthorizedList(&b), b);
-        case 25: return ret_long(get_SecureFlags(&lv), lv);
+        case 25: lv = read<true>([](const RuleData &d) { return d.secure_flags; }); return ret_long(S_OK, lv);
         default: return DISP_E_MEMBERNOTFOUND;
         }
     }

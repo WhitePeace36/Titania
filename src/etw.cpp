@@ -4176,11 +4176,12 @@ static pthread_mutex_t wmi_block_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<uintptr_t, GUID> wmi_blocks;
 static uintptr_t wmi_block_next = 0x574D0001u;
 
+template <bool Sysv = false>
 static bool wmi_block_lookup(HANDLE h, GUID *out_guid = nullptr)
 {
     uintptr_t v = (uintptr_t)h;
     if (!v) return false;
-    tt::ScopedLock lock(wmi_block_lock);
+    std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> lock(wmi_block_lock);
     auto it = wmi_blocks.find(v);
     if (it == wmi_blocks.end()) return false;
     if (out_guid) *out_guid = it->second;
@@ -4299,7 +4300,7 @@ static ULONG wmi_exec_method_impl(HANDLE h, std::u16string inst_w, ULONG method,
         if (out_cap && (!out_buf || !tt_mem_writable(out_buf, out_cap))) return out_buf ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
     }
     GUID g = {};
-    if (!wmi_block_lookup(h, &g)) return ERROR_INVALID_HANDLE;
+    if (!wmi_block_lookup<true>(h, &g)) return ERROR_INVALID_HANDLE;
 
     void *cb = nullptr;
     void *ctx = nullptr;

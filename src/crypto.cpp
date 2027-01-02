@@ -3423,9 +3423,9 @@ struct MultiHashTable {
 alignas(MultiHashTable) unsigned char mh_table_buf[sizeof(MultiHashTable)];
 pthread_mutex_t mh_table_init_mu = PTHREAD_MUTEX_INITIALIZER;
 std::atomic<MultiHashTable *> mh_table_ptr{nullptr};
-static WINAPI __attribute__((noinline, cold)) MultiHashTable *mh_table_init_cold()
+static __attribute__((noinline, cold)) MultiHashTable *mh_table_init_cold()
 {
-    tt::ScopedLock lk(mh_table_init_mu);
+    tt::SysvScopedLock lk(mh_table_init_mu);
     MultiHashTable *t = mh_table_ptr.load(std::memory_order_relaxed);
     if (!t) {
         t = new (mh_table_buf) MultiHashTable();
@@ -3964,7 +3964,7 @@ static WINAPI LONG tt_SslDuplicateTranscriptHash(ULONG_PTR hProv, ULONG_PTR hHas
     ssl_put(p);
     if (!phNewHash || !tt_mem_writable(phNewHash, sizeof(ULONG_PTR)) || !tt_poke(phNewHash, (ULONG_PTR)0))
         return NTE_INVALID_PARAMETER__;
-    ssl_hash *src = ssl_get<ssl_hash>(hHash, SSL_HASH_MAGIC);
+    ssl_hash *src = ssl_get_sysv<ssl_hash>(hHash, SSL_HASH_MAGIC);
     if (!src) return NTE_INVALID_HANDLE__;
     auto *dst = new (std::nothrow) ssl_hash();
     if (!dst) { ssl_put(src); return NTE_NO_MEMORY__; }
@@ -4095,7 +4095,7 @@ static LONG ssl13_expand_key_pinned(ULONG_PTR hProv, ULONG_PTR hBaseKey, const W
     BYTE ctx_hash[64] = {};
     unsigned int ctx_len = 0;
     if (hTranscriptHash) {
-        ssl_hash *th = ssl_get<ssl_hash>(hTranscriptHash, SSL_HASH_MAGIC);
+        ssl_hash *th = ssl_get_sysv<ssl_hash>(hTranscriptHash, SSL_HASH_MAGIC);
         if (!th) { ssl_put(bk); return NTE_INVALID_HANDLE__; }
         bool dup_ok = ssl_digest_dup(th, ctx_hash, &ctx_len);
         ssl_put(th);

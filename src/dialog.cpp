@@ -26,6 +26,7 @@ extern "C" void tt_set_real_class(HWND h, const char *cls);
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/box_vec.h"
+#include "util/sysv_lock.h"
 #include <mutex>
 #include <new>
 #include <string>
@@ -87,7 +88,7 @@ inline __attribute__((always_inline)) dlg_ref info(HWND h)
     if (!dlg_bloom.may_match((uintptr_t)h)) return {};
     dialog *d = nullptr;
     {
-        tt::ScopedLock l(dlg_lock);
+        tt::SysvScopedLock l(dlg_lock);
         auto it = dialogs.find(h);
         if (it != dialogs.end()) {
             d = it->second;
@@ -102,7 +103,7 @@ inline __attribute__((always_inline)) dlg_ref ensure_info(HWND h)
     dialog *d = nullptr;
     dialog *drop = nullptr;
     {
-        tt::ScopedLock l(dlg_lock);
+        tt::SysvScopedLock l(dlg_lock);
         auto it = dialogs.find(h);
         if (it != dialogs.end()) {
             d = it->second;
@@ -624,7 +625,7 @@ void cleanup_dialog(HWND h)
     if (!dlg_bloom.may_match_seq_cst((uintptr_t)h)) return;
     dialog *d = nullptr;
     {
-        tt::ScopedLock l(dlg_lock);
+        tt::SysvScopedLock l(dlg_lock);
         auto it = dialogs.find(h);
         if (it != dialogs.end()) {
             d = it->second;
@@ -773,7 +774,7 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
         dialog *roll_d = nullptr;
         bool map_oom = false;
         {
-            tt::ScopedLock l(dlg_lock);
+            tt::SysvScopedLock l(dlg_lock);
             auto it = dialogs.find(h);
             if (it != dialogs.end()) {
                 it->second->dead = true;

@@ -272,6 +272,16 @@ template <class T> WINAPI T *ssl_get(ULONG_PTR h, DWORD magic)
     t->refs.fetch_add(1, std::memory_order_relaxed);
     return t;
 }
+template <class T> T *ssl_get_sysv(ULONG_PTR h, DWORD magic)
+{
+    auto &st = ssl_state();
+    tt::SysvScopedLock lk(st.lock);
+    if (!h || !st.handles.count((void *)h)) return nullptr;
+    T *t = (T *)h;
+    if (t->magic != magic) return nullptr;
+    t->refs.fetch_add(1, std::memory_order_relaxed);
+    return t;
+}
 bool ssl_close(ULONG_PTR h)
 {
     ssl_obj *o = nullptr;
@@ -844,7 +854,7 @@ static WINAPI LONG tt_SslHashHandshake(ULONG_PTR h_prov, ULONG_PTR h_hash, BYTE 
     if (!p) return NTE_INVALID_HANDLE__;
     ssl_put(p);
     if (cb_in > 0 && (!pb_in || !tt_mem_readable(pb_in, cb_in))) return NTE_INVALID_PARAMETER__;
-    ssl_hash *h = ssl_get<ssl_hash>(h_hash, SSL_HASH_MAGIC);
+    ssl_hash *h = ssl_get_sysv<ssl_hash>(h_hash, SSL_HASH_MAGIC);
     if (!h) return NTE_INVALID_HANDLE__;
     LONG rc = 0;
     {
@@ -863,7 +873,7 @@ static WINAPI LONG tt_SslComputeSessionHash(ULONG_PTR h_prov, ULONG_PTR h_hash, 
     if (!p) return NTE_INVALID_HANDLE__;
     ssl_put(p);
     if (!pcb_res || !tt_mem_writable(pcb_res, sizeof(*pcb_res))) return NTE_INVALID_PARAMETER__;
-    ssl_hash *h = ssl_get<ssl_hash>(h_hash, SSL_HASH_MAGIC);
+    ssl_hash *h = ssl_get_sysv<ssl_hash>(h_hash, SSL_HASH_MAGIC);
     if (!h) return NTE_INVALID_HANDLE__;
     unsigned char digest[EVP_MAX_MD_SIZE];
     unsigned int dlen = 0;
@@ -887,7 +897,7 @@ static WINAPI LONG tt_SslComputeFinishedHash(ULONG_PTR h_prov, ULONG_PTR h_maste
     if (!pb_out || cb_out == 0 || !tt_mem_writable(pb_out, cb_out)) return NTE_INVALID_PARAMETER__;
     ssl_key *mk = ssl_get<ssl_key>(h_master, SSL_KEY_MAGIC);
     if (!mk) return NTE_INVALID_HANDLE__;
-    ssl_hash *h = ssl_get<ssl_hash>(h_hash, SSL_HASH_MAGIC);
+    ssl_hash *h = ssl_get_sysv<ssl_hash>(h_hash, SSL_HASH_MAGIC);
     if (!h) { ssl_put(mk); return NTE_INVALID_HANDLE__; }
     unsigned char digest[EVP_MAX_MD_SIZE];
     unsigned int dlen = 0;

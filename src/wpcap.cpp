@@ -922,10 +922,11 @@ static WINAPI __attribute__((no_stack_protector)) bool is_live_pcap(PcapHandle *
     return g_pcap_handles.count(p) != 0;
 }
 
-static WINAPI __attribute__((no_stack_protector)) bool is_live_dumper(PcapDumper *d)
+template <bool Sysv = false>
+static inline bool is_live_dumper(PcapDumper *d)
 {
     if (!d) return false;
-    tt::ScopedLock l(g_pcap_lock);
+    std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> l(g_pcap_lock);
     return g_pcap_dumpers.count(d) != 0;
 }
 
@@ -2319,7 +2320,7 @@ static CDECL PcapDumper *tt_pcap_dump_open(PcapHandle *p, const char *fname)
 static CDECL void tt_pcap_dump(uint8_t *user, const win_pcap_pkthdr *h, const uint8_t *sp)
 {
     PcapDumper *d = (PcapDumper *)user;
-    if (!is_live_dumper(d) || !d->fp || !h || !tt_mem_readable(h, sizeof(win_pcap_pkthdr))) return;
+    if (!is_live_dumper<true>(d) || !d->fp || !h || !tt_mem_readable(h, sizeof(win_pcap_pkthdr))) return;
     win_pcap_pkthdr hdr{};
     memcpy(&hdr, h, sizeof(hdr));
     if (hdr.caplen && (!sp || !tt_mem_readable(sp, hdr.caplen))) return;

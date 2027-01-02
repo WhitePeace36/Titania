@@ -110,6 +110,15 @@ template <class T> WINAPI T *nc_get(ULONG_PTR h, DWORD magic)
     t->refs.fetch_add(1, std::memory_order_relaxed);
     return t;
 }
+template <class T> T *nc_get_sysv(ULONG_PTR h, DWORD magic)
+{
+    tt::SysvScopedRdLock l(nc_lock);
+    if (!h || !nc_handles || !nc_handles->count((void *)h)) return nullptr;
+    T *t = (T *)h;
+    if (t->magic != magic) return nullptr;
+    t->refs.fetch_add(1, std::memory_order_relaxed);
+    return t;
+}
 template <class T> struct nc_ref {
     T *p;
     explicit nc_ref(T *o = nullptr) : p(o) {}
@@ -119,7 +128,7 @@ template <class T> struct nc_ref {
     explicit operator bool() const { return p != nullptr; }
     T *get() const { return p; }
 };
-nc_prov *as_ncprov(ULONG_PTR h) { return nc_get<nc_prov>(h, NC_PROV_MAGIC); }
+nc_prov *as_ncprov(ULONG_PTR h) { return nc_get_sysv<nc_prov>(h, NC_PROV_MAGIC); }
 nc_key *as_nckey(ULONG_PTR h) { return nc_get<nc_key>(h, NC_KEY_MAGIC); }
 /* drops one handle reference; false when h is no live handle */
 bool nc_close(ULONG_PTR h)
@@ -927,7 +936,7 @@ static WINAPI LONG tt_NCryptGetProperty(ULONG_PTR h, const WCHAR *prop, BYTE *ou
 {
     nc_ref<nc_prov> p(as_ncprov(h));
     nc_ref<nc_key> k(p ? nullptr : as_nckey(h));
-    if (!p && !k) { nc_ref<nc_secret> s(nc_get<nc_secret>(h, NC_SECRET_MAGIC)); return s ? NTE_NOT_SUPPORTED__ : NTE_INVALID_HANDLE__; }
+    if (!p && !k) { nc_ref<nc_secret> s(nc_get_sysv<nc_secret>(h, NC_SECRET_MAGIC)); return s ? NTE_NOT_SUPPORTED__ : NTE_INVALID_HANDLE__; }
     /* provider properties are answered in-process (NTE_INVALID_PARAMETER, *pcbResult zeroed); key ones go through RPC */
     if (p) { if (!prop || !res || !tt_mem_writable(res, sizeof *res)) return NTE_INVALID_PARAMETER__; }
     else { if (!prop || !res) return RPC_NULL_REF; if (!tt_mem_writable(res, sizeof *res)) return NTE_INVALID_PARAMETER__; }
@@ -965,7 +974,7 @@ static WINAPI LONG tt_NCryptSetProperty(ULONG_PTR h, const WCHAR *prop, BYTE *in
 {
     nc_ref<nc_prov> p(as_ncprov(h));
     nc_ref<nc_key> k(p ? nullptr : as_nckey(h));
-    if (!p && !k) { nc_ref<nc_secret> s(nc_get<nc_secret>(h, NC_SECRET_MAGIC)); return s ? NTE_NOT_SUPPORTED__ : NTE_INVALID_HANDLE__; }
+    if (!p && !k) { nc_ref<nc_secret> s(nc_get_sysv<nc_secret>(h, NC_SECRET_MAGIC)); return s ? NTE_NOT_SUPPORTED__ : NTE_INVALID_HANDLE__; }
     if (!prop) return p ? NTE_INVALID_PARAMETER__ : RPC_NULL_REF;
     std::u16string pbuf;
     bool oom = false;
@@ -1853,7 +1862,7 @@ static WINAPI LONG tt_NCryptSecretAgreement(ULONG_PTR priv, ULONG_PTR pub, ULONG
 }
 static WINAPI LONG tt_NCryptDeriveKey(ULONG_PTR secret, const WCHAR *kdf, nc_buffer_desc *params, BYTE *out, DWORD cb, DWORD *res, DWORD flags)
 {
-    nc_ref<nc_secret> s(nc_get<nc_secret>(secret, NC_SECRET_MAGIC));
+    nc_ref<nc_secret> s(nc_get_sysv<nc_secret>(secret, NC_SECRET_MAGIC));
     if (!s) return NTE_INVALID_HANDLE__;
     if (!kdf || !res) return RPC_NULL_REF;
     if (!tt_peek_len(kdf, nullptr) || !tt_mem_writable(res, sizeof *res)) return NTE_INVALID_PARAMETER__;
