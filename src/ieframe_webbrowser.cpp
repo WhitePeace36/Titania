@@ -13,6 +13,7 @@
  * Location bridge for Win11 10.0.26100 parity.
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "com.h"
 #include "orpc.h"
 #include "istream.h"
@@ -1081,7 +1082,7 @@ template <class T>
 static T *snap_guest(tt::CallRefs &refs, pthread_mutex_t &mu, SharedGuest<T> &member)
 {
     SharedGuest<T> g;
-    { tt::ScopedLock lk(mu); g = member; }
+    { tt::SysvScopedLock lk(mu); g = member; }
     return take_guest(refs, g);
 }
 
@@ -1202,7 +1203,7 @@ static void cancel_fetch_job(const std::shared_ptr<NavFetchJob> &job)
     __atomic_store_n(&job->cancelled, 1, __ATOMIC_RELEASE);
     HANDLE u = nullptr, i = nullptr;
     {
-        tt::ScopedLock lk(job->mu);
+        tt::SysvScopedLock lk(job->mu);
         u = job->hUrl; job->hUrl = nullptr;
         i = job->hInet; job->hInet = nullptr;
     }
@@ -1238,7 +1239,7 @@ static bool fetch_http_url_job(const std::shared_ptr<NavFetchJob> &job)
     HANDLE hInet = iopen(kAgent, 1 /* INTERNET_OPEN_TYPE_DIRECT */, nullptr, nullptr, 0);
     if (!hInet) return false;
     {
-        tt::ScopedLock lk(job->mu);
+        tt::SysvScopedLock lk(job->mu);
         if (__atomic_load_n(&job->cancelled, __ATOMIC_ACQUIRE)) {
             lk.unlock();
             iclose(hInet);
@@ -1250,12 +1251,12 @@ static bool fetch_http_url_job(const std::shared_ptr<NavFetchJob> &job)
                            0x80000000u /* INTERNET_FLAG_RELOAD */ | 0x04000000u /* INTERNET_FLAG_NO_CACHE_WRITE */, 0);
     if (!hUrl) {
         HANDLE i = nullptr;
-        { tt::ScopedLock lk(job->mu); i = job->hInet; job->hInet = nullptr; }
+        { tt::SysvScopedLock lk(job->mu); i = job->hInet; job->hInet = nullptr; }
         if (i) iclose(i);
         return false;
     }
     {
-        tt::ScopedLock lk(job->mu);
+        tt::SysvScopedLock lk(job->mu);
         if (__atomic_load_n(&job->cancelled, __ATOMIC_ACQUIRE)) {
             lk.unlock();
             iclose(hUrl);
@@ -1283,7 +1284,7 @@ static bool fetch_http_url_job(const std::shared_ptr<NavFetchJob> &job)
     }
     HANDLE cu = nullptr, ci = nullptr;
     {
-        tt::ScopedLock lk(job->mu);
+        tt::SysvScopedLock lk(job->mu);
         cu = job->hUrl; job->hUrl = nullptr;
         ci = job->hInet; job->hInet = nullptr;
     }
@@ -1580,7 +1581,7 @@ public:
         ta->typekind = 5 /* TKIND_COCLASS */;
         ta->cbAlignment = (WORD)sizeof(void *);
         {
-            tt::ScopedLock lk(attr_mu_);
+            tt::SysvScopedLock lk(attr_mu_);
             if (!tt::try_hash_insert_probe(live_attrs_)) {
                 lk.unlock();
                 delete ta;
@@ -1591,7 +1592,7 @@ public:
         if (!tt_probe_poke_copy(ppTypeAttr, &ta, sizeof ta)) {
             bool owned = false;
             {
-                tt::ScopedLock lk(attr_mu_);
+                tt::SysvScopedLock lk(attr_mu_);
                 owned = live_attrs_.erase(ta) != 0;
             }
             if (owned) delete ta;
@@ -1642,7 +1643,7 @@ public:
         if (!pTypeAttr) return;
         bool owned = false;
         {
-            tt::ScopedLock lk(attr_mu_);
+            tt::SysvScopedLock lk(attr_mu_);
             auto it = live_attrs_.find(pTypeAttr);
             if (it != live_attrs_.end()) {
                 live_attrs_.erase(it);
@@ -1751,7 +1752,7 @@ pthread_once_t g_wb_classes_once = PTHREAD_ONCE_INIT;
 static bool wb_register_hwnd(HWND hwnd, WebBrowserImpl *wb)
 {
     if (!hwnd) return false;
-    tt::ScopedLock lk(g_wb_hwnd_mu);
+    tt::SysvScopedLock lk(g_wb_hwnd_mu);
     if (g_wb_hwnd_map.find(hwnd) == g_wb_hwnd_map.end() && !tt::try_hash_insert_probe(g_wb_hwnd_map))
         return false;
     g_wb_hwnd_map[hwnd] = wb;
@@ -1760,7 +1761,7 @@ static bool wb_register_hwnd(HWND hwnd, WebBrowserImpl *wb)
 static void wb_unregister_hwnd(HWND hwnd)
 {
     if (!hwnd) return;
-    tt::ScopedLock lk(g_wb_hwnd_mu);
+    tt::SysvScopedLock lk(g_wb_hwnd_mu);
     g_wb_hwnd_map.erase(hwnd);
 }
 
@@ -1996,7 +1997,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         std::u16string html, url;
         uint32_t gen = 0;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             html = page_html_;
             gen = page_gen_;
             url = effective_href_.empty() ? current_url_ : effective_href_;
@@ -2006,7 +2007,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         SharedGuest<IHTMLLocation_ie> lref;
         bool need_url = false, need_html = false;
         {
-            tt::ScopedLock mlk(mshtml_mu_);
+            tt::SysvScopedLock mlk(mshtml_mu_);
             dref = mshtml_doc_;
             wref = mshtml_win_;
             lref = mshtml_loc_;
@@ -2034,7 +2035,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             SharedGuest<IHTMLWindow2_ie> drop_w;
             SharedGuest<IHTMLLocation_ie> drop_l;
             {
-                tt::ScopedLock mlk(mshtml_mu_);
+                tt::SysvScopedLock mlk(mshtml_mu_);
                 if (!mshtml_doc_) {
                     mshtml_doc_ = nd;
                     mshtml_win_ = nw;
@@ -2061,7 +2062,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             if (bu) {
                 d->put_URL(bu);
                 tt_SysFreeString(bu);
-                tt::ScopedLock mlk(mshtml_mu_);
+                tt::SysvScopedLock mlk(mshtml_mu_);
                 if (mshtml_doc_.get() == d) { mshtml_synced_url_ = url; mshtml_url_dirty_ = false; }
             }
         }
@@ -2096,7 +2097,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 d->close();
             }
             if (html_ok) {
-                tt::ScopedLock mlk(mshtml_mu_);
+                tt::SysvScopedLock mlk(mshtml_mu_);
                 if (mshtml_doc_.get() == d) mshtml_synced_gen_ = gen;
             }
         }
@@ -2109,14 +2110,14 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     HWND ensure_hwnd_off_lock(HWND parent)
     {
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (hwnd_) return hwnd_;
         }
         HWND created = create_wb_window(is_ie_, parent, nullptr);
         if (!created) return nullptr;
         HWND adopted = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!hwnd_) {
                 hwnd_ = created;
                 adopted = created;
@@ -2127,7 +2128,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         if (adopted == created) {
             if (!wb_register_hwnd(created, this)) {
                 {
-                    tt::ScopedLock lk(mu_);
+                    tt::SysvScopedLock lk(mu_);
                     if (hwnd_ == created) hwnd_ = nullptr;
                 }
                 destroy_wb_window(created);
@@ -2144,7 +2145,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     void repaint()
     {
         HWND h;
-        { tt::ScopedLock lk(mu_); h = hwnd_; }
+        { tt::SysvScopedLock lk(mu_); h = hwnd_; }
         if (h) tt_ui::invalidate(h);
     }
     void set_page_locked(std::u16string html)
@@ -2161,7 +2162,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     void clear_page(bool open)
     {
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             set_page_locked({});
             page_open_ = open;
             page_seq_ = nav_seq_;
@@ -2175,7 +2176,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         if (FAILED(hr)) return hr;
         if (newline) part += u"\r\n";
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!page_open_) {
                 size_t add = std::min(part.size(), tt_mshtml::kMaxHtml);
                 std::u16string next;
@@ -2208,7 +2209,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             raw_copy = bytes;
         }
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             set_page_locked(std::move(html));
             if (is_document && !raw_copy.empty()) {
                 page_raw_ = std::move(raw_copy);
@@ -2280,7 +2281,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
         }
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             extent_.cx = (LONG)hdr[1];
             extent_.cy = (LONG)hdr[2];
             if (hdr[3]) ever_sited_ = true;
@@ -2317,7 +2318,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             uint32_t magic0 = 0;
             memcpy(&magic0, bytes.data(), sizeof magic0);
             if (magic0 == 0x0000004Cu) {
-                tt::ScopedLock lk(mu_);
+                tt::SysvScopedLock lk(mu_);
                 persist_dirty_ = false;
                 return S_OK;
             }
@@ -2372,7 +2373,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     {
         std::u16string html;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (has_page_raw_) return page_raw_;
             html = page_html_;
         }
@@ -2393,7 +2394,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         uint32_t flags = 0;
         int32_t toolbar = 1;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             hosted = ever_sited_ || !current_url_.empty();
             ext = extent_;
             url = current_url_;
@@ -2430,7 +2431,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         if (!bytes) return E_OUTOFMEMORY;
         *bytes = serialize_control_state();
         HRESULT hr = tt_istream_write_exact(stream, bytes->data(), bytes->size(), nullptr, E_FAIL);
-        if (SUCCEEDED(hr) && clear_dirty) { tt::ScopedLock lk(mu_); persist_dirty_ = false; }
+        if (SUCCEEDED(hr) && clear_dirty) { tt::SysvScopedLock lk(mu_); persist_dirty_ = false; }
         return hr;
     }
     HRESULT save_control_storage(void *stg)
@@ -2471,7 +2472,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         std::u16string html;
         uint32_t gen;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (page_text_) return page_text_;
             html = page_html_;
             gen = page_gen_;
@@ -2479,7 +2480,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         auto *raw_t = new (std::nothrow) tt_mshtml::HtmlText(tt_mshtml::tt_mshtml_html_to_text(html));
         if (!raw_t) return {};
         std::shared_ptr<const tt_mshtml::HtmlText> t(raw_t);
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         if (gen == page_gen_) page_text_ = t;
         return t;
     }
@@ -2509,7 +2510,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             return rc;
         }
         bool top;
-        { tt::ScopedLock lk(mu_); top = page_top_; page_top_ = false; }
+        { tt::SysvScopedLock lk(mu_); top = page_top_; page_top_ = false; }
         RECT rc;
         tt_ui::SCROLLINFO_ si;
         for (int pass = 0; pass < 2; pass++) {   /* again when the scroll bar came or went: the lines are shorter or longer then */
@@ -2839,7 +2840,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             {
                 std::u16string s;
                 if (!read_guest_wstr(name, s)) return E_INVALIDARG;
-                tt::ScopedLock lk(o->mu_);
+                tt::SysvScopedLock lk(o->mu_);
                 o->location_name_ = std::move(s);
                 return S_OK;
             }
@@ -2847,7 +2848,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             {
                 if (!buf || !cch || !tt_probe_write_array(buf, cch, sizeof(WCHAR))) return E_INVALIDARG;
                 std::u16string s;
-                { tt::ScopedLock lk(o->mu_); s = o->location_name_; }
+                { tt::SysvScopedLock lk(o->mu_); s = o->location_name_; }
                 size_t n = std::min(s.size(), (size_t)(cch - 1));
                 WCHAR nul = 0;
                 if ((n && !tt_poke_copy(buf, s.data(), n * sizeof(WCHAR))) ||
@@ -2920,7 +2921,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             {
                 if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
                 std::u16string u;
-                { tt::ScopedLock lk(o->mu_); u = o->pending_url_; }
+                { tt::SysvScopedLock lk(o->mu_); u = o->pending_url_; }
                 if (u.empty()) return S_FALSE;
                 return publish_bstr(pp, alloc_bstr(u));
             }
@@ -3038,7 +3039,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         {
             if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
             std::u16string h;
-            { tt::ScopedLock lk(o->mu_); h = o->effective_href_.empty() ? o->current_url_ : o->effective_href_; }
+            { tt::SysvScopedLock lk(o->mu_); h = o->effective_href_.empty() ? o->current_url_ : o->effective_href_; }
             return publish_bstr(p, alloc_bstr(h));
         }
         [[gnu::noinline]] HRESULT WINAPI fwd_loc_put(HRESULT (WINAPI IHTMLLocation_ie::*method)(WCHAR *), WCHAR *v)
@@ -3050,7 +3051,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             if (ml) refs.hold(ml, release_unk_safe);
             if (!md || !ml) return E_FAIL;
             HRESULT hr = (ml->*method)(v);
-            { tt::ScopedLock mlk(o->mshtml_mu_); o->mshtml_url_dirty_ = true; }
+            { tt::SysvScopedLock mlk(o->mshtml_mu_); o->mshtml_url_dirty_ = true; }
             WCHAR *nh = nullptr;
             if (SUCCEEDED(hr) && SUCCEEDED(ml->get_href(&nh)) && nh) {
                 refs.hold(nh, free_bstr_ie);
@@ -3287,7 +3288,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             {
                 RECT_ie rc{};
                 if (!r || !tt_peek_copy(&rc, r, sizeof(rc))) return E_INVALIDARG;
-                { tt::ScopedLock lk(o->mu_); o->pos_rect_ = rc; }
+                { tt::SysvScopedLock lk(o->mu_); o->pos_rect_ = rc; }
                 return S_OK;
             }
             HRESULT WINAPI GetRect(RECT_ie *r) override
@@ -3308,7 +3309,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 SharedGuest<IOleInPlaceFrame_ie> fr;
                 SharedGuest<IOleInPlaceUIWindow_ie> uiw;
                 {
-                    tt::ScopedLock lk(o->mu_);
+                    tt::SysvScopedLock lk(o->mu_);
                     o->doc_ui_active_ = (fUIActivate != FALSE);
                     ipex = o->inplace_site_ex_;
                     hui = o->host_ui_;
@@ -3450,7 +3451,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         {
             std::u16string s;
             if (!read_guest_wstr(v, s)) return E_INVALIDARG;
-            { tt::ScopedLock lk(o->mu_); o->location_name_ = s; }
+            { tt::SysvScopedLock lk(o->mu_); o->location_name_ = s; }
             fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_title(v); });
             return S_OK;
         }
@@ -3463,7 +3464,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         {
             if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
             int rs = 0;
-            { tt::ScopedLock lk(o->mu_); rs = o->ready_state_; }
+            { tt::SysvScopedLock lk(o->mu_); rs = o->ready_state_; }
             return publish_bstr(p, alloc_bstr(rs == READYSTATE_COMPLETE_ie ? u"complete" : u"loading"));
         }
         HRESULT WINAPI get_frames(void **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_frames(p); }); }
@@ -3598,7 +3599,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         {
             std::u16string s;
             if (!read_guest_wstr(name, s)) return E_INVALIDARG;
-            tt::ScopedLock lk(o->mu_);
+            tt::SysvScopedLock lk(o->mu_);
             o->frame_name_ = std::move(s);
             return S_OK;
         }
@@ -3606,7 +3607,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         {
             if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
             std::u16string s;
-            { tt::ScopedLock lk(o->mu_); s = o->frame_name_; }
+            { tt::SysvScopedLock lk(o->mu_); s = o->frame_name_; }
             if (s.empty()) return S_FALSE;
             LPWSTR dup = tt_co_wcsdup_alloc((const WCHAR *)s.c_str());
             if (!dup) return E_OUTOFMEMORY;
@@ -3714,7 +3715,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         {
             SIZE_ie sz{};
             if (!psizel || !tt_peek_copy(&sz, psizel, sizeof(sz))) return E_POINTER;
-            tt::ScopedLock lk(o->mu_);
+            tt::SysvScopedLock lk(o->mu_);
             o->extent_ = sz;
             o->persist_dirty_ = true;
             return S_OK;
@@ -3723,7 +3724,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         {
             if (!psizel || !tt_mem_writable(psizel, sizeof(SIZE_ie))) return E_POINTER;
             SIZE_ie sz{};
-            { tt::ScopedLock lk(o->mu_); sz = o->extent_; }
+            { tt::SysvScopedLock lk(o->mu_); sz = o->extent_; }
             return tt_poke_copy(psizel, &sz, sizeof(sz)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI Advise(IAdviseSink_ie *pAdvSink, DWORD *pdwConnection) override
@@ -3736,12 +3737,12 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             if (!ref) return E_OUTOFMEMORY;
             DWORD cookie = 0;
             {
-                tt::ScopedLock lk(o->mu_);
+                tt::SysvScopedLock lk(o->mu_);
                 cookie = o->next_adv_cookie_++;
             }
             if (!tt_poke_copy(pdwConnection, &cookie, sizeof(cookie))) return E_POINTER;
             {
-                tt::ScopedLock lk(o->mu_);
+                tt::SysvScopedLock lk(o->mu_);
                 if (!tt::try_vec_grow(o->ole_advises_, o->ole_advises_.size() + 1)) {
                     lk.unlock();
                     DWORD z = 0;
@@ -3801,7 +3802,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             RECT_ie r{};
             if (!lprcPosRect || !tt_peek_copy(&r, lprcPosRect, sizeof(r))) return E_POINTER;
             HWND h = nullptr;
-            { tt::ScopedLock lk(o->mu_); o->pos_rect_ = r; h = o->hwnd_; }
+            { tt::SysvScopedLock lk(o->mu_); o->pos_rect_ = r; h = o->hwnd_; }
             if (h) {
                 typedef BOOL (WINAPI *swp_fn)(HWND, HWND, int, int, int, int, UINT);
                 static void *swp_s;
@@ -3831,7 +3832,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             SharedGuest<IDocHostUIHandler_ie> hui;
             SharedGuest<IOleControlSite_ie> cs;
             {
-                tt::ScopedLock lk(o->mu_);
+                tt::SysvScopedLock lk(o->mu_);
                 active = o->doc_ui_active_;
                 hui = o->host_ui_;
                 cs = o->control_site_;
@@ -3888,7 +3889,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             tt::SelfPin<InnerUnk> pin(&o->inner_);
             HWND h = nullptr;
             bool sited = false;
-            { tt::ScopedLock lk(o->mu_); h = o->hwnd_; sited = o->ever_sited_; }
+            { tt::SysvScopedLock lk(o->mu_); h = o->hwnd_; sited = o->ever_sited_; }
             if (!is_document) {
                 /* Win11 26100 (run3 q1440.browser.draw.control_fresh / control_blank) */
                 if (!sited) return (HRESULT)0x80040007u; /* OLE_E_BLANK */
@@ -3934,7 +3935,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
             SharedGuest<IAdviseSink_ie> old;
             {
-                tt::ScopedLock lk(o->mu_);
+                tt::SysvScopedLock lk(o->mu_);
                 o->view_aspects_ = aspects;
                 o->view_advf_ = advf;
                 old = std::move(o->view_sink_);
@@ -3952,7 +3953,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             DWORD a = 0, f = 0;
             SharedGuest<IAdviseSink_ie> s;
             {
-                tt::ScopedLock lk(o->mu_);
+                tt::SysvScopedLock lk(o->mu_);
                 a = o->view_aspects_;
                 f = o->view_advf_;
                 s = o->view_sink_;
@@ -4045,10 +4046,10 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 SharedGuest<tt::IUnknown> ref = make_shared_guest(static_cast<tt::IUnknown *>(qi_out), false);
                 if (!ref) return E_OUTOFMEMORY;
                 DWORD c = 0;
-                { tt::ScopedLock lk(o->mu_); c = o->next_cp_cookie_++; }
+                { tt::SysvScopedLock lk(o->mu_); c = o->next_cp_cookie_++; }
                 if (!tt_poke_copy(pdwCookie, &c, sizeof(c))) return E_POINTER;
                 {
-                    tt::ScopedLock lk(o->mu_);
+                    tt::SysvScopedLock lk(o->mu_);
                     if (!tt::try_vec_grow(o->prop_sinks_, o->prop_sinks_.size() + 1)) {
                         lk.unlock();
                         DWORD z = 0;
@@ -4074,10 +4075,10 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             SharedGuest<IDispatch_ie> ref = make_shared_guest(static_cast<IDispatch_ie *>(qi_out), false);
             if (!ref) return E_OUTOFMEMORY;
             DWORD c = 0;
-            { tt::ScopedLock lk(o->mu_); c = o->next_cp_cookie_++; }
+            { tt::SysvScopedLock lk(o->mu_); c = o->next_cp_cookie_++; }
             if (!tt_poke_copy(pdwCookie, &c, sizeof(c))) return E_POINTER;
             {
-                tt::ScopedLock lk(o->mu_);
+                tt::SysvScopedLock lk(o->mu_);
                 if (!tt::try_vec_grow(o->event_sinks_, o->event_sinks_.size() + 1)) {
                     lk.unlock();
                     DWORD z = 0;
@@ -4188,7 +4189,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HRESULT WINAPI InitNew() override
         {
             if (is_document) o->clear_page(false);
-            else { tt::ScopedLock lk(o->mu_); o->persist_dirty_ = false; }
+            else { tt::SysvScopedLock lk(o->mu_); o->persist_dirty_ = false; }
             return S_OK;
         }
     } persist_stm_, persist_doc_;
@@ -4221,7 +4222,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             if (cCmds == 0) return S_OK;
             if (!tt_probe_write_array(prgCmds, cCmds, sizeof(OLECMD_ie))) return E_POINTER;
             bool loaded = false;
-            { tt::ScopedLock lk(o->mu_); loaded = o->doc_loaded_; }
+            { tt::SysvScopedLock lk(o->mu_); loaded = o->doc_loaded_; }
             if (!loaded) return OLECMDERR_E_CANCELED_ie; /* 0x80040104 */
             for (ULONG i = 0; i < cCmds; i++) {
                 OLECMD_ie c{};
@@ -4264,7 +4265,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
 
     std::vector<SharedGuest<IDispatch_ie>> snapshot_sinks()
     {
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         std::vector<SharedGuest<IDispatch_ie>> out;
         if (!tt::try_vec_grow(out, event_sinks_.size())) return out;
         for (const auto &kv : event_sinks_) out.push_back(kv.second);
@@ -4430,23 +4431,23 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         tt::SelfPin<InnerUnk> pin(&inner_);
         tt::CallRefs refs;
         SharedGuest<IDispatch_ie> amb;
-        { tt::ScopedLock lk(mu_); amb = host_ambient_; }
+        { tt::SysvScopedLock lk(mu_); amb = host_ambient_; }
         IDispatch_ie *amb_p = take_guest(refs, amb);
         if (!amb_p) {
-            if (dispID == DISPID_AMBIENT_SILENT_ie) { tt::ScopedLock lk(mu_); silent_ = false; }
-            else if (dispID == DISPID_AMBIENT_OFFLINEIFNOTCONN_ie) { tt::ScopedLock lk(mu_); offline_ = false; }
+            if (dispID == DISPID_AMBIENT_SILENT_ie) { tt::SysvScopedLock lk(mu_); silent_ = false; }
+            else if (dispID == DISPID_AMBIENT_OFFLINEIFNOTCONN_ie) { tt::SysvScopedLock lk(mu_); offline_ = false; }
             return S_OK;
         }
         if (dispID == DISPID_AMBIENT_SILENT_ie) {
             bool b = false;
             if (query_ambient(amb_p, DISPID_AMBIENT_SILENT_ie, false, &b)) {
-                tt::ScopedLock lk(mu_);
+                tt::SysvScopedLock lk(mu_);
                 silent_ = b;
             }
         } else if (dispID == DISPID_AMBIENT_OFFLINEIFNOTCONN_ie) {
             bool b = false;
             if (query_ambient(amb_p, DISPID_AMBIENT_OFFLINEIFNOTCONN_ie, false, &b)) {
-                tt::ScopedLock lk(mu_);
+                tt::SysvScopedLock lk(mu_);
                 offline_ = b;
             }
         }
@@ -4490,7 +4491,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             std::shared_ptr<NavFetchJob> old_fetch;
             HWND old_hwnd = nullptr;
             {
-                tt::ScopedLock lk(mu_);
+                tt::SysvScopedLock lk(mu_);
                 stop_initial = has_doc_ && !doc_loaded_;
                 nav_pending_ = false;
                 nav_seq_++;
@@ -4530,7 +4531,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             SharedGuest<IDispatch_ie> d12;
             bool dec_net = false;
             {
-                tt::ScopedLock lk(mu_);
+                tt::SysvScopedLock lk(mu_);
                 d1 = std::move(site_);
                 if (!keep_saved_on_null) d1s = std::move(saved_site_);
                 d2 = std::move(container_);
@@ -4557,7 +4558,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
 
         /* Attaching or replacing a non-null client site (all guest COM calls off-lock, unwind-safe). */
         bool had_site = false;
-        { tt::ScopedLock lk(mu_); had_site = (bool)site_; }
+        { tt::SysvScopedLock lk(mu_); had_site = (bool)site_; }
 
         tt::CallRefs refs;
         auto hold_raw = [&](auto *raw, bool addref) {
@@ -4641,7 +4642,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         SharedGuest<IDispatch_ie> o12;
         bool inc_net = false;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             o1 = std::move(site_); site_ = adopt_node(n_site);
             o1s = std::move(saved_site_); /* Never hold an extra strong ref in saved_site_ while attached */
             if (!had_site || is_restore) {
@@ -4678,7 +4679,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         SharedGuest<IOleInPlaceSite_ie> ips;
         SharedGuest<IOleControlSite_ie> cs;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!ui_active_) return S_OK;
             ui_active_ = false;
             doc_ui_active_ = false;
@@ -4707,7 +4708,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         SharedGuest<IOleInPlaceFrame_ie> drop_fr;
         SharedGuest<IOleInPlaceUIWindow_ie> drop_uiw;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!inplace_active_) return S_OK;
             inplace_active_ = false;
             ips = inplace_site_;
@@ -4729,7 +4730,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         SharedGuest<IOleInPlaceSite_ie> ips;
         HWND h = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (inplace_active_) return S_OK;
             cs = site_;
             ips = inplace_site_;
@@ -4782,7 +4783,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         SharedGuest<IOleInPlaceFrame_ie> old_fr;
         SharedGuest<IOleInPlaceUIWindow_ie> old_uiw;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (n_fr) refs.give(n_fr);
             if (n_uiw) refs.give(n_uiw);
             old_fr = std::move(frame_); frame_ = SharedGuest<IOleInPlaceFrame_ie>(n_fr);
@@ -4807,7 +4808,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         SharedGuest<IOleControlSite_ie> ctrl;
         HWND h = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (ui_active_) return S_OK;
             ui_active_ = true;
             ips = inplace_site_;
@@ -4824,7 +4825,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         WCHAR *gitem = nullptr;
         if (fr_p || uiw_p) {
             gitem = static_cast<WCHAR *>(tt_heap_alloc(sizeof kItem, false));
-            if (!gitem) { tt::ScopedLock lk(mu_); ui_active_ = false; return E_OUTOFMEMORY; }
+            if (!gitem) { tt::SysvScopedLock lk(mu_); ui_active_ = false; return E_OUTOFMEMORY; }
             memcpy(gitem, kItem, sizeof kItem);
             refs.hold(gitem, tt_heap_free);
         }
@@ -4843,14 +4844,14 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             tt::CallRefs refs;
             SharedGuest<IOleClientSite_ie> restore;
             {
-                tt::ScopedLock lk(mu_);
+                tt::SysvScopedLock lk(mu_);
                 if (!site_ && saved_site_) restore = std::move(saved_site_);
             }
             auto *rp = take_guest(refs, restore);
             if (rp) set_client_site(rp, true, false);
             deactivate_inplace();
             HWND h = nullptr;
-            { tt::ScopedLock lk(mu_); h = hwnd_; }
+            { tt::SysvScopedLock lk(mu_); h = hwnd_; }
             if (h) {
                 typedef BOOL (WINAPI *sw_fn)(HWND, int);
                 static void *sw_s;
@@ -4874,7 +4875,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         SharedGuest<IOleCommandTarget_ie> ct;
         std::shared_ptr<NavFetchJob> old_fetch;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             stop_initial = has_doc_ && !doc_loaded_;
             nav_pending_ = false;
             nav_seq_++;
@@ -4893,7 +4894,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         /* Now clear has_doc_ and move site_ -> saved_site_ (zero extra refs) for DoVerb(HIDE). */
         SharedGuest<IOleClientSite_ie> old_saved;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             has_doc_ = false;
             if (site_) {
                 old_saved = std::move(saved_site_);
@@ -4907,7 +4908,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
 
         std::vector<SharedGuest<IAdviseSink_ie>> advs;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (tt::try_vec_grow(advs, ole_advises_.size()))
                 for (const auto &kv : ole_advises_) advs.push_back(kv.second);
         }
@@ -5037,7 +5038,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             self->nav_pending_ = false;
         }, /*at_end=*/true);
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             has_doc_ = true;
             first = is_first_load_;
             ready_state_ = READYSTATE_LOADING_ie;
@@ -5063,7 +5064,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         if (is_ie_) {
             bool cancel = false;
             fire_before_navigate2(url, 0, {}, cancel);
-            if (cancel) { tt::ScopedLock lk(mu_); nav_pending_ = false; nav_undo.end(); return S_OK; }
+            if (cancel) { tt::SysvScopedLock lk(mu_); nav_pending_ = false; nav_undo.end(); return S_OK; }
             nav_undo.end();
             post_wb_msg(h, WM_WB_NAVIGATE_COMPLETE, (WPARAM)seq, 0);
             return S_OK;
@@ -5075,12 +5076,12 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             bool cancel = false;
             fire_before_navigate2(url, 0, {}, cancel);
             if (cancel) {
-                tt::ScopedLock lk(mu_);
+                tt::SysvScopedLock lk(mu_);
                 nav_pending_ = false;
                 nav_undo.end();
                 return S_OK;
             }
-            { tt::ScopedLock lk(mu_); busy_ = true; }
+            { tt::SysvScopedLock lk(mu_); busy_ = true; }
             fire_event(DISPID_DOWNLOADBEGIN_ie, nullptr, 0);
             if (ct_p) exec_container_i4(ct_p, OLECMDID_SETDOWNLOADSTATE_ie, 0, 1);
             tt::UnwindUndo modeless_undo(nullptr, [](void *p) {
@@ -5139,7 +5140,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
             fire_command_state(CSC_NAVIGATEBACK_ie, false);
             fire_command_state(CSC_NAVIGATEFORWARD_ie, false);
-            { tt::ScopedLock lk(mu_); busy_ = false; }
+            { tt::SysvScopedLock lk(mu_); busy_ = false; }
             if (ct_p) exec_container_i4(ct_p, OLECMDID_SETDOWNLOADSTATE_ie, 0, 0);
             modeless_undo.end();
             if (fr_p && tt_probe_com_iface(fr_p, 14, true)) { tt::AppCall app; fr_p->EnableModeless(TRUE); }
@@ -5174,7 +5175,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             self->nav_pending_ = false;
         }, /*at_end=*/true);
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             prev_url = current_url_;
             hui = host_ui_;
             is_first_load_ = false;
@@ -5198,7 +5199,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                     std::u16string t;
                     if (read_guest_wstr(out_u, t) && !t.empty()) {
                         url = t;
-                        tt::ScopedLock lk(mu_);
+                        tt::SysvScopedLock lk(mu_);
                         pending_url_ = url;
                     }
                     tt_CoTaskMemFree(out_u);
@@ -5211,7 +5212,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         fire_before_navigate2(url, 0x40, hdr, cancel);
         fire_bstr_event(DISPID_PROPERTYCHANGE_ie, u"");
         if (cancel) {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             nav_pending_ = false;
             nav_undo.end();
             return S_OK;
@@ -5251,7 +5252,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         if (!fetched && url.size() > drive + 1 && url[drive + 1] == u':') page = read_page_file(url);
         else if (!(flags & NAV_FL_HTTP) && (flags & NAV_FL_REFRESH)) return;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (page.empty() && !(flags & NAV_FL_HTTP) && page_seq_ == seq) return;
             set_page_locked(std::move(page));
         }
@@ -5270,7 +5271,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HWND h = nullptr;
         bool back_en = false, fwd_en = false;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (seq != nav_seq_) return;
             ct = container_olecmd_;
             fr = frame_;
@@ -5300,7 +5301,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 bool ok_c = tt::try_str_reserve(cur_u, url.size()) && tt::try_str_reserve(loc_u, loc_src.size());
                 if (ok_c) { cur_u = url; loc_u = loc_src; }
                 show_navigated(seq, flags, url, std::move(page), fetched);
-                tt::ScopedLock lk(mu_);
+                tt::SysvScopedLock lk(mu_);
                 if (seq != nav_seq_) { busy_undo.end(); return; }
                 if (ok_c) { current_url_ = std::move(cur_u); location_name_ = std::move(loc_u); }
                 effective_href_ = std::move(*eff_box);
@@ -5308,9 +5309,9 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 is_first_load_ = false;
             }
             if (errored) fire_navigate_error(url, (LONG)0x800C0005u);
-            { tt::ScopedLock lk(mu_); ready_state_ = READYSTATE_LOADING_ie; busy_ = true; }
+            { tt::SysvScopedLock lk(mu_); ready_state_ = READYSTATE_LOADING_ie; busy_ = true; }
             fire_nav_url_event(DISPID_NAVIGATECOMPLETE2_ie, url);
-            { tt::ScopedLock lk(mu_); ready_state_ = READYSTATE_COMPLETE_ie; busy_ = false; busy_undo.end(); }
+            { tt::SysvScopedLock lk(mu_); ready_state_ = READYSTATE_COMPLETE_ie; busy_ = false; busy_undo.end(); }
             fire_nav_url_event(DISPID_DOCUMENTCOMPLETE_ie, url);
             return;
         }
@@ -5327,7 +5328,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         show_navigated(seq, flags, url, std::move(page), fetched);
 
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (seq != nav_seq_) { busy_undo.end(); return; }
             if (!(flags & (NAV_FL_REFRESH | NAV_FL_FROM_GOBACK | NAV_FL_FROM_GOFORWARD))) {
                 if (history_.empty() || history_[history_pos_] != url) {
@@ -5404,10 +5405,10 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         if (ct_p) {
             exec_container_i4(ct_p, OLECMDID_SETDOWNLOADSTATE_ie, OLECMDEXECOPT_DONTPROMPT_ie, 0);
         } else {
-            { tt::ScopedLock lk(mu_); busy_ = false; }
+            { tt::SysvScopedLock lk(mu_); busy_ = false; }
             fire_event(DISPID_DOWNLOADCOMPLETE_ie, nullptr, 0);
         }
-        { tt::ScopedLock lk(mu_); ready_state_ = READYSTATE_COMPLETE_ie; busy_ = false; busy_undo.end(); }
+        { tt::SysvScopedLock lk(mu_); ready_state_ = READYSTATE_COMPLETE_ie; busy_ = false; busy_undo.end(); }
         if (!(flags & NAV_FL_REFRESH)) fire_nav_url_event(DISPID_DOCUMENTCOMPLETE_ie, url);
         if (hui_p && tt_probe_com_iface(hui_p, 8, true)) { tt::AppCall app; hui_p->UpdateUI(); }
         if (ct_p) post_wb_msg(h, WM_WB_UPDATE_COMMANDS, (WPARAM)seq, 0);
@@ -5426,7 +5427,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         SharedGuest<IDocHostUIHandler_ie> hui;
         HWND h = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!nav_pending_ || seq != nav_seq_) return;
             nav_pending_ = false;
             url = pending_url_;
@@ -5461,7 +5462,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         {
             std::shared_ptr<NavFetchJob> prev;
             {
-                tt::ScopedLock lk(mu_);
+                tt::SysvScopedLock lk(mu_);
                 if (seq != nav_seq_) return;
                 prev = std::move(active_fetch_);
             }
@@ -5470,7 +5471,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
 
         /* Win11 26100 (run3 q1440.browser.navigate.javascript_void): stays at about:blank with ReadyState=1 */
         if (is_javascript_void(url)) {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (seq == nav_seq_) {
                 ready_state_ = READYSTATE_LOADING_ie;
                 busy_ = false;
@@ -5503,7 +5504,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             {
                 std::shared_ptr<NavFetchJob> prev;
                 {
-                    tt::ScopedLock lk(mu_);
+                    tt::SysvScopedLock lk(mu_);
                     if (seq != nav_seq_) return;
                     prev = std::move(active_fetch_);
                     active_fetch_ = job;
@@ -5524,7 +5525,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
             delete arg;
             {
-                tt::ScopedLock lk(mu_);
+                tt::SysvScopedLock lk(mu_);
                 if (active_fetch_ == job) active_fetch_.reset();
             }
             /* Fallback if thread creation fails */
@@ -5543,7 +5544,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         if (!job_box) return;
         std::shared_ptr<NavFetchJob> &job = *job_box;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (seq != nav_seq_ || !active_fetch_ || active_fetch_->seq != seq) return;
             if (!__atomic_load_n(&active_fetch_->done, __ATOMIC_ACQUIRE)) return;
             job = std::move(active_fetch_);
@@ -5599,7 +5600,7 @@ public:
         bool dec_net = false;
         std::shared_ptr<NavFetchJob> old_fetch;
         {
-            tt::ScopedLock lk(self->mu_);
+            tt::SysvScopedLock lk(self->mu_);
             h = self->hwnd_;
             self->hwnd_ = nullptr;
             old_fetch = std::move(self->active_fetch_);
@@ -5667,7 +5668,7 @@ public:
         return (ULONG)r;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    [[gnu::noinline]] HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (tt::IUnknown *o = outer_) {
             if (!tt::com_outer_slot_ok(o, 0)) {
@@ -5717,7 +5718,7 @@ public:
     {
         std::shared_ptr<NavFetchJob> old_fetch;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (hwnd_ == hwnd) hwnd_ = nullptr;
             old_fetch = std::move(active_fetch_);
         }
@@ -5804,7 +5805,7 @@ public:
         uint32_t seq = 0;
         bool ok = false;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (history_pos_ > 0) {
                 prev_pos = history_pos_;
                 prev_ever_back = ever_went_back_;
@@ -5832,7 +5833,7 @@ public:
         fire_before_navigate2(target, 0x40, {}, cancel);
         if (cancel) {
             {
-                tt::ScopedLock lk(mu_);
+                tt::SysvScopedLock lk(mu_);
                 if (nav_seq_ == seq) {
                     nav_pending_ = false;
                     history_pos_ = prev_pos;
@@ -5871,7 +5872,7 @@ public:
         uint32_t seq = 0;
         bool ok = false;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (history_pos_ >= 0 && history_pos_ + 1 < (int)history_.size()) {
                 prev_pos = history_pos_;
                 history_pos_++;
@@ -5896,7 +5897,7 @@ public:
         fire_before_navigate2(target, 0x40, {}, cancel);
         if (cancel) {
             {
-                tt::ScopedLock lk(mu_);
+                tt::SysvScopedLock lk(mu_);
                 if (nav_seq_ == seq) {
                     nav_pending_ = false;
                     history_pos_ = prev_pos;
@@ -5941,7 +5942,7 @@ public:
             self->nav_pending_ = false;
         }, /*at_end=*/true);
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             ct = container_olecmd_;
             nav_pending_ = true;
             seq = ++nav_seq_;
@@ -5967,7 +5968,7 @@ public:
     {
         std::shared_ptr<NavFetchJob> old_fetch;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!is_ie_ && !site_ && !has_doc_ && !nav_pending_ && !active_fetch_) return E_UNEXPECTED_ie;
             nav_pending_ = false;
             nav_seq_++;
@@ -6024,14 +6025,14 @@ public:
     {
         if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
         std::u16string s;
-        { tt::ScopedLock lk(mu_); s = location_name_; }
+        { tt::SysvScopedLock lk(mu_); s = location_name_; }
         return publish_bstr(p, alloc_bstr(s), s.empty() ? S_FALSE : S_OK);
     }
     HRESULT WINAPI get_LocationURL(WCHAR **p) override
     {
         if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
         std::u16string s;
-        { tt::ScopedLock lk(mu_); s = current_url_; }
+        { tt::SysvScopedLock lk(mu_); s = current_url_; }
         return publish_bstr(p, alloc_bstr(s), s.empty() ? S_FALSE : S_OK);
     }
     HRESULT WINAPI get_Busy(int16_t *p) override
@@ -6055,7 +6056,7 @@ public:
         if (!is_ie_) return E_FAIL;
         fire_event(DISPID_ONQUIT_ie, nullptr, 0);
         HWND h = nullptr;
-        { tt::ScopedLock lk(mu_); h = hwnd_; hwnd_ = nullptr; }
+        { tt::SysvScopedLock lk(mu_); h = hwnd_; hwnd_ = nullptr; }
         if (h) destroy_wb_window(h);
         return S_OK;
     }
@@ -6073,7 +6074,7 @@ public:
         std::string ku8;
         if (!tt_u16_to_utf8(k, ku8)) return E_OUTOFMEMORY;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             auto it = props_.find(ku8);
             if (it != props_.end()) {
                 it->second = std::move(v);
@@ -6095,7 +6096,7 @@ public:
         std::u16string found_val;
         bool found = false;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             auto it = props_.find(ku8);
             if (it != props_.end()) {
                 if (!tt::try_str_reserve(found_val, it->second.size())) return E_OUTOFMEMORY;
@@ -6145,7 +6146,7 @@ public:
     HRESULT WINAPI put_Visible(int16_t v) override
     {
         HWND h = nullptr;
-        { tt::ScopedLock lk(mu_); visible_ = (v != 0); h = is_ie_ ? hwnd_ : nullptr; }
+        { tt::SysvScopedLock lk(mu_); visible_ = (v != 0); h = is_ie_ ? hwnd_ : nullptr; }
         if (h) {
             typedef BOOL (WINAPI *sw_fn)(HWND, int);
             static void *sw_s;
@@ -6156,23 +6157,23 @@ public:
         return S_OK;
     }
     HRESULT WINAPI get_StatusBar(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, status_bar_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
-    HRESULT WINAPI put_StatusBar(int16_t v) override { { tt::ScopedLock lk(mu_); status_bar_ = (v != 0); persist_dirty_ = true; } fire_bool_event(DISPID_ONSTATUSBAR_ie, v); return S_OK; }
-    HRESULT WINAPI get_StatusText(WCHAR **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; std::u16string s; { tt::ScopedLock lk(mu_); s = status_text_; } return publish_bstr(p, alloc_bstr(s)); }
+    HRESULT WINAPI put_StatusBar(int16_t v) override { { tt::SysvScopedLock lk(mu_); status_bar_ = (v != 0); persist_dirty_ = true; } fire_bool_event(DISPID_ONSTATUSBAR_ie, v); return S_OK; }
+    HRESULT WINAPI get_StatusText(WCHAR **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; std::u16string s; { tt::SysvScopedLock lk(mu_); s = status_text_; } return publish_bstr(p, alloc_bstr(s)); }
     HRESULT WINAPI put_StatusText(WCHAR *s) override
     {
         tt::Box<std::u16string> u;
         if (!u) return E_OUTOFMEMORY;
         if (!read_guest_wstr(s, *u)) return E_INVALIDARG;
-        { tt::ScopedLock lk(mu_); status_text_ = *u; }
+        { tt::SysvScopedLock lk(mu_); status_text_ = *u; }
         fire_bstr_event(DISPID_STATUSTEXTCHANGE_ie, *u);
         return S_OK;
     }
     HRESULT WINAPI get_ToolBar(int *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, tool_bar_); return S_OK; }
-    HRESULT WINAPI put_ToolBar(int v) override { { tt::ScopedLock lk(mu_); tool_bar_ = v ? 1 : 0; persist_dirty_ = true; } fire_bool_event(DISPID_ONTOOLBAR_ie, v ? VARIANT_TRUE_ie : VARIANT_FALSE_ie); return S_OK; }
+    HRESULT WINAPI put_ToolBar(int v) override { { tt::SysvScopedLock lk(mu_); tool_bar_ = v ? 1 : 0; persist_dirty_ = true; } fire_bool_event(DISPID_ONTOOLBAR_ie, v ? VARIANT_TRUE_ie : VARIANT_FALSE_ie); return S_OK; }
     HRESULT WINAPI get_MenuBar(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, menu_bar_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
-    HRESULT WINAPI put_MenuBar(int16_t v) override { { tt::ScopedLock lk(mu_); menu_bar_ = (v != 0); persist_dirty_ = true; } fire_bool_event(DISPID_ONMENUBAR_ie, v); return S_OK; }
+    HRESULT WINAPI put_MenuBar(int16_t v) override { { tt::SysvScopedLock lk(mu_); menu_bar_ = (v != 0); persist_dirty_ = true; } fire_bool_event(DISPID_ONMENUBAR_ie, v); return S_OK; }
     HRESULT WINAPI get_FullScreen(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, full_screen_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
-    HRESULT WINAPI put_FullScreen(int16_t v) override { { tt::ScopedLock lk(mu_); full_screen_ = (v != 0); persist_dirty_ = true; } fire_bool_event(DISPID_ONFULLSCREEN_ie, v); return S_OK; }
+    HRESULT WINAPI put_FullScreen(int16_t v) override { { tt::SysvScopedLock lk(mu_); full_screen_ = (v != 0); persist_dirty_ = true; } fire_bool_event(DISPID_ONFULLSCREEN_ie, v); return S_OK; }
 
     /* ---- IWebBrowser2 ---- */
     HRESULT WINAPI Navigate2(VAR_ie *URL, VAR_ie *, VAR_ie *, VAR_ie *, VAR_ie *) override
@@ -6203,7 +6204,7 @@ public:
         tt::CallRefs refs;
         bool has_d = false;
         SharedGuest<IOleCommandTarget_ie> ct;
-        { tt::ScopedLock lk(mu_); has_d = has_doc_; ct = container_olecmd_; }
+        { tt::SysvScopedLock lk(mu_); has_d = has_doc_; ct = container_olecmd_; }
         auto *ct_p = take_guest(refs, ct);
         if (!has_d) return E_UNEXPECTED_ie;
         if (ct_p && tt_probe_com_iface(ct_p, 4, true)) {
@@ -6225,7 +6226,7 @@ public:
         tt::CallRefs refs;
         bool has_d = false;
         SharedGuest<IOleCommandTarget_ie> ct;
-        { tt::ScopedLock lk(mu_); has_d = has_doc_; ct = container_olecmd_; }
+        { tt::SysvScopedLock lk(mu_); has_d = has_doc_; ct = container_olecmd_; }
         auto *ct_p = take_guest(refs, ct);
         if (!has_d) return E_UNEXPECTED_ie;
         if (ct_p && tt_probe_com_iface(ct_p, 5, true)) {
@@ -6247,9 +6248,9 @@ public:
     HRESULT WINAPI get_RegisterAsDropTarget(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_INVALIDARG; *p = tt::locked_copy(mu_, reg_as_drop_target_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
     HRESULT WINAPI put_RegisterAsDropTarget(int16_t v) override { tt::ScopedLock lk(mu_); reg_as_drop_target_ = (v != 0); persist_dirty_ = true; return S_OK; }
     HRESULT WINAPI get_TheaterMode(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, theater_mode_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
-    HRESULT WINAPI put_TheaterMode(int16_t v) override { { tt::ScopedLock lk(mu_); theater_mode_ = (v != 0); persist_dirty_ = true; } fire_bool_event(DISPID_ONTHEATERMODE_ie, v); return S_OK; }
+    HRESULT WINAPI put_TheaterMode(int16_t v) override { { tt::SysvScopedLock lk(mu_); theater_mode_ = (v != 0); persist_dirty_ = true; } fire_bool_event(DISPID_ONTHEATERMODE_ie, v); return S_OK; }
     HRESULT WINAPI get_AddressBar(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, address_bar_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
-    HRESULT WINAPI put_AddressBar(int16_t v) override { { tt::ScopedLock lk(mu_); address_bar_ = (v != 0); persist_dirty_ = true; } fire_bool_event(DISPID_ONADDRESSBAR_ie, v); return S_OK; }
+    HRESULT WINAPI put_AddressBar(int16_t v) override { { tt::SysvScopedLock lk(mu_); address_bar_ = (v != 0); persist_dirty_ = true; } fire_bool_event(DISPID_ONADDRESSBAR_ie, v); return S_OK; }
     HRESULT WINAPI get_Resizable(int16_t *) override { return E_NOTIMPL; }
     HRESULT WINAPI put_Resizable(int16_t v) override { fire_bool_event(DISPID_WINDOWSETRESIZABLE_ie, v); return S_OK; }
 };
@@ -6259,7 +6260,7 @@ static LRESULT WINAPI wb_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     if (msg == WM_NCDESTROY_ie) {
         WebBrowserImpl *wb = nullptr;
         {
-            tt::ScopedLock lk(g_wb_hwnd_mu);
+            tt::SysvScopedLock lk(g_wb_hwnd_mu);
             auto it = g_wb_hwnd_map.find(hwnd);
             if (it != g_wb_hwnd_map.end()) {
                 if (it->second->try_inner_addref()) wb = it->second;
@@ -6279,7 +6280,7 @@ static LRESULT WINAPI wb_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                msg == 0x020A /* WM_MOUSEWHEEL */ || msg == 0x0100 /* WM_KEYDOWN */) {
         WebBrowserImpl *wb = nullptr;
         {
-            tt::ScopedLock lk(g_wb_hwnd_mu);
+            tt::SysvScopedLock lk(g_wb_hwnd_mu);
             auto it = g_wb_hwnd_map.find(hwnd);
             if (it != g_wb_hwnd_map.end() && it->second->try_inner_addref())
                 wb = it->second;

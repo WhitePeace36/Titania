@@ -30770,3 +30770,16 @@ src/esent.cpp                          ^test_h85_p3_perf6_1440\b
 src/p3_nobuiltin_a.cpp                 ^test_h85_p3_perf6_1440\b
 src/p4_com_classes.cpp                 ^test_h85_p3_perf6_1440\b
 tests/test_h85_p3_perf6_1440.c         ^test_h85_p3_perf6_1440\b
+src/ieframe_webbrowser.cpp             ^test_h85_p3_perf7_1440\b
+src/fwpuclnt.cpp                       ^test_h85_p3_perf7_1440\b
+src/qmgr.cpp                           ^test_h85_p3_perf7_1440\b
+src/shell32_ui.cpp                     ^test_h85_p3_perf7_1440\b
+src/p3_nobuiltin_c.cpp                 ^test_h85_p3_perf7_1440\b
+src/p3_kernel_sat.cpp                  ^test_h85_p3_perf7_1440\b
+src/webservices_channel.cpp            ^test_h85_p3_perf7_1440\b
+src/p4_tail_w4.cpp                     ^test_h85_p3_perf7_1440\b
+src/odbc32.cpp                         ^test_h85_p3_perf7_1440\b
+src/devenum.cpp                        ^test_h85_p3_perf7_1440\b
+src/winspool_ext.cpp                   ^test_h85_p3_perf7_1440\b
+src/p3_nobuiltin_b.cpp                 ^test_h85_p3_perf7_1440\b
+tests/test_h85_p3_perf7_1440.c         ^test_h85_p3_perf7_1440\b

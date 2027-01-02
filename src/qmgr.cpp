@@ -6,6 +6,7 @@
  * BackgroundCopyManager is registered via TT_COM_CLASS (also activated via CLSCTX_LOCAL_SERVER).
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "com.h"
 #include "fingerprint.h"
 #include "http.h"
@@ -725,7 +726,7 @@ static bool bits_persist_job_data(JobData &job, bool claim_owner)
     GUID id{};
     bool terminal = false;
     {
-        tt::ScopedLock l(job.mu);
+        tt::SysvScopedLock l(job.mu);
         id = job.id;
         terminal = is_terminal(job.state);
     }
@@ -742,7 +743,7 @@ static bool bits_persist_job_data(JobData &job, bool claim_owner)
     uint64_t next_rev = 0;
     bool merged_disk = false;
     {
-        tt::ScopedLock l(job.mu);
+        tt::SysvScopedLock l(job.mu);
         if (is_terminal(job.state)) {
             terminal = true;
         } else if (!has_disk && disk_missing && job.ever_persisted) {
@@ -770,7 +771,7 @@ static bool bits_persist_job_data(JobData &job, bool claim_owner)
     struct stat st{};
     if (!bits_write_job_file_locked(dir, id, buf, &st)) return false;
     {
-        tt::ScopedLock l(job.mu);
+        tt::SysvScopedLock l(job.mu);
         if (!is_terminal(job.state)) {
             if (merged_disk) bits_merge_from_disk_locked(job, staged, job.worker);
             job.owner_pid = staged.owner_pid;
@@ -788,7 +789,7 @@ static HRESULT bits_mutate_job(JobData &job, Fn &&fn, bool claim_owner = false)
     std::string dir = bits_store_dir();
     GUID id{};
     {
-        tt::ScopedLock l(job.mu);
+        tt::SysvScopedLock l(job.mu);
         if (is_terminal(job.state)) return BG_E_INVALID_STATE_;
         id = job.id;
     }
@@ -806,7 +807,7 @@ static HRESULT bits_mutate_job(JobData &job, Fn &&fn, bool claim_owner = false)
     uint64_t next_rev = 0;
     HRESULT hr = S_OK;
     {
-        tt::ScopedLock l(job.mu);
+        tt::SysvScopedLock l(job.mu);
         if (is_terminal(job.state)) return BG_E_INVALID_STATE_;
         if (!dir.empty() && !has_disk && disk_missing && job.ever_persisted) {
             job.state = BG_JOB_STATE_CANCELLED_;
@@ -846,7 +847,7 @@ static HRESULT bits_mutate_job(JobData &job, Fn &&fn, bool claim_owner = false)
     struct stat st{};
     if (!bits_write_job_file_locked(dir, id, buf, &st)) return E_FAIL;
     {
-        tt::ScopedLock l(job.mu);
+        tt::SysvScopedLock l(job.mu);
         if (!is_terminal(job.state)) {
             if (!job.worker) {
                 bits_copy_loaded_locked(job, staged);
@@ -869,7 +870,7 @@ static void bits_sync_job_from_disk(JobData &job)
     int64_t msec = 0, mnsec = 0;
     bool persisted = false;
     {
-        tt::ScopedLock l(job.mu);
+        tt::SysvScopedLock l(job.mu);
         if (job.worker || is_terminal(job.state)) return;
         id = job.id;
         ino = job.disk_ino;
@@ -884,7 +885,7 @@ static void bits_sync_job_from_disk(JobData &job)
     struct stat st{};
     if (stat(final_p.c_str(), &st) != 0) {
         if (errno == ENOENT && persisted) {
-            tt::ScopedLock l(job.mu);
+            tt::SysvScopedLock l(job.mu);
             if (!job.worker && !is_terminal(job.state) && job.ever_persisted)
                 job.state = BG_JOB_STATE_CANCELLED_;
         }
@@ -897,13 +898,13 @@ static void bits_sync_job_from_disk(JobData &job)
     bool owner_dead = false, missing = false;
     if (!bits_read_job_file(final_p, id, loaded, &owner_dead, &missing)) {
         if (missing && persisted) {
-            tt::ScopedLock l(job.mu);
+            tt::SysvScopedLock l(job.mu);
             if (!job.worker && !is_terminal(job.state) && job.ever_persisted)
                 job.state = BG_JOB_STATE_CANCELLED_;
         }
         return;
     }
-    tt::ScopedLock l(job.mu);
+    tt::SysvScopedLock l(job.mu);
     if (job.worker || is_terminal(job.state)) return;
     if (loaded.rev > job.rev) {
         bits_copy_loaded_locked(job, loaded);
@@ -1040,7 +1041,7 @@ static void remove_job_from_manager(const GUID &id)
 {
     std::vector<std::shared_ptr<JobData>> dropped;
     {
-        tt::ScopedLock l(g_jobs_lock);
+        tt::SysvScopedLock l(g_jobs_lock);
         size_t w = 0;
         for (size_t i = 0; i < g_jobs.size(); i++) {
             if (g_jobs[i]->id == id) {
@@ -1111,7 +1112,7 @@ public:
         if (!pVal || !tt_mem_writable(pVal, sizeof(*pVal))) return E_POINTER;
         *pVal = nullptr;
         std::u16string s;
-        { tt::ScopedLock l(job_->mu); s = file_->remote_url; }
+        { tt::SysvScopedLock l(job_->mu); s = file_->remote_url; }
         return dup_cotask_u16(s, pVal);
     }
     HRESULT WINAPI GetLocalName(LPWSTR *pVal) override
@@ -1119,7 +1120,7 @@ public:
         if (!pVal || !tt_mem_writable(pVal, sizeof(*pVal))) return E_POINTER;
         *pVal = nullptr;
         std::u16string s;
-        { tt::ScopedLock l(job_->mu); s = file_->local_name; }
+        { tt::SysvScopedLock l(job_->mu); s = file_->local_name; }
         return dup_cotask_u16(s, pVal);
     }
     HRESULT WINAPI GetProgress(BG_FILE_PROGRESS_ *pVal) override
@@ -1177,7 +1178,7 @@ public:
     HRESULT WINAPI GetProtocol(LPWSTR *pProtocol) override
     {
         std::u16string url;
-        if (file_) { tt::ScopedLock l(job_->mu); url = file_->remote_url; }
+        if (file_) { tt::SysvScopedLock l(job_->mu); url = file_->remote_url; }
         size_t colon = url.find(u':');
         return colon == url.npos ? (HRESULT)BG_E_PROTOCOL_NOT_AVAILABLE_ : text(url.substr(0, colon), pProtocol);
     }
@@ -1217,7 +1218,7 @@ public:
         }
         std::vector<std::shared_ptr<FileData>> batch;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             size_t avail = pos_ < items_.size() ? items_.size() - pos_ : 0;
             size_t take = std::min<size_t>(celt, avail);
             if (take && !tt::try_vec_grow(batch, take)) return E_OUTOFMEMORY;
@@ -1256,7 +1257,7 @@ public:
     {
         if (!ppenum || !tt_mem_writable(ppenum, sizeof(*ppenum))) return E_POINTER;
         size_t p = 0;
-        { tt::ScopedLock l(mu_); p = pos_; }
+        { tt::SysvScopedLock l(mu_); p = pos_; }
         IEnumBackgroundCopyFiles_ *obj = new (std::nothrow) EnumBackgroundCopyFilesImpl(job_, items_, p);
         if (!obj) return E_OUTOFMEMORY;
         if (!tt_probe_poke_copy(ppenum, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
@@ -1339,7 +1340,7 @@ public:
         bits_sync_job_from_disk(*data_);
         std::vector<std::shared_ptr<FileData>> snap;
         {
-            tt::ScopedLock l(data_->mu);
+            tt::SysvScopedLock l(data_->mu);
             if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
             snap = data_->files;
         }
@@ -1354,7 +1355,7 @@ public:
         void *request;
         DWORD before = BG_JOB_STATE_SUSPENDED_;
         {
-            tt::ScopedLock l(data_->mu);
+            tt::SysvScopedLock l(data_->mu);
             if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
             before = data_->state;
             data_->state = BG_JOB_STATE_SUSPENDED_;
@@ -1362,7 +1363,7 @@ public:
         }
         transfer_stopped(*data_, request);
         if (!bits_persist_job_data(*data_)) {
-            tt::ScopedLock l(data_->mu);
+            tt::SysvScopedLock l(data_->mu);
             if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
             if (!data_->worker) data_->state = before;
             return E_FAIL;
@@ -1384,7 +1385,7 @@ public:
         void *request;
         DWORD before, type;
         {
-            tt::ScopedLock l(data_->mu);
+            tt::SysvScopedLock l(data_->mu);
             if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
             before = data_->state;
             type = data_->type;
@@ -1399,7 +1400,7 @@ public:
         }
         transfer_stopped(*data_, request);
         {
-            tt::ScopedLock l(data_->mu);
+            tt::SysvScopedLock l(data_->mu);
             data_->busy.wait_out(&data_->idle, &data_->mu);
         }
         /* in a final state and without a transfer the files are this call's alone */
@@ -1441,7 +1442,7 @@ public:
             }
         }
         {
-            tt::ScopedLock l(data_->mu);
+            tt::SysvScopedLock l(data_->mu);
             data_->reply_tmp = std::move(reply_tmp);
             if (failed != S_OK) {   /* the program may repair the cause and call Complete again */
                 data_->state = before == BG_JOB_STATE_TRANSFERRED_ || before == BG_JOB_STATE_ERROR_ ? before : (DWORD)BG_JOB_STATE_SUSPENDED_;
@@ -1475,7 +1476,7 @@ public:
         bits_sync_job_from_disk(*data_);
         BG_JOB_PROGRESS_ pr = {};
         {
-            tt::ScopedLock l(data_->mu);
+            tt::SysvScopedLock l(data_->mu);
             pr.FilesTotal = (ULONG)data_->files.size();
             for (const auto &f : data_->files) {
                 if (f->completed) pr.FilesTransferred++;
@@ -1492,7 +1493,7 @@ public:
         if (!pVal || !tt_mem_writable(pVal, sizeof(*pVal))) return E_POINTER;
         bits_sync_job_from_disk(*data_);
         BG_JOB_TIMES_ v{};
-        { tt::ScopedLock l(data_->mu); v = data_->times; }
+        { tt::SysvScopedLock l(data_->mu); v = data_->times; }
         *pVal = v;
         return S_OK;
     }
@@ -1501,7 +1502,7 @@ public:
         if (!pVal || !tt_mem_writable(pVal, sizeof(*pVal))) return E_POINTER;
         bits_sync_job_from_disk(*data_);
         DWORD v = 0;
-        { tt::ScopedLock l(data_->mu); v = data_->state; }
+        { tt::SysvScopedLock l(data_->mu); v = data_->state; }
         *pVal = v;
         return S_OK;
     }
@@ -1513,7 +1514,7 @@ public:
         TransferError e;
         std::shared_ptr<FileData> f;
         {
-            tt::ScopedLock l(data_->mu);
+            tt::SysvScopedLock l(data_->mu);
             if (data_->state != BG_JOB_STATE_ERROR_ && data_->state != BG_JOB_STATE_TRANSIENT_ERROR_) return BG_E_ERROR_INFORMATION_UNAVAILABLE_;
             e = data_->error;
             f = data_->error_file;
@@ -1546,7 +1547,7 @@ public:
         *pVal = nullptr;
         bits_sync_job_from_disk(*data_);
         std::u16string s;
-        { tt::ScopedLock l(data_->mu); s = data_->display_name; }
+        { tt::SysvScopedLock l(data_->mu); s = data_->display_name; }
         return dup_cotask_u16(s, pVal);
     }
     HRESULT WINAPI SetDescription(LPCWSTR Val) override
@@ -1564,7 +1565,7 @@ public:
         *pVal = nullptr;
         bits_sync_job_from_disk(*data_);
         std::u16string s;
-        { tt::ScopedLock l(data_->mu); s = data_->description; }
+        { tt::SysvScopedLock l(data_->mu); s = data_->description; }
         return dup_cotask_u16(s, pVal);
     }
     HRESULT WINAPI SetPriority(DWORD Val) override
@@ -1580,7 +1581,7 @@ public:
         if (!pVal || !tt_mem_writable(pVal, sizeof(*pVal))) return E_POINTER;
         bits_sync_job_from_disk(*data_);
         DWORD v = 0;
-        { tt::ScopedLock l(data_->mu); v = data_->priority; }
+        { tt::SysvScopedLock l(data_->mu); v = data_->priority; }
         *pVal = v;
         return S_OK;
     }
@@ -1596,7 +1597,7 @@ public:
         if (!pVal || !tt_mem_writable(pVal, sizeof(*pVal))) return E_POINTER;
         bits_sync_job_from_disk(*data_);
         ULONG v = 0;
-        { tt::ScopedLock l(data_->mu); v = data_->notify_flags; }
+        { tt::SysvScopedLock l(data_->mu); v = data_->notify_flags; }
         *pVal = v;
         return S_OK;
     }
@@ -1621,7 +1622,7 @@ public:
         std::shared_ptr<NotifyRef> old;
         bool bad = false;
         {
-            tt::ScopedLock l(data_->mu);
+            tt::SysvScopedLock l(data_->mu);
             if (is_terminal(data_->state)) {
                 bad = true;
             } else {
@@ -1638,7 +1639,7 @@ public:
         *pVal = nullptr;
         std::shared_ptr<NotifyRef> sp;
         {
-            tt::ScopedLock l(data_->mu);
+            tt::SysvScopedLock l(data_->mu);
             sp = data_->notify_iface;
         }
         if (!sp || !sp->p) return S_OK;
@@ -1678,7 +1679,7 @@ public:
         if (!Seconds || !tt_mem_writable(Seconds, sizeof(*Seconds))) return E_POINTER;
         bits_sync_job_from_disk(*data_);
         ULONG v = 0;
-        { tt::ScopedLock l(data_->mu); v = data_->min_retry_delay; }
+        { tt::SysvScopedLock l(data_->mu); v = data_->min_retry_delay; }
         *Seconds = v;
         return S_OK;
     }
@@ -1694,7 +1695,7 @@ public:
         if (!Seconds || !tt_mem_writable(Seconds, sizeof(*Seconds))) return E_POINTER;
         bits_sync_job_from_disk(*data_);
         ULONG v = 0;
-        { tt::ScopedLock l(data_->mu); v = data_->no_progress_timeout; }
+        { tt::SysvScopedLock l(data_->mu); v = data_->no_progress_timeout; }
         *Seconds = v;
         return S_OK;
     }
@@ -1703,7 +1704,7 @@ public:
         if (!Errors || !tt_mem_writable(Errors, sizeof(*Errors))) return E_POINTER;
         bits_sync_job_from_disk(*data_);
         ULONG v = 0;
-        { tt::ScopedLock l(data_->mu); v = data_->error_count; }
+        { tt::SysvScopedLock l(data_->mu); v = data_->error_count; }
         *Errors = v;
         return S_OK;
     }
@@ -1730,7 +1731,7 @@ public:
         if (pProxyBypassList && !tt_mem_writable(pProxyBypassList, sizeof(*pProxyBypassList))) return E_POINTER;
         bits_sync_job_from_disk(*data_);
         DWORD u = 0; std::u16string pl, pb;
-        { tt::ScopedLock l(data_->mu); u = data_->proxy_usage; pl = data_->proxy_list; pb = data_->proxy_bypass; }
+        { tt::SysvScopedLock l(data_->mu); u = data_->proxy_usage; pl = data_->proxy_list; pb = data_->proxy_bypass; }
         *pProxyUsage = u;
         if (pProxyList) { *pProxyList = nullptr; if (!pl.empty()) { HRESULT hr = dup_cotask_u16(pl, pProxyList); if (hr < 0) return hr; } }
         if (pProxyBypassList) { *pProxyBypassList = nullptr; if (!pb.empty()) { HRESULT hr = dup_cotask_u16(pb, pProxyBypassList); if (hr < 0) return hr; } }
@@ -1761,7 +1762,7 @@ public:
         if (params && !tt_mem_writable(params, sizeof(*params))) return E_POINTER;
         bits_sync_job_from_disk(*data_);
         std::u16string p, a;
-        { tt::ScopedLock l(data_->mu); p = data_->notify_prog; a = data_->notify_params; }
+        { tt::SysvScopedLock l(data_->mu); p = data_->notify_prog; a = data_->notify_params; }
         if (prog) { *prog = nullptr; if (!p.empty()) { HRESULT hr = dup_cotask_u16(p, prog); if (hr < 0) return hr; } }
         if (params) { *params = nullptr; if (!a.empty()) { HRESULT hr = dup_cotask_u16(a, params); if (hr < 0) return hr; } }
         return S_OK;
@@ -1772,7 +1773,7 @@ public:
         bits_sync_job_from_disk(*data_);
         BG_JOB_REPLY_PROGRESS_ pr = {};
         {
-            tt::ScopedLock l(data_->mu);
+            tt::SysvScopedLock l(data_->mu);
             pr.BytesTotal = data_->reply_bytes_total;
             pr.BytesTransferred = data_->reply_bytes_transferred;
         }
@@ -1787,7 +1788,7 @@ public:
         std::u16string path;
         uint64_t rlen = 0;
         {
-            tt::ScopedLock l(data_->mu);
+            tt::SysvScopedLock l(data_->mu);
             if (data_->type != 2 /* BG_JOB_TYPE_UPLOAD_REPLY */) return E_NOTIMPL;
             if (!data_->reply_ready && data_->state != BG_JOB_STATE_TRANSFERRED_ && data_->state != BG_JOB_STATE_ACKNOWLEDGED_)
                 return BG_E_INVALID_STATE_;
@@ -1864,7 +1865,7 @@ public:
         *pFilename = nullptr;
         bits_sync_job_from_disk(*data_);
         std::u16string f;
-        { tt::ScopedLock l(data_->mu); f = data_->reply_file; }
+        { tt::SysvScopedLock l(data_->mu); f = data_->reply_file; }
         return f.empty() ? S_OK : dup_cotask_u16(f, pFilename);
     }
     HRESULT WINAPI SetCredentials(BG_AUTH_CREDENTIALS_ *cred) override
@@ -1882,7 +1883,7 @@ public:
         if (v.Password && !probe_u16(v.Password, c->pass)) return E_INVALIDARG;
         if (c->user.size() > 300) return BG_E_USERNAME_TOO_LARGE_;
         if (c->pass.size() > 65536) return BG_E_PASSWORD_TOO_LARGE_;
-        tt::ScopedLock l(data_->mu);
+        tt::SysvScopedLock l(data_->mu);
         if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
         bool replacing = std::any_of(data_->credentials.begin(), data_->credentials.end(),
                                      [&](const auto &e) { return e->target == v.Target && e->scheme == v.Scheme; });
@@ -1894,7 +1895,7 @@ public:
     }
     HRESULT WINAPI RemoveCredentials(DWORD target, DWORD scheme) override
     {
-        tt::ScopedLock l(data_->mu);
+        tt::SysvScopedLock l(data_->mu);
         if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
         return drop_credentials(target, scheme) ? S_OK : S_FALSE;
     }
@@ -1951,7 +1952,7 @@ public:
         if (!Flags || !tt_mem_writable(Flags, sizeof(*Flags))) return E_POINTER;
         bits_sync_job_from_disk(*data_);
         DWORD v = 0;
-        { tt::ScopedLock l(data_->mu); v = data_->acl_flags; }
+        { tt::SysvScopedLock l(data_->mu); v = data_->acl_flags; }
         *Flags = v;
         return S_OK;
     }
@@ -1971,7 +1972,7 @@ public:
         if (!flags || !tt_mem_writable(flags, sizeof(*flags))) return E_POINTER;
         bits_sync_job_from_disk(*data_);
         DWORD v = 0;
-        { tt::ScopedLock l(data_->mu); v = data_->peer_caching_flags; }
+        { tt::SysvScopedLock l(data_->mu); v = data_->peer_caching_flags; }
         *flags = v;
         return S_OK;
     }
@@ -2000,7 +2001,7 @@ public:
         if (!timeout || !tt_mem_writable(timeout, sizeof(*timeout))) return E_POINTER;
         bits_sync_job_from_disk(*data_);
         ULONG v = 0;
-        { tt::ScopedLock l(data_->mu); v = data_->max_download_time; }
+        { tt::SysvScopedLock l(data_->mu); v = data_->max_download_time; }
         *timeout = v;
         return S_OK;
     }
@@ -2031,7 +2032,7 @@ public:
         BITS_JOB_PROPERTY_VALUE_ out = {};
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(data_->mu);
+            tt::SysvScopedLock l(data_->mu);
             switch (id) {
             case 1:  out.Dword = data_->cost_flags; break;
             case 2:  out.ClsID = data_->notification_clsid; break;
@@ -2118,7 +2119,7 @@ struct Request {   /* closed here, or by who stops the job meanwhile */
     {
         void *mine = nullptr;
         if (void *cur = std::exchange(h, nullptr)) {
-            tt::ScopedLock l(job.mu);
+            tt::SysvScopedLock l(job.mu);
             if (job.request == cur) mine = std::exchange(job.request, nullptr);
         }
         if (mine) winhttp().CloseHandle(mine);
@@ -2203,7 +2204,7 @@ static bool answer_challenge(JobData &job, void *request, const std::u16string &
         if (!(offered & o.winhttp)) continue;
         std::shared_ptr<const Credentials> c;
         {
-            tt::ScopedLock l(job.mu);
+            tt::SysvScopedLock l(job.mu);
             for (const auto &have : job.credentials)
                 if (have->target == target + 1 && have->scheme == o.bits && !have->user.empty()) c = have;
         }
@@ -2229,7 +2230,7 @@ static TransferError http_request(Transfer &t, const char16_t *verb, const std::
                                            u.nScheme == 2 /* https */ ? 0x00800000u /* WINHTTP_FLAG_SECURE */ : 0) : nullptr;
     if (!h) return http_error(t);
     {
-        tt::ScopedLock l(t.job.mu);
+        tt::SysvScopedLock l(t.job.mu);
         if (t.job.run == t.run) r.h = t.job.request = h;
     }
     if (!r.h) { w.CloseHandle(h); return { S_FALSE }; }
@@ -2275,7 +2276,7 @@ static HANDLE open_temp(JobData &job, FileData &f, const std::u16string &local, 
     auto create = QMGR_API("kernel32", "CreateFileW", HANDLE (WINAPI *)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
     std::u16string old_tmp;
     {
-        tt::ScopedLock l(job.mu);
+        tt::SysvScopedLock l(job.mu);
         old_tmp = f.tmp;
     }
     if (*resume && !old_tmp.empty()) {
@@ -2294,7 +2295,7 @@ static HANDLE open_temp(JobData &job, FileData &f, const std::u16string &local, 
     std::u16string tmp;
     HANDLE h = create_hidden_temp_beside(local, &tmp);
     {
-        tt::ScopedLock l(job.mu);
+        tt::SysvScopedLock l(job.mu);
         f.tmp = tmp;
     }
     if (h != INVALID_HANDLE_VALUE) bits_persist_job_data(job);
@@ -2317,7 +2318,7 @@ static TransferError copy_body(Transfer &t, FileData &f, HANDLE file, void *requ
         if (put != n) return { (HRESULT)0x80070070 /* ERROR_DISK_FULL */, BG_ERROR_CONTEXT_LOCAL_FILE_, false };
         if (length != BG_SIZE_UNKNOWN_) length -= n;
         *done += n;
-        tt::ScopedLock l(t.job.mu);
+        tt::SysvScopedLock l(t.job.mu);
         f.bytes_transferred = *done;
         t.job.stuck_since = 0;
         if (t.job.run != t.run) return { S_FALSE };
@@ -2345,7 +2346,7 @@ static TransferError transfer_http(Transfer &t, FileData &f, const std::u16strin
     uint64_t done = 0, cur_total = BG_SIZE_UNKNOWN_, max_file_bytes = UINT64_MAX;
     bool has_tmp = false;
     {
-        tt::ScopedLock l(t.job.mu);
+        tt::SysvScopedLock l(t.job.mu);
         ranges = f.ranges;
         cur_etag = f.etag;
         cur_date = f.date;
@@ -2379,7 +2380,7 @@ static TransferError transfer_http(Transfer &t, FileData &f, const std::u16strin
     struct Closer { HANDLE h; ~Closer() { QMGR_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(h); } } closer{ file };
     auto set_done = [&](uint64_t n) {
         done = n;
-        { tt::ScopedLock l(t.job.mu); f.bytes_transferred = n; }
+        { tt::SysvScopedLock l(t.job.mu); f.bytes_transferred = n; }
         return seek(file, (LONGLONG)n, nullptr, 0 /* FILE_BEGIN */);
     };
     if (!set_done(resume ? done : 0)) return local_error();
@@ -2462,7 +2463,7 @@ static TransferError transfer_http(Transfer &t, FileData &f, const std::u16strin
             cur_etag = etag;
             cur_date = date;
             {
-                tt::ScopedLock l(t.job.mu);
+                tt::SysvScopedLock l(t.job.mu);
                 if (t.job.run != t.run) return { S_FALSE };
                 t.job.state = BG_JOB_STATE_TRANSFERRING_;
                 f.etag = cur_etag;
@@ -2541,7 +2542,7 @@ static TransferError receive_upload_reply(Transfer &t, const std::u16string &bas
     std::u16string reply_url = http_custom_header(close_req, u"BITS-Reply-URL");
     std::u16string target_dir;
     {
-        tt::ScopedLock l(t.job.mu);
+        tt::SysvScopedLock l(t.job.mu);
         target_dir = !t.job.reply_file.empty() ? t.job.reply_file : local;
     }
     std::u16string reply_tmp;
@@ -2560,7 +2561,7 @@ static TransferError receive_upload_reply(Transfer &t, const std::u16string &bas
 
     auto copy_reply_from = [&](void *req, uint64_t expected) -> TransferError {
         {
-            tt::ScopedLock l(t.job.mu);
+            tt::SysvScopedLock l(t.job.mu);
             t.job.reply_bytes_total = expected;
             t.job.reply_bytes_transferred = 0;
         }
@@ -2578,7 +2579,7 @@ static TransferError receive_upload_reply(Transfer &t, const std::u16string &bas
             if (!tt_file_write_host(rf, buf.data(), n, &put, nullptr)) return local_error();
             if (put != n) return { (HRESULT)0x80070070, BG_ERROR_CONTEXT_LOCAL_FILE_, false };
             got_tot += n;
-            tt::ScopedLock l(t.job.mu);
+            tt::SysvScopedLock l(t.job.mu);
             t.job.reply_bytes_transferred = got_tot;
             t.job.stuck_since = 0;
             if (t.job.run != t.run) return { S_FALSE };
@@ -2614,7 +2615,7 @@ static TransferError receive_upload_reply(Transfer &t, const std::u16string &bas
     closer.close_now();
     std::u16string old_reply_tmp;
     {
-        tt::ScopedLock l(t.job.mu);
+        tt::SysvScopedLock l(t.job.mu);
         if (!t.job.reply_tmp.empty() && t.job.reply_tmp != reply_tmp) old_reply_tmp = std::move(t.job.reply_tmp);
         t.job.reply_tmp = reply_tmp;
         if (t.job.reply_file.empty()) {
@@ -2651,7 +2652,7 @@ static TransferError transfer_upload(Transfer &t, FileData &f, const std::u16str
     std::u16string sid;
     uint64_t sent = 0;
     {
-        tt::ScopedLock l(t.job.mu);
+        tt::SysvScopedLock l(t.job.mu);
         f.bytes_total = total;
         sid = bits_sid_valid(f.upload_session_id) ? f.upload_session_id : std::u16string();
         sent = sid.empty() ? 0 : std::min(f.bytes_transferred, total);
@@ -2674,7 +2675,7 @@ static TransferError transfer_upload(Transfer &t, FileData &f, const std::u16str
             if (!bits_sid_valid(sid))
                 return remote_error(BG_E_INVALID_SERVER_RESPONSE_);
             {
-                tt::ScopedLock l(t.job.mu);
+                tt::SysvScopedLock l(t.job.mu);
                 if (t.job.run != t.run) return { S_FALSE };
                 t.job.state = BG_JOB_STATE_TRANSFERRING_;
                 f.upload_session_id = sid;
@@ -2722,7 +2723,7 @@ static TransferError transfer_upload(Transfer &t, FileData &f, const std::u16str
             }
             sent = next_off;
             {
-                tt::ScopedLock l(t.job.mu);
+                tt::SysvScopedLock l(t.job.mu);
                 t.job.state = BG_JOB_STATE_TRANSFERRING_;
                 f.bytes_transferred = sent;
                 t.job.stuck_since = 0;
@@ -2756,7 +2757,7 @@ static TransferError transfer_upload(Transfer &t, FileData &f, const std::u16str
         if (step_err.code != S_OK) return step_err;
     }
     {
-        tt::ScopedLock l(t.job.mu);
+        tt::SysvScopedLock l(t.job.mu);
         f.upload_session_id.clear();
         f.bytes_total = total;
         f.bytes_transferred = total;
@@ -2772,7 +2773,7 @@ static TransferError transfer_file(Transfer &t, FileData &f)
     bool dynamic;
     int limit_ms = 300000;   /* no answer or no data for so long is an error */
     {
-        tt::ScopedLock l(t.job.mu);
+        tt::SysvScopedLock l(t.job.mu);
         url = f.remote_url;
         local = f.local_name;
         dynamic = t.job.dynamic_content;
@@ -2797,7 +2798,7 @@ static TransferError transfer_file(Transfer &t, FileData &f)
             return transfer_upload(t, f, url, local);
         TransferError e = transfer_http(t, f, url, local, dynamic);
         if (e.code != S_OK) return e;
-        tt::ScopedLock l(t.job.mu);
+        tt::SysvScopedLock l(t.job.mu);
         f.bytes_total = f.bytes_transferred;
         f.completed = TRUE;
         return {};
@@ -2807,7 +2808,7 @@ static TransferError transfer_file(Transfer &t, FileData &f)
     if (!tt_file_url_to_win_path(url, &src) || src.empty()) return remote_error(BG_E_PROTOCOL_NOT_AVAILABLE_);
     uint64_t max_file_bytes = UINT64_MAX;
     {
-        tt::ScopedLock l(t.job.mu);
+        tt::SysvScopedLock l(t.job.mu);
         max_file_bytes = job_max_file_bytes_locked(t.job, f);
     }
     if (max_file_bytes != UINT64_MAX) {
@@ -2830,7 +2831,7 @@ static TransferError transfer_file(Transfer &t, FileData &f)
         if (stat(up, &st) == 0 && st.st_size >= 0) size = (uint64_t)st.st_size;
         free(up);
     }
-    tt::ScopedLock l(t.job.mu);
+    tt::SysvScopedLock l(t.job.mu);
     f.bytes_total = f.bytes_transferred = size;
     f.completed = TRUE;
     return {};
@@ -2854,7 +2855,7 @@ struct CallbackCall {
     }
     std::shared_ptr<NotifyRef> take_iface()
     {
-        tt::ScopedLock l(mu);
+        tt::SysvScopedLock l(mu);
         return std::move(iface);
     }
 };
@@ -3053,7 +3054,7 @@ static void notify_end(const std::shared_ptr<JobData> &job, uint32_t run)
     DWORD expected_state = BG_JOB_STATE_TRANSFERRED_;
     bool skip = false;
     {
-        tt::ScopedLock l(job->mu);
+        tt::SysvScopedLock l(job->mu);
         if (job->run != run) {
             skip = true;
         } else {
@@ -3125,7 +3126,7 @@ static void notify_end(const std::shared_ptr<JobData> &job, uint32_t run)
     for (;;) {
         uint64_t wait_ms = 60000;
         {
-            tt::ScopedLock l(job->mu);
+            tt::SysvScopedLock l(job->mu);
             if (job->run != run || job->state != expected_state ||
                 (job->notify_flags & BG_NOTIFY_DISABLE_) || !(job->notify_flags & need_flag))
                 return;
@@ -3158,7 +3159,7 @@ static void notify_end(const std::shared_ptr<JobData> &job, uint32_t run)
                     }
                     break;
                 }
-                tt::ScopedLock l(job->mu);
+                tt::SysvScopedLock l(job->mu);
                 if (job->run != run || job->state != expected_state ||
                     (job->notify_flags & BG_NOTIFY_DISABLE_) || !(job->notify_flags & need_flag)) {
                     close(pi.process);
@@ -3191,7 +3192,7 @@ static void run_job(const std::shared_ptr<JobData> &job)
         uint64_t began = tt_monotonic_100ns(), wait_ms = 0;
         const uint64_t second = second_ms() * 10000ull;
         {
-            tt::ScopedLock l(job->mu);
+            tt::SysvScopedLock l(job->mu);
             if (job->state != BG_JOB_STATE_QUEUED_) { job->worker = false; return; }
             job->state = BG_JOB_STATE_CONNECTING_;
             run = job->run;
@@ -3202,7 +3203,7 @@ static void run_job(const std::shared_ptr<JobData> &job)
             Transfer t(*job, run);
             for (std::shared_ptr<FileData> f;;) {
                 {
-                    tt::ScopedLock l(job->mu);
+                    tt::SysvScopedLock l(job->mu);
                     if (job->run != run) { e.code = S_FALSE; break; }
                     if (job->max_download_time) {
                         uint64_t limit = (uint64_t)job->max_download_time * second;
@@ -3221,7 +3222,7 @@ static void run_job(const std::shared_ptr<JobData> &job)
                 }
                 e = transfer_file(t, *f);
                 if (e.code != S_OK) {
-                    tt::ScopedLock l(job->mu);
+                    tt::SysvScopedLock l(job->mu);
                     if (job->run != run) { e.code = S_FALSE; break; }
                     job->error_file = f;
                     break;
@@ -3231,7 +3232,7 @@ static void run_job(const std::shared_ptr<JobData> &job)
             t.close();
         }
         {
-            tt::ScopedLock l(job->mu);
+            tt::SysvScopedLock l(job->mu);
             job->busy.leave(me);
             pthread_cond_broadcast(&job->idle);
             const uint64_t now = tt_monotonic_100ns();
@@ -3252,7 +3253,7 @@ static void run_job(const std::shared_ptr<JobData> &job)
         bits_persist_job_data(*job);
         if (!e.transient) { notify_end(job, run); return; }
         QMGR_API("kernel32", "WaitOnAddress", BOOL (WINAPI *)(volatile void *, void *, SIZE_T, DWORD))(&job->run, &run, sizeof run, (DWORD)wait_ms);
-        tt::ScopedLock l(job->mu);
+        tt::SysvScopedLock l(job->mu);
         if (job->run == run && job->state == BG_JOB_STATE_TRANSIENT_ERROR_) job->state = BG_JOB_STATE_QUEUED_;
     }
 }
@@ -3271,7 +3272,7 @@ static HRESULT start_job(const std::shared_ptr<JobData> &job)
     void *request;
     DWORD before = BG_JOB_STATE_SUSPENDED_;
     {
-        tt::ScopedLock l(job->mu);
+        tt::SysvScopedLock l(job->mu);
         if (is_terminal(job->state)) return BG_E_INVALID_STATE_;
         if (job->files.empty()) return BG_E_EMPTY_;
         if (job->state <= BG_JOB_STATE_TRANSFERRING_) return S_OK;   /* it runs */
@@ -3288,7 +3289,7 @@ static HRESULT start_job(const std::shared_ptr<JobData> &job)
     }
     transfer_stopped(*job, request);
     if (!bits_persist_job_data(*job, true)) {
-        tt::ScopedLock l(job->mu);
+        tt::SysvScopedLock l(job->mu);
         if (fresh) job->worker = false;
         if (is_terminal(job->state)) return BG_E_INVALID_STATE_;
         if (fresh) job->state = before;
@@ -3301,7 +3302,7 @@ static HRESULT start_job(const std::shared_ptr<JobData> &job)
                          nullptr, 0, job_thread, arg, 0, nullptr) : nullptr;
     if (!h) {
         delete arg;
-        tt::ScopedLock l(job->mu);
+        tt::SysvScopedLock l(job->mu);
         job->worker = false;
         if (!is_terminal(job->state)) job->state = BG_JOB_STATE_SUSPENDED_;
         return E_OUTOFMEMORY;
@@ -3336,7 +3337,7 @@ public:
         }
         std::vector<std::shared_ptr<JobData>> batch;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             size_t avail = pos_ < items_.size() ? items_.size() - pos_ : 0;
             size_t take = std::min<size_t>(celt, avail);
             if (take && !tt::try_vec_grow(batch, take)) return E_OUTOFMEMORY;
@@ -3375,7 +3376,7 @@ public:
     {
         if (!ppenum || !tt_mem_writable(ppenum, sizeof(*ppenum))) return E_POINTER;
         size_t p = 0;
-        { tt::ScopedLock l(mu_); p = pos_; }
+        { tt::SysvScopedLock l(mu_); p = pos_; }
         IEnumBackgroundCopyJobs_ *obj = new (std::nothrow) EnumBackgroundCopyJobsImpl(items_, p);
         if (!obj) return E_OUTOFMEMORY;
         if (!tt_probe_poke_copy(ppenum, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
@@ -3455,13 +3456,13 @@ static std::vector<std::shared_ptr<JobData>> snapshot_all_jobs()
                 disk_ids.push_back(id);
                 std::shared_ptr<JobData> existing;
                 {
-                    tt::ScopedLock l(g_jobs_lock);
+                    tt::SysvScopedLock l(g_jobs_lock);
                     for (const auto &j : g_jobs) if (j->id == id) { existing = j; break; }
                 }
                 if (existing) {
                     bool can_refresh = false, foreign = false;
                     {
-                        tt::ScopedLock l(existing->mu);
+                        tt::SysvScopedLock l(existing->mu);
                         can_refresh = !existing->worker && !is_terminal(existing->state);
                         foreign = existing->owner_pid != my_pid;
                     }
@@ -3471,7 +3472,7 @@ static std::vector<std::shared_ptr<JobData>> snapshot_all_jobs()
                     if (!bits_read_job_file(dir + "/" + fn, id, loaded, &owner_dead)) continue;
                     bool want_adopt = false;
                     {
-                        tt::ScopedLock l(existing->mu);
+                        tt::SysvScopedLock l(existing->mu);
                         if (!existing->worker && !is_terminal(existing->state)) {
                             if (loaded.rev > existing->rev || (foreign && loaded.rev == existing->rev))
                                 bits_copy_loaded_locked(*existing, loaded);
@@ -3490,7 +3491,7 @@ static std::vector<std::shared_ptr<JobData>> snapshot_all_jobs()
                 bool want_adopt = owner_dead && (jd->state <= BG_JOB_STATE_TRANSFERRING_ || jd->state == BG_JOB_STATE_TRANSIENT_ERROR_);
                 std::shared_ptr<JobData> target = jd;
                 {
-                    tt::ScopedLock l(g_jobs_lock);
+                    tt::SysvScopedLock l(g_jobs_lock);
                     bool dup = false;
                     for (const auto &j : g_jobs) if (j->id == id) { target = j; dup = true; break; }
                     if (!dup) {
@@ -3516,7 +3517,7 @@ static std::vector<std::shared_ptr<JobData>> snapshot_all_jobs()
             bool owner_dead = false;
             if (!bits_read_job_file(full, id, fresh, &owner_dead)) continue;
             if (!owner_dead || !(fresh.state <= BG_JOB_STATE_TRANSFERRING_ || fresh.state == BG_JOB_STATE_TRANSIENT_ERROR_)) {
-                tt::ScopedLock l(jd->mu);
+                tt::SysvScopedLock l(jd->mu);
                 if (!jd->worker && jd->owner_pid != my_pid && !is_terminal(jd->state))
                     bits_copy_loaded_locked(*jd, fresh);
                 continue;
@@ -3530,7 +3531,7 @@ static std::vector<std::shared_ptr<JobData>> snapshot_all_jobs()
             if (!bits_write_job_file_locked(dir, id, buf, &st)) continue;
             bits_set_stat_locked(fresh, st);
             fresh.ever_persisted = true;
-            tt::ScopedLock l(jd->mu);
+            tt::SysvScopedLock l(jd->mu);
             if (!jd->worker && !is_terminal(jd->state)) {
                 bits_copy_loaded_locked(*jd, fresh);
                 jd->state = BG_JOB_STATE_SUSPENDED_;
@@ -3540,11 +3541,11 @@ static std::vector<std::shared_ptr<JobData>> snapshot_all_jobs()
         if (adopted) start_job(jd);
     }
     {
-        tt::ScopedLock l(g_jobs_lock);
+        tt::SysvScopedLock l(g_jobs_lock);
         /* Drop cached jobs whose .job file was removed by another process */
         if (dir_opened) {
             std::erase_if(g_jobs, [&](const std::shared_ptr<JobData> &j) {
-                tt::ScopedLock jl(j->mu);
+                tt::SysvScopedLock jl(j->mu);
                 if (j->worker || (j->owner_pid == my_pid && !j->ever_persisted)) return false;
                 for (const auto &did : disk_ids) if (did == j->id) return false;
                 return true;
@@ -3594,7 +3595,7 @@ public:
         auto *job = new (std::nothrow) BackgroundCopyJobImpl(jd);
         if (!job) return E_OUTOFMEMORY;
         {
-            tt::ScopedLock l(g_jobs_lock);
+            tt::SysvScopedLock l(g_jobs_lock);
             if (!tt::try_vec_grow(g_jobs, g_jobs.size() + 1)) {
                 l.unlock();
                 job->Release();

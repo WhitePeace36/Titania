@@ -7,6 +7,7 @@
  *                                       interface, NmHeap allocator, events, and reg helpers.
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "util/ascii.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
@@ -395,7 +396,7 @@ static bool is_valid_runtime(JsRuntimeHandle h, JsRuntimeObj **out)
 {
     if (!h) return false;
     JsState &st = js_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto *rt = (JsRuntimeObj *)h;
     if (st.runtimes.find(rt) == st.runtimes.end() || rt->magic != kJsRuntimeMagic) return false;
     *out = rt;
@@ -417,7 +418,7 @@ static bool is_valid_value(JsValueRef ref, JsValueObj **out)
 {
     if (!ref) return false;
     JsState &st = js_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto *v = (JsValueObj *)ref;
     if (st.values.find(v) == st.values.end() || v->magic != kJsValueMagic) return false;
     *out = v;
@@ -428,7 +429,7 @@ static bool is_valid_prop_id(JsPropertyIdRef ref, JsPropIdObj **out)
 {
     if (!ref) return false;
     JsState &st = js_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto *p = (JsPropIdObj *)ref;
     if (st.prop_ids.find(p) == st.prop_ids.end() || p->magic != kJsPropIdMagic) return false;
     *out = p;
@@ -505,7 +506,7 @@ static JsErrorCode require_current_ctx(JsContextObj **out, bool allow_exception 
     JsContextObj *ctx = t_js_cur_ctx;
     if (!ctx) return JsErrorNoCurrentContext;
     JsState &st = js_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (st.contexts.find(ctx) == st.contexts.end() || ctx->magic != kJsContextMagic) {
         t_js_cur_ctx = nullptr;
         return JsErrorNoCurrentContext;
@@ -529,7 +530,7 @@ static bool js_account_alloc(JsRuntimeObj *rt, size_t bytes)
     void *cb_state = nullptr;
     bool over_limit = false;
     {
-        tt::ScopedLock lk(rt->mu);
+        tt::SysvScopedLock lk(rt->mu);
         if (rt->mem_limit != (size_t)-1 &&
             (bytes > rt->mem_limit || rt->mem_usage > rt->mem_limit - bytes))
             over_limit = true;
@@ -552,7 +553,7 @@ static bool js_account_alloc(JsRuntimeObj *rt, size_t bytes)
         if (!allow) return false;
     }
     {
-        tt::ScopedLock lk(rt->mu);
+        tt::SysvScopedLock lk(rt->mu);
         if (rt->mem_limit != (size_t)-1 &&
             (bytes > rt->mem_limit || rt->mem_usage > rt->mem_limit - bytes)) {
             over_limit = true;
@@ -580,7 +581,7 @@ static void js_account_free(JsRuntimeObj *rt, size_t bytes)
     JsMemoryAllocationCallback cb = nullptr;
     void *cb_state = nullptr;
     {
-        tt::ScopedLock lk(rt->mu);
+        tt::SysvScopedLock lk(rt->mu);
         rt->mem_usage = (rt->mem_usage > bytes) ? (rt->mem_usage - bytes) : 0;
         cb = rt->mem_cb;
         cb_state = rt->mem_cb_state;
@@ -608,7 +609,7 @@ static JsValueObj *js_alloc_value(JsContextObj *ctx, JsValueType type)
     bool ok = false;
     {
         JsState &st = js_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (tt::try_hash_insert_probe(st.values)) {
             st.values.insert(v);
             ok = true;
@@ -621,7 +622,7 @@ static JsValueObj *js_alloc_value(JsContextObj *ctx, JsValueType type)
     }
     ok = false;
     {
-        tt::ScopedLock lk(ctx->rt->mu);
+        tt::SysvScopedLock lk(ctx->rt->mu);
         if (tt::try_vec_grow(ctx->rt->values, ctx->rt->values.size() + 1)) {
             ctx->rt->values.push_back(v);
             ok = true;
@@ -630,7 +631,7 @@ static JsValueObj *js_alloc_value(JsContextObj *ctx, JsValueType type)
     if (!ok) {
         {
             JsState &st = js_state();
-            tt::ScopedLock lk(st.mu);
+            tt::SysvScopedLock lk(st.mu);
             st.values.erase(v);
         }
         delete v;
@@ -659,7 +660,7 @@ static JsPropIdObj *js_intern_prop_name(JsRuntimeObj *rt, std::u16string_view na
     if (!rt) return nullptr;
     std::u16string name(name_sv);
     {
-        tt::ScopedLock lk(rt->mu);
+        tt::SysvScopedLock lk(rt->mu);
         auto it = rt->str_prop_map.find(name);
         if (it != rt->str_prop_map.end()) return it->second;
     }
@@ -679,7 +680,7 @@ static JsPropIdObj *js_intern_prop_name(JsRuntimeObj *rt, std::u16string_view na
     bool reg_ok = false;
     {
         JsState &st = js_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (tt::try_hash_insert_probe(st.prop_ids)) {
             st.prop_ids.insert(p);
             reg_ok = true;
@@ -692,7 +693,7 @@ static JsPropIdObj *js_intern_prop_name(JsRuntimeObj *rt, std::u16string_view na
     JsPropIdObj *existing = nullptr;
     bool oom = false;
     {
-        tt::ScopedLock lk(rt->mu);
+        tt::SysvScopedLock lk(rt->mu);
         auto it = rt->str_prop_map.find(name);
         if (it != rt->str_prop_map.end()) {
             existing = it->second;
@@ -707,7 +708,7 @@ static JsPropIdObj *js_intern_prop_name(JsRuntimeObj *rt, std::u16string_view na
     if (existing || oom) {
         {
             JsState &st = js_state();
-            tt::ScopedLock lk(st.mu);
+            tt::SysvScopedLock lk(st.mu);
             st.prop_ids.erase(p);
         }
         delete p;
@@ -720,7 +721,7 @@ static JsPropIdObj *js_intern_prop_symbol(JsRuntimeObj *rt, JsValueObj *sym)
 {
     if (!rt || !sym) return nullptr;
     {
-        tt::ScopedLock lk(rt->mu);
+        tt::SysvScopedLock lk(rt->mu);
         auto it = rt->sym_prop_map.find(sym);
         if (it != rt->sym_prop_map.end()) return it->second;
     }
@@ -732,7 +733,7 @@ static JsPropIdObj *js_intern_prop_symbol(JsRuntimeObj *rt, JsValueObj *sym)
     bool reg_ok = false;
     {
         JsState &st = js_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (tt::try_hash_insert_probe(st.prop_ids)) {
             st.prop_ids.insert(p);
             reg_ok = true;
@@ -745,7 +746,7 @@ static JsPropIdObj *js_intern_prop_symbol(JsRuntimeObj *rt, JsValueObj *sym)
     JsPropIdObj *existing = nullptr;
     bool oom = false;
     {
-        tt::ScopedLock lk(rt->mu);
+        tt::SysvScopedLock lk(rt->mu);
         auto it = rt->sym_prop_map.find(sym);
         if (it != rt->sym_prop_map.end()) {
             existing = it->second;
@@ -760,7 +761,7 @@ static JsPropIdObj *js_intern_prop_symbol(JsRuntimeObj *rt, JsValueObj *sym)
     if (existing || oom) {
         {
             JsState &st = js_state();
-            tt::ScopedLock lk(st.mu);
+            tt::SysvScopedLock lk(st.mu);
             st.prop_ids.erase(p);
         }
         delete p;
@@ -1889,7 +1890,7 @@ static WINAPI JsErrorCode tt_JsCreateRuntime(JsRuntimeAttributes attributes, JsT
     bool ins_ok = false;
     {
         JsState &st = js_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (tt::try_hash_insert_probe(st.runtimes)) {
             my_gen = ++st.next_rt_gen;
             rt->gen = my_gen;
@@ -1903,7 +1904,7 @@ static WINAPI JsErrorCode tt_JsCreateRuntime(JsRuntimeAttributes attributes, JsT
         bool owned = false;
         {
             JsState &st = js_state();
-            tt::ScopedLock lk(st.mu);
+            tt::SysvScopedLock lk(st.mu);
             auto it = st.runtimes.find(rt);
             if (it != st.runtimes.end() && (*it)->gen == my_gen) {
                 st.runtimes.erase(it);
@@ -1923,7 +1924,7 @@ static WINAPI JsErrorCode tt_JsCollectGarbage(JsRuntimeHandle runtime)
     JsRuntimeObj *rt = nullptr;
     {
         JsState &st = js_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto *cand = (JsRuntimeObj *)runtime;
         if (st.runtimes.find(cand) == st.runtimes.end() || cand->magic != kJsRuntimeMagic)
             return JsErrorInvalidArgument;
@@ -1938,7 +1939,7 @@ static WINAPI JsErrorCode tt_JsCollectGarbage(JsRuntimeHandle runtime)
     void *bc_state = nullptr;
     bool oom = false;
     {
-        tt::ScopedLock lk(rt->mu);
+        tt::SysvScopedLock lk(rt->mu);
         bc = rt->before_collect_cb;
         bc_state = rt->before_collect_state;
         for (JsValueObj *v : rt->values) {
@@ -2003,7 +2004,7 @@ static WINAPI JsErrorCode tt_JsDisposeRuntime(JsRuntimeHandle runtime)
     auto *rt = (JsRuntimeObj *)runtime;
     {
         JsState &st = js_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (st.runtimes.find(rt) == st.runtimes.end() || rt->magic != kJsRuntimeMagic) {
             delete ds;
             return JsErrorInvalidArgument;
@@ -2013,7 +2014,7 @@ static WINAPI JsErrorCode tt_JsDisposeRuntime(JsRuntimeHandle runtime)
             return JsErrorRuntimeInUse;
         }
         st.runtimes.erase(rt);
-        tt::ScopedLock rlk(rt->mu);
+        tt::SysvScopedLock rlk(rt->mu);
         ds->rt = rt;
         ds->vals.swap(rt->values);
         ds->ctxs.swap(rt->contexts);
@@ -2062,7 +2063,7 @@ static WINAPI JsErrorCode tt_JsCreateContext(JsRuntimeHandle runtime, JsContextR
     JsRuntimeObj *rt = nullptr;
     {
         JsState &st = js_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto *cand = (JsRuntimeObj *)runtime;
         if (st.runtimes.find(cand) == st.runtimes.end() || cand->magic != kJsRuntimeMagic)
             return JsErrorInvalidArgument;
@@ -2082,8 +2083,8 @@ static WINAPI JsErrorCode tt_JsCreateContext(JsRuntimeHandle runtime, JsContextR
         bool ctx_owned = !inserted_ctx;
         {
             JsState &st = js_state();
-            tt::ScopedLock lk(st.mu);
-            tt::ScopedLock rlk(rt->mu);
+            tt::SysvScopedLock lk(st.mu);
+            tt::SysvScopedLock rlk(rt->mu);
             if (inserted_ctx) {
                 ctx_owned = (st.contexts.erase(ctx) != 0);
                 if (ctx_owned) {
@@ -2130,8 +2131,8 @@ static WINAPI JsErrorCode tt_JsCreateContext(JsRuntimeHandle runtime, JsContextR
     ctx->global_obj->prototype = ctx->obj_proto;
     {
         JsState &st = js_state();
-        tt::ScopedLock lk(st.mu);
-        tt::ScopedLock rlk(rt->mu);
+        tt::SysvScopedLock lk(st.mu);
+        tt::SysvScopedLock rlk(rt->mu);
         if (!tt::try_vec_grow(rt->contexts, rt->contexts.size() + 1u) ||
             !tt::try_hash_insert_probe(st.contexts)) {
             rlk.unlock();
@@ -2234,7 +2235,7 @@ static WINAPI JsErrorCode tt_JsGetRuntimeMemoryUsage(JsRuntimeHandle runtime, si
     if (!is_valid_runtime(runtime, &rt)) return JsErrorInvalidArgument;
     size_t usage = 0;
     {
-        tt::ScopedLock lk(rt->mu);
+        tt::SysvScopedLock lk(rt->mu);
         usage = rt->mem_usage;
     }
     *memoryUsage = usage;
@@ -2249,7 +2250,7 @@ static WINAPI JsErrorCode tt_JsGetRuntimeMemoryLimit(JsRuntimeHandle runtime, si
     if (!is_valid_runtime(runtime, &rt)) return JsErrorInvalidArgument;
     size_t limit = 0;
     {
-        tt::ScopedLock lk(rt->mu);
+        tt::SysvScopedLock lk(rt->mu);
         limit = rt->mem_limit;
     }
     *memoryLimit = limit;
@@ -2260,7 +2261,7 @@ static WINAPI JsErrorCode tt_JsSetRuntimeMemoryLimit(JsRuntimeHandle runtime, si
 {
     JsRuntimeObj *rt = nullptr;
     if (!is_valid_runtime(runtime, &rt)) return JsErrorInvalidArgument;
-    tt::ScopedLock lk(rt->mu);
+    tt::SysvScopedLock lk(rt->mu);
     rt->mem_limit = memoryLimit;
     return JsNoError;
 }
@@ -2270,7 +2271,7 @@ static WINAPI JsErrorCode tt_JsSetRuntimeMemoryAllocationCallback(JsRuntimeHandl
     JsRuntimeObj *rt = nullptr;
     if (!is_valid_runtime(runtime, &rt)) return JsErrorInvalidArgument;
     if (allocationCallback && !tt_code_callable((const void *)allocationCallback)) return JsErrorInvalidArgument;
-    tt::ScopedLock lk(rt->mu);
+    tt::SysvScopedLock lk(rt->mu);
     rt->mem_cb = allocationCallback;
     rt->mem_cb_state = callbackState;
     return JsNoError;
@@ -2281,7 +2282,7 @@ static WINAPI JsErrorCode tt_JsSetRuntimeBeforeCollectCallback(JsRuntimeHandle r
     JsRuntimeObj *rt = nullptr;
     if (!is_valid_runtime(runtime, &rt)) return JsErrorInvalidArgument;
     if (beforeCollectCallback && !tt_code_callable((const void *)beforeCollectCallback)) return JsErrorInvalidArgument;
-    tt::ScopedLock lk(rt->mu);
+    tt::SysvScopedLock lk(rt->mu);
     rt->before_collect_cb = beforeCollectCallback;
     rt->before_collect_state = callbackState;
     return JsNoError;
@@ -2302,7 +2303,7 @@ static WINAPI JsErrorCode tt_JsDisableRuntimeExecution(JsRuntimeHandle runtime)
     JsRuntimeObj *rt = nullptr;
     if (!is_valid_runtime(runtime, &rt)) return JsErrorInvalidArgument;
     if (!(rt->attributes & JsRuntimeAttributeAllowScriptInterrupt)) return JsErrorCannotDisableExecution;
-    tt::ScopedLock lk(rt->mu);
+    tt::SysvScopedLock lk(rt->mu);
     rt->exec_disabled = true;
     return JsNoError;
 }
@@ -2311,7 +2312,7 @@ static WINAPI JsErrorCode tt_JsEnableRuntimeExecution(JsRuntimeHandle runtime)
 {
     JsRuntimeObj *rt = nullptr;
     if (!is_valid_runtime(runtime, &rt)) return JsErrorInvalidArgument;
-    tt::ScopedLock lk(rt->mu);
+    tt::SysvScopedLock lk(rt->mu);
     rt->exec_disabled = false;
     return JsNoError;
 }
@@ -2324,7 +2325,7 @@ static WINAPI JsErrorCode tt_JsIsRuntimeExecutionDisabled(JsRuntimeHandle runtim
     if (!is_valid_runtime(runtime, &rt)) return JsErrorInvalidArgument;
     bool disabled = false;
     {
-        tt::ScopedLock lk(rt->mu);
+        tt::SysvScopedLock lk(rt->mu);
         disabled = rt->exec_disabled;
     }
     *isDisabled = disabled;
@@ -3294,7 +3295,7 @@ static WINAPI JsErrorCode tt_JsCreateArrayBuffer(uint32_t byteLength, JsValueRef
         auto *a = static_cast<AbUndo *>(q);
         if (a->buf) tt_heap_free(a->buf);
         if (a->bytes) {
-            tt::ScopedLock lk(a->rt->mu);
+            tt::SysvScopedLock lk(a->rt->mu);
             a->rt->mem_usage = (a->rt->mem_usage > a->bytes) ? (a->rt->mem_usage - a->bytes) : 0;
         }
         delete a;
@@ -4260,7 +4261,7 @@ static WINAPI JsErrorCode tt_JsQueueBackgroundParse(void *parseCtx, void *script
     DWORD id = 0;
     {
         JsState &st = js_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!tt::try_hash_insert_probe(st.bg_jobs)) return JsErrorOutOfMemory;
         do {
             id = st.next_bg_cookie++;
@@ -4270,7 +4271,7 @@ static WINAPI JsErrorCode tt_JsQueueBackgroundParse(void *parseCtx, void *script
     }
     if (!tt_probe_poke_copy(cookie, &id, sizeof id)) {
         JsState &st = js_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.bg_jobs.erase(id);
         return JsErrorNullArgument;
     }
@@ -4282,7 +4283,7 @@ static WINAPI JsErrorCode tt_JsDiscardBackgroundParse(DWORD cookie, void *buffer
     (void)buffer;
     if (cookie == 0) return JsErrorInvalidArgument;
     JsState &st = js_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto it = st.bg_jobs.find(cookie);
     if (it == st.bg_jobs.end()) return JsErrorInvalidArgument;
     st.bg_jobs.erase(it);
@@ -4379,7 +4380,7 @@ static MphPtr get_mph(HANDLE h)
 {
     if (!h) return nullptr;
     MemProtectRegistry &r = mph_reg();
-    tt::ScopedLock lk(r.mu);
+    tt::SysvScopedLock lk(r.mu);
     auto it = r.heaps.find(h);
     if (it == r.heaps.end() || !it->second || it->second->magic != MemProtectHeapObj::kMagic)
         return nullptr;
@@ -4398,7 +4399,7 @@ static WINAPI HRESULT tt_MemProtectHeapCreate(HANDLE *phHeap, DWORD flags)
     bool ins_ok = false;
     {
         MemProtectRegistry &r = mph_reg();
-        tt::ScopedLock lk(r.mu);
+        tt::SysvScopedLock lk(r.mu);
         if (tt::try_hash_insert_probe(r.heaps)) {
             my_gen = ++r.next_gen;
             h->gen = my_gen;
@@ -4411,7 +4412,7 @@ static WINAPI HRESULT tt_MemProtectHeapCreate(HANDLE *phHeap, DWORD flags)
         MphPtr drop;
         {
             MemProtectRegistry &r = mph_reg();
-            tt::ScopedLock lk(r.mu);
+            tt::SysvScopedLock lk(r.mu);
             auto it = r.heaps.find(handle);
             if (it != r.heaps.end() && it->second && it->second->gen == my_gen) {
                 drop = std::move(it->second);
@@ -4428,14 +4429,14 @@ static WINAPI BOOL tt_MemProtectHeapDestroy(HANDLE hHeap)
     MphPtr h;
     {
         MemProtectRegistry &r = mph_reg();
-        tt::ScopedLock lk(r.mu);
+        tt::SysvScopedLock lk(r.mu);
         auto it = r.heaps.find(hHeap);
         if (it == r.heaps.end()) return FALSE;
         h = std::move(it->second);
         r.heaps.erase(it);
     }
     if (h) {
-        tt::ScopedLock lk(h->mu);
+        tt::SysvScopedLock lk(h->mu);
         h->destroyed = true;
     }
     h.reset();
@@ -4450,7 +4451,7 @@ static void *mph_alloc_common(HANDLE hHeap, size_t size)
     if (!p) return nullptr;
     bool dead = false;
     {
-        tt::ScopedLock lk(h->mu);
+        tt::SysvScopedLock lk(h->mu);
         if (h->destroyed || (!h->allocs.count(p) && !tt::try_hash_insert_probe(h->allocs))) {
             dead = true;
         } else {
@@ -4505,7 +4506,7 @@ static WINAPI BOOL tt_MemProtectHeapUnrootAndZero(HANDLE hHeap, void *ptr)
     if (!h) return FALSE;
     size_t sz = 0;
     {
-        tt::ScopedLock lk(h->mu);
+        tt::SysvScopedLock lk(h->mu);
         auto it = h->allocs.find(ptr);
         if (it == h->allocs.end()) return FALSE;
         sz = it->second;
@@ -4521,7 +4522,7 @@ static WINAPI BOOL tt_MemProtectHeapIsValidObject(HANDLE hHeap, void *ptr)
 {
     auto h = ptr ? get_mph(hHeap) : nullptr;
     if (!h) return FALSE;
-    tt::ScopedLock lk(h->mu);
+    tt::SysvScopedLock lk(h->mu);
     return h->allocs.find(ptr) != h->allocs.end() ? TRUE : FALSE;
 }
 
@@ -4529,7 +4530,7 @@ static WINAPI size_t tt_MemProtectHeapMemSize(HANDLE hHeap, void *ptr)
 {
     auto h = ptr ? get_mph(hHeap) : nullptr;
     if (!h) return 0;
-    tt::ScopedLock lk(h->mu);
+    tt::SysvScopedLock lk(h->mu);
     auto it = h->allocs.find(ptr);
     return (it != h->allocs.end()) ? it->second : 0;
 }
@@ -4539,7 +4540,7 @@ static WINAPI BOOL tt_MemProtectHeapCollect(HANDLE hHeap, DWORD flags)
     (void)flags;
     auto h = get_mph(hHeap);
     if (!h) return FALSE;
-    tt::ScopedLock lk(h->mu);
+    tt::SysvScopedLock lk(h->mu);
     if (!h->collection_disabled) h->collect_count++;
     return TRUE;
 }
@@ -4548,7 +4549,7 @@ static WINAPI BOOL tt_MemProtectHeapDisableCollection(HANDLE hHeap)
 {
     auto h = get_mph(hHeap);
     if (!h) return FALSE;
-    tt::ScopedLock lk(h->mu);
+    tt::SysvScopedLock lk(h->mu);
     h->collection_disabled = true;
     return TRUE;
 }
@@ -4557,7 +4558,7 @@ static WINAPI BOOL tt_MemProtectHeapSynchronizeWithCollector(HANDLE hHeap)
 {
     auto h = get_mph(hHeap);
     if (!h) return FALSE;
-    tt::ScopedLock lk(h->mu);
+    tt::SysvScopedLock lk(h->mu);
     h->collect_count++;
     return TRUE;
 }
@@ -4566,7 +4567,7 @@ static WINAPI BOOL tt_MemProtectHeapAddRootSection(HANDLE hHeap, void *start, si
 {
     auto h = start ? get_mph(hHeap) : nullptr;
     if (!h) return FALSE;
-    tt::ScopedLock lk(h->mu);
+    tt::SysvScopedLock lk(h->mu);
     if (h->root_sections.find(start) == h->root_sections.end() &&
         !tt::try_hash_insert_probe(h->root_sections))
         return FALSE;
@@ -4578,7 +4579,7 @@ static WINAPI BOOL tt_MemProtectHeapRemoveRootSection(HANDLE hHeap, void *start)
 {
     auto h = start ? get_mph(hHeap) : nullptr;
     if (!h) return FALSE;
-    tt::ScopedLock lk(h->mu);
+    tt::SysvScopedLock lk(h->mu);
     return h->root_sections.erase(start) > 0 ? TRUE : FALSE;
 }
 
@@ -4590,7 +4591,7 @@ static WINAPI BOOL tt_MemProtectHeapReportHeapSize(HANDLE hHeap, size_t *outSize
     if (!h) return FALSE;
     size_t total = 0;
     {
-        tt::ScopedLock lk(h->mu);
+        tt::SysvScopedLock lk(h->mu);
         total = h->total_bytes;
     }
     *outSize = total;
@@ -4601,7 +4602,7 @@ static WINAPI BOOL tt_MemProtectHeapProtectCurrentThread(HANDLE hHeap)
 {
     auto h = get_mph(hHeap);
     if (!h) return FALSE;
-    tt::ScopedLock lk(h->mu);
+    tt::SysvScopedLock lk(h->mu);
     uintptr_t self = (uintptr_t)pthread_self();
     if (h->protected_threads.find(self) == h->protected_threads.end()) {
         if (!tt::try_hash_insert_probe(h->protected_threads)) return FALSE;
@@ -4614,7 +4615,7 @@ static WINAPI BOOL tt_MemProtectHeapUnprotectCurrentThread(HANDLE hHeap)
 {
     auto h = get_mph(hHeap);
     if (!h) return FALSE;
-    tt::ScopedLock lk(h->mu);
+    tt::SysvScopedLock lk(h->mu);
     h->protected_threads.erase((uintptr_t)pthread_self());
     return TRUE;
 }
@@ -4623,7 +4624,7 @@ static WINAPI BOOL tt_MemProtectHeapNotifyCurrentThreadDetach(HANDLE hHeap)
 {
     auto h = get_mph(hHeap);
     if (!h) return FALSE;
-    tt::ScopedLock lk(h->mu);
+    tt::SysvScopedLock lk(h->mu);
     h->protected_threads.erase((uintptr_t)pthread_self());
     return TRUE;
 }
@@ -4676,7 +4677,7 @@ static void *rnh_alloc_impl(void *heap, size_t size, void (WINAPI *finalizer)(vo
     bool ins_ok = false;
     {
         RecyclerNativeState &s = rnh_state();
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         if (s.allocs.count(p) || tt::try_hash_insert_probe(s.allocs)) {
             s.allocs[p] = { p, size, 1u, true, finalizer };
             ins_ok = true;
@@ -4738,7 +4739,7 @@ static WINAPI BOOL tt_RecyclerNativeHeapCollectGarbageInThread(void *heap)
     bool oom = false;
     {
         RecyclerNativeState &s = rnh_state();
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         size_t cnt = 0;
         for (const auto &kv : s.allocs) if (kv.second.root_ref == 0) cnt++;
         if (cnt > 0 && !tt::try_vec_grow(cs->to_free, cnt)) {
@@ -4779,7 +4780,7 @@ static WINAPI void *tt_RecyclerNativeHeapCreateWeakReference(void *heap, void *o
     if (!w) return nullptr;
     bool ins_ok = false;
     {
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         if (tt::try_hash_insert_probe(s.weaks)) {
             if (s.allocs.find(obj) == s.allocs.end()) {
                 w->target = nullptr;
@@ -5143,7 +5144,7 @@ static DWORD npp_publish_blob(NppBlobObj *b, HBLOB *phBlob)
     bool ins_ok = false;
     {
         NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         if (tt::try_hash_insert_probe(s.blobs)) {
             my_gen = ++s.next_blob_gen;
             b->gen = my_gen;
@@ -5157,7 +5158,7 @@ static DWORD npp_publish_blob(NppBlobObj *b, HBLOB *phBlob)
         bool owned = false;
         {
             NppToolsState &s = npp_state();
-            tt::ScopedLock lk(s.mu);
+            tt::SysvScopedLock lk(s.mu);
             auto it = s.blobs.find(b);
             if (it != s.blobs.end() && (*it)->gen == my_gen) {
                 s.blobs.erase(it);
@@ -5184,7 +5185,7 @@ static WINAPI DWORD tt_DestroyBlob(HBLOB hBlob)
     NppBlobObj *b = nullptr;
     {
         NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
         s.blobs.erase(b);
     }
@@ -5220,7 +5221,7 @@ static WINAPI DWORD tt_DuplicateBlob(HBLOB hSrcBlob, HBLOB *phDstBlob)
     uint64_t my_gen = 0;
     {
         NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         NppBlobObj *src = nullptr;
         if (!npp_valid_blob_locked(s, hSrcBlob, &src)) {
             lk.unlock();
@@ -5242,7 +5243,7 @@ static WINAPI DWORD tt_DuplicateBlob(HBLOB hSrcBlob, HBLOB *phDstBlob)
         bool owned = false;
         {
             NppToolsState &s = npp_state();
-            tt::ScopedLock lk(s.mu);
+            tt::SysvScopedLock lk(s.mu);
             auto it = s.blobs.find(dst);
             if (it != s.blobs.end() && (*it)->gen == my_gen) {
                 s.blobs.erase(it);
@@ -5258,7 +5259,7 @@ static WINAPI DWORD tt_DuplicateBlob(HBLOB hSrcBlob, HBLOB *phDstBlob)
 static WINAPI DWORD tt_LockBlob(HBLOB hBlob)
 {
     NppToolsState &s = npp_state();
-    tt::ScopedLock lk(s.mu);
+    tt::SysvScopedLock lk(s.mu);
     NppBlobObj *b = nullptr;
     if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
     b->lock_count++;
@@ -5268,7 +5269,7 @@ static WINAPI DWORD tt_LockBlob(HBLOB hBlob)
 static WINAPI DWORD tt_UnlockBlob(HBLOB hBlob)
 {
     NppToolsState &s = npp_state();
-    tt::ScopedLock lk(s.mu);
+    tt::SysvScopedLock lk(s.mu);
     NppBlobObj *b = nullptr;
     if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
     if (b->lock_count == 0) return NMERR_NOT_LOCKED_;
@@ -5279,7 +5280,7 @@ static WINAPI DWORD tt_UnlockBlob(HBLOB hBlob)
 static WINAPI DWORD tt_MergeBlob(HBLOB hDstBlob, HBLOB hSrcBlob)
 {
     NppToolsState &s = npp_state();
-    tt::ScopedLock lk(s.mu);
+    tt::SysvScopedLock lk(s.mu);
     NppBlobObj *dst = nullptr, *src = nullptr;
     if (!npp_valid_blob_locked(s, hDstBlob, &dst) || !npp_valid_blob_locked(s, hSrcBlob, &src))
         return NMERR_INVALID_BLOB_;
@@ -5300,7 +5301,7 @@ static WINAPI DWORD tt_RemoveFromBlob(HBLOB hBlob, const char *pOwnerName, const
     std::string tag_l = pTagName ? ascii_lower(tag) : std::string{};
 
     NppToolsState &s = npp_state();
-    tt::ScopedLock lk(s.mu);
+    tt::SysvScopedLock lk(s.mu);
     NppBlobObj *b = nullptr;
     if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
     auto io = b->data.find(own_l);
@@ -5334,7 +5335,7 @@ static WINAPI DWORD tt_SetStringInBlob(HBLOB hBlob, const char *pOwnerName, cons
         !read_guest_astr(pTagName, &tag) || !read_guest_astr(pString, &val))
         return NMERR_INVALID_PARAMETER_;
     NppToolsState &s = npp_state();
-    tt::ScopedLock lk(s.mu);
+    tt::SysvScopedLock lk(s.mu);
     NppBlobObj *b = nullptr;
     if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
     if (!npp_set_str_locked(b, own, cat, tag, val)) return NMERR_OUT_OF_MEMORY_;
@@ -5352,7 +5353,7 @@ static WINAPI DWORD tt_GetStringFromBlob(HBLOB hBlob, const char *pOwnerName, co
         return NMERR_INVALID_PARAMETER_;
     {
         NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         NppBlobObj *b = nullptr;
         if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
         if (!npp_get_str_locked(b, own, cat, tag, &val)) return NMERR_BLOB_ENTRY_DOES_NOT_EXIST_;
@@ -5365,7 +5366,7 @@ static WINAPI DWORD tt_GetStringFromBlob(HBLOB hBlob, const char *pOwnerName, co
     uint64_t reg_gen = 0;
     {
         NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         NppBlobObj *b = nullptr;
         if (!npp_valid_blob_locked(s, hBlob, &b)) reg_err = NMERR_INVALID_BLOB_;
         else if (!tt::try_vec_grow(b->guest_ptrs, b->guest_ptrs.size() + 1u)) reg_err = NMERR_OUT_OF_MEMORY_;
@@ -5377,7 +5378,7 @@ static WINAPI DWORD tt_GetStringFromBlob(HBLOB hBlob, const char *pOwnerName, co
         bool owned = false;
         {
             NppToolsState &s = npp_state();
-            tt::ScopedLock lk(s.mu);
+            tt::SysvScopedLock lk(s.mu);
             NppBlobObj *b = nullptr;
             if (npp_valid_blob_locked(s, hBlob, &b) && b->gen == reg_gen) {
                 for (size_t i = b->guest_ptrs.size(); i-- > 0; ) {
@@ -5412,7 +5413,7 @@ static WINAPI DWORD tt_GetStringsFromBlob(HBLOB hBlob, const char *pOwnerName, c
     std::vector<std::string> vals;
     {
         NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         NppBlobObj *b = nullptr;
         if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
         auto io = b->data.find(own_l);
@@ -5452,7 +5453,7 @@ static WINAPI DWORD tt_GetStringsFromBlob(HBLOB hBlob, const char *pOwnerName, c
     uint64_t reg_gen = 0;
     {
         NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         NppBlobObj *b = nullptr;
         size_t need = 0;
         if (!npp_valid_blob_locked(s, hBlob, &b)) reg_err = NMERR_INVALID_BLOB_;
@@ -5473,7 +5474,7 @@ static WINAPI DWORD tt_GetStringsFromBlob(HBLOB hBlob, const char *pOwnerName, c
         size_t keep = 0;
         {
             NppToolsState &s = npp_state();
-            tt::ScopedLock lk(s.mu);
+            tt::SysvScopedLock lk(s.mu);
             NppBlobObj *b = nullptr;
             if (npp_valid_blob_locked(s, hBlob, &b) && b->gen == reg_gen) {
                 for (size_t j = 0; j < owned.size(); j++) {
@@ -5509,7 +5510,7 @@ static WINAPI DWORD tt_GetBoolFromBlob(HBLOB hBlob, const char *pOwnerName, cons
         return NMERR_INVALID_PARAMETER_;
     {
         NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         NppBlobObj *b = nullptr;
         if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
         if (!npp_get_str_locked(b, own, cat, tag, &val)) return NMERR_BLOB_ENTRY_DOES_NOT_EXIST_;
@@ -5529,7 +5530,7 @@ static WINAPI DWORD tt_SetDwordInBlob(HBLOB hBlob, const char *pOwnerName, const
     if (!read_guest_astr(pOwnerName, &own) || !read_guest_astr(pCategoryName, &cat) || !read_guest_astr(pTagName, &tag))
         return NMERR_INVALID_PARAMETER_;
     NppToolsState &s = npp_state();
-    tt::ScopedLock lk(s.mu);
+    tt::SysvScopedLock lk(s.mu);
     NppBlobObj *b = nullptr;
     if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
     if (!npp_set_str_locked(b, own, cat, tag, buf)) return NMERR_OUT_OF_MEMORY_;
@@ -5546,7 +5547,7 @@ static WINAPI DWORD tt_GetDwordFromBlob(HBLOB hBlob, const char *pOwnerName, con
         return NMERR_INVALID_PARAMETER_;
     {
         NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         NppBlobObj *b = nullptr;
         if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
         if (!npp_get_str_locked(b, own, cat, tag, &val)) return NMERR_BLOB_ENTRY_DOES_NOT_EXIST_;
@@ -5569,7 +5570,7 @@ static WINAPI DWORD tt_SetMacAddressInBlob(HBLOB hBlob, const char *pOwnerName, 
     char buf[16];
     snprintf(buf, sizeof(buf), "%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     NppToolsState &s = npp_state();
-    tt::ScopedLock lk(s.mu);
+    tt::SysvScopedLock lk(s.mu);
     NppBlobObj *b = nullptr;
     if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
     if (!npp_set_str_locked(b, own, cat, tag, buf)) return NMERR_OUT_OF_MEMORY_;
@@ -5586,7 +5587,7 @@ static WINAPI DWORD tt_GetMacAddressFromBlob(HBLOB hBlob, const char *pOwnerName
         return NMERR_INVALID_PARAMETER_;
     {
         NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         NppBlobObj *b = nullptr;
         if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
         if (!npp_get_str_locked(b, own, cat, tag, &val)) return NMERR_BLOB_ENTRY_DOES_NOT_EXIST_;
@@ -5615,7 +5616,7 @@ static WINAPI DWORD tt_SetClassIDInBlob(HBLOB hBlob, const char *pOwnerName, con
     char buf[48];
     tt_guid_format_a(g, buf, sizeof buf, true, true);
     NppToolsState &s = npp_state();
-    tt::ScopedLock lk(s.mu);
+    tt::SysvScopedLock lk(s.mu);
     NppBlobObj *b = nullptr;
     if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
     if (!npp_set_str_locked(b, own, cat, tag, buf)) return NMERR_OUT_OF_MEMORY_;
@@ -5632,7 +5633,7 @@ static WINAPI DWORD tt_GetClassIDFromBlob(HBLOB hBlob, const char *pOwnerName, c
         return NMERR_INVALID_PARAMETER_;
     {
         NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         NppBlobObj *b = nullptr;
         if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
         if (!npp_get_str_locked(b, own, cat, tag, &val)) return NMERR_BLOB_ENTRY_DOES_NOT_EXIST_;
@@ -5652,7 +5653,7 @@ static WINAPI DWORD tt_SetNetworkInfoInBlob(HBLOB hBlob, const NppNetworkInfo *p
     NppNetworkInfo ni;
     memcpy(&ni, pNetInfo, sizeof(ni));
     NppToolsState &s = npp_state();
-    tt::ScopedLock lk(s.mu);
+    tt::SysvScopedLock lk(s.mu);
     NppBlobObj *b = nullptr;
     if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
     b->has_netinfo = true;
@@ -5673,7 +5674,7 @@ static WINAPI DWORD tt_GetNetworkInfoFromBlob(HBLOB hBlob, NppNetworkInfo *pNetI
     NppNetworkInfo ni{};
     {
         NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         NppBlobObj *b = nullptr;
         if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
         if (!b->has_netinfo) return NMERR_BLOB_ENTRY_DOES_NOT_EXIST_;
@@ -5692,7 +5693,7 @@ static WINAPI DWORD tt_GetNPPMacTypeAsNumber(HBLOB hBlob, DWORD *pMacType)
     DWORD ni_mac = 0;
     {
         NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         NppBlobObj *b = nullptr;
         if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
         if (b->has_netinfo) { has_ni = true; ni_mac = b->netinfo.MacType; }
@@ -5721,7 +5722,7 @@ static WINAPI DWORD tt_SetNPPAddressFilterInBlob(HBLOB hBlob, const NppAddressTa
     memcpy(&tbl, pAddressTable, sizeof(tbl));
     if (tbl.nAddressPairs > 8u) return NMERR_INVALID_PARAMETER_;
     NppToolsState &s = npp_state();
-    tt::ScopedLock lk(s.mu);
+    tt::SysvScopedLock lk(s.mu);
     NppBlobObj *b = nullptr;
     if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
     b->has_addr_filter = true;
@@ -5736,7 +5737,7 @@ static WINAPI DWORD tt_GetNPPAddressFilterFromBlob(HBLOB hBlob, NppAddressTable 
     NppAddressTable tbl{};
     {
         NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         NppBlobObj *b = nullptr;
         if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
         if (!b->has_addr_filter) return NMERR_BLOB_ENTRY_DOES_NOT_EXIST_;
@@ -5765,7 +5766,7 @@ static WINAPI DWORD tt_SetNPPEtypeSapFilter(HBLOB hBlob, WORD nSaps, WORD nEtype
         memcpy(etypes.data(), lpEtypeTable, et_bytes);
     }
     NppToolsState &s = npp_state();
-    tt::ScopedLock lk(s.mu);
+    tt::SysvScopedLock lk(s.mu);
     NppBlobObj *b = nullptr;
     if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
     b->has_etype_sap = true;
@@ -5796,7 +5797,7 @@ static WINAPI DWORD tt_GetNPPEtypeSapFilter(HBLOB hBlob, WORD *pnSaps, WORD *pnE
     DWORD flags = 0;
     {
         NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         NppBlobObj *b = nullptr;
         if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
         if (!b->has_etype_sap) return NMERR_BLOB_ENTRY_DOES_NOT_EXIST_;
@@ -5848,7 +5849,7 @@ static WINAPI DWORD tt_SetNPPPatternFilterInBlob(HBLOB hBlob, const void *pExpre
     std::vector<uint8_t> expr(copy_sz);
     memcpy(expr.data(), pExpression, copy_sz);
     NppToolsState &s = npp_state();
-    tt::ScopedLock lk(s.mu);
+    tt::SysvScopedLock lk(s.mu);
     NppBlobObj *b = nullptr;
     if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
     b->has_pattern_filter = true;
@@ -5863,7 +5864,7 @@ static WINAPI DWORD tt_GetNPPPatternFilterFromBlob(HBLOB hBlob, void *pExpressio
     std::vector<uint8_t> expr;
     {
         NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         NppBlobObj *b = nullptr;
         if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
         if (!b->has_pattern_filter || b->pattern_expr.empty()) return NMERR_BLOB_ENTRY_DOES_NOT_EXIST_;
@@ -5880,7 +5881,7 @@ static WINAPI DWORD tt_SetNPPTriggerInBlob(HBLOB hBlob, const NppTrigger *pTrigg
     NppTrigger tr;
     memcpy(&tr, pTrigger, sizeof(tr));
     NppToolsState &s = npp_state();
-    tt::ScopedLock lk(s.mu);
+    tt::SysvScopedLock lk(s.mu);
     NppBlobObj *b = nullptr;
     if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
     b->has_trigger = true;
@@ -5895,7 +5896,7 @@ static WINAPI DWORD tt_GetNPPTriggerFromBlob(HBLOB hBlob, NppTrigger *pTrigger, 
     NppTrigger tr{};
     {
         NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         NppBlobObj *b = nullptr;
         if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
         if (!b->has_trigger) return NMERR_BLOB_ENTRY_DOES_NOT_EXIST_;
@@ -6103,7 +6104,7 @@ static WINAPI DWORD tt_MarshalBlob(HBLOB hBlob, DWORD *pSize, BYTE **ppBuffer)
     std::vector<uint8_t> wire;
     {
         NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         NppBlobObj *b = nullptr;
         if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
         if (!npp_serialize_blob_locked(b, &wire)) return NMERR_OUT_OF_MEMORY_;
@@ -6147,7 +6148,7 @@ static WINAPI DWORD tt_WriteBlobToFile(HBLOB hBlob, const char *pFileName)
     std::vector<uint8_t> wire;
     {
         NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         NppBlobObj *b = nullptr;
         if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
         if (!npp_serialize_blob_locked(b, &wire)) return NMERR_OUT_OF_MEMORY_;
@@ -6198,7 +6199,7 @@ static WINAPI DWORD tt_WriteCrackedBlobToFile(HBLOB hBlob, const char *pFileName
     std::string text;
     {
         NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         NppBlobObj *b = nullptr;
         if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
         size_t need = 0;
@@ -6270,7 +6271,7 @@ static WINAPI DWORD tt_RegCreateBlobKey(HKEY hKey, const char *szBlobName, HBLOB
     std::vector<uint8_t> wire;
     {
         NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         NppBlobObj *b = nullptr;
         if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
         if (!npp_serialize_blob_locked(b, &wire)) return NMERR_OUT_OF_MEMORY_;
@@ -6326,7 +6327,7 @@ static WINAPI DWORD tt_FindUnknownBlobCategories(HBLOB hBlob, const char *pOwner
     if (pKnownCategory && !read_guest_astr(pKnownCategory, &known_cat)) return NMERR_INVALID_PARAMETER_;
     std::string own_l = ascii_lower(own), known_l = ascii_lower(known_cat);
     NppToolsState &s = npp_state();
-    tt::ScopedLock lk(s.mu);
+    tt::SysvScopedLock lk(s.mu);
     NppBlobObj *b = nullptr, *eb = nullptr;
     if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
     if (hErrorBlob) npp_valid_blob_locked(s, hErrorBlob, &eb);
@@ -6352,7 +6353,7 @@ static WINAPI DWORD tt_FindUnknownBlobTags(HBLOB hBlob, const char *pOwnerName, 
     if (pKnownTag && !read_guest_astr(pKnownTag, &known_tag)) return NMERR_INVALID_PARAMETER_;
     std::string own_l = ascii_lower(own), cat_l = ascii_lower(cat), known_l = ascii_lower(known_tag);
     NppToolsState &s = npp_state();
-    tt::ScopedLock lk(s.mu);
+    tt::SysvScopedLock lk(s.mu);
     NppBlobObj *b = nullptr, *eb = nullptr;
     if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
     if (hErrorBlob) npp_valid_blob_locked(s, hErrorBlob, &eb);
@@ -6409,7 +6410,7 @@ static bool npp_blob_matches_filter_locked(const NppBlobObj *candidate, const Np
 static WINAPI DWORD tt_FilterNPPBlob(HBLOB hBlob, HBLOB hFilterBlob)
 {
     NppToolsState &s = npp_state();
-    tt::ScopedLock lk(s.mu);
+    tt::SysvScopedLock lk(s.mu);
     NppBlobObj *b = nullptr, *f = nullptr;
     if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
     if (hFilterBlob && !npp_valid_blob_locked(s, hFilterBlob, &f)) return NMERR_INVALID_BLOB_;
@@ -6419,7 +6420,7 @@ static WINAPI DWORD tt_FilterNPPBlob(HBLOB hBlob, HBLOB hFilterBlob)
 static WINAPI BOOL tt_IsRemoteNPP(HBLOB hBlob)
 {
     NppToolsState &s = npp_state();
-    tt::ScopedLock lk(s.mu);
+    tt::SysvScopedLock lk(s.mu);
     NppBlobObj *b = nullptr;
     if (!npp_valid_blob_locked(s, hBlob, &b)) return FALSE;
     if (b->has_netinfo && (b->netinfo.Flags & NETWORKINFO_FLAGS_REMOTE_NAL_)) return TRUE;
@@ -6468,7 +6469,7 @@ static WINAPI DWORD tt_GetNPPBlobTable(HBLOB hFilterBlob, NppBlobTable **ppBlobT
     uint64_t my_gen = 0;
     {
         NppToolsState &s = npp_state();
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         if (hFilterBlob) {
             NppBlobObj *f = nullptr;
             if (!npp_valid_blob_locked(s, hFilterBlob, &f)) { lk.unlock(); delete cand; return NMERR_INVALID_BLOB_; }
@@ -6494,7 +6495,7 @@ static WINAPI DWORD tt_GetNPPBlobTable(HBLOB hFilterBlob, NppBlobTable **ppBlobT
         bool owned = false;
         {
             NppToolsState &s = npp_state();
-            tt::ScopedLock lk(s.mu);
+            tt::SysvScopedLock lk(s.mu);
             auto it = s.blobs.find(cand);
             if (it != s.blobs.end() && (*it)->gen == my_gen) { s.blobs.erase(it); owned = true; }
         }
@@ -6508,7 +6509,7 @@ static WINAPI DWORD tt_GetNPPBlobTable(HBLOB hFilterBlob, NppBlobTable **ppBlobT
         bool owned = false;
         {
             NppToolsState &s = npp_state();
-            tt::ScopedLock lk(s.mu);
+            tt::SysvScopedLock lk(s.mu);
             auto it = s.blobs.find(cand);
             if (it != s.blobs.end() && (*it)->gen == my_gen) { s.blobs.erase(it); owned = true; }
         }
@@ -6650,7 +6651,7 @@ static WINAPI void *tt_NmHeapAllocate(DWORD dwBytes)
 {
     NppToolsState &s = npp_state();
     {
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         if (dwBytes > s.heap_max_size || s.heap_cur_size > s.heap_max_size - (size_t)dwBytes)
             return nullptr;
         s.heap_cur_size += dwBytes;
@@ -6658,7 +6659,7 @@ static WINAPI void *tt_NmHeapAllocate(DWORD dwBytes)
     void *p = tt_heap_alloc(dwBytes ? dwBytes : 1u, true);
     bool oom = false;
     {
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         if (!p || (s.heap_allocs.find(p) == s.heap_allocs.end() && !tt::try_hash_insert_probe(s.heap_allocs))) {
             s.heap_cur_size = (s.heap_cur_size >= dwBytes) ? (s.heap_cur_size - dwBytes) : 0;
             oom = true;
@@ -6678,7 +6679,7 @@ static WINAPI BOOL tt_NmHeapFree(void *lpMem)
     if (!lpMem) return TRUE;
     NppToolsState &s = npp_state();
     {
-        tt::ScopedLock lk(s.mu);
+        tt::SysvScopedLock lk(s.mu);
         auto it = s.heap_allocs.find(lpMem);
         if (it == s.heap_allocs.end()) return FALSE;
         s.heap_cur_size = (s.heap_cur_size >= it->second) ? (s.heap_cur_size - it->second) : 0;
@@ -6741,7 +6742,7 @@ static WINAPI BOOL tt_NmAddUsedEntry(void *pEntry)
 {
     if (!pEntry) return FALSE;
     NppToolsState &s = npp_state();
-    tt::ScopedLock lk(s.mu);
+    tt::SysvScopedLock lk(s.mu);
     if (s.used_entries.find(pEntry) != s.used_entries.end()) return FALSE;
     if (!tt::try_hash_insert_probe(s.used_entries)) return FALSE;
     return s.used_entries.insert(pEntry).second ? TRUE : FALSE;
@@ -6751,7 +6752,7 @@ static WINAPI BOOL tt_NmRemoveUsedEntry(void *pEntry)
 {
     if (!pEntry) return FALSE;
     NppToolsState &s = npp_state();
-    tt::ScopedLock lk(s.mu);
+    tt::SysvScopedLock lk(s.mu);
     return s.used_entries.erase(pEntry) > 0 ? TRUE : FALSE;
 }
 
@@ -6785,7 +6786,7 @@ static CDECL BOOL tt_RaiseNMEvent(HMODULE hInstance, WORD EventType, DWORD Event
         if (!tt_peek_copy(rec.payload.data(), lpvData, dwDataSize)) return FALSE;
     }
     NppToolsState &s = npp_state();
-    tt::ScopedLock lk(s.mu);
+    tt::SysvScopedLock lk(s.mu);
     if (!tt::try_vec_grow(s.events, s.events.size() + 1u)) return FALSE;
     s.events.push_back(std::move(rec));
     return TRUE;
@@ -6799,7 +6800,7 @@ static WINAPI BOOL tt_SendEvent(void *pEventData)
     NppEventRecord rec;
     rec.id = ev_id;
     NppToolsState &s = npp_state();
-    tt::ScopedLock lk(s.mu);
+    tt::SysvScopedLock lk(s.mu);
     if (!tt::try_vec_grow(s.events, s.events.size() + 1u)) return FALSE;
     s.events.push_back(std::move(rec));
     return TRUE;
@@ -6812,14 +6813,14 @@ static WINAPI void tt_ClearEventData(void *pEventData)
         memcpy(pEventData, &z, sizeof(z));
     }
     NppToolsState &s = npp_state();
-    tt::ScopedLock lk(s.mu);
+    tt::SysvScopedLock lk(s.mu);
     s.events.clear();
 }
 
 static WINAPI void tt_ReleaseEventSystem(void)
 {
     NppToolsState &s = npp_state();
-    tt::ScopedLock lk(s.mu);
+    tt::SysvScopedLock lk(s.mu);
     s.events.clear();
     s.events.shrink_to_fit();
 }

@@ -9,6 +9,7 @@
  * FwpmFreeMemory0() releases the entire deep graph cleanly and safely.
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "util/ascii.h"
 #include "util/code_ptr.h"
 #include "util/fiber_tls.h"
@@ -1097,7 +1098,7 @@ void *fwp_alloc(size_t sz)
     bool inserted = false;
     {
         AllocTracker &t = alloc_tracker();
-        tt::ScopedLock g(t.lock);
+        tt::SysvScopedLock g(t.lock);
         if (tt::try_hash_insert_probe(t.live)) {
             t.live.insert(p);
             inserted = true;
@@ -1113,7 +1114,7 @@ void fwp_free(void *p)
     bool owned = false;
     {
         AllocTracker &t = alloc_tracker();
-        tt::ScopedLock g(t.lock);
+        tt::SysvScopedLock g(t.lock);
         auto it = t.live.find(p);
         if (it != t.live.end()) { t.live.erase(it); owned = true; }
     }
@@ -2245,7 +2246,7 @@ void drain_retired_cbs()
     }, /*at_end=*/true);
     ActiveSubCb *retired = nullptr;
     {
-        tt::ScopedLock g(eng->lock);
+        tt::SysvScopedLock g(eng->lock);
         retired = eng->retired_cbs;
         __atomic_store_n(&eng->retired_cbs, (ActiveSubCb *)nullptr, __ATOMIC_RELEASE);
         repush.held(retired);
@@ -2482,7 +2483,7 @@ DWORD generic_enum_next(HANDLE engineHandle, HANDLE enumHandle, EnumKind expecte
     UINT32 got = 0;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         auto it = eng.enums.find(enumHandle);
         if (it == eng.enums.end() || it->second.engine != engineHandle || it->second.kind != expected_kind)
@@ -2501,7 +2502,7 @@ DWORD generic_enum_destroy(HANDLE engineHandle, HANDLE enumHandle, EnumKind expe
 {
     if (!enumHandle) return FWP_E_NULL_POINTER_;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     auto it = eng.enums.find(enumHandle);
     if (it == eng.enums.end() || it->second.engine != engineHandle || it->second.kind != expected_kind)
@@ -2520,7 +2521,7 @@ DWORD get_object(HANDLE engineHandle, Out **out, Fn &&find_and_marshal)
     Out *res = nullptr;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         if (DWORD err = find_and_marshal(eng, eng.read_db_locked(engineHandle), &res)) return err;
     }
@@ -2541,7 +2542,7 @@ DWORD create_enum(HANDLE engineHandle, EnumKind kind, HANDLE *enumHandle, Fill &
     HANDLE h;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         EnumRec er;
         er.kind = kind;
@@ -2553,7 +2554,7 @@ DWORD create_enum(HANDLE engineHandle, EnumKind kind, HANDLE *enumHandle, Fill &
     }
     if (!tt_poke(enumHandle, h)) {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         eng.enums.erase(h);
         return FWP_E_INVALID_PARAMETER_;
     }
@@ -3072,7 +3073,7 @@ void dispatch_notifs(std::vector<DispatchedNotif> &notifs)
             tt_retire_drain_mark(&g_fwpuclnt_drain_hook);
         }, true);
         {
-            tt::ScopedLock g(eng.lock);
+            tt::SysvScopedLock g(eng.lock);
             if (!n.sub->unsubscribed && n.sub->callback) {
                 rec = new (std::nothrow) ActiveSubCb{ n.sub, self };
                 if (rec) {
@@ -3120,7 +3121,7 @@ void dispatch_notifs(std::vector<DispatchedNotif> &notifs)
             }
         }
         {
-            tt::ScopedLock g(eng.lock);
+            tt::SysvScopedLock g(eng.lock);
             sub_cb_done_locked(eng, rec);
             cb_unwind.end();
         }
@@ -3239,7 +3240,7 @@ DWORD generic_subscribe(HANDLE engineHandle, SubKind kind, UINT32 flags, SubTemp
     HANDLE h = nullptr;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         SessionRec *s = eng.find_session_locked(engineHandle);
         if (!s) return FwpEngine::invalid_engine_err(engineHandle);
         if (!tt::try_hash_insert_probe(eng.subs)) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
@@ -3256,7 +3257,7 @@ DWORD generic_subscribe(HANDLE engineHandle, SubKind kind, UINT32 flags, SubTemp
     }
     if (!tt_poke(changeHandle, h)) {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         auto it = eng.subs.find(h);
         if (it != eng.subs.end()) {
             FwpSubPtr drop_sub = it->second;
@@ -3274,7 +3275,7 @@ DWORD generic_unsubscribe(HANDLE engineHandle, HANDLE changeHandle, SubKind expe
     if (!changeHandle) return FWP_E_NULL_POINTER_;
     tt_undo_left();
     FwpEngine &eng = engine();
-    tt::ScopedLock lk(eng.lock);
+    tt::SysvScopedLock lk(eng.lock);
     if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     auto it = eng.subs.find(changeHandle);
     if (it == eng.subs.end() || it->second->engine != engineHandle || it->second->kind != expected_kind)
@@ -3297,7 +3298,7 @@ DWORD generic_subscriptions_get(HANDLE engineHandle, SubKind kind, OutSub ***ent
     std::vector<FwpSubPtr> snap;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         size_t n = 0;
         for (const auto &kv : eng.subs) {
@@ -3376,7 +3377,7 @@ static WINAPI DWORD tt_FwpmEngineOpen0(const WCHAR *serverName, UINT32 authnServ
     GUID my_key{};
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         if (!tt::try_hash_insert_probe(eng.sessions)) return 8u /* ERROR_NOT_ENOUGH_MEMORY */;
         if (is_zero_guid(sr.key)) sr.key = gen_guid(eng.guid_seq++);
         my_key = sr.key;
@@ -3386,7 +3387,7 @@ static WINAPI DWORD tt_FwpmEngineOpen0(const WCHAR *serverName, UINT32 authnServ
     }
     if (!tt_probe_poke_copy(engineHandle, &h, sizeof h)) {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         auto it = eng.sessions.find(h);
         if (it != eng.sessions.end() && memcmp(&it->second.key, &my_key, sizeof my_key) == 0)
             eng.sessions.erase(it);
@@ -3403,7 +3404,7 @@ static WINAPI DWORD tt_FwpmEngineClose0(HANDLE engineHandle)
     tt_undo_left();
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock lk(eng.lock);
+        tt::SysvScopedLock lk(eng.lock);
         auto sit = eng.sessions.find(engineHandle);
         if (sit == eng.sessions.end()) return FWP_E_INVALID_PARAMETER_;
         bool is_dynamic = (sit->second.flags & FWPM_SESSION_FLAG_DYNAMIC_) != 0;
@@ -3473,7 +3474,7 @@ static WINAPI DWORD tt_FwpmTransactionBegin0(HANDLE engineHandle, UINT32 flags)
 {
     if (flags & ~FWPM_TXN_READ_ONLY_) return FWP_E_INVALID_FLAGS_;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     SessionRec *s = eng.find_session_locked(engineHandle);
     if (!s) return FwpEngine::invalid_engine_err(engineHandle);
     if (s->in_txn) return FWP_E_TXN_IN_PROGRESS_;
@@ -3494,7 +3495,7 @@ static WINAPI DWORD tt_FwpmTransactionCommit0(HANDLE engineHandle)
     std::vector<DispatchedNotif> notifs;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         SessionRec *s = eng.find_session_locked(engineHandle);
         if (!s) return FwpEngine::invalid_engine_err(engineHandle);
         if (!s->in_txn) return FWP_E_NO_TXN_IN_PROGRESS_;
@@ -3517,7 +3518,7 @@ static WINAPI DWORD tt_FwpmTransactionAbort0(HANDLE engineHandle)
 {
     DbSnapshot dropped;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     SessionRec *s = eng.find_session_locked(engineHandle);
     if (!s) return FwpEngine::invalid_engine_err(engineHandle);
     if (!s->in_txn) return FWP_E_NO_TXN_IN_PROGRESS_;
@@ -3562,7 +3563,7 @@ static WINAPI DWORD tt_FwpmProviderAdd0(HANDLE engineHandle, const FWPM_PROVIDER
     std::vector<DispatchedNotif> notifs;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         SessionRec *s = nullptr;
         if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
         if ((s->flags & FWPM_SESSION_FLAG_DYNAMIC_) && (rec.flags & FWPM_PROVIDER_FLAG_PERSISTENT_))
@@ -3587,7 +3588,7 @@ static WINAPI DWORD tt_FwpmProviderDeleteByKey0(HANDLE engineHandle, const GUID 
     std::vector<DispatchedNotif> notifs;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         SessionRec *s = nullptr;
         if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
         DbSnapshot &db = eng.write_db_locked(engineHandle);
@@ -3687,7 +3688,7 @@ static WINAPI DWORD tt_FwpmSubLayerAdd0(HANDLE engineHandle, const FWPM_SUBLAYER
     std::vector<DispatchedNotif> notifs;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         SessionRec *s = nullptr;
         if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
         if ((s->flags & FWPM_SESSION_FLAG_DYNAMIC_) && (rec.flags & FWPM_SUBLAYER_FLAG_PERSISTENT_))
@@ -3717,7 +3718,7 @@ static WINAPI DWORD tt_FwpmSubLayerDeleteByKey0(HANDLE engineHandle, const GUID 
     std::vector<DispatchedNotif> notifs;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         SessionRec *s = nullptr;
         if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
         DbSnapshot &db = eng.write_db_locked(engineHandle);
@@ -3828,7 +3829,7 @@ static WINAPI DWORD tt_FwpmCalloutAdd0(HANDLE engineHandle, const FWPM_CALLOUT0_
     std::vector<DispatchedNotif> notifs;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         SessionRec *s = nullptr;
         if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
         if ((s->flags & FWPM_SESSION_FLAG_DYNAMIC_) && (rec.flags & FWPM_CALLOUT_FLAG_PERSISTENT_))
@@ -3859,7 +3860,7 @@ static WINAPI DWORD tt_FwpmCalloutDeleteById0(HANDLE engineHandle, UINT32 id)
     std::vector<DispatchedNotif> notifs;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         SessionRec *s = nullptr;
         if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
         DbSnapshot &db = eng.write_db_locked(engineHandle);
@@ -3888,7 +3889,7 @@ static WINAPI DWORD tt_FwpmCalloutDeleteByKey0(HANDLE engineHandle, const GUID *
     std::vector<DispatchedNotif> notifs;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         SessionRec *s = nullptr;
         if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
         DbSnapshot &db = eng.write_db_locked(engineHandle);
@@ -4104,7 +4105,7 @@ static WINAPI DWORD tt_FwpmFilterAdd0(HANDLE engineHandle, const FWPM_FILTER0_W 
     std::vector<DispatchedNotif> notifs;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         SessionRec *s = nullptr;
         if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
         if ((s->flags & FWPM_SESSION_FLAG_DYNAMIC_) && (rec.flags & FWPM_FILTER_FLAG_PERSISTENT_))
@@ -4160,7 +4161,7 @@ static WINAPI DWORD tt_FwpmFilterDeleteById0(HANDLE engineHandle, UINT64 id)
     std::vector<DispatchedNotif> notifs;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         SessionRec *s = nullptr;
         if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
         DbSnapshot &db = eng.write_db_locked(engineHandle);
@@ -4187,7 +4188,7 @@ static WINAPI DWORD tt_FwpmFilterDeleteByKey0(HANDLE engineHandle, const GUID *k
     std::vector<DispatchedNotif> notifs;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         SessionRec *s = nullptr;
         if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
         DbSnapshot &db = eng.write_db_locked(engineHandle);
@@ -4496,7 +4497,7 @@ static WINAPI DWORD tt_FwpmEngineGetOption0(HANDLE engineHandle, UINT32 option, 
     UINT32 cur = 0;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         cur = eng.engine_options[option];
     }
@@ -4533,7 +4534,7 @@ static WINAPI DWORD tt_FwpmEngineSetOption0(HANDLE engineHandle, UINT32 option, 
     }
 
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     SessionRec *s = eng.find_session_locked(engineHandle);
     if (!s) return FwpEngine::invalid_engine_err(engineHandle);
     if (s->flags & FWPM_SESSION_FLAG_DYNAMIC_) return FWP_E_DYNAMIC_SESSION_IN_PROGRESS_;
@@ -4550,7 +4551,7 @@ static WINAPI DWORD tt_FwpmEngineGetSecurityInfo0(HANDLE engineHandle, UINT32 se
     SecurityDescRec snap;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         snap = eng.engine_sd;
     }
@@ -4566,7 +4567,7 @@ static WINAPI DWORD tt_FwpmEngineSetSecurityInfo0(HANDLE engineHandle, UINT32 se
     SecurityInfoPatch patch;
     if (DWORD e = parse_security_info_patch(securityInfo, sidOwner, sidGroup, dacl, sacl, patch)) return e;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     SessionRec *s = eng.find_session_locked(engineHandle);
     if (!s) return FwpEngine::invalid_engine_err(engineHandle);
     if (s->in_txn || eng.active_write_txn) return FWP_E_TXN_IN_PROGRESS_;
@@ -4581,7 +4582,7 @@ static WINAPI DWORD tt_FwpmNetEventsGetSecurityInfo0(HANDLE engineHandle, UINT32
     SecurityDescRec snap;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         snap = eng.net_events_sd;
     }
@@ -4597,7 +4598,7 @@ static WINAPI DWORD tt_FwpmNetEventsSetSecurityInfo0(HANDLE engineHandle, UINT32
     SecurityInfoPatch patch;
     if (DWORD e = parse_security_info_patch(securityInfo, sidOwner, sidGroup, dacl, sacl, patch)) return e;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     SessionRec *s = eng.find_session_locked(engineHandle);
     if (!s) return FwpEngine::invalid_engine_err(engineHandle);
     if (s->in_txn || eng.active_write_txn) return FWP_E_TXN_IN_PROGRESS_;
@@ -4614,7 +4615,7 @@ static WINAPI DWORD tt_FwpmCalloutGetSecurityInfoByKey0(HANDLE engineHandle, con
     SecurityDescRec snap;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         const DbSnapshot &db = eng.read_db_locked(engineHandle);
         bool found = false;
@@ -4635,7 +4636,7 @@ static WINAPI DWORD tt_FwpmCalloutSetSecurityInfoByKey0(HANDLE engineHandle, con
     SecurityInfoPatch patch;
     if (DWORD e = parse_security_info_patch(securityInfo, sidOwner, sidGroup, dacl, sacl, patch)) return e;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     SessionRec *s = nullptr;
     if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
     DbSnapshot &db = eng.write_db_locked(engineHandle);
@@ -4652,7 +4653,7 @@ static WINAPI DWORD tt_FwpmFilterGetSecurityInfoByKey0(HANDLE engineHandle, cons
     SecurityDescRec snap;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         const DbSnapshot &db = eng.read_db_locked(engineHandle);
         bool found = false;
@@ -4673,7 +4674,7 @@ static WINAPI DWORD tt_FwpmFilterSetSecurityInfoByKey0(HANDLE engineHandle, cons
     SecurityInfoPatch patch;
     if (DWORD e = parse_security_info_patch(securityInfo, sidOwner, sidGroup, dacl, sacl, patch)) return e;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     SessionRec *s = nullptr;
     if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
     DbSnapshot &db = eng.write_db_locked(engineHandle);
@@ -4690,7 +4691,7 @@ static WINAPI DWORD tt_FwpmLayerGetSecurityInfoByKey0(HANDLE engineHandle, const
     SecurityDescRec snap;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         bool found = false;
         for (const auto &l : eng.layers) if (l.key == k) { snap = l.sd; found = true; break; }
@@ -4710,7 +4711,7 @@ static WINAPI DWORD tt_FwpmLayerSetSecurityInfoByKey0(HANDLE engineHandle, const
     SecurityInfoPatch patch;
     if (DWORD e = parse_security_info_patch(securityInfo, sidOwner, sidGroup, dacl, sacl, patch)) return e;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     SessionRec *s = eng.find_session_locked(engineHandle);
     if (!s) return FwpEngine::invalid_engine_err(engineHandle);
     if (s->in_txn || eng.active_write_txn) return FWP_E_TXN_IN_PROGRESS_;
@@ -4727,7 +4728,7 @@ static WINAPI DWORD tt_FwpmProviderGetSecurityInfoByKey0(HANDLE engineHandle, co
     SecurityDescRec snap;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         const DbSnapshot &db = eng.read_db_locked(engineHandle);
         bool found = false;
@@ -4748,7 +4749,7 @@ static WINAPI DWORD tt_FwpmProviderSetSecurityInfoByKey0(HANDLE engineHandle, co
     SecurityInfoPatch patch;
     if (DWORD e = parse_security_info_patch(securityInfo, sidOwner, sidGroup, dacl, sacl, patch)) return e;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     SessionRec *s = nullptr;
     if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
     DbSnapshot &db = eng.write_db_locked(engineHandle);
@@ -4765,7 +4766,7 @@ static WINAPI DWORD tt_FwpmProviderContextGetSecurityInfoByKey0(HANDLE engineHan
     SecurityDescRec snap;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         const DbSnapshot &db = eng.read_db_locked(engineHandle);
         bool found = false;
@@ -4786,7 +4787,7 @@ static WINAPI DWORD tt_FwpmProviderContextSetSecurityInfoByKey0(HANDLE engineHan
     SecurityInfoPatch patch;
     if (DWORD e = parse_security_info_patch(securityInfo, sidOwner, sidGroup, dacl, sacl, patch)) return e;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     SessionRec *s = nullptr;
     if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
     DbSnapshot &db = eng.write_db_locked(engineHandle);
@@ -4803,7 +4804,7 @@ static WINAPI DWORD tt_FwpmSubLayerGetSecurityInfoByKey0(HANDLE engineHandle, co
     SecurityDescRec snap;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
         const DbSnapshot &db = eng.read_db_locked(engineHandle);
         bool found = false;
@@ -4824,7 +4825,7 @@ static WINAPI DWORD tt_FwpmSubLayerSetSecurityInfoByKey0(HANDLE engineHandle, co
     SecurityInfoPatch patch;
     if (DWORD e = parse_security_info_patch(securityInfo, sidOwner, sidGroup, dacl, sacl, patch)) return e;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     SessionRec *s = nullptr;
     if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
     DbSnapshot &db = eng.write_db_locked(engineHandle);
@@ -4844,7 +4845,7 @@ static WINAPI DWORD tt_FwpmProviderContextAdd0(HANDLE engineHandle, const FWPM_P
     std::vector<DispatchedNotif> notifs;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         SessionRec *s = nullptr;
         if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
         if ((s->flags & FWPM_SESSION_FLAG_DYNAMIC_) && (rec.flags & FWPM_PROVIDER_CONTEXT_FLAG_PERSISTENT_))
@@ -4875,7 +4876,7 @@ static WINAPI DWORD tt_FwpmProviderContextDeleteById0(HANDLE engineHandle, UINT6
     std::vector<DispatchedNotif> notifs;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         SessionRec *s = nullptr;
         if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
         DbSnapshot &db = eng.write_db_locked(engineHandle);
@@ -4905,7 +4906,7 @@ static WINAPI DWORD tt_FwpmProviderContextDeleteByKey0(HANDLE engineHandle, cons
     std::vector<DispatchedNotif> notifs;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         SessionRec *s = nullptr;
         if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
         DbSnapshot &db = eng.write_db_locked(engineHandle);
@@ -4980,7 +4981,7 @@ static WINAPI DWORD tt_FwpmProviderContextCreateEnumHandle0(HANDLE engineHandle,
     });
 }
 
-static WINAPI DWORD tt_FwpmProviderContextEnum0(HANDLE engineHandle, HANDLE enumHandle, UINT32 numEntriesRequested,
+[[gnu::noinline]] static WINAPI DWORD tt_FwpmProviderContextEnum0(HANDLE engineHandle, HANDLE enumHandle, UINT32 numEntriesRequested,
                                                 FWPM_PROVIDER_CONTEXT0_W ***entries, UINT32 *numEntriesReturned)
 {
     if (DWORD e = probe_write_out(entries)) return e;
@@ -5193,7 +5194,7 @@ static WINAPI DWORD tt_FwpmSubLayerSubscriptionsGet0(HANDLE engineHandle, FWPM_S
 }
 
 /* ---- NetEvent Enumeration ---- */
-static WINAPI DWORD tt_FwpmNetEventCreateEnumHandle0(HANDLE engineHandle, const FWPM_NET_EVENT_ENUM_TEMPLATE0_W *tmpl, HANDLE *enumHandle)
+[[gnu::noinline]] static WINAPI DWORD tt_FwpmNetEventCreateEnumHandle0(HANDLE engineHandle, const FWPM_NET_EVENT_ENUM_TEMPLATE0_W *tmpl, HANDLE *enumHandle)
 {
     if (DWORD e = probe_write_out(enumHandle)) return e;
     *enumHandle = nullptr;
@@ -5285,7 +5286,7 @@ static WINAPI DWORD tt_FwpmIPsecTunnelAdd0(HANDLE engineHandle, UINT32 flags,
     }
 
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     SessionRec *s = nullptr;
     if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
     bool is_dyn = (s->flags & FWPM_SESSION_FLAG_DYNAMIC_) != 0;
@@ -5310,7 +5311,7 @@ static WINAPI DWORD tt_FwpmIPsecTunnelDeleteByKey0(HANDLE engineHandle, const GU
     GUID k = {};
     if (DWORD e = probe_read_struct(key, k)) return e;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     SessionRec *s = nullptr;
     if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
     return FWP_E_NOT_FOUND_;   /* (q1440.ipsec.FwpmIPsecTunnelDeleteByKey0.unknown) */
@@ -5323,7 +5324,7 @@ static WINAPI DWORD tt_FwpsOpenToken0(HANDLE engineHandle, LUID_W modifiedId, DW
     *accessToken = nullptr;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     }
     if (modifiedId.LowPart == 0 && modifiedId.HighPart == 0) return FWP_E_NOT_FOUND_;
@@ -5376,7 +5377,7 @@ static WINAPI DWORD tt_IPsecGetStatistics0(HANDLE engineHandle, IPSEC_STATISTICS
     if (DWORD e = probe_write_out(ipsecStatistics)) return e;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     }
     memset(ipsecStatistics, 0, sizeof *ipsecStatistics);
@@ -5394,7 +5395,7 @@ static WINAPI DWORD tt_IPsecSaContextCreate0(HANDLE engineHandle, const IPSEC_TR
     if (tr.trafficType >= IPSEC_TRAFFIC_TYPE_MAX_) return FWP_E_INVALID_PARAMETER_;
 
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     SessionRec *s = eng.find_session_locked(engineHandle);
     if (!s) return FwpEngine::invalid_engine_err(engineHandle);
     if (s->in_txn) return FWP_E_TXN_IN_PROGRESS_;
@@ -5406,7 +5407,7 @@ static WINAPI DWORD tt_IPsecSaContextCreate0(HANDLE engineHandle, const IPSEC_TR
 static DWORD unknown_sa_context(HANDLE engineHandle)
 {
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     SessionRec *s = eng.find_session_locked(engineHandle);
     if (!s) return FwpEngine::invalid_engine_err(engineHandle);
     return s->in_txn ? FWP_E_TXN_IN_PROGRESS_ : FWP_E_NOT_FOUND_;
@@ -5475,7 +5476,7 @@ static WINAPI DWORD tt_IPsecSaContextGetById0(HANDLE engineHandle, UINT64, IPSEC
     if (DWORD e = probe_write_out(saContext)) return e;
     *saContext = nullptr;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     return eng.find_session_locked(engineHandle) ? FWP_E_NOT_FOUND_ : FwpEngine::invalid_engine_err(engineHandle);
 }
 
@@ -5484,7 +5485,7 @@ static WINAPI DWORD tt_IPsecSaContextGetSpi0(HANDLE engineHandle, UINT64, const 
     if (!getSpi || !tt_mem_readable(getSpi, sizeof(UINT32) * 4)) return FWP_E_INVALID_PARAMETER_;
     if (DWORD e = probe_write_out(inboundSpi)) return e;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     return eng.find_session_locked(engineHandle) ? FWP_E_NOT_FOUND_ : FwpEngine::invalid_engine_err(engineHandle);
 }
 
@@ -5530,7 +5531,7 @@ static WINAPI DWORD tt_IPsecSaInitiateAsync0(HANDLE engineHandle, void *traffic,
     if (saContext && !tt_mem_writable(saContext, sizeof(void *))) return FWP_E_INVALID_PARAMETER_;
     if (traffic && !tt_mem_readable(traffic, sizeof(UINT32))) return FWP_E_INVALID_PARAMETER_;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     return ERROR_NOT_SUPPORTED;
 }
@@ -5540,7 +5541,7 @@ static WINAPI DWORD tt_IPsecKeyModuleAdd0(HANDLE engineHandle, const void *keyMo
     (void)sd;
     if (!keyModule || !tt_mem_readable(keyModule, sizeof(GUID))) return FWP_E_INVALID_PARAMETER_;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     return ERROR_NOT_SUPPORTED;
 }
@@ -5549,7 +5550,7 @@ static WINAPI DWORD tt_IPsecKeyModuleDelete0(HANDLE engineHandle, const void *ke
 {
     if (!keyModuleId || !tt_mem_readable(keyModuleId, sizeof(GUID))) return FWP_E_INVALID_PARAMETER_;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     return 0;
 }
@@ -5558,7 +5559,7 @@ static WINAPI DWORD tt_IPsecKeyModuleCompleteAcquire0(HANDLE engineHandle, UINT6
 {
     (void)acquireId; (void)saContext;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     return ERROR_NOT_SUPPORTED;
 }
@@ -5585,7 +5586,7 @@ static WINAPI DWORD tt_IkeextGetStatistics0(HANDLE engineHandle, void *ikeextSta
     if (!ikeextStatistics || !tt_mem_writable(ikeextStatistics, IKEEXT_STATS_SZ)) return FWP_E_INVALID_PARAMETER_;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     }
     memset(ikeextStatistics, 0, IKEEXT_STATS_SZ);
@@ -5621,7 +5622,7 @@ static WINAPI DWORD tt_IkeextSaGetById0(HANDLE engineHandle, UINT64 id, void **s
     if (DWORD e = probe_write_out(sa)) return e;
     *sa = nullptr;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     return FWP_E_NOT_FOUND_;
 }
@@ -5630,7 +5631,7 @@ static WINAPI DWORD tt_IkeextSaDeleteById0(HANDLE engineHandle, UINT64 id)
 {
     (void)id;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     return FWP_E_NOT_FOUND_;
 }
@@ -5658,7 +5659,7 @@ static WINAPI DWORD tt_FwpmDiagnoseNetFailure0(HANDLE engineHandle, const void *
     }
     if (!failureInfo || !tt_mem_readable(failureInfo, sizeof(UINT32))) return FWP_E_INVALID_PARAMETER_;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     return ERROR_NOT_SUPPORTED;
 }
@@ -5714,7 +5715,7 @@ static WINAPI DWORD tt_FwpsClassifyUser0(HANDLE engineHandle, UINT16 layerId, co
         return FWP_E_INVALID_PARAMETER_;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     }
     /* FWP_ACTION_PERMIT = 0x00001002 */
@@ -5730,7 +5731,7 @@ static WINAPI DWORD tt_FwpsAleExplicitCredentialsQuery0(HANDLE engineHandle, UIN
     if (DWORD e = probe_write_out(creds)) return e;
     *creds = nullptr;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
     return FWP_E_NOT_FOUND_;
 }
@@ -5767,7 +5768,7 @@ static WINAPI DWORD tt_FwpsLayerCreateInProcReplica0(UINT16 layerId, void **repl
     if (!tt_probe_poke_copy(replica, &z, sizeof z)) return FWP_E_INVALID_PARAMETER_;
     FwpEngine &eng = engine();
     {
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         bool found = false;
         for (const auto &l : eng.layers) {
             if (l.layer_id == layerId) { found = true; break; }
@@ -5779,7 +5780,7 @@ static WINAPI DWORD tt_FwpsLayerCreateInProcReplica0(UINT16 layerId, void **repl
     bool ok = false;
     bool oom = false;
     {
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         GUID layer_key = {};
         for (const auto &l : eng.layers) {
             if (l.layer_id == layerId) { ok = true; layer_key = l.key; break; }
@@ -5812,7 +5813,7 @@ static WINAPI DWORD tt_FwpsLayerCreateInProcReplica0(UINT16 layerId, void **repl
     if (!tt_probe_poke_copy(replica, &pub, sizeof pub)) {
         bool owned = false;
         {
-            tt::ScopedLock g(eng.lock);
+            tt::SysvScopedLock g(eng.lock);
             auto it = g_layer_replicas.find(obj);
             if (it != g_layer_replicas.end() && it->second == layerId) {
                 g_layer_replicas.erase(it);
@@ -5830,7 +5831,7 @@ static WINAPI DWORD tt_FwpsLayerReleaseInProcReplica0(UINT16 layerId, void *repl
     if (!replica) return FWP_E_NULL_POINTER_;
     FwpEngine &eng = engine();
     {
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         auto it = g_layer_replicas.find(replica);
         if (it == g_layer_replicas.end() || it->second != layerId) return FWP_E_INVALID_PARAMETER_;
         g_layer_replicas.erase(it);
@@ -6001,7 +6002,7 @@ static WINAPI void tt_WfpFilterListDestroy(void *list)
     FwpEngine &eng = engine();
     bool owned = false;
     {
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         auto it = g_wfp_filter_lists.find(list);
         if (it != g_wfp_filter_lists.end()) {
             g_wfp_filter_lists.erase(it);
@@ -6031,7 +6032,7 @@ static DWORD wfp_filter_list_create_impl(UINT32 family, void *a1, void *a2, void
     uint64_t gen = 0;
     {
         FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
+        tt::SysvScopedLock g(eng.lock);
         if (!tt::try_hash_insert_probe(g_wfp_filter_lists)) {
             g.unlock();
             tt_heap_free(obj);
@@ -6044,7 +6045,7 @@ static DWORD wfp_filter_list_create_impl(UINT32 family, void *a1, void *a2, void
         bool owned = false;
         {
             FwpEngine &eng = engine();
-            tt::ScopedLock g(eng.lock);
+            tt::SysvScopedLock g(eng.lock);
             auto it = g_wfp_filter_lists.find(obj);
             if (it != g_wfp_filter_lists.end() && it->second == gen) {
                 g_wfp_filter_lists.erase(it);
@@ -6077,7 +6078,7 @@ static WINAPI DWORD tt_WfpGetV4TransportSaSelectors(void *a1, void *a2, void *a3
     memcpy(a2, &zero, sizeof(zero));
     memcpy(a3, &nullp, sizeof(nullp));
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     if (!eng.find_session_locked((HANDLE)a1)) return FWP_E_INVALID_PARAMETER_;
     return FWP_E_NOT_FOUND_;
 }
@@ -6097,7 +6098,7 @@ static WINAPI DWORD tt_wfpdiagW(int argc, WCHAR **argv)
         }
     }
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     size_t total_objs = eng.db.providers.size() + eng.db.sublayers.size() +
                         eng.db.filters.size() + eng.db.callouts.size();
     (void)total_objs;
@@ -6112,7 +6113,7 @@ namespace {
 {
     if (!eng_h) return false;
     FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
+    tt::SysvScopedLock g(eng.lock);
     return eng.sessions.find(eng_h) != eng.sessions.end();
 }
 
@@ -6127,7 +6128,7 @@ std::unordered_map<uintptr_t, uint32_t> g_wfp_ext_handles; /* id -> tag */
 
 [[gnu::noinline]] HANDLE WINAPI wfp_ext_alloc(uint32_t tag)
 {
-    tt::ScopedLock g(g_wfp_ext_mu);
+    tt::SysvScopedLock g(g_wfp_ext_mu);
     if (!tt::try_hash_insert_probe(g_wfp_ext_handles)) return nullptr;
     uintptr_t id = (g_wfp_ext_next += 4u) | 2u;
     g_wfp_ext_handles.emplace(id, tag);
@@ -6136,7 +6137,7 @@ std::unordered_map<uintptr_t, uint32_t> g_wfp_ext_handles; /* id -> tag */
 
 [[gnu::noinline]] bool WINAPI wfp_ext_free(HANDLE h, uint32_t tag)
 {
-    tt::ScopedLock g(g_wfp_ext_mu);
+    tt::SysvScopedLock g(g_wfp_ext_mu);
     auto it = g_wfp_ext_handles.find((uintptr_t)h);
     if (it == g_wfp_ext_handles.end() || (tag && it->second != tag)) return false;
     g_wfp_ext_handles.erase(it);
@@ -6202,7 +6203,7 @@ static WINAPI DWORD tt_FwpmConnectionCreateEnumHandle0(HANDLE eng, const void *t
     *eh = nullptr;
     {
         FwpEngine &e = engine();
-        tt::ScopedLock g(e.lock);
+        tt::SysvScopedLock g(e.lock);
         if (!e.find_session_locked(eng)) return FwpEngine::invalid_engine_err(eng);
         if (!e.engine_options[FWPM_ENGINE_MONITOR_IPSEC_CONNECTIONS_]) return FWP_E_CONNECTIONS_DISABLED_;
     }
@@ -6256,7 +6257,7 @@ static WINAPI DWORD tt_FwpmIPsecTunnelAdd1(HANDLE eng, UINT32, const void *, con
     if (DWORD e = probe_read_struct((const FWPM_PROVIDER_CONTEXT0_W *)qm, pc)) return e;
     if (!pc.displayData.name) return FWP_E_NULL_DISPLAY_NAME_;
     FwpEngine &e = engine();
-    tt::ScopedLock g(e.lock);
+    tt::SysvScopedLock g(e.lock);
     SessionRec *s = nullptr;
     if (DWORD werr = e.check_writable_locked(eng, &s)) return werr;
     return ERROR_NOT_SUPPORTED;
@@ -6461,7 +6462,7 @@ static WINAPI DWORD tt_IPsecSaContextEnum1(HANDLE eng, HANDLE eh, UINT32 req, vo
     *entries = nullptr;
     *num = 0;
     FwpEngine &e = engine();
-    tt::ScopedLock g(e.lock);
+    tt::SysvScopedLock g(e.lock);
     if (!e.find_session_locked(eng)) return FwpEngine::invalid_engine_err(eng);
     auto it = e.enums.find(eh);
     if (it == e.enums.end() || it->second.engine != eng || it->second.kind != ENUM_IPSEC_SA_CONTEXT)

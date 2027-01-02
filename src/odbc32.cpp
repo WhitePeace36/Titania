@@ -13,6 +13,7 @@
  * - odbccu32.dll: All 36 ODBC Cursor Library entrypoints wired to odbc32.
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 
 #define ODBC_BUILTIN(dll, name) ({ \
     static void *tt_cached_slot_ = nullptr; \
@@ -1163,7 +1164,7 @@ static SQLRETURN push_diag(OdbcHandle *h, SQLRETURN rc, const char *state5, SQLI
 
 static SQLRETURN push_diag_handle(SQLSMALLINT type, SQLHANDLE h, SQLRETURN rc, const char *state5, SQLINTEGER native_err, const char16_t *msg)
 {
-    tt::ScopedLock lk(g_odbc_mutex);
+    tt::SysvScopedLock lk(g_odbc_mutex);
     if (OdbcHandle *obj = find_handle_locked(type, h)) return push_diag(obj, rc, state5, native_err, msg);
     return rc;
 }
@@ -1356,7 +1357,7 @@ static SQLRETURN sql_alloc_handle_impl(SQLSMALLINT HandleType, SQLHANDLE InputHa
         SQLHANDLE drv_dbc = nullptr;
         bool not_connected = false;
         {
-            tt::ScopedLock lk(g_odbc_mutex);
+            tt::SysvScopedLock lk(g_odbc_mutex);
             OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, InputHandle);
             if (!dbc) return SQL_INVALID_HANDLE_;
             clear_diags(dbc);
@@ -1412,7 +1413,7 @@ static SQLRETURN sql_alloc_handle_impl(SQLSMALLINT HandleType, SQLHANDLE InputHa
         OdbcHandle *expected_stmt = nullptr;
         bool oom = false;
         {
-            tt::ScopedLock lk(g_odbc_mutex);
+            tt::SysvScopedLock lk(g_odbc_mutex);
             OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, InputHandle);
             if (dbc && dbc->connected) {
                 OdbcHandle *stmt = alloc_handle_locked(SQL_HANDLE_STMT_, dbc->self);
@@ -1463,7 +1464,7 @@ static SQLRETURN sql_alloc_handle_impl(SQLSMALLINT HandleType, SQLHANDLE InputHa
             OdbcDriverRef drop_drvs[5];
             size_t drop_n = 0;
             {
-                tt::ScopedLock lk(g_odbc_mutex);
+                tt::SysvScopedLock lk(g_odbc_mutex);
                 if (OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, InputHandle)) {
                     push_diag(dbc, SQL_ERROR_, "HY009", 0, u"[Microsoft][ODBC Driver Manager] Invalid use of null pointer");
                 }
@@ -1491,7 +1492,7 @@ static SQLRETURN sql_alloc_handle_impl(SQLSMALLINT HandleType, SQLHANDLE InputHa
     SQLRETURN rc = SQL_SUCCESS_;
     bool write_out = false;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         switch (HandleType) {
         case SQL_HANDLE_ENV_: {
             if (InputHandle != nullptr) return SQL_INVALID_HANDLE_;
@@ -1567,7 +1568,7 @@ static SQLRETURN sql_alloc_handle_impl(SQLSMALLINT HandleType, SQLHANDLE InputHa
         OdbcDriverRef drop_drvs[5];
         size_t drop_n = 0;
         {
-            tt::ScopedLock lk(g_odbc_mutex);
+            tt::SysvScopedLock lk(g_odbc_mutex);
             if (HandleType == SQL_HANDLE_DBC_) {
                 if (OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, InputHandle))
                     push_diag(env, SQL_ERROR_, "HY009", 0, u"[Microsoft][ODBC Driver Manager] Invalid use of null pointer");
@@ -1616,7 +1617,7 @@ static WINAPI SQLRETURN tt_SQLFreeHandle(SQLSMALLINT HandleType, SQLHANDLE Handl
     OdbcDriverRef stmt_drv;
     SQLHANDLE drv_h = nullptr;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *h = find_handle_locked(HandleType, Handle);
         if (!h) return SQL_INVALID_HANDLE_;
         clear_diags(h);
@@ -1656,7 +1657,7 @@ static WINAPI SQLRETURN tt_SQLFreeStmt(SQLHSTMT StatementHandle, SQLUSMALLINT Op
     OdbcDriverRef drv;
     SQLHANDLE drv_h = nullptr;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *st = find_handle_locked(SQL_HANDLE_STMT_, StatementHandle);
         if (!st) return SQL_INVALID_HANDLE_;
         clear_diags(st);
@@ -1682,7 +1683,7 @@ static WINAPI SQLRETURN tt_SQLFreeStmt(SQLHSTMT StatementHandle, SQLUSMALLINT Op
 static WINAPI SQLRETURN tt_SQLSetEnvAttr(SQLHENV EnvironmentHandle, SQLINTEGER Attribute, SQLPOINTER Value, SQLINTEGER StringLength)
 {
     (void)StringLength;
-    tt::ScopedLock lk(g_odbc_mutex);
+    tt::SysvScopedLock lk(g_odbc_mutex);
     uintptr_t v = reinterpret_cast<uintptr_t>(Value);
     if (!EnvironmentHandle && Attribute == SQL_ATTR_CONNECTION_POOLING_) {
         if (v > 2) return SQL_ERROR_;
@@ -1730,7 +1731,7 @@ static WINAPI SQLRETURN tt_SQLGetEnvAttr(SQLHENV EnvironmentHandle, SQLINTEGER A
     SQLUINTEGER out = 0;
     bool no_handle = false;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         if (!EnvironmentHandle && Attribute == SQL_ATTR_CONNECTION_POOLING_) {
             out = g_odbc_conn_pooling;
             no_handle = true;
@@ -1781,7 +1782,7 @@ static bool is_known_conn_attr(SQLINTEGER attr)
 
 static SQLRETURN sql_set_connect_attr_str(SQLHDBC ConnectionHandle, SQLINTEGER Attribute, std::u16string s)
 {
-    tt::ScopedLock lk(g_odbc_mutex);
+    tt::SysvScopedLock lk(g_odbc_mutex);
     OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, ConnectionHandle);
     if (!dbc) return SQL_INVALID_HANDLE_;
     clear_diags(dbc);
@@ -1826,7 +1827,7 @@ static WINAPI SQLRETURN tt_SQLSetConnectAttrW(SQLHDBC ConnectionHandle, SQLINTEG
     OdbcDriverRef drv;
     SQLHANDLE drv_h = nullptr;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, ConnectionHandle);
         if (!dbc) return SQL_INVALID_HANDLE_;
         clear_diags(dbc);
@@ -1901,7 +1902,7 @@ static WINAPI SQLRETURN tt_SQLSetConnectAttr(SQLHDBC ConnectionHandle, SQLINTEGE
     OdbcDriverRef drv;
     SQLHANDLE drv_h = nullptr;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, ConnectionHandle);
         if (!dbc) return SQL_INVALID_HANDLE_;
         clear_diags(dbc);
@@ -1936,7 +1937,7 @@ static WINAPI SQLRETURN tt_SQLGetConnectAttrW(SQLHDBC ConnectionHandle, SQLINTEG
     bool is_ptr_attr = (Attribute == SQL_ATTR_QUIET_MODE_ || Attribute == SQL_ATTR_ENLIST_IN_DTC_);
     uintptr_t int_val = 0;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, ConnectionHandle);
         if (!dbc) return SQL_INVALID_HANDLE_;
         clear_diags(dbc);
@@ -2049,7 +2050,7 @@ static WINAPI SQLRETURN tt_SQLGetConnectAttr(SQLHDBC ConnectionHandle, SQLINTEGE
     SQLHANDLE drv_h = nullptr;
     std::u16string wval;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, ConnectionHandle);
         if (!dbc) return SQL_INVALID_HANDLE_;
         clear_diags(dbc);
@@ -2131,7 +2132,7 @@ static WINAPI SQLRETURN tt_SQLSetStmtAttrW(SQLHSTMT StatementHandle, SQLINTEGER 
     OdbcDriverRef drv;
     SQLHANDLE drv_h = nullptr;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *st = find_handle_locked(SQL_HANDLE_STMT_, StatementHandle);
         if (!st) return SQL_INVALID_HANDLE_;
         clear_diags(st);
@@ -2188,7 +2189,7 @@ static WINAPI SQLRETURN tt_SQLGetStmtAttrW(SQLHSTMT StatementHandle, SQLINTEGER 
     uintptr_t v = 0;
     bool has_drv = false;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *st = find_handle_locked(SQL_HANDLE_STMT_, StatementHandle);
         if (!st) return SQL_INVALID_HANDLE_;
         clear_diags(st);
@@ -2256,7 +2257,7 @@ static WINAPI SQLRETURN tt_SQLGetDiagRecW(
 {
     DiagRec r{};
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *h = find_handle_locked(HandleType, Handle);
         if (!h) return SQL_INVALID_HANDLE_;
         if (RecNumber <= 0 || BufferLength < 0) return SQL_ERROR_;
@@ -2286,7 +2287,7 @@ static WINAPI SQLRETURN tt_SQLGetDiagRec(
 {
     DiagRec r{};
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *h = find_handle_locked(HandleType, Handle);
         if (!h) return SQL_INVALID_HANDLE_;
         if (RecNumber <= 0 || BufferLength < 0) return SQL_ERROR_;
@@ -2325,7 +2326,7 @@ static SQLRETURN get_diag_field_impl(
     SQLLEN v_len = 0;
     std::u16string v_str;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *h = find_handle_locked(HandleType, Handle);
         if (!h) return SQL_INVALID_HANDLE_;
 
@@ -2451,7 +2452,7 @@ static WINAPI SQLRETURN tt_SQLErrorW(
 
     size_t cur_idx = 0;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *h = find_handle_locked(type, target);
         if (!h) return SQL_INVALID_HANDLE_;
         if (BufferLength < 0) return SQL_ERROR_;
@@ -2461,7 +2462,7 @@ static WINAPI SQLRETURN tt_SQLErrorW(
 
     SQLRETURN rc = tt_SQLGetDiagRecW(type, target, static_cast<SQLSMALLINT>(cur_idx + 1), Sqlstate, NativeError, MessageText, BufferLength, TextLength);
     if (rc == SQL_SUCCESS_ || rc == SQL_SUCCESS_WITH_INFO_) {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         if (OdbcHandle *h = find_handle_locked(type, target)) {
             if (h->sqlerror_cursor == cur_idx && h->sqlerror_cursor < h->diags.size()) h->sqlerror_cursor++;
         }
@@ -2483,7 +2484,7 @@ static WINAPI SQLRETURN tt_SQLError(
 
     size_t cur_idx = 0;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *h = find_handle_locked(type, target);
         if (!h) return SQL_INVALID_HANDLE_;
         if (BufferLength < 0) return SQL_ERROR_;
@@ -2493,7 +2494,7 @@ static WINAPI SQLRETURN tt_SQLError(
 
     SQLRETURN rc = tt_SQLGetDiagRec(type, target, static_cast<SQLSMALLINT>(cur_idx + 1), Sqlstate, NativeError, MessageText, BufferLength, TextLength);
     if (rc == SQL_SUCCESS_ || rc == SQL_SUCCESS_WITH_INFO_) {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         if (OdbcHandle *h = find_handle_locked(type, target)) {
             if (h->sqlerror_cursor == cur_idx && h->sqlerror_cursor < h->diags.size()) h->sqlerror_cursor++;
         }
@@ -2508,7 +2509,7 @@ static WINAPI SQLRETURN tt_SQLDataSourcesW(
     SQLWCHAR *Description, SQLSMALLINT BufferLength2, SQLSMALLINT *NameLength2Ptr)
 {
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
         if (!env) return SQL_INVALID_HANDLE_;
         clear_diags(env);
@@ -2530,7 +2531,7 @@ static WINAPI SQLRETURN tt_SQLDataSourcesW(
 
     std::pair<std::u16string, std::u16string> item;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
         if (!env) return SQL_INVALID_HANDLE_;
         clear_diags(env);
@@ -2555,7 +2556,7 @@ static WINAPI SQLRETURN tt_SQLDataSources(
     SQLCHAR *Description, SQLSMALLINT BufferLength2, SQLSMALLINT *NameLength2Ptr)
 {
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
         if (!env) return SQL_INVALID_HANDLE_;
         clear_diags(env);
@@ -2577,7 +2578,7 @@ static WINAPI SQLRETURN tt_SQLDataSources(
 
     std::pair<std::u16string, std::u16string> item;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
         if (!env) return SQL_INVALID_HANDLE_;
         clear_diags(env);
@@ -2611,7 +2612,7 @@ static WINAPI SQLRETURN tt_SQLDriversW(
 {
     bool need_refresh = (Direction == SQL_FETCH_FIRST_);
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
         if (!env) return SQL_INVALID_HANDLE_;
         clear_diags(env);
@@ -2632,7 +2633,7 @@ static WINAPI SQLRETURN tt_SQLDriversW(
 
     std::pair<std::u16string, std::u16string> item;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
         if (!env) return SQL_INVALID_HANDLE_;
         clear_diags(env);
@@ -2689,7 +2690,7 @@ static WINAPI SQLRETURN tt_SQLDrivers(
 {
     bool need_refresh = (Direction == SQL_FETCH_FIRST_);
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
         if (!env) return SQL_INVALID_HANDLE_;
         clear_diags(env);
@@ -2710,7 +2711,7 @@ static WINAPI SQLRETURN tt_SQLDrivers(
 
     std::pair<std::u16string, std::u16string> item;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
         if (!env) return SQL_INVALID_HANDLE_;
         clear_diags(env);
@@ -2773,7 +2774,7 @@ static WINAPI SQLRETURN tt_SQLDrivers(
 static WINAPI SQLRETURN tt_SQLGetFunctions(SQLHDBC ConnectionHandle, SQLUSMALLINT FunctionId, SQLUSMALLINT *SupportedPtr)
 {
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, ConnectionHandle);
         if (!dbc) return SQL_INVALID_HANDLE_;
         clear_diags(dbc);
@@ -2831,7 +2832,7 @@ static SQLRETURN get_info_impl(
     SQLUSMALLINT u16_val = 0;
     std::u16string str_val;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, ConnectionHandle);
         if (!dbc) return SQL_INVALID_HANDLE_;
         clear_diags(dbc);
@@ -2897,7 +2898,7 @@ static bool ensure_dbc_driver(SQLHDBC hdbc, const std::u16string &dsn, const std
     SQLINTEGER odbc_ver = 3;
     OdbcDriverRef stale;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, hdbc);
         if (!dbc || dbc->connected) return false;
         if (dbc->drv) {
@@ -2918,7 +2919,7 @@ static bool ensure_dbc_driver(SQLHDBC hdbc, const std::u16string &dsn, const std
     if (!loaded) return false;
     bool attached = false;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, hdbc);
         if (dbc && !dbc->connected) {
             if (dbc->drv) {
@@ -2939,7 +2940,7 @@ static void finalize_dbc_connected(SQLHDBC hdbc, const OdbcDriverRef &drv)
 {
     auto *pending = new (std::nothrow) std::vector<PendingConnAttr>();
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         if (OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, hdbc)) {
             if (pending) pending->swap(dbc->pending_attrs);
             else dbc->pending_attrs.clear();
@@ -2978,7 +2979,7 @@ static SQLRETURN sql_connect_impl(SQLHDBC ConnectionHandle, char *g_dsn, SQLSMAL
                                   char *g_user, SQLSMALLINT user_len, char *g_auth, SQLSMALLINT auth_len)
 {
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, ConnectionHandle);
         if (!dbc) return SQL_INVALID_HANDLE_;
         clear_diags(dbc);
@@ -2998,7 +2999,7 @@ static SQLRETURN sql_connect_impl(SQLHDBC ConnectionHandle, char *g_dsn, SQLSMAL
         drv_undo.end();
         return rc;
     }
-    tt::ScopedLock lk(g_odbc_mutex);
+    tt::SysvScopedLock lk(g_odbc_mutex);
     OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, ConnectionHandle);
     if (!dbc) return SQL_INVALID_HANDLE_;
     return push_diag(dbc, SQL_ERROR_, "IM002", 0, u"[Microsoft][ODBC Driver Manager] Data source name not found and no default driver specified");
@@ -3100,7 +3101,7 @@ static SQLRETURN sql_driver_connect_impl(
         has_filedsn = conn_str_has_filedsn(in_a);
     }
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, ConnectionHandle);
         if (!dbc) return SQL_INVALID_HANDLE_;
         clear_diags(dbc);
@@ -3147,7 +3148,7 @@ static SQLRETURN sql_driver_connect_impl(
         return rc;
     }
     tt_heap_free(g_norm);
-    tt::ScopedLock lk(g_odbc_mutex);
+    tt::SysvScopedLock lk(g_odbc_mutex);
     OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, ConnectionHandle);
     if (!dbc) return SQL_INVALID_HANDLE_;
     return push_diag(dbc, SQL_ERROR_, "IM002", 0, u"[Microsoft][ODBC Driver Manager] Data source name not found and no default driver specified");
@@ -3226,7 +3227,7 @@ static SQLRETURN sql_browse_connect_impl(
     SQLCHAR *out_a, SQLSMALLINT out_max, SQLSMALLINT *out_len)
 {
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, hdbc);
         if (!dbc) return SQL_INVALID_HANDLE_;
         clear_diags(dbc);
@@ -3269,7 +3270,7 @@ static SQLRETURN sql_browse_connect_impl(
         return rc;
     }
     tt_heap_free(g_norm);
-    tt::ScopedLock lk(g_odbc_mutex);
+    tt::SysvScopedLock lk(g_odbc_mutex);
     OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, hdbc);
     if (!dbc) return SQL_INVALID_HANDLE_;
     return push_diag(dbc, SQL_ERROR_, "IM002", 0, u"[Microsoft][ODBC Driver Manager] Data source name not found and no default driver specified");
@@ -3343,7 +3344,7 @@ static WINAPI SQLRETURN tt_SQLDisconnect(SQLHDBC ConnectionHandle)
     OdbcDriverRef drv;
     SQLHANDLE drv_h = nullptr;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, ConnectionHandle);
         if (!dbc) return SQL_INVALID_HANDLE_;
         clear_diags(dbc);
@@ -3368,7 +3369,7 @@ static WINAPI SQLRETURN tt_SQLDisconnect(SQLHDBC ConnectionHandle)
 static WINAPI SQLRETURN tt_SQLEndTran(SQLSMALLINT HandleType, SQLHANDLE Handle, SQLSMALLINT CompletionType)
 {
     if (HandleType != SQL_HANDLE_ENV_ && HandleType != SQL_HANDLE_DBC_) return SQL_INVALID_HANDLE_;
-    tt::ScopedLock lk(g_odbc_mutex);
+    tt::SysvScopedLock lk(g_odbc_mutex);
     OdbcHandle *h = find_handle_locked(HandleType, Handle);
     if (!h) return SQL_INVALID_HANDLE_;
     clear_diags(h);
@@ -3397,7 +3398,7 @@ static WINAPI SQLRETURN tt_SQLNativeSqlW(
     std::u16string in_s;
     if (!read_guest_wstr(szSqlStrIn, static_cast<int>(cbSqlStrIn), in_s)) return SQL_ERROR_;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, hdbc);
         if (!dbc) return SQL_INVALID_HANDLE_;
         clear_diags(dbc);
@@ -3417,7 +3418,7 @@ static WINAPI SQLRETURN tt_SQLNativeSql(
     std::string in_s;
     if (!read_guest_astr(reinterpret_cast<const char *>(szSqlStrIn), static_cast<int>(cbSqlStrIn), in_s)) return SQL_ERROR_;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, hdbc);
         if (!dbc) return SQL_INVALID_HANDLE_;
         clear_diags(dbc);
@@ -3433,7 +3434,7 @@ static WINAPI SQLRETURN tt_SQLNativeSql(
 /* ---- Descriptor Operations ---- */
 static WINAPI SQLRETURN tt_SQLCopyDesc(SQLHDESC SourceDescHandle, SQLHDESC TargetDescHandle)
 {
-    tt::ScopedLock lk(g_odbc_mutex);
+    tt::SysvScopedLock lk(g_odbc_mutex);
     OdbcHandle *src = find_handle_locked(SQL_HANDLE_DESC_, SourceDescHandle);
     OdbcHandle *dst = find_handle_locked(SQL_HANDLE_DESC_, TargetDescHandle);
     if (!src || !dst) return SQL_INVALID_HANDLE_;
@@ -3474,7 +3475,7 @@ static WINAPI SQLRETURN tt_SQLSetDescFieldW(SQLHDESC DescriptorHandle, SQLSMALLI
     OdbcDriverRef drv;
     SQLHANDLE drv_h = nullptr;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *d = find_handle_locked(SQL_HANDLE_DESC_, DescriptorHandle);
         if (!d) return SQL_INVALID_HANDLE_;
         clear_diags(d);
@@ -3517,7 +3518,7 @@ static WINAPI SQLRETURN tt_SQLSetDescFieldW(SQLHDESC DescriptorHandle, SQLSMALLI
         int chars = (BufferLength == SQL_NTS_ || BufferLength < 0) ? SQL_NTS_ : static_cast<int>(BufferLength / sizeof(WCHAR));
         name_ok = read_guest_wstr(static_cast<const WCHAR *>(Value), chars, name_val);
     }
-    tt::ScopedLock lk(g_odbc_mutex);
+    tt::SysvScopedLock lk(g_odbc_mutex);
     OdbcHandle *d = find_handle_locked(SQL_HANDLE_DESC_, DescriptorHandle);
     if (!d) return SQL_INVALID_HANDLE_;
     switch (FieldIdentifier) {
@@ -3581,7 +3582,7 @@ static WINAPI SQLRETURN tt_SQLSetDescField(SQLHDESC DescriptorHandle, SQLSMALLIN
     OdbcDriverRef drv;
     SQLHANDLE drv_h = nullptr;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *d = find_handle_locked(SQL_HANDLE_DESC_, DescriptorHandle);
         if (!d) return SQL_INVALID_HANDLE_;
         clear_diags(d);
@@ -3629,7 +3630,7 @@ static WINAPI SQLRETURN tt_SQLGetDescFieldW(
         raw_sz = sz;
     };
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *d = find_handle_locked(SQL_HANDLE_DESC_, DescriptorHandle);
         if (!d) return SQL_INVALID_HANDLE_;
         clear_diags(d);
@@ -3700,7 +3701,7 @@ static WINAPI SQLRETURN tt_SQLGetDescField(
     if (FieldIdentifier != SQL_DESC_NAME_) return tt_SQLGetDescFieldW(DescriptorHandle, RecNumber, FieldIdentifier, Value, BufferLength, StringLength);
     std::string name_a;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *d = find_handle_locked(SQL_HANDLE_DESC_, DescriptorHandle);
         if (!d) return SQL_INVALID_HANDLE_;
         clear_diags(d);
@@ -3720,7 +3721,7 @@ static WINAPI SQLRETURN tt_SQLSetDescRec(
     SQLPOINTER Data, SQLLEN *StringLength, SQLLEN *Indicator)
 {
     (void)SubType;
-    tt::ScopedLock lk(g_odbc_mutex);
+    tt::SysvScopedLock lk(g_odbc_mutex);
     OdbcHandle *d = find_handle_locked(SQL_HANDLE_DESC_, DescriptorHandle);
     if (!d) return SQL_INVALID_HANDLE_;
     clear_diags(d);
@@ -3750,7 +3751,7 @@ static WINAPI SQLRETURN tt_SQLGetDescRecW(
 {
     DescRecData r{};
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *d = find_handle_locked(SQL_HANDLE_DESC_, DescriptorHandle);
         if (!d) return SQL_INVALID_HANDLE_;
         clear_diags(d);
@@ -3777,7 +3778,7 @@ static WINAPI SQLRETURN tt_SQLGetDescRec(
 {
     DescRecData r{};
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *d = find_handle_locked(SQL_HANDLE_DESC_, DescriptorHandle);
         if (!d) return SQL_INVALID_HANDLE_;
         clear_diags(d);
@@ -3800,7 +3801,7 @@ static WINAPI SQLRETURN tt_SQLGetDescRec(
 /* ---- Statement Cursor / Binding / Execution Operations ---- */
 static SQLRETURN sql_set_cursor_name_impl(SQLHSTMT StatementHandle, std::u16string name)
 {
-    tt::ScopedLock lk(g_odbc_mutex);
+    tt::SysvScopedLock lk(g_odbc_mutex);
     OdbcHandle *st = find_handle_locked(SQL_HANDLE_STMT_, StatementHandle);
     if (!st) return SQL_INVALID_HANDLE_;
     clear_diags(st);
@@ -3827,7 +3828,7 @@ static WINAPI SQLRETURN tt_SQLGetCursorNameW(SQLHSTMT StatementHandle, SQLWCHAR 
 {
     std::u16string cname;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *st = find_handle_locked(SQL_HANDLE_STMT_, StatementHandle);
         if (!st) return SQL_INVALID_HANDLE_;
         clear_diags(st);
@@ -3844,7 +3845,7 @@ static WINAPI SQLRETURN tt_SQLGetCursorName(SQLHSTMT StatementHandle, SQLCHAR *C
 {
     std::string cname_a;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *st = find_handle_locked(SQL_HANDLE_STMT_, StatementHandle);
         if (!st) return SQL_INVALID_HANDLE_;
         clear_diags(st);
@@ -3864,7 +3865,7 @@ static WINAPI SQLRETURN tt_SQLBindCol(
     OdbcDriverRef drv;
     SQLHANDLE drv_h = nullptr;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *st = find_handle_locked(SQL_HANDLE_STMT_, StatementHandle);
         if (!st) return SQL_INVALID_HANDLE_;
         clear_diags(st);
@@ -3908,7 +3909,7 @@ static WINAPI SQLRETURN tt_SQLBindParameter(
     OdbcDriverRef drv;
     SQLHANDLE drv_h = nullptr;
     {
-        tt::ScopedLock lk(g_odbc_mutex);
+        tt::SysvScopedLock lk(g_odbc_mutex);
         OdbcHandle *st = find_handle_locked(SQL_HANDLE_STMT_, hstmt);
         if (!st) return SQL_INVALID_HANDLE_;
         clear_diags(st);
@@ -3959,7 +3960,7 @@ static WINAPI SQLRETURN tt_SQLSetParam(
 
 static SQLRETURN stmt_require_connected_or_err(SQLHSTMT hstmt, const char *state, const char16_t *msg)
 {
-    tt::ScopedLock lk(g_odbc_mutex);
+    tt::SysvScopedLock lk(g_odbc_mutex);
     OdbcHandle *st = find_handle_locked(SQL_HANDLE_STMT_, hstmt);
     if (!st) return SQL_INVALID_HANDLE_;
     clear_diags(st);
@@ -3972,7 +3973,7 @@ static SQLRETURN stmt_require_connected_or_err(SQLHSTMT hstmt, const char *state
 
 static WINAPI SQLRETURN tt_SQLCancel(SQLHSTMT hstmt)
 {
-    tt::ScopedLock lk(g_odbc_mutex);
+    tt::SysvScopedLock lk(g_odbc_mutex);
     OdbcHandle *st = find_handle_locked(SQL_HANDLE_STMT_, hstmt);
     if (!st) return SQL_INVALID_HANDLE_;
     clear_diags(st);
@@ -3982,7 +3983,7 @@ static WINAPI SQLRETURN tt_SQLCancel(SQLHSTMT hstmt)
 
 static WINAPI SQLRETURN tt_SQLCloseCursor(SQLHSTMT hstmt)
 {
-    tt::ScopedLock lk(g_odbc_mutex);
+    tt::SysvScopedLock lk(g_odbc_mutex);
     OdbcHandle *st = find_handle_locked(SQL_HANDLE_STMT_, hstmt);
     if (!st) return SQL_INVALID_HANDLE_;
     clear_diags(st);
@@ -3995,7 +3996,7 @@ static WINAPI SQLRETURN tt_SQLCloseCursor(SQLHSTMT hstmt)
 
 static bool stmt_get_driver(SQLHSTMT hstmt, OdbcDriverRef &drv, SQLHANDLE &drv_h)
 {
-    tt::ScopedLock lk(g_odbc_mutex);
+    tt::SysvScopedLock lk(g_odbc_mutex);
     OdbcHandle *st = find_handle_locked(SQL_HANDLE_STMT_, hstmt);
     if (!st || !st->drv || !st->drv_handle) return false;
     clear_diags(st);
@@ -4256,7 +4257,7 @@ static WINAPI SQLRETURN tt_SQLDescribeParam(SQLHSTMT hstmt, SQLUSMALLINT ipar, S
 }
 static bool stmt_is_odbc2(SQLHSTMT hstmt)
 {
-    tt::ScopedLock lk(g_odbc_mutex);
+    tt::SysvScopedLock lk(g_odbc_mutex);
     OdbcHandle *st = find_handle_locked(SQL_HANDLE_STMT_, hstmt);
     OdbcHandle *dbc = st ? find_handle_locked(SQL_HANDLE_DBC_, st->parent) : nullptr;
     OdbcHandle *env = dbc ? find_handle_locked(SQL_HANDLE_ENV_, dbc->parent) : nullptr;
@@ -4455,7 +4456,7 @@ static WINAPI SQLRETURN tt_SQLPutData(SQLHSTMT hstmt, SQLPOINTER rgbValue, SQLLE
 }
 static WINAPI SQLRETURN tt_SQLParamOptions(SQLHSTMT hstmt, SQLULEN crow, SQLULEN *pirow)
 {
-    tt::ScopedLock lk(g_odbc_mutex);
+    tt::SysvScopedLock lk(g_odbc_mutex);
     OdbcHandle *st = find_handle_locked(SQL_HANDLE_STMT_, hstmt);
     if (!st) return SQL_INVALID_HANDLE_;
     clear_diags(st);
@@ -4490,7 +4491,7 @@ static WINAPI SQLRETURN tt_SQLBulkOperations(SQLHSTMT hstmt, SQLSMALLINT Operati
 }
 static WINAPI SQLRETURN tt_SQLSetScrollOptions(SQLHSTMT hstmt, SQLUSMALLINT fConcurrency, SQLLEN crowKeyset, SQLUSMALLINT crowRowset)
 {
-    tt::ScopedLock lk(g_odbc_mutex);
+    tt::SysvScopedLock lk(g_odbc_mutex);
     OdbcHandle *st = find_handle_locked(SQL_HANDLE_STMT_, hstmt);
     if (!st) return SQL_INVALID_HANDLE_;
     clear_diags(st);
@@ -4810,7 +4811,7 @@ std::vector<InstError> g_inst_errors;
 
 static void inst_clear_errors()
 {
-    tt::ScopedLock lk(g_inst_mutex);
+    tt::SysvScopedLock lk(g_inst_mutex);
     g_inst_errors.clear();
 }
 
@@ -4819,7 +4820,7 @@ static void inst_push_error(DWORD code, const std::u16string &msg)
     std::u16string cp;
     if (!tt::try_str_reserve(cp, msg.size())) return;
     cp.assign(msg);
-    tt::ScopedLock lk(g_inst_mutex);
+    tt::SysvScopedLock lk(g_inst_mutex);
     if (g_inst_errors.size() < 8 && tt::try_vec_grow(g_inst_errors, g_inst_errors.size() + 1u)) {
         g_inst_errors.push_back({ code, std::move(cp) });
     }
@@ -4827,13 +4828,13 @@ static void inst_push_error(DWORD code, const std::u16string &msg)
 
 static UWORD inst_get_config_mode()
 {
-    tt::ScopedLock lk(g_inst_mutex);
+    tt::SysvScopedLock lk(g_inst_mutex);
     return g_config_mode;
 }
 
 static void inst_set_config_mode(UWORD mode)
 {
-    tt::ScopedLock lk(g_inst_mutex);
+    tt::SysvScopedLock lk(g_inst_mutex);
     g_config_mode = mode;
 }
 
@@ -5020,7 +5021,7 @@ static WINAPI SQLRETURN tt_SQLInstallerErrorW(WORD iError, DWORD *pfErrorCode, L
     InstError rec{};
     bool found = false;
     {
-        tt::ScopedLock lk(g_inst_mutex);
+        tt::SysvScopedLock lk(g_inst_mutex);
         if (iError <= g_inst_errors.size()) {
             rec = g_inst_errors[iError - 1];
             found = true;
@@ -5056,7 +5057,7 @@ static WINAPI SQLRETURN tt_SQLInstallerError(WORD iError, DWORD *pfErrorCode, LP
     InstError rec{};
     bool found = false;
     {
-        tt::ScopedLock lk(g_inst_mutex);
+        tt::SysvScopedLock lk(g_inst_mutex);
         if (iError <= g_inst_errors.size()) {
             rec = g_inst_errors[iError - 1];
             found = true;
@@ -6713,7 +6714,7 @@ static WINAPI void *tt_GetODBCSharedData(void)
 static void post_component_error_common(void *err)
 {
     if (!err) return;
-    tt::ScopedLock lk(g_odbc_mutex);
+    tt::SysvScopedLock lk(g_odbc_mutex);
     if (OdbcHandle *obj = find_handle_any_locked(err)) {
         push_diag(obj, SQL_ERROR_, "HY000", 0, u"[Microsoft][ODBC Driver Manager] Component error");
         return;
@@ -6742,7 +6743,7 @@ static WINAPI void tt_PostODBCError(SQLSMALLINT type, SQLHANDLE h, const char *s
     char state5[6] = "HY000";
     if (st_s.size() >= 5) memcpy(state5, st_s.data(), 5);
     std::u16string msg_u16 = a_to_u16(msg_s);
-    tt::ScopedLock lk(g_odbc_mutex);
+    tt::SysvScopedLock lk(g_odbc_mutex);
     OdbcHandle *obj = type ? find_handle_locked(type, h) : find_handle_any_locked(h);
     if (obj) push_diag(obj, SQL_ERROR_, state5, 0, msg_u16.c_str());
 }
@@ -6752,7 +6753,7 @@ static WINAPI SQLRETURN tt_SearchStatusCode(void *err, const char *sqlstate)
     if (!err || !sqlstate) return SQL_NO_DATA_;
     std::string st_s;
     if (!read_guest_astr(sqlstate, SQL_NTS_, st_s) || st_s.size() < 5) return SQL_NO_DATA_;
-    tt::ScopedLock lk(g_odbc_mutex);
+    tt::SysvScopedLock lk(g_odbc_mutex);
     if (OdbcHandle *obj = find_handle_any_locked(err)) {
         for (const auto &d : obj->diags) {
             if (memcmp(d.sqlstate, st_s.data(), 5) == 0) return SQL_SUCCESS_;
@@ -6771,7 +6772,7 @@ static WINAPI SQLRETURN tt_SearchStatusCode(void *err, const char *sqlstate)
 static WINAPI void tt_VFreeErrors(void *err_queue)
 {
     if (!err_queue) return;
-    tt::ScopedLock lk(g_odbc_mutex);
+    tt::SysvScopedLock lk(g_odbc_mutex);
     if (OdbcHandle *obj = find_handle_any_locked(err_queue))
         clear_diags(obj);
     g_odbc_comp_errors.erase(err_queue);
@@ -6781,7 +6782,7 @@ static WINAPI SQLRETURN tt_VRetrieveDriverErrorsRowCol(SQLSMALLINT type, SQLHAND
 {
     (void)a3; (void)a4; (void)a5; (void)a6;
     if (!h) return SQL_INVALID_HANDLE_;
-    tt::ScopedLock lk(g_odbc_mutex);
+    tt::SysvScopedLock lk(g_odbc_mutex);
     OdbcHandle *obj = type ? find_handle_locked(type, h) : find_handle_any_locked(h);
     if (!obj) return SQL_INVALID_HANDLE_;
     return obj->diags.empty() ? SQL_NO_DATA_ : SQL_SUCCESS_;
@@ -6791,7 +6792,7 @@ static WINAPI BOOL tt_ValidateErrorQueue(void *err_queue, DWORD flags)
 {
     if (!err_queue) return FALSE;
     bool readable = tt_mem_readable(err_queue, sizeof(void *));
-    tt::ScopedLock lk(g_odbc_mutex);
+    tt::SysvScopedLock lk(g_odbc_mutex);
     if (find_handle_any_locked(err_queue) != nullptr) return TRUE;
     if (g_odbc_comp_errors.count(err_queue)) return TRUE;
     return (flags == 0 && readable) ? TRUE : FALSE;

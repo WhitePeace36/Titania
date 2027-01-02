@@ -5,6 +5,7 @@
  * of webservices.dll.
  */
 #include "webservices_internal.h"
+#include "util/sysv_lock.h"
 #include "util/ascii.h"
 #include "util/base64.h"
 #include "util/call_refs.h"
@@ -221,7 +222,7 @@ static WINAPI __attribute__((noinline, cold)) void ws_drain_retired_msg_uses_slo
         delete tok;
         if (gone) {
             {
-                tt::ScopedLock l(g_links);
+                tt::SysvScopedLock l(g_links);
                 message_gone_locked(gone);
             }
             delete gone;
@@ -259,7 +260,7 @@ struct MessageUse {
         WS_MESSAGE *gone = nullptr;
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(g_links);
+            tt::SysvScopedLock l(g_links);
             if (!valid_message(msg) || msg->retired) {
                 hr = E_INVALIDARG;
             } else {
@@ -292,7 +293,7 @@ struct MessageUse {
         tok = nullptr;
         WS_MESSAGE *gone = nullptr;
         {
-            tt::ScopedLock l(g_links);
+            tt::SysvScopedLock l(g_links);
             undo.end();
             if (WS_MESSAGE *msg = t->msg; msg && msg->busyFid == t->fid && msg->busyDepth > 0 && --msg->busyDepth == 0) {
                 msg->busyFid = 0;
@@ -509,7 +510,7 @@ HRESULT WINAPI WsCreateMessage(WS_ENVELOPE_VERSION envelopeVersion,
 static void ws_free_message_nodrain(WS_MESSAGE *message) {
     ws_drain_retired_msg_uses();
     {
-        tt::ScopedLock l(g_links);
+        tt::SysvScopedLock l(g_links);
         if (!valid_message(message) || message->freed || message->retired || message_left_to_call_locked(message)) return;
         message_unlink_locked(message);
         message_gone_locked(message);
@@ -526,7 +527,7 @@ HRESULT WINAPI WsResetMessage(WS_MESSAGE *message, WS_ERROR *error) {
     ws_drain_retired_msg_uses();
     WS_MESSAGE *gone = nullptr;
     {
-        tt::ScopedLock l(g_links);
+        tt::SysvScopedLock l(g_links);
         if (!valid_message(message) || message->retired) return E_INVALIDARG;
         if (message_in_call_locked(message)) return WS_E_INVALID_OPERATION;
         if (message->freed) {
@@ -555,7 +556,7 @@ HRESULT WINAPI WsResetMessage(WS_MESSAGE *message, WS_ERROR *error) {
     message->understoodHeaders.clear();
     if (message->heap) WsResetHeap(message->heap, error);
     {
-        tt::ScopedLock l(g_links);
+        tt::SysvScopedLock l(g_links);
         message->resetting = 0;
         gone = message_reclaim_if_freed_locked(message);
     }
@@ -1718,7 +1719,7 @@ static WINAPI __attribute__((noinline, cold)) const WsK32PipeApi *ws_k32_init_co
         (decltype(tmp.CloseHandle))WS_CACHED_BUILTIN("kernel32", "CloseHandle"),
         (decltype(tmp.GetLastError))WS_CACHED_BUILTIN("kernel32", "GetLastError"),
     };
-    tt::ScopedLock l(g_ws_k32_mu);
+    tt::SysvScopedLock l(g_ws_k32_mu);
     if (!__atomic_load_n(&g_ws_k32_ready, __ATOMIC_RELAXED)) {
         g_ws_k32_val = tmp;
         __atomic_store_n(&g_ws_k32_ready, 1u, __ATOMIC_RELEASE);
@@ -1760,7 +1761,7 @@ static WINAPI __attribute__((noinline, cold)) const WsSspiApi *ws_sspi_init_cold
         (decltype(tmp.DeleteSecurityContext))WS_CACHED_BUILTIN("secur32", "DeleteSecurityContext"),
         (decltype(tmp.FreeCredentialsHandle))WS_CACHED_BUILTIN("secur32", "FreeCredentialsHandle"),
     };
-    tt::ScopedLock l(g_ws_sspi_mu);
+    tt::SysvScopedLock l(g_ws_sspi_mu);
     if (!__atomic_load_n(&g_ws_sspi_ready, __ATOMIC_RELAXED)) {
         g_ws_sspi_val = tmp;
         __atomic_store_n(&g_ws_sspi_ready, 1u, __ATOMIC_RELEASE);
@@ -2097,7 +2098,7 @@ static bool ws_tls_write_all(int fd, WsTls *tls, const BYTE *data, size_t len, i
         int out, err = SSL_ERROR_NONE;
         bool eintr = false;
         {
-            tt::ScopedLock l(tls->lock);
+            tt::SysvScopedLock l(tls->lock);
             out = tt_tls_flush(tls->ssl);
             if (out > 0 && sent < len) {
                 ERR_clear_error();
@@ -2144,7 +2145,7 @@ static ssize_t sock_read_some(int fd, WsTls *tls, BYTE *buf, size_t maxLen, int6
         if (tls->ended.load(std::memory_order_relaxed)) return -1;
         int n, out, err = SSL_ERROR_NONE;
         {
-            tt::ScopedLock l(tls->lock);
+            tt::SysvScopedLock l(tls->lock);
             ERR_clear_error();
             errno = 0;
             n = SSL_read(tls->ssl, buf, (int)std::min<size_t>(maxLen, 65536));
@@ -2269,7 +2270,7 @@ static bool nmf_io_write_all(const WsNmfIo &io, const BYTE *data, size_t len, in
         return nmf_io_raw_write_all(io, data, len, deadline);
     const auto &api = ws_sspi_api();
     if (io.sspi->encrypt ? !api.EncryptMessage : !api.MakeSignature) return false;
-    tt::ScopedLock l(io.sspi->writeLock);
+    tt::SysvScopedLock l(io.sspi->writeLock);
     size_t sent = 0;
     std::vector<BYTE> frame;
     while (sent < len) {
@@ -2310,7 +2311,7 @@ static ssize_t nmf_io_read_some(const WsNmfIo &io, BYTE *buf, size_t maxLen, int
         return nmf_io_raw_read_some(io, buf, maxLen, deadline);
     const auto &api = ws_sspi_api();
     if (io.sspi->encrypt ? !api.DecryptMessage : !api.VerifySignature) return -1;
-    tt::ScopedLock l(io.sspi->readLock);
+    tt::SysvScopedLock l(io.sspi->readLock);
     if (io.sspi->readOff < io.sspi->readBuf.size()) {
         size_t avail = io.sspi->readBuf.size() - io.sspi->readOff;
         size_t take = std::min(avail, maxLen);
@@ -3075,7 +3076,7 @@ static void channel_drop_ended_locked(WS_CHANNEL *ch) {
             if (ch->owner[d] != tid) continue;
             WS_MESSAGE *gone;
             {
-                tt::ScopedLock l(g_links);
+                tt::SysvScopedLock l(g_links);
                 ch->owner[d] = 0;
                 gone = channel_unlink_locked(ch, d);
             }
@@ -3100,13 +3101,13 @@ static void channel_wait_idle_locked(WS_CHANNEL *ch) {
 }
 
 static void channel_forget_messages_locked(WS_CHANNEL *ch) {
-    tt::ScopedLock l(g_links);
+    tt::SysvScopedLock l(g_links);
     for (int d = 0; d < 2; d++) if (!ch->owner[d]) channel_unlink_locked(ch, d);
 }
 
 static void channel_abort_native_collect(WS_CHANNEL *ch, ChannelCloseBag *&bags, tt::UnwindUndo &bag_u) {
     if (!ch) return;
-    tt::ScopedLock l(ch->lock);
+    tt::SysvScopedLock l(ch->lock);
     channel_wake_locked(ch);
     ch->state = WS_CHANNEL_STATE_FAULTED;
     channel_drop_ended_locked(ch);
@@ -3138,7 +3139,7 @@ static void channel_delete(WS_CHANNEL *ch) {
 static void channel_finish_free(WS_CHANNEL *channel) {
     bool last = false;
     {
-        tt::ScopedLock l(channel->lock);
+        tt::SysvScopedLock l(channel->lock);
         channel->objGone = true;
         last = (channel->calls == 0);
     }
@@ -3209,12 +3210,12 @@ struct ChannelCall {
     void io_enter_locked() { ch->io.enter(); inIo = true; }
     /* no turn, any state: the channel only has to stay there */
     void stay(WS_CHANNEL *c) {
-        tt::ScopedLock l(c->lock);
+        tt::SysvScopedLock l(c->lock);
         enter_locked(c);
     }
     /* the same, for a connection that is being made */
     bool pin(WS_CHANNEL *c) {
-        tt::ScopedLock l(c->lock);
+        tt::SysvScopedLock l(c->lock);
         if (c->aborted) return false;
         enter_locked(c);
         io_enter_locked();
@@ -3222,7 +3223,7 @@ struct ChannelCall {
     }
     /* the one call that opens it */
     HRESULT open(WS_CHANNEL *c) {
-        tt::ScopedLock l(c->lock);
+        tt::SysvScopedLock l(c->lock);
         if (c->opener) channel_drop_ended_locked(c);
         if (c->state != WS_CHANNEL_STATE_CREATED || c->opener) return WS_E_INVALID_OPERATION;
         enter_locked(c);
@@ -3238,7 +3239,7 @@ struct ChannelCall {
         ChannelCloseBag *bags = nullptr;
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(c->lock);
+            tt::SysvScopedLock l(c->lock);
             enter_locked(c);
             if (since) ends = since->ends;
             hr = wait_turn_locked(d, what, wait);
@@ -3248,7 +3249,7 @@ struct ChannelCall {
                     dir = d;
                     hr = io_locked(&bags, &bag_u);   /* (at once: nobody else sends in between) */
                 } else {
-                    tt::ScopedLock links(g_links);
+                    tt::SysvScopedLock links(g_links);
                     if (m) {
                         if (!valid_message(m) || m->freed) hr = E_INVALIDARG;
                         /* (recorded: End(second), WsWriteMessageEnd.on_another_channel, WsReadMessageEnd.on_another_channel) */
@@ -3301,7 +3302,7 @@ struct ChannelCall {
         tt::UnwindUndo bag_u((void *)nullptr, ws_retire_close_bag_unwind, /*at_end=*/true);
         ChannelCloseBag *bags = nullptr;
         HRESULT hr;
-        { tt::ScopedLock l(ch->lock); hr = io_locked(&bags, &bag_u); }
+        { tt::SysvScopedLock l(ch->lock); hr = io_locked(&bags, &bag_u); }
         channel_finish_close_list(bags, bag_u);
         return hr;
     }
@@ -3322,7 +3323,7 @@ struct ChannelCall {
         if (!inIo) return;
         tt::UnwindUndo bag_u((void *)nullptr, ws_retire_close_bag_unwind, /*at_end=*/true);
         ChannelCloseBag *bags = nullptr;
-        { tt::ScopedLock l(ch->lock); io_leave_locked(false, false, &bags, &bag_u); }
+        { tt::SysvScopedLock l(ch->lock); io_leave_locked(false, false, &bags, &bag_u); }
         channel_finish_close_list(bags, bag_u);
     }
     void io_pause_locked(ChannelCloseBag *&bags, tt::UnwindUndo &bag_u) {
@@ -3346,10 +3347,10 @@ struct ChannelCall {
     void io_pause() {
         tt::UnwindUndo bag_u((void *)nullptr, ws_retire_close_bag_unwind, /*at_end=*/true);
         ChannelCloseBag *bags = nullptr;
-        { tt::ScopedLock l(ch->lock); io_pause_locked(bags, bag_u); }
+        { tt::SysvScopedLock l(ch->lock); io_pause_locked(bags, bag_u); }
         channel_finish_close_list(bags, bag_u);
     }
-    bool io_resume() { tt::ScopedLock l(ch->lock); return io_resume_locked(); }
+    bool io_resume() { tt::SysvScopedLock l(ch->lock); return io_resume_locked(); }
     void io_leave_locked(bool left = false, bool ending = false, ChannelCloseBag **bags = nullptr, tt::UnwindUndo *bag_u = nullptr) {
         const bool wasInIo = std::exchange(inIo, false);
         const bool wasPaused = std::exchange(ioPaused, false);
@@ -3392,11 +3393,11 @@ struct ChannelCall {
         tt::UnwindUndo bag_u((void *)nullptr, ws_retire_close_bag_unwind, /*at_end=*/true);
         ChannelCloseBag *bags = nullptr;
         {
-            tt::ScopedLock l(ch->lock);
+            tt::SysvScopedLock l(ch->lock);
             active = false;
             if (opens && ch->opener == tid) ch->opener = 0;
             if (owns && ch->owner[dir] == tid) {
-                tt::ScopedLock links(g_links);
+                tt::SysvScopedLock links(g_links);
                 ch->owner[dir] = 0;
                 if (!keep || ch->freed || (ch->msg[dir] && ch->msg[dir]->freed)) gone = channel_unlink_locked(ch, dir);
             }
@@ -3439,7 +3440,7 @@ static WINAPI __attribute__((noinline, cold)) void ws_drain_retired_calls_slow(v
         }
         if (c->retired_gone) {
             {
-                tt::ScopedLock links(g_links);
+                tt::SysvScopedLock links(g_links);
                 message_gone_locked(c->retired_gone);
             }
             delete c->retired_gone;
@@ -3451,7 +3452,7 @@ static WINAPI __attribute__((noinline, cold)) void ws_drain_retired_calls_slow(v
             tt::UnwindUndo bag_u((void *)nullptr, ws_retire_close_bag_unwind, /*at_end=*/true);
             ChannelCloseBag *bags = nullptr;
             {
-                tt::ScopedLock l(ch->lock);
+                tt::SysvScopedLock l(ch->lock);
                 if (ch->aborted || ch->closeWhenIdle) {
                     if (ch->pipeWakeEvent) {
                         if (tt::Ref ev = tt::handle(ch->pipeWakeEvent, TT_OBJ_EVENT)) tt_event_set(ev.get());
@@ -3740,7 +3741,7 @@ static void ws_free_channel_nodrain(WS_CHANNEL *channel) {
     tt::UnwindUndo bag_u((void *)nullptr, ws_retire_close_bag_unwind, /*at_end=*/true);
     ChannelCloseBag *bags = nullptr;
     {
-        tt::ScopedLock l(channel->lock);
+        tt::SysvScopedLock l(channel->lock);
         channel_wake_locked(channel);
         channel_wait_idle_locked(channel);
         channel_detach_socket_locked(channel, bags, bag_u);
@@ -3764,7 +3765,7 @@ HRESULT WINAPI WsResetChannel(WS_CHANNEL *channel, WS_ERROR *error) {
     ChannelCloseBag *bags = nullptr;
     HRESULT stateHr = S_OK;
     {
-        tt::ScopedLock l(channel->lock);
+        tt::SysvScopedLock l(channel->lock);
         if (channel->state != WS_CHANNEL_STATE_CREATED && channel->state != WS_CHANNEL_STATE_CLOSED) {
             stateHr = WS_E_INVALID_OPERATION;
         } else {
@@ -3903,7 +3904,7 @@ static HRESULT channel_parse_url(WS_CHANNEL *ch, const WS_STRING &urlStr, WS_ERR
         hr = ws_take_u16(urlStr, url);
         if (SUCCEEDED(hr)) {
             ch->urlUtf8 = url.empty() ? std::string() : utf16_to_utf8((const WCHAR *)url.data(), (ULONG)url.size());
-            tt::ScopedLock l(ch->lock);   /* (a call from before the last close may read it: send_message_body) */
+            tt::SysvScopedLock l(ch->lock);   /* (a call from before the last close may read it: send_message_body) */
             ch->urlUtf16.swap(url);
         }
     }
@@ -3963,7 +3964,7 @@ static HRESULT ws_tls_revocation(SSL *ssl, bool offlineOk) {
 }
 
 static bool channel_set_connect_fd(WS_CHANNEL *ch, int fd) {
-    tt::ScopedLock l(ch->lock);
+    tt::SysvScopedLock l(ch->lock);
     bool ok = fd < 0 || !ch->aborted;
     if (ok) ch->connectFd = fd;
     return ok;
@@ -4208,7 +4209,7 @@ static HRESULT channel_pipe_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error
     HANDLE hPipe = INVALID_HANDLE_VALUE;
     for (;;) {
         {
-            tt::ScopedLock l(ch->lock);
+            tt::SysvScopedLock l(ch->lock);
             if (ch->aborted) return WS_E_OPERATION_ABORTED;
         }
         hPipe = k.CreateFileW((const WCHAR *)pname.c_str(),
@@ -4240,7 +4241,7 @@ static HRESULT channel_pipe_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error
     }
     bool aborted = false;
     {
-        tt::ScopedLock l(ch->lock);
+        tt::SysvScopedLock l(ch->lock);
         if (ch->aborted) aborted = true;
         else ch->pipeWakeEvent = wakeEv;
     }
@@ -4258,7 +4259,7 @@ static HRESULT channel_pipe_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error
     HRESULT hr = channel_nmf_client_preamble(ch, io, deadline, sspi);
     if (FAILED(hr)) {
         {
-            tt::ScopedLock l(ch->lock);
+            tt::SysvScopedLock l(ch->lock);
             if (ch->pipeWakeEvent == wakeEv) ch->pipeWakeEvent = nullptr;
         }
         k.CloseHandle(rEv); k.CloseHandle(wEv); k.CloseHandle(wakeEv); k.CloseHandle(hPipe);
@@ -4267,7 +4268,7 @@ static HRESULT channel_pipe_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error
 
     aborted = false;
     {
-        tt::ScopedLock l(ch->lock);
+        tt::SysvScopedLock l(ch->lock);
         if (ch->aborted) {
             if (ch->pipeWakeEvent == wakeEv) ch->pipeWakeEvent = nullptr;
             aborted = true;
@@ -4296,7 +4297,7 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error,
     if (fd < 0) {
         bool aborted = false;
         {
-            tt::ScopedLock l(ch->lock);
+            tt::SysvScopedLock l(ch->lock);
             aborted = ch->aborted;
         }
         return aborted ? WS_E_OPERATION_ABORTED : WS_E_ENDPOINT_UNREACHABLE;
@@ -4334,7 +4335,7 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error,
         std::vector<X509 *> cliChain;
         bool chainOom = false;
         {
-            tt::ScopedLock l(ch->lock);
+            tt::SysvScopedLock l(ch->lock);
             cliCert = ch->clientCert;
             cliKey = ch->clientKey;
             if (cliCert) X509_up_ref(cliCert);
@@ -4411,7 +4412,7 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error,
                 tt::UnwindUndo bag_u((void *)nullptr, ws_retire_close_bag_unwind, /*at_end=*/true);
                 ChannelCloseBag *bags = nullptr;
                 {
-                    tt::ScopedLock l(ch->lock);
+                    tt::SysvScopedLock l(ch->lock);
                     ch->connectFd = -1;
                     connecting->io_pause_locked(bags, bag_u);
                     if (callerIo) callerIo->io_pause_locked(bags, bag_u);
@@ -4426,7 +4427,7 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error,
             }
             bool resumed = false;
             {
-                tt::ScopedLock l(ch->lock);
+                tt::SysvScopedLock l(ch->lock);
                 bool okCaller = !callerIo || callerIo->io_resume_locked();
                 bool okConn = connecting->io_resume_locked();
                 resumed = okCaller && okConn;
@@ -4447,7 +4448,7 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error,
     }
 
     {
-        tt::ScopedLock l(ch->lock);
+        tt::SysvScopedLock l(ch->lock);
         if (ch->aborted) return WS_E_OPERATION_ABORTED;
         ch->connectFd = -1;
         ch->sockFd = std::exchange(res->fd, -1);
@@ -4554,7 +4555,7 @@ static HRESULT ws_resolve_client_cert(WS_CHANNEL *ch, const WS_ENDPOINT_ADDRESS 
     if (freeCert) freeCert(certCtx);
     if (FAILED(hr)) return hr;
     {
-        tt::ScopedLock l(ch->lock);
+        tt::SysvScopedLock l(ch->lock);
         if (ch->aborted) {
             X509_free(x);
             EVP_PKEY_free(pk);
@@ -4573,7 +4574,7 @@ static HRESULT ws_resolve_client_cert(WS_CHANNEL *ch, const WS_ENDPOINT_ADDRESS 
 
 /* The end of WsOpenChannel, WsAcceptChannel, unless an abort or a close came first */
 static HRESULT channel_opened(WS_CHANNEL *ch) {
-    tt::ScopedLock l(ch->lock);
+    tt::SysvScopedLock l(ch->lock);
     if (ch->aborted) return WS_E_OPERATION_ABORTED;
     ch->state = WS_CHANNEL_STATE_OPEN;
     return S_OK;
@@ -4660,7 +4661,7 @@ HRESULT WINAPI WsOpenChannel(WS_CHANNEL *channel, const WS_ENDPOINT_ADDRESS *end
         if (fd < 0 && wakeFd >= 0) { close(wakeFd); wakeFd = -1; }
         bool aborted = false;
         if (fd >= 0) {
-            tt::ScopedLock l(channel->lock);
+            tt::SysvScopedLock l(channel->lock);
             if (channel->aborted) {
                 aborted = true;
             } else {
@@ -4693,7 +4694,7 @@ static HRESULT ws_close_channel_nodrain(WS_CHANNEL *channel, const WS_ASYNC_CONT
     tt::UnwindUndo bag_u((void *)nullptr, ws_retire_close_bag_unwind, /*at_end=*/true);
     ChannelCloseBag *bags = nullptr;
     {
-        tt::ScopedLock l(channel->lock);
+        tt::SysvScopedLock l(channel->lock);
         channel_wake_locked(channel);
         channel_wait_idle_locked(channel);
         channel_detach_socket_locked(channel, bags, bag_u);
@@ -5115,7 +5116,7 @@ static bool http_kept_conn_dead(WS_CHANNEL *ch) {
         }
     }
     if (ch->tls) {
-        tt::ScopedLock l(ch->tls->lock);
+        tt::SysvScopedLock l(ch->tls->lock);
         char b = 0;
         for (;;) {
             ERR_clear_error();
@@ -5372,7 +5373,7 @@ static HRESULT channel_http_read_with_auth_and_retry(WS_CHANNEL *ch, WS_MESSAGE 
         __attribute__((always_inline)) explicit WritePin(WS_CHANNEL *c)
             : ch(c), undo((void *)nullptr, unwind_release, /*at_end=*/true) {}
         bool acquire() {
-            tt::ScopedLock l(ch->lock);
+            tt::SysvScopedLock l(ch->lock);
             if (ch->aborted || ch->closeWhenIdle || ch->state != WS_CHANNEL_STATE_OPEN ||
                 ch->onWire[ChannelCall::WRITE] || ch->sockFd < 0)
                 return false;
@@ -5383,7 +5384,7 @@ static HRESULT channel_http_read_with_auth_and_retry(WS_CHANNEL *ch, WS_MESSAGE 
         }
         void release() {
             if (!std::exchange(held, false)) return;
-            tt::ScopedLock l(ch->lock);
+            tt::SysvScopedLock l(ch->lock);
             undo.end();
             ch->onWire[ChannelCall::WRITE] = false;
             pthread_cond_broadcast(&ch->cond);
@@ -5397,7 +5398,7 @@ static HRESULT channel_http_read_with_auth_and_retry(WS_CHANNEL *ch, WS_MESSAGE 
         ChannelCloseBag *bags = nullptr;
         HRESULT discHr = S_OK;
         {
-            tt::ScopedLock l(ch->lock);
+            tt::SysvScopedLock l(ch->lock);
             if (ch->aborted || ch->closeWhenIdle || ch->state != WS_CHANNEL_STATE_OPEN ||
                 (checkWrite && ch->onWire[ChannelCall::WRITE]))
                 discHr = WS_E_ENDPOINT_DISCONNECTED;
@@ -5423,7 +5424,7 @@ static HRESULT channel_http_read_with_auth_and_retry(WS_CHANNEL *ch, WS_MESSAGE 
                h == WS_E_SERVER_REQUIRES_NTLM_AUTH || h == WS_E_SERVER_REQUIRES_NEGOTIATE_AUTH;
     };
     {
-        tt::ScopedLock l(ch->lock);
+        tt::SysvScopedLock l(ch->lock);
         wasReused = std::exchange(ch->lastHttpReused, false);
         basicAuth = ch->httpBasicAuthorized;
         if (wasReused || (is_401_hr(hr) && ch->security.serviceAuth.enabled)) {
@@ -5568,7 +5569,7 @@ static HRESULT channel_http_read_with_auth_and_retry(WS_CHANNEL *ch, WS_MESSAGE 
             if (authHdr.empty()) break;
             bool needConn = over;
             if (!needConn) {
-                tt::ScopedLock l(ch->lock);
+                tt::SysvScopedLock l(ch->lock);
                 if (ch->aborted || ch->closeWhenIdle || ch->state != WS_CHANNEL_STATE_OPEN || ch->onWire[ChannelCall::WRITE]) {
                     hr = WS_E_ENDPOINT_DISCONNECTED;
                     over = true;
@@ -5597,7 +5598,7 @@ static HRESULT channel_http_read_with_auth_and_retry(WS_CHANNEL *ch, WS_MESSAGE 
             ch->recvPayload = tt::TryBuf();
             hr = channel_http_read_message(ch, msg, true, &over, error);
             if (SUCCEEDED(hr) && pick == 2u) {
-                tt::ScopedLock l(ch->lock);
+                tt::SysvScopedLock l(ch->lock);
                 ch->httpBasicAuthorized = true;
             }
         }
@@ -5628,14 +5629,14 @@ static HRESULT write_message_end(ChannelCall &io, WS_CHANNEL *channel, WS_MESSAG
             /* WS-36: only probe/replace a kept HTTP connection when no concurrent reader is active on it */
             bool hasReader = false;
             {
-                tt::ScopedLock l(channel->lock);
+                tt::SysvScopedLock l(channel->lock);
                 hasReader = channel->onWire[ChannelCall::READ];
             }
             if (io.connected && !hasReader && http_kept_conn_dead(channel)) {
                 tt::UnwindUndo bag_u((void *)nullptr, ws_retire_close_bag_unwind, /*at_end=*/true);
                 ChannelCloseBag *bags = nullptr;
                 {
-                    tt::ScopedLock l(channel->lock);
+                    tt::SysvScopedLock l(channel->lock);
                     if (!channel->onWire[ChannelCall::READ]) {
                         channel_detach_socket_locked(channel, bags, bag_u);
                         io.connected = false;
@@ -5662,7 +5663,7 @@ static HRESULT write_message_end(ChannelCall &io, WS_CHANNEL *channel, WS_MESSAG
                 snapAction = message->transportAction;
             }
             {
-                tt::ScopedLock l(channel->lock);
+                tt::SysvScopedLock l(channel->lock);
                 basicAuth = channel->httpBasicAuthorized;
                 if (!channel->onWire[ChannelCall::READ] && needSnapshot) {
                     channel->lastHttpPayload.swap(snapPayload);
@@ -5685,7 +5686,7 @@ static HRESULT write_message_end(ChannelCall &io, WS_CHANNEL *channel, WS_MESSAG
                     tt::UnwindUndo bag_u((void *)nullptr, ws_retire_close_bag_unwind, /*at_end=*/true);
                     ChannelCloseBag *bags = nullptr;
                     {
-                        tt::ScopedLock l(channel->lock);
+                        tt::SysvScopedLock l(channel->lock);
                         if (!channel->aborted && !channel->closeWhenIdle && !channel->onWire[ChannelCall::READ]) {
                             channel_detach_socket_locked(channel, bags, bag_u);
                             closed = true;
@@ -5696,7 +5697,7 @@ static HRESULT write_message_end(ChannelCall &io, WS_CHANNEL *channel, WS_MESSAG
                         hr = channel_tcp_connect_and_preamble(channel, error, &io);
                         if (SUCCEEDED(hr)) {
                             {
-                                tt::ScopedLock l(channel->lock);
+                                tt::SysvScopedLock l(channel->lock);
                                 channel->lastHttpReused = false;
                             }
                             deadline = ws_deadline_ns(timeout);
@@ -5707,7 +5708,7 @@ static HRESULT write_message_end(ChannelCall &io, WS_CHANNEL *channel, WS_MESSAG
                     }
                 }
                 {
-                    tt::ScopedLock l(channel->lock);
+                    tt::SysvScopedLock l(channel->lock);
                     channel->lastHttpReused = false;
                 }
                 io.closeAfter = true;
@@ -5762,7 +5763,7 @@ static HRESULT write_message_end(ChannelCall &io, WS_CHANNEL *channel, WS_MESSAG
         if (!io.connected) return WS_E_ENDPOINT_DISCONNECTED;
         struct sockaddr_storage peer;
         socklen_t peerLen;
-        { tt::ScopedLock l(channel->lock); peer = channel->udpPeer; peerLen = channel->udpPeerLen; }
+        { tt::SysvScopedLock l(channel->lock); peer = channel->udpPeer; peerLen = channel->udpPeerLen; }
         ssize_t n;
         do {
             n = sendto(channel->sockFd, payload ? (const void *)payload : (const void *)"", payloadLen, 0,
@@ -5795,7 +5796,7 @@ HRESULT WINAPI WsWriteMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
 /* The time for a net.tcp message is over: the rest of it, or the next one, cannot be told from what comes late. RECORDED:
  * q1440.ws.ws, receive_timeout_500 and timeout_1000.receive.*. (Not recorded: HTTP, where the connection ends, and datagrams, where nothing does.) */
 static HRESULT channel_receive_timed_out(ChannelCall &io) {
-    tt::ScopedLock l(io.ch->lock);
+    tt::SysvScopedLock l(io.ch->lock);
     if (io.ch->state == WS_CHANNEL_STATE_OPEN) io.ch->state = WS_CHANNEL_STATE_FAULTED;
     io.closeAfter = true;
     return WS_E_OPERATION_TIMED_OUT;
@@ -5870,7 +5871,7 @@ static HRESULT read_message_start(ChannelCall &io, WS_CHANNEL *channel, WS_MESSA
                              (struct sockaddr *)&peer, &peerLen);
             } while (n < 0 && (errno == EAGAIN || errno == EINTR));
             if (n < 0) return WS_S_END;
-            { tt::ScopedLock l(channel->lock); channel->udpPeer = peer; channel->udpPeerLen = peerLen; }
+            { tt::SysvScopedLock l(channel->lock); channel->udpPeer = peer; channel->udpPeerLen = peerLen; }
             if (n > 0 && !channel->recvPayload.append(udpBuf.get(), (size_t)n)) return E_OUTOFMEMORY;   /* (0 bytes: a message without an envelope, not the end) */
         } else {
             return WS_E_NOT_SUPPORTED;
@@ -6007,7 +6008,7 @@ HRESULT WINAPI WsAbandonMessage(WS_CHANNEL *channel, WS_MESSAGE *message, WS_ERR
     WS_MESSAGE *gone = nullptr;
     HRESULT hr = S_OK;
     {
-        tt::ScopedLock l(g_links);
+        tt::SysvScopedLock l(g_links);
         if (!valid_message(message) || message->retired) return E_INVALIDARG;
         if (message_in_call_locked(message)) return WS_E_INVALID_OPERATION;
         if (message->freed) {
@@ -6033,7 +6034,7 @@ static HRESULT send_message_body(bool foreign, WS_CHANNEL *channel, WS_MESSAGE *
     if (FAILED(hr)) return hr;
     std::u16string url;
     if (!message->isAddressed && message->addressingVersion != WS_ADDRESSING_VERSION_TRANSPORT) {
-        tt::ScopedLock l(channel->lock);
+        tt::SysvScopedLock l(channel->lock);
         if (!tt::try_str_reserve(url, channel->urlUtf16.size())) return E_OUTOFMEMORY;
         url = channel->urlUtf16;
     }
@@ -6407,7 +6408,7 @@ static void listener_wait_idle_locked(WS_LISTENER *l) {
 static void destroy_listener(WS_LISTENER *listener) {
     HANDLE pFirst = nullptr, pWake = nullptr;
     {
-        tt::ScopedLock l(listener->lock);
+        tt::SysvScopedLock l(listener->lock);
         listener->closing = true;
         listener_wake(listener);
         listener_wait_idle_locked(listener);   /* freed without a close: an acceptor still uses it */
@@ -6428,7 +6429,7 @@ static void ws_free_listener_nodrain(WS_LISTENER *listener) {
     if (!pin) return;
     bool destroyNow = false;
     if (!ws_obj_begin_free(listener, MAGIC_LIST, &destroyNow)) return;
-    tt::ScopedLock l(listener->lock);
+    tt::SysvScopedLock l(listener->lock);
     listener->closing = true;
     listener_wake(listener);
     listener_wait_idle_locked(listener);
@@ -6539,7 +6540,7 @@ HRESULT WINAPI WsOpenListener(WS_LISTENER *listener, const WS_STRING *url,
         }
         HANDLE oldWake = nullptr, oldFirst = nullptr;
         {
-            tt::ScopedLock l(listener->lock);
+            tt::SysvScopedLock l(listener->lock);
             listener_drain_wake_pipe(listener);
             oldWake = std::exchange(listener->pipeWakeEvent, wakeEv);
             oldFirst = std::exchange(listener->pipeFirst, hFirst);
@@ -6587,7 +6588,7 @@ HRESULT WINAPI WsOpenListener(WS_LISTENER *listener, const WS_STRING *url,
     }
 
     {
-        tt::ScopedLock l(listener->lock);
+        tt::SysvScopedLock l(listener->lock);
         listener_drain_wake_pipe(listener);
         listener->closing = false;
         listener->listenFd = fd;
@@ -6613,7 +6614,7 @@ HRESULT WINAPI WsCloseListener(WS_LISTENER *listener, const WS_ASYNC_CONTEXT *as
     tt::KeepErrno keep_errno;
     HANDLE oldPipe = nullptr;
     {
-        tt::ScopedLock l(listener->lock);
+        tt::SysvScopedLock l(listener->lock);
         listener->closing = true;
         listener->state = WS_LISTENER_STATE_CLOSED;
         listener_wake(listener);
@@ -6641,7 +6642,7 @@ HRESULT WINAPI WsAbortListener(WS_LISTENER *listener, WS_ERROR *error) {
     tt::KeepErrno keep_errno;
     HANDLE oldPipe = nullptr;
     {
-        tt::ScopedLock l(listener->lock);
+        tt::SysvScopedLock l(listener->lock);
         listener->closing = true;
         listener->state = WS_LISTENER_STATE_FAULTED;
         listener_wake(listener);
@@ -6661,7 +6662,7 @@ HRESULT WINAPI WsResetListener(WS_LISTENER *listener, WS_ERROR *error) {
     HANDLE oldPipe = nullptr;
     {
         tt::KeepErrno keep_errno;
-        tt::ScopedLock l(listener->lock);
+        tt::SysvScopedLock l(listener->lock);
         if (listener->state != WS_LISTENER_STATE_CREATED && listener->state != WS_LISTENER_STATE_CLOSED &&
             listener->state != WS_LISTENER_STATE_FAULTED)
             return WS_E_INVALID_OPERATION;
@@ -6721,7 +6722,7 @@ static HRESULT accept_nmf_server_preamble(WS_CHANNEL *ch, WS_ERROR *error) {
                 return E_OUTOFMEMORY;
             std::u16string url = utf8_to_utf16(via.data(), via.size());
             ch->urlUtf8.swap(via);
-            tt::ScopedLock l(ch->lock);   /* (as in channel_parse_url) */
+            tt::SysvScopedLock l(ch->lock);   /* (as in channel_parse_url) */
             ch->urlUtf16.swap(url);
         } else if (rec == 0x03) { /* KnownEncoding */
             BYTE enc = 0;
@@ -6748,7 +6749,7 @@ static HRESULT accept_nmf_server_preamble(WS_CHANNEL *ch, WS_ERROR *error) {
             BYTE ack = 0x0B; /* PreambleAck */
             if (!nmf_io_write_all(io, &ack, 1, deadline)) return WS_E_ENDPOINT_DISCONNECTED;
             {
-                tt::ScopedLock l(ch->lock);
+                tt::SysvScopedLock l(ch->lock);
                 ch->sspi = sspi.release();
                 ch->nmfPreambleDone = true;
             }
@@ -6787,7 +6788,7 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
     if (call->active) cref.release();
     tt::KeepErrno keep_errno;
     {
-        tt::ScopedLock l(channel->lock);
+        tt::SysvScopedLock l(channel->lock);
         if (channel->aborted) return WS_E_OPERATION_ABORTED;
         if (channel->wakeFd < 0) channel->wakeFd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
         if (channel->wakeFd < 0) return WS_E_OTHER;
@@ -6801,7 +6802,7 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
     HANDLE listPipeWake = nullptr;
     std::u16string pname;
     {
-        tt::ScopedLock l(listener->lock);
+        tt::SysvScopedLock l(listener->lock);
         isPipe = (listener->channelBinding == WS_NAMEDPIPE_CHANNEL_BINDING);
         if (listener->closing || listener->state != WS_LISTENER_STATE_OPEN ||
             (isPipe ? listener->pipeName.empty() : listener->listenFd < 0))
@@ -6819,7 +6820,7 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
     }
 
     auto release_acceptor = [&]() {
-        tt::ScopedLock l(listener->lock);
+        tt::SysvScopedLock l(listener->lock);
         listener->acceptors.leave(self);
         if (listener->acceptors.idle()) pthread_cond_broadcast(&listener->cond);
     };
@@ -6845,7 +6846,7 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
         }
         bool aborted = false;
         {
-            tt::ScopedLock l(channel->lock);
+            tt::SysvScopedLock l(channel->lock);
             if (channel->aborted) aborted = true;
             else channel->pipeWakeEvent = chWake;
         }
@@ -6932,7 +6933,7 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
         k.CloseHandle(opEv);
         if (SUCCEEDED(acceptHr)) {
             /* Pre-create next listening instance so back-to-back clients connect without racing */
-            tt::ScopedLock l(listener->lock);
+            tt::SysvScopedLock l(listener->lock);
             if (!listener->closing && !listener->pipeFirst) {
                 HANDLE hNext = k.CreateNamedPipeW((const WCHAR *)pname.c_str(),
                                                   0x00000003u | 0x40000000u, 0, 255u, 65536u, 65536u, 0, nullptr);
@@ -6941,7 +6942,7 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
         }
         release_acceptor();
         {
-            tt::ScopedLock l(channel->lock);
+            tt::SysvScopedLock l(channel->lock);
             if (channel->wakeFd >= 0) { close(channel->wakeFd); channel->wakeFd = -1; }
             if (channel->aborted) acceptHr = WS_E_OPERATION_ABORTED;
             if (SUCCEEDED(acceptHr) && hPipe) {
@@ -6972,7 +6973,7 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
         release_acceptor();
         if (dupFd < 0) return WS_E_OTHER;
         {
-            tt::ScopedLock l(channel->lock);
+            tt::SysvScopedLock l(channel->lock);
             channel->sockFd = dupFd;
             channel->isServerSide = true;
         }
@@ -7016,7 +7017,7 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
     }
     release_acceptor();
     {   /* from here on an abort shuts the connection */
-        tt::ScopedLock l(channel->lock);
+        tt::SysvScopedLock l(channel->lock);
         close(channel->wakeFd);
         channel->wakeFd = -1;
         if (channel->aborted) acceptHr = WS_E_OPERATION_ABORTED;
@@ -7330,7 +7331,7 @@ HRESULT WINAPI WsAbandonCall(WS_SERVICE_PROXY *serviceProxy, ULONG callId, WS_ER
     if (!serviceProxy) return E_INVALIDARG;
     ProxyRef pref(serviceProxy);
     if (!pref) return E_INVALIDARG;
-    tt::ScopedLock l(serviceProxy->lock);
+    tt::SysvScopedLock l(serviceProxy->lock);
     if (serviceProxy->abandonedCalls.count(callId)) return S_OK;
     if (!tt::try_hash_insert_probe(serviceProxy->abandonedCalls)) return E_OUTOFMEMORY;
     serviceProxy->abandonedCalls.insert(callId);
@@ -7422,7 +7423,7 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
     if (callId != 0) {
         bool aband = false;
         {
-            tt::ScopedLock l(serviceProxy->lock);
+            tt::SysvScopedLock l(serviceProxy->lock);
             aband = serviceProxy->abandonedCalls.count(callId) != 0;
         }
         if (aband) return WS_E_OPERATION_ABANDONED;
@@ -8118,7 +8119,7 @@ static void host_ref_retire_at_end(void *p) {
 
 static void accept_channel_cleanup_fields(AcceptChannelGuard *g) {
     if (g->host && g->entry) {
-        tt::ScopedLock l(g->host->lock);
+        tt::SysvScopedLock l(g->host->lock);
         if (g->entry->activeChannel == g->ch)
             g->entry->activeChannel = nullptr;
         g->host = nullptr;
@@ -8220,7 +8221,7 @@ static void *service_host_accept_thread(void *arg) {
         tt::UnwindUndo accept_undo(g, accept_channel_retire_at_end, /*at_end=*/true);
         bool stopped = false;
         {
-            tt::ScopedLock l(host->lock);
+            tt::SysvScopedLock l(host->lock);
             stopped = host->stopFlag.load(std::memory_order_acquire);
             if (!stopped) entry->activeChannel = ch;
         }
@@ -8319,7 +8320,7 @@ HRESULT WINAPI WsOpenServiceHost(WS_SERVICE_HOST *serviceHost, const WS_ASYNC_CO
     HostRef href(serviceHost);
     if (!href) return E_INVALIDARG;
     {
-        tt::ScopedLock l(serviceHost->lock);
+        tt::SysvScopedLock l(serviceHost->lock);
         if (serviceHost->state != WS_SERVICE_HOST_STATE_CREATED) return WS_E_INVALID_OPERATION;
         serviceHost->state = WS_SERVICE_HOST_STATE_OPENING;
         serviceHost->stopFlag.store(false, std::memory_order_release);
@@ -8348,7 +8349,7 @@ HRESULT WINAPI WsOpenServiceHost(WS_SERVICE_HOST *serviceHost, const WS_ASYNC_CO
         bool stopped = false;
         int prc = 0;
         {
-            tt::ScopedLock l(serviceHost->lock);
+            tt::SysvScopedLock l(serviceHost->lock);
             stopped = serviceHost->stopFlag.load(std::memory_order_acquire);
             if (!stopped) {
                 e->threadTid = 0;
@@ -8369,7 +8370,7 @@ HRESULT WINAPI WsOpenServiceHost(WS_SERVICE_HOST *serviceHost, const WS_ASYNC_CO
         }
     }
     {
-        tt::ScopedLock l(serviceHost->lock);
+        tt::SysvScopedLock l(serviceHost->lock);
         if (serviceHost->stopFlag.load(std::memory_order_acquire)) return WS_E_INVALID_OPERATION;
         serviceHost->state = WS_SERVICE_HOST_STATE_OPEN;
     }
@@ -8381,7 +8382,7 @@ static void host_stop_all(WS_SERVICE_HOST *h, bool abortMode) {
     tt::UnwindUndo bag_u((void *)nullptr, ws_retire_close_bag_unwind, /*at_end=*/true);
     ChannelCloseBag *bags = nullptr;
     {
-        tt::ScopedLock l(h->lock);
+        tt::SysvScopedLock l(h->lock);
         for (auto *e : h->endpoints) {
             if (e->activeChannel) channel_abort_native_collect(e->activeChannel, bags, bag_u);
         }
@@ -8399,7 +8400,7 @@ static void host_stop_all(WS_SERVICE_HOST *h, bool abortMode) {
         bool join = false;
         bool detach_self = false;
         {
-            tt::ScopedLock l(h->lock);
+            tt::SysvScopedLock l(h->lock);
             if (e->threadRunning) {
                 t = e->thread;
                 e->threadRunning = false;
@@ -8422,7 +8423,7 @@ HRESULT WINAPI WsCloseServiceHost(WS_SERVICE_HOST *serviceHost, const WS_ASYNC_C
     if (!href) return E_INVALIDARG;
     host_stop_all(serviceHost, false);
     {
-        tt::ScopedLock l(serviceHost->lock);
+        tt::SysvScopedLock l(serviceHost->lock);
         serviceHost->state = WS_SERVICE_HOST_STATE_CLOSED;
     }
     return S_OK;
@@ -8434,7 +8435,7 @@ HRESULT WINAPI WsAbortServiceHost(WS_SERVICE_HOST *serviceHost, WS_ERROR *error)
     if (!href) return E_INVALIDARG;
     host_stop_all(serviceHost, true);
     {
-        tt::ScopedLock l(serviceHost->lock);
+        tt::SysvScopedLock l(serviceHost->lock);
         serviceHost->state = WS_SERVICE_HOST_STATE_FAULTED;
     }
     return S_OK;
@@ -8445,7 +8446,7 @@ HRESULT WINAPI WsResetServiceHost(WS_SERVICE_HOST *serviceHost, WS_ERROR *error)
     HostRef href(serviceHost);
     if (!href) return E_INVALIDARG;
     {
-        tt::ScopedLock l(serviceHost->lock);
+        tt::SysvScopedLock l(serviceHost->lock);
         if (serviceHost->state != WS_SERVICE_HOST_STATE_CREATED &&
             serviceHost->state != WS_SERVICE_HOST_STATE_CLOSED &&
             serviceHost->state != WS_SERVICE_HOST_STATE_FAULTED)
@@ -8455,7 +8456,7 @@ HRESULT WINAPI WsResetServiceHost(WS_SERVICE_HOST *serviceHost, WS_ERROR *error)
         if (e->listener) WsResetListener(e->listener, error);
     }
     {
-        tt::ScopedLock l(serviceHost->lock);
+        tt::SysvScopedLock l(serviceHost->lock);
         serviceHost->state = WS_SERVICE_HOST_STATE_CREATED;
     }
     return S_OK;
@@ -9226,7 +9227,7 @@ HRESULT WINAPI WsRequestSecurityToken(WS_CHANNEL *channel,
     ChannelRef cref(channel);
     if (!cref || !probe_write_t(token) || !tt_poke(token, (WS_SECURITY_TOKEN *)nullptr)) return E_INVALIDARG;
     {
-        tt::ScopedLock l(channel->lock);
+        tt::SysvScopedLock l(channel->lock);
         if (channel->state != WS_CHANNEL_STATE_OPEN) return WS_E_INVALID_OPERATION;
     }
     if (propertyCount > 0 && (!properties || !probe_read_t(properties, propertyCount))) return E_INVALIDARG;

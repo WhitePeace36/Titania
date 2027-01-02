@@ -7,6 +7,7 @@
 #include "com.h"
 #include "nls.h"
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "user.h"
 #include "util/box_vec.h"
 #include "util/com_alloc.h"
@@ -569,7 +570,7 @@ void *get_system_himl(int iImageList)
     case 1 /* SHIL_SMALL */:      return small;
     case 3 /* SHIL_SYSSMALL */:   return small;
     case 2 /* SHIL_EXTRALARGE */: {
-        tt::ScopedLock l(shil_lock);
+        tt::SysvScopedLock l(shil_lock);
         if (!shil_extralarge) {
             if (auto fn = TT_BUILTIN_FN("comctl32", ImageList_Create, void *, int, int, UINT, int, int))
                 shil_extralarge = fn(48, 48, 0x21 /* ILC_COLOR32|ILC_MASK */, 0, 16);
@@ -577,7 +578,7 @@ void *get_system_himl(int iImageList)
         return shil_extralarge;
     }
     case 4 /* SHIL_JUMBO */: {
-        tt::ScopedLock l(shil_lock);
+        tt::SysvScopedLock l(shil_lock);
         if (!shil_jumbo) {
             if (auto fn = TT_BUILTIN_FN("comctl32", ImageList_Create, void *, int, int, UINT, int, int))
                 shil_jumbo = fn(256, 256, 0x21, 0, 16);
@@ -637,7 +638,7 @@ class ImageListComImpl final : public tt::Com<ImageListComImpl, IImageList2_u32>
 
     HimlBox *pin_himl()
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (himl_box_) himl_box_->pin();
         return himl_box_;
     }
@@ -665,10 +666,10 @@ class ImageListComImpl final : public tt::Com<ImageListComImpl, IImageList2_u32>
     {
         if (!u) return nullptr;
         {
-            tt::ScopedLock l(reg_lock());
+            tt::SysvScopedLock l(reg_lock());
             auto it = reg_map().find(u);
             if (it != reg_map().end()) {
-                tt::ScopedLock l2(it->second->mu_);
+                tt::SysvScopedLock l2(it->second->mu_);
                 HimlBox *b = it->second->himl_box_;
                 if (b) b->pin();
                 keep.reset(b);
@@ -679,7 +680,7 @@ class ImageListComImpl final : public tt::Com<ImageListComImpl, IImageList2_u32>
     }
     explicit ImageListComImpl(HimlBox *box) : himl_box_(box)
     {
-        tt::ScopedLock l(reg_lock());
+        tt::SysvScopedLock l(reg_lock());
         reg_map()[static_cast<IImageList2_u32 *>(this)] = this;
         reg_map()[static_cast<tt::IUnknown *>(this)] = this;
     }
@@ -699,7 +700,7 @@ public:
     ~ImageListComImpl()
     {
         {
-            tt::ScopedLock l(reg_lock());
+            tt::SysvScopedLock l(reg_lock());
             reg_map().erase(static_cast<IImageList2_u32 *>(this));
             reg_map().erase(static_cast<tt::IUnknown *>(this));
         }
@@ -988,7 +989,7 @@ public:
             if (!nbox) { tt::com_release_safe(punk); return E_OUTOFMEMORY; }
         }
         CbBox *old = nullptr;
-        { tt::ScopedLock l(mu_); old = cb_; cb_ = nbox; }
+        { tt::SysvScopedLock l(mu_); old = cb_; cb_ = nbox; }
         if (old) old->unpin();
         return S_OK;
     }
@@ -1001,7 +1002,7 @@ public:
         SelfPin pin(this);
         CbBox *cur = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             cur = cb_;
             if (cur) cur->pin();
         }
@@ -1041,7 +1042,7 @@ public:
             return E_OUTOFMEMORY;
         }
         HimlBox *old = nullptr;
-        { tt::ScopedLock l(mu_); old = himl_box_; himl_box_ = nb; }
+        { tt::SysvScopedLock l(mu_); old = himl_box_; himl_box_ = nb; }
         if (old) old->unpin();
         return S_OK;
     }
@@ -1288,7 +1289,7 @@ public:
             if (self) {
                 if (swl) swl(hwnd, -21, 0);
                 {
-                    tt::ScopedLock l(self->view_mtx_);
+                    tt::SysvScopedLock l(self->view_mtx_);
                     if (self->view_hwnd_ == hwnd) {
                         self->view_hwnd_ = nullptr;
                         self->list_hwnd_ = nullptr;
@@ -1317,7 +1318,7 @@ public:
     {
         bool mine = false;
         {
-            tt::ScopedLock l(view_mtx_);
+            tt::SysvScopedLock l(view_mtx_);
             if (view_hwnd_ == hw) {
                 view_hwnd_ = nullptr;
                 list_hwnd_ = nullptr;
@@ -1430,7 +1431,7 @@ public:
             if (fs_in.ViewMode == 0 || fs_in.ViewMode == (UINT)-1) fs_in.ViewMode = 1 /* FVM_ICON */;
         }
         {
-            tt::ScopedLock l(view_mtx_);
+            tt::SysvScopedLock l(view_mtx_);
             if (view_hwnd_) return (HRESULT)0x8000FFFF /* E_UNEXPECTED */;
             if (has_pfs) fs_ = fs_in;
         }
@@ -1477,7 +1478,7 @@ public:
         if (!hw) return E_FAIL;
         bool won = false;
         {
-            tt::ScopedLock l(view_mtx_);
+            tt::SysvScopedLock l(view_mtx_);
             if (!view_hwnd_) {
                 view_hwnd_ = hw;
                 won = true;
@@ -1492,7 +1493,7 @@ public:
         HWND lhw = cw(0, W(u"SysListView32"), W(u""), 0x40000000u | 0x10000000u | 0x0040u /* LVS_SHAREIMAGELISTS */,
                       0, 0, w > 0 ? w : 0, h > 0 ? h : 0, hw, (HANDLE)1, nullptr, nullptr);
         {
-            tt::ScopedLock l(view_mtx_);
+            tt::SysvScopedLock l(view_mtx_);
             if (view_hwnd_ == hw) list_hwnd_ = lhw;
         }
         if (!tt_mem_writable(phWnd, sizeof(hw)) || !tt_poke_copy(phWnd, &hw, sizeof(hw))) {
@@ -1527,14 +1528,14 @@ public:
     {
         if (!pidl) {
             if ((uFlags & 0x4u /* SVSI_DESELECTOTHERS */) || !(uFlags & 0x1u /* SVSI_SELECT */)) {
-                tt::ScopedLock l(view_mtx_);
+                tt::SysvScopedLock l(view_mtx_);
                 for (auto &it : items_) it.selected = false;
             }
             return S_OK;
         }
         std::vector<uint8_t> bytes;
         if (!copy_pidl_bytes(pidl, bytes)) return E_INVALIDARG;
-        tt::ScopedLock l(view_mtx_);
+        tt::SysvScopedLock l(view_mtx_);
         int idx = find_item_locked(bytes);
         apply_select_locked(idx, uFlags);
         return S_OK;
@@ -1567,7 +1568,7 @@ public:
     {
         std::vector<uint8_t> bytes;
         if (!copy_pidl_bytes(pidlNew, bytes)) return E_INVALIDARG;
-        tt::ScopedLock l(view_mtx_);
+        tt::SysvScopedLock l(view_mtx_);
         if (!view_hwnd_) return E_FAIL;
         if (find_item_locked(bytes) < 0) {
             if (!tt::try_vec_grow(items_, items_.size() + 1)) return E_OUTOFMEMORY;
@@ -1585,7 +1586,7 @@ public:
         if (!tt_peek_copy(&pt, ppt, sizeof(pt))) return E_INVALIDARG;
         std::vector<uint8_t> bytes;
         if (!copy_pidl_bytes(pidl, bytes)) return E_INVALIDARG;
-        tt::ScopedLock l(view_mtx_);
+        tt::SysvScopedLock l(view_mtx_);
         int idx = find_item_locked(bytes);
         if (idx >= 0) {
             items_[(size_t)idx].pos = pt;
@@ -1663,7 +1664,7 @@ public:
                 tt::ComBoxNode<tt::IUnknown> *cur = nullptr;
                 tt::ComBoxNode<tt::IUnknown> *drop = nullptr;
                 {
-                    tt::ScopedLock l(view_mtx_);
+                    tt::SysvScopedLock l(view_mtx_);
                     cur = view_dual_;
                     if (cur) cur->pin();
                 }
@@ -1674,7 +1675,7 @@ public:
                     if (created) {
                         tt::ComBoxNode<tt::IUnknown> *fresh = tt::ComBoxNode<tt::IUnknown>::adopt(created);
                         if (fresh) {
-                            tt::ScopedLock l(view_mtx_);
+                            tt::SysvScopedLock l(view_mtx_);
                             if (!view_dual_) view_dual_ = fresh;
                             else drop = fresh;
                             cur = view_dual_;
@@ -1736,7 +1737,7 @@ public:
         if (kind == 1 /* SVGIO_SELECTION */ || kind == 2 /* SVGIO_ALLVIEW */) {
             std::vector<std::vector<uint8_t>> pidls;
             {
-                tt::ScopedLock l(view_mtx_);
+                tt::SysvScopedLock l(view_mtx_);
                 size_t want = 0;
                 for (const auto &it : items_) {
                     if (kind == 2 || it.selected) want++;
@@ -1864,7 +1865,7 @@ public:
         std::vector<uint8_t> bytes;
         bool has_list = false;
         {
-            tt::ScopedLock l(view_mtx_);
+            tt::SysvScopedLock l(view_mtx_);
             has_list = (list_hwnd_ != nullptr);
             if (idx >= 0 && (size_t)idx < items_.size()) bytes = items_[(size_t)idx].pidl;
         }
@@ -1903,7 +1904,7 @@ public:
         if (giid == IID_IShellItemArray_u32 || giid == IID_IUnknown_u32) {
             std::vector<std::vector<uint8_t>> pidls;
             {
-                tt::ScopedLock l(view_mtx_);
+                tt::SysvScopedLock l(view_mtx_);
                 bool sel_only = ((uFlags & 0x0Fu) == 1 /* SVGIO_SELECTION */);
                 size_t want = 0;
                 for (const auto &it : items_) if (!sel_only || it.selected) want++;
@@ -1965,7 +1966,7 @@ public:
         POINT_u32 pos{};
         bool found = false;
         {
-            tt::ScopedLock l(view_mtx_);
+            tt::SysvScopedLock l(view_mtx_);
             int idx = find_item_locked(bytes);
             if (idx >= 0 && items_[(size_t)idx].has_pos) {
                 pos = items_[(size_t)idx].pos;
@@ -2032,7 +2033,7 @@ public:
                 pts.push_back(pt);
             }
         }
-        tt::ScopedLock l(view_mtx_);
+        tt::SysvScopedLock l(view_mtx_);
         if (dwFlags & 0x4u /* SVSI_DESELECTOTHERS */) {
             for (auto &it : items_) it.selected = false;
         }
@@ -2055,7 +2056,7 @@ public:
     {
         PropKey_u32 k{};
         if (!key || !tt_peek_copy(&k, key, sizeof(k))) return E_INVALIDARG;
-        tt::ScopedLock l(view_mtx_);
+        tt::SysvScopedLock l(view_mtx_);
         group_key_ = k;
         group_asc_ = fAscending ? TRUE : FALSE;
         return S_OK;
@@ -2067,7 +2068,7 @@ public:
         PropKey_u32 k{};
         BOOL asc = TRUE;
         {
-            tt::ScopedLock l(view_mtx_);
+            tt::SysvScopedLock l(view_mtx_);
             k = group_key_;
             asc = group_asc_;
         }
@@ -2094,7 +2095,7 @@ public:
         if (!nbox) { pvclr(&copied); return E_OUTOFMEMORY; }
         PropBox *old = nullptr;
         {
-            tt::ScopedLock l(view_mtx_);
+            tt::SysvScopedLock l(view_mtx_);
             bool found = false;
             for (auto &e : view_props_) {
                 if (e.pidl == bytes && e.key.pid == k.pid && e.key.fmtid == k.fmtid) {
@@ -2128,7 +2129,7 @@ public:
         SelfPin pin(this);
         PropBox *hit = nullptr;
         {
-            tt::ScopedLock l(view_mtx_);
+            tt::SysvScopedLock l(view_mtx_);
             for (const auto &e : view_props_) {
                 if (e.pidl == bytes && e.key.pid == k.pid && e.key.fmtid == k.fmtid && e.box) {
                     hit = e.box;
@@ -2159,7 +2160,7 @@ public:
         if (!copy_pidl_bytes(pidl, bytes)) return E_INVALIDARG;
         wstr plist;
         if (pszPropList && !safe_read_w(pszPropList, plist, 4096)) return E_INVALIDARG;
-        tt::ScopedLock l(view_mtx_);
+        tt::SysvScopedLock l(view_mtx_);
         int idx = find_item_locked(bytes);
         if (idx < 0) {
             if (!tt::try_vec_grow(items_, items_.size() + 1)) return E_OUTOFMEMORY;
@@ -2178,7 +2179,7 @@ public:
         if (!copy_pidl_bytes(pidl, bytes)) return E_INVALIDARG;
         wstr plist;
         if (pszPropList && !safe_read_w(pszPropList, plist, 4096)) return E_INVALIDARG;
-        tt::ScopedLock l(view_mtx_);
+        tt::SysvScopedLock l(view_mtx_);
         int idx = find_item_locked(bytes);
         if (idx < 0) {
             if (!tt::try_vec_grow(items_, items_.size() + 1)) return E_OUTOFMEMORY;
@@ -2229,7 +2230,7 @@ public:
             cols.resize((size_t)cColumns);
             if (!tt_peek_copy(cols.data(), rgSortColumns, bytes)) return E_POINTER;
         }
-        tt::ScopedLock l(view_mtx_);
+        tt::SysvScopedLock l(view_mtx_);
         sort_cols_ = std::move(cols);
         return S_OK;
     }
@@ -2241,7 +2242,7 @@ public:
             return E_POINTER;
         std::vector<SortCol_u32> snap;
         {
-            tt::ScopedLock l(view_mtx_);
+            tt::SysvScopedLock l(view_mtx_);
             snap = sort_cols_;
         }
         if (snap.empty()) return E_FAIL;
@@ -2290,7 +2291,7 @@ public:
         if (!copy_pidl_bytes(pidl, bytes)) return S_OK;
         bool sel = false;
         {
-            tt::ScopedLock l(view_mtx_);
+            tt::SysvScopedLock l(view_mtx_);
             int idx = find_item_locked(bytes);
             if (idx >= 0 && items_[(size_t)idx].selected) sel = true;
         }
@@ -2303,7 +2304,7 @@ public:
         if (pszVerb && !safe_read_a(pszVerb, verb, 256)) return E_INVALIDARG;
         bool has_sel = false;
         {
-            tt::ScopedLock l(view_mtx_);
+            tt::SysvScopedLock l(view_mtx_);
             for (const auto &it : items_) if (it.selected) { has_sel = true; break; }
         }
         return has_sel ? S_OK : S_FALSE;
@@ -2368,7 +2369,7 @@ public:
         if (!copy_pidl_bytes(pidl, bytes)) return E_INVALIDARG;
         UINT idx = 0;
         {
-            tt::ScopedLock l(view_mtx_);
+            tt::SysvScopedLock l(view_mtx_);
             if (!tt::try_vec_grow(items_, items_.size() + 1)) return E_OUTOFMEMORY;
             idx = (UINT)items_.size();
             ViewItem vi{};
@@ -2383,7 +2384,7 @@ public:
         if (!ppidl || !tt_poke_zero(ppidl, sizeof(*ppidl))) return E_POINTER;
         std::vector<uint8_t> bytes;
         {
-            tt::ScopedLock l(view_mtx_);
+            tt::SysvScopedLock l(view_mtx_);
             if (uItem >= items_.size()) return E_FAIL;
             bytes = items_[uItem].pidl;
         }
@@ -2402,7 +2403,7 @@ public:
         if (!copy_pidl_bytes(pidl, bytes)) return E_INVALIDARG;
         int idx = -1;
         {
-            tt::ScopedLock l(view_mtx_);
+            tt::SysvScopedLock l(view_mtx_);
             idx = find_item_locked(bytes);
             if (idx >= 0) items_.erase(items_.begin() + idx);
         }
@@ -2452,7 +2453,7 @@ public:
         *puItems = 0;
         std::vector<std::vector<uint8_t>> sel;
         {
-            tt::ScopedLock l(view_mtx_);
+            tt::SysvScopedLock l(view_mtx_);
             size_t count = 0;
             for (const auto &it : items_) if (it.selected) count++;
             if (count) {
@@ -2512,7 +2513,7 @@ public:
         if (!copy_pidl_bytes(pidl, bytes)) return E_INVALIDARG;
         POINT_u32 pt{};
         if (!tt_peek_copy(&pt, ppt, sizeof(pt))) return E_INVALIDARG;
-        tt::ScopedLock l(view_mtx_);
+        tt::SysvScopedLock l(view_mtx_);
         int idx = find_item_locked(bytes);
         if (idx < 0) {
             if (!tt::try_vec_grow(items_, items_.size() + 1)) return E_OUTOFMEMORY;
@@ -2543,7 +2544,7 @@ public:
         if (pNewCB && !tt::com_addref_safe(pNewCB)) return E_INVALIDARG;
         tt::IUnknown *old = nullptr;
         {
-            tt::ScopedLock l(view_mtx_);
+            tt::SysvScopedLock l(view_mtx_);
             old = cb_;
             cb_ = pNewCB;
         }
@@ -2551,7 +2552,7 @@ public:
             if (!tt_poke_copy(ppOldCB, &old, sizeof(old))) {
                 bool restored = false;
                 {
-                    tt::ScopedLock l(view_mtx_);
+                    tt::SysvScopedLock l(view_mtx_);
                     if (cb_ == pNewCB) { cb_ = old; restored = true; }
                 }
                 if (restored) {
@@ -2583,7 +2584,7 @@ public:
         }
         tt::ComBoxNode<tt::IUnknown> *old = nullptr;
         {
-            tt::ScopedLock l(view_mtx_);
+            tt::SysvScopedLock l(view_mtx_);
             old = view_dual_;
             view_dual_ = next;
         }
@@ -3135,7 +3136,7 @@ static WINAPI void tt_SHUpdateImageW(const WCHAR *pszHashItem, int iIndex, UINT 
     if (!tt_peek_copy(&key[0], pszHashItem, bytes)) return;
     for (int i = 0; i < slen; i++) key[len + (size_t)i] = (char16_t)(unsigned char)suffix[i];
     {
-        tt::ScopedLock lk(g_sh_img_lock);
+        tt::SysvScopedLock lk(g_sh_img_lock);
         auto it = g_sh_img_cache.find(key);
         if (it != g_sh_img_cache.end()) {
             it->second = iImageIndex;
@@ -3510,7 +3511,7 @@ static WINAPI HANDLE tt_SHCreatePropSheetExtArrayEx(HKEY hKey, const WCHAR *pszS
         return nullptr;
     }
     auto register_arr = [&](PropSheetExtArrayImpl *a) -> HANDLE {
-        tt::ScopedLock l(psxa_lock);
+        tt::SysvScopedLock l(psxa_lock);
         if (psxa_live.find(a) == psxa_live.end() && !tt::try_hash_insert_probe(psxa_live)) {
             l.unlock();
             PropSheetExtArrayImpl::unpin_unwind(a);
@@ -3583,7 +3584,7 @@ static WINAPI UINT tt_SHAddFromPropSheetExtArray(HANDLE hpsxa, void *lpfnAddPage
     PropSheetExtArrayImpl *arr = nullptr;
     tt::UnwindUndo undo_arr((void *)nullptr, PropSheetExtArrayImpl::unpin_unwind, /*at_end=*/true);
     {
-        tt::ScopedLock l(psxa_lock);
+        tt::SysvScopedLock l(psxa_lock);
         auto *cand = (PropSheetExtArrayImpl *)hpsxa;
         if (psxa_live.find(cand) == psxa_live.end()) return 0;
         arr = cand;
@@ -3608,7 +3609,7 @@ static WINAPI UINT tt_SHReplaceFromPropSheetExtArray(HANDLE hpsxa, UINT uPageID,
     PropSheetExtArrayImpl *arr = nullptr;
     tt::UnwindUndo undo_arr((void *)nullptr, PropSheetExtArrayImpl::unpin_unwind, /*at_end=*/true);
     {
-        tt::ScopedLock l(psxa_lock);
+        tt::SysvScopedLock l(psxa_lock);
         auto *cand = (PropSheetExtArrayImpl *)hpsxa;
         if (psxa_live.find(cand) == psxa_live.end()) return 0;
         arr = cand;
@@ -3632,7 +3633,7 @@ static WINAPI void tt_SHDestroyPropSheetExtArray(HANDLE hpsxa)
     if (!hpsxa) return;
     PropSheetExtArrayImpl *arr = nullptr;
     {
-        tt::ScopedLock l(psxa_lock);
+        tt::SysvScopedLock l(psxa_lock);
         auto it = psxa_live.find((PropSheetExtArrayImpl *)hpsxa);
         if (it == psxa_live.end()) return;
         arr = *it;
@@ -3777,7 +3778,7 @@ static WINAPI HANDLE tt_SHChangeNotification_Lock(HANDLE hChange, DWORD dwProcId
         if (plEvent && tt_mem_writable(plEvent, sizeof(*plEvent))) *plEvent = hdr->event;
     }
     {
-        tt::ScopedLock l(shcn_locks_mu);
+        tt::SysvScopedLock l(shcn_locks_mu);
         if (shcn_locks_map.find(ptr) == shcn_locks_map.end() && !tt::try_hash_insert_probe(shcn_locks_map)) {
             l.unlock();
             if (unlock_fn) unlock_fn(ptr);
@@ -3794,7 +3795,7 @@ static WINAPI BOOL tt_SHChangeNotification_Unlock(HANDLE hLock)
     ShcnLockRec rec = { nullptr, 0, false };
     bool found = false;
     {
-        tt::ScopedLock l(shcn_locks_mu);
+        tt::SysvScopedLock l(shcn_locks_mu);
         auto it = shcn_locks_map.find((void *)hLock);
         if (it != shcn_locks_map.end()) {
             rec = it->second;
@@ -4284,7 +4285,7 @@ static WINAPI BOOL tt_Printers_RegisterWindowW(const WCHAR *wsPrinter, DWORD dwT
     HWND found_hw = nullptr;
     bool registered = false;
     {
-        tt::ScopedLock l(printer_win_lock);
+        tt::SysvScopedLock l(printer_win_lock);
         for (const auto &e : printer_windows) {
             if (e.name == nm && tt_window_get(e.hwnd)) {
                 found_hw = e.hwnd;
@@ -4312,7 +4313,7 @@ static WINAPI void tt_Printers_UnregisterWindow(HANDLE hClassPidl, HWND hwnd)
 {
     (void)hClassPidl;
     if (!hwnd) return;
-    tt::ScopedLock l(printer_win_lock);
+    tt::SysvScopedLock l(printer_win_lock);
     for (size_t i = 0; i < printer_windows.size();) {
         if (printer_windows[i].hwnd == hwnd) printer_windows.erase(printer_windows.begin() + (long)i);
         else i++;
@@ -4617,14 +4618,14 @@ static WINAPI LRESULT tt_netaddress_wndproc(HWND hwnd, UINT msg, WPARAM wParam, 
     constexpr DWORD kDefaultAllow       = 0x0109u;
 
     if (msg == NCM_SETALLOWTYPE_) {
-        tt::ScopedLock lk(g_netaddr_lock);
+        tt::SysvScopedLock lk(g_netaddr_lock);
         if (g_netaddr_allow.find(hwnd) == g_netaddr_allow.end() && !tt::try_hash_insert_probe(g_netaddr_allow))
             return FALSE;
         g_netaddr_allow[hwnd] = (DWORD)wParam;
         return TRUE;
     }
     if (msg == NCM_GETALLOWTYPE_) {
-        tt::ScopedLock lk(g_netaddr_lock);
+        tt::SysvScopedLock lk(g_netaddr_lock);
         auto it = g_netaddr_allow.find(hwnd);
         return (it != g_netaddr_allow.end()) ? (LRESULT)it->second : (LRESULT)kDefaultAllow;
     }
@@ -4636,7 +4637,7 @@ static WINAPI LRESULT tt_netaddress_wndproc(HWND hwnd, UINT msg, WPARAM wParam, 
         if (!snap.pAddrInfo || !tt_mem_writable(snap.pAddrInfo, 528)) return (LRESULT)E_INVALIDARG;
         DWORD allow = kDefaultAllow;
         {
-            tt::ScopedLock lk(g_netaddr_lock);
+            tt::SysvScopedLock lk(g_netaddr_lock);
             auto it = g_netaddr_allow.find(hwnd);
             if (it != g_netaddr_allow.end()) allow = it->second;
         }
@@ -4691,7 +4692,7 @@ static WINAPI LRESULT tt_netaddress_wndproc(HWND hwnd, UINT msg, WPARAM wParam, 
         return S_OK;
     }
     if (msg == WM_NCDESTROY_) {
-        tt::ScopedLock lk(g_netaddr_lock);
+        tt::SysvScopedLock lk(g_netaddr_lock);
         g_netaddr_allow.erase(hwnd);
     }
     void *orig = g_netaddr_orig_edit.load(std::memory_order_acquire);
@@ -5410,7 +5411,7 @@ int ic_table_add(IconTable_u32 &tbl, const WCHAR *path, int icon_id, UINT flags,
     if (!ic_norm_path(path, key.path_lc)) return -1;
     key.icon_id = icon_id;
     key.flags = flags;
-    tt::ScopedLock l(g_icon_cache_lock);
+    tt::SysvScopedLock l(g_icon_cache_lock);
     auto it = tbl.find(key);
     if (it != tbl.end()) {
         it->second = idx;
@@ -5426,7 +5427,7 @@ int ic_table_lookup(IconTable_u32 &tbl, const WCHAR *path, int icon_id, UINT fla
     if (!ic_norm_path(path, key.path_lc)) return -1;
     key.icon_id = icon_id;
     key.flags = flags;
-    tt::ScopedLock l(g_icon_cache_lock);
+    tt::SysvScopedLock l(g_icon_cache_lock);
     auto it = tbl.find(key);
     return it == tbl.end() ? -1 : it->second;
 }
@@ -5442,14 +5443,14 @@ void ic_table_purge(IconTable_u32 &tbl, int idx)
 static WINAPI HRESULT tt_SHELL32_IconCacheCreate(void)
 {
     tt_FileIconInit(TRUE);
-    tt::ScopedLock l(g_icon_cache_lock);
+    tt::SysvScopedLock l(g_icon_cache_lock);
     g_icon_cache_ready = true;
     g_icon_cache_gen++;
     return S_OK;
 }
 static WINAPI void tt_SHELL32_IconCacheDestroy(void)
 {
-    tt::ScopedLock l(g_icon_cache_lock);
+    tt::SysvScopedLock l(g_icon_cache_lock);
     g_back_icon_table.clear();
     g_front_icon_table.clear();
     g_icon_cache_ready = false;
@@ -5457,7 +5458,7 @@ static WINAPI void tt_SHELL32_IconCacheDestroy(void)
 }
 static WINAPI void tt_SHELL32_IconCacheHandleAssociationChanged(void)
 {
-    tt::ScopedLock l(g_icon_cache_lock);
+    tt::SysvScopedLock l(g_icon_cache_lock);
     g_back_icon_table.clear();
     g_front_icon_table.clear();
     g_icon_cache_gen++;
@@ -5465,7 +5466,7 @@ static WINAPI void tt_SHELL32_IconCacheHandleAssociationChanged(void)
 static WINAPI BOOL tt_SHELL32_IconCacheRestore(BOOL fRestore)
 {
     if (fRestore) tt_FileIconInit(TRUE);
-    tt::ScopedLock l(g_icon_cache_lock);
+    tt::SysvScopedLock l(g_icon_cache_lock);
     if (fRestore) {
         g_back_icon_table.clear();
         g_front_icon_table.clear();
@@ -5517,7 +5518,7 @@ static WINAPI int tt_SHELL32_LookupFrontIconIndex(const WCHAR *path, int icon_id
 }
 static WINAPI void tt_SHELL32_PurgeSystemIcon(int idx)
 {
-    tt::ScopedLock l(g_icon_cache_lock);
+    tt::SysvScopedLock l(g_icon_cache_lock);
     ic_table_purge(g_back_icon_table, idx);
     ic_table_purge(g_front_icon_table, idx);
 }

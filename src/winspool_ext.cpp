@@ -11,6 +11,7 @@
  *   - printui (1 export): PrintUIEntryW command-line printer administration.
  */
 #include "print_internal.h"
+#include "util/sysv_lock.h"
 #define WS_API(dll, name) ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 extern bool tt_printer_merge_devmode(const WCHAR *name, const tt_devmodew *in, tt_devmodew *out);
 #include "com.h"
@@ -747,7 +748,7 @@ std::vector<tt_printer_desc> tt_ext_dynamic_printers(void)
 {
     std::vector<tt_printer_desc> out;
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     s.init_defaults_locked();
     (void)try_copy_vec_locked(out, s.dynamic_printers);
     return out;
@@ -756,7 +757,7 @@ void tt_ext_apply_printer_overrides(tt_printer_desc &d)
 {
     tt_wstr key = lower_w(d.name);
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     auto it = s.printer_overrides.find(key);
     if (it != s.printer_overrides.end()) {
         const tt_printer_desc &o = it->second;
@@ -778,7 +779,7 @@ bool tt_ext_default_devmode(const tt_wstr &name, tt_devmodew *out)
 {
     tt_wstr key = lower_w(name);
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     auto it = s.default_devmodes.find(key);
     if (it == s.default_devmodes.end()) return false;
     *out = it->second;
@@ -788,7 +789,7 @@ static void set_default_devmode(const tt_wstr &name, const tt_devmodew &dm)
 {
     tt_wstr key = lower_w(name);
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     auto it = s.default_devmodes.find(key);
     if (it != s.default_devmodes.end()) {
         it->second = dm;
@@ -801,14 +802,14 @@ bool tt_ext_is_printer_deleted(const WCHAR *name)
     if (!name) return false;
     tt_wstr key = lower_w(name);
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     return s.deleted_printers.count(key) != 0;
 }
 std::vector<tt_custom_form> tt_ext_custom_forms(void)
 {
     std::vector<tt_custom_form> out;
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     (void)try_copy_vec_locked(out, s.custom_forms);
     return out;
 }
@@ -816,7 +817,7 @@ bool tt_ext_find_custom_form(const WCHAR *name, tt_custom_form *out)
 {
     if (!name) return false;
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     for (const auto &f : s.custom_forms) {
         if (tt_ws_same_name(f.name, name)) {
             if (out) {
@@ -836,7 +837,7 @@ void tt_ext_job_register(const tt_job_record &rec)
 {
     tt_job_record r = rec;
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     if (!tt::try_vec_grow(s.jobs, s.jobs.size() + 1)) return;
     r.position = (DWORD)s.jobs.size() + 1;
     s.jobs.push_back(std::move(r));
@@ -844,19 +845,19 @@ void tt_ext_job_register(const tt_job_record &rec)
 void tt_ext_job_update_size(DWORD job_id, DWORD add_bytes)
 {
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     for (auto &j : s.jobs) if (j.id == job_id) { j.size += add_bytes; break; }
 }
 void tt_ext_job_update_pages(DWORD job_id, DWORD delta_pages)
 {
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     for (auto &j : s.jobs) if (j.id == job_id) { j.total_pages += delta_pages; j.pages_printed += delta_pages; break; }
 }
 void tt_ext_job_remove(DWORD job_id)
 {
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     for (size_t i = 0; i < s.jobs.size(); i++) {
         if (s.jobs[i].id == job_id) { s.jobs.erase(s.jobs.begin() + (long)i); break; }
     }
@@ -865,7 +866,7 @@ void tt_ext_notify_printer_change(const WCHAR *printer, DWORD change_bits)
 {
     UI("kernel32", SetEvent, BOOL (WINAPI *)(HANDLE));
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     for (auto &n : s.notifies) {
         if (!(n.watch_flags & change_bits)) continue;
         if (n.is_server || !printer || tt_ws_same_name(n.printer, printer)) {
@@ -897,7 +898,7 @@ static BOOL add_form_impl(HANDLE hp, DWORD level, const void *pForm, bool wide)
     cf.area = f.ImageableArea;
     spooler_state &s = S();
     {
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         for (const auto &ef : s.custom_forms)
             if (tt_ws_same_name(ef.name, name.c_str())) { tt_set_last_error(ERR_FILE_EXISTS_); return FALSE; }
         if (!tt::try_vec_grow(s.custom_forms, s.custom_forms.size() + 1)) {
@@ -928,7 +929,7 @@ static BOOL set_form_impl(HANDLE hp, const WCHAR *name, DWORD level, const void 
     spooler_state &s = S();
     bool found = false;
     {
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         for (auto &cf : s.custom_forms) {
             if (tt_ws_same_name(cf.name, fname.c_str())) {
                 if (!new_name.empty()) cf.name = std::move(new_name);
@@ -960,7 +961,7 @@ static BOOL delete_form_impl(HANDLE hp, const WCHAR *name)
     spooler_state &s = S();
     bool found = false;
     {
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         for (size_t i = 0; i < s.custom_forms.size(); i++) {
             if (tt_ws_same_name(s.custom_forms[i].name, fname.c_str())) {
                 s.custom_forms.erase(s.custom_forms.begin() + (long)i);
@@ -996,7 +997,7 @@ static BOOL enum_monitors_impl(const WCHAR *server, DWORD level, void *buf, DWOR
     std::vector<monitor_entry> list;
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         s.init_defaults_locked();
         if (!try_copy_vec_locked(list, s.monitors)) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
     }
@@ -1039,7 +1040,7 @@ bool tt_ext_has_monitor(const WCHAR *name)
 {
     if (!name || !*name) return false;
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     s.init_defaults_locked();
     for (const auto &m : s.monitors)
         if (tt_ws_same_name(m.name, name)) return true;
@@ -1076,7 +1077,7 @@ static BOOL add_monitor_impl(const WCHAR *server, DWORD level, const void *pMon,
     }
     monitor_entry me{ name, w_of(valid_env), dll, false };
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     s.init_defaults_locked();
     for (const auto &m : s.monitors)
         if (tt_ws_same_name(m.name, name.c_str())) { tt_set_last_error(ERR_MONITOR_EXISTS_); return FALSE; }
@@ -1099,7 +1100,7 @@ static BOOL delete_monitor_impl(const WCHAR *server, const WCHAR *env, const WCH
     if (!read_wstr_nonempty(name, wname)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     if (!tt_ws_validate_env(env, false)) return FALSE;
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     s.init_defaults_locked();
     for (size_t i = 0; i < s.monitors.size(); i++) {
         if (tt_ws_same_name(s.monitors[i].name, wname.c_str())) {
@@ -1134,7 +1135,7 @@ static BOOL enum_ports_impl(const WCHAR *server, DWORD level, void *buf, DWORD c
     std::vector<port_entry> list;
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         s.init_defaults_locked();
         if (!try_copy_vec_locked(list, s.ports)) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
     }
@@ -1196,7 +1197,7 @@ static BOOL add_port_ex_impl(const WCHAR *server, DWORD level, const void *buf, 
     if (pname.empty()) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     port_entry pe{ pname, wmon, wmon, 1, false };
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     s.init_defaults_locked();
     bool mon_ok = false;
     for (const auto &m : s.monitors) if (tt_ws_same_name(m.name, wmon.c_str())) { mon_ok = true; break; }
@@ -1221,7 +1222,7 @@ static BOOL add_port_impl(const WCHAR *server, HWND hwnd, const WCHAR *monitor)
     tt_wstr wmon;
     if (!read_wstr_nonempty(monitor, wmon)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     s.init_defaults_locked();
     for (const auto &m : s.monitors) if (tt_ws_same_name(m.name, wmon.c_str())) {
         tt_set_last_error(ERR_CANCELLED_); /* interactive port dialog has no user input in headless mode */
@@ -1247,7 +1248,7 @@ static BOOL configure_port_impl(const WCHAR *server, HWND hwnd, const WCHAR *por
         return FALSE;
     }
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     s.init_defaults_locked();
     for (const auto &p : s.ports) if (tt_ws_same_name(p.name, wport.c_str())) return TRUE;
     tt_set_last_error(ERR_NOT_SUPPORTED_);
@@ -1267,7 +1268,7 @@ static BOOL delete_port_impl(const WCHAR *server, HWND hwnd, const WCHAR *port)
     tt_wstr wport;
     if (!read_wstr_nonempty(port, wport)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     s.init_defaults_locked();
     for (size_t i = 0; i < s.ports.size(); i++) {
         if (tt_ws_same_name(s.ports[i].name, wport.c_str())) {
@@ -1304,7 +1305,7 @@ static BOOL enum_print_processors_impl(const WCHAR *server, const WCHAR *env, DW
     std::vector<proc_entry> list;
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         s.init_defaults_locked();
         if (!try_copy_vec_locked(list, s.procs)) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
     }
@@ -1343,7 +1344,7 @@ static BOOL add_print_processor_impl(const WCHAR *server, const WCHAR *env, cons
     if (!valid_env) return FALSE;
     proc_entry pe{ wname, w_of(valid_env), wpath, false };
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     s.init_defaults_locked();
     for (const auto &p : s.procs)
         if (tt_ws_same_name(p.name, wname.c_str())) { tt_set_last_error(ERR_PROC_EXISTS_); return FALSE; }
@@ -1365,7 +1366,7 @@ static BOOL delete_print_processor_impl(const WCHAR *server, const WCHAR *env, c
     if (!read_wstr_nonempty(name, wname)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     if (!tt_ws_validate_env(env, false)) return FALSE;
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     s.init_defaults_locked();
     for (size_t i = 0; i < s.procs.size(); i++) {
         if (tt_ws_same_name(s.procs[i].name, wname.c_str())) {
@@ -1399,7 +1400,7 @@ static BOOL enum_datatypes_impl(const WCHAR *server, const WCHAR *proc_name, DWO
     if (!tt_poke(returned, (DWORD)0)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         s.init_defaults_locked();
         bool found = false;
         for (const auto &p : s.procs) if (tt_ws_same_name(p.name, wproc.c_str())) { found = true; break; }
@@ -1519,7 +1520,7 @@ static BOOL add_print_providor_impl(const WCHAR *server, DWORD level, const void
     if (!valid_env) return FALSE;
     prov_entry pe{ name, w_of(valid_env), dll, false };
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     s.init_defaults_locked();
     for (const auto &p : s.provs)
         if (tt_ws_same_name(p.name, name.c_str())) { tt_set_last_error(ERR_ALREADY_EXISTS_); return FALSE; }
@@ -1541,7 +1542,7 @@ static BOOL delete_print_providor_impl(const WCHAR *server, const WCHAR *env, co
     if (!read_wstr_nonempty(name, wname)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     if (!tt_ws_validate_env(env, false)) return FALSE;
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     s.init_defaults_locked();
     for (size_t i = 0; i < s.provs.size(); i++) {
         if (tt_ws_same_name(s.provs[i].name, wname.c_str())) {
@@ -1580,7 +1581,7 @@ static BOOL enum_printer_drivers_impl(const WCHAR *server, const WCHAR *env, DWO
     std::vector<driver_entry> list;
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         s.init_defaults_locked();
         for (const auto &d : s.drivers) {
             if (all_envs || tt_ws_same_name(d.env, (const WCHAR *)valid_env)) {
@@ -1671,7 +1672,7 @@ static BOOL add_printer_driver_ex_impl(const WCHAR *server, DWORD level, const v
     }
     spooler_state &s = S();
     {
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         s.init_defaults_locked();
         bool updated = false;
         for (auto &d : s.drivers) {
@@ -1711,7 +1712,7 @@ static BOOL delete_printer_driver_ex_impl(const WCHAR *server, const WCHAR *env,
     spooler_state &s = S();
     bool removed = false;
     {
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         s.init_defaults_locked();
         for (size_t i = 0; i < s.drivers.size(); i++) {
             if (tt_ws_same_name(s.drivers[i].name, wname.c_str()) && tt_ws_same_name(s.drivers[i].env, (const WCHAR *)valid_env)) {
@@ -1871,7 +1872,7 @@ static HANDLE add_printer_impl(const WCHAR *server, DWORD level, const void *inf
     tt_printer_desc d_copy = d;
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         s.init_defaults_locked();
         for (const auto &dp : s.dynamic_printers) {
             if (tt_ws_same_name(dp.name, pname.c_str())) {
@@ -1909,7 +1910,7 @@ static WINAPI BOOL tt_DeletePrinter(HANDLE hp)
     tt_wstr ldn = lower_w(d.name);
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         bool was_dyn = false;
         for (size_t i = 0; i < s.dynamic_printers.size(); i++) {
             if (tt_ws_same_name(s.dynamic_printers[i].name, d.name.c_str())) {
@@ -1988,7 +1989,7 @@ static BOOL set_printer_impl(HANDLE hp, DWORD level, const void *info, DWORD cmd
     case 3: /* PRINTER_CONTROL_PURGE */ {
         tt_ws_abort_handle_job(hp);
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         s.jobs.erase(std::remove_if(s.jobs.begin(), s.jobs.end(),
             [&](const tt_job_record &j) { return tt_ws_same_name(j.printer, d.name.c_str()); }), s.jobs.end());
         break;
@@ -2002,7 +2003,7 @@ static BOOL set_printer_impl(HANDLE hp, DWORD level, const void *info, DWORD cmd
     tt_printer_desc d_ovr = d, d_dyn = d;
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         size_t need = 0;
         auto add_need = [&](size_t x) noexcept -> bool { return tt::checked_add(need, x, &need); };
         auto oit = s.printer_overrides.find(ldn);
@@ -2071,7 +2072,7 @@ static WINAPI BOOL tt_AddPrinterConnectionW(LPWSTR name)
     }
     tt_wstr key = lower_w(wname);
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     if (!s.connected_printers.count(key)) {
         if (!try_tree_insert_probe(s.connected_printers, wstr_alloc_bytes(key))) {
             tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE;
@@ -2091,7 +2092,7 @@ static WINAPI BOOL tt_DeletePrinterConnectionW(LPWSTR name)
     if (!read_wstr_nonempty(name, wname)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
     tt_wstr key = lower_w(wname);
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     if (!s.connected_printers.erase(key)) {
         tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE;
     }
@@ -2123,7 +2124,7 @@ static BOOL enum_jobs_impl(HANDLE hp, DWORD first, DWORD count, DWORD level, voi
     std::vector<tt_job_record> list;
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         DWORD seen = 0;
         for (const auto &j : s.jobs) {
             if (!tt_ws_same_name(j.printer, d.name.c_str())) continue;
@@ -2175,7 +2176,7 @@ static BOOL get_job_impl(HANDLE hp, DWORD job_id, DWORD level, void *buf, DWORD 
     bool found = false;
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         for (const auto &j : s.jobs) {
             if (j.id == job_id && tt_ws_same_name(j.printer, d.name.c_str())) {
                 size_t sb = 0;
@@ -2229,7 +2230,7 @@ static BOOL set_job_impl(HANDLE hp, DWORD job_id, DWORD level, const void *buf, 
     bool found = false, deleted = false;
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         for (size_t i = 0; i < s.jobs.size(); i++) {
             auto &j = s.jobs[i];
             if (j.id != job_id || !tt_ws_same_name(j.printer, d.name.c_str())) continue;
@@ -2468,7 +2469,7 @@ static DWORD set_printer_data_ex_impl(HANDLE hp, const WCHAR *key, const WCHAR *
     tt_wstr orig_sub = (!sub.empty() && !kname.empty()) ? kname : tt_wstr();
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         s.init_defaults_locked();
         if (!reg_set_locked(s, root, sub, orig_sub, lvname, std::move(vname), std::move(rv)))
             return ERR_NOT_ENOUGH_MEM_;
@@ -2512,7 +2513,7 @@ static DWORD get_printer_data_ex_impl(HANDLE hp, const WCHAR *key, const WCHAR *
     bool found = false;
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         s.init_defaults_locked();
         auto rit = s.reg.find(root);
         if (rit != s.reg.end()) {
@@ -2583,7 +2584,7 @@ static DWORD delete_printer_data_ex_impl(HANDLE hp, const WCHAR *key, const WCHA
     tt_wstr sub = normalize_reg_subkey(root, key ? kname.c_str() : nullptr);
     tt_wstr lvname = lower_w(vname);
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     auto rit = s.reg.find(root);
     if (rit == s.reg.end()) return ERR_FILE_NOT_FOUND_;
     auto kit = rit->second.find(sub);
@@ -2613,7 +2614,7 @@ static DWORD enum_printer_data_impl(HANDLE hp, DWORD idx, void *vname, DWORD cb_
     tt_wstr sub = normalize_reg_subkey(root, (const WCHAR *)u"PrinterDriverData");
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         s.init_defaults_locked();
         auto rit = s.reg.find(root);
         if (rit != s.reg.end()) {
@@ -2698,7 +2699,7 @@ static DWORD enum_printer_data_ex_impl(HANDLE hp, const WCHAR *key, void *buf, D
             const tt_wstr sub = normalize_reg_subkey(root, key ? wkey.c_str() : nullptr);   /* reads the program's key: not under the lock */
             {
                 spooler_state &s = S();
-                tt::ScopedLock g(s.mu);
+                tt::SysvScopedLock g(s.mu);
                 s.init_defaults_locked();
                 auto rit = s.reg.find(root);
                 if (rit != s.reg.end()) {
@@ -2783,7 +2784,7 @@ static DWORD enum_printer_key_impl(HANDLE hp, const WCHAR *key, void *subkey, DW
     std::set<tt_wstr> found_names;
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         s.init_defaults_locked();
         auto rit = s.reg.find(root);
         if (rit != s.reg.end()) {
@@ -2866,7 +2867,7 @@ static WINAPI HANDLE tt_FindFirstPrinterChangeNotification(HANDLE hp, DWORD fdwF
     bool pushed = false;
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         if (tt::try_vec_grow(s.notifies, s.notifies.size() + 1)) {
             s.notifies.push_back(std::move(ne));
             pushed = true;
@@ -2903,7 +2904,7 @@ static WINAPI BOOL tt_FindNextPrinterChangeNotification(HANDLE hChange, DWORD *p
     bool found = false, oom = false;
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         for (auto &n : s.notifies) {
             if (n.event == hChange && n.ev_obj.get() == cur.get()) {
                 if (info && s.notify_info_caps.find(info) == s.notify_info_caps.end() &&
@@ -2935,7 +2936,7 @@ static WINAPI BOOL tt_FindNextPrinterChangeNotification(HANDLE hChange, DWORD *p
             bool owned = false;
             {
                 spooler_state &s = S();
-                tt::ScopedLock g(s.mu);
+                tt::SysvScopedLock g(s.mu);
                 owned = s.notify_info_caps.erase(info) != 0;
             }
             if (owned) tt_heap_free(info);
@@ -2952,7 +2953,7 @@ static WINAPI BOOL tt_FreePrinterNotifyInfo(void *pInfo)
     bool owned = false;
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         owned = s.notify_info_caps.erase(pInfo) != 0;
     }
     if (owned) tt_heap_free(pInfo);
@@ -2967,7 +2968,7 @@ static WINAPI BOOL tt_FindClosePrinterChangeNotification(HANDLE hChange)
     bool found = false;
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         for (size_t i = 0; i < s.notifies.size(); i++) {
             if (s.notifies[i].event == hChange && s.notifies[i].ev_obj.get() == cur.get()) {
                 found = true;
@@ -2979,7 +2980,7 @@ static WINAPI BOOL tt_FindClosePrinterChangeNotification(HANDLE hChange)
     if (!tt_handle_close_if(hChange, cur.get())) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         for (size_t i = 0; i < s.notifies.size(); i++) {
             if (s.notifies[i].event == hChange && s.notifies[i].ev_obj.get() == cur.get()) {
                 s.notifies.erase(s.notifies.begin() + (long)i);
@@ -3084,7 +3085,7 @@ static WINAPI LPSTR tt_StartDocDlgA(HANDLE hp, void *doc)
 static void ensure_spooler_defaults(void)
 {
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     s.init_defaults_locked();
 }
 
@@ -3197,7 +3198,7 @@ static BOOL xcv_data_impl(HANDLE hXcv, LPCWSTR dataName, BYTE *inData, DWORD cbI
         port_entry pe{ pname, w_of(u"Local Port"), w_of(u"Local Port"), 1, false };
         {
             spooler_state &s = S();
-            tt::ScopedLock g(s.mu);
+            tt::SysvScopedLock g(s.mu);
             s.init_defaults_locked();
             bool exists = false;
             for (const auto &p : s.ports) if (tt_ws_same_name(p.name, pname.c_str())) { exists = true; break; }
@@ -3223,7 +3224,7 @@ static BOOL xcv_data_impl(HANDLE hXcv, LPCWSTR dataName, BYTE *inData, DWORD cbI
         DWORD st_out = ERR_FILE_NOT_FOUND_;
         {
             spooler_state &s = S();
-            tt::ScopedLock g(s.mu);
+            tt::SysvScopedLock g(s.mu);
             s.init_defaults_locked();
             for (size_t i = 0; i < s.ports.size(); i++) {
                 if (tt_ws_same_name(s.ports[i].name, pname.c_str())) {
@@ -3497,7 +3498,7 @@ WINAPI BOOL lmon_open_port(LPWSTR name, HANDLE *ph)
     bool known = false;
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         s.init_defaults_locked();
         for (const auto &p : s.ports) {
             if (tt_ws_same_name(p.name, pname.c_str())) { known = true; break; }
@@ -3516,7 +3517,7 @@ WINAPI BOOL lmon_open_port(LPWSTR name, HANDLE *ph)
     h->is_file_port = tt_ws_same_name(h->name, (const WCHAR *)u"FILE:");
     bool inserted = false;
     {
-        tt::ScopedLock g(lmon_mu);
+        tt::SysvScopedLock g(lmon_mu);
         if (try_tree_insert_probe(lmon_handles)) {
             h->gen = lmon_next_gen++;
             lmon_handles.insert(h);
@@ -3530,7 +3531,7 @@ WINAPI BOOL lmon_open_port(LPWSTR name, HANDLE *ph)
     }
     if (!tt_poke(ph, (HANDLE)h)) {
         bool owned = false;
-        { tt::ScopedLock g(lmon_mu); owned = lmon_handles.erase(h) != 0; }
+        { tt::SysvScopedLock g(lmon_mu); owned = lmon_handles.erase(h) != 0; }
         if (owned) delete h;
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
@@ -3548,7 +3549,7 @@ WINAPI BOOL lmon_start_doc_port(HANDLE hp, LPWSTR prn, DWORD job_id, DWORD level
     bool is_file = false;
     uint64_t gen = 0;
     {
-        tt::ScopedLock g(lmon_mu);
+        tt::SysvScopedLock g(lmon_mu);
         auto *h = (local_port_handle *)hp;
         if (!lmon_handles.count(h)) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
         if (h->doc_started) return TRUE;
@@ -3582,7 +3583,7 @@ WINAPI BOOL lmon_start_doc_port(HANDLE hp, LPWSTR prn, DWORD job_id, DWORD level
     bool release_extra = false;
     bool ok = true;
     {
-        tt::ScopedLock g(lmon_mu);
+        tt::SysvScopedLock g(lmon_mu);
         auto *h = (local_port_handle *)hp;
         if (!lmon_handles.count(h) || h->gen != gen) {
             release_extra = true;
@@ -3606,7 +3607,7 @@ WINAPI BOOL lmon_write_port(HANDLE hp, BYTE *buf, DWORD cb, DWORD *written)
     bool is_file = false;
     local_port_file *pf = nullptr;
     {
-        tt::ScopedLock g(lmon_mu);
+        tt::SysvScopedLock g(lmon_mu);
         auto *h = (local_port_handle *)hp;
         if (!lmon_handles.count(h)) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
         is_file = h->is_file_port;
@@ -3650,7 +3651,7 @@ WINAPI BOOL lmon_end_doc_port(HANDLE hp)
 {
     local_port_file *pf = nullptr;
     {
-        tt::ScopedLock g(lmon_mu);
+        tt::SysvScopedLock g(lmon_mu);
         auto *h = (local_port_handle *)hp;
         if (!lmon_handles.count(h)) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
         pf = h->file;
@@ -3665,7 +3666,7 @@ WINAPI BOOL lmon_close_port(HANDLE hp)
     local_port_file *pf = nullptr;
     local_port_handle *h = nullptr;
     {
-        tt::ScopedLock g(lmon_mu);
+        tt::SysvScopedLock g(lmon_mu);
         auto it = lmon_handles.find((local_port_handle *)hp);
         if (it == lmon_handles.end()) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
         h = *it;
@@ -3842,7 +3843,7 @@ static WINAPI HANDLE tt_OpenPrintProcessor(LPWSTR port, void *open_data)
     h->job_id = od.JobId;
     bool inserted = false;
     {
-        tt::ScopedLock g(wp_mu);
+        tt::SysvScopedLock g(wp_mu);
         if (try_tree_insert_probe(wp_handles)) {
             wp_handles.insert(h);
             inserted = true;
@@ -3860,7 +3861,7 @@ static WINAPI BOOL tt_PrintDocumentOnPrintProcessor(HANDLE hp, LPWSTR doc_name)
 {
     tt_wstr wdoc;
     if (!doc_name || !read_wstr_opt(doc_name, wdoc)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-    tt::ScopedLock g(wp_mu);
+    tt::SysvScopedLock g(wp_mu);
     if (!wp_handles.count((print_proc_handle *)hp)) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
     return TRUE;
 }
@@ -3880,7 +3881,7 @@ static WINAPI BOOL tt_ControlPrintProcessor(HANDLE hp, DWORD cmd)
 
 static WINAPI BOOL tt_ClosePrintProcessor(HANDLE hp)
 {
-    tt::ScopedLock g(wp_mu);
+    tt::SysvScopedLock g(wp_mu);
     auto it = wp_handles.find((print_proc_handle *)hp);
     if (it == wp_handles.end()) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
     delete *it;
@@ -4184,7 +4185,7 @@ static WINAPI DWORD spl_DeletePrinterKeyW(HANDLE h, LPCWSTR key_name)
     tt_wstr pfx;
     if (!sub.empty()) { pfx = sub; pfx.push_back('\\'); }
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     auto rit = s.reg.find(root);
     if (rit == s.reg.end()) return ERR_SUCCESS_;
     if (sub.empty()) {
@@ -4460,7 +4461,7 @@ static WINAPI void *spl_RouterAllocPrinterNotifyInfo(DWORD count)
     bool inserted = false;
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         if (s.notify_info_caps.find(info) != s.notify_info_caps.end() ||
             try_tree_insert_probe(s.notify_info_caps)) {
             s.notify_info_caps[info] = count;
@@ -4491,7 +4492,7 @@ static WINAPI BOOL spl_AppendPrinterNotifyInfoData(void *pInfo, const void *pDat
     DWORD cap = 0;
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         auto it = s.notify_info_caps.find(pInfo);
         if (it == s.notify_info_caps.end()) {
             tt_set_last_error(ERR_INVALID_PARAM_);
@@ -4534,7 +4535,7 @@ static WINAPI BOOL spl_SplDriverUnloadComplete(LPCWSTR driver_file)
     tt_wstr key = lower_w(df);
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         if (!s.unloaded_drivers.count(key)) {
             if (!try_tree_insert_probe(s.unloaded_drivers, wstr_alloc_bytes(key))) {
                 tt_set_last_error(ERR_NOT_ENOUGH_MEM_);
@@ -4711,7 +4712,7 @@ static WINAPI DWORD spl_CallRouterFindFirstPrinterChangeNotification(HANDLE h, D
     notify_entry ne{ notify, tt::handle(notify, TT_OBJ_EVENT), d.name, is_srv, mask, 0 };
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         bool found = false;
         for (auto &n : s.notifies) {
             if (n.event == notify) {
@@ -4911,7 +4912,7 @@ static WINAPI BOOL spl_SplProcessPnPEvent(DWORD ev_type, DWORD cb_data, LPBYTE d
     ensure_spooler_defaults();
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         s.pnp_generation++;
     }
     tt_ext_notify_printer_change(nullptr, 0x00000001u | 0x00000002u /* PRINTER_CHANGE_ADD_PRINTER | SET_PRINTER */);
@@ -4998,7 +4999,7 @@ static WINAPI DWORD spl_UpdatePrinterRegUser(HKEY root, LPCWSTR subkey, LPCWSTR 
     tt_wstr lp = lower_w(pname), lsk = lower_w(sk), lvn = lower_w(vn);
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         if (!reg_set_locked(s, lp, lsk, sk, lvn, std::move(vn), std::move(rv)))
             return ERR_NOT_ENOUGH_MEM_;
     }
@@ -5023,7 +5024,7 @@ static WINAPI BOOL spl_bGetDevModePerUser(HKEY root, LPCWSTR prn, void **dm)
     bool found = false;
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         auto it = s.user_devmodes.find(key);
         if (it != s.user_devmodes.end()) { copy = it->second; found = true; }
     }
@@ -5049,7 +5050,7 @@ static WINAPI BOOL spl_bSetDevModePerUser(HKEY root, LPCWSTR prn, void *dm)
     tt_wstr key = lower_w(pname);
     if (!dm) {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         s.user_devmodes.erase(key);
     } else {
         tt_devmodew parsed = {};
@@ -5058,7 +5059,7 @@ static WINAPI BOOL spl_bSetDevModePerUser(HKEY root, LPCWSTR prn, void *dm)
             return FALSE;
         }
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         auto it = s.user_devmodes.find(key);
         if (it != s.user_devmodes.end()) {
             it->second = parsed;
@@ -5134,7 +5135,7 @@ static WINAPI BOOL lspl_SplMonitorIsInstalled(LPWSTR mon_name)
     if (!mon_name) return FALSE;
     tt_wstr target = read_str_arg(mon_name, true);
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     s.init_defaults_locked();
     for (const auto &m : s.monitors) if (tt_ws_same_name(m.name, target.c_str())) return TRUE;
     return FALSE;
@@ -5155,7 +5156,7 @@ static WINAPI BOOL lspl_SplReenumeratePorts(HANDLE hs)
     }
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         s.init_defaults_locked();
     }
     tt_ext_notify_printer_change(nullptr, 0x00100000u /* PRINTER_CHANGE_ADD_PORT */);
@@ -5337,7 +5338,7 @@ static WINAPI void lspl_PrintProcLogEvent(DWORD type, DWORD id, LPCWSTR s1, LPCW
 {
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         s.logged_events++;
     }
     if (__builtin_expect(tt_debug, 0)) {
@@ -5435,7 +5436,7 @@ static WINAPI HRESULT pui_RegisterPrintNotify(LPCWSTR prn, void *guid, void *cb,
     return SPL_E_NOTIMPL_;
 }
 static WINAPI HRESULT pui_UnregisterPrintNotify(HANDLE h) { return h ? SPL_S_OK_ : (HRESULT)0x80070057u; }
-static WINAPI INT pui_ShowErrorMessageHR(HINSTANCE hinst, HWND hwnd, LPCWSTR title, LPCWSTR msg, HRESULT hr, UINT type)
+[[gnu::noinline]] static WINAPI INT pui_ShowErrorMessageHR(HINSTANCE hinst, HWND hwnd, LPCWSTR title, LPCWSTR msg, HRESULT hr, UINT type)
 {
     (void)hinst;
     if (hwnd) {
@@ -5816,7 +5817,7 @@ public:
     {
         std::vector<async_notify_reg *> list;
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         for (async_notify_reg *reg : s.async_regs) {
             bool prn_ok = reg->printer_lower.empty() || printer_lower_.empty() || reg->printer_lower == printer_lower_;
             bool sch_ok = !memcmp(&reg->schema, &schema_, sizeof(GUID));
@@ -5922,7 +5923,7 @@ static WINAPI DWORD tt_DeleteJobNamedProperty(HANDLE hp, DWORD job_id, LPCWSTR n
     tt_wstr pname = lower_w(read_str_arg(name, true));
     std::pair<tt_wstr, DWORD> jkey{ lower_w(d.name), job_id };
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     auto it = s.job_props.find(jkey);
     if (it == s.job_props.end()) return ERR_FILE_NOT_FOUND_;
     auto pit = it->second.find(pname);
@@ -6012,7 +6013,7 @@ static WINAPI DWORD tt_EnumJobNamedProperties(HANDLE hp, DWORD job_id, DWORD *cn
     std::pair<tt_wstr, DWORD> jkey{ lower_w(d.name), job_id };
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         auto it = s.job_props.find(jkey);
         if (it != s.job_props.end()) {
             if (!tt::try_vec_grow(snap, it->second.size())) return ERR_NOT_ENOUGH_MEM_;
@@ -6114,7 +6115,7 @@ static WINAPI DWORD tt_GetJobNamedPropertyValue(HANDLE hp, DWORD job_id, LPCWSTR
     std::shared_ptr<stored_job_prop> found;
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         auto it = s.job_props.find(jkey);
         if (it != s.job_props.end()) {
             auto pit = it->second.find(pname);
@@ -6261,7 +6262,7 @@ static WINAPI LONG tt_RegisterForPrintAsyncNotifications(LPCWSTR name, const ws_
     bool pushed = false;
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         if (tt::try_vec_grow(s.async_regs, s.async_regs.size() + 1)) {
             h = (HANDLE)s.next_async_reg_id++;
             reg->handle = h;
@@ -6331,7 +6332,7 @@ static WINAPI DWORD tt_SetJobNamedProperty(HANDLE hp, DWORD job_id, const void *
     tt_wstr key_name = lower_w(sp->orig_name);
     std::pair<tt_wstr, DWORD> jkey{ lower_w(d.name), job_id };
     spooler_state &s = S();
-    tt::ScopedLock g(s.mu);
+    tt::SysvScopedLock g(s.mu);
     auto oit = s.job_props.find(jkey);
     size_t need = 0;
     auto add_need = [&](size_t x) noexcept -> bool { return tt::checked_add(need, x, &need); };
@@ -6388,7 +6389,7 @@ static WINAPI LONG tt_UnRegisterForPrintAsyncNotifications(HANDLE hreg)
     async_notify_reg *dropped = nullptr;
     {
         spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
+        tt::SysvScopedLock g(s.mu);
         for (size_t i = 0; i < s.async_regs.size(); i++) {
             if (s.async_regs[i]->handle == hreg) {
                 dropped = s.async_regs[i];

@@ -10,6 +10,7 @@
  *  - wofutil.dll  (11/11 exports)
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "util/ascii.h"
 #include "fingerprint.h"
 #include "util/tpm.h"
@@ -432,7 +433,7 @@ static WINAPI BOOLEAN tt_WinStationRegisterConsoleNotification(HANDLE hServer, H
     if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!hWnd) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     tt_window *win = tt_window_get(hWnd);
-    tt::ScopedLock lk(g_winsta_lock);
+    tt::SysvScopedLock lk(g_winsta_lock);
     winsta_prune_notify_locked();
     if (win) {
         auto it = g_console_notify_hwnds.find(hWnd);
@@ -453,7 +454,7 @@ static WINAPI BOOLEAN tt_WinStationUnRegisterConsoleNotification(HANDLE hServer,
 {
     if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!hWnd) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    tt::ScopedLock lk(g_winsta_lock);
+    tt::SysvScopedLock lk(g_winsta_lock);
     g_console_notify_hwnds.erase(hWnd);
     winsta_prune_notify_locked();
     return TRUE;
@@ -501,7 +502,7 @@ static WINAPI HANDLE tt_WinStationOpenServerW(const WCHAR *pServerName)
             return nullptr;
         }
     }
-    tt::ScopedLock lk(g_winsta_lock);
+    tt::SysvScopedLock lk(g_winsta_lock);
     if (!tt::try_alloc_probe(sizeof(decltype(g_winsta_servers)::value_type) + sizeof(void *) * 4u + 64u)) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
@@ -545,7 +546,7 @@ static WINAPI BOOLEAN tt_WinStationCloseServer(HANDLE hServer)
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    tt::ScopedLock lk(g_winsta_lock);
+    tt::SysvScopedLock lk(g_winsta_lock);
     if (!g_winsta_servers.erase(hServer)) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
@@ -1173,7 +1174,7 @@ static WINAPI HANDLE tt_ServerLicensingOpenW(const WCHAR *pServerName)
             return nullptr;
         }
     }
-    tt::ScopedLock lk(g_winsta_lock);
+    tt::SysvScopedLock lk(g_winsta_lock);
     if (!tt::try_alloc_probe(sizeof(HANDLE) + sizeof(void *) * 4u + 64u)) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
@@ -1200,7 +1201,7 @@ static WINAPI HANDLE tt_ServerLicensingOpenA(const char *pServerName)
 static WINAPI void tt_ServerLicensingClose(HANDLE hServer)
 {
     if (!hServer) return;
-    tt::ScopedLock lk(g_winsta_lock);
+    tt::SysvScopedLock lk(g_winsta_lock);
     g_winsta_lic_handles.erase(hServer);
 }
 static WINAPI NTSTATUS tt_ServerLicensingLoadPolicy(HANDLE hServer, ULONG PolicyId)
@@ -1785,7 +1786,7 @@ public:
             return E_INVALIDARG;
         std::vector<VssSnapEntry> batch;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             size_t avail = idx_ < items_.size() ? (items_.size() - idx_) : 0;
             size_t take = std::min<size_t>(celt, avail);
             if (take > 0 && !tt::try_vec_grow(batch, take)) return E_OUTOFMEMORY;
@@ -1826,7 +1827,7 @@ public:
         std::vector<VssSnapEntry> copy;
         size_t cur;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             copy = items_;
             cur = idx_;
         }
@@ -1911,7 +1912,7 @@ public:
     {
         std::u16string xml;
         if (bstrXML && !tt_peek_guest_wstr(bstrXML, xml)) return E_INVALIDARG;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         backup_init_ = true;
         loaded_xml_ = std::move(xml);
         return S_OK;
@@ -1929,7 +1930,7 @@ public:
     {
         std::u16string xml;
         if (bstrXML && !tt_peek_guest_wstr(bstrXML, xml)) return E_INVALIDARG;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         restore_init_ = true;
         loaded_xml_ = std::move(xml);
         return S_OK;
@@ -1945,7 +1946,7 @@ public:
         if (!ppAsync || !tt_mem_writable(ppAsync, sizeof(*ppAsync))) return E_INVALIDARG;
         *ppAsync = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!backup_init_) return VSS_E_BAD_STATE_;
         }
         return vss_make_async(ppAsync);
@@ -1966,7 +1967,7 @@ public:
     {
         std::u16string lp, name;
         if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name)) return E_INVALIDARG;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         if (!backup_init_) return VSS_E_BAD_STATE_;
         CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name);
         if (!c) return E_OUTOFMEMORY;
@@ -1978,7 +1979,7 @@ public:
         if (!ppAsync || !tt_mem_writable(ppAsync, sizeof(*ppAsync))) return E_INVALIDARG;
         *ppAsync = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!backup_init_) return VSS_E_BAD_STATE_;
         }
         return vss_make_async(ppAsync);
@@ -2002,7 +2003,7 @@ public:
     {
         std::u16string lp, name;
         if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name)) return E_INVALIDARG;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name);
         if (!c) return E_OUTOFMEMORY;
         c->instance_id = instanceId;
@@ -2014,7 +2015,7 @@ public:
         std::u16string lp, name, opts;
         if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name) || !copy_req_wstr(wszBackupOptions, opts))
             return E_INVALIDARG;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name);
         if (!c) return E_OUTOFMEMORY;
         c->backup_opts = std::move(opts);
@@ -2024,7 +2025,7 @@ public:
     {
         std::u16string lp, name;
         if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name)) return E_INVALIDARG;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name);
         if (!c) return E_OUTOFMEMORY;
         c->selected_restore = bSelectedForRestore != 0;
@@ -2035,7 +2036,7 @@ public:
         std::u16string lp, name, opts;
         if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name) || !copy_req_wstr(wszRestoreOptions, opts))
             return E_INVALIDARG;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name);
         if (!c) return E_OUTOFMEMORY;
         c->restore_opts = std::move(opts);
@@ -2045,7 +2046,7 @@ public:
     {
         std::u16string lp, name;
         if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name)) return E_INVALIDARG;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name);
         if (!c) return E_OUTOFMEMORY;
         c->addl_restores = bAdditionalRestores != 0;
@@ -2056,7 +2057,7 @@ public:
         std::u16string lp, name, stamp;
         if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name) || !copy_req_wstr(wszPreviousBackupStamp, stamp))
             return E_INVALIDARG;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name);
         if (!c) return E_OUTOFMEMORY;
         c->prev_stamp = std::move(stamp);
@@ -2068,7 +2069,7 @@ public:
         *pbstrXML = nullptr;
         std::u16string xml;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!backup_init_ && !restore_init_) return VSS_E_BAD_STATE_;
             static constexpr char16_t kOpen[] = u"<BACKUP_COMPONENTS xmlns=\"x-schema:#VssComponentMetadata\" version=\"1.1\"";
             static constexpr char16_t kSetPre[] = u" snapshotSetId=\"";
@@ -2119,7 +2120,7 @@ public:
         if (!ppAsync || !tt_mem_writable(ppAsync, sizeof(*ppAsync))) return E_INVALIDARG;
         *ppAsync = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!backup_init_) return VSS_E_BAD_STATE_;
         }
         return vss_make_async(ppAsync);
@@ -2139,7 +2140,7 @@ public:
             !tt::try_str_reserve(entry, need))
             return E_OUTOFMEMORY;
         entry.append(path); entry.push_back(u'|'); entry.append(spec); entry.append(u"->"); entry.append(dst);
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         bool added = false;
         CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name, &added);
         if (!c) return E_OUTOFMEMORY;
@@ -2164,7 +2165,7 @@ public:
             !tt::try_str_reserve(entry, need))
             return E_OUTOFMEMORY;
         entry.append(slp); entry.push_back(u'\\'); entry.append(sname);
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         bool added = false;
         CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name, &added);
         if (!c) return E_OUTOFMEMORY;
@@ -2179,7 +2180,7 @@ public:
     {
         std::u16string lp, name;
         if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name)) return E_INVALIDARG;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name);
         if (!c) return E_OUTOFMEMORY;
         c->restore_status = status;
@@ -2200,7 +2201,7 @@ public:
             !tt::try_str_reserve(entry, need))
             return E_OUTOFMEMORY;
         entry.append(path); entry.push_back(u'\\'); entry.append(fname); entry.append(u"->"); entry.append(alt);
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         bool added = false;
         CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name, &added);
         if (!c) return E_OUTOFMEMORY;
@@ -2217,7 +2218,7 @@ public:
         std::u16string lp, name, rf;
         if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name) || !copy_req_wstr(wszRangesFile, rf))
             return E_INVALIDARG;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         bool added = false;
         CompEntry *c = find_or_add_comp_locked(writerId, ct, lp, name, &added);
         if (!c) return E_OUTOFMEMORY;
@@ -2233,7 +2234,7 @@ public:
         if (!ppAsync || !tt_mem_writable(ppAsync, sizeof(*ppAsync))) return E_INVALIDARG;
         *ppAsync = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!restore_init_) return VSS_E_BAD_STATE_;
         }
         return vss_make_async(ppAsync);
@@ -2243,7 +2244,7 @@ public:
         if (!ppAsync || !tt_mem_writable(ppAsync, sizeof(*ppAsync))) return E_INVALIDARG;
         *ppAsync = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!restore_init_) return VSS_E_BAD_STATE_;
         }
         return vss_make_async(ppAsync);
@@ -2259,7 +2260,7 @@ public:
         if (!pSnapshotSetId || !tt_mem_writable(pSnapshotSetId, sizeof(GUID))) return E_INVALIDARG;
         GUID id = vss_new_guid();
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             cur_snap_set_id_ = id;
             has_snap_set_ = true;
         }
@@ -2273,7 +2274,7 @@ public:
         if (!pidSnapshot || !tt_mem_writable(pidSnapshot, sizeof(GUID))) return E_INVALIDARG;
         GUID sid = vss_new_guid();
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!has_snap_set_) return VSS_E_BAD_STATE_;
             VssSnapEntry e{};
             e.id = sid;
@@ -2302,7 +2303,7 @@ public:
         if (!ppAsync || !tt_mem_writable(ppAsync, sizeof(*ppAsync))) return E_INVALIDARG;
         *ppAsync = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!has_snap_set_) return VSS_E_BAD_STATE_;
             for (auto &s : snapshots_) {
                 if (tt_guid_eq(s.set_id, cur_snap_set_id_)) s.status = 12; /* VSS_SS_CREATED */
@@ -2319,7 +2320,7 @@ public:
         memset(pNondeletedSnapshotID, 0, sizeof(GUID));
         LONG deleted = 0;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             size_t before = snapshots_.size();
             snapshots_.erase(std::remove_if(snapshots_.begin(), snapshots_.end(), [&](const VssSnapEntry &e) {
                 return (eSourceObjectType == 3 /* VSS_OBJECT_SNAPSHOT */ && tt_guid_eq(e.id, SourceObjectId)) ||
@@ -2333,7 +2334,7 @@ public:
     HRESULT WINAPI ImportSnapshots(void **ppAsync) override { return vss_make_async(ppAsync); }
     HRESULT WINAPI BreakSnapshotSet(GUID SnapshotSetId) override
     {
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         size_t before = snapshots_.size();
         snapshots_.erase(std::remove_if(snapshots_.begin(), snapshots_.end(),
             [&](const VssSnapEntry &e) { return tt_guid_eq(e.set_id, SnapshotSetId); }), snapshots_.end());
@@ -2346,7 +2347,7 @@ public:
         LONG set_cnt = 0;
         bool ok = false;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             for (const auto &s : snapshots_) {
                 if (tt_guid_eq(s.id, SnapshotId)) {
                     if (!try_copy_vss_snap(s, found)) return E_OUTOFMEMORY;
@@ -2373,7 +2374,7 @@ public:
         if (eReturnedObjectsType != 3 /* VSS_OBJECT_SNAPSHOT */) return S_FALSE;
         std::vector<VssSnapEntry> matched;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             for (const auto &s : snapshots_) {
                 bool hit = (eQueriedObjectType == 1 /* VSS_OBJECT_NONE */ && vss_guid_is_null(QueriedObjectId)) ||
                            (eQueriedObjectType == 2 && tt_guid_eq(s.set_id, QueriedObjectId)) ||
@@ -2414,7 +2415,7 @@ public:
         if (!tt::try_str_reserve(exp_store, exp_name.size())) return E_OUTOFMEMORY;
         exp_store = exp_name;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             bool found = false;
             for (auto &s : snapshots_) {
                 if (tt_guid_eq(s.id, SnapshotId)) {
@@ -2496,7 +2497,7 @@ public:
         if (!pc || !tt_mem_writable(pc, sizeof(UINT))) return E_INVALIDARG;
         UINT n = 0;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             n = (UINT)snaps_.size();
         }
         if (!tt_probe_poke_copy(pc, &n, sizeof(n))) return E_INVALIDARG;
@@ -2532,7 +2533,7 @@ public:
         std::u16string out;
         GUID id_copy{};
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             id_copy = id_;
             if (!xml_.empty()) {
                 if (!tt::try_str_reserve(out, xml_.size())) return E_OUTOFMEMORY;
@@ -2550,7 +2551,7 @@ public:
         if (!pc || !tt_mem_writable(pc, sizeof(LONG))) return E_INVALIDARG;
         LONG c = 0;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             c = orig_count_;
         }
         if (!tt_probe_poke_copy(pc, &c, sizeof(c))) return E_INVALIDARG;
@@ -2567,7 +2568,7 @@ public:
         if (!pl || !tt_mem_writable(pl, sizeof(LONG))) return E_INVALIDARG;
         LONG a = 0;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             a = attrs_;
         }
         if (!tt_probe_poke_copy(pl, &a, sizeof(a))) return E_INVALIDARG;
@@ -2657,7 +2658,7 @@ public:
         *pbstrXML = nullptr;
         std::u16string copy;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!tt::try_str_reserve(copy, xml_.size())) return E_OUTOFMEMORY;
             copy = xml_;
         }
@@ -2670,7 +2671,7 @@ public:
     {
         std::u16string s;
         if (!bstrXML || !tt_peek_guest_wstr(bstrXML, s)) return E_INVALIDARG;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         xml_ = std::move(s);
         return S_OK;
     }
@@ -2697,7 +2698,7 @@ public:
         std::u16string xml = u"<WRITER_METADATA writerId=\"" + tt_guid_format_w(writerId, false, true) + u"\" name=\"" + name + u"\"/>";
         auto *m = new (std::nothrow) VssExamineWriterMetadataImpl(std::move(xml));
         if (!m) return E_OUTOFMEMORY;
-        { tt::ScopedLock lk(mu_); writer_id_ = writerId; }
+        { tt::SysvScopedLock lk(mu_); writer_id_ = writerId; }
         *ppMetadata = static_cast<IVssExamineWriterMetadata_ *>(m);
         return S_OK;
     }
@@ -2705,7 +2706,7 @@ public:
     {
         std::u16string s;
         if (!metadata || !tt_peek_guest_wstr(metadata, s) || s.empty()) return E_INVALIDARG;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         meta_xml_ = std::move(s);
         return S_OK;
     }
@@ -2799,7 +2800,7 @@ static void *const *vss_writer_guest_vtable()
 #if !TT_64
     if (!dtor || (uintptr_t)dtor > tt_probe_user_max()) return nullptr;
 #endif
-    tt::ScopedLock lk(g_vss_vtbl_lock);
+    tt::SysvScopedLock lk(g_vss_vtbl_lock);
     if (void *const *v = __atomic_load_n(&g_vss_writer_vtbl_guest, __ATOMIC_RELAXED))
         return v;
     void *page = tt_vm_mmap_user(4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -2826,7 +2827,7 @@ static VSS_THISCALL void *vss_writer_ctor(void *self)
             void *const *vtbl = vss_writer_guest_vtable();
             (void)tt_probe_poke_copy(self, &vtbl, sizeof(vtbl));
         }
-        tt::ScopedLock lk(g_vss_lock);
+        tt::SysvScopedLock lk(g_vss_lock);
         auto it = g_vss_writers.find(self);
         if (it != g_vss_writers.end()) {
             it->second = VssWriterState{};
@@ -2840,7 +2841,7 @@ static VSS_THISCALL void *vss_writer_ctor(void *self)
 static VSS_THISCALL void vss_writer_dtor(void *self)
 {
     if (self) {
-        tt::ScopedLock lk(g_vss_lock);
+        tt::SysvScopedLock lk(g_vss_lock);
         g_vss_writers.erase(self);
     }
 }
@@ -2853,7 +2854,7 @@ static WINAPI HRESULT vss_writer_initialize(void *self, GUID idWriter, const WCH
     (void)dwTimeoutFreeze; (void)aws; (void)bIOThrottlingOnly; (void)wszWriterInstanceName;
     std::u16string name;
     if (!self || !wszWriterName || !tt_peek_guest_wstr(wszWriterName, name)) return E_INVALIDARG;
-    tt::ScopedLock lk(g_vss_lock);
+    tt::SysvScopedLock lk(g_vss_lock);
     auto it = g_vss_writers.find(self);
     if (it == g_vss_writers.end()) {
         if (!tt::try_alloc_probe(sizeof(decltype(g_vss_writers)::value_type) + sizeof(void *) * 4u + 64u))
@@ -2878,7 +2879,7 @@ static WINAPI HRESULT vss_jet_writer_initialize(void *self, GUID idWriter, const
     (void)bSystemService; (void)wszFilesToInclude; (void)wszFilesToExclude; (void)dwFlags;
     std::u16string name;
     if (!self || !wszWriterName || !tt_peek_guest_wstr(wszWriterName, name)) return E_INVALIDARG;
-    tt::ScopedLock lk(g_vss_lock);
+    tt::SysvScopedLock lk(g_vss_lock);
     auto it = g_vss_writers.find(self);
     if (it == g_vss_writers.end()) {
         if (!tt::try_alloc_probe(sizeof(decltype(g_vss_writers)::value_type) + sizeof(void *) * 4u + 64u))
@@ -3015,7 +3016,7 @@ static WINAPI HRESULT vss_writer_install_alt(void *self, GUID idWriter, GUID idP
     static const GUID zero_guid = {};
     if (!self || !memcmp(&idWriter, &zero_guid, sizeof(GUID)) || !memcmp(&idPersistentId, &zero_guid, sizeof(GUID)))
         return E_INVALIDARG;
-    tt::ScopedLock lk(g_vss_lock);
+    tt::SysvScopedLock lk(g_vss_lock);
     auto it = g_vss_writers.find(self);
     if (it == g_vss_writers.end() || !it->second.initialized) return (HRESULT)0x80042301u /* VSS_E_BAD_STATE */;
     if (!tt::try_vec_grow(it->second.alt_writers, it->second.alt_writers.size() + 1u))
@@ -3028,7 +3029,7 @@ static WINAPI bool vss_writer_is_path_affected(const void *self, const WCHAR *pa
     std::u16string pcopy;
     if (!self || !path || !tt_peek_guest_wstr(path, pcopy) || pcopy.empty()) return false;
     const size_t plen = pcopy.size();
-    tt::ScopedLock lk(g_vss_lock);
+    tt::SysvScopedLock lk(g_vss_lock);
     auto it = g_vss_writers.find(const_cast<void *>(self));
     if (it == g_vss_writers.end()) return false;
     for (const auto &v : it->second.volumes) {
@@ -3465,7 +3466,7 @@ uintptr_t g_tbs_next = 0x7B500001u;
 bool tbs_valid_ctx(void *h)
 {
     if (!h) return false;
-    tt::ScopedLock l(g_tbs_lock);
+    tt::SysvScopedLock l(g_tbs_lock);
     return g_tbs_contexts.find(h) != g_tbs_contexts.end();
 }
 }
@@ -3498,13 +3499,13 @@ static WINAPI UINT32 tt_Tbsi_Context_Create(const TBS_CONTEXT_PARAMS_ *pContextP
     if (!want_match) return TBS_E_TPM_NOT_FOUND_;
     void *ctx = nullptr;
     {
-        tt::ScopedLock l(g_tbs_lock);
+        tt::SysvScopedLock l(g_tbs_lock);
         if (!tt::try_alloc_probe(sizeof(decltype(g_tbs_contexts)::value_type) + 64u)) return 0x80284001u /* TBS_E_INTERNAL_ERROR */;
         ctx = (void *)(g_tbs_next += 4u);
         g_tbs_contexts.insert(ctx);
     }
     if (!tt_probe_poke_copy(phContext, &ctx, sizeof ctx)) {
-        tt::ScopedLock l(g_tbs_lock);
+        tt::SysvScopedLock l(g_tbs_lock);
         g_tbs_contexts.erase(ctx);
         return TBS_E_BAD_PARAMETER_;
     }
@@ -3514,7 +3515,7 @@ static WINAPI UINT32 tt_Tbsi_Context_Create(const TBS_CONTEXT_PARAMS_ *pContextP
 static WINAPI UINT32 tt_Tbsip_Context_Close(void *hContext)
 {
     if (!hContext) return TBS_E_INVALID_CONTEXT_;
-    tt::ScopedLock l(g_tbs_lock);
+    tt::SysvScopedLock l(g_tbs_lock);
     auto it = g_tbs_contexts.find(hContext);
     if (it == g_tbs_contexts.end()) return TBS_E_INVALID_CONTEXT_;
     g_tbs_contexts.erase(it);
@@ -4110,7 +4111,7 @@ static void virtdisk_destroy(void *p)
 {
     auto *obj = (VirtDiskObj *)p;
     if (obj) {
-        tt::ScopedLock lk(g_vd_lock);
+        tt::SysvScopedLock lk(g_vd_lock);
         g_vd_attached.erase(obj);
     }
     delete obj;
@@ -4333,7 +4334,7 @@ static WINAPI DWORD tt_AttachVirtualDisk(HANDLE h, void *sd, DWORD flags, ULONG 
     tt::Ref ref;
     VirtDiskObj *obj = virtdisk_get(h, ref);
     if (!obj) return ERROR_INVALID_HANDLE;
-    tt::ScopedLock lk(g_vd_lock);
+    tt::SysvScopedLock lk(g_vd_lock);
     if (obj->attached) return ERROR_SUCCESS;
     char pbuf[64];
     int nch = snprintf(pbuf, sizeof pbuf, "\\\\.\\PhysicalDrive%u", (unsigned)g_vd_next_drive_num);
@@ -4355,7 +4356,7 @@ static WINAPI DWORD tt_DetachVirtualDisk(HANDLE h, DWORD flags, ULONG provider_f
     tt::Ref ref;
     VirtDiskObj *obj = virtdisk_get(h, ref);
     if (!obj) return ERROR_INVALID_HANDLE;
-    tt::ScopedLock lk(g_vd_lock);
+    tt::SysvScopedLock lk(g_vd_lock);
     if (!obj->attached) return 21 /* ERROR_NOT_READY */;
     obj->attached = false;
     obj->physical_path.clear();
@@ -4390,7 +4391,7 @@ static WINAPI DWORD tt_AddVirtualDiskParent(HANDLE h, const WCHAR *parent_path)
     if (!obj) return ERROR_INVALID_HANDLE;
     std::u16string wp;
     if (!tt_read_guest_wstr(parent_path, wp) || wp.empty()) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lk(g_vd_lock);
+    tt::SysvScopedLock lk(g_vd_lock);
     obj->parent_path = std::move(wp);
     return ERROR_SUCCESS;
 }
@@ -4424,7 +4425,7 @@ static WINAPI DWORD tt_CompactVirtualDisk(HANDLE h, DWORD flags, void *params, v
     std::string ux;
     bool is_vhdx = false;
     {
-        tt::ScopedLock lk(g_vd_lock);
+        tt::SysvScopedLock lk(g_vd_lock);
         ux = obj->unix_path;
         is_vhdx = obj->is_vhdx;
     }
@@ -4475,7 +4476,7 @@ static DWORD vd_resize_common(HANDLE h, void *params, bool expand_only)
     ULONG blk_sz = 0, sec_sz = 512;
     GUID uid = {};
     {
-        tt::ScopedLock lk(g_vd_lock);
+        tt::SysvScopedLock lk(g_vd_lock);
         ux = obj->unix_path;
         is_vhdx = obj->is_vhdx;
         old_sz = obj->virtual_size;
@@ -4509,7 +4510,7 @@ static DWORD vd_resize_common(HANDLE h, void *params, bool expand_only)
     }
     close(fd);
     if (!ok) return 29u /* ERROR_WRITE_FAULT */;
-    tt::ScopedLock lk(g_vd_lock);
+    tt::SysvScopedLock lk(g_vd_lock);
     obj->virtual_size = p.NewSize;
     return ERROR_SUCCESS;
 }
@@ -4533,7 +4534,7 @@ static WINAPI DWORD tt_MergeVirtualDisk(HANDLE h, DWORD flags, void *params, voi
     std::string ux;
     std::u16string par;
     {
-        tt::ScopedLock lk(g_vd_lock);
+        tt::SysvScopedLock lk(g_vd_lock);
         if (!tt::try_str_reserve(ux, obj->unix_path.size()) ||
             !tt::try_str_reserve(par, obj->parent_path.size()))
             return ERROR_NOT_ENOUGH_MEMORY;
@@ -4583,7 +4584,7 @@ static WINAPI DWORD tt_MirrorVirtualDisk(HANDLE h, DWORD flags, void *params, vo
         return ERROR_INVALID_PARAMETER;
     std::string ux;
     {
-        tt::ScopedLock lk(g_vd_lock);
+        tt::SysvScopedLock lk(g_vd_lock);
         if (!tt::try_str_reserve(ux, obj->unix_path.size())) return ERROR_NOT_ENOUGH_MEMORY;
         ux = obj->unix_path;
     }
@@ -4606,7 +4607,7 @@ static WINAPI DWORD tt_MirrorVirtualDisk(HANDLE h, DWORD flags, void *params, vo
     close(sfd);
     close(dfd);
     if (!ok) return 29u /* ERROR_WRITE_FAULT */;
-    tt::ScopedLock lk(g_vd_lock);
+    tt::SysvScopedLock lk(g_vd_lock);
     obj->mirrored = true;
     obj->mirror_path = std::move(mpath);
     return ERROR_SUCCESS;
@@ -4623,7 +4624,7 @@ static WINAPI DWORD tt_GetAllAttachedVirtualDiskPhysicalPaths(ULONG *paths_buf_s
     if (!paths_buf_size || !tt_mem_writable(paths_buf_size, sizeof(ULONG))) return ERROR_INVALID_PARAMETER;
     std::u16string multi;
     {
-        tt::ScopedLock lk(g_vd_lock);
+        tt::SysvScopedLock lk(g_vd_lock);
         size_t total = 1u;
         for (VirtDiskObj *o : g_vd_attached) {
             if (o && o->attached && !o->physical_path.empty()) {
@@ -4672,7 +4673,7 @@ static WINAPI DWORD tt_GetVirtualDiskInformation(HANDLE h, ULONG *info_size, voi
         out.Version = 1;
         std::string ux;
         {
-            tt::ScopedLock lk(g_vd_lock);
+            tt::SysvScopedLock lk(g_vd_lock);
             out.VirtualSize = obj->virtual_size;
             out.BlockSize = obj->block_size;
             out.SectorSize = obj->sector_size;
@@ -4718,7 +4719,7 @@ static WINAPI DWORD tt_GetVirtualDiskPhysicalPath(HANDLE h, ULONG *disk_path_siz
     std::u16string p;
     bool att = false;
     {
-        tt::ScopedLock lk(g_vd_lock);
+        tt::SysvScopedLock lk(g_vd_lock);
         att = obj->attached;
         if (!tt::try_str_reserve(p, obj->physical_path.size())) return ERROR_NOT_ENOUGH_MEMORY;
         p = obj->physical_path;
@@ -4761,7 +4762,7 @@ static WINAPI DWORD tt_SetVirtualDiskMetadata(HANDLE h, const GUID *item, ULONG 
         data.resize(meta_size);
         memcpy(data.data(), meta_data, meta_size);
     }
-    tt::ScopedLock lk(g_vd_lock);
+    tt::SysvScopedLock lk(g_vd_lock);
     auto it = obj->metadata.find(g);
     if (it != obj->metadata.end()) {
         it->second = std::move(data);
@@ -4787,7 +4788,7 @@ static WINAPI DWORD tt_GetVirtualDiskMetadata(HANDLE h, const GUID *item, ULONG 
     ULONG need = 0;
     std::vector<uint8_t> data;
     {
-        tt::ScopedLock lk(g_vd_lock);
+        tt::SysvScopedLock lk(g_vd_lock);
         auto it = obj->metadata.find(g);
         if (it == obj->metadata.end()) return ERROR_FILE_NOT_FOUND;
         need = (ULONG)it->second.size();
@@ -4815,7 +4816,7 @@ static WINAPI DWORD tt_DeleteVirtualDiskMetadata(HANDLE h, const GUID *item)
     if (!item || !tt_mem_readable(item, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
     GUID g = {};
     memcpy(&g, item, sizeof(GUID));
-    tt::ScopedLock lk(g_vd_lock);
+    tt::SysvScopedLock lk(g_vd_lock);
     return obj->metadata.erase(g) ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
 }
 
@@ -4830,7 +4831,7 @@ static WINAPI DWORD tt_EnumerateVirtualDiskMetadata(HANDLE h, ULONG *num_items, 
     ULONG count = 0;
     std::vector<GUID> keys;
     {
-        tt::ScopedLock lk(g_vd_lock);
+        tt::SysvScopedLock lk(g_vd_lock);
         count = (ULONG)obj->metadata.size();
         if (items && cap >= count && count > 0) {
             if (!tt::try_vec_grow(keys, count)) return ERROR_NOT_ENOUGH_MEMORY;
@@ -5001,7 +5002,7 @@ bool cf_load_placeholder(HANDLE h, CfPlaceholderMeta *out)
     std::pair<dev_t, ino_t> key{};
     if (!cf_handle_file_key(h, ref, &fd, &key)) return false;
     {
-        tt::ScopedLock lk(g_cf_lock);
+        tt::SysvScopedLock lk(g_cf_lock);
         auto it = g_cf_placeholders.find(key);
         if (it != g_cf_placeholders.end()) {
             if (out) {
@@ -5054,7 +5055,7 @@ bool cf_save_placeholder(HANDLE h, const CfPlaceholderMeta &meta)
     copy.in_sync = meta.in_sync;
     if (!tt::try_vec_grow(copy.identity, meta.identity.size())) return false;
     copy.identity = meta.identity;
-    tt::ScopedLock lk(g_cf_lock);
+    tt::SysvScopedLock lk(g_cf_lock);
     auto it = g_cf_placeholders.find(key);
     if (it != g_cf_placeholders.end()) {
         it->second = std::move(copy);
@@ -5073,7 +5074,7 @@ void cf_erase_placeholder(HANDLE h)
     std::pair<dev_t, ino_t> key{};
     if (!cf_handle_file_key(h, ref, &fd, &key)) return;
     (void)fremovexattr(fd, "user.titania.cf_placeholder");
-    tt::ScopedLock lk(g_cf_lock);
+    tt::SysvScopedLock lk(g_cf_lock);
     g_cf_placeholders.erase(key);
 }
 }
@@ -5187,7 +5188,7 @@ static WINAPI HANDLE tt_CfGetWin32HandleFromProtectedHandle(HANDLE protected_han
 static WINAPI BOOLEAN tt_CfReferenceProtectedHandle(HANDLE protected_handle)
 {
     if (!cf_valid_handle(protected_handle)) return FALSE;
-    tt::ScopedLock lk(g_cf_lock);
+    tt::SysvScopedLock lk(g_cf_lock);
     auto it = g_cf_prot_refs.find(protected_handle);
     if (it != g_cf_prot_refs.end()) {
         it->second++;
@@ -5202,7 +5203,7 @@ static WINAPI BOOLEAN tt_CfReferenceProtectedHandle(HANDLE protected_handle)
 static WINAPI void tt_CfReleaseProtectedHandle(HANDLE protected_handle)
 {
     if (!cf_valid_handle(protected_handle)) return;
-    tt::ScopedLock lk(g_cf_lock);
+    tt::SysvScopedLock lk(g_cf_lock);
     auto it = g_cf_prot_refs.find(protected_handle);
     if (it != g_cf_prot_refs.end()) {
         if (--it->second <= 0) g_cf_prot_refs.erase(it);
@@ -5223,7 +5224,7 @@ static WINAPI HRESULT tt_CfConnectSyncRoot(const WCHAR *sync_root_path, const vo
 static WINAPI HRESULT tt_CfDisconnectSyncRoot(LONGLONG conn_key)
 {
     if (conn_key == 0) return E_INVALIDARG;
-    tt::ScopedLock lk(g_cf_lock);
+    tt::SysvScopedLock lk(g_cf_lock);
     auto it = g_cf_conns.find(conn_key);
     if (it == g_cf_conns.end()) return CF_HR_INVALID_REQUEST_;
     g_cf_conns.erase(it);
@@ -5502,7 +5503,7 @@ static WINAPI HRESULT tt_CfOpenAppPolicy(DWORD flags, HANDLE *policy_handle)
 static WINAPI HRESULT tt_CfCloseAppPolicy(HANDLE policy_handle)
 {
     if (!policy_handle || policy_handle == INVALID_HANDLE_VALUE) return CF_HR_INVALID_HANDLE_;
-    tt::ScopedLock lk(g_cf_lock);
+    tt::SysvScopedLock lk(g_cf_lock);
     if (!g_cf_policies.erase(policy_handle)) return CF_HR_INVALID_HANDLE_;
     return S_OK;
 }
@@ -5954,7 +5955,7 @@ DWORD sr_set_enabled(const WCHAR *pszDrive, bool enable)
     char drv = 0;
     DWORD err = sr_validate_drive(pszDrive, &drv);
     if (err != ERROR_SUCCESS) return err;
-    tt::ScopedLock lk(g_sr_lock);
+    tt::SysvScopedLock lk(g_sr_lock);
     if (drv == 0) {
         g_sr_globally_enabled = enable;
         g_sr_drive_enabled.clear();
@@ -5989,7 +5990,7 @@ BOOL sr_set_restore_point(DWORD event_type, LONGLONG seq_in, STATEMGRSTATUS_ *st
     bool oom = false;
     LONGLONG seq_out = seq_in;
     {
-        tt::ScopedLock lk(g_sr_lock);
+        tt::SysvScopedLock lk(g_sr_lock);
         enabled = g_sr_globally_enabled;
         if (enabled && (event_type == 100 /* BEGIN_SYSTEM_CHANGE */ || event_type == 102 /* BEGIN_NESTED_SYSTEM_CHANGE */)) {
             if (!tt::try_alloc_probe(sizeof(decltype(g_sr_points)::value_type) + sizeof(void *) * 4u + 64u)) {
@@ -6046,7 +6047,7 @@ static WINAPI BOOL tt_SRSetRestorePointInternal(RESTOREPOINTINFOW_ *spec, STATEM
 
 static WINAPI DWORD tt_SRRemoveRestorePoint(DWORD dwRPNum)
 {
-    tt::ScopedLock lk(g_sr_lock);
+    tt::SysvScopedLock lk(g_sr_lock);
     return g_sr_points.erase(dwRPNum) ? ERROR_SUCCESS : ERROR_INVALID_DATA;
 }
 
@@ -6071,7 +6072,7 @@ static WINAPI DWORD tt_SetSRStateAfterSetup(const WCHAR *pszDrive)
     char drv = 0;
     DWORD err = sr_validate_drive(pszDrive, &drv);
     if (err != ERROR_SUCCESS) return err;
-    tt::ScopedLock lk(g_sr_lock);
+    tt::SysvScopedLock lk(g_sr_lock);
     if (drv) {
         auto it = g_sr_drive_enabled.find(drv);
         if (it != g_sr_drive_enabled.end()) {
@@ -6087,13 +6088,13 @@ static WINAPI DWORD tt_SetSRStateAfterSetup(const WCHAR *pszDrive)
 }
 static WINAPI DWORD tt_SysprepCleanup(void)
 {
-    tt::ScopedLock lk(g_sr_lock);
+    tt::SysvScopedLock lk(g_sr_lock);
     g_sr_points.clear();
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_SysprepGeneralize(void)
 {
-    tt::ScopedLock lk(g_sr_lock);
+    tt::SysvScopedLock lk(g_sr_lock);
     g_sr_points.clear();
     g_sr_system_id_gen++;
     return ERROR_SUCCESS;
@@ -6129,7 +6130,7 @@ bool wof_load_file_meta(const char *up, const struct stat &st, WofFileMeta *out)
 {
     std::pair<dev_t, ino_t> key{ st.st_dev, st.st_ino };
     {
-        tt::ScopedLock lk(g_wof_lock);
+        tt::SysvScopedLock lk(g_wof_lock);
         auto it = g_wof_files.find(key);
         if (it != g_wof_files.end()) {
             if (out) *out = it->second;
@@ -6261,7 +6262,7 @@ static WINAPI HRESULT tt_WofSetFileDataLocation(HANDLE file_handle, ULONG provid
     memcpy(raw.data() + 4, meta.info.data(), copy_len);
     (void)fsetxattr(ref->u.file.fd, "user.titania.wof", raw.data(), raw.size(), 0);
     const std::pair<dev_t, ino_t> key{ st.st_dev, st.st_ino };
-    tt::ScopedLock lk(g_wof_lock);
+    tt::SysvScopedLock lk(g_wof_lock);
     auto it = g_wof_files.find(key);
     if (it != g_wof_files.end()) {
         it->second = std::move(meta);
@@ -6290,13 +6291,13 @@ static WINAPI HRESULT tt_WofWimAddEntry(const WCHAR *volume, const WCHAR *wim_pa
     if (!exists) return (HRESULT)0x80070002u; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
     ULONGLONG id = 0;
     {
-        tt::ScopedLock lk(g_wof_lock);
+        tt::SysvScopedLock lk(g_wof_lock);
         if (!tt::try_alloc_probe(sizeof(decltype(g_wof_wims)::value_type) + sizeof(void *) * 4u + 64u)) return E_OUTOFMEMORY;
         id = g_wof_next_id++;
         g_wof_wims[id] = WofWimEntry{ id, std::move(vol), std::move(wim), wim_type, wim_index, false };
     }
     if (!tt_probe_poke_copy(data_source_id, &id, sizeof id)) {
-        tt::ScopedLock lk(g_wof_lock);
+        tt::SysvScopedLock lk(g_wof_lock);
         g_wof_wims.erase(id);
         return E_POINTER;
     }
@@ -6315,7 +6316,7 @@ static WINAPI HRESULT tt_WofWimRemoveEntry(const WCHAR *volume, ULONGLONG data_s
 {
     std::u16string vol;
     if (!tt_read_guest_wstr(volume, vol) || vol.empty()) return E_INVALIDARG;
-    tt::ScopedLock lk(g_wof_lock);
+    tt::SysvScopedLock lk(g_wof_lock);
     return g_wof_wims.erase(data_source_id) ? S_OK : (HRESULT)0x80070002u;
 }
 
@@ -6323,7 +6324,7 @@ static WINAPI HRESULT tt_WofWimSuspendEntry(const WCHAR *volume, ULONGLONG data_
 {
     std::u16string vol;
     if (!tt_read_guest_wstr(volume, vol) || vol.empty()) return E_INVALIDARG;
-    tt::ScopedLock lk(g_wof_lock);
+    tt::SysvScopedLock lk(g_wof_lock);
     auto it = g_wof_wims.find(data_source_id);
     if (it == g_wof_wims.end()) return (HRESULT)0x80070002u;
     it->second.suspended = true;
@@ -6335,7 +6336,7 @@ static WINAPI HRESULT tt_WofWimUpdateEntry(const WCHAR *volume, ULONGLONG data_s
     std::u16string vol, nw;
     if (!tt_read_guest_wstr(volume, vol) || vol.empty() || !tt_read_guest_wstr(new_wim_path, nw) || nw.empty())
         return E_INVALIDARG;
-    tt::ScopedLock lk(g_wof_lock);
+    tt::SysvScopedLock lk(g_wof_lock);
     auto it = g_wof_wims.find(data_source_id);
     if (it == g_wof_wims.end()) return (HRESULT)0x80070002u;
     it->second.wim_path = std::move(nw);

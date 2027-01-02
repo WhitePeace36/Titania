@@ -31,6 +31,7 @@
  * non-present ("phantom") node with the same DEVINST, as on Windows.
  */
 #include "hid.h"
+#include "util/sysv_lock.h"
 #include "fingerprint.h"
 #include "display.h"
 #include "util/readlink_str.h"
@@ -595,7 +596,7 @@ void sync_nodes(bool force)
     tt::UnwindUndo sync_undo(nullptr, sync_in_progress_unwind, /*at_end=*/true);
     uint32_t target = 0;
     {
-        tt::ScopedLock sl(sync_lock);
+        tt::SysvScopedLock sl(sync_lock);
         while (sync_in_progress) {
             if (tt_process_only_exiter()) return;
             tt_cond_wait_look(&sync_cv, &sync_lock);
@@ -685,7 +686,7 @@ void sync_nodes(bool force)
     }
     bool need_seed = false;
     {
-    tt::ScopedLock l(nodes_lock);
+    tt::SysvScopedLock l(nodes_lock);
     classes_gen++;
     if (nodes.empty() && tt::try_vec_grow(nodes, 1u))
         nodes.push_back({ "HTREE\\ROOT\\0", -1, K_ROOT, -1, -1, true, true, nullptr, nullptr, nullptr });
@@ -856,7 +857,7 @@ void sync_nodes(bool force)
     if (need_seed) seed_builtin_nodes();
     uint64_t now = sync_now_ms();
     {
-        tt::ScopedLock sl(sync_lock);
+        tt::SysvScopedLock sl(sync_lock);
         __atomic_store_n(&sync_filter_hash, fhash, __ATOMIC_RELEASE);
         __atomic_store_n(&sync_last_ms, now ? now : 1, __ATOMIC_RELEASE);
         __atomic_store_n(&sync_clean_gen, target, __ATOMIC_RELEASE);
@@ -876,7 +877,7 @@ static DWORD devinst_of_locked(int ni)
 }
 static DWORD devinst_of(int ni)
 {
-    tt::ScopedLock l(nodes_lock);
+    tt::SysvScopedLock l(nodes_lock);
     return devinst_of_locked(ni);
 }
 static int node_of_locked(DWORD devinst)
@@ -890,11 +891,11 @@ static int node_of_locked(DWORD devinst)
 /* the node of a DEVINST, or -1 */
 int node_of(DWORD devinst)
 {
-    tt::ScopedLock l(nodes_lock);
+    tt::SysvScopedLock l(nodes_lock);
     return node_of_locked(devinst);
 }
-Node node_copy(int i) { tt::ScopedLock l(nodes_lock); return nodes[i]; }
-int node_count() { tt::ScopedLock l(nodes_lock); return (int)nodes.size(); }
+Node node_copy(int i) { tt::SysvScopedLock l(nodes_lock); return nodes[i]; }
+int node_count() { tt::SysvScopedLock l(nodes_lock); return (int)nodes.size(); }
 
 /* "\\?\<instance ID, # for \>#{interface class}[\<ref>]"; on Windows HID/XUSB paths keep the
  * bus+hardware prefix ("\\?\HID#VID_...#") uppercase and lowercase the instance ID and GUID suffix. */
@@ -926,7 +927,7 @@ struct IfaceRef {
 };
 bool resolve_iface_token(ULONG_PTR token, IfaceRef &out)
 {
-    tt::ScopedLock l(nodes_lock);
+    tt::SysvScopedLock l(nodes_lock);
     if (!token) return false;
     if (token & CUSTOM_IFACE_TAG) {
         size_t ci = (size_t)(token & ~CUSTOM_IFACE_TAG) - 1;
@@ -948,7 +949,7 @@ bool find_iface_ex(const char *path, bool sync, IfaceRef &out)
     if (!path) return false;
     if (sync) sync_nodes();
     if (!strncmp(path, "\\\\.\\", 4)) path += 4; else if (!strncmp(path, "\\\\?\\", 4)) path += 4;
-    tt::ScopedLock l(nodes_lock);
+    tt::SysvScopedLock l(nodes_lock);
     for (size_t i = 0; i < nodes.size(); i++) {
         if (!nodes[i].registered) continue;
         const GUID *ic = iface_class(nodes[i]);
@@ -974,7 +975,7 @@ int find_iface(const char *path, bool sync)
 }
 bool find_iface_alias(const IfaceRef &src, const GUID &alias_cls, IfaceRef &out)
 {
-    tt::ScopedLock l(nodes_lock);
+    tt::SysvScopedLock l(nodes_lock);
     if (src.ni < 0 || (size_t)src.ni >= nodes.size()) return false;
     const GUID *ic = iface_class(nodes[src.ni]);
     if (ic && tt_guid_eq(*ic, alias_cls) && src.ref.empty()) {
@@ -997,7 +998,7 @@ int find_id_locked(const char *id)
 }
 int find_id(const char *id)
 {
-    tt::ScopedLock l(nodes_lock);
+    tt::SysvScopedLock l(nodes_lock);
     return find_id_locked(id);
 }
 /* Strict device instance ID / reference string / class name validators: prevent HKLM path injection */
@@ -1406,23 +1407,23 @@ int class_ordinal(int ni)
 {
     uint32_t gen;
     {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         gen = classes_gen;
         if (nodes[ni].ordinal_gen == gen) return nodes[ni].ordinal;
     }
     Info mine; node_info(node_copy(ni), mine);
     int k = 0;
     for (int i = 0; i < ni; i++) { Info o; node_info(node_copy(i), o); if (tt_guid_eq(o.cls, mine.cls)) k++; }
-    tt::ScopedLock l(nodes_lock);
+    tt::SysvScopedLock l(nodes_lock);
     nodes[ni].ordinal = k; nodes[ni].ordinal_gen = gen;
     return k;
 }
 void seed_builtin_nodes()
 {
-    tt::ScopedLock sl(seed_lock);
+    tt::SysvScopedLock sl(seed_lock);
     std::vector<std::pair<int, Node>> pending;
     {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         for (size_t i = 1; i < nodes.size(); i++)
             if (nodes[i].kind != K_CUSTOM && nodes[i].registered && !nodes[i].seeded_reg) {
                 if (!tt::try_vec_grow(pending, pending.size() + 1u) ||
@@ -1469,7 +1470,7 @@ void seed_builtin_nodes()
             write_sz(dp, "ReleaseVersion", tt_amd_driver_version);
         }
     }
-    tt::ScopedLock l(nodes_lock);
+    tt::SysvScopedLock l(nodes_lock);
     for (const auto &entry : pending)
         if ((size_t)entry.first < nodes.size()) nodes[entry.first].seeded_reg = true;
 }
@@ -1564,7 +1565,7 @@ bool class_exists(const GUID &cls, bool iface)
 {
     if (is_builtin_class(cls, iface)) return true;
     if (iface) {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         for (auto &ci : custom_ifaces)
             if (ci.ni >= 0 && (size_t)ci.ni < nodes.size() && nodes[ci.ni].registered && tt_guid_eq(ci.cls, cls)) return true;
     }
@@ -1677,7 +1678,7 @@ bool node_prop_impl(const Node &n, int ni, const DEVPROPKEY &k, Prop &p, bool ch
     if (check_reg) {
         if (tt_cfgmgr_get_custom_devnode_prop(n.id.c_str(), &k.fmtid, k.pid, &p.type, &p.d))
             return true;
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         auto it = dev_custom_props.find(ni);
         if (it != dev_custom_props.end()) {
             auto pit = it->second.find(k);
@@ -1767,7 +1768,7 @@ bool node_prop_impl(const Node &n, int ni, const DEVPROPKEY &k, Prop &p, bool ch
         case 9: {
             std::vector<std::string> kids;
             {
-                tt::ScopedLock l(nodes_lock);
+                tt::SysvScopedLock l(nodes_lock);
                 for (auto &c : nodes)
                     if (c.parent == ni && c.registered && c.present) {
                         if (!tt::try_vec_grow(kids, kids.size() + 1u) || !tt::try_alloc_probe(c.id.size() + 1u)) break;
@@ -1781,7 +1782,7 @@ bool node_prop_impl(const Node &n, int ni, const DEVPROPKEY &k, Prop &p, bool ch
             if (n.parent < 0) return false;
             std::vector<std::string> sibs;
             {
-                tt::ScopedLock l(nodes_lock);
+                tt::SysvScopedLock l(nodes_lock);
                 for (int j = 0; j < (int)nodes.size(); j++)
                     if (j != ni && nodes[j].parent == n.parent && nodes[j].registered && nodes[j].present) {
                         if (!tt::try_vec_grow(sibs, sibs.size() + 1u) || !tt::try_alloc_probe(nodes[j].id.size() + 1u)) break;
@@ -1850,7 +1851,7 @@ bool node_prop(int ni, const DEVPROPKEY &k, Prop &p) { return node_prop_impl(nod
 bool iface_prop_ref(const IfaceRef &ir, const DEVPROPKEY &k, Prop &p)
 {
     {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         auto it = iface_custom_props.find(ir.token);
         if (it != iface_custom_props.end()) {
             auto pit = it->second.find(k);
@@ -1966,7 +1967,7 @@ std::vector<DEVPROPKEY> collect_node_prop_keys(int ni)
     Prop tmp;
     for (const auto &k : cand) if (node_prop(ni, k, tmp)) out.push_back(k);
     {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         auto it = dev_custom_props.find(ni);
         if (it != dev_custom_props.end()) {
             for (const auto &kv : it->second) {
@@ -2007,7 +2008,7 @@ std::vector<DEVPROPKEY> collect_iface_prop_keys(const IfaceRef &ir)
     Prop tmp;
     for (const auto &k : cand) if (iface_prop_ref(ir, k, tmp)) out.push_back(k);
     {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         auto it = iface_custom_props.find(ir.token);
         if (it != iface_custom_props.end()) {
             for (const auto &kv : it->second) {
@@ -2173,7 +2174,7 @@ DWORD dev_reg_prop_set(int ni, DWORD spdrp, const BYTE *buf, DWORD size, bool wi
     }
     if (res == 0 && sp.devprop_pid) {
         tt_cfgmgr_delete_custom_devnode_prop(n.id.c_str(), &DEVPKEY_DEVICE, sp.devprop_pid);
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         auto it = dev_custom_props.find(ni);
         if (it != dev_custom_props.end()) {
             it->second.erase({ DEVPKEY_DEVICE, sp.devprop_pid });
@@ -2497,7 +2498,7 @@ bool tt_devenum_ensure_pnp_registry()
     };
     tt::UnwindUndo undo(nullptr, pnp_unwind, /*at_end=*/true);
     {
-        tt::ScopedLock l(mu);
+        tt::SysvScopedLock l(mu);
         while (in_progress && !__atomic_load_n(&done, __ATOMIC_ACQUIRE)) {
             if (tt_process_only_exiter()) return false;
             tt_cond_wait_look(&cv, &mu);
@@ -2654,7 +2655,7 @@ bool tt_devenum_ensure_pnp_registry()
     }
     busy = false;
     {
-        tt::ScopedLock l(mu);
+        tt::SysvScopedLock l(mu);
         __atomic_store_n(&done, true, __ATOMIC_RELEASE);
         in_progress = false;
         undo.end();
@@ -2741,7 +2742,7 @@ static unsigned hid_miss_next;
 static pthread_mutex_t hid_miss_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool hid_miss_fresh(uint32_t key)
 {
-    tt::ScopedLock l(hid_miss_lock);
+    tt::SysvScopedLock l(hid_miss_lock);
     uint32_t gen = __atomic_load_n(&sync_dirty_gen, __ATOMIC_ACQUIRE);
     for (const hid_miss &m : hid_misses)
         if (m.key == key && m.at_ms) return m.gen == gen && (__atomic_load_n(&watcher_active, __ATOMIC_ACQUIRE) || sync_now_ms() - m.at_ms < 2000);
@@ -2749,7 +2750,7 @@ static bool hid_miss_fresh(uint32_t key)
 }
 static void hid_miss_note(uint32_t key, uint32_t gen)
 {
-    tt::ScopedLock l(hid_miss_lock);
+    tt::SysvScopedLock l(hid_miss_lock);
     hid_miss *slot = &hid_misses[hid_miss_next % 8];
     for (hid_miss &m : hid_misses) if (m.key == key) slot = &m;
     if (slot == &hid_misses[hid_miss_next % 8]) hid_miss_next++;
@@ -3019,12 +3020,12 @@ int pending_installs = 0;
 struct PendingInstallGuard {
     PendingInstallGuard()
     {
-        tt::ScopedLock l(install_lock);
+        tt::SysvScopedLock l(install_lock);
         __atomic_add_fetch(&pending_installs, 1, __ATOMIC_RELEASE);
     }
     ~PendingInstallGuard()
     {
-        tt::ScopedLock l(install_lock);
+        tt::SysvScopedLock l(install_lock);
         if (__atomic_sub_fetch(&pending_installs, 1, __ATOMIC_ACQ_REL) == 0)
             pthread_cond_broadcast(&install_cond);
     }
@@ -3048,7 +3049,7 @@ void retire_unregistered_custom_node(int ni)
 {
     std::string reg_path;
     {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         if (ni < 0 || (size_t)ni >= nodes.size()) return;
         if (nodes[ni].kind != K_CUSTOM || nodes[ni].registered) return;
         reg_path = "SYSTEM\\CurrentControlSet\\Enum\\" + nodes[ni].id;
@@ -3072,7 +3073,7 @@ void prune_deleted_custom_nodes()
 {
     std::vector<std::pair<int, std::string>> check;
     {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         for (size_t i = 1; i < nodes.size(); i++) {
             if (nodes[i].kind == K_CUSTOM && nodes[i].registered && !nodes[i].removed) {
                 if (!tt::try_vec_grow(check, check.size() + 1u) || !tt::try_alloc_probe(nodes[i].id.size() + 1u)) break;
@@ -3090,7 +3091,7 @@ void prune_deleted_custom_nodes()
         }
     }
     if (!dead.empty()) {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         for (int ni : dead) {
             if (ni >= 0 && (size_t)ni < nodes.size() && nodes[ni].kind == K_CUSTOM && nodes[ni].registered) {
                 nodes[ni].registered = false;
@@ -3103,7 +3104,7 @@ void prune_deleted_custom_nodes()
 void destroy_devset(DevSet *s)
 {
     {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         for (int ni : s->nodes)
             if (ni >= 0 && (size_t)ni < nodes.size() && nodes[ni].live_set_refs > 0) nodes[ni].live_set_refs--;
     }
@@ -3119,7 +3120,7 @@ DevSet *new_set(const GUID *cls)
     s->magic = SET_MAGIC;
     s->has_cls = cls != NULL;
     if (cls) memcpy(&s->cls, cls, sizeof(GUID));
-    tt::ScopedLock l(sets_lock);
+    tt::SysvScopedLock l(sets_lock);
     s->next = sets_head;
     sets_head = s;
     return s;
@@ -3130,7 +3131,7 @@ struct SetRef {
     explicit SetRef(HANDLE h)
     {
         {
-            tt::ScopedLock l(sets_lock);
+            tt::SysvScopedLock l(sets_lock);
             for (DevSet *p = sets_head; p; p = p->next) if ((HANDLE)p == h) { s = p; s->refs++; break; }
         }
         if (!s) { tt_set_last_error(ERROR_INVALID_HANDLE); return; }
@@ -3146,7 +3147,7 @@ struct SetRef {
         p->has_cls = cls != NULL;
         if (cls) memcpy(&p->cls, cls, sizeof(GUID));
         pthread_mutex_lock(&p->lock);
-        { tt::ScopedLock l(sets_lock); p->next = sets_head; sets_head = p; }
+        { tt::SysvScopedLock l(sets_lock); p->next = sets_head; sets_head = p; }
         r.s = p;
         return r;
     }
@@ -3161,7 +3162,7 @@ struct SetRef {
         s = nullptr;
         pthread_mutex_unlock(&p->lock);
         bool dead = false;
-        { tt::ScopedLock l(sets_lock); dead = (--p->refs == 0); }
+        { tt::SysvScopedLock l(sets_lock); dead = (--p->refs == 0); }
         if (dead) destroy_devset(p);
     }
     ~SetRef() { reset(); }
@@ -3174,7 +3175,7 @@ void add_to_set(DevSet *s, int ni)
     if (std::find(s->nodes.begin(), s->nodes.end(), ni) == s->nodes.end()) {
         if (!tt::try_vec_grow(s->nodes, s->nodes.size() + 1u)) return;
         s->nodes.push_back(ni);
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         if (ni >= 0 && (size_t)ni < nodes.size()) nodes[ni].live_set_refs++;
     }
 }
@@ -3300,7 +3301,7 @@ HANDLE get_class_devs(const GUID *g, const std::string &enumerator, bool has_enu
             const GUID *ic = iface_class(nd);
             if (ic && ((flags & DIGCF_ALLCLASSES) || tt_guid_eq(gg, *ic))) match = true;
             if (!match) {
-                tt::ScopedLock l(nodes_lock);
+                tt::SysvScopedLock l(nodes_lock);
                 for (const auto &ci : custom_ifaces)
                     if (ci.ni == i && !ci.removed && ((flags & DIGCF_ALLCLASSES) || tt_guid_eq(gg, ci.cls))) { match = true; break; }
             }
@@ -3329,7 +3330,7 @@ HANDLE get_class_devs(const GUID *g, const std::string &enumerator, bool has_enu
                     tt::try_vec_grow(ref->set_ifaces, ref->set_ifaces.size() + 1u))
                     ref->set_ifaces.push_back(tok);
             }
-            tt::ScopedLock l(nodes_lock);
+            tt::SysvScopedLock l(nodes_lock);
             for (size_t ci = 0; ci < custom_ifaces.size(); ci++) {
                 const auto &c = custom_ifaces[ci];
                 if (c.ni == i && !c.removed && ((flags & DIGCF_ALLCLASSES) || tt_guid_eq(gg, c.cls))) {
@@ -3405,7 +3406,7 @@ static bool unlink_and_destroy_devset(HANDLE h)
     DevSet *s = nullptr;
     bool dead = false;
     {
-        tt::ScopedLock l(sets_lock);
+        tt::SysvScopedLock l(sets_lock);
         DevSet **pp = &sets_head;
         while (*pp && (HANDLE)*pp != h) pp = &(*pp)->next;
         if (!*pp) return false;
@@ -3422,7 +3423,7 @@ static WINAPI BOOL tt_SetupDiDestroyDeviceInfoList(HANDLE h)
     bool has_cls = false;
     GUID cls{};
     {
-        tt::ScopedLock l(sets_lock);
+        tt::SysvScopedLock l(sets_lock);
         DevSet *found = nullptr;
         for (DevSet *p = sets_head; p; p = p->next) if ((HANDLE)p == h) { found = p; break; }
         if (!found) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -3519,7 +3520,7 @@ static BOOL create_devinfo(HANDLE h, const std::string &name, const GUID *cls, c
     prune_deleted_custom_nodes();
     int ni = -1;
     {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         if (nodes.empty()) {
             if (!tt::try_vec_grow(nodes, 1u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
             nodes.push_back({ "HTREE\\ROOT\\0", -1, K_ROOT, -1, -1, true, true, nullptr, nullptr, nullptr });
@@ -3602,7 +3603,7 @@ static WINAPI BOOL tt_SetupDiDeleteDeviceInfo(HANDLE h, SP_DEVINFO_DATA *dev)
     auto old_sz = ref->nodes.size();
     ref->nodes.erase(std::remove(ref->nodes.begin(), ref->nodes.end(), ni), ref->nodes.end());
     if (ref->nodes.size() < old_sz) {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         if (ni >= 0 && (size_t)ni < nodes.size() && nodes[ni].live_set_refs > 0) nodes[ni].live_set_refs--;
     }
     if (ref->selected_node == ni) ref->selected_node = -1;
@@ -3673,7 +3674,7 @@ static WINAPI BOOL tt_SetupDiRemoveDevice(HANDLE h, SP_DEVINFO_DATA *dev)
                     ref->removed_ifaces.push_back(tok);
             }
         }
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         if (ni >= 0 && (size_t)ni < nodes.size() && nodes[ni].kind == K_CUSTOM) {
             custom = true;
             reg_path = "SYSTEM\\CurrentControlSet\\Enum\\" + nodes[ni].id;
@@ -3712,7 +3713,7 @@ static BOOL register_devinfo_locked(DevSet *s, SP_DEVINFO_DATA *dev, bool has_du
     std::string reg_path, cls_s;
     bool custom = false;
     {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         if (ni >= 0 && (size_t)ni < nodes.size()) {
             nodes[ni].registered = true;
             if (nodes[ni].kind == K_CUSTOM) {
@@ -3809,7 +3810,7 @@ static WINAPI BOOL tt_SetupDiEnumDeviceInterfaces(HANDLE h, SP_DEVINFO_DATA *dev
         }
         std::vector<IfaceRef> customs;
         {
-            tt::ScopedLock l(nodes_lock);
+            tt::SysvScopedLock l(nodes_lock);
             for (size_t ci = 0; ci < custom_ifaces.size(); ci++) {
                 const auto &c = custom_ifaces[ci];
                 ULONG_PTR tok = CUSTOM_IFACE_TAG | ((ULONG_PTR)ci + 1);
@@ -3848,7 +3849,7 @@ static BOOL create_dev_iface(HANDLE h, SP_DEVINFO_DATA *dev, const GUID *cls, co
     ULONG_PTR tok = 0;
     bool active = false;
     {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         const GUID *ic = iface_class(nodes[ni]);
         if (ic && tt_guid_eq(*ic, c) && ref_str.empty()) {
             tok = (ULONG_PTR)ni + 1;
@@ -3935,7 +3936,7 @@ static WINAPI BOOL tt_SetupDiRemoveDeviceInterface(HANDLE h, SP_DEVICE_INTERFACE
         SetRef ref(h);
         if (!ref) return FALSE;
         if (!iface_lookup(ref.get(), ifd, ir)) return FALSE;
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         if (ir.token & CUSTOM_IFACE_TAG) {
             if (std::find(ref->removed_ifaces.begin(), ref->removed_ifaces.end(), ir.token) == ref->removed_ifaces.end()) {
                 if (!tt::try_vec_grow(ref->removed_ifaces, ref->removed_ifaces.size() + 1u)) {
@@ -4176,7 +4177,7 @@ static WINAPI BOOL tt_SetupDiSetDevicePropertyW(HANDLE h, SP_DEVINFO_DATA *dev, 
         if (tt_cfgmgr_delete_custom_devnode_prop(node_copy(ni).id.c_str(), &k.fmtid, k.pid))
             deleted = true;
         {
-            tt::ScopedLock l(nodes_lock);
+            tt::SysvScopedLock l(nodes_lock);
             auto it = dev_custom_props.find(ni);
             if (it != dev_custom_props.end()) {
                 if (it->second.erase(k) > 0) deleted = true;
@@ -4217,7 +4218,7 @@ static WINAPI BOOL tt_SetupDiSetDevicePropertyW(HANDLE h, SP_DEVINFO_DATA *dev, 
                 put_w(gs, w.data(), wn);
                 r = reg_write_val(HKEY_LOCAL_MACHINE_, dev_reg_key_path(node_copy(ni)), reg_sp->name, 1 /* REG_SZ */, (const BYTE *)w.data(), wn * 2);
                 if (r == 0 && k.pid == 10) {
-                    tt::ScopedLock l(nodes_lock);
+                    tt::SysvScopedLock l(nodes_lock);
                     if (ni >= 0 && (size_t)ni < nodes.size() && nodes[ni].kind == K_CUSTOM) { nodes[ni].custom_cls = g; classes_gen++; }
                 }
             } else {
@@ -4225,7 +4226,7 @@ static WINAPI BOOL tt_SetupDiSetDevicePropertyW(HANDLE h, SP_DEVINFO_DATA *dev, 
             }
             if (r) { tt_set_last_error((DWORD)r); return FALSE; }
             tt_cfgmgr_delete_custom_devnode_prop(node_copy(ni).id.c_str(), &k.fmtid, k.pid);
-            tt::ScopedLock l(nodes_lock);
+            tt::SysvScopedLock l(nodes_lock);
             auto it = dev_custom_props.find(ni);
             if (it != dev_custom_props.end()) {
                 it->second.erase(k);
@@ -4246,7 +4247,7 @@ static WINAPI BOOL tt_SetupDiSetDevicePropertyW(HANDLE h, SP_DEVINFO_DATA *dev, 
     }
     tt_cfgmgr_delete_custom_devnode_prop(node_copy(ni).id.c_str(), &k.fmtid, k.pid);
     {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         if (!tt::try_alloc_probe(sizeof(std::pair<const int, std::map<DEVPROPKEY, Prop, DevPropKeyLess>>) +
                                  sizeof(std::pair<const DEVPROPKEY, Prop>) + 128u)) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -4313,7 +4314,7 @@ static WINAPI BOOL tt_SetupDiSetDeviceInterfacePropertyW(HANDLE h, SP_DEVICE_INT
     }
     if (type == DEVPROP_TYPE_EMPTY || type == 1 /* DEVPROP_TYPE_NULL */) {
         if (size != 0) { tt_set_last_error(buf ? (DWORD)ERROR_INVALID_DATA : (DWORD)ERROR_INVALID_USER_BUFFER); return FALSE; }
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         auto it = iface_custom_props.find(ir.token);
         if (it != iface_custom_props.end()) {
             it->second.erase(k);
@@ -4332,7 +4333,7 @@ static WINAPI BOOL tt_SetupDiSetDeviceInterfacePropertyW(HANDLE h, SP_DEVICE_INT
         p.d.assign(buf, buf + size);
     }
     {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         if (!tt::try_alloc_probe(sizeof(std::pair<const ULONG_PTR, std::map<DEVPROPKEY, Prop, DevPropKeyLess>>) +
                                  sizeof(std::pair<const DEVPROPKEY, Prop>) + 128u)) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -4353,7 +4354,7 @@ static WINAPI BOOL tt_SetupDiGetDeviceInterfacePropertyKeys(HANDLE h, SP_DEVICE_
     if (flags) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     return return_prop_keys(collect_iface_prop_keys(ir), keys, count, req);
 }
-static WINAPI BOOL tt_SetupDiGetClassPropertyExW(const GUID *cls, const DEVPROPKEY *key, DEVPROPTYPE *type, BYTE *buf, DWORD size, DWORD *req, DWORD flags, const WCHAR *machine, void *res)
+[[gnu::noinline]] static WINAPI BOOL tt_SetupDiGetClassPropertyExW(const GUID *cls, const DEVPROPKEY *key, DEVPROPTYPE *type, BYTE *buf, DWORD size, DWORD *req, DWORD flags, const WCHAR *machine, void *res)
 {
     (void)res;
     std::string ms;
@@ -4448,7 +4449,7 @@ static BOOL open_devinfo(HANDLE h, const std::string &id, DWORD flags, SP_DEVINF
             }
             if (ref->has_cls && !tt_guid_eq(ref->cls, kcls)) { tt_set_last_error(ERROR_CLASS_MISMATCH); return FALSE; }
             {
-                tt::ScopedLock l(nodes_lock);
+                tt::SysvScopedLock l(nodes_lock);
                 if (nodes.empty()) {
                     if (!tt::try_vec_grow(nodes, 1u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
                     nodes.push_back({ "HTREE\\ROOT\\0", -1, K_ROOT, -1, -1, true, true, nullptr, nullptr, nullptr });
@@ -5242,7 +5243,7 @@ static WINAPI BOOL tt_SetupDiGetClassImageList(SP_CLASSIMAGELIST_DATA *data)
     for (auto &c : classes) cil->guids.push_back(c.guid);
     bool pushed = false;
     {
-        tt::ScopedLock l(cil_lock);
+        tt::SysvScopedLock l(cil_lock);
         if (tt::try_vec_grow(class_imagelists, class_imagelists.size() + 1u)) {
             class_imagelists.push_back(cil);
             pushed = true;
@@ -5269,7 +5270,7 @@ static WINAPI BOOL tt_SetupDiDestroyClassImageList(SP_CLASSIMAGELIST_DATA *data)
     if (copy.cbSize != sizeof copy) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     ClassImageList *cil = nullptr;
     {
-        tt::ScopedLock l(cil_lock);
+        tt::SysvScopedLock l(cil_lock);
         auto it = std::find_if(class_imagelists.begin(), class_imagelists.end(),
                                [&](ClassImageList *p) { return (ULONG_PTR)p == copy.Reserved && p->magic == CIL_MAGIC; });
         if (it == class_imagelists.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -5300,7 +5301,7 @@ static WINAPI BOOL tt_SetupDiGetClassImageIndex(SP_CLASSIMAGELIST_DATA *data, co
     INT idx = 0;
     bool valid = false, found = false;
     {
-        tt::ScopedLock l(cil_lock);
+        tt::SysvScopedLock l(cil_lock);
         auto it = std::find_if(class_imagelists.begin(), class_imagelists.end(),
                                [&](ClassImageList *p) { return (ULONG_PTR)p == copy.Reserved && p->magic == CIL_MAGIC; });
         if (it != class_imagelists.end()) {
@@ -6302,7 +6303,7 @@ static WINAPI BOOL tt_SetupDiInstallDevice(HANDLE h, SP_DEVINFO_DATA *dev)
     if (has_sel && !install_selected_driver_files_impl(sel, &ip)) return FALSE;
     PendingInstallGuard guard_;
     {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         if (ni >= 0 && (size_t)ni < nodes.size()) {
             nodes[ni].registered = true;
             nodes[ni].present = true;
@@ -6317,7 +6318,7 @@ static WINAPI BOOL tt_SetupDiInstallDeviceInterfaces(HANDLE h, SP_DEVINFO_DATA *
     if (!ref) return FALSE;
     int ni = devinfo_node(ref.get(), dev);
     if (ni < 0) return FALSE;
-    tt::ScopedLock l(nodes_lock);
+    tt::SysvScopedLock l(nodes_lock);
     for (auto &ci : custom_ifaces) if (ci.ni == ni) ci.active = true;
     return TRUE;
 }
@@ -6792,7 +6793,7 @@ static WINAPI BOOL tt_SetupDiChangeState(HANDLE h, SP_DEVINFO_DATA *dev)
         return FALSE;
     }
     {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         if (ni >= 0 && (size_t)ni < nodes.size()) {
             if (p.StateChange == 1u /* DICS_ENABLE */ || p.StateChange == 4u /* DICS_START */) {
                 nodes[ni].disabled = false;
@@ -6832,7 +6833,7 @@ static WINAPI BOOL tt_SetupDiUnremoveDevice(HANDLE h, SP_DEVINFO_DATA *dev)
         }
     }
     {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         if (ni >= 0 && (size_t)ni < nodes.size()) {
             nodes[ni].removed = false;
             nodes[ni].disabled = false;
@@ -7222,7 +7223,7 @@ static WINAPI WORD tt_CM_Get_Version_Ex(HANDLE m) { return m ? 0 : 0x0400; }
 static WINAPI DWORD tt_CMP_WaitNoPendingInstallEvents(DWORD timeout)
 {
     if (__atomic_load_n(&pending_installs, __ATOMIC_ACQUIRE) == 0) return 0 /* WAIT_OBJECT_0 */;
-    tt::ScopedLock l(install_lock);
+    tt::SysvScopedLock l(install_lock);
     if (__atomic_load_n(&pending_installs, __ATOMIC_ACQUIRE) == 0) return 0;
     if (timeout == 0) return 258 /* WAIT_TIMEOUT */;
     if (timeout == 0xFFFFFFFFu /* INFINITE */) {
@@ -7280,7 +7281,7 @@ static CONFIGRET create_devnode(DWORD *dn, const std::string &id_in, DWORD paren
     sync_nodes();
     DWORD out_dn = 0;
     {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         int pni = node_of_locked(parent);
         if (pni < 0) return CR_INVALID_DEVNODE;
         std::string id;
@@ -7329,7 +7330,7 @@ static CONFIGRET related(DWORD *out, DWORD dn, ULONG flags, bool child)
     Node me = node_copy(ni);
     DWORD found = 0;
     {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         for (size_t i = child ? 0 : (size_t)ni + 1; i < nodes.size(); i++)
             if (nodes[i].registered && nodes[i].present && (int)i != ni && nodes[i].parent == (child ? ni : me.parent)) { found = devinst_of_locked((int)i); break; }
     }
@@ -7425,7 +7426,7 @@ static std::vector<std::string> id_list_vec(const std::string &filter, ULONG fla
     sync_nodes();
     std::vector<Node> snap;
     {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         if (tt::try_vec_grow(snap, nodes.size())) {
             for (const auto &nd : nodes) {
                 if (!tt::try_alloc_probe(nd.id.size() + nd.custom_desc.size() + 64u)) break;
@@ -7672,7 +7673,7 @@ static std::vector<std::string> iface_list_vec(const GUID &gg, const std::string
     want_iface_class(&gg);
     if (do_sync) sync_nodes();
     std::vector<std::string> out;
-    tt::ScopedLock l(nodes_lock);
+    tt::SysvScopedLock l(nodes_lock);
     for (size_t i = 0; i < nodes.size(); i++) {
         const auto &n = nodes[i];
         if (!n.registered) continue;
@@ -7870,7 +7871,7 @@ static WINAPI CONFIGRET tt_CM_Enumerate_Classes_Ex(ULONG index, GUID *out, ULONG
     std::vector<GUID> ifc;
     for (auto *g : builtin_iface_classes) ifc.push_back(*g);
     {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         for (const auto &ci : custom_ifaces) {
             if (ci.ni < 0 || (size_t)ci.ni >= nodes.size() || !nodes[ci.ni].registered) continue;
             bool seen = false;
@@ -7897,7 +7898,7 @@ static CONFIGRET enum_enumerators(ULONG index, void *buf, ULONG *len, ULONG flag
     sync_nodes();
     std::vector<std::string> enums;
     {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         for (size_t i = 1; i < nodes.size(); i++) {
             if (!nodes[i].registered) continue;
             size_t bs = nodes[i].id.find('\\');
@@ -8178,7 +8179,7 @@ void tt_devenum_delete_custom_devnode_prop(DWORD dn, const void *fmtid_16, DWORD
     DEVPROPKEY k{};
     memcpy(&k.fmtid, fmtid_16, sizeof(k.fmtid));
     k.pid = pid;
-    tt::ScopedLock l(nodes_lock);
+    tt::SysvScopedLock l(nodes_lock);
     auto it = dev_custom_props.find(ni);
     if (it != dev_custom_props.end()) {
         it->second.erase(k);
@@ -8257,7 +8258,7 @@ void drain_retired_notifs()
     Notif *list = nullptr;
     NotifList *llist = nullptr;
     {
-        tt::ScopedLock l(notif_lock);
+        tt::SysvScopedLock l(notif_lock);
         list = retired_notifs;
         __atomic_store_n(&retired_notifs, (Notif *)nullptr, __ATOMIC_RELEASE);
         repush_n.held(list);
@@ -8486,7 +8487,7 @@ void deliver_volume_change(const std::map<WORD, DWORD> &arrived_by_flags,
     if (arrived_by_flags.empty() && removed_by_flags.empty()) return;
     std::vector<Notif *> reg_list;
     {
-        tt::ScopedLock l(notif_lock);
+        tt::SysvScopedLock l(notif_lock);
         for (Notif *r : notifs) {
             if (!r->dead && r->type == 5) {
                 if (!tt::try_vec_grow(reg_list, reg_list.size() + 1u)) break;
@@ -8516,7 +8517,7 @@ void deliver_volume_change(const std::map<WORD, DWORD> &arrived_by_flags,
         HWND hwnd = nullptr;
         DWORD mask = 0;
         {
-            tt::ScopedLock l(notif_lock);
+            tt::SysvScopedLock l(notif_lock);
             if (!r->dead) { hwnd = r->hwnd; mask = r->unitmask; }
         }
         add_target(hwnd, mask);
@@ -8545,7 +8546,7 @@ void deliver_volume_change(const std::map<WORD, DWORD> &arrived_by_flags,
         vol_undo.end();
     }
     for (const auto &t : targets) send_devnodes_changed(t.first);
-    tt::ScopedLock l(notif_lock);
+    tt::SysvScopedLock l(notif_lock);
     for (Notif *r : reg_list) {
         r->refs--;
         if (r->dead && !r->refs && !r->busy) {
@@ -8585,7 +8586,7 @@ void rescan_mounts_text(const std::string &text, bool notify, bool synthetic)
     std::map<WORD, DWORD> arrived_by_flags, removed_by_flags;
     bool should_notify = false;
     {
-        tt::ScopedLock l(mount_lock);
+        tt::SysvScopedLock l(mount_lock);
         if (mounts_fed && !synthetic) return;
         bool was_init = mounts_initialized;
         mounts_initialized = true;
@@ -8665,7 +8666,7 @@ void deliver(const Node &n, bool arrival)
     };
     tt::UnwindUndo refs_unwind(nullptr, drop_refs, true);
     {
-        tt::ScopedLock l(notif_lock);
+        tt::SysvScopedLock l(notif_lock);
         for (Notif *r : notifs)
             if (!r->dead) {
                 if (!tt::try_vec_grow(list->v, list->v.size() + 1u)) break;
@@ -8693,7 +8694,7 @@ void deliver(const Node &n, bool arrival)
         bool is_type3 = false, match = false, is_wide = false, skip = false;
         HWND hwnd = nullptr;
         {
-            tt::ScopedLock l(notif_lock);
+            tt::SysvScopedLock l(notif_lock);
             if (r->dead || r->type == 4 || r->type == 5) {
                 skip = true;
             } else if (r->type == 3) {
@@ -8760,7 +8761,7 @@ void deliver(const Node &n, bool arrival)
             if (arrival) {
                 invoke_cb(7 /* DEVICEINSTANCEENUMERATED */);
                 bool alive;
-                { tt::ScopedLock l(notif_lock); alive = !r->dead; }
+                { tt::SysvScopedLock l(notif_lock); alive = !r->dead; }
                 if (alive) invoke_cb(8 /* DEVICEINSTANCESTARTED */);
             } else {
                 invoke_cb(9 /* DEVICEINSTANCEREMOVED */);
@@ -8771,7 +8772,7 @@ void deliver(const Node &n, bool arrival)
             invoke_cb(5 /* CM_NOTIFY_ACTION_DEVICEREMOVECOMPLETE */);
         }
         {
-            tt::ScopedLock l(notif_lock);
+            tt::SysvScopedLock l(notif_lock);
             tt_pin_drop(r);
             r->busy--;
             pthread_cond_broadcast(&notif_cond);
@@ -8779,7 +8780,7 @@ void deliver(const Node &n, bool arrival)
         }
     }
     {
-        tt::ScopedLock l(notif_lock);
+        tt::SysvScopedLock l(notif_lock);
         for (Notif *r : list->v) {
             r->refs--;
             if (r->dead && !r->refs && !r->busy) {
@@ -8801,7 +8802,7 @@ void rescan_and_notify(bool devices = false)   /* devices: a device that is no n
     sync_nodes(true);
     std::vector<Node> gone, came;
     {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         for (auto &n : nodes) {
             /* the same node, but another connection: it went and came back meanwhile, what programs have open of it is dead */
             bool again = n.present && n.notified && n.noted_conn && n.conn != n.noted_conn;
@@ -8832,7 +8833,7 @@ void baseline()
 {
     sync_nodes(true);
     {
-        tt::ScopedLock l(nodes_lock);
+        tt::SysvScopedLock l(nodes_lock);
         for (auto &n : nodes) note(n);
     }
     rescan_mounts_file("/proc/self/mountinfo", false, false);
@@ -8980,7 +8981,7 @@ WINAPI DWORD watcher(void *)
     }, false);
     tt::UnwindUndo watch_unwind(nullptr, watcher_cleanup_unwind, true);
     {
-        tt::ScopedLock l(watcher_state_lock);
+        tt::SysvScopedLock l(watcher_state_lock);
         active_watcher = ws;
         __atomic_store_n(&watcher_needs_restart, false, __ATOMIC_RELEASE);
         __atomic_store_n(&watcher_tid, (DWORD)syscall(SYS_gettid), __ATOMIC_RELEASE);
@@ -9033,7 +9034,7 @@ WINAPI DWORD watcher(void *)
     }
     WatcherState *done_ws = nullptr;
     {
-        tt::ScopedLock l(watcher_state_lock);
+        tt::SysvScopedLock l(watcher_state_lock);
         if (active_watcher && active_watcher->gen == gen)
             detach_active_watcher_locked(done_ws, false);
         watch_unwind.end();
@@ -9082,7 +9083,7 @@ Notif *add_notif(Notif *n)
      * first callers cannot race and clobber n.notified after watcher begins. */
     pthread_once(&baseline_once, [] { baseline(); });
     {
-        tt::ScopedLock l(notif_lock);
+        tt::SysvScopedLock l(notif_lock);
         if (!tt::try_vec_grow(notifs, notifs.size() + 1u)) return nullptr;
         notifs.push_back(n);
     }
@@ -9114,7 +9115,7 @@ bool remove_notif(Notif *n)
     bool need_drain = false;
     tt::UnwindUndo ref_undo(nullptr, remove_notif_at_end, /*at_end=*/true);
     {
-        tt::ScopedLock l(notif_lock);
+        tt::SysvScopedLock l(notif_lock);
         auto it = std::find(notifs.begin(), notifs.end(), n);
         if (it == notifs.end() || n->magic != NOTIFY_MAGIC || n->dead) return false;
         n->dead = true;
@@ -9153,7 +9154,7 @@ bool remove_notif_by_id(uintptr_t handle_id)
     bool need_drain = false;
     tt::UnwindUndo ref_undo(nullptr, remove_notif_at_end, /*at_end=*/true);
     {
-        tt::ScopedLock l(notif_lock);
+        tt::SysvScopedLock l(notif_lock);
         auto it = std::find_if(notifs.begin(), notifs.end(), [handle_id](const Notif *r) { return r->handle_id == handle_id; });
         if (it == notifs.end()) return false;
         Notif *n = *it;
@@ -9313,11 +9314,11 @@ static WINAPI BOOL tt_TitaniaDevNotifyTestMount(const char *mountinfo_path)
     const char *e = getenv("TITANIA_TEST_HOOKS");
     if (!e || e[0] != '1') { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     {
-        tt::ScopedLock l(mount_lock);
+        tt::SysvScopedLock l(mount_lock);
         mounts_fed = true;
     }
     if (!mountinfo_path) {
-        tt::ScopedLock l(mount_lock);
+        tt::SysvScopedLock l(mount_lock);
         for (const auto &kv : known_mounts) {
             if (kv.second.auto_link && kv.second.letter >= 0 && tt_prefix[0]) {
                 std::string link = std::string(tt_prefix) + "/dosdevices/" + (char)('a' + kv.second.letter) + ":";
@@ -9457,7 +9458,7 @@ TT_EXPORTS("user32", devnotify,
 void tt_devnotify_window_destroyed(HWND hwnd)
 {
     if (!hwnd) return;
-    tt::ScopedLock l(notif_lock);
+    tt::SysvScopedLock l(notif_lock);
     for (auto it = notifs.begin(); it != notifs.end(); ) {
         Notif *r = *it;
         if ((r->type == 3 || r->type == 4 || r->type == 5) && r->hwnd == hwnd) {
@@ -9478,7 +9479,7 @@ void tt_devenum_thread_exit(DWORD tid)
     WatcherState *ws = nullptr;
     bool restart = false;
     {
-        tt::ScopedLock l(watcher_state_lock);
+        tt::SysvScopedLock l(watcher_state_lock);
         if (active_watcher && __atomic_load_n(&watcher_tid, __ATOMIC_RELAXED) == tid) {
             detach_active_watcher_locked(ws, true);
             restart = true;
