@@ -5861,9 +5861,7 @@ public:
             keep = doc_;
             lk3.unlock();
         }
-        keep->AddRef();
-        *p = static_cast<IHTMLDocument_m *>(keep.get());
-        return S_OK;
+        return p2m_publish_ref(p, static_cast<IHTMLDocument_m *>(keep.get()));
     }
     HRESULT WINAPI get_isOpen(VARIANT_BOOL *p) override
     {

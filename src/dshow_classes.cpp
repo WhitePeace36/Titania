@@ -2257,8 +2257,7 @@ public:
             MemPropertyBag *bag = bag_;
             if (bag && bag->try_addref()) {
                 pthread_mutex_unlock(&bag_lock_);
-                *out = static_cast<IPropertyBag_ *>(bag);
-                return S_OK;
+                return ds_publish(out, static_cast<IPropertyBag_ *>(bag));
             }
             pthread_mutex_unlock(&bag_lock_);
 
@@ -2370,8 +2369,8 @@ public:
         AddRef();
         refs.hold(this, [](void *p) { static_cast<DeviceMonikerImpl *>(p)->Release(); });
         if (IsEqual(other) == S_OK) {
+            if (!ds_poke_ptr(out, static_cast<ttcom::IMoniker *>(this))) return E_POINTER;
             refs.give(this);
-            *out = this;
             return (HRESULT)0x000401E5u; /* MK_S_HIM */
         }
         typedef HRESULT (WINAPI *mrp_t)(ttcom::IMoniker *, ttcom::IMoniker *, ttcom::IMoniker **, BOOL);
@@ -5035,7 +5034,7 @@ HRESULT WINAPI GenericOutStreamCfg::GetFormat(AM_MEDIA_TYPE **ppmt)
     if (!m) return E_OUTOFMEMORY;
     HRESULT hr = pin_->get_type(0, m);
     if (hr < 0) { ds::mt_delete(m); return hr; }
-    *ppmt = m;
+    if (!ds_poke_ptr(ppmt, m)) { ds::mt_delete(m); return E_POINTER; }
     return S_OK;
 }
 HRESULT WINAPI GenericOutStreamCfg::GetNumberOfCapabilities(int *piCount, int *piSize)
@@ -8698,7 +8697,7 @@ HRESULT WINAPI AllocPresenterWindowless::GetCurrentImage(BYTE **dib)
     bih.biBitCount = 32;
     bih.biSizeImage = (DWORD)img_sz;
     memcpy(buf, &bih, sizeof(bih));
-    *dib = buf;
+    if (!ds_poke_ptr(dib, buf)) { tt_CoTaskMemFree(buf); return E_POINTER; }
     return S_OK;
 }
 HRESULT WINAPI AllocPresenterWindowless::SetBorderColor(DWORD c)
@@ -9991,8 +9990,7 @@ public:
         : owner_(o), lock_(lk), flt_(flt), major_(major), stream_alloc_(salloc), audio_fmt_(afmt), audio_has_fmt_(ahas_fmt), frame_time_(ft) { ds::wcopy(name_, 64, nm); }
     HRESULT get_backing_alloc(IMemAllocator_ **out)
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
+        if (!zero_out(out)) return E_POINTER;
         std::shared_ptr<IMemAllocator_> a;
         pthread_mutex_lock(lock_);
         a = alloc_;
@@ -11761,8 +11759,9 @@ public:
         if (!out) return E_OUTOFMEMORY;
         memset(out, 0, sizeof(*out));
         HRESULT hr = safe_mt_copy(out, &mt_);
+        __asm__("" : "+r"(hr));
         if (hr < 0) { tt_CoTaskMemFree(out); return hr; }
-        *pp = out;
+        if (!ds_poke_ptr(pp, out)) { ds::mt_delete(out); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI TT_NOSP SetMediaType(AM_MEDIA_TYPE *pmt) override
@@ -12860,12 +12859,10 @@ public:
     }
     HRESULT WINAPI GetSyncSource(IReferenceClock_ **c) override
     {
-        if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
+        if (!zero_out(c)) return E_POINTER;
         std::shared_ptr<IReferenceClock_> clk;
         { tt::ScopedLock l(lock_); clk = clock_; }
-        *c = clk.get();
-        if (clk) clk->AddRef();
-        return S_OK;
+        return clk ? ds_publish_ref(c, clk.get()) : S_OK;
     }
     class AMStreamEnumPins final : public tt::Com<AMStreamEnumPins, IEnumPins_> {
         LONG own_refs_ = 1;
@@ -17413,8 +17410,7 @@ public:
     ULONG WINAPI Release() override;
     HRESULT WINAPI QueryService(const GUID &, const GUID &, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        (void)zero_out(out);
+        if (!zero_out(out)) return E_POINTER;
         return E_NOINTERFACE;
     }
 };
@@ -18628,7 +18624,7 @@ HRESULT WINAPI AMTimelineGroupTearOff::GetSmartRecompressFormat(LONG **f)
     HRESULT hr = safe_mt_copy(&out->MediaType, &b->mt);
     b->unpin();
     if (hr < 0) { tt_CoTaskMemFree(out); return hr; }
-    *f = &out->nFormatId;
+    if (!ds_poke_ptr(f, &out->nFormatId)) { safe_mt_free(&out->MediaType); tt_CoTaskMemFree(out); return E_POINTER; }
     return S_OK;
 }
 HRESULT WINAPI TT_NOSP AMTimelineGroupTearOff::IsSmartRecompressFormatSet(BOOL *s)
@@ -18696,7 +18692,7 @@ public:
     }
     HRESULT WINAPI CreateEmptyNode(IAMTimelineObj_ **obj, DWORD type) override
     {
-        if (!zero_out(obj)) return E_POINTER;
+        if (!obj || !tt_mem_writable(obj, sizeof(*obj))) return E_POINTER;
         if (type != 1 && type != 2 && type != 4 && type != 8 && type != 16 && type != 128) return E_INVALIDARG;
         return ds_publish(obj, new (std::nothrow) AMTimelineObjImpl(type, nullptr));
     }
@@ -20358,8 +20354,8 @@ public:
         if (!zero_out(pp)) return E_POINTER;
         return ds_publish(pp, new (std::nothrow) WmpTypeComp());
     }
-    HRESULT WINAPI GetFuncDesc(UINT, FUNCDESC **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER; *pp = nullptr; return (HRESULT)0x8002802Bu /* TYPE_E_ELEMENTNOTFOUND */; }
-    HRESULT WINAPI GetVarDesc(UINT, VARDESC **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER; *pp = nullptr; return (HRESULT)0x8002802Bu; }
+    HRESULT WINAPI GetFuncDesc(UINT, FUNCDESC **pp) override { if (!zero_out(pp)) return E_POINTER; return (HRESULT)0x8002802Bu /* TYPE_E_ELEMENTNOTFOUND */; }
+    HRESULT WINAPI GetVarDesc(UINT, VARDESC **pp) override { if (!zero_out(pp)) return E_POINTER; return (HRESULT)0x8002802Bu; }
     HRESULT WINAPI GetNames(MEMBERID, BSTR *, UINT, UINT *pc) override { if (!pc || !tt_mem_writable(pc, sizeof(*pc))) return E_POINTER; *pc = 0; return (HRESULT)0x8002802Bu; }
     HRESULT WINAPI GetRefTypeOfImplType(UINT, HREFTYPE *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return (HRESULT)0x8002802Bu; }
     HRESULT WINAPI GetImplTypeFlags(UINT, INT *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return (HRESULT)0x8002802Bu; }

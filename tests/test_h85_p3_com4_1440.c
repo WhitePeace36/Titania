@@ -198,6 +198,9 @@ static void test_dshow_classes(void)
         CHECK(create_node(tl, NULL, 128) == E_POINTER, "AMTimeline CreateEmptyNode NULL");
         CHECK(create_node(tl, g_ro_out, 128) == E_POINTER, "AMTimeline CreateEmptyNode RO");
         CHECK(create_node(tl, g_na_out, 128) == E_POINTER, "AMTimeline CreateEmptyNode NA");
+        void *sentinel = (void *)(uintptr_t)0x12345678u;
+        CHECK(create_node(tl, &sentinel, 9999) == E_INVALIDARG && sentinel == (void *)(uintptr_t)0x12345678u,
+              "AMTimeline CreateEmptyNode invalid type preserves *obj");
         CHECK(get_group(tl, g_ro_out, 0) == E_POINTER, "AMTimeline GetGroup RO");
         CHECK(get_group(tl, g_na_out, 0) == E_POINTER, "AMTimeline GetGroup NA");
         void *node = NULL;
