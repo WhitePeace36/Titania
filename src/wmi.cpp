@@ -3592,7 +3592,8 @@ class ClassObject final : public tt::Com<ClassObject, IWbemObjectAccess> {
 
     struct ObjLock {
         tt::SysvScopedLock lk;
-        explicit ObjLock(ClassObject *self) : lk(self->lock_) {
+        [[gnu::noinline, gnu::cold]] static void wait_user_lock(ClassObject *self)
+        {
             pthread_t me = pthread_self();
             while (self->user_locks_ > 0 && !pthread_equal(self->user_owner_, me) &&
                    !tt_process_is_terminating() && !tt_process_only_exiter()) {
@@ -3605,7 +3606,12 @@ class ClassObject final : public tt::Com<ClassObject, IWbemObjectAccess> {
                 tt_cond_wait_look(&self->user_cv_, &self->lock_);
             }
         }
-        void unlock() { lk.unlock(); }
+        __attribute__((always_inline)) explicit ObjLock(ClassObject *self) : lk(self->lock_)
+        {
+            if (__builtin_expect(self->user_locks_ > 0, 0)) wait_user_lock(self);
+        }
+        __attribute__((always_inline)) ~ObjLock() = default;
+        __attribute__((always_inline)) void unlock() { lk.unlock(); }
     };
     static void destroy_safearray(SAFEARRAY *sa)
     {
@@ -8465,8 +8471,10 @@ public:
                 st_undo.back(); st_undo.end(); delete st;
                 return E_OUTOFMEMORY;
             }
-            memcpy(st->ids, ids, id_bytes);
-            memcpy(st->objs, objs, obj_bytes);
+            if (!tt_peek_copy(st->ids, ids, id_bytes) || !tt_peek_copy(st->objs, objs, obj_bytes)) {
+                st_undo.back(); st_undo.end(); delete st;
+                return WBEM_E_INVALID_PARAMETER;
+            }
         }
         for (ULONG i = 0; i < count; i++) {
             if (!st->objs[i] || !tt_probe_com_iface(st->objs[i], 3, true)) {

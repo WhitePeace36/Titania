@@ -531,6 +531,16 @@ void tt_ws2::afd_finish(std::vector<afd_poll *> &v)
     v.clear();
 }
 
+static inline void afd_ready_mute_locked(tt_sock *s, int rev, uint32_t ev, bool fired)
+{
+    if (ev && !fired) {
+        uint32_t w = __atomic_load_n(&s->afd_want, __ATOMIC_ACQUIRE);
+        uint32_t still = (rev & POLLIN ? (uint32_t)EPOLLIN : 0u) | (rev & POLLPRI ? (uint32_t)EPOLLPRI : 0u) |
+                         (rev & POLLOUT ? (uint32_t)EPOLLOUT : 0u) | (rev & POLLRDHUP ? (uint32_t)EPOLLRDHUP : 0u);
+        s->afd_mute |= ev & w & still;
+    }
+    if (ev & (EPOLLERR | EPOLLHUP)) s->afd_mute = ~0u;   /* cannot be masked in epoll: stop arming AFD on this socket */
+}
 /* s->m held: no global lock needed on readiness */
 static void afd_ready_flags(tt_sock *s, int f, int status, int rev, uint32_t ev, std::vector<afd_poll *> &out)
 {
@@ -549,17 +559,28 @@ static void afd_ready_flags(tt_sock *s, int f, int status, int rev, uint32_t ev,
             out.push_back(p);
         }
     }
-    if (ev && out.size() == before) {
-        uint32_t w = __atomic_load_n(&s->afd_want, __ATOMIC_ACQUIRE);
-        uint32_t still = (rev & POLLIN ? (uint32_t)EPOLLIN : 0u) | (rev & POLLPRI ? (uint32_t)EPOLLPRI : 0u) |
-                         (rev & POLLOUT ? (uint32_t)EPOLLOUT : 0u) | (rev & POLLRDHUP ? (uint32_t)EPOLLRDHUP : 0u);
-        s->afd_mute |= ev & w & still;
-    }
-    if (ev & (EPOLLERR | EPOLLHUP)) s->afd_mute = ~0u;   /* cannot be masked in epoll: stop arming AFD on this socket */
+    afd_ready_mute_locked(s, rev, ev, out.size() != before);
 }
-/* s->m held, something happened on a socket some poll watches (afd_polls) */
-namespace tt_ws2 { void afd_ready_ex(tt_sock *s, uint32_t ev, bool rq_ran, std::vector<afd_poll *> &out); }
-void tt_ws2::afd_ready_ex(tt_sock *s, uint32_t ev, bool rq_ran, std::vector<afd_poll *> &out)
+static void afd_ready_flags_list(tt_sock *s, int f, int status, int rev, uint32_t ev, afd_poll *&out)
+{
+    afd_poll *before = out;
+    if (f) {
+        for (afd_ent *e = s->afd_polls, *nx; e; e = nx) {
+            nx = e->next;
+            if (!(f & e->mask)) continue;
+            afd_poll *p = e->p;
+            if (!claim_poll(p)) continue;
+            e->flags = f & e->mask; e->status = status;
+            p->status = 0;
+            e->detached = true;
+            unlink_ent_locked(s, e);
+            p->done_next = out;
+            out = p;
+        }
+    }
+    afd_ready_mute_locked(s, rev, ev, out != before);
+}
+static inline void afd_ready_eval_locked(tt_sock *s, uint32_t ev, bool rq_ran, int &f, int &status, int &rev)
 {
     /* Fast path: derive readiness directly from epoll ev without poll(0) or recv(MSG_PEEK) when no
      * error/HUP/OOB/state-transition requires kernel probing and no concurrent WSARecv drained the socket. */
@@ -568,32 +589,45 @@ void tt_ws2::afd_ready_ex(tt_sock *s, uint32_t ev, bool rq_ran, std::vector<afd_
         if (s->type == SOCK_STREAM) {
             if (s->state == ST_CONNECTED && !s->dead && !s->peek_err &&
                 !__atomic_load_n(&s->reset_err, __ATOMIC_ACQUIRE) && s->emu.empty()) {
-                int f = P_CONNECT | ((ev & EPOLLIN) ? P_READ : 0) | ((ev & EPOLLOUT) ? P_WRITE : 0);
-                int rev = ((ev & EPOLLIN) ? POLLIN : 0) | ((ev & EPOLLOUT) ? POLLOUT : 0);
-                afd_ready_flags(s, f, 0, rev, ev, out);
+                f = P_CONNECT | ((ev & EPOLLIN) ? P_READ : 0) | ((ev & EPOLLOUT) ? P_WRITE : 0);
+                status = 0;
+                rev = ((ev & EPOLLIN) ? POLLIN : 0) | ((ev & EPOLLOUT) ? POLLOUT : 0);
                 return;
             }
         } else if (s->state == ST_LISTENING) {
-            int f = ((ev & EPOLLIN) || __atomic_load_n(&s->deferred_fd, __ATOMIC_ACQUIRE) >= 0) ? P_ACCEPT : 0;
-            int rev = (ev & EPOLLIN) ? POLLIN : 0;
-            afd_ready_flags(s, f, 0, rev, ev, out);
+            f = ((ev & EPOLLIN) || __atomic_load_n(&s->deferred_fd, __ATOMIC_ACQUIRE) >= 0) ? P_ACCEPT : 0;
+            status = 0;
+            rev = (ev & EPOLLIN) ? POLLIN : 0;
             return;
         } else {
-            int f = (((ev & EPOLLIN) || (is_udp(s) && udp_readable_pending(s))) ? P_READ : 0) |
-                    ((ev & EPOLLOUT) ? P_WRITE : 0) |
-                    (s->state == ST_CONNECTED ? P_CONNECT : 0);
-            int rev = ((ev & EPOLLIN) ? POLLIN : 0) | ((ev & EPOLLOUT) ? POLLOUT : 0);
-            afd_ready_flags(s, f, 0, rev, ev, out);
+            f = (((ev & EPOLLIN) || (is_udp(s) && udp_readable_pending(s))) ? P_READ : 0) |
+                ((ev & EPOLLOUT) ? P_WRITE : 0) |
+                (s->state == ST_CONNECTED ? P_CONNECT : 0);
+            status = 0;
+            rev = ((ev & EPOLLIN) ? POLLIN : 0) | ((ev & EPOLLOUT) ? POLLOUT : 0);
             return;
         }
     }
-    int status, rev = 0;
-    int f = afd_flags(s, &status, &rev);
+    rev = 0;
+    f = afd_flags(s, &status, &rev);
+}
+/* s->m held, something happened on a socket some poll watches (afd_polls) */
+namespace tt_ws2 { void afd_ready_ex(tt_sock *s, uint32_t ev, bool rq_ran, std::vector<afd_poll *> &out); }
+void tt_ws2::afd_ready_ex(tt_sock *s, uint32_t ev, bool rq_ran, std::vector<afd_poll *> &out)
+{
+    int f, status, rev;
+    afd_ready_eval_locked(s, ev, rq_ran, f, status, rev);
     afd_ready_flags(s, f, status, rev, ev, out);
 }
 void tt_ws2::afd_ready(tt_sock *s, uint32_t ev, std::vector<afd_poll *> &out)
 {
     afd_ready_ex(s, ev, true, out);
+}
+void tt_ws2::afd_ready(tt_sock *s, uint32_t ev, afd_poll *&out)
+{
+    int f, status, rev;
+    afd_ready_eval_locked(s, ev, true, f, status, rev);
+    afd_ready_flags_list(s, f, status, rev, ev, out);
 }
 /* the reactor: polls whose time is over; nanoseconds until next, -1 none */
 int64_t tt_ws2::afd_timeouts_ns(std::vector<afd_poll *> &out)

@@ -10,6 +10,7 @@
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_undo.h"
 
 
@@ -99,7 +100,7 @@ protected:
     }
     ObjRef<tt::IUnknown> *detach()
     {
-        tt::ScopedLock l(obj_lock_);
+        tt::SysvScopedLock l(obj_lock_);
         wait_creating_locked();
         ObjRef<tt::IUnknown> *o = object_;
         object_ = nullptr;
@@ -186,7 +187,7 @@ public:
         bool aborted = false;
         bool oom = false;
         for (;;) {
-            tt::ScopedLock l(obj_lock_);
+            tt::SysvScopedLock l(obj_lock_);
             wait_creating_locked();
             if (creating_) {
                 aborted = true;
@@ -223,7 +224,7 @@ public:
                 hr = E_OUTOFMEMORY;
             }
             {
-                tt::ScopedLock l(obj_lock_);
+                tt::SysvScopedLock l(obj_lock_);
                 if (made) {
                     object_ = made;
                     ref = made;

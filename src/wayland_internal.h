@@ -303,6 +303,7 @@ struct tt_wl_state {
     struct zwp_locked_pointer_v1 *locked;
     unsigned batch;                 /* atomic: event-thread reads so far (events of one read came together) */
     bool flush_needed = true;       /* atomic: outbound Wayland requests queued that event_thread should flush */
+    bool wake_pending = false;      /* atomic: coalesces redundant wake_fd writes until event_thread drains/checks */
     struct zwp_confined_pointer_v1 *confined;
     struct wl_surface *locked_surface, *confined_surface;   /* what they were made for (replace_surface) */
     struct wp_cursor_shape_manager_v1 *cursor_mgr;
@@ -571,12 +572,12 @@ static inline void wl_mark_flush(void)
 static inline void wl_wake_event_thread(void)
 {
     int fd = __atomic_load_n(&wl.wake_fd, __ATOMIC_ACQUIRE);
-    if (fd >= 0) {
-        uint64_t one = 1;
-        ssize_t r;
-        do { r = write(fd, &one, sizeof one); } while (r < 0 && errno == EINTR);
-        (void)r;
-    }
+    if (fd < 0 || pthread_equal(pthread_self(), wl.thread)) return;
+    if (__atomic_exchange_n(&wl.wake_pending, true, __ATOMIC_SEQ_CST)) return;
+    uint64_t one = 1;
+    ssize_t r;
+    do { r = write(fd, &one, sizeof one); } while (r < 0 && errno == EINTR);
+    (void)r;
 }
 static inline void flush(void)
 {

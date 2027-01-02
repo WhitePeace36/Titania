@@ -425,8 +425,8 @@ static inline __attribute__((always_inline)) void ags_unlock_fast()
     }
 }
 struct AgsLock {
-    AgsLock() { ags_lock_fast(); }
-    ~AgsLock() { ags_unlock_fast(); }
+    __attribute__((always_inline)) AgsLock() { ags_lock_fast(); }
+    __attribute__((always_inline)) ~AgsLock() { ags_unlock_fast(); }
     AgsLock(const AgsLock &) = delete;
     AgsLock &operator=(const AgsLock &) = delete;
 };

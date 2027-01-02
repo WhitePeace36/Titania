@@ -677,6 +677,7 @@ static void pres_rearm_due(int64_t *now_out)
 static int pres_poll_timeout_ms(int64_t cached_now)
 {
     int64_t due = __atomic_load_n(&pres_next_due_ns, __ATOMIC_ACQUIRE), deco = deco_next_due();
+    if (due && __atomic_load_n(&pres_rearm_urgent, __ATOMIC_ACQUIRE)) return 0;
     if (deco && (!due || deco < due)) due = deco;
     if (!due) return -1;
     int64_t now = cached_now ? cached_now : mono_ns();
@@ -1640,6 +1641,7 @@ static void *event_thread(void *p)
         if (const char *v = getenv("TITANIA_TEST_WL_SLOW_POLL_MS")) slow_poll_ms = (unsigned)atoi(v);
     bool cb_pre_check = true;
     for (;;) {
+        __atomic_store_n(&wl.wake_pending, false, __ATOMIC_SEQ_CST);
         int64_t poll_now = 0;
         pres_rearm_due(&poll_now);
         deco_run_due();
@@ -1713,6 +1715,7 @@ static void *event_thread(void *p)
             uint64_t n; ssize_t r;
             do { r = read(wl.wake_fd, &n, sizeof n); } while (r < 0 && errno == EINTR);
             (void)r;
+            __atomic_store_n(&wl.wake_pending, false, __ATOMIC_SEQ_CST);
         }
         bool got_wl = (fds[0].revents & POLLIN) != 0;
         if (got_wl) { if (wl_display_read_events(wl.display) < 0) break; }

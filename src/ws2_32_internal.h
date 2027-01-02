@@ -414,6 +414,7 @@ void wait_reactor_finishing();
 tt_sock *sock_new(tt_object *o, int family, int type, int proto);
 extern uint64_t afd_next;
 void afd_ready(tt_sock *s, uint32_t ev, std::vector<afd_poll *> &out);
+void afd_ready(tt_sock *s, uint32_t ev, afd_poll *&out);
 void afd_closed(tt_sock *s, afd_poll *&out);
 void afd_close_shared(tt_sock *s, tt_object *owner, afd_poll *&out);
 void afd_failed(tt_sock *s, DWORD status, afd_poll *&out);

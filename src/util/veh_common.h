@@ -12,6 +12,7 @@
 #include "../seh_diag.h"
 #include "guest_probe.h"
 #include "rwlock.h"
+#include "sysv_lock.h"
 #include "wow64_mirror.h"
 #include "../console_session.h"
 #include <errno.h>
@@ -223,7 +224,7 @@ static __attribute__((noinline, cold)) void veh_finish_unlink(veh *head, veh *ta
 {
     veh_reclaim_batch reclaim = {};
     {
-        tt::ScopedWrLock l(veh_lock);
+        tt::SysvScopedWrLock l(veh_lock);
         for (veh *v = head->flink; v != head; v = v->flink) {
             if (v == target && v->id == id && __atomic_load_n(&v->refs, __ATOMIC_ACQUIRE) == 0) {
                 veh_unlink_locked(head, v);
@@ -344,7 +345,7 @@ static void *add_veh(veh *head, ULONG first, veh_fn fn)
     veh_reclaim_batch reclaim = {};
     bool ok = false;
     {
-        tt::ScopedWrLock l(veh_lock);
+        tt::SysvScopedWrLock l(veh_lock);
         size_t n = 1;
         for (veh *t = head->flink; t != head; t = t->flink) if (!t->removed) n++;
         veh_snap *ns = (veh_snap *)malloc(sizeof(veh_snap) + n * sizeof(veh_snap_item));
@@ -388,7 +389,7 @@ static ULONG remove_veh(veh *head, void *h)
     veh_reclaim_batch reclaim = {};
     ULONG ret = 0;
     {
-        tt::ScopedWrLock l(veh_lock);
+        tt::SysvScopedWrLock l(veh_lock);
         for (veh *v = head->flink; v != head; v = v->flink) if (v == h) {
             if (v->leaked > 0) {
                 v->leaked--;
@@ -496,7 +497,7 @@ static __attribute__((noinline)) LONG call_top_filter(EXCEPTION_POINTERS *ep)
 static inline void veh_thread_exit_common(void)
 {
     if (__builtin_expect(veh_calls.n > 0, 0)) {
-        tt::ScopedWrLock l(veh_lock);
+        tt::SysvScopedWrLock l(veh_lock);
         for (size_t i = 0; i < veh_calls.n; i++) {
             veh *head = veh_calls.items[i].head;
             for (veh *v = head->flink; v != head; v = v->flink) {

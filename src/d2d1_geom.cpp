@@ -1547,21 +1547,20 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
         path->figs.push_back(std::move(f));
         in_figure = true;
     }
-    void WINAPI AddLines(const D2D1_POINT_2F *pts, UINT32 n) override
+    [[gnu::noinline]] void WINAPI add_lines_slow(const D2D1_POINT_2F *pts, UINT32 n)
     {
-        if (!pts || !n) return;
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)n, sizeof(*pts), &bytes)) {
             FLock l(factory);
             if (!closed && error == S_OK) error = E_OUTOFMEMORY;
             return;
         }
-        if (!tt_mem_readable(pts, bytes)) {
+        const UINT32 chunk_cap = n < 4096u ? n : 4096u;
+        if ((uintptr_t)pts + bytes < (uintptr_t)pts || (n > chunk_cap && !tt_mem_readable(pts, bytes))) {
             FLock l(factory);
             if (!closed && error == S_OK) error = E_INVALIDARG;
             return;
         }
-        const UINT32 chunk_cap = n < 4096u ? n : 4096u;
         tt::guest_array<D2D1_POINT_2F, 64> tmp(chunk_cap);
         if (!tmp.p) {
             FLock l(factory);
@@ -1590,21 +1589,25 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
             off += k;
         }
     }
-    void WINAPI AddBeziers(const D2D1_BEZIER_SEGMENT *b, UINT32 n) override
+    void WINAPI TT_NOSP AddLines(const D2D1_POINT_2F *pts, UINT32 n) override
     {
-        if (!b || !n) return;
+        if (!pts || !n) return;
+        add_lines_slow(pts, n);
+    }
+    [[gnu::noinline]] void WINAPI add_beziers_slow(const D2D1_BEZIER_SEGMENT *b, UINT32 n)
+    {
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)n, sizeof(*b), &bytes)) {
             FLock l(factory);
             if (!closed && error == S_OK) error = E_OUTOFMEMORY;
             return;
         }
-        if (!tt_mem_readable(b, bytes)) {
+        const UINT32 chunk_cap = n < 4096u ? n : 4096u;
+        if ((uintptr_t)b + bytes < (uintptr_t)b || (n > chunk_cap && !tt_mem_readable(b, bytes))) {
             FLock l(factory);
             if (!closed && error == S_OK) error = E_INVALIDARG;
             return;
         }
-        const UINT32 chunk_cap = n < 4096u ? n : 4096u;
         tt::guest_array<D2D1_BEZIER_SEGMENT, 32> tmp(chunk_cap);
         if (!tmp.p) {
             FLock l(factory);
@@ -1624,6 +1627,11 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
             off += k;
         }
     }
+    void WINAPI TT_NOSP AddBeziers(const D2D1_BEZIER_SEGMENT *b, UINT32 n) override
+    {
+        if (!b || !n) return;
+        add_beziers_slow(b, n);
+    }
     void WINAPI EndFigure(UINT32 end) override
     {
         FLock l(factory);
@@ -1633,23 +1641,39 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
         in_figure = false;
     }
     HRESULT WINAPI Close() override;
-    void WINAPI AddLine(D2D1_POINT_2F p) override { AddLines(&p, 1); }
-    void WINAPI AddBezier(const D2D1_BEZIER_SEGMENT *b) override { AddBeziers(b, 1); }
-    void WINAPI AddQuadraticBeziers(const D2D1_QUADRATIC_BEZIER_SEGMENT *q, UINT32 n) override
+    [[gnu::noinline]] void WINAPI add_line_ms(D2D1_POINT_2F p)
     {
-        if (!q || !n) return;
+        FLock l(factory);
+        if (!check_open()) return;
+        Figure &fg = fig();
+        size_t need_pts = 0, need_segs = 0;
+        if (__builtin_add_overflow(fg.pts.size(), (size_t)1u, &need_pts) ||
+            __builtin_add_overflow(fg.segs.size(), (size_t)1u, &need_segs) ||
+            !tt::try_vec_grow(fg.pts, need_pts) ||
+            !tt::try_vec_grow(fg.segs, need_segs)) {
+            if (error == S_OK) error = E_OUTOFMEMORY;
+            return;
+        }
+        fg.pts.push_back({ p.x, p.y });
+        fg.segs.push_back(SEG_LINE | flag());
+        segments++;
+    }
+    void WINAPI TT_NOSP AddLine(D2D1_POINT_2F p) override { add_line_ms(p); }
+    void WINAPI TT_NOSP AddBezier(const D2D1_BEZIER_SEGMENT *b) override { if (!b) return; add_beziers_slow(b, 1); }
+    [[gnu::noinline]] void WINAPI add_quad_beziers_slow(const D2D1_QUADRATIC_BEZIER_SEGMENT *q, UINT32 n)
+    {
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)n, sizeof(*q), &bytes)) {
             FLock l(factory);
             if (!closed && error == S_OK) error = E_OUTOFMEMORY;
             return;
         }
-        if (!tt_mem_readable(q, bytes)) {
+        const UINT32 chunk_cap = n < 4096u ? n : 4096u;
+        if ((uintptr_t)q + bytes < (uintptr_t)q || (n > chunk_cap && !tt_mem_readable(q, bytes))) {
             FLock l(factory);
             if (!closed && error == S_OK) error = E_INVALIDARG;
             return;
         }
-        const UINT32 chunk_cap = n < 4096u ? n : 4096u;
         tt::guest_array<D2D1_QUADRATIC_BEZIER_SEGMENT, 32> tmp(chunk_cap);
         if (!tmp.p) {
             FLock l(factory);
@@ -1674,7 +1698,12 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
             off += k;
         }
     }
-    void WINAPI AddQuadraticBezier(const D2D1_QUADRATIC_BEZIER_SEGMENT *q) override { AddQuadraticBeziers(q, 1); }
+    void WINAPI TT_NOSP AddQuadraticBeziers(const D2D1_QUADRATIC_BEZIER_SEGMENT *q, UINT32 n) override
+    {
+        if (!q || !n) return;
+        add_quad_beziers_slow(q, n);
+    }
+    void WINAPI TT_NOSP AddQuadraticBezier(const D2D1_QUADRATIC_BEZIER_SEGMENT *q) override { if (!q) return; add_quad_beziers_slow(q, 1); }
     void WINAPI AddArc(const D2D1_ARC_SEGMENT *a) override
     {
         if (!a) return;

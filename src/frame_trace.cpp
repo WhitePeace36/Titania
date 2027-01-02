@@ -1791,7 +1791,7 @@ struct ActiveWaitGuard {
         __atomic_store_n(&s->gen, g + 2, __ATOMIC_RELEASE);   /* even: snapshot complete */
         __atomic_store_n(&s->tid, id_, __ATOMIC_RELEASE);
     }
-    ActiveWaitGuard(uint32_t id_, uintptr_t sp, uintptr_t slot, uintptr_t pc, bool known, int nr = -1) : id(id_) {
+    __attribute__((always_inline)) ActiveWaitGuard(uint32_t id_, uintptr_t sp, uintptr_t slot, uintptr_t pc, bool known, int nr = -1) : id(id_) {
         active_wait *s = &active_waits[id % SLOTS];
         uint32_t cur = __atomic_load_n(&s->tid, __ATOMIC_RELAXED);
         if (cur == id) {
@@ -1808,7 +1808,7 @@ struct ActiveWaitGuard {
         aw = s;
         publish(s, id, sp, slot, pc, nr, (uint8_t)known);
     }
-    ~ActiveWaitGuard() {
+    __attribute__((always_inline)) ~ActiveWaitGuard() {
         if (!aw) return;
         if (nested) publish(aw, id, prev_sp, prev_slot, prev_pc, prev_nr, prev_known);
         else __atomic_store_n(&aw->tid, 0, __ATOMIC_RELEASE);

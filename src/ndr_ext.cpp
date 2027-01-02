@@ -87,7 +87,7 @@ namespace {
 
 TT_DEFINE_CACHED_API(api)
 
-void raise_rpc(DWORD status)
+WINAPI void raise_rpc(DWORD status)
 {
     api<void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *)>("kernel32", "RaiseException")(status, 0, 0, nullptr);
 }
@@ -101,13 +101,8 @@ struct BufferEndGuard {
     MIDL_STUB_MESSAGE_ *m;
     uint8_t *orig_end;
     bool modified;
-    explicit BufferEndGuard(MIDL_STUB_MESSAGE_ *msg) : m(msg), orig_end(nullptr), modified(false)
+    [[gnu::noinline, gnu::cold]] void derive_end(const MIDL_STUB_MESSAGE_ &ms)
     {
-        if (!m) return;
-        MIDL_STUB_MESSAGE_ ms{};
-        if (!tt_peek_copy(&ms, m, sizeof ms) || !ms.Buffer) return;
-        orig_end = ms.BufferEnd;
-        if (ms.BufferEnd && ms.BufferEnd >= ms.Buffer) return;
         uintptr_t cur = (uintptr_t)ms.Buffer;
         uintptr_t derived = 0;
         if (ms.BufferStart && ms.BufferLength && (uintptr_t)ms.BufferStart <= cur) {
@@ -128,9 +123,17 @@ struct BufferEndGuard {
         uint8_t *new_end = (uint8_t *)derived;
         if (tt_poke_copy(&m->BufferEnd, &new_end, sizeof new_end)) modified = true;
     }
-    ~BufferEndGuard()
+    __attribute__((always_inline)) explicit BufferEndGuard(MIDL_STUB_MESSAGE_ *msg) : m(msg), orig_end(nullptr), modified(false)
     {
-        if (modified && m) (void)tt_poke_copy(&m->BufferEnd, &orig_end, sizeof orig_end);
+        if (!m) return;
+        MIDL_STUB_MESSAGE_ ms{};
+        if (!tt_peek_copy(&ms, m, sizeof ms) || !ms.Buffer) return;
+        orig_end = ms.BufferEnd;
+        if (__builtin_expect(!ms.BufferEnd || ms.BufferEnd < ms.Buffer, 0)) derive_end(ms);
+    }
+    __attribute__((always_inline)) ~BufferEndGuard()
+    {
+        if (__builtin_expect(modified && m, 0)) (void)tt_poke_copy(&m->BufferEnd, &orig_end, sizeof orig_end);
     }
 };
 
@@ -163,7 +166,7 @@ unsigned char *eng_marshal(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint
     return nullptr;
 }
 
-WINAPI DWORD eng_unmarshal_err(MIDL_STUB_MESSAGE_ *m, unsigned char **ppmem, const uint8_t *fmt, unsigned char must_alloc, bool is_ptr_val, bool is_iface_val)
+[[gnu::noinline]] WINAPI DWORD eng_unmarshal_err(MIDL_STUB_MESSAGE_ *m, unsigned char **ppmem, const uint8_t *fmt, unsigned char must_alloc, bool is_ptr_val, bool is_iface_val)
 {
     if (!m || !ppmem || !fmt || !tt_mem_writable(m, sizeof(*m)) || !tt_mem_writable(ppmem, sizeof(*ppmem)) ||
         !tt_mem_readable(fmt, 1) || !m->Buffer) return RPC_S_INVALID_ARG;
@@ -211,7 +214,7 @@ unsigned char *eng_unmarshal(MIDL_STUB_MESSAGE_ *m, unsigned char **ppmem, const
     return nullptr;
 }
 
-WINAPI DWORD eng_buffersize_err(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *fmt, bool is_ptr_val, bool is_iface_val)
+[[gnu::noinline]] WINAPI DWORD eng_buffersize_err(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *fmt, bool is_ptr_val, bool is_iface_val)
 {
     if (!m || !fmt || !tt_mem_writable(m, sizeof(*m)) || !tt_mem_readable(fmt, 1)) return RPC_S_INVALID_ARG;
     Eng e(m, M_MARSHAL);
@@ -267,7 +270,7 @@ static DWORD skip_value(MIDL_STUB_MESSAGE_ *m, const uint8_t *fmt, size_t sz, ui
     if (err) m->Buffer = start;
     return err == ERR_TRIAL_UNKNOWN ? 0 : err;
 }
-WINAPI DWORD eng_memsize_err(MIDL_STUB_MESSAGE_ *m, const uint8_t *fmt, ULONG *out_sz)
+[[gnu::noinline]] WINAPI DWORD eng_memsize_err(MIDL_STUB_MESSAGE_ *m, const uint8_t *fmt, ULONG *out_sz)
 {
     if (!m || !fmt || !tt_mem_writable(m, sizeof(*m)) || !tt_mem_readable(fmt, 1) || !m->Buffer) return RPC_S_INVALID_ARG;
     BufferEndGuard bg(m);
@@ -300,7 +303,7 @@ ULONG eng_memsize(MIDL_STUB_MESSAGE_ *m, const uint8_t *fmt)
     return res;
 }
 
-WINAPI void eng_free(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *fmt, bool is_ptr_val, bool is_iface_val)
+[[gnu::noinline]] WINAPI void eng_free(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *fmt, bool is_ptr_val, bool is_iface_val)
 {
     if (!m || !fmt || !tt_mem_writable(m, sizeof(*m)) || !tt_mem_readable(fmt, 1)) return;
     if (!mem && !is_ptr_val && !is_iface_val) return;
@@ -526,7 +529,7 @@ static WINAPI void tt_NdrSimpleTypeMarshall(MIDL_STUB_MESSAGE_ *m, unsigned char
     }
     if (err) raise_rpc(err);
 }
-static WINAPI void tt_NdrSimpleTypeUnmarshall(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, unsigned char fc)
+[[gnu::noinline]] static WINAPI void tt_NdrSimpleTypeUnmarshall(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, unsigned char fc)
 {
     if (!m || !mem || !tt_mem_writable(m, sizeof(*m)) || !m->Buffer) { raise_rpc(RPC_S_INVALID_ARG); return; }
     uint32_t msz = base_mem_size(fc);

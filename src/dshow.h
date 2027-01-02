@@ -18,6 +18,7 @@
 #include "util/guest_probe.h"
 #include "util/io_threads.h"
 #include "util/sent_messages.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
@@ -787,7 +788,7 @@ public:
     tt::CallMutex stream_lock_;            /* streaming calls (Receive/EndOfStream) vs. flushes */
     void cond_broadcast()
     {
-        tt::ScopedLock cl(cond_mu_);
+        tt::SysvScopedLock cl(cond_mu_);
         cond_gen_++;
         pthread_cond_broadcast(&cond_cv_);
     }
@@ -805,7 +806,7 @@ public:
         int64_t deadline_ns = until ? (int64_t)until->tv_sec * 1000000000LL + (int64_t)until->tv_nsec : -1;
         RecursiveUnwindUnlock u;
         {
-            tt::ScopedLock cl(cond_mu_);
+            tt::SysvScopedLock cl(cond_mu_);
             uint64_t gen = cond_gen_;
             u.unlock(&lock_);
             while (cond_gen_ == gen && !tt_process_is_terminating() && !tt_process_only_exiter()) {

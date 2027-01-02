@@ -361,11 +361,12 @@ CDECL TT_NOSP void release_ioinfo(ioinfo *i) { if (!is_badioinfo(i) && (i->exfla
 /* the locks below: lock, then the entry for a jump out of the call; the members go the other way round. A stream or file
  * whose thread ended in the call stays locked, as on Windows (its next user hangs, ExitProcess ends the process there:
  * recorded, 26100): a half-written buffer must not be written on. */
-struct IoHold { ioinfo *i; ~IoHold() { release_ioinfo(i); } };
+struct IoHold { ioinfo *i; __attribute__((always_inline)) ~IoHold() { release_ioinfo(i); } };
 struct IoLock : IoHold {
     tt_unwind_entry unwind;
     __attribute__((always_inline)) explicit IoLock(int fd) : IoLock(get_ioinfo(fd)) {}
     __attribute__((always_inline)) explicit IoLock(ioinfo *held) : IoHold{held}, unwind(i, [](void *p) { if (!tt_unwind_ending) release_ioinfo((ioinfo *)p); }) {}
+    __attribute__((always_inline)) ~IoLock() = default;
 };
 
 bool alloc_block(int fd)
@@ -1656,22 +1657,24 @@ static CDECL TT_NOSP void tt__unlock_file(void *f)
 }
 namespace {
 struct Locked { void *f; };   /* a stream whose lock the thread has */
-struct FHold { void *f; explicit FHold(void *p) : f(p) { ensure_init(); tt__lock_file(f); } explicit FHold(Locked s) : f(s.f) {} ~FHold() { tt__unlock_file(f); } };
+struct FHold { void *f; __attribute__((always_inline)) explicit FHold(void *p) : f(p) { ensure_init(); tt__lock_file(f); } __attribute__((always_inline)) explicit FHold(Locked s) : f(s.f) {} __attribute__((always_inline)) ~FHold() { tt__unlock_file(f); } };
 struct FLock : FHold {
     tt_unwind_entry unwind;
     __attribute__((always_inline)) explicit FLock(void *p) : FHold(p), unwind(f, [](void *s) { if (!tt_unwind_ending) tt__unlock_file(s); }) {}
     __attribute__((always_inline)) explicit FLock(Locked s) : FHold(s), unwind(f, [](void *p) { if (!tt_unwind_ending) tt__unlock_file(p); }) {}
+    __attribute__((always_inline)) ~FLock() = default;
 };
 /* a stream that is about to get a file: free again if none comes, also when a longjmp or an exception leaves the open
  * (the invalid-parameter handler, a hook of the program) */
 struct NewHold : FHold {
     using FHold::FHold;
     static void end(void *s) { FView v(s); if (!v.opened()) v.flag() = 0; }
-    ~NewHold() { end(f); }
+    __attribute__((always_inline)) ~NewHold() { end(f); }
 };
 struct NewStream : NewHold {
     tt_unwind_entry unwind;
     template <class T> __attribute__((always_inline)) explicit NewStream(T p) : NewHold(p), unwind(f, [](void *s) { if (!tt_unwind_ending) { end(s); tt__unlock_file(s); } }) {}
+    __attribute__((always_inline)) ~NewStream() = default;
 };
 /* The stream table's lock: a mutex of its own and a no-suspend region, as it is held across the open of the
  * file. (Bug: it was the CRT's _lock(1), no region: a thread suspended inside fopen kept it, and the first

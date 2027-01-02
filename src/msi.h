@@ -13,6 +13,7 @@
 #include "util/builtin_api.h"
 #include "util/reg_name.h"
 #include "util/fiber_tls.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_undo.h"
 extern __thread bool tt_unwind_ending;
 #include <atomic>
@@ -483,7 +484,7 @@ struct Package : Obj {
         std::string path;
         uint32_t gen = 0;                    /* ui.log_gen it was opened for: MsiEnableLog again reopens it */
         pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-        void close() { tt::ScopedLock l(lock); if (fp) { fflush(fp); fclose(fp); fp = nullptr; path.clear(); } }
+        void close() { tt::SysvScopedLock l(lock); if (fp) { fflush(fp); fclose(fp); fp = nullptr; path.clear(); } }
         ~LogFile() { close(); }
     } log_file;
     Package() : Obj(O_PACKAGE) {}

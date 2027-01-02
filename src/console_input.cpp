@@ -107,14 +107,8 @@ class InqLock {
     static constexpr uint32_t ID_MASK = 0x7FFFFFFFu;
     tt_console_inq *const q;
     uint32_t me = 0;
-public:
-    explicit InqLock(tt_console_inq *inq) : q(inq)
+    [[gnu::noinline, gnu::cold]] void lock_slow(uint32_t v)
     {
-        if (!q) return;
-        me = (uint32_t)syscall(SYS_gettid) & ID_MASK;
-        tt_nosuspend_enter();
-        uint32_t v = 0;
-        if (__atomic_compare_exchange_n(&q->lock, &v, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
         for (int spin = 0; spin < 64 && !(v & WAITERS); spin++) {
             __builtin_ia32_pause();
             v = 0;
@@ -148,19 +142,32 @@ public:
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
         }
     }
-    ~InqLock()
+    [[gnu::noinline, gnu::cold]] void unlock_slow(uint32_t v)
+    {
+        while ((v & ID_MASK) == me) {
+            if (__atomic_compare_exchange_n(&q->lock, &v, 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+                if (v & WAITERS)
+                    syscall(SYS_futex, &q->lock, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+                break;
+            }
+        }
+    }
+public:
+    __attribute__((always_inline)) explicit InqLock(tt_console_inq *inq) : q(inq)
+    {
+        if (!q) return;
+        me = (uint32_t)syscall(SYS_gettid) & ID_MASK;
+        tt_nosuspend_enter();
+        uint32_t v = 0;
+        if (__builtin_expect(!__atomic_compare_exchange_n(&q->lock, &v, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0))
+            lock_slow(v);
+    }
+    __attribute__((always_inline)) ~InqLock()
     {
         if (!q) return;
         uint32_t v = me;
-        if (!__atomic_compare_exchange_n(&q->lock, &v, 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
-            while ((v & ID_MASK) == me) {
-                if (__atomic_compare_exchange_n(&q->lock, &v, 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
-                    if (v & WAITERS)
-                        syscall(SYS_futex, &q->lock, FUTEX_WAKE, 1, nullptr, nullptr, 0);
-                    break;
-                }
-            }
-        }
+        if (__builtin_expect(!__atomic_compare_exchange_n(&q->lock, &v, 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED), 0))
+            unlock_slow(v);
         tt_nosuspend_leave();
     }
     InqLock(const InqLock &) = delete;
@@ -350,22 +357,26 @@ Read *retired_reads = nullptr;                 /* qlock; at_end=true read_undo d
 void drain_retired_reads();
 TT_RETIRE_DRAIN_HOOK(g_console_reads_drain_hook, drain_retired_reads)
 class QueueLock {
+    [[gnu::noinline, gnu::cold]] static void bind_console_slow()
+    {
+        if (tt_console_sess *s = tt_console_sess_current()) tt_console_sess_release(s);
+    }
 public:
-    QueueLock()
+    __attribute__((always_inline)) QueueLock()
     {
         if (__builtin_expect(__atomic_load_n(&retired_reads, __ATOMIC_ACQUIRE) != nullptr, 0))
             drain_retired_reads();
-        if (!tt_tty_bound() && tt_console_attached())    /* bind shared console memory for both terminal & headless consoles */
-            if (tt_console_sess *s = tt_console_sess_current()) tt_console_sess_release(s);
+        if (__builtin_expect(!tt_tty_bound() && tt_console_attached(), 0))    /* bind shared console memory for both terminal & headless consoles */
+            bind_console_slow();
         pthread_mutex_lock(&qlock);
     }
-    ~QueueLock()
+    __attribute__((always_inline)) ~QueueLock()
     {
         const bool w = wake_due;
         wake_due = false;
         pthread_mutex_unlock(&qlock);
         flush_echo();
-        if (w) wake_waited();
+        if (__builtin_expect(w, 0)) wake_waited();
     }
     QueueLock(const QueueLock &) = delete;
     QueueLock &operator=(const QueueLock &) = delete;

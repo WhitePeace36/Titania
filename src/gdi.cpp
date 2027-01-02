@@ -746,13 +746,19 @@ static WINAPI TT_NOSP HGDIOBJ tt_GetStockObject(int i)
 
 /* ------------------------------------------------------------------ pens, brushes, palettes */
 
-static WINAPI HGDIOBJ tt_CreatePen(int style, int width, COLORREF c)
+static WINAPI __attribute__((noinline)) HGDIOBJ create_pen_slow_ms(int style, int width, COLORREF c)
 {
     ensure_stock();
-    if (style < 0 || style > 6 /* PS_INSIDEFRAME */) style = 0;   /* gdi32 turns unknown styles into PS_SOLID */
     if (style == 5 /* PS_NULL */) return stock[8];
     gdi_pen *p = new_pen(style, width < 0 ? (int)(0u - (unsigned)width) : width, c);   /* the width's magnitude */
     return p ? gdi_add_ms(p) : nullptr;
+}
+static WINAPI TT_NOSP HGDIOBJ tt_CreatePen(int style, int width, COLORREF c)
+{
+    if (style < 0 || style > 6 /* PS_INSIDEFRAME */) style = 0;   /* gdi32 turns unknown styles into PS_SOLID */
+    if (style == 5 /* PS_NULL */ && __builtin_expect(__atomic_load_n(&stock_ready, __ATOMIC_ACQUIRE) != 0, 1))
+        return stock[8];
+    return create_pen_slow_ms(style, width, c);
 }
 static WINAPI TT_NOSP HGDIOBJ tt_CreatePenIndirect(const LOGPEN_ *lp)
 {
@@ -818,12 +824,16 @@ static WINAPI HGDIOBJ tt_ExtCreatePen(DWORD style, DWORD width, const LOGBRUSH_ 
     return gdi_add_ms(p);
 }
 WINAPI HGDIOBJ tt_gdi::tt_CreateSolidBrush(COLORREF c) { ensure_stock(); gdi_brush *b = new_brush(0, c, 0); return b ? gdi_add_ms(b) : nullptr; }
-static WINAPI HGDIOBJ tt_CreateHatchBrush(int hatch, COLORREF c)
+static WINAPI __attribute__((noinline)) HGDIOBJ create_hatch_brush_slow_ms(int hatch, COLORREF c)
 {
     ensure_stock();
-    if (hatch < 0 || hatch >= 12 /* HS_API_MAX */) return nullptr;
     gdi_brush *b = hatch <= 5 ? new_brush(2, c, hatch) : new_brush(0, c, 0);
     return b ? gdi_add_ms(b) : nullptr;
+}
+static WINAPI TT_NOSP HGDIOBJ tt_CreateHatchBrush(int hatch, COLORREF c)
+{
+    if (hatch < 0 || hatch >= 12 /* HS_API_MAX */) return nullptr;
+    return create_hatch_brush_slow_ms(hatch, c);
 }
 static WINAPI HGDIOBJ tt_CreatePatternBrush(HGDIOBJ hb)
 {

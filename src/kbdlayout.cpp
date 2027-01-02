@@ -324,12 +324,12 @@ static Layout *get_locked(HANDLE hkl)
 /* the lock for the query functions; they connect to the compositor first (outside the lock: its
  * keymap event arrives during the connection's roundtrips and takes the lock) */
 struct KbdLock {
-    KbdLock() { tt_wl_available(); pthread_mutex_lock(&kbd_lock); }
-    ~KbdLock() { pthread_mutex_unlock(&kbd_lock); }
+    __attribute__((always_inline)) KbdLock() { tt_wl_available(); pthread_mutex_lock(&kbd_lock); }
+    __attribute__((always_inline)) ~KbdLock() { pthread_mutex_unlock(&kbd_lock); }
 };
 struct KbdLockRaw {
-    KbdLockRaw() { pthread_mutex_lock(&kbd_lock); }
-    ~KbdLockRaw() { pthread_mutex_unlock(&kbd_lock); }
+    __attribute__((always_inline)) KbdLockRaw() { pthread_mutex_lock(&kbd_lock); }
+    __attribute__((always_inline)) ~KbdLockRaw() { pthread_mutex_unlock(&kbd_lock); }
 };
 
 void tt_user_on_keymap_changed(HANDLE old_active, HANDLE new_active, const HANDLE *removed, int n_removed);

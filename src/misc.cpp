@@ -2279,7 +2279,7 @@ struct MallocSpyGuard {
         if (raw) t_in_malloc_spy.set(true);
     }
     static void unwound(void *p) { if (p) { t_in_malloc_spy.set(false); tt_ole32_unpin_malloc_spy((tt::IUnknown *)p); } }
-    ~MallocSpyGuard()
+    __attribute__((always_inline)) ~MallocSpyGuard()
     {
         on_unwind.end();
         unwound(raw);

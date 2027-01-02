@@ -1788,12 +1788,12 @@ static inline pthread_mutex_t &dom_tree_bind_mu(const void *p)
 class DomTreeLock {
     std::shared_ptr<DomTree> t_;
 public:
-    DomTreeLock() = default;
+    __attribute__((always_inline)) DomTreeLock() = default;
     template <typename Owner>
-    explicit DomTreeLock(const Owner *o) { lock(o); }
-    ~DomTreeLock() { unlock(); }
+    __attribute__((always_inline)) explicit DomTreeLock(const Owner *o) { lock(o); }
+    __attribute__((always_inline)) ~DomTreeLock() { unlock(); }
     template <typename Owner>
-    void lock(const Owner *o)
+    __attribute__((always_inline)) void lock(const Owner *o)
     {
         unlock();
         for (;;) {
@@ -1805,14 +1805,14 @@ public:
             t_.reset();
         }
     }
-    void lock_or(const DomNode *o, const std::shared_ptr<DomTree> &fallback)
+    __attribute__((always_inline)) void lock_or(const DomNode *o, const std::shared_ptr<DomTree> &fallback)
     {
         if (o) { lock(o); return; }
         unlock();
         t_ = fallback;
         if (t_) pthread_mutex_lock(&t_->mu_);
     }
-    void unlock()
+    __attribute__((always_inline)) void unlock()
     {
         if (t_) {
             pthread_mutex_unlock(&t_->mu_);
@@ -1833,12 +1833,12 @@ class DualDomTreeLock {
     std::shared_ptr<DomTree> ta_, tb_;
     pthread_mutex_t *m1_ = nullptr, *m2_ = nullptr;
 public:
-    DualDomTreeLock() = default;
+    __attribute__((always_inline)) DualDomTreeLock() = default;
     template <typename A, typename B>
-    DualDomTreeLock(const A *a, const B *b) { lock(a, b); }
-    ~DualDomTreeLock() { unlock(); }
+    __attribute__((always_inline)) DualDomTreeLock(const A *a, const B *b) { lock(a, b); }
+    __attribute__((always_inline)) ~DualDomTreeLock() { unlock(); }
     template <typename A, typename B>
-    void lock(const A *a, const B *b)
+    __attribute__((always_inline)) void lock(const A *a, const B *b)
     {
         unlock();
         for (;;) {
@@ -1865,7 +1865,7 @@ public:
             ta_.reset(); tb_.reset();
         }
     }
-    void unlock()
+    __attribute__((always_inline)) void unlock()
     {
         if (m2_) { pthread_mutex_unlock(m2_); m2_ = nullptr; }
         if (m1_) { pthread_mutex_unlock(m1_); m1_ = nullptr; }
@@ -9107,7 +9107,7 @@ public:
         n->Release();
         return S_OK;
     }
-    HRESULT WINAPI compareBoundaryPoints(short, IDispatch *src, LONG *res) override
+    HRESULT WINAPI TT_NOSP compareBoundaryPoints(short, IDispatch *src, LONG *res) override
     {
         if (!res || !tt_mem_writable(res, sizeof(LONG))) return E_POINTER;
         *res = 0;
@@ -13571,7 +13571,7 @@ public:
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispDOMChildrenColl_d, t) : (HRESULT)0x8002000Bu; }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT c, LCID, DISPID *ids) override
+    [[gnu::noinline]] HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT c, LCID, DISPID *ids) override
     {
         if (!ids || !names || c == 0) return E_INVALIDARG;
         size_t names_bytes = 0, ids_bytes = 0;
