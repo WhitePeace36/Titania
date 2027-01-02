@@ -358,7 +358,6 @@ static void dd_drop(void *d, struct wl_data_device *dev)
         dispatch_ole(po);
         return;
     }
-    if (j->rec) for (size_t i = 0; i < clip_offers.size(); i++) if (clip_offers[i] == j->rec) { std::swap(clip_offers[i], clip_offers.back()); break; }
     wl_data_offer_receive(dnd.offer, "text/uri-list", p[1]);
     { tt::KeepErrno keep_errno; close(p[1]); }
     dnd.offer = NULL; dnd.target = nullptr;   /* the reader owns the offer now */

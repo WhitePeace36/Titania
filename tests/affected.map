@@ -31529,3 +31529,11 @@ src/ntdll_rtl_ext.cpp                  ^test_h89_p2_dlk2_1440\b
 src/p2_web_script_classes.cpp          ^test_h89_p2_dlk2_1440\b
 src/ddraw.cpp                          ^test_h89_p2_dlk2_1440\b
 tests/test_h89_p2_dlk2_1440.c          ^test_h89_p2_dlk2_1440\b
+# test_h89_p2_wsi1_1440: Bug Hunt 89 WSI/Input/Audio (P2-1 reg_remove output scrub, P2-2 negative-coord floor/ClipCursor, P2-3 PipeWire capture overrun/quantum, P3-1 dd_drop)
+src/wayland.cpp                        ^test_h89_p2_wsi1_1440\b
+src/wayland_surface.cpp                ^test_h89_p2_wsi1_1440\b
+src/user32_events.cpp                  ^test_h89_p2_wsi1_1440\b
+src/user32_input.cpp                   ^test_h89_p2_wsi1_1440\b
+src/audio_pw.cpp                       ^test_h89_p2_wsi1_1440\b
+src/wayland_clipboard.cpp              ^test_h89_p2_wsi1_1440\b
+tests/test_h89_p2_wsi1_1440.c          ^test_h89_p2_wsi1_1440\b

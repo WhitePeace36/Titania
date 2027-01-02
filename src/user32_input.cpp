@@ -1717,7 +1717,7 @@ void tt_user_set_cursor_pos_hint(int x, int y)
         vcur_x = wx;
         vcur_y = wy;
         clamp_clip();
-        cx = (LONG)vcur_x; cy = (LONG)vcur_y;
+        cx = (LONG)floor(vcur_x); cy = (LONG)floor(vcur_y);
         cursor_pos_store(cx, cy);
     }
     shm_cur_write(cx, cy);
@@ -1789,7 +1789,7 @@ static BOOL set_cursor_pos_impl(int x, int y, RECT v, uint32_t topo, uint32_t tc
         }
         vcur_x = x; vcur_y = y;
         clamp_clip();
-        cur.x = (LONG)vcur_x; cur.y = (LONG)vcur_y;
+        cur.x = (LONG)floor(vcur_x); cur.y = (LONG)floor(vcur_y);
         moved = (cur.x != old.x || cur.y != old.y);
         if (moved) {
             cursor_pos_store(cur.x, cur.y);
@@ -1972,7 +1972,7 @@ static WINAPI __attribute__((noinline)) BOOL clip_cursor_slow(const RECT *r)
                 skip_mode = true;
                 old = cursor_pos_get();
                 clamp_clip();
-                cur.x = (LONG)vcur_x; cur.y = (LONG)vcur_y;
+                cur.x = (LONG)floor(vcur_x); cur.y = (LONG)floor(vcur_y);
                 if (cur.x != old.x || cur.y != old.y) {
                     cursor_pos_store(cur.x, cur.y);
                     cursor_moved_by_program();
@@ -2021,7 +2021,7 @@ static WINAPI __attribute__((noinline)) BOOL clip_cursor_slow(const RECT *r)
         if (clip_active) {   /* a cursor outside the new rectangle moves into it at once */
             old = cursor_pos_get();
             clamp_clip();
-            cur.x = (LONG)vcur_x; cur.y = (LONG)vcur_y;
+            cur.x = (LONG)floor(vcur_x); cur.y = (LONG)floor(vcur_y);
             if (cur.x != old.x || cur.y != old.y) {
                 cursor_pos_store(cur.x, cur.y);
                 cursor_moved_by_program();

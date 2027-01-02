@@ -757,7 +757,7 @@ public:
         if (!capture_) {
             n = d->maxsize / block_;
             if (b->requested && b->requested < n) n = (uint32_t)b->requested;
-            __atomic_store_n(&quantum_, n, __ATOMIC_RELAXED);
+            if (n) __atomic_store_n(&quantum_, n, __ATOMIC_RELAXED);
             uint32_t fs = __atomic_load_n(&flush_seq_, __ATOMIC_ACQUIRE);
             if (fs != flush_done_) {
                 uint64_t dt = ld(&drop_to_);
@@ -783,18 +783,20 @@ public:
             uint32_t off = d->chunk->offset < d->maxsize ? d->chunk->offset : 0;
             uint32_t size = d->chunk->size < d->maxsize - off ? d->chunk->size : d->maxsize - off;
             n = size / block_;
-            __atomic_store_n(&quantum_, n, __ATOMIC_RELAXED);
+            if (n) __atomic_store_n(&quantum_, n, __ATOMIC_RELAXED);
             uint64_t w = w_, freef = cap_ - (w - ld(&r_));
             if (n > freef) n = (uint32_t)freef;   /* the reader fell behind: drop the newest */
-            const BYTE *src = (const BYTE *)d->data + off;
-            uint32_t mask = cap_ - 1;
-            for (uint32_t done = 0; done < n;) {
-                uint32_t at = (uint32_t)(w + done) & mask, run = cap_ - at < n - done ? cap_ - at : n - done;
-                memcpy(ring_ + (size_t)at * block_, src + (size_t)done * block_, (size_t)run * block_);
-                done += run;
+            if (n) {
+                const BYTE *src = (const BYTE *)d->data + off;
+                uint32_t mask = cap_ - 1;
+                for (uint32_t done = 0; done < n;) {
+                    uint32_t at = (uint32_t)(w + done) & mask, run = cap_ - at < n - done ? cap_ - at : n - done;
+                    memcpy(ring_ + (size_t)at * block_, src + (size_t)done * block_, (size_t)run * block_);
+                    done += run;
+                }
+                clock_.got(w + n, tt_host_boottime_100ns());   /* publish timestamp before w_ so read_time() never sees t == 0 */
+                st(&w_, w + n);
             }
-            clock_.got(w + n, tt_host_boottime_100ns());   /* publish timestamp before w_ so read_time() never sees t == 0 */
-            st(&w_, w + n);
         }
         pw.p_pw_stream_queue_buffer(ps, b);
         if (!capture_) {
@@ -1249,4 +1251,71 @@ extern "C" void tt_audio_process_exit(void)
         struct timespec rel = { (time_t)(rem_ns / 1000000000LL), (long)(rem_ns % 1000000000LL) };
         if (tt_futex_wait(&pw_exit_done, 0u, &rel) < 0 && errno == ETIMEDOUT) break;
     }
+}
+
+/* H89 P2-3 headless self-test (TITANIA_TEST_HOOKS=1): PwStream::process capture overrun & 0-frame quantum preservation. */
+uint32_t tt_audio_pw_test_h89(void)
+{
+    if (loop) return 0x0Fu;   /* skip when a live PipeWire thread is active */
+    StreamFormat fmt = { FMT_S16, 2, 48000, 0, 4 };
+    PwStream s(true, fmt, 480, false);
+    if (!s.init_ring()) return 0;
+    s.s_ = (pw_stream *)(uintptr_t)0x1;   /* non-null sentinel; registered_ is false so ~PwStream never calls pw_stream_destroy */
+
+    std::vector<BYTE> src((size_t)s.cap_ * fmt.block, 0x5Au);
+    spa_chunk chunk = {};
+    spa_data sdata = {};
+    sdata.data = src.data();
+    sdata.maxsize = (uint32_t)src.size();
+    sdata.chunk = &chunk;
+    spa_buffer sbuf = {};
+    sbuf.n_datas = 1;
+    sbuf.datas = &sdata;
+    pw_buffer pbuf = {};
+    pbuf.buffer = &sbuf;
+
+    static pw_buffer *cur_buf;
+    cur_buf = &pbuf;
+    auto saved_deq = pw.p_pw_stream_dequeue_buffer;
+    auto saved_que = pw.p_pw_stream_queue_buffer;
+    pw.p_pw_stream_dequeue_buffer = [](pw_stream *) -> pw_buffer * { return cur_buf; };
+    pw.p_pw_stream_queue_buffer = [](pw_stream *, pw_buffer *) -> int { return 0; };
+
+    uint32_t bits = 0;
+    /* 1. Fill capture ring completely (n == cap_) */
+    chunk.offset = 0;
+    chunk.size = s.cap_ * fmt.block;
+    s.process();
+    uint64_t t1 = s.read_time();
+    if (s.queued_frames() == s.cap_ && __atomic_load_n(&s.quantum_, __ATOMIC_RELAXED) == s.cap_ && t1 != 0)
+        bits |= 0x01u;
+
+    /* 2. Sleep 20 ms, then deliver overrun chunk (freef == 0): quantum updates to 256, read_time() stays exact t1 */
+    struct timespec ts = { 0, 20000000L }, rem = {};
+    while (nanosleep(&ts, &rem) < 0 && errno == EINTR) ts = rem;
+    chunk.size = 256u * fmt.block;
+    s.process();
+    uint64_t t2 = s.read_time();
+    if (t2 == t1 && s.queued_frames() == s.cap_ && __atomic_load_n(&s.quantum_, __ATOMIC_RELAXED) == 256u)
+        bits |= 0x02u;
+
+    /* 3. Deliver 0-frame chunk (size < block_): quantum stays 256, read_time() stays t1 */
+    chunk.size = 2u;
+    s.process();
+    if (s.read_time() == t1 && __atomic_load_n(&s.quantum_, __ATOMIC_RELAXED) == 256u)
+        bits |= 0x04u;
+
+    /* 4. Drain half the ring and capture 128 new frames: w_ advances, quantum updates to 128, read_time advances */
+    std::vector<BYTE> sink((size_t)(s.cap_ / 2) * fmt.block);
+    uint32_t got = s.read(sink.data(), s.cap_ / 2);
+    chunk.size = 128u * fmt.block;
+    s.process();
+    if (got == s.cap_ / 2 && s.queued_frames() == s.cap_ / 2 + 128u &&
+        __atomic_load_n(&s.quantum_, __ATOMIC_RELAXED) == 128u && s.read_time() > t1)
+        bits |= 0x08u;
+
+    pw.p_pw_stream_dequeue_buffer = saved_deq;
+    pw.p_pw_stream_queue_buffer = saved_que;
+    s.s_ = nullptr;
+    return bits;
 }

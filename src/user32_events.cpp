@@ -2600,9 +2600,9 @@ void tt_user32::clamp_clip(void)
 {
     if (!clip_active) return;
     if (vcur_x < (double)clip_rect.left) vcur_x = (double)clip_rect.left;
-    else if (vcur_x >= (double)clip_rect.right) vcur_x = (double)(clip_rect.right - 1);
+    else if (vcur_x >= (double)clip_rect.right) vcur_x = (double)clip_rect.right - 1.0;
     if (vcur_y < (double)clip_rect.top) vcur_y = (double)clip_rect.top;
-    else if (vcur_y >= (double)clip_rect.bottom) vcur_y = (double)(clip_rect.bottom - 1);
+    else if (vcur_y >= (double)clip_rect.bottom) vcur_y = (double)clip_rect.bottom - 1.0;
 }
 
 /* Mouse input goes to the capture window, else to the deepest window under the pointer inside the
@@ -2650,7 +2650,7 @@ static void pointer_motion(tt_window *w, double sx, double sy, uint32_t epoch)
 {
     if (ll_waits_any(LL_MOUSE) && ll_defer({ [](const ll_event &e) { pointer_motion(e.w, e.x, e.y, e.epoch); }, w, 0, 0, 0, 0, sx, sy, epoch }, LL_MOUSE, LL_REPLACE)) return;
     LONG ox, oy; surface_origin(w, &ox, &oy);   /* surface coordinates: the menu bar and scroll bars are on the surface too */
-    POINT mpt = { (LONG)(ox + sx), (LONG)(oy + sy) };
+    POINT mpt = { (LONG)floor(ox + sx), (LONG)floor(oy + sy) };
     if ((hooked(WH_MOUSE_LL_) || tt_shm_watch_has_other(3)) &&
         (motion_void(w, epoch) || (hooked(WH_MOUSE_LL_) && ll_mouse_eaten(WM_MOUSEMOVE, mpt, 0)) ||
          (tt_shm_watch_has_other(3) && tt_xproc_ll_mouse_eaten(WM_MOUSEMOVE, mpt.x, mpt.y, 0, in_send_input, (uint64_t)injected_extra))))
@@ -2660,7 +2660,7 @@ static void pointer_motion(tt_window *w, double sx, double sy, uint32_t epoch)
     pointer_window = w;
     vcur_x = ox + sx; vcur_y = oy + sy;
     clamp_clip();
-    LONG nx = (LONG)vcur_x, ny = (LONG)vcur_y;
+    LONG nx = (LONG)floor(vcur_x), ny = (LONG)floor(vcur_y);
     cursor_pos_store_locked(nx, ny);
     pthread_mutex_unlock(&input_state_lock);
     mouse_move_record(nx, ny, in_send_input ? (ULONG_PTR)injected_extra : 0);
@@ -2681,7 +2681,7 @@ static void locked_motion(double dx, double dy, uint32_t epoch)
     if (hooked(WH_MOUSE_LL_) || tt_shm_watch_has_other(3)) {
         pthread_mutex_lock(&input_state_lock);
         bool locked = pointer_locked && pointer_window && epoch == lock_epoch;
-        POINT np = { (LONG)(vcur_x + dx), (LONG)(vcur_y + dy) }, old = cursor_pos_get();
+        POINT np = { (LONG)floor(vcur_x + dx), (LONG)floor(vcur_y + dy) }, old = cursor_pos_get();
         pthread_mutex_unlock(&input_state_lock);
         if (locked && (np.x != old.x || np.y != old.y) &&
             ((hooked(WH_MOUSE_LL_) && ll_mouse_eaten(WM_MOUSEMOVE, np, 0)) ||
@@ -2695,7 +2695,7 @@ static void locked_motion(double dx, double dy, uint32_t epoch)
         POINT old = cursor_pos_get();
         vcur_x += dx; vcur_y += dy;
         clamp_clip();
-        LONG nx = (LONG)vcur_x, ny = (LONG)vcur_y;
+        LONG nx = (LONG)floor(vcur_x), ny = (LONG)floor(vcur_y);
         if (nx != old.x || ny != old.y) {
             cursor_pos_store_locked(nx, ny);
             rec_x = nx; rec_y = ny;
@@ -2804,6 +2804,23 @@ void tt_user_on_pointer_axis(tt_window *w, bool horizontal, int value120)
         if (local && !fg) post_raw(&ri, remote_fg);
     }
     pointer_axis(w, horizontal, value120);
+}
+
+/* H89 P2-2 test hook (TITANIA_TEST_HOOKS=1): inject fractional pointer motion (centipixels) on active_hwnd. */
+uint32_t tt_user_test_h89_cursor(int op, int a, int b)
+{
+    tt_window *w = tt_window_get(__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE));
+    if (!w) return 0;
+    if (op == 94) {
+        tt_user_on_pointer_motion(w, a / 100.0, b / 100.0);
+        return 1;
+    }
+    if (op == 95) {
+        tt_user_on_pointer_enter(w, true);
+        tt_user_on_pointer_relative(a / 100.0, b / 100.0, a / 100.0, b / 100.0, false);
+        return 1;
+    }
+    return 0;
 }
 
 TT_EXPORTS("user32", user32_events, TT_X(DefWindowProcW), TT_X(DefWindowProcA), TT_X(CallWindowProcW), TT_X(CallWindowProcA), TT_X(RegisterHotKey),

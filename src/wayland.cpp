@@ -1077,7 +1077,7 @@ int tt_wl_test_pace(struct tt_wl_window *ww, int op, int64_t *out, int max)
 
 /* which outputs the toplevel surface is on */
 extern void tt_user_on_window_monitor(HWND h, int mon_id);
-namespace tt_wl { bool resize_for_scale_locked(struct tt_wl_window *ww, double ds); }
+namespace tt_wl { bool resize_for_scale_locked(struct tt_wl_window *ww, double ds); void fscale_out_remove_locked(struct wl_output *o); }
 static void output_scale_changed_locked(struct tt_wl_window *ww, int oi, bool *need_flush, tt_window **notify_win, uint32_t *notify_dpi)
 {
     bool dpi_aware = tt_user32::proc_dpi_aware();
@@ -1423,6 +1423,8 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t name)
 {
     tt_wl_lock();
     bool removed = false;
+    bool need_flush = false;
+    std::vector<std::pair<tt_window *, uint32_t>> dpi_notes;
     for (int i = 0; i < wl.nmonitors; i++) {
         if (wl.output_names[i] != name) continue;
         tt_monitor *m = wl.monitors[i];
@@ -1442,6 +1444,32 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t name)
         if (was_primary && wl.nmonitors > 0) apply_primary();
         mon_publish();   /* before the output goes: who asks under tt_wl_lock never gets a released one */
         if (o) {
+            fscale_out_remove_locked(o);
+            for (struct tt_wl_window *ww : wl.toplevels) {
+                if (!ww) continue;
+                if (ww->fb_main && ww->fb_main->out == o) ww->fb_main->out = NULL;
+                if (ww->fb_content && ww->fb_content->out == o) ww->fb_content->out = NULL;
+                int w = 0;
+                for (int k = 0; k < ww->nouts; k++)
+                    if (ww->outs[k] != o && output_index(ww->outs[k]) >= 0) ww->outs[w++] = ww->outs[k];
+                ww->nouts = w;
+                struct wl_output *prev_out = ww->out_last;
+                if (ww->out_last == o || (ww->out_last && output_index(ww->out_last) < 0))
+                    ww->out_last = ww->nouts > 0 ? ww->outs[0] : NULL;
+                if (ww->out_last != prev_out) {
+                    int oi = ww->out_last ? output_index(ww->out_last) : -1;
+                    if (ww->win && !ww->is_popup && !ww->is_layer)
+                        tt_user_on_window_monitor(ww->win->hwnd, (oi >= 0 && ww->shown) ? (int)wl.monitors[oi]->id : -1);
+                    if (oi >= 0) {
+                        tt_window *notify_win = NULL;
+                        uint32_t notify_dpi = 0;
+                        output_scale_changed_locked(ww, oi, &need_flush, &notify_win, &notify_dpi);
+                        if (notify_win && notify_dpi && tt::try_vec_grow(dpi_notes, dpi_notes.size() + 1u))
+                            dpi_notes.push_back({ notify_win, notify_dpi });
+                    }
+                    if (wl.pointer_focus == ww) cursor_scale_changed();
+                }
+            }
             tt_vblank_remove(o);
             output_release(o);
         }
@@ -1449,7 +1477,9 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t name)
         break;
     }
     tt_wl_unlock();
-    if (removed) { wl_mark_flush(); tt_user_on_monitors_changed(); }
+    if (removed || need_flush) wl_mark_flush();
+    if (removed) tt_user_on_monitors_changed();
+    for (const auto &n : dpi_notes) tt_user_on_dpi_changed(n.first, n.second);
 }
 
 
@@ -1631,6 +1661,123 @@ uint32_t tt_wl_test_hotplug(int op, int w, int h)
         close(sv[1]);
         return bits;
     }
+    if (op == 92) {
+        /* H89 P2-1 headless self-test (TITANIA_TEST_HOOKS=1): reg_remove scrubs wl_output* from wl.toplevels & fscale_outs. */
+        if (tt_wl_available()) return 0x0Fu;
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv)) return 0;
+        struct wl_display *dpy = wl_display_connect_to_fd(sv[0]);
+        if (!dpy) { close(sv[0]); close(sv[1]); return 0; }
+        struct wl_registry *lreg = wl_display_get_registry(dpy);
+        struct wl_compositor *comp = lreg ? (struct wl_compositor *)wl_registry_bind(lreg, 1, &wl_compositor_interface, 4) : NULL;
+        struct wl_surface *s1 = comp ? wl_compositor_create_surface(comp) : NULL;
+        struct wl_surface *s2 = comp ? wl_compositor_create_surface(comp) : NULL;
+        struct wl_surface *s3 = comp ? wl_compositor_create_surface(comp) : NULL;
+        struct wl_surface *s4 = comp ? wl_compositor_create_surface(comp) : NULL;
+        struct wl_output *o1 = lreg ? (struct wl_output *)wl_registry_bind(lreg, 9201, &wl_output_interface, 4) : NULL;
+        struct wl_output *o2 = lreg ? (struct wl_output *)wl_registry_bind(lreg, 9202, &wl_output_interface, 4) : NULL;
+        uint32_t bits = 0;
+        if (s1 && s2 && s3 && s4 && o1 && o2) {
+            bool saved_ok = wl.ok;
+            struct tt_wl_window *saved_kf = wl.keyboard_focus;
+            while (wl.nmonitors) reg_remove(NULL, NULL, wl.output_names[0]);
+            tt_wl_lock();
+            add_output(o1, 9201);
+            add_output(o2, 9202);
+            if (wl.nmonitors == 2) {
+                wl_monitor *m1 = static_cast<wl_monitor *>(wl.monitors[0]);
+                wl_monitor *m2 = static_cast<wl_monitor *>(wl.monitors[1]);
+                m1->mode_w = m1->native_w = 3840; m1->mode_h = m1->native_h = 2160;
+                m1->logical_w = 1920; m1->logical_h = 1080; m1->scale = 2.0; m1->scale120 = 240; m1->has_xdg_size = true;
+                m2->mode_w = m2->native_w = m2->logical_w = 1920;
+                m2->mode_h = m2->native_h = m2->logical_h = 1080; m2->scale = 1.0; m2->scale120 = 120; m2->has_xdg_size = true;
+                mon_publish();
+            }
+            wl.ok = true;
+            wl.keyboard_focus = NULL;
+            tt_window w1 = {}, w2 = {}, w3 = {}, w4 = {};
+            tt_wl_window ww_span = {}, ww_solo = {}, ww_pop = {}, ww_lay = {};
+            ww_span.win = &w1; ww_span.surface = s1; ww_span.shown = true; ww_span.surf_serial = 92001;
+            ww_solo.win = &w2; ww_solo.surface = s2; ww_solo.shown = true; ww_solo.surf_serial = 92002;
+            ww_pop.win  = &w3; ww_pop.surface  = s3; ww_pop.shown  = true; ww_pop.is_popup = true; ww_pop.surf_serial = 92003;
+            ww_lay.win  = &w4; ww_lay.surface  = s4; ww_lay.shown  = true; ww_lay.is_layer = true; ww_lay.surf_serial = 92004;
+            size_t base_top = wl.toplevels.size();
+            wl.toplevels.push_back(&ww_solo);
+            wl.toplevels.push_back(&ww_span);
+            wl.toplevels.push_back(&ww_pop);
+            wl.toplevels.push_back(&ww_lay);
+            tt_wl_unlock();
+
+            /* ww_span enters o2 then o1 (out_last=o1, scale=2.0); ww_solo/pop/lay only on o1 */
+            surf_enter(&ww_span, s1, o2);
+            surf_enter(&ww_span, s1, o1);
+            surf_enter(&ww_solo, s2, o1);
+            surf_enter(&ww_pop, s3, o1);
+            surf_enter(&ww_lay, s4, o1);
+            test_fscale_preferred(&ww_span, 240);
+            test_fscale_preferred(&ww_solo, 240);
+            tt_wl_lock();
+            bool pre_ok = (ww_span.out_last == o1 && ww_span.nouts == 2 &&
+                           output_scale_locked(&ww_span) == 2.0 && output_scale_locked(&ww_solo) == 2.0);
+            tt_wl_unlock();
+
+            /* Unplug o1 WITHOUT surf_leave */
+            reg_remove(NULL, NULL, 9201);
+            o1 = NULL;   /* released by reg_remove */
+
+            tt_wl_lock();
+            /* 0x01: ww_span promoted to o2, stale fscale cleared -> output_scale_locked == 1.0 */
+            if (pre_ok && ww_span.nouts == 1 && ww_span.outs[0] == o2 && ww_span.out_last == o2 &&
+                ww_span.scale == 0.0 && ww_span.scale120 == 0 && output_scale_locked(&ww_span) == 1.0 &&
+                mon_index(ww_span.out_last) == 0)
+                bits |= 0x01u;
+            /* 0x02: ww_solo cleared to NULL, focus monitor skips ww_solo and picks ww_span on o2 */
+            bool solo_clear = (ww_solo.nouts == 0 && ww_solo.out_last == NULL &&
+                               ww_solo.scale == 0.0 && ww_solo.scale120 == 0);
+            /* 0x04: popup & layer scrubbed too */
+            if (ww_pop.nouts == 0 && ww_pop.out_last == NULL && ww_lay.nouts == 0 && ww_lay.out_last == NULL)
+                bits |= 0x04u;
+            tt_wl_unlock();
+            if (solo_clear && tt_wl_window_monitor(&ww_solo) == -1 && tt_wl_window_monitor(&ww_span) == 0 &&
+                tt_wl_focus_monitor() == 0)
+                bits |= 0x02u;
+
+            /* 0x08: entering o2 on ww_solo uses o2's 1.0 scale (no stale 2.0 from unplugged o1) */
+            surf_enter(&ww_solo, s2, o2);
+            tt_wl_lock();
+            if (ww_solo.out_last == o2 && output_scale_locked(&ww_solo) == 1.0)
+                bits |= 0x08u;
+            tt_wl_unlock();
+
+            dpi_cb_after();
+            tt_wl_lock();
+            wl.toplevels.resize(base_top);
+            wl.keyboard_focus = saved_kf;
+            wl.ok = saved_ok;
+            tt_wl_unlock();
+            reg_remove(NULL, NULL, 9202);
+            o2 = NULL;
+        }
+        if (o1) output_release(o1);
+        if (o2) output_release(o2);
+        if (s1) wl_surface_destroy(s1);
+        if (s2) wl_surface_destroy(s2);
+        if (s3) wl_surface_destroy(s3);
+        if (s4) wl_surface_destroy(s4);
+        if (comp) wl_compositor_destroy(comp);
+        if (lreg) wl_registry_destroy(lreg);
+        wl_display_disconnect(dpy);
+        close(sv[1]);
+        return bits;
+    }
+    if (op == 94 || op == 95) {
+        extern uint32_t tt_user_test_h89_cursor(int op, int a, int b);
+        return tt_user_test_h89_cursor(op, w, h);
+    }
+    if (op == 96) {
+        extern uint32_t tt_audio_pw_test_h89(void);
+        return tt_audio_pw_test_h89();
+    }
     static struct wl_registry *reg;
     static uint32_t next_name = 1000;
     if (tt_wl_available()) return 0;
@@ -1661,6 +1808,19 @@ uint32_t tt_wl_test_hotplug(int op, int w, int h)
         m->mode_w = 1;   /* (its size counts as told: it is published) */
         mon_publish();
         tt_wl_unlock();
+        break;
+    }
+    case 93: {
+        if (!wl.nmonitors) return 0;
+        tt_wl_lock();
+        wl_monitor *m = static_cast<wl_monitor *>(wl.monitors.back());
+        m->x = w; m->y = h;
+        m->mode_w = m->native_w = m->logical_w = 1920;
+        m->mode_h = m->native_h = m->logical_h = 1080;
+        m->has_xdg_size = true;
+        mon_publish();
+        tt_wl_unlock();
+        tt_user_on_monitors_changed();
         break;
     }
     default: return 0;

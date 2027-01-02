@@ -2859,6 +2859,27 @@ static void fscale_out_set_locked(struct tt_wl_window *ww, struct wl_output *out
     if (tt::try_vec_grow(fscale_outs, fscale_outs.size() + 1))
         fscale_outs.push_back({ ww, ww->surf_serial, out });
 }
+namespace tt_wl {
+void fscale_out_remove_locked(struct wl_output *o)
+{
+    size_t w = 0;
+    for (size_t i = 0; i < fscale_outs.size(); i++) {
+        auto &e = fscale_outs[i];
+        if (e.out == o) {
+            for (auto *tw : wl.toplevels) {
+                if (tw == e.ww && tw->surf_serial == e.serial) {
+                    tw->scale = 0.0;
+                    tw->scale120 = 0;
+                    break;
+                }
+            }
+            continue;
+        }
+        fscale_outs[w++] = e;
+    }
+    fscale_outs.resize(w);
+}
+} // namespace tt_wl
 
 /* under tt_wl_lock: output scale regardless of process DPI awareness (used for 1:1 native fullscreen snapping and cursor scaling) */
 double tt_wl::output_scale_locked(struct tt_wl_window *ww)
