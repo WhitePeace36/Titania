@@ -8636,23 +8636,27 @@ public:
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI Bind(WCHAR *szName, ULONG, WORD, ITypeInfo **ppTInfo, int *pDescKind, BINDPTR *pBindPtr) override
         {
-            if (!szName || !ppTInfo || !pDescKind || !pBindPtr ||
-                !p2s_probe_out(ppTInfo) || !p2s_poke(pDescKind, (int)0) ||
-                !tt_poke_zero(pBindPtr, sizeof(*pBindPtr))) return E_INVALIDARG;
+            if (!szName || !ppTInfo || !pDescKind || !pBindPtr) return E_INVALIDARG;
             std::u16string nm;
             if (!safe_read_wstr(szName, &nm, false)) return E_INVALIDARG;
+            if (!p2s_probe_out(ppTInfo) || !p2s_poke(pDescKind, (int)0) ||
+                !tt_poke_zero(pBindPtr, sizeof(*pBindPtr))) return E_INVALIDARG;
             int dm = find_dispatch_method(nm);
             if (dm >= 0) {
                 FUNCDESC *fd = alloc_dispatch_funcdesc(dm);
                 if (!fd) return E_OUTOFMEMORY;
                 BINDPTR bp{};
                 bp.lpfuncdesc = fd;
-                if (!p2s_poke(pDescKind, (int)1 /* DESCKIND_FUNCDESC */) || !p2s_poke(pBindPtr, bp)) {
+                HRESULT phr = p2s_addref_poke(ppTInfo, static_cast<ITypeInfo *>(p_), p_);
+                if (phr < 0) { tt_heap_free(fd); return phr; }
+                if (!p2s_poke(pBindPtr, bp) || !p2s_poke(pDescKind, (int)1 /* DESCKIND_FUNCDESC */)) {
+                    (void)p2s_poke(pDescKind, (int)0);
+                    (void)tt_poke_zero(pBindPtr, sizeof(*pBindPtr));
+                    (void)p2s_poke(ppTInfo, (ITypeInfo *)nullptr);
+                    p2s_release_nospill(p_);
                     tt_heap_free(fd);
                     return E_POINTER;
                 }
-                HRESULT phr = p2s_addref_poke(ppTInfo, static_cast<ITypeInfo *>(p_), p_);
-                if (phr < 0) { tt_heap_free(fd); return phr; }
             }
             return S_OK;
         }
@@ -8681,14 +8685,15 @@ public:
     HRESULT WINAPI GetVarDesc(UINT, VARDESC **pp) override { if (pp) (void)p2s_probe_out(pp); return TYPE_E_ELEMENTNOTFOUND_; }
     HRESULT WINAPI GetNames(MEMBERID memid, BSTR *rg, UINT max_n, UINT *cnt) override
     {
-        if (!rg || !cnt || !tt_mem_writable(cnt, sizeof(UINT))) return E_INVALIDARG;
-        *cnt = 0;
+        if (!rg || !cnt || !p2s_poke(cnt, (UINT)0)) return E_INVALIDARG;
         int idx = (int)(memid - 0x60000000);
         if (idx < 0 || idx >= 7) return TYPE_E_ELEMENTNOTFOUND_;
         if (max_n > 0) {
-            if (!tt_mem_writable(rg, sizeof(BSTR))) return E_INVALIDARG;
-            rg[0] = alloc_bstr(tt_ascii_to_u16(dispatch_methods()[idx]));
-            *cnt = 1;
+            if (!p2s_probe_out(rg)) return E_INVALIDARG;
+            BSTR b = alloc_bstr(tt_ascii_to_u16(dispatch_methods()[idx]));
+            if (!b) return E_OUTOFMEMORY;
+            if (!p2s_poke(rg, b)) { tt_SysFreeString(b); return E_POINTER; }
+            if (!p2s_poke(cnt, (UINT)1)) { (void)p2s_poke(rg, (BSTR)nullptr); tt_SysFreeString(b); return E_POINTER; }
         }
         return S_OK;
     }
@@ -8792,13 +8797,14 @@ class ScriptTypeInfoObj final : public ITypeInfo {
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI Bind(WCHAR *szName, ULONG, WORD wFlags, ITypeInfo **ppTInfo, int *pDescKind, BINDPTR *pBindPtr) override
         {
-            if (!szName || !ppTInfo || !pDescKind || !pBindPtr ||
-                !p2s_probe_out(ppTInfo) ||
-                !p2s_poke(pDescKind, (int)0 /* DESCKIND_NONE */) ||
-                !tt_poke_zero(pBindPtr, sizeof(*pBindPtr)))
+            if (!szName || !ppTInfo || !pDescKind || !pBindPtr)
                 return E_INVALIDARG;
             std::u16string nm;
             if (!safe_read_wstr(szName, &nm, false)) return E_INVALIDARG;
+            if (!p2s_probe_out(ppTInfo) ||
+                !p2s_poke(pDescKind, (int)0 /* DESCKIND_NONE */) ||
+                !tt_poke_zero(pBindPtr, sizeof(*pBindPtr)))
+                return E_INVALIDARG;
             for (size_t i = 0; i < p_->vars_.size(); i++) {
                 if (script_ieq(p_->vars_[i].name, nm)) {
                     if (wFlags == 1 /* INVOKE_FUNC */) return TYPE_E_TYPEMISMATCH_;
@@ -8807,12 +8813,16 @@ class ScriptTypeInfoObj final : public ITypeInfo {
                     if (hr < 0) return hr;
                     BINDPTR bp{};
                     bp.lpvardesc = vd;
-                    if (!p2s_poke(pDescKind, (int)2 /* DESCKIND_VARDESC */) || !p2s_poke(pBindPtr, bp)) {
+                    HRESULT phr = p2s_addref_poke(ppTInfo, static_cast<ITypeInfo *>(p_), p_);
+                    if (phr < 0) { tt_heap_free(vd); return phr; }
+                    if (!p2s_poke(pBindPtr, bp) || !p2s_poke(pDescKind, (int)2 /* DESCKIND_VARDESC */)) {
+                        (void)p2s_poke(pDescKind, (int)0);
+                        (void)tt_poke_zero(pBindPtr, sizeof(*pBindPtr));
+                        (void)p2s_poke(ppTInfo, (ITypeInfo *)nullptr);
+                        p2s_release_nospill(p_);
                         tt_heap_free(vd);
                         return E_POINTER;
                     }
-                    HRESULT phr = p2s_addref_poke(ppTInfo, static_cast<ITypeInfo *>(p_), p_);
-                    if (phr < 0) { tt_heap_free(vd); return phr; }
                     return S_OK;
                 }
             }
@@ -8823,12 +8833,16 @@ class ScriptTypeInfoObj final : public ITypeInfo {
                     if (hr < 0) return hr;
                     BINDPTR bp{};
                     bp.lpfuncdesc = fd;
-                    if (!p2s_poke(pDescKind, (int)1 /* DESCKIND_FUNCDESC */) || !p2s_poke(pBindPtr, bp)) {
+                    HRESULT phr = p2s_addref_poke(ppTInfo, static_cast<ITypeInfo *>(p_), p_);
+                    if (phr < 0) { tt_heap_free(fd); return phr; }
+                    if (!p2s_poke(pBindPtr, bp) || !p2s_poke(pDescKind, (int)1 /* DESCKIND_FUNCDESC */)) {
+                        (void)p2s_poke(pDescKind, (int)0);
+                        (void)tt_poke_zero(pBindPtr, sizeof(*pBindPtr));
+                        (void)p2s_poke(ppTInfo, (ITypeInfo *)nullptr);
+                        p2s_release_nospill(p_);
                         tt_heap_free(fd);
                         return E_POINTER;
                     }
-                    HRESULT phr = p2s_addref_poke(ppTInfo, static_cast<ITypeInfo *>(p_), p_);
-                    if (phr < 0) { tt_heap_free(fd); return phr; }
                     return S_OK;
                 }
             }
@@ -8840,13 +8854,16 @@ class ScriptTypeInfoObj final : public ITypeInfo {
                 if (!fd) { base->Release(); return E_OUTOFMEMORY; }
                 BINDPTR bp{};
                 bp.lpfuncdesc = fd;
-                if (!p2s_poke(pDescKind, (int)1 /* DESCKIND_FUNCDESC */) || !p2s_poke(pBindPtr, bp)) {
-                    tt_heap_free(fd);
-                    base->Release();
-                    return E_POINTER;
-                }
                 HRESULT phr = poke_com(ppTInfo, static_cast<ITypeInfo *>(base));
                 if (phr < 0) { tt_heap_free(fd); return phr; }
+                if (!p2s_poke(pBindPtr, bp) || !p2s_poke(pDescKind, (int)1 /* DESCKIND_FUNCDESC */)) {
+                    (void)p2s_poke(pDescKind, (int)0);
+                    (void)tt_poke_zero(pBindPtr, sizeof(*pBindPtr));
+                    (void)p2s_poke(ppTInfo, (ITypeInfo *)nullptr);
+                    base->Release();
+                    tt_heap_free(fd);
+                    return E_POINTER;
+                }
                 return S_OK;
             }
             return S_OK;
@@ -8951,14 +8968,15 @@ public:
     }
     HRESULT WINAPI GetNames(MEMBERID memid, BSTR *rg, UINT max_n, UINT *cnt) override
     {
-        if (!rg || !cnt || !tt_mem_writable(cnt, sizeof(UINT))) return E_INVALIDARG;
-        *cnt = 0;
+        if (!rg || !cnt || !p2s_poke(cnt, (UINT)0)) return E_INVALIDARG;
         for (const auto &v : vars_) {
             if (v.memid == memid) {
                 if (max_n > 0) {
-                    if (!tt_mem_writable(rg, sizeof(BSTR))) return E_INVALIDARG;
-                    rg[0] = alloc_bstr(v.name);
-                    *cnt = 1;
+                    if (!p2s_probe_out(rg)) return E_INVALIDARG;
+                    BSTR b = alloc_bstr(v.name);
+                    if (!b) return E_OUTOFMEMORY;
+                    if (!p2s_poke(rg, b)) { tt_SysFreeString(b); return E_POINTER; }
+                    if (!p2s_poke(cnt, (UINT)1)) { (void)p2s_poke(rg, (BSTR)nullptr); tt_SysFreeString(b); return E_POINTER; }
                 }
                 return S_OK;
             }
@@ -8971,10 +8989,23 @@ public:
                     size_t bytes = 0;
                     if (!tt::checked_mul((size_t)n, sizeof(BSTR), &bytes) || !tt_mem_writable(rg, bytes))
                         return E_INVALIDARG;
-                    rg[0] = alloc_bstr(f.name);
-                    for (UINT i = 1; i < n; i++) rg[i] = alloc_bstr(f.params[i - 1]);
+                    std::vector<BSTR> bs;
+                    if (!tt::try_vec_grow(bs, n)) return E_OUTOFMEMORY;
+                    auto rollback = [&](UINT count, HRESULT hr) -> HRESULT {
+                        for (UINT j = 0; j < count; j++) {
+                            (void)p2s_poke(&rg[j], (BSTR)nullptr);
+                            tt_SysFreeString(bs[j]);
+                        }
+                        return hr;
+                    };
+                    for (UINT i = 0; i < n; i++) {
+                        BSTR b = alloc_bstr(i == 0 ? f.name : f.params[i - 1]);
+                        if (!b) return rollback(i, E_OUTOFMEMORY);
+                        if (!p2s_poke(&rg[i], b)) { tt_SysFreeString(b); return rollback(i, E_POINTER); }
+                        bs[i] = b;
+                    }
+                    if (!p2s_poke(cnt, n)) return rollback(n, E_POINTER);
                 }
-                *cnt = n;
                 return S_OK;
             }
         }
@@ -27052,10 +27083,8 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
             std::u16string c, dn;
             if (!safe_read_wstr(code, &c, true) || !safe_read_wstr(defName, &dn, true)) return E_INVALIDARG;
             if (pbstrName) {
-                if (!tt_mem_writable(pbstrName, sizeof(BSTR))) return E_POINTER;
-                BSTR b = alloc_bstr(dn.empty() ? u"scriptlet" : dn);
-                if (!b) return E_OUTOFMEMORY;
-                *pbstrName = b;
+                if (!p2s_probe_out(pbstrName)) return E_POINTER;
+                return poke_bstr(pbstrName, alloc_bstr(dn.empty() ? u"scriptlet" : dn));
             }
             return S_OK;
         }
@@ -32655,14 +32684,14 @@ public:
         default: return DISP_E_MEMBERNOTFOUND;
         }
     }
-    HRESULT WINAPI get_Number(LONG *v) override { if (!v || !tt_mem_writable(v, sizeof(LONG))) return E_POINTER; ensure_excep(); pthread_mutex_lock(&mu_); LONG val = num_; pthread_mutex_unlock(&mu_); *v = val; return S_OK; }
-    HRESULT WINAPI get_Source(BSTR *v) override { if (!v || !tt_mem_writable(v, sizeof(BSTR))) return E_POINTER; ensure_excep(); pthread_mutex_lock(&mu_); bool h = has_src_; std::u16string s = src_; pthread_mutex_unlock(&mu_); *v = h ? alloc_bstr(s) : nullptr; return (!h || *v) ? S_OK : E_OUTOFMEMORY; }
-    HRESULT WINAPI get_Description(BSTR *v) override { if (!v || !tt_mem_writable(v, sizeof(BSTR))) return E_POINTER; ensure_excep(); pthread_mutex_lock(&mu_); bool h = has_desc_; std::u16string s = desc_; pthread_mutex_unlock(&mu_); *v = h ? alloc_bstr(s) : nullptr; return (!h || *v) ? S_OK : E_OUTOFMEMORY; }
-    HRESULT WINAPI get_HelpFile(BSTR *v) override { if (!v || !tt_mem_writable(v, sizeof(BSTR))) return E_POINTER; ensure_excep(); pthread_mutex_lock(&mu_); bool h = has_help_; std::u16string s = help_file_; pthread_mutex_unlock(&mu_); *v = h ? alloc_bstr(s) : nullptr; return (!h || *v) ? S_OK : E_OUTOFMEMORY; }
-    HRESULT WINAPI get_HelpContext(LONG *v) override { if (!v || !tt_mem_writable(v, sizeof(LONG))) return E_POINTER; ensure_excep(); pthread_mutex_lock(&mu_); LONG val = help_ctx_; pthread_mutex_unlock(&mu_); *v = val; return S_OK; }
-    HRESULT WINAPI get_Text(BSTR *v) override { if (!v || !tt_mem_writable(v, sizeof(BSTR))) return E_POINTER; ensure_text(); pthread_mutex_lock(&mu_); bool h = has_text_; std::u16string s = text_; pthread_mutex_unlock(&mu_); *v = h ? alloc_bstr(s) : nullptr; return (!h || *v) ? S_OK : E_OUTOFMEMORY; }
-    HRESULT WINAPI get_Line(LONG *v) override { if (!v || !tt_mem_writable(v, sizeof(LONG))) return E_POINTER; ensure_pos(); pthread_mutex_lock(&mu_); LONG val = line_; pthread_mutex_unlock(&mu_); *v = val; return S_OK; }
-    HRESULT WINAPI get_Column(LONG *v) override { if (!v || !tt_mem_writable(v, sizeof(LONG))) return E_POINTER; ensure_pos(); pthread_mutex_lock(&mu_); LONG val = col_; pthread_mutex_unlock(&mu_); *v = val; return S_OK; }
+    HRESULT WINAPI get_Number(LONG *v) override { if (!v || !tt_mem_writable(v, sizeof(LONG))) return E_POINTER; ensure_excep(); pthread_mutex_lock(&mu_); LONG val = num_; pthread_mutex_unlock(&mu_); return p2s_poke(v, val) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_Source(BSTR *v) override { if (!p2s_probe_out(v)) return E_POINTER; ensure_excep(); pthread_mutex_lock(&mu_); bool h = has_src_; std::u16string s = src_; pthread_mutex_unlock(&mu_); return h ? poke_bstr(v, alloc_bstr(s)) : (p2s_poke(v, (BSTR)nullptr) ? S_OK : E_POINTER); }
+    HRESULT WINAPI get_Description(BSTR *v) override { if (!p2s_probe_out(v)) return E_POINTER; ensure_excep(); pthread_mutex_lock(&mu_); bool h = has_desc_; std::u16string s = desc_; pthread_mutex_unlock(&mu_); return h ? poke_bstr(v, alloc_bstr(s)) : (p2s_poke(v, (BSTR)nullptr) ? S_OK : E_POINTER); }
+    HRESULT WINAPI get_HelpFile(BSTR *v) override { if (!p2s_probe_out(v)) return E_POINTER; ensure_excep(); pthread_mutex_lock(&mu_); bool h = has_help_; std::u16string s = help_file_; pthread_mutex_unlock(&mu_); return h ? poke_bstr(v, alloc_bstr(s)) : (p2s_poke(v, (BSTR)nullptr) ? S_OK : E_POINTER); }
+    HRESULT WINAPI get_HelpContext(LONG *v) override { if (!v || !tt_mem_writable(v, sizeof(LONG))) return E_POINTER; ensure_excep(); pthread_mutex_lock(&mu_); LONG val = help_ctx_; pthread_mutex_unlock(&mu_); return p2s_poke(v, val) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_Text(BSTR *v) override { if (!p2s_probe_out(v)) return E_POINTER; ensure_text(); pthread_mutex_lock(&mu_); bool h = has_text_; std::u16string s = text_; pthread_mutex_unlock(&mu_); return h ? poke_bstr(v, alloc_bstr(s)) : (p2s_poke(v, (BSTR)nullptr) ? S_OK : E_POINTER); }
+    HRESULT WINAPI get_Line(LONG *v) override { if (!v || !tt_mem_writable(v, sizeof(LONG))) return E_POINTER; ensure_pos(); pthread_mutex_lock(&mu_); LONG val = line_; pthread_mutex_unlock(&mu_); return p2s_poke(v, val) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_Column(LONG *v) override { if (!v || !tt_mem_writable(v, sizeof(LONG))) return E_POINTER; ensure_pos(); pthread_mutex_lock(&mu_); LONG val = col_; pthread_mutex_unlock(&mu_); return p2s_poke(v, val) ? S_OK : E_POINTER; }
     HRESULT WINAPI Clear() override { set_active_error(nullptr); return S_OK; }
 };
 
@@ -33700,8 +33729,7 @@ class ScriptControlObj final : public IScriptControl_ {
                 if (!p2s_probe_out(phwnd)) return E_POINTER;
                 if (!__atomic_load_n(&p_->allow_ui_, __ATOMIC_ACQUIRE))
                     return E_FAIL;
-                *phwnd = __atomic_load_n(&p_->hwnd_, __ATOMIC_ACQUIRE);
-                return S_OK;
+                return p2s_poke(phwnd, __atomic_load_n(&p_->hwnd_, __ATOMIC_ACQUIRE)) ? S_OK : E_POINTER;
             }
             HRESULT WINAPI EnableModeless(BOOL) override { return S_OK; }
         };

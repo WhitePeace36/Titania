@@ -122,6 +122,10 @@ template <typename T> static inline __attribute__((always_inline)) bool p2_poke(
         uint32_t u = 0;
         memcpy(&u, &v, 4);
         return tt_probe_poke_u32(dst, u);
+    } else if constexpr (sizeof(T) == 8 && std::is_trivially_copyable_v<T>) {
+        uint64_t u = 0;
+        memcpy(&u, &v, 8);
+        return tt_probe_poke_u64(dst, u);
     } else
         return tt_probe_poke_copy(dst, &v, sizeof(v));
 }
@@ -7650,7 +7654,7 @@ public:
         pthread_mutex_lock(&mu_);
         HANDLE h = hbm_;
         pthread_mutex_unlock(&mu_);
-        *phbm = h;
+        if (!p2_poke(phbm, h)) return E_POINTER;
         return h ? S_OK : E_FAIL;
     }
     HRESULT WINAPI GetSize(SIZE_ *pSize) override
@@ -7659,8 +7663,7 @@ public:
         pthread_mutex_lock(&mu_);
         SIZE_ sz = size_;
         pthread_mutex_unlock(&mu_);
-        *pSize = sz;
-        return S_OK;
+        return p2_poke(pSize, sz) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetFormat(int32_t *pat) override
     {
@@ -7668,8 +7671,7 @@ public:
         pthread_mutex_lock(&mu_);
         int32_t a = alpha_;
         pthread_mutex_unlock(&mu_);
-        *pat = a;
-        return S_OK;
+        return p2_poke(pat, a) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI InitializeBitmap(HANDLE hbm, int32_t wtsAT) override
     {
@@ -7701,10 +7703,23 @@ public:
         if (!tt_probe_write_obj(phbm)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         HANDLE h = hbm_;
+        SIZE_ sz = size_;
         hbm_ = nullptr;
         size_ = { 0, 0 };
         pthread_mutex_unlock(&mu_);
-        *phbm = h;
+        if (!p2_poke(phbm, h)) {
+            if (h) {
+                bool restored = false;
+                pthread_mutex_lock(&mu_);
+                if (!hbm_) { hbm_ = h; size_ = sz; restored = true; }
+                pthread_mutex_unlock(&mu_);
+                if (!restored) {
+                    auto del_obj = lookup_api<BOOL (WINAPI *)(HANDLE), "gdi32", "DeleteObject">();
+                    if (del_obj) del_obj(h);
+                }
+            }
+            return E_POINTER;
+        }
         return h ? S_OK : E_FAIL;
     }
 };
