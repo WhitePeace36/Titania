@@ -11,15 +11,17 @@ per-surface VRR state via vkGetInstanceProcAddr("titania_surface_vrr_active"):
              SyncInterval >= 1 -> MAILBOX -> FIFO
 
 Check VK_KHR/EXT_swapchain_maintenance1 compatibility across the candidate
-VRR x SyncInterval modes so live VRR transitions switch without swapchain
-recreation (recreating cleanly when incompatible). Explicit
-VKD3D_SWAPCHAIN_PRESENT_MODE overrides always win.
+VRR x SyncInterval modes (and fall back to the active syncInterval's VRR
+pair, e.g. MAILBOX <-> FIFO, when IMMEDIATE is in a separate compatibility
+group) so live VRR transitions switch without swapchain recreation
+(recreating cleanly when incompatible). Explicit VKD3D_SWAPCHAIN_PRESENT_MODE
+overrides always win.
 
 diff --git a/libs/vkd3d/swapchain.c b/libs/vkd3d/swapchain.c
 index 5269efd..7559b14 100644
 --- a/libs/vkd3d/swapchain.c
 +++ b/libs/vkd3d/swapchain.c
-@@ -268,9 +268,12 @@ struct dxgi_vk_swap_chain
+@@ -268,9 +268,13 @@ struct dxgi_vk_swap_chain
          bool force_swapchain_recreation;
          bool is_surface_lost;
  
@@ -28,13 +30,14 @@ index 5269efd..7559b14 100644
 +        bool query_surface_vrr_init;
 +        bool vrr_active;
 +        VkPresentModeKHR desired_present_modes[4]; /* (vrr ? 2 : 0) | (swap_interval > 0 ? 1 : 0) */
-+        uint32_t dynamic_present_mode_count;       /* 0: none, 2: current vrr only, 4: all vrr+vsync */
++        VkPresentModeKHR dynamic_present_modes[3];
++        uint32_t dynamic_present_mode_count;       /* unique compatible modes in dynamic_present_modes (0 if none) */
          VkPresentModeKHR selected_present_mode;
 -        bool compatible_unlocked_present_mode;
          bool override_present_mode;
  
          /* Info about the current low latency state of the swapchain */
-@@ -1809,9 +1812,42 @@ static void dxgi_vk_swap_chain_init_blit_pipeline(struct dxgi_vk_swap_chain *cha
+@@ -1809,9 +1813,42 @@ static void dxgi_vk_swap_chain_init_blit_pipeline(struct dxgi_vk_swap_chain *cha
          ERR("Failed to initialize swapchain pipeline.\n");
  }
  
@@ -74,23 +77,21 @@ index 5269efd..7559b14 100644
 +        VkPresentModeKHR initial_mode,
 +        const VkPresentModeKHR desired_modes[4],
 +        bool vrr_active,
++        uint32_t sync_idx,
 +        VkPresentModeKHR group_out[3],
-+        uint32_t *group_count_out,
          uint32_t *vk_min_image_count)
  {
      const struct vkd3d_vk_device_procs *vk_procs = &chain->queue->device->vk_procs;
-@@ -1820,19 +1856,23 @@ static bool dxgi_vk_swap_chain_find_compatible_unlocked_present_mode(
+@@ -1820,19 +1857,21 @@ static bool dxgi_vk_swap_chain_find_compatible_unlocked_present_mode(
      VkSurfacePresentModeKHR present_mode;
      VkPresentModeKHR present_modes[32];
      VkSurfaceCapabilities2KHR caps2;
 -    bool has_compatible = false;
 -    uint32_t i;
 +    uint32_t min_image_count = 0;
-+    uint32_t dynamic_count = 0;
 +    uint32_t group_count = 0;
++    bool all_compat = true;
 +    uint32_t base, i;
-+
-+    *group_count_out = 0;
  
      /* swapchain maintenance implies surface maintenance */
      if (!chain->swapchain_maintenance1)
@@ -107,7 +108,7 @@ index 5269efd..7559b14 100644
      vk_prepend_struct(&surface_info2, &present_mode);
  
      caps2.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR;
-@@ -1843,41 +1883,58 @@ static bool dxgi_vk_swap_chain_find_compatible_unlocked_present_mode(
+@@ -1843,41 +1882,64 @@ static bool dxgi_vk_swap_chain_find_compatible_unlocked_present_mode(
      compat.pPresentModes = present_modes;
      vk_prepend_struct(&caps2, &compat);
  
@@ -119,7 +120,6 @@ index 5269efd..7559b14 100644
  
 -    for (i = 0; !has_compatible && i < compat.presentModeCount; i++)
 +    /* Prefer dynamic switching across all 4 (VRR x swap_interval) states when compatible. */
-+    dynamic_count = 4;
 +    for (i = 0; i < 4; i++)
      {
 -        if (compat.pPresentModes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR)
@@ -127,7 +127,8 @@ index 5269efd..7559b14 100644
          {
 -            *vk_present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
 -            has_compatible = true;
-+            dynamic_count = 0;
++            all_compat = false;
++            group_count = 0;
 +            break;
          }
 +        if (!present_mode_in_list(group_out, group_count, desired_modes[i]) && group_count < 3)
@@ -135,12 +136,12 @@ index 5269efd..7559b14 100644
      }
  
 -    for (i = 0; !has_compatible && i < compat.presentModeCount; i++)
-+    if (dynamic_count == 0)
++    if (!all_compat)
      {
 -        if (compat.pPresentModes[i] == VK_PRESENT_MODE_MAILBOX_KHR)
-+        /* Fall back to dynamic syncInterval switching for the current VRR state only. */
++        /* Fall back to the 2 syncInterval modes for the current VRR state, or the 2 VRR modes
++         * for the active syncInterval (e.g. MAILBOX <-> FIFO when IMMEDIATE is incompatible). */
 +        base = vrr_active ? 2u : 0u;
-+        group_count = 0;
 +        if (desired_modes[base] != desired_modes[base + 1u] &&
 +                present_mode_in_list(compat.pPresentModes, compat.presentModeCount, desired_modes[base]) &&
 +                present_mode_in_list(compat.pPresentModes, compat.presentModeCount, desired_modes[base + 1u]))
@@ -150,7 +151,14 @@ index 5269efd..7559b14 100644
 +            group_out[0] = desired_modes[base];
 +            group_out[1] = desired_modes[base + 1u];
 +            group_count = 2;
-+            dynamic_count = 2;
++        }
++        else if (desired_modes[sync_idx] != desired_modes[2u | sync_idx] &&
++                present_mode_in_list(compat.pPresentModes, compat.presentModeCount, desired_modes[sync_idx]) &&
++                present_mode_in_list(compat.pPresentModes, compat.presentModeCount, desired_modes[2u | sync_idx]))
++        {
++            group_out[0] = desired_modes[sync_idx];
++            group_out[1] = desired_modes[2u | sync_idx];
++            group_count = 2;
          }
      }
  
@@ -159,7 +167,7 @@ index 5269efd..7559b14 100644
 -
 -    /* This is the count for FIFO specifically. */
 -    *vk_min_image_count = caps2.surfaceCapabilities.minImageCount;
-+    if (dynamic_count == 0 || group_count <= 1)
++    if (group_count <= 1)
 +        return 0;
  
 +    min_image_count = caps2.surfaceCapabilities.minImageCount;
@@ -181,22 +189,20 @@ index 5269efd..7559b14 100644
 -    /* Query for IMMEDIATE/MAILBOX specifically. */
 -    *vk_min_image_count = max(*vk_min_image_count, caps2.surfaceCapabilities.minImageCount);
 -    return true;
-+    *group_count_out = group_count;
 +    *vk_min_image_count = min_image_count;
-+    return dynamic_count;
++    return group_count;
  }
  
  static void dxgi_vk_swap_chain_set_low_latency_state(struct dxgi_vk_swap_chain *chain, struct low_latency_state *low_latency_state)
-@@ -2059,7 +2116,7 @@ static void dxgi_vk_swap_chain_recreate_swapchain_in_present_task(struct dxgi_vk
+@@ -2059,7 +2121,6 @@ static void dxgi_vk_swap_chain_recreate_swapchain_in_present_task(struct dxgi_vk
      VkDevice vk_device = chain->queue->device->vk_device;
      VkCommandPoolCreateInfo command_pool_create_info;
      VkSwapchainCreateInfoKHR swapchain_create_info;
 -    VkPresentModeKHR present_mode_group[2];
-+    VkPresentModeKHR present_mode_group[3];
      char present_mode_env[VKD3D_PATH_MAX];
      VkSurfaceCapabilitiesKHR surface_caps;
      VkSurfaceFormatKHR surface_format;
-@@ -2125,7 +2182,7 @@ static void dxgi_vk_swap_chain_recreate_swapchain_in_present_task(struct dxgi_vk
+@@ -2125,7 +2186,7 @@ static void dxgi_vk_swap_chain_recreate_swapchain_in_present_task(struct dxgi_vk
              if (dxgi_vk_swap_chain_check_present_mode_support(chain, candidate_present_mode))
              {
                  chain->present.selected_present_mode = candidate_present_mode;
@@ -205,7 +211,7 @@ index 5269efd..7559b14 100644
                  chain->present.override_present_mode = true;
                  INFO("Overriding swapchain present mode to %s.\n", present_mode_env);
              }
-@@ -2138,38 +2195,46 @@ static void dxgi_vk_swap_chain_recreate_swapchain_in_present_task(struct dxgi_vk
+@@ -2138,38 +2199,45 @@ static void dxgi_vk_swap_chain_recreate_swapchain_in_present_task(struct dxgi_vk
  
      if (!chain->present.override_present_mode)
      {
@@ -215,7 +221,7 @@ index 5269efd..7559b14 100644
 -                        &surface_caps.minImageCount);
 +        bool has_mailbox = dxgi_vk_swap_chain_check_present_mode_support(chain, VK_PRESENT_MODE_MAILBOX_KHR);
 +        bool has_immediate = dxgi_vk_swap_chain_check_present_mode_support(chain, VK_PRESENT_MODE_IMMEDIATE_KHR);
-+        uint32_t group_count = 0;
++        uint32_t sync_idx = chain->request.swap_interval > 0 ? 1u : 0u;
 +        bool vrr_active;
  
 -        if (chain->present.compatible_unlocked_present_mode)
@@ -236,16 +242,15 @@ index 5269efd..7559b14 100644
 +        chain->present.desired_present_modes[1] = dxgi_vk_swap_chain_pick_present_mode(has_immediate, has_mailbox, false, 1);
 +        chain->present.desired_present_modes[2] = dxgi_vk_swap_chain_pick_present_mode(has_immediate, has_mailbox, true, 0);
 +        chain->present.desired_present_modes[3] = dxgi_vk_swap_chain_pick_present_mode(has_immediate, has_mailbox, true, 1);
-+        chain->present.selected_present_mode = chain->present.desired_present_modes[
-+                (vrr_active ? 2u : 0u) | (chain->request.swap_interval > 0 ? 1u : 0u)];
++        chain->present.selected_present_mode = chain->present.desired_present_modes[(vrr_active ? 2u : 0u) | sync_idx];
 +
 +        chain->present.dynamic_present_mode_count =
 +                dxgi_vk_swap_chain_check_present_mode_compatibility(chain,
 +                        chain->present.selected_present_mode,
 +                        chain->present.desired_present_modes,
 +                        vrr_active,
-+                        present_mode_group,
-+                        &group_count,
++                        sync_idx,
++                        chain->present.dynamic_present_modes,
 +                        &surface_caps.minImageCount);
  
 -            present_mode_group[0] = chain->present.selected_present_mode;
@@ -254,9 +259,10 @@ index 5269efd..7559b14 100644
 +        {
              present_modes_info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT;
              present_modes_info.pNext = NULL;
-             present_modes_info.pPresentModes = present_mode_group;
+-            present_modes_info.pPresentModes = present_mode_group;
 -            present_modes_info.presentModeCount = ARRAY_SIZE(present_mode_group);
-+            present_modes_info.presentModeCount = group_count;
++            present_modes_info.pPresentModes = chain->present.dynamic_present_modes;
++            present_modes_info.presentModeCount = chain->present.dynamic_present_mode_count;
              vk_prepend_struct(&swapchain_create_info, &present_modes_info);
          }
 -        else
@@ -276,7 +282,7 @@ index 5269efd..7559b14 100644
      }
  
      swapchain_create_info.surface = chain->vk_surface;
-@@ -2305,11 +2370,29 @@ static bool dxgi_vk_swap_chain_request_needs_swapchain_recreation(
+@@ -2305,11 +2373,25 @@ static bool dxgi_vk_swap_chain_request_needs_swapchain_recreation(
          const struct dxgi_vk_swap_chain_present_request *request,
          const struct dxgi_vk_swap_chain_present_request *last_request)
  {
@@ -287,42 +293,42 @@ index 5269efd..7559b14 100644
 -                    !chain->present.override_present_mode);
 +    VkPresentModeKHR want;
 +    bool vrr_active;
-+    uint32_t base;
 +
 +    if (request->dxgi_color_space_type != last_request->dxgi_color_space_type ||
 +            request->dxgi_format != last_request->dxgi_format)
 +        return true;
 +
-+    if (chain->present.override_present_mode || chain->present.dynamic_present_mode_count == 4)
++    if (chain->present.override_present_mode)
 +        return false;
 +
 +    vrr_active = dxgi_vk_swap_chain_query_vrr(chain);
 +    want = chain->present.desired_present_modes[
 +            (vrr_active ? 2u : 0u) | (request->swap_interval > 0 ? 1u : 0u)];
 +
-+    if (chain->present.dynamic_present_mode_count == 2)
-+    {
-+        base = chain->present.vrr_active ? 2u : 0u;
-+        return want != chain->present.desired_present_modes[base] &&
-+                want != chain->present.desired_present_modes[base + 1u];
-+    }
++    if (chain->present.dynamic_present_mode_count > 0)
++        return !present_mode_in_list(chain->present.dynamic_present_modes,
++                chain->present.dynamic_present_mode_count, want);
 +
 +    return want != chain->present.selected_present_mode;
  }
  
  static void dxgi_vk_swap_chain_present_signal_blit_semaphore(struct dxgi_vk_swap_chain *chain, uint64_t present_count)
-@@ -3003,14 +3086,17 @@ static void dxgi_vk_swap_chain_present_iteration(struct dxgi_vk_swap_chain *chai
+@@ -3003,14 +3085,21 @@ static void dxgi_vk_swap_chain_present_iteration(struct dxgi_vk_swap_chain *chai
          dxgi_vk_swap_chain_ensure_unsignaled_swapchain_fence(chain, chain->present.swapchain_fence_index);
          chain->present.vk_swapchain_fences_signalled[chain->present.swapchain_fence_index] = true;
  
 -        if (chain->present.compatible_unlocked_present_mode)
 +        if (chain->present.dynamic_present_mode_count > 0 && !chain->present.override_present_mode)
          {
-+            bool vrr_active = chain->present.dynamic_present_mode_count == 4 ?
-+                    dxgi_vk_swap_chain_query_vrr(chain) : chain->present.vrr_active;
++            bool vrr_active = dxgi_vk_swap_chain_query_vrr(chain);
 +            uint32_t idx = (vrr_active ? 2u : 0u) | (chain->request.swap_interval > 0 ? 1u : 0u);
-+            chain->present.vrr_active = vrr_active;
-+            chain->present.selected_present_mode = chain->present.desired_present_modes[idx];
++            VkPresentModeKHR want = chain->present.desired_present_modes[idx];
++            if (present_mode_in_list(chain->present.dynamic_present_modes,
++                    chain->present.dynamic_present_mode_count, want))
++            {
++                chain->present.vrr_active = vrr_active;
++                chain->present.selected_present_mode = want;
++            }
              present_mode_info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT;
              present_mode_info.pNext = NULL;
              present_mode_info.swapchainCount = 1;

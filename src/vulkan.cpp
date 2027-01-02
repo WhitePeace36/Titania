@@ -9550,8 +9550,10 @@ struct rswap {
     /* present-wait & VK_EXT_present_timing state (protected by mu; never held across poll/driver calls) */
     pthread_mutex_t mu;
     pthread_cond_t cv;
+    uint32_t cv_waiters = 0; /* waiters blocked on cv (protected by mu) */
     bool reading = false;   /* one thread at a time reads r->sock via tt_xp_recv(..., 0); cleared by at_end UnwindUndo on unwind */
-    uint32_t alive_refs = 1; /* 1 for rswap_free ownership, +1 while drain_nonblock's at_end UnwindUndo is armed */
+    uint32_t alive_refs = 1; /* 1 for rswap_free ownership, +1 while drain/wait at_end UnwindUndo is armed */
+    inline void wake_cv_locked() { if (cv_waiters > 0) pthread_cond_broadcast(&cv); }
     rswap *next_retired = nullptr;
     tt_io_threads polling;  /* one thread at a time sleeps in poll(r->sock, timeout) */
     uint64_t completed_present_id = 0;
@@ -9603,7 +9605,7 @@ void rswap_retire(rswap *r)
         tt::SysvScopedLock l(r->mu);
         r->lost = true;
         if (r->sock >= 0) shutdown(r->sock, SHUT_RDWR);   /* wakes any poll()er without closing/reusing the fd */
-        pthread_cond_broadcast(&r->cv);
+        r->wake_cv_locked();
     }
     tt::SysvScopedLock l(vk_lock);
     r->destroying = true;
@@ -9964,6 +9966,17 @@ timespec mono_deadline(uint64_t add_ns)
     ts.tv_nsec = (long)(nsec % 1000000000ull);
     return ts;
 }
+static void rswap_cv_wait_undo(void *p)
+{
+    auto *r = static_cast<rswap *>(p);
+    if (!r) return;
+    {
+        tt::PlainLock l(r->mu);
+        if (r->cv_waiters) r->cv_waiters--;
+    }
+    if (__atomic_sub_fetch(&r->alive_refs, 1u, __ATOMIC_ACQ_REL) == 0u)
+        rswap_retire_delete(r);
+}
 static void rswap_reading_undo(void *p)
 {
     auto *r = static_cast<rswap *>(p);
@@ -9971,7 +9984,7 @@ static void rswap_reading_undo(void *p)
     {
         tt::PlainLock l(r->mu);
         r->reading = false;
-        pthread_cond_broadcast(&r->cv);
+        r->wake_cv_locked();
     }
     if (__atomic_sub_fetch(&r->alive_refs, 1u, __ATOMIC_ACQ_REL) == 0u)
         rswap_retire_delete(r);
@@ -9981,11 +9994,20 @@ static void rswap_reading_undo(void *p)
 bool drain_nonblock(rswap *r, bool *got_any = NULL)
 {
     if (got_any) *got_any = false;
+    tt::UnwindUndo wait_undo(nullptr, rswap_cv_wait_undo, /*at_end=*/true);
     tt::UnwindUndo read_undo(nullptr, rswap_reading_undo, /*at_end=*/true);
     {
         tt::SysvScopedLock l(r->mu);
-        while (r->reading && !tt_process_only_exiter())
-            tt_cond_wait_look(&r->cv, &r->mu);
+        if (r->reading && !tt_process_only_exiter()) {
+            r->cv_waiters++;
+            __atomic_add_fetch(&r->alive_refs, 1u, __ATOMIC_RELAXED);
+            wait_undo.held(r);
+            while (r->reading && !tt_process_only_exiter())
+                tt_cond_wait_look(&r->cv, &r->mu);
+            r->cv_waiters--;
+            wait_undo.end();
+            (void)__atomic_sub_fetch(&r->alive_refs, 1u, __ATOMIC_ACQ_REL);
+        }
         if (r->lost || r->reading) return false;
         r->reading = true;
         __atomic_add_fetch(&r->alive_refs, 1u, __ATOMIC_RELAXED);
@@ -10073,7 +10095,7 @@ bool drain_nonblock(rswap *r, bool *got_any = NULL)
         if (lost) r->lost = true;
         r->reading = false;
         read_undo.end();
-        pthread_cond_broadcast(&r->cv);
+        r->wake_cv_locked();
         ok = !r->lost;
         retire_self = (__atomic_sub_fetch(&r->alive_refs, 1u, __ATOMIC_ACQ_REL) == 0u);
     }
@@ -10086,6 +10108,7 @@ bool drain(rswap *r, int timeout_ms, bool stop_if_free = false)
     if (!drain_nonblock(r, &got)) return false;
     if (got || timeout_ms == 0) return true;
     bool do_poll = false;
+    tt::UnwindUndo wait_undo(nullptr, rswap_cv_wait_undo, /*at_end=*/true);
     {
         tt::SysvScopedLock l(r->mu);
         if (r->lost) return false;
@@ -10094,7 +10117,13 @@ bool drain(rswap *r, int timeout_ms, bool stop_if_free = false)
         }
         r->polling.drop_ended([](pid_t) {});
         if (!r->polling.idle() || r->reading || !tt::try_vec_grow(r->polling.tids, r->polling.tids.size() + 1u)) {
+            r->cv_waiters++;
+            __atomic_add_fetch(&r->alive_refs, 1u, __ATOMIC_RELAXED);
+            wait_undo.held(r);
             tt_cond_wait_look(&r->cv, &r->mu, timeout_ms < 0 ? -1 : (int64_t)clock_ns(CLOCK_MONOTONIC) + timeout_ms * 1000000ll);
+            r->cv_waiters--;
+            wait_undo.end();
+            (void)__atomic_sub_fetch(&r->alive_refs, 1u, __ATOMIC_ACQ_REL);
         } else {
             r->polling.tids.push_back(rswap_tid());
             do_poll = true;
@@ -10106,7 +10135,7 @@ bool drain(rswap *r, int timeout_ms, bool stop_if_free = false)
         bool ok = drain_nonblock(r);
         tt::SysvScopedLock l(r->mu);
         r->polling.leave(rswap_tid());
-        pthread_cond_broadcast(&r->cv);
+        r->wake_cv_locked();
         return ok && !r->lost;
     }
     return drain_nonblock(r);
@@ -10490,7 +10519,7 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
             if (!r->d || r->d->destroyed.load(std::memory_order_acquire)) {
                 tt::SysvScopedLock l(r->mu);
                 r->images[i].free_ = true;
-                pthread_cond_broadcast(&r->cv);   /* r->cv is shared across reading/free-image/present_id waiters */
+                r->wake_cv_locked();   /* r->cv is shared across reading/free-image/present_id waiters */
                 return VK_ERROR_DEVICE_LOST;
             }
             if (sem) {
@@ -10506,7 +10535,7 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
                 if (ir != VK_SUCCESS) {
                     tt::SysvScopedLock l(r->mu);
                     r->images[i].free_ = true;
-                    pthread_cond_broadcast(&r->cv);
+                    r->wake_cv_locked();
                     return ir < 0 ? ir : VK_ERROR_DEVICE_LOST;
                 }
             }
@@ -10523,7 +10552,7 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
                 if (ir != VK_SUCCESS) {
                     tt::SysvScopedLock l(r->mu);
                     r->images[i].free_ = true;
-                    pthread_cond_broadcast(&r->cv);
+                    r->wake_cv_locked();
                     return ir < 0 ? ir : VK_ERROR_DEVICE_LOST;
                 }
             }
@@ -10547,7 +10576,7 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
             tt_xp_msg um = {}; um.op = XP_UNPARK;
             if (!tt_xp_send(r->sock, &um, sizeof um, -1)) {
                 tt::SysvScopedLock l(r->mu);
-                r->lost = true; pthread_cond_broadcast(&r->cv);
+                r->lost = true; r->wake_cv_locked();
                 return VK_ERROR_SURFACE_LOST_KHR;
             }
             asked = spent;
@@ -10561,7 +10590,7 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
         if (!(r->sync ? sync_wait(r, ms) : drain(r, ms, true))) return VK_ERROR_SURFACE_LOST_KHR;
         if (r->hwnd && !tt_window_get(r->hwnd) && !tt_xwin_owner(r->hwnd, NULL)) {
             tt::SysvScopedLock l(r->mu);
-            r->lost = true; pthread_cond_broadcast(&r->cv);
+            r->lost = true; r->wake_cv_locked();
             return VK_ERROR_SURFACE_LOST_KHR;
         }
     }
@@ -10641,7 +10670,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImageKHR(VkDevice dev, VkS
             tt::SysvScopedLock l(r->mu);
             if (local_idx < r->images.size()) {
                 r->images[local_idx].free_ = true;
-                pthread_cond_broadcast(&r->cv);
+                r->wake_cv_locked();
             }
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
@@ -10671,7 +10700,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImage2KHR(VkDevice dev, co
             tt::SysvScopedLock l(r->mu);
             if (local_idx < r->images.size()) {
                 r->images[local_idx].free_ = true;
-                pthread_cond_broadcast(&r->cv);
+                r->wake_cv_locked();
             }
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
@@ -10922,7 +10951,7 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
         if (wr != VK_SUCCESS) {   /* still pending (GPU hang) or device lost: a reset or the next submit with it is invalid */
             {
                 tt::SysvScopedLock l(first->mu);
-                first->lost = true; pthread_cond_broadcast(&first->cv);
+                first->lost = true; first->wake_cv_locked();
             }   /* the semaphores were waited by the submit above; the present fences still have to signal */
             drop_rs();
             return wsi_present_result(&pi_safe, wsi_lost_present(q, &pi_safe, true, wr == VK_ERROR_DEVICE_LOST ? VK_ERROR_DEVICE_LOST : VK_ERROR_SURFACE_LOST_KHR));
@@ -10982,7 +11011,7 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
                 /* a point that cannot be made would hold the owner's surface up for good: nothing is sent */
                 if (!so_set_point(sync_drm(), r->carrier, r->acquire, m.point, sync_file.fd, &waited)) {
                     tt::SysvScopedLock l(r->mu);
-                    r->lost = true; pthread_cond_broadcast(&r->cv);
+                    r->lost = true; r->wake_cv_locked();
                     was_lost = true;
                 } else {
                     tt::SysvScopedLock l(r->mu);
@@ -10997,7 +11026,7 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
             }
             if (was_lost || !tt_xp_send(r->sock, &m, sizeof m, -1)) {
                 tt::SysvScopedLock l(r->mu);
-                r->lost = true; pthread_cond_broadcast(&r->cv);
+                r->lost = true; r->wake_cv_locked();
                 one = VK_ERROR_SURFACE_LOST_KHR;
             } else if (sub) one = VK_SUBOPTIMAL_KHR;
             if (i < pf_count && pf_fences.p[i]) {
@@ -11335,7 +11364,7 @@ static VkResult remote_release(VkDevice dev, const VkReleaseSwapchainImagesInfoK
         uint32_t freed = 0;
         for (uint32_t i = 0; i < info.imageIndexCount; i++)
             if (idxs[i] < r->images.size()) { r->images[idxs[i]].free_ = true; r->images[idxs[i]].point = 0; freed++; }
-        if (freed) pthread_cond_broadcast(&r->cv);   /* r->cv is shared across reading/free-image/present_id waiters */
+        if (freed) r->wake_cv_locked();   /* r->cv is shared across reading/free-image/present_id waiters */
     }
     return VK_SUCCESS;
 }
@@ -11371,6 +11400,7 @@ static __attribute__((noinline)) VkResult remote_wait_present(rswap *r, uint64_t
 
         bool do_poll = false;
         {
+            tt::UnwindUndo wait_undo(nullptr, rswap_cv_wait_undo, /*at_end=*/true);
             tt::SysvScopedLock l(r->mu);
             if (r->lost) return VK_ERROR_SURFACE_LOST_KHR;
             if (r->completed_present_id >= id) return VK_SUCCESS;
@@ -11378,7 +11408,13 @@ static __attribute__((noinline)) VkResult remote_wait_present(rswap *r, uint64_t
             if (!r->polling.idle() || r->reading || !tt::try_vec_grow(r->polling.tids, r->polling.tids.size() + 1u)) {
                 uint64_t wait_ns = rem_ns < 50000000ull ? rem_ns : 50000000ull;
                 timespec ts = mono_deadline(wait_ns);
+                r->cv_waiters++;
+                __atomic_add_fetch(&r->alive_refs, 1u, __ATOMIC_RELAXED);
+                wait_undo.held(r);
                 pthread_cond_clockwait(&r->cv, &r->mu, CLOCK_MONOTONIC, &ts);
+                r->cv_waiters--;
+                wait_undo.end();
+                (void)__atomic_sub_fetch(&r->alive_refs, 1u, __ATOMIC_ACQ_REL);
                 if (r->lost) return VK_ERROR_SURFACE_LOST_KHR;
                 if (r->completed_present_id >= id) return VK_SUCCESS;
             } else {
@@ -11393,7 +11429,7 @@ static __attribute__((noinline)) VkResult remote_wait_present(rswap *r, uint64_t
             {
                 tt::SysvScopedLock l(r->mu);
                 r->polling.leave(rswap_tid());
-                pthread_cond_broadcast(&r->cv);
+                r->wake_cv_locked();
                 if (!ok || r->lost) return VK_ERROR_SURFACE_LOST_KHR;
                 if (r->completed_present_id >= id) return VK_SUCCESS;
             }
@@ -11406,7 +11442,7 @@ static __attribute__((noinline)) VkResult remote_wait_present(rswap *r, uint64_t
         if (r->hwnd && !tt_window_get(r->hwnd) && !tt_xwin_owner(r->hwnd, NULL)) {
             tt::SysvScopedLock l(r->mu);
             r->lost = true;
-            pthread_cond_broadcast(&r->cv);
+            r->wake_cv_locked();
             return VK_ERROR_SURFACE_LOST_KHR;
         }
     }
@@ -11420,10 +11456,12 @@ static __attribute__((noinline)) VkResult wsi_local_wait_present_sysv(VkDevice d
             VkPresentWait2InfoKHR c = *wi;
             c.timeout = slice;
             auto fn = __atomic_load_n(&tt_real_vkWaitForPresent2KHR, __ATOMIC_ACQUIRE);
+            if (!fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
             if (slice == 0) { vk_nosuspend ns; return fn(dev, s, &c); }
             return fn(dev, s, &c);
         }
         auto fn = __atomic_load_n(&tt_real_vkWaitForPresentKHR, __ATOMIC_ACQUIRE);
+        if (!fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
         if (slice == 0) { vk_nosuspend ns; return fn(dev, s, id, slice); }
         return fn(dev, s, id, slice);
     };
@@ -11480,8 +11518,10 @@ static VKT_WINAPI __attribute__((noinline)) VkResult wsi_local_wait_present(VkDe
 }
 static VKT_WINAPI __attribute__((noinline, cold)) VkResult wsi_local_wait_present2_null(VkDevice dev, VkSwapchainKHR s)
 {
+    auto fn = __atomic_load_n(&tt_real_vkWaitForPresent2KHR, __ATOMIC_ACQUIRE);
+    if (!fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
     VkResult r;
-    { vk_nosuspend ns; r = __atomic_load_n(&tt_real_vkWaitForPresent2KHR, __ATOMIC_ACQUIRE)(dev, s, NULL); }
+    { vk_nosuspend ns; r = fn(dev, s, NULL); }
     return wsi_wait_result("vkWaitForPresent2KHR", r);
 }
 static VKT_WINAPI __attribute__((noinline)) VkResult wsi_wait_present_remote_or_local(VkDevice dev, VkSwapchainKHR s, uint64_t id, uint64_t timeout)
@@ -11495,8 +11535,10 @@ static VKT_WINAPI __attribute__((noinline)) VkResult wsi_wait_present2_remote_or
     rswap_ref r = rswap_of(s, dev);
     if (!r) {
         if (!wi) {
+            auto fn = __atomic_load_n(&tt_real_vkWaitForPresent2KHR, __ATOMIC_ACQUIRE);
+            if (!fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
             VkResult res;
-            { vk_nosuspend ns; res = __atomic_load_n(&tt_real_vkWaitForPresent2KHR, __ATOMIC_ACQUIRE)(dev, s, NULL); }
+            { vk_nosuspend ns; res = fn(dev, s, NULL); }
             return wsi_wait_result("vkWaitForPresent2KHR", res);
         }
         return wsi_wait_result("vkWaitForPresent2KHR", wsi_local_wait_present_sysv(dev, s, 0, wi->timeout, wi));
@@ -11551,8 +11593,10 @@ static VKT_WINAPI void tt_vk_special_vkSetHdrMetadataEXT(VkDevice dev, uint32_t 
 }
 static __attribute__((noinline)) VkResult wsi_local_swapchain_status_sysv(VkDevice dev, VkSwapchainKHR s)
 {
+    auto fn = __atomic_load_n(&tt_real_vkGetSwapchainStatusKHR, __ATOMIC_ACQUIRE);
+    if (!fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
     VkResult res;
-    { vk_nosuspend ns; res = __atomic_load_n(&tt_real_vkGetSwapchainStatusKHR, __ATOMIC_ACQUIRE)(dev, s); }
+    { vk_nosuspend ns; res = fn(dev, s); }
     if (res == VK_SUCCESS && wsi_extent_suboptimal(s, dev)) res = VK_SUBOPTIMAL_KHR;
     return wsi_result("vkGetSwapchainStatusKHR", res);
 }
@@ -11580,8 +11624,10 @@ static VKT_WINAPI VkResult tt_vk_special_vkSetSwapchainPresentTimingQueueSizeEXT
 {
     rswap_ref r = rswap_of(s, dev);
     if (!r) {
+        auto fn = __atomic_load_n(&tt_real_vkSetSwapchainPresentTimingQueueSizeEXT, __ATOMIC_ACQUIRE);
+        if (!fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
         VkResult res;
-        { vk_nosuspend ns; res = __atomic_load_n(&tt_real_vkSetSwapchainPresentTimingQueueSizeEXT, __ATOMIC_ACQUIRE)(dev, s, size); }
+        { vk_nosuspend ns; res = fn(dev, s, size); }
         return wsi_result("vkSetSwapchainPresentTimingQueueSizeEXT", res);
     }
     if (r->d && r->d->destroyed.load(std::memory_order_acquire)) return VK_ERROR_DEVICE_LOST;
@@ -12500,7 +12546,7 @@ int tt_xp_test(HWND hwnd, int what)
         case 3: tt_vk_special_vkDestroySwapchainKHR(VK_NULL_HANDLE, sc, NULL); close(owner); return 0;
         case 4: { int n; { tt::SysvScopedLock l(vk_lock); n = (int)s->users.tids.size(); } tt::SysvScopedLock l(s->mu); return n | (int)s->polling.tids.size() << 8; }
         case 5: { tt::SysvScopedLock l(s->mu); s->reading = true; return 0; }
-        case 6: { tt::SysvScopedLock l(s->mu); s->reading = false; pthread_cond_broadcast(&s->cv); return 0; }
+        case 6: { tt::SysvScopedLock l(s->mu); s->reading = false; s->wake_cv_locked(); return 0; }
         }
         return -1;
     }

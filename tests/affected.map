@@ -31817,3 +31817,8 @@ src/codepage.cpp                       ^test_h91_p2_perf6_1440\b
 src/file.cpp                           ^test_h91_p2_perf6_1440\b
 src/ansi_compat.cpp                    ^test_h91_p2_perf6_1440\b
 tests/test_h91_p2_perf6_1440.c         ^test_h91_p2_perf6_1440\b
+# test_h91_p2_wsi2_1440: Bug Hunt 91 P2/P3 WSI2 (H91-WSI-05 DXVK/vkd3d VRR compat fallback, H91-WSI-06 6 NULL fn-ptr guards, H91-PRF-15 r->cv waiter-count gating)
+src/vulkan.cpp                         ^test_h91_p2_wsi2_1440\b
+patches/dxvk/0005-titania-default-mailbox-present-mode.patch ^test_h91_p2_wsi2_1440\b
+patches/vkd3d-proton/0003-titania-default-mailbox-present-mode.patch ^test_h91_p2_wsi2_1440\b
+tests/test_h91_p2_wsi2_1440.c          ^test_h91_p2_wsi2_1440\b
