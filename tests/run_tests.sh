@@ -11794,6 +11794,7 @@ while time.time() < end and not os.path.exists(f\"{d}/done\"):
  r, _, _ = select.select([s], [], [], 0.01)
  if r: c, _ = s.accept(); c.sendall(hdr + init); conns.append(c)
 " "$D" "'$PAD32'" >/dev/null 2>&1 & FP=$!; i=0; until [ -f "$D/ready" ] || [ $i -ge 200 ]; do sleep 0.02; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_INPUT_DIR="$D/in" prlimit --core=1 ../titania test_h90_p1_perf4_1440.exe "$D"; R=$?; touch "$D/done" 2>/dev/null; kill $FP 2>/dev/null; wait $FP 2>/dev/null; exit $R'
+run "test_h90_p1_av3_1440 (Bug Hunt 90 P1 AV3: SpTokensEnumVariantObj/SpObjectTokenEnumObj multi-page rollback+pos_ restore, EnumUserIdentityObj::Next, TypeInfoImpl 11+2 methods fault-safety+non-clobber+XMM6-15)" "TEST_H90_P1_AV3_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null prlimit --core=1 ../titania test_h90_p1_av3_1440.exe
 run "test_bodycam_p33_1440 (Bodycam Pass 33: builtin_view_fill init_block base, mapview_wrap rbx==0, clean Wine DOS stub, tt_sud_unwrap_caller ntdll.so .Lsvc_dispatch, TITANIA_EOS_DIAG=2 read-watchpoint probe)" "TEST_BODYCAM_P33_1440 OK" python3 -I -c '
 import os, re, shutil, signal, subprocess, sys, tempfile
 signal.signal(signal.SIGINT, signal.SIG_DFL)

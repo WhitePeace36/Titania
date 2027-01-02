@@ -92,6 +92,22 @@ static bool p4_peek_len(const WCHAR *s, size_t *len) { return tt_peek_len(s, len
 static bool p4_peek_len(const char *s, size_t *len) { return tt_peek_len(s, len); }
 [[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
 static bool p4_poke_zero(void *dst, size_t n) { return tt_poke_zero(dst, n); }
+[[gnu::noinline, gnu::cold, gnu::section(".text"), gnu::no_stack_protector]]
+static WINAPI void p4_wipe_guest_rollback(void *dst, size_t n)
+{
+    if (!dst || !n) return;
+    size_t off = 0;
+    while (off < n) {
+        size_t wiped = 0;
+        if (tt_poke_zero(static_cast<uint8_t *>(dst) + off, n - off, &wiped)) break;
+        off += wiped;
+        if (off >= n) break;
+        uintptr_t addr = reinterpret_cast<uintptr_t>(dst) + off;
+        size_t skip = 4096u - (addr & 4095u);
+        if (skip >= n - off) break;
+        off += skip;
+    }
+}
 #include "util/str_conv.h"
 #include "util/stream_copy.h"
 #include "util/try_alloc.h"
@@ -16341,12 +16357,17 @@ public:
     {
         if (celt > 1 && !pceltFetched) return E_INVALIDARG;
         if (pceltFetched && !tt_mem_writable(pceltFetched, sizeof(ULONG))) return E_POINTER;
-        if (celt == 0) { if (pceltFetched) *pceltFetched = 0; return S_OK; }
+        if (celt == 0) {
+            if (pceltFetched && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pceltFetched), 0u))
+                return E_POINTER;
+            return S_OK;
+        }
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)celt, sizeof(IUnknown *), &bytes)) return E_INVALIDARG;
         if (!rgelt || !tt_mem_writable(rgelt, bytes)) return E_POINTER;
         if (__atomic_exchange_n(&pos_, 1u, __ATOMIC_ACQ_REL) >= 1) {
-            if (pceltFetched) *pceltFetched = 0;
+            if (pceltFetched && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pceltFetched), 0u))
+                return E_POINTER;
             return S_FALSE;
         }
         auto *id = new (std::nothrow) UserIdentityObj();
@@ -16354,8 +16375,17 @@ public:
             __atomic_store_n(&pos_, 0u, __ATOMIC_RELEASE);
             return E_OUTOFMEMORY;
         }
-        rgelt[0] = id;
-        if (pceltFetched) *pceltFetched = 1;
+        if (pceltFetched && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pceltFetched), 1u)) {
+            id->Release();
+            __atomic_store_n(&pos_, 0u, __ATOMIC_RELEASE);
+            return E_POINTER;
+        }
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(rgelt), static_cast<IUnknown *>(id))) {
+            if (pceltFetched) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pceltFetched), 0u);
+            id->Release();
+            __atomic_store_n(&pos_, 0u, __ATOMIC_RELEASE);
+            return E_POINTER;
+        }
         return (celt == 1) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
@@ -16377,8 +16407,7 @@ public:
     }
     HRESULT WINAPI GetCount(ULONG *p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(ULONG))) return E_POINTER;
-        *p = 1; return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(p), 1u) ? S_OK : E_POINTER;
     }
 };
 
@@ -18087,7 +18116,11 @@ public:
         SelfPin pin(this);
         if (celt > 1 && !pceltFetched) return E_INVALIDARG;
         if (pceltFetched && !tt_mem_writable(pceltFetched, sizeof(ULONG))) return E_POINTER;
-        if (celt == 0) { if (pceltFetched) *pceltFetched = 0; return S_OK; }
+        if (celt == 0) {
+            if (pceltFetched && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pceltFetched), 0u))
+                return E_POINTER;
+            return S_OK;
+        }
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes)) return E_INVALIDARG;
         if (!rgVar || !tt_mem_writable(rgVar, bytes)) return E_POINTER;
@@ -18150,15 +18183,25 @@ public:
         }
         ULONG done = (ULONG)ctx->out_items.size();
         bool ok = true;
-        if (done > 0) ok = tt_probe_poke_copy(rgVar, ctx->tmp.data(), (size_t)done * sizeof(VARIANT));
-        if (ok && pceltFetched && !p4_poke(pceltFetched, done)) ok = false;
+        if (pceltFetched && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pceltFetched), done))
+            ok = false;
+        if (ok && done > 0) {
+            size_t copy_bytes = (size_t)done * sizeof(VARIANT);
+            if (!tt_probe_poke_copy(rgVar, ctx->tmp.data(), copy_bytes)) {
+                ok = false;
+                if (pceltFetched) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pceltFetched), 0u);
+                p4_wipe_guest_rollback(rgVar, copy_bytes);
+            }
+        }
         if (ok) {
             ctx->tmp.clear();
-        } else if (done > 0) {
-            (void)p4_poke_zero(rgVar, (size_t)done * sizeof(VARIANT));
+            return (done == celt) ? S_OK : S_FALSE;
         }
-        if (!ok) return E_POINTER;
-        return (done == celt) ? S_OK : S_FALSE;
+        if (take > 0) {
+            tt::SysvScopedLock l(mu_);
+            if (pos_ == start_pos + (ULONG)take) pos_ = start_pos;
+        }
+        return E_POINTER;
     }
     HRESULT WINAPI Skip(ULONG celt) override
     {
@@ -18414,15 +18457,25 @@ public:
         }
         ULONG done = (ULONG)ctx->ptrs.size();
         bool ok = true;
-        if (done > 0) ok = tt_probe_poke_copy(pelt, ctx->ptrs.data(), (size_t)done * sizeof(ISpObjectToken_ *));
-        if (ok && pceltFetched && !p4_poke(pceltFetched, done)) ok = false;
+        if (pceltFetched && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pceltFetched), done))
+            ok = false;
+        if (ok && done > 0) {
+            size_t copy_bytes = (size_t)done * sizeof(ISpObjectToken_ *);
+            if (!tt_probe_poke_copy(pelt, ctx->ptrs.data(), copy_bytes)) {
+                ok = false;
+                if (pceltFetched) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pceltFetched), 0u);
+                p4_wipe_guest_rollback(pelt, copy_bytes);
+            }
+        }
         if (ok) {
             ctx->ptrs.clear();
-        } else if (done > 0) {
-            (void)p4_poke_zero(pelt, (size_t)done * sizeof(ISpObjectToken_ *));
+            return (done == celt) ? S_OK : S_FALSE;
         }
-        if (!ok) return E_POINTER;
-        return (done == celt) ? S_OK : S_FALSE;
+        if (take > 0) {
+            tt::SysvScopedLock l(mu_);
+            if (pos_ == start_pos + (ULONG)take) pos_ = start_pos;
+        }
+        return E_POINTER;
     }
     HRESULT WINAPI Skip(ULONG celt) override
     {

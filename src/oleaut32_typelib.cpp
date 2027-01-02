@@ -649,7 +649,11 @@ public:
     ULONG addref_sysv();
     ULONG release_sysv();
     HRESULT WINAPI GetTypeAttr(TYPEATTR **out) override;
-    HRESULT WINAPI GetTypeComp(ITypeComp **out) override { if (!out) return E_INVALIDARG; comp.AddRef(); *out = &comp; return S_OK; }
+    HRESULT WINAPI GetTypeComp(ITypeComp **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        return tt::com_publish(out, &comp);
+    }
     HRESULT WINAPI GetFuncDesc(UINT i, FUNCDESC **out) override;
     HRESULT WINAPI GetVarDesc(UINT i, VARDESC **out) override;
     HRESULT WINAPI GetNames(MEMBERID id, BSTR *names, UINT max, UINT *got) override;
@@ -660,7 +664,11 @@ public:
     HRESULT WINAPI GetDocumentation(MEMBERID id, BSTR *name, BSTR *doc, DWORD *ctx, BSTR *file) override;
     HRESULT WINAPI GetDllEntry(MEMBERID id, int ik, BSTR *dll, BSTR *name, WORD *ord) override;
     HRESULT WINAPI GetRefTypeInfo(HREFTYPE h, ITypeInfo **out) override;
-    HRESULT WINAPI AddressOfMember(MEMBERID, int, void **pp) override { if (pp) *pp = nullptr; return kind == TKIND_MODULE ? TYPE_E_DLLFUNCTIONNOTFOUND : TYPE_E_BADMODULEKIND; }
+    HRESULT WINAPI AddressOfMember(MEMBERID, int, void **pp) override
+    {
+        if (pp && !tt::com_clear(pp)) return E_POINTER;
+        return kind == TKIND_MODULE ? TYPE_E_DLLFUNCTIONNOTFOUND : TYPE_E_BADMODULEKIND;
+    }
     HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override;
     HRESULT WINAPI GetMops(MEMBERID, BSTR *m) override
     {
@@ -678,8 +686,16 @@ public:
     void WINAPI ReleaseTypeAttr(TYPEATTR *a) override { tt_heap_free(a); }
     void WINAPI ReleaseFuncDesc(FUNCDESC *f) override;
     void WINAPI ReleaseVarDesc(VARDESC *v) override;
-    HRESULT WINAPI GetTypeKind(int *k) override { if (!k) return E_INVALIDARG; *k = kind; return S_OK; }
-    HRESULT WINAPI GetTypeFlags(ULONG *f) override { if (!f) return E_INVALIDARG; *f = flags; return S_OK; }
+    HRESULT WINAPI GetTypeKind(int *k) override
+    {
+        if (!k) return E_INVALIDARG;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(k), static_cast<uint32_t>(kind)) ? S_OK : E_POINTER;
+    }
+    HRESULT WINAPI GetTypeFlags(ULONG *f) override
+    {
+        if (!f) return E_INVALIDARG;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(f), static_cast<uint32_t>(flags)) ? S_OK : E_POINTER;
+    }
     HRESULT WINAPI GetFuncIndexOfMemId(MEMBERID id, int ik, UINT *idx) override;
     HRESULT WINAPI GetVarIndexOfMemId(MEMBERID id, UINT *idx) override;
     HRESULT WINAPI GetCustData(const GUID &g, VARIANT *v) override;
@@ -1000,7 +1016,7 @@ TypeInfoImpl *our_info(ITypeInfo *ti)
  * (GetRefTypeOfImplType(-1)), or an offset into the import table | 1 (a type of another library) */
 HRESULT TypeLibImpl::ref_info(HREFTYPE h, ITypeInfo **out)
 {
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (h == (HREFTYPE)-1) return TYPE_E_ELEMENTNOTFOUND;
     if (!(h & 1)) {
         bool view = h & 2;
@@ -1008,7 +1024,11 @@ HRESULT TypeLibImpl::ref_info(HREFTYPE h, ITypeInfo **out)
         if (o % 0x64 || o / 0x64 >= infos.size()) return TYPE_E_ELEMENTNOTFOUND;
         TypeInfoImpl *t = (view && ifaces[o / 0x64]) ? ifaces[o / 0x64] : infos[o / 0x64];
         if (!t) return TYPE_E_ELEMENTNOTFOUND;
-        t->addref_sysv(); *out = t;
+        t->addref_sysv();
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), t)) {
+            t->release_sysv();
+            return E_POINTER;
+        }
         return S_OK;
     }
     Reader rd(L);
@@ -1651,22 +1671,59 @@ HRESULT WINAPI TypeInfoImpl::GetDocumentation2(MEMBERID id, LCID, BSTR *hs, DWOR
     for (size_t i = 0, n = nfuncs(); i < n && !found; i++) { const Func *f = func(i); if (f->memid == id) { dc = f->doc; c = f->helpstrctx; found = true; } }
     for (const Var &v : t->vars) if (!found && v.memid == id) { dc = v.doc; c = v.helpstrctx; found = true; }
     if (!found) return TYPE_E_ELEMENTNOTFOUND;
-    if (hs) *hs = bstr(dc);
-    if (ctx) *ctx = c;
-    if (dll) *dll = bstr(lib->L.helpdll);
+    if ((hs && !tt_mem_writable(hs, sizeof(*hs))) ||
+        (ctx && !tt_mem_writable(ctx, sizeof(*ctx))) ||
+        (dll && !tt_mem_writable(dll, sizeof(*dll))))
+        return E_POINTER;
+    BSTR bh = hs ? bstr(dc) : nullptr;
+    if (hs && dc && !bh) return E_OUTOFMEMORY;
+    BSTR bd = dll ? bstr(lib->L.helpdll) : nullptr;
+    if (dll && lib->L.helpdll && !bd) { if (bh) tt_SysFreeString(bh); return E_OUTOFMEMORY; }
+    if ((hs && !tt::com_poke_ptr_ms(reinterpret_cast<void **>(hs), bh)) ||
+        (ctx && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(ctx), c)) ||
+        (dll && !tt::com_poke_ptr_ms(reinterpret_cast<void **>(dll), bd))) {
+        if (hs) tt::com_clear(hs);
+        if (dll) tt::com_clear(dll);
+        if (bh) tt_SysFreeString(bh);
+        if (bd) tt_SysFreeString(bd);
+        return E_POINTER;
+    }
     return S_OK;
+}
+[[gnu::noinline, gnu::section(".text"), gnu::no_stack_protector]]
+static WINAPI bool tlb_poke_u16_ms(WORD *dst, WORD val)
+{
+    return dst && tt_probe_poke_copy(dst, &val, sizeof(val));
 }
 HRESULT WINAPI TypeInfoImpl::GetDllEntry(MEMBERID id, int ik, BSTR *dll, BSTR *name, WORD *ord)
 {
-    if (dll) *dll = nullptr;
-    if (name) *name = nullptr;
-    if (ord) *ord = 0;
+    if ((dll && !tt_mem_writable(dll, sizeof(*dll))) ||
+        (name && !tt_mem_writable(name, sizeof(*name))) ||
+        (ord && !tt_mem_writable(ord, sizeof(*ord))))
+        return E_POINTER;
+    if ((dll && !tt::com_clear(dll)) ||
+        (name && !tt::com_clear(name)) ||
+        (ord && !tlb_poke_u16_ms(ord, 0u)))
+        return E_POINTER;
     if (kind != TKIND_MODULE) return TYPE_E_BADMODULEKIND;
     for (const Func &f : t->funcs) {
         if (f.memid != id || !(f.invkind & ik)) continue;
-        if (dll) *dll = bstr(t->dllname ? t->dllname : (t->doc ? t->doc : t->name));
-        if (f.entry_ord >= 0) { if (ord) *ord = (WORD)f.entry_ord; }
-        else if (name) *name = bstr(f.entry ? f.entry : f.name);
+        const WCHAR *dn = t->dllname ? t->dllname : (t->doc ? t->doc : t->name);
+        BSTR bd = dll ? bstr(dn) : nullptr;
+        if (dll && dn && !bd) return E_OUTOFMEMORY;
+        const WCHAR *en = (f.entry_ord < 0) ? (f.entry ? f.entry : f.name) : nullptr;
+        BSTR bn = (name && f.entry_ord < 0) ? bstr(en) : nullptr;
+        if (name && f.entry_ord < 0 && en && !bn) { if (bd) tt_SysFreeString(bd); return E_OUTOFMEMORY; }
+        WORD ov = f.entry_ord >= 0 ? (WORD)f.entry_ord : 0;
+        if ((dll && !tt::com_poke_ptr_ms(reinterpret_cast<void **>(dll), bd)) ||
+            (f.entry_ord >= 0 && ord && !tlb_poke_u16_ms(ord, ov)) ||
+            (f.entry_ord < 0 && name && !tt::com_poke_ptr_ms(reinterpret_cast<void **>(name), bn))) {
+            if (dll) tt::com_clear(dll);
+            if (name) tt::com_clear(name);
+            if (bd) tt_SysFreeString(bd);
+            if (bn) tt_SysFreeString(bn);
+            return E_POINTER;
+        }
         return S_OK;
     }
     return TYPE_E_ELEMENTNOTFOUND;
@@ -1676,35 +1733,43 @@ HRESULT WINAPI TypeInfoImpl::GetDllEntry(MEMBERID id, int ik, BSTR *dll, BSTR *n
 HRESULT WINAPI TypeInfoImpl::GetRefTypeOfImplType(UINT i, HREFTYPE *out)
 {
     if (!out) return E_INVALIDARG;
-    if (dual_disp() && i == (UINT)-1) { *out = (HREFTYPE)-2; return S_OK; }   /* the interface view */
-    if (kind == TKIND_DISPATCH) {
+    HREFTYPE hr = 0;
+    if (dual_disp() && i == (UINT)-1) {
+        hr = (HREFTYPE)-2;   /* the interface view */
+    } else if (kind == TKIND_DISPATCH) {
         if (i) return TYPE_E_ELEMENTNOTFOUND;
         /* always IDispatch (the library's own reference to it, or the dual's base when there is none) */
-        if (lib->L.dispatch_href != -1) { *out = (HREFTYPE)lib->L.dispatch_href; return S_OK; }
-        if (t->impls.empty()) return TYPE_E_ELEMENTNOTFOUND;
-        *out = t->impls[0].href;
-        return S_OK;
+        if (lib->L.dispatch_href != -1) hr = (HREFTYPE)lib->L.dispatch_href;
+        else if (t->impls.empty()) return TYPE_E_ELEMENTNOTFOUND;
+        else hr = t->impls[0].href;
+    } else {
+        if (i >= t->impls.size()) return TYPE_E_ELEMENTNOTFOUND;
+        hr = t->impls[i].href;
+        if (kind == TKIND_INTERFACE && !(hr & 1)) {
+            HREFTYPE o = hr & ~3u;
+            if (o % 0x64 == 0 && o / 0x64 < lib->ifaces.size() && lib->ifaces[o / 0x64]) hr = o | 2;
+        }
     }
-    if (i >= t->impls.size()) return TYPE_E_ELEMENTNOTFOUND;
-    HREFTYPE hr = t->impls[i].href;
-    if (kind == TKIND_INTERFACE && !(hr & 1)) {
-        HREFTYPE o = hr & ~3u;
-        if (o % 0x64 == 0 && o / 0x64 < lib->ifaces.size() && lib->ifaces[o / 0x64]) hr = o | 2;
-    }
-    *out = hr;
-    return S_OK;
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(out), static_cast<uint32_t>(hr)) ? S_OK : E_POINTER;
 }
 HRESULT WINAPI TypeInfoImpl::GetImplTypeFlags(UINT i, INT *out)
 {
     if (!out) return E_INVALIDARG;
-    if (kind == TKIND_DISPATCH ? i != 0 : i >= t->impls.size()) { *out = 0; return TYPE_E_ELEMENTNOTFOUND; }
-    *out = kind == TKIND_COCLASS ? t->impls[i].flags : 0;
-    return S_OK;
+    if (kind == TKIND_DISPATCH ? i != 0 : i >= t->impls.size()) {
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(out), 0u)) return E_POINTER;
+        return TYPE_E_ELEMENTNOTFOUND;
+    }
+    INT f = kind == TKIND_COCLASS ? t->impls[i].flags : 0;
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(out), static_cast<uint32_t>(f)) ? S_OK : E_POINTER;
 }
 HRESULT WINAPI TypeInfoImpl::GetRefTypeInfo(HREFTYPE h, ITypeInfo **out)
 {
     if (!out) return E_INVALIDARG;
-    if ((h == (HREFTYPE)-1 || h == (HREFTYPE)-2) && dual_disp()) { TypeInfoImpl *v = iface(); v->AddRef(); *out = v; return S_OK; }   /* (Windows) */
+    if (!tt::com_clear(out)) return E_POINTER;
+    if ((h == (HREFTYPE)-1 || h == (HREFTYPE)-2) && dual_disp()) {
+        TypeInfoImpl *v = iface();
+        return v ? tt::com_publish(out, v) : TYPE_E_ELEMENTNOTFOUND;
+    }   /* (Windows) */
     if ((h & 0xFC000000u) != 0 && has_disp_funcs()) {
         build_disp();
         size_t oidx = (size_t)((h >> 26) - 1);
@@ -1715,27 +1780,36 @@ HRESULT WINAPI TypeInfoImpl::GetRefTypeInfo(HREFTYPE h, ITypeInfo **out)
 HRESULT WINAPI TypeInfoImpl::CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = nullptr;
+    if (!tt_poke_zero(out, sizeof(*out))) return E_POINTER;
     if (kind != TKIND_COCLASS) return TYPE_E_WRONGTYPEKIND;
     typedef HRESULT (WINAPI *cci_t)(const GUID &, tt::IUnknown *, DWORD, const GUID &, void **);
     return API_FN("ole32", "CoCreateInstance", cci_t)(t->guid, outer, 0x17 /* CLSCTX_ALL */, iid, out);
 }
 HRESULT WINAPI TypeInfoImpl::GetContainingTypeLib(ITypeLib **tl, UINT *idx)
 {
-    if (tl) { lib->AddRef(); *tl = lib; }
-    if (idx) *idx = (UINT)t->index;
+    if ((tl && !tt_mem_writable(tl, sizeof(*tl))) || (idx && !tt_mem_writable(idx, sizeof(*idx))))
+        return E_POINTER;
+    if (idx && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(idx), static_cast<uint32_t>(t->index)))
+        return E_POINTER;
+    if (tl) return tt::com_publish(tl, lib);
     return S_OK;
 }
 HRESULT WINAPI TypeInfoImpl::GetFuncIndexOfMemId(MEMBERID id, int ik, UINT *idx)
 {
     if (!idx) return E_INVALIDARG;
-    for (size_t i = 0, n = nfuncs(); i < n; i++) { const Func *f = func(i); if (f->memid == id && (f->invkind & ik)) { *idx = (UINT)i; return S_OK; } }
+    for (size_t i = 0, n = nfuncs(); i < n; i++) {
+        const Func *f = func(i);
+        if (f->memid == id && (f->invkind & ik))
+            return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(idx), static_cast<uint32_t>(i)) ? S_OK : E_POINTER;
+    }
     return TYPE_E_ELEMENTNOTFOUND;
 }
 HRESULT WINAPI TypeInfoImpl::GetVarIndexOfMemId(MEMBERID id, UINT *idx)
 {
     if (!idx) return E_INVALIDARG;
-    for (size_t i = 0; i < t->vars.size(); i++) if (t->vars[i].memid == id) { *idx = (UINT)i; return S_OK; }
+    for (size_t i = 0; i < t->vars.size(); i++)
+        if (t->vars[i].memid == id)
+            return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(idx), static_cast<uint32_t>(i)) ? S_OK : E_POINTER;
     return TYPE_E_ELEMENTNOTFOUND;
 }
 HRESULT WINAPI TypeInfoImpl::GetCustData(const GUID &g, VARIANT *v) { return cust_get(lib, t->cust, g, v); }

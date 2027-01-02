@@ -31651,3 +31651,7 @@ src/windows_storage.cpp                ^test_h90_p1_av2_1440\b
 src/wmi.cpp                            ^test_h90_p1_av2_1440\b
 src/d3dcompiler.cpp                    ^test_h90_p1_av2_1440\b
 tests/test_h90_p1_av2_1440.c           ^test_h90_p1_av2_1440\b
+# test_h90_p1_av3_1440: Bug Hunt 90 P1 AV3 (H90-AV-04 + H90-AV-07: p4_com_classes SAPI/msident enums, oleaut32_typelib TypeInfoImpl)
+src/p4_com_classes.cpp                 ^test_h90_p1_av3_1440\b
+src/oleaut32_typelib.cpp               ^test_h90_p1_av3_1440\b
+tests/test_h90_p1_av3_1440.c           ^test_h90_p1_av3_1440\b
