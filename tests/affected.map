@@ -31266,3 +31266,8 @@ src/p4_com_classes.cpp                 ^test_h87_p3_com21_1440\b
 src/rpcrt4_ext.cpp                     ^test_h87_p3_com21_1440\b
 src/p3_kernel_sat.cpp                  ^test_h87_p3_com21_1440\b
 tests/test_h87_p3_com21_1440.c         ^test_h87_p3_com21_1440\b
+# test_h87_p3_com23_1440: Bug Hunt 87 P3 COM23 (H84-AV-12 Part 23 dmusic/dplay/mf_ext out-params + SysvScopedLock sweep)
+src/dmusic.cpp                         ^test_h87_p3_com23_1440\b
+src/dplay.cpp                          ^test_h87_p3_com23_1440\b
+src/mf_ext.cpp                         ^test_h87_p3_com23_1440\b
+tests/test_h87_p3_com23_1440.c         ^test_h87_p3_com23_1440\b
