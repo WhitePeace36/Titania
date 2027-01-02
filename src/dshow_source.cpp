@@ -21,6 +21,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_cold.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/dib.h"
 #include "util/file_url.h"
@@ -38,6 +39,10 @@
 #include <algorithm>
 #include <deque>
 
+
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 namespace ds {
 namespace {
@@ -111,8 +116,8 @@ public:
     }
     HRESULT query_extra(const GUID &iid, void **out) override
     {
-        if (iid == IID_IAsyncReader) { AddRef(); *out = &reader_; return S_OK; }
-        *out = nullptr;
+        if (iid == IID_IAsyncReader) return tt::com_publish(out, &reader_, this);
+        if (!tt::com_clear(out)) return E_POINTER;
         return E_NOINTERFACE;
     }
 };
@@ -157,26 +162,51 @@ public:
             if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
             return (ULONG)r;
         }
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-            const GUID *piid = tt_refiid_ptr(iid);
-            if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-            if (*piid == IID_IUnknown || *piid == IID_IEnumPins) { AddRef(); *out = this; return S_OK; }
-            *out = nullptr;
+            if (!tt::com_clear(out)) return E_POINTER;
+            GUID g{};
+            if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
+            if (g == IID_IUnknown || g == IID_IEnumPins)
+                return tt::com_publish(out, static_cast<IEnumPins_ *>(this), this);
             return E_NOINTERFACE;
         }
-        HRESULT WINAPI Next(ULONG n, IPin_ **out, ULONG *got) override
+        HRESULT WINAPI TT_NOSP Next(ULONG n, IPin_ **out, ULONG *got) override
         {
             if (!out) return E_POINTER;
             if (n > 1 && !got) return E_INVALIDARG;
+            if (n && ((size_t)n > SIZE_MAX / sizeof(*out) || !tt_mem_writable(out, (size_t)n * sizeof(*out))))
+                return E_POINTER;
+            if (got && !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
+            IPin_ *const *pins = snap_.data();
+            size_t total = snap_.size();
+            size_t start_pos = pos_;
             ULONG k = 0;
-            while (k < n && pos_ < snap_.size()) {
-                out[k] = snap_[pos_++];
-                out[k]->AddRef();
+            while (k < n && pos_ < total) {
+                IPin_ *p = pins[pos_];
+                p->AddRef();
+                if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(&out[k]), p)) {
+                    p->Release();
+                    while (k > 0) {
+                        k--;
+                        tt::com_poke_ptr_ms(reinterpret_cast<void **>(&out[k]), nullptr);
+                        pins[start_pos + k]->Release();
+                    }
+                    pos_ = start_pos;
+                    return E_POINTER;
+                }
+                pos_++;
                 k++;
             }
-            if (got) *got = k;
+            if (got && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(got), k)) {
+                while (k > 0) {
+                    k--;
+                    tt::com_poke_ptr_ms(reinterpret_cast<void **>(&out[k]), nullptr);
+                    pins[start_pos + k]->Release();
+                }
+                pos_ = start_pos;
+                return E_POINTER;
+            }
             return k == n ? S_OK : S_FALSE;
         }
         HRESULT WINAPI Skip(ULONG n) override
@@ -195,14 +225,12 @@ public:
         }
         HRESULT WINAPI Clone(IEnumPins_ **out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+            if (!tt::com_clear(out)) return E_POINTER;
             std::vector<IPin_ *> copy;
             if (!tt::try_vec_grow(copy, snap_.size())) return E_OUTOFMEMORY;
             copy.assign(snap_.begin(), snap_.end());
             IEnumPins_ *ep = new (std::nothrow) AsyncEnumPins(f_, std::move(copy), pos_);
-            if (!ep) return E_OUTOFMEMORY;
-            if (!tt_poke_copy(out, &ep, sizeof(ep))) { ep->Release(); return E_POINTER; }
-            return S_OK;
+            return tt::com_publish_owned(out, ep);
         }
     };
     AsyncPin *out_ = nullptr;
@@ -259,9 +287,7 @@ public:
     }
     HRESULT WINAPI EnumPins(IEnumPins_ **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        IEnumPins_ *z = nullptr;
-        if (!tt_poke_copy(out, &z, sizeof(z))) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         std::vector<IPin_ *> snap;
         {
             tt::UnwindLock l(lock_);
@@ -269,9 +295,7 @@ public:
             snap.assign(pins_.begin(), pins_.end());
         }
         IEnumPins_ *ep = new (std::nothrow) AsyncEnumPins(this, std::move(snap), 0);
-        if (!ep) return E_OUTOFMEMORY;
-        if (!tt_poke_copy(out, &ep, sizeof(ep))) { ep->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, ep);
     }
     LONGLONG file_size()
     {
@@ -283,16 +307,17 @@ public:
     }
     HRESULT query_extra(const GUID &iid, void **out) override
     {
-        if (iid == IID_IFileSourceFilter) { AddRef(); *out = &fs_; return S_OK; }
-        *out = nullptr;
+        if (iid == IID_IFileSourceFilter) return tt::com_publish(out, &fs_, this);
+        if (!tt::com_clear(out)) return E_POINTER;
         return E_NOINTERFACE;
     }
     HRESULT read(LONGLONG pos, LONG len, BYTE *buf, LONG *got)
     {
-        tt::SysvScopedLock l(io_lock_);
         *got = 0;
-        if (!file_) return E_UNEXPECTED;
         if (pos < 0 || len < 0) return E_INVALIDARG;
+        if (len > 0 && (!buf || !tt_mem_writable(buf, (size_t)len))) return E_POINTER;
+        tt::SysvScopedLock l(io_lock_);
+        if (!file_) return E_UNEXPECTED;
         if (!w32.SetFilePointerEx(file_, pos, nullptr, 0 /* FILE_BEGIN */)) return E_FAIL;
         DWORD n = 0;
         if (!w32.ReadFile(file_, buf, (DWORD)len, &n, nullptr)) return E_FAIL;
@@ -301,25 +326,35 @@ public:
     }
     HRESULT load(const WCHAR *file, const AM_MEDIA_TYPE *mt)
     {
-        if (!file) return E_POINTER;
-        WCHAR *dup_path = co_wcsdup(file);
+        std::u16string file_snap;
+        bool oom = false;
+        if (!file || !tt_peek_guest_wstr(file, file_snap, false, &oom))
+            return oom ? E_OUTOFMEMORY : E_POINTER;
+        const WCHAR *file_w = reinterpret_cast<const WCHAR *>(file_snap.c_str());
         AM_MEDIA_TYPE tmp_mt{};
-        if (mt && mt_copy(&tmp_mt, mt) < 0) {
-            if (dup_path) tt_CoTaskMemFree(dup_path);
+        if (mt) {
+            HRESULT mhr = mt_copy(&tmp_mt, mt);
+            if (mhr < 0) return mhr;
+        }
+        WCHAR *dup_path = co_wcsdup(file_w);
+        if (!dup_path) {
+            mt_free(&tmp_mt);
             return E_OUTOFMEMORY;
         }
+        bool already_loaded = false;
         {
             tt::UnwindLock l(lock_);
-            if (file_) {
-                if (dup_path) tt_CoTaskMemFree(dup_path);
-                mt_free(&tmp_mt);
-                return E_UNEXPECTED;   /* loaded once */
-            }
+            already_loaded = (file_ != nullptr);
+        }
+        if (already_loaded) {
+            tt_CoTaskMemFree(dup_path);
+            mt_free(&tmp_mt);
+            return E_UNEXPECTED;   /* loaded once */
         }
         std::u16string dec, raw;
         bool is_file = false;
         HANDLE h = INVALID_HANDLE_VALUE;
-        if (tt_file_url_to_win_path(std::u16string(reinterpret_cast<const char16_t *>(file)), &dec, &raw, &is_file)) {
+        if (tt_file_url_to_win_path(file_snap, &dec, &raw, &is_file)) {
             const std::u16string &first = is_file ? dec : raw;
             const std::u16string &second = is_file ? raw : dec;
             if (!first.empty())
@@ -329,7 +364,7 @@ public:
                 h = w32.CreateFileW(reinterpret_cast<const WCHAR *>(second.c_str()), 0x80000000, 1 | 2 | 4, nullptr,
                                     3, 0x80, nullptr);
         } else {
-            h = w32.CreateFileW(file, 0x80000000 /* GENERIC_READ */, 1 | 2 | 4 /* FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE */, nullptr,
+            h = w32.CreateFileW(file_w, 0x80000000 /* GENERIC_READ */, 1 | 2 | 4 /* FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE */, nullptr,
                                 3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
         }
         if (h == INVALID_HANDLE_VALUE || !h) {
@@ -400,9 +435,11 @@ public:
 
 HRESULT AsyncPin::check_type(const AM_MEDIA_TYPE *mt)
 {
+    AM_MEDIA_TYPE snap{};
+    if (!mt || !tt_peek_copy(&snap, mt, sizeof(snap))) return S_FALSE;
     AsyncReaderFilter *f = (AsyncReaderFilter *)filter_;
-    if (mt->majortype != f->type_.majortype) return S_FALSE;
-    if (!(f->type_.subtype == GUID_NULL_) && mt->subtype == GUID_NULL_) return S_FALSE;
+    if (snap.majortype != f->type_.majortype) return S_FALSE;
+    if (!(f->type_.subtype == GUID_NULL_) && snap.subtype == GUID_NULL_) return S_FALSE;
     return S_OK;
 }
 HRESULT AsyncPin::get_type(int i, AM_MEDIA_TYPE *mt)
@@ -421,10 +458,8 @@ ULONG AsyncReader::Release() { return pin_->Release(); }
 HRESULT AsyncReader::RequestAllocator(IMemAllocator_ *preferred, ALLOCATOR_PROPERTIES *props, IMemAllocator_ **actual)
 {
     if (!props || !actual) return E_POINTER;
-    if (!tt_mem_readable(props, sizeof(*props)) || !tt_mem_writable(actual, sizeof(*actual)))
+    if (!tt_mem_readable(props, sizeof(*props)) || !tt::com_clear(actual))
         return E_POINTER;
-    IMemAllocator_ *null_a = nullptr;
-    if (!tt_probe_poke_copy(actual, &null_a, sizeof(null_a))) return E_POINTER;
     ALLOCATOR_PROPERTIES req{}, got{};
     if (!tt_probe_peek_copy(&req, props, sizeof(req))) return E_POINTER;
     if (preferred && !tt_probe_com_iface(preferred, 4, true)) return E_INVALIDARG;
@@ -435,11 +470,7 @@ HRESULT AsyncReader::RequestAllocator(IMemAllocator_ *preferred, ALLOCATOR_PROPE
         { tt::AppCall app; phr = preferred->SetProperties(&req, &got); }
         if (phr >= 0) {
             { tt::AppCall app; preferred->AddRef(); }
-            if (!tt_probe_poke_copy(actual, &preferred, sizeof(preferred))) {
-                tt::com_release_safe(preferred);
-                return E_POINTER;
-            }
-            return S_OK;
+            return tt::com_publish_guest_owned(actual, preferred);
         }
     }
     IMemAllocator_ *a = nullptr;
@@ -447,11 +478,7 @@ HRESULT AsyncReader::RequestAllocator(IMemAllocator_ *preferred, ALLOCATOR_PROPE
     if (hr < 0) return hr;
     hr = a->SetProperties(&req, &got);
     if (hr < 0) { a->Release(); return hr; }
-    if (!tt_probe_poke_copy(actual, &a, sizeof(a))) {
-        a->Release();
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish_owned(actual, a);
 }
 static HRESULT sample_range(IMediaSample_ *s, LONGLONG *pos, LONG *len)
 {
@@ -516,10 +543,8 @@ HRESULT AsyncReader::WaitForNext(DWORD timeout, IMediaSample_ **s, DWORD_PTR *us
 {
     if (!s || !user || !tt_mem_writable(s, sizeof(*s)) || !tt_mem_writable(user, sizeof(*user)))
         return E_POINTER;
-    IMediaSample_ *null_s = nullptr;
-    DWORD_PTR zero_u = 0;
-    if (!tt_probe_poke_copy(s, &null_s, sizeof(null_s)) ||
-        !tt_probe_poke_copy(user, &zero_u, sizeof(zero_u)))
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(s), nullptr) ||
+        !tt::com_poke_ptr_ms(reinterpret_cast<void **>(user), nullptr))
         return E_POINTER;
     AsyncReaderFilter *f = (AsyncReaderFilter *)pin_->filter_;
     bool got = false;
@@ -547,9 +572,9 @@ HRESULT AsyncReader::WaitForNext(DWORD timeout, IMediaSample_ **s, DWORD_PTR *us
         hr = f->flushing_ ? VFW_E_WRONG_STATE : got ? S_OK : VFW_E_TIMEOUT;
     }
     if (got) {
-        if (!tt_probe_poke_copy(s, &d.first, sizeof(d.first)) ||
-            !tt_probe_poke_copy(user, &d.second, sizeof(d.second))) {
-            tt_probe_poke_copy(s, &null_s, sizeof(null_s));
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(s), d.first) ||
+            !tt::com_poke_ptr_ms(reinterpret_cast<void **>(user), reinterpret_cast<void *>(d.second))) {
+            tt::com_poke_ptr_ms(reinterpret_cast<void **>(s), nullptr);
             tt::com_release_safe(d.first);
             return E_POINTER;
         }
@@ -616,12 +641,11 @@ HRESULT FileSource::QueryInterface(const GUID &iid, void **out) { return f_->Que
 ULONG FileSource::AddRef() { return f_->AddRef(); }
 ULONG FileSource::Release() { return f_->Release(); }
 HRESULT FileSource::Load(const WCHAR *file, const AM_MEDIA_TYPE *mt) { return f_->load(file, mt); }
-static bool zero_out(WCHAR **p) { WCHAR *z = nullptr; return tt_probe_poke_copy(p, &z, sizeof(z)); }
 HRESULT FileSource::GetCurFile(WCHAR **file, AM_MEDIA_TYPE *mt)
 {
     if (!file || !tt_mem_writable(file, sizeof(*file))) return E_POINTER;
     if (mt && !tt_mem_writable(mt, sizeof(*mt))) return E_POINTER;
-    if (!zero_out(file)) return E_POINTER;
+    if (!tt_poke_zero(file, sizeof(*file))) return E_POINTER;
     FilterPin self_pin(f_);
     WCHAR *dup = nullptr;
     AM_MEDIA_TYPE type_snap{};
@@ -709,10 +733,9 @@ HRESULT FileSource::GetCurFile(WCHAR **file, AM_MEDIA_TYPE *mt)
         cleanup();
         return E_POINTER;
     }
-    if (!tt_probe_poke_copy(file, &dup, sizeof(dup))) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(file), dup)) {
         if (mt) {
-            AM_MEDIA_TYPE zero_mt{};
-            tt_probe_poke_copy(mt, &zero_mt, sizeof(zero_mt));
+            tt_poke_zero(mt, sizeof(*mt));
         }
         cleanup();
         return E_POINTER;
@@ -727,12 +750,11 @@ HRESULT FileSource::GetCurFile(WCHAR **file, AM_MEDIA_TYPE *mt)
 
 static HRESULT create_async_reader_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-    if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
-    return tt::finish_agg(new (std::nothrow) AsyncReaderFilter(), outer, *piid, out);
+    if (!tt::com_clear(out)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_POINTER;
+    if (outer && !(g == IID_IUnknown)) return E_NOINTERFACE;
+    return tt::finish_agg(new (std::nothrow) AsyncReaderFilter(), outer, g, out);
 }
 HRESULT create_async_reader(const GUID &iid, void **out)
 {
@@ -829,54 +851,76 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
-    HRESULT WINAPI GetCapabilities(DWORD *c) override { if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER; *c = 0x3F; return S_OK; }
-    HRESULT WINAPI CheckCapabilities(DWORD *c) override
+    HRESULT WINAPI TT_NOSP GetCapabilities(DWORD *c) override
     {
-        if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
-        DWORD want = *c; *c &= 0x3F;
-        return !*c ? E_FAIL : *c == want ? S_OK : S_FALSE;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(c), 0x3Fu) ? S_OK : E_POINTER;
     }
-    HRESULT WINAPI IsFormatSupported(const GUID *f) override { if (!f || !tt_mem_readable(f, sizeof(*f))) return E_POINTER; return *f == TIME_FORMAT_MEDIA_TIME ? S_OK : S_FALSE; }
-    HRESULT WINAPI QueryPreferredFormat(GUID *f) override { if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER; *f = TIME_FORMAT_MEDIA_TIME; return S_OK; }
-    HRESULT WINAPI GetTimeFormat(GUID *f) override { if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER; *f = TIME_FORMAT_MEDIA_TIME; return S_OK; }
-    HRESULT WINAPI IsUsingTimeFormat(const GUID *f) override { if (!f || !tt_mem_readable(f, sizeof(*f))) return E_POINTER; return *f == TIME_FORMAT_MEDIA_TIME ? S_OK : S_FALSE; }
-    HRESULT WINAPI SetTimeFormat(const GUID *f) override { if (!f || !tt_mem_readable(f, sizeof(*f))) return E_POINTER; return *f == TIME_FORMAT_MEDIA_TIME ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI GetDuration(LONGLONG *d) override;
-    HRESULT WINAPI GetStopPosition(LONGLONG *s) override;
-    HRESULT WINAPI GetCurrentPosition(LONGLONG *c) override;
-    HRESULT WINAPI ConvertTimeFormat(LONGLONG *t, const GUID *tf, LONGLONG src, const GUID *sf) override
+    HRESULT WINAPI TT_NOSP CheckCapabilities(DWORD *c) override
+    {
+        DWORD want = 0;
+        if (!c || !tt_peek_copy(&want, c, sizeof(want))) return E_POINTER;
+        DWORD matched = want & 0x3Fu;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(c), matched)) return E_POINTER;
+        return !matched ? E_FAIL : matched == want ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI TT_NOSP IsFormatSupported(const GUID *f) override
+    {
+        GUID g{};
+        if (!tt_probe_read_guid(f, &g)) return E_POINTER;
+        return g == TIME_FORMAT_MEDIA_TIME ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI TT_NOSP QueryPreferredFormat(GUID *f) override
+    {
+        return (f && tt_poke_copy(f, &TIME_FORMAT_MEDIA_TIME, sizeof(*f))) ? S_OK : E_POINTER;
+    }
+    HRESULT WINAPI TT_NOSP GetTimeFormat(GUID *f) override
+    {
+        return (f && tt_poke_copy(f, &TIME_FORMAT_MEDIA_TIME, sizeof(*f))) ? S_OK : E_POINTER;
+    }
+    HRESULT WINAPI TT_NOSP IsUsingTimeFormat(const GUID *f) override
+    {
+        GUID g{};
+        if (!tt_probe_read_guid(f, &g)) return E_POINTER;
+        return g == TIME_FORMAT_MEDIA_TIME ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI TT_NOSP SetTimeFormat(const GUID *f) override
+    {
+        GUID g{};
+        if (!tt_probe_read_guid(f, &g)) return E_POINTER;
+        return g == TIME_FORMAT_MEDIA_TIME ? S_OK : E_INVALIDARG;
+    }
+    HRESULT WINAPI TT_NOSP GetDuration(LONGLONG *d) override;
+    HRESULT WINAPI TT_NOSP GetStopPosition(LONGLONG *s) override;
+    HRESULT WINAPI TT_NOSP GetCurrentPosition(LONGLONG *c) override;
+    HRESULT WINAPI TT_NOSP ConvertTimeFormat(LONGLONG *t, const GUID *tf, LONGLONG src, const GUID *sf) override
     {
         if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER;
-        if ((tf && !tt_mem_readable(tf, sizeof(*tf))) || (sf && !tt_mem_readable(sf, sizeof(*sf)))) return E_POINTER;
-        if ((tf && !(*tf == TIME_FORMAT_MEDIA_TIME)) || (sf && !(*sf == TIME_FORMAT_MEDIA_TIME))) return E_INVALIDARG;
-        *t = src;
-        return S_OK;
+        GUID gtf{}, gsf{};
+        if ((tf && !tt_probe_read_guid(tf, &gtf)) || (sf && !tt_probe_read_guid(sf, &gsf))) return E_POINTER;
+        if ((tf && !(gtf == TIME_FORMAT_MEDIA_TIME)) || (sf && !(gsf == TIME_FORMAT_MEDIA_TIME))) return E_INVALIDARG;
+        return tt_poke_copy(t, &src, sizeof(src)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetPositions(LONGLONG *cur, DWORD cf, LONGLONG *stop, DWORD sf) override;
-    HRESULT WINAPI GetPositions(LONGLONG *cur, LONGLONG *stop) override
-    {
-        HRESULT hr = S_OK;
-        if (cur) hr = GetCurrentPosition(cur);
-        if (stop && hr >= 0) hr = GetStopPosition(stop);
-        return hr;
-    }
-    HRESULT WINAPI GetAvailable(LONGLONG *e, LONGLONG *l) override
-    {
-        if ((e && !tt_mem_writable(e, sizeof(*e))) || (l && !tt_mem_writable(l, sizeof(*l)))) return E_POINTER;
-        if (e) *e = 0;
-        if (l) GetDuration(l);
-        return S_OK;
-    }
+    HRESULT WINAPI TT_NOSP GetPositions(LONGLONG *cur, LONGLONG *stop) override;
+    HRESULT WINAPI TT_NOSP GetAvailable(LONGLONG *e, LONGLONG *l) override;
     HRESULT WINAPI SetRate(double r) override;
-    HRESULT WINAPI GetRate(double *r) override;
-    HRESULT WINAPI GetPreroll(LONGLONG *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return S_OK; }
+    HRESULT WINAPI TT_NOSP GetRate(double *r) override;
+    HRESULT WINAPI TT_NOSP GetPreroll(LONGLONG *p) override
+    {
+        return (p && tt_poke_zero(p, sizeof(*p))) ? S_OK : E_POINTER;
+    }
 };
 
 class SplitIn final : public InputPin {
 public:
     explicit SplitIn(BaseFilter *f) : InputPin(f, DSW("Input")) {}
     bool uses_memory() override { return false; }   /* pull: IAsyncReader upstream */
-    HRESULT check_type(const AM_MEDIA_TYPE *mt) override { return mt->majortype == MEDIATYPE_Stream ? S_OK : S_FALSE; }
+    HRESULT check_type(const AM_MEDIA_TYPE *mt) override
+    {
+        GUID maj{};
+        if (!mt || !tt_peek_copy(&maj, &mt->majortype, sizeof(maj))) return S_FALSE;
+        return maj == MEDIATYPE_Stream ? S_OK : S_FALSE;
+    }
     HRESULT on_connect(IPin_ *peer) override;
     void on_disconnect() override;
 };
@@ -1431,8 +1475,7 @@ public:
             IPin_ *peer = nullptr;
             if (o->ConnectedTo(&peer) >= 0 && peer) {
                 refs.hold(peer);
-                tt::AppCall app;
-                peer->NewSegment(seg_start, seg_stop, seg_rate);
+                if (tt_probe_com_slots(peer, { 17 })) { tt::AppCall app; peer->NewSegment(seg_start, seg_stop, seg_rate); }
             }
         }
         for (auto *o : dead_snap) {
@@ -1440,8 +1483,7 @@ public:
             IPin_ *peer = nullptr;
             if (o->ConnectedTo(&peer) >= 0 && peer) {
                 refs.hold(peer);
-                tt::AppCall app;
-                peer->NewSegment(seg_start, seg_stop, seg_rate);
+                if (tt_probe_com_slots(peer, { 17 })) { tt::AppCall app; peer->NewSegment(seg_start, seg_stop, seg_rate); }
             }
         }
         bool spawn_failed = false;
@@ -1732,11 +1774,11 @@ public:
             }
         }
         for (auto *p : peers) {
-            if (tt_probe_com_slots(p, { 11 })) { tt::AppCall app; p->BeginFlush(); }
+            if (tt_probe_com_slots(p, { 15 })) { tt::AppCall app; p->BeginFlush(); }
         }
         stop_streaming(stop_u);
         for (auto *p : peers) {
-            if (tt_probe_com_slots(p, { 12 })) { tt::AppCall app; p->EndFlush(); }
+            if (tt_probe_com_slots(p, { 16 })) { tt::AppCall app; p->EndFlush(); }
         }
         bool resume = false;
         {
@@ -1751,8 +1793,8 @@ SplitOut::SplitOut(Splitter *s, int index, AVStream *st, const WCHAR *name)
     : OutputPin(s, name), s_(s), index_(index), st_(st), video_(st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {}
 HRESULT SplitOut::query_extra(const GUID &iid, void **out)
 {
-    if (iid == IID_IMediaSeeking) { AddRef(); *out = &s_->seeking_; return S_OK; }
-    *out = nullptr;
+    if (iid == IID_IMediaSeeking) return tt::com_publish(out, &s_->seeking_, this);
+    if (!tt::com_clear(out)) return E_POINTER;
     return E_NOINTERFACE;
 }
 HRESULT SplitOut::get_type(int i, AM_MEDIA_TYPE *mt)
@@ -1793,24 +1835,35 @@ HRESULT SplitOut::get_type(int i, AM_MEDIA_TYPE *mt)
 HRESULT SplitOut::check_type(const AM_MEDIA_TYPE *mt)
 {
     if (!st_) return S_FALSE;
+    AM_MEDIA_TYPE snap{};
+    if (!mt || !tt_peek_copy(&snap, mt, sizeof(snap))) return S_FALSE;
     AVCodecParameters *cp = st_->codecpar;
     if (video_) {
-        if (!(mt->majortype == MEDIATYPE_Video)) return S_FALSE;
-        const OutFormat *f = video_format(mt->subtype);
-        const BITMAPINFOHEADER_ *b = mt_bih(mt);
-        if (!f || !b || b->biHeight == INT32_MIN) return S_FALSE;
-        LONG h = b->biHeight < 0 ? -b->biHeight : b->biHeight;
-        if (h != cp->height || b->biWidth < cp->width) return S_FALSE;
-        if (b->biBitCount != f->bpp) return S_FALSE;
-        if (image_size(f, b->biWidth, h) <= 0) return S_FALSE;
+        if (!(snap.majortype == MEDIATYPE_Video)) return S_FALSE;
+        const OutFormat *f = video_format(snap.subtype);
+        if (!f || !snap.pbFormat) return S_FALSE;
+        BITMAPINFOHEADER_ b{};
+        bool has_b = false;
+        if ((snap.formattype == FORMAT_VideoInfo || snap.formattype == FORMAT_MPEGVideo) &&
+            snap.cbFormat >= sizeof(VIDEOINFOHEADER_)) {
+            has_b = tt_peek_copy(&b, snap.pbFormat + offsetof(VIDEOINFOHEADER_, bmiHeader), sizeof(b));
+        } else if (snap.formattype == FORMAT_VideoInfo2 && snap.cbFormat >= sizeof(VIDEOINFOHEADER2_)) {
+            has_b = tt_peek_copy(&b, snap.pbFormat + offsetof(VIDEOINFOHEADER2_, bmiHeader), sizeof(b));
+        }
+        if (!has_b || b.biHeight == INT32_MIN) return S_FALSE;
+        LONG h = b.biHeight < 0 ? -b.biHeight : b.biHeight;
+        if (h != cp->height || b.biWidth < cp->width) return S_FALSE;
+        if (b.biBitCount != f->bpp) return S_FALSE;
+        if (image_size(f, b.biWidth, h) <= 0) return S_FALSE;
         return S_OK;
     }
-    if (!(mt->majortype == MEDIATYPE_Audio) || !(mt->formattype == FORMAT_WaveFormatEx) || mt->cbFormat < 16 || !mt->pbFormat) return S_FALSE;
-    const WAVEFORMATEX_DS *wf = (const WAVEFORMATEX_DS *)mt->pbFormat;
-    bool pcm = mt->subtype == MEDIASUBTYPE_PCM && wf->wFormatTag == 1 && (wf->wBitsPerSample == 8 || wf->wBitsPerSample == 16);
-    bool fl = mt->subtype == MEDIASUBTYPE_IEEE_FLOAT && wf->wFormatTag == 3 && wf->wBitsPerSample == 32;
+    if (!(snap.majortype == MEDIATYPE_Audio) || !(snap.formattype == FORMAT_WaveFormatEx) || snap.cbFormat < 16 || !snap.pbFormat) return S_FALSE;
+    WAVEFORMATEX_DS wf{};
+    if (!tt_peek_copy(&wf, snap.pbFormat, 16)) return S_FALSE;
+    bool pcm = snap.subtype == MEDIASUBTYPE_PCM && wf.wFormatTag == 1 && (wf.wBitsPerSample == 8 || wf.wBitsPerSample == 16);
+    bool fl = snap.subtype == MEDIASUBTYPE_IEEE_FLOAT && wf.wFormatTag == 3 && wf.wBitsPerSample == 32;
     if (!pcm && !fl) return S_FALSE;
-    if (wf->nChannels < 1 || wf->nChannels > 8 || !wf->nSamplesPerSec || wf->nBlockAlign != wf->nChannels * wf->wBitsPerSample / 8) return S_FALSE;
+    if (wf.nChannels < 1 || wf.nChannels > 8 || !wf.nSamplesPerSec || wf.nBlockAlign != wf.nChannels * wf.wBitsPerSample / 8) return S_FALSE;
     return S_OK;
 }
 void SplitOut::buffer_props(ALLOCATOR_PROPERTIES *p)
@@ -2208,19 +2261,40 @@ void SplitIn::on_disconnect() { ((Splitter *)filter_)->remove_outputs(); }
 HRESULT SplitSeeking::QueryInterface(const GUID &iid, void **out) { return s_->QueryInterface(iid, out); }
 ULONG SplitSeeking::AddRef() { return s_->AddRef(); }
 ULONG SplitSeeking::Release() { return s_->Release(); }
-HRESULT SplitSeeking::GetDuration(LONGLONG *d) { if (!d || !tt_mem_writable(d, sizeof(*d))) return E_POINTER; *d = s_->duration_; return S_OK; }
-HRESULT SplitSeeking::GetStopPosition(LONGLONG *st)
+HRESULT WINAPI TT_NOSP SplitSeeking::GetDuration(LONGLONG *d)
+{
+    LONGLONG v = s_->duration_;
+    return (d && tt_poke_copy(d, &v, sizeof(v))) ? S_OK : E_POINTER;
+}
+HRESULT WINAPI TT_NOSP SplitSeeking::GetStopPosition(LONGLONG *st)
 {
     if (!st || !tt_mem_writable(st, sizeof(*st))) return E_POINTER;
     LONGLONG v;
     { tt::UnwindLock l(s_->lock_); v = s_->stop_; }
-    *st = v;
+    return tt_poke_copy(st, &v, sizeof(v)) ? S_OK : E_POINTER;
+}
+HRESULT WINAPI TT_NOSP SplitSeeking::GetCurrentPosition(LONGLONG *c)
+{
+    LONGLONG v = __atomic_load_n(&s_->position_, __ATOMIC_RELAXED);
+    return (c && tt_poke_copy(c, &v, sizeof(v))) ? S_OK : E_POINTER;
+}
+HRESULT WINAPI TT_NOSP SplitSeeking::GetPositions(LONGLONG *cur, LONGLONG *stop)
+{
+    if ((cur && !tt_mem_writable(cur, sizeof(*cur))) || (stop && !tt_mem_writable(stop, sizeof(*stop))))
+        return E_POINTER;
+    LONGLONG vc = cur ? __atomic_load_n(&s_->position_, __ATOMIC_RELAXED) : 0;
+    LONGLONG vs = 0;
+    if (stop) { tt::UnwindLock l(s_->lock_); vs = s_->stop_; }
+    if (cur && !tt_poke_copy(cur, &vc, sizeof(vc))) return E_POINTER;
+    if (stop && !tt_poke_copy(stop, &vs, sizeof(vs))) return E_POINTER;
     return S_OK;
 }
-HRESULT SplitSeeking::GetCurrentPosition(LONGLONG *c)
+HRESULT WINAPI TT_NOSP SplitSeeking::GetAvailable(LONGLONG *e, LONGLONG *l)
 {
-    if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
-    *c = __atomic_load_n(&s_->position_, __ATOMIC_RELAXED);
+    if ((e && !tt_mem_writable(e, sizeof(*e))) || (l && !tt_mem_writable(l, sizeof(*l)))) return E_POINTER;
+    LONGLONG d = s_->duration_;
+    if (e && !tt_poke_zero(e, sizeof(*e))) return E_POINTER;
+    if (l && !tt_poke_copy(l, &d, sizeof(d))) return E_POINTER;
     return S_OK;
 }
 /* a guest LONGLONG SetPositions reads (positioning bits) or writes back (AM_SEEKING_ReturnTime) */
@@ -2280,35 +2354,33 @@ HRESULT SplitSeeking::SetRate(double r)
     s_->rate_ = r;
     return S_OK;
 }
-HRESULT SplitSeeking::GetRate(double *r)
+HRESULT WINAPI TT_NOSP SplitSeeking::GetRate(double *r)
 {
     if (!r || !tt_mem_writable(r, sizeof(*r))) return E_POINTER;
     double v;
     { tt::UnwindLock l(s_->lock_); v = s_->rate_; }
-    *r = v;
-    return S_OK;
+    return tt_poke_copy(r, &v, sizeof(v)) ? S_OK : E_POINTER;
 }
 
 } // namespace
 
 static HRESULT create_ffmpeg_splitter_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-    if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
+    if (!tt::com_clear(out)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_POINTER;
+    if (outer && !(g == IID_IUnknown)) return E_NOINTERFACE;
     auto *s = new (std::nothrow) Splitter();
     if (!s || !s->in_) { delete s; return E_OUTOFMEMORY; }
-    return tt::finish_agg(s, outer, *piid, out);
+    return tt::finish_agg(s, outer, g, out);
 }
 HRESULT create_ffmpeg_splitter(const GUID &iid, void **out)
 {
     return create_ffmpeg_splitter_agg(nullptr, iid, out);
 }
 #else
-static HRESULT create_ffmpeg_splitter_agg(tt::IUnknown *, const GUID &, void **out) { if (out) *out = nullptr; return REGDB_E_CLASSNOTREG; }
-HRESULT create_ffmpeg_splitter(const GUID &, void **out) { if (out) *out = nullptr; return REGDB_E_CLASSNOTREG; }
+static HRESULT create_ffmpeg_splitter_agg(tt::IUnknown *, const GUID &, void **out) { if (out && !tt::com_clear(out)) return E_POINTER; return REGDB_E_CLASSNOTREG; }
+HRESULT create_ffmpeg_splitter(const GUID &, void **out) { if (out && !tt::com_clear(out)) return E_POINTER; return REGDB_E_CLASSNOTREG; }
 #endif
 
 } // namespace ds

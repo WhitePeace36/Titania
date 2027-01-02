@@ -31423,3 +31423,10 @@ src/dnsapi.cpp                         ^test_h88_p3_perf8_1440\b
 src/wgi_ff.cpp                         ^test_h88_p3_perf8_1440\b
 src/msacm.cpp                          ^test_h88_p3_perf8_1440\b
 tests/test_h88_p3_perf8_1440.c         ^test_h88_p3_perf8_1440\b
+
+# test_h88_p3_com31_1440: Bug Hunt 88 P3 COM31 (H84-AV-12 Part 31 + H87-PRF-06)
+src/dshow_source.cpp                   ^test_h88_p3_com31_1440\b
+src/qedit.cpp                          ^test_h88_p3_com31_1440\b
+src/xaudio2.cpp                        ^test_h88_p3_com31_1440\b
+src/d2d1.cpp                           ^test_h88_p3_com31_1440\b
+tests/test_h88_p3_com31_1440.c         ^test_h88_p3_com31_1440\b

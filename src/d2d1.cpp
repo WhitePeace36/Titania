@@ -27,6 +27,7 @@
 #include "d2d1_effect.h"
 #define D2D_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #include "util/call_refs.h"
+#include "util/com_publish.h"
 #include "util/guest_copy.h"
 #include "util/nosuspend.h"
 #include "util/plain_lock.h"
@@ -447,9 +448,13 @@ UINT system_dpi()
 }
 void WINAPI Factory::GetDesktopDpi(FLOAT *x, FLOAT *y)
 {
+    if ((x && !tt_mem_writable(x, sizeof(*x))) || (y && !tt_mem_writable(y, sizeof(*y)))) return;
     UINT d = system_dpi();
-    if (x && tt_mem_writable(x, sizeof(*x))) tt_poke(x, (float)d);
-    if (y && tt_mem_writable(y, sizeof(*y))) tt_poke(y, (float)d);
+    float f = (float)d;
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof(bits));
+    if (x) tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(x), bits);
+    if (y) tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(y), bits);
 }
 
 /* DXVK's d3d11.dll (as d3d10.cpp finds d3d10core) */
@@ -1450,7 +1455,7 @@ static UINT bpp_of(UINT32 fmt) { return fmt == DXGI_FORMAT_A8_UNORM_ ? 1 : fmt =
 HRESULT bitmap_create(Device *d, D2D1_SIZE_U size, const void *data, UINT32 pitch, D2D1_PIXEL_FORMAT pf, float dx, float dy,
                              UINT32 options, Bitmap **out)
 {
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (!format_ok(pf)) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
     if (size.width > MAX_BITMAP || size.height > MAX_BITMAP) return D2DERR_EXCEEDS_MAX_BITMAP_SIZE;
     if (options & ~0xFu) return E_INVALIDARG;
@@ -1458,7 +1463,12 @@ HRESULT bitmap_create(Device *d, D2D1_SIZE_U size, const void *data, UINT32 pitc
     if ((options & D2D1_BITMAP_OPTIONS_CPU_READ) && (options & D2D1_BITMAP_OPTIONS_TARGET)) return E_INVALIDARG;
     if ((options & D2D1_BITMAP_OPTIONS_CANNOT_DRAW) && !(options & (D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CPU_READ))) return E_INVALIDARG;
     if ((options & D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE) && !(options & D2D1_BITMAP_OPTIONS_TARGET)) return E_INVALIDARG;
-    if (data && pitch < size.width * bpp_of(pf.format)) return E_INVALIDARG;
+    UINT32 row_bytes = size.width * bpp_of(pf.format);
+    if (data && pitch < row_bytes) return E_INVALIDARG;
+    if (data && size.width && size.height) {
+        uint64_t need = (uint64_t)(size.height - 1u) * pitch + row_bytes;
+        if (need > (uint64_t)SIZE_MAX || !tt_mem_readable(data, (size_t)need)) return E_INVALIDARG;
+    }
     auto *b = new (std::nothrow) Bitmap(d);
     if (!b) return E_OUTOFMEMORY;
     b->w = size.width; b->h = size.height; b->pf = pf; b->dpix = dx; b->dpiy = dy; b->options = options;
@@ -1484,12 +1494,13 @@ HRESULT bitmap_create(Device *d, D2D1_SIZE_U size, const void *data, UINT32 pitc
         }
         if (FAILED(hr)) return hr;
     }
-    return d2d_publish_out(out, b);
+    b->publish();
+    return tt::com_publish_owned(out, b);
 }
 /* a bitmap over an existing texture (DXGI surfaces, swap chain buffers) */
 HRESULT bitmap_wrap(Device *d, void *tex, D2D1_PIXEL_FORMAT pf, float dx, float dy, Bitmap **out)
 {
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     d->AddRef();
     Bitmap *b = nullptr;
     HRESULT hr = S_OK;
@@ -1524,7 +1535,8 @@ HRESULT bitmap_wrap(Device *d, void *tex, D2D1_PIXEL_FORMAT pf, float dx, float 
         d->Release();
     }
     if (FAILED(hr)) return hr;
-    return d2d_publish_out(out, b);
+    b->publish();
+    return tt::com_publish_owned(out, b);
 }
 namespace {
 struct ComPin {
@@ -1697,7 +1709,7 @@ HRESULT WINAPI Bitmap::Unmap()
 /* ---- gradient stop collections: a 256-texel premultiplied ramp per D3D device ---- */
 HRESULT create_stops(Factory *f, const D2D1_GRADIENT_STOP *s, UINT32 n, UINT32 gamma, UINT32 extend, GradientStops **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<GradientStops *>(nullptr))) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     size_t sbytes = 0;
     if (!s || !n || gamma > 1 || extend > 2 || !tt::checked_mul((size_t)n, sizeof(*s), &sbytes)) return E_INVALIDARG;
     if (!tt_mem_readable(s, sbytes)) return E_INVALIDARG;
@@ -1713,8 +1725,7 @@ HRESULT create_stops(Factory *f, const D2D1_GRADIENT_STOP *s, UINT32 n, UINT32 g
     g->gamma = gamma;
     g->extend = extend;
     g->publish();
-    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, g)) { g->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, g);
 }
 
 /* ---- brushes ---- */
@@ -1824,7 +1835,7 @@ ID2D1Brush *brush_clone(const BrushCore &c)
 /* ---- colour contexts ---- */
 static HRESULT color_context_adopt(Factory *f, UINT32 space, std::unique_ptr<BYTE[]> p, UINT32 n, ID2D1ColorContext **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<ID2D1ColorContext *>(nullptr))) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (space == D2D1_COLOR_SPACE_CUSTOM) {
         if (!p || n < 128) return E_INVALIDARG;   /* no ICC header */
         if (memcmp(p.get() + 36, "acsp", 4)) return E_INVALIDARG;
@@ -1840,15 +1851,11 @@ static HRESULT color_context_adopt(Factory *f, UINT32 space, std::unique_ptr<BYT
     auto *c = new (std::nothrow) ColorContext(f, space, std::move(p), n);
     if (!c) return E_OUTOFMEMORY;
     c->publish();
-    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<ID2D1ColorContext *>(c))) {
-        c->Release();
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<ID2D1ColorContext *>(c), c);
 }
 HRESULT color_context_create(Factory *f, UINT32 space, const BYTE *profile, UINT32 n, ID2D1ColorContext **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<ID2D1ColorContext *>(nullptr))) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     std::unique_ptr<BYTE[]> p;
     UINT32 pn = 0;
     if (space == D2D1_COLOR_SPACE_CUSTOM) {
@@ -1865,7 +1872,7 @@ HRESULT color_context_create(Factory *f, UINT32 space, const BYTE *profile, UINT
 /* ID2D1DeviceContext5: colour contexts without an ICC profile (GetProfileSize 0); drawing ignores them like the others */
 HRESULT color_context_from_dxgi(Factory *f, UINT32 space, ID2D1ColorContext1 **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<ID2D1ColorContext1 *>(nullptr))) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     /* documented: RGB colour spaces only (DXGI_COLOR_SPACE_RGB_*); YCbCr, reserved and custom ones are refused */
     const UINT32 rgb = 1u << 0 | 1u << 1 | 1u << 2 | 1u << 3 | 1u << 12 | 1u << 14 | 1u << 17 | 1u << 20 | 1u << 21;
     if (space > 31 || !(rgb >> space & 1)) return E_INVALIDARG;
@@ -1876,15 +1883,11 @@ HRESULT color_context_from_dxgi(Factory *f, UINT32 space, ID2D1ColorContext1 **o
     c->type = D2D1_COLOR_CONTEXT_TYPE_DXGI;
     c->dxgi = space;
     c->publish();
-    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<ID2D1ColorContext1 *>(c))) {
-        c->Release();
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<ID2D1ColorContext1 *>(c), c);
 }
 HRESULT color_context_simple(Factory *f, const D2D1_SIMPLE_COLOR_PROFILE *p, ID2D1ColorContext1 **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<ID2D1ColorContext1 *>(nullptr))) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     D2D1_SIMPLE_COLOR_PROFILE sp;
     if (!p || !tt_peek_copy(&sp, p, sizeof sp)) return E_INVALIDARG;
     if (sp.gamma > D2D1_GAMMA1_G2084) return E_INVALIDARG;
@@ -1893,15 +1896,11 @@ HRESULT color_context_simple(Factory *f, const D2D1_SIMPLE_COLOR_PROFILE *p, ID2
     c->type = D2D1_COLOR_CONTEXT_TYPE_SIMPLE;
     c->simple = sp;
     c->publish();
-    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<ID2D1ColorContext1 *>(c))) {
-        c->Release();
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<ID2D1ColorContext1 *>(c), c);
 }
 HRESULT color_context_from_file(Factory *f, const WCHAR *name, ID2D1ColorContext **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<ID2D1ColorContext *>(nullptr))) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     std::u16string nsnap;
     bool oom = false;
     if (!name || !tt_peek_guest_wstr(name, nsnap, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
@@ -1938,7 +1937,7 @@ HRESULT color_context_from_file(Factory *f, const WCHAR *name, ID2D1ColorContext
 }
 HRESULT color_context_from_wic(Factory *f, IWICColorContext_ *wic, ID2D1ColorContext **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<ID2D1ColorContext *>(nullptr))) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (!wic || !tt_probe_com_iface(wic, 9, true)) return E_INVALIDARG;
     tt::SelfPin<Factory> f_pin(f);
     struct WicCCBuf { DWORD type; UINT n; UINT got; UINT exif; };
@@ -2037,8 +2036,7 @@ HRESULT bitmap_color(HRESULT hr, const D2D1_BITMAP_PROPERTIES1 *props, ID2D1Bitm
 /* ---- layers and drawing state blocks ---- */
 HRESULT WINAPI Factory::CreateDrawingStateBlock(const D2D1_DRAWING_STATE_DESCRIPTION *d, IDWriteRenderingParams *p, ID2D1DrawingStateBlock **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    if (!tt_poke(out, (ID2D1DrawingStateBlock *)nullptr)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     D2D1_DRAWING_STATE_DESCRIPTION dv;
     if (d && !tt_peek_copy(&dv, d, sizeof dv)) return E_INVALIDARG;
     if (p && !tt_probe_com_iface(p, 3, true)) return E_INVALIDARG;
@@ -2049,16 +2047,11 @@ HRESULT WINAPI Factory::CreateDrawingStateBlock(const D2D1_DRAWING_STATE_DESCRIP
     if (p) s->SetTextRenderingParams(p);
     s_u.end();
     s->publish();
-    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<ID2D1DrawingStateBlock *>(s))) {
-        s->Release();
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<ID2D1DrawingStateBlock *>(s), s);
 }
 HRESULT WINAPI Factory::CreateDrawingStateBlock1(const D2D1_DRAWING_STATE_DESCRIPTION1 *d, IDWriteRenderingParams *p, ID2D1DrawingStateBlock1 **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    if (!tt_poke(out, (ID2D1DrawingStateBlock1 *)nullptr)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     D2D1_DRAWING_STATE_DESCRIPTION1 dv;
     if (d && !tt_peek_copy(&dv, d, sizeof dv)) return E_INVALIDARG;
     if (p && !tt_probe_com_iface(p, 3, true)) return E_INVALIDARG;
@@ -2069,11 +2062,7 @@ HRESULT WINAPI Factory::CreateDrawingStateBlock1(const D2D1_DRAWING_STATE_DESCRI
     if (p) s->SetTextRenderingParams(p);
     s_u.end();
     s->publish();
-    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<ID2D1DrawingStateBlock1 *>(s))) {
-        s->Release();
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<ID2D1DrawingStateBlock1 *>(s), s);
 }
 
 /* ---- ID2D1SvgGlyphStyle ---- */
@@ -2136,9 +2125,9 @@ struct SvgGlyphStyle final : Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
         ID2D1Brush *raw = cur.get();
         if (raw) {
             tt::com_addref_safe(raw);
-            if (!tt_probe_poke_copy(b, &raw, sizeof(raw))) tt::com_release_safe(raw);
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(b), raw)) tt::com_release_safe(raw);
         } else {
-            tt_probe_poke_copy(b, &raw, sizeof(raw));
+            tt::com_poke_ptr_ms(reinterpret_cast<void **>(b), nullptr);
         }
     }
     HRESULT WINAPI SetStroke(ID2D1Brush *b, FLOAT w, const FLOAT *d, UINT32 n, FLOAT off) override
@@ -2185,39 +2174,39 @@ struct SvgGlyphStyle final : Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
     void WINAPI GetStroke(ID2D1Brush **b, FLOAT *w, FLOAT *d, UINT32 n, FLOAT *off) override
     {
         size_t dbytes = 0;
-        bool write_d = d && n && tt::checked_mul((size_t)n, sizeof(FLOAT), &dbytes) && tt_mem_writable(d, dbytes);
-        bool write_b = b && tt_mem_writable(b, sizeof(*b));
-        bool write_w = w && tt_mem_writable(w, sizeof(*w));
-        bool write_off = off && tt_mem_writable(off, sizeof(*off));
+        if (b && !tt_mem_writable(b, sizeof(*b))) return;
+        if (w && !tt_mem_writable(w, sizeof(*w))) return;
+        if (off && !tt_mem_writable(off, sizeof(*off))) return;
+        if (d && n && (!tt::checked_mul((size_t)n, sizeof(FLOAT), &dbytes) || !tt_mem_writable(d, dbytes))) return;
+        bool write_d = d && n;
         tt::ComBoxPin<ID2D1Brush> cur;
         float sw = 1.0f, doff = 0.0f;
         {
             FallibleVec<float> ds;
             {
                 FLock l(factory);
-                if (write_b) {
-                    if (auto *n = stroke.node()) { n->pin(); cur.set(n); }
+                if (b) {
+                    if (auto *nd = stroke.node()) { nd->pin(); cur.set(nd); }
                 }
-                if (write_w) sw = stroke_width;
+                if (w) sw = stroke_width;
                 if (write_d && !ds.copy_from(dashes)) write_d = false;
-                if (write_off) doff = dash_offset;
+                if (off) doff = dash_offset;
             }
-            if (write_w) tt_probe_poke_copy(w, &sw, sizeof(sw));
+            if (w) tt_probe_poke_copy(w, &sw, sizeof(sw));
             if (write_d) {
                 UINT32 copy = std::min(n, (UINT32)ds.size());
                 if (copy) tt_probe_poke_copy(d, ds.data(), (size_t)copy * sizeof(FLOAT));
-                float zero = 0.0f;
-                for (UINT32 i = copy; i < n; i++) tt_probe_poke_copy(d + i, &zero, sizeof(zero));
+                if (copy < n) tt_poke_zero(d + copy, (size_t)(n - copy) * sizeof(FLOAT));
             }
-            if (write_off) tt_probe_poke_copy(off, &doff, sizeof(doff));
+            if (off) tt_probe_poke_copy(off, &doff, sizeof(doff));
         } /* ds freed before guest AppCall in com_addref_safe */
-        if (write_b) {
+        if (b) {
             ID2D1Brush *raw = cur.get();
             if (raw) {
                 tt::com_addref_safe(raw);
-                if (!tt_probe_poke_copy(b, &raw, sizeof(raw))) tt::com_release_safe(raw);
+                if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(b), raw)) tt::com_release_safe(raw);
             } else {
-                tt_probe_poke_copy(b, &raw, sizeof(raw));
+                tt::com_poke_ptr_ms(reinterpret_cast<void **>(b), nullptr);
             }
         }
     }
@@ -2225,12 +2214,11 @@ struct SvgGlyphStyle final : Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
 
 HRESULT svg_glyph_style_create(Factory *f, tt::IUnknown **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<tt::IUnknown *>(nullptr))) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     auto *s = new (std::nothrow) SvgGlyphStyle(f);
     if (!s) return E_OUTOFMEMORY;
     s->publish();
-    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<tt::IUnknown *>(s))) { s->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<tt::IUnknown *>(s), s);
 }
 HRESULT svg_glyph_style_check(tt::IUnknown *style, Factory *f, ID2D1Brush **fill_out)
 {
@@ -2288,7 +2276,7 @@ struct GradientMesh final : Com<GradientMesh, ID2D1GradientMesh> {
 
 HRESULT gradient_mesh_create(Device *d, const D2D1_GRADIENT_MESH_PATCH *patches, UINT32 n, tt::IUnknown **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<tt::IUnknown *>(nullptr))) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     size_t pbytes = 0;
     if (!patches || !n || !tt::checked_mul((size_t)n, sizeof(*patches), &pbytes) || !tt_mem_readable(patches, pbytes)) return E_INVALIDARG;
     FallibleVec<D2D1_GRADIENT_MESH_PATCH> vec;
@@ -2300,8 +2288,7 @@ HRESULT gradient_mesh_create(Device *d, const D2D1_GRADIENT_MESH_PATCH *patches,
     auto *gm = new (std::nothrow) GradientMesh(d, std::move(vec));
     if (!gm) return E_OUTOFMEMORY;
     gm->publish();
-    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<tt::IUnknown *>(gm))) { gm->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<tt::IUnknown *>(gm), gm);
 }
 HRESULT gradient_mesh_patches(tt::IUnknown *mesh, Device *d, const D2D1_GRADIENT_MESH_PATCH **out, UINT32 *count,
                               tt::ComPtr<tt::IUnknown> *pin)
@@ -2477,8 +2464,7 @@ struct MetafileNullSink final : tt::Com<MetafileNullSink, ID2D1GdiMetafileSink> 
 
 HRESULT WINAPI Factory::CreateGdiMetafile(tt::IUnknown *stream, tt::IUnknown **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    if (!tt_poke(out, (tt::IUnknown *)nullptr)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (!stream || !safe_com_vtable(stream)) return E_INVALIDARG;
     tt::CallRefs self_ref;
     AddRef();
@@ -2566,11 +2552,7 @@ HRESULT WINAPI Factory::CreateGdiMetafile(tt::IUnknown *stream, tt::IUnknown **o
     auto *mf = new (std::nothrow) GdiMetafile(this, std::move(raw), std::move(recs), b, dx, dy);
     if (!mf) return E_OUTOFMEMORY;
     mf->publish();
-    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<tt::IUnknown *>(mf))) {
-        mf->Release();
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<tt::IUnknown *>(mf), mf);
 }
 HRESULT gdi_metafile_check(tt::IUnknown *mf, Factory *f, D2D1_RECT_F *bounds)
 {
@@ -2699,9 +2681,10 @@ struct PrintControl final : ID2D1PrintControl {
 HRESULT WINAPI PrintControl::AddPage(ID2D1CommandList *cl_iface, D2D1_SIZE_F page_size, tt::IUnknown *ticket, D2D1_TAG *tag1, D2D1_TAG *tag2)
 {
     ComPin self_pin(static_cast<ID2D1PrintControl *>(this));
-    D2D1_TAG zero = 0;
-    if (tag1 && (!tt_mem_writable(tag1, sizeof(*tag1)) || !tt_poke_copy(tag1, &zero, sizeof zero))) return E_INVALIDARG;
-    if (tag2 && (!tt_mem_writable(tag2, sizeof(*tag2)) || !tt_poke_copy(tag2, &zero, sizeof zero))) return E_INVALIDARG;
+    if ((tag1 && !tt_mem_writable(tag1, sizeof(*tag1))) || (tag2 && !tt_mem_writable(tag2, sizeof(*tag2))))
+        return E_INVALIDARG;
+    if (tag1 && !tt_poke_zero(tag1, sizeof(*tag1))) return E_INVALIDARG;
+    if (tag2 && !tt_poke_zero(tag2, sizeof(*tag2))) return E_INVALIDARG;
     {
         FLock l(dev->factory);
         if (closed) return D2DERR_PRINT_JOB_CLOSED;
@@ -2733,8 +2716,7 @@ HRESULT WINAPI PrintControl::AddPage(ID2D1CommandList *cl_iface, D2D1_SIZE_F pag
 }
 HRESULT WINAPI Device::CreatePrintControl(tt::IUnknown *wic, tt::IUnknown *target, const void *props_raw, tt::IUnknown **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    if (!tt_poke(out, (tt::IUnknown *)nullptr)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (!wic || !target || !safe_com_vtable(wic) || !safe_com_vtable(target)) return E_INVALIDARG;
     D2D1_PRINT_CONTROL_PROPERTIES p = { 0, 150.0f, D2D1_COLOR_SPACE_SRGB };
     if (props_raw) {
@@ -2752,9 +2734,7 @@ HRESULT WINAPI Device::CreatePrintControl(tt::IUnknown *wic, tt::IUnknown *targe
     if (!pc) return E_OUTOFMEMORY;
     refs.give(target);
     refs.give(wic);
-    tt::IUnknown *res = pc;
-    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, res)) { pc->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<tt::IUnknown *>(pc), pc);
 }
 
 } // namespace d2d
@@ -2765,7 +2745,7 @@ static WINAPI HRESULT tt_D2D1CreateFactory(UINT32 type, const GUID *iid, const D
 {
     (void)opts;
     d2d_drain_retired_batches();
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_INVALIDARG;
+    if (!tt::com_clear(out)) return E_INVALIDARG;
     GUID giid;
     if (!iid || type > D2D1_FACTORY_TYPE_MULTI_THREADED || !tt_peek_copy(&giid, iid, sizeof giid)) return E_INVALIDARG;
     auto *f = new (std::nothrow) Factory(type == D2D1_FACTORY_TYPE_MULTI_THREADED);
@@ -2777,7 +2757,7 @@ static WINAPI HRESULT tt_D2D1CreateFactory(UINT32 type, const GUID *iid, const D
 static WINAPI HRESULT tt_D2D1CreateDevice(tt::IUnknown *dxgi_device, const D2D1_CREATION_PROPERTIES *props, ID2D1Device **out)
 {
     d2d_drain_retired_batches();
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<ID2D1Device *>(nullptr))) return E_INVALIDARG;
+    if (!tt::com_clear(out)) return E_INVALIDARG;
     if (!dxgi_device) return E_INVALIDARG;
     D2D1_CREATION_PROPERTIES pv = {};
     if (props) {
@@ -2793,7 +2773,7 @@ static WINAPI HRESULT tt_D2D1CreateDevice(tt::IUnknown *dxgi_device, const D2D1_
 static WINAPI HRESULT tt_D2D1CreateDeviceContext(tt::IUnknown *surface, const D2D1_CREATION_PROPERTIES *props, ID2D1DeviceContext **out)
 {
     d2d_drain_retired_batches();
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<ID2D1DeviceContext *>(nullptr))) return E_INVALIDARG;
+    if (!tt::com_clear(out)) return E_INVALIDARG;
     if (!surface || !tt_probe_com_iface(surface, 8, true)) return E_INVALIDARG;
     D2D1_CREATION_PROPERTIES pv = {};
     if (props && !tt_peek_copy(&pv, props, sizeof pv)) return E_INVALIDARG;
@@ -2817,7 +2797,7 @@ static WINAPI HRESULT tt_D2D1CreateDeviceContext(tt::IUnknown *surface, const D2
     if (FAILED(hr)) return hr;
     ctx->SetTarget(b);
     b->Release();
-    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, ctx)) return E_INVALIDARG;
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), ctx)) return E_INVALIDARG;
     refs.give(ctx);
     return S_OK;
 }
@@ -2883,10 +2863,19 @@ static WINAPI TT_NOSP BOOL tt_D2D1InvertMatrix(D2D1_MATRIX_3X2_F *m)
 }
 static WINAPI TT_NOSP void tt_D2D1SinCos(FLOAT a, FLOAT *s, FLOAT *c)
 {
+    if ((s && !tt_mem_writable(s, sizeof(*s))) || (c && !tt_mem_writable(c, sizeof(*c)))) return;
     float sv, cv;
     d2d_sincos(a, &sv, &cv);
-    if (s) tt_poke(s, sv);
-    if (c) tt_poke(c, cv);
+    if (s) {
+        uint32_t sb;
+        memcpy(&sb, &sv, sizeof(sb));
+        tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(s), sb);
+    }
+    if (c) {
+        uint32_t cb;
+        memcpy(&cb, &cv, sizeof(cb));
+        tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(c), cb);
+    }
 }
 static WINAPI TT_NOSP FLOAT tt_D2D1Tan(FLOAT a) { return d2d_tan(a); }
 static WINAPI FLOAT tt_D2D1Vec3Length(FLOAT x, FLOAT y, FLOAT z) { return fast_sqrtf(x * x + y * y + z * z); }
@@ -2927,8 +2916,11 @@ static WINAPI void tt_D2D1GetGradientMeshInteriorPointsFromCoonsPatch(
             (-4.f * c0.y + 6.f * (a1.y + a2.y) - 2.f * (c1.y + c2.y) + 3.f * (b1.y + b2.y) - c3.y) / 9.f
         };
     };
+    D2D1_POINT_2F *outs[4] = { t11, t12, t21, t22 };
+    for (D2D1_POINT_2F *dst : outs)
+        if (dst && !tt_mem_writable(dst, sizeof(*dst))) return;
     auto put = [](D2D1_POINT_2F *dst, D2D1_POINT_2F v) {
-        if (dst && tt_mem_writable(dst, sizeof(*dst))) tt_poke_copy(dst, &v, sizeof v);
+        if (dst) tt_poke_copy(dst, &v, sizeof v);
     };
     put(t11, coons(pt[0], pt[11], pt[1], pt[9], pt[3], pt[8], pt[4], pt[6]));
     put(t12, coons(pt[3], pt[2], pt[4], pt[0], pt[6], pt[11], pt[7], pt[9]));

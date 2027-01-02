@@ -11,10 +11,12 @@
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <new>
@@ -33,6 +35,10 @@ struct ISampleGrabber_ : tt::IUnknown {
     virtual HRESULT WINAPI GetCurrentSample(IMediaSample_ **s) = 0;
     virtual HRESULT WINAPI SetCallback(ISampleGrabberCB_ *cb, LONG which) = 0;
 };
+
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 namespace ds {
 namespace qedit_detail {
@@ -108,7 +114,7 @@ public:
     HRESULT WINAPI EnumMediaTypes(IEnumMediaTypes_ **out) override;
     HRESULT query_extra(const GUID &iid, void **out) override
     {
-        if (iid == IID_IMemInputPin) { AddRef(); *out = static_cast<IMemInputPin_ *>(&grab_mem_); return S_OK; }
+        if (iid == IID_IMemInputPin) return tt::com_publish(out, static_cast<IMemInputPin_ *>(&grab_mem_), this);
         return InputPin::query_extra(iid, out);
     }
 };
@@ -124,9 +130,9 @@ public:
     HRESULT WINAPI EnumMediaTypes(IEnumMediaTypes_ **out) override;
     HRESULT query_extra(const GUID &iid, void **out) override
     {
-        if (iid == IID_IMediaSeeking) { AddRef(); *out = &seeking_; return S_OK; }
-        if (iid == IID_IMediaPosition) { AddRef(); *out = &position_; return S_OK; }
-        *out = nullptr;
+        if (iid == IID_IMediaSeeking) return tt::com_publish(out, &seeking_, this);
+        if (iid == IID_IMediaPosition) return tt::com_publish(out, &position_, this);
+        if (!tt::com_clear(out)) return E_POINTER;
         return E_NOINTERFACE;
     }
 };
@@ -189,8 +195,8 @@ public:
     void destroy() override { destroy_want_and_cb(this); }
     HRESULT query_extra(const GUID &iid, void **out) override
     {
-        if (iid == IID_ISampleGrabber) { AddRef(); *out = static_cast<ISampleGrabber_ *>(&sg_); return S_OK; }
-        *out = nullptr;
+        if (iid == IID_ISampleGrabber) return tt::com_publish(out, static_cast<ISampleGrabber_ *>(&sg_), this);
+        if (!tt::com_clear(out)) return E_POINTER;
         return E_NOINTERFACE;
     }
     HRESULT on_pause() override
@@ -271,7 +277,7 @@ public:
         }
         GrabCbBox *cbb = nullptr;
         {
-            tt::ScopedLock l(cb_lock_);
+            tt::SysvScopedLock l(cb_lock_);
             cbb = cb_;
             if (cbb) cbb->pin();
         }
@@ -326,27 +332,35 @@ ULONG WINAPI GrabMemInput::Release() { return pin_->Release(); }
 HRESULT WINAPI GrabMemInput::GetAllocator(IMemAllocator_ **out) { return pin_->mem_.GetAllocator(out); }
 HRESULT WINAPI GrabMemInput::NotifyAllocator(IMemAllocator_ *alloc, BOOL readonly) { return pin_->mem_.NotifyAllocator(alloc, readonly); }
 HRESULT WINAPI GrabMemInput::GetAllocatorRequirements(ALLOCATOR_PROPERTIES *props) { return pin_->mem_.GetAllocatorRequirements(props); }
-HRESULT WINAPI GrabMemInput::Receive(IMediaSample_ *s)
+[[gnu::noinline, gnu::noipa]] HRESULT WINAPI GrabMemInput::Receive(IMediaSample_ *s)
 {
     if (!s) return E_POINTER;
     return pin_->filter_->receive(pin_, s);
 }
-HRESULT WINAPI GrabMemInput::ReceiveMultiple(IMediaSample_ **s, LONG n, LONG *done)
+HRESULT WINAPI TT_NOSP GrabMemInput::ReceiveMultiple(IMediaSample_ **s, LONG n, LONG *done)
 {
     if (!s || !done) return E_POINTER;
+    if (!tt_mem_writable(done, sizeof(*done))) return E_POINTER;
+    if (n > 0 && ((size_t)n > SIZE_MAX / sizeof(*s) || !tt_mem_readable(s, (size_t)n * sizeof(*s))))
+        return E_POINTER;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(done), 0u)) return E_POINTER;
     HRESULT hr = S_OK;
-    *done = 0;
+    LONG cnt = 0;
     for (LONG i = 0; i < n && hr == S_OK; i++) {
-        hr = Receive(s[i]);
-        if (hr == S_OK) (*done)++;
+        IMediaSample_ *smp = nullptr;
+        if (!tt_peek_copy(&smp, &s[i], sizeof(smp))) { hr = E_POINTER; break; }
+        hr = Receive(smp);
+        if (hr == S_OK) cnt++;
     }
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(done), (uint32_t)cnt)) return E_POINTER;
     return hr;
 }
 HRESULT WINAPI GrabMemInput::ReceiveCanBlock() { return pin_->mem_.ReceiveCanBlock(); }
 
 HRESULT GrabIn::check_type(const AM_MEDIA_TYPE *mt)
 {
-    if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return S_FALSE;
+    AM_MEDIA_TYPE snap{};
+    if (!mt || !tt_peek_copy(&snap, mt, sizeof(snap))) return S_FALSE;
     Grabber *g = (Grabber *)filter_;
     AM_MEDIA_TYPE want = {};
     {
@@ -355,7 +369,7 @@ HRESULT GrabIn::check_type(const AM_MEDIA_TYPE *mt)
         want.subtype = g->want_.subtype;
         want.formattype = g->want_.formattype;
     }
-    if (!grab_mt_match(want, mt)) return S_FALSE;
+    if (!grab_mt_match(want, &snap)) return S_FALSE;
     IPin_ *out_peer = nullptr;
     if (g->out_->ConnectedTo(&out_peer) >= 0 && out_peer) {
         tt::CallRefs refs;
@@ -370,8 +384,7 @@ HRESULT GrabIn::check_type(const AM_MEDIA_TYPE *mt)
 HRESULT GrabIn::on_connect(IPin_ *) { return S_OK; }
 HRESULT WINAPI GrabIn::EnumMediaTypes(IEnumMediaTypes_ **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     Grabber *g = (Grabber *)filter_;
     IPin_ *out_peer = nullptr;
     if (g->out_->ConnectedTo(&out_peer) < 0 || !out_peer) return VFW_E_NOT_CONNECTED;
@@ -384,7 +397,8 @@ HRESULT WINAPI GrabIn::EnumMediaTypes(IEnumMediaTypes_ **out)
 }
 HRESULT GrabOut::check_type(const AM_MEDIA_TYPE *mt)
 {
-    if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return S_FALSE;
+    AM_MEDIA_TYPE snap{};
+    if (!mt || !tt_peek_copy(&snap, mt, sizeof(snap))) return S_FALSE;
     Grabber *g = (Grabber *)filter_;
     AM_MEDIA_TYPE want = {};
     {
@@ -393,7 +407,7 @@ HRESULT GrabOut::check_type(const AM_MEDIA_TYPE *mt)
         want.subtype = g->want_.subtype;
         want.formattype = g->want_.formattype;
     }
-    if (!grab_mt_match(want, mt)) return S_FALSE;
+    if (!grab_mt_match(want, &snap)) return S_FALSE;
     IPin_ *in_peer = nullptr;
     if (g->in_->ConnectedTo(&in_peer) >= 0 && in_peer) {
         tt::CallRefs refs;
@@ -407,8 +421,7 @@ HRESULT GrabOut::check_type(const AM_MEDIA_TYPE *mt)
 }
 HRESULT WINAPI GrabOut::EnumMediaTypes(IEnumMediaTypes_ **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     Grabber *g = (Grabber *)filter_;
     IPin_ *in_peer = nullptr;
     if (g->in_->ConnectedTo(&in_peer) < 0 || !in_peer) return VFW_E_NOT_CONNECTED;
@@ -454,7 +467,9 @@ HRESULT GrabOut::on_connect(IPin_ *peer)
 HRESULT WINAPI GrabOut::Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
 {
     if (!receiver || !tt_probe_com_slots(receiver, { 9 })) return E_POINTER;
-    if (mt && !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
+    AM_MEDIA_TYPE mt_snap{};
+    if (mt && !tt_peek_copy(&mt_snap, mt, sizeof(mt_snap))) return E_POINTER;
+    const AM_MEDIA_TYPE *mt_use = mt ? &mt_snap : nullptr;
     Grabber *g = (Grabber *)filter_;
     FilterPin self_pin(g);
     {
@@ -467,8 +482,8 @@ HRESULT WINAPI GrabOut::Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
     { tt::AppCall app; dhr = receiver->QueryDirection(&d); }
     if (dhr >= 0 && d != PINDIR_INPUT) return VFW_E_INVALID_DIRECTION;
     HRESULT hr = VFW_E_NO_ACCEPTABLE_TYPES;
-    if (mt && !(mt->majortype == GUID_NULL_) && !(mt->subtype == GUID_NULL_) && !(mt->formattype == GUID_NULL_)) {
-        hr = try_connect(receiver, mt);
+    if (mt_use && !(mt_use->majortype == GUID_NULL_) && !(mt_use->subtype == GUID_NULL_) && !(mt_use->formattype == GUID_NULL_)) {
+        hr = try_connect(receiver, mt_use);
     } else {
         auto try_enum = [&](IEnumMediaTypes_ *en) {
             tt::CallRefs erefs;
@@ -481,7 +496,7 @@ HRESULT WINAPI GrabOut::Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
                 { tt::AppCall app; nhr = en->Next(1, &t, &got); }
                 if (nhr != S_OK || got != 1 || !t) break;
                 erefs.hold(t, [](void *p) { mt_delete(static_cast<AM_MEDIA_TYPE *>(p)); });
-                HRESULT tr = (tt_mem_readable(t, sizeof(*t)) && mt_match(mt, t) && check_type(t) == S_OK)
+                HRESULT tr = (tt_mem_readable(t, sizeof(*t)) && mt_match(mt_use, t) && check_type(t) == S_OK)
                              ? try_connect(receiver, t) : VFW_E_TYPE_NOT_ACCEPTED;
                 erefs.undo(t);
                 if (tr >= 0) { hr = tr; break; }
@@ -637,8 +652,7 @@ HRESULT GrabberImpl::SetBufferSamples(BOOL buffer)
 }
 HRESULT GrabberImpl::GetCurrentSample(IMediaSample_ **s)
 {
-    if (!s || !tt_mem_writable(s, sizeof(*s))) return E_POINTER;
-    *s = nullptr;
+    if (!tt::com_clear(s)) return E_POINTER;
     /* Win11 26100 qedit.dll: ISampleGrabber::GetCurrentSample is unimplemented both before and after Receive. */
     return E_NOTIMPL;
 }
@@ -707,7 +721,7 @@ HRESULT GrabberImpl::SetCallback(ISampleGrabberCB_ *cb, LONG which)
     }
     GrabCbBox *old = nullptr;
     {
-        tt::ScopedLock l(g->cb_lock_);
+        tt::SysvScopedLock l(g->cb_lock_);
         old = g->cb_;
         g->cb_ = nb;
     }
@@ -719,17 +733,16 @@ HRESULT GrabberImpl::SetCallback(ISampleGrabberCB_ *cb, LONG which)
 
 static HRESULT create_sample_grabber_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-    if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
-    auto *g = new (std::nothrow) qedit_detail::Grabber();
-    if (g && (!g->in_ || !g->out_)) {
-        g->inner_release();
-        g = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_POINTER;
+    if (outer && !(g == IID_IUnknown)) return E_NOINTERFACE;
+    auto *grab = new (std::nothrow) qedit_detail::Grabber();
+    if (grab && (!grab->in_ || !grab->out_)) {
+        grab->inner_release();
+        grab = nullptr;
     }
-    return tt::finish_agg(g, outer, *piid, out);
+    return tt::finish_agg(grab, outer, g, out);
 }
 
 HRESULT create_sample_grabber(const GUID &iid, void **out)

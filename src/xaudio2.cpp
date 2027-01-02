@@ -27,6 +27,9 @@
  */
 #include "xaudio2_internal.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
+#include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/muldiv64.h"
 #include "util/retire_drain.h"
@@ -264,8 +267,10 @@ void run_filter(const XAUDIO2_FILTER_PARAMETERS &p, std::vector<Svf> &st, float 
 }
 bool filter_ok(const XAUDIO2_FILTER_PARAMETERS *p)
 {
-    return p && p->Type >= 0 && p->Type <= HighPassOnePoleFilter && p->Frequency >= 0.0f && p->Frequency <= 1.0f &&
-           p->OneOverQ > 0.0f && p->OneOverQ <= 1.5f;
+    XAUDIO2_FILTER_PARAMETERS fp{};
+    if (!p || !tt_peek_copy(&fp, p, sizeof(fp))) return false;
+    return fp.Type >= 0 && fp.Type <= HighPassOnePoleFilter && fp.Frequency >= 0.0f && fp.Frequency <= 1.0f &&
+           fp.OneOverQ > 0.0f && fp.OneOverQ <= 1.5f;
 }
 
 /* ------------------------------------------------------------------ default output matrix */
@@ -378,7 +383,7 @@ void release_fx_list(std::vector<Fx> &list)
     for (Fx &f : list) {
         if (f.locked) {
             f.locked = false;
-            if (f.xapo) { tt::AppCall app; f.xapo->UnlockForProcess(); }
+            if (f.xapo && tt_probe_com_slots(f.xapo, { 9 })) { tt::AppCall app; f.xapo->UnlockForProcess(); }
         }
         if (FxParamsBox *p = f.params) {
             f.params = nullptr;
@@ -386,8 +391,7 @@ void release_fx_list(std::vector<Fx> &list)
         }
         if (IXAPO *x = f.xapo) {
             f.xapo = nullptr;
-            tt::AppCall app;
-            x->Release();
+            tt::com_release_safe(x);
         }
     }
     list.clear();
@@ -581,7 +585,13 @@ bool Engine::apply_fx(Voice *v, FloatBuf *&buf, UINT32 frames, UINT32 *ch)
         UINT32 och = f.out_ch;
         void *out_buf = out.pBuffer;
         callout([&]() {
-            { tt_program_call prog; tt::AppCall app; x->Process(1, &in, 1, &out, en); }
+            if (tt_probe_com_slots(x, { 10 })) {
+                tt_program_call prog;
+                tt::AppCall app;
+                x->Process(1, &in, 1, &out, en);
+            } else {
+                out.BufferFlags = 0;
+            }
             if (out.BufferFlags == 0 /* XAPO_BUFFER_SILENT */) memset(out_buf, 0, (size_t)frames * och * sizeof(float));
             else all_silent = false;
         });
@@ -719,7 +729,22 @@ void Engine::mix_to_sends_unlocked(Voice *v, float *buf, UINT32 frames, UINT32 c
 UINT32 buffer_frames(const SrcFormat &f, UINT32 bytes, const XAUDIO2_BUFFER_WMA *wma)
 {
     if (f.tag == WAVE_FORMAT_XMA2) return 0x7FFFFFFF;
-    if (compressed(f)) return wma && wma->PacketCount && wma->pDecodedPacketCumulativeBytes ? wma->pDecodedPacketCumulativeBytes[wma->PacketCount - 1] / (2u * f.ch) : 0;
+    if (compressed(f)) {
+        XAUDIO2_BUFFER_WMA ws{};
+        UINT32 last = 0;
+        if (!wma || !tt_peek_copy(&ws, wma, sizeof(ws)) || !ws.PacketCount || !ws.pDecodedPacketCumulativeBytes)
+            return 0;
+        size_t off = 0;
+        if (!tt::checked_mul((size_t)(ws.PacketCount - 1u), sizeof(UINT32), &off))
+            return 0;
+        uintptr_t base = reinterpret_cast<uintptr_t>(ws.pDecodedPacketCumulativeBytes);
+        uintptr_t addr = base + off;
+        if (addr < base || addr + sizeof(UINT32) - 1u < addr)
+            return 0;
+        if (!tt_peek_copy(&last, reinterpret_cast<const void *>(addr), sizeof(last)))
+            return 0;
+        return last / (2u * f.ch);
+    }
     return f.tag == 2 ? bytes / f.block * f.spb : bytes / f.block;
 }
 
@@ -761,7 +786,21 @@ static UINT32 fetch_compressed(Voice *v, const SrcFormat &f, const BYTE *audio_d
         }
         int r;
         if (v->next_pkt >= npkt) { tt_xa_codec_decode(v->codec, nullptr, 0, &v->cache.p, &v->cache.n, &v->cache.cap); v->ceof = true; break; }   /* drain the decoder */
-        r = tt_xa_codec_decode(v->codec, audio_data + (size_t)v->next_pkt * pkt, pkt, &v->cache.p, &v->cache.n, &v->cache.cap);
+        const BYTE *src_pkt = audio_data + (size_t)v->next_pkt * pkt;
+        BYTE pkt_stack[4096];
+        std::vector<BYTE> pkt_heap;
+        BYTE *pkt_buf = pkt_stack;
+        if (pkt > sizeof(pkt_stack)) {
+            if (!tt::try_vec_grow(pkt_heap, pkt)) { *err = true; v->ceof = true; break; }
+            pkt_heap.resize(pkt);
+            pkt_buf = pkt_heap.data();
+        }
+        if (!tt_peek_copy(pkt_buf, src_pkt, pkt)) {
+            *err = true;
+            v->ceof = true;
+            break;
+        }
+        r = tt_xa_codec_decode(v->codec, pkt_buf, pkt, &v->cache.p, &v->cache.n, &v->cache.cap);
         v->next_pkt++;
         if (r < 0) {
             TT_FIXME("xaudio2: undecodable packet in a compressed buffer\n");
@@ -1220,7 +1259,10 @@ void Engine::process_pass(float *out, UINT32 frames)
             if (quit) return;   /* released from a callback: the application may have freed the others */
             if (std::find(cbs.begin(), cbs.end(), cb) == cbs.end()) continue;
             set_busy(&cb_busy, cb);
-            callout([&]() { tt_program_call prog; tt::AppCall app; if (start) cb->OnProcessingPassStart(); else cb->OnProcessingPassEnd(); });
+            callout([&]() {
+                if (!tt_probe_com_slots(cb, { start ? 0u : 1u }, false)) return;
+                tt_program_call prog; tt::AppCall app; if (start) cb->OnProcessingPassStart(); else cb->OnProcessingPassEnd();
+            });
             clear_busy(&cb_busy);
         }
     };
@@ -1272,7 +1314,10 @@ void Engine::device_lost()
         if (quit) break;   /* released meanwhile: the application may have freed the others */
         if (std::find(cbs.begin(), cbs.end(), cb) == cbs.end()) continue;
         set_busy(&cb_busy, cb);
-        callout([&]() { tt_program_call prog; tt::AppCall app; cb->OnCriticalError(XAUDIO2_E_DEVICE_INVALIDATED); });
+        callout([&]() {
+            if (!tt_probe_com_slots(cb, { 2u }, false)) return;
+            tt_program_call prog; tt::AppCall app; cb->OnCriticalError(XAUDIO2_E_DEVICE_INVALIDATED);
+        });
         clear_busy(&cb_busy);
     }
 }
