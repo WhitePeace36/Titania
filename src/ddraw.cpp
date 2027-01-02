@@ -2688,80 +2688,129 @@ static inline ULONG surf_release_impl(Surface *s, int iface_ver);
 struct SurfReleaseCleanup {
     DirectDraw *d = nullptr;
     int rv = 0;
+    HWND paint_h = nullptr;
+    std::vector<std::pair<DirectDraw *, int>> extra_dds;
+    std::vector<HWND> extra_paints;
     std::vector<std::pair<Surface *, int>> children;
     std::vector<Palette *> pals;
     std::vector<tt::IUnknown *> unks;
 };
-alignas(SurfReleaseCleanup) static unsigned char surf_cleanup_em_buf[sizeof(SurfReleaseCleanup)];
-static bool surf_cleanup_em_busy = false;
+static constexpr size_t kSurfCleanupEmSlots = 8;
+alignas(SurfReleaseCleanup) static unsigned char surf_cleanup_em_buf[kSurfCleanupEmSlots][sizeof(SurfReleaseCleanup)];
+static bool surf_cleanup_em_busy[kSurfCleanupEmSlots] = {};
+static __thread SurfReleaseCleanup *tl_surf_cleanup = nullptr;
 static SurfReleaseCleanup *surf_cleanup_alloc()
 {
     if (auto *st = new (std::nothrow) SurfReleaseCleanup()) return st;
-    if (!__atomic_exchange_n(&surf_cleanup_em_busy, true, __ATOMIC_ACQ_REL))
-        return new (surf_cleanup_em_buf) SurfReleaseCleanup();
+    for (size_t i = 0; i < kSurfCleanupEmSlots; i++) {
+        if (!__atomic_exchange_n(&surf_cleanup_em_busy[i], true, __ATOMIC_ACQ_REL))
+            return new (surf_cleanup_em_buf[i]) SurfReleaseCleanup();
+    }
     return nullptr;
 }
 static void surf_cleanup_free(SurfReleaseCleanup *st)
 {
-    if (st == reinterpret_cast<SurfReleaseCleanup *>(surf_cleanup_em_buf)) {
+    uintptr_t p = reinterpret_cast<uintptr_t>(st);
+    uintptr_t base = reinterpret_cast<uintptr_t>(surf_cleanup_em_buf);
+    if (p >= base && p < base + sizeof(surf_cleanup_em_buf)) {
+        size_t i = (p - base) / sizeof(SurfReleaseCleanup);
         st->~SurfReleaseCleanup();
-        __atomic_store_n(&surf_cleanup_em_busy, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&surf_cleanup_em_busy[i], false, __ATOMIC_RELEASE);
     } else {
         delete st;
     }
+}
+static void surf_cleanup_collect_locked(SurfReleaseCleanup *st, Surface *r)
+{
+    DirectDraw *dd = r->dd;
+    int v = r->dd_ref_ver;
+    r->dd_ref_ver = 0;
+    if (dd && v) {
+        if (!st->d) { st->d = dd; st->rv = v; }
+        else if (tt::try_vec_grow(st->extra_dds, st->extra_dds.size() + 1)) st->extra_dds.push_back({ dd, v });
+    }
+    if (dd && dd->primary == r && dd->mode_set && dd->hwnd && w32.IsWindow && w32.IsWindow(dd->hwnd)) {
+        if (!st->paint_h) st->paint_h = dd->hwnd;
+        else if (tt::try_vec_grow(st->extra_paints, st->extra_paints.size() + 1)) st->extra_paints.push_back(dd->hwnd);
+    }
+    surface_destroy(r, st->children, st->pals, st->unks);
 }
 static void surf_release_cleanup_drain(void *p)
 {
     auto *st = static_cast<SurfReleaseCleanup *>(p);
     tt::UnwindUndo undo(st, surf_release_cleanup_drain);
-    while (!st->pals.empty()) {
-        Palette *pal = st->pals.back();
-        st->pals.pop_back();
-        palette_release(pal);
-    }
-    if (st->d && st->rv) {
-        DirectDraw *dd = st->d;
-        int v = st->rv;
-        st->d = nullptr;
-        st->rv = 0;
-        dd_iface_release(dd, v);
-    }
-    while (!st->children.empty()) {
-        auto c = st->children.back();
-        st->children.pop_back();
-        surf_release_impl(c.first, c.second);
-    }
-    while (!st->unks.empty()) {
-        tt::IUnknown *u = st->unks.back();
-        st->unks.pop_back();
-        if (!tt_unwind_ending && u && tt_probe_com_slots(u, { 2 }, false)) {
-            tt::AppCall app;
-            u->Release();
+    for (;;) {
+        if (!st->children.empty()) {
+            auto c = st->children.back();
+            st->children.pop_back();
+            tl_surf_cleanup = st;
+            surf_release_impl(c.first, c.second);
+            tl_surf_cleanup = nullptr;
+            continue;
         }
+        if (st->paint_h) {
+            HWND h = st->paint_h;
+            st->paint_h = nullptr;
+            if (w32.PostMessageW) w32.PostMessageW(h, 0x0F /* WM_PAINT */, 0, 0);
+            continue;
+        }
+        if (!st->extra_paints.empty()) {
+            HWND h = st->extra_paints.back();
+            st->extra_paints.pop_back();
+            if (h && w32.PostMessageW) w32.PostMessageW(h, 0x0F /* WM_PAINT */, 0, 0);
+            continue;
+        }
+        if (!st->pals.empty()) {
+            Palette *pal = st->pals.back();
+            st->pals.pop_back();
+            palette_release(pal);
+            continue;
+        }
+        if (st->d && st->rv) {
+            DirectDraw *dd = st->d;
+            int v = st->rv;
+            st->d = nullptr;
+            st->rv = 0;
+            dd_iface_release(dd, v);
+            continue;
+        }
+        if (!st->extra_dds.empty()) {
+            auto dd = st->extra_dds.back();
+            st->extra_dds.pop_back();
+            if (dd.first && dd.second) dd_iface_release(dd.first, dd.second);
+            continue;
+        }
+        if (!st->unks.empty()) {
+            tt::IUnknown *u = st->unks.back();
+            st->unks.pop_back();
+            if (!tt_unwind_ending && u && tt_probe_com_slots(u, { 2 }, false)) {
+                tt::AppCall app;
+                u->Release();
+            }
+            continue;
+        }
+        break;
     }
     undo.end();
     surf_cleanup_free(st);
 }
 static void WINAPI __attribute__((noinline, cold)) surf_destroy_last(Surface *r)
 {
-    HWND paint_h = nullptr;
-    auto *st = surf_cleanup_alloc();
-    if (st) {
+    if (SurfReleaseCleanup *cur = tl_surf_cleanup) {
+        Guard g;
+        surf_cleanup_collect_locked(cur, r);
+        return;
+    }
+    if (auto *st = surf_cleanup_alloc()) {
         {
             Guard g;
-            st->d = r->dd;
-            st->rv = r->dd_ref_ver;
-            r->dd_ref_ver = 0;
-            if (st->d->primary == r && st->d->mode_set && st->d->hwnd && w32.IsWindow && w32.IsWindow(st->d->hwnd))
-                paint_h = st->d->hwnd;
-            surface_destroy(r, st->children, st->pals, st->unks);
+            surf_cleanup_collect_locked(st, r);
         }
-        if (paint_h && w32.PostMessageW)
-            w32.PostMessageW(paint_h, 0x0F /* WM_PAINT */, 0, 0);
         surf_release_cleanup_drain(st);
     } else {
         DirectDraw *d = nullptr;
         int rv = 0;
+        HWND paint_h = nullptr;
         std::vector<std::pair<Surface *, int>> out_children;
         std::vector<Palette *> out_pals;
         std::vector<tt::IUnknown *> out_unks;
@@ -2774,30 +2823,37 @@ static void WINAPI __attribute__((noinline, cold)) surf_destroy_last(Surface *r)
                 paint_h = d->hwnd;
             surface_destroy(r, out_children, out_pals, out_unks);
         }
-        if (paint_h && w32.PostMessageW)
-            w32.PostMessageW(paint_h, 0x0F /* WM_PAINT */, 0, 0);
-        for (Palette *p : out_pals) palette_release(p);
-        std::vector<Palette *>().swap(out_pals);
-        if (d && rv) dd_iface_release(d, rv);
-        if (!out_children.empty() || !out_unks.empty()) {
-            /* surface_destroy just freed Surface; retry boxed cleanup so SEH unwind cannot leak vectors/refs. */
-            if (auto *st2 = surf_cleanup_alloc()) {
-                st2->children = std::move(out_children);
-                st2->unks = std::move(out_unks);
-                surf_release_cleanup_drain(st2);
-            } else {
-                while (!out_children.empty()) {
-                    auto c = out_children.back();
-                    out_children.pop_back();
-                    if (out_children.empty()) std::vector<std::pair<Surface *, int>>().swap(out_children);
-                    surf_release_impl(c.first, c.second);
-                }
-                while (!out_unks.empty()) {
-                    tt::IUnknown *u = out_unks.back();
-                    out_unks.pop_back();
-                    if (out_unks.empty()) std::vector<tt::IUnknown *>().swap(out_unks);
-                    if (!tt_unwind_ending && u && tt_probe_com_slots(u, { 2 }, false)) { tt::AppCall app; u->Release(); }
-                }
+        /* surface_destroy just freed Surface; retry boxed cleanup BEFORE any guest-capable release. */
+        if (auto *st2 = surf_cleanup_alloc()) {
+            st2->d = d;
+            st2->rv = rv;
+            st2->paint_h = paint_h;
+            st2->children = std::move(out_children);
+            st2->pals = std::move(out_pals);
+            st2->unks = std::move(out_unks);
+            surf_release_cleanup_drain(st2);
+        } else {
+            /* shortcut: >8 concurrent OOM threads after Surface free cannot box vectors; grow kSurfCleanupEmSlots if needed */
+            if (paint_h && w32.PostMessageW)
+                w32.PostMessageW(paint_h, 0x0F /* WM_PAINT */, 0, 0);
+            while (!out_pals.empty()) {
+                Palette *p = out_pals.back();
+                out_pals.pop_back();
+                if (out_pals.empty()) std::vector<Palette *>().swap(out_pals);
+                palette_release(p);
+            }
+            if (d && rv) dd_iface_release(d, rv);
+            while (!out_children.empty()) {
+                auto c = out_children.back();
+                out_children.pop_back();
+                if (out_children.empty()) std::vector<std::pair<Surface *, int>>().swap(out_children);
+                surf_release_impl(c.first, c.second);
+            }
+            while (!out_unks.empty()) {
+                tt::IUnknown *u = out_unks.back();
+                out_unks.pop_back();
+                if (out_unks.empty()) std::vector<tt::IUnknown *>().swap(out_unks);
+                if (!tt_unwind_ending && u && tt_probe_com_slots(u, { 2 }, false)) { tt::AppCall app; u->Release(); }
             }
         }
     }
