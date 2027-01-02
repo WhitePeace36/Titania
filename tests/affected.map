@@ -30884,3 +30884,6 @@ src/ws2_32_internal.h                  ^test_h86_p2_perf1_1440\b
 src/ws2_32_afd.cpp                     ^test_h86_p2_perf1_1440\b
 src/ws2_32.cpp                         ^test_h86_p2_perf1_1440\b
 tests/test_h86_p2_perf1_1440.c         ^test_h86_p2_perf1_1440\b
+src/mfsession.cpp                      ^test_h85_p3_com8_1440\b
+src/urlmon.cpp                         ^test_h85_p3_com8_1440\b
+tests/test_h85_p3_com8_1440.c          ^test_h85_p3_com8_1440\b
