@@ -10,6 +10,7 @@
 #include "util/call_refs.h"
 #include "util/ascii.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/guest_copy.h"
 #include "util/locked_copy.h"
 #include "util/stack_room.h"
@@ -66,6 +67,25 @@ static constexpr HRESULT kDispEUnknown_ev = (HRESULT)0x80020006u;
 static constexpr HRESULT kDispEMember_ev  = (HRESULT)0x80020003u;
 static constexpr HRESULT kDispEBadIdx_ev  = (HRESULT)0x8002000Bu;
 static constexpr DISPID  kDispidThis      = -613;
+
+static inline __attribute__((always_inline)) bool ev_poke_u16(void *dst, uint16_t v)
+{
+    uintptr_t a = (uintptr_t)dst;
+    return a != 0u && a + sizeof(uint16_t) - 1u >= a && tt_probe_poke_u16(dst, v);
+}
+static inline __attribute__((always_inline)) bool ev_poke_u32(void *dst, uint32_t v)
+{
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(dst), v);
+}
+static inline __attribute__((always_inline)) bool ev_poke_u64(void *dst, uint64_t v)
+{
+    uintptr_t a = (uintptr_t)dst;
+    return a != 0u && a + sizeof(uint64_t) - 1u >= a && tt_probe_poke_u64(dst, v);
+}
+static inline __attribute__((always_inline)) bool ev_poke_ptr(void *dst, void *v)
+{
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(dst), v);
+}
 
 static inline bool read_bstr_ev(BSTR b, std::u16string &out, bool *was_null = nullptr)
 {
@@ -414,23 +434,17 @@ static void unreg_dom_ev(const void *p) { tt::ScopedLock l(g_ev_reg_mu); g_dom_e
 
 static HRESULT qi_com_box(tt::IUnknown *raw, const GUID &iid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     if (!raw || !tt_probe_com_iface(raw)) return S_OK;
     void *out_p = nullptr;
     GUID g = iid;
     HRESULT hr;
     { tt::AppCall app; hr = raw->QueryInterface(g, &out_p); }
     if (hr < 0) {
-        void *z = nullptr;
-        tt_poke_copy(ppv, &z, sizeof(z));
+        (void)tt::com_clear(ppv);
         return S_OK;
     }
-    if (!tt_poke_copy(ppv, &out_p, sizeof(out_p))) {
-        tt::com_release_safe(static_cast<tt::IUnknown *>(out_p));
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish_guest_owned(ppv, static_cast<tt::IUnknown *>(out_p));
 }
 
 static HRESULT qi_com_box(const tt::ComBox<tt::IUnknown> &box, const GUID &iid, void **ppv)
@@ -459,8 +473,7 @@ static void ev_drop_combox_ptr(void *p)
 
 static HRESULT qi_com_box_locked(pthread_mutex_t &mu, const tt::ComBox<tt::IUnknown> &slot, const GUID &iid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     tt::ComBox<tt::IUnknown> tmp;
     pthread_mutex_lock(&mu);
     tmp = slot;
@@ -474,10 +487,17 @@ static HRESULT copy_variant_box_ev(std::shared_ptr<VariantBox> &&box, VARIANT *o
     auto *bh = new (std::nothrow) std::shared_ptr<VariantBox>(std::move(box));
     if (!bh) return E_OUTOFMEMORY;
     tt::UnwindUndo bh_u(bh, ev_drop_sp_box<VariantBox>);
-    HRESULT hr = tt_VariantCopy(out, &(*bh)->v);
+    VARIANT rv{};
+    tt_VariantInit(&rv);
+    HRESULT hr = tt_VariantCopy(&rv, &(*bh)->v);
     bh_u.end();
     ev_drop_sp_box<VariantBox>(bh);
-    return hr;
+    if (hr < 0) return hr;
+    if (!tt_probe_poke_copy(out, &rv, sizeof(rv))) {
+        tt_VariantClear(&rv);
+        return E_POINTER;
+    }
+    return S_OK;
 }
 
 static tt::ComBox<tt::IUnknown> box_from_guest(void *unk)
@@ -503,20 +523,19 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, res, ei, ae); }
         HRESULT WINAPI GetDispID(BSTR name, DWORD, DISPID *pid) override
         {
-            if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
-            *pid = -1;
+            if (!ev_poke_u32(pid, (uint32_t)-1)) return E_POINTER;
             std::u16string nm;
             if (!read_bstr_ev(name, nm)) return kDispEUnknown_ev;
-            if (tt_u16_ieq(nm, u"toString")) { *pid = 1005; return S_OK; }
+            if (tt_u16_ieq(nm, u"toString")) return ev_poke_u32(pid, 1005u) ? S_OK : E_POINTER;
             return kDispEUnknown_ev;
         }
         HRESULT WINAPI InvokeEx(DISPID id, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, void *) override { return o_->Invoke(id, IID_IUnknown, l, f, dp, res, ei, nullptr); }
         HRESULT WINAPI DeleteMemberByName(BSTR, DWORD) override { return S_OK; }
         HRESULT WINAPI DeleteMemberByDispID(DISPID) override { return S_OK; }
-        HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { if (p && tt_mem_writable(p, sizeof(DWORD))) *p = 0; return S_OK; }
-        HRESULT WINAPI GetMemberName(DISPID, BSTR *p) override { if (p && tt_mem_writable(p, sizeof(BSTR))) *p = nullptr; return kDispEMember_ev; }
-        HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) override { if (p && tt_mem_writable(p, sizeof(DISPID))) *p = -1; return S_FALSE; }
-        HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { if (p) (void)ev_poke_u32(p, 0u); return S_OK; }
+        HRESULT WINAPI GetMemberName(DISPID, BSTR *p) override { if (p) (void)tt::com_clear(p); return kDispEMember_ev; }
+        HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) override { if (p) (void)ev_poke_u32(p, (uint32_t)-1); return S_FALSE; }
+        HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { return tt::com_clear(p) ? E_NOTIMPL : E_POINTER; }
     } dispex_{ this };
 
     struct Ev2Sub final : public IHTMLEventObj2_ev {
@@ -557,8 +576,7 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
         }
         HRESULT WINAPI getAttribute(BSTR name, LONG, VARIANT *val) override
         {
-            if (!val || !tt_mem_writable(val, sizeof(VARIANT))) return E_POINTER;
-            tt_VariantInit(val);
+            if (!val || !tt_poke_zero(val, sizeof(VARIANT))) return E_POINTER;
             std::shared_ptr<VariantBox> found;
             {
                 std::u16string nm;
@@ -569,12 +587,14 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
                 if (it != o_->d_->expandos.end()) found = it->second;
             }
             if (found) return copy_variant_box_ev(std::move(found), val);
-            val->vt = VT_NULL;
-            return S_OK;
+            VARIANT v{};
+            tt_VariantInit(&v);
+            v.vt = VT_NULL;
+            return tt_probe_poke_copy(val, &v, sizeof(v)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI removeAttribute(BSTR name, LONG, VARIANT_BOOL *ok) override
         {
-            if (ok) { if (!tt_mem_writable(ok, sizeof(VARIANT_BOOL))) return E_POINTER; *ok = VARIANT_FALSE; }
+            if (ok && !ev_poke_u16(ok, (uint16_t)VARIANT_FALSE)) return E_POINTER;
             std::shared_ptr<VariantBox> dropped;
             {
                 std::u16string nm;
@@ -584,10 +604,7 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
                 auto it = o_->d_->expandos.find(key);
                 if (it != o_->d_->expandos.end()) { dropped = std::move(it->second); o_->d_->expandos.erase(it); }
             }
-            if (ok) {
-                VARIANT_BOOL v = dropped ? VARIANT_TRUE : VARIANT_FALSE;
-                if (!tt_probe_poke_copy(ok, &v, sizeof v)) return E_POINTER;
-            }
+            if (ok && !ev_poke_u16(ok, (uint16_t)(dropped ? VARIANT_TRUE : VARIANT_FALSE))) return E_POINTER;
             return S_OK;
         }
         HRESULT WINAPI put_propertyName(BSTR v) override { std::u16string s; if (!read_bstr_ev(v, s)) return E_INVALIDARG; pthread_mutex_lock(&o_->d_->mu_); o_->d_->property_name = std::move(s); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
@@ -601,7 +618,7 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
         HRESULT WINAPI putref_boundElements(void *v) override { tt::SelfPin<HtmlEventObj> pin(o_); auto nb = box_from_guest(v); tt::ComBox<tt::IUnknown> ob; pthread_mutex_lock(&o_->d_->mu_); ob = std::move(o_->d_->bound_elements); o_->d_->bound_elements = std::move(nb); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
         HRESULT WINAPI get_boundElements(void **p) override { return qi_com_box_locked(o_->d_->mu_, o_->d_->bound_elements, IID_IUnknown, p); }
         HRESULT WINAPI put_repeat(VARIANT_BOOL v) override { pthread_mutex_lock(&o_->d_->mu_); o_->d_->repeat = (v != VARIANT_FALSE); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_repeat(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->repeat) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+        HRESULT WINAPI get_repeat(VARIANT_BOOL *p) override { return ev_poke_u16(p, (uint16_t)(tt::locked_copy(o_->d_->mu_, o_->d_->repeat) ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER; }
         HRESULT WINAPI put_srcUrn(BSTR v) override { std::u16string s; if (!read_bstr_ev(v, s)) return E_INVALIDARG; pthread_mutex_lock(&o_->d_->mu_); o_->d_->src_urn = std::move(s); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
         HRESULT WINAPI get_srcUrn(BSTR *p) override { pthread_mutex_lock(&o_->d_->mu_); std::u16string s = o_->d_->src_urn; pthread_mutex_unlock(&o_->d_->mu_); return mshtml_alloc_bstr_opt(s, !s.empty(), p); }
         HRESULT WINAPI putref_srcElement(void *v) override { tt::SelfPin<HtmlEventObj> pin(o_); auto nb = box_from_guest(v); tt::ComBox<tt::IUnknown> ob; pthread_mutex_lock(&o_->d_->mu_); ob = std::move(o_->d_->src_elem); o_->d_->src_elem = std::move(nb); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
@@ -644,8 +661,7 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
         HRESULT WINAPI get_srcFilter(IDispatch **p) override { return o_->get_srcFilter(p); }
         HRESULT WINAPI get_dataTransfer(void **p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-            *p = nullptr;
+            if (!tt::com_clear(p)) return E_POINTER;
             tt::ComBox<tt::IUnknown> cur;
             bool synth = false;
             bool is_cb = false, is_dnd = false;
@@ -690,21 +706,21 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
         HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { return o_->GetTypeInfo(i, l, t); }
         HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *ids) override { return o_->GetIDsOfNames(r, n, c, l, ids); }
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, res, ei, ae); }
-        HRESULT WINAPI get_contentOverflow(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
+        HRESULT WINAPI get_contentOverflow(VARIANT_BOOL *p) override { return ev_poke_u16(p, (uint16_t)VARIANT_FALSE) ? S_OK : E_POINTER; }
         HRESULT WINAPI put_shiftLeft(VARIANT_BOOL v) override { pthread_mutex_lock(&o_->d_->mu_); o_->d_->shift_left = (v != VARIANT_FALSE); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_shiftLeft(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->shift_left) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+        HRESULT WINAPI get_shiftLeft(VARIANT_BOOL *p) override { return ev_poke_u16(p, (uint16_t)(tt::locked_copy(o_->d_->mu_, o_->d_->shift_left) ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER; }
         HRESULT WINAPI put_altLeft(VARIANT_BOOL v) override { pthread_mutex_lock(&o_->d_->mu_); o_->d_->alt_left = (v != VARIANT_FALSE); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_altLeft(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->alt_left) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+        HRESULT WINAPI get_altLeft(VARIANT_BOOL *p) override { return ev_poke_u16(p, (uint16_t)(tt::locked_copy(o_->d_->mu_, o_->d_->alt_left) ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER; }
         HRESULT WINAPI put_ctrlLeft(VARIANT_BOOL v) override { pthread_mutex_lock(&o_->d_->mu_); o_->d_->ctrl_left = (v != VARIANT_FALSE); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_ctrlLeft(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->ctrl_left) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
-        HRESULT WINAPI get_imeCompositionChange(LONG_PTR *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG_PTR))) return E_POINTER; *p = 0; return S_OK; }
-        HRESULT WINAPI get_imeNotifyCommand(LONG_PTR *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG_PTR))) return E_POINTER; *p = 0; return S_OK; }
-        HRESULT WINAPI get_imeNotifyData(LONG_PTR *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG_PTR))) return E_POINTER; *p = 0; return S_OK; }
-        HRESULT WINAPI get_imeRequest(LONG_PTR *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG_PTR))) return E_POINTER; *p = 0; return S_OK; }
-        HRESULT WINAPI get_imeRequestData(LONG_PTR *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG_PTR))) return E_POINTER; *p = 0; return S_OK; }
-        HRESULT WINAPI get_keyboardLayout(LONG_PTR *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG_PTR))) return E_POINTER; *p = 0; return S_OK; }
-        HRESULT WINAPI get_behaviorCookie(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return S_OK; }
-        HRESULT WINAPI get_behaviorPart(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return S_OK; }
+        HRESULT WINAPI get_ctrlLeft(VARIANT_BOOL *p) override { return ev_poke_u16(p, (uint16_t)(tt::locked_copy(o_->d_->mu_, o_->d_->ctrl_left) ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_imeCompositionChange(LONG_PTR *p) override { return ev_poke_ptr(p, nullptr) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_imeNotifyCommand(LONG_PTR *p) override { return ev_poke_ptr(p, nullptr) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_imeNotifyData(LONG_PTR *p) override { return ev_poke_ptr(p, nullptr) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_imeRequest(LONG_PTR *p) override { return ev_poke_ptr(p, nullptr) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_imeRequestData(LONG_PTR *p) override { return ev_poke_ptr(p, nullptr) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_keyboardLayout(LONG_PTR *p) override { return ev_poke_ptr(p, nullptr) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_behaviorCookie(LONG *p) override { return ev_poke_u32(p, 0u) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_behaviorPart(LONG *p) override { return ev_poke_u32(p, 0u) ? S_OK : E_POINTER; }
         HRESULT WINAPI get_nextPage(BSTR *p) override { return mshtml_alloc_bstr_opt(u"", false, p); }
     } ev3_{ this };
 
@@ -718,7 +734,7 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
         HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { return o_->GetTypeInfo(i, l, t); }
         HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *ids) override { return o_->GetIDsOfNames(r, n, c, l, ids); }
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, res, ei, ae); }
-        HRESULT WINAPI get_wheelDelta(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->wheel_delta); return S_OK; }
+        HRESULT WINAPI get_wheelDelta(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(o_->d_->mu_, o_->d_->wheel_delta)) ? S_OK : E_POINTER; }
     } ev4_{ this };
 
     struct Ev5Sub final : public IHTMLEventObj5_ev {
@@ -750,7 +766,7 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
         HRESULT WINAPI put_origin(BSTR) override { return kDispEMember_ev; }
         HRESULT WINAPI get_origin(BSTR *p) override { pthread_mutex_lock(&o_->d_->mu_); std::u16string s = o_->d_->msg_origin; pthread_mutex_unlock(&o_->d_->mu_); return mshtml_alloc_bstr_opt(s, !s.empty(), p); }
         HRESULT WINAPI put_issession(VARIANT_BOOL v) override { pthread_mutex_lock(&o_->d_->mu_); o_->d_->is_session = (v != VARIANT_FALSE); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
-        HRESULT WINAPI get_issession(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->is_session) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+        HRESULT WINAPI get_issession(VARIANT_BOOL *p) override { return ev_poke_u16(p, (uint16_t)(tt::locked_copy(o_->d_->mu_, o_->d_->is_session) ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER; }
     } ev5_{ this };
 
     struct Ev6Sub final : public IHTMLEventObj6_ev {
@@ -764,7 +780,7 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
         HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *ids) override { return o_->GetIDsOfNames(r, n, c, l, ids); }
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, res, ei, ae); }
         HRESULT WINAPI get_actionURL(BSTR *p) override { return mshtml_alloc_bstr_opt(u"", false, p); }
-        HRESULT WINAPI get_buttonID(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return S_OK; }
+        HRESULT WINAPI get_buttonID(LONG *p) override { return ev_poke_u32(p, 0u) ? S_OK : E_POINTER; }
     } ev6_{ this };
 
 public:
@@ -776,23 +792,23 @@ public:
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-        if (giid == IID_TitaniaEventData_priv) { AddRef(); *ppv = this; return S_OK; }
-        if (giid == IID_IUnknown || giid == IID_IDispatch_ev || giid == IID_IHTMLEventObj_ev) { AddRef(); *ppv = static_cast<IHTMLEventObj_ev *>(this); return S_OK; }
-        if (giid == IID_IHTMLEventObj2_ev) { AddRef(); *ppv = static_cast<IHTMLEventObj2_ev *>(&ev2_); return S_OK; }
-        if (giid == IID_IHTMLEventObj3_ev) { AddRef(); *ppv = static_cast<IHTMLEventObj3_ev *>(&ev3_); return S_OK; }
-        if (giid == IID_IHTMLEventObj4_ev) { AddRef(); *ppv = static_cast<IHTMLEventObj4_ev *>(&ev4_); return S_OK; }
-        if (giid == IID_IHTMLEventObj5_ev) { AddRef(); *ppv = static_cast<IHTMLEventObj5_ev *>(&ev5_); return S_OK; }
-        if (giid == IID_IHTMLEventObj6_ev) { AddRef(); *ppv = static_cast<IHTMLEventObj6_ev *>(&ev6_); return S_OK; }
-        if (giid == IID_IDispatchEx_ev)    { AddRef(); *ppv = static_cast<IDispatchEx_ev *>(&dispex_); return S_OK; }
+        if (giid == IID_TitaniaEventData_priv) return tt::com_publish(ppv, this, this);
+        if (giid == IID_IUnknown || giid == IID_IDispatch_ev || giid == IID_IHTMLEventObj_ev)
+            return tt::com_publish(ppv, static_cast<IHTMLEventObj_ev *>(this), this);
+        if (giid == IID_IHTMLEventObj2_ev) return tt::com_publish(ppv, static_cast<IHTMLEventObj2_ev *>(&ev2_), this);
+        if (giid == IID_IHTMLEventObj3_ev) return tt::com_publish(ppv, static_cast<IHTMLEventObj3_ev *>(&ev3_), this);
+        if (giid == IID_IHTMLEventObj4_ev) return tt::com_publish(ppv, static_cast<IHTMLEventObj4_ev *>(&ev4_), this);
+        if (giid == IID_IHTMLEventObj5_ev) return tt::com_publish(ppv, static_cast<IHTMLEventObj5_ev *>(&ev5_), this);
+        if (giid == IID_IHTMLEventObj6_ev) return tt::com_publish(ppv, static_cast<IHTMLEventObj6_ev *>(&ev6_), this);
+        if (giid == IID_IDispatchEx_ev)    return tt::com_publish(ppv, static_cast<IDispatchEx_ev *>(&dispex_), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) TT_COM_DELETE_THIS(); return (ULONG)r; }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return ev_poke_u32(n, 1u) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override
     {
-        if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER;
-        *t = nullptr;
+        if (!tt::com_clear(t)) return E_POINTER;
         return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispCEventObj_ev, t) : kDispEBadIdx_ev;
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT c, LCID, DISPID *ids) override
@@ -812,15 +828,21 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
+        if (res && !tt_poke_zero(res, sizeof(VARIANT))) return E_POINTER;
         if (id == 0 && (flags & 2) && res) {
             BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b);
-            if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
+            if (hr >= 0) {
+                VARIANT v{}; tt_VariantInit(&v); v.vt = VT_BSTR; v.bstrVal = b;
+                if (!tt_probe_poke_copy(res, &v, sizeof(v))) { tt_SysFreeString(b); return E_POINTER; }
+            }
             return hr;
         }
         if (id == 1005 && (flags & 3) && res) {
             BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object MSEventObj]", &b);
-            if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
+            if (hr >= 0) {
+                VARIANT v{}; tt_VariantInit(&v); v.vt = VT_BSTR; v.bstrVal = b;
+                if (!tt_probe_poke_copy(res, &v, sizeof(v))) { tt_SysFreeString(b); return E_POINTER; }
+            }
             return hr;
         }
         return kDispEMember_ev;
@@ -829,9 +851,9 @@ public:
     {
         return qi_com_box_locked(d_->mu_, d_->src_elem, IID_IHTMLElement_ev, p);
     }
-    HRESULT WINAPI get_altKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->alt_key) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
-    HRESULT WINAPI get_ctrlKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->ctrl_key) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
-    HRESULT WINAPI get_shiftKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->shift_key) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI get_altKey(VARIANT_BOOL *p) override { return ev_poke_u16(p, (uint16_t)(tt::locked_copy(d_->mu_, d_->alt_key) ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_ctrlKey(VARIANT_BOOL *p) override { return ev_poke_u16(p, (uint16_t)(tt::locked_copy(d_->mu_, d_->ctrl_key) ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_shiftKey(VARIANT_BOOL *p) override { return ev_poke_u16(p, (uint16_t)(tt::locked_copy(d_->mu_, d_->shift_key) ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_returnValue(VARIANT v) override
     {
         tt::SelfPin<HtmlEventObj> self_pin(this);
@@ -847,15 +869,17 @@ public:
     }
     HRESULT WINAPI get_returnValue(VARIANT *p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER;
-        tt_VariantInit(p);
+        if (!p || !tt_poke_zero(p, sizeof(VARIANT))) return E_POINTER;
         std::shared_ptr<VariantBox> snap;
         pthread_mutex_lock(&d_->mu_);
         snap = d_->return_val;
         bool ie9 = d_->ie9_mode;
         pthread_mutex_unlock(&d_->mu_);
         if (snap) return copy_variant_box_ev(std::move(snap), p);
-        if (ie9) { p->vt = VT_BOOL; p->boolVal = VARIANT_TRUE; }
+        if (ie9) {
+            VARIANT v{}; tt_VariantInit(&v); v.vt = VT_BOOL; v.boolVal = VARIANT_TRUE;
+            if (!tt_probe_poke_copy(p, &v, sizeof(v))) return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI put_cancelBubble(VARIANT_BOOL v) override
@@ -868,29 +892,28 @@ public:
     }
     HRESULT WINAPI get_cancelBubble(VARIANT_BOOL *p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
+        if (!p) return E_POINTER;
         pthread_mutex_lock(&d_->mu_);
         bool cb = d_->cancel_bubble || d_->propagation_stopped;
         pthread_mutex_unlock(&d_->mu_);
-        *p = cb ? VARIANT_TRUE : VARIANT_FALSE;
-        return S_OK;
+        return ev_poke_u16(p, (uint16_t)(cb ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_fromElement(void **p) override { return qi_com_box_locked(d_->mu_, d_->from_elem, IID_IHTMLElement_ev, p); }
     HRESULT WINAPI get_toElement(void **p) override { return qi_com_box_locked(d_->mu_, d_->to_elem, IID_IHTMLElement_ev, p); }
     HRESULT WINAPI put_keyCode(LONG v) override { pthread_mutex_lock(&d_->mu_); d_->key_code = v; pthread_mutex_unlock(&d_->mu_); return S_OK; }
-    HRESULT WINAPI get_keyCode(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->key_code); return S_OK; }
-    HRESULT WINAPI get_button(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->button); return S_OK; }
+    HRESULT WINAPI get_keyCode(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(d_->mu_, d_->key_code)) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_button(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(d_->mu_, d_->button)) ? S_OK : E_POINTER; }
     HRESULT WINAPI get_type(BSTR *p) override { pthread_mutex_lock(&d_->mu_); std::u16string s = d_->type; bool h = d_->has_type; pthread_mutex_unlock(&d_->mu_); return mshtml_alloc_bstr_opt(s, h, p); }
     HRESULT WINAPI get_qualifier(BSTR *p) override { pthread_mutex_lock(&d_->mu_); std::u16string s = d_->qualifier; pthread_mutex_unlock(&d_->mu_); return mshtml_alloc_bstr_opt(s, !s.empty(), p); }
-    HRESULT WINAPI get_reason(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->reason); return S_OK; }
-    HRESULT WINAPI get_x(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->x); return S_OK; }
-    HRESULT WINAPI get_y(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->y); return S_OK; }
-    HRESULT WINAPI get_clientX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->client_x); return S_OK; }
-    HRESULT WINAPI get_clientY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->client_y); return S_OK; }
-    HRESULT WINAPI get_offsetX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->offset_x); return S_OK; }
-    HRESULT WINAPI get_offsetY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->offset_y); return S_OK; }
-    HRESULT WINAPI get_screenX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->screen_x); return S_OK; }
-    HRESULT WINAPI get_screenY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->screen_y); return S_OK; }
+    HRESULT WINAPI get_reason(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(d_->mu_, d_->reason)) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_x(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(d_->mu_, d_->x)) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_y(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(d_->mu_, d_->y)) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_clientX(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(d_->mu_, d_->client_x)) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_clientY(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(d_->mu_, d_->client_y)) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_offsetX(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(d_->mu_, d_->offset_x)) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_offsetY(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(d_->mu_, d_->offset_y)) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_screenX(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(d_->mu_, d_->screen_x)) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_screenY(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(d_->mu_, d_->screen_y)) ? S_OK : E_POINTER; }
     HRESULT WINAPI get_srcFilter(IDispatch **p) override { return qi_com_box_locked(d_->mu_, d_->src_filter, IID_IDispatch_ev, reinterpret_cast<void **>(p)); }
 };
 
@@ -913,15 +936,14 @@ class DomEventObj final : public IDOMEvent_ev {
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, res, ei, ae); }
         HRESULT WINAPI GetDispID(BSTR name, DWORD, DISPID *pid) override
         {
-            if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
-            *pid = -1;
+            if (!ev_poke_u32(pid, (uint32_t)-1)) return E_POINTER;
             std::u16string nm;
             if (!read_bstr_ev(name, nm)) return kDispEUnknown_ev;
-            if (tt_u16_ieq(nm, u"data")) { *pid = 1001; return S_OK; }
-            if (tt_u16_ieq(nm, u"origin")) { *pid = 1002; return S_OK; }
-            if (tt_u16_ieq(nm, u"source")) { *pid = 1003; return S_OK; }
-            if (tt_u16_ieq(nm, u"type")) { *pid = 1004; return S_OK; }
-            if (tt_u16_ieq(nm, u"toString")) { *pid = 1005; return S_OK; }
+            if (tt_u16_ieq(nm, u"data")) return ev_poke_u32(pid, 1001u) ? S_OK : E_POINTER;
+            if (tt_u16_ieq(nm, u"origin")) return ev_poke_u32(pid, 1002u) ? S_OK : E_POINTER;
+            if (tt_u16_ieq(nm, u"source")) return ev_poke_u32(pid, 1003u) ? S_OK : E_POINTER;
+            if (tt_u16_ieq(nm, u"type")) return ev_poke_u32(pid, 1004u) ? S_OK : E_POINTER;
+            if (tt_u16_ieq(nm, u"toString")) return ev_poke_u32(pid, 1005u) ? S_OK : E_POINTER;
             return kDispEUnknown_ev;
         }
         HRESULT WINAPI InvokeEx(DISPID id, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, void *) override
@@ -930,10 +952,10 @@ class DomEventObj final : public IDOMEvent_ev {
         }
         HRESULT WINAPI DeleteMemberByName(BSTR, DWORD) override { return S_OK; }
         HRESULT WINAPI DeleteMemberByDispID(DISPID) override { return S_OK; }
-        HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { if (p && tt_mem_writable(p, sizeof(DWORD))) *p = 0; return S_OK; }
-        HRESULT WINAPI GetMemberName(DISPID, BSTR *p) override { if (p && tt_mem_writable(p, sizeof(BSTR))) *p = nullptr; return kDispEMember_ev; }
-        HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) override { if (p && tt_mem_writable(p, sizeof(DISPID))) *p = -1; return S_FALSE; }
-        HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { if (p) (void)ev_poke_u32(p, 0u); return S_OK; }
+        HRESULT WINAPI GetMemberName(DISPID, BSTR *p) override { if (p) (void)tt::com_clear(p); return kDispEMember_ev; }
+        HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) override { if (p) (void)ev_poke_u32(p, (uint32_t)-1); return S_FALSE; }
+        HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { return tt::com_clear(p) ? E_NOTIMPL : E_POINTER; }
     } dispex_{ this };
 
     struct UIEvSub final : public IDOMUIEvent_ev {
@@ -947,7 +969,7 @@ class DomEventObj final : public IDOMEvent_ev {
         HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *ids) override { return o_->GetIDsOfNames(r, n, c, l, ids); }
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, res, ei, ae); }
         HRESULT WINAPI get_view(void **p) override { return qi_com_box_locked(o_->d_->mu_, o_->d_->view, IID_IHTMLWindow2_ev, p); }
-        HRESULT WINAPI get_detail(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->detail); return S_OK; }
+        HRESULT WINAPI get_detail(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(o_->d_->mu_, o_->d_->detail)) ? S_OK : E_POINTER; }
         HRESULT WINAPI initUIEvent(BSTR evType, VARIANT_BOOL canBubble, VARIANT_BOOL cancelable, void *view, LONG detail) override
         {
             tt::SelfPin<DomEventObj> self_pin(o_);
@@ -973,15 +995,15 @@ class DomEventObj final : public IDOMEvent_ev {
         HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { return o_->GetTypeInfo(i, l, t); }
         HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *ids) override { return o_->GetIDsOfNames(r, n, c, l, ids); }
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, res, ei, ae); }
-        HRESULT WINAPI get_screenX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->screen_x); return S_OK; }
-        HRESULT WINAPI get_screenY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->screen_y); return S_OK; }
-        HRESULT WINAPI get_clientX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->client_x); return S_OK; }
-        HRESULT WINAPI get_clientY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->client_y); return S_OK; }
-        HRESULT WINAPI get_ctrlKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->ctrl_key) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
-        HRESULT WINAPI get_shiftKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->shift_key) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
-        HRESULT WINAPI get_altKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->alt_key) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
-        HRESULT WINAPI get_metaKey(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->meta_key) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
-        HRESULT WINAPI get_button(USHORT *p) override { if (!p || !tt_mem_writable(p, sizeof(USHORT))) return E_POINTER; *p = (USHORT)tt::locked_copy(o_->d_->mu_, o_->d_->button); return S_OK; }
+        HRESULT WINAPI get_screenX(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(o_->d_->mu_, o_->d_->screen_x)) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_screenY(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(o_->d_->mu_, o_->d_->screen_y)) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_clientX(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(o_->d_->mu_, o_->d_->client_x)) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_clientY(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(o_->d_->mu_, o_->d_->client_y)) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_ctrlKey(VARIANT_BOOL *p) override { return ev_poke_u16(p, (uint16_t)(tt::locked_copy(o_->d_->mu_, o_->d_->ctrl_key) ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_shiftKey(VARIANT_BOOL *p) override { return ev_poke_u16(p, (uint16_t)(tt::locked_copy(o_->d_->mu_, o_->d_->shift_key) ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_altKey(VARIANT_BOOL *p) override { return ev_poke_u16(p, (uint16_t)(tt::locked_copy(o_->d_->mu_, o_->d_->alt_key) ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_metaKey(VARIANT_BOOL *p) override { return ev_poke_u16(p, (uint16_t)(tt::locked_copy(o_->d_->mu_, o_->d_->meta_key) ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_button(USHORT *p) override { return ev_poke_u16(p, (USHORT)tt::locked_copy(o_->d_->mu_, o_->d_->button)) ? S_OK : E_POINTER; }
         HRESULT WINAPI get_relatedTarget(void **p) override { return qi_com_box_locked(o_->d_->mu_, o_->d_->related_target, IID_IEventTarget_ev, p); }
         HRESULT WINAPI initMouseEvent(BSTR evType, VARIANT_BOOL canBubble, VARIANT_BOOL cancelable,
                                       void *viewArg, LONG detailArg, LONG sx, LONG sy, LONG cx, LONG cy,
@@ -1003,10 +1025,9 @@ class DomEventObj final : public IDOMEvent_ev {
             pthread_mutex_unlock(&o_->d_->mu_);
             return S_OK;
         }
-        HRESULT WINAPI getModifierState(BSTR keyArg, VARIANT_BOOL *p) override
+        [[gnu::noinline]] HRESULT WINAPI getModifierState(BSTR keyArg, VARIANT_BOOL *p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
-            *p = VARIANT_FALSE;
+            if (!p || !ev_poke_u16(p, (uint16_t)VARIANT_FALSE)) return E_POINTER;
             std::u16string k;
             if (!read_bstr_ev(keyArg, k)) return E_INVALIDARG;
             VARIANT_BOOL st = VARIANT_FALSE;
@@ -1016,21 +1037,20 @@ class DomEventObj final : public IDOMEvent_ev {
             else if (tt_u16_ieq(k, u"Alt")) st = o_->d_->alt_key ? VARIANT_TRUE : VARIANT_FALSE;
             else if (tt_u16_ieq(k, u"Meta")) st = o_->d_->meta_key ? VARIANT_TRUE : VARIANT_FALSE;
             pthread_mutex_unlock(&o_->d_->mu_);
-            *p = st;
-            return S_OK;
+            return ev_poke_u16(p, (uint16_t)st) ? S_OK : E_POINTER;
         }
-        HRESULT WINAPI get_buttons(USHORT *p) override { if (!p || !tt_mem_writable(p, sizeof(USHORT))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->buttons); return S_OK; }
+        HRESULT WINAPI get_buttons(USHORT *p) override { return ev_poke_u16(p, tt::locked_copy(o_->d_->mu_, o_->d_->buttons)) ? S_OK : E_POINTER; }
         HRESULT WINAPI get_fromElement(void **p) override { return qi_com_box_locked(o_->d_->mu_, o_->d_->from_elem, IID_IHTMLElement_ev, p); }
         HRESULT WINAPI get_toElement(void **p) override { return qi_com_box_locked(o_->d_->mu_, o_->d_->to_elem, IID_IHTMLElement_ev, p); }
-        HRESULT WINAPI get_x(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->x); return S_OK; }
-        HRESULT WINAPI get_y(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->y); return S_OK; }
-        HRESULT WINAPI get_offsetX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->offset_x); return S_OK; }
-        HRESULT WINAPI get_offsetY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->offset_y); return S_OK; }
-        HRESULT WINAPI get_pageX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->page_x); return S_OK; }
-        HRESULT WINAPI get_pageY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->page_y); return S_OK; }
-        HRESULT WINAPI get_layerX(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->layer_x); return S_OK; }
-        HRESULT WINAPI get_layerY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->layer_y); return S_OK; }
-        HRESULT WINAPI get_which(USHORT *p) override { if (!p || !tt_mem_writable(p, sizeof(USHORT))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->which); return S_OK; }
+        HRESULT WINAPI get_x(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(o_->d_->mu_, o_->d_->x)) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_y(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(o_->d_->mu_, o_->d_->y)) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_offsetX(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(o_->d_->mu_, o_->d_->offset_x)) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_offsetY(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(o_->d_->mu_, o_->d_->offset_y)) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_pageX(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(o_->d_->mu_, o_->d_->page_x)) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_pageY(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(o_->d_->mu_, o_->d_->page_y)) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_layerX(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(o_->d_->mu_, o_->d_->layer_x)) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_layerY(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(o_->d_->mu_, o_->d_->layer_y)) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_which(USHORT *p) override { return ev_poke_u16(p, tt::locked_copy(o_->d_->mu_, o_->d_->which)) ? S_OK : E_POINTER; }
     } mouse_{ this };
 
     struct KeyEvSub final : public IDOMKeyboardEvent_ev {
@@ -1044,12 +1064,12 @@ class DomEventObj final : public IDOMEvent_ev {
         HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *ids) override { return o_->GetIDsOfNames(r, n, c, l, ids); }
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, res, ei, ae); }
         HRESULT WINAPI get_key(BSTR *p) override { pthread_mutex_lock(&o_->d_->mu_); std::u16string s = o_->d_->key; pthread_mutex_unlock(&o_->d_->mu_); return mshtml_alloc_bstr(s, p); }
-        HRESULT WINAPI get_location(ULONG *p) override { if (!p || !tt_mem_writable(p, sizeof(ULONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->location); return S_OK; }
+        HRESULT WINAPI get_location(ULONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(o_->d_->mu_, o_->d_->location)) ? S_OK : E_POINTER; }
         HRESULT WINAPI get_ctrlKey(VARIANT_BOOL *p) override { return o_->mouse_.get_ctrlKey(p); }
         HRESULT WINAPI get_shiftKey(VARIANT_BOOL *p) override { return o_->mouse_.get_shiftKey(p); }
         HRESULT WINAPI get_altKey(VARIANT_BOOL *p) override { return o_->mouse_.get_altKey(p); }
         HRESULT WINAPI get_metaKey(VARIANT_BOOL *p) override { return o_->mouse_.get_metaKey(p); }
-        HRESULT WINAPI get_repeat(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->repeat) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+        HRESULT WINAPI get_repeat(VARIANT_BOOL *p) override { return ev_poke_u16(p, (uint16_t)(tt::locked_copy(o_->d_->mu_, o_->d_->repeat) ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER; }
         HRESULT WINAPI getModifierState(BSTR k, VARIANT_BOOL *p) override { return o_->mouse_.getModifierState(k, p); }
         HRESULT WINAPI initKeyboardEvent(BSTR evType, VARIANT_BOOL canBubble, VARIANT_BOOL cancelable,
                                          void *viewArg, BSTR keyArg, ULONG locArg, BSTR mods,
@@ -1073,10 +1093,14 @@ class DomEventObj final : public IDOMEvent_ev {
             pthread_mutex_unlock(&o_->d_->mu_);
             return S_OK;
         }
-        HRESULT WINAPI get_keyCode(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->key_code); return S_OK; }
-        HRESULT WINAPI get_charCode(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = tt::locked_copy(o_->d_->mu_, o_->d_->char_code); return S_OK; }
-        HRESULT WINAPI get_which(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = (LONG)tt::locked_copy(o_->d_->mu_, o_->d_->which); return S_OK; }
-        HRESULT WINAPI get_ie9_char(VARIANT *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(p); p->vt = VT_NULL; return S_OK; }
+        HRESULT WINAPI get_keyCode(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(o_->d_->mu_, o_->d_->key_code)) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_charCode(LONG *p) override { return ev_poke_u32(p, (uint32_t)tt::locked_copy(o_->d_->mu_, o_->d_->char_code)) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_which(LONG *p) override { return ev_poke_u32(p, (uint32_t)(LONG)tt::locked_copy(o_->d_->mu_, o_->d_->which)) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_ie9_char(VARIANT *p) override
+        {
+            if (!p || !tt_poke_zero(p, sizeof(*p))) return E_POINTER;
+            return ev_poke_u16(&p->vt, (uint16_t)VT_NULL) ? S_OK : E_POINTER;
+        }
         HRESULT WINAPI get_locale(BSTR *p) override { pthread_mutex_lock(&o_->d_->mu_); std::u16string s = o_->d_->locale; pthread_mutex_unlock(&o_->d_->mu_); return mshtml_alloc_bstr(s, p); }
     } key_{ this };
 
@@ -1092,8 +1116,7 @@ class DomEventObj final : public IDOMEvent_ev {
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, res, ei, ae); }
         HRESULT WINAPI get_detail(VARIANT *p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER;
-            tt_VariantInit(p);
+            if (!p || !tt_poke_zero(p, sizeof(VARIANT))) return E_POINTER;
             std::shared_ptr<VariantBox> snap;
             pthread_mutex_lock(&o_->d_->mu_);
             snap = o_->d_->custom_detail;
@@ -1108,8 +1131,9 @@ class DomEventObj final : public IDOMEvent_ev {
             if (hr < 0) return hr;
             std::shared_ptr<VariantBox> nb, ob;
             if (detail) {
-                if (!tt_mem_readable(detail, sizeof(VARIANT))) return E_POINTER;
-                nb = VariantBox::copy_from(*detail);
+                VARIANT dv{};
+                if (!tt_probe_peek_copy(&dv, detail, sizeof(dv))) return E_POINTER;
+                nb = VariantBox::copy_from(dv);
                 if (!nb) return E_OUTOFMEMORY;
             }
             pthread_mutex_lock(&o_->d_->mu_);
@@ -1201,39 +1225,31 @@ public:
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-        if (giid == IID_TitaniaDomEvent_priv) { AddRef(); *ppv = this; return S_OK; }
-        if (giid == IID_IUnknown || giid == IID_IDispatch_ev || giid == IID_IDOMEvent_ev) {
-            AddRef(); *ppv = static_cast<IDOMEvent_ev *>(this); return S_OK;
-        }
-        if (giid == IID_IDispatchEx_ev) { AddRef(); *ppv = static_cast<IDispatchEx_ev *>(&dispex_); return S_OK; }
+        if (giid == IID_TitaniaDomEvent_priv) return tt::com_publish(ppv, this, this);
+        if (giid == IID_IUnknown || giid == IID_IDispatch_ev || giid == IID_IDOMEvent_ev)
+            return tt::com_publish(ppv, static_cast<IDOMEvent_ev *>(this), this);
+        if (giid == IID_IDispatchEx_ev) return tt::com_publish(ppv, static_cast<IDispatchEx_ev *>(&dispex_), this);
         EventKind k = d_->kind;
-        if (giid == IID_IDOMUIEvent_ev && (k == EventKind::UIEvent || k == EventKind::MouseEvent || k == EventKind::KeyboardEvent)) {
-            AddRef(); *ppv = static_cast<IDOMUIEvent_ev *>(&ui_); return S_OK;
-        }
-        if (giid == IID_IDOMMouseEvent_ev && k == EventKind::MouseEvent) {
-            AddRef(); *ppv = static_cast<IDOMMouseEvent_ev *>(&mouse_); return S_OK;
-        }
-        if (giid == IID_IDOMKeyboardEvent_ev && k == EventKind::KeyboardEvent) {
-            AddRef(); *ppv = static_cast<IDOMKeyboardEvent_ev *>(&key_); return S_OK;
-        }
-        if (giid == IID_IDOMCustomEvent_ev && k == EventKind::CustomEvent) {
-            AddRef(); *ppv = static_cast<IDOMCustomEvent_ev *>(&custom_); return S_OK;
-        }
-        if (giid == IID_IDOMMessageEvent_ev && k == EventKind::MessageEvent) {
-            AddRef(); *ppv = static_cast<IDOMMessageEvent_ev *>(&msg_); return S_OK;
-        }
-        if (giid == IID_IDOMStorageEvent_ev && k == EventKind::StorageEvent) {
-            AddRef(); *ppv = static_cast<IDOMStorageEvent_ev *>(&storage_); return S_OK;
-        }
+        if (giid == IID_IDOMUIEvent_ev && (k == EventKind::UIEvent || k == EventKind::MouseEvent || k == EventKind::KeyboardEvent))
+            return tt::com_publish(ppv, static_cast<IDOMUIEvent_ev *>(&ui_), this);
+        if (giid == IID_IDOMMouseEvent_ev && k == EventKind::MouseEvent)
+            return tt::com_publish(ppv, static_cast<IDOMMouseEvent_ev *>(&mouse_), this);
+        if (giid == IID_IDOMKeyboardEvent_ev && k == EventKind::KeyboardEvent)
+            return tt::com_publish(ppv, static_cast<IDOMKeyboardEvent_ev *>(&key_), this);
+        if (giid == IID_IDOMCustomEvent_ev && k == EventKind::CustomEvent)
+            return tt::com_publish(ppv, static_cast<IDOMCustomEvent_ev *>(&custom_), this);
+        if (giid == IID_IDOMMessageEvent_ev && k == EventKind::MessageEvent)
+            return tt::com_publish(ppv, static_cast<IDOMMessageEvent_ev *>(&msg_), this);
+        if (giid == IID_IDOMStorageEvent_ev && k == EventKind::StorageEvent)
+            return tt::com_publish(ppv, static_cast<IDOMStorageEvent_ev *>(&storage_), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) TT_COM_DELETE_THIS(); return (ULONG)r; }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return ev_poke_u32(n, 1u) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override
     {
-        if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER;
-        *t = nullptr;
+        if (!tt::com_clear(t)) return E_POINTER;
         return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispDOMEvent_ev, t) : kDispEBadIdx_ev;
     }
     [[gnu::noinline]] HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT c, LCID, DISPID *ids) override
@@ -1264,12 +1280,16 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
+        if (res && !tt_poke_zero(res, sizeof(VARIANT))) return E_POINTER;
+        auto poke_bstr_res = [&](BSTR b) -> HRESULT {
+            VARIANT v{}; tt_VariantInit(&v); v.vt = VT_BSTR; v.bstrVal = b;
+            if (!tt_probe_poke_copy(res, &v, sizeof(v))) { tt_SysFreeString(b); return E_POINTER; }
+            return S_OK;
+        };
         if ((flags & 2) && res) {
             if (id == 0) {
                 BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object Event]", &b);
-                if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
-                return hr;
+                return hr >= 0 ? poke_bstr_res(b) : hr;
             }
             if (id == 1001 && d_->kind == EventKind::MessageEvent) {
                 pthread_mutex_lock(&d_->mu_);
@@ -1278,23 +1298,26 @@ public:
                 pthread_mutex_unlock(&d_->mu_);
                 if (!has) return S_OK;
                 BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(s, &b);
-                if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
-                return hr;
+                return hr >= 0 ? poke_bstr_res(b) : hr;
             }
             if (id == 1002 && d_->kind == EventKind::MessageEvent) {
                 BSTR b = nullptr; HRESULT hr = msg_.get_origin(&b);
-                if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
-                return hr;
+                return hr >= 0 ? poke_bstr_res(b) : hr;
             }
             if (id == 1003 && d_->kind == EventKind::MessageEvent) {
                 void *w = nullptr; HRESULT hr = msg_.get_source(&w);
-                if (hr >= 0) { res->vt = VT_DISPATCH; res->pdispVal = static_cast<IDispatch *>(w); }
+                if (hr >= 0) {
+                    VARIANT v{}; tt_VariantInit(&v); v.vt = VT_DISPATCH; v.pdispVal = static_cast<IDispatch *>(w);
+                    if (!tt_probe_poke_copy(res, &v, sizeof(v))) {
+                        if (w) tt_com_release_safe_ms(w);
+                        return E_POINTER;
+                    }
+                }
                 return hr;
             }
             if (id == 1004) {
                 BSTR b = nullptr; HRESULT hr = get_type(&b);
-                if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
-                return hr;
+                return hr >= 0 ? poke_bstr_res(b) : hr;
             }
         }
         if (id == 1005 && (flags & 3) && res) {
@@ -1309,19 +1332,18 @@ public:
             default: break;
             }
             BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(ts, &b);
-            if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
-            return hr;
+            return hr >= 0 ? poke_bstr_res(b) : hr;
         }
         return kDispEMember_ev;
     }
 
-    HRESULT WINAPI get_bubbles(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->bubbles) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
-    HRESULT WINAPI get_cancelable(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->cancelable) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI get_bubbles(VARIANT_BOOL *p) override { return ev_poke_u16(p, (uint16_t)(tt::locked_copy(d_->mu_, d_->bubbles) ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_cancelable(VARIANT_BOOL *p) override { return ev_poke_u16(p, (uint16_t)(tt::locked_copy(d_->mu_, d_->cancelable) ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER; }
     HRESULT WINAPI get_currentTarget(void **p) override { return qi_com_box_locked(d_->mu_, d_->current_target, IID_IEventTarget_ev, p); }
-    HRESULT WINAPI get_defaultPrevented(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->default_prevented) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
-    HRESULT WINAPI get_eventPhase(USHORT *p) override { if (!p || !tt_mem_writable(p, sizeof(USHORT))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->event_phase); return S_OK; }
+    HRESULT WINAPI get_defaultPrevented(VARIANT_BOOL *p) override { return ev_poke_u16(p, (uint16_t)(tt::locked_copy(d_->mu_, d_->default_prevented) ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_eventPhase(USHORT *p) override { return ev_poke_u16(p, tt::locked_copy(d_->mu_, d_->event_phase)) ? S_OK : E_POINTER; }
     HRESULT WINAPI get_target(void **p) override { return qi_com_box_locked(d_->mu_, d_->target, IID_IEventTarget_ev, p); }
-    HRESULT WINAPI get_timeStamp(ULONGLONG *p) override { if (!p || !tt_mem_writable(p, sizeof(ULONGLONG))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->time_stamp); return S_OK; }
+    HRESULT WINAPI get_timeStamp(ULONGLONG *p) override { return ev_poke_u64(p, tt::locked_copy(d_->mu_, d_->time_stamp)) ? S_OK : E_POINTER; }
     HRESULT WINAPI get_type(BSTR *p) override { pthread_mutex_lock(&d_->mu_); std::u16string s = d_->type; bool h = d_->has_type; pthread_mutex_unlock(&d_->mu_); return mshtml_alloc_bstr_opt(s, h, p); }
     HRESULT WINAPI initEvent(BSTR evType, VARIANT_BOOL canBubble, VARIANT_BOOL cancelable) override
     {
@@ -1364,7 +1386,7 @@ public:
         pthread_mutex_unlock(&d_->mu_);
         return S_OK;
     }
-    HRESULT WINAPI get_isTrusted(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(d_->mu_, d_->is_trusted) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI get_isTrusted(VARIANT_BOOL *p) override { return ev_poke_u16(p, (uint16_t)(tt::locked_copy(d_->mu_, d_->is_trusted) ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_cancelBubble(VARIANT_BOOL v) override
     {
         pthread_mutex_lock(&d_->mu_);
@@ -1375,12 +1397,11 @@ public:
     }
     HRESULT WINAPI get_cancelBubble(VARIANT_BOOL *p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
+        if (!p) return E_POINTER;
         pthread_mutex_lock(&d_->mu_);
         bool cb = d_->cancel_bubble || d_->propagation_stopped;
         pthread_mutex_unlock(&d_->mu_);
-        *p = cb ? VARIANT_TRUE : VARIANT_FALSE;
-        return S_OK;
+        return ev_poke_u16(p, (uint16_t)(cb ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_srcElement(void **p) override { return qi_com_box_locked(d_->mu_, d_->src_elem, IID_IHTMLElement_ev, p); }
 };
@@ -1678,9 +1699,8 @@ HRESULT WINAPI tt_mshtml_ev_put_on(const std::shared_ptr<EventTargetStore> &st, 
 HRESULT WINAPI tt_mshtml_ev_get_on(const std::shared_ptr<EventTargetStore> &st, const char16_t *ev_name,
                                    VARIANT *out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(VARIANT))) return E_POINTER;
-    tt_VariantInit(out);
-    if (!st) { out->vt = VT_NULL; return S_OK; }
+    if (!out || !tt_poke_zero(out, sizeof(VARIANT))) return E_POINTER;
+    if (!st) return ev_poke_u16(&out->vt, (uint16_t)VT_NULL) ? S_OK : E_POINTER;
     std::shared_ptr<VariantBox> snap;
     {
         std::u16string key = normalize_ev_name(ev_name ? ev_name : u"", true);
@@ -1688,17 +1708,14 @@ HRESULT WINAPI tt_mshtml_ev_get_on(const std::shared_ptr<EventTargetStore> &st, 
         auto it = st->on_handlers_.find(key);
         if (it != st->on_handlers_.end()) snap = it->second;
     }
-    if (!snap) { out->vt = VT_NULL; return S_OK; }
+    if (!snap) return ev_poke_u16(&out->vt, (uint16_t)VT_NULL) ? S_OK : E_POINTER;
     return copy_variant_box_ev(std::move(snap), out);
 }
 
 HRESULT WINAPI tt_mshtml_ev_attach(const std::shared_ptr<EventTargetStore> &st, BSTR ev_name,
                                    IDispatch *disp, VARIANT_BOOL *pfResult)
 {
-    if (pfResult) {
-        if (!tt_mem_writable(pfResult, sizeof(VARIANT_BOOL))) return E_POINTER;
-        *pfResult = VARIANT_FALSE;
-    }
+    if (pfResult && !ev_poke_u16(pfResult, (uint16_t)VARIANT_FALSE)) return E_POINTER;
     if (!st || !disp || !tt_probe_com_iface(disp, 7)) return E_INVALIDARG;
     tt::Box<EvStorePin, EvStorePin::drop> pin;
     if (!pin) return E_OUTOFMEMORY;
@@ -1716,8 +1733,7 @@ HRESULT WINAPI tt_mshtml_ev_attach(const std::shared_ptr<EventTargetStore> &st, 
     {
         tt::SysvScopedLock l(stp->mu_);
         if (!tt::try_vec_grow(stp->attached_, stp->attached_.size() + 1u)) return E_OUTOFMEMORY;
-        VARIANT_BOOL vt = VARIANT_TRUE;
-        if (pfResult && !tt_poke_copy(pfResult, &vt, sizeof(vt))) return E_POINTER;
+        if (pfResult && !ev_poke_u16(pfResult, (uint16_t)VARIANT_TRUE)) return E_POINTER;
         stp->attached_.push_back(AttachedHandler{ std::move(pin->key), std::move(box), std::move(rem) });
     }
     return S_OK;
@@ -1831,7 +1847,7 @@ HRESULT tt_mshtml_ev_cp_advise(const std::shared_ptr<EventTargetStore> &st, cons
         ck = ++stp->next_cookie_;
         stp->cp_sinks_.push_back(CpSinkEntry{ ck, diid, takes_event_arg, std::move(box) });
     }
-    if (cookie && !tt_poke_copy(cookie, &ck, sizeof(ck))) {
+    if (cookie && !ev_poke_u32(cookie, ck)) {
         tt_mshtml_ev_cp_unadvise(pin->st, ck);
         return E_POINTER;
     }
@@ -1867,7 +1883,8 @@ public:
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-        if (giid == IID_IUnknown || giid == IID_IConnectionPoint_ev) { AddRef(); *ppv = static_cast<IConnectionPoint_ev *>(this); return S_OK; }
+        if (giid == IID_IUnknown || giid == IID_IConnectionPoint_ev)
+            return tt::com_publish(ppv, static_cast<IConnectionPoint_ev *>(this), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -1898,9 +1915,8 @@ public:
     }
     HRESULT WINAPI GetConnectionInterface(GUID *pIID) override
     {
-        if (!pIID || !tt_mem_writable(pIID, sizeof(GUID))) return E_POINTER;
-        *pIID = diid_;
-        return S_OK;
+        if (!pIID) return E_POINTER;
+        return tt_probe_poke_copy(pIID, &diid_, sizeof(GUID)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetConnectionPointContainer(void **ppCPC) override
     {
@@ -1919,7 +1935,7 @@ public:
     }
     HRESULT WINAPI EnumConnections(void **ppEnum) override
     {
-        if (ppEnum && tt_mem_writable(ppEnum, sizeof(void *))) *ppEnum = nullptr;
+        if (ppEnum) (void)tt::com_clear(ppEnum);
         return E_NOTIMPL;
     }
 };
@@ -1927,20 +1943,16 @@ public:
 HRESULT tt_mshtml_ev_create_cp(const std::shared_ptr<EventTargetStore> &st, tt::IUnknown *owner,
                                const GUID &diid, bool takes_event_arg, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     if (!st) return E_INVALIDARG;
     auto *cp = new (std::nothrow) StoreConnPointObj(st, owner, diid, takes_event_arg);
-    if (!cp) return E_OUTOFMEMORY;
-    *ppv = static_cast<IConnectionPoint_ev *>(cp);
-    return S_OK;
+    return tt::com_publish_owned(ppv, static_cast<IConnectionPoint_ev *>(cp), cp);
 }
 
 /* ---- Event Factories & Helpers ---- */
 HRESULT tt_mshtml_create_dom_event(const std::u16string &iface_name, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     EventKind k = EventKind::Event;
     if (tt_u16_ieq(iface_name, u"Event") || tt_u16_ieq(iface_name, u"Events") || tt_u16_ieq(iface_name, u"HTMLEvents"))
         k = EventKind::Event;
@@ -1964,19 +1976,17 @@ HRESULT tt_mshtml_create_dom_event(const std::u16string &iface_name, void **ppv)
     d->kind = k;
     d->client_x = d->client_y = d->screen_x = d->screen_y = 0;
     auto *obj = new (std::nothrow) DomEventObj(std::move(d));
-    if (!obj) return E_OUTOFMEMORY;
-    *ppv = static_cast<IDOMEvent_ev *>(obj);
-    return S_OK;
+    return tt::com_publish_owned(ppv, static_cast<IDOMEvent_ev *>(obj), obj);
 }
 
 HRESULT tt_mshtml_create_event_object(VARIANT *pvarTemplate, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     std::shared_ptr<EventData> d;
-    if (pvarTemplate && tt_mem_readable(pvarTemplate, sizeof(VARIANT)) &&
-        pvarTemplate->vt == VT_DISPATCH && pvarTemplate->pdispVal) {
-        if (auto src = tt_mshtml_extract_event_data(pvarTemplate->pdispVal)) {
+    VARIANT tv{};
+    if (pvarTemplate && tt_probe_peek_copy(&tv, pvarTemplate, sizeof(tv)) &&
+        tv.vt == VT_DISPATCH && tv.pdispVal) {
+        if (auto src = tt_mshtml_extract_event_data(tv.pdispVal)) {
             d = tt::try_make_shared<EventData>();
             if (!d) return E_OUTOFMEMORY;
             pthread_mutex_lock(&src->mu_);
@@ -2003,13 +2013,7 @@ HRESULT tt_mshtml_create_event_object(VARIANT *pvarTemplate, void **ppv)
     }
     d->from_create_event_object = true;
     auto *obj = new (std::nothrow) HtmlEventObj(std::move(d));
-    if (!obj) return E_OUTOFMEMORY;
-    void *out_p = static_cast<IHTMLEventObj_ev *>(obj);
-    if (!tt_poke_copy(ppv, &out_p, sizeof(out_p))) {
-        obj->Release();
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish_owned(ppv, static_cast<IHTMLEventObj_ev *>(obj), obj);
 }
 
 std::shared_ptr<EventData> tt_mshtml_make_event_data(const std::u16string &type, EventKind kind,
@@ -2139,24 +2143,18 @@ void tt_mshtml_event_set_storage(const std::shared_ptr<EventData> &ev,
 
 HRESULT tt_mshtml_wrap_html_event_obj(const std::shared_ptr<EventData> &ev, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     if (!ev) return S_OK;
     auto *obj = new (std::nothrow) HtmlEventObj(ev);
-    if (!obj) return E_OUTOFMEMORY;
-    *ppv = static_cast<IHTMLEventObj_ev *>(obj);
-    return S_OK;
+    return tt::com_publish_owned(ppv, static_cast<IHTMLEventObj_ev *>(obj), obj);
 }
 
 HRESULT tt_mshtml_wrap_dom_event_obj(const std::shared_ptr<EventData> &ev, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     if (!ev) return S_OK;
     auto *obj = new (std::nothrow) DomEventObj(ev);
-    if (!obj) return E_OUTOFMEMORY;
-    *ppv = static_cast<IDOMEvent_ev *>(obj);
-    return S_OK;
+    return tt::com_publish_owned(ppv, static_cast<IDOMEvent_ev *>(obj), obj);
 }
 
 DISPID tt_mshtml_event_dispid(const std::u16string &ev)
@@ -2613,10 +2611,7 @@ static CallEvent *hold_call_event(tt::CallRefs &refs)
                                       IMshtmlDocumentHost *host, bool ie9,
                                       VARIANT_BOOL *pfCancelled)
 {
-    if (pfCancelled) {
-        if (!tt_mem_writable(pfCancelled, sizeof(VARIANT_BOOL))) return E_POINTER;
-        *pfCancelled = VARIANT_TRUE;
-    }
+    if (pfCancelled && !ev_poke_u16(pfCancelled, (uint16_t)VARIANT_TRUE)) return E_POINTER;
     tt::CallRefs refs;
     CallEvent *c = hold_call_event(refs);
     if (!c) return E_OUTOFMEMORY;
@@ -2625,9 +2620,10 @@ static CallEvent *hold_call_event(tt::CallRefs &refs)
     ev_name = normalize_ev_name(ev_name, true);
 
     std::shared_ptr<EventData> &ev = c->ev;
-    if (pvarEventObject && tt_mem_readable(pvarEventObject, sizeof(VARIANT)) &&
-        pvarEventObject->vt == VT_DISPATCH && pvarEventObject->pdispVal) {
-        ev = tt_mshtml_extract_event_data(pvarEventObject->pdispVal);
+    VARIANT ev_v{};
+    if (pvarEventObject && tt_probe_peek_copy(&ev_v, pvarEventObject, sizeof(ev_v)) &&
+        ev_v.vt == VT_DISPATCH && ev_v.pdispVal) {
+        ev = tt_mshtml_extract_event_data(ev_v.pdispVal);
     }
     if (!ev) {
         bool bubbles = (ev_name == u"click" || ev_name == u"dblclick" || ev_name == u"mousedown" ||
@@ -2657,8 +2653,7 @@ static CallEvent *hold_call_event(tt::CallRefs &refs)
         tt_mshtml_event_set_src_and_target(ev, chain[0].this_disp, chain[0].this_disp);
 
     bool not_cancelled = tt_mshtml_dispatch_event(ev, chain, host, true, ie9);
-    VARIANT_BOOL vb = not_cancelled ? VARIANT_TRUE : VARIANT_FALSE;
-    if (pfCancelled && !tt_poke_copy(pfCancelled, &vb, sizeof(vb))) return E_POINTER;
+    if (pfCancelled && !ev_poke_u16(pfCancelled, (uint16_t)(not_cancelled ? VARIANT_TRUE : VARIANT_FALSE))) return E_POINTER;
     return S_OK;
 }
 
@@ -2666,10 +2661,7 @@ static CallEvent *hold_call_event(tt::CallRefs &refs)
                                               void *evt_unk, IMshtmlDocumentHost *host,
                                               bool ie9, VARIANT_BOOL *pfResult)
 {
-    if (pfResult) {
-        if (!tt_mem_writable(pfResult, sizeof(VARIANT_BOOL))) return E_POINTER;
-        *pfResult = VARIANT_TRUE;
-    }
+    if (pfResult && !ev_poke_u16(pfResult, (uint16_t)VARIANT_TRUE)) return E_POINTER;
     if (!evt_unk) return E_INVALIDARG;
     tt::CallRefs refs;
     CallEvent *c = hold_call_event(refs);
@@ -2691,8 +2683,7 @@ static CallEvent *hold_call_event(tt::CallRefs &refs)
     if (!chain.empty())
         tt_mshtml_event_set_src_and_target(ev, chain[0].this_disp, chain[0].this_disp);
     bool not_cancelled = tt_mshtml_dispatch_event(ev, chain, host, false, ie9);
-    VARIANT_BOOL vb = not_cancelled ? VARIANT_TRUE : VARIANT_FALSE;
-    if (pfResult && !tt_poke_copy(pfResult, &vb, sizeof(vb))) return E_POINTER;
+    if (pfResult && !ev_poke_u16(pfResult, (uint16_t)(not_cancelled ? VARIANT_TRUE : VARIANT_FALSE))) return E_POINTER;
     return S_OK;
 }
 

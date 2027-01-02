@@ -31164,3 +31164,16 @@ src/kernelbase_nls_ext.cpp             ^test_h87_p3_perf4_1440\b
 src/frame_trace.cpp                    ^test_h87_p3_perf4_1440\b
 src/dxcore.cpp                         ^test_h87_p3_perf4_1440\b
 tests/test_h87_p3_perf4_1440.c         ^test_h87_p3_perf4_1440\b
+
+# test_h87_p1_av5_1440: Bug Hunt 87 P1 AV5 (activeds, mshtml_*, winrt_net, oleaut32_ext, webservices_channel, misc)
+src/activeds.cpp                       ^test_h87_p1_av5_1440\b
+src/mshtml_location.cpp                ^test_h87_p1_av5_1440\b
+src/mshtml_style.cpp                   ^test_h87_p1_av5_1440\b
+src/mshtml_events.cpp                  ^test_h87_p1_av5_1440\b
+src/mshtml_doc.cpp                     ^test_h87_p1_av5_1440\b
+src/mshtml_activex.cpp                 ^test_h87_p1_av5_1440\b
+src/winrt_net.cpp                      ^test_h87_p1_av5_1440\b
+src/oleaut32_ext.cpp                   ^test_h87_p1_av5_1440\b
+src/webservices_channel.cpp            ^test_h87_p1_av5_1440\b
+src/misc.cpp                           ^test_h87_p1_av5_1440\b
+tests/test_h87_p1_av5_1440.c           ^test_h87_p1_av5_1440\b

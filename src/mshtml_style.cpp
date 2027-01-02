@@ -13,6 +13,7 @@
 #include "util/unwind_undo.h"
 #include "util/box_vec.h"
 #include "util/com_cold.h"
+#include "util/com_publish.h"
 
 #include <pthread.h>
 #include <cmath>
@@ -55,6 +56,16 @@ namespace tt_mshtml {
     static constexpr GUID name = { d1, d2, d3, { b0, b1, b2, b3, b4, b5, b6, b7 } }
 
 ST_GUID(IID_IDispatch_s,                 0x00020400, 0x0000, 0x0000, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
+
+static inline __attribute__((always_inline)) bool st_poke_u16(void *dst, uint16_t v)
+{
+    uintptr_t a = (uintptr_t)dst;
+    return a != 0u && a + sizeof(uint16_t) - 1u >= a && tt_probe_poke_u16(dst, v);
+}
+static inline __attribute__((always_inline)) bool st_poke_u32(void *dst, uint32_t v)
+{
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(dst), v);
+}
 ST_GUID(IID_IDispatchEx_s,               0xA6EF9860, 0xC720, 0x11D0, 0x93,0x37, 0x00,0xA0,0xC9,0x0D,0xCA,0xA9);
 ST_GUID(IID_IHTMLStyle_s,                0x3050F25E, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
 ST_GUID(IID_IHTMLStyle2_s,               0x3050F4A2, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
@@ -2018,8 +2029,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
     HRESULT WINAPI core_get_bstr(const char *prop_camel, BSTR *p)
     {
         if (!p) return E_INVALIDARG;
-        if (!tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
-        *p = nullptr;
+        if (!tt::com_clear(p)) return E_POINTER;
         bool ie9 = is_ie9();
         if (std::strcmp(prop_camel, "cssText") == 0) {
             if (read_only_ && bridge_) return mshtml_alloc_bstr_opt(u"", false, p);
@@ -2061,8 +2071,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
     HRESULT WINAPI core_get_var(const char *prop_camel, VARIANT *p)
     {
         if (!p) return E_INVALIDARG;
-        if (!tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER;
-        tt_VariantInit(p);
+        if (!tt_poke_zero(p, sizeof(VARIANT))) return E_POINTER;
         bool ie9 = is_ie9();
         std::u16string css = ascii_camel_to_css(prop_camel);
         std::u16string val;
@@ -2074,23 +2083,33 @@ class HtmlStyleObj final : public IHTMLStyle_s {
             found = store_->get_prop_locked(css, ie9, val);
             pthread_mutex_unlock(&store_->mu_);
         }
+        VARIANT out_v{};
+        tt_VariantInit(&out_v);
         if (css == u"z-index") {
             if (!found) {
-                if (!ie9) { p->vt = VT_I4; p->lVal = 0; return S_OK; }
-                p->vt = VT_BSTR; p->bstrVal = nullptr; return S_OK;
+                if (!ie9) { out_v.vt = VT_I4; out_v.lVal = 0; }
+                else { out_v.vt = VT_BSTR; out_v.bstrVal = nullptr; }
+                return tt_probe_poke_copy(p, &out_v, sizeof(out_v)) ? S_OK : E_POINTER;
             }
             double dv = 0; size_t ep = 0;
             if (parse_number_prefix(val, dv, ep) && ep == val.size()) {
-                p->vt = VT_I4;
-                p->lVal = clamp_llround_to_long(dv);
-                return S_OK;
+                out_v.vt = VT_I4;
+                out_v.lVal = clamp_llround_to_long(dv);
+                return tt_probe_poke_copy(p, &out_v, sizeof(out_v)) ? S_OK : E_POINTER;
             }
         }
-        p->vt = VT_BSTR;
-        if (!found) { p->bstrVal = nullptr; return S_OK; }
+        out_v.vt = VT_BSTR;
+        if (!found) {
+            out_v.bstrVal = nullptr;
+            return tt_probe_poke_copy(p, &out_v, sizeof(out_v)) ? S_OK : E_POINTER;
+        }
         BSTR b = tt_alloc_bstr(val);
-        if (!b) { p->vt = VT_EMPTY; return E_OUTOFMEMORY; }
-        p->bstrVal = b;
+        if (!b) return E_OUTOFMEMORY;
+        out_v.bstrVal = b;
+        if (!tt_probe_poke_copy(p, &out_v, sizeof(out_v))) {
+            tt_SysFreeString(b);
+            return E_POINTER;
+        }
         return S_OK;
     }
 
@@ -2139,14 +2158,13 @@ class HtmlStyleObj final : public IHTMLStyle_s {
 
     HRESULT WINAPI core_get_tdec_bool(const char16_t *kw, VARIANT_BOOL *p)
     {
-        if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
-        *p = VARIANT_FALSE;
+        if (!st_poke_u16(p, (uint16_t)VARIANT_FALSE)) return E_POINTER;
         std::u16string cur;
         pthread_mutex_lock(&store_->mu_);
         store_->get_raw_locked(u"text-decoration", cur);
         pthread_mutex_unlock(&store_->mu_);
         for (const auto &tk : split_css_tokens(tt_u16_ascii_lower(cur))) {
-            if (tk == kw) { *p = VARIANT_TRUE; break; }
+            if (tk == kw) return st_poke_u16(p, (uint16_t)VARIANT_TRUE) ? S_OK : E_POINTER;
         }
         return S_OK;
     }
@@ -2165,8 +2183,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
 
     HRESULT WINAPI core_get_pixel(const char *base_prop, LONG *p)
     {
-        if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
-        *p = 0;
+        if (!st_poke_u32(p, 0u)) return E_POINTER;
         std::u16string cur, css = tt_u16_ascii_lower(ascii_to_u16(base_prop));
         pthread_mutex_lock(&store_->mu_);
         bool found = store_->get_raw_locked(css, cur);
@@ -2181,7 +2198,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
             else if (u == u"cm") d = d * 96.0 / 2.54;
             else if (u == u"mm") d = d * 96.0 / 25.4;
             else if (u == u"pc") d = d * 16.0;
-            *p = clamp_double_to_long(d);
+            return st_poke_u32(p, (uint32_t)clamp_double_to_long(d)) ? S_OK : E_POINTER;
         }
         return S_OK;
     }
@@ -2200,15 +2217,17 @@ class HtmlStyleObj final : public IHTMLStyle_s {
 
     HRESULT WINAPI core_get_pos(const char *base_prop, float *p)
     {
-        if (!p || !tt_mem_writable(p, sizeof(float))) return E_POINTER;
-        *p = 0.0f;
+        if (!st_poke_u32(p, 0u)) return E_POINTER;
         std::u16string cur, css = tt_u16_ascii_lower(ascii_to_u16(base_prop));
         pthread_mutex_lock(&store_->mu_);
         bool found = store_->get_raw_locked(css, cur);
         pthread_mutex_unlock(&store_->mu_);
         if (!found) return S_OK;
         double d = 0.0; size_t ep = 0;
-        if (parse_number_prefix(cur, d, ep)) *p = (float)d;
+        if (parse_number_prefix(cur, d, ep)) {
+            float fv = (float)d;
+            return st_poke_u32(p, __builtin_bit_cast(uint32_t, fv)) ? S_OK : E_POINTER;
+        }
         return S_OK;
     }
 
@@ -2255,8 +2274,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
     {
         (void)flags;
         if (!val) return E_INVALIDARG;
-        if (!tt_mem_writable(val, sizeof(VARIANT))) return E_POINTER;
-        tt_VariantInit(val);
+        if (!tt_poke_zero(val, sizeof(VARIANT))) return E_POINTER;
         bool is_null = false;
         std::u16string nm;
         if (!read_bstr_s(name, nm, &is_null) || is_null || nm.empty()) return E_INVALIDARG;
@@ -2278,23 +2296,37 @@ class HtmlStyleObj final : public IHTMLStyle_s {
             tt::Box<std::shared_ptr<VariantBox>> eh;
             if (!eh) return E_OUTOFMEMORY;
             *eh = std::move(exp);
-            return tt_VariantCopy(val, &(*eh)->v);
+            VARIANT rv{};
+            tt_VariantInit(&rv);
+            HRESULT hr = tt_VariantCopy(&rv, &(*eh)->v);
+            if (hr < 0) return hr;
+            if (!tt_probe_poke_copy(val, &rv, sizeof(rv))) {
+                tt_VariantClear(&rv);
+                return E_POINTER;
+            }
+            return S_OK;
         }
-        val->vt = VT_BSTR;
-        if (!found) { val->bstrVal = nullptr; return S_OK; }
+        VARIANT out_v{};
+        tt_VariantInit(&out_v);
+        out_v.vt = VT_BSTR;
+        if (!found) {
+            out_v.bstrVal = nullptr;
+            return tt_probe_poke_copy(val, &out_v, sizeof(out_v)) ? S_OK : E_POINTER;
+        }
         BSTR b = tt_alloc_bstr(sval);
-        if (!b) { val->vt = VT_EMPTY; return E_OUTOFMEMORY; }
-        val->bstrVal = b;
+        if (!b) return E_OUTOFMEMORY;
+        out_v.bstrVal = b;
+        if (!tt_probe_poke_copy(val, &out_v, sizeof(out_v))) {
+            tt_SysFreeString(b);
+            return E_POINTER;
+        }
         return S_OK;
     }
 
     HRESULT WINAPI core_remove_attribute(BSTR name, LONG flags, VARIANT_BOOL *ok)
     {
         (void)flags;
-        if (ok) {
-            if (!tt_mem_writable(ok, sizeof(VARIANT_BOOL))) return E_POINTER;
-            *ok = VARIANT_FALSE;
-        }
+        if (ok && !st_poke_u16(ok, (uint16_t)VARIANT_FALSE)) return E_POINTER;
         if (read_only_) return kReadOnlyErr_s;
         bool is_null = false;
         std::u16string nm;
@@ -2312,7 +2344,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         }
         pthread_mutex_unlock(&store_->mu_);
         if (removed) sync_back_attr();
-        if (ok) *ok = removed ? VARIANT_TRUE : VARIANT_FALSE;
+        if (ok && !st_poke_u16(ok, (uint16_t)(removed ? VARIANT_TRUE : VARIANT_FALSE))) return E_POINTER;
         return S_OK;
     }
 
@@ -2354,14 +2386,14 @@ class HtmlStyleObj final : public IHTMLStyle_s {
 
     HRESULT WINAPI disp_invoke_common(DISPID id, WORD wFlags, DISPPARAMS *pdp, VARIANT *pvarRes)
     {
-        if (pvarRes) {
-            if (!tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
-            tt_VariantInit(pvarRes);
-        }
+        if (pvarRes && !tt_poke_zero(pvarRes, sizeof(VARIANT))) return E_POINTER;
         if (id == 0 && (wFlags & 2) && pvarRes) {
             BSTR b = nullptr;
             HRESULT hr = mshtml_alloc_bstr(u"[object]", &b);
-            if (hr >= 0) { pvarRes->vt = VT_BSTR; pvarRes->bstrVal = b; }
+            if (hr >= 0) {
+                VARIANT v{}; tt_VariantInit(&v); v.vt = VT_BSTR; v.bstrVal = b;
+                if (!tt_probe_poke_copy(pvarRes, &v, sizeof(v))) { tt_SysFreeString(b); return E_POINTER; }
+            }
             return hr;
         }
         std::u16string nm;
@@ -2405,14 +2437,12 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, res, ei, ae); }
         HRESULT WINAPI GetDispID(BSTR name, DWORD, DISPID *pid) override
         {
-            if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
-            *pid = -1;
+            if (!st_poke_u32(pid, (uint32_t)-1)) return E_POINTER;
             std::u16string nm;
             if (!read_bstr_s(name, nm) || nm.empty()) return kDispEUnknown_s;
             DISPID id = o_->intern_disp_name(nm);
             if (id == -1) return E_OUTOFMEMORY;
-            *pid = id;
-            return S_OK;
+            return st_poke_u32(pid, (uint32_t)id) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI InvokeEx(DISPID id, LCID, WORD wFlags, DISPPARAMS *pdp, VARIANT *pvarRes, EXCEPINFO *, void *) override
         {
@@ -2424,15 +2454,15 @@ class HtmlStyleObj final : public IHTMLStyle_s {
             return o_->core_remove_attribute(name, 0, &ok);
         }
         HRESULT WINAPI DeleteMemberByDispID(DISPID) override { return S_OK; }
-        HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { if (p && tt_mem_writable(p, sizeof(DWORD))) *p = 0; return S_OK; }
+        HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { if (p) (void)st_poke_u32(p, 0u); return S_OK; }
         HRESULT WINAPI GetMemberName(DISPID id, BSTR *p) override
         {
             std::u16string nm;
             if (!o_->lookup_disp_name(id, nm)) return kDispEMember_s;
             return mshtml_alloc_bstr(nm, p);
         }
-        HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *pid) override { if (pid && tt_mem_writable(pid, sizeof(DISPID))) *pid = -1; return S_FALSE; }
-        HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *pid) override { if (pid) (void)st_poke_u32(pid, (uint32_t)-1); return S_FALSE; }
+        HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { return tt::com_clear(p) ? E_NOTIMPL : E_POINTER; }
     } dispex_{ this };
 
     struct Style2Sub final : public IHTMLStyle2_s {
@@ -2459,8 +2489,8 @@ class HtmlStyleObj final : public IHTMLStyle_s {
             HRESULT WINAPI get_##nm(float *p) override { return o_->core_get_pos(#nm + 3, p); }
         TT_ST2_PROPS_A(M_B)
         HRESULT WINAPI setExpression(BSTR, BSTR, BSTR) override { return S_OK; }
-        HRESULT WINAPI getExpression(BSTR, VARIANT *e) override { if (!e || !tt_mem_writable(e, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(e); return S_OK; }
-        HRESULT WINAPI removeExpression(BSTR, VARIANT_BOOL *ok) override { if (ok && tt_mem_writable(ok, sizeof(VARIANT_BOOL))) *ok = VARIANT_FALSE; return S_OK; }
+        HRESULT WINAPI getExpression(BSTR, VARIANT *e) override { return (e && tt_poke_zero(e, sizeof(VARIANT))) ? S_OK : E_POINTER; }
+        HRESULT WINAPI removeExpression(BSTR, VARIANT_BOOL *ok) override { if (ok) (void)st_poke_u16(ok, (uint16_t)VARIANT_FALSE); return S_OK; }
         TT_ST2_PROPS_B(M_B, M_V, M_L, M_F)
         #undef M_B
         #undef M_V
@@ -2564,23 +2594,20 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, res, ei, ae); }
         HRESULT WINAPI get_length(LONG *p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
+            if (!p) return E_POINTER;
             pthread_mutex_lock(&o_->store_->mu_);
             LONG n = (LONG)o_->store_->decls_.size();
             pthread_mutex_unlock(&o_->store_->mu_);
-            *p = n;
-            return S_OK;
+            return st_poke_u32(p, (uint32_t)n) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI get_parentRule(VARIANT *p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER;
-            tt_VariantInit(p); p->vt = VT_NULL;
-            return S_OK;
+            if (!p || !tt_poke_zero(p, sizeof(*p))) return E_POINTER;
+            return st_poke_u16(&p->vt, (uint16_t)VT_NULL) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI getPropertyValue(BSTR name, BSTR *out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_POINTER;
-            *out = nullptr;
+            if (!tt::com_clear(out)) return E_POINTER;
             std::u16string nm;
             if (!read_bstr_s(name, nm) || nm.empty()) return mshtml_alloc_bstr(u"", out);
             std::u16string css = camel_to_css_name(nm);
@@ -2598,8 +2625,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         }
         HRESULT WINAPI getPropertyPriority(BSTR name, BSTR *out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_POINTER;
-            *out = nullptr;
+            if (!tt::com_clear(out)) return E_POINTER;
             std::u16string nm;
             if (!read_bstr_s(name, nm) || nm.empty()) return mshtml_alloc_bstr(u"", out);
             std::u16string css = camel_to_css_name(nm), val;
@@ -2611,10 +2637,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         }
         HRESULT WINAPI removeProperty(BSTR name, BSTR *out) override
         {
-            if (out) {
-                if (!tt_mem_writable(out, sizeof(BSTR))) return E_POINTER;
-                *out = nullptr;
-            }
+            if (out && !tt::com_clear(out)) return E_POINTER;
             if (o_->read_only_) return kReadOnlyErr_s;
             std::u16string nm;
             if (!read_bstr_s(name, nm) || nm.empty()) return out ? mshtml_alloc_bstr(u"", out) : S_OK;
@@ -2636,14 +2659,16 @@ class HtmlStyleObj final : public IHTMLStyle_s {
             std::u16string sval;
             bool is_num = false;
             if (val) {
-                if (!tt_mem_readable(val, sizeof(VARIANT))) return E_POINTER;
-                if (!variant_to_css_value(*val, is_color_prop(css), sval, is_num)) return E_INVALIDARG;
+                VARIANT vv{};
+                if (!tt_probe_peek_copy(&vv, val, sizeof(vv))) return E_POINTER;
+                if (!variant_to_css_value(vv, is_color_prop(css), sval, is_num)) return E_INVALIDARG;
             }
             bool imp = false;
             if (prio) {
-                if (!tt_mem_readable(prio, sizeof(VARIANT))) return E_POINTER;
+                VARIANT pv{};
+                if (!tt_probe_peek_copy(&pv, prio, sizeof(pv))) return E_POINTER;
                 std::u16string ps; bool pn = false;
-                if (variant_to_css_value(*prio, false, ps, pn))
+                if (variant_to_css_value(pv, false, ps, pn))
                     imp = tt_u16_ieq(trim_u16(ps), u"important");
             }
             bool ie9 = o_->is_ie9();
@@ -2655,8 +2680,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         }
         HRESULT WINAPI item(LONG idx, BSTR *out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_POINTER;
-            *out = nullptr;
+            if (!tt::com_clear(out)) return E_POINTER;
             std::u16string res;
             pthread_mutex_lock(&o_->store_->mu_);
             if (idx >= 0 && (size_t)idx < o_->store_->decls_.size())
@@ -2743,50 +2767,58 @@ public:
     IHTMLCSSStyleDeclaration_s *as_css1() { return &css1_; }
     IHTMLRuleStyle_s *as_rule() { return &rule_; }
 
+    static inline __attribute__((always_inline)) bool guid_eq_s(const GUID &a, const GUID &b)
+    {
+        uint64_t a0, a1, b0, b1;
+        memcpy(&a0, &a, 8); memcpy(&a1, reinterpret_cast<const char *>(&a) + 8, 8);
+        memcpy(&b0, &b, 8); memcpy(&b1, reinterpret_cast<const char *>(&b) + 8, 8);
+        return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+    }
+
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+        void *iface = nullptr;
         if (read_only_) {
-            if (giid == IID_IUnknown || giid == IID_IDispatch_s || giid == IID_IHTMLCSSStyleDeclaration_s) {
-                AddRef(); *ppv = static_cast<IHTMLCSSStyleDeclaration_s *>(&css1_); return S_OK;
-            }
-            if (giid == IID_IHTMLCSSStyleDeclaration2_s) {
-                AddRef(); *ppv = static_cast<IHTMLCSSStyleDeclaration2_s *>(&css2_); return S_OK;
-            }
-            if (giid == IID_IDispatchEx_s) {
-                AddRef(); *ppv = static_cast<IDispatchEx_s *>(&dispex_); return S_OK;
-            }
-            return E_NOINTERFACE;
+            if (guid_eq_s(giid, IID_IUnknown) || guid_eq_s(giid, IID_IDispatch_s) || guid_eq_s(giid, IID_IHTMLCSSStyleDeclaration_s))
+                iface = static_cast<IHTMLCSSStyleDeclaration_s *>(&css1_);
+            else if (guid_eq_s(giid, IID_IHTMLCSSStyleDeclaration2_s))
+                iface = static_cast<IHTMLCSSStyleDeclaration2_s *>(&css2_);
+            else if (guid_eq_s(giid, IID_IDispatchEx_s))
+                iface = static_cast<IDispatchEx_s *>(&dispex_);
+            else
+                return E_NOINTERFACE;
+            return tt::com_publish(ppv, iface, this);
         }
         if (rule_mode_) {
-            if (giid == IID_IUnknown || giid == IID_IDispatch_s || giid == IID_IHTMLRuleStyle_s) {
-                AddRef(); *ppv = static_cast<IHTMLRuleStyle_s *>(&rule_); return S_OK;
-            }
+            if (guid_eq_s(giid, IID_IUnknown) || guid_eq_s(giid, IID_IDispatch_s) || guid_eq_s(giid, IID_IHTMLRuleStyle_s))
+                iface = static_cast<IHTMLRuleStyle_s *>(&rule_);
         } else {
-            if (giid == IID_IUnknown || giid == IID_IDispatch_s || giid == IID_IHTMLStyle_s) {
-                AddRef(); *ppv = static_cast<IHTMLStyle_s *>(this); return S_OK;
-            }
+            if (guid_eq_s(giid, IID_IUnknown) || guid_eq_s(giid, IID_IDispatch_s) || guid_eq_s(giid, IID_IHTMLStyle_s))
+                iface = static_cast<IHTMLStyle_s *>(this);
         }
-        if (giid == IID_IHTMLStyle_s)  { AddRef(); *ppv = static_cast<IHTMLStyle_s *>(this); return S_OK; }
-        if (giid == IID_IHTMLStyle2_s) { AddRef(); *ppv = static_cast<IHTMLStyle2_s *>(&style2_); return S_OK; }
-        if (giid == IID_IHTMLStyle3_s) { AddRef(); *ppv = static_cast<IHTMLStyle3_s *>(&style3_); return S_OK; }
-        if (giid == IID_IHTMLStyle4_s) { AddRef(); *ppv = static_cast<IHTMLStyle4_s *>(&style4_); return S_OK; }
-        if (giid == IID_IHTMLStyle5_s) { AddRef(); *ppv = static_cast<IHTMLStyle5_s *>(&style5_); return S_OK; }
-        if (giid == IID_IHTMLStyle6_s) { AddRef(); *ppv = static_cast<IHTMLStyle6_s *>(&style6_); return S_OK; }
-        if (giid == IID_IHTMLCSSStyleDeclaration_s)  { AddRef(); *ppv = static_cast<IHTMLCSSStyleDeclaration_s *>(&css1_); return S_OK; }
-        if (giid == IID_IHTMLCSSStyleDeclaration2_s) { AddRef(); *ppv = static_cast<IHTMLCSSStyleDeclaration2_s *>(&css2_); return S_OK; }
-        if (giid == IID_IHTMLRuleStyle_s)            { AddRef(); *ppv = static_cast<IHTMLRuleStyle_s *>(&rule_); return S_OK; }
-        if (giid == IID_IDispatchEx_s)               { AddRef(); *ppv = static_cast<IDispatchEx_s *>(&dispex_); return S_OK; }
-        return E_NOINTERFACE;
+        if (!iface) {
+            if (guid_eq_s(giid, IID_IHTMLStyle_s))                     iface = static_cast<IHTMLStyle_s *>(this);
+            else if (guid_eq_s(giid, IID_IHTMLStyle2_s))               iface = static_cast<IHTMLStyle2_s *>(&style2_);
+            else if (guid_eq_s(giid, IID_IHTMLStyle3_s))               iface = static_cast<IHTMLStyle3_s *>(&style3_);
+            else if (guid_eq_s(giid, IID_IHTMLStyle4_s))               iface = static_cast<IHTMLStyle4_s *>(&style4_);
+            else if (guid_eq_s(giid, IID_IHTMLStyle5_s))               iface = static_cast<IHTMLStyle5_s *>(&style5_);
+            else if (guid_eq_s(giid, IID_IHTMLStyle6_s))               iface = static_cast<IHTMLStyle6_s *>(&style6_);
+            else if (guid_eq_s(giid, IID_IHTMLCSSStyleDeclaration_s))  iface = static_cast<IHTMLCSSStyleDeclaration_s *>(&css1_);
+            else if (guid_eq_s(giid, IID_IHTMLCSSStyleDeclaration2_s)) iface = static_cast<IHTMLCSSStyleDeclaration2_s *>(&css2_);
+            else if (guid_eq_s(giid, IID_IHTMLRuleStyle_s))            iface = static_cast<IHTMLRuleStyle_s *>(&rule_);
+            else if (guid_eq_s(giid, IID_IDispatchEx_s))               iface = static_cast<IDispatchEx_s *>(&dispex_);
+            else return E_NOINTERFACE;
+        }
+        return tt::com_publish(ppv, iface, this);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) TT_COM_DELETE_THIS(); return (ULONG)r; }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return st_poke_u32(n, 1u) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override
     {
-        if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER;
-        *t = nullptr;
+        if (!tt::com_clear(t)) return E_POINTER;
         if (i != 0) return kDispEBadIdx_s;
         const GUID &diid = read_only_ ? DIID_DispHTMLW3CComputedStyle_s
                                       : (rule_mode_ ? DIID_DispHTMLRuleStyle_s : DIID_DispHTMLStyle_s);
@@ -2797,18 +2829,20 @@ public:
         if (!ids || !names || c == 0) return E_INVALIDARG;
         if (!tt_probe_read_array(names, c, sizeof(WCHAR *)) ||
             !tt_probe_write_array(ids, c, sizeof(DISPID))) return E_POINTER;
+        WCHAR *name0 = nullptr;
+        if (!tt_probe_peek_copy(&name0, names, sizeof(name0))) return E_POINTER;
         std::u16string nm;
-        if (!read_guest_wstr_s(names[0], nm) || nm.empty()) {
-            for (UINT i = 0; i < c; i++) ids[i] = -1;
+        if (!read_guest_wstr_s(name0, nm) || nm.empty()) {
+            for (UINT i = 0; i < c; i++) if (!st_poke_u32(&ids[i], (uint32_t)-1)) return E_POINTER;
             return kDispEUnknown_s;
         }
         DISPID id = intern_disp_name(nm);
         if (id == -1) {
-            for (UINT i = 0; i < c; i++) ids[i] = -1;
+            for (UINT i = 0; i < c; i++) if (!st_poke_u32(&ids[i], (uint32_t)-1)) return E_POINTER;
             return E_OUTOFMEMORY;
         }
-        ids[0] = id;
-        for (UINT i = 1; i < c; i++) ids[i] = -1;
+        if (!st_poke_u32(&ids[0], (uint32_t)id)) return E_POINTER;
+        for (UINT i = 1; i < c; i++) if (!st_poke_u32(&ids[i], (uint32_t)-1)) return E_POINTER;
         return c == 1 ? S_OK : kDispEUnknown_s;
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD wFlags, DISPPARAMS *pdp,
@@ -2870,8 +2904,7 @@ class HtmlCurrentStyleObj final : public IHTMLCurrentStyle_s {
     HRESULT WINAPI cur_get_bstr(const char *prop_camel, BSTR *p)
     {
         if (!p) return E_INVALIDARG;
-        if (!tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
-        *p = nullptr;
+        if (!tt::com_clear(p)) return E_POINTER;
         std::u16string css = ascii_camel_to_css(prop_camel);
         std::u16string val;
         bool found = resolve_cascaded_prop(bridge_, css, val);
@@ -2881,11 +2914,12 @@ class HtmlCurrentStyleObj final : public IHTMLCurrentStyle_s {
     HRESULT WINAPI cur_get_var(const char *prop_camel, VARIANT *p)
     {
         if (!p) return E_INVALIDARG;
-        if (!tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER;
-        tt_VariantInit(p);
+        if (!tt_poke_zero(p, sizeof(VARIANT))) return E_POINTER;
         std::u16string css = ascii_camel_to_css(prop_camel);
         std::u16string val;
         bool found = resolve_cascaded_prop(bridge_, css, val);
+        VARIANT out_v{};
+        tt_VariantInit(&out_v);
         if (css == u"font-weight") {
             LONG w = 400;
             if (found) {
@@ -2894,32 +2928,42 @@ class HtmlCurrentStyleObj final : public IHTMLCurrentStyle_s {
                 else if (l == u"normal") w = 400;
                 else { double d = 400; size_t ep = 0; if (parse_number_prefix(l, d, ep)) w = clamp_double_to_long(d); }
             }
-            p->vt = VT_I4; p->lVal = w; return S_OK;
+            out_v.vt = VT_I4; out_v.lVal = w;
+            return tt_probe_poke_copy(p, &out_v, sizeof(out_v)) ? S_OK : E_POINTER;
         }
         if (css == u"z-index") {
-            if (!found || tt_u16_ieq(val, u"auto")) { p->vt = VT_I4; p->lVal = 0; return S_OK; }
+            if (!found || tt_u16_ieq(val, u"auto")) {
+                out_v.vt = VT_I4; out_v.lVal = 0;
+                return tt_probe_poke_copy(p, &out_v, sizeof(out_v)) ? S_OK : E_POINTER;
+            }
             double d = 0; size_t ep = 0;
             if (parse_number_prefix(val, d, ep) && ep == val.size()) {
-                p->vt = VT_I4; p->lVal = clamp_llround_to_long(d); return S_OK;
+                out_v.vt = VT_I4; out_v.lVal = clamp_llround_to_long(d);
+                return tt_probe_poke_copy(p, &out_v, sizeof(out_v)) ? S_OK : E_POINTER;
             }
         }
-        p->vt = VT_BSTR;
-        if (!found) { p->bstrVal = nullptr; return S_OK; }
+        out_v.vt = VT_BSTR;
+        if (!found) {
+            out_v.bstrVal = nullptr;
+            return tt_probe_poke_copy(p, &out_v, sizeof(out_v)) ? S_OK : E_POINTER;
+        }
         BSTR b = tt_alloc_bstr(val);
-        if (!b) { p->vt = VT_EMPTY; return E_OUTOFMEMORY; }
-        p->bstrVal = b;
+        if (!b) return E_OUTOFMEMORY;
+        out_v.bstrVal = b;
+        if (!tt_probe_poke_copy(p, &out_v, sizeof(out_v))) {
+            tt_SysFreeString(b);
+            return E_POINTER;
+        }
         return S_OK;
     }
 
     HRESULT WINAPI cur_get_bool(const char *prop_camel, VARIANT_BOOL *p)
     {
-        if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
-        *p = VARIANT_FALSE;
+        if (!st_poke_u16(p, (uint16_t)VARIANT_FALSE)) return E_POINTER;
         if (std::strcmp(prop_camel, "hasLayout") == 0) {
             std::u16string tag = bridge_ ? bridge_->style_get_tag_upper() : u"";
-            if (tag == u"BODY" || tag == u"HTML" || tag == u"TABLE" || tag == u"TD" || tag == u"IMG" || tag == u"INPUT") {
-                *p = VARIANT_TRUE; return S_OK;
-            }
+            if (tag == u"BODY" || tag == u"HTML" || tag == u"TABLE" || tag == u"TD" || tag == u"IMG" || tag == u"INPUT")
+                return st_poke_u16(p, (uint16_t)VARIANT_TRUE) ? S_OK : E_POINTER;
             NodeRuleSnapshot snap{ bridge_, bridge_ ? bridge_->style_is_ie9() : false };
             std::u16string v;
             if ((resolve_cascaded_prop(bridge_, u"width", v, &snap) && v != u"auto") ||
@@ -2927,12 +2971,13 @@ class HtmlCurrentStyleObj final : public IHTMLCurrentStyle_s {
                 (resolve_cascaded_prop(bridge_, u"position", v, &snap) && v == u"absolute") ||
                 (resolve_cascaded_prop(bridge_, u"float", v, &snap) && v != u"none") ||
                 (resolve_cascaded_prop(bridge_, u"zoom", v, &snap) && v != u"normal"))
-                *p = VARIANT_TRUE;
+                return st_poke_u16(p, (uint16_t)VARIANT_TRUE) ? S_OK : E_POINTER;
             return S_OK;
         }
         if (std::strcmp(prop_camel, "isBlock") == 0) {
             std::u16string d;
-            if (resolve_cascaded_prop(bridge_, u"display", d) && d == u"block") *p = VARIANT_TRUE;
+            if (resolve_cascaded_prop(bridge_, u"display", d) && d == u"block")
+                return st_poke_u16(p, (uint16_t)VARIANT_TRUE) ? S_OK : E_POINTER;
             return S_OK;
         }
         return S_OK;
@@ -2948,14 +2993,14 @@ class HtmlCurrentStyleObj final : public IHTMLCurrentStyle_s {
         HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { return o_->GetTypeInfo(i, l, t); }
         HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *ids) override { return o_->GetIDsOfNames(r, n, c, l, ids); }
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, res, ei, ae); }
-        HRESULT WINAPI GetDispID(BSTR, DWORD, DISPID *pid) override { if (pid && tt_mem_writable(pid, sizeof(DISPID))) *pid = -1; return kDispEUnknown_s; }
+        HRESULT WINAPI GetDispID(BSTR, DWORD, DISPID *pid) override { if (pid) (void)st_poke_u32(pid, (uint32_t)-1); return kDispEUnknown_s; }
         HRESULT WINAPI InvokeEx(DISPID id, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, void *) override { return o_->Invoke(id, IID_IUnknown, l, f, dp, res, ei, nullptr); }
         HRESULT WINAPI DeleteMemberByName(BSTR, DWORD) override { return S_OK; }
         HRESULT WINAPI DeleteMemberByDispID(DISPID) override { return S_OK; }
-        HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { if (p && tt_mem_writable(p, sizeof(DWORD))) *p = 0; return S_OK; }
-        HRESULT WINAPI GetMemberName(DISPID, BSTR *p) override { if (p && tt_mem_writable(p, sizeof(BSTR))) *p = nullptr; return kDispEMember_s; }
-        HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) override { if (p && tt_mem_writable(p, sizeof(DISPID))) *p = -1; return S_FALSE; }
-        HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { if (p) (void)st_poke_u32(p, 0u); return S_OK; }
+        HRESULT WINAPI GetMemberName(DISPID, BSTR *p) override { if (p) (void)tt::com_clear(p); return kDispEMember_s; }
+        HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) override { if (p) (void)st_poke_u32(p, (uint32_t)-1); return S_FALSE; }
+        HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { return tt::com_clear(p) ? E_NOTIMPL : E_POINTER; }
     } dispex_{ this };
 
     struct Cur2Sub final : public IHTMLCurrentStyle2_s {
@@ -3021,22 +3066,20 @@ public:
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-        if (giid == IID_IUnknown || giid == IID_IDispatch_s || giid == IID_IHTMLCurrentStyle_s) {
-            AddRef(); *ppv = static_cast<IHTMLCurrentStyle_s *>(this); return S_OK;
-        }
-        if (giid == IID_IHTMLCurrentStyle2_s) { AddRef(); *ppv = static_cast<IHTMLCurrentStyle2_s *>(&cur2_); return S_OK; }
-        if (giid == IID_IHTMLCurrentStyle3_s) { AddRef(); *ppv = static_cast<IHTMLCurrentStyle3_s *>(&cur3_); return S_OK; }
-        if (giid == IID_IHTMLCurrentStyle4_s) { AddRef(); *ppv = static_cast<IHTMLCurrentStyle4_s *>(&cur4_); return S_OK; }
-        if (giid == IID_IDispatchEx_s)        { AddRef(); *ppv = static_cast<IDispatchEx_s *>(&dispex_); return S_OK; }
+        if (giid == IID_IUnknown || giid == IID_IDispatch_s || giid == IID_IHTMLCurrentStyle_s)
+            return tt::com_publish(ppv, static_cast<IHTMLCurrentStyle_s *>(this), this);
+        if (giid == IID_IHTMLCurrentStyle2_s) return tt::com_publish(ppv, static_cast<IHTMLCurrentStyle2_s *>(&cur2_), this);
+        if (giid == IID_IHTMLCurrentStyle3_s) return tt::com_publish(ppv, static_cast<IHTMLCurrentStyle3_s *>(&cur3_), this);
+        if (giid == IID_IHTMLCurrentStyle4_s) return tt::com_publish(ppv, static_cast<IHTMLCurrentStyle4_s *>(&cur4_), this);
+        if (giid == IID_IDispatchEx_s)        return tt::com_publish(ppv, static_cast<IDispatchEx_s *>(&dispex_), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) TT_COM_DELETE_THIS(); return (ULONG)r; }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return st_poke_u32(n, 1u) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override
     {
-        if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER;
-        *t = nullptr;
+        if (!tt::com_clear(t)) return E_POINTER;
         return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLCurrentStyle_s, t) : kDispEBadIdx_s;
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT c, LCID, DISPID *ids) override
@@ -3047,18 +3090,20 @@ public:
             !tt::checked_mul((size_t)c, sizeof(DISPID), &ids_bytes) ||
             !tt_mem_readable(names, names_bytes) || !tt_mem_writable(ids, ids_bytes))
             return E_POINTER;
-        DISPID neg = -1;
         for (UINT i = 0; i < c; i++) {
-            if (!tt_poke_copy(&ids[i], &neg, sizeof(neg))) return E_POINTER;
+            if (!st_poke_u32(&ids[i], (uint32_t)-1)) return E_POINTER;
         }
         return kDispEUnknown_s;
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
+        if (res && !tt_poke_zero(res, sizeof(VARIANT))) return E_POINTER;
         if (id == 0 && (flags & 2) && res) {
             BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b);
-            if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
+            if (hr >= 0) {
+                VARIANT v{}; tt_VariantInit(&v); v.vt = VT_BSTR; v.bstrVal = b;
+                if (!tt_probe_poke_copy(res, &v, sizeof(v))) { tt_SysFreeString(b); return E_POINTER; }
+            }
             return hr;
         }
         return kDispEMember_s;
@@ -3069,18 +3114,26 @@ public:
     HRESULT WINAPI getAttribute(BSTR name, LONG, VARIANT *val) override
     {
         if (!val) return E_INVALIDARG;
-        if (!tt_mem_writable(val, sizeof(VARIANT))) return E_POINTER;
-        tt_VariantInit(val);
+        if (!tt_poke_zero(val, sizeof(VARIANT))) return E_POINTER;
         bool is_null = false;
         std::u16string nm;
         if (!read_bstr_s(name, nm, &is_null) || is_null || nm.empty()) return E_INVALIDARG;
         std::u16string css = camel_to_css_name(nm), sval;
         bool found = resolve_cascaded_prop(bridge_, css, sval);
-        val->vt = VT_BSTR;
-        if (!found) { val->bstrVal = nullptr; return S_OK; }
+        VARIANT out_v{};
+        tt_VariantInit(&out_v);
+        out_v.vt = VT_BSTR;
+        if (!found) {
+            out_v.bstrVal = nullptr;
+            return tt_probe_poke_copy(val, &out_v, sizeof(out_v)) ? S_OK : E_POINTER;
+        }
         BSTR b = tt_alloc_bstr(sval);
-        if (!b) { val->vt = VT_EMPTY; return E_OUTOFMEMORY; }
-        val->bstrVal = b;
+        if (!b) return E_OUTOFMEMORY;
+        out_v.bstrVal = b;
+        if (!tt_probe_poke_copy(val, &out_v, sizeof(out_v))) {
+            tt_SysFreeString(b);
+            return E_POINTER;
+        }
         return S_OK;
     }
     TT_CUR1_B(M_GB, M_GV)
@@ -3091,47 +3144,35 @@ public:
 /* ---- Public Factory Functions ---- */
 HRESULT tt_mshtml_create_elem_style(IStyleNodeBridge *bridge, bool is_runtime, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     if (!bridge) return E_INVALIDARG;
     auto store = is_runtime ? bridge->style_get_runtime_store() : bridge->style_get_inline_store();
     if (!store) return E_OUTOFMEMORY;
     auto *obj = new (std::nothrow) HtmlStyleObj(bridge, std::move(store), is_runtime, false, false);
-    if (!obj) return E_OUTOFMEMORY;
-    *ppv = static_cast<IHTMLStyle_s *>(obj);
-    return S_OK;
+    return tt::com_publish_owned(ppv, static_cast<IHTMLStyle_s *>(obj), obj);
 }
 
 HRESULT tt_mshtml_create_current_style(IStyleNodeBridge *bridge, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     if (!bridge) return E_INVALIDARG;
     auto *obj = new (std::nothrow) HtmlCurrentStyleObj(bridge);
-    if (!obj) return E_OUTOFMEMORY;
-    *ppv = static_cast<IHTMLCurrentStyle_s *>(obj);
-    return S_OK;
+    return tt::com_publish_owned(ppv, static_cast<IHTMLCurrentStyle_s *>(obj), obj);
 }
 
 HRESULT tt_mshtml_create_computed_style(IStyleNodeBridge *bridge, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     auto store = bridge ? bridge->style_get_inline_store() : tt_mshtml_create_style_store();
     auto *obj = new (std::nothrow) HtmlStyleObj(bridge, std::move(store), false, true, false, true);
-    if (!obj) return E_OUTOFMEMORY;
-    *ppv = static_cast<IHTMLCSSStyleDeclaration_s *>(obj->as_css1());
-    return S_OK;
+    return tt::com_publish_owned(ppv, obj ? static_cast<IHTMLCSSStyleDeclaration_s *>(obj->as_css1()) : nullptr, obj);
 }
 
 HRESULT tt_mshtml_create_rule_style(const std::shared_ptr<CssStyleStore> &store, bool ie9, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     auto *obj = new (std::nothrow) HtmlStyleObj(nullptr, store, false, false, true, ie9);
-    if (!obj) return E_OUTOFMEMORY;
-    *ppv = static_cast<IHTMLRuleStyle_s *>(obj->as_rule());
-    return S_OK;
+    return tt::com_publish_owned(ppv, obj ? static_cast<IHTMLRuleStyle_s *>(obj->as_rule()) : nullptr, obj);
 }
 
 } // namespace tt_mshtml

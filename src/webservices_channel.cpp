@@ -4337,46 +4337,48 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error,
             SSL_CTX_set_default_verify_paths(res->ctx);
         SSL_CTX_set_verify(res->ctx, SSL_VERIFY_PEER, ws_tls_verify_cb);
         SSL_CTX_set_mode(res->ctx, SSL_MODE_AUTO_RETRY | SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
-        X509 *cliCert = nullptr;
-        EVP_PKEY *cliKey = nullptr;
-        std::vector<X509 *> cliChain;
-        bool chainOom = false;
         {
-            tt::SysvScopedLock l(ch->lock);
-            cliCert = ch->clientCert;
-            cliKey = ch->clientKey;
-            if (cliCert) X509_up_ref(cliCert);
-            if (cliKey) EVP_PKEY_up_ref(cliKey);
-            if (!tt::try_vec_grow(cliChain, ch->clientCertChain.size())) {
-                chainOom = true;
-            } else {
-                for (X509 *ix : ch->clientCertChain) {
-                    if (ix && X509_up_ref(ix) == 1) cliChain.push_back(ix);
+            X509 *cliCert = nullptr;
+            EVP_PKEY *cliKey = nullptr;
+            std::vector<X509 *> cliChain;
+            bool chainOom = false;
+            {
+                tt::SysvScopedLock l(ch->lock);
+                cliCert = ch->clientCert;
+                cliKey = ch->clientKey;
+                if (cliCert) X509_up_ref(cliCert);
+                if (cliKey) EVP_PKEY_up_ref(cliKey);
+                if (!tt::try_vec_grow(cliChain, ch->clientCertChain.size())) {
+                    chainOom = true;
+                } else {
+                    for (X509 *ix : ch->clientCertChain) {
+                        if (ix && X509_up_ref(ix) == 1) cliChain.push_back(ix);
+                    }
                 }
             }
-        }
-        if (chainOom) {
-            if (cliCert) X509_free(cliCert);
-            if (cliKey) EVP_PKEY_free(cliKey);
-            return E_OUTOFMEMORY;
-        }
-        if (cliCert && cliKey) {
-            bool cok = (SSL_CTX_use_certificate(res->ctx, cliCert) == 1 &&
-                        SSL_CTX_use_PrivateKey(res->ctx, cliKey) == 1);
-            if (cok) {
-                for (X509 *ix : cliChain) SSL_CTX_add1_chain_cert(res->ctx, ix);
+            if (chainOom) {
+                if (cliCert) X509_free(cliCert);
+                if (cliKey) EVP_PKEY_free(cliKey);
+                return E_OUTOFMEMORY;
             }
-            X509_free(cliCert);
-            EVP_PKEY_free(cliKey);
-            for (X509 *ix : cliChain) X509_free(ix);
-            if (!cok) {
-                ERR_clear_error();
-                return WS_E_SECURITY_SYSTEM_FAILURE;
+            if (cliCert && cliKey) {
+                bool cok = (SSL_CTX_use_certificate(res->ctx, cliCert) == 1 &&
+                            SSL_CTX_use_PrivateKey(res->ctx, cliKey) == 1);
+                if (cok) {
+                    for (X509 *ix : cliChain) SSL_CTX_add1_chain_cert(res->ctx, ix);
+                }
+                X509_free(cliCert);
+                EVP_PKEY_free(cliKey);
+                for (X509 *ix : cliChain) X509_free(ix);
+                if (!cok) {
+                    ERR_clear_error();
+                    return WS_E_SECURITY_SYSTEM_FAILURE;
+                }
+            } else {
+                if (cliCert) X509_free(cliCert);
+                if (cliKey) EVP_PKEY_free(cliKey);
+                for (X509 *ix : cliChain) X509_free(ix);
             }
-        } else {
-            if (cliCert) X509_free(cliCert);
-            if (cliKey) EVP_PKEY_free(cliKey);
-            for (X509 *ix : cliChain) X509_free(ix);
         }
         static constexpr uint64_t kOff[] = { SSL_OP_NO_SSLv2, SSL_OP_NO_SSLv3, SSL_OP_NO_TLSv1, SSL_OP_NO_TLSv1_1, SSL_OP_NO_TLSv1_2 };
         for (unsigned i = 0; i < std::size(kOff); ++i)
@@ -4387,18 +4389,20 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error,
         res->tls = new (std::nothrow) WsTls(ssl);
         if (!res->tls) { SSL_free(ssl); return E_OUTOFMEMORY; }
         SSL_set_app_data(ssl, ch);   /* (for ws_tls_verify_cb; the channel outlives its connection) */
-        std::string cleanHost = strip_ipv6_brackets(ch->host);
-        struct in_addr a4{};
-        struct in6_addr a6{};
-        if (inet_pton(AF_INET, cleanHost.c_str(), &a4) == 1 ||
-            inet_pton(AF_INET6, cleanHost.c_str(), &a6) == 1) {
-            if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), cleanHost.c_str()) != 1) {
-                ERR_clear_error(); return WS_E_SECURITY_SYSTEM_FAILURE;
-            }
-        } else {
-            SSL_set_tlsext_host_name(ssl, cleanHost.c_str());
-            if (X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), cleanHost.c_str(), cleanHost.size()) != 1) {
-                ERR_clear_error(); return WS_E_SECURITY_SYSTEM_FAILURE;
+        {
+            std::string cleanHost = strip_ipv6_brackets(ch->host);
+            struct in_addr a4{};
+            struct in6_addr a6{};
+            if (inet_pton(AF_INET, cleanHost.c_str(), &a4) == 1 ||
+                inet_pton(AF_INET6, cleanHost.c_str(), &a6) == 1) {
+                if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), cleanHost.c_str()) != 1) {
+                    ERR_clear_error(); return WS_E_SECURITY_SYSTEM_FAILURE;
+                }
+            } else {
+                SSL_set_tlsext_host_name(ssl, cleanHost.c_str());
+                if (X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), cleanHost.c_str(), cleanHost.size()) != 1) {
+                    ERR_clear_error(); return WS_E_SECURITY_SYSTEM_FAILURE;
+                }
             }
         }
         SSL_set_fd(ssl, res->fd);

@@ -27,6 +27,7 @@
 #include "nls.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/box_vec.h"
 #include "util/com_identity.h"
 #include "util/random.h"
@@ -2135,24 +2136,16 @@ public:
     explicit ClassFactory(tt_com_class *c) : cls_(c) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID g;
-        memcpy(&g, piid, sizeof g);
+        if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
         return qi(g, out, { &IID_IClassFactory });
     }
     HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
     {
-        if (out) {
-            if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-            *out = nullptr;
-        }
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (out && !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
         GUID g;
-        memcpy(&g, piid, sizeof g);
+        if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
         if (cls_->create_agg) {
             if (!out) return E_POINTER;
             if (outer && !(g == IID_IUnknown)) return E_NOINTERFACE;
@@ -2209,12 +2202,12 @@ WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, v
     for (custom_class_obj_entry *e = custom_class_objs; e; e = e->next)
         if (*e->clsid == clsid) return e->get_obj(iid, out);
     tt_com_class *cls = com_find(clsid);
-    if (!cls) { *out = nullptr; return REGDB_E_CLASSNOTREG; }
+    if (!cls) { if (!tt::com_clear(out)) return E_POINTER; return REGDB_E_CLASSNOTREG; }
     if ((is_ole_std_guid(clsid) && clsid.d1 == 0x00000320 /* CLSID_PSFactoryBuffer */) ||
         (iid == IID_IPSFactoryBuffer_misc && is_oleaut_psfactory_clsid(clsid)))
         return cls->create(iid, out);
     ClassFactory *f = new (std::nothrow) ClassFactory(cls);
-    if (!f) { *out = nullptr; return E_OUTOFMEMORY; }
+    if (!f) { if (!tt::com_clear(out)) return E_POINTER; return E_OUTOFMEMORY; }
     HRESULT hr = f->QueryInterface(iid, out);
     f->Release();
     return hr;

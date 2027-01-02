@@ -16,6 +16,7 @@
 #include "util/code_ptr.h"
 #include "util/com_box.h"
 #include "util/com_cold.h"
+#include "util/com_publish.h"
 #include "util/unwind_undo.h"
 #include "util/call_refs.h"
 #include "util/wipe.h"
@@ -511,8 +512,21 @@ HRESULT com_qi(void *o, const GUID &iid, void **out)
 {
     void *fn = tt_activeds::ads_probe_com_slot(o, 0);
     if (!fn) return E_INVALIDARG;
-    tt::AppCall app;
-    return ((qi_t)fn)(o, &iid, out);
+    struct QiStage { GUID iid; void *out; };
+    auto *st = static_cast<QiStage *>(tt_heap_alloc(sizeof(QiStage), true));
+    if (!st) return E_OUTOFMEMORY;
+    tt::UnwindUndo st_undo(st, tt_heap_free);
+    st->iid = iid;
+    st->out = nullptr;
+    HRESULT hr;
+    {
+        tt::AppCall app;
+        hr = ((qi_t)fn)(o, &st->iid, &st->out);
+    }
+    *out = st->out;
+    st_undo.end();
+    tt_heap_free(st);
+    return hr;
 }
 ULONG com_release(void *o)
 {
@@ -1065,15 +1079,23 @@ static WINAPI HRESULT tt_ADsBuildVarArrayInt(DWORD *vals, DWORD count, VARIANT_ 
 /* IADsContainer::get__NewEnum (slot 8) and its IEnumVARIANT */
 static WINAPI HRESULT tt_ADsBuildEnumerator(void *container, void **out)
 {
-    if (!container || !out || !tt_mem_writable(out, sizeof(*out))) return E_ADS_BAD_PARAMETER;
-    *out = nullptr;
+    if (!container || !out || !tt::com_clear(out)) return E_ADS_BAD_PARAMETER;
     void *fn8 = tt_activeds::ads_probe_com_slot(container, 8);
     if (!fn8) return E_ADS_BAD_PARAMETER;
     void *unk = nullptr;
     HRESULT hr;
     {
-        tt::AppCall app;
-        hr = ((HRESULT (WINAPI *)(void *, void **))fn8)(container, &unk);
+        auto *unk_p = static_cast<void **>(tt_heap_alloc(sizeof(void *), true));
+        if (!unk_p) return E_OUTOFMEMORY;
+        tt::UnwindUndo unk_undo(unk_p, tt_heap_free);
+        *unk_p = nullptr;
+        {
+            tt::AppCall app;
+            hr = ((HRESULT (WINAPI *)(void *, void **))fn8)(container, unk_p);
+        }
+        unk = *unk_p;
+        unk_undo.end();
+        tt_heap_free(unk_p);
     }
     if (hr != S_OK) return hr;
     if (!unk) return E_FAIL;
@@ -1082,7 +1104,7 @@ static WINAPI HRESULT tt_ADsBuildEnumerator(void *container, void **out)
     void *res = nullptr;
     hr = com_qi(unk, IID_IEnumVARIANT, &res);
     if (hr < 0) return hr;
-    if (!tt_poke(out, res)) {
+    if (!tt::com_poke_ptr_ms(out, res)) {
         if (res) com_release(res);
         return E_POINTER;
     }
@@ -1166,6 +1188,8 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
     GUID clsid;
     /* a provider whose ProgID is not registered: E_FAIL, as Wine (Windows documents no value for it; review 135 F10/R3) */
     if (TT_API("ole32", "CLSIDFromProgID", HRESULT (WINAPI *)(const WCHAR *, GUID *))(progid, &clsid) != S_OK) return E_FAIL;
+    std::u16string().swap(key);
+    std::vector<WCHAR>().swap(progid_buf);
     void *disp = nullptr;
     HRESULT hr = S_OK;
     {
@@ -1185,16 +1209,37 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
         std::u16string().swap(wuser);
         std::u16string().swap(wpass);
         if (!bp || (user && !bu) || (password && !bw)) return E_OUTOFMEMORY;
-        void *opener = nullptr;
+        struct OpenStage { GUID clsid; GUID iid; void *opener; void *disp; };
+        auto *st = static_cast<OpenStage *>(tt_heap_alloc(sizeof(OpenStage), true));
+        if (!st) return E_OUTOFMEMORY;
+        tt::UnwindUndo st_undo(st, tt_heap_free);
+        st->clsid = clsid;
+        st->iid = IID_IADsOpenDSObject;
+        st->opener = nullptr;
+        st->disp = nullptr;
         hr = TT_API("ole32", "CoCreateInstance", HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **))(
-            &clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IADsOpenDSObject, &opener);
-        if (hr != S_OK) return hr;
+            &st->clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &st->iid, &st->opener);
+        void *opener = st->opener;
+        if (hr != S_OK) {
+            st_undo.end();
+            tt_heap_free(st);
+            return hr;
+        }
         open_refs.hold(opener, [](void *p) { com_release(p); });
         void *fn7 = tt_activeds::ads_probe_com_slot(opener, 7);
-        if (!fn7) return E_FAIL;
+        if (!fn7) {
+            st_undo.end();
+            tt_heap_free(st);
+            return E_FAIL;
+        }
         /* IADsOpenDSObject::OpenDSObject (slot 7, after IDispatch) */
-        tt::AppCall app;
-        hr = ((HRESULT (WINAPI *)(void *, BSTR_, BSTR_, BSTR_, LONG, void **))fn7)(opener, bp, bu, bw, (LONG)flags, &disp);
+        {
+            tt::AppCall app;
+            hr = ((HRESULT (WINAPI *)(void *, BSTR_, BSTR_, BSTR_, LONG, void **))fn7)(opener, bp, bu, bw, (LONG)flags, &st->disp);
+        }
+        disp = st->disp;
+        st_undo.end();
+        tt_heap_free(st);
     }
     if (hr != S_OK) return hr;
     if (!disp) return E_FAIL;
@@ -1203,7 +1248,7 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
     void *res = nullptr;
     hr = com_qi(disp, req_iid, &res);
     if (hr < 0) return hr;
-    if (!tt_poke(obj, res)) {
+    if (!tt::com_poke_ptr_ms(obj, res)) {
         if (res) com_release(res);
         return E_POINTER;
     }

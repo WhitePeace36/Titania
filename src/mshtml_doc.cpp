@@ -11,6 +11,7 @@
 #include "util/str_conv.h"
 #include "util/com_box.h"
 #include "util/com_cold.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
@@ -91,6 +92,17 @@ DOC_GUID(SID_SWebBrowserApp_dc,            0x0002DF05, 0x0000, 0x0000, 0xC0,0x00
 
 static constexpr HRESULT kDispEUnknown_dc = (HRESULT)0x80020006u;
 static constexpr HRESULT kDispEMember_dc  = (HRESULT)0x80020003u;
+
+static inline __attribute__((always_inline)) bool doc_poke_u16(void *dst, uint16_t v)
+{
+    uintptr_t a = (uintptr_t)dst;
+    return a != 0u && a + sizeof(uint16_t) - 1u >= a && tt_probe_poke_u16(dst, v);
+}
+
+static inline __attribute__((always_inline)) bool doc_poke_u32(void *dst, uint32_t v)
+{
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(dst), v);
+}
 
 /* Exact COM interface definitions */
 struct IHTMLDocument4_dc : IDispatch {
@@ -497,14 +509,14 @@ class HtmlNamespaceCollectionObj final : public IHTMLNamespaceCollection_dc {
         HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { return o_->GetTypeInfo(i, l, t); }
         HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **nm, UINT c, LCID l, DISPID *d) override { return o_->GetIDsOfNames(r, nm, c, l, d); }
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, vr, ei, ae); }
-        HRESULT WINAPI GetDispID(BSTR nm, DWORD, DISPID *pid) override { if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER; *pid = -1; WCHAR *w = nm; static const GUID kN = {}; return nm ? o_->GetIDsOfNames(kN, &w, 1, 0, pid) : kDispEUnknown_dc; }
+        HRESULT WINAPI GetDispID(BSTR nm, DWORD, DISPID *pid) override { if (!doc_poke_u32(pid, (uint32_t)-1)) return E_POINTER; WCHAR *w = nm; static const GUID kN = {}; return nm ? o_->GetIDsOfNames(kN, &w, 1, 0, pid) : kDispEUnknown_dc; }
         HRESULT WINAPI InvokeEx(DISPID id, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, void *) override { static const GUID kN = {}; return o_->Invoke(id, kN, l, f, dp, vr, ei, nullptr); }
         HRESULT WINAPI DeleteMemberByName(BSTR, DWORD) override { return S_OK; }
         HRESULT WINAPI DeleteMemberByDispID(DISPID) override { return S_OK; }
-        HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { if (!p || !tt_mem_writable(p, sizeof(DWORD))) return E_POINTER; *p = 0; return S_OK; }
-        HRESULT WINAPI GetMemberName(DISPID, BSTR *p) override { if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER; *p = nullptr; return kDispEMember_dc; }
-        HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) override { if (!p || !tt_mem_writable(p, sizeof(DISPID))) return E_POINTER; *p = -1; return S_FALSE; }
-        HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { return doc_poke_u32(p, 0u) ? S_OK : E_POINTER; }
+        HRESULT WINAPI GetMemberName(DISPID, BSTR *p) override { return tt::com_clear(p) ? kDispEMember_dc : E_POINTER; }
+        HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) override { return doc_poke_u32(p, (uint32_t)-1) ? S_FALSE : E_POINTER; }
+        HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { return tt::com_clear(p) ? E_NOTIMPL : E_POINTER; }
     };
     DispExSub dispex_;
 public:
@@ -513,39 +525,45 @@ public:
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-        if (giid == IID_IUnknown || giid == IID_IDispatch_dc || giid == IID_IHTMLNamespaceCollection_dc) {
-            AddRef(); *ppv = static_cast<IHTMLNamespaceCollection_dc *>(this); return S_OK;
-        }
-        if (giid == IID_IDispatchEx_dc) {
-            AddRef(); *ppv = static_cast<IDispatchEx_dc *>(&dispex_); return S_OK;
-        }
+        if (giid == IID_IUnknown || giid == IID_IDispatch_dc || giid == IID_IHTMLNamespaceCollection_dc)
+            return tt::com_publish(ppv, static_cast<IHTMLNamespaceCollection_dc *>(this), this);
+        if (giid == IID_IDispatchEx_dc)
+            return tt::com_publish(ppv, static_cast<IDispatchEx_dc *>(&dispex_), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(r == 0, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return doc_poke_u32(n, 1u) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override
     {
-        if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER;
-        *t = nullptr;
+        if (!tt::com_clear(t)) return E_POINTER;
         if (i != 0) return (HRESULT)0x8002000Bu /* DISP_E_BADINDEX */;
         return tt_mshtml_create_disp_typeinfo(DIID_DispHTMLNamespaceColl_dc, t);
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown_dc; }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
+        if (res && !tt_poke_zero(res, sizeof(VARIANT))) return E_POINTER;
         if (id == 0 /* DISPID_VALUE */ && (flags & 2) && res) {
             BSTR b = nullptr;
             HRESULT hr = mshtml_alloc_bstr(u"[object]", &b);
-            if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
+            if (hr >= 0) {
+                VARIANT v{};
+                tt_VariantInit(&v);
+                v.vt = VT_BSTR;
+                v.bstrVal = b;
+                if (!tt_probe_poke_copy(res, &v, sizeof(v))) {
+                    tt_SysFreeString(b);
+                    return E_POINTER;
+                }
+            }
             return hr;
         }
         return kDispEMember_dc;
     }
-    HRESULT WINAPI get_length(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return S_OK; }
-    HRESULT WINAPI item(VARIANT, IDispatch **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_INVALIDARG; }
-    HRESULT WINAPI add(BSTR, BSTR, VARIANT, IDispatch **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_length(LONG *p) override { return doc_poke_u32(p, 0u) ? S_OK : E_POINTER; }
+    HRESULT WINAPI item(VARIANT, IDispatch **p) override { return tt::com_clear(p) ? E_INVALIDARG : E_POINTER; }
+    HRESULT WINAPI add(BSTR, BSTR, VARIANT, IDispatch **p) override { if (p) (void)tt::com_clear(p); return E_NOTIMPL; }
 };
 
 /* Empty IEnumUnknown for IOleContainer::EnumObjects */
@@ -556,24 +574,25 @@ public:
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-        if (giid == IID_IUnknown || giid == IID_IEnumUnknown_dc) { AddRef(); *ppv = static_cast<IEnumUnknown_dc *>(this); return S_OK; }
+        if (giid == IID_IUnknown || giid == IID_IEnumUnknown_dc)
+            return tt::com_publish(ppv, static_cast<IEnumUnknown_dc *>(this), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(r == 0, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI Next(ULONG celt, tt::IUnknown **rgelt, ULONG *fetched) override
     {
-        if (fetched) { if (!tt_mem_writable(fetched, sizeof(ULONG))) return E_POINTER; *fetched = 0; }
         if (celt > 0 && (!rgelt || !tt_probe_write_array(rgelt, celt, sizeof(void *)))) return E_POINTER;
+        if (fetched && !doc_poke_u32(fetched, 0u)) return E_POINTER;
         return (celt == 0) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override { return (celt == 0) ? S_OK : S_FALSE; }
     HRESULT WINAPI Reset() override { return S_OK; }
     HRESULT WINAPI Clone(IEnumUnknown_dc **pp) override
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-        *pp = new (std::nothrow) EmptyEnumUnknown();
-        return *pp ? S_OK : E_OUTOFMEMORY;
+        if (!pp || !tt::com_clear(pp)) return E_POINTER;
+        auto *obj = new (std::nothrow) EmptyEnumUnknown();
+        return tt::com_publish_owned(pp, obj);
     }
 };
 
@@ -587,8 +606,7 @@ static inline bool read_bstr_dc(BSTR b, std::u16string &out)
 static inline HRESULT var_null_dc(VARIANT *p)
 {
     if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER;
-    p->vt = VT_NULL;
-    return S_OK;
+    return doc_poke_u16(&p->vt, (uint16_t)VT_NULL) ? S_OK : E_POINTER;
 }
 
 static inline void safe_guest_release_dc(tt::IUnknown *u)
@@ -678,7 +696,7 @@ static HRESULT addref_guest_sp_dc(std::shared_ptr<tt::IUnknown> &&sp, tt::IUnkno
     tt::UnwindUndo kh_u(kh, dc_drop_sp_box<tt::IUnknown>);
     tt::IUnknown *raw = kh->get();
     { tt::AppCall app; raw->AddRef(); }
-    bool ok = tt_probe_poke_copy(out, &raw, sizeof(raw));
+    bool ok = tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), raw);
     if (!ok) {
         safe_guest_release_dc(raw);
         kh_u.end();
@@ -876,23 +894,32 @@ public:
         HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **nm, UINT c, LCID l, DISPID *ids) override { return e_->host_->host_raw_dispatch()->GetIDsOfNames(r, nm, c, l, ids); } \
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae) override { return e_->host_->host_raw_dispatch()->Invoke(id, r, l, f, dp, vr, ei, ae); }
 
+    __attribute__((always_inline)) inline HRESULT publish_host_iface(void **ppv, void *iface)
+    {
+        if (!ppv) return E_POINTER;
+        host_->host_addref();
+        if (!tt::com_poke_ptr_ms(ppv, iface)) {
+            host_->host_release();
+            return E_POINTER;
+        }
+        return S_OK;
+    }
+
     struct Doc4Sub final : IHTMLDocument4_dc {
         DocExtensionsImpl *e_; explicit Doc4Sub(DocExtensionsImpl *e) : e_(e) {}
         DOC_IDISP_DELEGATE
         HRESULT WINAPI focus() override { pthread_mutex_lock(&e_->mu_); e_->has_focus_ = true; pthread_mutex_unlock(&e_->mu_); return S_OK; }
         HRESULT WINAPI hasFocus(VARIANT_BOOL *p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
-            *p = tt::locked_copy(e_->mu_, e_->has_focus_) ? VARIANT_TRUE : VARIANT_FALSE;
-            return S_OK;
+            return doc_poke_u16(p, (uint16_t)(tt::locked_copy(e_->mu_, e_->has_focus_) ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI put_onselectionchange(VARIANT) override { return S_OK; }
         HRESULT WINAPI get_onselectionchange(VARIANT *p) override { return var_null_dc(p); }
         HRESULT WINAPI get_namespaces(IDispatch **p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-            *p = new (std::nothrow) HtmlNamespaceCollectionObj();
-            return *p ? S_OK : E_OUTOFMEMORY;
+            if (!p || !tt::com_clear(p)) return E_POINTER;
+            auto *obj = new (std::nothrow) HtmlNamespaceCollectionObj();
+            return tt::com_publish_owned(p, static_cast<IDispatch *>(obj), obj);
         }
         HRESULT WINAPI createDocumentFromUrl(BSTR, BSTR, void **out) override { return e_->host_->host_create_subdoc(out); }
         HRESULT WINAPI put_media(BSTR v) override
@@ -918,7 +945,7 @@ public:
             chain.push_back(EventChainNode{ e_->host_->host_doc_event_store(), e_->host_->host_raw_dispatch(), true });
             return tt_mshtml_fire_event_on_chain(chain, bstrEventName, pvarEventObject, e_->host_, ie9, p);
         }
-        HRESULT WINAPI createRenderStyle(BSTR, void **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI createRenderStyle(BSTR, void **p) override { return tt::com_clear(p) ? E_NOTIMPL : E_POINTER; }
         HRESULT WINAPI put_oncontrolselect(VARIANT) override { return S_OK; }
         HRESULT WINAPI get_oncontrolselect(VARIANT *p) override { return var_null_dc(p); }
         HRESULT WINAPI get_URLUnencoded(BSTR *p) override { return mshtml_alloc_bstr(e_->host_->host_get_url(), p); }
@@ -965,8 +992,7 @@ public:
         DOC_IDISP_DELEGATE
         HRESULT WINAPI get_defaultView(void **p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-            *p = nullptr;
+            if (!p || !tt::com_clear(p)) return E_POINTER;
             if (e_->host_->host_is_detached()) return S_OK;
             return e_->host_->host_get_parent_window(p);
         }
@@ -985,16 +1011,18 @@ public:
         {
             std::u16string t, ns;
             if (!read_bstr_dc(tag, t)) return E_INVALIDARG;
-            if (pvarNS && tt_mem_readable(pvarNS, sizeof(VARIANT)) && pvarNS->vt == VT_BSTR)
-                read_bstr_dc(pvarNS->bstrVal, ns);
+            VARIANT vs{};
+            if (pvarNS && tt_probe_peek_copy(&vs, pvarNS, sizeof(vs)) && vs.vt == VT_BSTR)
+                read_bstr_dc(vs.bstrVal, ns);
             return tt_mshtml_dom_create_element(e_->tree_, t, out, true, ns);
         }
         HRESULT WINAPI createAttributeNS(VARIANT *pvarNS, BSTR name, void **out) override
         {
             std::u16string nm, ns;
             if (!read_bstr_dc(name, nm)) return E_INVALIDARG;
-            if (pvarNS && tt_mem_readable(pvarNS, sizeof(VARIANT)) && pvarNS->vt == VT_BSTR)
-                read_bstr_dc(pvarNS->bstrVal, ns);
+            VARIANT vs{};
+            if (pvarNS && tt_probe_peek_copy(&vs, pvarNS, sizeof(vs)) && vs.vt == VT_BSTR)
+                read_bstr_dc(vs.bstrVal, ns);
             return tt_mshtml_dom_create_attribute(e_->tree_, nm, out, true, ns);
         }
         HRESULT WINAPI put_onmsthumbnailclick(VARIANT) override { return S_OK; }
@@ -1017,7 +1045,7 @@ public:
         }
         HRESULT WINAPI createProcessingInstruction(BSTR, BSTR, void **p) override
         {
-            if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
+            if (p) (void)tt::com_clear(p);
             /* Win11 26100 Trident (S143-RP-04): HTML documents return DOM_E_NOT_SUPPORTED_ERR */
             return (HRESULT)0x80700009;
         }
@@ -1028,10 +1056,10 @@ public:
         HRESULT WINAPI get_inputEncoding(BSTR *p) override { return mshtml_alloc_bstr(e_->host_->host_get_charset(), p); }
         HRESULT WINAPI get_xmlEncoding(BSTR *p) override { return mshtml_alloc_bstr_opt(u"", false, p); }
         HRESULT WINAPI put_xmlStandalone(VARIANT_BOOL v) override { pthread_mutex_lock(&e_->mu_); e_->xml_standalone_ = (v != VARIANT_FALSE); pthread_mutex_unlock(&e_->mu_); return S_OK; }
-        HRESULT WINAPI get_xmlStandalone(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(e_->mu_, e_->xml_standalone_) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+        HRESULT WINAPI get_xmlStandalone(VARIANT_BOOL *p) override { return doc_poke_u16(p, (uint16_t)(tt::locked_copy(e_->mu_, e_->xml_standalone_) ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER; }
         HRESULT WINAPI put_xmlVersion(BSTR v) override { std::u16string s; if (!read_bstr_dc(v, s)) return E_INVALIDARG; pthread_mutex_lock(&e_->mu_); e_->xml_version_ = std::move(s); pthread_mutex_unlock(&e_->mu_); return S_OK; }
         HRESULT WINAPI get_xmlVersion(BSTR *p) override { pthread_mutex_lock(&e_->mu_); std::u16string s = e_->xml_version_; pthread_mutex_unlock(&e_->mu_); return mshtml_alloc_bstr(s, p); }
-        HRESULT WINAPI hasAttributes(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
+        HRESULT WINAPI hasAttributes(VARIANT_BOOL *p) override { return doc_poke_u16(p, (uint16_t)VARIANT_FALSE) ? S_OK : E_POINTER; }
         #define D7_EVT(nm) \
             HRESULT WINAPI put_##nm(VARIANT) override { return S_OK; } \
             HRESULT WINAPI get_##nm(VARIANT *p) override { return var_null_dc(p); }
@@ -1046,8 +1074,7 @@ public:
         HRESULT WINAPI normalize() override { return S_OK; }
         HRESULT WINAPI importNode(void *src, VARIANT_BOOL fDeep, void **out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-            *out = nullptr;
+            if (!tt::com_clear(out)) return E_POINTER;
             if (!src || !tt_probe_com_slots(src, {})) return E_INVALIDARG;
             UnwindHostPinDc pin(e_->host_);
             IHTMLDOMNode_dc *dn = nullptr;
@@ -1079,8 +1106,7 @@ public:
         }
         HRESULT WINAPI get_parentWindow(void **p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-            *p = nullptr;
+            if (!p || !tt::com_clear(p)) return E_POINTER;
             if (e_->host_->host_is_detached()) return S_OK;
             return e_->host_->host_get_parent_window(p);
         }
@@ -1105,7 +1131,7 @@ public:
         HRESULT WINAPI put_onmsmanipulationstatechanged(VARIANT) override { return S_OK; }
         HRESULT WINAPI get_onmsmanipulationstatechanged(VARIANT *p) override { return var_null_dc(p); }
         HRESULT WINAPI put_msCapsLockWarningOff(VARIANT_BOOL v) override { pthread_mutex_lock(&e_->mu_); e_->caps_warn_off_ = (v != VARIANT_FALSE); pthread_mutex_unlock(&e_->mu_); return S_OK; }
-        HRESULT WINAPI get_msCapsLockWarningOff(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = tt::locked_copy(e_->mu_, e_->caps_warn_off_) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+        HRESULT WINAPI get_msCapsLockWarningOff(VARIANT_BOOL *p) override { return doc_poke_u16(p, (uint16_t)(tt::locked_copy(e_->mu_, e_->caps_warn_off_) ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER; }
     };
 
     struct DocRangeSub final : IDocumentRange_dc {
@@ -1163,8 +1189,7 @@ public:
         DOC_IDISP_DELEGATE
         HRESULT WINAPI createEvent(BSTR eventType, void **ppEvent) override
         {
-            if (!ppEvent || !tt_mem_writable(ppEvent, sizeof(void *))) return E_POINTER;
-            *ppEvent = nullptr;
+            if (!tt::com_clear(ppEvent)) return E_POINTER;
             std::u16string s;
             if (!read_bstr_dc(eventType, s) || s.empty()) return (HRESULT)0x80700009u;
             return tt_mshtml_create_dom_event(s, ppEvent);
@@ -1184,8 +1209,7 @@ public:
         {
             if (id >= kDocExpandoBase) {
                 UnwindHostPinDc pin(e_->host_);
-                if (vr && !tt_mem_writable(vr, sizeof(VARIANT))) return E_POINTER;
-                if (vr) tt_VariantInit(vr);
+                if (vr && !tt_poke_zero(vr, sizeof(VARIANT))) return E_POINTER;
                 const bool is_put = (f & 4 /* DISPATCH_PROPERTYPUT */) != 0 || (f & 8 /* DISPATCH_PROPERTYPUTREF */) != 0;
                 const bool is_get = (f & 2 /* DISPATCH_PROPERTYGET */) != 0;
                 const bool is_call = (f & 1 /* DISPATCH_METHOD */) != 0;
@@ -1235,32 +1259,44 @@ public:
                     return hr;
                 }
                 if (vr) {
-                    if (!box) { tt_VariantInit(vr); return S_OK; }
+                    if (!box) return tt_poke_zero(vr, sizeof(VARIANT)) ? S_OK : E_POINTER;
                     auto *bh = new (std::nothrow) std::shared_ptr<VariantBox>(std::move(box));
                     if (!bh) return E_OUTOFMEMORY;
                     tt::UnwindUndo bh_u(bh, dc_drop_sp_box<VariantBox>);
-                    HRESULT hr = tt_VariantCopy(vr, &(*bh)->v);
+                    VARIANT rv{};
+                    tt_VariantInit(&rv);
+                    HRESULT hr = tt_VariantCopy(&rv, &(*bh)->v);
                     bh_u.end();
                     dc_drop_sp_box<VariantBox>(bh);
-                    return hr;
+                    if (hr < 0) return hr;
+                    if (!tt_probe_poke_copy(vr, &rv, sizeof(rv))) {
+                        tt_VariantClear(&rv);
+                        return E_POINTER;
+                    }
+                    return S_OK;
                 }
                 return S_OK;
             }
             if (id >= 0x10000 && id < kDocExpandoBase && (f & 2)) {
-                if (vr && !tt_mem_writable(vr, sizeof(VARIANT))) return E_POINTER;
-                if (vr) tt_VariantInit(vr);
+                if (vr && !tt_poke_zero(vr, sizeof(VARIANT))) return E_POINTER;
                 std::u16string nm;
                 pthread_mutex_lock(&e_->mu_);
                 size_t idx = (size_t)(id - 0x10000);
                 if (idx < e_->named_dispids_.size()) nm = e_->named_dispids_[idx];
                 pthread_mutex_unlock(&e_->mu_);
                 if (!nm.empty()) {
-                    void *el = nullptr;
-                    if (tt_mshtml_dom_get_element_by_id(e_->tree_, nm, IID_IDispatch_dc, &el) >= 0 && el) {
-                        if (vr) { vr->vt = VT_DISPATCH; vr->pdispVal = static_cast<IDispatch *>(el); }
-                        else static_cast<IDispatch *>(el)->Release();
+                    auto poke_disp_var = [&](IDispatch *d) -> HRESULT {
+                        if (!vr) { d->Release(); return S_OK; }
+                        VARIANT out_v{};
+                        tt_VariantInit(&out_v);
+                        out_v.vt = VT_DISPATCH;
+                        out_v.pdispVal = d;
+                        if (!tt_probe_poke_copy(vr, &out_v, sizeof(out_v))) { d->Release(); return E_POINTER; }
                         return S_OK;
-                    }
+                    };
+                    void *el = nullptr;
+                    if (tt_mshtml_dom_get_element_by_id(e_->tree_, nm, IID_IDispatch_dc, &el) >= 0 && el)
+                        return poke_disp_var(static_cast<IDispatch *>(el));
                     void *col_raw = nullptr;
                     if (tt_mshtml_dom_get_elements_by_name(e_->tree_, nm, &col_raw) >= 0 && col_raw) {
                         auto *col = static_cast<IHTMLElementCol_min_dc *>(col_raw);
@@ -1272,14 +1308,10 @@ public:
                             IDispatch *it = nullptr;
                             if (col->item(v0, ve, &it) >= 0 && it) {
                                 col->Release();
-                                if (vr) { vr->vt = VT_DISPATCH; vr->pdispVal = it; }
-                                else it->Release();
-                                return S_OK;
+                                return poke_disp_var(it);
                             }
                         } else if (len > 1) {
-                            if (vr) { vr->vt = VT_DISPATCH; vr->pdispVal = col; }
-                            else col->Release();
-                            return S_OK;
+                            return poke_disp_var(col);
                         }
                         col->Release();
                     }
@@ -1289,8 +1321,7 @@ public:
         }
         HRESULT WINAPI GetDispID(BSTR bstrName, DWORD grfdex, DISPID *pid) override
         {
-            DISPID neg = -1;
-            if (!pid || !tt_mem_writable(pid, sizeof(DISPID)) || !tt_poke_copy(pid, &neg, sizeof(neg)))
+            if (!doc_poke_u32(pid, (uint32_t)-1))
                 return E_POINTER;
             if (!bstrName) return kDispEUnknown_dc;
             WCHAR *nm = bstrName;
@@ -1311,7 +1342,7 @@ public:
             int eidx = e_->find_doc_expando_name_locked(s, lower, ci);
             if (eidx >= 0) hit_did = e_->doc_expandos_[(size_t)eidx].id;
             pthread_mutex_unlock(&e_->mu_);
-            if (hit_did != -1) return tt_poke_copy(pid, &hit_did, sizeof(hit_did)) ? S_OK : E_POINTER;
+            if (hit_did != -1) return doc_poke_u32(pid, (uint32_t)hit_did) ? S_OK : E_POINTER;
             bool found = false;
             void *el = nullptr;
             if (tt_mshtml_dom_get_element_by_id(e_->tree_, s, IID_IDispatch_dc, &el) >= 0 && el) {
@@ -1334,7 +1365,7 @@ public:
                     HRESULT ehr = e_->ensure_doc_expando_locked(s, lower, &did);
                     pthread_mutex_unlock(&e_->mu_);
                     if (ehr < 0) return ehr;
-                    return tt_poke_copy(pid, &did, sizeof(did)) ? S_OK : E_POINTER;
+                    return doc_poke_u32(pid, (uint32_t)did) ? S_OK : E_POINTER;
                 }
                 return kDispEUnknown_dc;
             }
@@ -1355,7 +1386,7 @@ public:
             }
             pthread_mutex_unlock(&e_->mu_);
             if (did < 0) return E_OUTOFMEMORY;
-            return tt_poke_copy(pid, &did, sizeof(did)) ? S_OK : E_POINTER;
+            return doc_poke_u32(pid, (uint32_t)did) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI InvokeEx(DISPID id, LCID lcid, WORD wFlags, DISPPARAMS *pdp, VARIANT *pvarRes, EXCEPINFO *pei, void *) override
         {
@@ -1391,10 +1422,10 @@ public:
             }
             return S_OK;
         }
-        HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { if (!p || !tt_mem_writable(p, sizeof(DWORD))) return E_POINTER; *p = 0; return S_OK; }
-        HRESULT WINAPI GetMemberName(DISPID, BSTR *p) override { if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER; *p = nullptr; return kDispEMember_dc; }
-        HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) override { if (!p || !tt_mem_writable(p, sizeof(DISPID))) return E_POINTER; *p = -1; return S_FALSE; }
-        HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { return doc_poke_u32(p, 0u) ? S_OK : E_POINTER; }
+        HRESULT WINAPI GetMemberName(DISPID, BSTR *p) override { return tt::com_clear(p) ? kDispEMember_dc : E_POINTER; }
+        HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) override { return doc_poke_u32(p, (uint32_t)-1) ? S_FALSE : E_POINTER; }
+        HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { return tt::com_clear(p) ? E_NOTIMPL : E_POINTER; }
     };
 
     /* Document-level IHTMLDOMNode1..3 delegating operations to tree_->root_ while keeping doc COM identity */
@@ -1407,7 +1438,7 @@ public:
             tt_mshtml_dom_get_doc_node(e_->tree_, IID_IHTMLDOMNode_dc, reinterpret_cast<void **>(&r));
             return r;
         }
-        HRESULT WINAPI get_nodeType(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 9; return S_OK; }
+        HRESULT WINAPI get_nodeType(LONG *p) override { return doc_poke_u32(p, 9u) ? S_OK : E_POINTER; }
         HRESULT WINAPI get_parentNode(void **p) override { auto *r = get_root(); if (!r) return E_FAIL; HRESULT hr = r->get_parentNode(p); r->Release(); return hr; }
         HRESULT WINAPI hasChildNodes(VARIANT_BOOL *f) override { auto *r = get_root(); if (!r) return E_FAIL; HRESULT hr = r->hasChildNodes(f); r->Release(); return hr; }
         HRESULT WINAPI get_childNodes(IDispatch **p) override { return tt_mshtml_dom_get_doc_child_nodes(e_->tree_, reinterpret_cast<void **>(p)); }
@@ -1416,9 +1447,9 @@ public:
         HRESULT WINAPI removeChild(void *oc, void **out) override { auto *r = get_root(); if (!r) return E_FAIL; HRESULT hr = r->removeChild(oc, out); r->Release(); return hr; }
         HRESULT WINAPI replaceChild(void *nc, void *oc, void **out) override { auto *r = get_root(); if (!r) return E_FAIL; HRESULT hr = r->replaceChild(nc, oc, out); r->Release(); return hr; }
         HRESULT WINAPI cloneNode(VARIANT_BOOL f, void **out) override { auto *r = get_root(); if (!r) return E_FAIL; HRESULT hr = r->cloneNode(f, out); r->Release(); return hr; }
-        HRESULT WINAPI removeNode(VARIANT_BOOL, void **out) override { if (out && tt_mem_writable(out, sizeof(void *))) *out = nullptr; return E_INVALIDARG; }
-        HRESULT WINAPI swapNode(void *, void **out) override { if (out && tt_mem_writable(out, sizeof(void *))) *out = nullptr; return E_INVALIDARG; }
-        HRESULT WINAPI replaceNode(void *, void **out) override { if (out && tt_mem_writable(out, sizeof(void *))) *out = nullptr; return E_INVALIDARG; }
+        HRESULT WINAPI removeNode(VARIANT_BOOL, void **out) override { if (out) (void)tt::com_clear(out); return E_INVALIDARG; }
+        HRESULT WINAPI swapNode(void *, void **out) override { if (out) (void)tt::com_clear(out); return E_INVALIDARG; }
+        HRESULT WINAPI replaceNode(void *, void **out) override { if (out) (void)tt::com_clear(out); return E_INVALIDARG; }
         HRESULT WINAPI appendChild(void *nc, void **out) override { auto *r = get_root(); if (!r) return E_FAIL; HRESULT hr = r->appendChild(nc, out); r->Release(); return hr; }
         HRESULT WINAPI get_nodeName(BSTR *p) override { return mshtml_alloc_bstr(u"#document", p); }
         HRESULT WINAPI put_nodeValue(VARIANT) override { return S_OK; }
@@ -1436,7 +1467,7 @@ public:
         {
             IHTMLDOMNode2_dc *r = nullptr;
             if (tt_mshtml_dom_get_doc_node(e_->tree_, IID_IHTMLDOMNode2_dc, reinterpret_cast<void **>(&r)) < 0 || !r) {
-                if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
+                if (p) (void)tt::com_clear(p);
                 return E_FAIL;
             }
             HRESULT hr = r->get_ownerDocument(p);
@@ -1463,14 +1494,14 @@ public:
         HRESULT WINAPI isEqualNode(void *o, VARIANT_BOOL *p) override { auto *r = get_root3(); if (!r) return E_FAIL; HRESULT hr = r->isEqualNode(o, p); r->Release(); return hr; }
         HRESULT WINAPI lookupNamespaceURI(VARIANT *, VARIANT *p) override { return var_null_dc(p); }
         HRESULT WINAPI lookupPrefix(VARIANT *, VARIANT *p) override { return var_null_dc(p); }
-        HRESULT WINAPI isDefaultNamespace(VARIANT *, VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
+        HRESULT WINAPI isDefaultNamespace(VARIANT *, VARIANT_BOOL *p) override { return doc_poke_u16(p, (uint16_t)VARIANT_FALSE) ? S_OK : E_POINTER; }
         HRESULT WINAPI appendChild(void *nc, void **out) override { return e_->node_.appendChild(nc, out); }
         HRESULT WINAPI insertBefore(void *nc, VARIANT ref, void **out) override { return e_->node_.insertBefore(nc, ref, out); }
         HRESULT WINAPI removeChild(void *oc, void **out) override { return e_->node_.removeChild(oc, out); }
         HRESULT WINAPI replaceChild(void *nc, void *oc, void **out) override { return e_->node_.replaceChild(nc, oc, out); }
         HRESULT WINAPI isSameNode(void *o, VARIANT_BOOL *p) override { auto *r = get_root3(); if (!r) return E_FAIL; HRESULT hr = r->isSameNode(o, p); r->Release(); return hr; }
         HRESULT WINAPI compareDocumentPosition(void *o, USHORT *f) override { auto *r = get_root3(); if (!r) return E_FAIL; HRESULT hr = r->compareDocumentPosition(o, f); r->Release(); return hr; }
-        HRESULT WINAPI isSupported(BSTR, VARIANT, VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
+        HRESULT WINAPI isSupported(BSTR, VARIANT, VARIANT_BOOL *p) override { return doc_poke_u16(p, (uint16_t)VARIANT_FALSE) ? S_OK : E_POINTER; }
     };
 
     struct HlinkTargetSub final : IHlinkTarget_dc {
@@ -1486,8 +1517,7 @@ public:
         }
         HRESULT WINAPI GetBrowseContext(tt::IUnknown **pp) override
         {
-            if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-            *pp = nullptr;
+            if (!tt::com_clear(pp)) return E_POINTER;
             pthread_mutex_lock(&e_->mu_); auto k = e_->browse_ctx_; pthread_mutex_unlock(&e_->mu_);
             if (k) return addref_guest_sp_dc(std::move(k), pp);
             return S_OK;
@@ -1511,8 +1541,8 @@ public:
             e_->host_->host_post_doc_ready();
             return S_OK;
         }
-        HRESULT WINAPI GetMoniker(const WCHAR *, DWORD, tt::IUnknown **pp) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI GetFriendlyName(const WCHAR *, WCHAR **pp) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetMoniker(const WCHAR *, DWORD, tt::IUnknown **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
+        HRESULT WINAPI GetFriendlyName(const WCHAR *, WCHAR **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
     };
 
     struct OleDocViewSub final : IOleDocumentView_dc {
@@ -1528,15 +1558,14 @@ public:
         }
         HRESULT WINAPI GetInPlaceSite(tt::IUnknown **pp) override
         {
-            if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-            *pp = nullptr;
+            if (!tt::com_clear(pp)) return E_POINTER;
             pthread_mutex_lock(&e_->mu_); auto k = e_->inplace_site_; pthread_mutex_unlock(&e_->mu_);
             if (k) return addref_guest_sp_dc(std::move(k), pp);
             UnwindHostPinDc pin(e_->host_);
             static constexpr GUID IID_IOleInPlaceSite_l = { 0x00000119, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
             void *raw = nullptr;
             if (e_->host_->host_get_client_site(IID_IOleInPlaceSite_l, &raw) >= 0 && raw) {
-                if (!tt_probe_poke_copy(pp, &raw, sizeof(raw))) {
+                if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(pp), raw)) {
                     safe_guest_release_dc(static_cast<tt::IUnknown *>(raw));
                     return E_POINTER;
                 }
@@ -1544,19 +1573,19 @@ public:
             return S_OK;
         }
         HRESULT WINAPI GetDocument(tt::IUnknown **pp) override { return e_->host_->host_qi_doc(IID_IUnknown, reinterpret_cast<void **>(pp)); }
-        HRESULT WINAPI SetRect(RECT_dc *rc) override
+        HRESULT WINAPI TT_NOSP SetRect(RECT_dc *rc) override
         {
-            if (!rc || !tt_mem_readable(rc, sizeof(RECT_dc))) return E_POINTER;
-            RECT_dc r{}; memcpy(&r, rc, sizeof(r));
+            if (!rc) return E_POINTER;
+            RECT_dc r{};
+            if (!tt_probe_peek_copy(&r, rc, sizeof(r))) return E_POINTER;
             pthread_mutex_lock(&e_->mu_); e_->view_rect_ = r; pthread_mutex_unlock(&e_->mu_);
             return S_OK;
         }
-        HRESULT WINAPI GetRect(RECT_dc *rc) override
+        HRESULT WINAPI TT_NOSP GetRect(RECT_dc *rc) override
         {
-            if (!rc || !tt_mem_writable(rc, sizeof(RECT_dc))) return E_POINTER;
+            if (!rc) return E_POINTER;
             pthread_mutex_lock(&e_->mu_); RECT_dc r = e_->view_rect_; pthread_mutex_unlock(&e_->mu_);
-            *rc = r;
-            return S_OK;
+            return tt_probe_poke_copy(rc, &r, sizeof(r)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI SetRectComplex(RECT_dc *, RECT_dc *, RECT_dc *, RECT_dc *) override { return E_NOTIMPL; }
         HRESULT WINAPI Show(BOOL fShow) override
@@ -1579,7 +1608,7 @@ public:
         }
         HRESULT WINAPI SaveViewState(tt::IUnknown *) override { return E_NOTIMPL; }
         HRESULT WINAPI ApplyViewState(tt::IUnknown *) override { return E_NOTIMPL; }
-        HRESULT WINAPI Clone(tt::IUnknown *, IOleDocumentView_dc **pp) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI Clone(tt::IUnknown *, IOleDocumentView_dc **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
     };
 
     struct OleDocSub final : IOleDocument_dc {
@@ -1587,31 +1616,20 @@ public:
         DOC_IUNK_DELEGATE
         HRESULT WINAPI CreateView(tt::IUnknown *site, tt::IUnknown *, DWORD, IOleDocumentView_dc **ppView) override
         {
-            if (!ppView || !tt_mem_writable(ppView, sizeof(void *))) return E_POINTER;
-            *ppView = nullptr;
+            if (!tt::com_clear(ppView)) return E_POINTER;
             UnwindHostPinDc pin(e_->host_);
             if (site) e_->doc_view_.SetInPlaceSite(site);
-            e_->host_->host_addref();
-            IOleDocumentView_dc *dv = &e_->doc_view_;
-            if (!tt_probe_poke_copy(ppView, &dv, sizeof(dv))) {
-                e_->host_->host_release();
-                return E_POINTER;
-            }
-            return S_OK;
+            return e_->publish_host_iface(reinterpret_cast<void **>(ppView), static_cast<IOleDocumentView_dc *>(&e_->doc_view_));
         }
         HRESULT WINAPI GetDocMiscStatus(DWORD *p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(DWORD))) return E_POINTER;
-            *p = 0;
-            return S_OK;
+            return doc_poke_u32(p, 0u) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI EnumViews(void **ppEnum, IOleDocumentView_dc **ppView) override
         {
-            if (ppEnum && tt_mem_writable(ppEnum, sizeof(void *))) *ppEnum = nullptr;
-            if (!ppView || !tt_mem_writable(ppView, sizeof(void *))) return E_POINTER;
-            e_->host_->host_addref();
-            *ppView = &e_->doc_view_;
-            return S_OK;
+            if (!tt::com_clear(ppView)) return E_POINTER;
+            if (ppEnum) (void)tt::com_clear(ppEnum);
+            return e_->publish_host_iface(reinterpret_cast<void **>(ppView), static_cast<IOleDocumentView_dc *>(&e_->doc_view_));
         }
     };
 
@@ -1620,15 +1638,15 @@ public:
         DOC_IUNK_DELEGATE
         HRESULT WINAPI ParseDisplayName(void *, WCHAR *, ULONG *pch, void **ppmk) override
         {
-            if (pch && tt_mem_writable(pch, sizeof(ULONG))) *pch = 0;
-            if (ppmk && tt_mem_writable(ppmk, sizeof(void *))) *ppmk = nullptr;
+            if (pch) (void)doc_poke_u32(pch, 0u);
+            if (ppmk) (void)tt::com_clear(ppmk);
             return E_NOTIMPL;
         }
         HRESULT WINAPI EnumObjects(DWORD, IEnumUnknown_dc **pp) override
         {
-            if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-            *pp = new (std::nothrow) EmptyEnumUnknown();
-            return *pp ? S_OK : E_OUTOFMEMORY;
+            if (!pp || !tt::com_clear(pp)) return E_POINTER;
+            auto *obj = new (std::nothrow) EmptyEnumUnknown();
+            return tt::com_publish_owned(pp, obj);
         }
         HRESULT WINAPI LockContainer(BOOL) override { return S_OK; }
     };
@@ -1638,10 +1656,8 @@ public:
         DOC_IUNK_DELEGATE
         HRESULT WINAPI GetControlInfo(CONTROLINFO_dc *p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(CONTROLINFO_dc))) return E_POINTER;
-            memset(p, 0, sizeof(*p));
-            p->cb = sizeof(*p);
-            return S_OK;
+            if (!p || !tt_poke_zero(p, sizeof(*p))) return E_POINTER;
+            return doc_poke_u32(&p->cb, (uint32_t)sizeof(*p)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI OnMnemonic(void *) override { return S_OK; }
         HRESULT WINAPI OnAmbientPropertyChange(DISPID) override { return S_OK; }
@@ -1653,30 +1669,28 @@ public:
         DOC_IUNK_DELEGATE
         HRESULT WINAPI GetWindow(HWND *p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(HWND))) return E_POINTER;
+            if (!p) return E_POINTER;
             pthread_mutex_lock(&e_->mu_); HWND h = e_->doc_hwnd_; pthread_mutex_unlock(&e_->mu_);
-            *p = h;
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(p), h)) return E_POINTER;
             return h ? S_OK : E_FAIL;
         }
         HRESULT WINAPI ContextSensitiveHelp(BOOL) override { return E_NOTIMPL; }
         HRESULT WINAPI InPlaceDeactivate() override { e_->deactivate_in_place(); return S_OK; }
         HRESULT WINAPI UIDeactivate() override { return S_OK; }
-        HRESULT WINAPI SetObjectRects(const RECT_dc *pos, const RECT_dc *) override
+        HRESULT WINAPI TT_NOSP SetObjectRects(const RECT_dc *pos, const RECT_dc *) override
         {
-            if (!pos || !tt_mem_readable(pos, sizeof(RECT_dc))) return E_INVALIDARG;
-            RECT_dc r{}; memcpy(&r, pos, sizeof(r));
+            if (!pos) return E_INVALIDARG;
+            RECT_dc r{};
+            if (!tt_probe_peek_copy(&r, pos, sizeof(r))) return E_INVALIDARG;
             pthread_mutex_lock(&e_->mu_); e_->view_rect_ = r; pthread_mutex_unlock(&e_->mu_);
             return S_OK;
         }
         HRESULT WINAPI ReactivateAndUndo() override { return E_NOTIMPL; }
-        HRESULT WINAPI OnWindowMessage(UINT, WPARAM, LPARAM, LRESULT *p) override { if (p && tt_mem_writable(p, sizeof(LRESULT))) *p = 0; return S_FALSE; }
+        HRESULT WINAPI OnWindowMessage(UINT, WPARAM, LPARAM, LRESULT *p) override { if (p) (void)tt::com_poke_ptr_ms(reinterpret_cast<void **>(p), nullptr); return S_FALSE; }
         HRESULT WINAPI GetDropTarget(void **p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-            *p = nullptr;
-            e_->host_->host_addref();
-            *p = static_cast<IDropTarget_dc *>(&e_->drop_target_);
-            return S_OK;
+            if (!tt::com_clear(p)) return E_POINTER;
+            return e_->publish_host_iface(p, static_cast<IDropTarget_dc *>(&e_->drop_target_));
         }
     };
 
@@ -1685,9 +1699,9 @@ public:
         DOC_IUNK_DELEGATE
         HRESULT WINAPI GetWindow(HWND *p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(HWND))) return E_POINTER;
+            if (!p) return E_POINTER;
             pthread_mutex_lock(&e_->mu_); HWND h = e_->doc_hwnd_; pthread_mutex_unlock(&e_->mu_);
-            *p = h;
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(p), h)) return E_POINTER;
             return h ? S_OK : E_FAIL;
         }
         HRESULT WINAPI ContextSensitiveHelp(BOOL) override { return E_NOTIMPL; }
@@ -1705,8 +1719,8 @@ public:
         {
             return tt_mshtml_draw_dom_view(aspect, (HDC)dc, bounds, e_->tree_);
         }
-        HRESULT WINAPI GetColorSet(DWORD, LONG, void *, void *, HANDLE, void **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI Freeze(DWORD, LONG, void *, DWORD *p) override { if (p && tt_mem_writable(p, sizeof(DWORD))) *p = 0; return S_OK; }
+        HRESULT WINAPI GetColorSet(DWORD, LONG, void *, void *, HANDLE, void **p) override { if (p) (void)tt::com_clear(p); return E_NOTIMPL; }
+        HRESULT WINAPI Freeze(DWORD, LONG, void *, DWORD *p) override { if (p) (void)doc_poke_u32(p, 0u); return S_OK; }
         HRESULT WINAPI Unfreeze(DWORD) override { return S_OK; }
         HRESULT WINAPI SetAdvise(DWORD aspects, DWORD advf, tt::IUnknown *sink) override
         {
@@ -1726,25 +1740,27 @@ public:
             if (pAsp && !tt_mem_writable(pAsp, sizeof(DWORD))) return E_POINTER;
             if (pAdvf && !tt_mem_writable(pAdvf, sizeof(DWORD))) return E_POINTER;
             if (ppSink && !tt_mem_writable(ppSink, sizeof(void *))) return E_POINTER;
+            if (ppSink && !tt_poke_zero(ppSink, sizeof(*ppSink))) return E_POINTER;
             pthread_mutex_lock(&e_->mu_);
             DWORD a = e_->view_adv_aspects_, f = e_->view_adv_flags_;
             auto k = e_->view_adv_sink_;
             pthread_mutex_unlock(&e_->mu_);
-            if (pAsp) *pAsp = a;
-            if (pAdvf) *pAdvf = f;
-            if (ppSink) { *ppSink = nullptr; if (k) return addref_guest_sp_dc(std::move(k), ppSink); }
+            if (pAsp && !doc_poke_u32(pAsp, a)) return E_POINTER;
+            if (pAdvf && !doc_poke_u32(pAdvf, f)) return E_POINTER;
+            if (ppSink && k) return addref_guest_sp_dc(std::move(k), ppSink);
             return S_OK;
         }
         HRESULT WINAPI GetExtent(DWORD, LONG, void *, SIZE_dc *sz) override
         {
-            if (!sz || !tt_mem_writable(sz, sizeof(SIZE_dc))) return E_POINTER;
-            e_->host_->host_get_extent(&sz->cx, &sz->cy);
-            return S_OK;
+            if (!sz) return E_POINTER;
+            SIZE_dc s{};
+            e_->host_->host_get_extent(&s.cx, &s.cy);
+            return tt_probe_poke_copy(sz, &s, sizeof(s)) ? S_OK : E_POINTER;
         }
-        HRESULT WINAPI GetRect(DWORD, RECT_dc *rc) override { return e_->doc_view_.GetRect(rc); }
-        HRESULT WINAPI GetViewStatus(DWORD *p) override { if (!p || !tt_mem_writable(p, sizeof(DWORD))) return E_POINTER; *p = 1; return S_OK; }
-        HRESULT WINAPI QueryHitPoint(DWORD, const RECT_dc *, POINT_dc, LONG, DWORD *p) override { if (!p || !tt_mem_writable(p, sizeof(DWORD))) return E_POINTER; *p = 0; return S_OK; }
-        HRESULT WINAPI QueryHitRect(DWORD, const RECT_dc *, const RECT_dc *, LONG, DWORD *p) override { if (!p || !tt_mem_writable(p, sizeof(DWORD))) return E_POINTER; *p = 0; return S_OK; }
+        HRESULT WINAPI TT_NOSP GetRect(DWORD, RECT_dc *rc) override { return e_->doc_view_.GetRect(rc); }
+        HRESULT WINAPI GetViewStatus(DWORD *p) override { return doc_poke_u32(p, 1u) ? S_OK : E_POINTER; }
+        HRESULT WINAPI QueryHitPoint(DWORD, const RECT_dc *, POINT_dc, LONG, DWORD *p) override { return doc_poke_u32(p, 0u) ? S_OK : E_POINTER; }
+        HRESULT WINAPI QueryHitRect(DWORD, const RECT_dc *, const RECT_dc *, LONG, DWORD *p) override { return doc_poke_u32(p, 0u) ? S_OK : E_POINTER; }
         HRESULT WINAPI GetNaturalExtent(DWORD, LONG, void *, HANDLE, void *, SIZE_dc *sz) override { return GetExtent(1, -1, nullptr, sz); }
     };
 
@@ -1767,8 +1783,10 @@ public:
         HRESULT WINAPI GetInterfaceSafetyOptions(const GUID &, DWORD *sup, DWORD *ena) override
         {
             if (!sup || !ena || !tt_mem_writable(sup, sizeof(DWORD)) || !tt_mem_writable(ena, sizeof(DWORD))) return E_POINTER;
-            *sup = 0x0F; /* INTERFACESAFE_FOR_UNTRUSTED_CALLER | DATA | USES_DISPEX | USES_SECURITY_ID */
-            *ena = tt::locked_copy(e_->mu_, e_->safety_opts_);
+            DWORD ena_v = tt::locked_copy(e_->mu_, e_->safety_opts_);
+            if (!doc_poke_u32(sup, 0x0Fu /* INTERFACESAFE_FOR_UNTRUSTED_CALLER | DATA | USES_DISPEX | USES_SECURITY_ID */) ||
+                !doc_poke_u32(ena, ena_v))
+                return E_POINTER;
             return S_OK;
         }
         HRESULT WINAPI SetInterfaceSafetyOptions(const GUID &, DWORD mask, DWORD ena) override
@@ -1787,33 +1805,22 @@ public:
             HRESULT err = E_NOINTERFACE;
             GUID gsvc{}, giid{};
             if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-            const GUID *ps = tt_refiid_ptr(svc);
-            if (!ps || !tt_mem_readable(ps, sizeof(GUID))) return E_POINTER;
-            memcpy(&gsvc, ps, sizeof(GUID));
+            if (!tt_probe_read_guid(tt_refiid_ptr(svc), &gsvc)) return E_POINTER;
             if (gsvc == IID_IHTMLWindow2_dc) return e_->host_->host_get_parent_window(ppv);
             if (gsvc == SID_SContainerDispatch_dc) return e_->host_->host_qi_doc(giid, ppv);
             if (gsvc == SID_SHTMLEditServices_dc) {
-                if (giid == IID_IUnknown || giid == IID_IHTMLEditServices_dc) {
-                    e_->host_->host_addref();
-                    *ppv = static_cast<IHTMLEditServices_dc *>(&e_->edit_svc_);
-                    return S_OK;
-                }
+                if (giid == IID_IUnknown || giid == IID_IHTMLEditServices_dc)
+                    return e_->publish_host_iface(ppv, static_cast<IHTMLEditServices_dc *>(&e_->edit_svc_));
                 return E_NOINTERFACE;
             }
             if (gsvc == IID_IWindowForBindingUI_dc) {
-                if (giid == IID_IUnknown || giid == IID_IWindowForBindingUI_dc) {
-                    e_->host_->host_addref();
-                    *ppv = static_cast<IWindowForBindingUI_dc *>(&e_->binding_ui_);
-                    return S_OK;
-                }
+                if (giid == IID_IUnknown || giid == IID_IWindowForBindingUI_dc)
+                    return e_->publish_host_iface(ppv, static_cast<IWindowForBindingUI_dc *>(&e_->binding_ui_));
                 return E_NOINTERFACE;
             }
             if (gsvc == IID_IInternetHostSecurityMgr_dc) {
-                if (giid == IID_IUnknown || giid == IID_IInternetHostSecurityMgr_dc) {
-                    e_->host_->host_addref();
-                    *ppv = static_cast<IInternetHostSecurityManager_dc *>(&e_->sec_mgr_);
-                    return S_OK;
-                }
+                if (giid == IID_IUnknown || giid == IID_IInternetHostSecurityMgr_dc)
+                    return e_->publish_host_iface(ppv, static_cast<IInternetHostSecurityManager_dc *>(&e_->sec_mgr_));
                 return E_NOINTERFACE;
             }
             if (gsvc == IID_IActiveScriptSite_dc) {
@@ -1843,9 +1850,8 @@ public:
         DOC_IUNK_DELEGATE
         HRESULT WINAPI TT_NOSP InterfaceSupportsErrorInfo(const GUID &riid) override
         {
-            const GUID *p = tt_refiid_ptr(riid);
-            if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
-            GUID g{}; memcpy(&g, p, sizeof(GUID));
+            GUID g{};
+            if (!tt_probe_read_guid(tt_refiid_ptr(riid), &g)) return E_POINTER;
             if (g == IID_IHTMLDocument2_dc || g == IID_IHTMLDocument3_dc || g == IID_IHTMLDocument4_dc ||
                 g == IID_IHTMLDocument5_dc || g == IID_IHTMLDocument7_dc || g == IID_IHTMLDocument8_dc ||
                 g == IID_IHTMLDOMNode_dc)
@@ -1863,19 +1869,14 @@ public:
         }
         HRESULT WINAPI GetGUID(DWORD kind, GUID *pGUID) override
         {
-            if (!pGUID || !tt_mem_writable(pGUID, sizeof(GUID))) return E_POINTER;
-            if (kind == 1 /* GUIDKIND_DEFAULT_SOURCE_DISP_IID */) {
-                *pGUID = DIID_HTMLDocumentEvents2_dc;
-                return S_OK;
-            }
-            memset(pGUID, 0, sizeof(GUID));
-            return E_INVALIDARG;
+            if (!pGUID) return E_POINTER;
+            if (kind == 1 /* GUIDKIND_DEFAULT_SOURCE_DISP_IID */)
+                return tt_probe_poke_copy(pGUID, &DIID_HTMLDocumentEvents2_dc, sizeof(GUID)) ? S_OK : E_POINTER;
+            return tt_poke_zero(pGUID, sizeof(GUID)) ? E_INVALIDARG : E_POINTER;
         }
         HRESULT WINAPI GetMultiTypeInfoCount(ULONG *pcti) override
         {
-            if (!pcti || !tt_mem_writable(pcti, sizeof(ULONG))) return E_POINTER;
-            *pcti = 1;
-            return S_OK;
+            return doc_poke_u32(pcti, 1u) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI GetInfoOfIndex(ULONG iti, DWORD, ITypeInfo **pptiCoClass,
                                       DWORD *pdwTIFlags, ULONG *pcdispidReserved,
@@ -1883,14 +1884,14 @@ public:
         {
             if (iti != 0) return E_INVALIDARG;
             if (pptiCoClass) {
-                if (!tt_mem_writable(pptiCoClass, sizeof(void *))) return E_POINTER;
+                if (!tt::com_clear(pptiCoClass)) return E_POINTER;
                 HRESULT hr = tt_mshtml_create_disp_typeinfo(CLSID_HTMLDocument_dc, pptiCoClass, true);
                 if (hr < 0) return hr;
             }
-            if (pdwTIFlags && tt_mem_writable(pdwTIFlags, sizeof(DWORD))) *pdwTIFlags = 0;
-            if (pcdispidReserved && tt_mem_writable(pcdispidReserved, sizeof(ULONG))) *pcdispidReserved = 0;
-            if (piidPrimary && tt_mem_writable(piidPrimary, sizeof(GUID))) *piidPrimary = DIID_DispHTMLDocument_dc;
-            if (piidSource && tt_mem_writable(piidSource, sizeof(GUID))) *piidSource = DIID_HTMLDocumentEvents2_dc;
+            if (pdwTIFlags) (void)doc_poke_u32(pdwTIFlags, 0u);
+            if (pcdispidReserved) (void)doc_poke_u32(pcdispidReserved, 0u);
+            if (piidPrimary) (void)tt_probe_poke_copy(piidPrimary, &DIID_DispHTMLDocument_dc, sizeof(GUID));
+            if (piidSource) (void)tt_probe_poke_copy(piidSource, &DIID_HTMLDocumentEvents2_dc, sizeof(GUID));
             return S_OK;
         }
     };
@@ -1899,17 +1900,15 @@ public:
         DocExtensionsImpl *e_; explicit MarkupContSub(DocExtensionsImpl *e) : e_(e) {}
         DOC_IUNK_DELEGATE
         HRESULT WINAPI OwningDoc(void **ppDoc) override { return e_->host_->host_qi_doc(IID_IHTMLDocument2_dc, ppDoc); }
-        HRESULT WINAPI CreateChangeLog(tt::IUnknown *, void **p, BOOL, BOOL) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI RegisterForDirtyRange(tt::IUnknown *, DWORD *p) override { if (p && tt_mem_writable(p, sizeof(DWORD))) *p = 0; return E_NOTIMPL; }
+        HRESULT WINAPI CreateChangeLog(tt::IUnknown *, void **p, BOOL, BOOL) override { if (p) (void)tt::com_clear(p); return E_NOTIMPL; }
+        HRESULT WINAPI RegisterForDirtyRange(tt::IUnknown *, DWORD *p) override { if (p) (void)doc_poke_u32(p, 0u); return E_NOTIMPL; }
         HRESULT WINAPI UnRegisterForDirtyRange(DWORD) override { return E_NOTIMPL; }
         HRESULT WINAPI GetAndClearDirtyRange(DWORD, void *, void *) override { return E_NOTIMPL; }
         LONG    WINAPI GetVersionNumber() override { return 1; }
         HRESULT WINAPI TT_NOSP GetMasterElement(void **p) override
         {
             /* Win11 26100 (S149-RP-35): top-level HTMLDocument is not a viewlink slave -> S_OK with *p = NULL. */
-            void *master = nullptr;
-            if (!p || !tt_probe_poke_copy(p, &master, sizeof(master))) return E_POINTER;
-            return S_OK;
+            return tt::com_clear(p) ? S_OK : E_POINTER;
         }
     };
 
@@ -1918,34 +1917,33 @@ public:
         DOC_IUNK_DELEGATE
         HRESULT WINAPI GetFrameUrl(WCHAR **ppszFrameSrc) override
         {
-            if (!ppszFrameSrc || !tt_mem_writable(ppszFrameSrc, sizeof(WCHAR *))) return E_POINTER;
-            *ppszFrameSrc = nullptr;
+            if (!tt::com_clear(ppszFrameSrc)) return E_POINTER;
             std::u16string u = e_->host_->host_get_url();
             if (u.empty()) u = u"about:blank";
             size_t bytes = (u.size() + 1) * sizeof(WCHAR);
             WCHAR *buf = (WCHAR *)tt_CoTaskMemAlloc(bytes);
             if (!buf) return E_OUTOFMEMORY;
             memcpy(buf, u.c_str(), bytes);
-            *ppszFrameSrc = buf;
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(ppszFrameSrc), buf)) {
+                tt_CoTaskMemFree(buf);
+                return E_POINTER;
+            }
             return S_OK;
         }
         HRESULT WINAPI GetFramesContainer(IOleContainer_dc **ppContainer) override
         {
-            if (!ppContainer || !tt_mem_writable(ppContainer, sizeof(void *))) return E_POINTER;
-            *ppContainer = nullptr;
-            e_->host_->host_addref();
-            *ppContainer = &e_->ole_cont_;
-            return S_OK;
+            if (!tt::com_clear(ppContainer)) return E_POINTER;
+            return e_->publish_host_iface(reinterpret_cast<void **>(ppContainer), static_cast<IOleContainer_dc *>(&e_->ole_cont_));
         }
     };
 
     struct ActiveScriptSiteSub final : IActiveScriptSite_dc {
         DocExtensionsImpl *e_; explicit ActiveScriptSiteSub(DocExtensionsImpl *e) : e_(e) {}
         DOC_IUNK_DELEGATE
-        HRESULT WINAPI GetLCID(LCID *p) override { if (!p || !tt_mem_writable(p, sizeof(LCID))) return E_POINTER; *p = 0x0409; return S_OK; }
+        HRESULT WINAPI GetLCID(LCID *p) override { return doc_poke_u32(p, 0x0409u) ? S_OK : E_POINTER; }
         HRESULT WINAPI GetItemInfo(const WCHAR *, DWORD, tt::IUnknown **pu, ITypeInfo **pt) override {
-            if (pu && tt_mem_writable(pu, sizeof(void *))) *pu = nullptr;
-            if (pt && tt_mem_writable(pt, sizeof(void *))) *pt = nullptr;
+            if (pu) (void)tt::com_clear(pu);
+            if (pt) (void)tt::com_clear(pt);
             return E_NOTIMPL;
         }
         HRESULT WINAPI GetDocVersionString(BSTR *p) override { return mshtml_alloc_bstr(u"", p); }
@@ -1961,8 +1959,7 @@ public:
         DOC_IUNK_DELEGATE
         HRESULT WINAPI GetWindow(const GUID *rguidReason, HWND *phwnd) override
         {
-            if (!phwnd || !tt_mem_writable(phwnd, sizeof(HWND))) return E_POINTER;
-            *phwnd = nullptr;
+            if (!phwnd || !tt::com_clear(phwnd)) return E_POINTER;
             if (rguidReason && !tt_mem_readable(rguidReason, sizeof(GUID))) return E_POINTER;
             pthread_mutex_lock(&e_->mu_);
             HWND h = e_->doc_hwnd_;
@@ -1973,8 +1970,7 @@ public:
                 h = e_->doc_hwnd_;
                 pthread_mutex_unlock(&e_->mu_);
             }
-            *phwnd = h;
-            return S_OK;
+            return tt::com_poke_ptr_ms(reinterpret_cast<void **>(phwnd), h) ? S_OK : E_POINTER;
         }
     };
 
@@ -1983,7 +1979,10 @@ public:
         DOC_IUNK_DELEGATE
         HRESULT WINAPI GetSecurityId(BYTE *pbSecurityId, DWORD *pcbSecurityId, DWORD_PTR) override
         {
-            if (!pcbSecurityId || !tt_mem_writable(pcbSecurityId, sizeof(DWORD))) return E_POINTER;
+            DWORD cur_cb = 0;
+            if (!pcbSecurityId || !tt_probe_peek_copy(&cur_cb, pcbSecurityId, sizeof(cur_cb)) ||
+                !tt_mem_writable(pcbSecurityId, sizeof(DWORD)))
+                return E_POINTER;
             std::u16string url = e_->host_->host_get_url();
             if (url.empty()) url = u"about:blank";
             auto parsed = tt_mshtml_parse_url(url);
@@ -1994,38 +1993,30 @@ public:
             }
             /* Standard 4-byte URLZONE_INTRANET/LOCAL (1) suffix */
             DWORD need = (DWORD)key.size() + 4u;
-            if (!pbSecurityId || *pcbSecurityId < need) {
-                *pcbSecurityId = need;
+            if (!pbSecurityId || cur_cb < need) {
+                if (!doc_poke_u32(pcbSecurityId, need)) return E_POINTER;
                 return (HRESULT)0x8007007Au /* ERROR_INSUFFICIENT_BUFFER */;
             }
-            if (!tt_mem_writable(pbSecurityId, need)) return E_POINTER;
-            memcpy(pbSecurityId, key.data(), key.size());
             DWORD zone = 0; /* URLZONE_LOCAL_MACHINE */
-            memcpy(pbSecurityId + key.size(), &zone, 4);
-            *pcbSecurityId = need;
+            if ((key.size() && !tt_probe_poke_copy(pbSecurityId, key.data(), key.size())) ||
+                !doc_poke_u32(pbSecurityId + key.size(), zone) ||
+                !doc_poke_u32(pcbSecurityId, need))
+                return E_POINTER;
             return S_OK;
         }
         HRESULT WINAPI ProcessUrlAction(DWORD, BYTE *pPolicy, DWORD cbPolicy, BYTE *, DWORD, DWORD, DWORD) override
         {
-            if (!pPolicy || cbPolicy < sizeof(DWORD) || !tt_mem_writable(pPolicy, sizeof(DWORD))) return E_POINTER;
-            DWORD allow = 0; /* URLPOLICY_ALLOW */
-            memcpy(pPolicy, &allow, sizeof(DWORD));
-            return S_OK;
+            if (!pPolicy || cbPolicy < sizeof(DWORD)) return E_POINTER;
+            return doc_poke_u32(pPolicy, 0u /* URLPOLICY_ALLOW */) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI QueryCustomPolicy(const GUID &guidKey, BYTE **ppPolicy, DWORD *pcbPolicy, BYTE *pContext, DWORD cbContext, DWORD) override
         {
-            if (ppPolicy) {
-                if (!tt_mem_writable(ppPolicy, sizeof(void *))) return E_POINTER;
-                *ppPolicy = nullptr;
-            }
-            if (pcbPolicy) {
-                if (!tt_mem_writable(pcbPolicy, sizeof(DWORD))) return E_POINTER;
-                *pcbPolicy = 0;
-            }
-            const GUID *pk = tt_refiid_ptr(guidKey);
-            if (!pk || !tt_mem_readable(pk, sizeof(GUID))) return E_POINTER;
+            if (ppPolicy && !tt_mem_writable(ppPolicy, sizeof(void *))) return E_POINTER;
+            if (pcbPolicy && !tt_mem_writable(pcbPolicy, sizeof(DWORD))) return E_POINTER;
+            if (ppPolicy && !tt::com_clear(ppPolicy)) return E_POINTER;
+            if (pcbPolicy && !doc_poke_u32(pcbPolicy, 0u)) return E_POINTER;
             GUID gkey{};
-            memcpy(&gkey, pk, sizeof(GUID));
+            if (!tt_probe_read_guid(tt_refiid_ptr(guidKey), &gkey)) return E_POINTER;
             static constexpr GUID kConfirmSafety = { 0x10200490, 0xFA38, 0x11D0, { 0xAC,0x0E,0x00,0xA0,0xC9,0x0F,0xFF,0xC0 } };
             if (!(gkey == kConfirmSafety)) return (HRESULT)0x800C0011u /* INET_E_DEFAULT_ACTION */;
 
@@ -2034,10 +2025,9 @@ public:
                 tt::IUnknown *pUnk;
                 DWORD dwFlags;
             };
-            if (!pContext || cbContext < sizeof(ConfirmSafetyCtx) || !tt_mem_readable(pContext, sizeof(ConfirmSafetyCtx)))
-                return E_INVALIDARG;
             ConfirmSafetyCtx cs{};
-            memcpy(&cs, pContext, sizeof(cs));
+            if (!pContext || cbContext < sizeof(ConfirmSafetyCtx) || !tt_probe_peek_copy(&cs, pContext, sizeof(cs)))
+                return E_INVALIDARG;
             DWORD policy = 3; /* URLPOLICY_DISALLOW */
             if (cs.pUnk && tt_probe_com_iface(cs.pUnk, 3, true)) {
                 static constexpr GUID kIActiveScript = { 0xBB1A2AE1, 0xA4F9, 0x11CF, { 0x8F,0x20,0x00,0x80,0x5F,0x2C,0xD0,0x64 } };
@@ -2074,14 +2064,12 @@ public:
                 BYTE *buf = static_cast<BYTE *>(tt_CoTaskMemAlloc(sizeof(DWORD)));
                 if (!buf) return E_OUTOFMEMORY;
                 memcpy(buf, &policy, sizeof(DWORD));
-                DWORD sz = sizeof(DWORD);
-                if (!tt_probe_poke_copy(ppPolicy, &buf, sizeof(buf))) {
+                if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(ppPolicy), buf)) {
                     tt_CoTaskMemFree(buf);
                     return E_POINTER;
                 }
-                if (!tt_probe_poke_copy(pcbPolicy, &sz, sizeof(sz))) {
-                    BYTE *z = nullptr;
-                    tt_probe_poke_copy(ppPolicy, &z, sizeof(z));
+                if (!doc_poke_u32(pcbPolicy, (DWORD)sizeof(DWORD))) {
+                    (void)tt::com_clear(ppPolicy);
                     tt_CoTaskMemFree(buf);
                     return E_POINTER;
                 }
@@ -2101,21 +2089,18 @@ public:
         DOC_IUNK_DELEGATE
         HRESULT WINAPI DragEnter(void *, DWORD, POINT, DWORD *pdwEffect) override
         {
-            if (pdwEffect && !tt_mem_writable(pdwEffect, sizeof(DWORD))) return E_POINTER;
-            if (pdwEffect) *pdwEffect = 0;
+            if (pdwEffect && !doc_poke_u32(pdwEffect, 0u)) return E_POINTER;
             return S_OK;
         }
         HRESULT WINAPI DragOver(DWORD, POINT, DWORD *pdwEffect) override
         {
-            if (pdwEffect && !tt_mem_writable(pdwEffect, sizeof(DWORD))) return E_POINTER;
-            if (pdwEffect) *pdwEffect = 0;
+            if (pdwEffect && !doc_poke_u32(pdwEffect, 0u)) return E_POINTER;
             return S_OK;
         }
         HRESULT WINAPI DragLeave() override { return S_OK; }
         HRESULT WINAPI Drop(void *, DWORD, POINT, DWORD *pdwEffect) override
         {
-            if (pdwEffect && !tt_mem_writable(pdwEffect, sizeof(DWORD))) return E_POINTER;
-            if (pdwEffect) *pdwEffect = 0;
+            if (pdwEffect && !doc_poke_u32(pdwEffect, 0u)) return E_POINTER;
             return S_OK;
         }
     };
@@ -2161,9 +2146,8 @@ public:
             static constexpr GUID kIID_IElemSeg = { 0x3050F68F, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
             HRESULT err = E_NOINTERFACE; GUID giid{};
             if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-            if (giid == IID_IUnknown || giid == kIID_ISeg || giid == kIID_IElemSeg) {
-                AddRef(); *ppv = static_cast<IElementSegment_dc *>(this); return S_OK;
-            }
+            if (giid == IID_IUnknown || giid == kIID_ISeg || giid == kIID_IElemSeg)
+                return tt::com_publish(ppv, static_cast<IElementSegment_dc *>(this), this);
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -2171,7 +2155,7 @@ public:
         HRESULT WINAPI GetPointers(void *, void *) override { return S_OK; }
         HRESULT WINAPI GetElement(void **pp) override
         {
-            if (!tt_probe_out_ptr(pp)) return E_POINTER;
+            if (!tt::com_clear(pp)) return E_POINTER;
             tt::SelfPin<SegmentObj> self_pin(this);
             tt::ComBox<tt::IUnknown> tmp;
             pthread_mutex_lock(&mu_);
@@ -2186,11 +2170,7 @@ public:
                         hr = E_FAIL;
                     } else {
                         { tt::AppCall app; u->AddRef(); }
-                        void *v = u;
-                        if (!tt_probe_poke_copy(pp, &v, sizeof(v))) {
-                            tt::com_release_safe(u);
-                            hr = E_POINTER;
-                        }
+                        hr = tt::com_publish_guest_owned(pp, u);
                     }
                 }
             }
@@ -2199,9 +2179,7 @@ public:
         HRESULT WINAPI SetPrimary(BOOL f) override { pthread_mutex_lock(&mu_); primary_ = f ? TRUE : FALSE; pthread_mutex_unlock(&mu_); return S_OK; }
         HRESULT WINAPI IsPrimary(BOOL *pf) override
         {
-            if (!pf || !tt_mem_writable(pf, sizeof(BOOL))) return E_POINTER;
-            *pf = tt::locked_copy(mu_, primary_);
-            return S_OK;
+            return doc_poke_u32(pf, (uint32_t)tt::locked_copy(mu_, primary_)) ? S_OK : E_POINTER;
         }
     };
     struct SelectionServicesObj final : ISelectionServices_dc {
@@ -2236,7 +2214,8 @@ public:
             static constexpr GUID kIID_ISelSvc = { 0x3050F684, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
             HRESULT err = E_NOINTERFACE; GUID giid{};
             if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-            if (giid == IID_IUnknown || giid == kIID_ISelSvc) { AddRef(); *ppv = static_cast<ISelectionServices_dc *>(this); return S_OK; }
+            if (giid == IID_IUnknown || giid == kIID_ISelSvc)
+                return tt::com_publish(ppv, static_cast<ISelectionServices_dc *>(this), this);
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -2266,35 +2245,21 @@ public:
         }
         HRESULT WINAPI GetMarkupContainer(void **pp) override
         {
-            if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-            *pp = nullptr;
+            if (!tt::com_clear(pp)) return E_POINTER;
             return host_ ? host_->host_qi_doc(IID_IMarkupContainer_dc, pp) : E_FAIL;
         }
         HRESULT WINAPI AddSegment(void *, void *, void **pp) override
         {
-            if (pp) {
-                if (!tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-                *pp = nullptr;
-            }
+            if (pp && !tt::com_clear(pp)) return E_POINTER;
             auto *seg = new (std::nothrow) SegmentObj(tt::ComBox<tt::IUnknown>{});
             if (!seg) return E_OUTOFMEMORY;
-            if (pp) {
-                void *v = static_cast<ISegment_dc *>(seg);
-                if (!tt_probe_poke_copy(pp, &v, sizeof(v))) {
-                    seg->Release();
-                    return E_POINTER;
-                }
-            } else {
-                seg->Release();
-            }
+            if (pp) return tt::com_publish_owned(pp, static_cast<ISegment_dc *>(seg), seg);
+            seg->Release();
             return S_OK;
         }
         HRESULT WINAPI AddElementSegment(void *pElem, void **pp) override
         {
-            if (pp) {
-                if (!tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-                *pp = nullptr;
-            }
+            if (pp && !tt::com_clear(pp)) return E_POINTER;
             tt::SelfPin<SelectionServicesObj> self_pin(this);
             tt::ComBox<tt::IUnknown> eb;
             HRESULT hr = S_OK;
@@ -2309,22 +2274,15 @@ public:
             if (hr == S_OK) {
                 auto *seg = new (std::nothrow) SegmentObj(std::move(eb));
                 if (!seg) hr = E_OUTOFMEMORY;
-                else if (pp) {
-                    void *v = static_cast<IElementSegment_dc *>(seg);
-                    if (!tt_probe_poke_copy(pp, &v, sizeof(v))) {
-                        seg->Release();
-                        hr = E_POINTER;
-                    }
-                } else {
-                    seg->Release();
-                }
+                else if (pp) hr = tt::com_publish_owned(pp, static_cast<IElementSegment_dc *>(seg), seg);
+                else seg->Release();
             }
             return hr;
         }
         HRESULT WINAPI RemoveSegment(void *) override { return S_OK; }
         HRESULT WINAPI GetSelectionServicesListener(void **pp) override
         {
-            if (!tt_probe_out_ptr(pp)) return E_POINTER;
+            if (!tt::com_clear(pp)) return E_POINTER;
             tt::SelfPin<SelectionServicesObj> self_pin(this);
             tt::ComBox<tt::IUnknown> tmp;
             pthread_mutex_lock(&mu_);
@@ -2339,11 +2297,7 @@ public:
                         hr = E_FAIL;
                     } else {
                         { tt::AppCall app; u->AddRef(); }
-                        void *v = u;
-                        if (!tt_probe_poke_copy(pp, &v, sizeof(v))) {
-                            tt::com_release_safe(u);
-                            hr = E_POINTER;
-                        }
+                        hr = tt::com_publish_guest_owned(pp, u);
                     }
                 }
             }
@@ -2358,12 +2312,9 @@ public:
         HRESULT WINAPI RemoveDesigner(void *) override { return S_OK; }
         HRESULT WINAPI GetSelectionServices(void *, void **pp) override
         {
-            if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-            *pp = nullptr;
+            if (!pp || !tt::com_clear(pp)) return E_POINTER;
             auto *s = new (std::nothrow) SelectionServicesObj(e_->host_);
-            if (!s) return E_OUTOFMEMORY;
-            *pp = static_cast<ISelectionServices_dc *>(s);
-            return S_OK;
+            return tt::com_publish_owned(pp, static_cast<ISelectionServices_dc *>(s), s);
         }
         HRESULT WINAPI MoveToSelectionAnchor(void *) override { return S_OK; }
         HRESULT WINAPI MoveToSelectionEnd(void *) override { return S_OK; }
@@ -2481,8 +2432,7 @@ public:
 
     HRESULT get_ui_handler(void **ppv) override
     {
-        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-        *ppv = nullptr;
+        if (!tt::com_clear(ppv)) return E_POINTER;
         pthread_mutex_lock(&mu_); auto k = ui_handler_; pthread_mutex_unlock(&mu_);
         if (!k) return E_FAIL;
         return addref_guest_sp_dc(std::move(k), reinterpret_cast<tt::IUnknown **>(ppv));
@@ -2564,61 +2514,46 @@ public:
 
     HRESULT qi(const GUID &giid, void **ppv) override
     {
-        if (giid == IID_IHTMLDocument4_dc) { host_->host_addref(); *ppv = static_cast<IHTMLDocument4_dc *>(&doc4_); return S_OK; }
-        if (giid == IID_IHTMLDocument5_dc) { host_->host_addref(); *ppv = static_cast<IHTMLDocument5_dc *>(&doc5_); return S_OK; }
-        if (giid == IID_IHTMLDocument7_dc) { host_->host_addref(); *ppv = static_cast<IHTMLDocument7_dc *>(&doc7_); return S_OK; }
-        if (giid == IID_IHTMLDocument8_dc) { host_->host_addref(); *ppv = static_cast<IHTMLDocument8_dc *>(&doc8_); return S_OK; }
-        if (giid == IID_IDocumentRange_dc) { host_->host_addref(); *ppv = static_cast<IDocumentRange_dc *>(&doc_range_); return S_OK; }
-        if (giid == IID_IDocumentSelector_dc) { host_->host_addref(); *ppv = static_cast<IDocumentSelector_dc *>(&doc_sel_); return S_OK; }
+        if (giid == IID_IHTMLDocument4_dc) return publish_host_iface(ppv, static_cast<IHTMLDocument4_dc *>(&doc4_));
+        if (giid == IID_IHTMLDocument5_dc) return publish_host_iface(ppv, static_cast<IHTMLDocument5_dc *>(&doc5_));
+        if (giid == IID_IHTMLDocument7_dc) return publish_host_iface(ppv, static_cast<IHTMLDocument7_dc *>(&doc7_));
+        if (giid == IID_IHTMLDocument8_dc) return publish_host_iface(ppv, static_cast<IHTMLDocument8_dc *>(&doc8_));
+        if (giid == IID_IDocumentRange_dc) return publish_host_iface(ppv, static_cast<IDocumentRange_dc *>(&doc_range_));
+        if (giid == IID_IDocumentSelector_dc) return publish_host_iface(ppv, static_cast<IDocumentSelector_dc *>(&doc_sel_));
         if (giid == IID_IEventTarget_dc) {
-            if (tt_mshtml_dom_get_document_mode(tree_) >= 9.0f) {
-                host_->host_addref(); *ppv = static_cast<IEventTarget_dc *>(&event_target_); return S_OK;
-            }
+            if (tt_mshtml_dom_get_document_mode(tree_) >= 9.0f)
+                return publish_host_iface(ppv, static_cast<IEventTarget_dc *>(&event_target_));
             return E_NOINTERFACE;
         }
-        if (giid == IID_IDocumentEvent_dc) {
-            host_->host_addref(); *ppv = static_cast<IDocumentEvent_dc *>(&doc_event_); return S_OK;
-        }
-        if (giid == IID_IDispatchEx_dc)    { host_->host_addref(); *ppv = static_cast<IDispatchEx_dc *>(&dispex_); return S_OK; }
-        if (giid == IID_IHTMLDOMNode_dc)   { host_->host_addref(); *ppv = static_cast<IHTMLDOMNode_dc *>(&node_); return S_OK; }
-        if (giid == IID_IHTMLDOMNode2_dc)  { host_->host_addref(); *ppv = static_cast<IHTMLDOMNode2_dc *>(&node2_); return S_OK; }
-        if (giid == IID_IHTMLDOMNode3_dc)  { host_->host_addref(); *ppv = static_cast<IHTMLDOMNode3_dc *>(&node3_); return S_OK; }
+        if (giid == IID_IDocumentEvent_dc) return publish_host_iface(ppv, static_cast<IDocumentEvent_dc *>(&doc_event_));
+        if (giid == IID_IDispatchEx_dc)    return publish_host_iface(ppv, static_cast<IDispatchEx_dc *>(&dispex_));
+        if (giid == IID_IHTMLDOMNode_dc)   return publish_host_iface(ppv, static_cast<IHTMLDOMNode_dc *>(&node_));
+        if (giid == IID_IHTMLDOMNode2_dc)  return publish_host_iface(ppv, static_cast<IHTMLDOMNode2_dc *>(&node2_));
+        if (giid == IID_IHTMLDOMNode3_dc)  return publish_host_iface(ppv, static_cast<IHTMLDOMNode3_dc *>(&node3_));
         if (giid == IID_TitaniaDomNode_priv_dc) { return tt_mshtml_dom_get_doc_node(tree_, giid, ppv); }
-        if (giid == IID_IHlinkTarget_dc)   { host_->host_addref(); *ppv = static_cast<IHlinkTarget_dc *>(&hlink_); return S_OK; }
-        if (giid == IID_IOleDocument_dc)   { host_->host_addref(); *ppv = static_cast<IOleDocument_dc *>(&ole_doc_); return S_OK; }
-        if (giid == IID_IOleDocumentView_dc) { host_->host_addref(); *ppv = static_cast<IOleDocumentView_dc *>(&doc_view_); return S_OK; }
-        if (giid == IID_IOleContainer_dc)  { host_->host_addref(); *ppv = static_cast<IOleContainer_dc *>(&ole_cont_); return S_OK; }
-        if (giid == IID_IOleControl_dc)    { host_->host_addref(); *ppv = static_cast<IOleControl_dc *>(&ole_ctrl_); return S_OK; }
-        if (giid == IID_IOleWindow_dc || giid == IID_IOleInPlaceObject_dc || giid == IID_IOleInPlaceObjectWindowless_dc) {
-            host_->host_addref(); *ppv = static_cast<IOleInPlaceObjectWindowless_dc *>(&inplace_); return S_OK;
-        }
-        if (giid == IID_IOleInPlaceActiveObject_dc) { host_->host_addref(); *ppv = static_cast<IOleInPlaceActiveObject_dc *>(&inplace_active_); return S_OK; }
-        if (giid == IID_IViewObject_dc || giid == IID_IViewObject2_dc || giid == IID_IViewObjectEx_dc) {
-            host_->host_addref(); *ppv = static_cast<IViewObjectEx_dc *>(&view_obj_); return S_OK;
-        }
-        if (giid == IID_ICustomDoc_dc)     { host_->host_addref(); *ppv = static_cast<ICustomDoc_dc *>(&custom_doc_); return S_OK; }
-        if (giid == IID_IObjectSafety_dc)  { host_->host_addref(); *ppv = static_cast<IObjectSafety_dc *>(&safety_); return S_OK; }
-        if (giid == IID_IServiceProvider_dc) { host_->host_addref(); *ppv = static_cast<IServiceProvider_dc *>(&service_prov_); return S_OK; }
-        if (giid == IID_ISupportErrorInfo_dc) { host_->host_addref(); *ppv = static_cast<ISupportErrorInfo_dc *>(&support_err_); return S_OK; }
-        if (giid == IID_IProvideClassInfo_dc || giid == IID_IProvideClassInfo2_dc || giid == IID_IProvideMultipleClassInfo_dc) {
-            host_->host_addref(); *ppv = static_cast<IProvideMultipleClassInfo_dc *>(&provide_cls_); return S_OK;
-        }
-        if (giid == IID_IMarkupContainer_dc || giid == IID_IMarkupContainer2_dc) {
-            host_->host_addref(); *ppv = static_cast<IMarkupContainer2_dc *>(&markup_cont_); return S_OK;
-        }
-        if (giid == IID_ITargetContainer_dc) {
-            host_->host_addref(); *ppv = static_cast<ITargetContainer_dc *>(&target_cont_); return S_OK;
-        }
-        if (giid == IID_IActiveScriptSite_dc) {
-            host_->host_addref(); *ppv = static_cast<IActiveScriptSite_dc *>(&script_site_); return S_OK;
-        }
-        if (giid == IID_IInternetHostSecurityMgr_dc) {
-            host_->host_addref(); *ppv = static_cast<IInternetHostSecurityManager_dc *>(&sec_mgr_); return S_OK;
-        }
+        if (giid == IID_IHlinkTarget_dc)   return publish_host_iface(ppv, static_cast<IHlinkTarget_dc *>(&hlink_));
+        if (giid == IID_IOleDocument_dc)   return publish_host_iface(ppv, static_cast<IOleDocument_dc *>(&ole_doc_));
+        if (giid == IID_IOleDocumentView_dc) return publish_host_iface(ppv, static_cast<IOleDocumentView_dc *>(&doc_view_));
+        if (giid == IID_IOleContainer_dc)  return publish_host_iface(ppv, static_cast<IOleContainer_dc *>(&ole_cont_));
+        if (giid == IID_IOleControl_dc)    return publish_host_iface(ppv, static_cast<IOleControl_dc *>(&ole_ctrl_));
+        if (giid == IID_IOleWindow_dc || giid == IID_IOleInPlaceObject_dc || giid == IID_IOleInPlaceObjectWindowless_dc)
+            return publish_host_iface(ppv, static_cast<IOleInPlaceObjectWindowless_dc *>(&inplace_));
+        if (giid == IID_IOleInPlaceActiveObject_dc) return publish_host_iface(ppv, static_cast<IOleInPlaceActiveObject_dc *>(&inplace_active_));
+        if (giid == IID_IViewObject_dc || giid == IID_IViewObject2_dc || giid == IID_IViewObjectEx_dc)
+            return publish_host_iface(ppv, static_cast<IViewObjectEx_dc *>(&view_obj_));
+        if (giid == IID_ICustomDoc_dc)     return publish_host_iface(ppv, static_cast<ICustomDoc_dc *>(&custom_doc_));
+        if (giid == IID_IObjectSafety_dc)  return publish_host_iface(ppv, static_cast<IObjectSafety_dc *>(&safety_));
+        if (giid == IID_IServiceProvider_dc) return publish_host_iface(ppv, static_cast<IServiceProvider_dc *>(&service_prov_));
+        if (giid == IID_ISupportErrorInfo_dc) return publish_host_iface(ppv, static_cast<ISupportErrorInfo_dc *>(&support_err_));
+        if (giid == IID_IProvideClassInfo_dc || giid == IID_IProvideClassInfo2_dc || giid == IID_IProvideMultipleClassInfo_dc)
+            return publish_host_iface(ppv, static_cast<IProvideMultipleClassInfo_dc *>(&provide_cls_));
+        if (giid == IID_IMarkupContainer_dc || giid == IID_IMarkupContainer2_dc)
+            return publish_host_iface(ppv, static_cast<IMarkupContainer2_dc *>(&markup_cont_));
+        if (giid == IID_ITargetContainer_dc) return publish_host_iface(ppv, static_cast<ITargetContainer_dc *>(&target_cont_));
+        if (giid == IID_IActiveScriptSite_dc) return publish_host_iface(ppv, static_cast<IActiveScriptSite_dc *>(&script_site_));
+        if (giid == IID_IInternetHostSecurityMgr_dc) return publish_host_iface(ppv, static_cast<IInternetHostSecurityManager_dc *>(&sec_mgr_));
         static constexpr GUID IID_IDropTarget_dc = { 0x00000122, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
-        if (giid == IID_IDropTarget_dc) {
-            host_->host_addref(); *ppv = static_cast<IDropTarget_dc *>(&drop_target_); return S_OK;
-        }
+        if (giid == IID_IDropTarget_dc) return publish_host_iface(ppv, static_cast<IDropTarget_dc *>(&drop_target_));
         return E_NOINTERFACE;
     }
 };
@@ -2691,29 +2626,26 @@ public:
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-        if (giid == IID_IUnknown || giid == IID_IMarkupPointer_dc || giid == IID_IMarkupPointer2_dc) {
-            AddRef(); *ppv = static_cast<IMarkupPointer2_dc *>(this); return S_OK;
-        }
+        if (giid == IID_IUnknown || giid == IID_IMarkupPointer_dc || giid == IID_IMarkupPointer2_dc)
+            return tt::com_publish(ppv, static_cast<IMarkupPointer2_dc *>(this), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return (ULONG)r; }
     HRESULT WINAPI OwningDoc(void **ppDoc) override
     {
-        if (!ppDoc || !tt_mem_writable(ppDoc, sizeof(void *))) return E_POINTER;
-        *ppDoc = nullptr;
+        if (!tt::com_clear(ppDoc)) return E_POINTER;
         return host_ ? host_->host_qi_doc(IID_IHTMLDocument2_dc, ppDoc) : E_FAIL;
     }
-    HRESULT WINAPI Gravity(DWORD *pGravity) override { if (!pGravity || !tt_mem_writable(pGravity, sizeof(DWORD))) return E_POINTER; *pGravity = gravity_; return S_OK; }
+    HRESULT WINAPI Gravity(DWORD *pGravity) override { return doc_poke_u32(pGravity, gravity_) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetGravity(DWORD Gravity) override { gravity_ = Gravity; return S_OK; }
-    HRESULT WINAPI Cling(BOOL *pfCling) override { if (!pfCling || !tt_mem_writable(pfCling, sizeof(BOOL))) return E_POINTER; *pfCling = cling_; return S_OK; }
+    HRESULT WINAPI Cling(BOOL *pfCling) override { return doc_poke_u32(pfCling, (uint32_t)cling_) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetCling(BOOL fCling) override { cling_ = fCling; return S_OK; }
     HRESULT WINAPI UnPosition() override { positioned_ = FALSE; pos_ = 0; return S_OK; }
-    HRESULT WINAPI IsPositioned(BOOL *pfPositioned) override { if (!pfPositioned || !tt_mem_writable(pfPositioned, sizeof(BOOL))) return E_POINTER; *pfPositioned = positioned_; return S_OK; }
+    HRESULT WINAPI IsPositioned(BOOL *pfPositioned) override { return doc_poke_u32(pfPositioned, (uint32_t)positioned_) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetContainer(void **ppContainer) override
     {
-        if (!ppContainer || !tt_mem_writable(ppContainer, sizeof(void *))) return E_POINTER;
-        *ppContainer = nullptr;
+        if (!tt::com_clear(ppContainer)) return E_POINTER;
         if (!positioned_ || !host_) return S_OK;
         return host_->host_qi_doc(IID_IMarkupContainer_dc, ppContainer);
     }
@@ -2722,47 +2654,42 @@ public:
     HRESULT WINAPI MoveToContainer(void *, BOOL) override { positioned_ = TRUE; pos_ = 0; return S_OK; }
     HRESULT WINAPI Left(BOOL, DWORD *pContext, void **ppElement, LONG *pcch, WCHAR *) override
     {
-        if (pContext && tt_mem_writable(pContext, sizeof(DWORD))) *pContext = 0;
-        if (ppElement && tt_mem_writable(ppElement, sizeof(void *))) *ppElement = nullptr;
-        if (pcch && tt_mem_writable(pcch, sizeof(LONG))) *pcch = 0;
+        if (pContext) (void)doc_poke_u32(pContext, 0u);
+        if (ppElement) (void)tt::com_clear(ppElement);
+        if (pcch) (void)doc_poke_u32(pcch, 0u);
         return S_OK;
     }
     HRESULT WINAPI Right(BOOL, DWORD *pContext, void **ppElement, LONG *pcch, WCHAR *) override
     {
-        if (pContext && tt_mem_writable(pContext, sizeof(DWORD))) *pContext = 0;
-        if (ppElement && tt_mem_writable(ppElement, sizeof(void *))) *ppElement = nullptr;
-        if (pcch && tt_mem_writable(pcch, sizeof(LONG))) *pcch = 0;
+        if (pContext) (void)doc_poke_u32(pContext, 0u);
+        if (ppElement) (void)tt::com_clear(ppElement);
+        if (pcch) (void)doc_poke_u32(pcch, 0u);
         return S_OK;
     }
     HRESULT WINAPI CurrentScope(void **ppElemCurrent) override
     {
-        if (!ppElemCurrent || !tt_mem_writable(ppElemCurrent, sizeof(void *))) return E_POINTER;
-        *ppElemCurrent = nullptr;
-        return E_NOTIMPL;
+        return tt::com_clear(ppElemCurrent) ? E_NOTIMPL : E_POINTER;
     }
-    HRESULT WINAPI IsLeftOf(IMarkupPointer_dc *, BOOL *pfResult) override { if (!pfResult || !tt_mem_writable(pfResult, sizeof(BOOL))) return E_POINTER; *pfResult = FALSE; return S_OK; }
-    HRESULT WINAPI IsLeftOfOrEqualTo(IMarkupPointer_dc *, BOOL *pfResult) override { if (!pfResult || !tt_mem_writable(pfResult, sizeof(BOOL))) return E_POINTER; *pfResult = TRUE; return S_OK; }
-    HRESULT WINAPI IsRightOf(IMarkupPointer_dc *, BOOL *pfResult) override { if (!pfResult || !tt_mem_writable(pfResult, sizeof(BOOL))) return E_POINTER; *pfResult = FALSE; return S_OK; }
-    HRESULT WINAPI IsRightOfOrEqualTo(IMarkupPointer_dc *, BOOL *pfResult) override { if (!pfResult || !tt_mem_writable(pfResult, sizeof(BOOL))) return E_POINTER; *pfResult = TRUE; return S_OK; }
-    HRESULT WINAPI IsEqualTo(IMarkupPointer_dc *, BOOL *pfAreEqual) override { if (!pfAreEqual || !tt_mem_writable(pfAreEqual, sizeof(BOOL))) return E_POINTER; *pfAreEqual = TRUE; return S_OK; }
+    HRESULT WINAPI IsLeftOf(IMarkupPointer_dc *, BOOL *pfResult) override { return doc_poke_u32(pfResult, (uint32_t)FALSE) ? S_OK : E_POINTER; }
+    HRESULT WINAPI IsLeftOfOrEqualTo(IMarkupPointer_dc *, BOOL *pfResult) override { return doc_poke_u32(pfResult, (uint32_t)TRUE) ? S_OK : E_POINTER; }
+    HRESULT WINAPI IsRightOf(IMarkupPointer_dc *, BOOL *pfResult) override { return doc_poke_u32(pfResult, (uint32_t)FALSE) ? S_OK : E_POINTER; }
+    HRESULT WINAPI IsRightOfOrEqualTo(IMarkupPointer_dc *, BOOL *pfResult) override { return doc_poke_u32(pfResult, (uint32_t)TRUE) ? S_OK : E_POINTER; }
+    HRESULT WINAPI IsEqualTo(IMarkupPointer_dc *, BOOL *pfAreEqual) override { return doc_poke_u32(pfAreEqual, (uint32_t)TRUE) ? S_OK : E_POINTER; }
     HRESULT WINAPI MoveUnit(DWORD) override { return S_OK; }
     HRESULT WINAPI FindText(WCHAR *, DWORD, IMarkupPointer_dc *, IMarkupPointer_dc *) override { return S_FALSE; }
-    HRESULT WINAPI IsAtWordBreak(BOOL *pfAtBreak) override { if (!pfAtBreak || !tt_mem_writable(pfAtBreak, sizeof(BOOL))) return E_POINTER; *pfAtBreak = TRUE; return S_OK; }
-    HRESULT WINAPI GetMarkupPosition(LONG *plMP) override { if (!plMP || !tt_mem_writable(plMP, sizeof(LONG))) return E_POINTER; *plMP = pos_; return S_OK; }
+    HRESULT WINAPI IsAtWordBreak(BOOL *pfAtBreak) override { return doc_poke_u32(pfAtBreak, (uint32_t)TRUE) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetMarkupPosition(LONG *plMP) override { return doc_poke_u32(plMP, (uint32_t)pos_) ? S_OK : E_POINTER; }
     HRESULT WINAPI MoveToMarkupPosition(void *, LONG lMP) override { positioned_ = TRUE; pos_ = lMP; return S_OK; }
     HRESULT WINAPI MoveUnitBounded(DWORD, IMarkupPointer_dc *) override { return S_OK; }
-    HRESULT WINAPI IsInsideURL(IMarkupPointer_dc *, BOOL *pfResult) override { if (!pfResult || !tt_mem_writable(pfResult, sizeof(BOOL))) return E_POINTER; *pfResult = FALSE; return S_OK; }
+    HRESULT WINAPI IsInsideURL(IMarkupPointer_dc *, BOOL *pfResult) override { return doc_poke_u32(pfResult, (uint32_t)FALSE) ? S_OK : E_POINTER; }
     HRESULT WINAPI MoveToContent(void *, BOOL) override { positioned_ = TRUE; return S_OK; }
 };
 
 HRESULT tt_mshtml_create_markup_pointer(IMshtmlDocumentHost *host, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     auto *p = new (std::nothrow) MarkupPointerObj(host);
-    if (!p) return E_OUTOFMEMORY;
-    *ppv = static_cast<IMarkupPointer_dc *>(p);
-    return S_OK;
+    return tt::com_publish_owned(ppv, static_cast<IMarkupPointer_dc *>(p), p);
 }
 
 } // namespace tt_mshtml
