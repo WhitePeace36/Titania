@@ -276,6 +276,15 @@ static int v19_p32_got_all_libc, v19_p32_sa_libc, v19_p32_sm_libc, v19_p32_no_tt
 static volatile int v19_p32_teb128k_seen, v19_p32_ptracer_seen;
 static int v19_armed, v19_pre_pe, v19_prctl3, v19_ntdll_hdr, v19_k32_hdr, v19_main_exe_hdr;
 static uintptr_t v19_ntso_rx_lo, v19_ntso_rx_hi, v19_ntso_base, v19_ntso_ro_lo, v19_ntso_relro_lo, v19_ntso_dynsym;
+static uintptr_t v19_p39_ctrl_base, v19_p39_ctrl_ld;
+static struct sigaction v19_p39_orig_trap;
+static volatile sig_atomic_t v19_p39_trap_hits;
+static int v19_p39_trap_armed;
+static void v19_p39_trap_handler(int sig, siginfo_t *si, void *ucv)
+{
+    (void)sig; (void)si; (void)ucv;
+    v19_p39_trap_hits++;
+}
 static void *v19_ntso_ucall, *v19_ntso_scall, *v19_ntso_ufuncs;
 static int v19_ntso_non_ff25;
 static uintptr_t v19_res_addr;
@@ -658,6 +667,79 @@ void *dlopen(const char *path, int flags)
             v19_log_line(logp, dline);
         }
     }
+    if (logp && path && h && !(flags & RTLD_NOLOAD) && getenv("TT_V19_P39_WP_STEP") && __atomic_load_n(&v19_armed, __ATOMIC_ACQUIRE)) {
+        if (!strcmp(path, "libanl.so.1") || !strcmp(path, "libdl.so.2") ||
+            !strcmp(path, "libutil.so.1") || !strcmp(path, "librt.so.1")) {
+            uintptr_t so_b39 = __atomic_load_n(&v19_ntso_base, __ATOMIC_ACQUIRE);
+            uintptr_t ctrl_b = __atomic_load_n(&v19_p39_ctrl_base, __ATOMIC_ACQUIRE);
+            if (!ctrl_b) {
+                /* Probe 1: multi-offset reads on ntdll.so page 0 + rep movsb + same-rip repeat + unrelated SIGTRAP chain. */
+                uint32_t e0 = 0, e1 = 0, e2 = 0, e3 = 0;
+                uint8_t rbuf[8] = { 0 };
+                if (so_b39) {
+                    const volatile uint32_t *p0 = (const volatile uint32_t *)(so_b39 + 0x00u);
+                    const volatile uint32_t *p1 = (const volatile uint32_t *)(so_b39 + 0x40u);
+                    const volatile uint32_t *p2 = (const volatile uint32_t *)(so_b39 + 0x78u);
+                    const volatile uint32_t *p3 = (const volatile uint32_t *)(so_b39 + 0xb0u);
+                    e0 = *p0; e1 = *p1; e2 = *p2; e3 = *p3;
+                    const uint8_t *src = (const uint8_t *)(so_b39 + 0x40u);
+                    uint8_t *dst = rbuf;
+                    size_t cnt = sizeof rbuf;
+                    __asm__ __volatile__("rep movsb" : "+S"(src), "+D"(dst), "+c"(cnt) :: "memory");
+                    for (int k = 0; k < 3; k++) { volatile uint32_t dup = *p0; (void)dup; }
+                }
+                struct link_map *lm39 = NULL;
+                if (dlinfo(h, RTLD_DI_LINKMAP, &lm39) == 0 && lm39 && lm39->l_addr) {
+                    __atomic_store_n(&v19_p39_ctrl_ld, (uintptr_t)lm39->l_ld, __ATOMIC_RELAXED);
+                    __atomic_store_n(&v19_p39_ctrl_base, (uintptr_t)lm39->l_addr, __ATOMIC_RELEASE);
+                }
+                int t0 = (int)v19_p39_trap_hits;
+                raise(SIGTRAP);
+                int t1 = (int)v19_p39_trap_hits;
+                int rep_ok = (memcmp(rbuf, &e1, sizeof e1) == 0);
+                char dl39[224];
+                snprintf(dl39, sizeof dl39, "V19_P39_WP_PROBE1 lib=%s elf=0x%x rep_ok=%d trap_during=%d\n",
+                         path, (unsigned)e0, rep_ok, (t1 > t0) ? 1 : 0);
+                (void)e2; (void)e3;
+                v19_log_line(logp, dl39);
+            } else {
+                /* Probe 2: side-by-side reads on ntdll.so, ctrl_so (libanl.so.1), AND titania page 0. */
+                uintptr_t ctrl_ld = __atomic_load_n(&v19_p39_ctrl_ld, __ATOMIC_ACQUIRE);
+                uint32_t n0 = 0, n1 = 0, n2 = 0, n3 = 0, c0 = 0, c1 = 0, c2 = 0, c3 = 0, t0 = 0, t1 = 0;
+                uint64_t cdyn = 0;
+                if (so_b39) {
+                    n0 = *(const volatile uint32_t *)(so_b39 + 0x00u);
+                    n1 = *(const volatile uint32_t *)(so_b39 + 0x40u);
+                    n2 = *(const volatile uint32_t *)(so_b39 + 0x78u);
+                    n3 = *(const volatile uint32_t *)(so_b39 + 0xb0u);
+                }
+                c0 = *(const volatile uint32_t *)(ctrl_b + 0x00u);
+                c1 = *(const volatile uint32_t *)(ctrl_b + 0x40u);
+                c2 = *(const volatile uint32_t *)(ctrl_b + 0x78u);
+                c3 = *(const volatile uint32_t *)(ctrl_b + 0xb0u);
+                if (ctrl_ld) cdyn = *(const volatile uint64_t *)ctrl_ld;
+                uintptr_t tt_base = 0;
+                {
+                    struct link_map *lm0 = NULL;
+                    void *main_h = v_real_dlopen ? v_real_dlopen(NULL, RTLD_NOLOAD | RTLD_LAZY) : NULL;
+                    if (main_h) {
+                        if (dlinfo(main_h, RTLD_DI_LINKMAP, &lm0) == 0 && lm0 && lm0->l_addr)
+                            tt_base = (uintptr_t)lm0->l_addr;
+                        dlclose(main_h);
+                    }
+                }
+                if (tt_base) {
+                    t0 = *(const volatile uint32_t *)(tt_base + 0x00u);
+                    t1 = *(const volatile uint32_t *)(tt_base + 0x40u);
+                }
+                char dl39[256];
+                snprintf(dl39, sizeof dl39, "V19_P39_WP_PROBE2 lib=%s ntdll_elf=0x%x ctrl_elf=0x%x ctrl_dyn_ok=%d tt_elf=0x%x\n",
+                         path, (unsigned)n0, (unsigned)c0, (ctrl_ld != 0) ? 1 : 0, (unsigned)t0);
+                (void)n1; (void)n2; (void)n3; (void)c1; (void)c2; (void)c3; (void)cdyn; (void)t1;
+                v19_log_line(logp, dl39);
+            }
+        }
+    }
     if (logp && path && h && !(flags & RTLD_NOLOAD) && getenv("TT_V19_P38_WP_READ") && __atomic_load_n(&v19_armed, __ATOMIC_ACQUIRE)) {
         if (!strcmp(path, "libanl.so.1") || !strcmp(path, "libdl.so.2") ||
             !strcmp(path, "libutil.so.1") || !strcmp(path, "librt.so.1")) {
@@ -899,6 +981,16 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                              teb_self36 == gs ? 1 : 0, (unsigned long long)sf_rip36, (unsigned)sf_id36,
                              dynsym36 != 0 ? 1 : 0, (unsigned long long)rel_v36);
                     (void)sym_v36;
+                    v19_log_line(logp, line);
+                }
+                if (getenv("TT_V19_P39_WP_STEP") && off == 0 && orig && p3 && gs_ok && !strcmp(dll, "kernel32.dll") &&
+                    __atomic_exchange_n(&v19_p39_trap_armed, 0, __ATOMIC_ACQ_REL)) {
+                    int t0 = (int)v19_p39_trap_hits;
+                    raise(SIGTRAP);
+                    int t1 = (int)v19_p39_trap_hits;
+                    if (v_real_sigaction) v_real_sigaction(SIGTRAP, &v19_p39_orig_trap, NULL);
+                    snprintf(line, sizeof line, "V19_P39_WP_TRAP trap_after=%d total=%d\n",
+                             (t1 > t0) ? 1 : 0, t1);
                     v19_log_line(logp, line);
                 }
                 if (getenv("TT_V19_P33_WP_READ") && off == 0 && orig && p3 && gs_ok && !strcmp(dll, "kernel32.dll")) {
@@ -1956,6 +2048,14 @@ int sigprocmask(int how, const sigset_t *set, sigset_t *oldset)
                 snprintf(line, sizeof line, "V19_SIGPROCMASK how=%d mask=0x%lx caller_ntso=%d\n",
                          how, (unsigned long)mval, caller_ntso);
                 v19_log_line(logp, line);
+                if (getenv("TT_V19_P39_WP_STEP") && !__atomic_exchange_n(&v19_p39_trap_armed, 1, __ATOMIC_ACQ_REL)) {
+                    struct sigaction sa39;
+                    memset(&sa39, 0, sizeof sa39);
+                    sa39.sa_sigaction = v19_p39_trap_handler;
+                    sa39.sa_flags = SA_SIGINFO;
+                    v19_p39_trap_hits = 0;
+                    if (v_real_sigaction) v_real_sigaction(SIGTRAP, &sa39, &v19_p39_orig_trap);
+                }
                 if (getenv("TT_V19_P37_WP_READ")) {
                     unsigned long gs37 = 0;
                     int txt_ok = 0, dat_ok = 0;

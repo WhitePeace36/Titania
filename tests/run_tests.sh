@@ -11859,7 +11859,7 @@ leaked = re.findall(r"\b__tt_\w+", dynsym)
 if leaked:
     fail("%s leaked __tt_* in .dynsym: %r" % (ntso, leaked))
 base_env = os.environ.copy()
-for k in ("EAC_LAUNCHERDIR", "TITANIA_EAC", "TITANIA_DEBUG", "TITANIA_LOG", "TITANIA_EOS_DIAG", "LD_PRELOAD", "TT_V19_LOG", "TT_V19_TARGET", "TT_V19_STRICT_P5", "TT_V19_STRICT_P6", "TT_V19_STRICT_P10", "TT_V19_LOG_LDR", "TT_V19_LOG_P25", "TT_V19_LOG_P26", "TT_V19_LOG_P27", "TT_V19_LOG_P28", "TT_V19_LOG_P29", "TT_V19_LOG_P30", "TT_V19_LOG_P31", "TT_V19_LOG_P32", "TT_V19_LOG_P33", "TT_V19_P32_SYNTH_PATCH", "TT_V19_P33_WP_READ", "TT_V19_P36_WP_READ", "TT_V19_P37_WP_READ", "TT_V19_P38_WP_READ"):
+for k in ("EAC_LAUNCHERDIR", "TITANIA_EAC", "TITANIA_DEBUG", "TITANIA_LOG", "TITANIA_EOS_DIAG", "TITANIA_EOS_WP_STEPS", "LD_PRELOAD", "TT_V19_LOG", "TT_V19_TARGET", "TT_V19_STRICT_P5", "TT_V19_STRICT_P6", "TT_V19_STRICT_P10", "TT_V19_LOG_LDR", "TT_V19_LOG_P25", "TT_V19_LOG_P26", "TT_V19_LOG_P27", "TT_V19_LOG_P28", "TT_V19_LOG_P29", "TT_V19_LOG_P30", "TT_V19_LOG_P31", "TT_V19_LOG_P32", "TT_V19_LOG_P33", "TT_V19_P32_SYNTH_PATCH", "TT_V19_P33_WP_READ", "TT_V19_P36_WP_READ", "TT_V19_P37_WP_READ", "TT_V19_P38_WP_READ", "TT_V19_P39_WP_STEP"):
     base_env.pop(k, None)
 base_env.update({"WAYLAND_DISPLAY": "titania-none-%d" % os.getpid(), "PIPEWIRE_REMOTE": "titania-no-such-server", "TITANIA_STRICT": "1"})
 exe = os.path.abspath("test_bodycam_p33_1440.exe")
@@ -11901,17 +11901,17 @@ try:
         want = "V19_P33_FRAME %s rbx=0x0 no_host_ptr=1 win_unwind_ok=1 epilog_ok=1" % dll
         if want not in l0:
             fail("missing %r in v19_0.log:\n%s" % (want, l0))
-    if "eos-diag(watchpoint" in d0:
-        fail("unexpected watchpoint activity when TITANIA_EOS_DIAG unset:\n%s" % d0[-1200:])
-    # 2. TITANIA_EOS_DIAG=1: still ZERO watchpoint activity
+    if any(k in d0 for k in ("eos-diag(watchpoint", "eos-diag(mmap-probe)", "eos-diag(meta:pre-ntso)", "eos-diag(maps:pre-k32)")):
+        fail("unexpected watchpoint/P39 diag activity when TITANIA_EOS_DIAG unset:\n%s" % d0[-1200:])
+    # 2. TITANIA_EOS_DIAG=1: still ZERO watchpoint/P39 diag activity
     lg1 = os.path.join(td, "v19_1.log"); dbg1 = os.path.join(td, "dbg_1.log")
     e1 = e0.copy(); e1.update({"TITANIA_EOS_DIAG": "1", "TITANIA_LOG": dbg1, "TT_V19_LOG": lg1})
     r2 = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"),
                          exe, "--eos-p33"], env=e1, capture_output=True, text=True)
     d1 = open(dbg1).read() if os.path.exists(dbg1) else ""
     if r2.returncode != 0: fail("DIAG=1 failed rc=%d out=%r err=%r" % (r2.returncode, r2.stdout, r2.stderr))
-    if "eos-diag(watchpoint" in d1:
-        fail("unexpected watchpoint activity when TITANIA_EOS_DIAG=1:\n%s" % d1[-1200:])
+    if any(k in d1 for k in ("eos-diag(watchpoint", "eos-diag(mmap-probe)", "eos-diag(meta:pre-ntso)", "eos-diag(maps:pre-k32)")):
+        fail("unexpected watchpoint/P39 diag activity when TITANIA_EOS_DIAG=1:\n%s" % d1[-1200:])
     # 3. TITANIA_EOS_DIAG=2 with mock mmap reads of ntdll+0x0, LdrLoadDll, PEB+0x18, ntdll.so+0x0
     lg2 = os.path.join(td, "v19_2.log"); dbg2 = os.path.join(td, "dbg_2.log")
     e2 = e0.copy()
@@ -12054,6 +12054,73 @@ try:
         for tg in tags:
             if not any(("eos-diag(watchpoint:%s):" % phase) in ln and tg in ln for ln in d38_lines):
                 fail("missing %s hit for %s in P38 DIAG=2 log:\n%s" % (tg.strip(), phase, d38[-3500:]))
+    # 8. Pass 39: bounded RFLAGS.TF single-step re-arming during dlopen-probe/dlopen-probe2,
+    #    libanl.so.1 control comparison, rep movsb + same-addr anti-livelock + unrelated SIGTRAP chaining,
+    #    and budget exhaustion forward progress (TITANIA_EOS_WP_STEPS=4)
+    lg39 = os.path.join(td, "v19_39.log"); dbg39 = os.path.join(td, "dbg_39.log")
+    e39 = e0.copy()
+    e39.update({"TITANIA_EOS_DIAG": "2", "TITANIA_LOG": dbg39, "TT_V19_LOG": lg39, "TT_V19_P39_WP_STEP": "1"})
+    r39 = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"),
+                          exe, "--eos-p33", "--check-maps"], env=e39, capture_output=True, text=True)
+    l39 = open(lg39).read() if os.path.exists(lg39) else ""
+    d39 = open(dbg39).read() if os.path.exists(dbg39) else ""
+    if r39.returncode != 0:
+        fail("P39 DIAG=2 failed rc=%d out=%r err=%r v19=%r dbg=%r" % (r39.returncode, r39.stdout, r39.stderr, l39, d39[-2000:]))
+    if "arm_fail=" in d39:
+        fail("unexpected arm_fail in P39 DIAG=2 log:\n%s" % d39[-2500:])
+    if not re.search(r"V19_P39_WP_PROBE1 lib=\S+ elf=0x464c457f rep_ok=1 trap_during=1\n", l39):
+        fail("missing/bad V19_P39_WP_PROBE1 in v19_39.log:\n%s" % l39)
+    if not re.search(r"V19_P39_WP_PROBE2 lib=\S+ ntdll_elf=0x464c457f ctrl_elf=0x464c457f ctrl_dyn_ok=1 tt_elf=0x464c457f\n", l39):
+        fail("missing/bad V19_P39_WP_PROBE2 in v19_39.log:\n%s" % l39)
+    if "V19_P39_WP_TRAP trap_after=1 total=2\n" not in l39:
+        fail("missing/bad V19_P39_WP_TRAP in v19_39.log:\n%s" % l39)
+    d39_lines = d39.splitlines()
+    m39_1 = re.search(r"eos-diag\(watchpoint:dlopen-probe\): total=(\d+) ranges=\d+ armed_mask=0x[0-9a-f]+ tags=0x[0-9a-f]+ dur_ns=\d+ steps=(\d+)/128\b", d39)
+    m39_2 = re.search(r"eos-diag\(watchpoint:dlopen-probe2\): total=(\d+) ranges=\d+ armed_mask=0x[0-9a-f]+ tags=0x[0-9a-f]+ dur_ns=\d+ steps=(\d+)/128 ctrl=(\S+)", d39)
+    if not m39_1 or int(m39_1.group(2)) < 10:
+        fail("P39 dlopen-probe missing/low single-step count:\n%s" % d39[:3500])
+    if not m39_2 or int(m39_2.group(2)) < 10:
+        fail("P39 dlopen-probe2 missing/low single-step count:\n%s" % d39[:3500])
+    ctrl_nm = m39_2.group(3)
+    for want_off in (" ntdll.so+0x0 obj=ntdll.so ", " ntdll.so+0x40 obj=ntdll.so ", " ntdll.so+0x78 obj=ntdll.so ", " ntdll.so+0xb0 obj=ntdll.so "):
+        if not any("eos-diag(watchpoint:dlopen-probe):" in ln and want_off in ln and " step=" in ln for ln in d39_lines):
+            fail("P39 dlopen-probe missing single-step hit %r:\n%s" % (want_off, d39[:4000]))
+    for want_off in (" ntdll.so+0x0 obj=ntdll.so ", " ntdll.so+0x40 obj=ntdll.so ", " ntdll.so+0x78 obj=ntdll.so ",
+                     " ctrl_so+0x0 obj=%s " % ctrl_nm, " ctrl_so+0x40 obj=%s " % ctrl_nm, " ctrl_so+0x78 obj=%s " % ctrl_nm,
+                     " titania+0x0 obj=titania ", " titania+0x40 obj=titania "):
+        if not any("eos-diag(watchpoint:dlopen-probe2):" in ln and want_off in ln and " step=" in ln for ln in d39_lines):
+            fail("P39 dlopen-probe2 missing 3-way differential hit %r:\n%s" % (want_off, d39[:5000]))
+    # Probe 2: libc!mmap Hook #2 matrix (4 cases x 2 callers)
+    for mcase in ("anon-rw", "anon-rx", "ntdll-ro", "ntdll-rx"):
+        for mcaller in ("ntdll.so", "titania"):
+            if not re.search(r"eos-diag\(mmap-probe\): case=%s caller=%s ok=1 dur_ns=\d+ wp_hits=\d+" % (re.escape(mcase), re.escape(mcaller)), d39):
+                fail("P39 missing mmap-probe %s/%s:\n%s" % (mcase, mcaller, d39[:5000]))
+    # Probe 3: loader/thread/auxv metadata snapshots
+    for pat in (r"eos-diag\(meta:pre-ntso\): exe=\S+ at_phdr=0x[0-9a-f]+ at_phnum=\d+ at_execfn=\S+",
+                r"eos-diag\(threads:pre-ntso\): n=[1-9]\d* \[",
+                r"eos-diag\(threads:post-ntso\): n=[1-9]\d* \[",
+                r"eos-diag\(threads:pre-k32\): n=[1-9]\d* \[",
+                r"eos-diag\(threads:post-hooks\): n=[1-9]\d* \[",
+                r"eos-diag\(dso:ntdll\.so\): found=1 l_addr=0x[0-9a-f]+ l_name=\S+ phnum=\d+ dyn=0x[0-9a-f]+ loads=\[",
+                r"eos-diag\(dso:%s\): found=1 l_addr=0x[0-9a-f]+ l_name=\S+ phnum=\d+ dyn=0x[0-9a-f]+ loads=\[" % re.escape(ctrl_nm)):
+        if not re.search(pat, d39):
+            fail("P39 missing Probe 3 metadata pattern %r:\n%s" % (pat, d39[:5000]))
+    # Probe 4: pre-k32 maps snapshot + exit late-state diff
+    for pat in (r"eos-diag\(maps:pre-k32\): total=[1-9]\d* anon=\d+ memfd=\d+ so=\d+ other=\d+",
+                r"eos-diag\(late:exit\): r_brk=0x[0-9a-f]+\([0-9a-f]{16}\) libc_mmap=[0-9a-f]{16} libc_mprot=[0-9a-f]{16}",
+                r"eos-diag\(maps-diff:exit\): pre=[1-9]\d* cur=[1-9]\d* new=\d+ anon=\d+ memfd=\d+ so=\d+ other=\d+"):
+        if not re.search(pat, d39):
+            fail("P39 missing Probe 4 maps/late diff pattern %r:\n%s" % (pat, d39[-4000:]))
+    lg39b = os.path.join(td, "v19_39b.log"); dbg39b = os.path.join(td, "dbg_39b.log")
+    e39b = e39.copy()
+    e39b.update({"TITANIA_EOS_WP_STEPS": "4", "TITANIA_LOG": dbg39b, "TT_V19_LOG": lg39b})
+    r39b = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"),
+                           exe, "--eos-p33", "--check-maps"], env=e39b, capture_output=True, text=True)
+    d39b = open(dbg39b).read() if os.path.exists(dbg39b) else ""
+    if r39b.returncode != 0:
+        fail("P39 budget-cap run failed rc=%d out=%r err=%r dbg=%r" % (r39b.returncode, r39b.stdout, r39b.stderr, d39b[-1500:]))
+    if " steps=4/4" not in d39b or " step=0\n" not in d39b:
+        fail("P39 budget-cap expected steps=4/4 and fallback step=0:\n%s" % d39b[:3000])
 finally:
     shutil.rmtree(td, ignore_errors=True)
 print("TEST_BODYCAM_P33_1440 OK")

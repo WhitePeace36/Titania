@@ -22,7 +22,7 @@ struct tt_eos_wp_range {
     uintptr_t tag_base;
     int orig_prot;
     uint32_t bit_base;
-    uint8_t tag_id; /* 0=ntdll, 1=peb, 2=peb_ldr, 3=ntdll.so, 4=kuser, 5=kuser_disp, 6=ntdll.so.rodata, 7=teb, 8=sysframe, 9=so_hdr_sym, 10=so_relro, 11=self_pe, 12=so_text, 13=so_data */
+    uint8_t tag_id; /* 0=ntdll, 1=peb, 2=peb_ldr, 3=ntdll.so, 4=kuser, 5=kuser_disp, 6=ntdll.so.rodata, 7=teb, 8=sysframe, 9=so_hdr_sym, 10=so_relro, 11=self_pe, 12=so_text, 13=so_data, 14=ctrl_so, 15=titania */
 };
 
 struct tt_eos_wp_hit {
@@ -32,6 +32,7 @@ struct tt_eos_wp_hit {
     uint64_t err_code;
     uint8_t tag_id;
     int8_t sec_idx; /* -1=hdr/ext, 0..nsecs-1=section, -2=mprot(txt), -3=mprot(hdr), -4=mprot(data/ro) */
+    uint32_t step_idx; /* 1-based single-step index when RFLAGS.TF re-arming is active, 0 otherwise */
 };
 
 struct tt_eos_map_sec {
@@ -92,6 +93,8 @@ struct tt_eos_map_req {
     uint32_t wp_phase_tags[TT_EOS_WP_NPHASES];
     uint64_t wp_phase_dur_ns[TT_EOS_WP_NPHASES];
     uint32_t wp_phase_fails[TT_EOS_WP_NPHASES];
+    uint32_t wp_step_budget;
+    uint32_t wp_steps_used;
     void *wp_sud_sel;
     uintptr_t wp_sud_lo;
     uintptr_t wp_sud_len;

@@ -722,15 +722,33 @@ bool load_shim()
 void tt_unixlib_preload_shim()
 {
     tt::KeepErrno ke;
-    tt::ScopedLock l(libs_lock);
-    if (shim_state <= 0) {
-        std::string dir = tt_runtime_dir();
-        if (dir.empty()) return;
-        std::string shim = ntdll_shim_path(dir);
-        if (shim.empty()) return;
-        if (void *h = dlopen_ntdll_timed(shim.c_str())) record_shim(h);
+#ifdef __x86_64__
+    extern bool tt_eos_wp_active(void);                 /* loader.cpp */
+    extern void tt_eos_log_pre_ntso_meta(void);         /* loader.cpp */
+    extern void tt_eos_log_post_ntso_meta(void *h);     /* loader.cpp */
+    bool wp_diag = tt_eos_wp_active();
+    if (wp_diag && __atomic_load_n(&shim_state, __ATOMIC_ACQUIRE) <= 0)
+        tt_eos_log_pre_ntso_meta();
+    void *loaded_h = nullptr;
+#endif
+    {
+        tt::ScopedLock l(libs_lock);
+        if (shim_state <= 0) {
+            std::string dir = tt_runtime_dir();
+            if (dir.empty()) return;
+            std::string shim = ntdll_shim_path(dir);
+            if (shim.empty()) return;
+            if (void *h = dlopen_ntdll_timed(shim.c_str())) {
+                record_shim(h);
+#ifdef __x86_64__
+                loaded_h = h;
+#endif
+            }
+        }
     }
 #ifdef __x86_64__
+    if (wp_diag && loaded_h)
+        tt_eos_log_post_ntso_meta(loaded_h);
     /* process.cpp preloads ntdll.so before tt_anticheat_name_prepare() sets eos_on;
      * every caller of tt_unixlib_preload_shim() is EOS-only, so publish disp now. */
     if (void *disp = __atomic_load_n(&shim_syscall_dispatcher, __ATOMIC_ACQUIRE)) {

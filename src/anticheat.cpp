@@ -1127,23 +1127,45 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
         static const char *const k32_kb[] = { "kernel32", "kernelbase" };
         static const char *const gui_dlls[] = { "win32u", "user32", "gdi32" };
         tt_builtin_file_back_dlls_cb(ntdll_only, 1, gs_borrowed ? +after_core_dll : nullptr, &actx);
-        /* Under TITANIA_EOS_DIAG >= 2, run a watched dlopen on a real unloaded stub DSO before k32-hdr so
-         * ld-linux actually fires _dl_debug_state(RT_ADD/RT_CONSISTENT) while all ntdll.so ranges are armed. */
+        /* Under TITANIA_EOS_DIAG >= 2, run watched dlopen probes with bounded RFLAGS.TF single-step re-arming:
+         * 1) dlopen-probe on libanl.so.1 (keep loaded), 2) dlopen-probe2 on libutil.so.1 watching ntdll.so + libanl.so.1 + titania hdr,
+         * 3) Probe 2 libc!mmap Hook #2 matrix (anon RW/RX + FD(ntdll.dll) RO/RX from both ntdll.so and titania). */
         extern bool tt_eos_wp_active(void);   /* loader.cpp */
         if (gs_borrowed && tt_eos_wp_active()) {
-            extern void tt_eos_wp_run_call(const char *phase, void *teb, const char *self_dll,
-                                           uintptr_t skip_lo, uintptr_t skip_hi, void (*fn)(void *), void *ctx);   /* loader.cpp */
-            static const char *const probe_libs[] = { "libanl.so.1", "libdl.so.2", "libutil.so.1", "librt.so.1" };
+            extern uint32_t tt_eos_wp_dlprobe_steps(void);   /* loader.cpp */
+            extern void tt_eos_wp_run_dlprobe(const char *phase, void *teb, uint32_t step_budget,
+                                              void *ctrl_so, const char *ctrl_name, void (*fn)(void *), void *ctx);   /* loader.cpp */
+            extern void tt_eos_log_dso_meta(const char *label, void *dl_handle, uintptr_t fallback_base);   /* loader.cpp */
+            extern void tt_eos_wp_run_mmap_matrix(void *teb);   /* loader.cpp */
+            static const char *const probe_libs[] = { "libanl.so.1", "libutil.so.1", "libdl.so.2", "librt.so.1" };
+            uint32_t step_budget = tt_eos_wp_dlprobe_steps();
+            void *h1 = nullptr;
+            const char *lib1 = nullptr;
             for (const char *cand : probe_libs) {
                 if (void *already = dlopen(cand, RTLD_NOLOAD | RTLD_LAZY)) { dlclose(already); continue; }
-                void *h = nullptr;
-                struct dl_arg { const char *path; void **out; } da = { cand, &h };
-                tt_eos_wp_run_call("dlopen-probe", game_main_teb, nullptr, 0u, 0u, [](void *p) {
+                struct dl_arg { const char *path; void **out; } da = { cand, &h1 };
+                tt_eos_wp_run_dlprobe("dlopen-probe", game_main_teb, step_budget, nullptr, nullptr, [](void *p) {
                     auto *a = (dl_arg *)p;
                     *a->out = dlopen(a->path, RTLD_NOW | RTLD_LOCAL);
                 }, &da);
-                if (h) { dlclose(h); break; }
+                if (h1) { lib1 = cand; break; }
             }
+            if (h1) {
+                tt_eos_log_dso_meta(lib1, h1, 0u);
+                void *h2 = nullptr;
+                for (const char *cand : probe_libs) {
+                    if (!strcmp(cand, lib1)) continue;
+                    if (void *already = dlopen(cand, RTLD_NOLOAD | RTLD_LAZY)) { dlclose(already); continue; }
+                    struct dl_arg { const char *path; void **out; } da = { cand, &h2 };
+                    tt_eos_wp_run_dlprobe("dlopen-probe2", game_main_teb, step_budget, h1, lib1, [](void *p) {
+                        auto *a = (dl_arg *)p;
+                        *a->out = dlopen(a->path, RTLD_NOW | RTLD_LOCAL);
+                    }, &da);
+                    if (h2) { dlclose(h2); break; }
+                }
+                dlclose(h1);
+            }
+            tt_eos_wp_run_mmap_matrix(game_main_teb);
         }
         /* Phase 2: execute real ntdll.dll!NtMapViewOfSection -> 0x7FFE1000 -> ntdll.so!__wine_syscall_dispatcher ->
          * ntdll.so!NtMapViewOfSection -> map_image_into_view -> map_pe_header -> mmap on SYSSTACK for kernel32/kernelbase
