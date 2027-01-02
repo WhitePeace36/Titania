@@ -46,8 +46,62 @@ template <typename T>
 static inline __attribute__((always_inline)) bool wr_poke(T *dst, T val) { return tt_poke_copy_ms(dst, &val, sizeof(val), nullptr); }
 template <typename T, typename O>
 static inline __attribute__((always_inline)) HRESULT wr_publish(T **out, O *o) { return tt::com_publish_owned(out, o); }
-static inline __attribute__((always_inline)) bool wr_poke_zero(void *dst, size_t n) { return tt_poke_zero_ms(dst, n, nullptr); }
 static inline __attribute__((always_inline)) bool zero_out(void *dst, size_t n) { return tt_poke_zero_ms(dst, n, nullptr); }
+static inline __attribute__((always_inline)) size_t wr_iter_load(const size_t &idx)
+{
+    return __atomic_load_n(&idx, __ATOMIC_ACQUIRE);
+}
+static inline __attribute__((always_inline)) size_t wr_iter_step(size_t &idx, size_t cnt)
+{
+    size_t cur = __atomic_load_n(&idx, __ATOMIC_ACQUIRE);
+    while (cur < cnt) {
+        if (__atomic_compare_exchange_n(&idx, &cur, cur + 1u, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return cur + 1u;
+    }
+    return cur;
+}
+static inline __attribute__((always_inline)) size_t wr_iter_reserve(size_t &idx, size_t cnt, uint32_t cap, size_t *start_out)
+{
+    size_t cur = __atomic_load_n(&idx, __ATOMIC_ACQUIRE);
+    for (;;) {
+        size_t start = cur < cnt ? cur : cnt;
+        size_t avail = cnt - start;
+        size_t want = (size_t)cap < avail ? (size_t)cap : avail;
+        if (!want) { *start_out = start; return 0u; }
+        if (__atomic_compare_exchange_n(&idx, &cur, start + want, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            *start_out = start;
+            return want;
+        }
+    }
+}
+static inline __attribute__((always_inline)) void wr_iter_rollback(size_t &idx, size_t start, size_t end)
+{
+    size_t expected = end;
+    (void)__atomic_compare_exchange_n(&idx, &expected, start, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+template <typename T>
+static inline __attribute__((always_inline)) bool wr_getmany_begin(uint32_t cap, T *items, uint32_t *actual)
+{
+    if (!actual || !wr_poke(actual, 0u)) return false;
+    if (!cap) return true;
+    size_t bytes = 0;
+    if (!items || !tt::checked_mul((size_t)cap, sizeof(T), &bytes)) return false;
+    size_t wiped = 0;
+    return tt_poke_zero(items, bytes, &wiped);
+}
+template <typename T>
+static inline __attribute__((always_inline)) bool wr_getmany_commit(T *items, const T *staged, uint32_t n, uint32_t *actual)
+{
+    if (!wr_poke(actual, n)) return false;
+    const size_t nbytes = (size_t)n * sizeof(T);
+    if (nbytes && !tt_poke_copy(items, staged, nbytes)) {
+        (void)wr_poke(actual, 0u);
+        size_t wiped = 0;
+        (void)tt_poke_zero(items, nbytes, &wiped);
+        return false;
+    }
+    return true;
+}
 #include "util/io_threads.h"
 #include "util/locked_copy.h"
 #include "util/plain_lock.h"
@@ -1221,59 +1275,51 @@ public:
     HRESULT WINAPI get_Current(HSTRING *cur) override
     {
         if (!tt_probe_out_ptr((void **)cur)) return E_POINTER;
-        if (idx_ >= items_.size()) return E_BOUNDS;
-        return make_hstring_u16_out(items_[idx_], cur);
+        size_t pos = wr_iter_load(idx_);
+        if (pos >= items_.size()) return E_BOUNDS;
+        return make_hstring_u16_out(items_[pos], cur);
     }
     HRESULT WINAPI get_HasCurrent(uint8_t *has) override
     {
         if (!tt_probe_write_obj(has)) return E_POINTER;
-        *has = (idx_ < items_.size()) ? 1 : 0;
+        *has = (wr_iter_load(idx_) < items_.size()) ? 1 : 0;
         return S_OK;
     }
     HRESULT WINAPI MoveNext(uint8_t *has) override
     {
         if (!tt_probe_write_obj(has)) return E_POINTER;
-        if (idx_ < items_.size()) idx_++;
-        *has = (idx_ < items_.size()) ? 1 : 0;
+        size_t next = wr_iter_step(idx_, items_.size());
+        *has = (next < items_.size()) ? 1 : 0;
         return S_OK;
     }
     HRESULT WINAPI TT_NOSP GetMany(uint32_t cap, HSTRING *val, uint32_t *actual) override
     {
-        if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
-        size_t bytes = 0;
-        if (cap && (!tt::checked_mul((size_t)cap, sizeof(HSTRING), &bytes) || !val || !zero_out(val, bytes))) return E_POINTER;
-        size_t start_idx = idx_;
-        size_t cnt = items_.size();
-        size_t avail = idx_ < cnt ? (cnt - idx_) : 0u;
-        size_t want = (size_t)cap < avail ? (size_t)cap : avail;
+        if (!wr_getmany_begin(cap, val, actual)) return E_POINTER;
+        size_t start_idx = 0;
+        size_t want = wr_iter_reserve(idx_, items_.size(), cap, &start_idx);
         if (!want) return S_OK;
         HSTRING *staged = (HSTRING *)tt_heap_alloc(want * sizeof(HSTRING), false);
-        if (!staged) return E_OUTOFMEMORY;
+        if (!staged) {
+            wr_iter_rollback(idx_, start_idx, start_idx + want);
+            return E_OUTOFMEMORY;
+        }
         const std::u16string *elems = items_.data();
         uint32_t n = 0;
         while (n < want) {
             HSTRING h = nullptr;
-            HRESULT hr = make_hstring_u16_out(elems[idx_], &h);
+            HRESULT hr = make_hstring_u16_out(elems[start_idx + n], &h);
             if (hr < 0) {
-                for (uint32_t j = 0; j < n; ++j) { wr_poke(&val[j], (HSTRING)nullptr); tt_hstring_delete(staged[j]); }
+                for (uint32_t j = 0; j < n; ++j) tt_hstring_delete(staged[j]);
                 tt_heap_free(staged);
-                idx_ = start_idx;
+                wr_iter_rollback(idx_, start_idx, start_idx + want);
                 return hr;
             }
-            if (!wr_poke(&val[n], h)) {
-                tt_hstring_delete(h);
-                for (uint32_t j = 0; j < n; ++j) { wr_poke(&val[j], (HSTRING)nullptr); tt_hstring_delete(staged[j]); }
-                tt_heap_free(staged);
-                idx_ = start_idx;
-                return E_POINTER;
-            }
             staged[n++] = h;
-            idx_++;
         }
-        if (!wr_poke(actual, n)) {
-            for (uint32_t j = 0; j < n; ++j) { wr_poke(&val[j], (HSTRING)nullptr); tt_hstring_delete(staged[j]); }
+        if (!wr_getmany_commit(val, staged, n, actual)) {
+            for (uint32_t j = 0; j < n; ++j) tt_hstring_delete(staged[j]);
             tt_heap_free(staged);
-            idx_ = start_idx;
+            wr_iter_rollback(idx_, start_idx, start_idx + want);
             return E_POINTER;
         }
         tt_heap_free(staged);
@@ -1347,9 +1393,7 @@ public:
     }
     HRESULT WINAPI TT_NOSP GetMany(uint32_t startIndex, uint32_t cap, HSTRING *val, uint32_t *actual) override
     {
-        if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
-        size_t bytes = 0;
-        if (cap && (!tt::checked_mul((size_t)cap, sizeof(HSTRING), &bytes) || !val || !zero_out(val, bytes))) return E_POINTER;
+        if (!wr_getmany_begin(cap, val, actual)) return E_POINTER;
         size_t cnt = items_.size();
         if (startIndex >= cnt) return S_OK;
         size_t avail = cnt - startIndex;
@@ -1363,20 +1407,14 @@ public:
             HSTRING h = nullptr;
             HRESULT hr = make_hstring_u16_out(elems[startIndex + n], &h);
             if (hr < 0) {
-                for (uint32_t j = 0; j < n; ++j) { wr_poke(&val[j], (HSTRING)nullptr); tt_hstring_delete(staged[j]); }
+                for (uint32_t j = 0; j < n; ++j) tt_hstring_delete(staged[j]);
                 tt_heap_free(staged);
                 return hr;
             }
-            if (!wr_poke(&val[n], h)) {
-                tt_hstring_delete(h);
-                for (uint32_t j = 0; j < n; ++j) { wr_poke(&val[j], (HSTRING)nullptr); tt_hstring_delete(staged[j]); }
-                tt_heap_free(staged);
-                return E_POINTER;
-            }
             staged[n++] = h;
         }
-        if (!wr_poke(actual, n)) {
-            for (uint32_t j = 0; j < n; ++j) { wr_poke(&val[j], (HSTRING)nullptr); tt_hstring_delete(staged[j]); }
+        if (!wr_getmany_commit(val, staged, n, actual)) {
+            for (uint32_t j = 0; j < n; ++j) tt_hstring_delete(staged[j]);
             tt_heap_free(staged);
             return E_POINTER;
         }
@@ -1585,9 +1623,8 @@ public:
     }
     HRESULT WINAPI GetMany(uint32_t startIndex, uint32_t cap, HSTRING *val, uint32_t *actual) override
     {
-        if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
-        size_t bytes = 0;
-        if (cap && (!tt::checked_mul((size_t)cap, sizeof(HSTRING), &bytes) || !val || !zero_out(val, bytes))) return E_POINTER;
+        if (!wr_getmany_begin(cap, val, actual)) return E_POINTER;
+        if (!cap) return S_OK;
         std::vector<std::u16string> snap;
         {
             tt::SysvScopedLock l(mu_);
@@ -1596,25 +1633,21 @@ public:
             uint32_t take = cap < avail ? cap : avail;
             if (!wr_try_copy_u16_vec(snap, items_, startIndex, take)) return E_OUTOFMEMORY;
         }
+        if (snap.empty()) return S_OK;
         std::vector<HSTRING> staged;
-        if (!snap.empty() && !tt::try_vec_grow(staged, snap.size())) return E_OUTOFMEMORY;
+        if (!tt::try_vec_grow(staged, snap.size())) return E_OUTOFMEMORY;
         uint32_t n = 0;
         for (; n < snap.size(); ++n) {
             HSTRING h = nullptr;
             HRESULT hr = make_hstring_u16_out(snap[n], &h);
             if (hr < 0) {
-                for (uint32_t j = 0; j < n; ++j) { wr_poke(&val[j], (HSTRING)nullptr); tt_hstring_delete(staged[j]); }
+                for (uint32_t j = 0; j < n; ++j) tt_hstring_delete(staged[j]);
                 return hr;
-            }
-            if (!wr_poke(&val[n], h)) {
-                tt_hstring_delete(h);
-                for (uint32_t j = 0; j < n; ++j) { wr_poke(&val[j], (HSTRING)nullptr); tt_hstring_delete(staged[j]); }
-                return E_POINTER;
             }
             staged.push_back(h);
         }
-        if (!wr_poke(actual, n)) {
-            for (uint32_t j = 0; j < n; ++j) { wr_poke(&val[j], (HSTRING)nullptr); tt_hstring_delete(staged[j]); }
+        if (!wr_getmany_commit(val, staged.data(), n, actual)) {
+            for (uint32_t j = 0; j < n; ++j) tt_hstring_delete(staged[j]);
             return E_POINTER;
         }
         return S_OK;
@@ -1661,7 +1694,10 @@ public:
     HRESULT WINAPI get_Current(T *cur) override { if (!cur || !zero_out(cur, sizeof(T))) return E_POINTER; return E_BOUNDS; }
     HRESULT WINAPI get_HasCurrent(uint8_t *has) override { if (!tt_probe_write_obj(has)) return E_POINTER; *has = 0; return S_OK; }
     HRESULT WINAPI MoveNext(uint8_t *has) override { if (!tt_probe_write_obj(has)) return E_POINTER; *has = 0; return S_OK; }
-    HRESULT WINAPI GetMany(uint32_t, T *, uint32_t *actual) override { if (!actual || !wr_poke(actual, 0u)) return E_POINTER; return S_OK; }
+    HRESULT WINAPI TT_NOSP GetMany(uint32_t cap, T *items, uint32_t *actual) override
+    {
+        return wr_getmany_begin(cap, items, actual) ? S_OK : E_POINTER;
+    }
 };
 
 /* IIterator<IInspectable *> over a snapshot of AddRef'd items it owns (M3) */
@@ -1707,53 +1743,64 @@ public:
     HRESULT WINAPI get_Current(tt::IInspectable **cur) override
     {
         if (!tt_probe_out_ptr((void **)cur)) return E_POINTER;
-        if (idx_ >= items_.size()) return E_BOUNDS;
+        size_t pos = wr_iter_load(idx_);
+        if (pos >= items_.size()) return E_BOUNDS;
         SelfPin self_pin(static_cast<IIterator_<tt::IInspectable *> *>(this));
-        tt::IInspectable *el = items_[idx_];
+        tt::IInspectable *el = items_[pos];
         if (el) { tt::AppCall app; el->AddRef(); }
         if (!wr_poke(cur, el)) { if (el) tt::com_release_safe(el); return E_POINTER; }
         return S_OK;
     }
-    HRESULT WINAPI get_HasCurrent(uint8_t *has) override { if (!tt_probe_write_obj(has)) return E_POINTER; *has = idx_ < items_.size(); return S_OK; }
+    HRESULT WINAPI get_HasCurrent(uint8_t *has) override { if (!tt_probe_write_obj(has)) return E_POINTER; *has = wr_iter_load(idx_) < items_.size(); return S_OK; }
     HRESULT WINAPI MoveNext(uint8_t *has) override
     {
         if (!tt_probe_write_obj(has)) return E_POINTER;
-        if (idx_ < items_.size()) idx_++;
-        *has = idx_ < items_.size();
+        size_t next = wr_iter_step(idx_, items_.size());
+        *has = next < items_.size();
         return S_OK;
     }
     HRESULT WINAPI GetMany(uint32_t cap, tt::IInspectable **val, uint32_t *actual) override
     {
-        if (!wr_poke(actual, 0u)) return E_POINTER;
-        size_t bytes = 0;
-        if (cap && (!tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !val || !zero_out(val, bytes))) return E_POINTER;
+        if (!wr_getmany_begin(cap, val, actual)) return E_POINTER;
+        if (!cap) return S_OK;
+        struct StageBox {
+            std::vector<tt::IInspectable *> v;
+            size_t *idx;
+            size_t start;
+            size_t end;
+            bool active;
+            static void cleanup(void *p)
+            {
+                auto *b = static_cast<StageBox *>(p);
+                if (!b) return;
+                if (b->active) wr_iter_rollback(*b->idx, b->start, b->end);
+                if (!tt_unwind_ending) delete b;
+            }
+        };
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
-        auto *staged = new (std::nothrow) std::vector<tt::IInspectable *>();
-        if (!staged) return E_OUTOFMEMORY;
-        refs.hold(staged, [](void *p) { delete static_cast<std::vector<tt::IInspectable *> *>(p); });
-        const size_t base = idx_ < items_.size() ? idx_ : items_.size();
-        const size_t avail = items_.size() - base;
-        uint32_t want = (uint32_t)((size_t)cap < avail ? (size_t)cap : avail);
-        if (!tt::try_vec_grow(*staged, want)) return E_OUTOFMEMORY;
-        uint32_t n = 0;
-        for (; n < want; n++) {
+        auto *box = new (std::nothrow) StageBox{ {}, &idx_, 0, 0, false };
+        if (!box) return E_OUTOFMEMORY;
+        refs.hold(box, StageBox::cleanup);
+        size_t base = 0;
+        const size_t want = wr_iter_reserve(idx_, items_.size(), cap, &base);
+        if (!want) return S_OK;
+        box->start = base;
+        box->end = base + want;
+        box->active = true;
+        if (!tt::try_vec_grow(box->v, want)) return E_OUTOFMEMORY;
+        for (size_t n = 0; n < want; n++) {
             tt::IInspectable *el = items_[base + n];
             if (el) {
                 { tt::AppCall app; el->AddRef(); }
                 refs.hold(el, [](void *p) { tt::com_release_safe(static_cast<tt::IInspectable *>(p)); });
             }
-            staged->push_back(el);
+            box->v.push_back(el);
         }
-        if (n && !tt_probe_write_array(val, n, sizeof(void *))) return E_POINTER;
-        if (!wr_poke(actual, n)) return E_POINTER;
-        if (n && !tt_probe_poke_copy(val, staged->data(), (size_t)n * sizeof(void *))) {
-            wr_poke(actual, 0u);
-            return E_POINTER;
-        }
-        idx_ = (base + n <= items_.size()) ? (base + n) : items_.size();
-        for (tt::IInspectable *el : *staged) if (el) refs.give(el);
+        if (!wr_getmany_commit(val, box->v.data(), (uint32_t)want, actual)) return E_POINTER;
+        box->active = false;
+        for (tt::IInspectable *el : box->v) if (el) refs.give(el);
         return S_OK;
     }
 };
@@ -1851,10 +1898,9 @@ public:
         if (!tt_probe_write_obj(idx) || !tt_probe_write_obj(found)) return E_POINTER;
         *idx = 0; *found = 0; return S_OK;
     }
-    HRESULT WINAPI GetMany(uint32_t, uint32_t, T *, uint32_t *actual) override
+    HRESULT WINAPI TT_NOSP GetMany(uint32_t, uint32_t cap, T *items, uint32_t *actual) override
     {
-        if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
-        return S_OK;
+        return wr_getmany_begin(cap, items, actual) ? S_OK : E_POINTER;
     }
 };
 
@@ -7762,48 +7808,43 @@ public:
     HRESULT WINAPI get_Current(IDevKVP_ **cur) override
     {
         if (!tt_probe_out_ptr((void **)cur)) return E_POINTER;
-        if (idx_ >= items_.size()) return E_BOUNDS;
-        return wr_publish(cur, new (std::nothrow) DevKvpImpl(items_[idx_]));
+        size_t pos = wr_iter_load(idx_);
+        if (pos >= items_.size()) return E_BOUNDS;
+        return wr_publish(cur, new (std::nothrow) DevKvpImpl(items_[pos]));
     }
-    HRESULT WINAPI get_HasCurrent(uint8_t *has) override { if (!tt_probe_write_obj(has)) return E_POINTER; *has = idx_ < items_.size() ? 1 : 0; return S_OK; }
+    HRESULT WINAPI get_HasCurrent(uint8_t *has) override { if (!tt_probe_write_obj(has)) return E_POINTER; *has = wr_iter_load(idx_) < items_.size() ? 1 : 0; return S_OK; }
     HRESULT WINAPI MoveNext(uint8_t *has) override
     {
         if (!tt_probe_write_obj(has)) return E_POINTER;
-        if (idx_ < items_.size()) ++idx_;
-        *has = idx_ < items_.size() ? 1 : 0;
+        size_t next = wr_iter_step(idx_, items_.size());
+        *has = next < items_.size() ? 1 : 0;
         return S_OK;
     }
     HRESULT WINAPI GetMany(uint32_t cap, IDevKVP_ **out, uint32_t *actual) override
     {
-        if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
-        size_t bytes = 0;
-        if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !zero_out(out, bytes)))
-            return E_POINTER;
-        size_t avail = idx_ < items_.size() ? (items_.size() - idx_) : 0u;
-        size_t want = (size_t)cap < avail ? (size_t)cap : avail;
+        if (!wr_getmany_begin(cap, out, actual)) return E_POINTER;
+        size_t start_idx = 0;
+        size_t want = wr_iter_reserve(idx_, items_.size(), cap, &start_idx);
         if (!want) return S_OK;
         std::vector<IDevKVP_ *> tmp;
-        if (!tt::try_vec_grow(tmp, want)) return E_OUTOFMEMORY;
+        if (!tt::try_vec_grow(tmp, want)) {
+            wr_iter_rollback(idx_, start_idx, start_idx + want);
+            return E_OUTOFMEMORY;
+        }
         for (size_t n = 0; n < want; ++n) {
-            auto *kv = new (std::nothrow) DevKvpImpl(items_[idx_ + n]);
+            auto *kv = new (std::nothrow) DevKvpImpl(items_[start_idx + n]);
             if (!kv) {
                 for (auto *p : tmp) p->Release();
+                wr_iter_rollback(idx_, start_idx, start_idx + want);
                 return E_OUTOFMEMORY;
             }
             tmp.push_back(kv);
         }
-        uint32_t got = (uint32_t)want;
-        if (!tt_probe_poke_copy(out, tmp.data(), want * sizeof(IDevKVP_ *))) {
-            (void)wr_poke_zero(out, want * sizeof(IDevKVP_ *));
+        if (!wr_getmany_commit(out, tmp.data(), (uint32_t)want, actual)) {
             for (auto *p : tmp) p->Release();
+            wr_iter_rollback(idx_, start_idx, start_idx + want);
             return E_POINTER;
         }
-        if (!wr_poke(actual, got)) {
-            (void)wr_poke_zero(out, want * sizeof(IDevKVP_ *));
-            for (auto *p : tmp) p->Release();
-            return E_POINTER;
-        }
-        idx_ += want;
         return S_OK;
     }
 };
@@ -7954,39 +7995,41 @@ public:
     HRESULT WINAPI get_Current(tt::IInspectable **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-        if (idx_ >= items_.size()) return E_BOUNDS;
-        return tt::com_publish(v, items_[idx_]);
+        size_t pos = wr_iter_load(idx_);
+        if (pos >= items_.size()) return E_BOUNDS;
+        return tt::com_publish(v, items_[pos]);
     }
-    HRESULT WINAPI get_HasCurrent(uint8_t *h) override { if (!tt_probe_write_obj(h)) return E_POINTER; *h = idx_ < items_.size() ? 1 : 0; return S_OK; }
+    HRESULT WINAPI get_HasCurrent(uint8_t *h) override { if (!tt_probe_write_obj(h)) return E_POINTER; *h = wr_iter_load(idx_) < items_.size() ? 1 : 0; return S_OK; }
     HRESULT WINAPI MoveNext(uint8_t *h) override
     {
         if (!tt_probe_write_obj(h)) return E_POINTER;
-        if (idx_ < items_.size()) ++idx_;
-        *h = idx_ < items_.size() ? 1 : 0;
+        size_t next = wr_iter_step(idx_, items_.size());
+        *h = next < items_.size() ? 1 : 0;
         return S_OK;
     }
-    HRESULT WINAPI GetMany(uint32_t cap, tt::IInspectable **out, uint32_t *actual) override
+    HRESULT WINAPI TT_NOSP GetMany(uint32_t cap, tt::IInspectable **out, uint32_t *actual) override
     {
-        if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
-        size_t bytes = 0;
-        if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !zero_out(out, bytes))) return E_POINTER;
-        auto *const *elems = items_.data();
-        size_t cnt = items_.size();
-        size_t start_idx = idx_;
-        uint32_t n = 0;
-        while (n < cap && idx_ < cnt) {
-            if (tt::com_publish(&out[n], elems[idx_]) < 0) {
-                for (uint32_t j = 0; j < n; j++) { wr_poke(&out[j], (tt::IInspectable *)nullptr); elems[start_idx + j]->Release(); }
-                idx_ = start_idx;
-                return E_POINTER;
-            }
-            n++; idx_++;
+        if (!wr_getmany_begin(cap, out, actual)) return E_POINTER;
+        size_t start_idx = 0;
+        const uint32_t want = (uint32_t)wr_iter_reserve(idx_, items_.size(), cap, &start_idx);
+        if (!want) return S_OK;
+        auto **staged = (tt::IInspectable **)tt_heap_alloc((size_t)want * sizeof(tt::IInspectable *), false);
+        if (!staged) {
+            wr_iter_rollback(idx_, start_idx, start_idx + want);
+            return E_OUTOFMEMORY;
         }
-        if (!wr_poke(actual, n)) {
-            for (uint32_t j = 0; j < n; j++) { wr_poke(&out[j], (tt::IInspectable *)nullptr); elems[start_idx + j]->Release(); }
-            idx_ = start_idx;
+        auto *const *elems = items_.data();
+        for (uint32_t i = 0; i < want; ++i) {
+            if (elems[start_idx + i]) elems[start_idx + i]->AddRef();
+            staged[i] = elems[start_idx + i];
+        }
+        if (!wr_getmany_commit(out, staged, want, actual)) {
+            for (uint32_t i = 0; i < want; ++i) if (staged[i]) staged[i]->Release();
+            tt_heap_free(staged);
+            wr_iter_rollback(idx_, start_idx, start_idx + want);
             return E_POINTER;
         }
+        tt_heap_free(staged);
         return S_OK;
     }
 };
@@ -8045,23 +8088,26 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetMany(uint32_t start, uint32_t cap, tt::IInspectable **out, uint32_t *actual) override
+    HRESULT WINAPI TT_NOSP GetMany(uint32_t start, uint32_t cap, tt::IInspectable **out, uint32_t *actual) override
     {
-        if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
-        size_t bytes = 0;
-        if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !zero_out(out, bytes))) return E_POINTER;
-        uint32_t n = 0;
-        for (size_t i = start; i < items_.size() && n < cap; i++) {
-            if (tt::com_publish(&out[n], items_[i]) < 0) {
-                for (uint32_t j = 0; j < n; j++) { wr_poke(&out[j], (tt::IInspectable *)nullptr); items_[start + j]->Release(); }
-                return E_POINTER;
-            }
-            n++;
+        if (!wr_getmany_begin(cap, out, actual)) return E_POINTER;
+        const size_t cnt = items_.size();
+        if (!cap || start >= cnt) return S_OK;
+        const size_t avail = cnt - start;
+        const uint32_t want = (uint32_t)((size_t)cap < avail ? (size_t)cap : avail);
+        auto **staged = (tt::IInspectable **)tt_heap_alloc((size_t)want * sizeof(tt::IInspectable *), false);
+        if (!staged) return E_OUTOFMEMORY;
+        auto *const *elems = items_.data();
+        for (uint32_t i = 0; i < want; ++i) {
+            if (elems[start + i]) elems[start + i]->AddRef();
+            staged[i] = elems[start + i];
         }
-        if (!wr_poke(actual, n)) {
-            for (uint32_t j = 0; j < n; j++) { wr_poke(&out[j], (tt::IInspectable *)nullptr); items_[start + j]->Release(); }
+        if (!wr_getmany_commit(out, staged, want, actual)) {
+            for (uint32_t i = 0; i < want; ++i) if (staged[i]) staged[i]->Release();
+            tt_heap_free(staged);
             return E_POINTER;
         }
+        tt_heap_free(staged);
         return S_OK;
     }
 };
@@ -10692,11 +10738,15 @@ class Direct3D11CaptureFrameImpl final : public IDirect3D11CaptureFrame_ {
                 HRESULT WINAPI MoveNext(uint8_t *val) override { if (!tt_probe_write_obj(val)) return E_POINTER; __atomic_store_n(&valid_, 0, __ATOMIC_RELEASE); *val = 0; return S_OK; }
                 HRESULT WINAPI TT_NOSP GetMany(uint32_t cap, RectInt32_ *items, uint32_t *actual) override
                 {
-                    if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
-                    size_t bytes = 0;
-                    if (cap && (!tt::checked_mul((size_t)cap, sizeof(RectInt32_), &bytes) || !items || !zero_out(items, bytes))) return E_POINTER;
+                    if (!wr_getmany_begin(cap, items, actual)) return E_POINTER;
                     if (cap == 0 || !__atomic_exchange_n(&valid_, 0, __ATOMIC_ACQ_REL)) return S_OK;
-                    if (!wr_poke(&items[0], rect_) || !wr_poke(actual, 1u)) return E_POINTER;
+                    RectInt32_ staged;
+                    memset(&staged, 0, sizeof(staged));
+                    staged.X = rect_.X; staged.Y = rect_.Y; staged.Width = rect_.Width; staged.Height = rect_.Height;
+                    if (!wr_getmany_commit(items, &staged, 1u, actual)) {
+                        __atomic_store_n(&valid_, 1, __ATOMIC_RELEASE);
+                        return E_POINTER;
+                    }
                     return S_OK;
                 }
             };
@@ -10746,12 +10796,12 @@ class Direct3D11CaptureFrameImpl final : public IDirect3D11CaptureFrame_ {
                 }
                 HRESULT WINAPI TT_NOSP GetMany(uint32_t start, uint32_t cap, RectInt32_ *items, uint32_t *actual) override
                 {
-                    if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
-                    size_t bytes = 0;
-                    if (cap && (!tt::checked_mul((size_t)cap, sizeof(RectInt32_), &bytes) || !items || !zero_out(items, bytes))) return E_POINTER;
+                    if (!wr_getmany_begin(cap, items, actual)) return E_POINTER;
                     if (start >= 1 || cap == 0) return S_OK;
-                    if (!wr_poke(&items[0], rect_) || !wr_poke(actual, 1u)) return E_POINTER;
-                    return S_OK;
+                    RectInt32_ staged;
+                    memset(&staged, 0, sizeof(staged));
+                    staged.X = rect_.X; staged.Y = rect_.Y; staged.Width = rect_.Width; staged.Height = rect_.Height;
+                    return wr_getmany_commit(items, &staged, 1u, actual) ? S_OK : E_POINTER;
                 }
             };
             auto *sv = new (std::nothrow) SingleRectView(RectInt32_{ 0, 0, sz.Width, sz.Height });
@@ -13841,14 +13891,16 @@ public:
         if (!tt_probe_write_obj(idx) || !tt_probe_write_obj(found)) return E_POINTER;
         *idx = 0; *found = (item_ && v == item_) ? 1 : 0; return S_OK;
     }
-    HRESULT WINAPI GetMany(uint32_t start, uint32_t cap, tt::IInspectable **items, uint32_t *actual) override
+    HRESULT WINAPI TT_NOSP GetMany(uint32_t start, uint32_t cap, tt::IInspectable **items, uint32_t *actual) override
     {
-        if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
+        if (!wr_getmany_begin(cap, items, actual)) return E_POINTER;
         if (start > 0 || cap == 0 || !item_) return S_OK;
-        size_t bytes = 0;
-        if (!items || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !zero_out(items, bytes)) return E_POINTER;
-        if (tt::com_publish(&items[0], item_) < 0) return E_POINTER;
-        if (!wr_poke(actual, 1u)) { wr_poke(&items[0], (tt::IInspectable *)nullptr); item_->Release(); return E_POINTER; }
+        tt::IInspectable *staged = item_;
+        staged->AddRef();
+        if (!wr_getmany_commit(items, &staged, 1u, actual)) {
+            staged->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
 };
@@ -13972,20 +14024,15 @@ public:
         *has = 0;
         return S_OK;
     }
-    HRESULT WINAPI GetMany(uint32_t cap, tt::IInspectable **items, uint32_t *actual) override
+    HRESULT WINAPI TT_NOSP GetMany(uint32_t cap, tt::IInspectable **items, uint32_t *actual) override
     {
-        if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
+        if (!wr_getmany_begin(cap, items, actual)) return E_POINTER;
         if (cap == 0) return S_OK;
-        size_t bytes = 0;
-        if (!items || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !zero_out(items, bytes)) return E_POINTER;
         if (__atomic_exchange_n(&pos_, 1, __ATOMIC_ACQ_REL) == 0 && item_) {
-            if (tt::com_publish(&items[0], item_) < 0) {
-                __atomic_store_n(&pos_, 0, __ATOMIC_RELEASE);
-                return E_POINTER;
-            }
-            if (!wr_poke(actual, 1u)) {
-                wr_poke(&items[0], (tt::IInspectable *)nullptr);
-                item_->Release();
+            tt::IInspectable *staged = item_;
+            staged->AddRef();
+            if (!wr_getmany_commit(items, &staged, 1u, actual)) {
+                staged->Release();
                 __atomic_store_n(&pos_, 0, __ATOMIC_RELEASE);
                 return E_POINTER;
             }
@@ -16248,25 +16295,14 @@ public:
     }
     HRESULT WINAPI GetMany(uint32_t start, uint32_t cap, tt::IInspectable **items, uint32_t *actual) override
     {
-        if (!tt_probe_write_obj(actual)) return E_POINTER;
-        if (!wr_poke(actual, (uint32_t)0)) return E_POINTER;
+        if (!wr_getmany_begin(cap, items, actual)) return E_POINTER;
         if (cap == 0) return S_OK;
-        size_t bytes = 0;
-        if (!tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !items || !zero_out(items, bytes)) return E_POINTER;
         tt::Box<std::vector<tt::IInspectable *>, drain_inspectables> snap;
         if (!snap) return E_OUTOFMEMORY;
         HRESULT hr = snapshot_into(start, cap, *snap);
         if (hr < 0) return hr;
         const uint32_t n = (uint32_t)snap->size();
-        const size_t nbytes = (size_t)n * sizeof(tt::IInspectable *);
-        if (n > 0 && !tt_poke_copy(items, snap->data(), nbytes)) {
-            (void)wr_poke_zero(items, nbytes);
-            return E_POINTER;
-        }
-        if (!wr_poke(actual, n)) {
-            if (n > 0) (void)wr_poke_zero(items, nbytes);
-            return E_POINTER;
-        }
+        if (n > 0 && !wr_getmany_commit(items, snap->data(), n, actual)) return E_POINTER;
         snap->clear();
         return S_OK;
     }
@@ -16756,13 +16792,16 @@ public:
         *idx = 0; *found = (voice_ && val == static_cast<tt::IInspectable *>(voice_)) ? 1 : 0;
         return S_OK;
     }
-    HRESULT WINAPI GetMany(uint32_t start, uint32_t cap, tt::IInspectable **items, uint32_t *actual) override
+    HRESULT WINAPI TT_NOSP GetMany(uint32_t start, uint32_t cap, tt::IInspectable **items, uint32_t *actual) override
     {
-        if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
+        if (!wr_getmany_begin(cap, items, actual)) return E_POINTER;
         if (cap == 0 || start > 0 || !voice_) return S_OK;
-        if (!items || !zero_out(items, sizeof(void *))) return E_POINTER;
-        if (tt::com_publish(&items[0], voice_) < 0) return E_POINTER;
-        if (!wr_poke(actual, 1u)) { wr_poke(&items[0], (tt::IInspectable *)nullptr); voice_->Release(); return E_POINTER; }
+        tt::IInspectable *staged = voice_;
+        staged->AddRef();
+        if (!wr_getmany_commit(items, &staged, 1u, actual)) {
+            staged->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
 };
@@ -18146,47 +18185,46 @@ public:
     HRESULT WINAPI get_Current(IWwwFormUrlDecoderEntry_ **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-        if (idx_ >= items_.size()) return E_BOUNDS;
-        return tt::com_publish(v, items_[idx_]);
+        size_t pos = wr_iter_load(idx_);
+        if (pos >= items_.size()) return E_BOUNDS;
+        return tt::com_publish(v, items_[pos]);
     }
     HRESULT WINAPI get_HasCurrent(uint8_t *v) override
     {
         if (!tt_probe_write_obj(v)) return E_POINTER;
-        *v = idx_ < items_.size() ? 1 : 0;
+        *v = wr_iter_load(idx_) < items_.size() ? 1 : 0;
         return S_OK;
     }
     HRESULT WINAPI MoveNext(uint8_t *v) override
     {
         if (!tt_probe_write_obj(v)) return E_POINTER;
-        if (idx_ < items_.size()) idx_++;
-        *v = idx_ < items_.size() ? 1 : 0;
+        size_t next = wr_iter_step(idx_, items_.size());
+        *v = next < items_.size() ? 1 : 0;
         return S_OK;
     }
-    HRESULT WINAPI GetMany(uint32_t cap, IWwwFormUrlDecoderEntry_ **items, uint32_t *actual) override
+    HRESULT WINAPI TT_NOSP GetMany(uint32_t cap, IWwwFormUrlDecoderEntry_ **items, uint32_t *actual) override
     {
-        if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
-        if (cap > 0) {
-            size_t bytes = 0;
-            if (!items || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !zero_out(items, bytes))
-                return E_POINTER;
+        if (!wr_getmany_begin(cap, items, actual)) return E_POINTER;
+        size_t start_idx = 0;
+        const uint32_t want = (uint32_t)wr_iter_reserve(idx_, items_.size(), cap, &start_idx);
+        if (!want) return S_OK;
+        auto **staged = (IWwwFormUrlDecoderEntry_ **)tt_heap_alloc((size_t)want * sizeof(IWwwFormUrlDecoderEntry_ *), false);
+        if (!staged) {
+            wr_iter_rollback(idx_, start_idx, start_idx + want);
+            return E_OUTOFMEMORY;
         }
         auto *const *elems = items_.data();
-        size_t cnt = items_.size();
-        size_t start_idx = idx_;
-        uint32_t n = 0;
-        while (n < cap && idx_ < cnt) {
-            if (tt::com_publish(&items[n], elems[idx_]) < 0) {
-                for (uint32_t j = 0; j < n; j++) { wr_poke(&items[j], (IWwwFormUrlDecoderEntry_ *)nullptr); elems[start_idx + j]->Release(); }
-                idx_ = start_idx;
-                return E_POINTER;
-            }
-            n++; idx_++;
+        for (uint32_t i = 0; i < want; ++i) {
+            if (elems[start_idx + i]) elems[start_idx + i]->AddRef();
+            staged[i] = elems[start_idx + i];
         }
-        if (!wr_poke(actual, n)) {
-            for (uint32_t j = 0; j < n; j++) { wr_poke(&items[j], (IWwwFormUrlDecoderEntry_ *)nullptr); elems[start_idx + j]->Release(); }
-            idx_ = start_idx;
+        if (!wr_getmany_commit(items, staged, want, actual)) {
+            for (uint32_t i = 0; i < want; ++i) if (staged[i]) staged[i]->Release();
+            tt_heap_free(staged);
+            wr_iter_rollback(idx_, start_idx, start_idx + want);
             return E_POINTER;
         }
+        tt_heap_free(staged);
         return S_OK;
     }
 };
@@ -18225,27 +18263,26 @@ class WwwFormUrlDecoderImpl final : public IWwwFormUrlDecoderRuntimeClass_ {
             }
             return S_OK;
         }
-        HRESULT WINAPI GetMany(uint32_t startIndex, uint32_t cap, IWwwFormUrlDecoderEntry_ **items, uint32_t *actual) override
+        HRESULT WINAPI TT_NOSP GetMany(uint32_t startIndex, uint32_t cap, IWwwFormUrlDecoderEntry_ **items, uint32_t *actual) override
         {
-            if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
-            if (cap > 0) {
-                size_t bytes = 0;
-                if (!items || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !zero_out(items, bytes))
-                    return E_POINTER;
+            if (!wr_getmany_begin(cap, items, actual)) return E_POINTER;
+            const size_t cnt = outer->entries_.size();
+            if (!cap || startIndex >= cnt) return S_OK;
+            const size_t avail = cnt - startIndex;
+            const uint32_t want = (uint32_t)((size_t)cap < avail ? (size_t)cap : avail);
+            auto **staged = (IWwwFormUrlDecoderEntry_ **)tt_heap_alloc((size_t)want * sizeof(IWwwFormUrlDecoderEntry_ *), false);
+            if (!staged) return E_OUTOFMEMORY;
+            auto *const *elems = outer->entries_.data();
+            for (uint32_t i = 0; i < want; ++i) {
+                if (elems[startIndex + i]) elems[startIndex + i]->AddRef();
+                staged[i] = elems[startIndex + i];
             }
-            if (startIndex >= outer->entries_.size()) return S_OK;
-            uint32_t n = 0;
-            for (size_t i = startIndex; i < outer->entries_.size() && n < cap; i++) {
-                if (tt::com_publish(&items[n], outer->entries_[i]) < 0) {
-                    for (uint32_t j = 0; j < n; j++) { wr_poke(&items[j], (IWwwFormUrlDecoderEntry_ *)nullptr); outer->entries_[startIndex + j]->Release(); }
-                    return E_POINTER;
-                }
-                n++;
-            }
-            if (!wr_poke(actual, n)) {
-                for (uint32_t j = 0; j < n; j++) { wr_poke(&items[j], (IWwwFormUrlDecoderEntry_ *)nullptr); outer->entries_[startIndex + j]->Release(); }
+            if (!wr_getmany_commit(items, staged, want, actual)) {
+                for (uint32_t i = 0; i < want; ++i) if (staged[i]) staged[i]->Release();
+                tt_heap_free(staged);
                 return E_POINTER;
             }
+            tt_heap_free(staged);
             return S_OK;
         }
     } vv_;
@@ -19729,16 +19766,17 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
         {
             if (!tt_probe_out_ptr((void **)cur)) return E_POINTER;
             if (changed()) return E_CHANGED_STATE_;
-            if (idx_ >= snap_.size()) return E_BOUNDS;
-            Stored tmp = Traits::clone_stored(snap_[idx_].second);
-            auto *kv = new (std::nothrow) KeyValuePairSImpl<Traits>(snap_[idx_].first, std::move(tmp));
+            size_t pos = wr_iter_load(idx_);
+            if (pos >= snap_.size()) return E_BOUNDS;
+            Stored tmp = Traits::clone_stored(snap_[pos].second);
+            auto *kv = new (std::nothrow) KeyValuePairSImpl<Traits>(snap_[pos].first, std::move(tmp));
             if (!kv) { Traits::drop_stored(tmp); return E_OUTOFMEMORY; }
             return tt::com_publish_owned(cur, kv);
         }
         HRESULT WINAPI get_HasCurrent(uint8_t *has) override
         {
             if (!tt_probe_write_obj(has)) return E_POINTER;
-            *has = idx_ < snap_.size() ? 1 : 0;
+            *has = wr_iter_load(idx_) < snap_.size() ? 1 : 0;
             return S_OK;
         }
         HRESULT WINAPI MoveNext(uint8_t *has) override
@@ -19746,48 +19784,36 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
             if (!tt_probe_write_obj(has)) return E_POINTER;
             *has = 0;
             if (changed()) return E_CHANGED_STATE_;
-            if (idx_ < snap_.size()) idx_++;
-            *has = idx_ < snap_.size() ? 1 : 0;
+            size_t next = wr_iter_step(idx_, snap_.size());
+            *has = next < snap_.size() ? 1 : 0;
             return S_OK;
         }
         HRESULT WINAPI GetMany(uint32_t cap, IKeyValuePair_S_<Val> **items, uint32_t *actual) override
         {
-            if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
-            if (cap > 0) {
-                size_t bytes = 0;
-                if (!items || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !zero_out(items, bytes))
-                    return E_POINTER;
-            }
+            if (!wr_getmany_begin(cap, items, actual)) return E_POINTER;
             if (changed()) return E_CHANGED_STATE_;
-            size_t start_idx = idx_;
+            size_t start_idx = 0;
+            const uint32_t want = (uint32_t)wr_iter_reserve(idx_, snap_.size(), cap, &start_idx);
+            if (!want) return S_OK;
             std::vector<IKeyValuePair_S_<Val> *> staged;
-            uint32_t n = 0;
-            while (n < cap && idx_ < snap_.size()) {
-                if (!tt::try_vec_grow(staged, (size_t)n + 1u)) {
-                    for (uint32_t j = 0; j < n; j++) { wr_poke(&items[j], (IKeyValuePair_S_<Val> *)nullptr); staged[j]->Release(); }
-                    idx_ = start_idx;
-                    return E_OUTOFMEMORY;
-                }
-                Stored tmp = Traits::clone_stored(snap_[idx_].second);
-                auto *kv = new (std::nothrow) KeyValuePairSImpl<Traits>(snap_[idx_].first, std::move(tmp));
+            if (!tt::try_vec_grow(staged, want)) {
+                wr_iter_rollback(idx_, start_idx, start_idx + want);
+                return E_OUTOFMEMORY;
+            }
+            for (uint32_t n = 0; n < want; ++n) {
+                Stored tmp = Traits::clone_stored(snap_[start_idx + n].second);
+                auto *kv = new (std::nothrow) KeyValuePairSImpl<Traits>(snap_[start_idx + n].first, std::move(tmp));
                 if (!kv) {
                     Traits::drop_stored(tmp);
-                    for (uint32_t j = 0; j < n; j++) { wr_poke(&items[j], (IKeyValuePair_S_<Val> *)nullptr); staged[j]->Release(); }
-                    idx_ = start_idx;
+                    for (auto *p : staged) p->Release();
+                    wr_iter_rollback(idx_, start_idx, start_idx + want);
                     return E_OUTOFMEMORY;
                 }
-                if (tt::com_publish_owned(&items[n], kv) < 0) {
-                    for (uint32_t j = 0; j < n; j++) { wr_poke(&items[j], (IKeyValuePair_S_<Val> *)nullptr); staged[j]->Release(); }
-                    idx_ = start_idx;
-                    return E_POINTER;
-                }
                 staged.push_back(kv);
-                n++;
-                idx_++;
             }
-            if (!wr_poke(actual, n)) {
-                for (uint32_t j = 0; j < n; j++) { wr_poke(&items[j], (IKeyValuePair_S_<Val> *)nullptr); staged[j]->Release(); }
-                idx_ = start_idx;
+            if (!wr_getmany_commit(items, staged.data(), want, actual)) {
+                for (auto *p : staged) p->Release();
+                wr_iter_rollback(idx_, start_idx, start_idx + want);
                 return E_POINTER;
             }
             return S_OK;
@@ -21263,24 +21289,26 @@ class XmlDomNodeListImpl final : public IXmlNodeList_dom_ {
             }
             return S_OK;
         }
-        HRESULT WINAPI GetMany(uint32_t start, uint32_t cap, tt::IInspectable **out, uint32_t *actual) override
+        HRESULT WINAPI TT_NOSP GetMany(uint32_t start, uint32_t cap, tt::IInspectable **out, uint32_t *actual) override
         {
-            if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
-            if (!cap || start >= outer->nodes_.size()) return S_OK;
-            size_t bytes = 0;
-            if (!out || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !zero_out(out, bytes)) return E_POINTER;
-            uint32_t n = 0;
-            for (size_t i = start; i < outer->nodes_.size() && n < cap; ++i) {
-                if (tt::com_publish(&out[n], outer->nodes_[i]) < 0) {
-                    for (uint32_t j = 0; j < n; j++) { wr_poke(&out[j], (tt::IInspectable *)nullptr); outer->nodes_[start + j]->Release(); }
-                    return E_POINTER;
-                }
-                ++n;
+            if (!wr_getmany_begin(cap, out, actual)) return E_POINTER;
+            const size_t cnt = outer->nodes_.size();
+            if (!cap || start >= cnt) return S_OK;
+            const size_t avail = cnt - start;
+            const uint32_t want = (uint32_t)((size_t)cap < avail ? (size_t)cap : avail);
+            auto **staged = (tt::IInspectable **)tt_heap_alloc((size_t)want * sizeof(tt::IInspectable *), false);
+            if (!staged) return E_OUTOFMEMORY;
+            auto *const *elems = outer->nodes_.data();
+            for (uint32_t i = 0; i < want; ++i) {
+                if (elems[start + i]) elems[start + i]->AddRef();
+                staged[i] = elems[start + i];
             }
-            if (!wr_poke(actual, n)) {
-                for (uint32_t j = 0; j < n; j++) { wr_poke(&out[j], (tt::IInspectable *)nullptr); outer->nodes_[start + j]->Release(); }
+            if (!wr_getmany_commit(out, staged, want, actual)) {
+                for (uint32_t i = 0; i < want; ++i) if (staged[i]) staged[i]->Release();
+                tt_heap_free(staged);
                 return E_POINTER;
             }
+            tt_heap_free(staged);
             return S_OK;
         }
     } vv_;
