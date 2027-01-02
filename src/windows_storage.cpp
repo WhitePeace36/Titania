@@ -13,6 +13,7 @@
 #include "util/ascii.h"
 #include "util/file_url.h"
 #include "util/guest_copy.h"
+#include "util/poke_rollback.h"
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
 #include "util/sysv_lock.h"
@@ -3183,13 +3184,13 @@ struct EnumShellItemsObj final : IEnumShellItems_ws {
     HRESULT WINAPI Next(ULONG celt, IShellItem_ws **rgelt, ULONG *pceltFetched) override
     {
         if (!rgelt || (celt > 1 && !pceltFetched)) return E_INVALIDARG;
+        if (pceltFetched && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pceltFetched), 0u))
+            return E_POINTER;
         if (celt) {
             size_t bytes = 0;
             if (!tt::checked_mul((size_t)celt, sizeof(*rgelt), &bytes) || !tt_poke_zero(rgelt, bytes))
                 return E_POINTER;
         }
-        if (pceltFetched && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pceltFetched), 0u))
-            return E_POINTER;
         if (!inner) return S_FALSE;
         if (!tt_probe_com_slots(inner, { 3 }, false)) return E_FAIL;
         tt::CallRefs refs;
@@ -3214,9 +3215,16 @@ struct EnumShellItemsObj final : IEnumShellItems_ws {
             items->push_back(si);
         }
         ULONG got = (ULONG)items->size();
-        if (got && !tt_poke_copy(rgelt, items->data(), (size_t)got * sizeof(*rgelt))) return E_POINTER;
-        if (pceltFetched && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pceltFetched), static_cast<uint32_t>(got))) {
-            if (got) (void)tt_poke_zero(rgelt, (size_t)got * sizeof(*rgelt));
+        size_t copy_bytes = (size_t)got * sizeof(*rgelt);
+        bool ok = !pceltFetched || tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pceltFetched), static_cast<uint32_t>(got));
+        bool attempted_out = false;
+        if (ok && got) {
+            attempted_out = true;
+            ok = tt_poke_copy(rgelt, items->data(), copy_bytes);
+        }
+        if (!ok) {
+            if (pceltFetched) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pceltFetched), 0u);
+            if (attempted_out) tt_poke_zero_rollback(rgelt, copy_bytes);
             return E_POINTER;
         }
         for (ULONG i = 0; i < got; i++) refs.give((*items)[i]);

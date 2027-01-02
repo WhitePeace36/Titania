@@ -22,6 +22,7 @@
 #include "util/dib.h"
 #include "util/endian.h"
 #include "util/guest_copy.h"
+#include "util/poke_rollback.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
@@ -2119,12 +2120,16 @@ public:
             refs.hold(u, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
             staged[i] = u;
         }
-        bool ok = true;
-        size_t done = 0;
-        if (take > 0) ok = tt_poke_copy(out, staged, (size_t)take * sizeof(*out), &done);
-        if (ok && fetched && !tt_poke(fetched, take)) ok = false;
+        size_t copy_bytes = (size_t)take * sizeof(*out);
+        bool ok = !fetched || tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(fetched), take);
+        bool attempted_out = false;
+        if (ok && take > 0) {
+            attempted_out = true;
+            ok = tt_poke_copy(out, staged, copy_bytes);
+        }
         if (!ok) {
-            if (done) tt_poke_zero(out, done);
+            if (fetched) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(fetched), 0u);
+            if (attempted_out) tt_poke_zero_rollback(out, copy_bytes);
             staged_undo.end();
             free(staged);
             return E_INVALIDARG;

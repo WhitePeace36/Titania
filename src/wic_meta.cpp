@@ -17,6 +17,7 @@
 #include "util/com_slots.h"
 #include "util/istream_read.h"
 #include "util/guest_copy.h"
+#include "util/poke_rollback.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/stack_room.h"
@@ -1844,12 +1845,15 @@ public:
             staged[k] = w;
         }
         size_t out_bytes = (size_t)k * sizeof(WCHAR *);
-        if (k && !tt_poke_copy(out, staged, out_bytes)) {
-            free_staged(k);
-            return E_INVALIDARG;
+        bool ok = !fetched || tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(fetched), k);
+        bool attempted_out = false;
+        if (ok && k) {
+            attempted_out = true;
+            ok = tt_poke_copy(out, staged, out_bytes);
         }
-        if (fetched && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(fetched), k)) {
-            if (k) (void)tt_poke_zero(out, out_bytes);
+        if (!ok) {
+            if (fetched) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(fetched), 0u);
+            if (attempted_out) tt_poke_zero_rollback(out, out_bytes);
             free_staged(k);
             pos = saved;
             return E_INVALIDARG;

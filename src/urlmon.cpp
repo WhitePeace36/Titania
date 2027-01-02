@@ -35,6 +35,7 @@
 #include "util/file_save.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
+#include "util/poke_rollback.h"
 #include "util/guid.h"
 #include "util/host_io.h"
 #include "util/save_beside.h"
@@ -3909,7 +3910,12 @@ public:
         pthread_mutex_unlock(&lock_);
 
         std::vector<WCHAR *> tmp;
-        tmp.reserve(take);
+        if (take && !tt::try_vec_grow(tmp, take)) {
+            pthread_mutex_lock(&lock_);
+            if (pos_ == start_pos + take) pos_ = start_pos;
+            pthread_mutex_unlock(&lock_);
+            return E_OUTOFMEMORY_;
+        }
         for (size_t i = 0; i < take; i++) {
             const auto &s = items_[start_pos + i];
             WCHAR *p = tt_co_wcsdup_alloc((const WCHAR *)s.c_str());
@@ -3923,20 +3929,21 @@ public:
             tmp.push_back(p);
         }
 
-        if (!tmp.empty() && !tt_poke_copy(rgelt, tmp.data(), tmp.size() * sizeof(WCHAR *))) {
-            for (WCHAR *q : tmp) tt_CoTaskMemFree(q);
-            pthread_mutex_lock(&lock_);
-            if (pos_ == start_pos + take) pos_ = start_pos;
-            pthread_mutex_unlock(&lock_);
-            return E_POINTER;
-        }
         ULONG n = (ULONG)tmp.size();
-        if (fetched && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(fetched), (uint32_t)n)) {
-            if (!tmp.empty()) (void)tt_poke_zero(rgelt, tmp.size() * sizeof(WCHAR *));
-            for (WCHAR *q : tmp) tt_CoTaskMemFree(q);
+        size_t copy_bytes = tmp.size() * sizeof(WCHAR *);
+        bool ok = !fetched || tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(fetched), (uint32_t)n);
+        bool attempted_out = false;
+        if (ok && copy_bytes) {
+            attempted_out = true;
+            ok = tt_poke_copy(rgelt, tmp.data(), copy_bytes);
+        }
+        if (!ok) {
+            if (fetched) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(fetched), 0u);
+            if (attempted_out) tt_poke_zero_rollback(rgelt, copy_bytes);
             pthread_mutex_lock(&lock_);
             if (pos_ == start_pos + take) pos_ = start_pos;
             pthread_mutex_unlock(&lock_);
+            for (WCHAR *q : tmp) tt_CoTaskMemFree(q);
             return E_POINTER;
         }
         return n == celt ? S_OK : S_FALSE;

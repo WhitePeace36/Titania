@@ -27,6 +27,7 @@
 #include "util/guid.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/poke_rollback.h"
 #include "util/peek_len.h"
 #include "util/com_slots.h"
 #include "util/com_box.h"
@@ -1060,8 +1061,10 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
                     free_staged(take);
                     return E_POINTER;
                 }
-                if (take && !tt_probe_poke_copy(rgelt, staged.data(), (size_t)take * sizeof(*rgelt))) {
+                size_t copy_bytes = (size_t)take * sizeof(*rgelt);
+                if (take && !tt_poke_copy(rgelt, staged.data(), copy_bytes)) {
                     if (fetched) (void)tt::com_poke_u32_ms((uint32_t *)fetched, 0u);
+                    tt_poke_zero_rollback(rgelt, copy_bytes);
                     free_staged(take);
                     return E_POINTER;
                 }

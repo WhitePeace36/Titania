@@ -31738,3 +31738,12 @@ src/oleaut32_record.cpp                ^test_h91_p0_av1a_1440\b
 src/p2_web_mshtml_classes.cpp          ^test_h91_p0_av1a_1440\b
 src/p2_web_script_classes.cpp          ^test_h91_p0_av1a_1440\b
 tests/test_h91_p0_av1a_1440.c          ^test_h91_p0_av1a_1440\b
+# test_h91_p0_av1b_1440: Bug Hunt 91 P0 H91-AV-01 Batch B + H91-AV-04 WIC siblings (multi-page rollback wipe)
+src/util/poke_rollback.h               ^test_h91_p0_av1b_1440\b
+src/shdocvw.cpp                        ^test_h91_p0_av1b_1440\b
+src/urlmon.cpp                         ^test_h91_p0_av1b_1440\b
+src/wic_meta.cpp                       ^test_h91_p0_av1b_1440\b
+src/windows_storage.cpp                ^test_h91_p0_av1b_1440\b
+src/wic.cpp                            ^test_h91_p0_av1b_1440\b
+src/wic_codecs.cpp                     ^test_h91_p0_av1b_1440\b
+tests/test_h91_p0_av1b_1440.c          ^test_h91_p0_av1b_1440\b

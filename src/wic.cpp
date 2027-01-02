@@ -18,6 +18,7 @@
 #include "util/com_slots.h"
 #include "util/dib.h"
 #include "util/guest_copy.h"
+#include "util/poke_rollback.h"
 #include "util/guest_probe.h"
 #include "util/handle_rights.h"
 #include "util/host_io.h"
@@ -2410,26 +2411,26 @@ public:
         if (!out || (n > 1 && !fetched)) return E_INVALIDARG;
         if (fetched && !tt_mem_writable(fetched, sizeof(*fetched))) return E_INVALIDARG;
         if (n && !tt_probe_write_array(out, n, sizeof(*out))) return E_INVALIDARG;
-        ULONG k = 0;
         size_t saved = pos;
-        for (; k < n && pos < items.size(); k++, pos++) {
-            tt::IUnknown *u = items[pos];
-            u->AddRef();
-            if (!tt_probe_poke_copy(out + k, &u, sizeof(u))) {
-                u->Release();
-                if (k) (void)tt_poke_zero(out, (size_t)k * sizeof(*out));
-                for (ULONG j = 0; j < k; j++) items[saved + j]->Release();
-                pos = saved;
-                return E_INVALIDARG;
-            }
+        size_t avail = saved < items.size() ? items.size() - saved : 0;
+        ULONG take = (ULONG)((size_t)n < avail ? (size_t)n : avail);
+        tt::IUnknown *const *base = items.data() + saved;
+        for (ULONG k = 0; k < take; k++) base[k]->AddRef();
+        size_t copy_bytes = (size_t)take * sizeof(*out);
+        bool ok = !fetched || tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(fetched), take);
+        bool attempted_out = false;
+        if (ok && take) {
+            attempted_out = true;
+            ok = tt_poke_copy(out, base, copy_bytes);
         }
-        if (fetched && !tt_probe_poke_copy(fetched, &k, sizeof(k))) {
-            if (k) (void)tt_poke_zero(out, (size_t)k * sizeof(*out));
-            for (ULONG j = 0; j < k; j++) items[saved + j]->Release();
-            pos = saved;
+        if (!ok) {
+            if (fetched) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(fetched), 0u);
+            if (attempted_out) tt_poke_zero_rollback(out, copy_bytes);
+            for (ULONG j = 0; j < take; j++) base[j]->Release();
             return E_INVALIDARG;
         }
-        return k == n ? S_OK : S_FALSE;
+        pos = saved + take;
+        return take == n ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG n) override
     {
