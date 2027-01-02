@@ -2873,9 +2873,10 @@ void mixer_destroy(mixer *x)
     delete x;
 }
 /* the device ID of an open mixer handle, copied under the lock: mixerClose deletes the mixer right after */
+template <bool Sysv = false>
 bool mixer_handle_id(HANDLE h, UINT *id)
 {
-    tt::ScopedLock l(handles_lock);
+    std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> l(handles_lock);
     for (auto *m : mixer_handles) if ((HANDLE)m == h) { *id = m->id; return true; }
     return false;
 }
@@ -2915,7 +2916,7 @@ MMRESULT mixer_id(HANDLE obj, DWORD flags, UINT *out)
         if (v < n) { *out = (UINT)v; return MMSYSERR_NOERROR; }
         [[fallthrough]];
     case MIXER_OBJECTF_HANDLE | OBJ_MIXER:
-        if (mixer_handle_id(obj, out)) return *out < n ? MMSYSERR_NOERROR : MMSYSERR_NODRIVER;
+        if (mixer_handle_id<true>(obj, out)) return *out < n ? MMSYSERR_NOERROR : MMSYSERR_NODRIVER;
         return (flags & MIXER_OBJECTF_HANDLE) ? MMSYSERR_INVALHANDLE : MMSYSERR_BADDEVICEID;
     case OBJ_WAVEOUT:
         if ((UINT)v == WAVE_MAPPER) v = default_id(eRender_);
@@ -3109,7 +3110,7 @@ static WINAPI MMRESULT tt_mixerClose(HANDLE h)
     if (!h) return MMSYSERR_INVALHANDLE;
     mixer *x = nullptr;
     {
-        tt::ScopedLock l(handles_lock);
+        tt::SysvScopedLock l(handles_lock);
         for (size_t i = 0; i < mixer_handles.size(); i++) {
             if ((HANDLE)mixer_handles[i] == h) {
                 x = mixer_handles[i];
@@ -3424,7 +3425,7 @@ static WINAPI DWORD tt_mixerMessage(HANDLE h, UINT msg, DWORD_PTR a, DWORD_PTR b
 {
     (void)msg; (void)a; (void)b;
     UINT id;
-    if (!mixer_handle_id(h, &id) && (UINT_PTR)h >= mixer_count(nullptr)) return MMSYSERR_INVALHANDLE;
+    if (!mixer_handle_id<true>(h, &id) && (UINT_PTR)h >= mixer_count(nullptr)) return MMSYSERR_INVALHANDLE;
     return MMSYSERR_NOTSUPPORTED;   /* no driver-specific messages */
 }
 

@@ -1847,11 +1847,11 @@ struct DbMutLock {
     {
         unlock();
         db = std::move(d);
-        if (db) { tt::tt_rwlock_wrlock_ns(&db->db_lock); locked = true; }
+        if (db) { tt::tt_rwlock_wrlock_sysv(&db->db_lock); locked = true; }
     }
     __attribute__((always_inline)) void unlock()
     {
-        if (locked) { tt::tt_rwlock_unlock_ns(&db->db_lock); locked = false; }
+        if (locked) { tt::tt_rwlock_unlock_sysv(&db->db_lock); locked = false; }
         db.reset();
     }
     __attribute__((always_inline)) ~DbMutLock() { unlock(); }
@@ -1872,7 +1872,7 @@ struct DbMultiMutLock {
             return a.get() == b.get();
         }), list.end());
         for (auto &d : list) {
-            if (d) { tt::tt_rwlock_wrlock_ns(&d->db_lock); dbs.push_back(std::move(d)); }
+            if (d) { tt::tt_rwlock_wrlock_sysv(&d->db_lock); dbs.push_back(std::move(d)); }
         }
     }
     bool contains(const DatabaseData *p) const
@@ -1882,7 +1882,7 @@ struct DbMultiMutLock {
     }
     void unlock()
     {
-        for (size_t i = dbs.size(); i-- > 0; ) tt::tt_rwlock_unlock_ns(&dbs[i]->db_lock);
+        for (size_t i = dbs.size(); i-- > 0; ) tt::tt_rwlock_unlock_sysv(&dbs[i]->db_lock);
         dbs.clear();
     }
     ~DbMultiMutLock() { unlock(); }
@@ -4126,7 +4126,7 @@ static WINAPI LONG tt_JetGetInstanceMiscInfo(ULONG_PTR instance, void *pvResult,
     (void)infoLevel;
     if (!pvResult || !cbMax || !tt_mem_writable(pvResult, cbMax)) return JET_errInvalidParameter;
     {
-        tt::ScopedRdLock lk(g_ese_lock);
+        tt::SysvScopedRdLock lk(g_ese_lock);
         if (!find_instance(instance)) return JET_errInvalidInstance;
     }
     memset(pvResult, 0, cbMax);
@@ -4137,7 +4137,7 @@ static WINAPI LONG tt_JetGetVersion(ULONG_PTR sesid, ULONG *pwVersion)
 {
     if (!pwVersion || !tt_mem_writable(pwVersion, sizeof(ULONG))) return JET_errInvalidParameter;
     {
-        tt::ScopedRdLock lk(g_ese_lock);
+        tt::SysvScopedRdLock lk(g_ese_lock);
         if (!find_session(sesid)) return JET_errInvalidSesid;
     }
     *pwVersion = 0x00000620u; /* ESE version */
@@ -4222,7 +4222,7 @@ static WINAPI LONG tt_JetGetSessionInfo(ULONG_PTR sesid, void *pvResult, ULONG c
     if (!pvResult || !cbMax || !tt_mem_writable(pvResult, cbMax)) return JET_errInvalidParameter;
     ULONG level = 0;
     {
-        tt::ScopedRdLock lk(g_ese_lock);
+        tt::SysvScopedRdLock lk(g_ese_lock);
         EseSession *s = find_session(sesid);
         if (!s) return JET_errInvalidSesid;
         level = (ULONG)s->tx_marks.size();
@@ -4379,7 +4379,7 @@ static WINAPI LONG tt_JetSetDatabaseSizeW(ULONG_PTR sesid, const WCHAR *szDataba
     if (!szDatabaseName || !tt_mem_readable(szDatabaseName, sizeof(WCHAR))) return JET_errInvalidParameter;
     if (pcpgReal && !tt_mem_writable(pcpgReal, sizeof(ULONG))) return JET_errInvalidParameter;
     {
-        tt::ScopedWrLock lk(g_ese_lock);
+        tt::SysvScopedWrLock lk(g_ese_lock);
         if (!find_session(sesid)) return JET_errInvalidSesid;
     }
     if (pcpgReal) *pcpgReal = cpg;
@@ -6118,7 +6118,7 @@ static WINAPI LONG tt_JetFreeBuffer(char *pbBuf)
     if (!pbBuf) return JET_errSuccess;
     bool owned = false;
     {
-        tt::ScopedWrLock lk(g_ese_lock);
+        tt::SysvScopedWrLock lk(g_ese_lock);
         owned = g_ese_buffers.erase(pbBuf) > 0;
     }
     if (owned) tt_heap_free(pbBuf);
@@ -6152,7 +6152,7 @@ static WINAPI LONG tt_JetGetCounter(ULONG_PTR sesid, ULONG cid, ULONG *pval)
     (void)cid;
     if (!pval || !tt_mem_writable(pval, sizeof(ULONG))) return JET_errInvalidParameter;
     {
-        tt::ScopedRdLock lk(g_ese_lock);
+        tt::SysvScopedRdLock lk(g_ese_lock);
         if (!find_session(sesid)) return JET_errInvalidSesid;
     }
     *pval = 0;
@@ -6812,7 +6812,7 @@ static WINAPI LONG tt_JetOSSnapshotPrepare(ULONG_PTR *psnapId, ULONG grbit)
     if (!psnapId || !tt_mem_writable(psnapId, sizeof(ULONG_PTR))) return JET_errInvalidParameter;
     ULONG_PTR id = 0;
     {
-        tt::ScopedWrLock lk(g_ese_lock);
+        tt::SysvScopedWrLock lk(g_ese_lock);
         if (!ese_map_node_oom_ok(g_snapshots)) return JET_errOutOfMemory;
         id = g_next_snap_id++;
         EseSnapshot snap;
@@ -6821,7 +6821,7 @@ static WINAPI LONG tt_JetOSSnapshotPrepare(ULONG_PTR *psnapId, ULONG grbit)
         g_snapshots.emplace(id, std::move(snap));
     }
     if (!tt_poke(psnapId, id)) {
-        tt::ScopedWrLock lk(g_ese_lock);
+        tt::SysvScopedWrLock lk(g_ese_lock);
         g_snapshots.erase(id);
         return JET_errInvalidParameter;
     }

@@ -31353,3 +31353,22 @@ src/ole32_storage.cpp                  ^test_h88_p3_com25_1440\b
 src/ole32_propset.cpp                  ^test_h88_p3_com25_1440\b
 src/ole32_moniker.cpp                  ^test_h88_p3_com25_1440\b
 tests/test_h88_p3_com25_1440.c         ^test_h88_p3_com25_1440\b
+
+# test_h88_p3_perf7_1440: Bug Hunt 88 P3 perf7 (H87-PRF-06 Wave 7: SysvScoped{,Rd,Wr}Lock sweep)
+src/httpapi.cpp                        ^test_h88_p3_perf7_1440\b
+src/imm.cpp                            ^test_h88_p3_perf7_1440\b
+src/explorer.cpp                       ^test_h88_p3_perf7_1440\b
+src/winmm_wave.cpp                     ^test_h88_p3_perf7_1440\b
+src/tapi32.cpp                         ^test_h88_p3_perf7_1440\b
+src/p2_inst_ext.cpp                    ^test_h88_p3_perf7_1440\b
+src/hnetcfg.cpp                        ^test_h88_p3_perf7_1440\b
+src/esent.cpp                          ^test_h88_p3_perf7_1440\b
+src/avifil32.cpp                       ^test_h88_p3_perf7_1440\b
+src/winmm_midi.cpp                     ^test_h88_p3_perf7_1440\b
+src/dbghelp.cpp                        ^test_h88_p3_perf7_1440\b
+src/user32_mag_desk_ime_ext.cpp        ^test_h88_p3_perf7_1440\b
+src/session.cpp                        ^test_h88_p3_perf7_1440\b
+src/gdi_ddi_local_ext.cpp              ^test_h88_p3_perf7_1440\b
+src/xps.cpp                            ^test_h88_p3_perf7_1440\b
+src/rtworkq.cpp                        ^test_h88_p3_perf7_1440\b
+tests/test_h88_p3_perf7_1440.c         ^test_h88_p3_perf7_1440\b

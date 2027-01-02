@@ -471,7 +471,7 @@ void prune_stale_gdi_map(std::unordered_map<K, V> &map, int expect_type)
         }
     }
     if (dead.empty()) return;
-    tt::ScopedLock l(g_ddi_local_lock);
+    tt::SysvScopedLock l(g_ddi_local_lock);
     for (const auto &p : dead) {
         auto it = map.find(p.first);
         if (it != map.end() && it->second.obj == p.second) map.erase(it);

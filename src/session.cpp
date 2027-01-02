@@ -1342,7 +1342,7 @@ static WINAPI BOOL tt_WTSRegisterSessionNotification(HWND h, DWORD flags)
 {
     if (flags > 1 || !tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     {
-        tt::ScopedLock l(wts_lock);
+        tt::SysvScopedLock l(wts_lock);
         bool found = false;
         for (wts_reg &r : wts_regs) if (r.h == h) { r.count++; found = true; }
         if (!found) {

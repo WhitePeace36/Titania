@@ -3904,7 +3904,7 @@ public:
             AVISTREAMINFOW_ si{};
             EditSegVec leaf_segs;
             {
-                tt::ScopedLock lk(other->mutex_);
+                tt::SysvScopedLock lk(other->mutex_);
                 if (other->info_.dwLength > (DWORD)INT32_MAX) return AVIERR_BADPARAM_;
                 si = other->info_;
                 if (!leaf_segs.copy_from(other->segs_)) return AVIERR_MEMORY_;
@@ -3912,7 +3912,7 @@ public:
             }
             EditSegVec old_segs;
             {
-                tt::ScopedLock lk(mutex_);
+                tt::SysvScopedLock lk(mutex_);
                 old_segs.swap(segs_);
                 info_ = si;
                 info_.dwEditCount = 0;
@@ -3942,7 +3942,7 @@ public:
         }
         EditSegVec old_segs;
         {
-            tt::ScopedLock lk(mutex_);
+            tt::SysvScopedLock lk(mutex_);
             old_segs.swap(segs_);
             info_ = si;
             info_.dwEditCount = 0;
@@ -3957,7 +3957,7 @@ public:
     {
         EditSegVec old_segs;
         {
-            tt::ScopedLock lk(mutex_);
+            tt::SysvScopedLock lk(mutex_);
             old_segs.swap(segs_);
             info_ = base_info;
             info_.dwStart = 0;
@@ -3994,7 +3994,7 @@ public:
         if ((size_t)lSize < sizeof(AVISTREAMINFOW_)) return AVIERR_BUFFERTOOSMALL_;
         AVISTREAMINFOW_ out{};
         {
-            tt::ScopedLock lk(mutex_);
+            tt::SysvScopedLock lk(mutex_);
             out = info_;
         }
         if (!tt_poke_copy(psi, &out, sizeof(AVISTREAMINFOW_))) return AVIERR_BADPARAM_;
@@ -4007,7 +4007,7 @@ public:
         AVISTREAMINFOW_ info_copy{};
         EditSegVec snap;
         {
-            tt::ScopedLock lk(mutex_);
+            tt::SysvScopedLock lk(mutex_);
             info_copy = info_;
             if (!snap.copy_from(segs_)) return -1;
             for (auto &s : snap) if (s.src) s.src->pin();
@@ -4081,7 +4081,7 @@ public:
         LONG target_pos = 0;
         bool empty = false;
         {
-            tt::ScopedLock lk(mutex_);
+            tt::SysvScopedLock lk(mutex_);
             if (segs_.empty()) {
                 empty = true;
             } else {
@@ -4131,7 +4131,7 @@ public:
         EditSegVec slice;
         int64_t req = 0;
         {
-            tt::ScopedLock lk(mutex_);
+            tt::SysvScopedLock lk(mutex_);
             info_copy = info_;
             int64_t start = (int64_t)info_.dwStart;
             int64_t end   = start + (int64_t)info_.dwLength;
@@ -4222,7 +4222,7 @@ public:
     {
         tt::ComBoxNode<IAVIStream_> *first = nullptr;
         {
-            tt::ScopedLock lk(mutex_);
+            tt::SysvScopedLock lk(mutex_);
             if (!segs_.empty()) { first = segs_[0].src; if (first) first->pin(); }
         }
         tt::CallRefs refs;
@@ -4246,7 +4246,7 @@ public:
         if (!lpInfo || !tt_mem_readable(lpInfo, sizeof(*lpInfo))) return AVIERR_BADPARAM_;
         AVISTREAMINFOW_ in_info{};
         if (!tt_peek_copy(&in_info, lpInfo, sizeof in_info)) return AVIERR_BADPARAM_;
-        tt::ScopedLock lk(mutex_);
+        tt::SysvScopedLock lk(mutex_);
         info_.dwFlags   = in_info.dwFlags;
         info_.wPriority = in_info.wPriority;
         info_.wLanguage = in_info.wLanguage;
@@ -4276,7 +4276,7 @@ HRESULT EditableStreamImpl::edit_copy(LONG *plStart, LONG *plLength, IAVIStream_
     LONG actual_start = 0, actual_len = 0;
 
     {
-        tt::ScopedLock lk(mutex_);
+        tt::SysvScopedLock lk(mutex_);
         int64_t start = (int64_t)info_.dwStart;
         int64_t end   = start + (int64_t)info_.dwLength;
         int64_t req_s = in_start;
@@ -4340,7 +4340,7 @@ HRESULT EditableStreamImpl::edit_cut(LONG *plStart, LONG *plLength, IAVIStream_ 
         tt::ComBoxNode<IAVIStream_> *want_pin[2] = { nullptr, nullptr };
         size_t n_want = 0;
         {
-            tt::ScopedLock lk(mutex_);
+            tt::SysvScopedLock lk(mutex_);
             int64_t start = (int64_t)info_.dwStart;
             int64_t end   = start + (int64_t)info_.dwLength;
             int64_t req_s = in_start;
@@ -4484,7 +4484,7 @@ HRESULT EditableStreamImpl::edit_paste(LONG *plPos, LONG *plLength, IAVIStream_ 
         if (other) {
             /* Flatten leaf segments from another EditableStreamImpl under other->mutex_ (never nested with this->mutex_) */
             {
-                tt::ScopedLock olk(other->mutex_);
+                tt::SysvScopedLock olk(other->mutex_);
                 src_info = other->info_;
                 int64_t s_start = (int64_t)src_info.dwStart;
                 int64_t s_end   = s_start + (int64_t)src_info.dwLength;
@@ -4515,7 +4515,7 @@ HRESULT EditableStreamImpl::edit_paste(LONG *plPos, LONG *plLength, IAVIStream_ 
     HRESULT lock_err = AVIERR_OK_;
 
     {
-        tt::ScopedLock lk(mutex_);
+        tt::SysvScopedLock lk(mutex_);
         if (self_paste) {
             /* Compute self-paste bounds & slice atomically under mutex_ (zero TOCTOU) */
             src_info = info_;
@@ -4607,7 +4607,7 @@ HRESULT EditableStreamImpl::edit_clone(IAVIStream_ **ppResult)
     EditSegVec dup;
     LONG len = 0;
     {
-        tt::ScopedLock lk(mutex_);
+        tt::SysvScopedLock lk(mutex_);
         base_info = info_;
         len = (LONG)info_.dwLength;
         if (!dup.copy_from(segs_)) return AVIERR_MEMORY_;

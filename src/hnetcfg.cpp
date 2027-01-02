@@ -2335,23 +2335,23 @@ template <class T, class Fn> HRESULT get_profile(int idx, T *out, Fn &&fn)
     *out = locked(st.lock, [&] { return fn((const ProfileData &)st.profiles[idx]); });
     return S_OK;
 }
-template <class Fn, class Refuse> HRESULT set_profiles(int mask, Fn &&fn, Refuse &&refuse)
+template <bool Sysv = true, class Fn, class Refuse> HRESULT set_profiles(int mask, Fn &&fn, Refuse &&refuse)
 {
     FwState &st = fw_state();
     st.ensure_loaded();
     {
-        tt::ScopedLock g(st.lock);
+        std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> g(st.lock);
         for (int i = 0; i < 3; i++) if (mask & (1 << i) && refuse(st.profiles[i])) return HR_NOT_SUPPORTED;
         for (int i = 0; i < 3; i++) if (mask & (1 << i)) fn(st.profiles[i]);
     }
     st.persist_profiles(mask);
     return S_OK;
 }
-template <class Fn> HRESULT set_profiles(int mask, Fn &&fn) { return set_profiles(mask, fn, [](const ProfileData &) { return false; }); }
+template <bool Sysv = true, class Fn> HRESULT set_profiles(int mask, Fn &&fn) { return set_profiles<Sysv>(mask, fn, [](const ProfileData &) { return false; }); }
 /* a setting with a value that blocks traffic: that is refused for a profile that does not have it already */
-template <class T> HRESULT set_profiles_may_block(int mask, T ProfileData::*m, T v, T blocks)
+template <bool Sysv = true, class T> HRESULT set_profiles_may_block(int mask, T ProfileData::*m, T v, T blocks)
 {
-    return set_profiles(mask, [=](ProfileData &p) { p.*m = v; }, [=](const ProfileData &p) { return v == blocks && p.*m != blocks; });
+    return set_profiles<Sysv>(mask, [=](ProfileData &p) { p.*m = v; }, [=](const ProfileData &p) { return v == blocks && p.*m != blocks; });
 }
 
 /* ---- FwPolicy2 ---- */
@@ -2518,7 +2518,7 @@ public:
     {
         if (action != NET_FW_ACTION_BLOCK && action != NET_FW_ACTION_ALLOW) return E_INVALIDARG;
         if (!valid_profile2_mask(pt)) return E_INVALIDARG;
-        return set_profiles_may_block(normalize_profile2_mask(pt), &ProfileData::default_inbound, action, NET_FW_ACTION_BLOCK);
+        return set_profiles_may_block<false>(normalize_profile2_mask(pt), &ProfileData::default_inbound, action, NET_FW_ACTION_BLOCK);
     }
     HRESULT WINAPI get_DefaultOutboundAction(NET_FW_PROFILE_TYPE2 pt, NET_FW_ACTION *action) override
     {
@@ -2528,7 +2528,7 @@ public:
     {
         if (action != NET_FW_ACTION_BLOCK && action != NET_FW_ACTION_ALLOW) return E_INVALIDARG;
         if (!valid_profile2_mask(pt)) return E_INVALIDARG;
-        return set_profiles_may_block(normalize_profile2_mask(pt), &ProfileData::default_outbound, action, NET_FW_ACTION_BLOCK);
+        return set_profiles_may_block<false>(normalize_profile2_mask(pt), &ProfileData::default_outbound, action, NET_FW_ACTION_BLOCK);
     }
     HRESULT WINAPI get_IsRuleGroupCurrentlyEnabled(BSTR group, VARIANT_BOOL *enabled) override
     {
@@ -2682,7 +2682,7 @@ public:
         if (proto != NET_FW_IP_PROTOCOL_TCP && proto != NET_FW_IP_PROTOCOL_UDP) return E_INVALIDARG;
         FwState &st = fw_state();
         st.ensure_loaded();
-        tt::ScopedLock g(st.lock);
+        tt::SysvScopedLock g(st.lock);
         auto &v = vec_locked(st);
         for (auto it = v.begin(); it != v.end(); ++it) {
             if (it->port == portNumber && it->protocol == proto) { v.erase(it); break; }
@@ -2942,10 +2942,10 @@ public:
 /* ---- FwRemoteAdminSettings ---- */
 class FwRemoteAdminSettings final : public tt::Com<FwRemoteAdminSettings, INetFwRemoteAdminSettings> {
     int prof_idx_;
-    template <class Fn> auto get(Fn &&fn)
+    template <bool Sysv = false, class Fn> auto get(Fn &&fn)
     {
         FwState &st = fw_state();
-        return locked(st.lock, [&] { return fn((const RemoteAdminData &)st.profiles[prof_idx_].remote_admin); });
+        return locked<Sysv>(st.lock, [&] { return fn((const RemoteAdminData &)st.profiles[prof_idx_].remote_admin); });
     }
 public:
     explicit FwRemoteAdminSettings(int prof_idx) : prof_idx_(prof_idx) {}
@@ -2983,7 +2983,7 @@ public:
     }
     HRESULT WINAPI get_RemoteAddresses(BSTR *v) override
     {
-        return get([](const RemoteAdminData &ra) { return ra.remote_addrs; }).to_bstr(v);
+        return get<true>([](const RemoteAdminData &ra) { return ra.remote_addrs; }).to_bstr(v);
     }
     HRESULT WINAPI put_RemoteAddresses(BSTR v) override
     {
@@ -3011,10 +3011,10 @@ public:
 /* ---- FwService & FwServices ---- */
 class FwService final : public tt::Com<FwService, INetFwService> {
     int prof_idx_, svc_idx_;
-    template <class Fn> auto get(Fn &&fn)
+    template <bool Sysv = false, class Fn> auto get(Fn &&fn)
     {
         FwState &st = fw_state();
-        return locked(st.lock, [&] { return fn((const ServiceData &)st.profiles[prof_idx_].services[svc_idx_]); });
+        return locked<Sysv>(st.lock, [&] { return fn((const ServiceData &)st.profiles[prof_idx_].services[svc_idx_]); });
     }
 public:
     FwService(int prof_idx, int svc_idx) : prof_idx_(prof_idx), svc_idx_(svc_idx) {}
@@ -3024,7 +3024,7 @@ public:
     HRESULT WINAPI get_Name(BSTR *v) override
     {
         if (!tt_probe_write_obj(v)) return E_POINTER;
-        std::u16string nm = get([](const ServiceData &s) { return s.name; });
+        std::u16string nm = get<true>([](const ServiceData &s) { return s.name; });
         BSTR b = tt_alloc_bstr(nm);
         *v = b;
         return b ? S_OK : E_OUTOFMEMORY;
@@ -3071,7 +3071,7 @@ public:
     }
     HRESULT WINAPI get_RemoteAddresses(BSTR *v) override
     {
-        return get([](const ServiceData &s) { return s.remote_addrs; }).to_bstr(v);
+        return get<true>([](const ServiceData &s) { return s.remote_addrs; }).to_bstr(v);
     }
     HRESULT WINAPI put_RemoteAddresses(BSTR v) override
     {

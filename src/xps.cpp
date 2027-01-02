@@ -719,7 +719,7 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
         if (!c) return E_OUTOFMEMORY;
         bool ok = false;
         {
-            tt::ScopedLock g(mu_);
+            tt::SysvScopedLock g(mu_);
             ok = c->data_.copy_from(data_);
             if (ok) c->pos_ = pos_;
         }

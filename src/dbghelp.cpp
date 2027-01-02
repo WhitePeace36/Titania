@@ -2410,7 +2410,7 @@ static WINAPI BOOL tt_SymGetLineFromName(HANDLE process, const char *mod, const 
 {
     std::string sm, sf;
     if ((mod && !read_guest_cstr(mod, sm)) || !read_guest_cstr(file, sf)) {
-        tt::ScopedLock l(sym_lock);
+        tt::SysvScopedLock l(sym_lock);
         if (find_proc(process)) tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
@@ -5200,7 +5200,7 @@ static WINAPI BOOL tt_SymAddSymbolW(HANDLE process, ULONG64 base, const WCHAR *n
 static WINAPI DWORD tt_SymAddrIncludeInlineTrace(HANDLE process, DWORD64 addr)
 {
     if (!process) return 0;
-    tt::ScopedLock l(sym_lock);
+    tt::SysvScopedLock l(sym_lock);
     sym_process *p = find_proc(process);
     if (!p) { tt_set_last_error(0); return 0; }
     module_info *m = module_at(p, addr);
@@ -10969,7 +10969,7 @@ static WINAPI void *tt_RangeMapCreate(void)
 static WINAPI void tt_RangeMapFree(void *rm)
 {
     if (!rm) return;
-    tt::ScopedLock l(sym_lock);
+    tt::SysvScopedLock l(sym_lock);
     g_rangemaps.erase((uintptr_t)rm);
 }
 static WINAPI BOOL tt_RangeMapWrite(void *rm, ULONG64 offset, void *buf, DWORD size, DWORD flags, DWORD *written)

@@ -2683,7 +2683,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_unlock_work_queue(DWORD queue)
     if (queue <= 7) return S_OK;
     UserQueue *q = nullptr;
     {
-        tt::ScopedWrLock l(queues_lock);
+        tt::SysvScopedWrLock l(queues_lock);
         auto it = user_queues.find(queue);
         if (it != user_queues.end()) {
             if (--it->second->locks) return S_OK;

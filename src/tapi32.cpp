@@ -376,7 +376,7 @@ bool valid_line_app(HLINEAPP_ h)
 {
     if (!h) return false;
     auto &st = tapi_st();
-    tt::ScopedLock lk(st.lock);
+    tt::SysvScopedLock lk(st.lock);
     return st.line_apps.find(h) != st.line_apps.end();
 }
 bool valid_phone_app(HPHONEAPP_ h)

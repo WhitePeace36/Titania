@@ -333,11 +333,12 @@ static inline bool window_dead(const tt_window *w)
     return !w || __atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE);
 }
 
+template <bool Sysv = false>
 static uint64_t find_live_thread_serial(DWORD tid)
 {
     if (tid == 0) return tt_ensure_thread()->serial;
     uint64_t ser = 0;
-    tt::ScopedRdLock rlk(tt_threads_lock);
+    std::conditional_t<Sysv, tt::SysvScopedRdLock, tt::ScopedRdLock> rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
         if (t->tid == tt_linux_id(tid) && !t->finished) {
             ser = t->serial;
@@ -2158,7 +2159,7 @@ static WINAPI void tt_InitializeLpkHooks(const LPK_HOOKS_U32_ *pHooks)
 
 static WINAPI BOOL tt_MakeThreadTSFEventAware(DWORD dwThreadId)
 {
-    uint64_t ser = find_live_thread_serial(dwThreadId);
+    uint64_t ser = find_live_thread_serial<true>(dwThreadId);
     if (!ser) {
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
@@ -2179,7 +2180,7 @@ static WINAPI BOOL tt_MakeThreadTSFEventAware(DWORD dwThreadId)
 
 static WINAPI BOOL tt_RemoveThreadTSFEventAwareness(DWORD dwThreadId)
 {
-    uint64_t ser = find_live_thread_serial(dwThreadId);
+    uint64_t ser = find_live_thread_serial<true>(dwThreadId);
     if (!ser) {
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;

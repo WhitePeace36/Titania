@@ -855,7 +855,7 @@ public:
     HRESULT WINAPI RemoveMenusSB(HMENU hmenuShared) override
     {
         if (!hmenuShared) return E_INVALIDARG;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         merged_menus_.erase(hmenuShared);
         if (active_menu_ == hmenuShared) {
             active_menu_ = nullptr;

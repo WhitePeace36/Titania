@@ -1042,30 +1042,34 @@ void midi_out_use_undo(void *p)
     if (o->closing && o->users == 0) pthread_cond_broadcast(&handles_idle);
     tt_mutex_unlock_plain(&g.lock);
 }
-struct MidiOutUse {
+template <bool Sysv = false>
+struct MidiOutUseT {
+    using Lock = std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock>;
     MidiOut *o = nullptr;
     tt::UnwindUndo undo;
-    __attribute__((always_inline)) explicit MidiOutUse(HANDLE h) : undo(nullptr, midi_out_use_undo, /*at_end=*/true)
+    __attribute__((always_inline)) explicit MidiOutUseT(HANDLE h) : undo(nullptr, midi_out_use_undo, /*at_end=*/true)
     {
-        tt::ScopedLock l(g.lock);
+        Lock l(g.lock);
         if (MidiOut *x = find_locked(h)) {
             o = x;
             o->users++;
             undo.held(o);
         }
     }
-    ~MidiOutUse()
+    ~MidiOutUseT()
     {
         if (!o) return;
-        tt::ScopedLock l(g.lock);
+        Lock l(g.lock);
         undo.end();
         if (o->users) o->users--;
         if (o->closing && o->users == 0) pthread_cond_broadcast(&handles_idle);
     }
-    MidiOutUse(const MidiOutUse &) = delete;
-    MidiOutUse &operator=(const MidiOutUse &) = delete;
+    MidiOutUseT(const MidiOutUseT &) = delete;
+    MidiOutUseT &operator=(const MidiOutUseT &) = delete;
     MidiOut *get() const { return o; }
 };
+using MidiOutUse = MidiOutUseT<false>;
+using MidiOutUseSysv = MidiOutUseT<true>;
 
 struct CbInfo { HANDLE h; DWORD type; DWORD_PTR cb, inst; };
 void fire_cb(const CbInfo &c, UINT msg, DWORD_PTR p1, DWORD_PTR p2 = 0)
@@ -1624,7 +1628,7 @@ WINAPI __attribute__((noinline)) MMRESULT close_handle(HANDLE h, bool is_stream 
     /* Fast path for midiOutClose on a busy stream: avoid transiently setting closing=true
      * while buffers remain queued. */
     if (!is_stream) {
-        MidiOutUse u(h);
+        MidiOutUseSysv u(h);
         MidiOut *chk = u.get();
         if (!chk) return MMSYSERR_INVALHANDLE;
         if (chk->strm) {
@@ -1896,30 +1900,34 @@ void midi_in_use_undo(void *p)
     if (m->closing && m->users == 0) pthread_cond_broadcast(&in_handles_idle);
     tt_mutex_unlock_plain(&in_lock);
 }
-struct MidiInUse {
+template <bool Sysv = false>
+struct MidiInUseT {
+    using Lock = std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock>;
     MidiIn *m = nullptr;
     tt::UnwindUndo undo;
-    __attribute__((always_inline)) explicit MidiInUse(HANDLE h) : undo(nullptr, midi_in_use_undo, /*at_end=*/true)
+    __attribute__((always_inline)) explicit MidiInUseT(HANDLE h) : undo(nullptr, midi_in_use_undo, /*at_end=*/true)
     {
-        tt::ScopedLock l(in_lock);
+        Lock l(in_lock);
         if (MidiIn *x = find_in_locked(h)) {
             m = x;
             m->users++;
             undo.held(m);
         }
     }
-    ~MidiInUse()
+    ~MidiInUseT()
     {
         if (!m) return;
-        tt::ScopedLock l(in_lock);
+        Lock l(in_lock);
         undo.end();
         if (m->users) m->users--;
         if (m->closing && m->users == 0) pthread_cond_broadcast(&in_handles_idle);
     }
-    MidiInUse(const MidiInUse &) = delete;
-    MidiInUse &operator=(const MidiInUse &) = delete;
+    MidiInUseT(const MidiInUseT &) = delete;
+    MidiInUseT &operator=(const MidiInUseT &) = delete;
     MidiIn *get() const { return m; }
 };
+using MidiInUse = MidiInUseT<false>;
+using MidiInUseSysv = MidiInUseT<true>;
 
 MMRESULT midi_out_short_single(HANDLE h, DWORD msg, DWORD *out_resolved, bool *out_is_virtual)
 {
@@ -1939,7 +1947,7 @@ MMRESULT midi_out_short_single(HANDLE h, DWORD msg, DWORD *out_resolved, bool *o
             }
         }
     }
-    MidiOutUse u(h);
+    MidiOutUseSysv u(h);
     MidiOut *o = u.get();
     if (!o) return MMSYSERR_INVALHANDLE;
     if (o->kind == PORT_SYNTH) {
@@ -2390,7 +2398,7 @@ static WINAPI MMRESULT tt_midiOutLongMsg(HANDLE h, MIDIHDR_ *hdr, UINT size)
     bool is_virtual = false;
     MMRESULT r = MMSYSERR_NOERROR;
     {
-        MidiOutUse u(h);
+        MidiOutUseSysv u(h);
         MidiOut *o = u.get();
         if (!o) return MMSYSERR_INVALHANDLE;
         cb = { (HANDLE)o, o->cb_type, o->cb, o->inst };
@@ -2429,7 +2437,7 @@ static WINAPI MMRESULT tt_midiOutReset(HANDLE h)
     tt::UnwindUndo done_undo(done, [](void *p) { delete static_cast<std::deque<StreamBuf> *>(p); });
     CbInfo cb;
     {
-        MidiOutUse u(h);
+        MidiOutUseSysv u(h);
         MidiOut *o = u.get();
         if (!o) { done_undo.end(); delete done; return MMSYSERR_INVALHANDLE; }
         if (o->strm) {
@@ -2521,10 +2529,10 @@ static WINAPI TT_NOSP MMRESULT tt_midiOutCacheDrumPatches(HANDLE h, UINT patch, 
 static WINAPI MMRESULT tt_midiConnect(HANDLE in, HANDLE out, void *reserved)
 {
     if (!in || !out) { tt_set_last_error(0); return MMSYSERR_INVALHANDLE; }
-    MidiOutUse u_out(out);
+    MidiOutUseSysv u_out(out);
     if (!u_out.get()) return MMSYSERR_INVALHANDLE;
-    MidiOutUse u_in_out(in);
-    MidiInUse u_in_in(in);
+    MidiOutUseSysv u_in_out(in);
+    MidiInUseSysv u_in_in(in);
     if (!u_in_out.get() && !u_in_in.get()) return MMSYSERR_INVALHANDLE;
     if (reserved != nullptr) return MMSYSERR_INVALPARAM;
     tt::SysvScopedLock lk(g_midi_conn_lock);
@@ -2794,7 +2802,7 @@ static WINAPI MMRESULT tt_midiInReset(HANDLE h)
     CbInfo cb = {};
     DWORD ts = 0;
     {
-        MidiInUse u(h);
+        MidiInUseSysv u(h);
         MidiIn *m = u.get();
         if (!m) { drained_undo.end(); delete drained; return MMSYSERR_INVALHANDLE; }
         tt::SysvScopedLock l(in_lock);
@@ -2858,7 +2866,7 @@ static WINAPI MMRESULT tt_midiInAddBuffer(HANDLE h, MIDIHDR_ *hdr, UINT size)
     if (!(c.dwFlags & MHDR_PREPARED)) return MIDIERR_UNPREPARED;
     if (c.dwFlags & MHDR_INQUEUE) return MIDIERR_STILLPLAYING;
     if (c.dwBufferLength && (!c.lpData || !midi_buf_writable(c.lpData, c.dwBufferLength))) return MMSYSERR_INVALPARAM;
-    MidiInUse u(h);
+    MidiInUseSysv u(h);
     MidiIn *m = u.get();
     if (!m) return MMSYSERR_INVALHANDLE;
     {
@@ -2914,7 +2922,7 @@ static WINAPI TT_NOSP MMRESULT tt_midiStreamClose(HANDLE h)
 }
 static WINAPI MMRESULT tt_midiStreamOut(HANDLE h, MIDIHDR_ *hdr, UINT size)
 {
-    MidiOutUse u(h);
+    MidiOutUseSysv u(h);
     MidiOut *o = u.get();
     if (!o || !o->strm) return MMSYSERR_INVALHANDLE;
     MIDIHDR_ c;
@@ -2937,7 +2945,7 @@ static WINAPI MMRESULT tt_midiStreamOut(HANDLE h, MIDIHDR_ *hdr, UINT size)
 }
 static WINAPI MMRESULT tt_midiStreamPause(HANDLE h)
 {
-    MidiOutUse u(h);
+    MidiOutUseSysv u(h);
     MidiOut *o = u.get();
     if (!o || !o->strm) return MMSYSERR_INVALHANDLE;
     bool was_playing = false;
@@ -2972,7 +2980,7 @@ static WINAPI MMRESULT tt_midiStreamStop(HANDLE h)
     tt::UnwindUndo done_undo(done, [](void *p) { delete static_cast<std::deque<StreamBuf> *>(p); });
     CbInfo cb;
     {
-        MidiOutUse u(h);
+        MidiOutUseSysv u(h);
         MidiOut *o = u.get();
         if (!o || !o->strm) { done_undo.end(); delete done; return MMSYSERR_INVALHANDLE; }
         cb = { (HANDLE)o, o->cb_type, o->cb, o->inst };
@@ -3075,7 +3083,7 @@ UINT tt_midi_short_at(HANDLE h, DWORD msg, uint64_t when)
         MMRESULT r = send_short_try_locked(o, &o->running, msg, when);
         if (r == MMSYSERR_NOERROR) return r;
     }
-    MidiOutUse u(h);
+    MidiOutUseSysv u(h);
     MidiOut *o = u.get();
     if (!o) return MMSYSERR_INVALHANDLE;
     return send_short_unlocked(o, &o->running, msg, when);

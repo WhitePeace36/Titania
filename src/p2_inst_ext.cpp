@@ -3199,10 +3199,11 @@ static WINAPI BOOL tt_WIMSetFileIOCallbackTemporaryPath(const WCHAR *path)
     return TRUE;
 }
 
+template <bool Sysv = false>
 static bool wim_handle_exists(HANDLE h)
 {
     if (!h) return false;
-    tt::ScopedLock l(wim_lock);
+    std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> l(wim_lock);
     return wim_handles.find((uintptr_t)h) != wim_handles.end();
 }
 
@@ -3226,7 +3227,7 @@ static WINAPI BOOL tt_WIMMountImageHandle(HANDLE image, const WCHAR *mount_path,
     (void)flags;
     u16str mp;
     if (!probe_wstr(mount_path, mp) || mp.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!wim_handle_exists(image)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!wim_handle_exists<true>(image)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
 }

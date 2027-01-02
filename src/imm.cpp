@@ -4604,7 +4604,7 @@ static WINAPI BOOL tt_ImmActivateLayout(void *hkl)
     void *prev = tt_user_thread_hkl();
     if (prev == hkl) return TRUE;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         if (!active_ime_layout_put_locked(tid, hkl)) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
@@ -4612,7 +4612,7 @@ static WINAPI BOOL tt_ImmActivateLayout(void *hkl)
     }
     bool has_wnd = false;
     {
-        tt::ScopedLock l(imm_lock);
+        tt::SysvScopedLock l(imm_lock);
         auto it = ime_windows.find(tid);
         has_wnd = (it != ime_windows.end() && it->second.def_wnd && tt_window_get(it->second.def_wnd));
     }
@@ -5588,7 +5588,7 @@ static WINAPI void *tt_ImmLockImeDpi(void *hkl)
 static WINAPI void tt_ImmUnlockImeDpi(void *pImeDpi)
 {
     if (!pImeDpi) return;
-    tt::ScopedLock l(imm_lock);
+    tt::SysvScopedLock l(imm_lock);
     for (auto it = g_ime_dpis.begin(); it != g_ime_dpis.end(); ++it) {
         if (it->second == pImeDpi) {
             if (it->second->cLockObj > 0) it->second->cLockObj--;
