@@ -9,6 +9,7 @@
  * decodes straight into the caller's buffer.
  */
 #include "wic.h"
+#include "util/sysv_lock.h"
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
@@ -561,7 +562,7 @@ public:
     Decoder(const wic_codec *c, wic_decoder_backend *b) : codec(c), be(b) {}
     bool register_live()
     {
-        tt::ScopedLock l(g_wic_decoder_lock);
+        tt::SysvScopedLock l(g_wic_decoder_lock);
         auto &s = wic_live_decoders();
         if (!tt::try_hash_insert_probe(s)) return false;
         s.insert(static_cast<const IWICBitmapDecoder_ *>(this));
@@ -577,7 +578,7 @@ public:
         auto *d = static_cast<Decoder *>(p);
         if (!d) return;
         {
-            tt::ScopedLock l(g_wic_decoder_lock);
+            tt::SysvScopedLock l(g_wic_decoder_lock);
             wic_live_decoders().erase(static_cast<const IWICBitmapDecoder_ *>(d));
         }
         if (d->be) {
@@ -601,7 +602,7 @@ public:
         if (!tt_probe_com_iface(s, 6, true) || !caps) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IWICBitmapDecoder_ *>(this));
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (init) return WINCODEC_ERR_WRONGSTATE;
         }
         uint64_t saved = 0;
@@ -631,7 +632,7 @@ public:
         bool adopted = false;
         { tt::AppCall app; s->AddRef(); }
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (init) {
                 raced = true;
             } else {
@@ -663,7 +664,7 @@ public:
         if (!tt_probe_com_iface(s, 6, true)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IWICBitmapDecoder_ *>(this));
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (init) return WINCODEC_ERR_WRONGSTATE;
         }
         auto *tmp = new (std::nothrow) std::shared_ptr<wic_bytes>();
@@ -681,7 +682,7 @@ public:
         bool adopted = false;
         { tt::AppCall app; s->AddRef(); }
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (init) {
                 hr = WINCODEC_ERR_WRONGSTATE;
             } else {
@@ -721,7 +722,7 @@ public:
         {
             std::vector<WICColor> c;
             {
-                tt::ScopedLock l(lock);
+                tt::SysvScopedLock l(lock);
                 if (!init) return (*codec->clsid == CLSID_WICGifDecoder) ? WINCODEC_ERR_WRONGSTATE : WINCODEC_ERR_PALETTEUNAVAILABLE;
                 if (!be->global_palette(c)) return WINCODEC_ERR_PALETTEUNAVAILABLE;
             }
@@ -746,7 +747,7 @@ public:
         if (!tt_probe_out_ptr((void **)r)) return E_INVALIDARG;
         std::vector<IWICMetadataReader_ *> blocks;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (!init) return WINCODEC_ERR_WRONGSTATE;
             if (!be->decoder_meta(blocks)) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
         }
@@ -765,7 +766,7 @@ public:
         std::vector<BYTE> icc;
         bool has = false;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (!init) return WINCODEC_ERR_WRONGSTATE;
             has = wic_backend_icc_profile(be, codec, 0, icc);
         }
@@ -777,7 +778,7 @@ public:
             return E_INVALIDARG;
         std::shared_ptr<wic_bytes> data;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (!init) return WINCODEC_ERR_WRONGSTATE;
             if (be) data = be->data;
         }
@@ -788,7 +789,7 @@ public:
         if (!n || !tt_mem_writable(n, sizeof *n)) return E_INVALIDARG;
         UINT cnt = 0;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (!init) {
                 if (be->is_dds()) return WINCODEC_ERR_WRONGSTATE;
             } else {
@@ -803,7 +804,7 @@ public:
         if (!f || !tt_mem_writable(f, sizeof *f)) return E_INVALIDARG;
         *f = nullptr;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (!init || i >= be->frames.size()) return WINCODEC_ERR_FRAMEMISSING;
             be->active_frame = i;
         }
@@ -822,7 +823,7 @@ Frame::Frame(Decoder *d, UINT i) : dec(d), index(i)
 }
 bool Frame::register_live()
 {
-    tt::ScopedLock l(g_wic_frame_lock);
+    tt::SysvScopedLock l(g_wic_frame_lock);
     auto &s = wic_live_frames();
     if (!tt::try_hash_insert_probe(s)) return false;
     s.insert(static_cast<const IWICBitmapFrameDecode_ *>(this));
@@ -831,7 +832,7 @@ bool Frame::register_live()
 Frame::~Frame()
 {
     {
-        tt::ScopedLock l(g_wic_frame_lock);
+        tt::SysvScopedLock l(g_wic_frame_lock);
         wic_live_frames().erase(static_cast<const IWICBitmapFrameDecode_ *>(this));
     }
     free(cache);
@@ -853,10 +854,10 @@ HRESULT WINAPI Frame::CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE
     size_t dst_span = (size_t)stride * (size_t)(r.Height - 1) + (size_t)wic_row_bytes(pf->bpp, r.Width);
     if (!tt_mem_writable(buf, dst_span)) return E_INVALIDARG;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (!cached) {
             if (!r.X && !r.Y && (UINT)r.Width == f.w && (UINT)r.Height == f.h) {
-                tt::ScopedLock dl(dec->lock);
+                tt::SysvScopedLock dl(dec->lock);
                 return dec->be->decode(index, buf, stride);   /* the caller's buffer, no cache */
             }
             uint64_t cs = 0, total = 0, band_bytes = 0;
@@ -868,7 +869,7 @@ HRESULT WINAPI Frame::CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE
                 BYTE *band = (BYTE *)calloc(1, (size_t)band_bytes);
                 if (!band) return E_OUTOFMEMORY;
                 {
-                    tt::ScopedLock dl(dec->lock);
+                    tt::SysvScopedLock dl(dec->lock);
                     hr = dec->be->decode_rows(index, r.Y, r.Height, band, (UINT)cs);
                 }
                 if (hr != E_NOTIMPL) {
@@ -885,7 +886,7 @@ HRESULT WINAPI Frame::CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE
             cache = (BYTE *)calloc(1, (size_t)total);
             if (!cache) return E_OUTOFMEMORY;
             {
-                tt::ScopedLock dl(dec->lock);
+                tt::SysvScopedLock dl(dec->lock);
                 if (FAILED(hr = dec->be->decode(index, cache, cstride))) { free(cache); cache = nullptr; return hr; }
             }
             cached = true;
@@ -910,7 +911,7 @@ HRESULT WINAPI Frame::GetColorContexts(UINT count, IWICColorContext_ **ctx, UINT
     std::vector<BYTE> icc;
     bool has = false;
     {
-        tt::ScopedLock dl(dec->lock);
+        tt::SysvScopedLock dl(dec->lock);
         has = wic_backend_icc_profile(dec->be, dec->codec, index, icc);
     }
     return wic_fill_color_contexts(icc, has, count, ctx, actual);
@@ -927,7 +928,7 @@ HRESULT WINAPI Frame::GetThumbnail(IWICBitmapSource_ **t)
     }
     std::shared_ptr<wic_bytes> data;
     {
-        tt::ScopedLock dl(dec->lock);
+        tt::SysvScopedLock dl(dec->lock);
         if (dec->be) data = dec->be->data;
     }
     return wic_backend_thumbnail(data, dec->codec, index, t);
@@ -951,7 +952,7 @@ public:
     HRESULT WINAPI GetParameters(WICDdsParameters *p) override
     {
         if (!p) return E_INVALIDARG;
-        tt::ScopedLock l(dec->lock);
+        tt::SysvScopedLock l(dec->lock);
         if (!dec->init) return WINCODEC_ERR_WRONGSTATE;
         return dec->be->dds_params(p);
     }
@@ -961,7 +962,7 @@ public:
         *f = nullptr;
         UINT idx;
         {
-            tt::ScopedLock l(dec->lock);
+            tt::SysvScopedLock l(dec->lock);
             if (!dec->init) return WINCODEC_ERR_WRONGSTATE;
             HRESULT hr = dec->be->dds_index(a, m, s, &idx);
             if (FAILED(hr)) return hr;
@@ -1009,7 +1010,7 @@ public:
         std::vector<IWICMetadataReader_ *> blocks;
         bool ok = false;
         {
-            tt::ScopedLock l(self->lock);
+            tt::SysvScopedLock l(self->lock);
             if (self->init) ok = self->be->decoder_meta(blocks);
         }
         if (ok) {
@@ -1523,7 +1524,7 @@ static bool tj_load(void)
 {
     int s = __atomic_load_n(&tj_state, __ATOMIC_ACQUIRE);
     if (s) return s > 0;
-    tt::ScopedLock l(tj_lock);
+    tt::SysvScopedLock l(tj_lock);
     if (tj_state) return tj_state > 0;
     void *h = tt_bundled_dlopen("libturbojpeg.so.0", RTLD_NOW | RTLD_LOCAL);
     bool ok = h;
@@ -2704,7 +2705,7 @@ FrameEncode::FrameEncode(Encoder *e, std::shared_ptr<EncFrame> fr) : enc(e), f(s
 }
 bool FrameEncode::register_live()
 {
-    tt::ScopedLock l(g_wic_frame_encode_lock);
+    tt::SysvScopedLock l(g_wic_frame_encode_lock);
     auto &s = wic_live_frame_encodes();
     if (!tt::try_hash_insert_probe(s)) return false;
     s.insert(static_cast<const IWICBitmapFrameEncode_ *>(this));
@@ -2713,7 +2714,7 @@ bool FrameEncode::register_live()
 FrameEncode::~FrameEncode()
 {
     {
-        tt::ScopedLock l(g_wic_frame_encode_lock);
+        tt::SysvScopedLock l(g_wic_frame_encode_lock);
         wic_live_frame_encodes().erase(static_cast<const IWICBitmapFrameEncode_ *>(this));
     }
     enc->Release();
@@ -3861,7 +3862,7 @@ wic_decoder_backend *wic_new_dib_backend() { BmpBackend *b = new (std::nothrow) 
 static FrameEncode *wic_frame_encode_try_pin(IWICBitmapFrameEncode_ *iface)
 {
     if (!iface) return nullptr;
-    tt::ScopedLock l(g_wic_frame_encode_lock);
+    tt::SysvScopedLock l(g_wic_frame_encode_lock);
     auto &live = wic_live_frame_encodes();
     if (!live.count(static_cast<const void *>(iface))) return nullptr;
     FrameEncode *fe = static_cast<FrameEncode *>(iface);
@@ -4144,7 +4145,7 @@ HRESULT wic_create_component_info(const GUID &clsid, IWICComponentInfo_ **out)
     if (key == CLSID_WICPngDecoder1 || key == CLSID_WICPngDecoder2) key = CLSID_WICPngDecoder;
     IWICComponentInfo_ *hit = nullptr, *drop = nullptr;
     {
-        tt::ScopedLock l(g_ci_cache_lock);
+        tt::SysvScopedLock l(g_ci_cache_lock);
         for (auto &e : ci_cache())
             if (e.first == key) { hit = e.second; break; }
         if (!hit) {
@@ -4194,7 +4195,7 @@ HRESULT wic_create_component_info(const GUID &clsid, IWICComponentInfo_ **out)
 static Decoder *wic_decoder_try_pin(IWICBitmapDecoder_ *d)
 {
     if (!d) return nullptr;
-    tt::ScopedLock l(g_wic_decoder_lock);
+    tt::SysvScopedLock l(g_wic_decoder_lock);
     auto &live = wic_live_decoders();
     if (!live.count(static_cast<const void *>(d))) return nullptr;
     Decoder *dec = static_cast<Decoder *>(d);
@@ -4207,7 +4208,7 @@ std::shared_ptr<wic_bytes> wic_decoder_bytes(IWICBitmapDecoder_ *d)
     if (!dec) return nullptr;
     std::shared_ptr<wic_bytes> data;
     {
-        tt::ScopedLock l(dec->lock);
+        tt::SysvScopedLock l(dec->lock);
         if (dec->init && dec->be) data = dec->be->data;
     }
     dec->Release();
@@ -4221,7 +4222,7 @@ IStream_ *wic_decoder_backing_stream(IWICBitmapDecoder_ *d)
     tt::UnwindUndo dec_undo(dec, [](void *p) { if (p) static_cast<Decoder *>(p)->Release(); });
     IStream_ *s = nullptr;
     {
-        tt::ScopedLock l(dec->lock);
+        tt::SysvScopedLock l(dec->lock);
         if (dec->init) s = dec->stream;
     }
     if (s && !tt::com_addref_safe(s)) s = nullptr;
@@ -4235,7 +4236,7 @@ IStream_ *wic_frame_backing_stream(IWICBitmapFrameDecode_ *f)
     if (!f) return nullptr;
     Decoder *dec = nullptr;
     {
-        tt::ScopedLock l(g_wic_frame_lock);
+        tt::SysvScopedLock l(g_wic_frame_lock);
         if (wic_live_frames().count(static_cast<const void *>(f))) {
             Frame *fr = static_cast<Frame *>(f);
             if (fr->dec && fr->dec->try_addref()) dec = fr->dec;
@@ -4245,7 +4246,7 @@ IStream_ *wic_frame_backing_stream(IWICBitmapFrameDecode_ *f)
     tt::UnwindUndo dec_undo(dec, [](void *p) { if (p) static_cast<Decoder *>(p)->Release(); });
     IStream_ *s = nullptr;
     {
-        tt::ScopedLock l(dec->lock);
+        tt::SysvScopedLock l(dec->lock);
         if (dec->init) s = dec->stream;
     }
     if (s && !tt::com_addref_safe(s)) s = nullptr;

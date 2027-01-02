@@ -12,6 +12,7 @@
  * NetworkStatusChanged fires from the shared rtnetlink monitor (STA-dispatched via orpc when needed).
  */
 #include "winrt.h"
+#include "util/sysv_lock.h"
 #include "netlist.h"
 #include "iphlpapi_shared.h"
 #include "fingerprint.h"
@@ -484,7 +485,7 @@ class CompletedAsyncObj final : public IAsyncOp_Obj {
         tt::ComBoxNode<IAsyncOpHandler> *h = nullptr;
         tt::ComBoxNode<IInspectable> *r = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             __atomic_store_n(&closed_, true, __ATOMIC_RELEASE);
             h = handler_; handler_ = nullptr;
             r = result_; result_ = nullptr;
@@ -554,7 +555,7 @@ public:
         if (hnode) refs.hold(hnode, release_com_node<IAsyncOpHandler>);
         HRESULT err = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (closed()) err = E_ILLEGAL_METHOD_CALL_;
             else if (handler_set_) err = E_ILLEGAL_DELEGATE_ASSIGNMENT_;
             else {
@@ -578,7 +579,7 @@ public:
         *h = nullptr;
         tt::ComBoxNode<IAsyncOpHandler> *hnode = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (closed()) return E_ILLEGAL_METHOD_CALL_;
             hnode = handler_;
             if (hnode) hnode->pin();
@@ -604,7 +605,7 @@ public:
         *out = nullptr;
         tt::ComBoxNode<IInspectable> *rnode = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (closed()) return E_ILLEGAL_METHOD_CALL_;
             rnode = result_;
             if (rnode) rnode->pin();
@@ -893,7 +894,7 @@ HRESULT WINAPI ObjIterator::GetMany(UINT32 cap, IInspectable **out, UINT32 *n)
     refs.hold(staged, [](void *p) { delete static_cast<TryPtrs *>(p); });
     UINT32 start = 0, k = 0;
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         start = i_;
         UINT32 avail = i_ < v_->items.size() ? (UINT32)(v_->items.size() - i_) : 0;
         k = cap < avail ? cap : avail;
@@ -911,7 +912,7 @@ HRESULT WINAPI ObjIterator::GetMany(UINT32 cap, IInspectable **out, UINT32 *n)
         return E_POINTER;
     }
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (i_ == start) i_ = start + k;
     }
     for (size_t j = 0; j < staged->size(); j++) refs.give((*staged)[j]);
@@ -1022,7 +1023,7 @@ HRESULT WINAPI StrIterator::get_Current(HSTRING *v)
     *v = nullptr;
     std::u16string cur;
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (i_ >= v_->items.size()) return E_BOUNDS;
         cur = v_->items[i_];
     }
@@ -1062,7 +1063,7 @@ HRESULT WINAPI StrIterator::GetMany(UINT32 cap, HSTRING *out, UINT32 *n)
     }
     UINT32 start = 0, count = 0;
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         UINT32 avail = i_ < v_->items.size() ? (UINT32)(v_->items.size() - i_) : 0;
         count = cap < avail ? cap : avail;
         start = i_;
@@ -1090,7 +1091,7 @@ HRESULT WINAPI StrIterator::GetMany(UINT32 cap, HSTRING *out, UINT32 *n)
         return E_POINTER;
     }
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (i_ == start) i_ = start + count;
     }
     return S_OK;
@@ -1921,7 +1922,7 @@ public:
         if (!out_ok(v)) return E_POINTER;
         *v = nullptr;
         tt::ComBoxNode<IHostName> *hnode = nullptr;
-        { tt::ScopedLock l(lock_); hnode = local_host_; if (hnode) hnode->pin(); }
+        { tt::SysvScopedLock l(lock_); hnode = local_host_; if (hnode) hnode->pin(); }
         if (hnode) {
             tt::UnwindUndo h_undo(hnode, release_com_node<IHostName>);
             IHostName *out_h = hnode->ptr;
@@ -1946,18 +1947,18 @@ public:
         auto *next = tt::ComBoxNode<IHostName>::retain(v);
         if (v && !next) return E_OUTOFMEMORY;
         tt::ComBoxNode<IHostName> *old = nullptr;
-        { tt::ScopedLock l(lock_); old = local_host_; local_host_ = next; }
+        { tt::SysvScopedLock l(lock_); old = local_host_; local_host_ = next; }
         if (old) old->release();
         return S_OK;
     }
-    HRESULT WINAPI get_LocalServiceName(HSTRING *v) override { if (!out_ok(v)) return E_POINTER; std::u16string s; { tt::ScopedLock l(lock_); s = local_svc_; } return u16_to_hstr(s, v); }
-    HRESULT WINAPI put_LocalServiceName(HSTRING v) override { std::u16string s = hstr_to_u16(v); tt::ScopedLock l(lock_); local_svc_ = std::move(s); return S_OK; }
+    HRESULT WINAPI get_LocalServiceName(HSTRING *v) override { if (!out_ok(v)) return E_POINTER; std::u16string s; { tt::SysvScopedLock l(lock_); s = local_svc_; } return u16_to_hstr(s, v); }
+    HRESULT WINAPI put_LocalServiceName(HSTRING v) override { std::u16string s = hstr_to_u16(v); tt::SysvScopedLock l(lock_); local_svc_ = std::move(s); return S_OK; }
     HRESULT WINAPI get_RemoteHostName(IHostName **v) override
     {
         if (!out_ok(v)) return E_POINTER;
         *v = nullptr;
         tt::ComBoxNode<IHostName> *hnode = nullptr;
-        { tt::ScopedLock l(lock_); hnode = remote_host_; if (hnode) hnode->pin(); }
+        { tt::SysvScopedLock l(lock_); hnode = remote_host_; if (hnode) hnode->pin(); }
         if (hnode) {
             tt::UnwindUndo h_undo(hnode, release_com_node<IHostName>);
             IHostName *out_h = hnode->ptr;
@@ -1982,12 +1983,12 @@ public:
         auto *next = tt::ComBoxNode<IHostName>::retain(v);
         if (v && !next) return E_OUTOFMEMORY;
         tt::ComBoxNode<IHostName> *old = nullptr;
-        { tt::ScopedLock l(lock_); old = remote_host_; remote_host_ = next; }
+        { tt::SysvScopedLock l(lock_); old = remote_host_; remote_host_ = next; }
         if (old) old->release();
         return S_OK;
     }
-    HRESULT WINAPI get_RemoteServiceName(HSTRING *v) override { if (!out_ok(v)) return E_POINTER; std::u16string s; { tt::ScopedLock l(lock_); s = remote_svc_; } return u16_to_hstr(s, v); }
-    HRESULT WINAPI put_RemoteServiceName(HSTRING v) override { std::u16string s = hstr_to_u16(v); tt::ScopedLock l(lock_); remote_svc_ = std::move(s); return S_OK; }
+    HRESULT WINAPI get_RemoteServiceName(HSTRING *v) override { if (!out_ok(v)) return E_POINTER; std::u16string s; { tt::SysvScopedLock l(lock_); s = remote_svc_; } return u16_to_hstr(s, v); }
+    HRESULT WINAPI put_RemoteServiceName(HSTRING v) override { std::u16string s = hstr_to_u16(v); tt::SysvScopedLock l(lock_); remote_svc_ = std::move(s); return S_OK; }
 };
 
 class EndpointPairFactory final : public tt::IActivationFactory {
@@ -2058,7 +2059,7 @@ std::vector<status_sink> &status_sinks()
 
 bool status_registered(int64_t token)
 {
-    tt::ScopedLock l(status_lock);
+    tt::SysvScopedLock l(status_lock);
     for (const auto &s : status_sinks()) if (s.token == token) return true;
     return false;
 }
@@ -2067,7 +2068,7 @@ void drop_ended_sink(int64_t token)
 {
     tt::ComBox<INetworkStatusChangedEventHandler> gone;
     {
-        tt::ScopedLock l(status_lock);
+        tt::SysvScopedLock l(status_lock);
         auto &v = status_sinks();
         for (size_t i = 0; i < v.size(); i++)
             if (v[i].token == token) { gone = std::move(v[i].handler); v.erase(v.begin() + (long)i); break; }
@@ -2101,7 +2102,7 @@ void on_network_status_change(void *)
     if (!copy.v) return;
     bool copied = false;
     {
-        tt::ScopedLock l(status_lock);
+        tt::SysvScopedLock l(status_lock);
         auto &sinks = status_sinks();
         if (tt::try_vec_grow(*copy.v, sinks.size())) {
             *copy.v = sinks;
@@ -2320,7 +2321,7 @@ class NetworkInformationFactory final : public tt::IActivationFactory {
             decltype(cookie->value) tok = 0;
             bool added = false;
             {
-                tt::ScopedLock l(status_lock);
+                tt::SysvScopedLock l(status_lock);
                 auto &sinks = status_sinks();
                 if (tt::try_vec_grow(sinks, sinks.size() + 1)) {
                     tok = next_status_token++;
@@ -2332,7 +2333,7 @@ class NetworkInformationFactory final : public tt::IActivationFactory {
             if (!tt_poke_copy(&cookie->value, &tok, sizeof(tok))) {
                 tt::ComBox<INetworkStatusChangedEventHandler> gone;
                 {
-                    tt::ScopedLock l(status_lock);
+                    tt::SysvScopedLock l(status_lock);
                     auto &v = status_sinks();
                     for (auto it = v.begin(); it != v.end(); ++it) {
                         if (it->token == tok) { gone = std::move(it->handler); v.erase(it); break; }
@@ -2616,7 +2617,7 @@ static WINAPI HRESULT tt_TeredoExtAcquireTeredoConsumerHandle(DWORD consumerType
     if (!tt_probe_poke_copy(out_handle, &zh, sizeof zh)) return E_POINTER;
     uintptr_t h = 0;
     {
-        tt::ScopedLock l(teredo_lock);
+        tt::SysvScopedLock l(teredo_lock);
         if (!tt::try_vec_grow(teredo_handles, teredo_handles.size() + 1)) return E_OUTOFMEMORY;
         h = next_teredo_handle++;
         if (!h) { h = 0x54455201u; next_teredo_handle = 0x54455202u; }
@@ -2624,7 +2625,7 @@ static WINAPI HRESULT tt_TeredoExtAcquireTeredoConsumerHandle(DWORD consumerType
     }
     HANDLE pub = (HANDLE)h;
     if (!tt_probe_poke_copy(out_handle, &pub, sizeof pub)) {
-        tt::ScopedLock l(teredo_lock);
+        tt::SysvScopedLock l(teredo_lock);
         for (auto it = teredo_handles.begin(); it != teredo_handles.end(); ++it) {
             if (*it == h) { teredo_handles.erase(it); break; }
         }
@@ -2636,7 +2637,7 @@ static WINAPI HRESULT tt_TeredoExtAcquireTeredoConsumerHandle(DWORD consumerType
 static WINAPI HRESULT tt_TeredoExtReleaseTeredoConsumerHandle(HANDLE handle)
 {
     if (!handle) return HRESULT_RPC_X_NULL_REF_POINTER_;
-    tt::ScopedLock l(teredo_lock);
+    tt::SysvScopedLock l(teredo_lock);
     for (auto it = teredo_handles.begin(); it != teredo_handles.end(); ++it) {
         if (*it == (uintptr_t)handle) {
             teredo_handles.erase(it);

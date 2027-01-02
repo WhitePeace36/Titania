@@ -32,6 +32,7 @@
  * ISP/VPN clients and MFC/Delphi "connect to the internet" code import the dial and phonebook functions statically.
  */
 #include "rasapi32_pbk.h"
+#include "util/sysv_lock.h"
 
 #define RAS_BUILTIN(dll, name) ({ \
     static void *tt_cached_slot_ = nullptr; \
@@ -1187,7 +1188,7 @@ template <typename C> static DWORD conn_status(HANDLE h, rasconnstatus<C> *s)
     ras_active_conn rec = {};
     bool found = false;
     {
-        tt::ScopedLock lk(ras_conn_lock);
+        tt::SysvScopedLock lk(ras_conn_lock);
         for (const auto &c : ras_conns) {
             if (c.handle == h) {
                 rec = c;
@@ -2299,7 +2300,7 @@ static void *ras_watch_thread(void *)
     for (;;) {
         int ino = -1, wake = -1;
         {
-            tt::ScopedLock lk(ras_conn_lock);
+            tt::SysvScopedLock lk(ras_conn_lock);
             ino = g_ras_ino_fd;
             wake = g_ras_wake_fd;
         }
@@ -2321,7 +2322,7 @@ static void *ras_watch_thread(void *)
                 ssize_t n = read(ino, buf.get(), 8192);
                 if (n < 0 && errno == EINTR) continue;
                 if (n <= 0) break;
-                tt::ScopedLock lk(ras_conn_lock);
+                tt::SysvScopedLock lk(ras_conn_lock);
                 for (ssize_t off = 0; off + (ssize_t)sizeof(struct inotify_event) <= n;) {
                     struct inotify_event ev{};
                     memcpy(&ev, buf.get() + off, sizeof ev);
@@ -2376,7 +2377,7 @@ static void *ras_watch_thread(void *)
 
 static void ras_local_write_begin(const std::string &unix_path)
 {
-    tt::ScopedLock lk(ras_conn_lock);
+    tt::SysvScopedLock lk(ras_conn_lock);
     auto it = g_ras_local_inflight.find(unix_path);
     if (it != g_ras_local_inflight.end()) {
         it->second++;
@@ -2395,7 +2396,7 @@ static void ras_local_write_end(const std::string &unix_path, bool written)
     bool have_stat = written && ras_stat_file(unix_path, &cur);
     std::vector<tt_object *> to_signal;
     {
-        tt::ScopedLock lk(ras_conn_lock);
+        tt::SysvScopedLock lk(ras_conn_lock);
         if (have_stat && !g_ras_change_notifs.empty()) {
             auto lit = g_ras_last_local.find(unix_path);
             if (lit != g_ras_last_local.end()) {
@@ -2447,7 +2448,7 @@ static void ras_free_eap_id_common(void *id)
     if (!id) return;
     bool owned = false;
     {
-        tt::ScopedLock lk(ras_conn_lock);
+        tt::SysvScopedLock lk(ras_conn_lock);
         owned = (g_eap_user_ids.erase(id) > 0);
     }
     if (owned) tt_heap_free(id);
@@ -2608,7 +2609,7 @@ static void ddm_free_tracked(void *p)
     if (!p) return;
     bool owned = false;
     {
-        tt::ScopedLock lk(ras_conn_lock);
+        tt::SysvScopedLock lk(ras_conn_lock);
         owned = (g_ddm_allocs.erase(p) > 0);
     }
     if (owned) tt_heap_free(p);
@@ -2619,7 +2620,7 @@ static WINAPI void  tt_DDMFreePhonebookContext(void *p)
     if (!p) return;
     bool owned = false;
     {
-        tt::ScopedLock lk(ras_conn_lock);
+        tt::SysvScopedLock lk(ras_conn_lock);
         owned = (g_ddm_ctxs.erase(p) > 0);
     }
     if (owned) tt_heap_free(p);
@@ -2675,7 +2676,7 @@ static WINAPI DWORD tt_DDMGetPhoneBookContext(void *a1, void *a2, void *a3)
     if (!ctx) return ERROR_NOT_ENOUGH_MEMORY;
     uint64_t seq = 0;
     {
-        tt::ScopedLock lk(ras_conn_lock);
+        tt::SysvScopedLock lk(ras_conn_lock);
         if (!tt::try_hash_insert_probe(g_ddm_ctxs)) {
             lk.unlock();
             tt_heap_free(ctx);
@@ -2687,7 +2688,7 @@ static WINAPI DWORD tt_DDMGetPhoneBookContext(void *a1, void *a2, void *a3)
     if (!tt_probe_poke_copy(a3, &ctx, sizeof ctx)) {
         bool owned = false;
         {
-            tt::ScopedLock lk(ras_conn_lock);
+            tt::SysvScopedLock lk(ras_conn_lock);
             auto it = g_ddm_ctxs.find(ctx);
             if (it != g_ddm_ctxs.end() && it->second.seq == seq) {
                 g_ddm_ctxs.erase(it);
@@ -2718,7 +2719,7 @@ static WINAPI DWORD tt_DDMGetRasDialParams(void *a1, void *a2, void *a3)
     std::u16string bk, en;
     bool known = false;
     {
-        tt::ScopedLock lk(ras_conn_lock);
+        tt::SysvScopedLock lk(ras_conn_lock);
         auto it = g_ddm_ctxs.find(a1);
         if (it != g_ddm_ctxs.end()) { bk = it->second.book; en = it->second.entry; known = true; }
     }
@@ -2952,7 +2953,7 @@ static WINAPI void ras_notif_tp_cb(void *, void *ctx_raw, void *wait, DWORD)
     void *pv = nullptr;
     tt::UnwindUndo cb_undo((void *)nullptr, ras_notif_cb_unwind, /*at_end=*/true);
     {
-        tt::ScopedLock lk(c->lock);
+        tt::SysvScopedLock lk(c->lock);
         if (c->cancelled) return;
         c->refs.fetch_add(1, std::memory_order_relaxed);
         c->in_cb = true;
@@ -2970,7 +2971,7 @@ static WINAPI void ras_notif_tp_cb(void *, void *ctx_raw, void *wait, DWORD)
         tt::NoStop ns;
         bool last = false;
         {
-            tt::ScopedLock lk(c->lock);
+            tt::SysvScopedLock lk(c->lock);
             c->in_cb = false;
             /* Re-arm after callback (auto-reset event retains any signal during cb) only if h_event still names ev_obj. */
             if (!c->cancelled && c->h_event && c->ev_obj) {
@@ -2996,7 +2997,7 @@ static void ras_notif_destroy(RasNotifCtx *ctx)
     HANDLE h_ev = nullptr;
     tt_object *ev_obj = nullptr;
     {
-        tt::ScopedLock lk(ctx->lock);
+        tt::SysvScopedLock lk(ctx->lock);
         ctx->cancelled = true;
         self_cb = ctx->in_cb && ctx->cb_fid == tt_fiber_id();
         tp_wait = ctx->tp_wait;
@@ -3063,7 +3064,7 @@ static WINAPI DWORD tt_RasRegisterEntryChangeNotification(const WCHAR *book, con
     HANDLE h = nullptr;
     bool oom = false;
     {
-        tt::ScopedLock lk(ras_conn_lock);
+        tt::SysvScopedLock lk(ras_conn_lock);
         if (!tt::try_vec_grow(g_ras_change_notifs, g_ras_change_notifs.size() + 1u)) {
             oom = true;
         } else {
@@ -3093,7 +3094,7 @@ static WINAPI DWORD tt_RasRegisterEntryChangeNotification(const WCHAR *book, con
     if (!tt_poke(phNotif, h)) {
         RasNotifCtx *to_free = nullptr;
         {
-            tt::ScopedLock lk(ras_conn_lock);
+            tt::SysvScopedLock lk(ras_conn_lock);
             for (auto it = g_ras_change_notifs.begin(); it != g_ras_change_notifs.end(); ++it) {
                 if (it->notif_handle == h) {
                     to_free = it->ctx;
@@ -3117,7 +3118,7 @@ static WINAPI DWORD tt_RasUnregisterEntryChangeNotification(HANDLE hNotif)
     RasNotifCtx *to_free = nullptr;
     bool found_notif = false;
     {
-        tt::ScopedLock lk(ras_conn_lock);
+        tt::SysvScopedLock lk(ras_conn_lock);
         for (auto it = g_ras_change_notifs.begin(); it != g_ras_change_notifs.end(); ++it) {
             if (it->notif_handle == hNotif) {
                 to_free = it->ctx;
@@ -3156,7 +3157,7 @@ static WINAPI DWORD tt_RasScriptInit(void *a1, void *a2, void *a3, void *a4, voi
     void *sh = nullptr;
     uint64_t seq = 0;
     {
-        tt::ScopedLock lk(ras_conn_lock);
+        tt::SysvScopedLock lk(ras_conn_lock);
         if (!tt::try_hash_insert_probe(g_ras_scripts)) return ERROR_NOT_ENOUGH_MEMORY;
         uintptr_t start = g_next_ras_script;
         do {
@@ -3169,7 +3170,7 @@ static WINAPI DWORD tt_RasScriptInit(void *a1, void *a2, void *a3, void *a4, voi
         g_ras_scripts.emplace(sh, RasScriptSession{ seq, (HANDLE)a1, {} });
     }
     if (!tt_probe_poke_copy(a6, &sh, sizeof sh)) {
-        tt::ScopedLock lk(ras_conn_lock);
+        tt::SysvScopedLock lk(ras_conn_lock);
         auto it = g_ras_scripts.find(sh);
         if (it != g_ras_scripts.end() && it->second.seq == seq) g_ras_scripts.erase(it);
         return ERROR_INVALID_PARAMETER;
@@ -3187,7 +3188,7 @@ static WINAPI DWORD tt_RasScriptSend(void *h, const BYTE *buf, DWORD cb)
         tmp.resize(cb);
         if (!tt_peek_copy(tmp.data(), buf, cb)) return ERROR_INVALID_PARAMETER;
     }
-    tt::ScopedLock lk(ras_conn_lock);
+    tt::SysvScopedLock lk(ras_conn_lock);
     auto it = g_ras_scripts.find(h);
     if (it == g_ras_scripts.end()) return ERROR_INVALID_HANDLE;
     if (!tmp.empty()) {
@@ -3214,7 +3215,7 @@ static WINAPI DWORD tt_RasScriptSend(void *h, const BYTE *buf, DWORD cb)
 static WINAPI DWORD tt_RasScriptTerm(void *h)
 {
     if (!h) return ERROR_INVALID_HANDLE;
-    tt::ScopedLock lk(ras_conn_lock);
+    tt::SysvScopedLock lk(ras_conn_lock);
     return g_ras_scripts.erase(h) ? 0 : ERROR_INVALID_HANDLE;
 }
 static WINAPI DWORD tt_RasSetAutoTriggerProfile(const WCHAR *book, const WCHAR *entry, void *prof) { (void)prof; return unsupported_for_entry(wstr(book), wstr(entry)); }
@@ -3256,7 +3257,7 @@ static void rna_free_tracked(void *p)
     if (!p) return;
     bool owned = false;
     {
-        tt::ScopedLock lk(ras_conn_lock);
+        tt::SysvScopedLock lk(ras_conn_lock);
         owned = (g_rna_allocs.erase(p) > 0);
     }
     if (owned) tt_heap_free(p);
@@ -3303,7 +3304,7 @@ static WINAPI DWORD tt_SuprvGetAccessInfo(const char *user, void *info)
     DWORD flags = 0;
     bool found_u = false;
     {
-        tt::ScopedLock lk(ras_conn_lock);
+        tt::SysvScopedLock lk(ras_conn_lock);
         auto it = g_suprv_access.find(u);
         if (it != g_suprv_access.end()) { flags = it->second; found_u = true; }
     }
@@ -3318,7 +3319,7 @@ static WINAPI DWORD tt_SuprvSetAccessInfo(const char *user, void *info)
     DWORD flags = 0;
     if (!ok || !info || !tt_mem_readable(info, sizeof(DWORD)) || !tt_probe_peek_copy(&flags, info, sizeof(flags)))
         return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lk(ras_conn_lock);
+    tt::SysvScopedLock lk(ras_conn_lock);
     auto it = g_suprv_access.find(u);
     if (it != g_suprv_access.end()) {
         it->second = flags;
@@ -3374,7 +3375,7 @@ static WINAPI DWORD tt_RnaFindDriver(const char *name, void *out)
     if (out && !tt_mem_writable(out, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     bool found_d = false;
     {
-        tt::ScopedLock lk(ras_conn_lock);
+        tt::SysvScopedLock lk(ras_conn_lock);
         found_d = (g_rna_drivers.find(drv) != g_rna_drivers.end());
     }
     if (!found_d) return ERROR_FILE_NOT_FOUND;
@@ -3389,7 +3390,7 @@ static WINAPI DWORD tt_RnaInstallDriver(const char *name)
     bool ok = false;
     std::string drv = ras_ascii_lower(name, MAX_PATH_, &ok);
     if (!ok) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lk(ras_conn_lock);
+    tt::SysvScopedLock lk(ras_conn_lock);
     if (g_rna_drivers.find(drv) != g_rna_drivers.end()) return 0;
     size_t key_extra = 0;
     if (!tt::checked_add(drv.size(), (size_t)1u, &key_extra) ||
@@ -3431,7 +3432,7 @@ static WINAPI DWORD tt_RnaSetIPInfo(void *info)
 static WINAPI DWORD tt_RnaCloseMac(HANDLE h)
 {
     if (!h) return ERROR_INVALID_HANDLE;
-    tt::ScopedLock lk(ras_conn_lock);
+    tt::SysvScopedLock lk(ras_conn_lock);
     return g_rna_macs.erase(h) ? 0 : ERROR_INVALID_HANDLE;
 }
 static WINAPI DWORD tt_RnaComplete(HANDLE h, DWORD err)
@@ -3498,7 +3499,7 @@ WINAPI void *ras_node_alloc(DWORD kind, DWORD type)
     auto *n = new (std::nothrow) RasPbNode{ kind, type, {}, {} };
     if (!n) return nullptr;
     {
-        tt::ScopedLock g(g_ras_nodes_mu);
+        tt::SysvScopedLock g(g_ras_nodes_mu);
         if (!tt::try_hash_insert_probe(g_ras_nodes)) {
             g.unlock();
             delete n;
@@ -3513,7 +3514,7 @@ void ras_node_free(void *node, DWORD kind)
     if (!node) return;
     RasPbNode *victim = nullptr;
     {
-        tt::ScopedLock g(g_ras_nodes_mu);
+        tt::SysvScopedLock g(g_ras_nodes_mu);
         auto it = g_ras_nodes.find(node);
         if (it == g_ras_nodes.end() || it->second != kind) return;
         victim = (RasPbNode *)node;
@@ -3526,14 +3527,14 @@ void *ras_node_dup(void *node, DWORD kind)
     if (!node) return nullptr;
     RasPbNode copy;
     {
-        tt::ScopedLock g(g_ras_nodes_mu);
+        tt::SysvScopedLock g(g_ras_nodes_mu);
         auto it = g_ras_nodes.find(node);
         if (it == g_ras_nodes.end() || it->second != kind) return nullptr;
         copy = *(const RasPbNode *)node;
     }
     auto *n = new (std::nothrow) RasPbNode(std::move(copy));
     if (!n) return nullptr;
-    tt::ScopedLock g(g_ras_nodes_mu);
+    tt::SysvScopedLock g(g_ras_nodes_mu);
     g_ras_nodes[n] = kind;
     return n;
 }

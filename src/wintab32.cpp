@@ -14,6 +14,7 @@
  *     WTMgrPacketHookExA/W, WTMgrPacketUnhook, WTMgrPacketHookNext
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -408,7 +409,7 @@ static UINT wt_info_impl(bool wide, UINT wCategory, UINT nIndex, LPVOID lpOutput
     if (wCategory == WTI_STATUS) {
         UINT nctx = 0, nsys = 0, nmgr = 0;
         {
-            tt::ScopedLock lk(g_wt_mu);
+            tt::SysvScopedLock lk(g_wt_mu);
             nctx = (UINT)g_contexts.size();
             for (const auto *c : g_contexts) if (c->ctx.lcOptions & CXO_SYSTEM) nsys++;
             nmgr = (UINT)g_managers.size();
@@ -500,7 +501,7 @@ static UINT wt_info_impl(bool wide, UINT wCategory, UINT nIndex, LPVOID lpOutput
     if (wCategory >= WTI_CURSORS && wCategory < WTI_CURSORS + 3) {
         CursorState c;
         {
-            tt::ScopedLock lk(g_wt_mu);
+            tt::SysvScopedLock lk(g_wt_mu);
             c = g_cursors[wCategory - WTI_CURSORS];
         }
         switch (nIndex) {
@@ -539,7 +540,7 @@ static HCTX wt_open_impl(HWND hWnd, const LOGCONTEXTW *lc, BOOL fEnable)
     if (!st) return nullptr;
     HCTX h = nullptr;
     {
-        tt::ScopedLock lk(g_wt_mu);
+        tt::SysvScopedLock lk(g_wt_mu);
         if (!tt::try_vec_grow(g_contexts, g_contexts.size() + 1)) {
             lk.unlock();
             delete st;
@@ -590,7 +591,7 @@ static WINAPI BOOL tt_WTClose(HCTX hCtx)
 {
     ContextState *dead = nullptr;
     {
-        tt::ScopedLock lk(g_wt_mu);
+        tt::SysvScopedLock lk(g_wt_mu);
         for (auto it = g_contexts.begin(); it != g_contexts.end(); ++it) {
             if ((*it)->handle == hCtx) {
                 dead = *it;
@@ -608,7 +609,7 @@ static WINAPI BOOL tt_WTGetA(HCTX hCtx, LOGCONTEXTA *lpLogCtx)
     if (!lpLogCtx || !tt_mem_writable(lpLogCtx, sizeof(LOGCONTEXTA))) return FALSE;
     LOGCONTEXTW w{};
     {
-        tt::ScopedLock lk(g_wt_mu);
+        tt::SysvScopedLock lk(g_wt_mu);
         ContextState *st = find_ctx_locked(hCtx);
         if (!st) return FALSE;
         w = st->ctx;
@@ -624,7 +625,7 @@ static WINAPI BOOL tt_WTGetW(HCTX hCtx, LOGCONTEXTW *lpLogCtx)
     if (!lpLogCtx || !tt_mem_writable(lpLogCtx, sizeof(LOGCONTEXTW))) return FALSE;
     LOGCONTEXTW w{};
     {
-        tt::ScopedLock lk(g_wt_mu);
+        tt::SysvScopedLock lk(g_wt_mu);
         ContextState *st = find_ctx_locked(hCtx);
         if (!st) return FALSE;
         w = st->ctx;
@@ -639,7 +640,7 @@ static WINAPI BOOL tt_WTSetA(HCTX hCtx, LOGCONTEXTA *lpLogCtx)
     if (!lpLogCtx || !tt_peek_copy(&a, lpLogCtx, sizeof(a))) return FALSE;
     LOGCONTEXTW w{};
     ctx_a_to_w(a, w);
-    tt::ScopedLock lk(g_wt_mu);
+    tt::SysvScopedLock lk(g_wt_mu);
     ContextState *st = find_ctx_locked(hCtx);
     if (!st) return FALSE;
     st->ctx = w;
@@ -650,7 +651,7 @@ static WINAPI BOOL tt_WTSetW(HCTX hCtx, LOGCONTEXTW *lpLogCtx)
 {
     LOGCONTEXTW w{};
     if (!lpLogCtx || !tt_peek_copy(&w, lpLogCtx, sizeof(w))) return FALSE;
-    tt::ScopedLock lk(g_wt_mu);
+    tt::SysvScopedLock lk(g_wt_mu);
     ContextState *st = find_ctx_locked(hCtx);
     if (!st) return FALSE;
     st->ctx = w;
@@ -670,7 +671,7 @@ static WINAPI BOOL tt_WTEnable(HCTX hCtx, BOOL fEnable)
 
 static WINAPI BOOL tt_WTOverlap(HCTX hCtx, BOOL fToTop)
 {
-    tt::ScopedLock lk(g_wt_mu);
+    tt::SysvScopedLock lk(g_wt_mu);
     auto it = std::find_if(g_contexts.begin(), g_contexts.end(), [&](ContextState *c) { return c->handle == hCtx; });
     if (it == g_contexts.end()) return FALSE;
     ContextState *st = *it;
@@ -712,7 +713,7 @@ static WINAPI BOOL tt_WTSave(HCTX hCtx, LPVOID lpData)
     if (!lpData || !tt_mem_writable(lpData, sizeof(SavedCtxBlob))) return FALSE;
     SavedCtxBlob blob{};
     {
-        tt::ScopedLock lk(g_wt_mu);
+        tt::SysvScopedLock lk(g_wt_mu);
         ContextState *st = find_ctx_locked(hCtx);
         if (!st) return FALSE;
         blob = { WTSAVE_MAGIC, st->ctx };
@@ -739,7 +740,7 @@ static WINAPI int tt_WTQueueSizeGet(HCTX hCtx)
 static WINAPI BOOL tt_WTQueueSizeSet(HCTX hCtx, int nPkts)
 {
     if (nPkts <= 0) return FALSE;
-    tt::ScopedLock lk(g_wt_mu);
+    tt::SysvScopedLock lk(g_wt_mu);
     ContextState *st = find_ctx_locked(hCtx);
     if (!st) return FALSE;
     st->queue_cap = nPkts;
@@ -768,7 +769,7 @@ static int wt_packets_fetch(HCTX hCtx, int cMaxPkts, LPVOID lpPkts, bool remove)
     std::vector<uint8_t> staged;
     int n = 0;
     {
-        tt::ScopedLock lk(g_wt_mu);
+        tt::SysvScopedLock lk(g_wt_mu);
         ContextState *st = find_ctx_locked(hCtx);
         if (!st) return 0;
         n = std::min<int>(cMaxPkts, (int)st->queue.size());
@@ -807,7 +808,7 @@ static WINAPI BOOL tt_WTPacket(HCTX hCtx, UINT wSerial, LPVOID lpPkt)
     WtPacket copy{};
     bool found = false;
     {
-        tt::ScopedLock lk(g_wt_mu);
+        tt::SysvScopedLock lk(g_wt_mu);
         ContextState *st = find_ctx_locked(hCtx);
         if (!st) return FALSE;
         mask = st->ctx.lcPktData;
@@ -840,7 +841,7 @@ static int wt_data_fetch(HCTX hCtx, UINT wBegin, UINT wEnd, int cMaxPkts, LPVOID
     std::vector<uint8_t> staged;
     int total_in_range = 0, copied = 0;
     {
-        tt::ScopedLock lk(g_wt_mu);
+        tt::SysvScopedLock lk(g_wt_mu);
         ContextState *st = find_ctx_locked(hCtx);
         if (!st) return 0;
         WTPKT mask = st->ctx.lcPktData;
@@ -899,7 +900,7 @@ static WINAPI int tt_WTDataPeek(HCTX hCtx, UINT wBegin, UINT wEnd, int cMaxPkts,
 /* ---- Manager & Hook APIs ---- */
 static WINAPI HMGR tt_WTMgrOpen(HWND hWnd, UINT wMsgBase)
 {
-    tt::ScopedLock lk(g_wt_mu);
+    tt::SysvScopedLock lk(g_wt_mu);
     if (!tt::try_hash_insert_probe(g_managers)) return nullptr;
     HMGR h = (HMGR)(uintptr_t)(g_next_hmgr++);
     g_managers[(uintptr_t)h] = { h, hWnd, wMsgBase };
@@ -908,7 +909,7 @@ static WINAPI HMGR tt_WTMgrOpen(HWND hWnd, UINT wMsgBase)
 
 static WINAPI BOOL tt_WTMgrClose(HMGR hMgr)
 {
-    tt::ScopedLock lk(g_wt_mu);
+    tt::SysvScopedLock lk(g_wt_mu);
     return g_managers.erase((uintptr_t)hMgr) > 0 ? TRUE : FALSE;
 }
 
@@ -918,7 +919,7 @@ static WINAPI BOOL tt_WTMgrContextEnum(HMGR hMgr, WTENUMPROC lpEnumFunc, LPARAM 
     HCTX *snap = nullptr;
     size_t count = 0;
     {
-        tt::ScopedLock lk(g_wt_mu);
+        tt::SysvScopedLock lk(g_wt_mu);
         if (!g_managers.count((uintptr_t)hMgr)) return FALSE;
         count = g_contexts.size();
         if (count > 0) {
@@ -952,7 +953,7 @@ static WINAPI HCTX tt_WTMgrDefContext(HMGR hMgr, BOOL fSystem)
 {
     bool ok = false;
     {
-        tt::ScopedLock lk(g_wt_mu);
+        tt::SysvScopedLock lk(g_wt_mu);
         ok = g_managers.count((uintptr_t)hMgr) != 0;
     }
     if (!ok) return nullptr;
@@ -997,7 +998,7 @@ static WINAPI BOOL tt_WTMgrCsrButtonMap(HMGR hMgr, UINT wCursor, BYTE *lpLogBtns
     BYTE log_map[32] = {}, sys_map[32] = {};
     if (lpLogBtns && !tt_peek_copy(log_map, lpLogBtns, sizeof(log_map))) return FALSE;
     if (lpSysBtns && !tt_peek_copy(sys_map, lpSysBtns, sizeof(sys_map))) return FALSE;
-    tt::ScopedLock lk(g_wt_mu);
+    tt::SysvScopedLock lk(g_wt_mu);
     if (!g_managers.count((uintptr_t)hMgr)) return FALSE;
     if (lpLogBtns) memcpy(g_cursors[wCursor].log_btn_map, log_map, sizeof(log_map));
     if (lpSysBtns) memcpy(g_cursors[wCursor].sys_btn_map, sys_map, sizeof(sys_map));
@@ -1022,7 +1023,7 @@ static WINAPI BOOL tt_WTMgrCsrPressureBtnMarksEx(HMGR hMgr, UINT wCursor, UINT *
     UINT nmarks[2] = {}, tmarks[2] = {};
     if (lpNMarks && !tt_peek_copy(nmarks, lpNMarks, sizeof(nmarks))) return FALSE;
     if (lpTMarks && !tt_peek_copy(tmarks, lpTMarks, sizeof(tmarks))) return FALSE;
-    tt::ScopedLock lk(g_wt_mu);
+    tt::SysvScopedLock lk(g_wt_mu);
     if (!g_managers.count((uintptr_t)hMgr)) return FALSE;
     if (lpNMarks) memcpy(g_cursors[wCursor].np_marks, nmarks, sizeof(nmarks));
     if (lpTMarks) memcpy(g_cursors[wCursor].tp_marks, tmarks, sizeof(tmarks));
@@ -1035,7 +1036,7 @@ static WINAPI BOOL tt_WTMgrCsrPressureResponse(HMGR hMgr, UINT wCursor, UINT *lp
     UINT nresp[32] = {}, tresp[32] = {};
     if (lpNResp && !tt_peek_copy(nresp, lpNResp, sizeof(nresp))) return FALSE;
     if (lpTResp && !tt_peek_copy(tresp, lpTResp, sizeof(tresp))) return FALSE;
-    tt::ScopedLock lk(g_wt_mu);
+    tt::SysvScopedLock lk(g_wt_mu);
     if (!g_managers.count((uintptr_t)hMgr)) return FALSE;
     if (lpNResp) memcpy(g_cursors[wCursor].np_resp, nresp, sizeof(nresp));
     if (lpTResp) memcpy(g_cursors[wCursor].tp_resp, tresp, sizeof(tresp));
@@ -1056,7 +1057,7 @@ static WINAPI BOOL tt_WTMgrConfigReplaceExA(HMGR hMgr, BOOL fInstall, LPSTR lpsz
     if (fInstall) {
         if (!wt_read_str_a(lpszModule, mod) || !wt_read_str_a(lpszCfgProc, proc)) return FALSE;
     }
-    tt::ScopedLock lk(g_wt_mu);
+    tt::SysvScopedLock lk(g_wt_mu);
     if (!g_managers.count((uintptr_t)hMgr)) return FALSE;
     if (fInstall) {
         g_cfg_replace_mod = std::move(mod);
@@ -1074,7 +1075,7 @@ static WINAPI BOOL tt_WTMgrConfigReplaceExW(HMGR hMgr, BOOL fInstall, LPWSTR lps
     if (fInstall) {
         if (!wt_read_str_w(lpszModule, mod) || !wt_read_str_a(lpszCfgProc, proc)) return FALSE;
     }
-    tt::ScopedLock lk(g_wt_mu);
+    tt::SysvScopedLock lk(g_wt_mu);
     if (!g_managers.count((uintptr_t)hMgr)) return FALSE;
     if (fInstall) {
         g_cfg_replace_mod = std::move(mod);
@@ -1091,7 +1092,7 @@ static WINAPI HWTHOOK tt_WTMgrPacketHookExA(HMGR hMgr, int nType, LPSTR lpszModu
     if (!lpszModule || !lpszHookProc) return nullptr;
     std::string mod, proc;
     if (!wt_read_str_a(lpszModule, mod) || !wt_read_str_a(lpszHookProc, proc)) return nullptr;
-    tt::ScopedLock lk(g_wt_mu);
+    tt::SysvScopedLock lk(g_wt_mu);
     if (!g_managers.count((uintptr_t)hMgr) || !tt::try_hash_insert_probe(g_hooks)) return nullptr;
     HWTHOOK hk = (HWTHOOK)(uintptr_t)(g_next_hook++);
     g_hooks[(uintptr_t)hk] = { hk, hMgr, nType, std::move(mod), std::move(proc) };
@@ -1103,7 +1104,7 @@ static WINAPI HWTHOOK tt_WTMgrPacketHookExW(HMGR hMgr, int nType, LPWSTR lpszMod
     if (!lpszModule || !lpszHookProc) return nullptr;
     std::string mod, proc;
     if (!wt_read_str_w(lpszModule, mod) || !wt_read_str_a(lpszHookProc, proc)) return nullptr;
-    tt::ScopedLock lk(g_wt_mu);
+    tt::SysvScopedLock lk(g_wt_mu);
     if (!g_managers.count((uintptr_t)hMgr) || !tt::try_hash_insert_probe(g_hooks)) return nullptr;
     HWTHOOK hk = (HWTHOOK)(uintptr_t)(g_next_hook++);
     g_hooks[(uintptr_t)hk] = { hk, hMgr, nType, std::move(mod), std::move(proc) };
@@ -1112,7 +1113,7 @@ static WINAPI HWTHOOK tt_WTMgrPacketHookExW(HMGR hMgr, int nType, LPWSTR lpszMod
 
 static WINAPI BOOL tt_WTMgrPacketUnhook(HWTHOOK hHook)
 {
-    tt::ScopedLock lk(g_wt_mu);
+    tt::SysvScopedLock lk(g_wt_mu);
     return g_hooks.erase((uintptr_t)hHook) > 0 ? TRUE : FALSE;
 }
 

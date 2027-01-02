@@ -8,6 +8,7 @@
  * and comparison/free routines matching Windows msasn1.h / msber.h ABI.
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "util/code_ptr.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
@@ -502,7 +503,7 @@ void reap_retired_asn1()
     EncoderImpl *encs = nullptr;
     DecoderImpl *decs = nullptr;
     {
-        tt::ScopedLock l(g_asn1_lock);
+        tt::SysvScopedLock l(g_asn1_lock);
         guards = g_retired_enc_guards;
         __atomic_store_n(&g_retired_enc_guards, nullptr, __ATOMIC_RELEASE);
         encs = g_retired_encoders;
@@ -594,7 +595,7 @@ void *tracked_alloc(size_t n)
     if (!p) return nullptr;
     bool ok = false;
     {
-        tt::ScopedLock l(g_asn1_lock);
+        tt::SysvScopedLock l(g_asn1_lock);
         if (tt::try_hash_insert_probe(g_allocs)) {
             g_allocs.insert(p);
             ok = true;
@@ -609,7 +610,7 @@ void *tracked_realloc(void *ptr, size_t n)
     if (n && !tt::can_alloc_hw(n)) return nullptr;
     if (!ptr) return tracked_alloc(n);
     size_t sz = n ? n : 1u;
-    tt::ScopedLock l(g_asn1_lock);
+    tt::SysvScopedLock l(g_asn1_lock);
     auto it = g_allocs.find(ptr);
     if (it == g_allocs.end()) return nullptr;
     void *np = realloc(ptr, sz);
@@ -654,7 +655,7 @@ bool valid_dec(ASN1decoding_t dec)
 bool valid_mod(ASN1module_t mod)
 {
     if (!mod) return false;
-    tt::ScopedLock l(g_asn1_lock);
+    tt::SysvScopedLock l(g_asn1_lock);
     return g_modules.find(mod) != g_modules.end();
 }
 
@@ -1502,7 +1503,7 @@ static WINAPI ASN1module_t tt_ASN1_CreateModule(
     }
     bool ok = false;
     {
-        tt::ScopedLock l(g_asn1_lock);
+        tt::SysvScopedLock l(g_asn1_lock);
         if (tt::try_hash_insert_probe(g_modules)) {
             g_modules.insert(mod);
             ok = true;
@@ -1517,7 +1518,7 @@ static WINAPI void tt_ASN1_CloseModule(ASN1module_t pModule)
     if (!pModule) return;
     bool owned = false;
     {
-        tt::ScopedLock l(g_asn1_lock);
+        tt::SysvScopedLock l(g_asn1_lock);
         auto it = g_modules.find(pModule);
         if (it != g_modules.end()) {
             g_modules.erase(it);
@@ -1560,7 +1561,7 @@ static WINAPI ASN1error_e tt_ASN1_CreateEncoder(
 
     bool ok = false;
     {
-        tt::ScopedLock l(g_asn1_lock);
+        tt::SysvScopedLock l(g_asn1_lock);
         if (tt::try_hash_insert_probe(g_encoders)) {
             g_encoders.insert(impl);
             ok = true;
@@ -1582,7 +1583,7 @@ static WINAPI void tt_ASN1_CloseEncoder(ASN1encoding_t pEncoderInfo)
     auto *impl = (EncoderImpl *)pEncoderInfo;
     bool owned = false;
     {
-        tt::ScopedLock l(g_asn1_lock);
+        tt::SysvScopedLock l(g_asn1_lock);
         auto it = g_encoders.find(impl);
         if (it != g_encoders.end()) {
             g_encoders.erase(it);
@@ -1607,7 +1608,7 @@ static WINAPI void tt_ASN1_CloseEncoder2(ASN1encoding_t pEncoderInfo)
     ASN1octet_t *buf_to_free = nullptr;
     bool owned = false;
     {
-        tt::ScopedLock l(g_asn1_lock);
+        tt::SysvScopedLock l(g_asn1_lock);
         auto it = g_encoders.find(impl);
         if (it != g_encoders.end()) {
             g_encoders.erase(it);
@@ -1656,7 +1657,7 @@ static WINAPI ASN1error_e tt_ASN1_Encode(
     ASN1PerEncFun_t per_fn = nullptr;
     ASN1error_e lookup_err = ASN1_SUCCESS_;
     {
-        tt::ScopedLock l(g_asn1_lock);
+        tt::SysvScopedLock l(g_asn1_lock);
         if (g_modules.find(mod) == g_modules.end()) {
             lookup_err = ASN1_ERR_BADARGS_;
         } else {
@@ -1761,7 +1762,7 @@ static WINAPI ASN1error_e tt_ASN1_Encode(
         tt_mutex_unlock_plain(&g_asn1_lock);
     }, true);
     {
-        tt::ScopedLock l(g_asn1_lock);
+        tt::SysvScopedLock l(g_asn1_lock);
         if (g_encoders.find(impl) == g_encoders.end()) {
             delete eg;
             return ASN1_ERR_BADARGS_;
@@ -1796,7 +1797,7 @@ static WINAPI ASN1error_e tt_ASN1_Encode(
     ASN1octet_t *close_buf = nullptr;
     bool do_free = false;
     {
-        tt::ScopedLock l(g_asn1_lock);
+        tt::SysvScopedLock l(g_asn1_lock);
         if (impl->pins > 0) impl->pins--;
         if (impl->pins == 0 && impl->closing) {
             do_free = true;
@@ -1852,7 +1853,7 @@ static WINAPI ASN1error_e tt_ASN1_CreateDecoderEx(
     }
 
     {
-        tt::ScopedLock l(g_asn1_lock);
+        tt::SysvScopedLock l(g_asn1_lock);
         if (!tt::try_hash_insert_probe(g_decoders)) {
             l.unlock();
             free(impl);
@@ -1864,7 +1865,7 @@ static WINAPI ASN1error_e tt_ASN1_CreateDecoderEx(
     if (!tt_poke_copy(ppDecoderInfo, &dec_out, sizeof dec_out)) {
         bool owned = false;
         {
-            tt::ScopedLock l(g_asn1_lock);
+            tt::SysvScopedLock l(g_asn1_lock);
             auto it = g_decoders.find(impl);
             if (it != g_decoders.end()) {
                 impl->pub.dwFlags &= ~ASN1DECODE_AUTOFREEBUFFER_;
@@ -1898,7 +1899,7 @@ static WINAPI void tt_ASN1_CloseDecoder(ASN1decoding_t pDecoderInfo)
     ASN1octet_t *buf_to_free = nullptr;
     bool owned = false;
     {
-        tt::ScopedLock l(g_asn1_lock);
+        tt::SysvScopedLock l(g_asn1_lock);
         auto it = g_decoders.find(impl);
         if (it != g_decoders.end()) {
             g_decoders.erase(it);
@@ -1926,7 +1927,7 @@ static WINAPI void tt_ASN1_FreeDecoded(ASN1decoding_t pDecoderInfo, void *pDataS
     if (pDecoderInfo && valid_dec(pDecoderInfo) && nPduNum != ASN1DECFREE_NON_PDU_ID_) {
         ASN1module_t mod = pDecoderInfo->module;
         if (mod) {
-            tt::ScopedLock l(g_asn1_lock);
+            tt::SysvScopedLock l(g_asn1_lock);
             if (g_modules.find(mod) != g_modules.end()) {
                 auto *m = (ModuleImpl *)mod;
                 if (nPduNum < m->cpdus && m->free_fns)
@@ -1963,7 +1964,7 @@ static WINAPI ASN1error_e tt_ASN1_Decode(
         tt_mutex_unlock_plain(&g_asn1_lock);
     }, true);
     {
-        tt::ScopedLock l(g_asn1_lock);
+        tt::SysvScopedLock l(g_asn1_lock);
         if (g_decoders.find(impl) == g_decoders.end() || pDecoderInfo->magic != ASN1_DEC_MAGIC)
             return ASN1_ERR_BADARGS_;
         impl->pins++;
@@ -1992,7 +1993,7 @@ static WINAPI ASN1error_e tt_ASN1_Decode(
         goto done;
     }
     {
-        tt::ScopedLock l(g_asn1_lock);
+        tt::SysvScopedLock l(g_asn1_lock);
         if (g_modules.find(mod) == g_modules.end()) {
             lookup_err = ASN1_ERR_BADARGS_;
         } else {
@@ -2060,7 +2061,7 @@ static WINAPI ASN1error_e tt_ASN1_Decode(
     {
         bool closed = false;
         {
-            tt::ScopedLock l(g_asn1_lock);
+            tt::SysvScopedLock l(g_asn1_lock);
             closed = impl->closing;
         }
         if (closed) {
@@ -2094,7 +2095,7 @@ done:
     ASN1octet_t *close_buf = nullptr;
     bool do_free = false;
     {
-        tt::ScopedLock l(g_asn1_lock);
+        tt::SysvScopedLock l(g_asn1_lock);
         if (impl->pins > 0) impl->pins--;
         if (impl->pins == 0 && impl->closing) {
             do_free = true;
@@ -2237,7 +2238,7 @@ static WINAPI ASN1error_e tt_ASN1_CreateWorld(ASN1module_t pModule, void **ppWor
     e = tt_ASN1_CreateDecoder(pModule, &w->dec, nullptr, 0, nullptr);
     if (e < 0) { tt_ASN1_CloseEncoder2(w->enc); free(w); return e; }
     {
-        tt::ScopedLock l(g_asn1_lock);
+        tt::SysvScopedLock l(g_asn1_lock);
         if (!tt::try_hash_insert_probe(g_worlds)) {
             l.unlock();
             tt_ASN1_CloseEncoder2(w->enc);
@@ -3050,7 +3051,7 @@ static WINAPI int tt_ASN1CEREncBeginBlk(ASN1encoding_t enc, ASN1blocktype_e eBlk
     blk->cur = nullptr;
     bool inserted = false;
     {
-        tt::ScopedLock l(g_asn1_lock);
+        tt::SysvScopedLock l(g_asn1_lock);
         if (tt::try_hash_insert_probe(g_blocks)) {
             g_blocks.insert(blk);
             inserted = true;
@@ -3063,7 +3064,7 @@ static WINAPI int tt_ASN1CEREncBeginBlk(ASN1encoding_t enc, ASN1blocktype_e eBlk
     void *bptr = blk;
     if (!tt_poke_copy(ppBlk, &bptr, sizeof bptr)) {
         bool owned = false;
-        { tt::ScopedLock l(g_asn1_lock); owned = g_blocks.erase(blk) != 0; }
+        { tt::SysvScopedLock l(g_asn1_lock); owned = g_blocks.erase(blk) != 0; }
         if (owned) delete blk;
         return enc_fail(enc, ASN1_ERR_BADARGS_);
     }
@@ -3075,7 +3076,7 @@ static WINAPI int tt_ASN1CEREncNewBlkElement(void *pBlk, ASN1encoding_t *enc2)
     if (!pBlk || !enc2 || !tt_mem_writable(enc2, sizeof *enc2)) return 0;
     auto *blk = (CerBlock *)pBlk;
     {
-        tt::ScopedLock l(g_asn1_lock);
+        tt::SysvScopedLock l(g_asn1_lock);
         if (g_blocks.find(blk) == g_blocks.end()) return 0;
     }
     if (!valid_enc(blk->parent)) return 0;
@@ -3087,7 +3088,7 @@ static WINAPI int tt_ASN1CEREncNewBlkElement(void *pBlk, ASN1encoding_t *enc2)
     blk->cur = (EncoderImpl *)sub;
     if (!tt_poke_copy(enc2, &sub, sizeof sub)) {
         {
-            tt::ScopedLock l(g_asn1_lock);
+            tt::SysvScopedLock l(g_asn1_lock);
             if (g_blocks.find(blk) != g_blocks.end() && blk->cur == (EncoderImpl *)sub)
                 blk->cur = nullptr;
         }
@@ -3102,7 +3103,7 @@ static WINAPI int tt_ASN1CEREncFlushBlkElement(void *pBlk)
     if (!pBlk) return 0;
     auto *blk = (CerBlock *)pBlk;
     {
-        tt::ScopedLock l(g_asn1_lock);
+        tt::SysvScopedLock l(g_asn1_lock);
         if (g_blocks.find(blk) == g_blocks.end()) return 0;
     }
     return flush_cer_blk_cur(blk, true) ? 1 : 0;
@@ -3114,7 +3115,7 @@ static WINAPI int tt_ASN1CEREncEndBlk(void *pBlk)
     auto *blk = (CerBlock *)pBlk;
     bool owned = false;
     {
-        tt::ScopedLock l(g_asn1_lock);
+        tt::SysvScopedLock l(g_asn1_lock);
         auto it = g_blocks.find(blk);
         if (it != g_blocks.end()) {
             g_blocks.erase(it);

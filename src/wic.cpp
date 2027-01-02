@@ -8,6 +8,7 @@
  * Titania's own: libpng, libjpeg-turbo (dlopen) and Titania's GIF/BMP/ICO/TIFF/DDS code.
  */
 #include "wic.h"
+#include "util/sysv_lock.h"
 #include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
@@ -226,7 +227,7 @@ public:
     ~WicStream()
     {
         if (registered) {
-            tt::ScopedLock l(g_wic_stream_lock);
+            tt::SysvScopedLock l(g_wic_stream_lock);
             wic_live_streams().erase(static_cast<const IWICStream_ *>(this));
             registered = false;
         }
@@ -238,7 +239,7 @@ public:
         auto *self = static_cast<WicStream *>(p);
         if (!self || tt_unwind_ending) return;
         if (self->registered) {
-            tt::ScopedLock l(g_wic_stream_lock);
+            tt::SysvScopedLock l(g_wic_stream_lock);
             wic_live_streams().erase(static_cast<const IWICStream_ *>(self));
             self->registered = false;
         }
@@ -639,7 +640,7 @@ HRESULT wic_stream_head(IStream_ *s, BYTE *head, ULONG max, ULONG *got)
 static WicStream *wic_stream_try_pin(IStream_ *s)
 {
     if (!s) return nullptr;
-    tt::ScopedLock l(g_wic_stream_lock);
+    tt::SysvScopedLock l(g_wic_stream_lock);
     auto &live = wic_live_streams();
     if (!live.count(static_cast<const void *>(s))) return nullptr;
     WicStream *ws = static_cast<WicStream *>(static_cast<IWICStream_ *>(s));
@@ -821,7 +822,7 @@ public:
         if (!ok) return E_INVALIDARG;
         WICColor *p = nullptr;
         if (!copy_colors_fallible(c.data(), c.size(), &p)) return E_OUTOFMEMORY;
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         replace_colors_locked(p, c.size(), t);
         return S_OK;
     }
@@ -832,7 +833,7 @@ public:
         WICColor *p = nullptr;
         bool faulted = false;
         if (!copy_colors_fallible(c, n, &p, true, &faulted)) return faulted ? E_INVALIDARG : E_OUTOFMEMORY;
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         replace_colors_locked(p, n, WICBitmapPaletteTypeCustom);
         return S_OK;
     }
@@ -852,7 +853,7 @@ public:
         if (c.empty()) return E_OUTOFMEMORY;
         WICColor *p = nullptr;
         if (!copy_colors_fallible(c.data(), c.size(), &p)) return E_OUTOFMEMORY;
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         replace_colors_locked(p, c.size(), WICBitmapPaletteTypeCustom);
         return S_OK;
     }
@@ -863,7 +864,7 @@ public:
         DWORD t; std::vector<WICColor> c = wic_palette_get(p, &t);
         WICColor *buf = nullptr;
         if (!copy_colors_fallible(c.data(), c.size(), &buf)) return E_OUTOFMEMORY;
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         replace_colors_locked(buf, c.size(), t);
         return S_OK;
     }
@@ -886,7 +887,7 @@ public:
         WICColor *heap_buf = nullptr;
         UINT k = 0;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             k = std::min<UINT>(n, (UINT)ncolors);
             if (k <= 256) {
                 if (k) memcpy(stack_buf, colors, (size_t)k * sizeof(WICColor));
@@ -1188,7 +1189,7 @@ public:
         std::vector<WICColor> snap;
         DWORD snap_type = WICBitmapPaletteTypeCustom;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             /* an indexed bitmap always has a palette, empty until set (Win11 26100) */
             if (!has_pal && !(pf->flags & PF_INDEXED)) return WINCODEC_ERR_PALETTEUNAVAILABLE;
             if (!pal.empty() && !tt::try_vec_grow(snap, pal.size())) return E_OUTOFMEMORY;
@@ -1220,13 +1221,13 @@ public:
             return E_INVALIDARG;
         bool wr = flags & WICBitmapLockWrite;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (writer || (wr && readers)) return WINCODEC_ERR_ALREADYLOCKED;
             if (wr) writer = true; else readers++;
         }
         BitmapLock *lk = new (std::nothrow) BitmapLock(this, r, wr);
         if (!lk) {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (wr) writer = false; else readers--;
             return E_OUTOFMEMORY;
         }
@@ -1242,7 +1243,7 @@ public:
         if (!tt_probe_com_iface(p, 10, true)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IWICBitmap_ *>(this));
         DWORD t; std::vector<WICColor> c = wic_palette_get(p, &t);
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         pal = std::move(c); pal_type = t; has_pal = true;
         return S_OK;
     }
@@ -1252,7 +1253,7 @@ public:
 BitmapLock::BitmapLock(Bitmap *b, const WICRect &r, bool w) : bmp(b), rc(r), write(w) { b->AddRef(); }
 BitmapLock::~BitmapLock()
 {
-    { tt::ScopedLock l(bmp->lock); if (write) bmp->writer = false; else bmp->readers--; }
+    { tt::SysvScopedLock l(bmp->lock); if (write) bmp->writer = false; else bmp->readers--; }
     bmp->Release();
 }
 HRESULT WINAPI WIC_NOSP BitmapLock::GetSize(UINT *w, UINT *h)
@@ -1445,7 +1446,7 @@ public:
         if (!st) return E_OUTOFMEMORY;
         tt::UnwindUndo st_undo(st, [](void *x) { delete static_cast<InitState *>(x); });
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (src || init_attempted) { st_undo.end(); delete st; return WINCODEC_ERR_WRONGSTATE; }
             init_attempted = true;
         }
@@ -1498,7 +1499,7 @@ public:
         if (p) p->Release();
         if (SUCCEEDED(res)) {
             {
-                tt::ScopedLock l(lock);
+                tt::SysvScopedLock l(lock);
                 spal = std::move(st->spal);
                 dpal = std::move(st->dpal);
                 dpal_type = local_dpal_type;
@@ -1856,7 +1857,7 @@ public:
         if (hr != S_OK || !r.Width || !r.Height) return hr;
         bool ready = false;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             ready = scaled;
         }
         if (ready) return wic_copy_rect(out.p, ostride, w, h, pf->bpp, &r, stride, size, buf);
@@ -1867,7 +1868,7 @@ public:
         UINT local_stride = 0;
         if (FAILED(hr = scale_from(*local_cache, local_out, local_stride))) return hr;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (!scaled) {
                 std::swap(out.p, local_out.p);
                 std::swap(out.n, local_out.n);
@@ -1888,12 +1889,12 @@ public:
             self->initializing = false;
         }, /*at_end=*/true);
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (src || initializing) return WINCODEC_ERR_WRONGSTATE;
             initializing = true;
             init_undo.held(this);
         }
-        auto fail = [&](HRESULT hr) { tt::ScopedLock l(lock); initializing = false; init_undo.end(); return hr; };
+        auto fail = [&](HRESULT hr) { tt::SysvScopedLock l(lock); initializing = false; init_undo.end(); return hr; };
         GUID g; HRESULT hr;
         { tt::AppCall app; hr = s->GetPixelFormat(&g); }
         if (FAILED(hr)) return fail(hr);
@@ -1903,7 +1904,7 @@ public:
         { tt::AppCall app; s->AddRef(); }
         refs.hold(s, [](void *q) { tt::com_release_safe(static_cast<IWICBitmapSource_ *>(q)); });
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             w = nw; h = nh; mode = m; pf = p;
             __atomic_store_n(&src, s, __ATOMIC_RELEASE);
             initializing = false;
@@ -2074,19 +2075,19 @@ public:
         if ((hr = wic_check_rect(rc, ow, oh, pf->bpp, stride, size, buf, &r)) != S_OK || !r.Width || !r.Height) return hr;
         bool need = false;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             need = !cache.done;
         }
         if (need) {
             tt::Box<SourceCache> local;
             if (!local) return E_OUTOFMEMORY;
             if (FAILED(hr = local->get(cur, pf))) return hr;
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (!cache.done) cache.adopt(*local);
         }
         bool ready = false;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             ready = cache.done;
         }
         if (!ready) return E_FAIL;
@@ -2133,12 +2134,12 @@ public:
             self->initializing = false;
         }, /*at_end=*/true);
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (src || initializing) return WINCODEC_ERR_WRONGSTATE;
             initializing = true;
             init_undo.held(this);
         }
-        auto fail = [&](HRESULT hr) { tt::ScopedLock l(lock); initializing = false; init_undo.end(); return hr; };
+        auto fail = [&](HRESULT hr) { tt::SysvScopedLock l(lock); initializing = false; init_undo.end(); return hr; };
         GUID g; HRESULT hr;
         { tt::AppCall app; hr = s->GetPixelFormat(&g); }
         if (FAILED(hr)) return fail(hr);
@@ -2148,7 +2149,7 @@ public:
         { tt::AppCall app; s->AddRef(); }
         refs.hold(s, [](void *q) { tt::com_release_safe(static_cast<IWICBitmapSource_ *>(q)); });
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             opt = o; pf = p;
             __atomic_store_n(&src, s, __ATOMIC_RELEASE);
             initializing = false;
@@ -2273,12 +2274,12 @@ public:
             self->initializing = false;
         }, /*at_end=*/true);
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (conv || initializing) return WINCODEC_ERR_WRONGSTATE;
             initializing = true;
             init_undo.held(this);
         }
-        auto fail = [&](HRESULT hr) { tt::ScopedLock l(lock); initializing = false; init_undo.end(); return hr; };
+        auto fail = [&](HRESULT hr) { tt::SysvScopedLock l(lock); initializing = false; init_undo.end(); return hr; };
         IWICFormatConverter_ *c = nullptr;
         HRESULT hr = wic_create_converter(&c);
         if (FAILED(hr) || !c) return fail(FAILED(hr) ? hr : E_OUTOFMEMORY);
@@ -2286,7 +2287,7 @@ public:
         hr = c->Initialize(s, &dst_fmt, 0, nullptr, 0, WICBitmapPaletteTypeMedianCut);
         if (FAILED(hr)) { c_undo.end(); c->Release(); return fail(hr); }
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             __atomic_store_n(&conv, c, __ATOMIC_RELEASE);
             initializing = false;
             init_undo.end();

@@ -18,6 +18,7 @@
  * the SCM and to services follows their security descriptors (service_grant).
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "custom_kinds.h"
 #include "util/handle_rights.h"
 #include "fingerprint.h"
@@ -1185,7 +1186,7 @@ bool hold_service(const std::string &name)
     std::string key = lower(name);
     const std::string cpath = conf_path(name);
     const off_t hat = handles_at(key);
-    tt::ScopedLock lk(g_svc_lock);
+    tt::SysvScopedLock lk(g_svc_lock);
     auto it = g_open_refs.find(key);
     const int n = (it != g_open_refs.end()) ? it->second : 0;
     const bool busy = !n && !tt_byte_lock(handles_fd(), hat, F_RDLCK) && (errno == EAGAIN || errno == EACCES);
@@ -1236,7 +1237,7 @@ void destroy_svc(void *p)
     std::string last;
     bool still_firing = false;
     {
-        tt::ScopedLock lk(g_svc_lock);
+        tt::SysvScopedLock lk(g_svc_lock);
         cancel_svc_watches_locked(sh);
         while (sh->firing > 0 && !tt_process_only_exiter())
             tt_cond_wait_look(&g_svc_fire_cv, &g_svc_lock);
@@ -2676,7 +2677,7 @@ static DWORD host_pid(int g, bool wait)
     const int i = g + 1, b = g >= 0;
     const pid_t me = (pid_t)syscall(SYS_gettid);
     {
-        tt::ScopedLock l(mu[b]);
+        tt::SysvScopedLock l(mu[b]);
         for (;;) {
             if (pid[i] && start[i] && tt_proc_start((pid_t)pid[i]) == start[i]) return pid[i];
             /* (no retry from a process whose start failed: no program to run) */
@@ -2710,7 +2711,7 @@ static DWORD host_pid(int g, bool wait)
     }
     uint64_t st = got ? tt_proc_start((pid_t)got) : 0;
     {
-        tt::ScopedLock l(mu[b]);
+        tt::SysvScopedLock l(mu[b]);
         if (local_failed) failed[b] = true;
         if (got || starter[i] == me) {
             pid[i] = got; start[i] = st;
@@ -2840,7 +2841,7 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
         else (void)write_atomic(started_path(), keep, false);
     };
     {
-        tt::ScopedLock lk(g_fail_lock);
+        tt::SysvScopedLock lk(g_fail_lock);
         for (const status &c : g_fail_commands) {
             if (seen_pids.count(c.pid)) continue;
             int pfd = pidfd_of(c);
@@ -3066,7 +3067,7 @@ struct failure_watch {
             if (!ok) tt_log("service %s: its failure command cannot run (error %u): %s\n", j->name.c_str(), tt_get_last_error(), j->command.c_str());
             else {
                 status c; c.pid = tt_linux_id(pi.pid); c.start = tt_proc_start((pid_t)c.pid); c.has_start = true;
-                tt::ScopedLock lk(g_fail_lock);
+                tt::SysvScopedLock lk(g_fail_lock);
                 std::erase_if(g_fail_commands, [](const status &x) { return !alive(x); });
                 if (tt::try_vec_grow(g_fail_commands, g_fail_commands.size() + 1u))
                     g_fail_commands.push_back(c);
@@ -4069,7 +4070,7 @@ static std::unordered_map<DWORD, ResumeSlot> g_resume;
 static uint16_t g_resume_tag = 0;   /* advances on retire (1..0xFFFF) so retired handles are not immediately reused */
 static DWORD resume_handle(DWORD pos, const std::string &last)
 {
-    tt::ScopedLock l(g_resume_lock);
+    tt::SysvScopedLock l(g_resume_lock);
     DWORD lo = pos & 0xFFFFu;
     DWORD start_h = ((DWORD)g_resume_tag << 16) | lo;
     if (!start_h) start_h = 0x10000u | lo;
@@ -4094,7 +4095,7 @@ static DWORD resume_handle(DWORD pos, const std::string &last)
 static void resume_erase(DWORD h)
 {
     if (!h) return;
-    tt::ScopedLock l(g_resume_lock);
+    tt::SysvScopedLock l(g_resume_lock);
     auto it = g_resume.find(h);
     if (it != g_resume.end()) {
         if (it->second.refs > 1u) it->second.refs--;
@@ -4106,7 +4107,7 @@ static void resume_erase(DWORD h)
 }
 static size_t resume_start(DWORD h, const std::vector<view> &list)
 {
-    tt::ScopedLock l(g_resume_lock);
+    tt::SysvScopedLock l(g_resume_lock);
     auto it = g_resume.find(h);
     if (it == g_resume.end()) return std::min<size_t>(h & 0xFFFF, list.size());
     return std::upper_bound(list.begin(), list.end(), it->second.last, [](const std::string &n, const view &v) { return strcasecmp(n.c_str(), v.name.c_str()) < 0; }) - list.begin();
@@ -4314,7 +4315,7 @@ DWORD disp_start_service(disp_state *d, const std::string &svc_name, DWORD svc_t
     r->argv.pop_back();
     bool oom = false;
     {
-        tt::ScopedLock dl(d->lock);
+        tt::SysvScopedLock dl(d->lock);
         if (!tt::try_vec_grow(d->active, d->active.size() + 1) ||
             !tt::try_vec_grow(d->retired, d->retired.size() + d->active.size() + 1)) {
             oom = true;
@@ -4334,7 +4335,7 @@ DWORD disp_start_service(disp_state *d, const std::string &svc_name, DWORD svc_t
         DWORD err = tt_get_last_error();
         if (!err) err = ERROR_NOT_ENOUGH_MEMORY;
         {
-            tt::ScopedLock dl(d->lock);
+            tt::SysvScopedLock dl(d->lock);
             auto it = std::find(d->active.begin(), d->active.end(), r);
             if (it != d->active.end()) d->active.erase(it);
         }
@@ -4411,13 +4412,13 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
         tt_set_last_error(err);
         return FALSE;
     }
-    auto has_active = [&] { tt::ScopedLock dl(d->lock); return !d->active.empty(); };
+    auto has_active = [&] { tt::SysvScopedLock dl(d->lock); return !d->active.empty(); };
     tt::UnwindUndo disp_undo(d, [](void *p) {
         auto *ds = (disp_state *)p;
         int old_ls = -1, old_sfd = -1;
         std::string sp;
         {
-            tt::ScopedLock dl(ds->lock);
+            tt::SysvScopedLock dl(ds->lock);
             old_ls = ds->ls; ds->ls = -1;
             sp = std::move(ds->sun_path);
             ds->sun_path_buf[0] = '\0';
@@ -4450,7 +4451,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
         { tt_known_wait known; n = tt_poll_eintr(p, 2, sfd < 0 ? 200 : -1); }
         if (n <= 0) continue;   /* (200 ms: no descriptor left for the eventfd) */
         if (p[0].revents & ~POLLIN) {
-            tt::ScopedLock dl(d->lock);
+            tt::SysvScopedLock dl(d->lock);
             if (d->sun_path_buf[0]) { unlink(d->sun_path_buf); d->sun_path_buf[0] = '\0'; }
             d->sun_path.clear();
             d->ls = -1;
@@ -4500,7 +4501,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
                             char b[32]; snprintf(b, sizeof b, "badproto\t%d\n", CTL_PROTO);
                             ctl_write(c, b);
                         } else {
-                            tt::ScopedLock dl(d->lock);
+                            tt::SysvScopedLock dl(d->lock);
                             for (running *x : d->active) {
                                 if (target.empty() || !strcasecmp(x->name.c_str(), target.c_str())) { ctrl_r = x; break; }
                             }
@@ -4518,7 +4519,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
                 handler_ex hex; handler_plain h; void *ctx;
                 bool again;
                 {
-                    tt::ScopedLock l(ctrl_r->lock);
+                    tt::SysvScopedLock l(ctrl_r->lock);
                     hex = ctrl_r->hex; h = ctrl_r->h; ctx = ctrl_r->ctx;
                     again = ctrl_code == 1 && ctrl_r->stop_sent;
                     if (ctrl_code == 1 && (hex || h)) ctrl_r->stop_sent = true;
@@ -4542,7 +4543,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
         int old_ls = -1, old_sfd = -1;
         std::string sp;
         {
-            tt::ScopedLock dl(d->lock);
+            tt::SysvScopedLock dl(d->lock);
             disp_end.end();
             disp_undo.end();
             old_ls = d->ls; d->ls = -1;
@@ -4568,12 +4569,12 @@ static void *register_handler(const std::string &name, handler_ex hex, handler_p
     if (!d) { tt_set_last_error(ERROR_SERVICE_DOES_NOT_EXIST); return nullptr; }
     running *r = nullptr;
     {
-        tt::ScopedLock dl(d->lock);
+        tt::SysvScopedLock dl(d->lock);
         for (running *x : d->active) if (!strcasecmp(x->name.c_str(), name.c_str())) { r = x; break; }
         if (!r && d->active.size() == 1 && !(d->active[0]->st.type & 0x20u)) r = d->active[0];
     }
     if (!r) { tt_set_last_error(ERROR_SERVICE_DOES_NOT_EXIST); return nullptr; }
-    { tt::ScopedLock l(r->lock); r->hex = hex; r->h = h; r->ctx = ctx; }
+    { tt::SysvScopedLock l(r->lock); r->hex = hex; r->h = h; r->ctx = ctx; }
     return r;
 }
 static WINAPI void *tt_RegisterServiceCtrlHandlerExW(const WCHAR *n, handler_ex h, void *ctx)
@@ -4623,7 +4624,7 @@ static WINAPI BOOL tt_SetServiceStatus(void *h, const DWORD *st)
     uint64_t gen;
     DWORD err = 0;
     {
-        tt::ScopedLock l(r->lock);
+        tt::SysvScopedLock l(r->lock);
         bool pending = (local[1] == SVC_START_PENDING || local[1] == SVC_STOP_PENDING ||
                         local[1] == SVC_CONTINUE_PENDING || local[1] == SVC_PAUSE_PENDING);
         r->st.type = local[0]; r->st.state = local[1]; r->st.controls = local[2]; r->st.exit = local[3]; r->st.specific = local[4];
@@ -4636,7 +4637,7 @@ static WINAPI BOOL tt_SetServiceStatus(void *h, const DWORD *st)
         gen = ++r->state_gen;
     }
     {
-        tt::ScopedLock io(r->io_lock);
+        tt::SysvScopedLock io(r->io_lock);
         if (gen > r->flushed_gen) {
             err = write_status(r->name, snap);
             r->flushed_gen = gen;
@@ -4648,7 +4649,7 @@ static WINAPI BOOL tt_SetServiceStatus(void *h, const DWORD *st)
         __atomic_store_n(&r->stopped, true, __ATOMIC_RELEASE);
         disp_state *d = __atomic_load_n(&g_disp, __ATOMIC_ACQUIRE);
         if (d) {
-            tt::ScopedLock dl(d->lock);
+            tt::SysvScopedLock dl(d->lock);
             auto it = std::find(d->active.begin(), d->active.end(), r);
             if (it != d->active.end()) {
                 d->active.erase(it);
@@ -4769,7 +4770,7 @@ static WINAPI void *tt_LockServiceDatabase(HANDLE scm)
     DWORD ulen = 256;
     auto gun = SVC_ADV("GetUserNameW", BOOL (WINAPI *)(WCHAR *, DWORD *));
     std::string owner = (gun && gun(user, &ulen)) ? w8(user) : "Administrator";
-    tt::ScopedLock l(scm_db_lock);
+    tt::SysvScopedLock l(scm_db_lock);
     if (active_db_lock) { tt_set_last_error(1055 /* ERROR_SERVICE_DATABASE_LOCKED */); return nullptr; }
     auto *obj = new (std::nothrow) scm_lock_obj{ 0x4B434C53 };
     if (!obj) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
@@ -4782,7 +4783,7 @@ static WINAPI void *tt_LockServiceDatabase(HANDLE scm)
 static WINAPI BOOL tt_UnlockServiceDatabase(void *lock)
 {
     if (!lock) { tt_set_last_error(1071 /* ERROR_INVALID_SERVICE_LOCK */); return FALSE; }
-    tt::ScopedLock l(scm_db_lock);
+    tt::SysvScopedLock l(scm_db_lock);
     if (!active_db_lock || lock != active_db_lock) { tt_set_last_error(1071 /* ERROR_INVALID_SERVICE_LOCK */); return FALSE; }
     delete active_db_lock;
     active_db_lock = nullptr;
@@ -4801,7 +4802,7 @@ template <class C> static BOOL query_lock_status(HANDLE scm, QSLS_<C> *out, DWOR
     std::string owner;
     DWORD dur = 0;
     {
-        tt::ScopedLock l(scm_db_lock);
+        tt::SysvScopedLock l(scm_db_lock);
         if (active_db_lock) {
             locked = true;
             owner = active_db_lock_owner;
@@ -5038,7 +5039,7 @@ void *svc_watch_thread(void *)
         struct Seen { svc_handle *sh; uint64_t id; std::string name; int builtin; DWORD mask; std::map<std::string, std::string> known; Sight r; std::string names; };
         std::vector<Seen> seen;
         {
-            tt::ScopedLock lk(g_svc_lock);
+            tt::SysvScopedLock lk(g_svc_lock);
             for (auto it = g_svc_watches.begin(); it != g_svc_watches.end(); ) {
                 tt_thread *t = it->second.th_obj->u.thread.t;
                 if (t && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) { ++it; continue; }
@@ -5073,7 +5074,7 @@ void *svc_watch_thread(void *)
         std::vector<Seen *> what;
         bool can_fire = tt::try_vec_grow(fire, seen.size()) && tt::try_vec_grow(what, seen.size());
         {
-            tt::ScopedLock lk(g_svc_lock);
+            tt::SysvScopedLock lk(g_svc_lock);
             for (Seen &x : seen) {
                 auto it = g_svc_watches.find(x.sh);
                 if (it == g_svc_watches.end() || it->second.id != x.id) continue;   /* cancelled or replaced meanwhile */
@@ -5096,7 +5097,7 @@ void *svc_watch_thread(void *)
             tt_object_release(fire[i].th_obj);
         }
         if (!fire.empty()) {
-            tt::ScopedLock lk(g_svc_lock);
+            tt::SysvScopedLock lk(g_svc_lock);
             for (SvcWatch &f : fire) f.sh->firing--;
             pthread_cond_broadcast(&g_svc_fire_cv);
         }
@@ -5137,7 +5138,7 @@ DWORD tt_notify_service_status_change(HANDLE h, DWORD mask, void *notify_raw, bo
     tt::Ref th = tt::handle((HANDLE)(LONG_PTR)-2, TT_OBJ_THREAD);
     if (!th || !th->u.thread.t) return ERROR_INVALID_HANDLE;
     {
-        tt::ScopedLock lk(g_svc_lock);
+        tt::SysvScopedLock lk(g_svc_lock);
         if (g_svc_watches.find(sh) != g_svc_watches.end()) return ERROR_ALREADY_REGISTERED_;
         if (scm || sh->last_notify_state == r.state) r.bit = 0;
         /* the handle's first watch sees what changes from now on, a later one also what changed since the last report */
@@ -5234,7 +5235,7 @@ void tt_log_unsupported_driver(const std::string &image_path, const std::string 
     std::string key = lower(base);
     bool should_log = false;
     {
-        tt::ScopedLock lk(g_drv_diag_lock);
+        tt::SysvScopedLock lk(g_drv_diag_lock);
         if (g_drv_diag_logged.size() < MAX_DRV_DIAG_LOGGED &&
             g_drv_diag_logged.find(key) == g_drv_diag_logged.end() &&
             tt::try_alloc_probe(sizeof(std::string) + 64u)) {

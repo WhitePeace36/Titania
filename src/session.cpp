@@ -4,6 +4,7 @@
  * combase), handle comparison and the precise interrupt-time queries.
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #define TT_CACHED_FN(dll, name) ({ \
     static void *slot_ = nullptr; \
     tt_cached_builtin(&slot_, "" dll, "" name); \
@@ -451,7 +452,7 @@ std::vector<LsaPolicyNotif> lsa_policy_notifs;
 
 HANDLE lsa_alloc_handle(bool trusted, const std::string &name)
 {
-    tt::ScopedLock l(lsa_lock);
+    tt::SysvScopedLock l(lsa_lock);
     constexpr uintptr_t kMaxIds = (UINTPTR_MAX >> 2) - 2u;
     if (lsa_handles.size() >= kMaxIds) return nullptr;
     if (!tt::try_hash_insert_probe(lsa_handles, name.size())) return nullptr;
@@ -474,7 +475,7 @@ void *lsa_ret_alloc(size_t n)
 {
     void *p = calloc(1, n ? n : 1);
     if (p) {
-        tt::ScopedLock l(lsa_lock);
+        tt::SysvScopedLock l(lsa_lock);
         if (!lsa_return_bufs.count(p) && !tt::try_hash_insert_probe(lsa_return_bufs)) {
             l.unlock();
             free(p);
@@ -488,7 +489,7 @@ bool lsa_ret_free(void *p)
 {
     if (!p) return true;
     {
-        tt::ScopedLock l(lsa_lock);
+        tt::SysvScopedLock l(lsa_lock);
         auto it = lsa_return_bufs.find(p);
         if (it == lsa_return_bufs.end()) return false;
         lsa_return_bufs.erase(it);
@@ -568,7 +569,7 @@ static WINAPI LONG tt_LsaRegisterLogonProcess(void *proc_name, HANDLE *h, ULONG 
 static WINAPI LONG tt_LsaDeregisterLogonProcess(HANDLE h)
 {
     if (!h) return ST_INVALID_HANDLE_;
-    tt::ScopedLock l(lsa_lock);
+    tt::SysvScopedLock l(lsa_lock);
     auto it = lsa_handles.find((uintptr_t)h);
     if (it == lsa_handles.end()) return ST_INVALID_HANDLE_;
     lsa_handles.erase(it);
@@ -1064,7 +1065,7 @@ static WINAPI LONG tt_LsaRegisterPolicyChangeNotification(int cls, HANDLE evt)
     tt::Ref obj = tt::handle(evt);
     if (!obj) return ST_INVALID_HANDLE_;
     if (obj->type != TT_OBJ_EVENT) return ST_OBJECT_TYPE_MISMATCH_;
-    tt::ScopedLock l(lsa_lock);
+    tt::SysvScopedLock l(lsa_lock);
     /* Prune stale entries whose event handles were closed without unregistering */
     std::erase_if(lsa_policy_notifs, [](const LsaPolicyNotif &e) {
         tt::Ref cur = tt::handle(e.evt);
@@ -1132,7 +1133,7 @@ uint64_t wts_last_start;      /* a bus that is not there is asked again at most 
 int wts_locked = -1, wts_active = -1;   /* -1: not known yet */
 void wts_post(unsigned code)
 {
-    tt::ScopedLock l(wts_lock);
+    tt::SysvScopedLock l(wts_lock);
     for (size_t i = wts_regs.size(); i-- > 0;)
         if (!tt_post_native(wts_regs[i].h, WM_WTSSESSION_CHANGE_, code, 1) && !tt_window_get(wts_regs[i].h)) {
             if (i + 1 < wts_regs.size()) wts_regs[i] = wts_regs.back();
@@ -1277,7 +1278,7 @@ DBusConnection *wts_connect()
 }
 void wts_no_bus(bool lost)
 {
-    tt::ScopedLock l(wts_lock);
+    tt::SysvScopedLock l(wts_lock);
     wts_bus = false;
     if (lost) wts_last_start = 0;   /* the next registration asks at once */
     if (wts_kick < 0) wts_kick = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -1307,7 +1308,7 @@ void *wts_thread(void *)
             }
         }
         if (!c) {   /* only the mains and the batteries are left. A later registration connects, or starts the thread, again */
-            tt::ScopedLock l(wts_lock);
+            tt::SysvScopedLock l(wts_lock);
             if (!wts_bus && (events < 0 || !tt_power_supply_wanted())) { wts_started = false; break; }
         }
         struct pollfd p[3] = { { bus, POLLIN, 0 }, { events, POLLIN, 0 }, { c ? -1 : wts_kick, POLLIN, 0 } };
@@ -1322,7 +1323,7 @@ void *wts_thread(void *)
 }
 void tt_session_watch(bool supply)
 {
-    tt::ScopedLock l(wts_lock);
+    tt::SysvScopedLock l(wts_lock);
     if (wts_started && wts_bus) return;
     if ((wts_started || !supply) && wts_last_start && tt_tick_ms() - wts_last_start < 5000) return;
     wts_last_start = tt_tick_ms();
@@ -1358,7 +1359,7 @@ static WINAPI BOOL tt_WTSRegisterSessionNotification(HWND h, DWORD flags)
 static WINAPI BOOL tt_WTSUnRegisterSessionNotification(HWND h)
 {
     if (!h || !tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt::ScopedLock l(wts_lock);
+    tt::SysvScopedLock l(wts_lock);
     for (size_t i = 0; i < wts_regs.size(); i++)
         if (wts_regs[i].h == h) {
             if (!--wts_regs[i].count) { if (i + 1 < wts_regs.size()) wts_regs[i] = wts_regs.back(); wts_regs.pop_back(); }
@@ -1383,7 +1384,7 @@ void *wts_alloc(size_t n, WtsAllocKind kind = WtsAllocKind::Generic)
 {
     void *p = calloc(1, n ? n : 1);
     if (p) {
-        tt::ScopedLock l(wts_srv_lock);
+        tt::SysvScopedLock l(wts_srv_lock);
         if (!wts_allocs.count(p) && !tt::try_hash_insert_probe(wts_allocs)) {
             l.unlock();
             free(p);
@@ -1456,7 +1457,7 @@ HANDLE wts_open_server_impl(const std::string &name, bool has_name, bool is_ex)
         return nullptr;
     }
     srv_name.assign(src_name);
-    tt::ScopedLock l(wts_srv_lock);
+    tt::SysvScopedLock l(wts_srv_lock);
     constexpr uintptr_t kMaxIds = (UINTPTR_MAX >> 2) - 2u;
     if (wts_srv_handles.size() >= kMaxIds || !tt::try_hash_insert_probe(wts_srv_handles, srv_name.size())) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -1778,7 +1779,7 @@ static WINAPI HANDLE tt_WTSOpenServerExA(const char *name)
 static WINAPI void tt_WTSCloseServer(HANDLE srv)
 {
     if (!srv) return;
-    tt::ScopedLock l(wts_srv_lock);
+    tt::SysvScopedLock l(wts_srv_lock);
     wts_srv_handles.erase((uintptr_t)srv);
 }
 
@@ -2365,7 +2366,7 @@ static WINAPI BOOL tt_WTSWaitSystemEvent(HANDLE srv, DWORD mask, DWORD *flags)
     *flags = 0;
     if (mask == 0) { tt_set_last_error(0); return TRUE; }
     if (mask & 0x80000000u /* WTS_EVENT_FLUSH */) {
-        tt::ScopedLock lk(g_wts_ev_lock);
+        tt::SysvScopedLock lk(g_wts_ev_lock);
         g_wts_ev_flush_seq++;
         pthread_cond_broadcast(&g_wts_ev_cv);
         tt_set_last_error(0);
@@ -2373,7 +2374,7 @@ static WINAPI BOOL tt_WTSWaitSystemEvent(HANDLE srv, DWORD mask, DWORD *flags)
     }
     DWORD result = 0;
     {
-        tt::ScopedLock lk(g_wts_ev_lock);
+        tt::SysvScopedLock lk(g_wts_ev_lock);
         uint64_t my_flush = g_wts_ev_flush_seq;
         uint64_t my_state = g_wts_ev_state_seq;
         for (;;) {
@@ -2481,7 +2482,7 @@ BOOL wts_query_user_config_impl(const C *srv, const C *user, DWORD cls, C **out,
             dst.assign(src);
             return true;
         };
-        tt::ScopedLock l(wts_srv_lock);
+        tt::SysvScopedLock l(wts_srv_lock);
         auto it = wts_user_cfgs.find(ukey);
         if (it != wts_user_cfgs.end()) {
             const WtsUserCfg &s = it->second;
@@ -2656,7 +2657,7 @@ BOOL wts_set_user_config_impl(const C *srv, const C *user, DWORD cls, const C *b
     }
     ukey = ustr;
     for (char &c : ukey) c = (char)tolower((unsigned char)c);
-    tt::ScopedLock l(wts_srv_lock);
+    tt::SysvScopedLock l(wts_srv_lock);
     auto uit = wts_user_cfgs.find(ukey);
     if (uit == wts_user_cfgs.end()) {
         if (!tt::try_hash_insert_probe(wts_user_cfgs, ukey.size())) {
@@ -2733,7 +2734,7 @@ static WINAPI BOOL tt_WTSVirtualChannelClose(HANDLE ch)
 {
     if (!ch) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (ch == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt::ScopedLock lk(g_wts_vc_lock);
+    tt::SysvScopedLock lk(g_wts_vc_lock);
     auto it = g_wts_vchans.find((ULONG_PTR)ch);
     if (it == g_wts_vchans.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     g_wts_vchans.erase(it);
@@ -2751,7 +2752,7 @@ static WINAPI BOOL tt_WTSVirtualChannelRead(HANDLE ch, ULONG timeout, char *buf,
     std::vector<uint8_t> tmp;
     ULONG n = 0;
     {
-        tt::ScopedLock lk(g_wts_vc_lock);
+        tt::SysvScopedLock lk(g_wts_vc_lock);
         auto it = g_wts_vchans.find((ULONG_PTR)ch);
         if (it == g_wts_vchans.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         n = (ULONG)std::min<size_t>(sz, it->second.in_buf.size());
@@ -2781,7 +2782,7 @@ static WINAPI BOOL tt_WTSVirtualChannelWrite(HANDLE ch, char *buf, ULONG len, UL
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
     {
-        tt::ScopedLock lk(g_wts_vc_lock);
+        tt::SysvScopedLock lk(g_wts_vc_lock);
         if (g_wts_vchans.find((ULONG_PTR)ch) == g_wts_vchans.end()) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return FALSE;
@@ -2797,7 +2798,7 @@ static WINAPI BOOL tt_WTSVirtualChannelWrite(HANDLE ch, char *buf, ULONG len, UL
         if (!tt_peek_copy(tmp.data(), buf, (size_t)len)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     }
     {
-        tt::ScopedLock lk(g_wts_vc_lock);
+        tt::SysvScopedLock lk(g_wts_vc_lock);
         auto it = g_wts_vchans.find((ULONG_PTR)ch);
         if (it == g_wts_vchans.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         if (len) {
@@ -2848,7 +2849,7 @@ static WINAPI BOOL tt_WTSVirtualChannelQuery(HANDLE ch, DWORD cls, void **buf, D
     }
     std::vector<uint8_t> payload;
     {
-        tt::ScopedLock lk(g_wts_vc_lock);
+        tt::SysvScopedLock lk(g_wts_vc_lock);
         auto it = g_wts_vchans.find((ULONG_PTR)ch);
         if (it == g_wts_vchans.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         if (cls == 0u /* WTSVirtualClientData */) {
@@ -3214,7 +3215,7 @@ static WINAPI HRESULT tt_RegisterApplicationRestart(const WCHAR *cmd, DWORD flag
     }
     if (flags & ~0xFu) return (HRESULT)0x80070057;   /* E_INVALIDARG */
     {
-        tt::ScopedLock l(restart_lock);
+        tt::SysvScopedLock l(restart_lock);
         restart_cmd = std::move(local_cmd);
         restart_flags = flags;
         restart_registered = true;
@@ -3324,7 +3325,7 @@ static WINAPI BOOL tt_WTSIsChildSessionsEnabled(BOOL *enabled)
 {
     if (!enabled || !tt_mem_writable(enabled, sizeof(*enabled))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     bool en = false;
-    { tt::ScopedLock l(wts_srv_lock); en = wts_child_sessions_enabled; }
+    { tt::SysvScopedLock l(wts_srv_lock); en = wts_child_sessions_enabled; }
     BOOL v = en ? TRUE : FALSE;
     if (!tt_poke_copy(enabled, &v, sizeof v)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     return TRUE;

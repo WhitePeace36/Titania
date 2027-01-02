@@ -6,6 +6,7 @@
  *   - icmui (1 export): SetupColorMatchingW.
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -100,7 +101,7 @@ std::set<WinWatchObj *> dci_watches;
 extern "C" void tt_dci_dc_erase(HDC hdc)
 {
     if (!hdc || !__atomic_load_n(&dci_providers_live, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock g(dci_mu);
+    tt::SysvScopedLock g(dci_mu);
     dci_providers.erase(hdc);
     __atomic_store_n(&dci_providers_live, dci_providers.empty() ? 0u : 1u, __ATOMIC_RELEASE);
 }
@@ -111,10 +112,10 @@ static WINAPI BOOL tt_DllEntryPoint(HINSTANCE hinst, DWORD reason, void *reserve
 {
     if (reason > 3u) return FALSE;
     if (reason == 1u /* DLL_PROCESS_ATTACH */) {
-        tt::ScopedLock g(dci_mu);
+        tt::SysvScopedLock g(dci_mu);
         g_dci_hinst = hinst;
     } else if (reason == 0u /* DLL_PROCESS_DETACH */ && !reserved) {
-        tt::ScopedLock g(dci_mu);
+        tt::SysvScopedLock g(dci_mu);
         for (WinWatchObj *w : dci_watches) delete w;
         dci_watches.clear();
     }
@@ -129,7 +130,7 @@ static WINAPI HDC tt_DCIOpenProvider(void)
     if (hdc) {
         bool tracked = false;
         {
-            tt::ScopedLock g(dci_mu);
+            tt::SysvScopedLock g(dci_mu);
             if (dci_providers.count(hdc) || tt::try_alloc_probe(sizeof(HDC) + 64u)) {
                 dci_providers.insert(hdc);
                 __atomic_store_n(&dci_providers_live, 1u, __ATOMIC_RELEASE);
@@ -151,7 +152,7 @@ static WINAPI void tt_DCICloseProvider(HDC hdc)
     if (!hdc) return;
     bool owned = false;
     {
-        tt::ScopedLock g(dci_mu);
+        tt::SysvScopedLock g(dci_mu);
         owned = dci_providers.erase(hdc) > 0;
         __atomic_store_n(&dci_providers_live, dci_providers.empty() ? 0u : 1u, __ATOMIC_RELEASE);
     }
@@ -359,7 +360,7 @@ static WINAPI HANDLE tt_WinWatchOpen(HWND hwnd)
     w->hwnd = hwnd;
     bool tracked = false;
     {
-        tt::ScopedLock g(dci_mu);
+        tt::SysvScopedLock g(dci_mu);
         if (tt::try_alloc_probe(sizeof(WinWatchObj *) + 64u)) {
             dci_watches.insert(w);
             tracked = true;
@@ -375,7 +376,7 @@ static WINAPI void tt_WinWatchClose(HANDLE hWW)
     auto *w = (WinWatchObj *)hWW;
     bool owned = false;
     {
-        tt::ScopedLock g(dci_mu);
+        tt::SysvScopedLock g(dci_mu);
         owned = dci_watches.erase(w) > 0;
     }
     if (owned) delete w;
@@ -399,7 +400,7 @@ static WINAPI UINT tt_WinWatchGetClipList(HANDLE hWW, RECT *prc, UINT size, void
     auto *w = (WinWatchObj *)hWW;
     HWND hwnd = nullptr;
     {
-        tt::ScopedLock g(dci_mu);
+        tt::SysvScopedLock g(dci_mu);
         if (!dci_watches.count(w)) return 0;
         hwnd = w->hwnd;
     }
@@ -526,7 +527,7 @@ uint32_t cpsui_dlgs_live = 0;
 void cpsui_dlg_register(HWND h)
 {
     if (!h) return;
-    tt::ScopedLock g(cpsui_dlg_mu);
+    tt::SysvScopedLock g(cpsui_dlg_mu);
     if (cpsui_dlgs.find(h) != cpsui_dlgs.end()) return;
     if (!tt::try_alloc_probe(sizeof(decltype(cpsui_dlgs)::value_type) + 64u)) return;
     cpsui_dlgs.emplace(h, 0);
@@ -535,7 +536,7 @@ void cpsui_dlg_register(HWND h)
 void cpsui_dlg_unregister(HWND h)
 {
     if (!h || !__atomic_load_n(&cpsui_dlgs_live, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock g(cpsui_dlg_mu);
+    tt::SysvScopedLock g(cpsui_dlg_mu);
     cpsui_dlgs.erase(h);
     __atomic_store_n(&cpsui_dlgs_live, cpsui_dlgs.empty() ? 0u : 1u, __ATOMIC_RELEASE);
 }
@@ -1042,7 +1043,7 @@ extern "C" void tt_ui_satellites_window_destroyed(HWND h)
 {
     cpsui_dlg_unregister(h);
     if (!h || !__atomic_load_n(&mag_windows_live, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock g(mag_mu);
+    tt::SysvScopedLock g(mag_mu);
     mag_windows.erase(h);
     __atomic_store_n(&mag_windows_live, mag_windows.empty() ? 0u : 1u, __ATOMIC_RELEASE);
 }
@@ -1081,9 +1082,9 @@ TT_IMAGE_PROCS("magnification", wndproc_mag, (void *)mag_wndproc)
 
 static WINAPI BOOL tt_MagInitialize(void)
 {
-    tt::ScopedLock rg(mag_reg_mu);
+    tt::SysvScopedLock rg(mag_reg_mu);
     {
-        tt::ScopedLock g(mag_mu);
+        tt::SysvScopedLock g(mag_mu);
         if (mag_refcount > 0) { mag_refcount++; return TRUE; }
     }
     UI("user32", RegisterClassExW, WORD (WINAPI *)(const WNDCLASSEXW_mag *));
@@ -1095,17 +1096,17 @@ static WINAPI BOOL tt_MagInitialize(void)
     wc.lpszClassName = MAG_CLASS;
     WORD atom = RegisterClassExW_(&wc);
     if (!atom && tt_get_last_error() != ERROR_CLASS_ALREADY_EXISTS) return FALSE;
-    tt::ScopedLock g(mag_mu);
+    tt::SysvScopedLock g(mag_mu);
     mag_refcount++;
     return TRUE;
 }
 
 static WINAPI BOOL tt_MagUninitialize(void)
 {
-    tt::ScopedLock rg(mag_reg_mu);
+    tt::SysvScopedLock rg(mag_reg_mu);
     bool need_unreg = false;
     {
-        tt::ScopedLock g(mag_mu);
+        tt::SysvScopedLock g(mag_mu);
         if (mag_refcount <= 0) return FALSE;
         mag_refcount--;
         if (mag_refcount == 0) {
@@ -1124,7 +1125,7 @@ static WINAPI BOOL tt_MagUninitialize(void)
 static WINAPI BOOL tt_MagSetWindowSource(HWND hwnd, RECT rect)
 {
     if (!mag_valid_hwnd(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    tt::ScopedLock g(mag_mu);
+    tt::SysvScopedLock g(mag_mu);
     MagWindowState *ws = mag_get_or_create_locked(hwnd);
     if (!ws) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     ws->source = rect;
@@ -1141,7 +1142,7 @@ static WINAPI BOOL tt_MagGetWindowSource(HWND hwnd, RECT *pRect)
     }
     RECT out = { 0, 0, 0, 0 };
     {
-        tt::ScopedLock g(mag_mu);
+        tt::SysvScopedLock g(mag_mu);
         auto it = mag_windows.find(hwnd);
         if (it != mag_windows.end()) out = it->second.source;
     }
@@ -1165,7 +1166,7 @@ static WINAPI BOOL tt_MagSetWindowTransform(HWND hwnd, MAGTRANSFORM_ *pTransform
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock g(mag_mu);
+    tt::SysvScopedLock g(mag_mu);
     MagWindowState *ws = mag_get_or_create_locked(hwnd);
     if (!ws) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     ws->xform = xf;
@@ -1182,7 +1183,7 @@ static WINAPI BOOL tt_MagGetWindowTransform(HWND hwnd, MAGTRANSFORM_ *pTransform
     }
     MAGTRANSFORM_ out = mag_identity_xform();
     {
-        tt::ScopedLock g(mag_mu);
+        tt::SysvScopedLock g(mag_mu);
         auto it = mag_windows.find(hwnd);
         if (it != mag_windows.end()) out = it->second.xform;
     }
@@ -1219,7 +1220,7 @@ static WINAPI BOOL tt_MagSetWindowFilterList(HWND hwnd, DWORD dwFilterMode, int 
             return FALSE;
         }
     }
-    tt::ScopedLock g(mag_mu);
+    tt::SysvScopedLock g(mag_mu);
     MagWindowState *ws = mag_get_or_create_locked(hwnd);
     if (!ws) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     ws->filter_mode = dwFilterMode;
@@ -1240,7 +1241,7 @@ static WINAPI int tt_MagGetWindowFilterList(HWND hwnd, DWORD *pdwFilterMode, int
     int total = 0;
     std::vector<HWND> list;
     {
-        tt::ScopedLock g(mag_mu);
+        tt::SysvScopedLock g(mag_mu);
         auto it = mag_windows.find(hwnd);
         if (it != mag_windows.end()) {
             mode = it->second.filter_mode;
@@ -1285,7 +1286,7 @@ static WINAPI BOOL tt_MagSetColorEffect(HWND hwnd, MAGCOLOREFFECT_ *pEffect)
             return FALSE;
         }
     }
-    tt::ScopedLock g(mag_mu);
+    tt::SysvScopedLock g(mag_mu);
     MagWindowState *ws = mag_get_or_create_locked(hwnd);
     if (!ws) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     ws->color = eff;
@@ -1302,7 +1303,7 @@ static WINAPI BOOL tt_MagGetColorEffect(HWND hwnd, MAGCOLOREFFECT_ *pEffect)
     }
     MAGCOLOREFFECT_ out = mag_identity_color();
     {
-        tt::ScopedLock g(mag_mu);
+        tt::SysvScopedLock g(mag_mu);
         auto it = mag_windows.find(hwnd);
         if (it != mag_windows.end()) out = it->second.color;
     }
@@ -1316,7 +1317,7 @@ static WINAPI BOOL tt_MagGetColorEffect(HWND hwnd, MAGCOLOREFFECT_ *pEffect)
 static WINAPI BOOL tt_MagSetImageScalingCallback(HWND hwnd, void *callback)
 {
     if (!mag_valid_hwnd(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    tt::ScopedLock g(mag_mu);
+    tt::SysvScopedLock g(mag_mu);
     MagWindowState *ws = mag_get_or_create_locked(hwnd);
     if (!ws) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     ws->scaling_cb = callback;
@@ -1357,7 +1358,7 @@ static WINAPI BOOL tt_MagGetFullscreenTransform(float *pMagLevel, int *pxOffset,
     float lvl;
     int xo, yo;
     {
-        tt::ScopedLock g(mag_mu);
+        tt::SysvScopedLock g(mag_mu);
         lvl = mag_fs_level;
         xo = mag_fs_xoff;
         yo = mag_fs_yoff;
@@ -1382,7 +1383,7 @@ static WINAPI BOOL tt_MagSetFullscreenColorEffect(MAGCOLOREFFECT_ *pEffect)
             return FALSE;
         }
     }
-    tt::ScopedLock g(mag_mu);
+    tt::SysvScopedLock g(mag_mu);
     mag_fs_color = eff;
     return TRUE;
 }
@@ -1396,7 +1397,7 @@ static WINAPI BOOL tt_MagGetFullscreenColorEffect(MAGCOLOREFFECT_ *pEffect)
     }
     MAGCOLOREFFECT_ out;
     {
-        tt::ScopedLock g(mag_mu);
+        tt::SysvScopedLock g(mag_mu);
         out = mag_fs_color;
     }
     if (!tt_poke_copy(pEffect, &out, sizeof(out))) {
@@ -1420,7 +1421,7 @@ static WINAPI BOOL tt_MagSetInputTransform(BOOL fEnabled, const RECT *pRectSourc
             return FALSE;
         }
     }
-    tt::ScopedLock g(mag_mu);
+    tt::SysvScopedLock g(mag_mu);
     mag_input_enabled = fEnabled ? TRUE : FALSE;
     mag_input_src = src;
     mag_input_dst = dst;
@@ -1440,7 +1441,7 @@ static WINAPI BOOL tt_MagGetInputTransform(BOOL *pfEnabled, RECT *pRectSource, R
     BOOL en;
     RECT src, dst;
     {
-        tt::ScopedLock g(mag_mu);
+        tt::SysvScopedLock g(mag_mu);
         en = mag_input_enabled;
         src = mag_input_src;
         dst = mag_input_dst;
@@ -1471,7 +1472,7 @@ static WINAPI BOOL tt_MagSetFullscreenUseBitmapSmoothing(BOOL useSmoothing)
 static WINAPI BOOL tt_MagSetLensUseBitmapSmoothing(HWND hwnd, BOOL useSmoothing)
 {
     if (!mag_valid_hwnd(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    tt::ScopedLock g(mag_mu);
+    tt::SysvScopedLock g(mag_mu);
     MagWindowState *ws = mag_get_or_create_locked(hwnd);
     if (!ws) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     ws->bitmap_smoothing = useSmoothing != FALSE;

@@ -2341,7 +2341,7 @@ class TranscodeSinkActivate final : public ActivateBase<TranscodeSinkActivate> {
         if (v && !next) { { tt::AppCall app; v->Release(); } Release(); return E_OUTOFMEMORY; }
         GuestObjRef<T> *old;
         {
-            tt::ScopedLock l(cfg_lock_);
+            tt::SysvScopedLock l(cfg_lock_);
             old = slot;
             slot = next;
             if (clear_path) path_.clear();
@@ -2753,7 +2753,7 @@ public:
         if (__builtin_expect(!r, 0)) { destroy_cold(this); return 0; }
         return (ULONG)r;
     }
-    void detach() { tt::ScopedLock l(lock_); owner_ = nullptr; }
+    void detach() { tt::SysvScopedLock l(lock_); owner_ = nullptr; }
     HRESULT arm() { tt::AppCall app; return src_->BeginGetEvent(this, nullptr); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAsyncCallback }); }
     HRESULT WINAPI GetParameters(DWORD *flags, DWORD *queue) override { (void)flags; (void)queue; return E_NOTIMPL; }
@@ -3227,7 +3227,7 @@ public:
         if (!tt_poke(out, v)) return E_POINTER;
         return S_OK;
     }
-    void set_logged_on(bool v) { tt::ScopedLock l(lock_); logged_on_ = v; }
+    void set_logged_on(bool v) { tt::SysvScopedLock l(lock_); logged_on_ = v; }
     DWORD requirements(DWORD options)
     {
         tt::SysvScopedLock l(lock_);
@@ -3238,7 +3238,7 @@ public:
     }
     void forget()
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         user_ = tt::TryBuf(); password_ = tt::TryBuf();
         have_user_ = have_password_ = false;
     }
@@ -3316,7 +3316,7 @@ public:
         if (!cred) return E_POINTER;
         NetCredential *bad = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             Entry *e = find(cred);
             if (!e) return E_INVALIDARG;
             if (!good) bad = e->cred;
@@ -5117,7 +5117,7 @@ class StagingSurfaceWrapperObj final : public tt::Com<StagingSurfaceWrapperObj, 
             if (o->max_len_ && !tt_mem_writable(dst, o->max_len_)) return E_POINTER;
             BYTE *m = nullptr;
             {
-                tt::ScopedLock l(o->lock_);
+                tt::SysvScopedLock l(o->lock_);
                 if (!o->ensure_buf_locked()) return E_OUTOFMEMORY;
                 m = o->mem_;
             }
@@ -5131,13 +5131,13 @@ class StagingSurfaceWrapperObj final : public tt::Com<StagingSurfaceWrapperObj, 
             if (n && !tt_mem_readable(src, n)) return E_POINTER;
             BYTE *m = nullptr;
             {
-                tt::ScopedLock l(o->lock_);
+                tt::SysvScopedLock l(o->lock_);
                 if (!o->ensure_buf_locked()) return E_OUTOFMEMORY;
                 m = o->mem_;
             }
             if (n && m && !tt_peek_copy(m, src, n)) return E_POINTER;
             {
-                tt::ScopedLock l(o->lock_);
+                tt::SysvScopedLock l(o->lock_);
                 o->cur_len_ = n;
             }
             return S_OK;
@@ -5290,7 +5290,7 @@ public:
         if (!scan0 || !pitch || !tt_mem_writable(scan0, sizeof *scan0) || !tt_mem_writable(pitch, sizeof *pitch)) return E_POINTER;
         BYTE *m = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!ensure_buf_locked()) return E_OUTOFMEMORY;
             m = mem_;
         }
@@ -5306,7 +5306,7 @@ public:
         BYTE *m = nullptr;
         DWORD cl = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!ensure_buf_locked()) return E_OUTOFMEMORY;
             m = mem_;
             cl = cur_len_;
@@ -5343,7 +5343,7 @@ public:
     }
 };
 
-static __attribute__((noinline)) bool mfx_poke_bool(BOOL *p, BOOL v) { return tt_poke(p, v); }
+static __attribute__((noinline, used)) bool mfx_poke_bool(BOOL *p, BOOL v) { return tt_poke(p, v); }
 
 class SocketByteStream final : public tt::Com<SocketByteStream, IMFByteStream_> {
     struct IoRes final : tt::LiveCom<IoRes, tt::IUnknown> {
@@ -5416,7 +5416,7 @@ public:
         if (!eos || !tt_mem_writable(eos, sizeof *eos)) return E_POINTER;
         BOOL v;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             v = (closed_ || eof_) ? TRUE : FALSE;
         }
         return mfx_poke_bool(eos, v) ? S_OK : E_POINTER;

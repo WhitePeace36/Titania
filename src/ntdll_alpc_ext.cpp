@@ -11,6 +11,7 @@
  * Operates on the shared tt_alpc::PortChannel objects from src/ntdll_syscalls_ext.cpp.
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "fingerprint.h"
 #include "nt_internal.h"
 #include "ntdll_alpc_internal.h"
@@ -171,7 +172,7 @@ static WINAPI NTSTATUS tt_NtRequestPort(HANDLE port_h, PORT_MESSAGE_ *req_msg)
     if (!mtok) return ST_NO_MEMORY;
     if (!tt_alpc::port_record_msg_token(target.get(), mid, m.hdr.ClientId, mtok)) return ST_NO_MEMORY;
 
-    tt::ScopedLock lk(target->mu);
+    tt::SysvScopedLock lk(target->mu);
     if (target->disconnected) {
         lk.unlock();
         tt_alpc::port_erase_msg_token(target.get(), mid);
@@ -232,7 +233,7 @@ static WINAPI NTSTATUS tt_NtReplyWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *rep
     if (!ws->peer) return ST_PORT_DISCONNECTED;
 
     {
-        tt::ScopedLock clk(ws->ch->mu);
+        tt::SysvScopedLock clk(ws->ch->mu);
         if (!ws->ch->waiting_replies.count(mid) && !tt::try_hash_insert_probe(ws->ch->waiting_replies))
             return ST_NO_MEMORY;
         ws->ch->waiting_replies.insert(mid);   /* before the reply goes: the answer to it may come at once */
@@ -240,7 +241,7 @@ static WINAPI NTSTATUS tt_NtReplyWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *rep
     }
     NTSTATUS sst = ST_OK;
     {
-        tt::ScopedLock tlk(ws->peer->mu);
+        tt::SysvScopedLock tlk(ws->peer->mu);
         sst = ws->peer->disconnected ? ST_PORT_DISCONNECTED : ST_OK;
         if (!sst) {
             if (!ws->peer->waiting_replies.count(mid)) {
@@ -261,13 +262,13 @@ static WINAPI NTSTATUS tt_NtReplyWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *rep
         }
     }
     if (sst) {
-        tt::ScopedLock clk(ws->ch->mu);
+        tt::SysvScopedLock clk(ws->ch->mu);
         ws->ch->stop_waiting(mid);
         ws->reply_mid = 0;
         return sst;
     }
 
-    tt::ScopedLock clk(ws->ch->mu);
+    tt::SysvScopedLock clk(ws->ch->mu);
     for (;;) {
         auto it = ws->ch->replies.find(mid);
         if (it != ws->ch->replies.end()) {
@@ -281,7 +282,7 @@ static WINAPI NTSTATUS tt_NtReplyWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *rep
             ws->ch->stop_waiting(mid);
             clk.unlock();
             {
-                tt::ScopedLock tlk(ws->peer->mu);
+                tt::SysvScopedLock tlk(ws->peer->mu);
                 ws->peer->pending_replies.erase(mid);
                 ws->reply_mid = 0;
             }
@@ -377,7 +378,7 @@ static WINAPI NTSTATUS tt_NtAlpcCancelMessage(HANDLE port_h, ULONG flags, ALPC_C
             }
         }
         if (cancelled && sender) {
-            tt::ScopedLock slk(sender->mu);
+            tt::SysvScopedLock slk(sender->mu);
             if (sender->waiting_replies.count(ctx.MessageId)) {
                 if (sender->aborted_replies.count(ctx.MessageId) || tt::try_hash_insert_probe(sender->aborted_replies))
                     sender->aborted_replies.insert(ctx.MessageId);
@@ -442,7 +443,7 @@ static WINAPI NTSTATUS tt_NtAlpcCreatePortSection(HANDLE port_h, ULONG flags, HA
 
     HANDLE ah = nullptr;
     {
-        tt::ScopedLock l(ch->mu);
+        tt::SysvScopedLock l(ch->mu);
         if (ch->disconnected) {
             close(sec_fd);
             return ST_PORT_DISCONNECTED;
@@ -469,7 +470,7 @@ static WINAPI NTSTATUS tt_NtAlpcCreatePortSection(HANDLE port_h, ULONG flags, HA
     if (!poked) {
         int close_fd = -1;
         {
-            tt::ScopedLock l(ch->mu);
+            tt::SysvScopedLock l(ch->mu);
             auto it = ch->sections.find(ah);
             if (it != ch->sections.end()) { close_fd = it->second.fd; ch->sections.erase(it); }
         }
@@ -488,7 +489,7 @@ static WINAPI NTSTATUS tt_NtAlpcDeletePortSection(HANDLE port_h, ULONG flags, HA
 
     int fd_to_close = -1;
     {
-        tt::ScopedLock l(ch->mu);
+        tt::SysvScopedLock l(ch->mu);
         auto it = ch->sections.find(alpc_sec_h);
         if (it == ch->sections.end()) return ST_NOT_FOUND;
         fd_to_close = it->second.fd;
@@ -512,7 +513,7 @@ static WINAPI NTSTATUS tt_NtAlpcCreateSectionView(HANDLE port_h, ULONG flags, AL
     int dup_fd = -1;
     SIZE_T map_sz = 0;
     {
-        tt::ScopedLock l(ch->mu);
+        tt::SysvScopedLock l(ch->mu);
         if (ch->disconnected) return ST_PORT_DISCONNECTED;
         auto it = ch->sections.find(attr.SectionHandle);
         if (it == ch->sections.end()) return ST_INVALID_HANDLE;
@@ -531,7 +532,7 @@ static WINAPI NTSTATUS tt_NtAlpcCreateSectionView(HANDLE port_h, ULONG flags, AL
     tt_memory_register_flags(base, reg_sz, 0x04 /* PAGE_READWRITE */, 0x40000 /* MEM_MAPPED */, base, 8);
 
     {
-        tt::ScopedLock l(ch->mu);
+        tt::SysvScopedLock l(ch->mu);
         if (ch->disconnected || !tt::try_hash_insert_probe(ch->views)) {
             NTSTATUS err = ch->disconnected ? ST_PORT_DISCONNECTED : ST_NO_MEMORY;
             l.unlock();
@@ -545,7 +546,7 @@ static WINAPI NTSTATUS tt_NtAlpcCreateSectionView(HANDLE port_h, ULONG flags, AL
     if (!tt_poke_copy(view_attr, &attr, sizeof attr)) {
         SIZE_T rollback_sz = 0;
         {
-            tt::ScopedLock l(ch->mu);
+            tt::SysvScopedLock l(ch->mu);
             auto it = ch->views.find(base);
             if (it != ch->views.end()) { rollback_sz = it->second.view_size; ch->views.erase(it); }
         }
@@ -563,7 +564,7 @@ static WINAPI NTSTATUS tt_NtAlpcDeleteSectionView(HANDLE port_h, ULONG flags, vo
 
     SIZE_T unmap_sz = 0;
     {
-        tt::ScopedLock l(ch->mu);
+        tt::SysvScopedLock l(ch->mu);
         auto it = ch->views.find(view_base);
         if (it == ch->views.end()) return ST_NOT_FOUND;
         unmap_sz = it->second.view_size;
@@ -584,14 +585,14 @@ static WINAPI NTSTATUS tt_NtAlpcCreateResourceReserve(HANDLE port_h, ULONG flags
 
     HANDLE rh = nullptr;
     {
-        tt::ScopedLock l(ch->mu);
+        tt::SysvScopedLock l(ch->mu);
         if (ch->disconnected) return ST_PORT_DISCONNECTED;
         if (!tt::try_hash_insert_probe(ch->reserves)) return ST_NO_MEMORY;
         rh = (HANDLE)(uintptr_t)(0x20000u + (ch->next_res_id++));
         ch->reserves[rh] = PortReserve{ rh, msg_size };
     }
     if (!tt_poke_copy(res_id_out, &rh, sizeof rh)) {
-        tt::ScopedLock l(ch->mu);
+        tt::SysvScopedLock l(ch->mu);
         ch->reserves.erase(rh);
         return ST_ACCESS_VIOLATION;
     }
@@ -605,7 +606,7 @@ static WINAPI NTSTATUS tt_NtAlpcDeleteResourceReserve(HANDLE port_h, ULONG flags
     if (flags != 0) return ST_INVALID_PARAMETER;
     if (!res_id) return ST_INVALID_HANDLE;
 
-    tt::ScopedLock l(ch->mu);
+    tt::SysvScopedLock l(ch->mu);
     auto it = ch->reserves.find(res_id);
     if (it == ch->reserves.end()) return ST_NOT_FOUND;
     ch->reserves.erase(it);
@@ -633,7 +634,7 @@ static WINAPI NTSTATUS tt_NtAlpcCreateSecurityContext(HANDLE port_h, ULONG flags
 
     HANDLE ctx_h = nullptr;
     {
-        tt::ScopedLock l(ch->mu);
+        tt::SysvScopedLock l(ch->mu);
         if (ch->disconnected) return ST_PORT_DISCONNECTED;
         if (!tt::try_hash_insert_probe(ch->sec_contexts)) return ST_NO_MEMORY;
         ctx_h = (HANDLE)(uintptr_t)(0x30000u + (ch->next_res_id++));
@@ -641,7 +642,7 @@ static WINAPI NTSTATUS tt_NtAlpcCreateSecurityContext(HANDLE port_h, ULONG flags
     }
     attr.ContextHandle = ctx_h;
     if (!tt_poke_copy(sec_attr, &attr, sizeof attr)) {
-        tt::ScopedLock l(ch->mu);
+        tt::SysvScopedLock l(ch->mu);
         ch->sec_contexts.erase(ctx_h);
         return ST_ACCESS_VIOLATION;
     }
@@ -655,7 +656,7 @@ static WINAPI NTSTATUS tt_NtAlpcRevokeSecurityContext(HANDLE port_h, ULONG flags
     if (flags != 0) return ST_INVALID_PARAMETER;
     if (!ctx_h) return ST_INVALID_HANDLE;
 
-    tt::ScopedLock l(ch->mu);
+    tt::SysvScopedLock l(ch->mu);
     auto it = ch->sec_contexts.find(ctx_h);
     if (it == ch->sec_contexts.end()) return ST_NOT_FOUND;
     it->second.revoked = true;
@@ -669,7 +670,7 @@ static WINAPI NTSTATUS tt_NtAlpcDeleteSecurityContext(HANDLE port_h, ULONG flags
     if (flags != 0) return ST_INVALID_PARAMETER;
     if (!ctx_h) return ST_INVALID_HANDLE;
 
-    tt::ScopedLock l(ch->mu);
+    tt::SysvScopedLock l(ch->mu);
     auto it = ch->sec_contexts.find(ctx_h);
     if (it == ch->sec_contexts.end()) return ST_NOT_FOUND;
     ch->sec_contexts.erase(it);
@@ -787,7 +788,7 @@ static WINAPI NTSTATUS tt_NtAlpcQueryInformation(HANDLE port_h, ULONG info_class
         if (len < need) return ST_INFO_LENGTH_MISMATCH;
         ALPC_BASIC_INFORMATION_ bi{};
         {
-            tt::ScopedLock l(ch->mu);
+            tt::SysvScopedLock l(ch->mu);
             bi.Flags = ch->port_flags;
             bi.SequenceNo = ch->seq_no;
             bi.PortContext = (void *)ch->port_context;
@@ -839,7 +840,7 @@ static WINAPI NTSTATUS tt_NtAlpcSetInformation(HANDLE port_h, ULONG info_class, 
         }
         tt_object *old_iocp = nullptr;
         {
-            tt::ScopedLock l(ch->mu);
+            tt::SysvScopedLock l(ch->mu);
             old_iocp = ch->iocp_obj;
             ch->iocp_obj = new_iocp;
             ch->iocp_key = acp.CompletionKey;
@@ -857,7 +858,7 @@ static WINAPI NTSTATUS tt_NtAlpcSetInformation(HANDLE port_h, ULONG info_class, 
         if (!tt_peek_copy(&zi, info, sizeof zi)) return ST_ACCESS_VIOLATION;
         if (!zi.Buffer || !zi.Size) return ST_INVALID_PARAMETER;
         if (!probe_wr(zi.Buffer, zi.Size, &st)) return st;
-        tt::ScopedLock l(g_alpc_zone_mu);
+        tt::SysvScopedLock l(g_alpc_zone_mu);
         if (!g_alpc_msg_zones.count(ch.get()) && !tt::try_hash_insert_probe(g_alpc_msg_zones))
             return ST_NO_MEMORY;
         g_alpc_msg_zones[ch.get()] = zi;
@@ -870,13 +871,13 @@ static WINAPI NTSTATUS tt_NtAlpcSetInformation(HANDLE port_h, ULONG info_class, 
         if (!cli.Buffer || cli.Size < 64u) return ST_INVALID_PARAMETER;
         if (!probe_wr(cli.Buffer, cli.Size, &st)) return st;
         {
-            tt::ScopedLock l(ch->mu);
+            tt::SysvScopedLock l(ch->mu);
             if (ch->has_completion_list) return ST_INVALID_PARAMETER;
         }
         st = tt_alpc_cl_register_channel(ch.get(), cli.Buffer, cli.Size, cli.ConcurrencyCount, cli.AttributeFlags);
         if (st != ST_OK) return st;
         {
-            tt::ScopedLock l(ch->mu);
+            tt::SysvScopedLock l(ch->mu);
             if (ch->has_completion_list) {
                 l.unlock();
                 tt_alpc_cl_unregister_channel(ch.get());
@@ -889,7 +890,7 @@ static WINAPI NTSTATUS tt_NtAlpcSetInformation(HANDLE port_h, ULONG info_class, 
     }
     case ALPC_PORT_UNREGISTER_COMPLETION_LIST: {
         if (len != 0) return ST_INFO_LENGTH_MISMATCH;
-        tt::ScopedLock l(ch->mu);
+        tt::SysvScopedLock l(ch->mu);
         if (!ch->has_completion_list) return ST_INVALID_PARAMETER;
         ch->has_completion_list = false;
         tt_alpc_cl_unregister_channel(ch.get());
@@ -899,7 +900,7 @@ static WINAPI NTSTATUS tt_NtAlpcSetInformation(HANDLE port_h, ULONG info_class, 
         if (len != sizeof(ULONG)) return ST_INFO_LENGTH_MISMATCH;
         ULONG count = 0;
         if (!tt_peek_copy(&count, info, sizeof count)) return ST_ACCESS_VIOLATION;
-        tt::ScopedLock l(ch->mu);
+        tt::SysvScopedLock l(ch->mu);
         ch->concurrency_count = count;
         if (ch->has_completion_list) tt_alpc_cl_adjust_concurrency_channel(ch.get(), count);
         return ST_OK;
@@ -916,7 +917,7 @@ NTSTATUS tt_alpc_cl_register_port(HANDLE port_h, void *buf, ULONG size, ULONG co
     if (st != ST_OK || !ch) return st ? st : ST_INVALID_HANDLE;
     st = tt_alpc_cl_register_channel(ch.get(), buf, size, concurrency, attr_flags);
     if (st == ST_OK) {
-        tt::ScopedLock l(ch->mu);
+        tt::SysvScopedLock l(ch->mu);
         if (ch->has_completion_list) {
             l.unlock();
             tt_alpc_cl_unregister_channel(ch.get());
@@ -933,7 +934,7 @@ NTSTATUS tt_alpc_cl_unregister_port(HANDLE port_h)
     std::shared_ptr<PortChannel> ch;
     NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch);
     if (st != ST_OK || !ch) return st ? st : ST_INVALID_HANDLE;
-    tt::ScopedLock l(ch->mu);
+    tt::SysvScopedLock l(ch->mu);
     ch->has_completion_list = false;
     return tt_alpc_cl_unregister_channel(ch.get());
 }
@@ -951,7 +952,7 @@ NTSTATUS tt_alpc_cl_adjust_concurrency_port(HANDLE port_h, ULONG count)
     std::shared_ptr<PortChannel> ch;
     NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch);
     if (st != ST_OK || !ch) return st ? st : ST_INVALID_HANDLE;
-    tt::ScopedLock l(ch->mu);
+    tt::SysvScopedLock l(ch->mu);
     st = tt_alpc_cl_adjust_concurrency_channel(ch.get(), count);
     if (st == ST_OK) ch->concurrency_count = count;
     return st;
@@ -960,7 +961,7 @@ NTSTATUS tt_alpc_cl_adjust_concurrency_port(HANDLE port_h, ULONG count)
 void tt_alpc_zone_detach_channel(void *chan)
 {
     if (!chan) return;
-    tt::ScopedLock l(g_alpc_zone_mu);
+    tt::SysvScopedLock l(g_alpc_zone_mu);
     g_alpc_msg_zones.erase(chan);
 }
 

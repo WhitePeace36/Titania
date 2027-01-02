@@ -21,6 +21,7 @@
  *     gdiPlaySpoolStream
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "util/endian.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
@@ -482,7 +483,7 @@ uint32_t g_font_emf_has_dc = 0;
 extern "C" void tt_gdi_font_emf_dc_erase(HDC hdc)
 {
     if (!hdc || !__atomic_load_n(&g_font_emf_has_dc, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock l(g_font_emf_lock);
+    tt::SysvScopedLock l(g_font_emf_lock);
     g_form_pages.erase(hdc);
     g_gls_state.erase(hdc);
     if (g_form_pages.size() < g_form_prune_at / 4)
@@ -509,7 +510,7 @@ void prune_stale_dc_maps()
     std::vector<std::pair<HDC, const gdi_obj *>> gls_snap;
     bool scanned_form = false, scanned_gls = false;
     {
-        tt::ScopedLock l(g_font_emf_lock);
+        tt::SysvScopedLock l(g_font_emf_lock);
         if (g_form_pages.size() > g_form_prune_at && tt::try_vec_grow(form_snap, g_form_pages.size())) {
             scanned_form = true;
             for (const auto &kv : g_form_pages) form_snap.push_back({ kv.first, kv.second.obj });
@@ -535,7 +536,7 @@ void prune_stale_dc_maps()
                 dead_gls.push_back(p);
         }
     }
-    tt::ScopedLock l(g_font_emf_lock);
+    tt::SysvScopedLock l(g_font_emf_lock);
     for (const auto &p : dead_form) {
         auto it = g_form_pages.find(p.first);
         if (it != g_form_pages.end() && it->second.obj == p.second)
@@ -589,7 +590,7 @@ void prune_stale_spool_docs()
 {
     std::vector<std::pair<HANDLE, uint64_t>> snap;
     {
-        tt::ScopedLock l(g_font_emf_lock);
+        tt::SysvScopedLock l(g_font_emf_lock);
         if (g_emf_spools.empty()) return;
         if (!tt::try_vec_grow(snap, g_emf_spools.size())) return;
         for (const auto &kv : g_emf_spools) snap.push_back({ kv.first, kv.second.gen });
@@ -605,7 +606,7 @@ void prune_stale_spool_docs()
     std::vector<HGDIOBJ> to_del_pages;
     std::vector<HDC> to_del_dcs;
     {
-        tt::ScopedLock l(g_font_emf_lock);
+        tt::SysvScopedLock l(g_font_emf_lock);
         for (const auto &p : dead) {
             auto it = g_emf_spools.find(p.first);
             if (it == g_emf_spools.end() || it->second.gen != p.second) continue;
@@ -1094,7 +1095,7 @@ static WINAPI ULONG tt_AddFontResourceTracking(LPCSTR lpString, int unknown)
 
     std::u16string key = lower_u16(w);
     {
-        tt::ScopedLock l(g_font_emf_lock);
+        tt::SysvScopedLock l(g_font_emf_lock);
         auto it = g_font_tracking.find(key);
         if (it == g_font_tracking.end()) {
             if (tt::try_hash_insert_probe(g_font_tracking))
@@ -1129,7 +1130,7 @@ static WINAPI BOOL tt_RemoveFontResourceTracking(LPCSTR lpString, int unknown)
     std::u16string key = lower_u16(w);
     bool was_tracked = false;
     {
-        tt::ScopedLock l(g_font_emf_lock);
+        tt::SysvScopedLock l(g_font_emf_lock);
         auto it = g_font_tracking.find(key);
         if (it != g_font_tracking.end()) {
             was_tracked = true;
@@ -1171,7 +1172,7 @@ static WINAPI BOOL tt_EudcLoadLinkW(LPCWSTR lpBaseFaceName, LPCWSTR lpEudcFontPa
 
     /* Fast path: updating an existing (base, path) link avoids reloading the GDI font resource. */
     {
-        tt::ScopedLock l(g_font_emf_lock);
+        tt::SysvScopedLock l(g_font_emf_lock);
         for (auto &e : g_eudc_links) {
             if (e.base_lower == base_lo && e.path_lower == path_lo) {
                 e.priority = iPriority;
@@ -1208,7 +1209,7 @@ static WINAPI BOOL tt_EudcLoadLinkW(LPCWSTR lpBaseFaceName, LPCWSTR lpEudcFontPa
     bool raced_existing = false;
     bool oom = false;
     {
-        tt::ScopedLock l(g_font_emf_lock);
+        tt::SysvScopedLock l(g_font_emf_lock);
         for (auto &e : g_eudc_links) {
             if (e.base_lower == base_lo && e.path_lower == path_lo) {
                 e.priority = iPriority;
@@ -1261,7 +1262,7 @@ static WINAPI BOOL tt_EudcUnloadLinkW(LPCWSTR lpBaseFaceName, LPCWSTR lpEudcFont
     std::u16string orig_path;
     ULONG new_ts = 0;
     {
-        tt::ScopedLock l(g_font_emf_lock);
+        tt::SysvScopedLock l(g_font_emf_lock);
         for (auto it = g_eudc_links.begin(); it != g_eudc_links.end(); ++it) {
             if (it->base_lower == base_lo && it->path_lower == path_lo) {
                 found = true;
@@ -1326,7 +1327,7 @@ static WINAPI int tt_GdiAddFontResourceW(LPCWSTR pwszFilename, DWORD fl, void *p
     if (added > 0) {
         if (is_unc_path_u16(w)) {
             std::u16string key = lower_u16(w);
-            tt::ScopedLock l(g_font_emf_lock);
+            tt::SysvScopedLock l(g_font_emf_lock);
             auto it = g_font_tracking.find(key);
             if (it == g_font_tracking.end()) {
                 if (tt::try_hash_insert_probe(g_font_tracking))
@@ -1856,7 +1857,7 @@ static WINAPI ULONG tt_GetEUDCTimeStampExW(LPCWSTR lpBaseFaceName)
     if (face.empty()) return tt_GetEUDCTimeStamp();
     std::u16string key = lower_u16(face);
     {
-        tt::ScopedLock l(g_font_emf_lock);
+        tt::SysvScopedLock l(g_font_emf_lock);
         auto it = g_eudc_face_ts.find(key);
         if (it != g_eudc_face_ts.end()) return it->second;
     }
@@ -2264,7 +2265,7 @@ static WINAPI BOOL tt_UnloadNetworkFonts(ULONG ulFlags)
     };
     std::vector<net_font_item> to_remove;
     {
-        tt::ScopedLock l(g_font_emf_lock);
+        tt::SysvScopedLock l(g_font_emf_lock);
         size_t unc_count = 0;
         for (const auto &kv : g_font_tracking) {
             if (is_unc_path_u16(kv.second.orig_path)) unc_count++;
@@ -2353,7 +2354,7 @@ static WINAPI int tt_StartFormPage(HDC hdc)
         if (pSp && pSp(hdc) > 0) started_printer_page = true;
     }
     {
-        tt::ScopedLock l(g_font_emf_lock);
+        tt::SysvScopedLock l(g_font_emf_lock);
         auto it = g_form_pages.find(hdc);
         if (it == g_form_pages.end()) {
             if (!tt::try_hash_insert_probe(g_form_pages)) {
@@ -2445,7 +2446,7 @@ static WINAPI BOOL tt_GdiAddGlsBounds(HDC hdc, const RECT *prc)
     }
     bool oom = false;
     {
-        tt::ScopedLock l(g_font_emf_lock);
+        tt::SysvScopedLock l(g_font_emf_lock);
         auto it = g_gls_state.find(hdc);
         if (it == g_gls_state.end()) {
             if (!tt::try_hash_insert_probe(g_gls_state)) oom = true;
@@ -2537,7 +2538,7 @@ static WINAPI BOOL tt_GdiAddGlsRecord(HDC hdc, DWORD cb, const BYTE *pb, const R
     }
     bool oom = false;
     {
-        tt::ScopedLock l(g_font_emf_lock);
+        tt::SysvScopedLock l(g_font_emf_lock);
         auto it = g_gls_state.find(hdc);
         bool inserted = false;
         if (it == g_gls_state.end()) {
@@ -2598,7 +2599,7 @@ static WINAPI BOOL tt_GdiArtificialDecrementDriver(LPCWSTR pwszDriverName, BOOL 
         return FALSE;
     }
     std::u16string key = lower_u16(drv);
-    tt::ScopedLock l(g_font_emf_lock);
+    tt::SysvScopedLock l(g_font_emf_lock);
     auto it = g_driver_refs.find(key);
     if (it != g_driver_refs.end()) {
         if (it->second > 1) it->second--;
@@ -2634,7 +2635,7 @@ static WINAPI BOOL tt_GdiStartDocEMF(HANDLE SpoolFileHandle, const void *pDocInf
     std::vector<HGDIOBJ> old_pages;
     HDC old_active_dc = nullptr;
     {
-        tt::ScopedLock l(g_font_emf_lock);
+        tt::SysvScopedLock l(g_font_emf_lock);
         auto it = g_emf_spools.find(SpoolFileHandle);
         if (it == g_emf_spools.end()) {
             if (!tt::try_hash_insert_probe(g_emf_spools)) {
@@ -2705,7 +2706,7 @@ static WINAPI BOOL tt_GdiEndPageEMF(HANDLE SpoolFileHandle, DWORD dwOptimization
     }
     bool active = false;
     {
-        tt::ScopedLock l(g_font_emf_lock);
+        tt::SysvScopedLock l(g_font_emf_lock);
         auto it = g_emf_spools.find(SpoolFileHandle);
         if (it != g_emf_spools.end() && it->second.doc_started && it->second.in_page) {
             active = true;
@@ -2719,7 +2720,7 @@ static WINAPI BOOL tt_GdiEndPageEMF(HANDLE SpoolFileHandle, DWORD dwOptimization
     HGDIOBJ page_emf = create_empty_emf_page();
     bool committed = false, oom = false;
     {
-        tt::ScopedLock l(g_font_emf_lock);
+        tt::SysvScopedLock l(g_font_emf_lock);
         auto it = g_emf_spools.find(SpoolFileHandle);
         if (it != g_emf_spools.end() && it->second.doc_started && it->second.in_page) {
             if (page_emf && !tt::try_vec_grow(it->second.pages, it->second.pages.size() + 1)) {
@@ -2817,7 +2818,7 @@ static WINAPI HANDLE tt_GdiGetPageHandle(HANDLE SpoolFileHandle, DWORD Page, DWO
     }
     HGDIOBJ page_h = nullptr;
     {
-        tt::ScopedLock l(g_font_emf_lock);
+        tt::SysvScopedLock l(g_font_emf_lock);
         auto it = g_emf_spools.find(SpoolFileHandle);
         if (it != g_emf_spools.end() && Page <= it->second.pages.size()) {
             page_h = it->second.pages[Page - 1u];
@@ -2911,7 +2912,7 @@ static WINAPI BOOL tt_GdiPlayPrivatePageEMF(HANDLE SpoolFileHandle, DWORD dwPage
     }
     HGDIOBJ hemf = nullptr;
     {
-        tt::ScopedLock l(g_font_emf_lock);
+        tt::SysvScopedLock l(g_font_emf_lock);
         auto it = g_emf_spools.find(SpoolFileHandle);
         if (it != g_emf_spools.end() && dwPage <= it->second.pages.size()) {
             hemf = it->second.pages[dwPage - 1u];
@@ -2944,7 +2945,7 @@ static WINAPI BOOL tt_GdiResetDCEMF(HANDLE SpoolFileHandle, const void *pCurrDM)
     std::vector<uint8_t> dm;
     if (!probe_and_snapshot_devmode(pCurrDM, true, dm)) return FALSE;
     {
-        tt::ScopedLock l(g_font_emf_lock);
+        tt::SysvScopedLock l(g_font_emf_lock);
         auto it = g_emf_spools.find(SpoolFileHandle);
         if (it == g_emf_spools.end()) {
             if (!tt::try_hash_insert_probe(g_emf_spools)) {
@@ -3405,7 +3406,7 @@ static WINAPI BOOL tt_LpkpInitializeEditControl(void *pTable, DWORD cbSize)
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
-    tt::ScopedLock l(g_lpk_ec_lock);
+    tt::SysvScopedLock l(g_lpk_ec_lock);
 #ifdef __x86_64__
     memcpy(g_lpk_edit_control_export, tmp, n);
 #endif
