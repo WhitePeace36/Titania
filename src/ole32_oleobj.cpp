@@ -15,6 +15,7 @@
 #include "ole32_storage.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/peek_len.h"
 #include <string.h>
@@ -112,7 +113,8 @@ HRESULT setup_cache(tt::IUnknown *obj, DWORD render, FORMATETC_ *fmt)
     if (render == OLERENDER_NONE || render == OLERENDER_ASIS) return S_OK;
     if (render != OLERENDER_DRAW && render != OLERENDER_FORMAT) return E_INVALIDARG;
     if (render == OLERENDER_FORMAT && !fmt) return E_INVALIDARG;
-    if (render == OLERENDER_FORMAT && !tt_mem_readable(fmt, sizeof(*fmt))) return E_POINTER;
+    FORMATETC_ f = { 0, nullptr, 1, -1, 0 };
+    if (render == OLERENDER_FORMAT && !tt_peek_copy(&f, fmt, sizeof(f))) return E_POINTER;
     if (!tt_probe_com_slots(obj, {0}, false)) return E_POINTER;
     HRESULT hr = ((HRESULT (WINAPI *)(tt::IUnknown *))OO_API("ole32", "OleRun"))(obj);
     if (hr < 0) return hr;
@@ -124,9 +126,8 @@ HRESULT setup_cache(tt::IUnknown *obj, DWORD render, FORMATETC_ *fmt)
     tt::CallRefs refs;
     refs.hold(c, safe_rel);
     if (!tt_probe_com_slots(c, {3}, false)) return E_POINTER;
-    FORMATETC_ f = { 0, nullptr, 1, -1, 0 };
     DWORD conn = 0;
-    { tt::AppCall app; hr = c->Cache(fmt ? fmt : &f, 2 /* ADVF_PRIMEFIRST */, &conn); }
+    { tt::AppCall app; hr = c->Cache(&f, 2 /* ADVF_PRIMEFIRST */, &conn); }
     return hr;
 }
 
@@ -179,6 +180,18 @@ HRESULT make_object(const GUID &clsid, bool load, IStorage *stg, tt::IUnknown *s
     *obj_out = obj;
     return S_OK;
 }
+static HRESULT qi_publish_out(tt::IUnknown *obj, const GUID &req_iid, void **out)
+{
+    void *res = nullptr;
+    HRESULT hr;
+    { tt::AppCall app; hr = obj->QueryInterface(req_iid, &res); }
+    if (hr < 0) return hr;
+    if (!tt::com_poke_ptr_ms(out, res)) {
+        if (res) safe_rel(res);
+        return E_POINTER;
+    }
+    return hr;
+}
 }
 
 static WINAPI HRESULT tt_OleSave(IPersistStorage *ps, IStorage *stg, BOOL same)
@@ -197,8 +210,7 @@ static WINAPI HRESULT tt_OleSave(IPersistStorage *ps, IStorage *stg, BOOL same)
 static WINAPI HRESULT tt_OleLoad(IStorage *stg, const GUID *iid, tt::IUnknown *site, void **out)
 {
     if (!out) return E_INVALIDARG;
-    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (!stg || !iid) return E_INVALIDARG;
     GUID req_iid{};
     if (!tt_probe_read_guid(iid, &req_iid)) return E_POINTER;
@@ -218,15 +230,13 @@ static WINAPI HRESULT tt_OleLoad(IStorage *stg, const GUID *iid, tt::IUnknown *s
     if ((hr = make_object(stg_clsid, true, stg, site, &obj)) < 0) return hr;
     tt::CallRefs refs;
     refs.hold(obj, safe_rel);
-    { tt::AppCall app; hr = obj->QueryInterface(req_iid, out); }
-    return hr;
+    return qi_publish_out(obj, req_iid, out);
 }
 
 static WINAPI HRESULT tt_OleCreate(const GUID *clsid, const GUID *iid, DWORD render, FORMATETC_ *fmt, tt::IUnknown *site, IStorage *stg, void **out)
 {
     if (!out) return E_INVALIDARG;
-    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (!clsid || !iid || !stg) return E_INVALIDARG;
     if (render > OLERENDER_ASIS) return E_INVALIDARG;
     GUID cid{}, req_iid{};
@@ -237,7 +247,7 @@ static WINAPI HRESULT tt_OleCreate(const GUID *clsid, const GUID *iid, DWORD ren
     if (hr < 0) return hr;
     tt::CallRefs refs;
     refs.hold(obj, safe_rel);
-    if ((hr = setup_cache(obj, render, fmt)) >= 0) { tt::AppCall app; hr = obj->QueryInterface(req_iid, out); }
+    if ((hr = setup_cache(obj, render, fmt)) >= 0) hr = qi_publish_out(obj, req_iid, out);
     return hr;
 }
 
@@ -245,8 +255,7 @@ static WINAPI HRESULT tt_OleCreateFromFile(const GUID *clsid, const WCHAR *file,
                                            tt::IUnknown *site, IStorage *stg, void **out)
 {
     if (!out) return E_INVALIDARG;
-    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (!file || !iid || !stg) return E_INVALIDARG;
     GUID cid = CLSID_NULL_, req_iid{};
     if (clsid && !tt_probe_read_guid(clsid, &cid)) return E_POINTER;
@@ -277,7 +286,7 @@ static WINAPI HRESULT tt_OleCreateFromFile(const GUID *clsid, const WCHAR *file,
         tt::IUnknown *obj;
         if ((hr = make_object(c, true, stg, site, &obj)) < 0) return hr;
         refs.hold(obj, safe_rel);
-        if ((hr = setup_cache(obj, render, fmt)) >= 0) { tt::AppCall app; hr = obj->QueryInterface(req_iid, out); }
+        if ((hr = setup_cache(obj, render, fmt)) >= 0) hr = qi_publish_out(obj, req_iid, out);
         return hr;
     }
     tt::IUnknown *obj;
@@ -302,7 +311,7 @@ static WINAPI HRESULT tt_OleCreateFromFile(const GUID *clsid, const WCHAR *file,
         }
     }
     if (hr >= 0) hr = setup_cache(obj, render, fmt);
-    if (hr >= 0) { tt::AppCall app; hr = obj->QueryInterface(req_iid, out); }
+    if (hr >= 0) hr = qi_publish_out(obj, req_iid, out);
     return hr;
 }
 

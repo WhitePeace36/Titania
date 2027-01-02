@@ -11,6 +11,8 @@
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
+#include "util/com_publish.h"
+#include "util/sysv_lock.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/try_alloc.h"
@@ -46,7 +48,7 @@ struct HGlobalLockBytes final : ILockBytes_ {
     HGlobalLockBytes(void *h, bool d, uint64_t n) : hg(h), del(d), size(n) {}
     bool publish()
     {
-        tt::ScopedLock l(live_lb_lock);
+        tt::SysvScopedLock l(live_lb_lock);
         const void *k = static_cast<const void *>(static_cast<ILockBytes_ *>(this));
         if (live_lb_map.find(k) == live_lb_map.end() && !tt::try_hash_insert_probe(live_lb_map))
             return false;
@@ -55,7 +57,7 @@ struct HGlobalLockBytes final : ILockBytes_ {
     }
     void unpublish()
     {
-        tt::ScopedLock l(live_lb_lock);
+        tt::SysvScopedLock l(live_lb_lock);
         live_lb_map.erase(static_cast<const void *>(static_cast<ILockBytes_ *>(this)));
     }
     ~HGlobalLockBytes()
@@ -74,12 +76,10 @@ struct HGlobalLockBytes final : ILockBytes_ {
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-        *out = NULL;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_ILockBytes_) { AddRef(); *out = this; return S_OK; }
-        return E_NOINTERFACE;
+        HRESULT hr = tt_com_qi_check1(tt_refiid_ptr(iid), out, &IID_ILockBytes_, true);
+        if (hr != S_OK) return hr == E_POINTER ? E_INVALIDARG : hr;
+        AddRef();
+        return tt_com_qi_publish_ref(out, static_cast<ILockBytes_ *>(this), static_cast<ILockBytes_ *>(this));
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI TT_NOSP Release() override
@@ -107,7 +107,7 @@ struct HGlobalLockBytes final : ILockBytes_ {
         BYTE *tmp = nullptr;
         ULONG r = 0;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (off >= size || !n) return S_OK;
             BYTE *p = (BYTE *)tt_global_lock(hg);
             if (!p) return STG_E_INVALIDFUNCTION_;   /* the handle was freed behind its back */
@@ -149,7 +149,7 @@ struct HGlobalLockBytes final : ILockBytes_ {
         }
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             size_t actual = 0;
             if (!tt_global_size(hg, &actual)) { hr = STG_E_MEDIUMFULL_; }
             else {
@@ -182,7 +182,7 @@ struct HGlobalLockBytes final : ILockBytes_ {
         return S_OK;
     }
     HRESULT WINAPI Flush() override { return S_OK; }
-    HRESULT WINAPI SetSize(uint64_t n) override { tt::ScopedLock l(lock); return resize(n); }
+    HRESULT WINAPI SetSize(uint64_t n) override { tt::SysvScopedLock l(lock); return resize(n); }
     HRESULT WINAPI LockRegion(uint64_t, uint64_t, DWORD) override { return STG_E_INVALIDFUNCTION_; }
     HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) override { return STG_E_INVALIDFUNCTION_; }
     HRESULT WINAPI Stat(STATSTG_LB *st, DWORD flags) override
@@ -193,7 +193,7 @@ struct HGlobalLockBytes final : ILockBytes_ {
         STATSTG_LB out = {};
         out.type = 3;   /* STGTY_LOCKBYTES; no name */
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             out.cbSize = size;
         }
         if (!tt_poke_copy(st, &out, sizeof(out))) return STG_E_INVALIDPOINTER_;
@@ -240,8 +240,7 @@ static WINAPI HRESULT tt_CreateILockBytesOnHGlobal(void *hg, BOOL del, ILockByte
 /* only Titania's own HGLOBAL ILockBytes have a handle (another implementation: E_INVALIDARG) */
 static WINAPI HRESULT tt_GetHGlobalFromILockBytes(ILockBytes_ *lb, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    *out = NULL;
+    if (!tt::com_clear(out)) return E_INVALIDARG;
     if (!lb) return E_INVALIDARG;
     if (auto h = acquire_live_lb(lb)) {
         void *hg = NULL;
@@ -249,8 +248,7 @@ static WINAPI HRESULT tt_GetHGlobalFromILockBytes(ILockBytes_ *lb, void **out)
             tt::ScopedLock l(h->lock);
             hg = h->hg;
         }
-        *out = hg;
-        return S_OK;
+        return tt::com_poke_ptr_ms(out, hg) ? S_OK : E_INVALIDARG;
     }
     return E_INVALIDARG;   /* not one of ours: a program's object is not asked for the real one (Windows 11) */
 }

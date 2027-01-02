@@ -426,7 +426,7 @@ public:
         if (!out || !tt_poke(out, (IEnumOLEVERB_ *)nullptr)) return E_POINTER_;
         size_t pos = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             pos = pos_;
         }
         VerbEnum *e = new (std::nothrow) VerbEnum(v_, pos);
@@ -1648,7 +1648,7 @@ static WINAPI HRESULT tt_StringFromIID(const GUID *iid, WCHAR **out)
 {
     if (!iid || !out) return E_INVALIDARG_;
     GUID g{};
-    if (!tt_probe_read_guid(iid, &g) || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
+    if (!tt_probe_read_guid(iid, &g) || !tt_poke(out, (WCHAR *)nullptr)) return E_POINTER_;
     WCHAR *s = co_strdup((const WCHAR *)guid_str(g).c_str());
     if (!s) return E_OUTOFMEMORY_;
     if (!tt_poke(out, s)) { tt_CoTaskMemFree(s); return E_POINTER_; }

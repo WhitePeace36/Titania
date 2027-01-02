@@ -31383,3 +31383,11 @@ src/dwrite_text.cpp                    ^test_h88_p3_com27_1440\b
 src/dwrite_analysis.cpp                ^test_h88_p3_com27_1440\b
 src/dwrite_fallback.cpp                ^test_h88_p3_com27_1440\b
 tests/test_h88_p3_com27_1440.c         ^test_h88_p3_com27_1440\b
+src/p4_tail_w4.cpp                     ^test_h88_p3_com29_1440\b
+src/ole32_ole.cpp                      ^test_h88_p3_com29_1440\b
+src/ole32_lockbytes.cpp                ^test_h88_p3_com29_1440\b
+src/ole32_git.cpp                      ^test_h88_p3_com29_1440\b
+src/ole32_oleobj.cpp                   ^test_h88_p3_com29_1440\b
+src/ole32_ole1.cpp                     ^test_h88_p3_com29_1440\b
+src/ole32_comcat.cpp                   ^test_h88_p3_com29_1440\b
+tests/test_h88_p3_com29_1440.c         ^test_h88_p3_com29_1440\b

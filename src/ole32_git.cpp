@@ -7,9 +7,11 @@
 #include "com.h"
 #include "istream.h"
 #include "util/call_refs.h"
+#include "util/com_publish.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/rwlock.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include <pthread.h>
 #include <map>
@@ -41,20 +43,16 @@ class Git final : public tt_git::IGlobalInterfaceTable {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_IUnknown || *piid == IID_IGlobalInterfaceTable) { *out = this; return S_OK; }
-        return E_NOINTERFACE;
+        HRESULT hr = tt_com_qi_check1(tt_refiid_ptr(iid), out, &IID_IGlobalInterfaceTable, true);
+        if (hr != S_OK) return hr;
+        return tt_com_qi_publish(out, static_cast<tt_git::IGlobalInterfaceTable *>(this)) ? S_OK : E_POINTER;
     }
     ULONG WINAPI AddRef() override { return 1; }    /* one for the process */
     ULONG WINAPI Release() override { return 1; }
     HRESULT WINAPI RegisterInterfaceInGlobal(tt::IUnknown *unk, const GUID &iid, DWORD *cookie) override
     {
         if (!unk || !cookie) return E_INVALIDARG;
-        if (!tt_mem_writable(cookie, sizeof(*cookie))) return E_POINTER;
-        *cookie = 0;
+        if (!tt::com_poke_u32_ms(cookie, 0)) return E_POINTER;
         if (!tt_probe_guid_ref(iid)) return E_POINTER;   /* as Windows: the object is kept, not the interface; GetInterfaceFromGlobal asks it for the IID it wants */
         if (!tt_probe_com_iface(unk, 3, true)) return E_POINTER;
         IStream_ *s = nullptr;
@@ -75,7 +73,7 @@ public:
         }
         DWORD c = 0;
         if (tt::try_alloc_probe(sizeof(std::pair<const DWORD, IStream_ *>) + 64u)) {
-            tt::ScopedWrLock l(lock);
+            tt::SysvScopedWrLock l(lock);
             if (!entries) {
                 __atomic_store_n(&entries, new_map, __ATOMIC_RELEASE);
                 new_map = nullptr;
@@ -96,10 +94,10 @@ public:
         }
         delete new_map;
         if (c) {
-            if (!tt_poke(cookie, c)) {
+            if (!tt::com_poke_u32_ms(cookie, c)) {
                 bool mine = false;
                 {
-                    tt::ScopedWrLock l(lock);
+                    tt::SysvScopedWrLock l(lock);
                     auto it = entries ? entries->find(c) : std::map<DWORD, IStream_ *>::iterator{};
                     if (entries && it != entries->end() && it->second == s) {
                         entries->erase(it);
@@ -125,7 +123,7 @@ public:
     {
         IStream_ *s = nullptr;
         {
-            tt::ScopedWrLock l(lock);
+            tt::SysvScopedWrLock l(lock);
             auto it = entries ? entries->find(cookie) : std::map<DWORD, IStream_ *>::iterator{};
             if (!entries || it == entries->end()) return E_INVALIDARG;
             s = it->second;
@@ -139,13 +137,12 @@ public:
     HRESULT WINAPI GetInterfaceFromGlobal(DWORD cookie, const GUID &iid, void **out) override
     {
         if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt_poke(out, (void *)nullptr)) return E_POINTER;
         GUID g{};
         if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
         IStream_ *s = nullptr;   /* a clone: the position belongs to this call */
         {
-            tt::ScopedRdLock l(lock);
+            tt::SysvScopedRdLock l(lock);
             auto it = entries ? entries->find(cookie) : std::map<DWORD, IStream_ *>::iterator{};
             if (!entries || it == entries->end()) return E_INVALIDARG;
             HRESULT hr = it->second->Clone(&s);
@@ -154,7 +151,14 @@ public:
         tt::CallRefs refs;
         refs.hold(s);
         s->Seek(0, 0, nullptr);
-        return OLE32_FN("CoUnmarshalInterface", unmarshal_t)(s, g, out);
+        void *iface = nullptr;
+        HRESULT hr = OLE32_FN("CoUnmarshalInterface", unmarshal_t)(s, g, &iface);
+        if (hr < 0) return hr;
+        if (!tt::com_poke_ptr_ms(out, iface)) {
+            if (iface) tt_com_release_safe_ms(iface);
+            return E_POINTER;
+        }
+        return hr;
     }
 };
 Git git;
