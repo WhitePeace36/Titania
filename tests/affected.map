@@ -31564,3 +31564,5 @@ src/dstorage.cpp                       ^test_h89_p3_com41_1440\b
 src/explorer.cpp                       ^test_h89_p3_com41_1440\b
 src/xps.cpp                            ^test_h89_p3_com41_1440\b
 tests/test_h89_p3_com41_1440.c         ^test_h89_p3_com41_1440\b
+src/audio.cpp                          ^test_h89_p3_com43_1440\b
+tests/test_h89_p3_com43_1440.c         ^test_h89_p3_com43_1440\b

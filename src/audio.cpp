@@ -53,6 +53,7 @@ extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread u
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_cold.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
@@ -147,7 +148,34 @@ using namespace tt_wasapi;
 namespace {
 
 using tt::StackGuid;
-static inline bool zero_out(void *out) { return out && tt_poke((void **)out, (void *)nullptr); }
+template <typename T>
+static inline __attribute__((always_inline)) bool zero_out(T **out)
+{
+    return tt::com_clear(out);
+}
+template <typename T>
+static inline __attribute__((always_inline)) bool audio_touch_write(T *p)
+{
+    uintptr_t a = (uintptr_t)p;
+    if (__builtin_expect(!a || a + sizeof(T) - 1u < a, 0)) return false;
+    return tt_touch_write_byte(p) && (sizeof(T) <= 1 || tt_touch_write_byte((uint8_t *)p + sizeof(T) - 1));
+}
+static inline __attribute__((always_inline)) bool audio_poke_f32(float *dst, float val)
+{
+    uint32_t bits;
+    memcpy(&bits, &val, sizeof(bits));
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(dst), bits);
+}
+static inline __attribute__((always_inline)) bool audio_poke_u64(uint64_t *dst, uint64_t val)
+{
+#if TT_64
+    uintptr_t a = (uintptr_t)dst;
+    if (__builtin_expect(!a || a + sizeof(uint64_t) - 1u < a, 0)) return false;
+    return tt_poke<false>(dst, val);
+#else
+    return tt_poke_copy_ms(dst, &val, sizeof(val), nullptr);
+#endif
+}
 
 const GUID GUID_NULL_ = {};
 TT_GUID(IID_IDirectSound_, 0x279AFA83, 0x4981, 0x11CE, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60);
@@ -2241,7 +2269,7 @@ public:
             if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
             sz = bufsize_;
         }
-        return tt_poke(frames, sz) ? S_OK : E_POINTER;
+        return tt::com_poke_u32_ms(frames, sz) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI TT_NOSP GetStreamLatency(REFERENCE_TIME *lat) override
     {
@@ -2270,7 +2298,7 @@ public:
     }
     HRESULT WINAPI IsFormatSupported(int mode, const WAVEFORMATEX *wf, WAVEFORMATEX **closest) override
     {
-        if (closest && !tt_poke(closest, (WAVEFORMATEX *)nullptr)) return E_POINTER;   /* bug: left untouched on E_POINTER */
+        if (closest && !tt::com_clear(closest)) return E_POINTER;   /* bug: left untouched on E_POINTER */
         if (!wf || (mode == AUDCLNT_SHAREMODE_SHARED && !closest)) return E_POINTER;
         if (mode != AUDCLNT_SHAREMODE_SHARED && mode != 1 /* EXCLUSIVE */) return E_INVALIDARG;
         WAVEFORMATEXTENSIBLE wx = {};
@@ -2291,7 +2319,7 @@ public:
         if (mode == AUDCLNT_SHAREMODE_SHARED && (f.rate != m.rate || f.channels != m.channels)) {
             WAVEFORMATEXTENSIBLE *wf = make_float_format(m.rate, m.channels, m.mask);
             if (!wf) return E_OUTOFMEMORY;
-            if (!tt_poke(closest, &wf->Format)) { tt_CoTaskMemFree(wf); return E_POINTER; }
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(closest), &wf->Format)) { tt_CoTaskMemFree(wf); return E_POINTER; }
             return S_FALSE;
         }
         return S_OK;
@@ -2327,13 +2355,12 @@ public:
     }
     HRESULT WINAPI GetMixFormat(WAVEFORMATEX **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        if (!tt_poke(out, (WAVEFORMATEX *)nullptr)) return E_POINTER;
+        if (!out || !zero_out(out)) return E_POINTER;
         MixFmt m = mix_format_sysv();
         WAVEFORMATEXTENSIBLE *wf = make_float_format(m.rate, m.channels, m.mask);
         if (!wf) return E_OUTOFMEMORY;
         record_mix_rate(m.rate);
-        if (!tt_poke(out, &wf->Format)) { tt_CoTaskMemFree(wf); return E_POINTER; }
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), &wf->Format)) { tt_CoTaskMemFree(wf); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI TT_NOSP GetDevicePeriod(REFERENCE_TIME *def, REFERENCE_TIME *min) override
@@ -2419,7 +2446,11 @@ public:
     }
     HRESULT WINAPI GetService(const GUID &iid, void **out) override;
 
-    HRESULT WINAPI IsOffloadCapable(int, BOOL *capable) override { if (!capable) return E_INVALIDARG; return tt_poke(capable, (BOOL)FALSE) ? S_OK : E_POINTER; }
+    HRESULT WINAPI IsOffloadCapable(int, BOOL *capable) override
+    {
+        if (!capable) return E_INVALIDARG;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(capable), FALSE) ? S_OK : E_POINTER;
+    }
     /* AudioClientProperties: cbSize 12 (Windows 8) or 16 (8.1: Options); no offload endpoints */
     HRESULT WINAPI TT_NOSP SetClientProperties(const void *props) override
     {
@@ -2436,9 +2467,11 @@ public:
         options_ = options;   /* read by Initialize */
         return S_OK;
     }
-    HRESULT WINAPI TT_NOSP GetBufferSizeLimits(const WAVEFORMATEX *, BOOL, REFERENCE_TIME *min, REFERENCE_TIME *max) override
+    HRESULT WINAPI TT_NOSP GetBufferSizeLimits(const WAVEFORMATEX *wf, BOOL, REFERENCE_TIME *min, REFERENCE_TIME *max) override
     {
-        if (!min || !max || !tt_mem_writable(min, sizeof(*min)) || !tt_mem_writable(max, sizeof(*max))) return E_POINTER;
+        if (!wf || !min || !max || !tt_mem_writable(min, sizeof(*min)) || !tt_mem_writable(max, sizeof(*max))) return E_POINTER;
+        WAVEFORMATEXTENSIBLE wx;
+        if (!snap_waveformat(wf, &wx)) return E_POINTER;
         REFERENCE_TIME lo = MIN_PERIOD, hi = 20000000;
         if (!tt_poke_copy(min, &lo, sizeof(lo)) || !tt_poke_copy(max, &hi, sizeof(hi))) return E_POINTER;
         return S_OK;
@@ -2485,7 +2518,8 @@ public:
         if (!parse_format(&wx.Format, &f)) return AUDCLNT_E_UNSUPPORTED_FORMAT;
         UINT32 o_def, o_fund, o_min, o_max;
         shared_period_bounds(f.rate, &o_def, &o_fund, &o_min, &o_max);
-        if (!tt_poke(def, o_def) || !tt_poke(fund, o_fund) || !tt_poke(min, o_min) || !tt_poke(max, o_max))
+        if (!tt::com_poke_u32_ms(def, o_def) || !tt::com_poke_u32_ms(fund, o_fund) ||
+            !tt::com_poke_u32_ms(min, o_min) || !tt::com_poke_u32_ms(max, o_max))
             return E_POINTER;
         return S_OK;
     }
@@ -2497,7 +2531,7 @@ public:
     HRESULT WINAPI GetCurrentSharedModeEnginePeriod(WAVEFORMATEX **wf, UINT32 *period) override
     {
         if (!wf || !period || !tt_mem_writable(wf, sizeof(*wf)) || !tt_mem_writable(period, sizeof(*period))) return E_POINTER;
-        if (!tt_poke(wf, (WAVEFORMATEX *)nullptr)) return E_POINTER;
+        if (!zero_out(wf)) return E_POINTER;
         MixFmt m = mix_format();
         WAVEFORMATEXTENSIBLE *x = make_float_format(m.rate, m.channels, m.mask);
         if (!x) return E_OUTOFMEMORY;
@@ -2509,7 +2543,7 @@ public:
                     : (UINT32)(((UINT64)period_frames_ * m.rate + fmt_.rate - 1) / fmt_.rate);
             }
         }
-        if (!tt_poke(period, cur_p) || !tt_poke(wf, &x->Format)) { tt_CoTaskMemFree(x); return E_POINTER; }
+        if (!tt::com_poke_u32_ms(period, cur_p) || !tt::com_poke_ptr_ms(reinterpret_cast<void **>(wf), &x->Format)) { tt_CoTaskMemFree(x); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI InitializeSharedAudioStream(DWORD flags, UINT32 period, const WAVEFORMATEX *wf, const GUID *session) override
@@ -2681,13 +2715,15 @@ public:
             lost = gone_fast_ms();
             frames = !lost && held_ >= period_frames_ ? period_frames_ : 0;
         }
-        *n = frames;
+        if (__builtin_expect(!tt_poke(n, frames), 0)) return E_POINTER;
         return lost ? AUDCLNT_E_DEVICE_INVALIDATED : S_OK;
     }
 
     UINT64 frequency() const { return shared_ ? (UINT64)fmt_.rate * fmt_.block : fmt_.rate; }
     HRESULT WINAPI TT_NOSP __attribute__((noinline)) position(UINT64 *pos, UINT64 *qpc, bool frames)
     {
+        if (__builtin_expect((pos && !audio_touch_write(pos)) || (qpc && !audio_touch_write(qpc)), 0))
+            return E_POINTER;
         UINT64 now, p;
         {
             ClientGuard l(lock_);
@@ -2708,8 +2744,9 @@ public:
             if (p < last_pos_) p = last_pos_;
             last_pos_ = p;
         }
-        if (pos) *pos = shared_ && !frames ? p * fmt_.block : p;
-        if (qpc) *qpc = now;   /* QueryPerformanceCounter runs at 10 MHz */
+        UINT64 out_pos = shared_ && !frames ? p * fmt_.block : p;
+        if (pos && __builtin_expect(!audio_poke_u64(pos, out_pos), 0)) return E_POINTER;
+        if (qpc && __builtin_expect(!audio_poke_u64(qpc, now), 0)) return E_POINTER;   /* QueryPerformanceCounter runs at 10 MHz */
         return S_OK;
     }
     unsigned channels() const { return fmt_.channels; }
@@ -3971,8 +4008,7 @@ public:
     HRESULT WINAPI TT_NOSP GetCharacteristics(DWORD *c) override
     {
         if (!c) return E_POINTER;
-        DWORD v = 1; /* AUDIOCLOCK_CHARACTERISTIC_FIXED_FREQ */
-        return tt_probe_poke_copy(c, &v, sizeof(v)) ? S_OK : E_POINTER;
+        return tt::com_poke_u32_ms(c, 1u /* AUDIOCLOCK_CHARACTERISTIC_FIXED_FREQ */) ? S_OK : E_POINTER;
     }
 };
 
@@ -4018,8 +4054,7 @@ public:
         if (!v) return NULL_REF_;
         float val;
         { PlainSessionRef s(cur_session()); tt::ScopedLock l(sess_lock); val = s->master; }
-        *v = val;
-        return S_OK;
+        return audio_poke_f32(v, val) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetMute(BOOL m, const GUID *ctx) override { return set_mute_impl(m, ctx); }
     HRESULT WINAPI GetMute(BOOL *m) override
@@ -4027,8 +4062,7 @@ public:
         if (!m) return NULL_REF_;
         BOOL val;
         { PlainSessionRef s(cur_session()); tt::ScopedLock l(sess_lock); val = s->mute; }
-        *m = val;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(m), (uint32_t)val) ? S_OK : E_POINTER;
     }
 };
 
@@ -4106,13 +4140,12 @@ public:
     HRESULT WINAPI GetChannelCount(UINT32 *n) override
     {
         if (!n) return NULL_REF_;
-        if (!tt_mem_writable(n, sizeof(*n))) return E_POINTER;
         UINT32 count = 0;
         {
             PlainSessionRef s(cur_session());
             count = ch_count(s);
         }
-        return tt_poke(n, count) ? S_OK : E_POINTER;
+        return tt::com_poke_u32_ms(n, count) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetChannelVolume(UINT32 i, float v, const GUID *ctx) override
     {
@@ -4122,7 +4155,7 @@ public:
     HRESULT WINAPI GetChannelVolume(UINT32 i, float *v) override
     {
         if (!v) return NULL_REF_;
-        if (!tt_touch_write_byte(v) || !tt_touch_write_byte((uint8_t *)v + sizeof(*v) - 1)) return E_POINTER;
+        if (!audio_touch_write(v)) return E_POINTER;
         float val = 0.0f;
         {
             PlainSessionRef s(cur_session());
@@ -4130,9 +4163,7 @@ public:
             if (i >= ch_count_locked(s)) return E_INVALIDARG;
             val = s->chvol[i];
         }
-        uint32_t bits;
-        memcpy(&bits, &val, sizeof bits);
-        return tt_poke((uint32_t *)v, bits) ? S_OK : E_POINTER;
+        return audio_poke_f32(v, val) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetAllVolumes(UINT32 n, const float *v, const GUID *ctx) override
     {
@@ -4158,7 +4189,7 @@ class StreamVolume final : public Service<StreamVolume, IAudioStreamVolume> {
 public:
     using Service::Service;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAudioStreamVolume }); }
-    HRESULT WINAPI GetChannelCount(UINT32 *n) override { return n && tt_poke(n, c_->channels()) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetChannelCount(UINT32 *n) override { return n && tt::com_poke_u32_ms(n, c_->channels()) ? S_OK : E_POINTER; }
     HRESULT WINAPI SetChannelVolume(UINT32 i, float v) override
     {
         if (i >= c_->channels() || !vol_ok(v)) return E_INVALIDARG;
@@ -4166,22 +4197,20 @@ public:
     }
     HRESULT WINAPI TT_NOSP GetChannelVolume(UINT32 i, float *v) override
     {
-        if (__builtin_expect(!v || !tt_touch_write_byte(v) || !tt_touch_write_byte((uint8_t *)v + sizeof(*v) - 1), 0))
+        if (__builtin_expect(!audio_touch_write(v), 0))
             return E_POINTER;
         if (i >= c_->channels()) return E_INVALIDARG;
         float val;
         { ClientGuard l(c_->lock_); val = c_->chvol_[i]; }
-        uint32_t bits;
-        memcpy(&bits, &val, sizeof bits);
-        return tt_poke((uint32_t *)v, bits) ? S_OK : E_POINTER;
+        return audio_poke_f32(v, val) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI TT_NOSP SetAllVolumes(UINT32 n, const float *v) override
     {
         if (!v) return E_POINTER;
         if (n != c_->channels() || n > 32) return E_INVALIDARG;
         float tmp[32];
+        if (n && !tt_peek_copy(tmp, v, n * sizeof(float))) return E_POINTER;
         for (UINT32 i = 0; i < n; i++) {
-            tmp[i] = v[i];
             if (!vol_ok(tmp[i])) return E_INVALIDARG;
         }
         ClientGuard l(c_->lock_);
@@ -4194,7 +4223,7 @@ public:
         if (n != c_->channels() || n > 32) return E_INVALIDARG;
         float tmp[32];
         { ClientGuard l(c_->lock_); memcpy(tmp, c_->chvol_, n * sizeof(float)); }
-        memcpy(v, tmp, n * sizeof(float));
+        if (n && !tt_poke_copy(v, tmp, n * sizeof(float))) return E_POINTER;
         return S_OK;
     }
 };
@@ -4260,8 +4289,7 @@ public:
     }
     HRESULT WINAPI GetMeteringChannelCount(UINT *n) override
     {
-        if (!n) return E_POINTER;
-        *n = channels();
+        if (!n || !tt::com_poke_u32_ms(n, channels())) return E_POINTER;
         return __atomic_load_n(&d_->state, __ATOMIC_ACQUIRE) == DEVICE_STATE_ACTIVE ? S_OK : AUDCLNT_E_DEVICE_INVALIDATED;
     }
     HRESULT WINAPI TT_NOSP GetChannelsPeakValues(UINT32 n, float *peaks) override
@@ -4275,9 +4303,7 @@ public:
     }
     HRESULT WINAPI QueryHardwareSupport(DWORD *mask) override
     {
-        if (!mask) return E_POINTER;
-        *mask = 0;   /* metered in software */
-        return S_OK;
+        return mask && tt::com_poke_u32_ms(mask, 0u /* metered in software */) ? S_OK : E_POINTER;
     }
 };
 
@@ -4369,7 +4395,7 @@ public:
         }
         LPWSTR dup = co_u16dup(s);
         if (!dup) return E_OUTOFMEMORY;
-        if (!tt_poke(n, dup)) { tt_CoTaskMemFree(dup); return E_POINTER; }
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(n), dup)) { tt_CoTaskMemFree(dup); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI SetDisplayName(LPCWSTR n, const GUID *ctx) override
@@ -4409,7 +4435,7 @@ public:
         }
         LPWSTR dup = co_u16dup(s);
         if (!dup) return E_OUTOFMEMORY;
-        if (!tt_poke(p, dup)) { tt_CoTaskMemFree(dup); return E_POINTER; }
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(p), dup)) { tt_CoTaskMemFree(dup); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI SetIconPath(LPCWSTR p, const GUID *ctx) override
@@ -4443,14 +4469,15 @@ public:
         SessionRef s(cur_session());
         GUID v;
         { tt::SysvScopedLock l(sess_lock); v = s->grouping; }
-        *g = v;
-        return S_OK;
+        return tt_poke_copy(g, &v, sizeof v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetGroupingParam(const GUID *gp, const GUID *ctx) override
     {
         if (!gp) return NULL_REF_;
+        GUID v = {}, g = GUID_NULL_;
+        if (!tt_peek_copy(&v, gp, sizeof v)) return E_POINTER;
+        if (ctx && !tt_peek_copy(&g, ctx, sizeof g)) return E_POINTER;
         SessionRef s(cur_session());
-        GUID v = *gp, g = ctx ? *ctx : GUID_NULL_;
         { tt::SysvScopedLock l(sess_lock); s->grouping = v; }
         session_notify(s, [v, g](IAudioSessionEvents *c) { GUID gv = v, gg = g; c->OnGroupingParamChanged(&gv, &gg); });
         return S_OK;
@@ -4498,7 +4525,7 @@ public:
     }
     HRESULT WINAPI GetSessionIdentifier(LPWSTR *id) override { return identifier(id, false); }
     HRESULT WINAPI GetSessionInstanceIdentifier(LPWSTR *id) override { return identifier(id, true); }
-    HRESULT WINAPI GetProcessId(DWORD *pid) override { if (!pid) return E_POINTER; *pid = tt_win_id(getpid()); return S_OK; }
+    HRESULT WINAPI GetProcessId(DWORD *pid) override { return pid && tt::com_poke_u32_ms(pid, tt_win_id(getpid())) ? S_OK : E_POINTER; }
     HRESULT WINAPI IsSystemSoundsSession() override { return S_FALSE; }
     HRESULT WINAPI SetDuckingPreference(BOOL) override { return S_OK; }
 private:
@@ -4557,7 +4584,7 @@ private:
         free(exe);
         LPWSTR res = co_u8dup(b.c_str());
         if (!res) return E_OUTOFMEMORY;
-        if (!tt_poke(out, res)) {
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), res)) {
             tt_CoTaskMemFree(res);
             return E_POINTER;
         }
@@ -4634,8 +4661,7 @@ public:
         if (!on) return E_POINTER;
         BOOL val;
         { ClientGuard l(c_->lock_); val = c_->amb_head_; }
-        *on = val;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(on), (uint32_t)val) ? S_OK : E_POINTER;
     }
     /* a quaternion (x, y, z, w); normalized here, one of length zero or not finite is refused */
     HRESULT WINAPI TT_NOSP SetRotation(float x, float y, float z, float w) override
@@ -4654,7 +4680,7 @@ public:
 
 HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
 {
-    if (!tt_probe_out_ptr(out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
     GUID riid = {};
     if (!piid || !tt_probe_peek_copy(&riid, piid, sizeof(riid))) return E_POINTER;
@@ -4666,14 +4692,12 @@ HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
     if (riid == IID_IAudioRenderClient) { if (capture_) return AUDCLNT_E_WRONG_ENDPOINT_TYPE; s = new (std::nothrow) RenderClient(this); }
     else if (riid == IID_IAudioCaptureClient) { if (!capture_) return AUDCLNT_E_WRONG_ENDPOINT_TYPE; s = new (std::nothrow) CaptureClient(this); }
     else if (riid == IID_IAudioClock) s = new (std::nothrow) Clock(this);
-    else if (riid == IID_ISimpleAudioVolume) { SessionRef cur(session_ref_sysv()); s = new (std::nothrow) SimpleVolume(cur, this); }
-    else if (riid == IID_IChannelAudioVolume) { SessionRef cur(session_ref_sysv()); s = new (std::nothrow) ChannelVolume(cur, this); }
+    else if (riid == IID_ISimpleAudioVolume) { SessionRef cur(session_ref_sysv()); if (!cur) return E_OUTOFMEMORY; s = new (std::nothrow) SimpleVolume(cur, this); }
+    else if (riid == IID_IChannelAudioVolume) { SessionRef cur(session_ref_sysv()); if (!cur) return E_OUTOFMEMORY; s = new (std::nothrow) ChannelVolume(cur, this); }
     else if (riid == IID_IAudioClockAdjustment) {   /* only with AUDCLNT_STREAMFLAGS_RATEADJUST (Windows: E_INVALIDARG) */
         if (!rate_adjust_) return E_INVALIDARG;
         IAudioClockAdjustment *ca = clock_adjust();
-        void *p = ca;
-        if (!tt_poke_copy(out, &p, sizeof(p))) { ca->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, ca);
     }
     else if (riid == IID_IAudioStreamVolume) s = new (std::nothrow) StreamVolume(this);
     else if (riid == IID_IAudioAmbisonicsControl) {   /* only for an ambisonics stream */
@@ -4681,7 +4705,7 @@ HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
         s = new (std::nothrow) AmbisonicsControl(this);
     }
     else if (riid == IID_IAudioSessionControl) {   /* the same object every time (IAudioSessionControl2 only through it) */
-        IAudioSessionControl2 *ctl = nullptr;
+        SessionControl *ctl = nullptr;
         {
             ClientGuard l(lock_);
             if (session_ctl_) session_ctl_->addref_internal();
@@ -4691,20 +4715,15 @@ HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
                 session_ctl_ = new (std::nothrow) SessionControl(cur, this);
                 if (!session_ctl_) return E_OUTOFMEMORY;
             }
-            ctl = static_cast<IAudioSessionControl2 *>(session_ctl_);
+            ctl = session_ctl_;
         }
-        void *p = ctl;
-        if (!tt_poke_copy(out, &p, sizeof(p))) { ctl->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, static_cast<IAudioSessionControl2 *>(ctl), ctl);
     }
     else {
         if (__builtin_expect(tt_debug, 0)) trace_unsupported_iid("GetService", riid);
         return E_NOINTERFACE;
     }
-    if (!s) return E_OUTOFMEMORY;
-    void *p = s;
-    if (!tt_poke_copy(out, &p, sizeof(p))) { s->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, s);
 }
 
 /* ------------------------------------------------------------------ endpoint volume */
@@ -4763,6 +4782,7 @@ void vol_scale(Volume &v, vol_t to)   /* keeps the balance */
             }
         }
         unsigned char buf[sizeof(AUDIO_VOLUME_NOTIFICATION_DATA) + 32 * sizeof(float)];
+        memset(buf, 0, sizeof buf);
         auto *n = (AUDIO_VOLUME_NOTIFICATION_DATA *)buf;
         {
             tt::SysvScopedLock lk(be.vlock);
@@ -5066,8 +5086,7 @@ public:
         if (!n) return E_POINTER;
         UINT v;
         { tt::ScopedLock l(be.vlock); v = d_->vol.channels; }
-        *n = v;
-        return S_OK;
+        return tt::com_poke_u32_ms(n, v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetMasterVolumeLevel(float db, const GUID *ctx) override
     {
@@ -5085,8 +5104,7 @@ public:
         if (!db) return E_POINTER;
         vol_t raw;
         { tt::ScopedLock l(be.vlock); raw = vol_max(d_->vol); }
-        *db = db_of(raw);
-        return S_OK;
+        return audio_poke_f32(db, db_of(raw)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetMasterVolumeLevelScalar(float *v) override
     {
@@ -5094,8 +5112,7 @@ public:
         if (!v) return E_POINTER;
         vol_t raw;
         { tt::ScopedLock l(be.vlock); raw = vol_max(d_->vol); }
-        *v = scalar_of(raw);
-        return S_OK;
+        return audio_poke_f32(v, scalar_of(raw)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetChannelVolumeLevel(UINT ch, float db, const GUID *ctx) override
     {
@@ -5117,8 +5134,7 @@ public:
             if (ch >= d_->vol.channels) return E_INVALIDARG;
             raw = d_->vol.v[ch];
         }
-        *db = db_of(raw);
-        return S_OK;
+        return audio_poke_f32(db, db_of(raw)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetChannelVolumeLevelScalar(UINT ch, float *v) override
     {
@@ -5130,8 +5146,7 @@ public:
             if (ch >= d_->vol.channels) return E_INVALIDARG;
             raw = d_->vol.v[ch];
         }
-        *v = scalar_of(raw);
-        return S_OK;
+        return audio_poke_f32(v, scalar_of(raw)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetMute(BOOL m, const GUID *ctx) override { return set_mute_impl(m, ctx); }
     HRESULT WINAPI GetMute(BOOL *m) override
@@ -5140,19 +5155,20 @@ public:
         if (!m) return E_POINTER;
         BOOL val;
         { tt::ScopedLock l(be.vlock); val = d_->mute; }
-        *m = val;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(m), (uint32_t)val) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetVolumeStepInfo(UINT *step, UINT *count) override
     {
         if (!step && !count) return E_POINTER;
+        if ((step && !tt_mem_writable(step, sizeof(*step))) || (count && !tt_mem_writable(count, sizeof(*count))))
+            return E_POINTER;
         vol_t raw = 0;
         if (step) {
             tt::ScopedLock l(be.vlock);
             raw = vol_max(d_->vol);
         }
-        if (step) *step = step_of(raw);
-        if (count) *count = VOL_STEPS;
+        if (step && !tt::com_poke_u32_ms(step, step_of(raw))) return E_POINTER;
+        if (count && !tt::com_poke_u32_ms(count, VOL_STEPS)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI VolumeStepUp(const GUID *ctx) override { return step(1, ctx); }
@@ -5160,20 +5176,27 @@ public:
     HRESULT WINAPI QueryHardwareSupport(DWORD *mask) override
     {
         if (!mask) return E_POINTER;
-        *mask = !d_->name.empty() ? 0x3 /* ENDPOINT_HARDWARE_SUPPORT_VOLUME | _MUTE: the server's device volume */ : 0;
-        return S_OK;
+        DWORD val = !d_->name.empty() ? 0x3u /* ENDPOINT_HARDWARE_SUPPORT_VOLUME | _MUTE: the server's device volume */ : 0u;
+        return tt::com_poke_u32_ms(mask, val) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetVolumeRange(float *min, float *max, float *inc) override
     {
-        if (!min || !max || !inc) return E_POINTER;
-        *min = VOL_MIN_DB; *max = VOL_MAX_DB; *inc = VOL_INC_DB;
+        if (!min || !max || !inc ||
+            !tt_mem_writable(min, sizeof(*min)) || !tt_mem_writable(max, sizeof(*max)) || !tt_mem_writable(inc, sizeof(*inc)))
+            return E_POINTER;
+        if (!audio_poke_f32(min, VOL_MIN_DB) || !audio_poke_f32(max, VOL_MAX_DB) || !audio_poke_f32(inc, VOL_INC_DB))
+            return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetVolumeRangeChannel(UINT ch, float *min, float *max, float *inc) override
     {
-        if (!min || !max || !inc) return E_POINTER;
+        if (!min || !max || !inc ||
+            !tt_mem_writable(min, sizeof(*min)) || !tt_mem_writable(max, sizeof(*max)) || !tt_mem_writable(inc, sizeof(*inc)))
+            return E_POINTER;
         { tt::ScopedLock l(be.vlock); if (ch >= d_->vol.channels) return E_INVALIDARG; }
-        return GetVolumeRange(min, max, inc);
+        if (!audio_poke_f32(min, VOL_MIN_DB) || !audio_poke_f32(max, VOL_MAX_DB) || !audio_poke_f32(inc, VOL_INC_DB))
+            return E_POINTER;
+        return S_OK;
     }
 private:
     [[gnu::noinline]] HRESULT WINAPI step(int dir, const GUID *ctx)
@@ -5199,15 +5222,13 @@ public:
     explicit SessionEnumerator(std::vector<Session *> l) : list_(std::move(l)) {}
     ~SessionEnumerator() { for (Session *s : list_) session_release(s); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAudioSessionEnumerator }); }
-    HRESULT WINAPI TT_NOSP GetCount(int *n) override { return n && tt_poke(n, (int)list_.size()) ? S_OK : E_POINTER; }
+    HRESULT WINAPI TT_NOSP GetCount(int *n) override { return n && tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), (uint32_t)list_.size()) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetSession(int i, IAudioSessionControl **out) override
     {
-        if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         if (i < 0 || (size_t)i >= list_.size()) return E_INVALIDARG;
         IAudioSessionControl *ctrl = new (std::nothrow) SessionControl(list_[i]);
-        if (!ctrl) return E_OUTOFMEMORY;
-        if (!tt_poke_copy(out, &ctrl, sizeof ctrl)) { ctrl->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, ctrl);
     }
 };
 
@@ -5218,29 +5239,29 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAudioSessionManager, &IID_IAudioSessionManager2 }); }
     HRESULT WINAPI GetAudioSessionControl(const GUID *session, DWORD, IAudioSessionControl **out) override
     {
-        if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
-        Session *s = session_get(d_, session);
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g = GUID_NULL_;
+        if (session && !tt_peek_copy(&g, session, sizeof g)) return E_POINTER;
+        Session *s = session_get(d_, session ? &g : nullptr);
         if (!s) return E_OUTOFMEMORY;
         IAudioSessionControl *ctrl = new (std::nothrow) SessionControl(s);
         session_release(s);
-        if (!ctrl) return E_OUTOFMEMORY;
-        if (!tt_poke_copy(out, &ctrl, sizeof ctrl)) { ctrl->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, ctrl);
     }
     HRESULT WINAPI GetSimpleAudioVolume(const GUID *session, DWORD, ISimpleAudioVolume **out) override
     {
-        if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
-        Session *s = session_get(d_, session);
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g = GUID_NULL_;
+        if (session && !tt_peek_copy(&g, session, sizeof g)) return E_POINTER;
+        Session *s = session_get(d_, session ? &g : nullptr);
         if (!s) return E_OUTOFMEMORY;
         ISimpleAudioVolume *vol = new (std::nothrow) SimpleVolume(s);
         session_release(s);
-        if (!vol) return E_OUTOFMEMORY;
-        if (!tt_poke_copy(out, &vol, sizeof vol)) { vol->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, vol);
     }
     HRESULT WINAPI GetSessionEnumerator(IAudioSessionEnumerator **out) override
     {
-        if (!out || !tt_poke(out, (IAudioSessionEnumerator *)nullptr)) return E_POINTER;
+        if (!out || !zero_out(out)) return E_POINTER;
         std::vector<Session *> l;
         {
             tt::SysvScopedLock sl(sess_lock);
@@ -5251,8 +5272,7 @@ public:
         }
         IAudioSessionEnumerator *obj = new (std::nothrow) SessionEnumerator(std::move(l));
         if (!obj) { for (Session *s : l) session_release(s); return E_OUTOFMEMORY; }
-        if (!tt_poke(out, obj)) { obj->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, obj);
     }
     HRESULT WINAPI RegisterSessionNotification(IAudioSessionNotification *cb) override
     {
@@ -5304,10 +5324,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IPropertyStore }); }
     HRESULT WINAPI GetCount(DWORD *n) override
     {
-        if (!n || !tt_mem_writable(n, sizeof *n)) return E_POINTER;
-        *n = is_render() ? (DWORD)(sizeof prop_keys_render / sizeof *prop_keys_render)
-                         : (DWORD)(sizeof prop_keys_capture / sizeof *prop_keys_capture);
-        return S_OK;
+        if (!n) return E_POINTER;
+        DWORD cnt = is_render() ? (DWORD)(sizeof prop_keys_render / sizeof *prop_keys_render)
+                                : (DWORD)(sizeof prop_keys_capture / sizeof *prop_keys_capture);
+        return tt::com_poke_u32_ms(n, cnt) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetAt(DWORD i, PROPERTYKEY *k) override
     {
@@ -5316,8 +5336,8 @@ public:
         DWORD cnt = ren ? (DWORD)(sizeof prop_keys_render / sizeof *prop_keys_render)
                         : (DWORD)(sizeof prop_keys_capture / sizeof *prop_keys_capture);
         if (i >= cnt) return E_INVALIDARG;
-        *k = ren ? *prop_keys_render[i] : *prop_keys_capture[i];
-        return S_OK;
+        const PROPERTYKEY *pk = ren ? prop_keys_render[i] : prop_keys_capture[i];
+        return tt_poke_copy(k, pk, sizeof *k) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetValue(const PROPERTYKEY *pk, PROPVARIANT *v) override
     {
@@ -5332,7 +5352,8 @@ public:
                 return E_OUTOFMEMORY;
             d.desc = d_->desc; d.id = d_->id; d.guid = d_->guid; d.container_guid = d_->container_guid; d.rate = d_->rate; d.channels = d_->channels; d.mask = d_->mask; d.flow = d_->flow;
         }
-        PROPVARIANT out{};
+        PROPVARIANT out;
+        memset(&out, 0, sizeof out);
         void *owned = nullptr;
         if (k == PKEY_Device_FriendlyName || k == PKEY_Device_DeviceDesc || k == PKEY_DeviceInterface_FriendlyName) {
             std::string want;
@@ -5485,17 +5506,13 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAudioFormatEnumerator }); }
     HRESULT WINAPI GetCount(UINT32 *count) override
     {
-        if (!count || !tt_mem_writable(count, sizeof(*count))) return E_POINTER;
-        *count = 1;
-        return S_OK;
+        return count && tt::com_poke_u32_ms(count, 1u) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetFormat(UINT32 index, WAVEFORMATEX **format) override
     {
-        if (!format || !tt_mem_writable(format, sizeof(*format))) return E_POINTER;
-        *format = nullptr;
+        if (!tt::com_clear(format)) return E_POINTER;
         if (index >= 1) return E_INVALIDARG;
-        *format = &fmt_;
-        return S_OK;
+        return tt::com_poke_ptr_ms(reinterpret_cast<void **>(format), &fmt_) ? S_OK : E_POINTER;
     }
 };
 
@@ -5530,12 +5547,6 @@ static inline __attribute__((always_inline)) void spatial_zero_floats(float *dst
     size_t i = 0;
     for (; i + 4 <= n; i += 4) { _mm_storeu_ps(dst + i, z); __asm__ volatile("" : : : "memory"); }
     for (; i < n; i++) { dst[i] = 0.0f; __asm__ volatile("" : : : "memory"); }
-}
-template <typename T>
-static inline __attribute__((always_inline)) bool spatial_touch_write(T *p)
-{
-    if (__builtin_expect(!p, 0)) return false;
-    return tt_touch_write_byte(p) && (sizeof(T) <= 1 || tt_touch_write_byte((uint8_t *)p + sizeof(T) - 1));
 }
 
 class SpatialAudioObject final : public tt::Com<SpatialAudioObject, ISpatialAudioObject> {
@@ -5594,9 +5605,8 @@ public:
     }
     HRESULT WINAPI TT_NOSP GetBuffer(BYTE **buffer, UINT32 *bytes) override
     {
-        bool ok_b = buffer && tt_poke(buffer, (BYTE *)nullptr);
-        bool ok_n = bytes && tt_poke(bytes, (UINT32)0);
-        if (__builtin_expect(!ok_b || !ok_n, 0)) return E_POINTER;
+        if (__builtin_expect(!audio_touch_write(buffer) || !audio_touch_write(bytes), 0)) return E_POINTER;
+        if (__builtin_expect(!tt_poke(buffer, (BYTE *)nullptr) || !tt_poke(bytes, (UINT32)0), 0)) return E_POINTER;
         BYTE *p;
         UINT32 n;
         {
@@ -5636,7 +5646,7 @@ public:
     }
     HRESULT WINAPI TT_NOSP IsActive(BOOL *active) override
     {
-        if (__builtin_expect(!spatial_touch_write(active), 0)) return E_POINTER;
+        if (__builtin_expect(!audio_touch_write(active), 0)) return E_POINTER;
         BOOL v;
         {
             ClientGuard l(st_->lock);
@@ -5652,8 +5662,7 @@ public:
             ClientGuard l(st_->lock);
             if (st_->destroyed) return SPTLAUDCLNT_E_DESTROYED;
         }
-        *type = type_;
-        return S_OK;
+        return tt::com_poke_u32_ms(type, type_) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetPosition(float x, float y, float z) override
     {
@@ -5896,7 +5905,7 @@ public:
     }
     HRESULT WINAPI TT_NOSP GetAvailableDynamicObjectCount(UINT32 *count) override
     {
-        if (__builtin_expect(!spatial_touch_write(count), 0)) return E_POINTER;
+        if (__builtin_expect(!audio_touch_write(count), 0)) return E_POINTER;
         UINT32 n;
         {
             ClientGuard l(st_->lock);
@@ -5935,9 +5944,14 @@ public:
         HRESULT hr = ac_->Reset();
         return hr == AUDCLNT_E_NOT_STOPPED ? SPTLAUDCLNT_E_STREAM_NOT_STOPPED : hr;
     }
+    static WINAPI __attribute__((noinline, cold)) void rollback_begin_update_ms(SpatialStreamState *st)
+    {
+        ClientGuard l(st->lock);
+        st->in_update = false;
+    }
     HRESULT WINAPI TT_NOSP BeginUpdatingAudioObjects(UINT32 *count, UINT32 *frames) override
     {
-        if (__builtin_expect(!spatial_touch_write(count) || !spatial_touch_write(frames), 0))
+        if (__builtin_expect(!audio_touch_write(count) || !audio_touch_write(frames), 0))
             return E_POINTER;
         UINT32 pad = 0;
         HRESULT phr = ac_->GetCurrentPadding(&pad);
@@ -5951,7 +5965,10 @@ public:
             for (SpatialAudioObject *o : st_->objects) o->updated_ = false;
             n = st_->max_dyn >= st_->active_dyn ? st_->max_dyn - st_->active_dyn : 0;
         }
-        if (__builtin_expect(!tt_poke(count, n) || !tt_poke(frames, f), 0)) return E_POINTER;
+        if (__builtin_expect(!tt_poke(count, n) || !tt_poke(frames, f), 0)) {
+            rollback_begin_update_ms(st_);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI TT_NOSP EndUpdatingAudioObjects() override
@@ -6035,9 +6052,7 @@ public:
     }
     HRESULT WINAPI ActivateSpatialAudioObject(UINT32 type, ISpatialAudioObject **out) override
     {
-        if (!out) return E_POINTER;
-        ISpatialAudioObject *z = nullptr;
-        if (!tt_probe_poke_copy(out, &z, sizeof z)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         SpatialAudioObject *obj;
         {
             ClientGuard l(st_->lock);
@@ -6057,12 +6072,7 @@ public:
             else st_->active_static_mask |= type;
             st_->objects.push_back(obj);
         }
-        ISpatialAudioObject *pub = obj;
-        if (!tt_probe_poke_copy(out, &pub, sizeof pub)) {
-            obj->Release();
-            return E_POINTER;
-        }
-        return S_OK;
+        return tt::com_publish_owned(out, obj);
     }
 };
 
@@ -6139,20 +6149,17 @@ public:
         if (!mask || !tt_mem_writable(mask, sizeof(*mask))) return E_POINTER;
         DWORD spk = 0x3;
         { tt::ScopedLock l(be.lock); spk = resolve_device_locked()->mask; }
-        return tt_poke(mask, spatial_native_mask(spk)) ? S_OK : E_POINTER;
+        return tt::com_poke_u32_ms(mask, spatial_native_mask(spk)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetMaxDynamicObjectCount(UINT32 *value) override
     {
-        if (!value || !tt_poke(value, (UINT32)SPATIAL_MAX_DYNAMIC_OBJECTS)) return E_POINTER;
-        return S_OK;
+        return value && tt::com_poke_u32_ms(value, (UINT32)SPATIAL_MAX_DYNAMIC_OBJECTS) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetSupportedAudioObjectFormatEnumerator(IAudioFormatEnumerator **enumerator) override
     {
-        if (!enumerator || !tt_poke_zero(enumerator, sizeof(*enumerator))) return E_POINTER;
+        if (!tt::com_clear(enumerator)) return E_POINTER;
         IAudioFormatEnumerator *e = new (std::nothrow) AudioFormatEnumerator(SPATIAL_RATE);
-        if (!e) return E_OUTOFMEMORY;
-        if (!tt_poke_copy(enumerator, &e, sizeof e)) { e->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(enumerator, e);
     }
     HRESULT WINAPI IsAudioObjectFormatSupported(const WAVEFORMATEX *wf) override
     {
@@ -6163,8 +6170,7 @@ public:
         if (!wf || !count || !tt_mem_writable(count, sizeof(*count))) return E_POINTER;
         HRESULT hr = check_spatial_format(wf);
         if (hr != S_OK) return hr;
-        if (!tt_poke(count, (UINT32)(SPATIAL_RATE / 100))) return E_POINTER;
-        return S_OK;
+        return tt::com_poke_u32_ms(count, (UINT32)(SPATIAL_RATE / 100)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI TT_NOSP IsSpatialAudioStreamAvailable(const GUID &stream_uuid, const PROPVARIANT *info) override
     {
@@ -6181,8 +6187,7 @@ public:
     }
     HRESULT WINAPI ActivateSpatialAudioStream(const PROPVARIANT *params, const GUID &riid, void **out) override
     {
-        void *null_p = nullptr;
-        if (!out || !tt_poke_copy(out, &null_p, sizeof(null_p))) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(riid);
         GUID target_iid = {};
         PROPVARIANT pv = {};
@@ -6256,23 +6261,23 @@ public:
         }
         if (ap.NotifyObject) {
             tt::UnwindUndo stream_undo(stream, [](void *p) { ((SpatialAudioStream *)p)->Release(); });
-            { tt::AppCall app; ap.NotifyObject->AddRef(); }
+            bool addref_ok = tt::com_addref_safe(ap.NotifyObject);
             stream_undo.end();
+            if (!addref_ok) {
+                stream->Release();
+                return E_POINTER;
+            }
             stream->set_notify(ap.NotifyObject);
         }
         void *res = nullptr;
         hr = stream->QueryInterface(target_iid, &res);
         stream->Release();
-        if (hr == S_OK && !tt_poke(out, res)) {
-            static_cast<tt::IUnknown *>(res)->Release();
-            return E_POINTER;
-        }
-        return hr;
+        if (hr != S_OK) return hr;
+        return tt::com_publish_owned(out, static_cast<tt::IUnknown *>(res));
     }
     HRESULT WINAPI IsOffloadCapable(int, BOOL *capable) override
     {
-        if (!capable || !tt_poke(capable, (BOOL)FALSE)) return E_POINTER;
-        return S_OK;
+        return capable && tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(capable), FALSE) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI TT_NOSP GetMaxFrameCountForCategory(int, BOOL offload, const WAVEFORMATEX *wf, UINT32 *count) override
     {
@@ -6297,8 +6302,8 @@ class EndpointTopology final : public tt::Com<EndpointTopology, IDeviceTopology>
         HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return t_->part_qi(iid, out); }
         ULONG WINAPI AddRef() override { return t_->AddRef(); }
         ULONG WINAPI Release() override { return t_->Release(); }
-        HRESULT WINAPI TT_NOSP GetType(int *type) override { return type && tt_poke(type, 0 /* Unknown_Connector */) ? S_OK : E_POINTER; }
-        HRESULT WINAPI TT_NOSP GetDataFlow(int *flow) override { return flow && tt_poke(flow, t_->flow()) ? S_OK : E_POINTER; }
+        HRESULT WINAPI TT_NOSP GetType(int *type) override { return type && tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(type), 0u /* Unknown_Connector */) ? S_OK : E_POINTER; }
+        HRESULT WINAPI TT_NOSP GetDataFlow(int *flow) override { return flow && tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(flow), (uint32_t)t_->flow()) ? S_OK : E_POINTER; }
         HRESULT WINAPI TT_NOSP ConnectTo(IConnector *to) override
         {
             if (!to || !tt_probe_com_slots(to, { 0 }, false)) return E_POINTER;
@@ -6309,7 +6314,7 @@ class EndpointTopology final : public tt::Com<EndpointTopology, IDeviceTopology>
             HRESULT qhr;
             { tt::AppCall app; qhr = to->QueryInterface(iid_con, (void **)&c); }
             if (qhr != S_OK || !c) return E_NOINTERFACE;
-            tt::UnwindUndo c_undo(c, [](void *p) { tt::com_release_safe(static_cast<IConnector *>(p)); });
+            tt::UnwindUndo c_undo(c, [](void *p) { if (p && !tt_unwind_ending) tt_com_release_safe_ms(p); });
             if (!tt_probe_com_slots(c, { 4 }, false)) {
                 c_undo.end();
                 tt::com_release_safe(c);
@@ -6322,7 +6327,7 @@ class EndpointTopology final : public tt::Com<EndpointTopology, IDeviceTopology>
             return flow == t_->flow() ? E_INVALIDARG : (HRESULT)0x80070224 /* ERROR_DEVICE_ALREADY_ATTACHED */;
         }
         HRESULT WINAPI Disconnect() override { return (HRESULT)0x80071779; /* ERROR_FILE_READ_ONLY: a permanent connection */ }
-        HRESULT WINAPI TT_NOSP IsConnected(BOOL *on) override { return on && tt_poke(on, (BOOL)TRUE) ? S_OK : E_POINTER; }
+        HRESULT WINAPI TT_NOSP IsConnected(BOOL *on) override { return on && tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(on), TRUE) ? S_OK : E_POINTER; }
         HRESULT WINAPI TT_NOSP GetConnectedTo(IConnector **to) override { return none(to); }
         HRESULT WINAPI TT_NOSP GetConnectorIdConnectedTo(LPWSTR *id) override { return none(id); }
         HRESULT WINAPI TT_NOSP GetDeviceIdConnectedTo(LPWSTR *id) override { return none(id); }
@@ -6346,7 +6351,7 @@ class EndpointTopology final : public tt::Com<EndpointTopology, IDeviceTopology>
             if (!endpoint_names(desc, &dev, nullptr, nullptr)) return E_OUTOFMEMORY;
             return dup(dev, name);
         }
-        HRESULT WINAPI TT_NOSP GetLocalId(UINT *id) override { return id && tt_poke(id, (UINT)PART_ID) ? S_OK : E_POINTER; }
+        HRESULT WINAPI TT_NOSP GetLocalId(UINT *id) override { return id && tt::com_poke_u32_ms(id, (UINT)PART_ID) ? S_OK : E_POINTER; }
         HRESULT WINAPI GetGlobalId(LPWSTR *id) override
         {
             if (!id || !tt_mem_writable(id, sizeof *id)) return E_POINTER;
@@ -6356,41 +6361,44 @@ class EndpointTopology final : public tt::Com<EndpointTopology, IDeviceTopology>
             gid += "/00010000";
             return dup(gid, id);
         }
-        HRESULT WINAPI TT_NOSP GetPartType(int *type) override { return type && tt_poke(type, 0 /* Connector */) ? S_OK : E_POINTER; }
+        HRESULT WINAPI TT_NOSP GetPartType(int *type) override { return type && tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(type), 0u /* Connector */) ? S_OK : E_POINTER; }
         HRESULT WINAPI TT_NOSP GetSubType(GUID *g) override
         {
             if (!g) return E_POINTER;
             GUID sub = t_->d_->flow == eRender ? KSNODETYPE_SPEAKER_ : KSNODETYPE_MICROPHONE_;   /* (PKEY_AudioEndpoint_JackSubType) */
-            return tt_probe_poke_copy(g, &sub, sizeof sub) ? S_OK : E_POINTER;
+            return tt_poke_copy(g, &sub, sizeof sub) ? S_OK : E_POINTER;
         }
-        HRESULT WINAPI TT_NOSP GetControlInterfaceCount(UINT *n) override { return n && tt_poke(n, (UINT)0) ? S_OK : E_POINTER; }
+        HRESULT WINAPI TT_NOSP GetControlInterfaceCount(UINT *n) override { return n && tt::com_poke_u32_ms(n, 0u) ? S_OK : E_POINTER; }
         HRESULT WINAPI TT_NOSP GetControlInterface(UINT, tt::IUnknown **out) override { return none(out); }
         HRESULT WINAPI TT_NOSP EnumPartsIncoming(tt::IUnknown **out) override { return none(out); }
         HRESULT WINAPI TT_NOSP EnumPartsOutgoing(tt::IUnknown **out) override { return none(out); }
         HRESULT WINAPI TT_NOSP GetTopologyObject(IDeviceTopology **out) override
         {
-            if (!zero_out(out)) return E_POINTER;
-            IDeviceTopology *res = t_;
-            t_->AddRef();
-            if (!tt_poke(out, res)) { t_->Release(); return E_POINTER; }
-            return S_OK;
+            if (!tt::com_clear(out)) return E_POINTER;
+            return tt::com_publish(out, static_cast<IDeviceTopology *>(t_), t_);
         }
-        HRESULT WINAPI TT_NOSP Activate(DWORD ctx, const GUID &, void **out) override
+        HRESULT WINAPI TT_NOSP Activate(DWORD ctx, const GUID &iid, void **out) override
         {
-            if (!zero_out(out)) return E_POINTER;
+            GUID g{};
+            if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
             return ctx & 1 /* CLSCTX_INPROC_SERVER */ ? E_NOINTERFACE : E_INVALIDARG;
         }
         /* no control whose changes could be told */
-        HRESULT WINAPI RegisterControlChangeCallback(const GUID &, tt::IUnknown *cb) override { return cb ? E_INVALIDARG : E_POINTER; }
+        HRESULT WINAPI TT_NOSP RegisterControlChangeCallback(const GUID &iid, tt::IUnknown *cb) override
+        {
+            GUID g{};
+            if (!tt_probe_read_guid_ms(tt_refiid_ptr(iid), &g)) return E_POINTER;
+            return cb ? E_INVALIDARG : E_POINTER;
+        }
         HRESULT WINAPI UnregisterControlChangeCallback(tt::IUnknown *cb) override { return cb ? E_NOTFOUND : E_INVALIDARG; }
     } part_{ this };
-    template <class T> static HRESULT none(T **out) { return zero_out(out) ? E_NOTFOUND : E_POINTER; }
+    template <class T> static inline __attribute__((always_inline)) HRESULT none(T **out) { return tt::com_clear(out) ? E_NOTFOUND : E_POINTER; }
     static HRESULT dup(const std::string &s, LPWSTR *out)
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         LPWSTR res = co_u8dup(s.c_str());
         if (!res) return E_OUTOFMEMORY;
-        if (!tt_probe_poke_copy(out, &res, sizeof res)) { tt_CoTaskMemFree(res); return E_POINTER; }
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), res)) { tt_CoTaskMemFree(res); return E_POINTER; }
         return S_OK;
     }
     HRESULT part_qi(const GUID &iid, void **out)   /* the connector's identity: IConnector and IPart */
@@ -6407,23 +6415,25 @@ class EndpointTopology final : public tt::Com<EndpointTopology, IDeviceTopology>
 public:
     explicit EndpointTopology(Device *d) : d_(d) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDeviceTopology }); }
-    HRESULT WINAPI TT_NOSP GetConnectorCount(UINT *n) override { return n && tt_poke(n, (UINT)1) ? S_OK : E_POINTER; }
+    HRESULT WINAPI TT_NOSP GetConnectorCount(UINT *n) override { return n && tt::com_poke_u32_ms(n, 1u) ? S_OK : E_POINTER; }
     HRESULT WINAPI TT_NOSP GetConnector(UINT i, IConnector **out) override
     {
-        if (!zero_out(out)) return E_POINTER;
-        return i ? E_INVALIDARG : part_qi(IID_IConnector, (void **)out);
+        if (!tt::com_clear(out)) return E_POINTER;
+        if (i) return E_INVALIDARG;
+        return tt::com_publish(out, static_cast<IConnector *>(&con_), this);
     }
-    HRESULT WINAPI TT_NOSP GetSubunitCount(UINT *n) override { return n && tt_poke(n, (UINT)0) ? S_OK : E_POINTER; }
-    HRESULT WINAPI TT_NOSP GetSubunit(UINT, tt::IUnknown **out) override { return zero_out(out) ? E_INVALIDARG : E_POINTER; }
+    HRESULT WINAPI TT_NOSP GetSubunitCount(UINT *n) override { return n && tt::com_poke_u32_ms(n, 0u) ? S_OK : E_POINTER; }
+    HRESULT WINAPI TT_NOSP GetSubunit(UINT, tt::IUnknown **out) override { return tt::com_clear(out) ? E_INVALIDARG : E_POINTER; }
     HRESULT WINAPI TT_NOSP GetPartById(UINT id, IPart **out) override
     {
-        if (!zero_out(out)) return E_POINTER;
-        return id == PART_ID ? part_qi(IID_IPart, (void **)out) : E_INVALIDARG;
+        if (!tt::com_clear(out)) return E_POINTER;
+        if (id != PART_ID) return E_INVALIDARG;
+        return tt::com_publish(out, static_cast<IPart *>(&part_), this);
     }
     HRESULT WINAPI GetDeviceId(LPWSTR *id) override { return id ? dup(d_->id, id) : E_POINTER; }
     HRESULT WINAPI TT_NOSP GetSignalPath(IPart *from, IPart *to, BOOL, tt::IUnknown **out) override
     {
-        if (!zero_out(out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         if (!from || !to || !tt_probe_com_slots(from, { 0 }, false) || !tt_probe_com_slots(to, { 0 }, false))
             return E_POINTER;
         for (IPart *p : { from, to }) {
@@ -6456,10 +6466,11 @@ public:
         WCHAR *bstr = tt_SysAllocString(w);
         free(w);
         if (!bstr) return E_OUTOFMEMORY;
-        PROPVARIANT pv{};
+        PROPVARIANT pv;
+        memset(&pv, 0, sizeof pv);
         pv.vt = VT_BSTR;
         pv.pwszVal = bstr;
-        if (!tt_probe_poke_copy(var, &pv, sizeof pv)) { tt_SysFreeString(bstr); return E_POINTER; }
+        if (!tt_poke_copy(var, &pv, sizeof pv)) { tt_SysFreeString(bstr); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI Write(LPCWSTR, PROPVARIANT *) override { return E_NOTIMPL; }
@@ -6476,7 +6487,7 @@ class MMDevice final : public tt::Com<MMDevice, IMMDevice> {
         HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return dev_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return dev_->AddRef(); }
         ULONG WINAPI Release() override { return dev_->Release(); }
-        HRESULT WINAPI TT_NOSP GetDataFlow(int *flow) override { return flow && tt_poke(flow, dev_->d_->flow) ? S_OK : E_POINTER; }
+        HRESULT WINAPI TT_NOSP GetDataFlow(int *flow) override { return flow && tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(flow), (uint32_t)dev_->d_->flow) ? S_OK : E_POINTER; }
     } endpoint_{ this };
     class Activator final : public IMMDeviceActivator {
         MMDevice *dev_;
@@ -6487,12 +6498,23 @@ class MMDevice final : public tt::Com<MMDevice, IMMDevice> {
         ULONG WINAPI Release() override { return dev_->Release(); }
         HRESULT WINAPI Activate(const GUID &iid, IMMDevice *dev, PROPVARIANT *params, void **out) override
         {
-            if (!zero_out(out)) return E_POINTER;
-            const GUID *piid = tt_refiid_ptr(iid);
-            GUID g = {};
-            if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(g)) || !dev || !tt_probe_com_slots(dev, { 3 }, false)) return E_POINTER;
-            tt::AppCall app;
-            return dev->Activate(g, 0x17 /* CLSCTX_ALL */, params, out);
+            GUID g{};
+            if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+            if (!dev || !tt_probe_com_slots(dev, { 3 }, false)) return E_POINTER;
+            tt::SelfPin<MMDevice> pin(dev_);
+            struct ActStage { GUID iid; void *res; };
+            tt::GuestScratch<ActStage> st;
+            if (!st) return E_OUTOFMEMORY;
+            st->iid = g;
+            st->res = nullptr;
+            __asm__ volatile("" : "+m"(*st.get()));
+            tt::UnwindUndo st_undo(st.heap ? (void *)st.get() : nullptr,
+                                   [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); });
+            HRESULT hr;
+            { tt::AppCall app; hr = dev->Activate(st->iid, 0x17 /* CLSCTX_ALL */, params, &st->res); }
+            if (hr < 0) return hr;
+            HRESULT phr = tt::com_publish_guest_owned(out, st->res);
+            return phr < 0 ? phr : hr;
         }
     } activator_{ this };
 public:
@@ -6541,7 +6563,11 @@ public:
                 auto fn = riid == IID_IDirectSound8_
                     ? AUD_API("dsound", "DirectSoundCreate8", dsc_fn)
                     : AUD_API("dsound", "DirectSoundCreate", dsc_fn);
-                return fn ? fn(pg, out, nullptr) : E_NOINTERFACE;
+                if (!fn) return E_NOINTERFACE;
+                void *ds = nullptr;
+                HRESULT hr = fn(pg, &ds, nullptr);
+                if (hr < 0) return hr;
+                return tt::com_publish_guest_owned(out, ds);
             } else if (riid == IID_IDirectSoundCapture_) {
                 if (target->flow != eCapture) return E_NOINTERFACE;
                 if (auto ll = AUD_API("kernel32", "LoadLibraryA", void *(WINAPI *)(const char *))) ll("dsound.dll");
@@ -6549,26 +6575,35 @@ public:
                 const GUID *pg = parse_guid_str(target->guid.c_str(), &dg) ? &dg : nullptr;
                 typedef HRESULT (WINAPI *dscc_fn)(const GUID *, void **, void *);
                 auto fn = AUD_API("dsound", "DirectSoundCaptureCreate", dscc_fn);
-                return fn ? fn(pg, out, nullptr) : E_NOINTERFACE;
+                if (!fn) return E_NOINTERFACE;
+                void *dsc = nullptr;
+                HRESULT hr = fn(pg, &dsc, nullptr);
+                if (hr < 0) return hr;
+                return tt::com_publish_guest_owned(out, dsc);
             } else if (riid == IID_IBaseFilter_) {
                 if (target->flow != eRender) return E_NOINTERFACE;
                 if (auto ll = AUD_API("kernel32", "LoadLibraryA", void *(WINAPI *)(const char *))) ll("quartz.dll");
                 tt::IUnknown *flt = nullptr;
                 HRESULT hr = tt_com_create(CLSID_DSoundRender_, riid, (void **)&flt);
                 if (hr < 0 || !flt) return hr;
-                if (!target->guid.empty()) {
+                tt::UnwindUndo flt_u(flt, [](void *p) { if (p && !tt_unwind_ending) tt_com_release_safe_ms(p); });
+                if (!target->guid.empty() && tt_probe_com_slots(flt, { 0 }, false)) {
                     tt_wasapi::IPersistPropertyBag_ *ppb = nullptr;
                     StackGuid iid_ppb(IID_IPersistPropertyBag_);
                     if (iid_ppb && flt->QueryInterface(iid_ppb, (void **)&ppb) == S_OK && ppb) {
-                        if (auto *bag = new (std::nothrow) DSGuidBag(target->guid)) {
-                            ppb->Load(bag, nullptr);
-                            bag->Release();
+                        tt::UnwindUndo ppb_u(ppb, [](void *p) { if (p && !tt_unwind_ending) tt_com_release_safe_ms(p); });
+                        if (tt_probe_com_slots(ppb, { 5 }, false)) {
+                            if (auto *bag = new (std::nothrow) DSGuidBag(target->guid)) {
+                                ppb->Load(bag, nullptr);
+                                bag->Release();
+                            }
                         }
-                        ppb->Release();
+                        ppb_u.end();
+                        tt_com_release_safe_ms(ppb);
                     }
                 }
-                if (!tt_probe_poke_copy(out, &flt, sizeof flt)) { tt::com_release_safe(flt); return E_POINTER; }
-                return S_OK;
+                flt_u.end();
+                return tt::com_publish_guest_owned(out, flt);
             } else {
                 if (__builtin_expect(tt_debug, 0)) trace_unsupported_iid("IMMDevice::Activate", riid);
                 return E_NOINTERFACE;
@@ -6583,18 +6618,16 @@ public:
     {
         if (!out) return E_POINTER;
         if (access > 2 /* STGM_READWRITE */) return E_INVALIDARG;   /* *out untouched (Windows; Wine's propstore.c; bug: S_OK) */
-        if (!tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         auto *ps = new (std::nothrow) PropertyStore(d_);
-        if (!ps) return E_OUTOFMEMORY;
-        if (!tt_probe_poke_copy(out, &ps, sizeof ps)) { ps->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, ps);
     }
     HRESULT WINAPI GetId(LPWSTR *id) override
     {
         if (!id || !tt_mem_writable(id, sizeof *id)) return E_POINTER;
         LPWSTR res = co_u8dup(d_->id.c_str());
         if (!res) return E_OUTOFMEMORY;
-        if (!tt_probe_poke_copy(id, &res, sizeof res)) { tt_CoTaskMemFree(res); return E_POINTER; }
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(id), res)) { tt_CoTaskMemFree(res); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI TT_NOSP GetState(DWORD *s) override
@@ -6602,7 +6635,7 @@ public:
         if (!s || !tt_mem_writable(s, sizeof *s)) return E_POINTER;
         DWORD v;
         { tt::ScopedLock l(be.lock); v = d_->state; }
-        return tt_probe_poke_copy(s, &v, sizeof v) ? S_OK : E_POINTER;
+        return tt::com_poke_u32_ms(s, v) ? S_OK : E_POINTER;
     }
 };
 
@@ -6611,20 +6644,13 @@ class DeviceCollection final : public tt::Com<DeviceCollection, IMMDeviceCollect
 public:
     explicit DeviceCollection(std::vector<Device *> l) : list_(std::move(l)) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMMDeviceCollection }); }
-    HRESULT WINAPI TT_NOSP GetCount(UINT *n) override { return n && tt_poke(n, (UINT)list_.size()) ? S_OK : E_POINTER; }
+    HRESULT WINAPI TT_NOSP GetCount(UINT *n) override { return n && tt::com_poke_u32_ms(n, (UINT)list_.size()) ? S_OK : E_POINTER; }
     HRESULT WINAPI Item(UINT i, IMMDevice **out) override
     {
-        if (!out) return E_POINTER;
-        if (i >= list_.size()) {
-            void *z = nullptr;
-            if (!tt_probe_poke_copy(out, &z, sizeof z)) return E_POINTER;
-            return E_INVALIDARG;
-        }
-        if (!tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
+        if (i >= list_.size()) return E_INVALIDARG;
         auto *dev = new (std::nothrow) MMDevice(list_[i], false);
-        if (!dev) return E_OUTOFMEMORY;
-        if (!tt_probe_poke_copy(out, &dev, sizeof dev)) { dev->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, dev);
     }
 };
 
@@ -6792,15 +6818,21 @@ public:
         }
         return 1;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        HRESULT hr = qi(iid, out, { &IID_IMMDeviceEnumerator });
-        return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (g == IID_IUnknown || g == IID_IMMDeviceEnumerator) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<IMMDeviceEnumerator *>(this), static_cast<IMMDeviceEnumerator *>(this));
+        }
+        return tt_com_qi_ftm(this, g, out);
     }
     HRESULT WINAPI EnumAudioEndpoints(int flow, DWORD mask, IMMDeviceCollection **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        if (!tt_poke(out, (IMMDeviceCollection *)nullptr)) return E_POINTER;
+        if (__builtin_expect(!out, 0)) return E_POINTER;
+        __asm__("" : "+r"(out));
+        if (!zero_out(out)) return E_POINTER;
         if (flow < eRender || flow > eAll || !mask || (mask & ~DEVICE_STATEMASK_ALL)) return E_INVALIDARG;
         audio_drain_retired_items();
         if (be.impl) be.impl->ensure_connected();
@@ -6817,14 +6849,11 @@ public:
                     for (Device *d : be.devs[f]) if (d->state & mask) l.push_back(d);
         }
         auto *col = new (std::nothrow) DeviceCollection(std::move(l));
-        if (!col) return E_OUTOFMEMORY;
-        if (!tt_poke(out, (IMMDeviceCollection *)col)) { col->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, col);
     }
     HRESULT WINAPI GetDefaultAudioEndpoint(int flow, int role, IMMDevice **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        if (!tt_poke(out, (IMMDevice *)nullptr)) return E_POINTER;
+        if (!out || !zero_out(out)) return E_POINTER;
         if (flow == eAll || flow < eRender || flow > eAll || role < 0 || role > 2) return E_INVALIDARG;
         audio_drain_retired_items();
         if (be.impl) be.impl->ensure_connected();
@@ -6832,14 +6861,11 @@ public:
         { tt::SysvScopedLock lk(be.lock); d = be.def[flow]; }
         if (!d) return E_NOTFOUND;
         auto *dev = new (std::nothrow) MMDevice(d, true);
-        if (!dev) return E_OUTOFMEMORY;
-        if (!tt_poke(out, (IMMDevice *)dev)) { dev->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, dev);
     }
     HRESULT WINAPI GetDevice(LPCWSTR id, IMMDevice **out) override
     {
-        if (!id || !out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        if (!tt_poke(out, (IMMDevice *)nullptr)) return E_POINTER;
+        if (!id || !out || !tt::com_clear(out)) return E_POINTER;
         std::u16string id_w;
         bool oom = false;
         if (!tt_peek_guest_wstr(id, id_w, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
@@ -6856,9 +6882,7 @@ public:
         }
         if (found) {
             auto *dev = new (std::nothrow) MMDevice(found, false);
-            if (!dev) return E_OUTOFMEMORY;
-            if (!tt_poke(out, (IMMDevice *)dev)) { dev->Release(); return E_POINTER; }
-            return S_OK;
+            return tt::com_publish_owned(out, dev);
         }
         /* an endpoint ID ("{0.0.F.00000000}.{GUID}") that is not here: not found; anything else is not
          * an ID at all: E_INVALIDARG (Windows; Wine's mmdevenum.c; bug: E_NOTFOUND for both) */
