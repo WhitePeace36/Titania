@@ -11,6 +11,7 @@
  * without stripping PROT_EXEC from sibling thunks), or a 1-slot-per-page RW<->RX page.
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include <sys/mman.h>
 #include <unistd.h>
@@ -109,7 +110,7 @@ bool find_slot(const void *thunk, size_t &slab_idx, size_t &slot_idx)
 
 static WINAPI void *tt_AtlThunk_AllocateData(void)
 {
-    tt::ScopedLock lk(g_thunk_lock);
+    tt::SysvScopedLock lk(g_thunk_lock);
     for (auto &slab : g_slabs) {
         if (slab.need_mprotect) continue; /* mprotect slabs stay 1-slot-per-page so PROT_EXEC is never stripped from siblings */
         for (size_t s = 0; s < THUNK_SLOTS_PER_PAGE; s++) {
@@ -138,7 +139,7 @@ static WINAPI void *tt_AtlThunk_AllocateData(void)
 static WINAPI void tt_AtlThunk_InitData(void *thunk, void *proc, SIZE_T first_param)
 {
     if (!thunk) return;
-    tt::ScopedLock lk(g_thunk_lock);
+    tt::SysvScopedLock lk(g_thunk_lock);
     size_t si = 0, slot = 0;
     if (!find_slot(thunk, si, slot)) return;
     ThunkSlab &slab = g_slabs[si];
@@ -186,7 +187,7 @@ static WINAPI void tt_AtlThunk_InitData(void *thunk, void *proc, SIZE_T first_pa
 static WINAPI void *tt_AtlThunk_DataToCode(void *thunk)
 {
     if (!thunk) return nullptr;
-    tt::ScopedLock lk(g_thunk_lock);
+    tt::SysvScopedLock lk(g_thunk_lock);
     size_t si = 0, slot = 0;
     if (!find_slot(thunk, si, slot)) return nullptr;
     return g_slabs[si].rx_base + slot * THUNK_SLOT_SIZE;
@@ -195,7 +196,7 @@ static WINAPI void *tt_AtlThunk_DataToCode(void *thunk)
 static WINAPI void tt_AtlThunk_FreeData(void *thunk)
 {
     if (!thunk) return;
-    tt::ScopedLock lk(g_thunk_lock);
+    tt::SysvScopedLock lk(g_thunk_lock);
     size_t si = 0, slot = 0;
     if (!find_slot(thunk, si, slot)) return;
     ThunkSlab &slab = g_slabs[si];

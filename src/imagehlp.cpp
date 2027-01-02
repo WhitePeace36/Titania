@@ -20,6 +20,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/pe_view.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 extern __thread bool tt_unwind_ending;
@@ -1649,7 +1650,7 @@ static WINAPI LOADED_IMAGE_ *tt_ImageLoad(const char *DllName, const char *DllPa
     std::string key = canonical_path_key(resolved);
 
     {
-        tt::ScopedLock lock(g_image_cache_lock);
+        tt::SysvScopedLock lock(g_image_cache_lock);
         for (auto &e : g_image_cache) {
             if (e.key == key) {
                 if (e.refs == UINT64_MAX) {
@@ -1678,7 +1679,7 @@ static WINAPI LOADED_IMAGE_ *tt_ImageLoad(const char *DllName, const char *DllPa
     bool ref_overflow = false;
     bool oom = false;
     {
-        tt::ScopedLock lock(g_image_cache_lock);
+        tt::SysvScopedLock lock(g_image_cache_lock);
         for (auto &e : g_image_cache) {
             if (e.key == key) {
                 if (e.refs == UINT64_MAX) {
@@ -1720,7 +1721,7 @@ static WINAPI BOOL tt_ImageUnload(LOADED_IMAGE_ *LoadedImage)
 
     bool release_now = false;
     {
-        tt::ScopedLock lock(g_image_cache_lock);
+        tt::SysvScopedLock lock(g_image_cache_lock);
         auto it = std::find_if(g_image_cache.begin(), g_image_cache.end(), [&](const CachedLoadedImage &e) {
             return e.img == LoadedImage;
         });

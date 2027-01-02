@@ -758,7 +758,7 @@ static WINAPI BOOL tt_WdsSeqFree(void *pv)
     if (!pv) { tt_set_last_error(kErrInvalidParameter); return FALSE; }
     bool owned = false;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         auto it = g_wds_seq_allocs.find(pv);
         if (it != g_wds_seq_allocs.end()) {
             g_wds_seq_allocs.erase(it);
@@ -2895,7 +2895,7 @@ static WINAPI DWORD tt_RegFreeUtilityCommandList(WCHAR **ppList)
     void *saved_cmd = nullptr;
     bool owned = false;
     {
-        tt::ScopedLock lk(g_regapi_lock);
+        tt::SysvScopedLock lk(g_regapi_lock);
         auto it = g_regapi_cmdlists.find(ppList);
         if (it != g_regapi_cmdlists.end()) {
             saved_cmd = it->second;
@@ -4096,7 +4096,7 @@ static WINAPI void tt_EfsClientCloseFileRaw(void *pvCtx)
     if (!pvCtx) return;
     FeRawCtx *ctx = nullptr;
     {
-        tt::ScopedLock lk(g_fe_lock);
+        tt::SysvScopedLock lk(g_fe_lock);
         auto it = g_fe_raw_ctxs.find(pvCtx);
         if (it != g_fe_raw_ctxs.end()) {
             ctx = static_cast<FeRawCtx *>(*it);

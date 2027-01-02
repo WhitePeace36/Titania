@@ -6,6 +6,7 @@
  */
 #include "user32_internal.h"
 #include "util/rwlock.h"
+#include "util/sysv_lock.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
@@ -416,7 +417,7 @@ static uint64_t find_live_thread_serial(DWORD tid)
 {
     if (tid == 0) return tt_ensure_thread()->serial;
     uint64_t ser = 0;
-    tt::ScopedRdLock rlk(tt_threads_lock);
+    tt::SysvScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
         if (t->tid == tt_linux_id(tid) && !t->finished) {
             ser = t->serial;

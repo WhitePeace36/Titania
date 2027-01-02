@@ -9,6 +9,7 @@
 #include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <new>
@@ -104,7 +105,7 @@ class GameBarFactory final : public tt::IActivationFactory {
         int64_t id = 0;
         bool oom = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(list, list.size() + 1u)) {
                 oom = true;
             } else {
@@ -121,7 +122,7 @@ class GameBarFactory final : public tt::IActivationFactory {
         if (!tt_probe_poke_copy(token, &out, sizeof out)) {
             tt::IUnknown *drop = nullptr;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 for (size_t i = 0; i < list.size(); i++) {
                     if (list[i].token == id) {
                         drop = list[i].handler;
@@ -140,7 +141,7 @@ class GameBarFactory final : public tt::IActivationFactory {
     {
         tt::IUnknown *victim = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (size_t i = 0; i < list.size(); i++) {
                 if (list[i].token == token.value) {
                     victim = list[i].handler;

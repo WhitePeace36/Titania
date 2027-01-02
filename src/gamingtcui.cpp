@@ -9,6 +9,7 @@
 #include "titania.h"
 #include "winrt.h"
 #include "util/code_ptr.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <deque>
@@ -69,7 +70,7 @@ bool valid_hstring_array(const HSTRING *arr, size_t count)
 
 HRESULT enqueue_ui(const pending_ui &item)
 {
-    tt::ScopedLock l(g_ui_lock);
+    tt::SysvScopedLock l(g_ui_lock);
     if (!g_pending) {
         if (!tt::try_alloc_probe(sizeof(std::deque<pending_ui>) + 512u + 32u * sizeof(void *)))
             return E_OUTOFMEMORY;
@@ -102,14 +103,14 @@ static WINAPI HRESULT tt_ProcessPendingGameUI(BOOL waitForCompletion)
 {
     size_t budget = 0;
     {
-        tt::ScopedLock l(g_ui_lock);
+        tt::SysvScopedLock l(g_ui_lock);
         if (!g_pending || g_pending->empty()) return S_OK;
         budget = g_pending->size();
     }
     for (size_t done = 0; waitForCompletion || done < budget; done++) {
         pending_ui item{};
         {
-            tt::ScopedLock l(g_ui_lock);
+            tt::SysvScopedLock l(g_ui_lock);
             if (!g_pending || g_pending->empty()) break;
             item = g_pending->front();
             g_pending->pop_front();
@@ -123,7 +124,7 @@ static WINAPI HRESULT tt_TryCancelPendingGameUI(void)
 {
     std::deque<pending_ui> *cancelled = nullptr;
     {
-        tt::ScopedLock l(g_ui_lock);
+        tt::SysvScopedLock l(g_ui_lock);
         if (g_pending && !g_pending->empty()) {
             cancelled = g_pending;
             g_pending = nullptr;

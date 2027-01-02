@@ -14,6 +14,7 @@
 #include "util/fd_io.h"
 #include "util/guest_probe.h"
 #include "util/pe_view.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include "shell32_ns.h"
 #include "nls.h"
@@ -275,7 +276,7 @@ void init_syslists()
         unk = nullptr;
         HIMAGELIST_QueryInterface_(lg, &kIUnk, &unk);
     }
-    tt::ScopedLock l(sys_lock);
+    tt::SysvScopedLock l(sys_lock);
     sys.small = sm;
     sys.large = lg;
 }
@@ -289,7 +290,7 @@ int sys_index(const ustr &file, int index, LoadedMod *mod, UINT res = 32512 /* I
     char b[16]; snprintf(b, sizeof b, ",%d", index);
     ustr key = file.empty() ? U(std::to_string(res).c_str()) : lower(file) + U(b);
     {
-        tt::ScopedLock l(sys_lock);
+        tt::SysvScopedLock l(sys_lock);
         if (!sys.small || !sys.large) return -1;
         auto it = sys.key_map.find(key);
         if (it != sys.key_map.end()) return it->second;
@@ -300,7 +301,7 @@ int sys_index(const ustr &file, int index, LoadedMod *mod, UINT res = 32512 /* I
     HANDLE stock = (!s || !g) && LoadIconW_ ? LoadIconW_(nullptr, (const WCHAR *)(uintptr_t)res) : nullptr;
     int i = -1;
     {
-        tt::ScopedLock l(sys_lock);
+        tt::SysvScopedLock l(sys_lock);
         if (sys.small && sys.large) {
             auto it = sys.key_map.find(key);
             if (it != sys.key_map.end()) {
@@ -413,7 +414,7 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILE
         if (have_info) local_info.iIcon = i;
         void *himl = nullptr;
         {
-            tt::ScopedLock l(sys_lock);
+            tt::SysvScopedLock l(sys_lock);
             himl = large ? sys.large : sys.small;
         }
         ret = (DWORD_PTR)himl;
@@ -680,7 +681,7 @@ void tt_shfileinfo_get_image_lists(void **large_out, void **small_out)
 {
     LoadedMod mod;
     sys_index(ustr{}, 0, &mod, 32512 /* IDI_APPLICATION */);
-    tt::ScopedLock l(sys_lock);
+    tt::SysvScopedLock l(sys_lock);
     if (large_out) *large_out = sys.large;
     if (small_out) *small_out = sys.small;
 }

@@ -21,6 +21,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/host_name.h"
+#include "util/sysv_lock.h"
 #include "util/traced.h"
 #include "util/try_alloc.h"
 #include "util/win_id.h"
@@ -302,7 +303,7 @@ static WINAPI NTSTATUS tt___wine_get_unix_env(const char *name, char *val, unsig
         return oom ? ST_NO_MEMORY : (NTSTATUS)0xC0000005;
     bool found = false;
     {
-        tt::ScopedLock l(tt_unix_env_lock);
+        tt::SysvScopedLock l(tt_unix_env_lock);
         const char *s = getenv(key.c_str());
         if (s) {
             found = true;
@@ -376,14 +377,14 @@ static void env_unset_locked(const char *name)
 void tt_unix_env_unset(const char *name)
 {
     if (!name || !*name || strchr(name, '=')) return;
-    tt::ScopedLock l(tt_unix_env_lock);
+    tt::SysvScopedLock l(tt_unix_env_lock);
     env_unset_locked(name);
 }
 /* Thread-safe host environment setter shared with anticheat.cpp. */
 void tt_unix_env_set(const char *name, const char *val)
 {
     if (!name || !*name || !val) return;
-    tt::ScopedLock l(tt_unix_env_lock);
+    tt::SysvScopedLock l(tt_unix_env_lock);
     const char *cur = getenv(name);
     if (cur && !strcmp(cur, val)) return;
     env_set_locked(name, val);
@@ -392,7 +393,7 @@ void tt_unix_env_set(const char *name, const char *val)
 bool tt_unix_env_set_default(const char *name, const char *val, const char *marker, const char *marker_val)
 {
     if (!name || !*name || !val) return false;
-    tt::ScopedLock l(tt_unix_env_lock);
+    tt::SysvScopedLock l(tt_unix_env_lock);
     if (getenv(name)) return false;
     if (!env_set_locked(name, val)) return false;
     if (marker && *marker && marker_val) env_set_locked(marker, marker_val);
@@ -415,7 +416,7 @@ static WINAPI NTSTATUS tt___wine_set_unix_env(const char *name, const char *val)
         if (!tt_peek_guest_astr(val, sval, false, &oom))
             return oom ? ST_NO_MEMORY : (NTSTATUS)0xC0000005;
     }
-    tt::ScopedLock l(tt_unix_env_lock);
+    tt::SysvScopedLock l(tt_unix_env_lock);
     if (!val) env_unset_locked(key.c_str());
     else if (!env_set_locked(key.c_str(), sval.c_str())) return ST_NO_MEMORY;
     return ST_SUCCESS;

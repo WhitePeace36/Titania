@@ -8,6 +8,7 @@
 #include "util/c_locale.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
@@ -2357,7 +2358,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
     {
         std::u16string low = tt_u16_ascii_lower(nm);
         if (low.empty()) return -1;
-        tt::ScopedLock l(disp_mu_);
+        tt::SysvScopedLock l(disp_mu_);
         auto it = disp_map_.find(low);
         if (it != disp_map_.end()) return it->second;
         if (disp_names_.size() == SIZE_MAX || !tt::try_vec_grow(disp_names_, disp_names_.size() + 1u))
@@ -2376,7 +2377,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
     {
         if (id < 0x2000) return false;
         size_t idx = (size_t)(id - 0x2000);
-        tt::ScopedLock l(disp_mu_);
+        tt::SysvScopedLock l(disp_mu_);
         if (idx >= disp_names_.size()) return false;
         const auto &src = disp_names_[idx];
         if (!tt::try_str_reserve(out, src.size())) return false;

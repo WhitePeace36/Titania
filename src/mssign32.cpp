@@ -21,6 +21,7 @@
 #include "util/host_io.h"
 #include "util/k32_alloc.h"
 #include "util/str_conv.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <atomic>
@@ -210,7 +211,7 @@ void *alloc_tracked_local(size_t n)
     if (!p) return nullptr;
     bool tracked = false;
     {
-        tt::ScopedLock l(g_sign_lock);
+        tt::SysvScopedLock l(g_sign_lock);
         if (tt::try_hash_insert_probe(g_owned_local_ptrs)) {
             g_owned_local_ptrs.insert(p);
             tracked = true;
@@ -228,7 +229,7 @@ void free_tracked_local(void *p)
     if (!p) return;
     bool owned = false;
     {
-        tt::ScopedLock l(g_sign_lock);
+        tt::SysvScopedLock l(g_sign_lock);
         auto it = g_owned_local_ptrs.find(p);
         if (it != g_owned_local_ptrs.end()) {
             g_owned_local_ptrs.erase(it);
@@ -1567,7 +1568,7 @@ static WINAPI HRESULT tt_SignerFreeSignerContext(SIGNER_CONTEXT_ *pSignerContext
     if (!pSignerContext) return S_OK_;
     bool owned = false;
     {
-        tt::ScopedLock l(g_sign_lock);
+        tt::SysvScopedLock l(g_sign_lock);
         auto it = g_signer_contexts.find(pSignerContext);
         if (it != g_signer_contexts.end()) {
             g_signer_contexts.erase(it);
@@ -1928,7 +1929,7 @@ static WINAPI HRESULT tt_SignerSignEx(
         ctx->pbBlob = blob;
         bool tracked = false;
         {
-            tt::ScopedLock l(g_sign_lock);
+            tt::SysvScopedLock l(g_sign_lock);
             if (tt::try_hash_insert_probe(g_signer_contexts)) {
                 g_signer_contexts.insert(ctx);
                 tracked = true;
@@ -1943,7 +1944,7 @@ static WINAPI HRESULT tt_SignerSignEx(
         if (!tt_poke(ppSignerContext, ctx)) {
             bool erased = false;
             {
-                tt::ScopedLock l(g_sign_lock);
+                tt::SysvScopedLock l(g_sign_lock);
                 erased = (g_signer_contexts.erase(ctx) != 0);
             }
             if (erased) {

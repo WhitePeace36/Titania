@@ -6,6 +6,7 @@
 #include "user.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/sysv_lock.h"
 #include "util/take_msg.h"
 #include "util/try_alloc.h"
 #include <map>
@@ -133,7 +134,7 @@ static uint32_t sbr_live = 0;
 extern "C" void tt_user32_more_window_destroyed(HWND h)
 {
     if (!h || !__atomic_load_n(&sbr_live, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock l(sbr_lock);
+    tt::SysvScopedLock l(sbr_lock);
     if (sbr) {
         sbr->erase(h);
         __atomic_store_n(&sbr_live, sbr->empty() ? 0u : 1u, __ATOMIC_RELEASE);
@@ -150,7 +151,7 @@ static WINAPI BOOL tt_ShutdownBlockReasonCreate(HWND h, const WCHAR *reason)
         set_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
         return FALSE;
     }
-    tt::ScopedLock l(sbr_lock);
+    tt::SysvScopedLock l(sbr_lock);
     if (!sbr) {
         sbr = new (std::nothrow) std::map<HWND, std::u16string>;
         if (!sbr) { set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -172,7 +173,7 @@ static WINAPI BOOL tt_ShutdownBlockReasonDestroy(HWND h)
 {
     if (!((BOOL (WINAPI *)(HWND))U32_API("IsWindow"))(h)) { set_error(ERROR_INVALID_WINDOW_HANDLE_); return FALSE; }
     if (!tt_window_get(h)) { set_error(ERROR_ACCESS_DENIED_); return FALSE; }
-    tt::ScopedLock l(sbr_lock);
+    tt::SysvScopedLock l(sbr_lock);
     BOOL ok = sbr && sbr->erase(h) ? TRUE : FALSE;
     __atomic_store_n(&sbr_live, (sbr && !sbr->empty()) ? 1u : 0u, __ATOMIC_RELEASE);
     return ok;
@@ -189,7 +190,7 @@ static WINAPI BOOL tt_ShutdownBlockReasonQuery(HWND h, WCHAR *buf, DWORD *len)
     }
     std::u16string text;
     {
-        tt::ScopedLock l(sbr_lock);
+        tt::SysvScopedLock l(sbr_lock);
         auto it = sbr ? sbr->find(h) : decltype(sbr->end())();
         if (!sbr || it == sbr->end()) return FALSE;
         if (!tt::try_str_reserve(text, it->second.size())) {

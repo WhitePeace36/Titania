@@ -18,6 +18,7 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/sysv_lock.h"
 #include "util/k32_alloc.h"
 #include "util/sent_text.h"
 #include "util/try_alloc.h"
@@ -128,12 +129,12 @@ template <class T> struct UserPin {
 };
 bool has_user(HWND d)
 {
-    tt::ScopedLock g(print_state_mu());
+    tt::SysvScopedLock g(print_state_mu());
     return print_state_map().count(d) != 0;
 }
 template <class T> bool attach_user(HWND d, T *s)
 {
-    tt::ScopedLock g(print_state_mu());
+    tt::SysvScopedLock g(print_state_mu());
     auto &mp = print_state_map();
     if (mp.count(d) || !tt::try_hash_insert_probe(mp)) return false;
     __atomic_add_fetch(&s->refs, 1u, __ATOMIC_RELAXED);
@@ -142,7 +143,7 @@ template <class T> bool attach_user(HWND d, T *s)
 }
 template <class T> T *retain_user(HWND d)
 {
-    tt::ScopedLock g(print_state_mu());
+    tt::SysvScopedLock g(print_state_mu());
     auto &mp = print_state_map();
     auto it = mp.find(d);
     if (it == mp.end() || !it->second) return nullptr;
@@ -152,7 +153,7 @@ template <class T> T *retain_user(HWND d)
 }
 template <class T> T *take_user(HWND d)
 {
-    tt::ScopedLock g(print_state_mu());
+    tt::SysvScopedLock g(print_state_mu());
     auto &mp = print_state_map();
     auto it = mp.find(d);
     if (it == mp.end()) return nullptr;

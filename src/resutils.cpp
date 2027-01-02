@@ -9,6 +9,7 @@
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/sized_read.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include <atomic>
 #include <ctype.h>
@@ -491,7 +492,7 @@ static WINAPI DWORD clus_worker_trampoline(void *arg)
     auto *ctx = (WorkerStartCtx *)arg;
     if (!ctx) return ERROR_INVALID_PARAMETER;
     {
-        tt::ScopedLock lk(g_worker_ctx_lock);
+        tt::SysvScopedLock lk(g_worker_ctx_lock);
         auto it = g_worker_ctxs.find(ctx);
         if (it == g_worker_ctxs.end()) return ERROR_INVALID_PARAMETER;
         g_worker_ctxs.erase(it);
@@ -532,7 +533,7 @@ static WINAPI DWORD tt_ClusWorkerCreate(CLUS_WORKER_ *lpWorker, PWORKER_START_RO
     if (!ct) { free(ctx); return ERROR_NOT_SUPPORTED; }
     bool tracked = false;
     {
-        tt::ScopedLock lk(g_worker_ctx_lock);
+        tt::SysvScopedLock lk(g_worker_ctx_lock);
         if (tt::try_alloc_probe(sizeof(WorkerStartCtx *) + 64u)) {
             g_worker_ctxs.insert(ctx);
             tracked = true;
@@ -547,7 +548,7 @@ static WINAPI DWORD tt_ClusWorkerCreate(CLUS_WORKER_ *lpWorker, PWORKER_START_RO
     if (!h) {
         DWORD err = tt_get_last_error();
         {
-            tt::ScopedLock lk(g_worker_ctx_lock);
+            tt::SysvScopedLock lk(g_worker_ctx_lock);
             g_worker_ctxs.erase(ctx);
         }
         free(ctx);

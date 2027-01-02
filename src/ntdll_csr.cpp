@@ -16,6 +16,7 @@
 #include "nt_hook_call.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include <pthread.h>
 #include <stdint.h>
@@ -146,7 +147,7 @@ static WINAPI CSR_CAPTURE_BUFFER_ *tt_CsrAllocateCaptureBuffer(ULONG ArgumentCou
     buf->BufferEnd = mem + data_off;
 
     {
-        tt::ScopedLock l(g_csr_lock);
+        tt::SysvScopedLock l(g_csr_lock);
         if (g_csr_bufs.find(buf) == g_csr_bufs.end() && !tt::try_hash_insert_probe(g_csr_bufs)) {
             l.unlock();
             tt_heap_free(mem);
@@ -212,7 +213,7 @@ static WINAPI ULONG csr_alloc_message_ptr_out(CSR_CAPTURE_BUFFER_ *CaptureBuffer
     BYTE *data_start = nullptr;
     bool known = false;
     {
-        tt::ScopedLock l(g_csr_lock);
+        tt::SysvScopedLock l(g_csr_lock);
         auto it = g_csr_bufs.find(CaptureBuffer);
         if (it != g_csr_bufs.end()) {
             max_ptrs = it->second.max_ptrs;

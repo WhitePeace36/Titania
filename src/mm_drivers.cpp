@@ -2473,7 +2473,7 @@ static HRESULT WINAPI dmport_GetLatencyClock(EmulatedDMusicPort *self, void **pp
     *pp = nullptr;
     EmulatedRefClock *clk = nullptr;
     {
-        tt::ScopedLock l(self->mtx);
+        tt::SysvScopedLock l(self->mtx);
         if (!self->latency_clock) {
             auto *nc = new (std::nothrow) EmulatedRefClock();
             if (!nc) return E_OUTOFMEMORY;

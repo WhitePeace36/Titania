@@ -6,6 +6,7 @@
  */
 #include "user32_internal.h"
 #include "util/rwlock.h"
+#include "util/sysv_lock.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -1488,7 +1489,7 @@ static WINAPI HWND tt_GetSendMessageReceiver(DWORD dwThreadId)
 
     bool oom = false;
     {
-        tt::ScopedRdLock rlk(tt_threads_lock);
+        tt::SysvScopedRdLock rlk(tt_threads_lock);
         for (tt_thread *t = tt_threads; t; t = t->next) {
             if (!t->finished) {
                 if (!tt::try_vec_grow(live_threads, live_threads.size() + 1)) { oom = true; break; }
