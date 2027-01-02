@@ -282,12 +282,16 @@ all:
 	$(MAKE) ARCH=i386 runtime test-bins
 
 NM := $(if $(filter none,$(LTO_EFF)),nm,$(if $(IS_CLANG),llvm-nm,gcc-nm))
+# Serialize only the final titania link across concurrent builds (never .o compiles);
+# distinct from legacy /tmp/titania-ld.lock to prevent recursive deadlocks. LINK_LOCK= disables.
+LINK_LOCK ?= /tmp/titania-link.lock
+LINK_WRAP := $(if $(and $(strip $(LINK_LOCK)),$(shell command -v flock 2>/dev/null)),flock "$(LINK_LOCK)")
 $(BUILD)/hostlibs_stubs.S: gen/gen_hostlibs.py $(OBJS) $(HOSTLIB_FILES)
 	python3 gen/gen_hostlibs.py $@ $(ARCH) $(NM) $(HOSTLIB_FILES) -- $(OBJS)
 $(BUILD)/hostlibs_stubs.o: $(BUILD)/hostlibs_stubs.S
 	$(CC) $(ARCHFLAGS) -c -o $@ $<
 $(BUILD)/titania: $(OBJS) $(BUILD)/hostlibs_stubs.o src/unixlib.dynlist $(DEPS_SSL) $(DEPS_XKB) gen/sort_peek_table.py gen/gen_base_eat.py
-	$(CXX) $(LTO_LDFLAGS) $(OPT_LEVEL) $(STACK_CLASH) -o $@.tmp $(OBJS) $(BUILD)/hostlibs_stubs.o -Wl,--dynamic-list=src/unixlib.dynlist $(LDLIBS)
+	$(if $(LINK_WRAP),$(LINK_WRAP) )$(CXX) $(LTO_LDFLAGS) $(OPT_LEVEL) $(STACK_CLASH) -o $@.tmp $(OBJS) $(BUILD)/hostlibs_stubs.o -Wl,--dynamic-list=src/unixlib.dynlist $(LDLIBS)
 	python3 -I gen/sort_peek_table.py $@.tmp
 	python3 -I gen/gen_base_eat.py $@.tmp
 	@# glibc carves static TLS out of every thread stack: native threads with 64 KiB stacks
