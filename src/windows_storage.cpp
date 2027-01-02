@@ -15,6 +15,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
+#include "util/sysv_lock.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/box_vec.h"
@@ -26,6 +27,7 @@
 #include "util/win_path.h"
 #include "util/winrt_storage.h"
 #include "com.h"
+#include "util/com_publish.h"
 #include "winrt.h"
 #include "shlwapi_int.h"
 #include "util/com_alloc.h"
@@ -77,11 +79,37 @@ namespace tt_windows_storage {
 
 TT_GUID(IID_IRandomAccessStream, 0x905a0fe1, 0xbc53, 0x11df, 0x8c, 0x49, 0x00, 0x1e, 0x4f, 0xc6, 0x86, 0xda);
 TT_GUID(IID_IRandomAccessStreamReference, 0x33ee3134, 0x1dd6, 0x4e3a, 0x80, 0x67, 0xd1, 0xc1, 0x62, 0xe8, 0x64, 0x2b);
-template <class OutT, class ObjT> static inline HRESULT ws_publish_com(OutT **out, ObjT *obj)
+template <class OutT, class ObjT>
+static inline __attribute__((always_inline)) HRESULT ws_publish_com(OutT **out, ObjT *obj)
 {
-    if (!obj) return E_OUTOFMEMORY;
-    OutT *iface = obj;
-    if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { obj->Release(); return E_POINTER; }
+    return tt::com_publish_owned(out, obj);
+}
+static inline __attribute__((always_inline)) bool ws_poke_u8(uint8_t *dst, uint8_t v)
+{
+    uintptr_t a = reinterpret_cast<uintptr_t>(dst);
+    return a != 0 && tt_probe_poke_u8(dst, v);
+}
+static inline __attribute__((always_inline)) bool ws_poke_u16(uint16_t *dst, uint16_t v)
+{
+    uintptr_t a = reinterpret_cast<uintptr_t>(dst);
+    return a != 0 && a + sizeof(uint16_t) - 1u >= a && tt_probe_poke_u16(dst, v);
+}
+static inline __attribute__((always_inline)) bool ws_poke_u64(void *dst, uint64_t v)
+{
+    uintptr_t a = reinterpret_cast<uintptr_t>(dst);
+    return a != 0 && a + sizeof(uint64_t) - 1u >= a && tt_probe_poke_u64(dst, v);
+}
+static inline __attribute__((always_inline)) HRESULT ws_publish_hstring(HSTRING *out, const char16_t *s)
+{
+    if (!out || !tt::com_clear(out)) return E_POINTER;
+    if (!s || !s[0]) return S_OK;
+    HSTRING h = nullptr;
+    HRESULT hr = tt_hstring_create(s, &h);
+    if (FAILED(hr)) return hr;
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), h)) {
+        if (h) tt_hstring_delete(h);
+        return E_POINTER;
+    }
     return S_OK;
 }
 TT_GUID(IID_IRandomAccessStreamReferenceStatics, 0x857309dc, 0x3fbf, 0x4e7d, 0x98, 0x6f, 0xef, 0x3b, 0x1a, 0x07, 0xa9, 0x64);
@@ -205,9 +233,7 @@ static std::u16string ws_content_type_for_path(const std::u16string &path)
 
 static HRESULT WINAPI ws_get_trust_level(int *l)
 {
-    static const int z = 0;
-    if (!l || !tt_mem_writable(l, sizeof(*l)) || !tt_probe_poke_copy(l, &z, sizeof(z))) return E_POINTER;
-    return S_OK;
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(l), 0u) ? S_OK : E_POINTER;
 }
 
 #define WS_INSPECTABLE_FWD(owner) \
@@ -215,12 +241,12 @@ static HRESULT WINAPI ws_get_trust_level(int *l)
     ULONG WINAPI AddRef() override { return (owner)->AddRef(); } \
     ULONG WINAPI TT_NOSP Release() override { return (owner)->Release(); } \
     HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return (owner)->GetIids(c, i); } \
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return (owner)->GetRuntimeClassName(n); } \
+    HRESULT WINAPI TT_NOSP GetRuntimeClassName(HSTRING *n) override { return (owner)->GetRuntimeClassName(n); } \
     HRESULT WINAPI GetTrustLevel(int *l) override { return (owner)->GetTrustLevel(l); }
 
 #define WS_INSPECTABLE_METHODS(cls_expr, ...) \
     HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return tt_winrt_iids(c, iids, { __VA_ARGS__ }); } \
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_hstring_create((cls_expr), n); } \
+    HRESULT WINAPI TT_NOSP GetRuntimeClassName(HSTRING *n) override { return ws_publish_hstring(n, (cls_expr)); } \
     HRESULT WINAPI GetTrustLevel(int *l) override { return ws_get_trust_level(l); }
 
 #define WS_FACTORY_INSPECTABLE_METHODS(...) \
@@ -315,10 +341,9 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
         RasWithContentTypeObj *p;
         explicit ContentTypeTearOff(RasWithContentTypeObj *o) : p(o) {}
         WS_INSPECTABLE_FWD(p)
-        HRESULT WINAPI get_ContentType(HSTRING *value) override
+        HRESULT WINAPI TT_NOSP get_ContentType(HSTRING *value) override
         {
-            if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
-            return tt_hstring_create(p->content_type.c_str(), value);
+            return ws_publish_hstring(value, p->content_type.c_str());
         }
     };
     struct RasTearOff final : IRandomAccessStream_ {
@@ -473,43 +498,22 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID g{};
-        memcpy(&g, piid, sizeof(g));
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
         if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject ||
-            g == IID_IRandomAccessStreamWithContentType) {
-            AddRef();
-            *out = static_cast<IRandomAccessStreamWithContentType_ *>(this);
-            return S_OK;
-        }
-        if (g == IID_IContentTypeProvider) {
-            AddRef();
-            *out = static_cast<IContentTypeProvider_ *>(&ct_iface);
-            return S_OK;
-        }
-        if (inner && g == IID_IRandomAccessStream) {
-            AddRef();
-            *out = static_cast<IRandomAccessStream_ *>(&ras_iface);
-            return S_OK;
-        }
-        if (inner_in && g == IID_IInputStream) {
-            AddRef();
-            *out = static_cast<IInputStream_ *>(&in_iface);
-            return S_OK;
-        }
-        if (inner_out && g == IID_IOutputStream) {
-            AddRef();
-            *out = static_cast<IOutputStream_ *>(&out_iface);
-            return S_OK;
-        }
-        if (inner_close && g == IID_IClosable) {
-            AddRef();
-            *out = static_cast<IClosable_ *>(&close_iface);
-            return S_OK;
-        }
+            g == IID_IRandomAccessStreamWithContentType)
+            return tt::com_publish(out, static_cast<IRandomAccessStreamWithContentType_ *>(this), this);
+        if (g == IID_IContentTypeProvider)
+            return tt::com_publish(out, static_cast<IContentTypeProvider_ *>(&ct_iface), this);
+        if (inner && g == IID_IRandomAccessStream)
+            return tt::com_publish(out, static_cast<IRandomAccessStream_ *>(&ras_iface), this);
+        if (inner_in && g == IID_IInputStream)
+            return tt::com_publish(out, static_cast<IInputStream_ *>(&in_iface), this);
+        if (inner_out && g == IID_IOutputStream)
+            return tt::com_publish(out, static_cast<IOutputStream_ *>(&out_iface), this);
+        if (inner_close && g == IID_IClosable)
+            return tt::com_publish(out, static_cast<IClosable_ *>(&close_iface), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
@@ -601,19 +605,15 @@ struct InMemoryRasObj final : IRandomAccessStream_ {
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject ||
-            *piid == IID_IRandomAccessStream) {
-            AddRef();
-            *out = static_cast<IRandomAccessStream_ *>(this);
-            return S_OK;
-        }
-        if (inner_in && *piid == IID_IInputStream) { AddRef(); *out = static_cast<IInputStream_ *>(&in_iface); return S_OK; }
-        if (inner_out && *piid == IID_IOutputStream) { AddRef(); *out = static_cast<IOutputStream_ *>(&out_iface); return S_OK; }
-        if (inner_close && *piid == IID_IClosable) { AddRef(); *out = static_cast<IClosable_ *>(&close_iface); return S_OK; }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject ||
+            g == IID_IRandomAccessStream)
+            return tt::com_publish(out, static_cast<IRandomAccessStream_ *>(this), this);
+        if (inner_in && g == IID_IInputStream) return tt::com_publish(out, static_cast<IInputStream_ *>(&in_iface), this);
+        if (inner_out && g == IID_IOutputStream) return tt::com_publish(out, static_cast<IOutputStream_ *>(&out_iface), this);
+        if (inner_close && g == IID_IClosable) return tt::com_publish(out, static_cast<IClosable_ *>(&close_iface), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
@@ -622,11 +622,8 @@ struct InMemoryRasObj final : IRandomAccessStream_ {
                            &IID_IRandomAccessStream, &IID_IInputStream, &IID_IOutputStream, &IID_IClosable)
     HRESULT WINAPI get_Size(uint64_t *v) override
     {
-        if (closed.load(std::memory_order_acquire)) {
-            if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-            *v = 0;
-            return (HRESULT)0x80000013 /* RO_E_CLOSED */;
-        }
+        if (closed.load(std::memory_order_acquire))
+            return ws_poke_u64(v, 0) ? (HRESULT)0x80000013 /* RO_E_CLOSED */ : E_POINTER;
         return inner ? inner->get_Size(v) : E_FAIL;
     }
     HRESULT WINAPI put_Size(uint64_t v) override { return inner ? inner->put_Size(v) : E_FAIL; }
@@ -634,31 +631,22 @@ struct InMemoryRasObj final : IRandomAccessStream_ {
     HRESULT WINAPI GetOutputStreamAt(uint64_t pos, tt::IInspectable **s) override { return inner ? inner->GetOutputStreamAt(pos, s) : E_FAIL; }
     HRESULT WINAPI get_Position(uint64_t *v) override
     {
-        if (closed.load(std::memory_order_acquire)) {
-            if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-            *v = last_pos.load(std::memory_order_relaxed);
-            return (HRESULT)0x80000013 /* RO_E_CLOSED */;
-        }
+        if (closed.load(std::memory_order_acquire))
+            return ws_poke_u64(v, last_pos.load(std::memory_order_relaxed)) ? (HRESULT)0x80000013 /* RO_E_CLOSED */ : E_POINTER;
         return inner ? inner->get_Position(v) : E_FAIL;
     }
     HRESULT WINAPI Seek(uint64_t pos) override { return inner ? inner->Seek(pos) : E_FAIL; }
     HRESULT WINAPI CloneStream(IRandomAccessStream_ **s) override { return inner ? inner->CloneStream(s) : E_FAIL; }
     HRESULT WINAPI get_CanRead(uint8_t *v) override
     {
-        if (closed.load(std::memory_order_acquire)) {
-            if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-            *v = 1;
-            return S_OK;
-        }
+        if (closed.load(std::memory_order_acquire))
+            return ws_poke_u8(v, 1) ? S_OK : E_POINTER;
         return inner ? inner->get_CanRead(v) : E_FAIL;
     }
     HRESULT WINAPI get_CanWrite(uint8_t *v) override
     {
-        if (closed.load(std::memory_order_acquire)) {
-            if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-            *v = 1;
-            return S_OK;
-        }
+        if (closed.load(std::memory_order_acquire))
+            return ws_poke_u8(v, 1) ? S_OK : E_POINTER;
         return inner ? inner->get_CanWrite(v) : E_FAIL;
     }
 };
@@ -672,24 +660,22 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
         WS_INSPECTABLE_FWD(p)
         HRESULT WINAPI get_Id(uint32_t *id) override
         {
-            if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER;
-            if (p->closed.load(std::memory_order_acquire)) return E_ILLEGAL_METHOD_CALL_WS;
-            *id = p->id;
-            return S_OK;
+            if (p->closed.load(std::memory_order_acquire))
+                return (!id || !tt_mem_writable(id, sizeof(*id))) ? E_POINTER : E_ILLEGAL_METHOD_CALL_WS;
+            return tt::com_poke_u32_ms(id, p->id) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI get_Status(int *status) override
         {
-            if (!status || !tt_mem_writable(status, sizeof(*status))) return E_POINTER;
-            if (p->closed.load(std::memory_order_acquire)) { *status = 4; return E_ILLEGAL_METHOD_CALL_WS; }
-            *status = FAILED(p->err_hr) ? 3 : 1; /* AsyncStatus::Error / Completed */
-            return S_OK;
+            bool cl = p->closed.load(std::memory_order_acquire);
+            if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(status), cl ? 4u : (FAILED(p->err_hr) ? 3u : 1u)))
+                return E_POINTER;
+            return cl ? E_ILLEGAL_METHOD_CALL_WS : S_OK;
         }
         HRESULT WINAPI get_ErrorCode(HRESULT *err) override
         {
-            if (!err || !tt_mem_writable(err, sizeof(*err))) return E_POINTER;
-            if (p->closed.load(std::memory_order_acquire)) return E_ILLEGAL_METHOD_CALL_WS;
-            *err = p->err_hr;
-            return S_OK;
+            if (p->closed.load(std::memory_order_acquire))
+                return (!err || !tt_mem_writable(err, sizeof(*err))) ? E_POINTER : E_ILLEGAL_METHOD_CALL_WS;
+            return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(err), static_cast<uint32_t>(p->err_hr)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI Cancel() override { return p->closed.load(std::memory_order_acquire) ? E_ILLEGAL_METHOD_CALL_WS : S_OK; }
         HRESULT WINAPI Close() override { p->close(); return S_OK; }
@@ -750,21 +736,13 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject ||
-            *piid == op_iid) {
-            AddRef();
-            *out = static_cast<IAsyncOpRasWithCT_ *>(this);
-            return S_OK;
-        }
-        if (*piid == IID_IAsyncInfo) {
-            AddRef();
-            *out = static_cast<IAsyncInfo_ *>(&info_iface);
-            return S_OK;
-        }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == op_iid)
+            return tt::com_publish(out, static_cast<IAsyncOpRasWithCT_ *>(this), this);
+        if (g == IID_IAsyncInfo)
+            return tt::com_publish(out, static_cast<IAsyncInfo_ *>(&info_iface), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
@@ -786,7 +764,7 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
         if (box) self_refs.hold(box, [](void *p) { static_cast<tt::ComBoxNode<IAsyncOpCompletedHandler_> *>(p)->release(); });
         HRESULT err = S_OK;
         {
-            tt::ScopedLock lk(lock);
+            tt::SysvScopedLock lk(lock);
             if (closed.load(std::memory_order_acquire)) err = E_ILLEGAL_METHOD_CALL_WS;
             else if (handler_assigned) err = (HRESULT)0x80000018u; /* E_ILLEGAL_DELEGATE_ASSIGNMENT */
             else {
@@ -804,11 +782,10 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
     }
     HRESULT WINAPI get_Completed(IAsyncOpCompletedHandler_ **h) override
     {
-        if (!h || !tt_mem_writable(h, sizeof(*h))) return E_POINTER;
-        *h = nullptr;
+        if (!tt::com_clear(h)) return E_POINTER;
         tt::ComBoxNode<IAsyncOpCompletedHandler_> *cur = nullptr;
         {
-            tt::ScopedLock lk(lock);
+            tt::SysvScopedLock lk(lock);
             if (closed.load(std::memory_order_acquire)) return E_ILLEGAL_METHOD_CALL_WS;
             cur = handler;
             if (cur) cur->pin();
@@ -817,24 +794,19 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
             tt::UnwindUndo c_undo(cur, [](void *p) { static_cast<tt::ComBoxNode<IAsyncOpCompletedHandler_> *>(p)->release(); });
             IAsyncOpCompletedHandler_ *out_h = cur->ptr;
             { tt::AppCall app; out_h->AddRef(); }
-            if (!tt_probe_poke_copy(h, &out_h, sizeof(out_h))) {
-                tt::com_release_safe(out_h);
-                c_undo.end();
-                cur->release();
-                return E_POINTER;
-            }
+            HRESULT hr = tt::com_publish_guest_owned(h, out_h);
             c_undo.end();
             cur->release();
+            return hr;
         }
         return S_OK;
     }
     HRESULT WINAPI GetResults(tt::IInspectable **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         tt::ComBoxNode<tt::IInspectable> *res = nullptr;
         {
-            tt::ScopedLock lk(lock);
+            tt::SysvScopedLock lk(lock);
             if (closed.load(std::memory_order_acquire)) return E_ILLEGAL_METHOD_CALL_WS;
             if (FAILED(err_hr)) return err_hr;
             res = result;
@@ -844,14 +816,10 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
             tt::UnwindUndo r_undo(res, [](void *p) { static_cast<tt::ComBoxNode<tt::IInspectable> *>(p)->release(); });
             tt::IInspectable *out_r = res->ptr;
             { tt::AppCall app; out_r->AddRef(); }
-            if (!tt_probe_poke_copy(out, &out_r, sizeof(out_r))) {
-                tt::com_release_safe(out_r);
-                r_undo.end();
-                res->release();
-                return E_POINTER;
-            }
+            HRESULT hr = tt::com_publish_guest_owned(out, out_r);
             r_undo.end();
             res->release();
+            return hr;
         }
         return S_OK;
     }
@@ -865,24 +833,22 @@ struct CompletedWsAsyncAction final : IAsyncAction_ws {
         WS_INSPECTABLE_FWD(p)
         HRESULT WINAPI get_Id(uint32_t *id) override
         {
-            if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER;
-            if (p->closed.load(std::memory_order_acquire)) return E_ILLEGAL_METHOD_CALL_WS;
-            *id = p->id;
-            return S_OK;
+            if (p->closed.load(std::memory_order_acquire))
+                return (!id || !tt_mem_writable(id, sizeof(*id))) ? E_POINTER : E_ILLEGAL_METHOD_CALL_WS;
+            return tt::com_poke_u32_ms(id, p->id) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI get_Status(int *status) override
         {
-            if (!status || !tt_mem_writable(status, sizeof(*status))) return E_POINTER;
-            if (p->closed.load(std::memory_order_acquire)) { *status = 4; return E_ILLEGAL_METHOD_CALL_WS; }
-            *status = FAILED(p->err_hr) ? 3 : 1;
-            return S_OK;
+            bool cl = p->closed.load(std::memory_order_acquire);
+            if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(status), cl ? 4u : (FAILED(p->err_hr) ? 3u : 1u)))
+                return E_POINTER;
+            return cl ? E_ILLEGAL_METHOD_CALL_WS : S_OK;
         }
         HRESULT WINAPI get_ErrorCode(HRESULT *err) override
         {
-            if (!err || !tt_mem_writable(err, sizeof(*err))) return E_POINTER;
-            if (p->closed.load(std::memory_order_acquire)) return E_ILLEGAL_METHOD_CALL_WS;
-            *err = p->err_hr;
-            return S_OK;
+            if (p->closed.load(std::memory_order_acquire))
+                return (!err || !tt_mem_writable(err, sizeof(*err))) ? E_POINTER : E_ILLEGAL_METHOD_CALL_WS;
+            return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(err), static_cast<uint32_t>(p->err_hr)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI Cancel() override { return p->closed.load(std::memory_order_acquire) ? E_ILLEGAL_METHOD_CALL_WS : S_OK; }
         HRESULT WINAPI Close() override { p->close(); return S_OK; }
@@ -921,17 +887,13 @@ struct CompletedWsAsyncAction final : IAsyncAction_ws {
     }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject ||
-            *piid == IID_IAsyncAction_ws) {
-            AddRef(); *out = static_cast<IAsyncAction_ws *>(this); return S_OK;
-        }
-        if (*piid == IID_IAsyncInfo) {
-            AddRef(); *out = static_cast<IAsyncInfo_ *>(&info_iface); return S_OK;
-        }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IAsyncAction_ws)
+            return tt::com_publish(out, static_cast<IAsyncAction_ws *>(this), this);
+        if (g == IID_IAsyncInfo)
+            return tt::com_publish(out, static_cast<IAsyncInfo_ *>(&info_iface), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
@@ -948,7 +910,7 @@ struct CompletedWsAsyncAction final : IAsyncAction_ws {
         if (box) self_refs.hold(box, [](void *p) { static_cast<tt::ComBoxNode<IAsyncOpCompletedHandler_> *>(p)->release(); });
         HRESULT err = S_OK;
         {
-            tt::ScopedLock lk(lock);
+            tt::SysvScopedLock lk(lock);
             if (closed.load(std::memory_order_acquire)) err = E_ILLEGAL_METHOD_CALL_WS;
             else if (handler_assigned) err = (HRESULT)0x80000018u;
             else {
@@ -966,11 +928,10 @@ struct CompletedWsAsyncAction final : IAsyncAction_ws {
     }
     HRESULT WINAPI get_Completed(IAsyncOpCompletedHandler_ **h) override
     {
-        if (!h || !tt_mem_writable(h, sizeof(*h))) return E_POINTER;
-        *h = nullptr;
+        if (!tt::com_clear(h)) return E_POINTER;
         tt::ComBoxNode<IAsyncOpCompletedHandler_> *cur = nullptr;
         {
-            tt::ScopedLock lk(lock);
+            tt::SysvScopedLock lk(lock);
             if (closed.load(std::memory_order_acquire)) return E_ILLEGAL_METHOD_CALL_WS;
             cur = handler;
             if (cur) cur->pin();
@@ -979,14 +940,10 @@ struct CompletedWsAsyncAction final : IAsyncAction_ws {
             tt::UnwindUndo c_undo(cur, [](void *p) { static_cast<tt::ComBoxNode<IAsyncOpCompletedHandler_> *>(p)->release(); });
             IAsyncOpCompletedHandler_ *out_h = cur->ptr;
             { tt::AppCall app; out_h->AddRef(); }
-            if (!tt_probe_poke_copy(h, &out_h, sizeof(out_h))) {
-                tt::com_release_safe(out_h);
-                c_undo.end();
-                cur->release();
-                return E_POINTER;
-            }
+            HRESULT hr = tt::com_publish_guest_owned(h, out_h);
             c_undo.end();
             cur->release();
+            return hr;
         }
         return S_OK;
     }
@@ -1005,37 +962,19 @@ struct BasicPropertiesObj final : IBasicProperties_ws {
     BasicPropertiesObj(uint64_t sz, int64_t dm) : size(sz), date_modified(dm) {}
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject ||
-            *piid == IID_IBasicProperties_ws) {
-            AddRef(); *out = static_cast<IBasicProperties_ws *>(this); return S_OK;
-        }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IBasicProperties_ws)
+            return tt::com_publish(out, static_cast<IBasicProperties_ws *>(this), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
     ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
     WS_INSPECTABLE_METHODS(u"Windows.Storage.FileProperties.BasicProperties", &IID_IBasicProperties_ws)
-    HRESULT WINAPI get_Size(uint64_t *v) override
-    {
-        if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-        memcpy(v, &size, sizeof(size));
-        return S_OK;
-    }
-    HRESULT WINAPI get_DateModified(int64_t *v) override
-    {
-        if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-        memcpy(v, &date_modified, sizeof(date_modified));
-        return S_OK;
-    }
-    HRESULT WINAPI get_ItemDate(int64_t *v) override
-    {
-        if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-        memcpy(v, &date_modified, sizeof(date_modified));
-        return S_OK;
-    }
+    HRESULT WINAPI get_Size(uint64_t *v) override { return ws_poke_u64(v, size) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_DateModified(int64_t *v) override { return ws_poke_u64(v, static_cast<uint64_t>(date_modified)) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_ItemDate(int64_t *v) override { return ws_poke_u64(v, static_cast<uint64_t>(date_modified)) ? S_OK : E_POINTER; }
 };
 
 static bool ws_has_package_identity()
@@ -1302,16 +1241,11 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject ||
-            *piid == IID_IRandomAccessStreamReference) {
-            AddRef();
-            *out = static_cast<IRandomAccessStreamReference_ *>(this);
-            return S_OK;
-        }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IRandomAccessStreamReference)
+            return tt::com_publish(out, static_cast<IRandomAccessStreamReference_ *>(this), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
@@ -1324,15 +1258,9 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
     WS_INSPECTABLE_METHODS(u"Windows.Storage.Streams.RandomAccessStreamReference", &IID_IRandomAccessStreamReference)
     HRESULT WINAPI OpenReadAsync(IAsyncOpRasWithCT_ **op) override
     {
-        if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
-        *op = nullptr;
-        if (FAILED(deferred_err)) {
-            auto *res_op = new (std::nothrow) CompletedOpenReadOp(nullptr, deferred_err);
-            if (!res_op) return E_OUTOFMEMORY;
-            IAsyncOpRasWithCT_ *out_op = res_op;
-            if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res_op->Release(); return E_POINTER; }
-            return S_OK;
-        }
+        if (!tt::com_clear(op)) return E_POINTER;
+        if (FAILED(deferred_err))
+            return tt::com_publish_owned(op, new (std::nothrow) CompletedOpenReadOp(nullptr, deferred_err));
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
@@ -1351,44 +1279,25 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
         } else if (!file_path.empty()) {
             auto create_on_file = (HRESULT (WINAPI *)(const WCHAR *, DWORD, const GUID *, void **))
                 WS_BUILTIN("shcore", "CreateRandomAccessStreamOnFile");
-            if (!create_on_file) {
-                auto *res_op = new (std::nothrow) CompletedOpenReadOp(nullptr, E_FAIL);
-                if (!res_op) return E_OUTOFMEMORY;
-                IAsyncOpRasWithCT_ *out_op = res_op;
-                if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res_op->Release(); return E_POINTER; }
-                return S_OK;
-            }
+            if (!create_on_file)
+                return tt::com_publish_owned(op, new (std::nothrow) CompletedOpenReadOp(nullptr, E_FAIL));
             HRESULT hr = create_on_file((const WCHAR *)file_path.c_str(), 0 /* FileAccessMode_Read */,
                                         &IID_IRandomAccessStream, (void **)&opened);
-            if (FAILED(hr) || !opened) {
-                auto *res_op = new (std::nothrow) CompletedOpenReadOp(nullptr, FAILED(hr) ? hr : E_FAIL);
-                if (!res_op) return E_OUTOFMEMORY;
-                IAsyncOpRasWithCT_ *out_op = res_op;
-                if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res_op->Release(); return E_POINTER; }
-                return S_OK;
-            }
+            if (FAILED(hr) || !opened)
+                return tt::com_publish_owned(op, new (std::nothrow) CompletedOpenReadOp(nullptr, FAILED(hr) ? hr : E_FAIL));
             refs.hold(opened, [](void *x) { tt::com_release_safe(static_cast<IRandomAccessStream_ *>(x)); });
         } else if (!http_url.empty()) {
             tt::Box<std::u16string> fetched_ct;
             if (!fetched_ct) return E_OUTOFMEMORY;
             HRESULT hr = ws_http_fetch_to_ras(http_url, &opened, *fetched_ct);
-            if (FAILED(hr) || !opened) {
-                auto *res_op = new (std::nothrow) CompletedOpenReadOp(nullptr, FAILED(hr) ? hr : E_FAIL);
-                if (!res_op) return E_OUTOFMEMORY;
-                IAsyncOpRasWithCT_ *out_op = res_op;
-                if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res_op->Release(); return E_POINTER; }
-                return S_OK;
-            }
+            if (FAILED(hr) || !opened)
+                return tt::com_publish_owned(op, new (std::nothrow) CompletedOpenReadOp(nullptr, FAILED(hr) ? hr : E_FAIL));
             refs.hold(opened, [](void *x) { tt::com_release_safe(static_cast<IRandomAccessStream_ *>(x)); });
             auto *wrapped = RasWithContentTypeObj::create(opened, *fetched_ct);
             if (!wrapped) return E_OUTOFMEMORY;
             refs.hold(wrapped);
             refs.undo(opened);
-            auto *res_op = new (std::nothrow) CompletedOpenReadOp(wrapped);
-            if (!res_op) return E_OUTOFMEMORY;
-            IAsyncOpRasWithCT_ *out_op = res_op;
-            if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res_op->Release(); return E_POINTER; }
-            return S_OK;
+            return tt::com_publish_owned(op, new (std::nothrow) CompletedOpenReadOp(wrapped));
         } else {
             return E_FAIL;
         }
@@ -1396,14 +1305,7 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
         if (!wrapped) return E_OUTOFMEMORY;
         refs.hold(wrapped);
         refs.undo(opened);
-        auto *res_op = new (std::nothrow) CompletedOpenReadOp(wrapped);
-        if (!res_op) return E_OUTOFMEMORY;
-        IAsyncOpRasWithCT_ *out_op = res_op;
-        if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) {
-            res_op->Release();
-            return E_POINTER;
-        }
-        return S_OK;
+        return tt::com_publish_owned(op, new (std::nothrow) CompletedOpenReadOp(wrapped));
     }
 };
 
@@ -1411,14 +1313,11 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
 struct InMemoryRasFactory final : tt::IActivationFactory {
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IActivationFactory) {   /* not agile on Windows */
-            *out = static_cast<tt::IActivationFactory *>(this);
-            return S_OK;
-        }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IActivationFactory) /* not agile on Windows */
+            return tt::com_publish(out, static_cast<tt::IActivationFactory *>(this), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return 2; }
@@ -1426,8 +1325,7 @@ struct InMemoryRasFactory final : tt::IActivationFactory {
     WS_FACTORY_INSPECTABLE_METHODS(&IID_IActivationFactory)
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         auto create_hglob = (HRESULT (WINAPI *)(HANDLE, BOOL, tt::IUnknown **))WS_BUILTIN("ole32", "CreateStreamOnHGlobal");
         auto create_ras = (HRESULT (WINAPI *)(tt::IUnknown *, int, const GUID *, void **))WS_BUILTIN("shcore", "CreateRandomAccessStreamOverStream");
         if (!create_hglob || !create_ras) return E_FAIL;
@@ -1452,8 +1350,7 @@ struct RasRefFactory final : tt::IActivationFactory {
         WS_INSPECTABLE_FWD(p)
         HRESULT WINAPI CreateFromFile(tt::IInspectable *file, IRandomAccessStreamReference_ **out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-            *out = nullptr;
+            if (!tt::com_clear(out)) return E_POINTER;
             if (!file) return E_INVALIDARG;
             if (!tt_probe_com_iface(file, 3, true)) return E_POINTER;
             /* Extract path via IStorageItem::get_Path (vtable slot 12) */
@@ -1482,15 +1379,11 @@ struct RasRefFactory final : tt::IActivationFactory {
             if (path.empty()) return E_INVALIDARG;
             std::u16string ct = ws_content_type_for_path(path);
             auto *obj = new (std::nothrow) RandomAccessStreamRefObj(std::move(path), std::move(ct));
-            if (!obj) return E_OUTOFMEMORY;
-            IRandomAccessStreamReference_ *out_ref = obj;
-            if (!tt_probe_poke_copy(out, &out_ref, sizeof(out_ref))) { obj->Release(); return E_POINTER; }
-            return S_OK;
+            return tt::com_publish_owned(out, obj);
         }
         HRESULT WINAPI CreateFromUri(tt::IInspectable *uri, IRandomAccessStreamReference_ **out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-            *out = nullptr;
+            if (!tt::com_clear(out)) return E_POINTER;
             if (!uri) return E_INVALIDARG;
             if (!tt_probe_com_iface(uri, 3, true)) return E_POINTER;
             IUriRuntimeClass_ws *u = nullptr;
@@ -1533,17 +1426,13 @@ struct RasRefFactory final : tt::IActivationFactory {
                 obj = new (std::nothrow) RandomAccessStreamRefObj(std::u16string(), u"application/octet-stream",
                                                                   hr_from_win32(50 /* ERROR_NOT_SUPPORTED */));
             }
-            if (!obj) return E_OUTOFMEMORY;
-            IRandomAccessStreamReference_ *out_ref = obj;
-            if (!tt_probe_poke_copy(out, &out_ref, sizeof(out_ref))) { obj->Release(); return E_POINTER; }
-            return S_OK;
+            return tt::com_publish_owned(out, obj);
         }
         HRESULT WINAPI CreateFromStream(IRandomAccessStream_ *stream, IRandomAccessStreamReference_ **out) override
         {
             /* Win11 26100 (run18/p27_sweep269:58-63, W19-82): zero *out first (faults on NULL/bad out),
              * NULL stream -> E_POINTER, unreadable stream -> C0000005, non-IRandomAccessStream -> E_NOINTERFACE. */
-            IRandomAccessStreamReference_ *zero = nullptr;
-            while (__builtin_expect(!tt_probe_poke_copy(out, &zero, sizeof(zero)), 0)) tt_raise_guest_fault(true);
+            while (__builtin_expect(!tt::com_clear(out), 0)) tt_raise_guest_fault(true);
             if (!stream) return E_POINTER;
             void *vtbl = nullptr;
             while (__builtin_expect(!tt_probe_peek_copy(&vtbl, stream, sizeof(vtbl)), 0)) tt_raise_guest_fault(false);
@@ -1558,8 +1447,7 @@ struct RasRefFactory final : tt::IActivationFactory {
             if (!ras) return E_NOINTERFACE;
             auto *obj = new (std::nothrow) RandomAccessStreamRefObj(ras, u"application/octet-stream");
             if (!obj) { tt::com_release_safe(ras); return E_OUTOFMEMORY; }
-            IRandomAccessStreamReference_ *out_ref = obj;
-            if (!tt_probe_poke_copy(out, &out_ref, sizeof(out_ref))) {
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IRandomAccessStreamReference_ *>(obj))) {
                 obj->Release();
                 tt_raise_guest_fault(true);
                 return E_POINTER;
@@ -1573,21 +1461,13 @@ struct RasRefFactory final : tt::IActivationFactory {
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject ||
-            *piid == IID_IActivationFactory) {
-            AddRef();
-            *out = static_cast<tt::IActivationFactory *>(this);
-            return S_OK;
-        }
-        if (*piid == IID_IRandomAccessStreamReferenceStatics) {
-            AddRef();
-            *out = static_cast<IRandomAccessStreamReferenceStatics_ *>(&statics);
-            return S_OK;
-        }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IActivationFactory)
+            return tt::com_publish(out, static_cast<tt::IActivationFactory *>(this), this);
+        if (g == IID_IRandomAccessStreamReferenceStatics)
+            return tt::com_publish(out, static_cast<IRandomAccessStreamReferenceStatics_ *>(&statics), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref.fetch_add(1, std::memory_order_relaxed) + 1; }
@@ -1600,7 +1480,7 @@ struct RasRefFactory final : tt::IActivationFactory {
     WS_FACTORY_INSPECTABLE_METHODS(&IID_IActivationFactory, &IID_IRandomAccessStreamReferenceStatics)
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override
     {
-        if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+        if (out) (void)tt::com_clear(out);
         return (HRESULT)0x80040111 /* CLASS_E_CLASSNOTAVAILABLE */;
     }
 };
@@ -1611,7 +1491,7 @@ static HRESULT get_inmem_ras_factory(const GUID &iid, void **out) { return g_inm
 static HRESULT get_ras_ref_factory(const GUID &iid, void **out)
 {
     auto *f = new (std::nothrow) RasRefFactory();
-    if (!f) { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return E_OUTOFMEMORY; }
+    if (!f) { if (out) (void)tt::com_clear(out); return E_OUTOFMEMORY; }
     HRESULT hr = f->QueryInterface(iid, out);
     f->Release();
     return hr;
@@ -1701,15 +1581,15 @@ static inline void cotask_free(void *p)
     if (p) tt_CoTaskMemFree(p);
 }
 
-static WINAPI HRESULT ws_cocreate(const GUID &clsid, tt::IUnknown *outer, const GUID *riid, void **ppv)
+static WINAPI TT_NOSP HRESULT ws_cocreate(const GUID &clsid, tt::IUnknown *outer, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
-    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
-    if (outer && *riid != IID_IUnknown) return CLASS_E_NOAGGREGATION_;
+    if (!ppv || !tt::com_clear(ppv)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
+    if (outer && g != IID_IUnknown) return CLASS_E_NOAGGREGATION_;
     auto fn = (HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **))WS_BUILTIN("ole32", "CoCreateInstance");
     if (!fn) return E_FAIL;
-    return fn(&clsid, outer, 1 /* CLSCTX_INPROC_SERVER */, riid, ppv);
+    return fn(&clsid, outer, 1 /* CLSCTX_INPROC_SERVER */, &g, ppv);
 }
 
 struct IShellItem_ws : tt::IUnknown {
@@ -1921,17 +1801,13 @@ struct StorageStreamTransactionWsObj final : IStorageStreamTransaction_ws {
     explicit StorageStreamTransactionWsObj(IRandomAccessStream_ *s) : tx(s) {}
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject ||
-            *piid == IID_IStorageStreamTransaction_ws) {
-            AddRef(); *out = static_cast<IStorageStreamTransaction_ws *>(this); return S_OK;
-        }
-        if (*piid == IID_IClosable) {
-            AddRef(); *out = static_cast<IClosable_ *>(&close_iface); return S_OK;
-        }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IStorageStreamTransaction_ws)
+            return tt::com_publish(out, static_cast<IStorageStreamTransaction_ws *>(this), this);
+        if (g == IID_IClosable)
+            return tt::com_publish(out, static_cast<IClosable_ *>(&close_iface), this);
         return E_NOINTERFACE;
     }
     static void destroy_cb(void *p)
@@ -1947,19 +1823,17 @@ struct StorageStreamTransactionWsObj final : IStorageStreamTransaction_ws {
     ULONG WINAPI AddRef() override { return ++ref; }
     ULONG WINAPI Release() override { ULONG r = --ref; if (!r) destroy_self(this); return r; }
     WS_INSPECTABLE_METHODS(u"Windows.Storage.StorageStreamTransaction", &IID_IStorageStreamTransaction_ws, &IID_IClosable)
-    HRESULT WINAPI get_Stream(IRandomAccessStream_ **value) override
+    HRESULT WINAPI TT_NOSP get_Stream(IRandomAccessStream_ **value) override
     {
-        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
-        *value = nullptr;
+        if (!value) return E_POINTER;
+        if (!tt::com_clear(value)) return E_POINTER;
         tt::IInspectable *s = tx.borrow();
         if (!s) return (HRESULT)0x80000013u /* RO_E_CLOSED */;
-        *value = static_cast<IRandomAccessStream_ *>(s);
-        return S_OK;
+        return tt::com_publish_guest_owned(value, static_cast<IRandomAccessStream_ *>(s));
     }
     HRESULT WINAPI CommitAsync(tt::IInspectable **op) override
     {
-        if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
-        *op = nullptr;
+        if (!tt::com_clear(op)) return E_POINTER;
         if (!tx.flush_committed()) return (HRESULT)0x80000013u /* RO_E_CLOSED */;
         return ws_publish_com(op, new (std::nothrow) CompletedWsAsyncAction(S_OK));
     }
@@ -2009,13 +1883,11 @@ struct WsInspectableIterObj final : IIterator_Inspectable_ws {
     ~WsInspectableIterObj() { pthread_mutex_destroy(&mu); }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(riid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == iid) {
-            AddRef(); *out = static_cast<IIterator_Inspectable_ws *>(this); return S_OK;
-        }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(riid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == iid)
+            return tt::com_publish(out, static_cast<IIterator_Inspectable_ws *>(this), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
@@ -2023,31 +1895,21 @@ struct WsInspectableIterObj final : IIterator_Inspectable_ws {
     WS_INSPECTABLE_METHODS(u"Windows.Foundation.Collections.IIterator", &iid)
     HRESULT WINAPI get_Current(tt::IInspectable **cur) override
     {
-        if (!cur || !tt_mem_writable(cur, sizeof(*cur))) return E_POINTER;
-        *cur = nullptr;
+        if (!tt::com_clear(cur)) return E_POINTER;
         tt::SelfPin<IIterator_Inspectable_ws> self_pin(this);
         size_t i = 0;
-        { tt::ScopedLock lk(mu); i = idx; }
-        HRESULT hr = S_OK;
-        if (i >= items.size()) {
-            hr = (HRESULT)0x8000000Bu /* E_BOUNDS */;
-        } else {
-            tt::IInspectable *elem = items[i];
-            if (elem) { tt::AppCall app; elem->AddRef(); }
-            if (!tt_probe_poke_copy(cur, &elem, sizeof(elem))) {
-                if (elem) { tt::AppCall app; elem->Release(); }
-                hr = E_POINTER;
-            }
-        }
-        return hr;
+        { tt::SysvScopedLock lk(mu); i = idx; }
+        if (i >= items.size()) return (HRESULT)0x8000000Bu /* E_BOUNDS */;
+        tt::IInspectable *elem = items[i];
+        if (elem) { tt::AppCall app; elem->AddRef(); }
+        return tt::com_publish_guest_owned(cur, elem);
     }
     HRESULT WINAPI get_HasCurrent(uint8_t *has) override
     {
         if (!has || !tt_mem_writable(has, sizeof(*has))) return E_POINTER;
         uint8_t v = 0;
         { tt::ScopedLock lk(mu); v = idx < items.size() ? 1 : 0; }
-        *has = v;
-        return S_OK;
+        return ws_poke_u8(has, v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI MoveNext(uint8_t *has) override
     {
@@ -2058,8 +1920,7 @@ struct WsInspectableIterObj final : IIterator_Inspectable_ws {
             if (idx < items.size()) ++idx;
             v = idx < items.size() ? 1 : 0;
         }
-        *has = v;
-        return S_OK;
+        return ws_poke_u8(has, v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetMany(uint32_t cap, tt::IInspectable **out, uint32_t *actual) override
     {
@@ -2075,8 +1936,7 @@ struct WsInspectableVecViewObj final : IVectorView_Inspectable_ws {
         WS_INSPECTABLE_FWD(p)
         HRESULT WINAPI First(IIterator_Inspectable_ws **first) override
         {
-            if (!first || !tt_mem_writable(first, sizeof(*first))) return E_POINTER;
-            *first = nullptr;
+            if (!tt::com_clear(first)) return E_POINTER;
             tt::CallRefs self_pin;
             p->AddRef();
             self_pin.hold(static_cast<IVectorView_Inspectable_ws *>(p));
@@ -2109,14 +1969,13 @@ struct WsInspectableVecViewObj final : IVectorView_Inspectable_ws {
     ~WsInspectableVecViewObj() = default;
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(riid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == vec_iid) {
-            AddRef(); *out = static_cast<IVectorView_Inspectable_ws *>(this); return S_OK;
-        }
-        if (*piid == iter_iid) { AddRef(); *out = static_cast<IIterable_Inspectable_ws *>(&iter); return S_OK; }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(riid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == vec_iid)
+            return tt::com_publish(out, static_cast<IVectorView_Inspectable_ws *>(this), this);
+        if (g == iter_iid)
+            return tt::com_publish(out, static_cast<IIterable_Inspectable_ws *>(&iter), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
@@ -2124,32 +1983,25 @@ struct WsInspectableVecViewObj final : IVectorView_Inspectable_ws {
     WS_INSPECTABLE_METHODS(u"Windows.Foundation.Collections.IVectorView", &vec_iid, &iter_iid)
     HRESULT WINAPI GetAt(uint32_t index, tt::IInspectable **item) override
     {
-        if (!item || !tt_mem_writable(item, sizeof(*item))) return E_POINTER;
-        *item = nullptr;
+        if (!tt::com_clear(item)) return E_POINTER;
         if (index >= items.size()) return (HRESULT)0x8000000Bu /* E_BOUNDS */;
         tt::SelfPin<IVectorView_Inspectable_ws> self_pin(this);
         tt::IInspectable *elem = items[index];
         if (elem) { tt::AppCall app; elem->AddRef(); }
-        HRESULT hr = S_OK;
-        if (!tt_probe_poke_copy(item, &elem, sizeof(elem))) {
-            if (elem) { tt::AppCall app; elem->Release(); }
-            hr = E_POINTER;
-        }
-        return hr;
+        return tt::com_publish_guest_owned(item, elem);
     }
     HRESULT WINAPI get_Size(uint32_t *sz) override
     {
-        if (!sz || !tt_mem_writable(sz, sizeof(*sz))) return E_POINTER;
-        *sz = (uint32_t)items.size();
-        return S_OK;
+        return tt::com_poke_u32_ms(sz, (uint32_t)items.size()) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI IndexOf(tt::IInspectable *val, uint32_t *index, uint8_t *found) override
     {
-        if (!index || !tt_mem_writable(index, sizeof(*index)) || !found || !tt_mem_writable(found, sizeof(*found)))
-            return E_POINTER;
-        *index = 0; *found = 0;
+        if (!tt::com_poke_u32_ms(index, 0u) || !ws_poke_u8(found, 0)) return E_POINTER;
         for (size_t i = 0; i < items.size(); ++i) {
-            if (items[i] == val) { *index = (uint32_t)i; *found = 1; return S_OK; }
+            if (items[i] == val) {
+                if (!tt::com_poke_u32_ms(index, (uint32_t)i) || !ws_poke_u8(found, 1)) return E_POINTER;
+                return S_OK;
+            }
         }
         return S_OK;
     }
@@ -2194,15 +2046,13 @@ struct StreamedFileDataRequestObj final : IOutputStream_ {
     ~StreamedFileDataRequestObj() = default;
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == IID_IOutputStream) {
-            AddRef(); *out = static_cast<IOutputStream_ *>(this); return S_OK;
-        }
-        if (*piid == IID_IClosable) { AddRef(); *out = static_cast<IClosable_ *>(&cl); return S_OK; }
-        if (*piid == IID_IStreamedFileDataRequest_ws) { AddRef(); *out = static_cast<IStreamedFileDataRequest_ws *>(&rq); return S_OK; }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IOutputStream)
+            return tt::com_publish(out, static_cast<IOutputStream_ *>(this), this);
+        if (g == IID_IClosable) return tt::com_publish(out, static_cast<IClosable_ *>(&cl), this);
+        if (g == IID_IStreamedFileDataRequest_ws) return tt::com_publish(out, static_cast<IStreamedFileDataRequest_ws *>(&rq), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
@@ -2229,24 +2079,23 @@ struct StorageItemObj final : IStorageItem_ws {
         WS_INSPECTABLE_FWD(p)
         HRESULT WINAPI get_FileType(HSTRING *v) override
         {
-            if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+            if (!tt::com_clear(v)) return E_POINTER;
             std::u16string n;
-            { tt::ScopedLock lk(p->mu); n = p->name; }
+            { tt::SysvScopedLock lk(p->mu); n = p->name; }
             size_t dot = n.find_last_of(u'.');
-            return tt_hstring_create(dot != std::u16string::npos ? n.substr(dot).c_str() : u"", v);
+            return ws_publish_hstring(v, dot != std::u16string::npos ? n.substr(dot).c_str() : u"");
         }
         HRESULT WINAPI get_ContentType(HSTRING *v) override
         {
-            if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+            if (!tt::com_clear(v)) return E_POINTER;
             std::u16string cur;
-            { tt::ScopedLock lk(p->mu); cur = p->path; }
+            { tt::SysvScopedLock lk(p->mu); cur = p->path; }
             std::u16string ct = ws_content_type_for_path(cur);
-            return tt_hstring_create(ct.c_str(), v);
+            return ws_publish_hstring(v, ct.c_str());
         }
         HRESULT WINAPI OpenAsync(int32_t accessMode, tt::IInspectable **op) override
         {
-            if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
-            *op = nullptr;
+            if (!tt::com_clear(op)) return E_POINTER;
             if (accessMode < 0 || accessMode > 1) return E_INVALIDARG;
             tt::CallRefs refs;
             p->AddRef();
@@ -2256,7 +2105,7 @@ struct StorageItemObj final : IStorageItem_ws {
             if (!ob) return E_OUTOFMEMORY;
             IStreamedFileDataRequestedHandler_ws *shnd = nullptr;
             {
-                tt::ScopedLock lk(p->mu);
+                tt::SysvScopedLock lk(p->mu);
                 ob->cur = p->path;
                 ob->suri = p->streamed_uri;
                 shnd = p->streamed_handler;
@@ -2325,13 +2174,12 @@ struct StorageItemObj final : IStorageItem_ws {
         }
         HRESULT WINAPI OpenTransactedWriteAsync(tt::IInspectable **op) override
         {
-            if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
-            *op = nullptr;
+            if (!tt::com_clear(op)) return E_POINTER;
             IRandomAccessStream_ *ras = nullptr;
             HRESULT hr = E_FAIL;
             {
                 std::u16string cur;
-                { tt::ScopedLock lk(p->mu); cur = p->path; }
+                { tt::SysvScopedLock lk(p->mu); cur = p->path; }
                 auto open_fn = (HRESULT (WINAPI *)(const WCHAR *, DWORD, const GUID *, void **))WS_BUILTIN("shcore", "CreateRandomAccessStreamOnFile");
                 hr = open_fn ? open_fn((const WCHAR *)cur.c_str(), 1u /* ReadWrite */, &IID_IRandomAccessStream, (void **)&ras) : E_FAIL;
             }
@@ -2341,14 +2189,11 @@ struct StorageItemObj final : IStorageItem_ws {
             auto *res = new (std::nothrow) CompletedOpenReadOp(tx, SUCCEEDED(hr) ? S_OK : hr, IID_IAsyncOp_StorageStreamTx_ws,
                 u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageStreamTransaction>");
             if (tx) tx->Release();
-            if (!res) return E_OUTOFMEMORY;
-            { tt::IInspectable *out_op = res; if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; } }
-            return S_OK;
+            return tt::com_publish_owned(op, res);
         }
         WINAPI HRESULT copy_or_move(IStorageFolder_ws *dst, HSTRING newName, int32_t option, bool is_move, tt::IInspectable **op)
         {
-            if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
-            *op = nullptr;
+            if (!tt::com_clear(op)) return E_POINTER;
             if (!dst || option < 0 || option > 2) return E_INVALIDARG;
             tt::CallRefs self_refs;
             p->AddRef();
@@ -2356,7 +2201,7 @@ struct StorageItemObj final : IStorageItem_ws {
             std::u16string dst_dir;
             if (!ws_extract_storage_item_path(dst, dst_dir)) return E_INVALIDARG;
             std::u16string src_path, desired;
-            { tt::ScopedLock lk(p->mu); src_path = p->path; desired = p->name; }
+            { tt::SysvScopedLock lk(p->mu); src_path = p->path; desired = p->name; }
             if (newName) {
                 uint32_t len = 0;
                 const WCHAR *buf = tt_hstring_buffer(newName, &len);
@@ -2373,16 +2218,13 @@ struct StorageItemObj final : IStorageItem_ws {
                 if (mv && mv((const WCHAR *)src_path.c_str(), (const WCHAR *)dst_path.c_str(), option == 1 ? 1u : 0u)) {
                     size_t sep = dst_path.find_last_of(u"\\/");
                     std::u16string nn = (sep == std::u16string::npos) ? dst_path : dst_path.substr(sep + 1);
-                    { tt::ScopedLock lk(p->mu); p->path = std::move(dst_path); p->name = std::move(nn); }
+                    { tt::SysvScopedLock lk(p->mu); p->path = std::move(dst_path); p->name = std::move(nn); }
                     hr = S_OK;
                 } else {
                     DWORD e = tt_get_last_error();
                     hr = hr_from_win32(e ? e : 2);
                 }
-                auto *res = new (std::nothrow) CompletedWsAsyncAction(hr);
-                if (!res) return E_OUTOFMEMORY;
-                { tt::IInspectable *out_op = res; if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; } }
-                return S_OK;
+                return tt::com_publish_owned(op, new (std::nothrow) CompletedWsAsyncAction(hr));
             }
             auto cp = tt_copy_file_over;
             if (cp && cp((const WCHAR *)src_path.c_str(), (const WCHAR *)dst_path.c_str(), option == 1 ? FALSE : TRUE)) {
@@ -2397,65 +2239,52 @@ struct StorageItemObj final : IStorageItem_ws {
                 auto *res = new (std::nothrow) CompletedOpenReadOp(nf->as_file(), S_OK, IID_IAsyncOp_StorageFile_ws,
                     u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
                 nf->Release();
-                if (!res) return E_OUTOFMEMORY;
-                { tt::IInspectable *out_op = res; if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; } }
-                return S_OK;
+                return tt::com_publish_owned(op, res);
             }
             DWORD e = tt_get_last_error();
-            auto *res = new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(e ? e : 2), IID_IAsyncOp_StorageFile_ws,
-                u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
-            if (!res) return E_OUTOFMEMORY;
-            { tt::IInspectable *out_op = res; if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; } }
-            return S_OK;
+            return tt::com_publish_owned(op, new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(e ? e : 2), IID_IAsyncOp_StorageFile_ws,
+                u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>"));
         }
         HRESULT WINAPI CopyOverloadDefaultNameAndOptions(IStorageFolder_ws *dst, tt::IInspectable **op) override { return copy_or_move(dst, nullptr, 2, false, op); }
         HRESULT WINAPI CopyOverloadDefaultOptions(IStorageFolder_ws *dst, HSTRING n, tt::IInspectable **op) override { return copy_or_move(dst, n, 2, false, op); }
         HRESULT WINAPI CopyOverload(IStorageFolder_ws *dst, HSTRING n, int32_t opt, tt::IInspectable **op) override { return copy_or_move(dst, n, opt, false, op); }
         HRESULT WINAPI CopyAndReplaceAsync(IStorageFile_ws *dst, tt::IInspectable **op) override
         {
-            if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
-            *op = nullptr;
+            if (!tt::com_clear(op)) return E_POINTER;
             tt::CallRefs self_refs;
             p->AddRef();
             self_refs.hold(p);
             std::u16string dst_path, src_path;
             if (!ws_extract_storage_item_path(dst, dst_path)) return E_INVALIDARG;
-            { tt::ScopedLock lk(p->mu); src_path = p->path; }
+            { tt::SysvScopedLock lk(p->mu); src_path = p->path; }
             auto cp = tt_copy_file_over;
             HRESULT hr = (cp && cp((const WCHAR *)src_path.c_str(), (const WCHAR *)dst_path.c_str(), FALSE))
                 ? S_OK : hr_from_win32(tt_get_last_error() ? tt_get_last_error() : 2);
-            auto *res = new (std::nothrow) CompletedWsAsyncAction(hr);
-            if (!res) return E_OUTOFMEMORY;
-            { tt::IInspectable *out_op = res; if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; } }
-            return S_OK;
+            return tt::com_publish_owned(op, new (std::nothrow) CompletedWsAsyncAction(hr));
         }
         HRESULT WINAPI MoveOverloadDefaultNameAndOptions(IStorageFolder_ws *dst, tt::IInspectable **op) override { return copy_or_move(dst, nullptr, 2, true, op); }
         HRESULT WINAPI MoveOverloadDefaultOptions(IStorageFolder_ws *dst, HSTRING n, tt::IInspectable **op) override { return copy_or_move(dst, n, 2, true, op); }
         HRESULT WINAPI MoveOverload(IStorageFolder_ws *dst, HSTRING n, int32_t opt, tt::IInspectable **op) override { return copy_or_move(dst, n, opt, true, op); }
         HRESULT WINAPI MoveAndReplaceAsync(IStorageFile_ws *dst, tt::IInspectable **op) override
         {
-            if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
-            *op = nullptr;
+            if (!tt::com_clear(op)) return E_POINTER;
             tt::CallRefs self_refs;
             p->AddRef();
             self_refs.hold(p);
             std::u16string dst_path, src_path;
             if (!ws_extract_storage_item_path(dst, dst_path)) return E_INVALIDARG;
-            { tt::ScopedLock lk(p->mu); src_path = p->path; }
+            { tt::SysvScopedLock lk(p->mu); src_path = p->path; }
             auto mv = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD))WS_BUILTIN("kernel32", "MoveFileExW");
             HRESULT hr = E_FAIL;
             if (mv && mv((const WCHAR *)src_path.c_str(), (const WCHAR *)dst_path.c_str(), 1u)) {
                 size_t sep = dst_path.find_last_of(u"\\/");
                 std::u16string nn = (sep == std::u16string::npos) ? dst_path : dst_path.substr(sep + 1);
-                { tt::ScopedLock lk(p->mu); p->path = std::move(dst_path); p->name = std::move(nn); }
+                { tt::SysvScopedLock lk(p->mu); p->path = std::move(dst_path); p->name = std::move(nn); }
                 hr = S_OK;
             } else {
                 hr = hr_from_win32(tt_get_last_error() ? tt_get_last_error() : 2);
             }
-            auto *res = new (std::nothrow) CompletedWsAsyncAction(hr);
-            if (!res) return E_OUTOFMEMORY;
-            { tt::IInspectable *out_op = res; if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; } }
-            return S_OK;
+            return tt::com_publish_owned(op, new (std::nothrow) CompletedWsAsyncAction(hr));
         }
     };
 
@@ -2472,8 +2301,7 @@ struct StorageItemObj final : IStorageItem_ws {
         { return CreateFileAsync(name, 2, op); }
         HRESULT WINAPI CreateFileAsync(HSTRING name, int32_t opt, tt::IInspectable **op) override
         {
-            if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
-            *op = nullptr;
+            if (!tt::com_clear(op)) return E_POINTER;
             if (opt < 0 || opt > 3) return E_INVALIDARG;
             uint32_t len = 0;
             const WCHAR *buf = name ? tt_hstring_buffer(name, &len) : nullptr;
@@ -2481,7 +2309,7 @@ struct StorageItemObj final : IStorageItem_ws {
             std::u16string child((const char16_t *)buf, len);
             if (!tt_is_safe_win_child_name(child)) return E_INVALIDARG;
             std::u16string dir;
-            { tt::ScopedLock lk(p->mu); dir = p->path; }
+            { tt::SysvScopedLock lk(p->mu); dir = p->path; }
             std::u16string full = (opt == 0) ? tt_win_unique_sibling_path(dir, child, false) : join_dir(dir, child);
             DWORD disp = (opt == 1) ? 2u : (opt == 3) ? 4u : 1u;
             auto cf = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))WS_BUILTIN("kernel32", "CreateFileW");
@@ -2504,8 +2332,7 @@ struct StorageItemObj final : IStorageItem_ws {
         { return CreateFolderAsync(name, 2, op); }
         HRESULT WINAPI CreateFolderAsync(HSTRING name, int32_t opt, tt::IInspectable **op) override
         {
-            if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
-            *op = nullptr;
+            if (!tt::com_clear(op)) return E_POINTER;
             if (opt < 0 || opt > 3) return E_INVALIDARG;
             uint32_t len = 0;
             const WCHAR *buf = name ? tt_hstring_buffer(name, &len) : nullptr;
@@ -2513,7 +2340,7 @@ struct StorageItemObj final : IStorageItem_ws {
             std::u16string child((const char16_t *)buf, len);
             if (!tt_is_safe_win_child_name(child)) return E_INVALIDARG;
             std::u16string dir;
-            { tt::ScopedLock lk(p->mu); dir = p->path; }
+            { tt::SysvScopedLock lk(p->mu); dir = p->path; }
             std::u16string full = (opt == 0) ? tt_win_unique_sibling_path(dir, child, true) : join_dir(dir, child);
             if (opt == 1) tt_win_delete_dir_tree(full);
             auto cd = (BOOL (WINAPI *)(const WCHAR *, void *))WS_BUILTIN("kernel32", "CreateDirectoryW");
@@ -2538,15 +2365,14 @@ struct StorageItemObj final : IStorageItem_ws {
         }
         WINAPI HRESULT get_child_async(HSTRING name, int want_kind, tt::IInspectable **op)
         {
-            if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
-            *op = nullptr;
+            if (!tt::com_clear(op)) return E_POINTER;
             uint32_t len = 0;
             const WCHAR *buf = name ? tt_hstring_buffer(name, &len) : nullptr;
             if (!buf || !len) return E_INVALIDARG;
             std::u16string child((const char16_t *)buf, len);
             if (!tt_win_is_safe_rel_path(child)) return E_INVALIDARG;
             std::u16string dir;
-            { tt::ScopedLock lk(p->mu); dir = p->path; }
+            { tt::SysvScopedLock lk(p->mu); dir = p->path; }
             std::u16string full = join_dir(dir, child);
             const GUID &op_iid = (want_kind == 1) ? IID_IAsyncOp_StorageFile_ws
                                : (want_kind == 2) ? IID_IAsyncOp_StorageFolder_ws
@@ -2576,10 +2402,9 @@ struct StorageItemObj final : IStorageItem_ws {
         }
         WINAPI HRESULT enum_children_async(int kind, tt::IInspectable **op)
         {
-            if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
-            *op = nullptr;
+            if (!tt::com_clear(op)) return E_POINTER;
             std::u16string dir;
-            { tt::ScopedLock lk(p->mu); dir = p->path; }
+            { tt::SysvScopedLock lk(p->mu); dir = p->path; }
             struct FindDataW_ws {
                 DWORD attrs, ctLo, ctHi, atLo, atHi, wtLo, wtHi, szHi, szLo, r0, r1;
                 WCHAR fileName[260];
@@ -2674,19 +2499,15 @@ struct StorageItemObj final : IStorageItem_ws {
     ~StorageItemObj() { pthread_mutex_destroy(&mu); }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == IID_IStorageItem_) {
-            AddRef(); *out = static_cast<IStorageItem_ws *>(this); return S_OK;
-        }
-        if (!is_folder && *piid == IID_IStorageFile_ws) {
-            AddRef(); *out = static_cast<IStorageFile_ws *>(&file_iface); return S_OK;
-        }
-        if (is_folder && *piid == IID_IStorageFolder_ws) {
-            AddRef(); *out = static_cast<IStorageFolder_ws *>(&folder_iface); return S_OK;
-        }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IStorageItem_)
+            return tt::com_publish(out, static_cast<IStorageItem_ws *>(this), this);
+        if (!is_folder && g == IID_IStorageFile_ws)
+            return tt::com_publish(out, static_cast<IStorageFile_ws *>(&file_iface), this);
+        if (is_folder && g == IID_IStorageFolder_ws)
+            return tt::com_publish(out, static_cast<IStorageFolder_ws *>(&folder_iface), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
@@ -2696,9 +2517,9 @@ struct StorageItemObj final : IStorageItem_ws {
         if (is_folder) return tt_winrt_iids(c, iids, { &IID_IStorageFolder_ws, &IID_IStorageItem_ });
         return tt_winrt_iids(c, iids, { &IID_IStorageFile_ws, &IID_IStorageItem_ });
     }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
+    HRESULT WINAPI TT_NOSP GetRuntimeClassName(HSTRING *n) override
     {
-        return tt_hstring_create(is_folder ? u"Windows.Storage.StorageFolder" : u"Windows.Storage.StorageFile", n);
+        return ws_publish_hstring(n, is_folder ? u"Windows.Storage.StorageFolder" : u"Windows.Storage.StorageFile");
     }
     HRESULT WINAPI GetTrustLevel(int *l) override { return ws_get_trust_level(l); }
     HRESULT WINAPI RenameAsyncOverloadDefaultOptions(HSTRING desiredName, tt::IInspectable **op) override
@@ -2707,8 +2528,7 @@ struct StorageItemObj final : IStorageItem_ws {
     }
     HRESULT WINAPI RenameAsync(HSTRING desiredName, int option, tt::IInspectable **op) override
     {
-        if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
-        *op = nullptr;
+        if (!tt::com_clear(op)) return E_POINTER;
         if (option < 0 || option > 2) return E_INVALIDARG;
         uint32_t len = 0;
         const WCHAR *buf = desiredName ? tt_hstring_buffer(desiredName, &len) : nullptr;
@@ -2716,7 +2536,7 @@ struct StorageItemObj final : IStorageItem_ws {
         std::u16string desired((const char16_t *)buf, len);
         if (!tt_is_safe_win_child_name(desired)) return E_INVALIDARG;
         std::u16string old_path;
-        { tt::ScopedLock lk(mu); old_path = path; }
+        { tt::SysvScopedLock lk(mu); old_path = path; }
         size_t sep = old_path.find_last_of(u"\\/");
         std::u16string parent = (sep == std::u16string::npos) ? std::u16string() : old_path.substr(0, sep);
         std::u16string new_path = (option == 0)
@@ -2729,7 +2549,7 @@ struct StorageItemObj final : IStorageItem_ws {
             if (move_ex((const WCHAR *)old_path.c_str(), (const WCHAR *)new_path.c_str(), flags)) {
                 size_t npos = new_path.find_last_of(u"\\/");
                 std::u16string new_name = (npos == std::u16string::npos) ? new_path : new_path.substr(npos + 1);
-                { tt::ScopedLock lk(mu); path = std::move(new_path); name = std::move(new_name); }
+                { tt::SysvScopedLock lk(mu); path = std::move(new_path); name = std::move(new_name); }
                 res_hr = S_OK;
             } else {
                 DWORD err = tt_get_last_error();
@@ -2744,11 +2564,10 @@ struct StorageItemObj final : IStorageItem_ws {
     }
     HRESULT WINAPI DeleteAsync(int option, tt::IInspectable **op) override
     {
-        if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
-        *op = nullptr;
+        if (!tt::com_clear(op)) return E_POINTER;
         if (option < 0 || option > 1) return E_INVALIDARG;
         std::u16string cur_path;
-        { tt::ScopedLock lk(mu); cur_path = path; }
+        { tt::SysvScopedLock lk(mu); cur_path = path; }
         HRESULT res_hr = E_FAIL;
         if (is_folder) {
             if (tt_win_delete_dir_tree(cur_path)) res_hr = S_OK;
@@ -2762,10 +2581,9 @@ struct StorageItemObj final : IStorageItem_ws {
     }
     HRESULT WINAPI GetBasicPropertiesAsync(tt::IInspectable **op) override
     {
-        if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
-        *op = nullptr;
+        if (!tt::com_clear(op)) return E_POINTER;
         std::u16string cur_path;
-        { tt::ScopedLock lk(mu); cur_path = path; }
+        { tt::SysvScopedLock lk(mu); cur_path = path; }
         struct { DWORD attrs; DWORD ctLo, ctHi; DWORD atLo, atHi; DWORD wtLo, wtHi; DWORD szHi, szLo; } fad = {};
         auto get_attr_ex = (BOOL (WINAPI *)(const WCHAR *, int, void *))WS_BUILTIN("kernel32", "GetFileAttributesExW");
         if (!get_attr_ex || !get_attr_ex((const WCHAR *)cur_path.c_str(), 0, &fad)) {
@@ -2786,36 +2604,50 @@ struct StorageItemObj final : IStorageItem_ws {
     }
     HRESULT WINAPI get_Name(HSTRING *value) override
     {
-        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
+        if (!tt::com_clear(value)) return E_POINTER;
         std::u16string n;
-        { tt::ScopedLock lk(mu); n = name; }
-        return tt_hstring_create(n.c_str(), value);
+        { tt::SysvScopedLock lk(mu); n = name; }
+        return ws_publish_hstring(value, n.c_str());
     }
     HRESULT WINAPI get_Path(HSTRING *value) override
     {
-        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
+        if (!tt::com_clear(value)) return E_POINTER;
         std::u16string p;
-        { tt::ScopedLock lk(mu); p = path; }
-        return tt_hstring_create(p.c_str(), value);
+        { tt::SysvScopedLock lk(mu); p = path; }
+        return ws_publish_hstring(value, p.c_str());
     }
     HRESULT WINAPI get_Attributes(DWORD *value) override
     {
-        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
-        *value = attrs; return S_OK;
+        return tt::com_poke_u32_ms(value, attrs) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_DateCreated(int64_t *value) override
     {
-        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
-        memcpy(value, &created, sizeof(created)); return S_OK;
+        return ws_poke_u64(value, static_cast<uint64_t>(created)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI IsOfType(int type, uint8_t *value) override
     {
-        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
         /* StorageItemTypes: None=0, File=1, Folder=2 */
-        *value = ((type == 1 && !is_folder) || (type == 2 && is_folder)) ? 1 : 0;
-        return S_OK;
+        return ws_poke_u8(value, ((type == 1 && !is_folder) || (type == 2 && is_folder)) ? 1 : 0) ? S_OK : E_POINTER;
     }
 };
+
+static inline __attribute__((always_inline)) HRESULT ws_publish_access_entry(AccessListEntry_ws *out, const std::u16string &tok, const std::u16string &meta)
+{
+    AccessListEntry_ws e = { nullptr, nullptr };
+    HRESULT hr = tt_hstring_create(tok.c_str(), &e.Token);
+    if (FAILED(hr)) return hr;
+    hr = tt_hstring_create(meta.c_str(), &e.Metadata);
+    if (FAILED(hr)) {
+        if (e.Token) tt_hstring_delete(e.Token);
+        return hr;
+    }
+    if (!tt_poke_copy(out, &e, sizeof(e))) {
+        if (e.Metadata) tt_hstring_delete(e.Metadata);
+        if (e.Token) tt_hstring_delete(e.Token);
+        return E_POINTER;
+    }
+    return S_OK;
+}
 
 struct AccessListEntryIterObj final : IIterator_AccessListEntry_ws {
     std::atomic<ULONG> ref{1};
@@ -2827,44 +2659,31 @@ struct AccessListEntryIterObj final : IIterator_AccessListEntry_ws {
     ~AccessListEntryIterObj() { pthread_mutex_destroy(&mu); }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject ||
-            *piid == IID_IIterator_AccessListEntry_ws) {
-            AddRef(); *out = static_cast<IIterator_AccessListEntry_ws *>(this); return S_OK;
-        }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IIterator_AccessListEntry_ws)
+            return tt::com_publish(out, static_cast<IIterator_AccessListEntry_ws *>(this), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
     ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
     WS_INSPECTABLE_METHODS(u"Windows.Foundation.Collections.IIterator`1<Windows.Storage.AccessCache.AccessListEntry>",
                            &IID_IIterator_AccessListEntry_ws)
-    HRESULT WINAPI get_Current(AccessListEntry_ws *cur) override
+    HRESULT WINAPI TT_NOSP get_Current(AccessListEntry_ws *cur) override
     {
-        if (!cur || !tt_mem_writable(cur, sizeof(*cur))) return E_POINTER;
-        cur->Token = nullptr; cur->Metadata = nullptr;
+        if (!cur || !tt_poke_zero(cur, sizeof(*cur))) return E_POINTER;
         size_t i = 0;
         { tt::ScopedLock lk(mu); i = idx; }
         if (i >= items.size()) return (HRESULT)0x8000000Bu /* E_BOUNDS */;
-        HRESULT hr = tt_hstring_create(items[i].first.c_str(), &cur->Token);
-        if (FAILED(hr)) return hr;
-        hr = tt_hstring_create(items[i].second.c_str(), &cur->Metadata);
-        if (FAILED(hr)) {
-            auto del = (HRESULT (WINAPI *)(HSTRING))WS_BUILTIN("combase", "WindowsDeleteString");
-            if (del && cur->Token) del(cur->Token);
-            cur->Token = nullptr;
-        }
-        return hr;
+        return ws_publish_access_entry(cur, items[i].first, items[i].second);
     }
     HRESULT WINAPI get_HasCurrent(uint8_t *has) override
     {
         if (!has || !tt_mem_writable(has, sizeof(*has))) return E_POINTER;
         uint8_t v = 0;
         { tt::ScopedLock lk(mu); v = idx < items.size() ? 1 : 0; }
-        *has = v;
-        return S_OK;
+        return ws_poke_u8(has, v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI MoveNext(uint8_t *has) override
     {
@@ -2875,18 +2694,16 @@ struct AccessListEntryIterObj final : IIterator_AccessListEntry_ws {
             if (idx < items.size()) ++idx;
             v = idx < items.size() ? 1 : 0;
         }
-        *has = v;
-        return S_OK;
+        return ws_poke_u8(has, v) ? S_OK : E_POINTER;
     }
-    HRESULT WINAPI GetMany(uint32_t cap, AccessListEntry_ws *out, uint32_t *actual) override
+    HRESULT WINAPI TT_NOSP GetMany(uint32_t cap, AccessListEntry_ws *out, uint32_t *actual) override
     {
-        if (!actual || !tt_mem_writable(actual, sizeof(*actual))) return E_POINTER;
-        *actual = 0;
+        if (!actual) return E_POINTER;
+        if (!tt::com_poke_u32_ms(actual, 0u)) return E_POINTER;
         if (!cap) return S_OK;
         size_t bytes = 0;
         if (!out || !tt::checked_mul((size_t)cap, sizeof(AccessListEntry_ws), &bytes) || !tt_mem_writable(out, bytes))
             return E_POINTER;
-        auto del = (HRESULT (WINAPI *)(HSTRING))WS_BUILTIN("combase", "WindowsDeleteString");
         size_t start = 0, take = 0;
         {
             tt::ScopedLock lk(mu);
@@ -2894,18 +2711,35 @@ struct AccessListEntryIterObj final : IIterator_AccessListEntry_ws {
             take = std::min((size_t)cap, items.size() - start);
             idx = start + take;
         }
+        AccessListEntry_ws *staged = take ? (AccessListEntry_ws *)calloc(take, sizeof(AccessListEntry_ws)) : nullptr;
+        if (take && !staged) return E_OUTOFMEMORY;
         uint32_t n = 0;
+        auto free_staged = [&]() {
+            for (uint32_t k = 0; k < n; ++k) {
+                if (staged[k].Metadata) tt_hstring_delete(staged[k].Metadata);
+                if (staged[k].Token) tt_hstring_delete(staged[k].Token);
+            }
+            free(staged);
+        };
         for (size_t k = 0; k < take; ++k) {
-            out[n].Token = nullptr; out[n].Metadata = nullptr;
-            if (FAILED(tt_hstring_create(items[start + k].first.c_str(), &out[n].Token))) break;
-            if (FAILED(tt_hstring_create(items[start + k].second.c_str(), &out[n].Metadata))) {
-                if (del && out[n].Token) del(out[n].Token);
-                out[n].Token = nullptr;
+            AccessListEntry_ws e = { nullptr, nullptr };
+            if (FAILED(tt_hstring_create(items[start + k].first.c_str(), &e.Token))) break;
+            if (FAILED(tt_hstring_create(items[start + k].second.c_str(), &e.Metadata))) {
+                if (e.Token) tt_hstring_delete(e.Token);
                 break;
             }
-            ++n;
+            staged[n++] = e;
         }
-        *actual = n;
+        if (n && !tt_poke_copy(out, staged, (size_t)n * sizeof(AccessListEntry_ws))) {
+            free_staged();
+            return E_POINTER;
+        }
+        if (!tt::com_poke_u32_ms(actual, n)) {
+            if (n) (void)tt_poke_zero(out, (size_t)n * sizeof(AccessListEntry_ws));
+            free_staged();
+            return E_POINTER;
+        }
+        free(staged);
         return S_OK;
     }
 };
@@ -2917,7 +2751,7 @@ struct AccessListEntryViewObj final : IVectorView_AccessListEntry_ws {
         WS_INSPECTABLE_FWD(p)
         HRESULT WINAPI First(IIterator_AccessListEntry_ws **first) override
         {
-            if (!first || !tt_mem_writable(first, sizeof(*first))) return E_POINTER;
+            if (!tt::com_clear(first)) return E_POINTER;
             return ws_publish_com(first, new (std::nothrow) AccessListEntryIterObj(p->items));
         }
     };
@@ -2928,49 +2762,32 @@ struct AccessListEntryViewObj final : IVectorView_AccessListEntry_ws {
     explicit AccessListEntryViewObj(std::vector<std::pair<std::u16string, std::u16string>> v) : items(std::move(v)) {}
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject ||
-            *piid == IID_IVectorView_AccessListEntry_ws) {
-            AddRef(); *out = static_cast<IVectorView_AccessListEntry_ws *>(this); return S_OK;
-        }
-        if (*piid == IID_IIterable_AccessListEntry_ws) {
-            AddRef(); *out = static_cast<IIterable_AccessListEntry_ws *>(&iter); return S_OK;
-        }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IVectorView_AccessListEntry_ws)
+            return tt::com_publish(out, static_cast<IVectorView_AccessListEntry_ws *>(this), this);
+        if (g == IID_IIterable_AccessListEntry_ws)
+            return tt::com_publish(out, static_cast<IIterable_AccessListEntry_ws *>(&iter), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
     ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
     WS_INSPECTABLE_METHODS(u"Windows.Storage.AccessCache.AccessListEntryView",
                            &IID_IVectorView_AccessListEntry_ws, &IID_IIterable_AccessListEntry_ws)
-    HRESULT WINAPI GetAt(uint32_t index, AccessListEntry_ws *item) override
+    HRESULT WINAPI TT_NOSP GetAt(uint32_t index, AccessListEntry_ws *item) override
     {
-        if (!item || !tt_mem_writable(item, sizeof(*item))) return E_POINTER;
-        item->Token = nullptr; item->Metadata = nullptr;
+        if (!item || !tt_poke_zero(item, sizeof(*item))) return E_POINTER;
         if (index >= items.size()) return (HRESULT)0x8000000Bu /* E_BOUNDS */;
-        HRESULT hr = tt_hstring_create(items[index].first.c_str(), &item->Token);
-        if (FAILED(hr)) return hr;
-        hr = tt_hstring_create(items[index].second.c_str(), &item->Metadata);
-        if (FAILED(hr)) {
-            auto del = (HRESULT (WINAPI *)(HSTRING))WS_BUILTIN("combase", "WindowsDeleteString");
-            if (del && item->Token) del(item->Token);
-            item->Token = nullptr;
-        }
-        return hr;
+        return ws_publish_access_entry(item, items[index].first, items[index].second);
     }
     HRESULT WINAPI get_Size(uint32_t *sz) override
     {
-        if (!sz || !tt_mem_writable(sz, sizeof(*sz))) return E_POINTER;
-        *sz = (uint32_t)items.size();
-        return S_OK;
+        return tt::com_poke_u32_ms(sz, (uint32_t)items.size()) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI IndexOf(AccessListEntry_ws val, uint32_t *index, uint8_t *found) override
     {
-        if (!index || !tt_mem_writable(index, sizeof(*index)) || !found || !tt_mem_writable(found, sizeof(*found)))
-            return E_POINTER;
-        *index = 0; *found = 0;
+        if (!tt::com_poke_u32_ms(index, 0u) || !ws_poke_u8(found, 0)) return E_POINTER;
         uint32_t tl = 0, ml = 0;
         const WCHAR *tb = val.Token ? tt_hstring_buffer(val.Token, &tl) : nullptr;
         const WCHAR *mb = val.Metadata ? tt_hstring_buffer(val.Metadata, &ml) : nullptr;
@@ -2978,35 +2795,50 @@ struct AccessListEntryViewObj final : IVectorView_AccessListEntry_ws {
         std::u16string ms(mb ? (const char16_t *)mb : u"", mb ? ml : 0);
         for (size_t i = 0; i < items.size(); ++i) {
             if (items[i].first == ts && items[i].second == ms) {
-                *index = (uint32_t)i; *found = 1; return S_OK;
+                if (!tt::com_poke_u32_ms(index, (uint32_t)i) || !ws_poke_u8(found, 1)) return E_POINTER;
+                return S_OK;
             }
         }
         return S_OK;
     }
     HRESULT WINAPI GetMany(uint32_t start, uint32_t cap, AccessListEntry_ws *out, uint32_t *actual) override
     {
-        if (!actual || !tt_mem_writable(actual, sizeof(*actual))) return E_POINTER;
-        *actual = 0;
+        if (!tt::com_poke_u32_ms(actual, 0u)) return E_POINTER;
         if (cap) {
             size_t bytes = 0;
-            if (!out || !tt::checked_mul((size_t)cap, sizeof(AccessListEntry_ws), &bytes) || !tt_mem_writable(out, bytes))
+            if (!out || !tt::checked_mul((size_t)cap, sizeof(AccessListEntry_ws), &bytes) || !tt_poke_zero(out, bytes))
                 return E_POINTER;
-            memset(out, 0, bytes);
         }
         if (start > items.size()) return (HRESULT)0x8000000Bu /* E_BOUNDS */;
         if (!cap || start == items.size()) return S_OK;
-        auto del = (HRESULT (WINAPI *)(HSTRING))WS_BUILTIN("combase", "WindowsDeleteString");
-        uint32_t n = 0;
-        for (size_t i = start; i < items.size() && n < cap; ++i, ++n) {
-            out[n].Token = nullptr; out[n].Metadata = nullptr;
-            if (FAILED(tt_hstring_create(items[i].first.c_str(), &out[n].Token))) break;
-            if (FAILED(tt_hstring_create(items[i].second.c_str(), &out[n].Metadata))) {
-                if (del && out[n].Token) del(out[n].Token);
-                out[n].Token = nullptr;
+        size_t take = std::min((size_t)cap, items.size() - (size_t)start);
+        std::vector<AccessListEntry_ws> staged;
+        if (!tt::try_vec_grow(staged, take)) return E_OUTOFMEMORY;
+        auto free_staged = [&]() {
+            for (const auto &e : staged) {
+                if (e.Metadata) tt_hstring_delete(e.Metadata);
+                if (e.Token) tt_hstring_delete(e.Token);
+            }
+        };
+        for (size_t k = 0; k < take; ++k) {
+            AccessListEntry_ws e = { nullptr, nullptr };
+            if (FAILED(tt_hstring_create(items[(size_t)start + k].first.c_str(), &e.Token))) break;
+            if (FAILED(tt_hstring_create(items[(size_t)start + k].second.c_str(), &e.Metadata))) {
+                if (e.Token) tt_hstring_delete(e.Token);
                 break;
             }
+            staged.push_back(e);
         }
-        *actual = n;
+        uint32_t n = (uint32_t)staged.size();
+        if (n && !tt_poke_copy(out, staged.data(), (size_t)n * sizeof(AccessListEntry_ws))) {
+            free_staged();
+            return E_POINTER;
+        }
+        if (!tt::com_poke_u32_ms(actual, n)) {
+            if (n) (void)tt_poke_zero(out, (size_t)n * sizeof(AccessListEntry_ws));
+            free_staged();
+            return E_POINTER;
+        }
         return S_OK;
     }
 };
@@ -3025,13 +2857,11 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
     ~StorageItemAccessListObj() { pthread_mutex_destroy(&mu); }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == IID_IStorageItemAccessList_) {
-            AddRef(); *out = static_cast<IStorageItemAccessList_ws *>(this); return S_OK;
-        }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IStorageItemAccessList_)
+            return tt::com_publish(out, static_cast<IStorageItemAccessList_ws *>(this), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
@@ -3061,8 +2891,7 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
     }
     WINAPI HRESULT get_item_async_impl(HSTRING token, int want_kind, tt::IInspectable **op)
     {
-        if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
-        *op = nullptr;
+        if (!tt::com_clear(op)) return E_POINTER;
         uint32_t len = 0;
         const WCHAR *buf = token ? tt_hstring_buffer(token, &len) : nullptr;
         if (!buf || !len) return E_INVALIDARG;
@@ -3070,7 +2899,7 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
         std::u16string path;
         bool found = false;
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             auto it = entries.find(key);
             if (it != entries.end()) { path = it->second.path; found = true; }
         }
@@ -3105,8 +2934,7 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
     { return Add(file, nullptr, token); }
     HRESULT WINAPI Add(IStorageItem_ws *file, HSTRING metadata, HSTRING *token) override
     {
-        if (!token || !tt_mem_writable(token, sizeof(*token))) return E_POINTER;
-        *token = nullptr;
+        if (!tt::com_clear(token)) return E_POINTER;
         tt::CallRefs self_ref;
         AddRef();
         self_ref.hold(this);
@@ -3120,7 +2948,7 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
         std::u16string t;
         for (const char *p = buf; *p; p++) t.push_back((char16_t)*p);
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             auto it = entries.find(t);
             if (it == entries.end()) {
                 size_t probe = 0;
@@ -3132,7 +2960,7 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
                 it->second = AccessRec{ std::move(ab->path), std::move(ab->meta) };
             }
         }
-        return tt_hstring_create(t.c_str(), token);
+        return ws_publish_hstring(token, t.c_str());
     }
     HRESULT WINAPI AddOrReplaceOverloadDefaultMetadata(HSTRING token, IStorageItem_ws *file) override
     { return AddOrReplace(token, file, nullptr); }
@@ -3151,7 +2979,7 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
         memcpy(&rb->key[0], buf, (size_t)len * sizeof(char16_t));
         rb->meta = read_opt_hstr(metadata);
         if (!extract_item_path(file, rb->path)) return E_INVALIDARG;
-        tt::ScopedLock lk(mu);
+        tt::SysvScopedLock lk(mu);
         auto it = entries.find(rb->key);
         if (it == entries.end()) {
             size_t probe = 0;
@@ -3176,7 +3004,7 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
         const WCHAR *buf = token ? tt_hstring_buffer(token, &len) : nullptr;
         if (!buf || !len) return E_INVALIDARG;
         std::u16string key((const char16_t *)buf, len);
-        tt::ScopedLock lk(mu);
+        tt::SysvScopedLock lk(mu);
         auto it = entries.find(key);
         if (it == entries.end()) return hr_from_win32(2 /* ERROR_FILE_NOT_FOUND */);
         entries.erase(it);
@@ -3184,30 +3012,27 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
     }
     HRESULT WINAPI ContainsItem(HSTRING token, uint8_t *value) override
     {
-        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
-        *value = 0;
+        if (!ws_poke_u8(value, 0)) return E_POINTER;
         uint32_t len = 0;
         const WCHAR *buf = token ? tt_hstring_buffer(token, &len) : nullptr;
         if (!buf || !len) return S_OK;
         std::u16string key((const char16_t *)buf, len);
         uint8_t found = 0;
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             found = entries.count(key) ? 1 : 0;
         }
-        *value = found;
-        return S_OK;
+        return ws_poke_u8(value, found) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI Clear(void) override
     {
-        tt::ScopedLock lk(mu);
+        tt::SysvScopedLock lk(mu);
         entries.clear();
         return S_OK;
     }
     HRESULT WINAPI CheckAccess(IStorageItem_ws *file, uint8_t *value) override
     {
-        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
-        *value = 0;
+        if (!ws_poke_u8(value, 0)) return E_POINTER;
         tt::CallRefs self_ref;
         AddRef();
         self_ref.hold(this);
@@ -3216,7 +3041,7 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
         std::u16string lp = lower_u16(path);
         uint8_t allowed = 0;
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             for (const auto &kv : entries) {
                 const auto &p = kv.second.path;
                 if (p.size() != lp.size()) continue;
@@ -3229,16 +3054,14 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
                 if (eq) { allowed = 1; break; }
             }
         }
-        *value = allowed;
-        return S_OK;
+        return ws_poke_u8(value, allowed) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_Entries(tt::IInspectable **value) override
     {
-        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
-        *value = nullptr;
+        if (!tt::com_clear(value)) return E_POINTER;
         std::vector<std::pair<std::u16string, std::u16string>> snap;
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             if (!tt::try_vec_grow(snap, entries.size())) return E_OUTOFMEMORY;
             for (const auto &kv : entries) {
                 std::u16string k, m;
@@ -3253,9 +3076,7 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
     }
     HRESULT WINAPI get_MaximumItemsAllowed(uint32_t *value) override
     {
-        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
-        *value = 1000;
-        return S_OK;
+        return tt::com_poke_u32_ms(value, 1000u) ? S_OK : E_POINTER;
     }
 };
 
@@ -3268,35 +3089,29 @@ struct SortColumnArrayObj final : ISortColumnArray_ws {
     explicit SortColumnArrayObj(int st) : sort_type(st) {}
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_ISortColumnArray_) {
-            AddRef(); *out = static_cast<ISortColumnArray_ws *>(this); return S_OK;
-        }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_ISortColumnArray_)
+            return tt::com_publish(out, static_cast<ISortColumnArray_ws *>(this), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
     ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI GetCount(UINT *columnCount) override
     {
-        if (!columnCount || !tt_mem_writable(columnCount, sizeof(*columnCount))) return E_POINTER;
-        *columnCount = (UINT)cols.size();
-        return S_OK;
+        return tt::com_poke_u32_ms(columnCount, (UINT)cols.size()) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetAt(UINT index, SORTCOLUMN_ws *sortColumn) override
     {
-        if (!sortColumn || !tt_mem_writable(sortColumn, sizeof(*sortColumn))) return E_POINTER;
-        if (index >= cols.size()) { memset(sortColumn, 0, sizeof(*sortColumn)); return E_INVALIDARG; }
-        *sortColumn = cols[index];
-        return S_OK;
+        if (!sortColumn) return E_POINTER;
+        if (index >= cols.size())
+            return tt_poke_zero(sortColumn, sizeof(*sortColumn)) ? E_INVALIDARG : E_POINTER;
+        return tt_poke_copy(sortColumn, &cols[index], sizeof(*sortColumn)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetSortType(int *type) override
     {
-        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
-        *type = sort_type;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(type), static_cast<uint32_t>(sort_type)) ? S_OK : E_POINTER;
     }
 };
 
@@ -3318,13 +3133,11 @@ struct EnumShellItemsObj final : IEnumShellItems_ws {
     ~EnumShellItemsObj() = default;
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IEnumShellItems_) {
-            AddRef(); *out = static_cast<IEnumShellItems_ws *>(this); return S_OK;
-        }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IEnumShellItems_)
+            return tt::com_publish(out, static_cast<IEnumShellItems_ws *>(this), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
@@ -3334,14 +3147,11 @@ struct EnumShellItemsObj final : IEnumShellItems_ws {
         if (!rgelt || (celt > 1 && !pceltFetched)) return E_INVALIDARG;
         if (celt) {
             size_t bytes = 0;
-            if (!tt::checked_mul((size_t)celt, sizeof(*rgelt), &bytes) || !tt_mem_writable(rgelt, bytes))
+            if (!tt::checked_mul((size_t)celt, sizeof(*rgelt), &bytes) || !tt_poke_zero(rgelt, bytes))
                 return E_POINTER;
-            memset(rgelt, 0, bytes);
         }
-        if (pceltFetched) {
-            if (!tt_mem_writable(pceltFetched, sizeof(*pceltFetched))) return E_POINTER;
-            *pceltFetched = 0;
-        }
+        if (pceltFetched && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pceltFetched), 0u))
+            return E_POINTER;
         if (!inner) return S_FALSE;
         if (!tt_probe_com_slots(inner, { 3 }, false)) return E_FAIL;
         tt::CallRefs refs;
@@ -3366,10 +3176,9 @@ struct EnumShellItemsObj final : IEnumShellItems_ws {
             items->push_back(si);
         }
         ULONG got = (ULONG)items->size();
-        if (got && !tt_probe_poke_copy(rgelt, items->data(), (size_t)got * sizeof(*rgelt))) return E_POINTER;
-        if (pceltFetched && !tt_probe_poke_copy(pceltFetched, &got, sizeof(got))) {
-            IShellItem_ws *z = nullptr;
-            for (ULONG i = 0; i < got; i++) (void)tt_probe_poke_copy(&rgelt[i], &z, sizeof(z));
+        if (got && !tt_poke_copy(rgelt, items->data(), (size_t)got * sizeof(*rgelt))) return E_POINTER;
+        if (pceltFetched && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pceltFetched), static_cast<uint32_t>(got))) {
+            if (got) (void)tt_poke_zero(rgelt, (size_t)got * sizeof(*rgelt));
             return E_POINTER;
         }
         for (ULONG i = 0; i < got; i++) refs.give((*items)[i]);
@@ -3391,8 +3200,7 @@ struct EnumShellItemsObj final : IEnumShellItems_ws {
     }
     HRESULT WINAPI Clone(IEnumShellItems_ws **ppenum) override
     {
-        if (!ppenum || !tt_mem_writable(ppenum, sizeof(*ppenum))) return E_POINTER;
-        *ppenum = nullptr;
+        if (!tt::com_clear(ppenum)) return E_POINTER;
         if (!inner || !tt_probe_com_slots(inner, { 6 }, false)) return E_FAIL;
         IEnumIDList_ws *cl = nullptr;
         HRESULT hr = E_FAIL;
@@ -3401,9 +3209,7 @@ struct EnumShellItemsObj final : IEnumShellItems_ws {
             if (!tt_probe_com_slots(cl, { 1, 2 }, false)) { tt::com_release_safe(cl); return E_FAIL; }
             auto *obj = new (std::nothrow) EnumShellItemsObj(cl);
             if (!obj) { tt::com_release_safe(cl); return E_OUTOFMEMORY; }
-            IEnumShellItems_ws *out_enum = obj;
-            if (!tt_probe_poke_copy(ppenum, &out_enum, sizeof(out_enum))) { obj->Release(); return E_POINTER; }
-            return S_OK;
+            return tt::com_publish_owned(ppenum, obj);
         }
         return E_FAIL;
     }
@@ -3414,13 +3220,11 @@ struct EmptyEnumIDListObj final : IEnumIDList_ws {
     std::atomic<ULONG> ref{1};
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IEnumIDList_) {
-            AddRef(); *out = static_cast<IEnumIDList_ws *>(this); return S_OK;
-        }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IEnumIDList_)
+            return tt::com_publish(out, static_cast<IEnumIDList_ws *>(this), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
@@ -3433,17 +3237,15 @@ struct EmptyEnumIDListObj final : IEnumIDList_ws {
             if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(*rgelt), &bytes) || !tt_mem_writable(rgelt, bytes))
                 return E_POINTER;
         }
-        if (pceltFetched) {
-            if (!tt_mem_writable(pceltFetched, sizeof(*pceltFetched))) return E_POINTER;
-            *pceltFetched = 0;
-        }
+        if (pceltFetched && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pceltFetched), 0u))
+            return E_POINTER;
         return celt == 0 ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override { return celt == 0 ? S_OK : S_FALSE; }
     HRESULT WINAPI Reset(void) override { return S_OK; }
     HRESULT WINAPI Clone(IEnumIDList_ws **ppenum) override
     {
-        if (!ppenum || !tt_mem_writable(ppenum, sizeof(*ppenum))) return E_POINTER;
+        if (!tt::com_clear(ppenum)) return E_POINTER;
         return ws_publish_com(ppenum, new (std::nothrow) EmptyEnumIDListObj());
     }
 };
@@ -3453,21 +3255,17 @@ struct EmptyShellItemArrayObj final : IShellItemArray_ws {
     struct ObjectArrayTearOff final : IObjectArray_ws {
         EmptyShellItemArrayObj *outer;
         explicit ObjectArrayTearOff(EmptyShellItemArrayObj *o) : outer(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return outer->QueryInterface(i, o); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **o) override { return outer->QueryInterface(i, o); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetCount(UINT *pcObjects) override
         {
-            if (!pcObjects || !tt_mem_writable(pcObjects, sizeof(*pcObjects))) return E_POINTER;
-            *pcObjects = 0;
-            return S_OK;
+            return tt::com_poke_u32_ms(pcObjects, 0u) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI GetAt(UINT, const GUID &riid, void **ppv) override
         {
-            if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-            *ppv = nullptr;
-            const GUID *piid = tt_refiid_ptr(riid);
-            if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+            if (!tt::com_clear(ppv)) return E_POINTER;
+            if (!tt_probe_guid_ref(riid)) return E_INVALIDARG;
             return E_INVALIDARG;
         }
     };
@@ -3476,41 +3274,34 @@ struct EmptyShellItemArrayObj final : IShellItemArray_ws {
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IShellItemArray_) {
-            AddRef(); *out = static_cast<IShellItemArray_ws *>(this); return S_OK;
-        }
-        if (*piid == IID_IObjectArray_) {
-            AddRef(); *out = static_cast<IObjectArray_ws *>(&oa); return S_OK;
-        }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IShellItemArray_)
+            return tt::com_publish(out, static_cast<IShellItemArray_ws *>(this), this);
+        if (g == IID_IObjectArray_)
+            return tt::com_publish(out, static_cast<IObjectArray_ws *>(&oa), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
     ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
     HRESULT WINAPI BindToHandler(void *, const GUID *bhid, const GUID *riid, void **ppv) override
     {
-        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-        *ppv = nullptr;
-        if (!bhid || !tt_mem_readable(bhid, sizeof(*bhid)) || !riid || !tt_mem_readable(riid, sizeof(*riid)))
-            return E_INVALIDARG;
+        if (!tt::com_clear(ppv)) return E_POINTER;
+        if (!tt_probe_read_guid(bhid) || !tt_probe_read_guid(riid)) return E_INVALIDARG;
         return E_NOINTERFACE;
     }
     HRESULT WINAPI GetPropertyStore(DWORD, const GUID *riid, void **ppv) override
     {
-        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-        *ppv = nullptr;
-        if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+        if (!tt::com_clear(ppv)) return E_POINTER;
+        if (!tt_probe_read_guid(riid)) return E_INVALIDARG;
         auto fn = (HRESULT (WINAPI *)(const GUID *, void **))WS_BUILTIN("propsys", "PSCreateMemoryPropertyStore");
         return fn ? fn(riid, ppv) : E_FAIL;
     }
     HRESULT WINAPI GetPropertyDescriptionList(const void *keyType, const GUID *riid, void **ppv) override
     {
-        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-        *ppv = nullptr;
-        if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+        if (!tt::com_clear(ppv)) return E_POINTER;
+        if (!tt_probe_read_guid(riid)) return E_INVALIDARG;
         if (keyType && !tt_mem_readable(keyType, sizeof(PROPERTYKEY_ws))) return E_INVALIDARG;
         auto fn = (HRESULT (WINAPI *)(const WCHAR *, const GUID *, void **))
             WS_BUILTIN("propsys", "PSGetPropertyDescriptionListFromString");
@@ -3518,25 +3309,19 @@ struct EmptyShellItemArrayObj final : IShellItemArray_ws {
     }
     HRESULT WINAPI GetAttributes(DWORD, ULONG, ULONG *psfgaoAttribs) override
     {
-        if (!psfgaoAttribs || !tt_mem_writable(psfgaoAttribs, sizeof(*psfgaoAttribs))) return E_POINTER;
-        *psfgaoAttribs = 0;
-        return S_FALSE;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(psfgaoAttribs), 0u) ? S_FALSE : E_POINTER;
     }
     HRESULT WINAPI GetCount(DWORD *pdwNumItems) override
     {
-        if (!pdwNumItems || !tt_mem_writable(pdwNumItems, sizeof(*pdwNumItems))) return E_POINTER;
-        *pdwNumItems = 0;
-        return S_OK;
+        return tt::com_poke_u32_ms(pdwNumItems, 0u) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetItemAt(DWORD, IShellItem_ws **ppsi) override
     {
-        if (!ppsi || !tt_mem_writable(ppsi, sizeof(*ppsi))) return E_POINTER;
-        *ppsi = nullptr;
-        return E_INVALIDARG;
+        return tt::com_clear(ppsi) ? E_INVALIDARG : E_POINTER;
     }
     HRESULT WINAPI EnumItems(void **ppenum) override
     {
-        if (!ppenum || !tt_mem_writable(ppenum, sizeof(*ppenum))) return E_POINTER;
+        if (!tt::com_clear(ppenum)) return E_POINTER;
         return ws_publish_com(ppenum, new (std::nothrow) EnumShellItemsObj(nullptr));
     }
 };
@@ -3549,13 +3334,11 @@ struct TaskAddDocObj final : IRunnableTask_ws {
     explicit TaskAddDocObj(std::u16string p) : path(std::move(p)) {}
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IRunnableTask_) {
-            AddRef(); *out = static_cast<IRunnableTask_ws *>(this); return S_OK;
-        }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IRunnableTask_)
+            return tt::com_publish(out, static_cast<IRunnableTask_ws *>(this), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
@@ -3704,7 +3487,7 @@ static DWORD *ensure_ws_tls_slot(DWORD *slot)
 {
     if (!slot) return nullptr;
     if (__atomic_load_n(slot, __ATOMIC_ACQUIRE) == 0xFFFFFFFFu) {
-        tt::ScopedLock lk(g_ws_state_mu);
+        tt::SysvScopedLock lk(g_ws_state_mu);
         if (__atomic_load_n(slot, __ATOMIC_RELAXED) == 0xFFFFFFFFu) {
             auto tls_alloc = (DWORD (WINAPI *)(void))WS_BUILTIN("kernel32", "TlsAlloc");
             if (tls_alloc) __atomic_store_n(slot, tls_alloc(), __ATOMIC_RELEASE);
@@ -3715,9 +3498,9 @@ static DWORD *ensure_ws_tls_slot(DWORD *slot)
 
 static WINAPI HRESULT create_storage_item_from_path_impl(const WCHAR *pszPath, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
-    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    if (!tt::com_clear(ppv)) return E_POINTER;
+    GUID iid{};
+    if (!tt_probe_read_guid(riid, &iid)) return E_INVALIDARG;
     std::u16string path;
     if (!read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
 
@@ -3730,18 +3513,17 @@ static WINAPI HRESULT create_storage_item_from_path_impl(const WCHAR *pszPath, c
     int64_t created = (int64_t)(((uint64_t)fad.ctHi << 32) | fad.ctLo);
     auto *item = new (std::nothrow) StorageItemObj(std::move(path), fad.attrs, created);
     if (!item) return E_OUTOFMEMORY;
-    HRESULT hr = item->QueryInterface(*riid, ppv);
+    HRESULT hr = item->QueryInterface(iid, ppv);
     item->Release();
     return hr;
 }
 
 static WINAPI HRESULT create_storage_item_from_shell_item_impl(IShellItem_ws *psi, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     if (!psi || !tt_probe_com_slots(psi, { 5 }, false)) return E_INVALIDARG;
     GUID iid{};
-    if (!riid || !tt_peek_copy(&iid, riid, sizeof(iid))) return E_INVALIDARG;
+    if (!tt_probe_read_guid(riid, &iid)) return E_INVALIDARG;
     WCHAR *pszPath = nullptr;
     HRESULT hr = E_FAIL;
     { tt::AppCall app; hr = psi->GetDisplayName(0x80058000u /* SIGDN_FILESYSPATH */, &pszPath); }
@@ -3795,8 +3577,7 @@ static bool is_valid_storage_abs_path(const std::u16string &full)
 
 static HRESULT get_storage_item_from_path_async(HSTRING path, bool want_folder, tt::IInspectable **op)
 {
-    if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
-    *op = nullptr;
+    if (!tt::com_clear(op)) return E_POINTER;
     const GUID &op_iid = want_folder ? IID_IAsyncOp_StorageFolder_ws : IID_IAsyncOp_StorageFile_ws;
     const char16_t *op_cls = want_folder
         ? u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFolder>"
@@ -3847,19 +3628,13 @@ class StorageFolderFactory final : public tt::IActivationFactory {
 public:
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID g{};
-        memcpy(&g, piid, sizeof(g));
-        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject ||
-            g == IID_IActivationFactory) {
-            AddRef(); *out = static_cast<tt::IActivationFactory *>(this); return S_OK;
-        }
-        if (g == IID_IStorageFolderStatics_ws) {
-            AddRef(); *out = static_cast<IStorageFolderStatics_ws *>(&statics); return S_OK;
-        }
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IActivationFactory)
+            return tt::com_publish(out, static_cast<tt::IActivationFactory *>(this), this);
+        if (g == IID_IStorageFolderStatics_ws)
+            return tt::com_publish(out, static_cast<IStorageFolderStatics_ws *>(&statics), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref.fetch_add(1, std::memory_order_relaxed) + 1; }
@@ -3867,9 +3642,7 @@ public:
     WS_FACTORY_INSPECTABLE_METHODS(&IID_IActivationFactory, &IID_IStorageFolderStatics_ws)
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        return E_NOTIMPL;
+        return tt::com_clear(out) ? E_NOTIMPL : E_POINTER;
     }
 };
 
@@ -3900,19 +3673,14 @@ class StorageFileFactory final : public tt::IActivationFactory {
         }
         HRESULT WINAPI GetFileFromApplicationUriAsync(IUriRuntimeClass_ws *uri, tt::IInspectable **op) override
         {
-            if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
-            *op = nullptr;
+            if (!tt::com_clear(op)) return E_POINTER;
             std::u16string raw, win_path;
             HRESULT hr = extract_uri_string(uri, raw);
             if (FAILED(hr)) return hr;
             /* Win11 26100: ms-appdata:// requires package identity; unpackaged processes return faulted E_INVALIDARG op. */
             if (ws_is_appdata_uri(raw) && !ws_has_package_identity()) {
-                auto *res = new (std::nothrow) CompletedOpenReadOp(nullptr, E_INVALIDARG, IID_IAsyncOp_StorageFile_ws,
-                    u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
-                if (!res) return E_OUTOFMEMORY;
-                tt::IInspectable *out_op = res;
-                if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; }
-                return S_OK;
+                return tt::com_publish_owned(op, new (std::nothrow) CompletedOpenReadOp(nullptr, E_INVALIDARG, IID_IAsyncOp_StorageFile_ws,
+                    u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>"));
             }
             if (!resolve_app_uri(raw, win_path)) return E_INVALIDARG;
             HSTRING hp = nullptr;
@@ -3925,8 +3693,7 @@ class StorageFileFactory final : public tt::IActivationFactory {
         }
         HRESULT WINAPI CreateStreamedFileAsync(HSTRING displayName, tt::IUnknown *dataRequested, tt::IInspectable *, tt::IInspectable **op) override
         {
-            if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
-            *op = nullptr;
+            if (!tt::com_clear(op)) return E_POINTER;
             uint32_t len = 0;
             const WCHAR *buf = displayName ? tt_hstring_buffer(displayName, &len) : nullptr;
             if (!buf || !len || !dataRequested) return E_INVALIDARG;
@@ -3937,12 +3704,8 @@ class StorageFileFactory final : public tt::IActivationFactory {
             if (!tt_is_safe_win_child_name(*dn)) return E_INVALIDARG;
             if (!tt_probe_com_slots(dataRequested, { 0, 1, 2, 3 }, false)) return E_INVALIDARG;
             if (ws_streamed_handler_wrong_thread(dataRequested)) {
-                auto *res = new (std::nothrow) CompletedOpenReadOp(nullptr, RPC_E_WRONG_THREAD_WS, IID_IAsyncOp_StorageFile_ws,
-                    u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
-                if (!res) return E_OUTOFMEMORY;
-                tt::IInspectable *out_op = res;
-                if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; }
-                return S_OK;
+                return tt::com_publish_owned(op, new (std::nothrow) CompletedOpenReadOp(nullptr, RPC_E_WRONG_THREAD_WS, IID_IAsyncOp_StorageFile_ws,
+                    u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>"));
             }
             if (!tt::com_addref_safe(dataRequested)) return E_INVALIDARG;
             auto *sf = new (std::nothrow) StorageItemObj(std::move(*dn), 0x80u, 0,
@@ -3951,15 +3714,11 @@ class StorageFileFactory final : public tt::IActivationFactory {
             auto *res = new (std::nothrow) CompletedOpenReadOp(sf->as_file(), S_OK, IID_IAsyncOp_StorageFile_ws,
                 u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
             sf->Release();
-            if (!res) return E_OUTOFMEMORY;
-            tt::IInspectable *out_op = res;
-            if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; }
-            return S_OK;
+            return tt::com_publish_owned(op, res);
         }
         HRESULT WINAPI ReplaceWithStreamedFileAsync(IStorageFile_ws *fileToReplace, tt::IUnknown *dataRequested, tt::IInspectable *, tt::IInspectable **op) override
         {
-            if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
-            *op = nullptr;
+            if (!tt::com_clear(op)) return E_POINTER;
             if (!fileToReplace || !dataRequested) return E_INVALIDARG;
             if (!tt_probe_com_slots(dataRequested, { 0, 1, 2, 3 }, false)) return E_INVALIDARG;
             tt::Box<std::u16string> target_path;
@@ -3967,12 +3726,8 @@ class StorageFileFactory final : public tt::IActivationFactory {
             if (!ws_extract_storage_item_path(fileToReplace, *target_path) || target_path->empty())
                 return E_INVALIDARG;
             if (ws_streamed_handler_wrong_thread(dataRequested)) {
-                auto *res = new (std::nothrow) CompletedOpenReadOp(nullptr, RPC_E_WRONG_THREAD_WS, IID_IAsyncOp_StorageFile_ws,
-                    u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
-                if (!res) return E_OUTOFMEMORY;
-                tt::IInspectable *out_op = res;
-                if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; }
-                return S_OK;
+                return tt::com_publish_owned(op, new (std::nothrow) CompletedOpenReadOp(nullptr, RPC_E_WRONG_THREAD_WS, IID_IAsyncOp_StorageFile_ws,
+                    u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>"));
             }
             if (!tt::com_addref_safe(dataRequested)) return E_INVALIDARG;
             auto *sf = new (std::nothrow) StorageItemObj(std::move(*target_path), 0x80u, 0,
@@ -3981,15 +3736,11 @@ class StorageFileFactory final : public tt::IActivationFactory {
             auto *res = new (std::nothrow) CompletedOpenReadOp(sf->as_file(), S_OK, IID_IAsyncOp_StorageFile_ws,
                 u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
             sf->Release();
-            if (!res) return E_OUTOFMEMORY;
-            tt::IInspectable *out_op = res;
-            if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; }
-            return S_OK;
+            return tt::com_publish_owned(op, res);
         }
         HRESULT WINAPI CreateStreamedFileFromUriAsync(HSTRING displayName, IUriRuntimeClass_ws *uri, tt::IInspectable *, tt::IInspectable **op) override
         {
-            if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
-            *op = nullptr;
+            if (!tt::com_clear(op)) return E_POINTER;
             uint32_t len = 0;
             const WCHAR *buf = displayName ? tt_hstring_buffer(displayName, &len) : nullptr;
             if (!buf || !len) return E_INVALIDARG;
@@ -4010,8 +3761,7 @@ class StorageFileFactory final : public tt::IActivationFactory {
         }
         HRESULT WINAPI ReplaceWithStreamedFileFromUriAsync(IStorageFile_ws *fileToReplace, IUriRuntimeClass_ws *uri, tt::IInspectable *, tt::IInspectable **op) override
         {
-            if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
-            *op = nullptr;
+            if (!tt::com_clear(op)) return E_POINTER;
             if (!fileToReplace) return E_INVALIDARG;
             tt::Box<std::u16string> target_path;
             if (!target_path) return E_OUTOFMEMORY;
@@ -4033,19 +3783,13 @@ class StorageFileFactory final : public tt::IActivationFactory {
 public:
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID g{};
-        memcpy(&g, piid, sizeof(g));
-        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject ||
-            g == IID_IActivationFactory) {
-            AddRef(); *out = static_cast<tt::IActivationFactory *>(this); return S_OK;
-        }
-        if (g == IID_IStorageFileStatics_ws) {
-            AddRef(); *out = static_cast<IStorageFileStatics_ws *>(&statics); return S_OK;
-        }
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IActivationFactory)
+            return tt::com_publish(out, static_cast<tt::IActivationFactory *>(this), this);
+        if (g == IID_IStorageFileStatics_ws)
+            return tt::com_publish(out, static_cast<IStorageFileStatics_ws *>(&statics), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref.fetch_add(1, std::memory_order_relaxed) + 1; }
@@ -4053,16 +3797,14 @@ public:
     WS_FACTORY_INSPECTABLE_METHODS(&IID_IActivationFactory, &IID_IStorageFileStatics_ws)
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        return E_NOTIMPL;
+        return tt::com_clear(out) ? E_NOTIMPL : E_POINTER;
     }
 };
 
 static HRESULT get_storage_folder_factory(const GUID &iid, void **out)
 {
     auto *f = new (std::nothrow) StorageFolderFactory();
-    if (!f) { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return E_OUTOFMEMORY; }
+    if (!f) { if (out) (void)tt::com_clear(out); return E_OUTOFMEMORY; }
     HRESULT hr = f->QueryInterface(iid, out);
     f->Release();
     return hr;
@@ -4071,7 +3813,7 @@ static HRESULT get_storage_folder_factory(const GUID &iid, void **out)
 static HRESULT get_storage_file_factory(const GUID &iid, void **out)
 {
     auto *f = new (std::nothrow) StorageFileFactory();
-    if (!f) { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return E_OUTOFMEMORY; }
+    if (!f) { if (out) (void)tt::com_clear(out); return E_OUTOFMEMORY; }
     HRESULT hr = f->QueryInterface(iid, out);
     f->Release();
     return hr;
@@ -4115,10 +3857,8 @@ static WINAPI HRESULT tt_ws_DllUnregisterServer(void)
 
 static WINAPI HRESULT tt_ws_DllGetClassObject(const GUID *clsid, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
-    if (!clsid || !riid || !tt_mem_readable(clsid, sizeof(*clsid)) || !tt_mem_readable(riid, sizeof(*riid)))
-        return E_INVALIDARG;
+    if (!tt::com_clear(ppv)) return E_POINTER;
+    if (!tt_probe_read_guid(clsid) || !tt_probe_read_guid(riid)) return E_INVALIDARG;
     auto sh_gco = (HRESULT (WINAPI *)(const GUID *, const GUID *, void **))WS_BUILTIN("shell32", "DllGetClassObject");
     if (sh_gco) {
         HRESULT hr = sh_gco(clsid, riid, ppv);
@@ -4129,8 +3869,7 @@ static WINAPI HRESULT tt_ws_DllGetClassObject(const GUID *clsid, const GUID *rii
 
 static WINAPI HRESULT tt_ws_DllGetActivationFactory(HSTRING classid, tt::IActivationFactory **factory)
 {
-    if (!factory || !tt_mem_writable(factory, sizeof(*factory))) return E_POINTER;
-    *factory = nullptr;
+    if (!tt::com_clear(factory)) return E_POINTER;
     if (!classid) return E_INVALIDARG;
     uint32_t len = 0;
     const WCHAR *buf = tt_hstring_buffer(classid, &len);
@@ -4571,22 +4310,22 @@ static WINAPI HINSTANCE tt_ws_ShellExecuteW(HWND hwnd, const WCHAR *op, const WC
 
 static WINAPI HRESULT tt_ws_SHKnownFolderFromCSIDL(int csidl, GUID *rfid)
 {
-    if (!rfid || !tt_mem_writable(rfid, sizeof(*rfid))) return E_POINTER;
+    if (!rfid) return E_POINTER;
     int id = csidl & 0xFF;
     for (const auto &e : tt_windows_storage::kKfCsidlMap) {
-        if (e.csidl == id) { *rfid = e.id; return S_OK; }
+        if (e.csidl == id) return tt_poke_copy(rfid, &e.id, sizeof(*rfid)) ? S_OK : E_POINTER;
     }
-    memset(rfid, 0, sizeof(*rfid));
-    return E_INVALIDARG;
+    return tt_poke_zero(rfid, sizeof(*rfid)) ? E_INVALIDARG : E_POINTER;
 }
 
-static WINAPI HRESULT tt_ws_SHKnownFolderToCSIDL(const GUID *rfid, int *csidl)
+static WINAPI TT_NOSP HRESULT tt_ws_SHKnownFolderToCSIDL(const GUID *rfid, int *csidl)
 {
-    if (!csidl || !tt_mem_writable(csidl, sizeof(*csidl))) return E_POINTER;
-    *csidl = -1;
-    if (!rfid || !tt_mem_readable(rfid, sizeof(*rfid))) return E_INVALIDARG;
+    if (!csidl || !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(csidl), static_cast<uint32_t>(-1))) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_read_guid(rfid, &g)) return E_INVALIDARG;
     for (const auto &e : tt_windows_storage::kKfCsidlMap) {
-        if (e.id == *rfid) { *csidl = e.csidl; return S_OK; }
+        if (e.id == g)
+            return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(csidl), static_cast<uint32_t>(e.csidl)) ? S_OK : E_POINTER;
     }
     return E_INVALIDARG;
 }
@@ -4607,25 +4346,25 @@ static WINAPI HRESULT tt_ws_GetFindDataForPath(const WCHAR *pszPath, void *pfd)
     if (!pszPath || !tt_peek_guest_wstr(pszPath, path_copy, false, &oom))
         return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     if (path_copy.empty()) return E_INVALIDARG;
-    if (!pfd || !tt_mem_writable(pfd, 592 /* sizeof(WIN32_FIND_DATAW) */)) return E_POINTER;
+    if (!pfd) return E_POINTER;
     auto ff = (HANDLE (WINAPI *)(const WCHAR *, void *))WS_BUILTIN("kernel32", "FindFirstFileW");
     auto fc = (BOOL (WINAPI *)(HANDLE))WS_BUILTIN("kernel32", "FindClose");
     if (!ff || !fc) return E_FAIL;
-    HANDLE h = ff((const WCHAR *)path_copy.c_str(), pfd);
+    uint8_t fd[592]{};
+    HANDLE h = ff((const WCHAR *)path_copy.c_str(), fd);
     if (h == (HANDLE)(intptr_t)-1) {
         DWORD err = tt_get_last_error();
         return err ? (HRESULT)(0x80070000u | (err & 0xFFFFu)) : E_FAIL;
     }
     fc(h);
-    return S_OK;
+    return tt_poke_copy(pfd, fd, sizeof(fd)) ? S_OK : E_POINTER;
 }
 
 static WINAPI HRESULT tt_ws_CreateVolatilePropertyStore(const GUID *riid, void **ppv)
 {
     WS_FN("propsys", PSCreateMemoryPropertyStore, HRESULT (WINAPI *)(const GUID *, void **));
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
-    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    if (!tt::com_clear(ppv)) return E_POINTER;
+    if (!tt_probe_read_guid(riid)) return E_INVALIDARG;
     return fn ? fn(riid, ppv) : E_FAIL;
 }
 
@@ -4696,8 +4435,7 @@ static WINAPI DWORD tt_ws_STORAGE_SHPathPrepareForWriteW(HWND hwnd, void *punk, 
 
 static WINAPI HRESULT tt_ws_ILLoadFromStreamEx(void *pstm, void **ppidl)
 {
-    if (!ppidl || !tt_mem_writable(ppidl, sizeof(*ppidl))) return E_POINTER;
-    *ppidl = nullptr;
+    if (!tt::com_clear(ppidl)) return E_POINTER;
     if (!pstm) return E_INVALIDARG;
     {
         WS_FN("shell32", ILLoadFromStreamEx, HRESULT (WINAPI *)(void *, void **));
@@ -4798,25 +4536,25 @@ static WINAPI ULONG *tt_ws_Global_WindowsStorage_ulNextID(void) { auto *g = tt_w
 
 /* ------------------------------------------------------------------ Group C: COM Class / Folder / ItemArray / Collection creation (21) */
 
-static WINAPI HRESULT tt_ws_CShellItem_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+static WINAPI TT_NOSP HRESULT tt_ws_CShellItem_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
 {
     return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_ShellItem_, pUnkOuter, riid, ppv);
 }
-static WINAPI HRESULT tt_ws_CCachedShellItem_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+static WINAPI TT_NOSP HRESULT tt_ws_CCachedShellItem_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
 {
     return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_ShellItem_, pUnkOuter, riid, ppv);
 }
 static WINAPI HRESULT tt_ws_CDesktopFolder_CreateInstanceWithBindContext(tt::IUnknown *pUnkOuter, void *pbc, const GUID *riid, void **ppv)
 {
     (void)pbc;
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
-    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
-    if (pUnkOuter && *riid != IID_IUnknown) return tt_windows_storage::CLASS_E_NOAGGREGATION_;
+    if (!tt::com_clear(ppv)) return E_POINTER;
+    GUID iid{};
+    if (!tt_probe_read_guid(riid, &iid)) return E_INVALIDARG;
+    if (pUnkOuter && iid != IID_IUnknown) return tt_windows_storage::CLASS_E_NOAGGREGATION_;
     tt::IUnknown *desk = nullptr;
     HRESULT hr = tt_ws_SHGetDesktopFolder((void **)&desk);
     if (FAILED(hr) || !desk) return FAILED(hr) ? hr : E_FAIL;
-    hr = desk->QueryInterface(*riid, ppv);
+    hr = desk->QueryInterface(iid, ppv);
     desk->Release();
     return hr;
 }
@@ -4830,87 +4568,88 @@ static WINAPI HRESULT tt_ws_CRegFolder_CreateInstance(tt::IUnknown *pUnkOuter, c
 }
 static WINAPI HRESULT tt_ws_CRegFolder_CreateAndInit(const void *pRegInfo, tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     if (pRegInfo && !tt_mem_readable(pRegInfo, sizeof(void *))) return E_INVALIDARG;
     return tt_ws_CDesktopFolder_CreateInstanceWithBindContext(pUnkOuter, nullptr, riid, ppv);
 }
-static WINAPI HRESULT tt_ws_CShellItemArray_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+static WINAPI TT_NOSP HRESULT tt_ws_CShellItemArray_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
-    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
-    if (pUnkOuter && *riid != IID_IUnknown) return tt_windows_storage::CLASS_E_NOAGGREGATION_;
-    auto *obj = new (std::nothrow) tt_windows_storage::EmptyShellItemArrayObj();
-    if (!obj) return E_OUTOFMEMORY;
-    HRESULT hr = obj->QueryInterface(*riid, ppv);
-    obj->Release();
-    if (SUCCEEDED(hr)) return hr;
+    if (!ppv) return E_POINTER;
+    if (!tt::com_clear(ppv)) return E_POINTER;
+    GUID iid{};
+    if (!tt_probe_read_guid(riid, &iid)) return E_INVALIDARG;
+    if (pUnkOuter && iid != IID_IUnknown) return tt_windows_storage::CLASS_E_NOAGGREGATION_;
+    bool want_array = (iid == IID_IUnknown || iid == tt_windows_storage::IID_IShellItemArray_);
+    bool want_oa = (iid == tt_windows_storage::IID_IObjectArray_);
+    if (want_array || want_oa) {
+        auto *obj = new (std::nothrow) tt_windows_storage::EmptyShellItemArrayObj();
+        if (!obj) return E_OUTOFMEMORY;
+        void *iface = want_array ? static_cast<void *>(static_cast<tt_windows_storage::IShellItemArray_ws *>(obj))
+                                 : static_cast<void *>(static_cast<tt_windows_storage::IObjectArray_ws *>(&obj->oa));
+        return tt::com_publish_owned(ppv, iface, obj);
+    }
+    return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_EnumerableObjectCollection_, pUnkOuter, &iid, ppv);
+}
+static WINAPI TT_NOSP HRESULT tt_ws_CShellItemArrayAsCollection_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+{
     return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_EnumerableObjectCollection_, pUnkOuter, riid, ppv);
 }
-static WINAPI HRESULT tt_ws_CShellItemArrayAsCollection_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+static WINAPI TT_NOSP HRESULT tt_ws_CShellItemArrayAsVirtualizedObjectArray_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
 {
     return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_EnumerableObjectCollection_, pUnkOuter, riid, ppv);
 }
-static WINAPI HRESULT tt_ws_CShellItemArrayAsVirtualizedObjectArray_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
-{
-    return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_EnumerableObjectCollection_, pUnkOuter, riid, ppv);
-}
-static WINAPI HRESULT tt_ws_CShellItemArrayWithCommonParent_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+static WINAPI TT_NOSP HRESULT tt_ws_CShellItemArrayWithCommonParent_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
 {
     return tt_ws_CShellItemArray_CreateInstance(pUnkOuter, riid, ppv);
 }
-static WINAPI HRESULT tt_ws_CCollectionFactory_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+static WINAPI TT_NOSP HRESULT tt_ws_CCollectionFactory_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
 {
     return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_EnumerableObjectCollection_, pUnkOuter, riid, ppv);
 }
-static WINAPI HRESULT tt_ws_CFreeThreadedItemContainer_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+static WINAPI TT_NOSP HRESULT tt_ws_CFreeThreadedItemContainer_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
 {
     return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_EnumerableObjectCollection_, pUnkOuter, riid, ppv);
 }
-static WINAPI HRESULT tt_ws_CFileOperationRecorder_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+static WINAPI TT_NOSP HRESULT tt_ws_CFileOperationRecorder_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
 {
     return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_FileOperation_, pUnkOuter, riid, ppv);
 }
-static WINAPI HRESULT tt_ws_CMruLongList_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+static WINAPI TT_NOSP HRESULT tt_ws_CMruLongList_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
 {
     return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_MruLongList_, pUnkOuter, riid, ppv);
 }
-static WINAPI HRESULT tt_ws_CViewSettings_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+static WINAPI TT_NOSP HRESULT tt_ws_CViewSettings_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
 {
     return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_InMemoryPropertyStore_, pUnkOuter, riid, ppv);
 }
-static WINAPI HRESULT tt_ws_STORAGE_CEnumFiles_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+static WINAPI TT_NOSP HRESULT tt_ws_STORAGE_CEnumFiles_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
-    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
-    if (pUnkOuter && *riid != IID_IUnknown) return tt_windows_storage::CLASS_E_NOAGGREGATION_;
+    if (!ppv) return E_POINTER;
+    if (!tt::com_clear(ppv)) return E_POINTER;
+    GUID iid{};
+    if (!tt_probe_read_guid(riid, &iid)) return E_INVALIDARG;
+    if (pUnkOuter && iid != IID_IUnknown) return tt_windows_storage::CLASS_E_NOAGGREGATION_;
+    if (iid != IID_IUnknown && iid != tt_windows_storage::IID_IEnumIDList_) return E_NOINTERFACE;
     auto *obj = new (std::nothrow) tt_windows_storage::EmptyEnumIDListObj();
-    if (!obj) return E_OUTOFMEMORY;
-    HRESULT hr = obj->QueryInterface(*riid, ppv);
-    obj->Release();
-    return hr;
+    return tt::com_publish_owned(ppv, static_cast<tt_windows_storage::IEnumIDList_ws *>(obj), obj);
 }
-static WINAPI HRESULT tt_ws_STORAGE_CStatusProvider_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
+static WINAPI TT_NOSP HRESULT tt_ws_STORAGE_CStatusProvider_CreateInstance(tt::IUnknown *pUnkOuter, const GUID *riid, void **ppv)
 {
     return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_InMemoryPropertyStore_, pUnkOuter, riid, ppv);
 }
 static WINAPI HRESULT tt_ws_CreateItemArrayFromItemStore(tt::IUnknown *pStore, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     if (!pStore || !tt_mem_readable(pStore, sizeof(void *))) return E_INVALIDARG;
-    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    if (!tt_probe_read_guid(riid)) return E_INVALIDARG;
     return tt_ws_CShellItemArray_CreateInstance(nullptr, riid, ppv);
 }
 static WINAPI HRESULT tt_ws_CreateItemArrayFromObjectArray(tt_windows_storage::IObjectArray_ws *poa, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     if (!poa || !tt_probe_com_slots(poa, { 3, 4 }, false)) return E_INVALIDARG;
     GUID iid{};
-    if (!riid || !tt_peek_copy(&iid, riid, sizeof(iid))) return E_INVALIDARG;
+    if (!tt_probe_read_guid(riid, &iid)) return E_INVALIDARG;
     UINT count = 0;
     HRESULT hr = E_FAIL;
     { tt::AppCall app; hr = poa->GetCount(&count); }
@@ -4964,18 +4703,16 @@ static WINAPI HRESULT tt_ws_CreateItemArrayFromObjectArray(tt_windows_storage::I
 }
 static WINAPI HRESULT tt_ws_SHCreateShellItemArrayWithFolderParent(void *psfParent, UINT cidl, const void *const *ppidl, void **ppsiItemArray)
 {
-    if (!ppsiItemArray || !tt_mem_writable(ppsiItemArray, sizeof(*ppsiItemArray))) return E_POINTER;
-    *ppsiItemArray = nullptr;
+    if (!tt::com_clear(ppsiItemArray)) return E_POINTER;
     if (!psfParent || !tt_mem_readable(psfParent, sizeof(void *))) return E_INVALIDARG;
     return tt_ws_SHCreateShellItemArray(nullptr, psfParent, cidl, ppidl, ppsiItemArray);
 }
 static WINAPI HRESULT tt_ws_EnumShellItemsFromEnumFullIdList(tt_windows_storage::IEnumIDList_ws *penum, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     if (!penum || !tt_probe_com_slots(penum, { 1, 2 }, false)) return E_INVALIDARG;
     GUID iid{};
-    if (!riid || !tt_peek_copy(&iid, riid, sizeof(iid))) return E_INVALIDARG;
+    if (!tt_probe_read_guid(riid, &iid)) return E_INVALIDARG;
     if (!tt::com_addref_safe(penum)) return E_INVALIDARG;
     auto *obj = new (std::nothrow) tt_windows_storage::EnumShellItemsObj(penum);
     if (!obj) { tt::com_release_safe(penum); return E_OUTOFMEMORY; }
@@ -4997,7 +4734,7 @@ static WINAPI HRESULT tt_ws_CreateStorageItemFromPath_FullTrustCaller_ForPackage
     if (pszPkg) {
         std::u16string pkg;
         if (!tt_windows_storage::read_wstr(pszPkg, pkg, 1024)) {
-            if (ppv && tt_mem_writable(ppv, sizeof(*ppv))) *ppv = nullptr;
+            if (ppv) (void)tt::com_clear(ppv);
             return E_INVALIDARG;
         }
     }
@@ -5019,7 +4756,7 @@ static WINAPI HRESULT tt_ws_CreateStorageItemFromShellItem_FullTrustCaller_ForPa
     if (pszPkg) {
         std::u16string pkg;
         if (!tt_windows_storage::read_wstr(pszPkg, pkg, 1024)) {
-            if (ppv && tt_mem_writable(ppv, sizeof(*ppv))) *ppv = nullptr;
+            if (ppv) (void)tt::com_clear(ppv);
             return E_INVALIDARG;
         }
     }
@@ -5043,7 +4780,7 @@ static WINAPI HRESULT tt_ws_STORAGE_CreateStorageItemFromShellItem_FullTrustCall
     if (pszStream) {
         std::u16string stream;
         if (!tt_windows_storage::read_wstr(pszStream, stream, 1024)) {
-            if (ppv && tt_mem_writable(ppv, sizeof(*ppv))) *ppv = nullptr;
+            if (ppv) (void)tt::com_clear(ppv);
             return E_INVALIDARG;
         }
     }
@@ -5056,11 +4793,10 @@ static WINAPI HRESULT tt_ws_STORAGE_CreateStorageItemFromShellItem_FullTrustCall
 }
 static WINAPI HRESULT tt_ws_STORAGE_GetShellItemFromStorageItem(tt::IUnknown *pStorageItem, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     if (!pStorageItem || !tt_probe_com_slots(pStorageItem, { 0 }, false)) return E_INVALIDARG;
     GUID iid{};
-    if (!riid || !tt_peek_copy(&iid, riid, sizeof(iid))) return E_INVALIDARG;
+    if (!tt_probe_read_guid(riid, &iid)) return E_INVALIDARG;
     tt_windows_storage::IStorageItem_ws *si = nullptr;
     HRESULT hr = E_NOINTERFACE;
     GUID giid = tt_windows_storage::IID_IStorageItem_;
@@ -5084,32 +4820,32 @@ static WINAPI HRESULT tt_ws_STORAGE_GetShellItemFromStorageItem(tt::IUnknown *pS
 }
 static WINAPI HRESULT tt_ws_CStorageItem_GetValidatedStorageItemObject(tt::IUnknown *pItem, const WCHAR *pszCaller, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     if (!pItem || !tt_probe_com_slots(pItem, { 0 }, false)) return E_INVALIDARG;
-    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    GUID iid{};
+    if (!tt_probe_read_guid(riid, &iid)) return E_INVALIDARG;
     if (pszCaller) {
         std::u16string caller;
         if (!tt_windows_storage::read_wstr(pszCaller, caller, 1024)) return E_INVALIDARG;
     }
     tt::AppCall app;
-    return pItem->QueryInterface(*riid, ppv);
+    return pItem->QueryInterface(iid, ppv);
 }
-static WINAPI HRESULT tt_ws_GetSystemPersistedStorageItemList(const GUID *riid, void **ppv)
+static WINAPI TT_NOSP HRESULT tt_ws_GetSystemPersistedStorageItemList(const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
-    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    if (!ppv || !tt::com_clear(ppv)) return E_POINTER;
+    GUID iid{};
+    if (!tt_probe_read_guid(riid, &iid)) return E_INVALIDARG;
     auto *list = new (std::nothrow) tt_windows_storage::StorageItemAccessListObj();
     if (!list) return E_OUTOFMEMORY;
-    HRESULT hr = list->QueryInterface(*riid, ppv);
+    HRESULT hr = list->QueryInterface(iid, ppv);
     list->Release();
     return hr;
 }
 static WINAPI HRESULT tt_ws_GetSystemPersistedStorageItemListForUser(tt::IUnknown *pUser, const GUID *riid, void **ppv)
 {
     if (pUser && !tt_mem_readable(pUser, sizeof(void *))) {
-        if (ppv && tt_mem_writable(ppv, sizeof(*ppv))) *ppv = nullptr;
+        if (ppv) (void)tt::com_clear(ppv);
         return E_INVALIDARG;
     }
     return tt_ws_GetSystemPersistedStorageItemList(riid, ppv);
@@ -5126,23 +4862,21 @@ static WINAPI HRESULT tt_ws_Storage_Internal_GetAccessListForPackage(const WCHAR
 {
     /* Win11 26100 dereferences NULL pszPkg directly. */
     if (!pszPkg) { ws_raise_av(0, 0); return E_INVALIDARG; }
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     std::u16string pkg;
     if (!tt_windows_storage::read_wstr(pszPkg, pkg, 1024) || pkg.empty()) return E_INVALIDARG;
     return tt_ws_GetSystemPersistedStorageItemList(riid, ppv);
 }
 static WINAPI HRESULT tt_ws_BrokerAppSiloShellItemsForApplicationUserModelId(const WCHAR *pszAumid, tt::IUnknown *psia, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     {
         std::u16string aumid;
         if (!tt_windows_storage::read_wstr(pszAumid, aumid, 1024) || aumid.empty()) return E_INVALIDARG;
     }
     if (!psia || !tt_probe_com_slots(psia, { 0 }, false)) return E_INVALIDARG;
     GUID iid{};
-    if (!riid || !tt_peek_copy(&iid, riid, sizeof(iid))) return E_INVALIDARG;
+    if (!tt_probe_read_guid(riid, &iid)) return E_INVALIDARG;
     tt::AppCall app;
     return psia->QueryInterface(iid, ppv);
 }
@@ -5158,7 +4892,7 @@ static WINAPI HRESULT tt_ws_GrantPathAccess_FullTrustCaller_ForPackage(const WCH
     if (!tt_windows_storage::read_wstr(pszPkg, pkg, 1024) || pkg.empty()) return E_INVALIDARG;
     std::u16string lpkg = tt_windows_storage::lower_u16(pkg);
     std::u16string lpath = tt_windows_storage::lower_u16(path);
-    tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
+    tt::SysvScopedLock lk(tt_windows_storage::g_ws_state_mu);
     return tt_windows_storage::g_pkg_path_grants.grant(lpkg, lpath) ? S_OK : E_OUTOFMEMORY;
 }
 static WINAPI HRESULT tt_ws_GrantWorkingDirectoryAccess_FullTrustCaller_ForPackage(const WCHAR *pszPath, const WCHAR *pszPkg)
@@ -5170,34 +4904,32 @@ static WINAPI HRESULT tt_ws_QueryStorageAccess_FullTrustCaller_ForPackage(const 
     (void)dwFlags;
     /* Win11 26100 dereferences NULL pszPath / pszPkg directly. */
     if (!pszPath || !pszPkg) { ws_raise_av(0, 0); return E_INVALIDARG; }
-    BOOL allowed = FALSE;
-    if (!pfAccess || !tt_mem_writable(pfAccess, sizeof(*pfAccess)) ||
-        !tt_probe_poke_copy(pfAccess, &allowed, sizeof(allowed))) return E_POINTER;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pfAccess), 0u)) return E_POINTER;
     std::u16string path, pkg;
     if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
     if (!tt_windows_storage::read_wstr(pszPkg, pkg, 1024) || pkg.empty()) return E_INVALIDARG;
     std::u16string lp = tt_windows_storage::lower_u16(pkg);
+    BOOL allowed = FALSE;
     {
-        tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
+        tt::SysvScopedLock lk(tt_windows_storage::g_ws_state_mu);
         if (tt_windows_storage::g_pkg_path_grants.query(lp, path)) allowed = TRUE;
     }
-    return tt_probe_poke_copy(pfAccess, &allowed, sizeof(allowed)) ? S_OK : E_POINTER;
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pfAccess), static_cast<uint32_t>(allowed)) ? S_OK : E_POINTER;
 }
 static WINAPI HRESULT tt_ws_QueryStorageAccess_FullTrustCaller_ForToken(const WCHAR *pszPath, HANDLE hToken, DWORD dwFlags, BOOL *pfAccess)
 {
     (void)hToken; (void)dwFlags;
-    if (!pfAccess || !tt_mem_writable(pfAccess, sizeof(*pfAccess))) return E_POINTER;
-    *pfAccess = FALSE;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pfAccess), 0u)) return E_POINTER;
     std::u16string path;
     if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
     auto get_attr = (DWORD (WINAPI *)(const WCHAR *))WS_BUILTIN("kernel32", "GetFileAttributesW");
-    if (get_attr && get_attr((const WCHAR *)path.c_str()) != 0xFFFFFFFFu) *pfAccess = TRUE;
+    if (get_attr && get_attr((const WCHAR *)path.c_str()) != 0xFFFFFFFFu)
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pfAccess), 1u) ? S_OK : E_POINTER;
     return S_OK;
 }
 static WINAPI HRESULT tt_ws_PathContainedByManifestedKnownFolder_FullTrustCaller_ForPackage(const WCHAR *pszPath, const WCHAR *pszPkg, BOOL *pfContained)
 {
-    if (!pfContained || !tt_mem_writable(pfContained, sizeof(*pfContained))) return E_POINTER;
-    *pfContained = FALSE;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pfContained), 0u)) return E_POINTER;
     std::u16string path;
     if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
     if (pszPkg) {
@@ -5210,7 +4942,7 @@ static WINAPI HRESULT tt_ws_PathContainedByManifestedKnownFolder_FullTrustCaller
             std::u16string kfs;
             bool hit = tt_windows_storage::read_wstr(kf, kfs) && tt_windows_storage::path_is_equal_or_under(path, kfs);
             tt_windows_storage::cotask_free(kf);
-            if (hit) { *pfContained = TRUE; return S_OK; }
+            if (hit) return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pfContained), 1u) ? S_OK : E_POINTER;
         }
     }
     return S_OK;
@@ -5220,8 +4952,7 @@ static WINAPI HRESULT tt_ws_PathContainedByManifestedKnownFolder_FullTrustCaller
 
 static WINAPI HRESULT tt_ws_GetFindDataFromFileInformationByHandle(HANDLE hFile, const WCHAR *pszPath, void *pfd, SIZE_T cbFd)
 {
-    if (!pfd || cbFd < 592 || !tt_mem_writable(pfd, 592)) return E_POINTER;
-    memset(pfd, 0, 592);
+    if (!pfd || cbFd < 592 || !tt_poke_zero(pfd, 592)) return E_POINTER;
     if (!hFile || hFile == (HANDLE)(intptr_t)-1) return E_INVALIDARG;
     struct {
         DWORD attrs;
@@ -5243,26 +4974,25 @@ static WINAPI HRESULT tt_ws_GetFindDataFromFileInformationByHandle(HANDLE hFile,
         DWORD r0, r1;
         WCHAR fileName[260];
         WCHAR altName[14];
-    } *fd = (decltype(fd))pfd;
-    fd->attrs = bhfi.attrs;
-    fd->ctLo = bhfi.ctLo; fd->ctHi = bhfi.ctHi;
-    fd->atLo = bhfi.atLo; fd->atHi = bhfi.atHi;
-    fd->wtLo = bhfi.wtLo; fd->wtHi = bhfi.wtHi;
-    fd->szHi = bhfi.szHi; fd->szLo = bhfi.szLo;
+    } fd = {};
+    fd.attrs = bhfi.attrs;
+    fd.ctLo = bhfi.ctLo; fd.ctHi = bhfi.ctHi;
+    fd.atLo = bhfi.atLo; fd.atHi = bhfi.atHi;
+    fd.wtLo = bhfi.wtLo; fd.wtHi = bhfi.wtHi;
+    fd.szHi = bhfi.szHi; fd.szLo = bhfi.szLo;
     std::u16string path;
     if (pszPath && tt_windows_storage::read_wstr(pszPath, path) && !path.empty()) {
         size_t pos = path.find_last_of(u"\\/");
         std::u16string base = (pos == std::u16string::npos) ? path : path.substr(pos + 1);
         size_t n = std::min<size_t>(base.size(), 259);
-        if (n) memcpy(fd->fileName, base.data(), n * sizeof(WCHAR));
-        fd->fileName[n] = 0;
+        if (n) memcpy(fd.fileName, base.data(), n * sizeof(WCHAR));
+        fd.fileName[n] = 0;
     }
-    return S_OK;
+    return tt_poke_copy(pfd, &fd, sizeof(fd)) ? S_OK : E_POINTER;
 }
 static WINAPI HRESULT tt_ws_STORAGE_PathIsEqualOrSubFolderOfKnownFolders(const WCHAR *pszPath, const GUID *pKnownFolders, UINT cKnownFolders, BOOL *pfMatch)
 {
-    if (!pfMatch || !tt_mem_writable(pfMatch, sizeof(*pfMatch))) return E_POINTER;
-    *pfMatch = FALSE;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pfMatch), 0u)) return E_POINTER;
     std::u16string path;
     if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
     if (cKnownFolders == 0) return S_OK;
@@ -5277,7 +5007,7 @@ static WINAPI HRESULT tt_ws_STORAGE_PathIsEqualOrSubFolderOfKnownFolders(const W
             std::u16string kfs;
             bool hit = tt_windows_storage::read_wstr(kf, kfs) && tt_windows_storage::path_is_equal_or_under(path, kfs);
             tt_windows_storage::cotask_free(kf);
-            if (hit) { *pfMatch = TRUE; return S_OK; }
+            if (hit) return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pfMatch), 1u) ? S_OK : E_POINTER;
         }
     }
     return S_OK;
@@ -5295,8 +5025,7 @@ static WINAPI HRESULT tt_ws_STORAGE_SHValidateMSUri(const WCHAR *pszUri)
 }
 static WINAPI HRESULT tt_ws_STORAGE_SHGetPathFromMsUri(const WCHAR *pszUri, const WCHAR *pszPkg, WCHAR **ppszPath)
 {
-    if (!ppszPath || !tt_mem_writable(ppszPath, sizeof(*ppszPath))) return E_POINTER;
-    *ppszPath = nullptr;
+    if (!tt::com_clear(ppszPath)) return E_POINTER;
     std::u16string uri;
     if (!tt_windows_storage::read_wstr(pszUri, uri, 4096) || uri.empty()) return E_INVALIDARG;
     if (pszPkg) {
@@ -5326,7 +5055,7 @@ static WINAPI HRESULT tt_ws_STORAGE_SHGetPathFromMsUri(const WCHAR *pszUri, cons
     }
     WCHAR *out = tt_windows_storage::cotask_dup(full);
     if (!out) return E_OUTOFMEMORY;
-    if (!tt_poke_copy(ppszPath, &out, sizeof out)) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(ppszPath), out)) {
         tt_windows_storage::cotask_free(out);
         return E_POINTER;
     }
@@ -5334,13 +5063,13 @@ static WINAPI HRESULT tt_ws_STORAGE_SHGetPathFromMsUri(const WCHAR *pszUri, cons
 }
 static WINAPI HRESULT tt_ws_StorageItemHelpers_IsSupportedRemovablePath(const WCHAR *pszPath, BOOL *pfSupported)
 {
-    if (!pfSupported || !tt_mem_writable(pfSupported, sizeof(*pfSupported))) return E_POINTER;
-    *pfSupported = FALSE;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pfSupported), 0u)) return E_POINTER;
     std::u16string path;
     if (!tt_windows_storage::read_wstr(pszPath, path) || path.size() < 2 || path[1] != u':') return E_INVALIDARG;
     WCHAR root[4] = { (WCHAR)path[0], (WCHAR)u':', (WCHAR)u'\\', 0 };
     auto get_dt = (UINT (WINAPI *)(const WCHAR *))WS_BUILTIN("kernel32", "GetDriveTypeW");
-    if (get_dt && get_dt(root) == 2 /* DRIVE_REMOVABLE */) *pfSupported = TRUE;
+    if (get_dt && get_dt(root) == 2 /* DRIVE_REMOVABLE */)
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pfSupported), 1u) ? S_OK : E_POINTER;
     return S_OK;
 }
 static WINAPI BOOL tt_ws_HideExtension(const WCHAR *pszPath)
@@ -5364,32 +5093,28 @@ static WINAPI BOOL tt_ws_HideExtension(const WCHAR *pszPath)
 static WINAPI HRESULT tt_ws_RebaseOnDriveLetter(const WCHAR *pszOldPath, const WCHAR *pszNewDrive, WCHAR *pszOut, UINT cchOut)
 {
     size_t bytes = 0;
-    if (!pszOut || cchOut == 0 || !tt::checked_mul((size_t)cchOut, sizeof(WCHAR), &bytes) || !tt_mem_writable(pszOut, bytes))
+    if (!pszOut || cchOut == 0 || !tt::checked_mul((size_t)cchOut, sizeof(WCHAR), &bytes) ||
+        !tt_mem_writable(pszOut, bytes) || !tt_windows_storage::ws_poke_u16(pszOut, 0))
         return E_POINTER;
-    pszOut[0] = 0;
     std::u16string oldp, drv;
     if (!tt_windows_storage::read_wstr(pszOldPath, oldp) || oldp.size() < 2 || oldp[1] != u':') return E_INVALIDARG;
     if (!tt_windows_storage::read_wstr(pszNewDrive, drv, 16) || drv.empty()) return E_INVALIDARG;
     std::u16string res = oldp;
     res[0] = drv[0];
     if (res.size() + 1 > cchOut) return tt_windows_storage::hr_from_win32(ERROR_INSUFFICIENT_BUFFER);
-    memcpy(pszOut, res.data(), res.size() * sizeof(WCHAR));
-    pszOut[res.size()] = 0;
-    return S_OK;
+    return tt_poke_copy(pszOut, res.c_str(), (res.size() + 1) * sizeof(WCHAR)) ? S_OK : E_POINTER;
 }
 static WINAPI HRESULT tt_ws_RebaseOnVolumeID(const WCHAR *pszPath, const GUID *pVolumeGuid, WCHAR *pszOut, UINT cchOut)
 {
     size_t bytes = 0;
-    if (!pszOut || cchOut == 0 || !tt::checked_mul((size_t)cchOut, sizeof(WCHAR), &bytes) || !tt_mem_writable(pszOut, bytes))
+    if (!pszOut || cchOut == 0 || !tt::checked_mul((size_t)cchOut, sizeof(WCHAR), &bytes) ||
+        !tt_mem_writable(pszOut, bytes) || !tt_windows_storage::ws_poke_u16(pszOut, 0))
         return E_POINTER;
-    pszOut[0] = 0;
     std::u16string path;
     if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
-    if (!pVolumeGuid || !tt_mem_readable(pVolumeGuid, sizeof(*pVolumeGuid))) return E_INVALIDARG;
+    if (!tt_probe_read_guid(pVolumeGuid)) return E_INVALIDARG;
     if (path.size() + 1 > cchOut) return tt_windows_storage::hr_from_win32(ERROR_INSUFFICIENT_BUFFER);
-    memcpy(pszOut, path.data(), path.size() * sizeof(WCHAR));
-    pszOut[path.size()] = 0;
-    return S_OK;
+    return tt_poke_copy(pszOut, path.c_str(), (path.size() + 1) * sizeof(WCHAR)) ? S_OK : E_POINTER;
 }
 static WINAPI BOOL tt_ws_NeverProvidedByJunction(const WCHAR *pszPath)
 {
@@ -5431,8 +5156,7 @@ static WINAPI HRESULT tt_ws_GetInfoForFileInUse(const WCHAR *pszPath, void *pInf
 {
     std::u16string path;
     if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
-    if (!pInfo || !tt_mem_writable(pInfo, sizeof(void *))) return E_POINTER;
-    *(void **)pInfo = nullptr;
+    if (!tt::com_clear(reinterpret_cast<void **>(pInfo))) return E_POINTER;
     auto cf = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))WS_BUILTIN("kernel32", "CreateFileW");
     auto ch = (BOOL (WINAPI *)(HANDLE))WS_BUILTIN("kernel32", "CloseHandle");
     if (!cf || !ch) return E_FAIL;
@@ -5448,8 +5172,7 @@ static WINAPI HRESULT tt_ws_GetCachedFileUpdateInformation(const WCHAR *pszPath,
 {
     std::u16string path;
     if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
-    if (!pInfo || !tt_mem_writable(pInfo, sizeof(DWORD))) return E_POINTER;
-    *(DWORD *)pInfo = 0;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pInfo), 0u)) return E_POINTER;
     auto get_attr = (DWORD (WINAPI *)(const WCHAR *))WS_BUILTIN("kernel32", "GetFileAttributesW");
     if (!get_attr || get_attr((const WCHAR *)path.c_str()) == 0xFFFFFFFFu) {
         DWORD err = tt_get_last_error();
@@ -5479,33 +5202,31 @@ static WINAPI HRESULT tt_ws_CheckSmartScreenWithAltFile(HWND hwnd, const WCHAR *
 static WINAPI HRESULT tt_ws_CreateStorageProviderPropertyStore(tt::IUnknown *pItem, const GUID *riid, void **ppv)
 {
     if (pItem && !tt_mem_readable(pItem, sizeof(void *))) {
-        if (ppv && tt_mem_writable(ppv, sizeof(*ppv))) *ppv = nullptr;
+        if (ppv) (void)tt::com_clear(ppv);
         return E_INVALIDARG;
     }
     return tt_ws_CreateVolatilePropertyStore(riid, ppv);
 }
 static WINAPI HRESULT tt_ws_CustomStatePropertyDescription_CreateWithItemPropertyStore(tt::IUnknown *pStore, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     if (!pStore || !tt_mem_readable(pStore, sizeof(void *))) return E_INVALIDARG;
-    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    if (!tt_probe_read_guid(riid)) return E_INVALIDARG;
     return tt_ws_CreateVolatilePropertyStore(riid, ppv);
 }
 static WINAPI HRESULT tt_ws_CustomStatePropertyDescription_CreateWithStateIdentifier(const WCHAR *pszStateId, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     std::u16string sid;
     if (!tt_windows_storage::read_wstr(pszStateId, sid, 1024) || sid.empty()) return E_INVALIDARG;
-    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    if (!tt_probe_read_guid(riid)) return E_INVALIDARG;
     return tt_ws_CreateVolatilePropertyStore(riid, ppv);
 }
 static WINAPI HRESULT tt_ws_CreateSortColumnArray(int flags, const tt_windows_storage::SORTCOLUMN_ws *rgSortColumns, UINT cSortColumns, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
-    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    if (!tt::com_clear(ppv)) return E_POINTER;
+    GUID iid{};
+    if (!tt_probe_read_guid(riid, &iid)) return E_INVALIDARG;
     size_t col_bytes = 0;
     if (cSortColumns > 0 && (!rgSortColumns ||
         !tt::checked_mul((size_t)cSortColumns, sizeof(*rgSortColumns), &col_bytes) ||
@@ -5518,14 +5239,13 @@ static WINAPI HRESULT tt_ws_CreateSortColumnArray(int flags, const tt_windows_st
         obj->cols.resize(cSortColumns);
         if (!tt_peek_copy(obj->cols.data(), rgSortColumns, col_bytes)) { obj->Release(); return E_INVALIDARG; }
     }
-    HRESULT hr = obj->QueryInterface(*riid, ppv);
+    HRESULT hr = obj->QueryInterface(iid, ppv);
     obj->Release();
     return hr;
 }
 static WINAPI HRESULT tt_ws_STORAGE_CreateSortColumnArrayFromListDesc(const WCHAR *pszDesc, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     if (pszDesc) {
         std::u16string desc;
         if (!tt_windows_storage::read_wstr(pszDesc, desc, 4096)) return E_INVALIDARG;
@@ -5552,9 +5272,10 @@ static WINAPI HRESULT tt_ws_STORAGE_FillResultWithNullForKeys(tt_windows_storage
 static WINAPI HRESULT tt_ws_CFSFolder_AdjustForSlowColumn(const tt_windows_storage::PROPERTYKEY_ws *pKey, DWORD *pdwFlags)
 {
     if (!pKey || !tt_mem_readable(pKey, sizeof(*pKey))) return E_INVALIDARG;
-    if (!pdwFlags || !tt_mem_writable(pdwFlags, sizeof(*pdwFlags))) return E_POINTER;
-    *pdwFlags &= ~0x20u; /* Clear SHCOLSTATE_SLOW for local filesystem items */
-    return S_OK;
+    uint32_t f = 0;
+    if (!pdwFlags || !tt_peek_u32(pdwFlags, &f)) return E_POINTER;
+    /* Clear SHCOLSTATE_SLOW for local filesystem items */
+    return tt::com_poke_u32_ms(pdwFlags, f & ~0x20u) ? S_OK : E_POINTER;
 }
 static WINAPI BOOL tt_ws_CFSFolder_IsCommonItem(const void *pidl)
 {
@@ -5599,24 +5320,23 @@ static WINAPI DWORD tt_ws_GetSelectionStateFromItemArray(tt_windows_storage::ISh
 }
 static WINAPI HRESULT tt_ws_DetermineFolderDestinationParentAppID(tt::IUnknown *pItem, WCHAR **ppszAppID)
 {
-    if (!ppszAppID || !tt_mem_writable(ppszAppID, sizeof(*ppszAppID))) return E_POINTER;
-    *ppszAppID = nullptr;
+    if (!tt::com_clear(ppszAppID)) return E_POINTER;
     if (!pItem || !tt_mem_readable(pItem, sizeof(void *))) return E_INVALIDARG;
     return tt_windows_storage::hr_from_win32(ERROR_NOT_FOUND);
 }
 static WINAPI HRESULT tt_ws_STORAGE_MakeDestinationItem(tt::IUnknown *pItem, tt::IUnknown *pStore, const WCHAR *pszAppID, const GUID *riid, void **ppv)
 {
     (void)pStore;
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     if (!pItem || !tt_probe_com_slots(pItem, { 0 }, false)) return E_INVALIDARG;
-    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    GUID iid{};
+    if (!tt_probe_read_guid(riid, &iid)) return E_INVALIDARG;
     if (pszAppID) {
         std::u16string app;
         if (!tt_windows_storage::read_wstr(pszAppID, app, 1024)) return E_INVALIDARG;
     }
     tt::AppCall app;
-    return pItem->QueryInterface(*riid, ppv);
+    return pItem->QueryInterface(iid, ppv);
 }
 
 /* ------------------------------------------------------------------ Group G: Associations, Verbs & Registry Commands (11) */
@@ -5630,8 +5350,7 @@ static WINAPI BOOL tt_ws_AssocShouldProcessUseAppToAppLaunching(DWORD dwFlags)
 }
 static WINAPI HRESULT tt_ws_GetUserChoiceForUrl(const WCHAR *pszScheme, WCHAR **ppszProgId)
 {
-    WCHAR *null_p = nullptr;
-    if (!ppszProgId || !tt_probe_poke_copy(ppszProgId, &null_p, sizeof null_p)) return E_POINTER;
+    if (!tt::com_clear(ppszProgId)) return E_POINTER;
     std::u16string scheme;
     if (!tt_windows_storage::read_wstr(pszScheme, scheme) || scheme.empty()) return E_INVALIDARG;
     const char16_t kPre[] = u"Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\";
@@ -5663,7 +5382,7 @@ static WINAPI HRESULT tt_ws_GetUserChoiceForUrl(const WCHAR *pszScheme, WCHAR **
     if (rc == 0 && buf[0]) {
         WCHAR *out = tt_windows_storage::cotask_dup((const char16_t *)buf);
         if (!out) return E_OUTOFMEMORY;
-        if (!tt_probe_poke_copy(ppszProgId, &out, sizeof out)) {
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(ppszProgId), out)) {
             tt_windows_storage::cotask_free(out);
             return E_POINTER;
         }
@@ -5674,44 +5393,38 @@ static WINAPI HRESULT tt_ws_GetUserChoiceForUrl(const WCHAR *pszScheme, WCHAR **
 static WINAPI HRESULT tt_ws_SHCreateAssocHandler(DWORD dwFlags, const WCHAR *pszExt, const WCHAR *pszApp, void **ppHandler)
 {
     (void)dwFlags;
-    if (!ppHandler || !tt_mem_writable(ppHandler, sizeof(*ppHandler))) return E_POINTER;
-    *ppHandler = nullptr;
+    if (!tt::com_clear(ppHandler)) return E_POINTER;
     std::u16string ext, app;
     if (!tt_windows_storage::read_wstr(pszExt, ext, 256) || ext.empty()) return E_INVALIDARG;
     if (!tt_windows_storage::read_wstr(pszApp, app, 1024) || app.empty()) return E_INVALIDARG;
     return tt_windows_storage::hr_from_win32(2 /* ERROR_FILE_NOT_FOUND */);
 }
-static WINAPI HRESULT tt_ws_GetCommandProviderForFolderType(const GUID *pftid, const GUID *riid, void **ppv)
+static WINAPI TT_NOSP HRESULT tt_ws_GetCommandProviderForFolderType(const GUID *pftid, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
-    if (!pftid || !tt_mem_readable(pftid, sizeof(*pftid))) return E_INVALIDARG;
-    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    if (!ppv || !tt::com_clear(ppv)) return E_POINTER;
+    if (!tt_probe_read_guid(pftid) || !tt_probe_read_guid(riid)) return E_INVALIDARG;
     return tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_EnumerableObjectCollection_, nullptr, riid, ppv);
 }
 static WINAPI HRESULT tt_ws_GetRegDataDrivenCommand(HKEY_ws hkey, const WCHAR *pszVerb, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
-    if (!hkey || !riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    if (!tt::com_clear(ppv)) return E_POINTER;
+    if (!hkey || !tt_probe_read_guid(riid)) return E_INVALIDARG;
     std::u16string verb;
     if (!tt_windows_storage::read_wstr(pszVerb, verb, 256) || verb.empty()) return E_INVALIDARG;
     return tt_windows_storage::hr_from_win32(2 /* ERROR_FILE_NOT_FOUND */);
 }
 static WINAPI HRESULT tt_ws_GetRegDataDrivenCommandWithAssociation(tt::IUnknown *pAssoc, const WCHAR *pszVerb, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     if (!pAssoc || !tt_mem_readable(pAssoc, sizeof(void *))) return E_INVALIDARG;
-    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    if (!tt_probe_read_guid(riid)) return E_INVALIDARG;
     std::u16string verb;
     if (!tt_windows_storage::read_wstr(pszVerb, verb, 256) || verb.empty()) return E_INVALIDARG;
     return tt_windows_storage::hr_from_win32(2 /* ERROR_FILE_NOT_FOUND */);
 }
 static WINAPI HRESULT tt_ws_RegistryVerbs_GetHandlerMultiSelectModel(HKEY_ws hkey, const WCHAR *pszVerb, DWORD *pModel)
 {
-    if (!pModel || !tt_mem_writable(pModel, sizeof(*pModel))) return E_POINTER;
-    *pModel = 1; /* Player */
+    if (!tt::com_poke_u32_ms(pModel, 1u /* Player */)) return E_POINTER;
     if (!hkey) return E_INVALIDARG;
     std::u16string sub;
     if (pszVerb && !tt_windows_storage::read_wstr(pszVerb, sub, 256)) return E_INVALIDARG;
@@ -5721,22 +5434,24 @@ static WINAPI HRESULT tt_ws_RegistryVerbs_GetHandlerMultiSelectModel(HKEY_ws hke
     if (reg_gv && reg_gv(hkey, sub.empty() ? nullptr : (const WCHAR *)sub.c_str(),
                          (const WCHAR *)u"MultiSelectModel", 2 /* RRF_RT_REG_SZ */, &type, val, &cb) == 0 && val[0]) {
         std::u16string lo = tt_windows_storage::lower_u16((const char16_t *)val);
-        if (lo == u"single") *pModel = 0;
-        else if (lo == u"player") *pModel = 1;
-        else if (lo == u"document") *pModel = 2;
+        DWORD model = 1u;
+        if (lo == u"single") model = 0u;
+        else if (lo == u"player") model = 1u;
+        else if (lo == u"document") model = 2u;
+        else return S_OK;
+        return tt::com_poke_u32_ms(pModel, model) ? S_OK : E_POINTER;
     }
     return S_OK;
 }
 static WINAPI void tt_ws_StateRepoVerbsCache_Destroy(void *pCache)
 {
-    if (pCache && tt_mem_writable(pCache, sizeof(void *))) *(void **)pCache = nullptr;
+    if (pCache) (void)tt::com_clear(reinterpret_cast<void **>(pCache));
 }
 static WINAPI HRESULT tt_ws_StateRepoVerbsCache_GetContextMenuVerbs(void *pCache, const WCHAR *pszExt, DWORD dwFlags, void **pVerbs, UINT *pcVerbs)
 {
     (void)pCache; (void)dwFlags;
-    if (pVerbs && tt_mem_writable(pVerbs, sizeof(*pVerbs))) *pVerbs = nullptr;
-    if (!pcVerbs || !tt_mem_writable(pcVerbs, sizeof(*pcVerbs))) return E_POINTER;
-    *pcVerbs = 0;
+    if (pVerbs) (void)tt::com_clear(pVerbs);
+    if (!tt::com_poke_u32_ms(pcVerbs, 0u)) return E_POINTER;
     if (pszExt) {
         std::u16string ext;
         if (!tt_windows_storage::read_wstr(pszExt, ext, 256)) return E_INVALIDARG;
@@ -5772,14 +5487,13 @@ static WINAPI BOOL tt_ws_IsNameListedUnderKey(const WCHAR *pszName, HKEY_ws hkey
 static WINAPI HRESULT tt_ws_RegisterChangeNotifications(HWND hwnd, DWORD dwFlags, const void *pidl, DWORD *pCookie)
 {
     (void)hwnd; (void)dwFlags;
-    DWORD zero = 0;
-    if (!pCookie || !tt_probe_poke_copy(pCookie, &zero, sizeof zero)) return E_POINTER;
+    if (!tt::com_poke_u32_ms(pCookie, 0u)) return E_POINTER;
     if (pidl && !tt_mem_readable(pidl, sizeof(WORD))) return E_INVALIDARG;
     DWORD cookie = tt_windows_storage::g_next_change_cookie.fetch_add(1, std::memory_order_relaxed);
     if (cookie == 0) cookie = tt_windows_storage::g_next_change_cookie.fetch_add(1, std::memory_order_relaxed);
     bool inserted = false;
     {
-        tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
+        tt::SysvScopedLock lk(tt_windows_storage::g_ws_state_mu);
         auto it = tt_windows_storage::g_change_reg_cookies.find(cookie);
         if (it == tt_windows_storage::g_change_reg_cookies.end()) {
             if (!tt::try_alloc_probe(sizeof(decltype(tt_windows_storage::g_change_reg_cookies)::value_type) + 64u))
@@ -5790,9 +5504,9 @@ static WINAPI HRESULT tt_ws_RegisterChangeNotifications(HWND hwnd, DWORD dwFlags
             it->second = 0u;
         }
     }
-    if (!tt_probe_poke_copy(pCookie, &cookie, sizeof cookie)) {
+    if (!tt::com_poke_u32_ms(pCookie, cookie)) {
         if (inserted) {
-            tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
+            tt::SysvScopedLock lk(tt_windows_storage::g_ws_state_mu);
             tt_windows_storage::g_change_reg_cookies.erase(cookie);
         }
         return E_POINTER;
@@ -5802,7 +5516,7 @@ static WINAPI HRESULT tt_ws_RegisterChangeNotifications(HWND hwnd, DWORD dwFlags
 static WINAPI HRESULT tt_ws_UnregisterChangeNotifications(DWORD cookie)
 {
     if (cookie == 0) return E_INVALIDARG;
-    tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
+    tt::SysvScopedLock lk(tt_windows_storage::g_ws_state_mu);
     auto it = tt_windows_storage::g_change_reg_cookies.find(cookie);
     if (it == tt_windows_storage::g_change_reg_cookies.end()) return E_INVALIDARG;
     tt_windows_storage::g_change_reg_cookies.erase(it);
@@ -5885,7 +5599,7 @@ static WINAPI HRESULT tt_ws_STORAGE_AddNewFolderToFrequentPlaces(tt_windows_stor
         bool ok = tt_windows_storage::read_wstr(pszPath, path);
         tt_windows_storage::cotask_free(pszPath);
         if (ok) {
-            tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
+            tt::SysvScopedLock lk(tt_windows_storage::g_ws_state_mu);
             auto &fp = tt_windows_storage::g_frequent_places;
             if (!tt::try_vec_grow(fp, fp.size() + 1u)) return E_OUTOFMEMORY;
             fp.push_back(std::move(path));
@@ -5896,7 +5610,7 @@ static WINAPI HRESULT tt_ws_STORAGE_AddNewFolderToFrequentPlaces(tt_windows_stor
 static WINAPI HRESULT tt_ws_STORAGE_ClearDestinationsForAllApps(DWORD dwFlags)
 {
     (void)dwFlags;
-    tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
+    tt::SysvScopedLock lk(tt_windows_storage::g_ws_state_mu);
     tt_windows_storage::g_frequent_places.clear();
     return S_OK;
 }
@@ -5907,11 +5621,10 @@ static WINAPI HRESULT tt_ws__CleanRecentDocs(DWORD dwFlags)
 }
 static WINAPI HRESULT tt_ws_CTaskAddDoc_Create(tt_windows_storage::IShellItem_ws *pItem, const WCHAR *pszAppId, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     if (!pItem || !tt_probe_com_slots(pItem, { 5 }, false)) return E_INVALIDARG;
     GUID iid{};
-    if (!riid || !tt_peek_copy(&iid, riid, sizeof(iid))) return E_INVALIDARG;
+    if (!tt_probe_read_guid(riid, &iid)) return E_INVALIDARG;
     if (pszAppId) {
         std::u16string app;
         if (!tt_windows_storage::read_wstr(pszAppId, app, 1024)) return E_INVALIDARG;
@@ -5932,8 +5645,7 @@ static WINAPI HRESULT tt_ws_CTaskAddDoc_Create(tt_windows_storage::IShellItem_ws
 }
 static WINAPI HRESULT tt_ws_SerializeLinkToText(tt::IUnknown *pLink, WCHAR **ppszText)
 {
-    if (!ppszText || !tt_mem_writable(ppszText, sizeof(*ppszText))) return E_POINTER;
-    *ppszText = nullptr;
+    if (!tt::com_clear(ppszText)) return E_POINTER;
     if (!pLink || !tt_probe_com_slots(pLink, { 0 }, false)) return E_INVALIDARG;
     tt_windows_storage::IShellLinkW_ws *sl = nullptr;
     HRESULT hr = E_NOINTERFACE;
@@ -5966,16 +5678,16 @@ static WINAPI HRESULT tt_ws_SerializeLinkToText(tt::IUnknown *pLink, WCHAR **pps
     tt_heap_free(lb);
     WCHAR *out = tt_windows_storage::cotask_dup(serialized);
     if (!out) return E_OUTOFMEMORY;
-    if (!tt_poke(ppszText, out)) { tt_windows_storage::cotask_free(out); return E_POINTER; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(ppszText), out)) { tt_windows_storage::cotask_free(out); return E_POINTER; }
     return S_OK;
 }
 static WINAPI HRESULT tt_ws_DeserializeTextToLink(const WCHAR *pszText, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     std::u16string txt;
     if (!tt_windows_storage::read_wstr(pszText, txt) || txt.empty()) return E_INVALIDARG;
-    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    GUID iid{};
+    if (!tt_probe_read_guid(riid, &iid)) return E_INVALIDARG;
     tt_windows_storage::IShellLinkW_ws *sl = nullptr;
     HRESULT hr = tt_windows_storage::ws_cocreate(tt_windows_storage::CLSID_ShellLink_, nullptr, &tt_windows_storage::IID_IShellLinkW_, (void **)&sl);
     if (FAILED(hr) || !sl) return FAILED(hr) ? hr : E_FAIL;
@@ -5992,7 +5704,7 @@ static WINAPI HRESULT tt_ws_DeserializeTextToLink(const WCHAR *pszText, const GU
     }
     if (!path.empty()) sl->SetPath((const WCHAR *)path.c_str());
     if (!args.empty()) sl->SetArguments((const WCHAR *)args.c_str());
-    hr = sl->QueryInterface(*riid, ppv);
+    hr = sl->QueryInterface(iid, ppv);
     sl->Release();
     return hr;
 }
@@ -6003,7 +5715,7 @@ static WINAPI HRESULT tt_ws_ApplyProviderSettings(const void *pSettings, DWORD c
     tt::TryBuf copy;
     if (!copy.append(pSettings, cbSettings))
         return E_OUTOFMEMORY;
-    tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
+    tt::SysvScopedLock lk(tt_windows_storage::g_ws_state_mu);
     auto it = tt_windows_storage::g_provider_settings.find(0);
     if (it == tt_windows_storage::g_provider_settings.end()) {
         if (!tt::try_alloc_probe(sizeof(decltype(tt_windows_storage::g_provider_settings)::value_type) + 128u))
@@ -6016,15 +5728,11 @@ static WINAPI HRESULT tt_ws_ApplyProviderSettings(const void *pSettings, DWORD c
 }
 static WINAPI HRESULT tt_ws_GatherProviderSettings(DWORD dwFlags, void **ppSettings, DWORD *pcbSettings)
 {
-    if (!ppSettings || !tt_mem_writable(ppSettings, sizeof(*ppSettings))) return E_POINTER;
-    *ppSettings = nullptr;
-    if (pcbSettings) {
-        if (!tt_mem_writable(pcbSettings, sizeof(*pcbSettings))) return E_POINTER;
-        *pcbSettings = 0;
-    }
+    if (!tt::com_clear(ppSettings)) return E_POINTER;
+    if (pcbSettings && !tt::com_poke_u32_ms(pcbSettings, 0u)) return E_POINTER;
     tt::TryBuf data;
     {
-        tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
+        tt::SysvScopedLock lk(tt_windows_storage::g_ws_state_mu);
         auto it = tt_windows_storage::g_provider_settings.find(dwFlags);
         if (it == tt_windows_storage::g_provider_settings.end())
             return tt_windows_storage::hr_from_win32(ERROR_NOT_FOUND);
@@ -6034,8 +5742,15 @@ static WINAPI HRESULT tt_ws_GatherProviderSettings(DWORD dwFlags, void **ppSetti
     void *buf = tt_CoTaskMemAlloc(data.size());
     if (!buf) return E_OUTOFMEMORY;
     if (data.size()) memcpy(buf, data.data(), data.size());
-    *ppSettings = buf;
-    if (pcbSettings) *pcbSettings = (DWORD)data.size();
+    if (!tt::com_poke_ptr_ms(ppSettings, buf)) {
+        tt_windows_storage::cotask_free(buf);
+        return E_POINTER;
+    }
+    if (pcbSettings && !tt::com_poke_u32_ms(pcbSettings, (DWORD)data.size())) {
+        (void)tt::com_clear(ppSettings);
+        tt_windows_storage::cotask_free(buf);
+        return E_POINTER;
+    }
     return S_OK;
 }
 static WINAPI HRESULT tt_ws_CPrivateProfileCache_Save(const WCHAR *pszFile)
@@ -6062,22 +5777,19 @@ static WINAPI HRESULT tt_ws_GetFileUndoText(DWORD dwOp, WCHAR *pszBuf, UINT cchB
     size_t len = 0;
     while (label[len]) len++;
     if (len + 1 > cchBuf) return tt_windows_storage::hr_from_win32(ERROR_INSUFFICIENT_BUFFER);
-    memcpy(pszBuf, label, (len + 1) * sizeof(WCHAR));
-    return S_OK;
+    return tt_poke_copy(pszBuf, label, (len + 1) * sizeof(WCHAR)) ? S_OK : E_POINTER;
 }
 static WINAPI HRESULT tt_ws_STORAGE_SHConfirmOperation(HWND hwnd, DWORD dwOp, const WCHAR *pszSrc, const WCHAR *pszDst, BOOL *pfConfirmed)
 {
     (void)hwnd; (void)dwOp;
-    if (!pfConfirmed || !tt_mem_writable(pfConfirmed, sizeof(*pfConfirmed))) return E_POINTER;
-    *pfConfirmed = FALSE;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pfConfirmed), 0u)) return E_POINTER;
     std::u16string src;
     if (!tt_windows_storage::read_wstr(pszSrc, src) || src.empty()) return E_INVALIDARG;
     if (pszDst) {
         std::u16string dst;
         if (!tt_windows_storage::read_wstr(pszDst, dst)) return E_INVALIDARG;
     }
-    *pfConfirmed = TRUE;
-    return S_OK;
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pfConfirmed), 1u) ? S_OK : E_POINTER;
 }
 static WINAPI int tt_ws_SHSysErrorMessageBox(HWND hwnd, const WCHAR *pszTitle, UINT idTemplate, DWORD dwErr, const WCHAR *pszArg, UINT uType)
 {
@@ -6097,11 +5809,10 @@ static WINAPI int tt_ws_SHSysErrorMessageBox(HWND hwnd, const WCHAR *pszTitle, U
 }
 static WINAPI HRESULT tt_ws__PredictReasonableImpact(const void *pOps, UINT cOps, DWORD *pdwImpact)
 {
-    if (!pdwImpact || !tt_mem_writable(pdwImpact, sizeof(*pdwImpact))) return E_POINTER;
-    *pdwImpact = 0;
+    if (!tt::com_poke_u32_ms(pdwImpact, 0u)) return E_POINTER;
     if (cOps > 0 && (!pOps || !tt_mem_readable(pOps, sizeof(void *)))) return E_INVALIDARG;
-    *pdwImpact = (cOps == 0) ? 0u : (cOps <= 10 ? 1u : (cOps <= 100 ? 2u : 3u));
-    return S_OK;
+    DWORD impact = (cOps == 0) ? 0u : (cOps <= 10 ? 1u : (cOps <= 100 ? 2u : 3u));
+    return tt::com_poke_u32_ms(pdwImpact, impact) ? S_OK : E_POINTER;
 }
 
 TT_EXPORTS("windows.storage", windows_storage,
