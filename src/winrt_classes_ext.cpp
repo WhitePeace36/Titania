@@ -30,20 +30,23 @@ uint32_t tt_winrt_classes_ext_retired_pending = 0;
 #include "util/bluez_dbus.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/com_publish.h"
 #include "util/rwlock.h"
 /* Non-COMDAT wrappers so tt_peek_table relocs stay out of COMDAT class methods (H32-AV-05). */
 template <typename T>
-static inline bool wr_poke(T *dst, T val) { return tt_probe_poke_copy(dst, &val, sizeof(val)); }
-template <typename T, typename O>
-static HRESULT wr_publish(T **out, O *o)
+static inline __attribute__((always_inline)) bool wr_poke(T **dst, T *val)
 {
-    if (!o) return E_OUTOFMEMORY;
-    if (!wr_poke(out, static_cast<T *>(o))) { o->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(const_cast<void *>(static_cast<const void *>(dst))),
+                               const_cast<void *>(static_cast<const void *>(val)));
 }
-[[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
-static bool wr_poke_zero(void *dst, size_t n) { return tt_poke_zero(dst, n); }
-static inline bool zero_out(void *dst, size_t n) { return wr_poke_zero(dst, n); }
+static inline __attribute__((always_inline)) bool wr_poke(uint32_t *dst, uint32_t val) { return tt::com_poke_u32_ms(dst, val); }
+static inline __attribute__((always_inline)) bool wr_poke(int32_t *dst, int32_t val) { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(dst), static_cast<uint32_t>(val)); }
+template <typename T>
+static inline __attribute__((always_inline)) bool wr_poke(T *dst, T val) { return tt_probe_poke_copy(dst, &val, sizeof(val)); }
+template <typename T, typename O>
+static inline __attribute__((always_inline)) HRESULT wr_publish(T **out, O *o) { return tt::com_publish_owned(out, o); }
+static inline __attribute__((always_inline)) bool wr_poke_zero(void *dst, size_t n) { return tt_poke_zero_ms(dst, n, nullptr); }
+static inline __attribute__((always_inline)) bool zero_out(void *dst, size_t n) { return tt_poke_zero_ms(dst, n, nullptr); }
 #include "util/io_threads.h"
 #include "util/locked_copy.h"
 #include "util/plain_lock.h"
@@ -310,16 +313,14 @@ public:
 
 static inline HRESULT make_hstring_out(const char16_t *s, HSTRING *out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(HSTRING))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     if (!s || !s[0]) return S_OK;
     return tt_hstring_create(s, out);
 }
 
 static inline HRESULT make_hstring_u16_buf_out(const char16_t *ptr, size_t len, HSTRING *out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(HSTRING))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     if (!len) return S_OK;
     if (len > UINT32_MAX) return E_OUTOFMEMORY;
     auto fn = lookup_api<HRESULT (WINAPI *)(const WCHAR *, uint32_t, HSTRING *), "combase", "WindowsCreateString">();
@@ -334,8 +335,7 @@ static inline HRESULT make_hstring_u16_out(const std::u16string &s, HSTRING *out
 
 static inline HRESULT dup_hstring_out(HSTRING h, HSTRING *out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(HSTRING))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     if (!h) return S_OK;
     auto fn = lookup_api<HRESULT (WINAPI *)(HSTRING, HSTRING *), "combase", "WindowsDuplicateString">();
     if (!fn) return E_UNEXPECTED_;
@@ -344,8 +344,7 @@ static inline HRESULT dup_hstring_out(HSTRING h, HSTRING *out)
 
 static inline HRESULT make_hstring_ascii_out(const char *s, HSTRING *out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(HSTRING))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     if (!s || !s[0]) return S_OK;
     std::u16string u;
     for (const unsigned char *p = (const unsigned char *)s; *p; ++p) u.push_back((char16_t)*p);
@@ -378,8 +377,7 @@ static inline HRESULT winrt_iids_out(ULONG *count, GUID **out, std::initializer_
 
 static inline HRESULT winrt_trust_level_out(int *level, int value = 0)
 {
-    if (!level || !tt_mem_writable(level, sizeof(int))) return E_POINTER;
-    *level = value; /* 0=BaseTrust, 1=PartialTrust */
+    if (!level || !wr_poke(level, value)) return E_POINTER;
     return S_OK;
 }
 
@@ -547,9 +545,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IWeakReference_) {
-            AddRef();
-            *ppv = static_cast<IWeakReference_ *>(this);
-            return S_OK;
+            return tt::com_publish(ppv, static_cast<IWeakReference_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -740,8 +736,7 @@ class BufferImpl final : public IBuffer_ {
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI Buffer(uint8_t **value) override
         {
-            if (!value || !tt_mem_writable(value, sizeof(uint8_t *))) return E_POINTER;
-            *value = outer->data_;
+            if (!value || !wr_poke(value, outer->data_)) return E_POINTER;
             return S_OK;
         }
     };
@@ -768,18 +763,10 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
-        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IBuffer_) {
-            void *iface = static_cast<IBuffer_ *>(this);
-            AddRef();
-            if (!tt_poke_copy(ppv, &iface, sizeof(iface))) { Release(); return E_POINTER; }
-            return S_OK;
-        }
-        if (id == IID_IBufferByteAccess_) {
-            void *iface = static_cast<IBufferByteAccess_ *>(&ba_);
-            AddRef();
-            if (!tt_poke_copy(ppv, &iface, sizeof(iface))) { Release(); return E_POINTER; }
-            return S_OK;
-        }
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IBuffer_)
+            return tt::com_publish(ppv, static_cast<IBuffer_ *>(this), this);
+        if (id == IID_IBufferByteAccess_)
+            return tt::com_publish(ppv, static_cast<IBufferByteAccess_ *>(&ba_), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -858,10 +845,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IBufferFactory_) { AddRef(); *ppv = static_cast<IBufferFactory_ *>(&bf_); return S_OK; }
-        if (id == IID_IBufferStatics_) { AddRef(); *ppv = static_cast<IBufferStatics_ *>(&bs_); return S_OK; }
+        if (id == IID_IBufferFactory_) { return tt::com_publish(ppv, static_cast<IBufferFactory_ *>(&bf_), this); }
+        if (id == IID_IBufferStatics_) { return tt::com_publish(ppv, static_cast<IBufferStatics_ *>(&bs_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -970,10 +957,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IAsyncAction_) {
-            AddRef(); *ppv = static_cast<IAsyncAction_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IAsyncAction_ *>(this), this);
         }
         if (id == IID_IAsyncInfo_) {
-            AddRef(); *ppv = static_cast<IAsyncInfo_ *>(&info_); return S_OK;
+            return tt::com_publish(ppv, static_cast<IAsyncInfo_ *>(&info_), this);
         }
         return E_NOINTERFACE;
     }
@@ -1032,7 +1019,6 @@ public:
     HRESULT WINAPI get_Completed(IAsyncActionCompletedHandler_ **handler) override
     {
         if (!tt_probe_out_ptr((void **)handler)) return E_POINTER;
-        *handler = nullptr;
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
@@ -1146,10 +1132,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == iid_) {
-            AddRef(); *ppv = static_cast<IAsyncOperation_<T> *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IAsyncOperation_<T> *>(this), this);
         }
         if (id == IID_IAsyncInfo_) {
-            AddRef(); *ppv = static_cast<IAsyncInfo_ *>(&info_); return S_OK;
+            return tt::com_publish(ppv, static_cast<IAsyncInfo_ *>(&info_), this);
         }
         return E_NOINTERFACE;
     }
@@ -1184,25 +1170,27 @@ public:
         if (__atomic_load_n(&closed_, __ATOMIC_ACQUIRE)) return E_ILLEGAL_METHOD_CALL_;
         return handler_.get_out(this, handler);
     }
-    HRESULT WINAPI GetResults(T *results) override
+    HRESULT WINAPI TT_NOSP GetResults(T *results) override
     {
-        if (!tt_probe_write_obj(results)) return E_POINTER;
-        if (__atomic_load_n(&closed_, __ATOMIC_ACQUIRE)) return E_ILLEGAL_METHOD_CALL_;
-        if (hr_ < 0) {
-            memset(results, 0, sizeof(T));
-            return hr_;
-        }
         if constexpr (std::is_pointer_v<T>) {
-            if (is_com_ptr_ && take_once_) {
-                *results = __atomic_exchange_n(&result_, (T)nullptr, __ATOMIC_ACQ_REL);
-                return S_OK;
+            if (!tt::com_clear(results)) return E_POINTER;
+        } else {
+            if (!results || !zero_out(results, sizeof(T))) return E_POINTER;
+        }
+        if (__atomic_load_n(&closed_, __ATOMIC_ACQUIRE)) return E_ILLEGAL_METHOD_CALL_;
+        if (hr_ < 0) return hr_;
+        if constexpr (std::is_pointer_v<T>) {
+            if (is_com_ptr_) {
+                if (take_once_) {
+                    T taken = __atomic_exchange_n(&result_, (T)nullptr, __ATOMIC_ACQ_REL);
+                    return tt::com_publish_guest_owned(results, taken);
+                }
+                T val = result_;
+                if (val && !tt::com_addref_safe(reinterpret_cast<tt::IUnknown *>(val))) return E_FAIL;
+                return tt::com_publish_guest_owned(results, val);
             }
         }
-        *results = result_;
-        if constexpr (std::is_pointer_v<T>) {
-            if (is_com_ptr_ && result_) reinterpret_cast<tt::IUnknown *>(result_)->AddRef();
-        }
-        return S_OK;
+        return wr_poke(results, result_) ? S_OK : E_POINTER;
     }
 };
 
@@ -1220,7 +1208,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IIterator_HSTRING) {
-            AddRef(); *ppv = static_cast<IIterator_<HSTRING> *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IIterator_<HSTRING> *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -1231,8 +1219,7 @@ public:
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI get_Current(HSTRING *cur) override
     {
-        if (!tt_probe_write_obj(cur)) return E_POINTER;
-        *cur = nullptr;
+        if (!tt_probe_out_ptr((void **)cur)) return E_POINTER;
         if (idx_ >= items_.size()) return E_BOUNDS;
         return make_hstring_u16_out(items_[idx_], cur);
     }
@@ -1249,23 +1236,46 @@ public:
         *has = (idx_ < items_.size()) ? 1 : 0;
         return S_OK;
     }
-    HRESULT WINAPI GetMany(uint32_t cap, HSTRING *val, uint32_t *actual) override
+    HRESULT WINAPI TT_NOSP GetMany(uint32_t cap, HSTRING *val, uint32_t *actual) override
     {
-        if (!tt_probe_write_obj(actual)) return E_POINTER;
-        *actual = 0;
+        if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
         size_t bytes = 0;
-        if (cap && (!tt::checked_mul((size_t)cap, sizeof(HSTRING), &bytes) || !val || !tt_mem_writable(val, bytes))) return E_POINTER;
+        if (cap && (!tt::checked_mul((size_t)cap, sizeof(HSTRING), &bytes) || !val || !zero_out(val, bytes))) return E_POINTER;
+        size_t start_idx = idx_;
+        size_t cnt = items_.size();
+        size_t avail = idx_ < cnt ? (cnt - idx_) : 0u;
+        size_t want = (size_t)cap < avail ? (size_t)cap : avail;
+        if (!want) return S_OK;
+        HSTRING *staged = (HSTRING *)tt_heap_alloc(want * sizeof(HSTRING), false);
+        if (!staged) return E_OUTOFMEMORY;
+        const std::u16string *elems = items_.data();
         uint32_t n = 0;
-        while (n < cap && idx_ < items_.size()) {
-            HRESULT hr = make_hstring_u16_out(items_[idx_], &val[n]);
+        while (n < want) {
+            HSTRING h = nullptr;
+            HRESULT hr = make_hstring_u16_out(elems[idx_], &h);
             if (hr < 0) {
-                for (uint32_t j = 0; j < n; ++j) tt_hstring_delete(val[j]);
+                for (uint32_t j = 0; j < n; ++j) { wr_poke(&val[j], (HSTRING)nullptr); tt_hstring_delete(staged[j]); }
+                tt_heap_free(staged);
+                idx_ = start_idx;
                 return hr;
             }
-            n++;
+            if (!wr_poke(&val[n], h)) {
+                tt_hstring_delete(h);
+                for (uint32_t j = 0; j < n; ++j) { wr_poke(&val[j], (HSTRING)nullptr); tt_hstring_delete(staged[j]); }
+                tt_heap_free(staged);
+                idx_ = start_idx;
+                return E_POINTER;
+            }
+            staged[n++] = h;
             idx_++;
         }
-        *actual = n;
+        if (!wr_poke(actual, n)) {
+            for (uint32_t j = 0; j < n; ++j) { wr_poke(&val[j], (HSTRING)nullptr); tt_hstring_delete(staged[j]); }
+            tt_heap_free(staged);
+            idx_ = start_idx;
+            return E_POINTER;
+        }
+        tt_heap_free(staged);
         return S_OK;
     }
 };
@@ -1286,8 +1296,7 @@ class StringVectorView final : public IVectorView_<HSTRING> {
             if (!tt_probe_out_ptr((void **)first)) return E_POINTER;
             auto *it = new (std::nothrow) StringIterator(outer->items_);
             if (!it) return E_OUTOFMEMORY;
-            *first = it;
-            return S_OK;
+            return tt::com_publish_owned(first, it);
         }
     };
     IterableTearOff iter_;
@@ -1300,10 +1309,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IVectorView_HSTRING) {
-            AddRef(); *ppv = static_cast<IVectorView_<HSTRING> *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IVectorView_<HSTRING> *>(this), this);
         }
         if (id == IID_IIterable_HSTRING) {
-            AddRef(); *ppv = static_cast<IIterable_<HSTRING> *>(&iter_); return S_OK;
+            return tt::com_publish(ppv, static_cast<IIterable_<HSTRING> *>(&iter_), this);
         }
         return E_NOINTERFACE;
     }
@@ -1314,8 +1323,7 @@ public:
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI GetAt(uint32_t index, HSTRING *value) override
     {
-        if (!tt_probe_write_obj(value)) return E_POINTER;
-        *value = nullptr;
+        if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
         if (index >= items_.size()) return E_BOUNDS;
         return make_hstring_u16_out(items_[index], value);
     }
@@ -1336,24 +1344,42 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetMany(uint32_t startIndex, uint32_t cap, HSTRING *val, uint32_t *actual) override
+    HRESULT WINAPI TT_NOSP GetMany(uint32_t startIndex, uint32_t cap, HSTRING *val, uint32_t *actual) override
     {
-        if (!tt_probe_write_obj(actual)) return E_POINTER;
-        *actual = 0;
+        if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
         size_t bytes = 0;
-        if (cap && (!tt::checked_mul((size_t)cap, sizeof(HSTRING), &bytes) || !val || !tt_mem_writable(val, bytes))) return E_POINTER;
-        if (cap) memset(val, 0, bytes);
-        if (startIndex >= items_.size()) return S_OK;
+        if (cap && (!tt::checked_mul((size_t)cap, sizeof(HSTRING), &bytes) || !val || !zero_out(val, bytes))) return E_POINTER;
+        size_t cnt = items_.size();
+        if (startIndex >= cnt) return S_OK;
+        size_t avail = cnt - startIndex;
+        size_t want = (size_t)cap < avail ? (size_t)cap : avail;
+        if (!want) return S_OK;
+        HSTRING *staged = (HSTRING *)tt_heap_alloc(want * sizeof(HSTRING), false);
+        if (!staged) return E_OUTOFMEMORY;
+        const std::u16string *elems = items_.data();
         uint32_t n = 0;
-        while (n < cap && startIndex + n < items_.size()) {
-            HRESULT hr = make_hstring_u16_out(items_[startIndex + n], &val[n]);
+        while (n < want) {
+            HSTRING h = nullptr;
+            HRESULT hr = make_hstring_u16_out(elems[startIndex + n], &h);
             if (hr < 0) {
-                for (uint32_t j = 0; j < n; ++j) tt_hstring_delete(val[j]);
+                for (uint32_t j = 0; j < n; ++j) { wr_poke(&val[j], (HSTRING)nullptr); tt_hstring_delete(staged[j]); }
+                tt_heap_free(staged);
                 return hr;
             }
-            n++;
+            if (!wr_poke(&val[n], h)) {
+                tt_hstring_delete(h);
+                for (uint32_t j = 0; j < n; ++j) { wr_poke(&val[j], (HSTRING)nullptr); tt_hstring_delete(staged[j]); }
+                tt_heap_free(staged);
+                return E_POINTER;
+            }
+            staged[n++] = h;
         }
-        *actual = n;
+        if (!wr_poke(actual, n)) {
+            for (uint32_t j = 0; j < n; ++j) { wr_poke(&val[j], (HSTRING)nullptr); tt_hstring_delete(staged[j]); }
+            tt_heap_free(staged);
+            return E_POINTER;
+        }
+        tt_heap_free(staged);
         return S_OK;
     }
 };
@@ -1436,8 +1462,7 @@ class StringVectorImpl final : public IVector_<HSTRING> {
             }
             auto *it = new (std::nothrow) StringIterator(std::move(snap));
             if (!it) return E_OUTOFMEMORY;
-            *first = it;
-            return S_OK;
+            return tt::com_publish_owned(first, it);
         }
     };
     IterableTearOff iter_;
@@ -1450,10 +1475,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IVector_HSTRING) {
-            AddRef(); *ppv = static_cast<IVector_<HSTRING> *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IVector_<HSTRING> *>(this), this);
         }
         if (id == IID_IIterable_HSTRING) {
-            AddRef(); *ppv = static_cast<IIterable_<HSTRING> *>(&iter_); return S_OK;
+            return tt::com_publish(ppv, static_cast<IIterable_<HSTRING> *>(&iter_), this);
         }
         return E_NOINTERFACE;
     }
@@ -1464,8 +1489,7 @@ public:
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI GetAt(uint32_t index, HSTRING *value) override
     {
-        if (!tt_probe_write_obj(value)) return E_POINTER;
-        *value = nullptr;
+        if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
         std::u16string copy;
         {
             tt::ScopedLock l(mu_);
@@ -1560,10 +1584,9 @@ public:
     }
     HRESULT WINAPI GetMany(uint32_t startIndex, uint32_t cap, HSTRING *val, uint32_t *actual) override
     {
-        if (!tt_probe_write_obj(actual)) return E_POINTER;
-        *actual = 0;
+        if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
         size_t bytes = 0;
-        if (cap && (!tt::checked_mul((size_t)cap, sizeof(HSTRING), &bytes) || !val || !tt_mem_writable(val, bytes))) return E_POINTER;
+        if (cap && (!tt::checked_mul((size_t)cap, sizeof(HSTRING), &bytes) || !val || !zero_out(val, bytes))) return E_POINTER;
         std::vector<std::u16string> snap;
         {
             tt::ScopedLock l(mu_);
@@ -1572,15 +1595,27 @@ public:
             uint32_t take = cap < avail ? cap : avail;
             if (!wr_try_copy_u16_vec(snap, items_, startIndex, take)) return E_OUTOFMEMORY;
         }
+        std::vector<HSTRING> staged;
+        if (!snap.empty() && !tt::try_vec_grow(staged, snap.size())) return E_OUTOFMEMORY;
         uint32_t n = 0;
         for (; n < snap.size(); ++n) {
-            HRESULT hr = make_hstring_u16_out(snap[n], &val[n]);
+            HSTRING h = nullptr;
+            HRESULT hr = make_hstring_u16_out(snap[n], &h);
             if (hr < 0) {
-                for (uint32_t j = 0; j < n; ++j) tt_hstring_delete(val[j]);
+                for (uint32_t j = 0; j < n; ++j) { wr_poke(&val[j], (HSTRING)nullptr); tt_hstring_delete(staged[j]); }
                 return hr;
             }
+            if (!wr_poke(&val[n], h)) {
+                tt_hstring_delete(h);
+                for (uint32_t j = 0; j < n; ++j) { wr_poke(&val[j], (HSTRING)nullptr); tt_hstring_delete(staged[j]); }
+                return E_POINTER;
+            }
+            staged.push_back(h);
         }
-        *actual = n;
+        if (!wr_poke(actual, n)) {
+            for (uint32_t j = 0; j < n; ++j) { wr_poke(&val[j], (HSTRING)nullptr); tt_hstring_delete(staged[j]); }
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI ReplaceAll(uint32_t count, const HSTRING *items) override
@@ -1613,7 +1648,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == iid_) {
-            AddRef(); *ppv = static_cast<IIterator_<T> *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IIterator_<T> *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -1622,10 +1657,10 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &iid_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Collections.IIterator", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI get_Current(T *cur) override { if (!tt_probe_write_obj(cur)) return E_POINTER; memset(cur, 0, sizeof(T)); return E_BOUNDS; }
+    HRESULT WINAPI get_Current(T *cur) override { if (!cur || !zero_out(cur, sizeof(T))) return E_POINTER; return E_BOUNDS; }
     HRESULT WINAPI get_HasCurrent(uint8_t *has) override { if (!tt_probe_write_obj(has)) return E_POINTER; *has = 0; return S_OK; }
     HRESULT WINAPI MoveNext(uint8_t *has) override { if (!tt_probe_write_obj(has)) return E_POINTER; *has = 0; return S_OK; }
-    HRESULT WINAPI GetMany(uint32_t, T *, uint32_t *actual) override { if (!tt_probe_write_obj(actual)) return E_POINTER; *actual = 0; return S_OK; }
+    HRESULT WINAPI GetMany(uint32_t, T *, uint32_t *actual) override { if (!actual || !wr_poke(actual, 0u)) return E_POINTER; return S_OK; }
 };
 
 /* IIterator<IInspectable *> over a snapshot of AddRef'd items it owns (M3) */
@@ -1658,7 +1693,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == iid_) {
-            AddRef(); *ppv = static_cast<IIterator_<tt::IInspectable *> *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IIterator_<tt::IInspectable *> *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -1671,7 +1706,6 @@ public:
     HRESULT WINAPI get_Current(tt::IInspectable **cur) override
     {
         if (!tt_probe_out_ptr((void **)cur)) return E_POINTER;
-        *cur = nullptr;
         if (idx_ >= items_.size()) return E_BOUNDS;
         SelfPin self_pin(static_cast<IIterator_<tt::IInspectable *> *>(this));
         tt::IInspectable *el = items_[idx_];
@@ -1746,7 +1780,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == iter_iid_) {
-            AddRef(); *ppv = static_cast<IIterable_<T> *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IIterable_<T> *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -1760,8 +1794,7 @@ public:
         if (!tt_probe_out_ptr((void **)first)) return E_POINTER;
         auto *it = new (std::nothrow) EmptyIterator<T>(itor_iid_);
         if (!it) return E_OUTOFMEMORY;
-        *first = it;
-        return S_OK;
+        return tt::com_publish_owned(first, it);
     }
 };
 
@@ -1784,8 +1817,7 @@ class EmptyVectorView final : public IVectorView_<T> {
             if (!tt_probe_out_ptr((void **)first)) return E_POINTER;
             auto *it = new (std::nothrow) EmptyIterator<T>(outer->itor_iid_);
             if (!it) return E_OUTOFMEMORY;
-            *first = it;
-            return S_OK;
+            return tt::com_publish_owned(first, it);
         }
     };
     IterableTearOff iter_;
@@ -1799,10 +1831,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == vec_iid_) {
-            AddRef(); *ppv = static_cast<IVectorView_<T> *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IVectorView_<T> *>(this), this);
         }
         if (id == iter_iid_) {
-            AddRef(); *ppv = static_cast<IIterable_<T> *>(&iter_); return S_OK;
+            return tt::com_publish(ppv, static_cast<IIterable_<T> *>(&iter_), this);
         }
         return E_NOINTERFACE;
     }
@@ -1811,7 +1843,7 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &vec_iid_, &iter_iid_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Collections.IVectorView", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI GetAt(uint32_t, T *val) override { if (!tt_probe_write_obj(val)) return E_POINTER; memset(val, 0, sizeof(T)); return E_BOUNDS; }
+    HRESULT WINAPI GetAt(uint32_t, T *val) override { if (!val || !zero_out(val, sizeof(T))) return E_POINTER; return E_BOUNDS; }
     HRESULT WINAPI get_Size(uint32_t *val) override { if (!tt_probe_write_obj(val)) return E_POINTER; *val = 0; return S_OK; }
     HRESULT WINAPI IndexOf(T, uint32_t *idx, uint8_t *found) override
     {
@@ -1820,8 +1852,8 @@ public:
     }
     HRESULT WINAPI GetMany(uint32_t, uint32_t, T *, uint32_t *actual) override
     {
-        if (!tt_probe_write_obj(actual)) return E_POINTER;
-        *actual = 0; return S_OK;
+        if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
+        return S_OK;
     }
 };
 
@@ -2120,10 +2152,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
         if (id == IID_IApiInformationStatics_) {
-            AddRef(); *ppv = static_cast<IApiInformationStatics_ *>(&statics_); return S_OK;
+            return tt::com_publish(ppv, static_cast<IApiInformationStatics_ *>(&statics_), this);
         }
         return E_NOINTERFACE;
     }
@@ -2309,10 +2341,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IDataWriter_) {
-            AddRef(); *ppv = static_cast<IDataWriter_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IDataWriter_ *>(this), this);
         }
         if (id == IID_IClosable_) {
-            AddRef(); *ppv = static_cast<IClosable_ *>(&closable_); return S_OK;
+            return tt::com_publish(ppv, static_cast<IClosable_ *>(&closable_), this);
         }
         return E_NOINTERFACE;
     }
@@ -2746,8 +2778,7 @@ public:
                 return E_OUTOFMEMORY;
             }
         }
-        *buffer = b;
-        return S_OK;
+        return tt::com_publish_owned(buffer, b);
     }
     HRESULT WINAPI DetachStream(tt::IInspectable **outputStream) override
     {
@@ -2790,10 +2821,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
         if (id == IID_IDataWriterFactory_) {
-            AddRef(); *ppv = static_cast<IDataWriterFactory_ *>(&factory_); return S_OK;
+            return tt::com_publish(ppv, static_cast<IDataWriterFactory_ *>(&factory_), this);
         }
         return E_NOINTERFACE;
     }
@@ -3011,8 +3042,11 @@ class PropertyValueImpl final : public IPropertyValue_ {
         T *dst = (T *)tt_CoTaskMemAlloc(bytes);
         if (!dst) return E_OUTOFMEMORY;
         memcpy(dst, raw_arr_.data(), bytes);
-        *out_sz = arr_count_;
-        *out_val = dst;
+        if (!wr_poke(out_sz, arr_count_) || !wr_poke(out_val, dst)) {
+            wr_poke(out_sz, 0u);
+            tt_CoTaskMemFree(dst);
+            return E_POINTER;
+        }
         return S_OK;
     }
 
@@ -3131,10 +3165,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IPropertyValue_) {
-            AddRef(); *ppv = static_cast<IPropertyValue_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IPropertyValue_ *>(this), this);
         }
         if (matches_ireference_iid(id)) {
-            AddRef(); *ppv = static_cast<IReferenceRaw_ *>(&ref_if_); return S_OK;
+            return tt::com_publish(ppv, static_cast<IReferenceRaw_ *>(&ref_if_), this);
         }
         return E_NOINTERFACE;
     }
@@ -3259,7 +3293,7 @@ public:
     HRESULT WINAPI GetDouble(double *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 0.0; if (type_ == PT_Double) { *v = scalar_.f64; return S_OK; } double d = 0.0; if (!read_numeric_as_double(&d)) return TYPE_E_TYPEMISMATCH_; *v = d; return S_OK; }
     HRESULT WINAPI GetChar16(WCHAR *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 0; if (type_ != PT_Char16) return TYPE_E_TYPEMISMATCH_; *v = scalar_.ch16; return S_OK; }
     HRESULT WINAPI GetBoolean(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 0; if (type_ != PT_Boolean) return TYPE_E_TYPEMISMATCH_; *v = scalar_.b; return S_OK; }
-    HRESULT WINAPI GetString(HSTRING *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = nullptr; if (type_ != PT_String) return TYPE_E_TYPEMISMATCH_; return dup_hstring_out(hstr_, v); }
+    HRESULT WINAPI GetString(HSTRING *v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; if (type_ != PT_String) return TYPE_E_TYPEMISMATCH_; return dup_hstring_out(hstr_, v); }
     HRESULT WINAPI GetGuid(GUID *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; memset(v, 0, sizeof(*v)); if (type_ != PT_Guid) return TYPE_E_TYPEMISMATCH_; *v = scalar_.guid; return S_OK; }
     HRESULT WINAPI GetDateTime(WinRtDateTime *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; memset(v, 0, sizeof(*v)); if (type_ != PT_DateTime) return TYPE_E_TYPEMISMATCH_; *v = scalar_.dt; return S_OK; }
     HRESULT WINAPI GetTimeSpan(WinRtTimeSpan *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; memset(v, 0, sizeof(*v)); if (type_ != PT_TimeSpan) return TYPE_E_TYPEMISMATCH_; *v = scalar_.ts; return S_OK; }
@@ -3358,8 +3392,7 @@ class PropertyValueFactory final : public tt::IActivationFactory {
             if (!obj) return E_OUTOFMEMORY;
             HRESULT hr = obj->set_pod_array(sz, val);
             if (hr < 0) { obj->Release(); return hr; }
-            *pv = obj;
-            return S_OK;
+            return tt::com_publish_owned(pv, obj);
         }
         HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
@@ -3369,25 +3402,25 @@ class PropertyValueFactory final : public tt::IActivationFactory {
         HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
 
         HRESULT WINAPI CreateEmpty(tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; return S_OK; }
-        HRESULT WINAPI CreateUInt8(uint8_t v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_UInt8); if (!o) return E_OUTOFMEMORY; o->set_u8(v); *pv = o; return S_OK; }
-        HRESULT WINAPI CreateInt16(int16_t v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_Int16); if (!o) return E_OUTOFMEMORY; o->set_i16(v); *pv = o; return S_OK; }
-        HRESULT WINAPI CreateUInt16(uint16_t v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_UInt16); if (!o) return E_OUTOFMEMORY; o->set_u16(v); *pv = o; return S_OK; }
-        HRESULT WINAPI CreateInt32(int32_t v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_Int32); if (!o) return E_OUTOFMEMORY; o->set_i32(v); *pv = o; return S_OK; }
-        HRESULT WINAPI CreateUInt32(uint32_t v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_UInt32); if (!o) return E_OUTOFMEMORY; o->set_u32(v); *pv = o; return S_OK; }
-        HRESULT WINAPI CreateInt64(int64_t v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_Int64); if (!o) return E_OUTOFMEMORY; o->set_i64(v); *pv = o; return S_OK; }
-        HRESULT WINAPI CreateUInt64(uint64_t v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_UInt64); if (!o) return E_OUTOFMEMORY; o->set_u64(v); *pv = o; return S_OK; }
-        HRESULT WINAPI CreateSingle(float v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_Single); if (!o) return E_OUTOFMEMORY; o->set_f32(v); *pv = o; return S_OK; }
-        HRESULT WINAPI CreateDouble(double v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_Double); if (!o) return E_OUTOFMEMORY; o->set_f64(v); *pv = o; return S_OK; }
-        HRESULT WINAPI CreateChar16(WCHAR v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_Char16); if (!o) return E_OUTOFMEMORY; o->set_ch16(v); *pv = o; return S_OK; }
-        HRESULT WINAPI CreateBoolean(uint8_t v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_Boolean); if (!o) return E_OUTOFMEMORY; o->set_bool(v); *pv = o; return S_OK; }
-        HRESULT WINAPI CreateString(HSTRING v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_String); if (!o) return E_OUTOFMEMORY; HRESULT hr = o->set_hstr(v); if (hr < 0) { o->Release(); return hr; } *pv = o; return S_OK; }
-        HRESULT WINAPI CreateInspectable(tt::IInspectable *v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; if (v && !tt_probe_com_iface(v, 3, true)) return E_INVALIDARG; if (v) { tt::AppCall app; v->AddRef(); } *pv = v; return S_OK; }
-        HRESULT WINAPI CreateGuid(GUID v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_Guid); if (!o) return E_OUTOFMEMORY; o->set_guid(v); *pv = o; return S_OK; }
-        HRESULT WINAPI CreateDateTime(WinRtDateTime v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_DateTime); if (!o) return E_OUTOFMEMORY; o->set_dt(v); *pv = o; return S_OK; }
-        HRESULT WINAPI CreateTimeSpan(WinRtTimeSpan v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_TimeSpan); if (!o) return E_OUTOFMEMORY; o->set_ts(v); *pv = o; return S_OK; }
-        HRESULT WINAPI CreatePoint(WinRtPoint v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_Point); if (!o) return E_OUTOFMEMORY; o->set_pt(v); *pv = o; return S_OK; }
-        HRESULT WINAPI CreateSize(WinRtSize v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_Size); if (!o) return E_OUTOFMEMORY; o->set_sz(v); *pv = o; return S_OK; }
-        HRESULT WINAPI CreateRect(WinRtRect v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_Rect); if (!o) return E_OUTOFMEMORY; o->set_rc(v); *pv = o; return S_OK; }
+        HRESULT WINAPI CreateUInt8(uint8_t v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_UInt8); if (!o) return E_OUTOFMEMORY; o->set_u8(v); return tt::com_publish_owned(pv, o); }
+        HRESULT WINAPI CreateInt16(int16_t v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_Int16); if (!o) return E_OUTOFMEMORY; o->set_i16(v); return tt::com_publish_owned(pv, o); }
+        HRESULT WINAPI CreateUInt16(uint16_t v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_UInt16); if (!o) return E_OUTOFMEMORY; o->set_u16(v); return tt::com_publish_owned(pv, o); }
+        HRESULT WINAPI CreateInt32(int32_t v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_Int32); if (!o) return E_OUTOFMEMORY; o->set_i32(v); return tt::com_publish_owned(pv, o); }
+        HRESULT WINAPI CreateUInt32(uint32_t v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_UInt32); if (!o) return E_OUTOFMEMORY; o->set_u32(v); return tt::com_publish_owned(pv, o); }
+        HRESULT WINAPI CreateInt64(int64_t v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_Int64); if (!o) return E_OUTOFMEMORY; o->set_i64(v); return tt::com_publish_owned(pv, o); }
+        HRESULT WINAPI CreateUInt64(uint64_t v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_UInt64); if (!o) return E_OUTOFMEMORY; o->set_u64(v); return tt::com_publish_owned(pv, o); }
+        HRESULT WINAPI CreateSingle(float v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_Single); if (!o) return E_OUTOFMEMORY; o->set_f32(v); return tt::com_publish_owned(pv, o); }
+        HRESULT WINAPI CreateDouble(double v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_Double); if (!o) return E_OUTOFMEMORY; o->set_f64(v); return tt::com_publish_owned(pv, o); }
+        HRESULT WINAPI CreateChar16(WCHAR v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_Char16); if (!o) return E_OUTOFMEMORY; o->set_ch16(v); return tt::com_publish_owned(pv, o); }
+        HRESULT WINAPI CreateBoolean(uint8_t v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_Boolean); if (!o) return E_OUTOFMEMORY; o->set_bool(v); return tt::com_publish_owned(pv, o); }
+        HRESULT WINAPI CreateString(HSTRING v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_String); if (!o) return E_OUTOFMEMORY; HRESULT hr = o->set_hstr(v); if (hr < 0) { o->Release(); return hr; } return tt::com_publish_owned(pv, o); }
+        HRESULT WINAPI CreateInspectable(tt::IInspectable *v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; if (v && !tt_probe_com_iface(v, 3, true)) return E_INVALIDARG; if (v) { tt::AppCall app; v->AddRef(); } return tt::com_publish_guest_owned(pv, v); }
+        HRESULT WINAPI CreateGuid(GUID v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_Guid); if (!o) return E_OUTOFMEMORY; o->set_guid(v); return tt::com_publish_owned(pv, o); }
+        HRESULT WINAPI CreateDateTime(WinRtDateTime v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_DateTime); if (!o) return E_OUTOFMEMORY; o->set_dt(v); return tt::com_publish_owned(pv, o); }
+        HRESULT WINAPI CreateTimeSpan(WinRtTimeSpan v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_TimeSpan); if (!o) return E_OUTOFMEMORY; o->set_ts(v); return tt::com_publish_owned(pv, o); }
+        HRESULT WINAPI CreatePoint(WinRtPoint v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_Point); if (!o) return E_OUTOFMEMORY; o->set_pt(v); return tt::com_publish_owned(pv, o); }
+        HRESULT WINAPI CreateSize(WinRtSize v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_Size); if (!o) return E_OUTOFMEMORY; o->set_sz(v); return tt::com_publish_owned(pv, o); }
+        HRESULT WINAPI CreateRect(WinRtRect v, tt::IInspectable **pv) override { if (!tt_probe_out_ptr((void **)pv)) return E_POINTER; auto *o = new (std::nothrow) PropertyValueImpl(PT_Rect); if (!o) return E_OUTOFMEMORY; o->set_rc(v); return tt::com_publish_owned(pv, o); }
 
         HRESULT WINAPI CreateUInt8Array(uint32_t sz, const uint8_t *v, tt::IInspectable **pv) override { return make_pod_arr(PT_UInt8Array, sz, v, pv); }
         HRESULT WINAPI CreateInt16Array(uint32_t sz, const int16_t *v, tt::IInspectable **pv) override { return make_pod_arr(PT_Int16Array, sz, v, pv); }
@@ -3407,8 +3440,7 @@ class PropertyValueFactory final : public tt::IActivationFactory {
             if (!o) return E_OUTOFMEMORY;
             HRESULT hr = o->set_str_array(sz, v);
             if (hr < 0) { o->Release(); return hr; }
-            *pv = o;
-            return S_OK;
+            return tt::com_publish_owned(pv, o);
         }
         HRESULT WINAPI CreateInspectableArray(uint32_t sz, tt::IInspectable *const *v, tt::IInspectable **pv) override
         {
@@ -3419,8 +3451,7 @@ class PropertyValueFactory final : public tt::IActivationFactory {
             HRESULT hr = o->set_obj_array(sz, v);
             o_undo.end();
             if (hr < 0) { o->Release(); return hr; }
-            *pv = o;
-            return S_OK;
+            return tt::com_publish_owned(pv, o);
         }
         HRESULT WINAPI CreateGuidArray(uint32_t sz, const GUID *v, tt::IInspectable **pv) override { return make_pod_arr(PT_GuidArray, sz, v, pv); }
         HRESULT WINAPI CreateDateTimeArray(uint32_t sz, const WinRtDateTime *v, tt::IInspectable **pv) override { return make_pod_arr(PT_DateTimeArray, sz, v, pv); }
@@ -3439,10 +3470,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
         if (id == IID_IPropertyValueStatics_) {
-            AddRef(); *ppv = static_cast<IPropertyValueStatics_ *>(&statics_); return S_OK;
+            return tt::com_publish(ppv, static_cast<IPropertyValueStatics_ *>(&statics_), this);
         }
         return E_NOINTERFACE;
     }
@@ -3515,8 +3546,7 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
                 if (RAND_bytes(b->bytes() + off, part) != 1) { b->Release(); return E_FAIL; }
                 off += (uint32_t)part;
             }
-            *buffer = b;
-            return S_OK;
+            return tt::com_publish_owned(buffer, b);
         }
         HRESULT WINAPI GenerateRandomNumber(uint32_t *value) override
         {
@@ -3532,14 +3562,12 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
             if (valueSize > 0 && (!value || !tt_mem_readable(value, valueSize))) return E_POINTER;
             auto *b = BufferImpl::make(valueSize, value, valueSize);
             if (!b) return E_OUTOFMEMORY;
-            *buffer = b;
-            return S_OK;
+            return tt::com_publish_owned(buffer, b);
         }
         HRESULT WINAPI CopyToByteArray(IBuffer_ *buffer, uint32_t *valueSize, uint8_t **value) override
         {
             if (!tt_probe_write_obj(valueSize) || !tt_probe_out_ptr((void **)value)) return E_POINTER;
             *valueSize = 0;
-            *value = nullptr;
             tt::TryBuf data;
             HRESULT hr = read_ibuffer_bytes(buffer, data);
             if (hr < 0) return hr;
@@ -3547,8 +3575,11 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
             uint8_t *dst = (uint8_t *)tt_CoTaskMemAlloc(data.size());
             if (!dst) return E_OUTOFMEMORY;
             memcpy(dst, data.data(), data.size());
-            *valueSize = (uint32_t)data.size();
-            *value = dst;
+            if (!wr_poke(valueSize, (uint32_t)data.size()) || !wr_poke(value, dst)) {
+                wr_poke(valueSize, 0u);
+                tt_CoTaskMemFree(dst);
+                return E_POINTER;
+            }
             return S_OK;
         }
         HRESULT WINAPI DecodeFromHexString(HSTRING value, IBuffer_ **buffer) override
@@ -3569,13 +3600,11 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
             auto *b = BufferImpl::make((uint32_t)nbytes, raw, (uint32_t)nbytes);
             free(raw);
             if (!b) return E_OUTOFMEMORY;
-            *buffer = b;
-            return S_OK;
+            return tt::com_publish_owned(buffer, b);
         }
         HRESULT WINAPI EncodeToHexString(IBuffer_ *buffer, HSTRING *value) override
         {
-            if (!tt_probe_write_obj(value)) return E_POINTER;
-            *value = nullptr;
+            if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
             if (!buffer) return S_OK;
             tt::TryBuf data;
             HRESULT hr = read_ibuffer_bytes(buffer, data);
@@ -3633,13 +3662,11 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
             if (!data.size()) return S_OK;   /* *buffer already NULL (Win26100) */
             auto *b = BufferImpl::make((uint32_t)data.size(), data.data(), (uint32_t)data.size());
             if (!b) return E_OUTOFMEMORY;
-            *buffer = b;
-            return S_OK;
+            return tt::com_publish_owned(buffer, b);
         }
         HRESULT WINAPI EncodeToBase64String(IBuffer_ *buffer, HSTRING *value) override
         {
-            if (!tt_probe_write_obj(value)) return E_POINTER;
-            *value = nullptr;
+            if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
             if (!buffer) return S_OK;
             tt::TryBuf data;
             HRESULT hr = read_ibuffer_bytes(buffer, data);
@@ -3673,13 +3700,11 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
             }
             auto *b = BufferImpl::make((uint32_t)data.size(), data.data(), (uint32_t)data.size());
             if (!b) return E_OUTOFMEMORY;
-            *buffer = b;
-            return S_OK;
+            return tt::com_publish_owned(buffer, b);
         }
         HRESULT WINAPI ConvertBinaryToString(int32_t encoding, IBuffer_ *buffer, HSTRING *value) override
         {
-            if (!tt_probe_write_obj(value)) return E_POINTER;
-            *value = nullptr;
+            if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
             tt::TryBuf data;
             HRESULT hr = read_ibuffer_bytes(buffer, data);
             if (hr < 0) return hr;
@@ -3720,10 +3745,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
         if (id == IID_ICryptographicBufferStatics_) {
-            AddRef(); *ppv = static_cast<ICryptographicBufferStatics_ *>(&statics_); return S_OK;
+            return tt::com_publish(ppv, static_cast<ICryptographicBufferStatics_ *>(&statics_), this);
         }
         return E_NOINTERFACE;
     }
@@ -3762,7 +3787,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IKeyCredentialRetrievalResult_) {
-            AddRef(); *ppv = static_cast<IKeyCredentialRetrievalResult_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IKeyCredentialRetrievalResult_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -3838,10 +3863,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
         if (id == IID_IKeyCredentialManagerStatics_) {
-            AddRef(); *ppv = static_cast<IKeyCredentialManagerStatics_ *>(&statics_); return S_OK;
+            return tt::com_publish(ppv, static_cast<IKeyCredentialManagerStatics_ *>(&statics_), this);
         }
         return E_NOINTERFACE;
     }
@@ -3989,10 +4014,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_ILanguage_) {
-            AddRef(); *ppv = static_cast<ILanguage_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<ILanguage_ *>(this), this);
         }
         if (id == IID_ILanguage2_) {
-            AddRef(); *ppv = static_cast<ILanguage2_ *>(&lang2_); return S_OK;
+            return tt::com_publish(ppv, static_cast<ILanguage2_ *>(&lang2_), this);
         }
         return E_NOINTERFACE;
     }
@@ -4082,11 +4107,11 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_ILanguageFactory_) { AddRef(); *ppv = static_cast<ILanguageFactory_ *>(&factory_); return S_OK; }
-        if (id == IID_ILanguageStatics_) { AddRef(); *ppv = static_cast<ILanguageStatics_ *>(&statics_); return S_OK; }
-        if (id == IID_ILanguageStatics2_) { AddRef(); *ppv = static_cast<ILanguageStatics2_ *>(&statics2_); return S_OK; }
+        if (id == IID_ILanguageFactory_) { return tt::com_publish(ppv, static_cast<ILanguageFactory_ *>(&factory_), this); }
+        if (id == IID_ILanguageStatics_) { return tt::com_publish(ppv, static_cast<ILanguageStatics_ *>(&statics_), this); }
+        if (id == IID_ILanguageStatics2_) { return tt::com_publish(ppv, static_cast<ILanguageStatics2_ *>(&statics2_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -4167,7 +4192,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IGeographicRegion_) {
-            AddRef(); *ppv = static_cast<IGeographicRegion_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IGeographicRegion_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -4187,8 +4212,7 @@ public:
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         auto *vec = new (std::nothrow) StringVectorView({ currency_ });
         if (!vec) return E_OUTOFMEMORY;
-        *v = vec;
-        return S_OK;
+        return tt::com_publish_owned(v, vec);
     }
 };
 
@@ -4240,10 +4264,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IGeographicRegionFactory_) { AddRef(); *ppv = static_cast<IGeographicRegionFactory_ *>(&factory_); return S_OK; }
-        if (id == IID_IGeographicRegionStatics_) { AddRef(); *ppv = static_cast<IGeographicRegionStatics_ *>(&statics_); return S_OK; }
+        if (id == IID_IGeographicRegionFactory_) { return tt::com_publish(ppv, static_cast<IGeographicRegionFactory_ *>(&factory_), this); }
+        if (id == IID_IGeographicRegionStatics_) { return tt::com_publish(ppv, static_cast<IGeographicRegionStatics_ *>(&statics_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -4338,10 +4362,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IApplicationLanguagesStatics_) { AddRef(); *ppv = static_cast<IApplicationLanguagesStatics_ *>(&statics_); return S_OK; }
-        if (id == IID_IApplicationLanguagesStatics2_) { AddRef(); *ppv = static_cast<IApplicationLanguagesStatics2_ *>(&statics2_); return S_OK; }
+        if (id == IID_IApplicationLanguagesStatics_) { return tt::com_publish(ppv, static_cast<IApplicationLanguagesStatics_ *>(&statics_), this); }
+        if (id == IID_IApplicationLanguagesStatics2_) { return tt::com_publish(ppv, static_cast<IApplicationLanguagesStatics2_ *>(&statics2_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -4401,9 +4425,9 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IGlobalizationPreferencesStatics_) { AddRef(); *ppv = static_cast<IGlobalizationPreferencesStatics_ *>(&statics_); return S_OK; }
+        if (id == IID_IGlobalizationPreferencesStatics_) { return tt::com_publish(ppv, static_cast<IGlobalizationPreferencesStatics_ *>(&statics_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -4452,7 +4476,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IAdvancedColorInfo_) {
-            AddRef(); *ppv = static_cast<IAdvancedColorInfo_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IAdvancedColorInfo_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -4503,7 +4527,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -4621,8 +4645,7 @@ class DisplayInformationImpl final : public IDisplayInformation_ {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             auto *aci = new (std::nothrow) AdvancedColorInfoImpl();
             if (!aci) return E_OUTOFMEMORY;
-            *v = aci;
-            return S_OK;
+            return tt::com_publish_owned(v, aci);
         }
         HRESULT WINAPI add_AdvancedColorInfoChanged(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
         HRESULT WINAPI remove_AdvancedColorInfoChanged(EventRegistrationToken) override { return S_OK; }
@@ -4640,12 +4663,12 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IDisplayInformation_) {
-            AddRef(); *ppv = static_cast<IDisplayInformation_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IDisplayInformation_ *>(this), this);
         }
-        if (id == IID_IDisplayInformation2_) { AddRef(); *ppv = static_cast<IDisplayInformation2_ *>(&d2_); return S_OK; }
-        if (id == IID_IDisplayInformation3_) { AddRef(); *ppv = static_cast<IDisplayInformation3_ *>(&d3_); return S_OK; }
-        if (id == IID_IDisplayInformation4_) { AddRef(); *ppv = static_cast<IDisplayInformation4_ *>(&d4_); return S_OK; }
-        if (id == IID_IDisplayInformation5_) { AddRef(); *ppv = static_cast<IDisplayInformation5_ *>(&d5_); return S_OK; }
+        if (id == IID_IDisplayInformation2_) { return tt::com_publish(ppv, static_cast<IDisplayInformation2_ *>(&d2_), this); }
+        if (id == IID_IDisplayInformation3_) { return tt::com_publish(ppv, static_cast<IDisplayInformation3_ *>(&d3_), this); }
+        if (id == IID_IDisplayInformation4_) { return tt::com_publish(ppv, static_cast<IDisplayInformation4_ *>(&d4_), this); }
+        if (id == IID_IDisplayInformation5_) { return tt::com_publish(ppv, static_cast<IDisplayInformation5_ *>(&d5_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -4696,8 +4719,7 @@ class DisplayInformationFactory final : public tt::IActivationFactory {
             if (!tt_probe_out_ptr((void **)cur)) return E_POINTER;
             auto *d = new (std::nothrow) DisplayInformationImpl();
             if (!d) return E_OUTOFMEMORY;
-            *cur = d;
-            return S_OK;
+            return tt::com_publish_owned(cur, d);
         }
         HRESULT WINAPI get_AutoRotationPreferences(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = __atomic_load_n(&outer->auto_rot_, __ATOMIC_ACQUIRE); return S_OK; }
         HRESULT WINAPI put_AutoRotationPreferences(int32_t v) override { __atomic_store_n(&outer->auto_rot_, v, __ATOMIC_RELEASE); return S_OK; }
@@ -4714,9 +4736,9 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IDisplayInformationStatics_) { AddRef(); *ppv = static_cast<IDisplayInformationStatics_ *>(&statics_); return S_OK; }
+        if (id == IID_IDisplayInformationStatics_) { return tt::com_publish(ppv, static_cast<IDisplayInformationStatics_ *>(&statics_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -4761,9 +4783,9 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_ICoreWindowStatic_) { AddRef(); *ppv = static_cast<ICoreWindowStatic_ *>(&statics_); return S_OK; }
+        if (id == IID_ICoreWindowStatic_) { return tt::com_publish(ppv, static_cast<ICoreWindowStatic_ *>(&statics_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -4866,10 +4888,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_ICoreInputSourceBase_) {
-            AddRef(); *ppv = static_cast<ICoreInputSourceBase_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<ICoreInputSourceBase_ *>(this), this);
         }
         if (id == IID_ICoreInputInterop_) {
-            AddRef(); *ppv = static_cast<ICoreInputInterop_ *>(&interop_); return S_OK;
+            return tt::com_publish(ppv, static_cast<ICoreInputInterop_ *>(&interop_), this);
         }
         return E_NOINTERFACE;
     }
@@ -5004,10 +5026,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IDesignModeStatics_) { AddRef(); *ppv = static_cast<IDesignModeStatics_ *>(&s1_); return S_OK; }
-        if (id == IID_IDesignModeStatics2_) { AddRef(); *ppv = static_cast<IDesignModeStatics2_ *>(&s2_); return S_OK; }
+        if (id == IID_IDesignModeStatics_) { return tt::com_publish(ppv, static_cast<IDesignModeStatics_ *>(&s1_), this); }
+        if (id == IID_IDesignModeStatics2_) { return tt::com_publish(ppv, static_cast<IDesignModeStatics2_ *>(&s2_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -5049,9 +5071,9 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IPackageStatics_) { AddRef(); *ppv = static_cast<IPackageStatics_ *>(&statics_); return S_OK; }
+        if (id == IID_IPackageStatics_) { return tt::com_publish(ppv, static_cast<IPackageStatics_ *>(&statics_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -5145,8 +5167,7 @@ class ThreadPoolFactory final : public tt::IActivationFactory {
                 /* Fallback: run inline so caller never hangs */
                 tp_worker_proc(ctx);
             }
-            *operation = act;
-            return S_OK;
+            return tt::com_publish_owned(operation, act);
         }
         HRESULT WINAPI RunWithPriorityAsync(IWorkItemHandler_ *handler, int32_t priority, IAsyncAction_ **op) override
         {
@@ -5171,9 +5192,9 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IThreadPoolStatics_) { AddRef(); *ppv = static_cast<IThreadPoolStatics_ *>(&statics_); return S_OK; }
+        if (id == IID_IThreadPoolStatics_) { return tt::com_publish(ppv, static_cast<IThreadPoolStatics_ *>(&statics_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -5258,7 +5279,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IToastNotification_) {
-            AddRef(); *ppv = static_cast<IToastNotification_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IToastNotification_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -5335,9 +5356,9 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IToastNotificationFactory_) { AddRef(); *ppv = static_cast<IToastNotificationFactory_ *>(&factory_); return S_OK; }
+        if (id == IID_IToastNotificationFactory_) { return tt::com_publish(ppv, static_cast<IToastNotificationFactory_ *>(&factory_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -5358,7 +5379,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IToastNotifier_) {
-            AddRef(); *ppv = static_cast<IToastNotifier_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IToastNotifier_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -5377,8 +5398,7 @@ public:
         if (!tt_probe_out_ptr((void **)res)) return E_POINTER;
         auto *v = new (std::nothrow) EmptyVectorView<tt::IInspectable *>(IID_IVectorView_SchedToast, IID_IIterable_SchedToast, IID_IIterator_SchedToast);
         if (!v) return E_OUTOFMEMORY;
-        *res = v;
-        return S_OK;
+        return tt::com_publish_owned(res, v);
     }
 };
 
@@ -5397,8 +5417,7 @@ class ToastNotificationManagerFactory final : public tt::IActivationFactory {
             if (!tt_probe_out_ptr((void **)res)) return E_POINTER;
             auto *n = new (std::nothrow) ToastNotifierImpl();
             if (!n) return E_OUTOFMEMORY;
-            *res = n;
-            return S_OK;
+            return tt::com_publish_owned(res, n);
         }
         HRESULT WINAPI CreateToastNotifierWithId(HSTRING, IToastNotifier_ **res) override { return CreateToastNotifier(res); }
         HRESULT WINAPI GetTemplateContent(int32_t tmpl, tt::IInspectable **res) override
@@ -5416,9 +5435,9 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IToastNotificationManagerStatics_) { AddRef(); *ppv = static_cast<IToastNotificationManagerStatics_ *>(&statics_); return S_OK; }
+        if (id == IID_IToastNotificationManagerStatics_) { return tt::com_publish(ppv, static_cast<IToastNotificationManagerStatics_ *>(&statics_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -5491,10 +5510,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IColorHelperStatics_) { AddRef(); *ppv = static_cast<IColorHelperStatics_ *>(&s1_); return S_OK; }
-        if (id == IID_IColorHelperStatics2_) { AddRef(); *ppv = static_cast<IColorHelperStatics2_ *>(&s2_); return S_OK; }
+        if (id == IID_IColorHelperStatics_) { return tt::com_publish(ppv, static_cast<IColorHelperStatics_ *>(&s1_), this); }
+        if (id == IID_IColorHelperStatics2_) { return tt::com_publish(ppv, static_cast<IColorHelperStatics2_ *>(&s2_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -5603,9 +5622,9 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IJsonValue_) {
-            AddRef(); *ppv = static_cast<IJsonValue_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IJsonValue_ *>(this), this);
         }
-        if (id == IID_IStringable_) { AddRef(); *ppv = static_cast<IStringable_ *>(&strable_); return S_OK; }
+        if (id == IID_IStringable_) { return tt::com_publish(ppv, static_cast<IStringable_ *>(&strable_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -5626,7 +5645,7 @@ public:
         }
         return make_hstring_u16_out(json_escape_u16(str_), v);
     }
-    HRESULT WINAPI GetString(HSTRING *v) override { if (type_ != 3) return E_ILLEGAL_METHOD_CALL_; if (!tt_probe_write_obj(v)) return E_POINTER; *v = nullptr; return make_hstring_u16_out(str_, v); }
+    HRESULT WINAPI GetString(HSTRING *v) override { if (type_ != 3) return E_ILLEGAL_METHOD_CALL_; if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return make_hstring_u16_out(str_, v); }
     HRESULT WINAPI GetNumber(double *v) override { if (type_ != 2) return E_ILLEGAL_METHOD_CALL_; if (!tt_probe_write_obj(v)) return E_POINTER; *v = num_; return S_OK; }
     HRESULT WINAPI GetBoolean(uint8_t *v) override { if (type_ != 1) return E_ILLEGAL_METHOD_CALL_; if (!tt_probe_write_obj(v)) return E_POINTER; *v = b_; return S_OK; }
     HRESULT WINAPI GetArray(IJsonArray_ **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return E_ILLEGAL_METHOD_CALL_; }
@@ -5657,11 +5676,11 @@ class JsonObjectImpl final : public IJsonObject_ {
         HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
         HRESULT WINAPI get_ValueType(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 5 /* Object */; return S_OK; }
         HRESULT WINAPI Stringify(HSTRING *v) override { return outer->stringify_impl(v); }
-        HRESULT WINAPI GetString(HSTRING *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = nullptr; return E_ILLEGAL_METHOD_CALL_; }
+        HRESULT WINAPI GetString(HSTRING *v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return E_ILLEGAL_METHOD_CALL_; }
         HRESULT WINAPI GetNumber(double *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; return E_ILLEGAL_METHOD_CALL_; }
         HRESULT WINAPI GetBoolean(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; return E_ILLEGAL_METHOD_CALL_; }
         HRESULT WINAPI GetArray(IJsonArray_ **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return E_ILLEGAL_METHOD_CALL_; }
-        HRESULT WINAPI GetObject(IJsonObject_ **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; outer->AddRef(); *v = outer; return S_OK; }
+        HRESULT WINAPI GetObject(IJsonObject_ **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return tt::com_publish(v, outer); }
     };
     struct StringableTearOff final : IStringable_ {
         JsonObjectImpl *outer;
@@ -5783,8 +5802,7 @@ public:
     JsonObjectImpl() { val_.outer = this; strable_.outer = this; }
     WINAPI HRESULT stringify_impl(HSTRING *v)
     {
-        if (!tt_probe_write_obj(v)) return E_POINTER;
-        *v = nullptr;
+        if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         JsonDepthGuard dg;
         if (!dg.ok) return E_FAIL;
         SelfPin self_pin(static_cast<IJsonObject_ *>(this));
@@ -5845,10 +5863,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IJsonObject_) {
-            AddRef(); *ppv = static_cast<IJsonObject_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IJsonObject_ *>(this), this);
         }
-        if (id == IID_IJsonValue_) { AddRef(); *ppv = static_cast<IJsonValue_ *>(&val_); return S_OK; }
-        if (id == IID_IStringable_) { AddRef(); *ppv = static_cast<IStringable_ *>(&strable_); return S_OK; }
+        if (id == IID_IJsonValue_) { return tt::com_publish(ppv, static_cast<IJsonValue_ *>(&val_), this); }
+        if (id == IID_IStringable_) { return tt::com_publish(ppv, static_cast<IStringable_ *>(&strable_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -5966,8 +5984,7 @@ public:
     }
     HRESULT WINAPI GetNamedString(HSTRING name, HSTRING *v) override
     {
-        if (!tt_probe_write_obj(v)) return E_POINTER;
-        *v = nullptr;
+        if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         IJsonValue_ *e = nullptr;
         HRESULT hr = find_key_addref(name, &e);
         if (hr < 0) return hr;
@@ -6019,10 +6036,10 @@ class JsonArrayImpl final : public IJsonArray_ {
         HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
         HRESULT WINAPI get_ValueType(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 4 /* Array */; return S_OK; }
         HRESULT WINAPI Stringify(HSTRING *v) override { return outer->stringify_impl(v); }
-        HRESULT WINAPI GetString(HSTRING *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = nullptr; return E_ILLEGAL_METHOD_CALL_; }
+        HRESULT WINAPI GetString(HSTRING *v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return E_ILLEGAL_METHOD_CALL_; }
         HRESULT WINAPI GetNumber(double *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; return E_ILLEGAL_METHOD_CALL_; }
         HRESULT WINAPI GetBoolean(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; return E_ILLEGAL_METHOD_CALL_; }
-        HRESULT WINAPI GetArray(IJsonArray_ **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; outer->AddRef(); *v = outer; return S_OK; }
+        HRESULT WINAPI GetArray(IJsonArray_ **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return tt::com_publish(v, outer); }
         HRESULT WINAPI GetObject(IJsonObject_ **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return E_ILLEGAL_METHOD_CALL_; }
     };
     struct StringableTearOff final : IStringable_ {
@@ -6082,8 +6099,7 @@ public:
     JsonArrayImpl() { val_.outer = this; strable_.outer = this; }
     WINAPI HRESULT stringify_impl(HSTRING *v)
     {
-        if (!tt_probe_write_obj(v)) return E_POINTER;
-        *v = nullptr;
+        if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         JsonDepthGuard dg;
         if (!dg.ok) return E_FAIL;
         SelfPin self_pin(static_cast<IJsonArray_ *>(this));
@@ -6131,10 +6147,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IJsonArray_) {
-            AddRef(); *ppv = static_cast<IJsonArray_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IJsonArray_ *>(this), this);
         }
-        if (id == IID_IJsonValue_) { AddRef(); *ppv = static_cast<IJsonValue_ *>(&val_); return S_OK; }
-        if (id == IID_IStringable_) { AddRef(); *ppv = static_cast<IStringable_ *>(&strable_); return S_OK; }
+        if (id == IID_IJsonValue_) { return tt::com_publish(ppv, static_cast<IJsonValue_ *>(&val_), this); }
+        if (id == IID_IStringable_) { return tt::com_publish(ppv, static_cast<IStringable_ *>(&strable_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -6143,9 +6159,9 @@ public:
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Data.Json.JsonArray", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
 
-    HRESULT WINAPI GetObjectAt(uint32_t idx, IJsonObject_ **v) override { if (!v) return E_INVALIDARG; if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = nullptr; return call_item_at(idx, [&](IJsonValue_ *e) { return e->GetObject(v); }); }
-    HRESULT WINAPI GetArrayAt(uint32_t idx, IJsonArray_ **v) override { if (!v) return E_INVALIDARG; if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = nullptr; return call_item_at(idx, [&](IJsonValue_ *e) { return e->GetArray(v); }); }
-    HRESULT WINAPI GetStringAt(uint32_t idx, HSTRING *v) override { if (!v) return E_INVALIDARG; if (!tt_probe_write_obj(v)) return E_POINTER; *v = nullptr; return call_item_at(idx, [&](IJsonValue_ *e) { return e->GetString(v); }); }
+    HRESULT WINAPI GetObjectAt(uint32_t idx, IJsonObject_ **v) override { if (!v) return E_INVALIDARG; if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return call_item_at(idx, [&](IJsonValue_ *e) { return e->GetObject(v); }); }
+    HRESULT WINAPI GetArrayAt(uint32_t idx, IJsonArray_ **v) override { if (!v) return E_INVALIDARG; if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return call_item_at(idx, [&](IJsonValue_ *e) { return e->GetArray(v); }); }
+    HRESULT WINAPI GetStringAt(uint32_t idx, HSTRING *v) override { if (!v) return E_INVALIDARG; if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return call_item_at(idx, [&](IJsonValue_ *e) { return e->GetString(v); }); }
     HRESULT WINAPI GetNumberAt(uint32_t idx, double *v) override { if (!v) return E_INVALIDARG; if (!tt_probe_write_obj(v)) return E_POINTER; return call_item_at(idx, [&](IJsonValue_ *e) { return e->GetNumber(v); }); }
     HRESULT WINAPI GetBooleanAt(uint32_t idx, uint8_t *v) override { if (!v) return E_INVALIDARG; if (!tt_probe_write_obj(v)) return E_POINTER; return call_item_at(idx, [&](IJsonValue_ *e) { return e->GetBoolean(v); }); }
     HRESULT push_item_steal(IJsonValue_ *v)
@@ -6218,8 +6234,7 @@ struct JsonU16Parser {
             if (hr < 0) return hr;
             IJsonValue_ *v = JsonValueImpl::make_str(std::move(str));
             if (!v) return E_OUTOFMEMORY;
-            *out = v;
-            return S_OK;
+            return tt::com_publish_owned(out, v);
         }
         if (c == u'{') {
             if (tt_stack_ends(32768)) return WEB_E_INVALID_JSON_STRING_;
@@ -6294,22 +6309,19 @@ struct JsonU16Parser {
             pos += 4;
             IJsonValue_ *v = JsonValueImpl::make_bool(1);
             if (!v) return E_OUTOFMEMORY;
-            *out = v;
-            return S_OK;
+            return tt::com_publish_owned(out, v);
         }
         if (pos + 5 <= s.size() && s.compare(pos, 5, u"false") == 0) {
             pos += 5;
             IJsonValue_ *v = JsonValueImpl::make_bool(0);
             if (!v) return E_OUTOFMEMORY;
-            *out = v;
-            return S_OK;
+            return tt::com_publish_owned(out, v);
         }
         if (pos + 4 <= s.size() && s.compare(pos, 4, u"null") == 0) {
             pos += 4;
             IJsonValue_ *v = JsonValueImpl::make_null();
             if (!v) return E_OUTOFMEMORY;
-            *out = v;
-            return S_OK;
+            return tt::com_publish_owned(out, v);
         }
         /* Number (RFC 8259) */
         size_t start = pos;
@@ -6343,8 +6355,7 @@ struct JsonU16Parser {
         if (errno == ERANGE || !std::isfinite(d)) return WEB_E_INVALID_JSON_NUMBER_;
         IJsonValue_ *v = JsonValueImpl::make_num(d);
         if (!v) return E_OUTOFMEMORY;
-        *out = v;
-        return S_OK;
+        return tt::com_publish_owned(out, v);
     }
 };
 
@@ -6452,9 +6463,9 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IJsonValueStatics_) { AddRef(); *ppv = static_cast<IJsonValueStatics_ *>(&statics_); return S_OK; }
+        if (id == IID_IJsonValueStatics_) { return tt::com_publish(ppv, static_cast<IJsonValueStatics_ *>(&statics_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -6475,7 +6486,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -6501,7 +6512,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -6553,9 +6564,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IAccessibilitySettings_) {
-            AddRef(); *ppv = static_cast<IAccessibilitySettings_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IAccessibilitySettings_ *>(this), this);
         }
-        if (id == IID_IWeakReferenceSource_) { AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_); return S_OK; }
+        if (id == IID_IWeakReferenceSource_) { return tt::com_publish(ppv, static_cast<IWeakReferenceSource_ *>(&weak_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -6578,7 +6589,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -6617,7 +6628,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IInputPane_) {
-            AddRef(); *ppv = static_cast<IInputPane_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IInputPane_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -6664,10 +6675,10 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IInputPaneStatics_) { AddRef(); *ppv = static_cast<IInputPaneStatics_ *>(&s1_); return S_OK; }
-        if (id == IID_IInputPaneStatics2_) { AddRef(); *ppv = static_cast<IInputPaneStatics2_ *>(&s2_); return S_OK; }
+        if (id == IID_IInputPaneStatics_) { return tt::com_publish(ppv, static_cast<IInputPaneStatics_ *>(&s1_), this); }
+        if (id == IID_IInputPaneStatics2_) { return tt::com_publish(ppv, static_cast<IInputPaneStatics2_ *>(&s2_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -6810,11 +6821,11 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IUISettings_) {
-            AddRef(); *ppv = static_cast<IUISettings_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IUISettings_ *>(this), this);
         }
-        if (id == IID_IUISettings2_) { AddRef(); *ppv = static_cast<IUISettings2_ *>(&s2_); return S_OK; }
-        if (id == IID_IUISettings3_) { AddRef(); *ppv = static_cast<IUISettings3_ *>(&s3_); return S_OK; }
-        if (id == IID_IWeakReferenceSource_) { AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_); return S_OK; }
+        if (id == IID_IUISettings2_) { return tt::com_publish(ppv, static_cast<IUISettings2_ *>(&s2_), this); }
+        if (id == IID_IUISettings3_) { return tt::com_publish(ppv, static_cast<IUISettings3_ *>(&s3_), this); }
+        if (id == IID_IWeakReferenceSource_) { return tt::com_publish(ppv, static_cast<IWeakReferenceSource_ *>(&weak_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -6867,7 +6878,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -6899,7 +6910,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IUIViewSettings_) {
-            AddRef(); *ppv = static_cast<IUIViewSettings_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IUIViewSettings_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -6932,9 +6943,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IUIViewSettingsStatics_) { AddRef(); *ppv = static_cast<IUIViewSettingsStatics_ *>(&s1_); return S_OK; }
+        if (id == IID_IUIViewSettingsStatics_) { return tt::com_publish(ppv, static_cast<IUIViewSettingsStatics_ *>(&s1_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -7044,12 +7055,12 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_ICoreInputView_) {
-            AddRef(); *ppv = static_cast<ICoreInputView_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<ICoreInputView_ *>(this), this);
         }
-        if (id == IID_IWeakReferenceSource_) { AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_); return S_OK; }
-        if (id == IID_ICoreInputView2_) { AddRef(); *ppv = static_cast<ICoreInputView2_ *>(&v2_); return S_OK; }
-        if (id == IID_ICoreInputView3_) { AddRef(); *ppv = static_cast<ICoreInputView3_ *>(&v3_); return S_OK; }
-        if (id == IID_ICoreInputView4_) { AddRef(); *ppv = static_cast<ICoreInputView4_ *>(&v4_); return S_OK; }
+        if (id == IID_IWeakReferenceSource_) { return tt::com_publish(ppv, static_cast<IWeakReferenceSource_ *>(&weak_), this); }
+        if (id == IID_ICoreInputView2_) { return tt::com_publish(ppv, static_cast<ICoreInputView2_ *>(&v2_), this); }
+        if (id == IID_ICoreInputView3_) { return tt::com_publish(ppv, static_cast<ICoreInputView3_ *>(&v3_), this); }
+        if (id == IID_ICoreInputView4_) { return tt::com_publish(ppv, static_cast<ICoreInputView4_ *>(&v4_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -7099,10 +7110,10 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_ICoreInputViewStatics_) { AddRef(); *ppv = static_cast<ICoreInputViewStatics_ *>(&s1_); return S_OK; }
-        if (id == IID_ICoreInputViewStatics2_) { AddRef(); *ppv = static_cast<ICoreInputViewStatics2_ *>(&s2_); return S_OK; }
+        if (id == IID_ICoreInputViewStatics_) { return tt::com_publish(ppv, static_cast<ICoreInputViewStatics_ *>(&s1_), this); }
+        if (id == IID_ICoreInputViewStatics2_) { return tt::com_publish(ppv, static_cast<ICoreInputViewStatics2_ *>(&s2_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -7239,7 +7250,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_ICoreTextEditContext_) {
-            AddRef(); *ppv = static_cast<ICoreTextEditContext_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<ICoreTextEditContext_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -7305,7 +7316,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_ICoreTextServicesManager_) {
-            AddRef(); *ppv = static_cast<ICoreTextServicesManager_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<ICoreTextServicesManager_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -7345,9 +7356,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_ICoreTextServicesManagerStatics_) { AddRef(); *ppv = static_cast<ICoreTextServicesManagerStatics_ *>(&s1_); return S_OK; }
+        if (id == IID_ICoreTextServicesManagerStatics_) { return tt::com_publish(ppv, static_cast<ICoreTextServicesManagerStatics_ *>(&s1_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -7395,9 +7406,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_ICoreDragDropManager_) {
-            AddRef(); *ppv = static_cast<ICoreDragDropManager_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<ICoreDragDropManager_ *>(this), this);
         }
-        if (id == IID_IWeakReferenceSource_) { AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_); return S_OK; }
+        if (id == IID_IWeakReferenceSource_) { return tt::com_publish(ppv, static_cast<IWeakReferenceSource_ *>(&weak_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -7457,10 +7468,10 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_ICoreDragDropManagerStatics_) { AddRef(); *ppv = static_cast<ICoreDragDropManagerStatics_ *>(&s1_); return S_OK; }
-        if (id == IID_IDragDropManagerInterop_) { AddRef(); *ppv = static_cast<IDragDropManagerInterop_ *>(&interop_); return S_OK; }
+        if (id == IID_ICoreDragDropManagerStatics_) { return tt::com_publish(ppv, static_cast<ICoreDragDropManagerStatics_ *>(&s1_), this); }
+        if (id == IID_IDragDropManagerInterop_) { return tt::com_publish(ppv, static_cast<IDragDropManagerInterop_ *>(&interop_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -7502,9 +7513,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IIsoWinEnvHostStatics_) { AddRef(); *ppv = static_cast<IIsolatedWindowsEnvironmentHostStatics_ *>(&s1_); return S_OK; }
+        if (id == IID_IIsoWinEnvHostStatics_) { return tt::com_publish(ppv, static_cast<IIsolatedWindowsEnvironmentHostStatics_ *>(&s1_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -7554,7 +7565,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IDeviceAccessInformation_) {
-            AddRef(); *ppv = static_cast<IDeviceAccessInformation_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IDeviceAccessInformation_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -7591,9 +7602,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IDeviceAccessInformationStatics_) { AddRef(); *ppv = static_cast<IDeviceAccessInformationStatics_ *>(&s1_); return S_OK; }
+        if (id == IID_IDeviceAccessInformationStatics_) { return tt::com_publish(ppv, static_cast<IDeviceAccessInformationStatics_ *>(&s1_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -7703,7 +7714,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_DevKVP_HStr_Insp_) {
-            AddRef(); *ppv = static_cast<IDevKVP_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IDevKVP_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -7738,7 +7749,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_DevIterator_KVP_HStr_Insp_) {
-            AddRef(); *ppv = static_cast<IDevIterKVP_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IDevIterKVP_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -7763,9 +7774,9 @@ public:
     }
     HRESULT WINAPI GetMany(uint32_t cap, IDevKVP_ **out, uint32_t *actual) override
     {
-        if (!tt_probe_write_obj(actual)) return E_POINTER;
-        *actual = 0;
-        if (cap && (!tt_probe_write_array(out, cap, sizeof(void *)) || !zero_out(out, (size_t)cap * sizeof(void *))))
+        if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
+        size_t bytes = 0;
+        if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !zero_out(out, bytes)))
             return E_POINTER;
         size_t avail = idx_ < items_.size() ? (items_.size() - idx_) : 0u;
         size_t want = (size_t)cap < avail ? (size_t)cap : avail;
@@ -7781,16 +7792,13 @@ public:
             tmp.push_back(kv);
         }
         uint32_t got = (uint32_t)want;
-        if (!tt_probe_write_array(out, want, sizeof(IDevKVP_ *))) {
+        if (!tt_probe_poke_copy(out, tmp.data(), want * sizeof(IDevKVP_ *))) {
+            (void)wr_poke_zero(out, want * sizeof(IDevKVP_ *));
             for (auto *p : tmp) p->Release();
             return E_POINTER;
         }
         if (!wr_poke(actual, got)) {
-            for (auto *p : tmp) p->Release();
-            return E_POINTER;
-        }
-        if (!tt_probe_poke_copy(out, tmp.data(), want * sizeof(IDevKVP_ *))) {
-            wr_poke(actual, 0u);
+            (void)wr_poke_zero(out, want * sizeof(IDevKVP_ *));
             for (auto *p : tmp) p->Release();
             return E_POINTER;
         }
@@ -7824,10 +7832,10 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_DevMapView_HStr_Insp_) {
-            AddRef(); *ppv = static_cast<IDevMapView_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IDevMapView_ *>(this), this);
         }
         if (id == IID_DevIterable_KVP_HStr_Insp_) {
-            AddRef(); *ppv = static_cast<IDevIterableKVP_ *>(&iter_); return S_OK;
+            return tt::com_publish(ppv, static_cast<IDevIterableKVP_ *>(&iter_), this);
         }
         return E_NOINTERFACE;
     }
@@ -7885,7 +7893,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IDeviceInformation_) {
-            AddRef(); *ppv = static_cast<IDeviceInformation_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IDeviceInformation_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -7933,7 +7941,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IIterator_DeviceInfo) {
-            AddRef(); *ppv = static_cast<IIterator_<tt::IInspectable *> *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IIterator_<tt::IInspectable *> *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -7946,9 +7954,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         if (idx_ >= items_.size()) return E_BOUNDS;
-        items_[idx_]->AddRef();
-        *v = items_[idx_];
-        return S_OK;
+        return tt::com_publish(v, items_[idx_]);
     }
     HRESULT WINAPI get_HasCurrent(uint8_t *h) override { if (!tt_probe_write_obj(h)) return E_POINTER; *h = idx_ < items_.size() ? 1 : 0; return S_OK; }
     HRESULT WINAPI MoveNext(uint8_t *h) override
@@ -7960,12 +7966,26 @@ public:
     }
     HRESULT WINAPI GetMany(uint32_t cap, tt::IInspectable **out, uint32_t *actual) override
     {
-        if (!tt_probe_write_obj(actual)) return E_POINTER;
-        *actual = 0;
-        if (cap && !tt_probe_write_array(out, cap, sizeof(void *))) return E_POINTER;
+        if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
+        size_t bytes = 0;
+        if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !zero_out(out, bytes))) return E_POINTER;
+        auto *const *elems = items_.data();
+        size_t cnt = items_.size();
+        size_t start_idx = idx_;
         uint32_t n = 0;
-        while (n < cap && idx_ < items_.size()) { items_[idx_]->AddRef(); out[n++] = items_[idx_++]; }
-        *actual = n;
+        while (n < cap && idx_ < cnt) {
+            if (tt::com_publish(&out[n], elems[idx_]) < 0) {
+                for (uint32_t j = 0; j < n; j++) { wr_poke(&out[j], (tt::IInspectable *)nullptr); elems[start_idx + j]->Release(); }
+                idx_ = start_idx;
+                return E_POINTER;
+            }
+            n++; idx_++;
+        }
+        if (!wr_poke(actual, n)) {
+            for (uint32_t j = 0; j < n; j++) { wr_poke(&out[j], (tt::IInspectable *)nullptr); elems[start_idx + j]->Release(); }
+            idx_ = start_idx;
+            return E_POINTER;
+        }
         return S_OK;
     }
 };
@@ -7996,10 +8016,10 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IVectorView_DeviceInfo) {
-            AddRef(); *ppv = static_cast<IVectorView_<tt::IInspectable *> *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IVectorView_<tt::IInspectable *> *>(this), this);
         }
         if (id == IID_IIterable_DeviceInfo) {
-            AddRef(); *ppv = static_cast<IIterable_<tt::IInspectable *> *>(&iter_); return S_OK;
+            return tt::com_publish(ppv, static_cast<IIterable_<tt::IInspectable *> *>(&iter_), this);
         }
         return E_NOINTERFACE;
     }
@@ -8012,9 +8032,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         if (index >= items_.size()) return E_BOUNDS;
-        items_[index]->AddRef();
-        *v = items_[index];
-        return S_OK;
+        return tt::com_publish(v, items_[index]);
     }
     HRESULT WINAPI get_Size(uint32_t *sz) override { if (!tt_probe_write_obj(sz)) return E_POINTER; *sz = (uint32_t)items_.size(); return S_OK; }
     HRESULT WINAPI IndexOf(tt::IInspectable *v, uint32_t *idx, uint8_t *found) override
@@ -8028,12 +8046,21 @@ public:
     }
     HRESULT WINAPI GetMany(uint32_t start, uint32_t cap, tt::IInspectable **out, uint32_t *actual) override
     {
-        if (!tt_probe_write_obj(actual)) return E_POINTER;
-        *actual = 0;
-        if (cap && !tt_probe_write_array(out, cap, sizeof(void *))) return E_POINTER;
+        if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
+        size_t bytes = 0;
+        if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !zero_out(out, bytes))) return E_POINTER;
         uint32_t n = 0;
-        for (size_t i = start; i < items_.size() && n < cap; i++) { items_[i]->AddRef(); out[n++] = items_[i]; }
-        *actual = n;
+        for (size_t i = start; i < items_.size() && n < cap; i++) {
+            if (tt::com_publish(&out[n], items_[i]) < 0) {
+                for (uint32_t j = 0; j < n; j++) { wr_poke(&out[j], (tt::IInspectable *)nullptr); items_[start + j]->Release(); }
+                return E_POINTER;
+            }
+            n++;
+        }
+        if (!wr_poke(actual, n)) {
+            for (uint32_t j = 0; j < n; j++) { wr_poke(&out[j], (tt::IInspectable *)nullptr); items_[start + j]->Release(); }
+            return E_POINTER;
+        }
         return S_OK;
     }
 };
@@ -9142,10 +9169,10 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IDeviceWatcher_) {
-            AddRef(); *ppv = static_cast<IDeviceWatcher_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IDeviceWatcher_ *>(this), this);
         }
         if (id == IID_IWeakReferenceSource_) {
-            AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_); return S_OK;
+            return tt::com_publish(ppv, static_cast<IWeakReferenceSource_ *>(&weak_), this);
         }
         return E_NOINTERFACE;
     }
@@ -9469,10 +9496,10 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IDeviceInformationStatics_) { AddRef(); *ppv = static_cast<IDeviceInformationStatics_ *>(&s1_); return S_OK; }
-        if (id == IID_IDeviceInformationStatics2_) { AddRef(); *ppv = static_cast<IDeviceInformationStatics2_ *>(&s2_); return S_OK; }
+        if (id == IID_IDeviceInformationStatics_) { return tt::com_publish(ppv, static_cast<IDeviceInformationStatics_ *>(&s1_), this); }
+        if (id == IID_IDeviceInformationStatics2_) { return tt::com_publish(ppv, static_cast<IDeviceInformationStatics2_ *>(&s2_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -9510,8 +9537,7 @@ class RadioFactory final : public tt::IActivationFactory {
                 u"Windows.Foundation.IAsyncOperation`1<Windows.Foundation.Collections.IVectorView`1<Windows.Devices.Radios.Radio>>");
             vec->Release();
             if (!op) return E_OUTOFMEMORY;
-            *v = op;
-            return S_OK;
+            return tt::com_publish_owned(v, op);
         }
         HRESULT WINAPI GetDeviceSelector(HSTRING *sel) override
         {
@@ -9539,9 +9565,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IRadioStatics_) { AddRef(); *ppv = static_cast<IRadioStatics_ *>(&s1_); return S_OK; }
+        if (id == IID_IRadioStatics_) { return tt::com_publish(ppv, static_cast<IRadioStatics_ *>(&s1_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -9590,9 +9616,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IBluetoothAdapter_) {
-            AddRef(); *ppv = static_cast<IBluetoothAdapter_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IBluetoothAdapter_ *>(this), this);
         }
-        if (id == IID_IWeakReferenceSource_) { AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_); return S_OK; }
+        if (id == IID_IWeakReferenceSource_) { return tt::com_publish(ppv, static_cast<IWeakReferenceSource_ *>(&weak_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -9643,9 +9669,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IBluetoothDevice_) {
-            AddRef(); *ppv = static_cast<IBluetoothDevice_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IBluetoothDevice_ *>(this), this);
         }
-        if (id == IID_IWeakReferenceSource_) { AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_); return S_OK; }
+        if (id == IID_IWeakReferenceSource_) { return tt::com_publish(ppv, static_cast<IWeakReferenceSource_ *>(&weak_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -9654,11 +9680,11 @@ public:
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Devices.Bluetooth.BluetoothDevice", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI get_DeviceId(HSTRING *v) override { return make_hstring_ascii_out(dev_.path.c_str(), v); }
-    HRESULT WINAPI get_HostName(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = nullptr; return S_OK; }
+    HRESULT WINAPI get_HostName(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
     HRESULT WINAPI get_Name(HSTRING *v) override { std::u16string u = tt_utf8_to_u16(dev_.name); return make_hstring_out(u.c_str(), v); }
-    HRESULT WINAPI get_ClassOfDevice(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = nullptr; return S_OK; }
-    HRESULT WINAPI get_SdpRecords(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = nullptr; return S_OK; }
-    HRESULT WINAPI get_RfcommServices(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = nullptr; return S_OK; }
+    HRESULT WINAPI get_ClassOfDevice(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
+    HRESULT WINAPI get_SdpRecords(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
+    HRESULT WINAPI get_RfcommServices(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
     HRESULT WINAPI get_ConnectionStatus(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = dev_.connected ? 1 : 0; return S_OK; }
     HRESULT WINAPI get_BluetoothAddress(uint64_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = dev_.address; return S_OK; }
     HRESULT WINAPI add_NameChanged(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
@@ -9696,9 +9722,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IBluetoothLEDevice_) {
-            AddRef(); *ppv = static_cast<IBluetoothLEDevice_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IBluetoothLEDevice_ *>(this), this);
         }
-        if (id == IID_IWeakReferenceSource_) { AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_); return S_OK; }
+        if (id == IID_IWeakReferenceSource_) { return tt::com_publish(ppv, static_cast<IWeakReferenceSource_ *>(&weak_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -9716,12 +9742,11 @@ public:
         static const GUID IID_IItor_Gatt    = { 0x8beb3a26, 0x73ca, 0x50f3, { 0xa1,0xd3,0x41,0x8c,0x60,0xa9,0xf3,0xb2 } };
         auto *ev = new (std::nothrow) EmptyVectorView<tt::IInspectable *>(IID_IVecView_Gatt, IID_IIter_Gatt, IID_IItor_Gatt);
         if (!ev) return E_OUTOFMEMORY;
-        *v = ev;
-        return S_OK;
+        return tt::com_publish_owned(v, ev);
     }
     HRESULT WINAPI get_ConnectionStatus(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = dev_.connected ? 1 : 0; return S_OK; }
     HRESULT WINAPI get_BluetoothAddress(uint64_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = dev_.address; return S_OK; }
-    HRESULT WINAPI GetGattService(GUID, tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = nullptr; return (HRESULT)0x80070490u /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */; }
+    HRESULT WINAPI GetGattService(GUID, tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return (HRESULT)0x80070490u /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */; }
     HRESULT WINAPI add_NameChanged(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
     HRESULT WINAPI remove_NameChanged(EventRegistrationToken) override { return S_OK; }
     HRESULT WINAPI add_GattServicesChanged(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
@@ -9796,9 +9821,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IBluetoothAdapterStatics_) { AddRef(); *ppv = static_cast<IBluetoothAdapterStatics_ *>(&s1_); return S_OK; }
+        if (id == IID_IBluetoothAdapterStatics_) { return tt::com_publish(ppv, static_cast<IBluetoothAdapterStatics_ *>(&s1_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -9872,9 +9897,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IBluetoothDeviceStatics_) { AddRef(); *ppv = static_cast<IBluetoothDeviceStatics_ *>(&s1_); return S_OK; }
+        if (id == IID_IBluetoothDeviceStatics_) { return tt::com_publish(ppv, static_cast<IBluetoothDeviceStatics_ *>(&s1_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -9946,9 +9971,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IBluetoothLEDeviceStatics_) { AddRef(); *ppv = static_cast<IBluetoothLEDeviceStatics_ *>(&s1_); return S_OK; }
+        if (id == IID_IBluetoothLEDeviceStatics_) { return tt::com_publish(ppv, static_cast<IBluetoothLEDeviceStatics_ *>(&s1_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -10022,9 +10047,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IBluetoothSignalStrengthFilter_) {
-            AddRef(); *ppv = static_cast<IBluetoothSignalStrengthFilter_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IBluetoothSignalStrengthFilter_ *>(this), this);
         }
-        if (id == IID_IWeakReferenceSource_) { AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_); return S_OK; }
+        if (id == IID_IWeakReferenceSource_) { return tt::com_publish(ppv, static_cast<IWeakReferenceSource_ *>(&weak_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -10063,7 +10088,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IBluetoothLEAdvWatcherStoppedArgs_) {
-            AddRef(); *ppv = static_cast<IBluetoothLEAdvWatcherStoppedArgs_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IBluetoothLEAdvWatcherStoppedArgs_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -10138,9 +10163,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IBluetoothLEAdvWatcher_) {
-            AddRef(); *ppv = static_cast<IBluetoothLEAdvertisementWatcher_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IBluetoothLEAdvertisementWatcher_ *>(this), this);
         }
-        if (id == IID_IWeakReferenceSource_) { AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_); return S_OK; }
+        if (id == IID_IWeakReferenceSource_) { return tt::com_publish(ppv, static_cast<IWeakReferenceSource_ *>(&weak_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -10248,7 +10273,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -10322,9 +10347,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IUsbDeviceStatics_) { AddRef(); *ppv = static_cast<IUsbDeviceStatics_ *>(&s1_); return S_OK; }
+        if (id == IID_IUsbDeviceStatics_) { return tt::com_publish(ppv, static_cast<IUsbDeviceStatics_ *>(&s1_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -10393,9 +10418,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IGeolocator_) {
-            AddRef(); *ppv = static_cast<IGeolocator_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IGeolocator_ *>(this), this);
         }
-        if (id == IID_IWeakReferenceSource_) { AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_); return S_OK; }
+        if (id == IID_IWeakReferenceSource_) { return tt::com_publish(ppv, static_cast<IWeakReferenceSource_ *>(&weak_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -10431,7 +10456,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -10583,10 +10608,10 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IDirect3DSurface_wgc_) {
-            AddRef(); *ppv = static_cast<IDirect3DSurface_wgc_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IDirect3DSurface_wgc_ *>(this), this);
         }
-        if (id == IID_IClosable_) { AddRef(); *ppv = static_cast<IClosable_ *>(&close_); return S_OK; }
-        if (id == IID_IDirect3DDxgiInterfaceAccess_wgc_) { AddRef(); *ppv = static_cast<IDirect3DDxgiInterfaceAccess_wgc_ *>(&dxgi_); return S_OK; }
+        if (id == IID_IClosable_) { return tt::com_publish(ppv, static_cast<IClosable_ *>(&close_), this); }
+        if (id == IID_IDirect3DDxgiInterfaceAccess_wgc_) { return tt::com_publish(ppv, static_cast<IDirect3DDxgiInterfaceAccess_wgc_ *>(&dxgi_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -10640,8 +10665,7 @@ class Direct3D11CaptureFrameImpl final : public IDirect3D11CaptureFrame_ {
             if (sz.Width <= 0 || sz.Height <= 0) {
                 auto *ev = new (std::nothrow) EmptyVectorView<RectInt32_>(IID_IVecView_Rect, IID_IIter_Rect, IID_IItor_Rect);
                 if (!ev) return E_OUTOFMEMORY;
-                *v = ev;
-                return S_OK;
+                return tt::com_publish_owned(v, ev);
             }
             struct SingleRectIterator final : IIterator_<RectInt32_> {
                 LONG refs_ = 1;
@@ -10653,7 +10677,7 @@ class Direct3D11CaptureFrameImpl final : public IDirect3D11CaptureFrame_ {
                     if (!tt_probe_out_ptr(ppv)) return E_POINTER;
                     GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
                     if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IItor_Rect) {
-                        AddRef(); *ppv = static_cast<IIterator_<RectInt32_> *>(this); return S_OK;
+                        return tt::com_publish(ppv, static_cast<IIterator_<RectInt32_> *>(this), this);
                     }
                     return E_NOINTERFACE;
                 }
@@ -10693,8 +10717,7 @@ class Direct3D11CaptureFrameImpl final : public IDirect3D11CaptureFrame_ {
                         if (!tt_probe_out_ptr((void **)val)) return E_POINTER;
                         auto *it = new (std::nothrow) SingleRectIterator(o->rect_);
                         if (!it) return E_OUTOFMEMORY;
-                        *val = it;
-                        return S_OK;
+                        return tt::com_publish_owned(val, it);
                     }
                 } iter_{ this };
                 explicit SingleRectView(RectInt32_ r) : rect_(r) {}
@@ -10703,9 +10726,9 @@ class Direct3D11CaptureFrameImpl final : public IDirect3D11CaptureFrame_ {
                     if (!tt_probe_out_ptr(ppv)) return E_POINTER;
                     GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
                     if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IVecView_Rect) {
-                        AddRef(); *ppv = static_cast<IVectorView_<RectInt32_> *>(this); return S_OK;
+                        return tt::com_publish(ppv, static_cast<IVectorView_<RectInt32_> *>(this), this);
                     }
-                    if (id == IID_IIter_Rect) { AddRef(); *ppv = static_cast<IIterable_<RectInt32_> *>(&iter_); return S_OK; }
+                    if (id == IID_IIter_Rect) { return tt::com_publish(ppv, static_cast<IIterable_<RectInt32_> *>(&iter_), this); }
                     return E_NOINTERFACE;
                 }
                 ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -10734,8 +10757,7 @@ class Direct3D11CaptureFrameImpl final : public IDirect3D11CaptureFrame_ {
             };
             auto *sv = new (std::nothrow) SingleRectView(RectInt32_{ 0, 0, sz.Width, sz.Height });
             if (!sv) return E_OUTOFMEMORY;
-            *v = sv;
-            return S_OK;
+            return tt::com_publish_owned(v, sv);
         }
         HRESULT WINAPI get_DirtyRegionMode(int32_t *v) override
         {
@@ -10778,10 +10800,10 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IDirect3D11CaptureFrame_) {
-            AddRef(); *ppv = static_cast<IDirect3D11CaptureFrame_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IDirect3D11CaptureFrame_ *>(this), this);
         }
-        if (id == IID_IDirect3D11CaptureFrame2_) { AddRef(); *ppv = static_cast<IDirect3D11CaptureFrame2_ *>(&f2_); return S_OK; }
-        if (id == IID_IClosable_) { AddRef(); *ppv = static_cast<IClosable_ *>(&close_); return S_OK; }
+        if (id == IID_IDirect3D11CaptureFrame2_) { return tt::com_publish(ppv, static_cast<IDirect3D11CaptureFrame2_ *>(&f2_), this); }
+        if (id == IID_IClosable_) { return tt::com_publish(ppv, static_cast<IClosable_ *>(&close_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -10864,9 +10886,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IGraphicsCaptureItem_) {
-            AddRef(); *ppv = static_cast<IGraphicsCaptureItem_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IGraphicsCaptureItem_ *>(this), this);
         }
-        if (id == IID_IWeakReferenceSource_) { AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_); return S_OK; }
+        if (id == IID_IWeakReferenceSource_) { return tt::com_publish(ppv, static_cast<IWeakReferenceSource_ *>(&weak_), this); }
         return E_NOINTERFACE;
     }
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(GraphicsCaptureItemImpl *p) { destroy(p); }
@@ -11043,11 +11065,11 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IGraphicsCaptureSession_) {
-            AddRef(); *ppv = static_cast<IGraphicsCaptureSession_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IGraphicsCaptureSession_ *>(this), this);
         }
-        if (id == IID_IGraphicsCaptureSession2_) { AddRef(); *ppv = static_cast<IGraphicsCaptureSession2_ *>(&s2_); return S_OK; }
-        if (id == IID_IGraphicsCaptureSession3_) { AddRef(); *ppv = static_cast<IGraphicsCaptureSession3_ *>(&s3_); return S_OK; }
-        if (id == IID_IClosable_) { AddRef(); *ppv = static_cast<IClosable_ *>(&close_); return S_OK; }
+        if (id == IID_IGraphicsCaptureSession2_) { return tt::com_publish(ppv, static_cast<IGraphicsCaptureSession2_ *>(&s2_), this); }
+        if (id == IID_IGraphicsCaptureSession3_) { return tt::com_publish(ppv, static_cast<IGraphicsCaptureSession3_ *>(&s3_), this); }
+        if (id == IID_IClosable_) { return tt::com_publish(ppv, static_cast<IClosable_ *>(&close_), this); }
         return E_NOINTERFACE;
     }
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(GraphicsCaptureSessionImpl *p) { destroy(p); }
@@ -11638,9 +11660,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IDirect3D11CaptureFramePool_) {
-            AddRef(); *ppv = static_cast<IDirect3D11CaptureFramePool_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IDirect3D11CaptureFramePool_ *>(this), this);
         }
-        if (id == IID_IClosable_) { AddRef(); *ppv = static_cast<IClosable_ *>(&close_); return S_OK; }
+        if (id == IID_IClosable_) { return tt::com_publish(ppv, static_cast<IClosable_ *>(&close_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -12082,9 +12104,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IGraphicsCaptureSessionStatics_) { AddRef(); *ppv = static_cast<IGraphicsCaptureSessionStatics_ *>(&s1_); return S_OK; }
+        if (id == IID_IGraphicsCaptureSessionStatics_) { return tt::com_publish(ppv, static_cast<IGraphicsCaptureSessionStatics_ *>(&s1_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -12106,8 +12128,7 @@ class Direct3D11CaptureFramePoolFactory final : public tt::IActivationFactory {
         if (dev && !tt::com_addref_safe(dev)) return E_INVALIDARG;
         auto *p = new (std::nothrow) Direct3D11CaptureFramePoolImpl(dev, fmt, bufs, sz);
         if (!p) { if (dev) tt::com_release_safe(dev); return E_OUTOFMEMORY; }
-        *res = p;
-        return S_OK;
+        return tt::com_publish_owned(res, p);
     }
     struct S1 final : IDirect3D11CaptureFramePoolStatics_ {
         Direct3D11CaptureFramePoolFactory *o;
@@ -12140,10 +12161,10 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IDirect3D11CaptureFramePoolStatics_) { AddRef(); *ppv = static_cast<IDirect3D11CaptureFramePoolStatics_ *>(&s1_); return S_OK; }
-        if (id == IID_IDirect3D11CaptureFramePoolStatics2_) { AddRef(); *ppv = static_cast<IDirect3D11CaptureFramePoolStatics2_ *>(&s2_); return S_OK; }
+        if (id == IID_IDirect3D11CaptureFramePoolStatics_) { return tt::com_publish(ppv, static_cast<IDirect3D11CaptureFramePoolStatics_ *>(&s1_), this); }
+        if (id == IID_IDirect3D11CaptureFramePoolStatics2_) { return tt::com_publish(ppv, static_cast<IDirect3D11CaptureFramePoolStatics2_ *>(&s2_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -12250,11 +12271,11 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IGraphicsCaptureItemStatics_) { AddRef(); *ppv = static_cast<IGraphicsCaptureItemStatics_ *>(&s1_); return S_OK; }
-        if (id == IID_IGraphicsCaptureItemStatics2_) { AddRef(); *ppv = static_cast<IGraphicsCaptureItemStatics2_ *>(&s2_); return S_OK; }
-        if (id == IID_IGraphicsCaptureItemInterop_) { AddRef(); *ppv = static_cast<IGraphicsCaptureItemInterop_ *>(&interop_); return S_OK; }
+        if (id == IID_IGraphicsCaptureItemStatics_) { return tt::com_publish(ppv, static_cast<IGraphicsCaptureItemStatics_ *>(&s1_), this); }
+        if (id == IID_IGraphicsCaptureItemStatics2_) { return tt::com_publish(ppv, static_cast<IGraphicsCaptureItemStatics2_ *>(&s2_), this); }
+        if (id == IID_IGraphicsCaptureItemInterop_) { return tt::com_publish(ppv, static_cast<IGraphicsCaptureItemInterop_ *>(&interop_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -12283,9 +12304,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IGraphicsCapturePicker_) {
-            AddRef(); *ppv = static_cast<IGraphicsCapturePicker_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IGraphicsCapturePicker_ *>(this), this);
         }
-        if (id == IID_IInitializeWithWindow_wgc_) { AddRef(); *ppv = static_cast<IInitializeWithWindow_wgc_ *>(&init_); return S_OK; }
+        if (id == IID_IInitializeWithWindow_wgc_) { return tt::com_publish(ppv, static_cast<IInitializeWithWindow_wgc_ *>(&init_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -12310,7 +12331,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -12397,7 +12418,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IDeploymentResult_pm_) {
-            AddRef(); *ppv = static_cast<IDeploymentResult_pm_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IDeploymentResult_pm_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -12457,10 +12478,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IAsyncOpProg_DeployResult_pm_) {
-            AddRef(); *ppv = static_cast<IAsyncOpProg_Deploy_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IAsyncOpProg_Deploy_ *>(this), this);
         }
         if (id == IID_IAsyncInfo_) {
-            AddRef(); *ppv = static_cast<IAsyncInfo_ *>(&info_); return S_OK;
+            return tt::com_publish(ppv, static_cast<IAsyncInfo_ *>(&info_), this);
         }
         return E_NOINTERFACE;
     }
@@ -12655,7 +12676,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IBasicProperties_pm_) {
-            AddRef(); *ppv = static_cast<IBasicProperties_pm_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IBasicProperties_pm_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -12720,7 +12741,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == iid_) {
-            AddRef(); *ppv = static_cast<IIterator_<tt::IInspectable *> *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IIterator_<tt::IInspectable *> *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -12822,9 +12843,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == vec_iid_) {
-            AddRef(); *ppv = static_cast<IVectorView_<tt::IInspectable *> *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IVectorView_<tt::IInspectable *> *>(this), this);
         }
-        if (id == iter_iid_) { AddRef(); *ppv = static_cast<IIterable_<tt::IInspectable *> *>(&iter_); return S_OK; }
+        if (id == iter_iid_) { return tt::com_publish(ppv, static_cast<IIterable_<tt::IInspectable *> *>(&iter_), this); }
         return E_NOINTERFACE;
     }
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(InspectableVectorViewImpl *p) { destroy(p); }
@@ -12965,9 +12986,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IStorageStreamTransaction_pm_) {
-            AddRef(); *ppv = static_cast<IStorageStreamTransaction_pm_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IStorageStreamTransaction_pm_ *>(this), this);
         }
-        if (id == IID_IClosable_) { AddRef(); *ppv = static_cast<IClosable_ *>(&closable_); return S_OK; }
+        if (id == IID_IClosable_) { return tt::com_publish(ppv, static_cast<IClosable_ *>(&closable_), this); }
         return E_NOINTERFACE;
     }
     static void destroy_cb(void *p)
@@ -12990,8 +13011,7 @@ public:
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         tt::IInspectable *s = tx_.borrow();
         if (!s) return RO_E_CLOSED_;
-        *v = s;
-        return S_OK;
+        return tt::com_publish_guest_owned(v, s);
     }
     HRESULT WINAPI CommitAsync(tt::IInspectable **op) override
     {
@@ -13138,9 +13158,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IStorageFile_pm_) {
-            AddRef(); *ppv = static_cast<IStorageFile_pm_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IStorageFile_pm_ *>(this), this);
         }
-        if (id == IID_IStorageItem_pm_) { AddRef(); *ppv = static_cast<IStorageItem_pm_ *>(&item_); return S_OK; }
+        if (id == IID_IStorageItem_pm_) { return tt::com_publish(ppv, static_cast<IStorageItem_pm_ *>(&item_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -13404,9 +13424,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IStorageFolder_pm_) {
-            AddRef(); *ppv = static_cast<IStorageFolder_pm_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IStorageFolder_pm_ *>(this), this);
         }
-        if (id == IID_IStorageItem_pm_) { AddRef(); *ppv = static_cast<IStorageItem_pm_ *>(&item_); return S_OK; }
+        if (id == IID_IStorageItem_pm_) { return tt::com_publish(ppv, static_cast<IStorageItem_pm_ *>(&item_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -13653,7 +13673,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IPackageId_pm_) {
-            AddRef(); *ppv = static_cast<IPackageId_pm_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IPackageId_pm_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -13709,7 +13729,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IAppDisplayInfo_pm_) {
-            AddRef(); *ppv = static_cast<IAppDisplayInfo_pm_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IAppDisplayInfo_pm_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -13733,7 +13753,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IPackageStatus_pm_) {
-            AddRef(); *ppv = static_cast<IPackageStatus_pm_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IPackageStatus_pm_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -13767,7 +13787,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IAppListEntry_pm_) {
-            AddRef(); *ppv = static_cast<IAppListEntry_pm_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IAppListEntry_pm_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -13800,7 +13820,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IVectorView_AppListEntry_pm_) {
-            AddRef(); *ppv = static_cast<IVectorView_<tt::IInspectable *> *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IVectorView_<tt::IInspectable *> *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -13813,9 +13833,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)val)) return E_POINTER;
         if (idx != 0 || !item_) return E_BOUNDS;
-        item_->AddRef();
-        *val = item_;
-        return S_OK;
+        return tt::com_publish(val, item_);
     }
     HRESULT WINAPI get_Size(uint32_t *val) override { if (!tt_probe_write_obj(val)) return E_POINTER; *val = item_ ? 1u : 0u; return S_OK; }
     HRESULT WINAPI IndexOf(tt::IInspectable *v, uint32_t *idx, uint8_t *found) override
@@ -13825,14 +13843,12 @@ public:
     }
     HRESULT WINAPI GetMany(uint32_t start, uint32_t cap, tt::IInspectable **items, uint32_t *actual) override
     {
-        if (!tt_probe_write_obj(actual)) return E_POINTER;
-        *actual = 0;
+        if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
         if (start > 0 || cap == 0 || !item_) return S_OK;
         size_t bytes = 0;
-        if (!items || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !tt_mem_writable(items, bytes)) return E_POINTER;
-        item_->AddRef();
-        items[0] = item_;
-        *actual = 1;
+        if (!items || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !zero_out(items, bytes)) return E_POINTER;
+        if (tt::com_publish(&items[0], item_) < 0) return E_POINTER;
+        if (!wr_poke(actual, 1u)) { wr_poke(&items[0], (tt::IInspectable *)nullptr); item_->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -13886,10 +13902,10 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IPackage_pm_) {
-            AddRef(); *ppv = static_cast<IPackage_pm_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IPackage_pm_ *>(this), this);
         }
         if (id == IID_IPackage3_pm_) {
-            AddRef(); *ppv = static_cast<IPackage3_pm_ *>(&pkg3_); return S_OK;
+            return tt::com_publish(ppv, static_cast<IPackage3_pm_ *>(&pkg3_), this);
         }
         return E_NOINTERFACE;
     }
@@ -13928,7 +13944,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IIterator_Package) {
-            AddRef(); *ppv = static_cast<IIterator_<tt::IInspectable *> *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IIterator_<tt::IInspectable *> *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -13941,9 +13957,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)current)) return E_POINTER;
         if (__atomic_load_n(&pos_, __ATOMIC_ACQUIRE) != 0 || !item_) return E_BOUNDS;
-        item_->AddRef();
-        *current = item_;
-        return S_OK;
+        return tt::com_publish(current, item_);
     }
     HRESULT WINAPI get_HasCurrent(uint8_t *has) override
     {
@@ -13960,15 +13974,21 @@ public:
     }
     HRESULT WINAPI GetMany(uint32_t cap, tt::IInspectable **items, uint32_t *actual) override
     {
-        if (!tt_probe_write_obj(actual)) return E_POINTER;
-        *actual = 0;
+        if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
         if (cap == 0) return S_OK;
         size_t bytes = 0;
-        if (!items || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !tt_mem_writable(items, bytes)) return E_POINTER;
+        if (!items || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !zero_out(items, bytes)) return E_POINTER;
         if (__atomic_exchange_n(&pos_, 1, __ATOMIC_ACQ_REL) == 0 && item_) {
-            item_->AddRef();
-            items[0] = item_;
-            *actual = 1;
+            if (tt::com_publish(&items[0], item_) < 0) {
+                __atomic_store_n(&pos_, 0, __ATOMIC_RELEASE);
+                return E_POINTER;
+            }
+            if (!wr_poke(actual, 1u)) {
+                wr_poke(&items[0], (tt::IInspectable *)nullptr);
+                item_->Release();
+                __atomic_store_n(&pos_, 0, __ATOMIC_RELEASE);
+                return E_POINTER;
+            }
         }
         return S_OK;
     }
@@ -13985,7 +14005,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IIterable_Package) {
-            AddRef(); *ppv = static_cast<IIterable_<tt::IInspectable *> *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IIterable_<tt::IInspectable *> *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -13999,8 +14019,7 @@ public:
         if (!tt_probe_out_ptr((void **)first)) return E_POINTER;
         auto *it = new (std::nothrow) SinglePackageIterator(item_);
         if (!it) return E_OUTOFMEMORY;
-        *first = it;
-        return S_OK;
+        return tt::com_publish_owned(first, it);
     }
 };
 
@@ -14012,8 +14031,7 @@ class PackageManagerImpl final : public IPackageManager_ {
         if (!tt_probe_out_ptr((void **)pkgs)) return E_POINTER;
         auto *it = new (std::nothrow) EmptyIterable<tt::IInspectable *>(IID_IIterable_Package, IID_IIterator_Package);
         if (!it) return E_OUTOFMEMORY;
-        *pkgs = it;
-        return S_OK;
+        return tt::com_publish_owned(pkgs, it);
     }
     static HRESULT make_default_pkgs(IIterable_<tt::IInspectable *> **pkgs)
     {
@@ -14023,8 +14041,7 @@ class PackageManagerImpl final : public IPackageManager_ {
         auto *it = new (std::nothrow) SinglePackageIterable(pkg);
         pkg->Release();
         if (!it) return E_OUTOFMEMORY;
-        *pkgs = it;
-        return S_OK;
+        return tt::com_publish_owned(pkgs, it);
     }
     struct PM2TearOff final : IPackageManager2_ {
         PackageManagerImpl *outer;
@@ -14050,8 +14067,7 @@ class PackageManagerImpl final : public IPackageManager_ {
             }
             DeploymentAsyncOpImpl *o = new (std::nothrow) DeploymentAsyncOpImpl(found ? S_OK : (HRESULT)0x80070490 /* ERROR_NOT_FOUND */);
             if (!o) return E_OUTOFMEMORY;
-            *op = o;
-            return S_OK;
+            return tt::com_publish_owned(op, o);
         }
         HRESULT WINAPI FindPackagesWithPackageTypes(uint32_t, IIterable_<tt::IInspectable *> **pkgs) override { return make_default_pkgs(pkgs); }
         HRESULT WINAPI FindPackagesByUserSecurityIdWithPackageTypes(HSTRING, uint32_t, IIterable_<tt::IInspectable *> **pkgs) override { return make_empty_pkgs(pkgs); }
@@ -14075,8 +14091,7 @@ class PackageManagerImpl final : public IPackageManager_ {
             if (!full_name || !read_hstring_u16(full_name, fn) || fn.empty()) return E_INVALIDARG;
             DeploymentAsyncOpImpl *o = new (std::nothrow) DeploymentAsyncOpImpl(S_OK);
             if (!o) return E_OUTOFMEMORY;
-            *op = o;
-            return S_OK;
+            return tt::com_publish_owned(op, o);
         }
     };
     PM2TearOff pm2_;
@@ -14088,10 +14103,10 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IPackageManager_) {
-            AddRef(); *ppv = static_cast<IPackageManager_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IPackageManager_ *>(this), this);
         }
-        if (id == IID_IPackageManager2_) { AddRef(); *ppv = static_cast<IPackageManager2_ *>(&pm2_); return S_OK; }
-        if (id == IID_IWeakReferenceSource_) { AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_); return S_OK; }
+        if (id == IID_IPackageManager2_) { return tt::com_publish(ppv, static_cast<IPackageManager2_ *>(&pm2_), this); }
+        if (id == IID_IWeakReferenceSource_) { return tt::com_publish(ppv, static_cast<IWeakReferenceSource_ *>(&weak_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -14175,8 +14190,7 @@ public:
         }
         DeploymentAsyncOpImpl *o = new (std::nothrow) DeploymentAsyncOpImpl(S_OK);
         if (!o) return E_OUTOFMEMORY;
-        *op = o;
-        return S_OK;
+        return tt::com_publish_owned(op, o);
     }
     HRESULT WINAPI StagePackageAsync(tt::IInspectable *uri, tt::IInspectable *, tt::IInspectable **op) override
     {
@@ -14184,8 +14198,7 @@ public:
         if (!uri || !tt_probe_com_iface(uri, 1, true)) return E_INVALIDARG;
         DeploymentAsyncOpImpl *o = new (std::nothrow) DeploymentAsyncOpImpl(E_ACCESSDENIED_);
         if (!o) return E_OUTOFMEMORY;
-        *op = o;
-        return S_OK;
+        return tt::com_publish_owned(op, o);
     }
     HRESULT WINAPI RegisterPackageAsync(tt::IInspectable *uri, tt::IInspectable *, uint32_t, tt::IInspectable **op) override
     {
@@ -14262,8 +14275,7 @@ public:
             auto *it = new (std::nothrow) SinglePackageIterable(pkg);
             pkg->Release();
             if (!it) return E_OUTOFMEMORY;
-            *pkgs = it;
-            return S_OK;
+            return tt::com_publish_owned(pkgs, it);
         }
         return make_empty_pkgs(pkgs);
     }
@@ -14289,8 +14301,7 @@ public:
         if (!pkg_name || !read_hstring_u16(pkg_name, pn) || pn.empty() || !read_hstring_u16(user_sid, sid)) return E_INVALIDARG;
         DeploymentAsyncOpImpl *o = new (std::nothrow) DeploymentAsyncOpImpl(S_OK);
         if (!o) return E_OUTOFMEMORY;
-        *op = o;
-        return S_OK;
+        return tt::com_publish_owned(op, o);
     }
     HRESULT WINAPI FindPackagesByPackageFamilyName(HSTRING, IIterable_<tt::IInspectable *> **pkgs) override { return make_empty_pkgs(pkgs); }
     HRESULT WINAPI FindPackagesByUserSecurityIdPackageFamilyName(HSTRING, HSTRING, IIterable_<tt::IInspectable *> **pkgs) override { return make_empty_pkgs(pkgs); }
@@ -14306,7 +14317,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -14344,7 +14355,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IAppCapability_) {
-            AddRef(); *ppv = static_cast<IAppCapability_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IAppCapability_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -14386,7 +14397,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IMapView_Hstr_AppCapAccess_) {
-            AddRef(); *ppv = static_cast<IMapView_AppCap_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IMapView_AppCap_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -14532,9 +14543,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IAppCapabilityStatics_) { AddRef(); *ppv = static_cast<IAppCapabilityStatics_ *>(&s1_); return S_OK; }
+        if (id == IID_IAppCapabilityStatics_) { return tt::com_publish(ppv, static_cast<IAppCapabilityStatics_ *>(&s1_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -14607,9 +14618,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IClosedCaptionPropertiesStatics_) { AddRef(); *ppv = static_cast<IClosedCaptionPropertiesStatics_ *>(&s1_); return S_OK; }
+        if (id == IID_IClosedCaptionPropertiesStatics_) { return tt::com_publish(ppv, static_cast<IClosedCaptionPropertiesStatics_ *>(&s1_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -14656,7 +14667,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IPrepareTranscodeResult_) {
-            AddRef(); *ppv = static_cast<IPrepareTranscodeResult_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IPrepareTranscodeResult_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -14731,7 +14742,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IMediaTranscoder_) {
-            AddRef(); *ppv = static_cast<IMediaTranscoder_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IMediaTranscoder_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -14819,7 +14830,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -14928,9 +14939,7 @@ class MusicDisplayPropertiesImpl final : public IMusicDisplayProperties_ {
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             if (!outer->genres_) return E_OUTOFMEMORY;
-            outer->genres_->AddRef();
-            *v = outer->genres_;
-            return S_OK;
+            return tt::com_publish(v, outer->genres_);
         }
     };
     P2TearOff p2_;
@@ -14943,9 +14952,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IMusicDisplayProperties_) {
-            AddRef(); *ppv = static_cast<IMusicDisplayProperties_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IMusicDisplayProperties_ *>(this), this);
         }
-        if (id == IID_IMusicDisplayProperties2_) { AddRef(); *ppv = static_cast<IMusicDisplayProperties2_ *>(&p2_); return S_OK; }
+        if (id == IID_IMusicDisplayProperties2_) { return tt::com_publish(ppv, static_cast<IMusicDisplayProperties2_ *>(&p2_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -14989,7 +14998,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IVideoDisplayProperties_) {
-            AddRef(); *ppv = static_cast<IVideoDisplayProperties_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IVideoDisplayProperties_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -15016,7 +15025,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IImageDisplayProperties_) {
-            AddRef(); *ppv = static_cast<IImageDisplayProperties_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IImageDisplayProperties_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -15065,7 +15074,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_ISysMediaTransportControlsDisplayUpdater_) {
-            AddRef(); *ppv = static_cast<ISystemMediaTransportControlsDisplayUpdater_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<ISystemMediaTransportControlsDisplayUpdater_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -15084,25 +15093,19 @@ public:
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         if (!music_) return E_OUTOFMEMORY;
-        music_->AddRef();
-        *v = music_;
-        return S_OK;
+        return tt::com_publish(v, music_);
     }
     HRESULT WINAPI get_VideoProperties(tt::IInspectable **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         if (!video_) return E_OUTOFMEMORY;
-        video_->AddRef();
-        *v = video_;
-        return S_OK;
+        return tt::com_publish(v, video_);
     }
     HRESULT WINAPI get_ImageProperties(tt::IInspectable **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         if (!image_) return E_OUTOFMEMORY;
-        image_->AddRef();
-        *v = image_;
-        return S_OK;
+        return tt::com_publish(v, image_);
     }
     HRESULT WINAPI CopyFromFileAsync(int32_t, tt::IInspectable *, IAsyncOperation_<uint8_t> **op) override
     {
@@ -15136,9 +15139,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_ISysMediaTransportControls_) {
-            AddRef(); *ppv = static_cast<ISystemMediaTransportControls_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<ISystemMediaTransportControls_ *>(this), this);
         }
-        if (id == IID_IWeakReferenceSource_) { AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_); return S_OK; }
+        if (id == IID_IWeakReferenceSource_) { return tt::com_publish(ppv, static_cast<IWeakReferenceSource_ *>(&weak_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -15152,9 +15155,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         if (!updater_) return E_OUTOFMEMORY;
-        updater_->AddRef();
-        *v = updater_;
-        return S_OK;
+        return tt::com_publish(v, updater_);
     }
     HRESULT WINAPI get_SoundLevel(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 2 /* Full */; return S_OK; }
     HRESULT WINAPI get_IsEnabled(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = flags_[0]; return S_OK; }
@@ -15227,10 +15228,10 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_ISysMediaTransportControlsStatics_) { AddRef(); *ppv = static_cast<ISystemMediaTransportControlsStatics_ *>(&s1_); return S_OK; }
-        if (id == IID_ISysMediaTransportControlsInterop_) { AddRef(); *ppv = static_cast<ISystemMediaTransportControlsInterop_ *>(&interop_); return S_OK; }
+        if (id == IID_ISysMediaTransportControlsStatics_) { return tt::com_publish(ppv, static_cast<ISystemMediaTransportControlsStatics_ *>(&s1_), this); }
+        if (id == IID_ISysMediaTransportControlsInterop_) { return tt::com_publish(ppv, static_cast<ISystemMediaTransportControlsInterop_ *>(&interop_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -15395,9 +15396,7 @@ class MediaPlayerImpl final : public IMediaPlayer_ {
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             if (!outer->smtc_) return E_OUTOFMEMORY;
-            outer->smtc_->AddRef();
-            *v = outer->smtc_;
-            return S_OK;
+            return tt::com_publish(v, outer->smtc_);
         }
         HRESULT WINAPI get_AudioCategory(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = outer->audio_cat_; return S_OK; }
         HRESULT WINAPI put_AudioCategory(int32_t v) override { outer->audio_cat_ = v; return S_OK; }
@@ -15463,11 +15462,11 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IMediaPlayer_) {
-            AddRef(); *ppv = static_cast<IMediaPlayer_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IMediaPlayer_ *>(this), this);
         }
-        if (id == IID_IMediaPlayer2_) { AddRef(); *ppv = static_cast<IMediaPlayer2_ *>(&mp2_); return S_OK; }
-        if (id == IID_IClosable_) { AddRef(); *ppv = static_cast<IClosable_ *>(&closable_); return S_OK; }
-        if (id == IID_IWeakReferenceSource_) { AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_); return S_OK; }
+        if (id == IID_IMediaPlayer2_) { return tt::com_publish(ppv, static_cast<IMediaPlayer2_ *>(&mp2_), this); }
+        if (id == IID_IClosable_) { return tt::com_publish(ppv, static_cast<IClosable_ *>(&closable_), this); }
+        if (id == IID_IWeakReferenceSource_) { return tt::com_publish(ppv, static_cast<IWeakReferenceSource_ *>(&weak_), this); }
         return E_NOINTERFACE;
     }
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(MediaPlayerImpl *p) { destroy(p); }
@@ -15585,7 +15584,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -15630,9 +15629,7 @@ class BackgroundMediaPlayerFactory final : public tt::IActivationFactory {
                 if (__atomic_compare_exchange_n(&outer->current_, &exp, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) mp = fresh;
                 else { fresh->Release(); mp = exp; }
             }
-            mp->AddRef();
-            *p = mp;
-            return S_OK;
+            return tt::com_publish(p, mp);
         }
         HRESULT WINAPI add_MessageReceivedFromBackground(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
         HRESULT WINAPI remove_MessageReceivedFromBackground(EventRegistrationToken) override { return S_OK; }
@@ -15653,9 +15650,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IBackgroundMediaPlayerStatics_) { AddRef(); *ppv = static_cast<IBackgroundMediaPlayerStatics_ *>(&s1_); return S_OK; }
+        if (id == IID_IBackgroundMediaPlayerStatics_) { return tt::com_publish(ppv, static_cast<IBackgroundMediaPlayerStatics_ *>(&s1_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -15747,9 +15744,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_ISpeechRecListConstraint_) {
-            AddRef(); *ppv = static_cast<ISpeechRecognitionListConstraint_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<ISpeechRecognitionListConstraint_ *>(this), this);
         }
-        if (id == IID_ISpeechRecConstraint_) { AddRef(); *ppv = static_cast<ISpeechRecognitionConstraint_ *>(&base_); return S_OK; }
+        if (id == IID_ISpeechRecConstraint_) { return tt::com_publish(ppv, static_cast<ISpeechRecognitionConstraint_ *>(&base_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -15761,9 +15758,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         if (!commands_) return E_OUTOFMEMORY;
-        commands_->AddRef();
-        *v = commands_;
-        return S_OK;
+        return tt::com_publish(v, commands_);
     }
 };
 
@@ -15799,9 +15794,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_ISpeechRecListConstraintFactory_) { AddRef(); *ppv = static_cast<ISpeechRecognitionListConstraintFactory_ *>(&f1_); return S_OK; }
+        if (id == IID_ISpeechRecListConstraintFactory_) { return tt::com_publish(ppv, static_cast<ISpeechRecognitionListConstraintFactory_ *>(&f1_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -15880,7 +15875,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_ISpeechRecognitionCompilationResult_) {
-            AddRef(); *ppv = static_cast<ISpeechRecognitionCompilationResult_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<ISpeechRecognitionCompilationResult_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -15903,7 +15898,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_ISpeechContinuousRecognitionSession_) {
-            AddRef(); *ppv = static_cast<ISpeechContinuousRecognitionSession_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<ISpeechContinuousRecognitionSession_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -16077,9 +16072,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IVector_SpeechRecConstraint_) {
-            AddRef(); *ppv = static_cast<IVector_<tt::IInspectable *> *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IVector_<tt::IInspectable *> *>(this), this);
         }
-        if (id == IID_IIterable_SpeechRecConstraint_) { AddRef(); *ppv = static_cast<IIterable_<tt::IInspectable *> *>(&iter_); return S_OK; }
+        if (id == IID_IIterable_SpeechRecConstraint_) { return tt::com_publish(ppv, static_cast<IIterable_<tt::IInspectable *> *>(&iter_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -16361,7 +16356,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_ISpeechRecognizerTimeouts_) {
-            AddRef(); *ppv = static_cast<ISpeechRecognizerTimeouts_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<ISpeechRecognizerTimeouts_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -16391,7 +16386,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_ISpeechRecognizerUIOptions_) {
-            AddRef(); *ppv = static_cast<ISpeechRecognizerUIOptions_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<ISpeechRecognizerUIOptions_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -16419,7 +16414,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_ISpeechRecognitionResult_) {
-            AddRef(); *ppv = static_cast<ISpeechRecognitionResult_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<ISpeechRecognitionResult_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -16469,9 +16464,7 @@ class SpeechRecognizerImpl final : public ISpeechRecognizer_ {
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             if (!outer->session_) return E_OUTOFMEMORY;
-            outer->session_->AddRef();
-            *v = outer->session_;
-            return S_OK;
+            return tt::com_publish(v, outer->session_);
         }
         HRESULT WINAPI get_State(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 0 /* Idle */; return S_OK; }
         HRESULT WINAPI StopRecognitionAsync(IAsyncAction_ **action) override
@@ -16530,11 +16523,11 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_ISpeechRecognizer_) {
-            AddRef(); *ppv = static_cast<ISpeechRecognizer_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<ISpeechRecognizer_ *>(this), this);
         }
-        if (id == IID_ISpeechRecognizer2_) { AddRef(); *ppv = static_cast<ISpeechRecognizer2_ *>(&sr2_); return S_OK; }
-        if (id == IID_IClosable_) { AddRef(); *ppv = static_cast<IClosable_ *>(&closable_); return S_OK; }
-        if (id == IID_IWeakReferenceSource_) { AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_); return S_OK; }
+        if (id == IID_ISpeechRecognizer2_) { return tt::com_publish(ppv, static_cast<ISpeechRecognizer2_ *>(&sr2_), this); }
+        if (id == IID_IClosable_) { return tt::com_publish(ppv, static_cast<IClosable_ *>(&closable_), this); }
+        if (id == IID_IWeakReferenceSource_) { return tt::com_publish(ppv, static_cast<IWeakReferenceSource_ *>(&weak_), this); }
         return E_NOINTERFACE;
     }
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(SpeechRecognizerImpl *p) { destroy(p); }
@@ -16556,25 +16549,19 @@ public:
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         if (!constraints_) return E_OUTOFMEMORY;
-        constraints_->AddRef();
-        *v = constraints_;
-        return S_OK;
+        return tt::com_publish(v, constraints_);
     }
     HRESULT WINAPI get_Timeouts(tt::IInspectable **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         if (!timeouts_) return E_OUTOFMEMORY;
-        timeouts_->AddRef();
-        *v = timeouts_;
-        return S_OK;
+        return tt::com_publish(v, timeouts_);
     }
     HRESULT WINAPI get_UIOptions(tt::IInspectable **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         if (!ui_opts_) return E_OUTOFMEMORY;
-        ui_opts_->AddRef();
-        *v = ui_opts_;
-        return S_OK;
+        return tt::com_publish(v, ui_opts_);
     }
     HRESULT WINAPI CompileConstraintsAsync(tt::IInspectable **op) override
     {
@@ -16585,8 +16572,7 @@ public:
             IID_IAsyncOp_SpeechRecCompilationResult_, res, S_OK, true);
         res->Release();
         if (!a) return E_OUTOFMEMORY;
-        *op = a;
-        return S_OK;
+        return tt::com_publish_owned(op, a);
     }
     HRESULT WINAPI RecognizeAsync(tt::IInspectable **op) override
     {
@@ -16596,8 +16582,7 @@ public:
         auto *a = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_SpeechRecResult_, res, S_OK, true);
         res->Release();
         if (!a) return E_OUTOFMEMORY;
-        *op = a;
-        return S_OK;
+        return tt::com_publish_owned(op, a);
     }
     HRESULT WINAPI RecognizeWithUIAsync(tt::IInspectable **op) override { return RecognizeAsync(op); }
     HRESULT WINAPI add_RecognitionQualityDegrading(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
@@ -16661,11 +16646,11 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_ISpeechRecognizerFactory_) { AddRef(); *ppv = static_cast<ISpeechRecognizerFactory_ *>(&f1_); return S_OK; }
-        if (id == IID_ISpeechRecognizerStatics_) { AddRef(); *ppv = static_cast<ISpeechRecognizerStatics_ *>(&s1_); return S_OK; }
-        if (id == IID_ISpeechRecognizerStatics2_) { AddRef(); *ppv = static_cast<ISpeechRecognizerStatics2_ *>(&s2_); return S_OK; }
+        if (id == IID_ISpeechRecognizerFactory_) { return tt::com_publish(ppv, static_cast<ISpeechRecognizerFactory_ *>(&f1_), this); }
+        if (id == IID_ISpeechRecognizerStatics_) { return tt::com_publish(ppv, static_cast<ISpeechRecognizerStatics_ *>(&s1_), this); }
+        if (id == IID_ISpeechRecognizerStatics2_) { return tt::com_publish(ppv, static_cast<ISpeechRecognizerStatics2_ *>(&s2_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -16704,7 +16689,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IVoiceInformation_) {
-            AddRef(); *ppv = static_cast<IVoiceInformation_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IVoiceInformation_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -16748,9 +16733,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IVectorView_VoiceInfo) {
-            AddRef(); *ppv = static_cast<IVectorView_<tt::IInspectable *> *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IVectorView_<tt::IInspectable *> *>(this), this);
         }
-        if (id == IID_IIterable_VoiceInfo) { AddRef(); *ppv = static_cast<IIterable_<tt::IInspectable *> *>(&iter_); return S_OK; }
+        if (id == IID_IIterable_VoiceInfo) { return tt::com_publish(ppv, static_cast<IIterable_<tt::IInspectable *> *>(&iter_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -16762,9 +16747,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)item)) return E_POINTER;
         if (idx != 0 || !voice_) return E_BOUNDS;
-        voice_->AddRef();
-        *item = voice_;
-        return S_OK;
+        return tt::com_publish(item, voice_);
     }
     HRESULT WINAPI get_Size(uint32_t *sz) override { if (!tt_probe_write_obj(sz)) return E_POINTER; *sz = voice_ ? 1 : 0; return S_OK; }
     HRESULT WINAPI IndexOf(tt::IInspectable *val, uint32_t *idx, uint8_t *found) override
@@ -16775,13 +16758,11 @@ public:
     }
     HRESULT WINAPI GetMany(uint32_t start, uint32_t cap, tt::IInspectable **items, uint32_t *actual) override
     {
-        if (!tt_probe_write_obj(actual)) return E_POINTER;
-        *actual = 0;
+        if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
         if (cap == 0 || start > 0 || !voice_) return S_OK;
-        if (!items || !tt_mem_writable(items, sizeof(void *))) return E_POINTER;
-        voice_->AddRef();
-        items[0] = voice_;
-        *actual = 1;
+        if (!items || !zero_out(items, sizeof(void *))) return E_POINTER;
+        if (tt::com_publish(&items[0], voice_) < 0) return E_POINTER;
+        if (!wr_poke(actual, 1u)) { wr_poke(&items[0], (tt::IInspectable *)nullptr); voice_->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -16944,13 +16925,13 @@ public:
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject ||
             id == IID_ISpeechSynthesisStream_ || id == IID_IRandomAccessStreamWithCT_wr_) {
-            AddRef(); *ppv = static_cast<ISpeechSynthesisStream_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<ISpeechSynthesisStream_ *>(this), this);
         }
-        if (id == IID_IRandomAccessStream_wr_) { AddRef(); *ppv = static_cast<IRandomAccessStream_wr_ *>(&ras_); return S_OK; }
-        if (id == IID_IContentTypeProvider_wr_) { AddRef(); *ppv = static_cast<IContentTypeProvider_wr_ *>(&ct_); return S_OK; }
-        if (id == IID_IInputStream_wr_) { AddRef(); *ppv = static_cast<IInputStream_wr_ *>(&in_); return S_OK; }
-        if (id == IID_IOutputStream_wr_) { AddRef(); *ppv = static_cast<IOutputStream_wr_ *>(&out_); return S_OK; }
-        if (id == IID_IClosable_) { AddRef(); *ppv = static_cast<IClosable_ *>(&cl_); return S_OK; }
+        if (id == IID_IRandomAccessStream_wr_) { return tt::com_publish(ppv, static_cast<IRandomAccessStream_wr_ *>(&ras_), this); }
+        if (id == IID_IContentTypeProvider_wr_) { return tt::com_publish(ppv, static_cast<IContentTypeProvider_wr_ *>(&ct_), this); }
+        if (id == IID_IInputStream_wr_) { return tt::com_publish(ppv, static_cast<IInputStream_wr_ *>(&in_), this); }
+        if (id == IID_IOutputStream_wr_) { return tt::com_publish(ppv, static_cast<IOutputStream_wr_ *>(&out_), this); }
+        if (id == IID_IClosable_) { return tt::com_publish(ppv, static_cast<IClosable_ *>(&cl_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -17012,10 +16993,10 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_ISpeechSynthesizer_) {
-            AddRef(); *ppv = static_cast<ISpeechSynthesizer_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<ISpeechSynthesizer_ *>(this), this);
         }
-        if (id == IID_IClosable_) { AddRef(); *ppv = static_cast<IClosable_ *>(&closable_); return S_OK; }
-        if (id == IID_IWeakReferenceSource_) { AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_); return S_OK; }
+        if (id == IID_IClosable_) { return tt::com_publish(ppv, static_cast<IClosable_ *>(&closable_), this); }
+        if (id == IID_IWeakReferenceSource_) { return tt::com_publish(ppv, static_cast<IWeakReferenceSource_ *>(&weak_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -17034,8 +17015,7 @@ public:
             true /* take_once */);
         stm->Release();
         if (!a) return E_OUTOFMEMORY;
-        *op = a;
-        return S_OK;
+        return tt::com_publish_owned(op, a);
     }
     HRESULT WINAPI SynthesizeSsmlToStreamAsync(HSTRING, tt::IInspectable **op) override
     {
@@ -17067,9 +17047,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IInstalledVoicesStatic_) { AddRef(); *ppv = static_cast<IInstalledVoicesStatic_ *>(&s1_); return S_OK; }
+        if (id == IID_IInstalledVoicesStatic_) { return tt::com_publish(ppv, static_cast<IInstalledVoicesStatic_ *>(&s1_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -17148,7 +17128,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IPerceptionTimestamp_) {
-            AddRef(); *ppv = static_cast<IPerceptionTimestamp_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IPerceptionTimestamp_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -17172,7 +17152,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IHolographicFramePrediction_) {
-            AddRef(); *ppv = static_cast<IHolographicFramePrediction_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IHolographicFramePrediction_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -17207,7 +17187,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IHolographicFrame_) {
-            AddRef(); *ppv = static_cast<IHolographicFrame_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IHolographicFrame_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -17281,7 +17261,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (has(id)) {
-            AddRef(); *ppv = static_cast<IHolographicSpace_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IHolographicSpace_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -17426,11 +17406,11 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IHolographicSpaceInterop_) { AddRef(); *ppv = static_cast<IHolographicSpaceInterop_ *>(&interop_); return S_OK; }
-        if (id == IID_IHolographicSpaceStatics2_) { AddRef(); *ppv = static_cast<IHolographicSpaceStatics2_ *>(&s2_); return S_OK; }
-        if (id == IID_IHolographicSpaceStatics3_) { AddRef(); *ppv = static_cast<IHolographicSpaceStatics3_ *>(&s3_); return S_OK; }
+        if (id == IID_IHolographicSpaceInterop_) { return tt::com_publish(ppv, static_cast<IHolographicSpaceInterop_ *>(&interop_), this); }
+        if (id == IID_IHolographicSpaceStatics2_) { return tt::com_publish(ppv, static_cast<IHolographicSpaceStatics2_ *>(&s2_), this); }
+        if (id == IID_IHolographicSpaceStatics3_) { return tt::com_publish(ppv, static_cast<IHolographicSpaceStatics3_ *>(&s3_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -17472,9 +17452,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_ISpatialAnchorExporterStatics_) { AddRef(); *ppv = static_cast<ISpatialAnchorExporterStatics_ *>(&s1_); return S_OK; }
+        if (id == IID_ISpatialAnchorExporterStatics_) { return tt::com_publish(ppv, static_cast<ISpatialAnchorExporterStatics_ *>(&s1_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -17527,10 +17507,10 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_ISpatialSurfaceObserverStatics_) { AddRef(); *ppv = static_cast<ISpatialSurfaceObserverStatics_ *>(&s1_); return S_OK; }
-        if (id == IID_ISpatialSurfaceObserverStatics2_) { AddRef(); *ppv = static_cast<ISpatialSurfaceObserverStatics2_ *>(&s2_); return S_OK; }
+        if (id == IID_ISpatialSurfaceObserverStatics_) { return tt::com_publish(ppv, static_cast<ISpatialSurfaceObserverStatics_ *>(&s1_), this); }
+        if (id == IID_ISpatialSurfaceObserverStatics2_) { return tt::com_publish(ppv, static_cast<ISpatialSurfaceObserverStatics2_ *>(&s2_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -17571,7 +17551,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IOnlineIdTicketReq_) {
-            AddRef(); *ppv = static_cast<IOnlineIdServiceTicketRequest_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IOnlineIdServiceTicketRequest_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -17615,9 +17595,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IOnlineIdTicketReqFactory_) { AddRef(); *ppv = static_cast<IOnlineIdServiceTicketRequestFactory_ *>(&f1_); return S_OK; }
+        if (id == IID_IOnlineIdTicketReqFactory_) { return tt::com_publish(ppv, static_cast<IOnlineIdServiceTicketRequestFactory_ *>(&f1_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -17655,7 +17635,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IOnlineIdSystemTicketResult_) {
-            AddRef(); *ppv = static_cast<IOnlineIdSystemTicketResult_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IOnlineIdSystemTicketResult_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -17679,7 +17659,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IOnlineIdSystemAuthForUser_) {
-            AddRef(); *ppv = static_cast<IOnlineIdSystemAuthenticatorForUser_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IOnlineIdSystemAuthenticatorForUser_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -17730,9 +17710,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IOnlineIdSysAuthStatics_) { AddRef(); *ppv = static_cast<IOnlineIdSystemAuthenticatorStatics_ *>(&s1_); return S_OK; }
+        if (id == IID_IOnlineIdSysAuthStatics_) { return tt::com_publish(ppv, static_cast<IOnlineIdSystemAuthenticatorStatics_ *>(&s1_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -17782,9 +17762,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IUserConsentVerifierStatics_) { AddRef(); *ppv = static_cast<IUserConsentVerifierStatics_ *>(&s1_); return S_OK; }
+        if (id == IID_IUserConsentVerifierStatics_) { return tt::com_publish(ppv, static_cast<IUserConsentVerifierStatics_ *>(&s1_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -17847,10 +17827,10 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IApplicationDataStatics_) { AddRef(); *ppv = static_cast<IApplicationDataStatics_ *>(&s1_); return S_OK; }
-        if (id == IID_IApplicationDataStatics2_) { AddRef(); *ppv = static_cast<IApplicationDataStatics2_ *>(&s2_); return S_OK; }
+        if (id == IID_IApplicationDataStatics_) { return tt::com_publish(ppv, static_cast<IApplicationDataStatics_ *>(&s1_), this); }
+        if (id == IID_IApplicationDataStatics2_) { return tt::com_publish(ppv, static_cast<IApplicationDataStatics2_ *>(&s2_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -17892,7 +17872,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_ISystemIdentificationInfo_) {
-            AddRef(); *ppv = static_cast<ISystemIdentificationInfo_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<ISystemIdentificationInfo_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -17905,9 +17885,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)v)) return E_INVALIDARG;
         if (!id_buf_) return E_OUTOFMEMORY;
-        id_buf_->AddRef();
-        *v = id_buf_;
-        return S_OK;
+        return tt::com_publish(v, id_buf_);
     }
     HRESULT WINAPI get_Source(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_INVALIDARG; *v = 2 /* Uefi */; return S_OK; }
 };
@@ -17934,9 +17912,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_ISystemIdStatics_) { AddRef(); *ppv = static_cast<ISystemIdentificationStatics_ *>(&s1_); return S_OK; }
+        if (id == IID_ISystemIdStatics_) { return tt::com_publish(ppv, static_cast<ISystemIdentificationStatics_ *>(&s1_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -17972,9 +17950,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_ISmbiosInfoStatics_) { AddRef(); *ppv = static_cast<ISmbiosInformationStatics_ *>(&s1_); return S_OK; }
+        if (id == IID_ISmbiosInfoStatics_) { return tt::com_publish(ppv, static_cast<ISmbiosInformationStatics_ *>(&s1_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -18061,7 +18039,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IAgileObject || id == IID_IWeakReference_) {
-            AddRef(); *ppv = static_cast<IWeakReference_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IWeakReference_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -18127,7 +18105,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IWwwFormUrlDecoderEntry_) {
-            AddRef(); *ppv = static_cast<IWwwFormUrlDecoderEntry_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IWwwFormUrlDecoderEntry_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -18156,7 +18134,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IIterator_WwwEntry_) {
-            AddRef(); *ppv = static_cast<IIterator_WwwEntry_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IIterator_WwwEntry_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -18169,9 +18147,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         if (idx_ >= items_.size()) return E_BOUNDS;
-        items_[idx_]->AddRef();
-        *v = items_[idx_];
-        return S_OK;
+        return tt::com_publish(v, items_[idx_]);
     }
     HRESULT WINAPI get_HasCurrent(uint8_t *v) override
     {
@@ -18188,19 +18164,29 @@ public:
     }
     HRESULT WINAPI GetMany(uint32_t cap, IWwwFormUrlDecoderEntry_ **items, uint32_t *actual) override
     {
-        if (!tt_probe_write_obj(actual)) return E_POINTER;
-        *actual = 0;
+        if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
         if (cap > 0) {
             size_t bytes = 0;
-            if (!items || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !tt_mem_writable(items, bytes))
+            if (!items || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !zero_out(items, bytes))
                 return E_POINTER;
         }
+        auto *const *elems = items_.data();
+        size_t cnt = items_.size();
+        size_t start_idx = idx_;
         uint32_t n = 0;
-        while (n < cap && idx_ < items_.size()) {
-            items_[idx_]->AddRef();
-            items[n++] = items_[idx_++];
+        while (n < cap && idx_ < cnt) {
+            if (tt::com_publish(&items[n], elems[idx_]) < 0) {
+                for (uint32_t j = 0; j < n; j++) { wr_poke(&items[j], (IWwwFormUrlDecoderEntry_ *)nullptr); elems[start_idx + j]->Release(); }
+                idx_ = start_idx;
+                return E_POINTER;
+            }
+            n++; idx_++;
         }
-        *actual = n;
+        if (!wr_poke(actual, n)) {
+            for (uint32_t j = 0; j < n; j++) { wr_poke(&items[j], (IWwwFormUrlDecoderEntry_ *)nullptr); elems[start_idx + j]->Release(); }
+            idx_ = start_idx;
+            return E_POINTER;
+        }
         return S_OK;
     }
 };
@@ -18220,9 +18206,7 @@ class WwwFormUrlDecoderImpl final : public IWwwFormUrlDecoderRuntimeClass_ {
         {
             if (!tt_probe_out_ptr((void **)item)) return E_POINTER;
             if (index >= outer->entries_.size()) return E_BOUNDS;
-            outer->entries_[index]->AddRef();
-            *item = outer->entries_[index];
-            return S_OK;
+            return tt::com_publish(item, outer->entries_[index]);
         }
         HRESULT WINAPI get_Size(uint32_t *size) override
         {
@@ -18243,20 +18227,25 @@ class WwwFormUrlDecoderImpl final : public IWwwFormUrlDecoderRuntimeClass_ {
         }
         HRESULT WINAPI GetMany(uint32_t startIndex, uint32_t cap, IWwwFormUrlDecoderEntry_ **items, uint32_t *actual) override
         {
-            if (!tt_probe_write_obj(actual)) return E_POINTER;
-            *actual = 0;
+            if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
             if (cap > 0) {
                 size_t bytes = 0;
-                if (!items || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !tt_mem_writable(items, bytes))
+                if (!items || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !zero_out(items, bytes))
                     return E_POINTER;
             }
             if (startIndex >= outer->entries_.size()) return S_OK;
             uint32_t n = 0;
             for (size_t i = startIndex; i < outer->entries_.size() && n < cap; i++) {
-                outer->entries_[i]->AddRef();
-                items[n++] = outer->entries_[i];
+                if (tt::com_publish(&items[n], outer->entries_[i]) < 0) {
+                    for (uint32_t j = 0; j < n; j++) { wr_poke(&items[j], (IWwwFormUrlDecoderEntry_ *)nullptr); outer->entries_[startIndex + j]->Release(); }
+                    return E_POINTER;
+                }
+                n++;
             }
-            *actual = n;
+            if (!wr_poke(actual, n)) {
+                for (uint32_t j = 0; j < n; j++) { wr_poke(&items[j], (IWwwFormUrlDecoderEntry_ *)nullptr); outer->entries_[startIndex + j]->Release(); }
+                return E_POINTER;
+            }
             return S_OK;
         }
     } vv_;
@@ -18273,8 +18262,7 @@ class WwwFormUrlDecoderImpl final : public IWwwFormUrlDecoderRuntimeClass_ {
             if (!tt_probe_out_ptr((void **)first)) return E_POINTER;
             auto *it = new (std::nothrow) WwwEntryIteratorImpl(outer->entries_);
             if (!it) return E_OUTOFMEMORY;
-            *first = it;
-            return S_OK;
+            return tt::com_publish_owned(first, it);
         }
     } it_;
     static std::u16string form_decode(const std::u16string &s)
@@ -18309,10 +18297,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IWwwFormUrlDecoderRuntimeClass_) {
-            AddRef(); *ppv = static_cast<IWwwFormUrlDecoderRuntimeClass_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IWwwFormUrlDecoderRuntimeClass_ *>(this), this);
         }
-        if (id == IID_IVectorView_WwwEntry_) { AddRef(); *ppv = static_cast<IVectorView_WwwEntry_ *>(&vv_); return S_OK; }
-        if (id == IID_IIterable_WwwEntry_) { AddRef(); *ppv = static_cast<IIterable_WwwEntry_ *>(&it_); return S_OK; }
+        if (id == IID_IVectorView_WwwEntry_) { return tt::com_publish(ppv, static_cast<IVectorView_WwwEntry_ *>(&vv_), this); }
+        if (id == IID_IIterable_WwwEntry_) { return tt::com_publish(ppv, static_cast<IIterable_WwwEntry_ *>(&it_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -18349,8 +18337,7 @@ class WwwFormUrlDecoderFactoryImpl final : public tt::IActivationFactory {
             if (query && !read_hstring_u16(query, q)) return E_INVALIDARG;
             auto *d = new (std::nothrow) WwwFormUrlDecoderImpl(q);
             if (!d) return E_OUTOFMEMORY;
-            *out = d;
-            return S_OK;
+            return tt::com_publish_owned(out, d);
         }
     } factory_;
     ~WwwFormUrlDecoderFactoryImpl() = default;
@@ -18362,9 +18349,9 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IActivationFactory) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IWwwFormUrlDecoderFactory_) { AddRef(); *ppv = static_cast<IWwwFormUrlDecoderFactory_ *>(&factory_); return S_OK; }
+        if (id == IID_IWwwFormUrlDecoderFactory_) { return tt::com_publish(ppv, static_cast<IWwwFormUrlDecoderFactory_ *>(&factory_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -18418,8 +18405,7 @@ class UriRuntimeClassImpl final : public IUriRuntimeClass_ {
             if (!tt_probe_out_ptr((void **)wr)) return E_POINTER;
             auto *w = new (std::nothrow) WeakRefImpl(outer->weak_ctrl_);
             if (!w) return E_OUTOFMEMORY;
-            *wr = w;
-            return S_OK;
+            return tt::com_publish_owned(wr, w);
         }
     } weak_src_;
 
@@ -18782,7 +18768,7 @@ public:
     }
     static HRESULT create(const std::u16string &s, IUriRuntimeClass_ **out)
     {
-        *out = nullptr;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         UriRuntimeClassImpl *u = new (std::nothrow) UriRuntimeClassImpl();
         if (!u || !u->weak_ctrl_) { delete u; return E_OUTOFMEMORY; }
         if (!u->parse(s)) {
@@ -18793,8 +18779,7 @@ public:
             }
             return E_INVALIDARG;
         }
-        *out = u;
-        return S_OK;
+        return tt::com_publish_owned(out, u);
     }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -18802,16 +18787,16 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IUriRuntimeClass_) {
-            AddRef(); *ppv = static_cast<IUriRuntimeClass_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IUriRuntimeClass_ *>(this), this);
         }
         if (id == IID_IUriRuntimeClassWithAbsoluteCanonical_) {
-            AddRef(); *ppv = static_cast<IUriRuntimeClassWithAbsoluteCanonical_ *>(&canon_); return S_OK;
+            return tt::com_publish(ppv, static_cast<IUriRuntimeClassWithAbsoluteCanonical_ *>(&canon_), this);
         }
         if (id == IID_IStringable_uri_) {
-            AddRef(); *ppv = static_cast<IStringable_uri_ *>(&str_); return S_OK;
+            return tt::com_publish(ppv, static_cast<IStringable_uri_ *>(&str_), this);
         }
         if (id == IID_IWeakReferenceSource_) {
-            AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_src_); return S_OK;
+            return tt::com_publish(ppv, static_cast<IWeakReferenceSource_ *>(&weak_src_), this);
         }
         return E_NOINTERFACE;
     }
@@ -18834,8 +18819,7 @@ public:
         if (!tt_probe_out_ptr((void **)decoder)) return E_POINTER;
         auto *d = new (std::nothrow) WwwFormUrlDecoderImpl(query_);
         if (!d) return E_OUTOFMEMORY;
-        *decoder = d;
-        return S_OK;
+        return tt::com_publish_owned(decoder, d);
     }
     HRESULT WINAPI get_RawUri(HSTRING *v) override { return make_hstring_u16_out(raw_, v); }
     HRESULT WINAPI get_SchemeName(HSTRING *v) override { return make_hstring_u16_out(scheme_, v); }
@@ -18981,10 +18965,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IActivationFactory) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
         if (id == IID_IUriRuntimeClassFactory_) {
-            AddRef(); *ppv = static_cast<IUriRuntimeClassFactory_ *>(&factory_); return S_OK;
+            return tt::com_publish(ppv, static_cast<IUriRuntimeClassFactory_ *>(&factory_), this);
         }
         return E_NOINTERFACE;
     }
@@ -19092,8 +19076,11 @@ class MemoryBufferReferenceImpl final : public IMemoryBufferReference_ {
                     }
                 }
             }
-            *value = ptr;
-            *capacity = cap;
+            if (!wr_poke(value, ptr) || !wr_poke(capacity, cap)) {
+                wr_poke(value, (uint8_t *)nullptr);
+                wr_poke(capacity, 0u);
+                return E_POINTER;
+            }
             return S_OK;
         }
     } ba_;
@@ -19187,10 +19174,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IMemoryBufferReference_) {
-            AddRef(); *ppv = static_cast<IMemoryBufferReference_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IMemoryBufferReference_ *>(this), this);
         }
-        if (id == IID_IMemoryBufferByteAccess_) { AddRef(); *ppv = static_cast<IMemoryBufferByteAccess_ *>(&ba_); return S_OK; }
-        if (id == IID_IClosable_) { AddRef(); *ppv = static_cast<IClosable_ *>(&closable_); return S_OK; }
+        if (id == IID_IMemoryBufferByteAccess_) { return tt::com_publish(ppv, static_cast<IMemoryBufferByteAccess_ *>(&ba_), this); }
+        if (id == IID_IClosable_) { return tt::com_publish(ppv, static_cast<IClosable_ *>(&closable_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -19310,9 +19297,9 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IMemoryBuffer_) {
-            AddRef(); *ppv = static_cast<IMemoryBuffer_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IMemoryBuffer_ *>(this), this);
         }
-        if (id == IID_IClosable_) { AddRef(); *ppv = static_cast<IClosable_ *>(&closable_); return S_OK; }
+        if (id == IID_IClosable_) { return tt::com_publish(ppv, static_cast<IClosable_ *>(&closable_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -19330,8 +19317,7 @@ public:
         }
         auto *r = new (std::nothrow) MemoryBufferReferenceImpl(shared_, closed);
         if (!r) return E_OUTOFMEMORY;
-        *reference = r;
-        return S_OK;
+        return tt::com_publish_owned(reference, r);
     }
 };
 
@@ -19380,8 +19366,7 @@ static HRESULT create_buffer_copy_from_memory_buffer(tt::IInspectable *input, IB
         }
     }
     if (hr < 0) return hr;
-    *value = out;
-    return S_OK;
+    return tt::com_publish_owned(value, out);
 }
 
 static HRESULT create_memory_buffer_over_ibuffer(IBuffer_ *input, tt::IInspectable **value)
@@ -19444,8 +19429,7 @@ class MemoryBufferFactoryImpl final : public tt::IActivationFactory {
             if (!sh) return E_OUTOFMEMORY;
             auto *mb = new (std::nothrow) MemoryBufferImpl(sh);
             if (!mb) { sh->release(); return E_OUTOFMEMORY; }
-            *value = mb;
-            return S_OK;
+            return tt::com_publish_owned(value, mb);
         }
     } factory_;
     ~MemoryBufferFactoryImpl() = default;
@@ -19457,9 +19441,9 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IActivationFactory) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IMemoryBufferFactory_) { AddRef(); *ppv = static_cast<IMemoryBufferFactory_ *>(&factory_); return S_OK; }
+        if (id == IID_IMemoryBufferFactory_) { return tt::com_publish(ppv, static_cast<IMemoryBufferFactory_ *>(&factory_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -19550,7 +19534,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IMapChangedEventArgs_HSTRING_) {
-            AddRef(); *ppv = static_cast<IMapChangedEventArgs_HSTRING_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IMapChangedEventArgs_HSTRING_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -19669,7 +19653,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == Traits::iid_kvp()) {
-            AddRef(); *ppv = static_cast<IKeyValuePair_S_<Val> *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IKeyValuePair_S_<Val> *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -19732,7 +19716,7 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
             GUID id;
             if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
             if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == Traits::iid_iter()) {
-                AddRef(); *ppv = static_cast<IIterator_KVP_S_<Val> *>(this); return S_OK;
+                return tt::com_publish(ppv, static_cast<IIterator_KVP_S_<Val> *>(this), this);
             }
             return E_NOINTERFACE;
         }
@@ -19749,8 +19733,7 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
             Stored tmp = Traits::clone_stored(snap_[idx_].second);
             auto *kv = new (std::nothrow) KeyValuePairSImpl<Traits>(snap_[idx_].first, std::move(tmp));
             if (!kv) { Traits::drop_stored(tmp); return E_OUTOFMEMORY; }
-            *cur = kv;
-            return S_OK;
+            return tt::com_publish_owned(cur, kv);
         }
         HRESULT WINAPI get_HasCurrent(uint8_t *has) override
         {
@@ -19769,28 +19752,44 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
         }
         HRESULT WINAPI GetMany(uint32_t cap, IKeyValuePair_S_<Val> **items, uint32_t *actual) override
         {
-            if (!tt_probe_write_obj(actual)) return E_POINTER;
-            *actual = 0;
+            if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
             if (cap > 0) {
                 size_t bytes = 0;
-                if (!items || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !tt_mem_writable(items, bytes))
+                if (!items || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !zero_out(items, bytes))
                     return E_POINTER;
-                memset(items, 0, bytes);
             }
             if (changed()) return E_CHANGED_STATE_;
+            size_t start_idx = idx_;
+            std::vector<IKeyValuePair_S_<Val> *> staged;
             uint32_t n = 0;
             while (n < cap && idx_ < snap_.size()) {
+                if (!tt::try_vec_grow(staged, (size_t)n + 1u)) {
+                    for (uint32_t j = 0; j < n; j++) { wr_poke(&items[j], (IKeyValuePair_S_<Val> *)nullptr); staged[j]->Release(); }
+                    idx_ = start_idx;
+                    return E_OUTOFMEMORY;
+                }
                 Stored tmp = Traits::clone_stored(snap_[idx_].second);
                 auto *kv = new (std::nothrow) KeyValuePairSImpl<Traits>(snap_[idx_].first, std::move(tmp));
                 if (!kv) {
                     Traits::drop_stored(tmp);
-                    for (uint32_t j = 0; j < n; j++) { items[j]->Release(); items[j] = nullptr; }
+                    for (uint32_t j = 0; j < n; j++) { wr_poke(&items[j], (IKeyValuePair_S_<Val> *)nullptr); staged[j]->Release(); }
+                    idx_ = start_idx;
                     return E_OUTOFMEMORY;
                 }
-                items[n++] = kv;
+                if (tt::com_publish_owned(&items[n], kv) < 0) {
+                    for (uint32_t j = 0; j < n; j++) { wr_poke(&items[j], (IKeyValuePair_S_<Val> *)nullptr); staged[j]->Release(); }
+                    idx_ = start_idx;
+                    return E_POINTER;
+                }
+                staged.push_back(kv);
+                n++;
                 idx_++;
             }
-            *actual = n;
+            if (!wr_poke(actual, n)) {
+                for (uint32_t j = 0; j < n; j++) { wr_poke(&items[j], (IKeyValuePair_S_<Val> *)nullptr); staged[j]->Release(); }
+                idx_ = start_idx;
+                return E_POINTER;
+            }
             return S_OK;
         }
     };
@@ -19824,9 +19823,9 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
             GUID id;
             if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
             if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == Traits::iid_view()) {
-                AddRef(); *ppv = static_cast<IMapView_S_<Val> *>(this); return S_OK;
+                return tt::com_publish(ppv, static_cast<IMapView_S_<Val> *>(this), this);
             }
-            if (id == Traits::iid_iter_able()) { AddRef(); *ppv = static_cast<IIterable_KVP_S_<Val> *>(&iter_); return S_OK; }
+            if (id == Traits::iid_iter_able()) { return tt::com_publish(ppv, static_cast<IIterable_KVP_S_<Val> *>(&iter_), this); }
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -19987,8 +19986,7 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
             for (auto &kv : snap) Traits::drop_stored(kv.second);
             return E_OUTOFMEMORY;
         }
-        *first = it;
-        return S_OK;
+        return tt::com_publish_owned(first, it);
     }
 
     static void destroy(void *p)
@@ -20031,13 +20029,13 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == Traits::iid_map()) {
-            AddRef(); *ppv = static_cast<IMap_S_<Val> *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IMap_S_<Val> *>(this), this);
         }
         if (Traits::is_property_set && id == IID_IPropertySet_) {
-            AddRef(); *ppv = static_cast<IPropertySet_ *>(&ps_); return S_OK;
+            return tt::com_publish(ppv, static_cast<IPropertySet_ *>(&ps_), this);
         }
-        if (id == Traits::iid_obs()) { AddRef(); *ppv = static_cast<IObservableMap_S_<Val> *>(&obs_); return S_OK; }
-        if (id == Traits::iid_iter_able()) { AddRef(); *ppv = static_cast<IIterable_KVP_S_<Val> *>(&iter_); return S_OK; }
+        if (id == Traits::iid_obs()) { return tt::com_publish(ppv, static_cast<IObservableMap_S_<Val> *>(&obs_), this); }
+        if (id == Traits::iid_iter_able()) { return tt::com_publish(ppv, static_cast<IIterable_KVP_S_<Val> *>(&iter_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -20107,8 +20105,7 @@ public:
         }
         auto *v = new (std::nothrow) MapView(this, ver);
         if (!v) return E_OUTOFMEMORY;
-        *view = v;
-        return S_OK;
+        return tt::com_publish_owned(view, v);
     }
     HRESULT WINAPI Insert(HSTRING key, Val value, uint8_t *replaced) override
     {
@@ -20218,7 +20215,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IActivationFactory) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -20232,8 +20229,7 @@ public:
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         auto *m = new (std::nothrow) ObservableStringMapImpl<Traits>();
         if (!m) return E_OUTOFMEMORY;
-        *out = m;
-        return S_OK;
+        return tt::com_publish_owned(out, m);
     }
 };
 
@@ -20389,9 +20385,9 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IDataReader_) {
-            AddRef(); *ppv = static_cast<IDataReader_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IDataReader_ *>(this), this);
         }
-        if (id == IID_IClosable_) { AddRef(); *ppv = static_cast<IClosable_ *>(&closable_); return S_OK; }
+        if (id == IID_IClosable_) { return tt::com_publish(ppv, static_cast<IClosable_ *>(&closable_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -20451,8 +20447,7 @@ public:
         }
         auto *b = BufferImpl::make((uint32_t)tmp.size(), tmp.data(), (uint32_t)tmp.size());
         if (!b) return E_OUTOFMEMORY;
-        *buffer = b;
-        return S_OK;
+        return tt::com_publish_owned(buffer, b);
     }
     HRESULT WINAPI ReadBoolean(uint8_t *v) override
     {
@@ -20693,10 +20688,10 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IDataReaderFactory_) { AddRef(); *ppv = static_cast<IDataReaderFactory_ *>(&factory_); return S_OK; }
-        if (id == IID_IDataReaderStatics_) { AddRef(); *ppv = static_cast<IDataReaderStatics_ *>(&statics_); return S_OK; }
+        if (id == IID_IDataReaderFactory_) { return tt::com_publish(ppv, static_cast<IDataReaderFactory_ *>(&factory_), this); }
+        if (id == IID_IDataReaderStatics_) { return tt::com_publish(ppv, static_cast<IDataReaderStatics_ *>(&statics_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -20774,7 +20769,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_ICalendar_) {
-            AddRef(); *ppv = static_cast<ICalendar_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<ICalendar_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -20790,8 +20785,7 @@ public:
         if (!c) return E_OUTOFMEMORY;
         c->numeral_ = numeral_;
         c->dt_.UniversalTime = __atomic_load_n(&dt_.UniversalTime, __ATOMIC_ACQUIRE);
-        *value = c;
-        return S_OK;
+        return tt::com_publish_owned(value, c);
     }
     /* Win11 26100: Gregorian Calendar::SetToMin sets 0001-01-01T00:00:00Z (-504911232000000000 100ns ticks from 1601-01-01Z). */
     static constexpr int64_t kCalendarMinUniversalTime = -504911232000000000LL;
@@ -20802,8 +20796,7 @@ public:
         if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
         auto *v = new (std::nothrow) StringVectorView(langs_);
         if (!v) return E_OUTOFMEMORY;
-        *value = v;
-        return S_OK;
+        return tt::com_publish_owned(value, v);
     }
     HRESULT WINAPI get_NumeralSystem(HSTRING *v) override { return make_hstring_u16_out(numeral_, v); }
     HRESULT WINAPI put_NumeralSystem(HSTRING v) override
@@ -20897,8 +20890,7 @@ class CalendarFactoryImpl final : public tt::IActivationFactory {
             if (hr < 0) return hr;
             auto *c = new (std::nothrow) CalendarImpl(std::move(langs), u"GregorianCalendar", u"12HourClock");
             if (!c) return E_OUTOFMEMORY;
-            *result = c;
-            return S_OK;
+            return tt::com_publish_owned(result, c);
         }
         HRESULT WINAPI CreateCalendar(IIterable_<HSTRING> *languages, HSTRING calendar, HSTRING clock, ICalendar_ **result) override
         {
@@ -20910,8 +20902,7 @@ class CalendarFactoryImpl final : public tt::IActivationFactory {
             if (!read_hstring_u16(calendar, cal) || !read_hstring_u16(clock, clk)) return E_INVALIDARG;
             auto *c = new (std::nothrow) CalendarImpl(std::move(langs), std::move(cal), std::move(clk));
             if (!c) return E_OUTOFMEMORY;
-            *result = c;
-            return S_OK;
+            return tt::com_publish_owned(result, c);
         }
     } factory_;
 public:
@@ -20923,9 +20914,9 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_ICalendarFactory_) { AddRef(); *ppv = static_cast<ICalendarFactory_ *>(&factory_); return S_OK; }
+        if (id == IID_ICalendarFactory_) { return tt::com_publish(ppv, static_cast<ICalendarFactory_ *>(&factory_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -20938,8 +20929,7 @@ public:
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         auto *c = new (std::nothrow) CalendarImpl({ u"en-US" }, u"GregorianCalendar", u"12HourClock");
         if (!c) return E_OUTOFMEMORY;
-        *out = c;
-        return S_OK;
+        return tt::com_publish_owned(out, c);
     }
 };
 
@@ -20972,9 +20962,9 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_ICalendarIdentifiersStatics_) { AddRef(); *ppv = static_cast<ICalendarIdentifiersStatics_ *>(&statics_); return S_OK; }
+        if (id == IID_ICalendarIdentifiersStatics_) { return tt::com_publish(ppv, static_cast<ICalendarIdentifiersStatics_ *>(&statics_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -21007,9 +20997,9 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IClockIdentifiersStatics_) { AddRef(); *ppv = static_cast<IClockIdentifiersStatics_ *>(&statics_); return S_OK; }
+        if (id == IID_IClockIdentifiersStatics_) { return tt::com_publish(ppv, static_cast<IClockIdentifiersStatics_ *>(&statics_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -21167,17 +21157,17 @@ struct IXmlDocument_dom_ : tt::IInspectable {
     virtual HRESULT WINAPI ImportNode(IXmlNode_dom_ *n, uint8_t deep, IXmlNode_dom_ **v) = 0;
 };
 
-static bool xml_box_string(const std::u16string &s, tt::IInspectable **out)
+static HRESULT xml_box_string(const std::u16string &s, tt::IInspectable **out)
 {
-    if (!tt_probe_out_ptr((void **)out)) return false;
+    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     auto *pv = new (std::nothrow) PropertyValueImpl(PT_String);
-    if (!pv) return false;
+    if (!pv) return E_OUTOFMEMORY;
     HSTRING h = nullptr;
-    if (make_hstring_u16_out(s, &h) < 0) { pv->Release(); return false; }
+    HRESULT hr = make_hstring_u16_out(s, &h);
+    if (hr < 0) { pv->Release(); return hr; }
     pv->set_hstr(h);
     tt_hstring_delete(h);
-    *out = pv;
-    return true;
+    return tt::com_publish_owned(out, pv);
 }
 
 static bool xml_unbox_opt_string(tt::IInspectable *v, std::u16string &out)
@@ -21263,9 +21253,7 @@ class XmlDomNodeListImpl final : public IXmlNodeList_dom_ {
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             if (idx >= outer->nodes_.size()) return E_BOUNDS;
-            outer->nodes_[idx]->AddRef();
-            *v = outer->nodes_[idx];
-            return S_OK;
+            return tt::com_publish(v, outer->nodes_[idx]);
         }
         HRESULT WINAPI get_Size(uint32_t *v) override { return outer->get_Length(v); }
         HRESULT WINAPI IndexOf(tt::IInspectable *val, uint32_t *idx, uint8_t *found) override
@@ -21279,17 +21267,22 @@ class XmlDomNodeListImpl final : public IXmlNodeList_dom_ {
         }
         HRESULT WINAPI GetMany(uint32_t start, uint32_t cap, tt::IInspectable **out, uint32_t *actual) override
         {
-            if (!tt_probe_write_obj(actual)) return E_POINTER;
-            *actual = 0;
+            if (!actual || !wr_poke(actual, 0u)) return E_POINTER;
             if (!cap || start >= outer->nodes_.size()) return S_OK;
             size_t bytes = 0;
-            if (!out || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !tt_mem_writable(out, bytes)) return E_POINTER;
+            if (!out || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !zero_out(out, bytes)) return E_POINTER;
             uint32_t n = 0;
-            for (size_t i = start; i < outer->nodes_.size() && n < cap; ++i, ++n) {
-                outer->nodes_[i]->AddRef();
-                out[n] = outer->nodes_[i];
+            for (size_t i = start; i < outer->nodes_.size() && n < cap; ++i) {
+                if (tt::com_publish(&out[n], outer->nodes_[i]) < 0) {
+                    for (uint32_t j = 0; j < n; j++) { wr_poke(&out[j], (tt::IInspectable *)nullptr); outer->nodes_[start + j]->Release(); }
+                    return E_POINTER;
+                }
+                ++n;
             }
-            *actual = n;
+            if (!wr_poke(actual, n)) {
+                for (uint32_t j = 0; j < n; j++) { wr_poke(&out[j], (tt::IInspectable *)nullptr); outer->nodes_[start + j]->Release(); }
+                return E_POINTER;
+            }
             return S_OK;
         }
     } vv_;
@@ -21325,10 +21318,10 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IXmlNodeList_dom_) {
-            AddRef(); *ppv = static_cast<IXmlNodeList_dom_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IXmlNodeList_dom_ *>(this), this);
         }
-        if (id == IID_IVectorView_IXmlNode_dom_) { AddRef(); *ppv = static_cast<IVectorView_<tt::IInspectable *> *>(&vv_); return S_OK; }
-        if (id == IID_IIterable_IXmlNode_dom_) { AddRef(); *ppv = static_cast<IIterable_<tt::IInspectable *> *>(&iter_); return S_OK; }
+        if (id == IID_IVectorView_IXmlNode_dom_) { return tt::com_publish(ppv, static_cast<IVectorView_<tt::IInspectable *> *>(&vv_), this); }
+        if (id == IID_IIterable_IXmlNode_dom_) { return tt::com_publish(ppv, static_cast<IIterable_<tt::IInspectable *> *>(&iter_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -21341,9 +21334,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         if (idx >= nodes_.size()) return S_OK;
-        nodes_[idx]->AddRef();
-        *v = nodes_[idx];
-        return S_OK;
+        return tt::com_publish(v, nodes_[idx]);
     }
 };
 
@@ -21356,7 +21347,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IXmlDomImplementation_dom_) {
-            AddRef(); *ppv = static_cast<IXmlDomImplementation_dom_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IXmlDomImplementation_dom_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -21568,7 +21559,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
                 return S_OK;
             std::u16string val;
             { LockGuard l(outer); if (!wr_try_copy_u16(val, outer->value_)) return E_OUTOFMEMORY; }
-            return xml_box_string(val, v) ? S_OK : E_OUTOFMEMORY;
+            return xml_box_string(val, v);
         }
         HRESULT WINAPI put_NodeValue(tt::IInspectable *v) override
         {
@@ -21608,8 +21599,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             }
             auto *list = new (std::nothrow) XmlDomNodeListImpl(std::move(snap));
             if (!list) { for (auto *n : snap) n->Release(); return E_OUTOFMEMORY; }
-            *v = list;
-            return S_OK;
+            return tt::com_publish_owned(v, list);
         }
         HRESULT WINAPI get_FirstChild(IXmlNode_dom_ **v) override
         {
@@ -21757,8 +21747,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             }
             XmlDomNodeImpl::release_node_list(to_rel);
             if (!cl) return E_OUTOFMEMORY;
-            *o = &cl->node_;
-            return S_OK;
+            return tt::com_publish_owned(o, &cl->node_, cl);
         }
         HRESULT WINAPI get_NamespaceUri(tt::IInspectable **v) override
         {
@@ -21766,7 +21755,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             std::u16string ns;
             { LockGuard l(outer); if (!wr_try_copy_u16(ns, outer->ns_uri_)) return E_OUTOFMEMORY; }
             if (ns.empty()) return S_OK;
-            return xml_box_string(ns, v) ? S_OK : E_OUTOFMEMORY;
+            return xml_box_string(ns, v);
         }
         HRESULT WINAPI get_LocalName(tt::IInspectable **v) override
         {
@@ -21776,7 +21765,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             { LockGuard l(outer); if (!wr_try_copy_u16(name_copy, outer->name_)) return E_OUTOFMEMORY; }
             std::u16string pfx, loc;
             split_qname(name_copy, pfx, loc);
-            return xml_box_string(loc, v) ? S_OK : E_OUTOFMEMORY;
+            return xml_box_string(loc, v);
         }
         HRESULT WINAPI get_Prefix(tt::IInspectable **v) override
         {
@@ -21784,7 +21773,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             std::u16string pfx;
             { LockGuard l(outer); if (!wr_try_copy_u16(pfx, outer->prefix_)) return E_OUTOFMEMORY; }
             if (pfx.empty()) return S_OK;
-            return xml_box_string(pfx, v) ? S_OK : E_OUTOFMEMORY;
+            return xml_box_string(pfx, v);
         }
         HRESULT WINAPI Normalize() override { return S_OK; }
         HRESULT WINAPI put_Prefix(tt::IInspectable *v) override
@@ -22021,8 +22010,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
                     }
                 }
             }
-            *second = &nt->text_;
-            return S_OK;
+            return tt::com_publish_owned(second, &nt->text_, nt);
         }
     } text_;
 
@@ -22549,31 +22537,34 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
-        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject) {
-            AddRef();
-            if (type_ == XMLNT_Element) *ppv = static_cast<IXmlElement_dom_ *>(this);
-            else if (type_ == XMLNT_Attribute) *ppv = static_cast<IXmlAttribute_dom_ *>(&attr_);
-            else if (type_ == XMLNT_Text) *ppv = static_cast<IXmlText_dom_ *>(&text_);
-            else if (type_ == XMLNT_ProcessingInstruction) *ppv = static_cast<IXmlProcessingInstruction_dom_ *>(&pi_);
-            else *ppv = static_cast<IXmlNode_dom_ *>(&node_);
-            return S_OK;
-        }
-        if (id == IID_IXmlNode_dom_) { AddRef(); *ppv = static_cast<IXmlNode_dom_ *>(&node_); return S_OK; }
-        if (id == IID_IXmlNodeSerializer_dom_) { AddRef(); *ppv = static_cast<IXmlNodeSerializer_dom_ *>(&ser_); return S_OK; }
-        if (type_ == XMLNT_Element && id == IID_IXmlElement_dom_) { AddRef(); *ppv = static_cast<IXmlElement_dom_ *>(this); return S_OK; }
-        if (type_ == XMLNT_Attribute && id == IID_IXmlAttribute_dom_) { AddRef(); *ppv = static_cast<IXmlAttribute_dom_ *>(&attr_); return S_OK; }
-        if ((type_ == XMLNT_Text || type_ == XMLNT_Comment || type_ == XMLNT_DataSection) && id == IID_IXmlCharacterData_dom_) {
-            AddRef(); *ppv = static_cast<IXmlCharacterData_dom_ *>(&cdata_); return S_OK;
-        }
-        if ((type_ == XMLNT_Text || type_ == XMLNT_DataSection) && id == IID_IXmlText_dom_) {
-            AddRef(); *ppv = static_cast<IXmlText_dom_ *>(&text_); return S_OK;
-        }
-        if (type_ == XMLNT_Comment && id == IID_IXmlComment_dom_) { AddRef(); *ppv = &marker_; return S_OK; }
-        if (type_ == XMLNT_DataSection && id == IID_IXmlCDataSection_dom_) { AddRef(); *ppv = &marker_; return S_OK; }
-        if (type_ == XMLNT_ProcessingInstruction && id == IID_IXmlProcessingInstruction_dom_) { AddRef(); *ppv = &pi_; return S_OK; }
-        if (type_ == XMLNT_DocumentFragment && id == IID_IXmlDocumentFragment_dom_) { AddRef(); *ppv = &marker_; return S_OK; }
-        if (type_ == XMLNT_EntityReference && id == IID_IXmlEntityReference_dom_) { AddRef(); *ppv = &marker_; return S_OK; }
-        return E_NOINTERFACE;
+        auto eq = [&](const GUID &g) __attribute__((always_inline)) {
+            uint64_t a[2], b[2];
+            memcpy(a, &id, 16);
+            memcpy(b, &g, 16);
+            return ((a[0] ^ b[0]) | (a[1] ^ b[1])) == 0;
+        };
+        void *iface = nullptr;
+        if (eq(IID_IUnknown) || eq(IID_IInspectable) || eq(IID_IAgileObject)) {
+            if (type_ == XMLNT_Element) iface = static_cast<IXmlElement_dom_ *>(this);
+            else if (type_ == XMLNT_Attribute) iface = static_cast<IXmlAttribute_dom_ *>(&attr_);
+            else if (type_ == XMLNT_Text) iface = static_cast<IXmlText_dom_ *>(&text_);
+            else if (type_ == XMLNT_ProcessingInstruction) iface = static_cast<IXmlProcessingInstruction_dom_ *>(&pi_);
+            else iface = static_cast<IXmlNode_dom_ *>(&node_);
+        } else if (eq(IID_IXmlNode_dom_)) iface = static_cast<IXmlNode_dom_ *>(&node_);
+        else if (eq(IID_IXmlNodeSerializer_dom_)) iface = static_cast<IXmlNodeSerializer_dom_ *>(&ser_);
+        else if (type_ == XMLNT_Element && eq(IID_IXmlElement_dom_)) iface = static_cast<IXmlElement_dom_ *>(this);
+        else if (type_ == XMLNT_Attribute && eq(IID_IXmlAttribute_dom_)) iface = static_cast<IXmlAttribute_dom_ *>(&attr_);
+        else if ((type_ == XMLNT_Text || type_ == XMLNT_Comment || type_ == XMLNT_DataSection) && eq(IID_IXmlCharacterData_dom_))
+            iface = static_cast<IXmlCharacterData_dom_ *>(&cdata_);
+        else if ((type_ == XMLNT_Text || type_ == XMLNT_DataSection) && eq(IID_IXmlText_dom_))
+            iface = static_cast<IXmlText_dom_ *>(&text_);
+        else if (type_ == XMLNT_Comment && eq(IID_IXmlComment_dom_)) iface = &marker_;
+        else if (type_ == XMLNT_DataSection && eq(IID_IXmlCDataSection_dom_)) iface = &marker_;
+        else if (type_ == XMLNT_ProcessingInstruction && eq(IID_IXmlProcessingInstruction_dom_)) iface = &pi_;
+        else if (type_ == XMLNT_DocumentFragment && eq(IID_IXmlDocumentFragment_dom_)) iface = &marker_;
+        else if (type_ == XMLNT_EntityReference && eq(IID_IXmlEntityReference_dom_)) iface = &marker_;
+        if (!iface) return E_NOINTERFACE;
+        return tt::com_publish(ppv, iface, this);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -22670,7 +22661,7 @@ public:
         { LockGuard l(nullptr, this, na); hr = set_attr_node_locked(na, false, &prev, old_locks); }
         for (auto *ol : old_locks) ol->release();
         na->Release();
-        if (hr >= 0 && prev) *o = prev->as_attr();
+        if (hr >= 0 && prev) return tt::com_publish_owned(o, prev->as_attr(), prev);
         return hr;
     }
     HRESULT WINAPI RemoveAttributeNode(tt::IInspectable *node, tt::IInspectable **o) override
@@ -22688,8 +22679,7 @@ public:
         }
         na->Release(); /* drops container ref if found, or acquire_iface ref if not found */
         if (!found) return E_INVALIDARG;
-        *o = na->as_attr(); /* transfers remaining ref */
-        return S_OK;
+        return tt::com_publish_owned(o, na->as_attr(), na); /* transfers remaining ref */
     }
     HRESULT WINAPI GetElementsByTagName(HSTRING tag, tt::IInspectable **o) override
     {
@@ -22700,8 +22690,7 @@ public:
         { LockGuard l(this); collect_by_tag_locked(t, found, false); }
         auto *list = new (std::nothrow) XmlDomNodeListImpl(std::move(found));
         if (!list) { for (auto *n : found) n->Release(); return E_OUTOFMEMORY; }
-        *o = list;
-        return S_OK;
+        return tt::com_publish_owned(o, list);
     }
     HRESULT WINAPI SetAttributeNS(tt::IInspectable *ns, HSTRING qname, HSTRING val) override
     {
@@ -22802,7 +22791,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IXmlNamedNodeMap_dom_) {
-            AddRef(); *ppv = static_cast<IXmlNamedNodeMap_dom_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IXmlNamedNodeMap_dom_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -22858,7 +22847,7 @@ public:
         { XmlDomNodeImpl::DomLockGuard l(nullptr, owner_, na); hr = owner_->set_attr_node_locked(na, false, &p, old_locks); }
         for (auto *ol : old_locks) ol->release();
         na->Release();
-        if (hr >= 0 && p) *prev = p->as_node();
+        if (hr >= 0 && p) return tt::com_publish_owned(prev, p->as_node(), p);
         return hr;
     }
     HRESULT WINAPI RemoveNamedItem(HSTRING name, IXmlNode_dom_ **prev) override
@@ -22868,7 +22857,7 @@ public:
         if (!read_hstring_u16(name, k)) return E_INVALIDARG;
         XmlDomNodeImpl *p = nullptr;
         { XmlDomNodeImpl::DomLockGuard l(owner_); owner_->remove_attr_by_name_locked(k, false, {}, &p); }
-        if (p) *prev = p->as_node();
+        if (p) return tt::com_publish_owned(prev, p->as_node(), p);
         return S_OK;
     }
     HRESULT WINAPI GetNamedItemNS(tt::IInspectable *ns, HSTRING name, IXmlNode_dom_ **v) override
@@ -22916,7 +22905,7 @@ public:
         { XmlDomNodeImpl::DomLockGuard l(nullptr, owner_, na); hr = owner_->set_attr_node_locked(na, true, &p, old_locks); }
         for (auto *ol : old_locks) ol->release();
         na->Release();
-        if (hr >= 0 && p) *prev = p->as_node();
+        if (hr >= 0 && p) return tt::com_publish_owned(prev, p->as_node(), p);
         return hr;
     }
 };
@@ -23120,8 +23109,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             { XmlDomNodeImpl::DomLockGuard l(outer->dom_lock_); if (outer->root_) { outer->root_->retain(); snap.push_back(outer->root_->as_node()); } }
             auto *list = new (std::nothrow) XmlDomNodeListImpl(std::move(snap));
             if (!list) { for (auto *n : snap) n->Release(); return E_OUTOFMEMORY; }
-            *v = list;
-            return S_OK;
+            return tt::com_publish_owned(v, list);
         }
         HRESULT WINAPI get_FirstChild(IXmlNode_dom_ **v) override
         {
@@ -23173,8 +23161,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             if (old) old->Release();
             rc->Release();
             if (!ok) { n->Release(); return E_INVALIDARG; }
-            *o = n->as_node();
-            return S_OK;
+            return tt::com_publish_owned(o, n->as_node(), n);
         }
         HRESULT WINAPI ReplaceChild(IXmlNode_dom_ *nc, IXmlNode_dom_ *oc, IXmlNode_dom_ **o) override
         {
@@ -23207,8 +23194,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             n->Release();
             old->Release();
             if (!ok) return E_INVALIDARG;
-            *o = prev->as_node();
-            return S_OK;
+            return tt::com_publish_owned(o, prev->as_node(), prev);
         }
         HRESULT WINAPI RemoveChild(IXmlNode_dom_ *oc, IXmlNode_dom_ **o) override
         {
@@ -23227,8 +23213,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             }
             old->Release();
             if (!ok) return E_INVALIDARG;
-            *o = prev->as_node();
-            return S_OK;
+            return tt::com_publish_owned(o, prev->as_node(), prev);
         }
         HRESULT WINAPI AppendChild(IXmlNode_dom_ *nc, IXmlNode_dom_ **o) override
         {
@@ -23251,8 +23236,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             for (auto *ol : old_locks) ol->release();
             if (detached) detached->Release();
             if (old) old->Release();
-            *o = n->as_node();
-            return S_OK;
+            return tt::com_publish_owned(o, n->as_node(), n);
         }
         HRESULT WINAPI CloneNode(uint8_t deep, IXmlNode_dom_ **o) override
         {
@@ -23272,8 +23256,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
                 XmlDomNodeImpl::release_node_list(to_rel);
                 if (had_root && !doc->root_) { doc->Release(); return E_OUTOFMEMORY; }
             }
-            *o = &doc->doc_node_;
-            return S_OK;
+            return tt::com_publish_owned(o, &doc->doc_node_, doc);
         }
         HRESULT WINAPI get_NamespaceUri(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
         HRESULT WINAPI get_LocalName(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
@@ -23331,11 +23314,11 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IXmlDocument_dom_) {
-            AddRef(); *ppv = static_cast<IXmlDocument_dom_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IXmlDocument_dom_ *>(this), this);
         }
-        if (id == IID_IXmlDocumentIO_dom_) { AddRef(); *ppv = static_cast<IXmlDocumentIO_dom_ *>(&io_); return S_OK; }
-        if (id == IID_IXmlNodeSerializer_dom_) { AddRef(); *ppv = static_cast<IXmlNodeSerializer_dom_ *>(&ser_); return S_OK; }
-        if (id == IID_IXmlNode_dom_) { AddRef(); *ppv = static_cast<IXmlNode_dom_ *>(&doc_node_); return S_OK; }
+        if (id == IID_IXmlDocumentIO_dom_) { return tt::com_publish(ppv, static_cast<IXmlDocumentIO_dom_ *>(&io_), this); }
+        if (id == IID_IXmlNodeSerializer_dom_) { return tt::com_publish(ppv, static_cast<IXmlNodeSerializer_dom_ *>(&ser_), this); }
+        if (id == IID_IXmlNode_dom_) { return tt::com_publish(ppv, static_cast<IXmlNode_dom_ *>(&doc_node_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -23354,7 +23337,7 @@ public:
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         XmlDomNodeImpl *el = nullptr;
         { XmlDomNodeImpl::DomLockGuard l(dom_lock_); if (root_) { root_->retain(); el = root_; } }
-        *v = el;
+        if (el) return tt::com_publish_owned(v, el);
         return S_OK;
     }
     HRESULT WINAPI CreateElement(HSTRING tag, IXmlElement_dom_ **v) override
@@ -23363,17 +23346,14 @@ public:
         std::u16string s;
         if (!tag || !read_hstring_u16(tag, s) || s.empty()) return E_INVALIDARG;
         auto *el = XmlDomNodeImpl::make(XMLNT_Element, std::move(s), {}, {}, dom_lock_);
-        if (!el) return E_OUTOFMEMORY;
-        *v = el;
-        return S_OK;
+        return tt::com_publish_owned(v, el);
     }
     HRESULT WINAPI CreateDocumentFragment(tt::IInspectable **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         auto *n = XmlDomNodeImpl::make(XMLNT_DocumentFragment, u"#document-fragment", {}, {}, dom_lock_);
         if (!n) return E_OUTOFMEMORY;
-        *v = n->as_marker();
-        return S_OK;
+        return tt::com_publish_owned(v, n->as_marker(), n);
     }
     HRESULT WINAPI CreateTextNode(HSTRING data, IXmlText_dom_ **v) override
     {
@@ -23382,8 +23362,7 @@ public:
         if (!read_hstring_u16(data, s)) return E_INVALIDARG;
         auto *n = XmlDomNodeImpl::make(XMLNT_Text, u"#text", std::move(s), {}, dom_lock_);
         if (!n) return E_OUTOFMEMORY;
-        *v = n->as_text();
-        return S_OK;
+        return tt::com_publish_owned(v, n->as_text(), n);
     }
     HRESULT WINAPI CreateComment(HSTRING data, tt::IInspectable **v) override
     {
@@ -23392,8 +23371,7 @@ public:
         if (!read_hstring_u16(data, s)) return E_INVALIDARG;
         auto *n = XmlDomNodeImpl::make(XMLNT_Comment, u"#comment", std::move(s), {}, dom_lock_);
         if (!n) return E_OUTOFMEMORY;
-        *v = n->as_marker();
-        return S_OK;
+        return tt::com_publish_owned(v, n->as_marker(), n);
     }
     HRESULT WINAPI CreateProcessingInstruction(HSTRING target, HSTRING data, IXmlProcessingInstruction_dom_ **v) override
     {
@@ -23402,8 +23380,7 @@ public:
         if (!target || !read_hstring_u16(target, t) || t.empty() || !read_hstring_u16(data, d)) return E_INVALIDARG;
         auto *n = XmlDomNodeImpl::make(XMLNT_ProcessingInstruction, std::move(t), std::move(d), {}, dom_lock_);
         if (!n) return E_OUTOFMEMORY;
-        *v = n->as_pi();
-        return S_OK;
+        return tt::com_publish_owned(v, n->as_pi(), n);
     }
     HRESULT WINAPI CreateAttribute(HSTRING name, IXmlAttribute_dom_ **v) override
     {
@@ -23412,8 +23389,7 @@ public:
         if (!name || !read_hstring_u16(name, s) || s.empty()) return E_INVALIDARG;
         auto *n = XmlDomNodeImpl::make(XMLNT_Attribute, std::move(s), {}, {}, dom_lock_);
         if (!n) return E_OUTOFMEMORY;
-        *v = n->as_attr();
-        return S_OK;
+        return tt::com_publish_owned(v, n->as_attr(), n);
     }
     HRESULT WINAPI CreateEntityReference(HSTRING name, tt::IInspectable **v) override
     {
@@ -23422,8 +23398,7 @@ public:
         if (!name || !read_hstring_u16(name, s) || s.empty()) return E_INVALIDARG;
         auto *n = XmlDomNodeImpl::make(XMLNT_EntityReference, std::move(s), {}, {}, dom_lock_);
         if (!n) return E_OUTOFMEMORY;
-        *v = n->as_marker();
-        return S_OK;
+        return tt::com_publish_owned(v, n->as_marker(), n);
     }
     HRESULT WINAPI GetElementsByTagName(HSTRING tag, tt::IInspectable **v) override
     {
@@ -23441,8 +23416,7 @@ public:
         }
         auto *list = new (std::nothrow) XmlDomNodeListImpl(std::move(found));
         if (!list) { for (auto *n : found) n->Release(); return E_OUTOFMEMORY; }
-        *v = list;
-        return S_OK;
+        return tt::com_publish_owned(v, list);
     }
     HRESULT WINAPI CreateCDataSection(HSTRING data, tt::IInspectable **v) override
     {
@@ -23451,8 +23425,7 @@ public:
         if (!read_hstring_u16(data, s)) return E_INVALIDARG;
         auto *n = XmlDomNodeImpl::make(XMLNT_DataSection, u"#cdata-section", std::move(s), {}, dom_lock_);
         if (!n) return E_OUTOFMEMORY;
-        *v = n->as_marker();
-        return S_OK;
+        return tt::com_publish_owned(v, n->as_marker(), n);
     }
     HRESULT WINAPI get_DocumentUri(HSTRING *v) override { return make_hstring_out(u"", v); }
     HRESULT WINAPI CreateAttributeNS(tt::IInspectable *ns, HSTRING qn, IXmlAttribute_dom_ **v) override
@@ -23494,7 +23467,7 @@ public:
             XmlDomNodeImpl::DomLockGuard l(dom_lock_);
             if (root_) { hit = root_->find_by_id_locked(s); if (hit) hit->retain(); }
         }
-        *v = hit;
+        if (hit) return tt::com_publish_owned(v, hit);
         return S_OK;
     }
     HRESULT WINAPI ImportNode(IXmlNode_dom_ *node, uint8_t deep, IXmlNode_dom_ **v) override
@@ -23512,8 +23485,7 @@ public:
         XmlDomNodeImpl::release_node_list(to_rel);
         src->Release();
         if (!cl) return E_OUTOFMEMORY;
-        *v = cl->as_node();
-        return S_OK;
+        return tt::com_publish_owned(v, cl->as_node(), cl);
     }
 };
 
@@ -23526,8 +23498,7 @@ static HRESULT create_toast_template_xml_doc(int32_t tmpl, tt::IInspectable **re
     /* Populate template text elements matching ToastTemplateType (keeps root_ null for existing C1 closure parity). */
     int n_text = (tmpl == 5 || tmpl == 6) ? 2 : (tmpl == 7 ? 3 : 1);
     for (int i = 0; i < n_text; ++i) doc->add_template_element(u"text");
-    *res = doc;
-    return S_OK;
+    return tt::com_publish_owned(res, doc);
 }
 } // namespace tt_winrt_ext
 
@@ -23541,7 +23512,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -23555,8 +23526,7 @@ public:
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         auto *doc = new (std::nothrow) XmlDocumentImpl();
         if (!doc) return E_OUTOFMEMORY;
-        *out = doc;
-        return S_OK;
+        return tt::com_publish_owned(out, doc);
     }
 };
 
@@ -23611,9 +23581,9 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IWebErrorStatics_) { AddRef(); *ppv = static_cast<IWebErrorStatics_ *>(&s1_); return S_OK; }
+        if (id == IID_IWebErrorStatics_) { return tt::com_publish(ppv, static_cast<IWebErrorStatics_ *>(&s1_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -23651,7 +23621,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IHttpMethod_) {
-            AddRef(); *ppv = static_cast<IHttpMethod_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IHttpMethod_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -23710,10 +23680,10 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
-        if (id == IID_IHttpMethodFactory_) { AddRef(); *ppv = static_cast<IHttpMethodFactory_ *>(&f1_); return S_OK; }
-        if (id == IID_IHttpMethodStatics_) { AddRef(); *ppv = static_cast<IHttpMethodStatics_ *>(&s1_); return S_OK; }
+        if (id == IID_IHttpMethodFactory_) { return tt::com_publish(ppv, static_cast<IHttpMethodFactory_ *>(&f1_), this); }
+        if (id == IID_IHttpMethodStatics_) { return tt::com_publish(ppv, static_cast<IHttpMethodStatics_ *>(&s1_), this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -23739,7 +23709,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IClosable_) {
-            AddRef(); *ppv = static_cast<IClosable_ *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<IClosable_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -23760,7 +23730,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -23793,7 +23763,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
-            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            return tt::com_publish(ppv, static_cast<tt::IActivationFactory *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -23908,7 +23878,7 @@ TT_WINRT_CLASS(AccessibilitySettings,           u"Windows.UI.ViewManagement.Acce
 static HRESULT get_input_pane_factory(const GUID &iid, void **out)
 {
     if (tt_com_apartment() == 0) {
-        if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+        if (out) tt_probe_out_ptr((void **)out);
         return (HRESULT)0x8000001D /* RO_E_UNSUPPORTED_FROM_MTA */;
     }
     return get_singleton_obj<InputPaneFactory>(iid, out);
@@ -24257,9 +24227,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IXamlUIPresenter_) {
-            AddRef();
-            *ppv = static_cast<IXamlUIPresenter_ *>(this);
-            return S_OK;
+            return tt::com_publish(ppv, static_cast<IXamlUIPresenter_ *>(this), this);
         }
         return E_NOINTERFACE;
     }
@@ -24755,8 +24723,7 @@ static bool query_family_registered(const std::u16string &sid, const std::u16str
 
 static WINAPI HRESULT tt_xaml_CreateString(const WCHAR *sourceString, uint32_t length, HSTRING *string)
 {
-    if (!string || !tt_mem_writable(string, sizeof(HSTRING))) return E_INVALIDARG;
-    *string = nullptr;
+    if (!tt_probe_out_ptr((void **)string)) return E_INVALIDARG;
     if (length > 0) {
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)length, sizeof(WCHAR), &bytes)) return E_OUTOFMEMORY;
@@ -24823,8 +24790,7 @@ static WINAPI HRESULT tt_xaml_CreateXamlUIPresenter(tt::IUnknown *presentSite, t
     if (!tt::com_addref_safe(presentSite)) return E_INVALIDARG;
     auto *obj = new (std::nothrow) tt_winrt_ext::XamlUIPresenterImpl(presentSite);
     if (!obj) { tt::com_release_safe(presentSite); return E_OUTOFMEMORY; }
-    *presenter = obj;
-    return S_OK;
+    return tt::com_publish_owned(presenter, obj);
 }
 
 static WINAPI HRESULT tt_xaml_DisableDeferredInvoke(void)
@@ -24878,7 +24844,7 @@ static WINAPI HRESULT tt_xaml_GetGlobalModuleParams(void **params)
     uint32_t def_dis = __atomic_load_n(&tt_winrt_ext::g_xaml_deferred_invoke_disabled, __ATOMIC_ACQUIRE);
     __atomic_store_n(&tt_winrt_ext::g_xaml_module_params.errorContextTlsIndex, tls_idx, __ATOMIC_RELEASE);
     __atomic_store_n(&tt_winrt_ext::g_xaml_module_params.deferredInvokeDisabled, def_dis, __ATOMIC_RELEASE);
-    *params = &tt_winrt_ext::g_xaml_module_params;
+    if (!wr_poke(params, (void *)&tt_winrt_ext::g_xaml_module_params)) return E_POINTER;
     return S_OK;
 }
 
@@ -25019,10 +24985,8 @@ static WINAPI HRESULT tt_perception_GetActivationFactory(HSTRING cls, tt::IActiv
 
 static WINAPI void tt_perception_GetProxyDllInfo(const void ***ppProxyFileInfo, const GUID **ppClsid)
 {
-    if (ppProxyFileInfo && tt_mem_writable(ppProxyFileInfo, sizeof(*ppProxyFileInfo)))
-        *ppProxyFileInfo = (const void **)g_perception_pfi_list;
-    if (ppClsid && tt_mem_writable(ppClsid, sizeof(*ppClsid)))
-        *ppClsid = &CLSID_PerceptionPSFactory_;
+    if (ppProxyFileInfo) wr_poke(ppProxyFileInfo, (const void **)g_perception_pfi_list);
+    if (ppClsid) wr_poke(ppClsid, &CLSID_PerceptionPSFactory_);
 }
 
 /* ---- windows.storage.applicationdata native export (1) ---- */
@@ -25111,7 +25075,7 @@ static WINAPI HRESULT tt_appx_AppxGetPackageInstalledLocation(const WCHAR *packa
         return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
     WCHAR *dup = tt_co_wcsdup_alloc((const WCHAR *)path.c_str());
     if (!dup) return E_OUTOFMEMORY;
-    *installedLocation = dup;
+    if (!wr_poke(installedLocation, dup)) { tt_CoTaskMemFree(dup); return E_POINTER; }
     return S_OK;
 }
 
@@ -25137,7 +25101,7 @@ static WINAPI HRESULT tt_appx_AppxGetStagedPackageFullNameFromFamilyName(const W
         return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
     WCHAR *dup = tt_co_wcsdup_alloc((const WCHAR *)found.c_str());
     if (!dup) return E_OUTOFMEMORY;
-    *packageFullName = dup;
+    if (!wr_poke(packageFullName, dup)) { tt_CoTaskMemFree(dup); return E_POINTER; }
     return S_OK;
 }
 
@@ -25250,7 +25214,7 @@ static WINAPI HRESULT tt_appx_GetMetadataRootForPackage(const WCHAR *packageFull
     }
     WCHAR *dup = tt_co_wcsdup_alloc((const WCHAR *)root.c_str());
     if (!dup) return E_OUTOFMEMORY;
-    *metadataRoot = dup;
+    if (!wr_poke(metadataRoot, dup)) { tt_CoTaskMemFree(dup); return E_POINTER; }
     return S_OK;
 }
 
