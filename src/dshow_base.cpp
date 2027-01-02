@@ -799,7 +799,8 @@ public:
         for (size_t i = 0; i < GUARD; i++)
             if (s->buf_[s->size_ + i] != GUARD_BYTE) {
                 tt_log("dshow: a filter wrote past the end of a %ld-byte media sample\n", (long)s->size_);
-                if (getenv("TITANIA_STRICT")) abort();
+                static const bool strict = getenv("TITANIA_STRICT") != nullptr;
+                if (strict) abort();
                 memset(s->buf_ + s->size_, GUARD_BYTE, GUARD);
                 return;
             }

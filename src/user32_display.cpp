@@ -2589,7 +2589,7 @@ static WINAPI TT_NOSP UINT tt_GetDpiForSystem(void)
     return __atomic_load_n(&proc_dpi_api, __ATOMIC_ACQUIRE) ? real_system_dpi_ms() : 96;
 }
 /* MDT_EFFECTIVE_DPI / MDT_ANGULAR_DPI / MDT_RAW_DPI, as the calling thread's context sees them */
-static WINAPI BOOL get_dpi_for_monitor_inner(HMONITOR h, UINT type, UINT *x, UINT *y)
+static WINAPI [[gnu::noinline]] BOOL get_dpi_for_monitor_inner(HMONITOR h, UINT type, UINT *x, UINT *y)
 {
     int i = monitor_index(h);
     if (i < 0 || i >= tt_wl_monitor_count()) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
@@ -2737,7 +2737,7 @@ static WINAPI TT_NOSP BOOL tt_PhysicalToLogicalPointForPerMonitorDPI(HWND h, POI
 static WINAPI TT_NOSP BOOL tt_LogicalToPhysicalPoint(HWND h, POINT *pt) { return phys_map(h, pt, true); }
 static WINAPI TT_NOSP BOOL tt_PhysicalToLogicalPoint(HWND h, POINT *pt) { return phys_map(h, pt, false); }
 /* DEVICE_SCALE_FACTOR: the nearest of the values Windows uses */
-static WINAPI LONG tt_GetScaleFactorForMonitor(HMONITOR h, int *scale)
+static WINAPI TT_NOSP LONG tt_GetScaleFactorForMonitor(HMONITOR h, int *scale)
 {
     NTSTATUS pst = 0;
     if (!scale) return (LONG)0x80070057u;   /* E_INVALIDARG */
@@ -2750,8 +2750,12 @@ static WINAPI LONG tt_GetScaleFactorForMonitor(HMONITOR h, int *scale)
     }
     static const int steps[] = { 100, 120, 125, 140, 150, 160, 175, 180, 200, 225, 250, 300, 350, 400, 450, 500 };
     int want = MulDiv_((int)x, 100, 96), best = 100;
-    for (int v : steps) if (abs(v - want) < abs(best - want)) best = v;
-    *scale = best;
+    for (int v : steps) {
+        int dv = v >= want ? v - want : want - v;
+        int db = best >= want ? best - want : want - best;
+        if (dv < db) best = v;
+    }
+    if (!tt_poke_copy(scale, &best, sizeof best)) return (LONG)0x80004003u;   /* E_POINTER */
     return 0;
 }
 static WINAPI TT_NOSP LONG tt_SetProcessDpiAwareness(int v)

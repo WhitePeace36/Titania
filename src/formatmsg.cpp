@@ -769,7 +769,8 @@ DWORD format_message(DWORD flags, const void *src, DWORD id, DWORD lang, void *b
         if (loc.found) snprintf(where, sizeof where, " (%s+%#llx)", loc.name, (unsigned long long)((const uint8_t *)caller - loc.base));
         TT_TRACE("FormatMessage%c(FROM_SYSTEM, id=%u/%#x) from %p%s\n", narrow ? 'A' : 'W', (unsigned)id, (unsigned)id, caller, where);
         static int res_dumps;
-        if (getenv("TITANIA_RELAY") && __atomic_fetch_add(&res_dumps, 1, __ATOMIC_RELAXED) < 4)
+        static const bool relay = getenv("TITANIA_RELAY") != nullptr;
+        if (relay && __atomic_fetch_add(&res_dumps, 1, __ATOMIC_RELAXED) < 4)
             ::tt_relay_dump(80);
     }
     if (!narrow && !buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }

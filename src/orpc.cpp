@@ -186,11 +186,19 @@ static bool tmp_dir(const char *name, char *out, size_t n, bool create)
     return false;
 }
 bool tt_tmp_private_dir(const char *name, char *out, size_t n) { return tmp_dir(name, out, n, true); }
+static const char *xdg_runtime_dir(void)
+{
+    static const std::string dir = [] {
+        const char *rt = getenv("XDG_RUNTIME_DIR");
+        return (rt && *rt) ? std::string(rt) : std::string();
+    }();
+    return dir.empty() ? nullptr : dir.c_str();
+}
 /* (containers may point XDG_RUNTIME_DIR at a shared directory: the same parent check as for /tmp, review 110 R6) */
 static bool xdg_dir(const char *name, char *out, size_t n, bool create)
 {
-    const char *rt = getenv("XDG_RUNTIME_DIR");
-    return rt && *rt && tt_safe_parent_dir(rt) && (size_t)snprintf(out, n, "%s/%s", rt, name) < n &&
+    const char *rt = xdg_runtime_dir();
+    return rt && tt_safe_parent_dir(rt) && (size_t)snprintf(out, n, "%s/%s", rt, name) < n &&
            (create ? tt_private_dir(out) : existing_private_dir(out));
 }
 bool tt_shared_run_dir(const char *name, char *out, size_t n) { return xdg_dir(name, out, n, true) || tmp_dir(name, out, n, true); }
@@ -208,7 +216,7 @@ bool tt_prefix_run_dir_for(const char *prefix, char *out, size_t cap, bool creat
 {
     if (!out || !cap) return false;
     out[0] = 0;
-    const char *p = prefix ? prefix : "", *rt = getenv("XDG_RUNTIME_DIR");
+    const char *p = prefix ? prefix : "", *rt = xdg_runtime_dir();
     char b[400] = "", name[40], hash[20];
     snprintf(hash, sizeof hash, "%016llx", (unsigned long long)tt_fnv1a_64(p, strlen(p)));
     snprintf(name, sizeof name, "titania-%s", hash);

@@ -149,7 +149,14 @@ int tt_loader::native_export(const tt_module *m, const char *name, int hint, uin
     return c ? export_unreadable(false) : export_at(m, d, o, f, forwarder);
 }
 
-bool tt_loader::lsteamclient_enabled(void) { const char *v = getenv("PROTON_DISABLE_LSTEAMCLIENT"); return !v || !*v || !strcmp(v, "0"); }
+bool tt_loader::lsteamclient_enabled(void)
+{
+    static const bool enabled = [] {
+        const char *v = getenv("PROTON_DISABLE_LSTEAMCLIENT");
+        return !v || !*v || !strcmp(v, "0");
+    }();
+    return enabled;
+}
 
 /* An IL-only PE32 image (AnyCPU .NET assembly) in a 64-bit process: like the Windows loader, map
  * its sections and rewrite the headers in memory as PE32+ (machine AMD64), without imports

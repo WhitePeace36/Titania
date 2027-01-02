@@ -4894,36 +4894,125 @@ static UINT real_get_window_class_w_sysv(HWND h, LPWSTR buf, UINT n, bool host_b
     return cp;
 }
 
-static WINAPI UINT tt_RealGetWindowClassW(HWND h, LPWSTR buf, UINT n)
+static WINAPI [[gnu::noinline, gnu::cold]] UINT real_get_window_class_w_slow(HWND h, LPWSTR buf, UINT n)
 {
     return real_get_window_class_w_sysv(h, buf, n, false);
 }
 
-static WINAPI UINT tt_RealGetWindowClassA(HWND h, LPSTR buf, UINT n)
+static WINAPI TT_NOSP UINT tt_RealGetWindowClassW(HWND h, LPWSTR buf, UINT n)
 {
-    if (!tt_window_get(h) && !tt_xwin_owner(h, NULL) && h != tt_GetDesktopWindow() && h != HWND_FROM_INDEX(MESSAGE_INDEX)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    tt_window *w = tt_window_get(h);
+    if (__builtin_expect(!w || !w->cls || __atomic_load_n(&g_real_cls_count, __ATOMIC_ACQUIRE) != 0, 0))
+        return real_get_window_class_w_slow(h, buf, n);
+    if (__builtin_expect(!n, 0)) { if (buf) tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (__builtin_expect(!buf, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (__builtin_expect(n == 1, 0)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    const WCHAR *src = w->cls->name;
+    UINT len = 0;
+    while (len < 256 && src[len]) len++;
+    if (__builtin_expect(len == 9, 0)) {
+        static const WCHAR kListBox[] = { 'L','i','s','t','B','o','x',0 };
+        static const char clb[] = "combolbox";
+        bool match = true;
+        for (UINT k = 0; k < 9; k++) if ((src[k] | 0x20) != (WCHAR)clb[k]) { match = false; break; }
+        if (match) { src = kListBox; len = 7; }
+    }
+    UINT cp = len < n - 1 ? len : n - 1;
+    NTSTATUS pst = 0;
+    if (__builtin_expect(!tt_probe_write_range(buf, (size_t)(cp + 1) * sizeof(WCHAR), &pst), 0)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (__builtin_expect(src[cp] == 0, 1)) {
+        if (__builtin_expect(!tt_poke_copy(buf, src, (size_t)(cp + 1) * sizeof(WCHAR)), 0)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+    } else {
+        if (__builtin_expect((cp && !tt_poke_copy(buf, src, (size_t)cp * sizeof(WCHAR))) ||
+                             !tt_poke_zero(buf + cp, sizeof(WCHAR)), 0)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+    }
+    return cp;
+}
+
+static WINAPI [[gnu::noinline, gnu::cold]] UINT real_get_window_class_a_slow(HWND h, LPSTR buf, UINT n)
+{
+    if (!tt_window_get(h) && !tt_xwin_owner(h, NULL) && h != tt_GetDesktopWindow() && h != HWND_FROM_INDEX(MESSAGE_INDEX)) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return 0;
+    }
     if (!n) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (n == 1) {
-        char nul = 0;
-        if (!tt_poke_copy(buf, &nul, 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        if (!tt_poke_zero(buf, 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
     WCHAR w[257] = {};
     UINT wl = real_get_window_class_w_sysv(h, w, 257, true);
     if (!wl) return 0;
-    int l = tt_utf16_to_acp(w, -1, NULL, 0) - 1;
-    if (l < 0) l = 0;
-    UINT cp = (UINT)l < n - 1 ? (UINT)l : n - 1;
-    if (!tt_mem_writable(buf, (size_t)(cp + 1))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     char *s = tt_w2acp(w, -1);
     if (!s) return 0;
-    char nul = 0;
-    bool ok = (!cp || tt_poke_copy(buf, s, cp)) && tt_poke_copy(buf + cp, &nul, 1);
+    size_t l = strlen(s);
+    UINT cp = l < (size_t)(n - 1) ? (UINT)l : n - 1;
+    NTSTATUS pst = 0;
+    bool ok = tt_probe_write_range(buf, (size_t)cp + 1, &pst) &&
+              (!cp || tt_poke_copy(buf, s, cp)) &&
+              tt_poke_zero(buf + cp, 1);
     free(s);
     if (!ok) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     return cp;
+}
+
+static WINAPI TT_NOSP UINT tt_RealGetWindowClassA(HWND h, LPSTR buf, UINT n)
+{
+    tt_window *w = tt_window_get(h);
+    if (__builtin_expect(!w || !w->cls || __atomic_load_n(&g_real_cls_count, __ATOMIC_ACQUIRE) != 0, 0))
+        return real_get_window_class_a_slow(h, buf, n);
+    if (__builtin_expect(!n, 0)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (__builtin_expect(!buf, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (__builtin_expect(n == 1, 0)) {
+        if (__builtin_expect(!tt_poke_zero(buf, 1), 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    if (__builtin_expect(tt_acp_ascii, 1)) {
+        char tmp[257];
+        const WCHAR *name = w->cls->name;
+        UINT len = 0;
+        bool ascii = true;
+        for (; len < 256 && name[len]; len++) {
+            WCHAR ch = name[len];
+            if (__builtin_expect(ch >= 0x80u, 0)) { ascii = false; break; }
+            tmp[len] = (char)ch;
+        }
+        if (__builtin_expect(ascii, 1)) {
+            if (__builtin_expect(!len, 0)) return 0;
+            if (__builtin_expect(len == 9, 0)) {
+                static const char clb[] = "combolbox";
+                bool match = true;
+                for (UINT k = 0; k < 9; k++) if ((tmp[k] | 0x20) != clb[k]) { match = false; break; }
+                if (match) {
+                    static const char lb[] = "ListBox";
+                    for (UINT k = 0; k < 7; k++) tmp[k] = lb[k];
+                    len = 7;
+                }
+            }
+            UINT cp = len < n - 1 ? len : n - 1;
+            tmp[cp] = 0;
+            NTSTATUS pst = 0;
+            if (__builtin_expect(!tt_probe_write_range(buf, (size_t)cp + 1, &pst) ||
+                                 !tt_poke_copy(buf, tmp, (size_t)cp + 1), 0)) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            return cp;
+        }
+    }
+    return real_get_window_class_a_slow(h, buf, n);
 }
 /* ToAscii: the characters ToUnicode makes, in the ANSI code page (one byte each when they fit) */
 static WINAPI int tt_ToAsciiEx(UINT vk, UINT scan, const BYTE *state, WORD *out, UINT flags, HANDLE layout)

@@ -1245,75 +1245,117 @@ void tt_user32::track_pointer_left(void)                    /* the pointer left 
     }
     pthread_mutex_unlock(&track_lock);
 }
-static WINAPI BOOL tt_TrackMouseEvent(TRACKMOUSEEVENT_ *arg)
+static WINAPI [[gnu::noinline, gnu::cold]] BOOL track_mouse_query_cold(TRACKMOUSEEVENT_ *arg)
 {
-    DWORD cb = 0;
-    if (!arg || !tt_peek_copy(&cb, &arg->cbSize, sizeof(cb))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    if (cb != sizeof *arg) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    TRACKMOUSEEVENT_ req;
-    if (!tt_peek_copy(&req, arg, sizeof(req))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    const TRACKMOUSEEVENT_ *t = &req;
-    if (req.dwFlags & TME_QUERY) {
-        DWORD my_tid = (DWORD)tt_ensure_thread()->tid;
-        pthread_mutex_lock(&track_lock);
+    TRACKMOUSEEVENT_ req = {};
+    req.cbSize = sizeof(req);
+    DWORD my_tid = (DWORD)tt_ensure_thread()->tid;
+    {
+        tt::ScopedLock l(track_lock);
         tt_window *tw = track.flags ? tt_window_get(track.hwnd) : nullptr;
         bool mine = tw && tw->thread && same_input_queue(my_tid, (DWORD)tw->thread->tid);
         req.dwFlags = mine ? track.flags : 0;
         req.hwndTrack = mine ? track.hwnd : NULL;
         req.dwHoverTime = (mine && (track.flags & TME_HOVER)) ? track.hover_ms : 0;
-        pthread_mutex_unlock(&track_lock);
-        if (!tt_poke_copy(arg, &req, sizeof(req))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-        return TRUE;
     }
+    if (!tt_poke_copy(arg, &req, sizeof(req))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    return TRUE;
+}
+static WINAPI [[gnu::noinline, gnu::cold]] UINT track_mouse_hover_default_cold(void)
+{
     UINT hover_ht = 400;
-    if ((t->dwFlags & TME_HOVER) && !(t->dwFlags & TME_CANCEL)) {
-        if (t->dwHoverTime == 0 || t->dwHoverTime == 0xFFFFFFFF /* HOVER_DEFAULT */) {
-            typedef BOOL (WINAPI *spi_t)(UINT, UINT, void *, UINT);
-            static void *spi_s;
-            if (auto pSpi = (spi_t)tt_cached_builtin(&spi_s, "user32", "SystemParametersInfoW"))
-                pSpi(0x0066 /* SPI_GETMOUSEHOVERTIME */, 0, &hover_ht, 0);
-        } else {
-            hover_ht = t->dwHoverTime;
-        }
+    typedef BOOL (WINAPI *spi_t)(UINT, UINT, void *, UINT);
+    static void *spi_s;
+    if (auto pSpi = (spi_t)tt_cached_builtin(&spi_s, "user32", "SystemParametersInfoW"))
+        pSpi(0x0066 /* SPI_GETMOUSEHOVERTIME */, 0, &hover_ht, 0);
+    return hover_ht;
+}
+static WINAPI [[gnu::noinline, gnu::cold]] void hover_timer_locked_cold(HWND h, bool arm)
+{
+    hover_timer_locked(h, arm);
+}
+static WINAPI [[gnu::noinline, gnu::cold]] void track_post_leave_cold(tt_thread *th, HWND hw, DWORD want)
+{
+    queue_post(th, hw, (want & TME_NONCLIENT) ? 0x02A2 /* WM_NCMOUSELEAVE */ : 0x02A3 /* WM_MOUSELEAVE */, 0, 0);
+}
+static WINAPI [[gnu::noinline, gnu::cold]] HWND window_from_point_geom_cold(LONG x, LONG y)
+{
+    return window_from_point_geom(POINT{ x, y });
+}
+static WINAPI [[gnu::noinline, gnu::cold]] bool cursor_inside_cold(tt_window *w, bool nonclient)
+{
+    return cursor_inside(w, nonclient);
+}
+static WINAPI TT_NOSP BOOL tt_TrackMouseEvent(TRACKMOUSEEVENT_ *arg)
+{
+    DWORD cb = 0;
+    if (__builtin_expect(!arg || !tt_peek_copy(&cb, &arg->cbSize, sizeof(cb)), 0)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (__builtin_expect(cb != sizeof *arg, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    TRACKMOUSEEVENT_ req;
+    if (__builtin_expect(!tt_peek_copy(&req, arg, sizeof(req)), 0)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (__builtin_expect((req.dwFlags & TME_QUERY) != 0, 0))
+        return track_mouse_query_cold(arg);
+    UINT hover_ht = 400;
+    if (__builtin_expect((req.dwFlags & TME_HOVER) && !(req.dwFlags & TME_CANCEL), 0)) {
+        if (req.dwHoverTime == 0 || req.dwHoverTime == 0xFFFFFFFF /* HOVER_DEFAULT */)
+            hover_ht = track_mouse_hover_default_cold();
+        else
+            hover_ht = req.dwHoverTime;
     }
-    pthread_mutex_lock(&track_lock);
-    tt_window *w = tt_window_get(t->hwndTrack);
-    if (!w) { pthread_mutex_unlock(&track_lock); tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (t->dwFlags & TME_CANCEL) {
-        if (track.hwnd == t->hwndTrack) {
-            if ((t->dwFlags & TME_HOVER) && (track.flags & TME_HOVER)) hover_timer_locked(track.hwnd, false);
-            DWORD nf = track.flags & ~(t->dwFlags & (TME_HOVER | TME_LEAVE));
+    tt::ScopedLock l(track_lock);
+    tt_window *w = tt_window_get(req.hwndTrack);
+    if (__builtin_expect(!w, 0)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (__builtin_expect((req.dwFlags & TME_CANCEL) != 0, 0)) {
+        if (track.hwnd == req.hwndTrack) {
+            if ((req.dwFlags & TME_HOVER) && (track.flags & TME_HOVER)) hover_timer_locked_cold(track.hwnd, false);
+            DWORD nf = track.flags & ~(req.dwFlags & (TME_HOVER | TME_LEAVE));
             if (!(nf & (TME_HOVER | TME_LEAVE))) { nf = 0; track.hwnd = NULL; }
-            if ((t->dwFlags & TME_LEAVE) || !nf) track.gen++;
+            if ((req.dwFlags & TME_LEAVE) || !nf) track.gen++;
             __atomic_store_n(&track.flags, nf, __ATOMIC_RELEASE);
         }
-        pthread_mutex_unlock(&track_lock);
         return TRUE;
     }
-    bool inside = cursor_inside(w, (t->dwFlags & TME_NONCLIENT) != 0);
-    DWORD want = t->dwFlags & (TME_HOVER | TME_LEAVE | TME_NONCLIENT);
+    bool nonclient = (req.dwFlags & TME_NONCLIENT) != 0;
+    bool inside;
+    if (nonclient && __atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE) != NULL) {
+        inside = false;
+    } else if (__builtin_expect(!w->parent, 1)) {
+        POINT cur = cursor_pos_get();
+        LONG ox = w->rect.left + w->client.left;
+        LONG oy = w->rect.top + w->client.top;
+        LONG cx = cur.x - ox, cy = cur.y - oy;
+        bool in_client = cx >= 0 && cx < (w->client.right - w->client.left) &&
+                         cy >= 0 && cy < (w->client.bottom - w->client.top);
+        inside = (in_client != nonclient) && (window_from_point_geom_cold(cur.x, cur.y) == w->hwnd);
+    } else {
+        inside = cursor_inside_cold(w, nonclient);
+    }
+    DWORD want = req.dwFlags & (TME_HOVER | TME_LEAVE | TME_NONCLIENT);
     if (!inside) {
         /* Win11: tracking a window the cursor is not in posts WM_MOUSELEAVE immediately without
          * disturbing an existing active track on another window (msg.c:15440). */
-        if (track.hwnd == t->hwndTrack) clear_track_locked();
+        if (track.hwnd == req.hwndTrack) {
+            if ((track.flags & TME_HOVER) && track.hwnd) hover_timer_locked_cold(track.hwnd, false);
+            __atomic_store_n(&track.flags, (DWORD)0, __ATOMIC_RELEASE);
+            track.hwnd = NULL;
+            track.gen++;
+        }
         if (want & TME_LEAVE)
-            queue_post(w->thread, w->hwnd, (want & TME_NONCLIENT) ? 0x02A2 /* WM_NCMOUSELEAVE */ : 0x02A3 /* WM_MOUSELEAVE */, 0, 0);
-        pthread_mutex_unlock(&track_lock);
+            track_post_leave_cold(w->thread, w->hwnd, want);
         return TRUE;
     }
-    if (track.hwnd && track.hwnd != t->hwndTrack && (track.flags & TME_HOVER)) hover_timer_locked(track.hwnd, false);
-    DWORD nf = (track.hwnd == t->hwndTrack ? track.flags : 0) | want;
+    if (track.hwnd && track.hwnd != req.hwndTrack && (track.flags & TME_HOVER)) hover_timer_locked_cold(track.hwnd, false);
+    DWORD nf = (track.hwnd == req.hwndTrack ? track.flags : 0) | want;
     if (!(nf & (TME_HOVER | TME_LEAVE))) nf = 0;
-    if (nf) track.hwnd = t->hwndTrack;
+    if (nf) track.hwnd = req.hwndTrack;
     track.gen++;
     __atomic_store_n(&track.flags, nf, __ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* Dekker with track_motion: flags visible before cursor_pos_get() */
-    if (want & TME_HOVER) {
+    if (__builtin_expect((want & TME_HOVER) != 0, 0)) {
         track.hover_ms = hover_ht;
         track.pt = cursor_pos_get();
-        hover_timer_locked(w->hwnd, true);
+        hover_timer_locked_cold(w->hwnd, true);
     }
-    pthread_mutex_unlock(&track_lock);
     return TRUE;
 }
 void tt_user32::track_nc_leave_if_idle(HWND h)
