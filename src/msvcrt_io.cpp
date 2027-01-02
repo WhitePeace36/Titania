@@ -1963,11 +1963,36 @@ static CDECL TT_NOSP int tt__fputc_nolock(int c, void *fp)
     if (__builtin_expect(f.cnt() > 0, 1)) { *f.ptr()++ = (char)c; f.cnt()--; return c & 0xff; }
     return fputc_flush_slow(c, fp);
 }
-static CDECL size_t fwrite_nolock_i(const void *p, size_t size, size_t n, void *fp, bool host)
+static inline __attribute__((always_inline)) void io_copy_bytes(void *dst, const void *src, size_t n)
 {
-    if (!size || !n) return 0;
-    if (!fp || !p) { fail_pmt(EINVAL_); return 0; }
-    if (n > SIZE_MAX / size) { fail_pmt(EINVAL_); return 0; }
+    char *d = (char *)dst;
+    const char *s = (const char *)src;
+    __asm__ volatile("rep movsb" : "+D"(d), "+S"(s), "+c"(n) :: "memory");
+}
+static inline __attribute__((always_inline)) size_t io_strnlen_fast(const char *s, size_t max_n)
+{
+    size_t n = 0;
+    while (n < max_n) {
+        char c = s[n];
+        __asm__ volatile("" : "+r"(c));
+        if (!c) break;
+        n++;
+    }
+    return n;
+}
+static inline __attribute__((always_inline)) size_t io_wcsnlen_fast(const WCHAR *s, size_t max_n)
+{
+    size_t n = 0;
+    while (n < max_n) {
+        WCHAR c = s[n];
+        __asm__ volatile("" : "+r"(c));
+        if (!c) break;
+        n++;
+    }
+    return n;
+}
+static CDECL __attribute__((noinline, cold)) size_t fwrite_nolock_slow(const void *p, size_t size, size_t n, void *fp, bool host)
+{
     FView f(fp);
     size_t left = size * n, done = 0;
     int bufsize = 1;
@@ -2007,12 +2032,25 @@ static CDECL size_t fwrite_nolock_i(const void *p, size_t size, size_t n, void *
     }
     return done / size;
 }
-static CDECL size_t tt__fwrite_nolock(const void *p, size_t size, size_t n, void *fp) { return fwrite_nolock_i(p, size, n, fp, false); }
-static CDECL size_t tt__fread_nolock(void *p, size_t size, size_t n, void *fp)
+static CDECL TT_NOSP size_t fwrite_nolock_i(const void *p, size_t size, size_t n, void *fp, bool host)
 {
-    if (!size || !n) return 0;
-    if (!fp || !p) { fail_pmt(EINVAL_); return 0; }
-    if (n > SIZE_MAX / size) { fail_pmt(EINVAL_); return 0; }
+    if (__builtin_expect(!size || !n, 0)) return 0;
+    if (__builtin_expect(!fp || !p, 0)) { fail_pmt(EINVAL_); return 0; }
+    if (__builtin_expect(n > SIZE_MAX / size, 0)) { fail_pmt(EINVAL_); return 0; }
+    FView f(fp);
+    size_t left = size * n;
+    int avail = f.cnt();
+    if (__builtin_expect(avail > 0 && left <= (size_t)avail && buffered(f) && !(f.u && (f.flag() & UIOREAD)), 1)) {
+        io_copy_bytes(f.ptr(), p, left);
+        f.cnt() = avail - (int)left;
+        f.ptr() += left;
+        return n;
+    }
+    return fwrite_nolock_slow(p, size, n, fp, host);
+}
+static CDECL TT_NOSP size_t tt__fwrite_nolock(const void *p, size_t size, size_t n, void *fp) { return fwrite_nolock_i(p, size, n, fp, false); }
+static CDECL __attribute__((noinline, cold)) size_t fread_nolock_slow(void *p, size_t size, size_t n, void *fp)
+{
     FView f(fp);
     size_t left = size * n, got = 0;
     char *d = (char *)p;
@@ -2045,6 +2083,22 @@ static CDECL size_t tt__fread_nolock(void *p, size_t size, size_t n, void *fp)
         got += (size_t)r; left -= (size_t)r; d += r;
     }
     return got / size;
+}
+static CDECL TT_NOSP size_t tt__fread_nolock(void *p, size_t size, size_t n, void *fp)
+{
+    if (__builtin_expect(!size || !n, 0)) return 0;
+    if (__builtin_expect(!fp || !p, 0)) { fail_pmt(EINVAL_); return 0; }
+    if (__builtin_expect(n > SIZE_MAX / size, 0)) { fail_pmt(EINVAL_); return 0; }
+    FView f(fp);
+    size_t left = size * n;
+    int avail = f.cnt();
+    if (__builtin_expect(avail > 0 && left <= (size_t)avail, 1)) {
+        io_copy_bytes(p, f.ptr(), left);
+        f.cnt() = avail - (int)left;
+        f.ptr() += left;
+        return n;
+    }
+    return fread_nolock_slow(p, size, n, fp);
 }
 static CDECL bool is_ccs(void *f);
 /* REFUSE: -2 for a wide stream that has no buffer yet (sweep396 wide.*.ungetc) */
@@ -2263,11 +2317,9 @@ static CDECL WCHAR *tt_fgetws(WCHAR *s, int size, void *f)
     *s = 0;
     return start;
 }
-static CDECL int tt_fputws(const WCHAR *s, void *fp)
+static CDECL __attribute__((noinline, cold)) int fputws_slow(const WCHAR *s, void *fp)
 {
-    if (!s || !fp) return fail_pmt(EINVAL_);
     FView f(fp);
-    FLock l(fp);
     size_t n = tt_wcslen(s);
     if (!is_text(f)) return tt__fwrite_nolock(s, 2, n, fp) == n ? 0 : EOF_;
     StdBufGuard tmp(fp);
@@ -2275,15 +2327,52 @@ static CDECL int tt_fputws(const WCHAR *s, void *fp)
     for (size_t k = 0; k < n && ok; k++) ok = tt__fputwc_nolock(s[k], fp) != WEOF_;
     return ok ? 0 : (int)WEOF_;
 }
-static CDECL int tt_puts(const char *s)
+static CDECL TT_NOSP int tt_fputws(const WCHAR *s, void *fp)
 {
-    if (!s) return fail_pmt(EINVAL_);
-    void *fp = std_fp(1);
-    FView f(fp);
+    if (__builtin_expect(!s || !fp, 0)) return fail_pmt(EINVAL_);
     FLock l(fp);
+    FView f(fp);
+    int avail = f.cnt();
+    if (__builtin_expect(avail > 0 && buffered(f) && !(f.u && (f.flag() & UIOREAD)) && wide_raw(f), 1)) {
+        size_t max_w = (size_t)avail >> 1;
+        size_t n = io_wcsnlen_fast(s, max_w + 1);
+        if (__builtin_expect(n <= max_w, 1)) {
+            if (n) {
+                size_t bytes = n * 2;
+                io_copy_bytes(f.ptr(), s, bytes);
+                f.cnt() = avail - (int)bytes;
+                f.ptr() += bytes;
+            }
+            return 0;
+        }
+    }
+    return fputws_slow(s, fp);
+}
+static CDECL __attribute__((noinline, cold)) int puts_slow(const char *s, void *fp)
+{
     size_t n = strlen(s);
     StdBufGuard tmp(fp);
     return tt__fwrite_nolock(s, 1, n, fp) == n && fwrite_nolock_i("\n", 1, 1, fp, true) == 1 ? 0 : EOF_;
+}
+static CDECL TT_NOSP int tt_puts(const char *s)
+{
+    if (__builtin_expect(!s, 0)) return fail_pmt(EINVAL_);
+    void *fp = std_fp(1);
+    FLock l(fp);
+    FView f(fp);
+    int avail = f.cnt();
+    if (__builtin_expect(avail > 0 && buffered(f) && !(f.u && (f.flag() & UIOREAD)), 1)) {
+        size_t n = io_strnlen_fast(s, (size_t)avail);
+        if (__builtin_expect(n < (size_t)avail, 1)) {
+            char *dst = f.ptr();
+            if (n) io_copy_bytes(dst, s, n);
+            dst[n] = '\n';
+            f.cnt() = avail - (int)(n + 1);
+            f.ptr() = dst + n + 1;
+            return 0;
+        }
+    }
+    return puts_slow(s, fp);
 }
 static CDECL int tt__putws(const WCHAR *s)
 {
@@ -3231,23 +3320,38 @@ TT_D TT_NOSP int d_fgetc(void *f)
     }
     return __builtin_expect(r == -2, 0) ? refuse<D>(EINVAL_) : r;
 }
-TT_D int d_fputs(const char *s, void *f)
+template <crt_dll D> static CDECL __attribute__((noinline, cold)) int d_fputs_slow(const char *s, void *f)
+{
+    const FView v(f);
+    if (D != CRT_SHARED && v.cnt() <= 0 && is_ccs(f)) return -2;
+    size_t n = strlen(s);
+    StdBufGuard tmp(f);
+    return tt__fwrite_nolock(s, 1, n, f) == n ? 0 : EOF_;
+}
+TT_D TT_NOSP int d_fputs(const char *s, void *f)
 {
     REFUSE_IF(!f, EINVAL_, -1)
-    if (!s) return fail_pmt(EINVAL_);
-    int r = -2;
+    if (__builtin_expect(!s, 0)) return fail_pmt(EINVAL_);
+    int r;
     {
-        const FView v(f);
         FLock l(f);
-        if (D == CRT_SHARED || v.cnt() > 0 || !is_ccs(f)) {
-            size_t n = strlen(s);
-            StdBufGuard tmp(f);
-            r = tt__fwrite_nolock(s, 1, n, f) == n ? 0 : EOF_;
+        const FView v(f);
+        int avail = v.cnt();
+        if (__builtin_expect(avail > 0 && buffered(v) && !(v.u && (v.flag() & UIOREAD)), 1)) {
+            size_t n = io_strnlen_fast(s, (size_t)avail + 1);
+            if (__builtin_expect(n <= (size_t)avail, 1)) {
+                if (n) { io_copy_bytes(v.ptr(), s, n); v.cnt() = avail - (int)n; v.ptr() += n; }
+                r = 0;
+            } else {
+                r = d_fputs_slow<D>(s, f);
+            }
+        } else {
+            r = d_fputs_slow<D>(s, f);
         }
     }
     return __builtin_expect(r == -2, 0) ? refuse<D>(EINVAL_) : r;
 }
-TT_D int d_puts(const char *s) { REFUSE_IF(!s, EINVAL_, -1) return tt_puts(s); }
+TT_D TT_NOSP int d_puts(const char *s) { REFUSE_IF(!s, EINVAL_, -1) return tt_puts(s); }
 /* fgets, ungetc and fputc as fgetc (sweep396 wide.*) */
 TT_D char *d_fgets(char *s, int size, void *f)
 {

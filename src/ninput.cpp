@@ -897,7 +897,7 @@ static WINAPI HRESULT tt_CreateInteractionContext(HANDLE *interactionContext)
             g_ctx_table.erase(it);
         }
         pthread_mutex_unlock(&g_ctx_table_lock);
-        delete doomed;
+        if (doomed) doomed->release();
         return E_POINTER_;
     }
     return S_OK_;

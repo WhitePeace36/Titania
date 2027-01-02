@@ -246,6 +246,7 @@ fg_ctrl_shm *fg_ctrl_map(void)
     if (m == MAP_FAILED) {
         m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (m == MAP_FAILED) return nullptr;
+        tt_vm_hide_range(m, 4096);
         ((fg_ctrl_shm *)m)->magic = FG_CTRL_MAGIC;
     }
     __atomic_store_n(&fg_ctrl_fd, fd, __ATOMIC_RELEASE);

@@ -1826,12 +1826,15 @@ HOST NTSTATUS KeUserModeCallback(ULONG id, const void *args, ULONG len, void **r
 
 /* the same for PE code (ntdll's Wine-named exports: DXVK and VKD3D-Proton log through __wine_dbg_output instead of
  * writing <exe>_d3d11.log files, winecrt0 in Proton's DLLs uses all four; Wine declares them __cdecl) */
-static CDECL unsigned char tt___wine_dbg_get_channel_flags(wine_debug_channel *ch)
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+static CDECL __attribute__((noinline, cold)) unsigned char wine_dbg_init_channel_slow(wine_debug_channel *ch)
 {
     tt::KeepErrno ke;
     NTSTATUS pst = 0;
     wine_debug_channel snap = {};
-    if (!ch || !tt_probe_read_range(ch, sizeof *ch, &pst) || !tt_peek_copy(&snap, ch, sizeof snap)) return 0;
+    if (!tt_probe_read_range(ch, sizeof *ch, &pst) || !tt_peek_copy(&snap, ch, sizeof snap)) return 0;
     unsigned char fl = snap.flags;
     if (fl & (1 << DBCL_INIT)) {
         char name[16];
@@ -1840,6 +1843,14 @@ static CDECL unsigned char tt___wine_dbg_get_channel_flags(wine_debug_channel *c
         fl = channel_flags(name);
         if (tt_probe_write_range(&ch->flags, 1, &pst)) (void)tt_poke_copy(&ch->flags, &fl, 1);
     }
+    return fl;
+}
+static CDECL TT_NOSP unsigned char tt___wine_dbg_get_channel_flags(wine_debug_channel *ch)
+{
+    uintptr_t a = (uintptr_t)ch;
+    uint8_t fl = 0;
+    if (__builtin_expect(!a || a > tt_probe_user_max() || !tt_peek_u8(&ch->flags, &fl), 0)) return 0;
+    if (__builtin_expect(fl & (1 << DBCL_INIT), 0)) return wine_dbg_init_channel_slow(ch);
     return fl;
 }
 static CDECL const char *tt___wine_dbg_strdup(const char *str)

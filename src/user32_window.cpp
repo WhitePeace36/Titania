@@ -574,14 +574,20 @@ void tt_user32::wehooks_thread_exit(tt_thread *t)
     for (tt_wehook **p = &wehooks; *p;) if ((*p)->owner == t) wehook_kill(p); else p = &(*p)->next;
     pthread_mutex_unlock(&wehook_lock);
 }
-static WINAPI void tt_NotifyWinEvent(DWORD ev, HWND h, LONG obj, LONG child)
+/* is there a hook (of any process) that an event `ev` of this thread would reach */
+extern WINAPI bool tt_wev_any_ms();
+static WINAPI __attribute__((noinline, cold)) void notify_win_event_slow(DWORD ev, HWND h, LONG obj, LONG child, tt_thread *t)
+{
+    win_event(ev, h, obj, child, t);
+}
+static WINAPI TT_NOSP void tt_NotifyWinEvent(DWORD ev, HWND h, LONG obj, LONG child)
 {
     tt_window *w = tt_window_get(h);
     if (!w) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-    win_event(ev, h, obj, child, w ? w->thread : NULL);
+    if (__builtin_expect(!__atomic_load_n(&wehooks_live, __ATOMIC_ACQUIRE) && !tt_wev_any_ms(), 1))
+        return;
+    notify_win_event_slow(ev, h, obj, child, w ? w->thread : NULL);
 }
-/* is there a hook (of any process) that an event `ev` of this thread would reach */
-extern WINAPI bool tt_wev_any_ms();
 static WINAPI __attribute__((noinline, cold)) BOOL is_win_event_hook_installed_slow(DWORD ev)
 {
     DWORD tid = (DWORD)tt_ensure_thread()->tid;

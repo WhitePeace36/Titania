@@ -4918,6 +4918,8 @@ class EndpointVolume final : public tt::Com<EndpointVolume, IAudioEndpointVolume
      * changed is sent: PipeWire may answer a volume request with the node's previous mute state. */
     template <class F> HRESULT change(bool is_mute, const GUID *ctx, F modify)
     {
+        GUID g = GUID_NULL_;
+        if (ctx && !tt_peek_copy(&g, ctx, sizeof g)) return E_POINTER;
         Volume cv;
         bool mute;
         tt::UnwindUndo send_undo((void *)nullptr, [](void *p) {
@@ -4966,7 +4968,7 @@ class EndpointVolume final : public tt::Com<EndpointVolume, IAudioEndpointVolume
             send_undo.end();
             pthread_cond_broadcast(&be.vcond);
         }
-        post_volume_event(d_, ctx ? *ctx : GUID_NULL_);
+        post_volume_event(d_, g);
         return S_OK;
     }
     [[gnu::noinline]] HRESULT WINAPI set_master(float val, bool is_db, const GUID *ctx)

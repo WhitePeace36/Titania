@@ -855,66 +855,36 @@ struct FLock {
 /* drops ALL recursive levels of the factory lock around calls of application code; all of f's unwind entries are
  * disarmed meanwhile so a fault unwinding out of here never unlocks the caller's ID2D1Multithread::Enter a second time */
 struct FUnlock {
+    using NestedVec = std::vector<std::pair<uint32_t, Factory *>>;
+    using DropVec = std::vector<tt::IUnknown *>;
+    struct alignas(std::max(alignof(NestedVec), alignof(DropVec))) RawVec {
+        unsigned char buf[std::max(sizeof(NestedVec), sizeof(DropVec))];
+    };
     Factory *f;
-    Factory *prev_f = nullptr;
-    Factory *saved_prev_flock = nullptr;
-    std::vector<std::pair<uint32_t, Factory *>> saved_nested;
-    std::vector<tt::IUnknown *> pending_drop_;
-    uint32_t saved_depth = 0;
-    uint32_t mask = 0;
-    explicit FUnlock(Factory *f_, bool defer_drain = false) : f(f_ && f_->mt && t_flock_factory.get() == f_ ? f_ : nullptr)
+    Factory *prev_f;
+    Factory *saved_prev_flock;
+    RawVec saved_nested_raw;
+    RawVec pending_drop_raw;
+    uint32_t saved_depth;
+    uint32_t mask;
+    NestedVec &saved_nested() { return *std::launder(reinterpret_cast<NestedVec *>(saved_nested_raw.buf)); }
+    DropVec &pending_drop() { return *std::launder(reinterpret_cast<DropVec *>(pending_drop_raw.buf)); }
+    void WINAPI unlock_mt(bool defer_drain);
+    void WINAPI drain_mt();
+    void WINAPI relock_mt();
+    [[gnu::always_inline]] explicit FUnlock(Factory *f_, bool defer_drain = false) : f(nullptr)
     {
-        if (!f) return;
-        {
-            tt::NoStop ns;
-            static_assert(sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e <= 32);
-            unsigned lim = std::min(tt_unwind_locks.n, (unsigned)(sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e));
-            for (unsigned i = 0; i < lim; i++)
-                if (tt_unwind_locks.e[i].obj == f) { tt_unwind_locks.e[i].obj = nullptr; mask |= 1u << i; }
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            prev_f = t_flock_factory.get();
-            saved_prev_flock = f->prev_flock;
-            f->prev_flock = nullptr;
-            saved_nested.swap(f->nested_prev);
-            saved_depth = f->flock_depth;
-            f->flock_depth = 0;
-            t_flock_factory.set(nullptr);
-            if (saved_depth && !f->dropped_faces.empty()) pending_drop_.swap(f->dropped_faces);
-            for (uint32_t k = 0; k < saved_depth; k++) f->lock.unlock();
-        }
-        if (!defer_drain) drain();
+        if (__builtin_expect(!f_ || !f_->mt, 1)) return;
+        f = f_;
+        unlock_mt(defer_drain);
     }
-    void drain()
+    [[gnu::always_inline]] void drain()
     {
-        if (__builtin_expect(!pending_drop_.empty(), 0)) release_dropped_faces(pending_drop_);
+        if (__builtin_expect(f != nullptr, 0)) drain_mt();
     }
-    ~FUnlock()
+    [[gnu::always_inline]] ~FUnlock()
     {
-        if (!f) return;
-        drain();
-        auto finish = [&]() {
-            for (uint32_t k = 1; k < saved_depth; k++) f->lock.try_lock();
-            f->flock_depth = saved_depth;
-            f->prev_flock = saved_prev_flock;
-            f->nested_prev.swap(saved_nested);
-            t_flock_factory.set(prev_f);
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            for (uint32_t m = mask; m; m &= m - 1) tt_unwind_locks.e[__builtin_ctz(m)].obj = f;
-        };
-        if (saved_depth) {
-            {
-                tt::NoStop ns;
-                if (f->lock.try_lock()) { finish(); return; }
-            }
-            tt::may_end();
-            for (;;) {
-                tt::NoStop ns;
-                if (f->lock.wait()) { finish(); return; }
-            }
-        } else {
-            tt::NoStop ns;
-            finish();
-        }
+        if (__builtin_expect(f != nullptr, 0)) relock_mt();
     }
     FUnlock(const FUnlock &) = delete;
     FUnlock &operator=(const FUnlock &) = delete;

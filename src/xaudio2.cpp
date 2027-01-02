@@ -404,7 +404,19 @@ void release_master_client(MasterClient &mc)
     mc.render = nullptr;
 }
 
-static void detach_voice_resources(Voice *v, std::vector<Fx> &fx_out, MasterClient &client_out)
+static void release_fx_list_unwind(void *p)
+{
+    auto *list = static_cast<std::vector<Fx> *>(p);
+    if (!list) return;
+    if (!tt_unwind_ending) {
+        tt::UnwindUndo rearm(list, release_fx_list_unwind);
+        release_fx_list(*list);
+        rearm.end();
+    }
+    std::vector<Fx>().swap(*list);
+}
+
+static void detach_voice_resources(Voice *v, std::vector<Fx> &fx_out, MasterClient &client_out, std::vector<Fx> &fx_overflow)
 {
     if (!v->fx.empty()) {
         if (fx_out.empty()) fx_out.swap(v->fx);
@@ -412,7 +424,7 @@ static void detach_voice_resources(Voice *v, std::vector<Fx> &fx_out, MasterClie
             fx_out.insert(fx_out.end(), v->fx.begin(), v->fx.end());
             v->fx.clear();
         } else {
-            v->fx.clear();
+            fx_overflow.swap(v->fx);
         }
     }
     if (v->kind == MASTER && v->client) {
@@ -478,8 +490,18 @@ void Engine::destroy_locked(Voice *v, bool force, std::vector<Fx> &fx_out, Maste
         doomed = v;
         return;
     }
-    detach_voice_resources(v, fx_out, client_out);
+    std::vector<Fx> fx_overflow;
+    detach_voice_resources(v, fx_out, client_out, fx_overflow);
     free_voice_mem(v);
+    if (__builtin_expect(!fx_overflow.empty(), 0)) {
+        auto drain = [&]() {
+            tt::UnwindUndo u(&fx_overflow, release_fx_list_unwind);
+            release_fx_list(fx_overflow);
+            u.end();
+        };
+        if (lock.depth == 1) callout(drain);
+        else drain();
+    }
 }
 
 void Engine::destroy(Voice *v, bool force)

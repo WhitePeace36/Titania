@@ -31089,3 +31089,14 @@ src/wic_codecs.cpp                     ^test_h87_p1_dlk1_1440\b
 src/winsqlite3.cpp                     ^test_h87_p1_dlk1_1440\b
 src/video_device_handles.h             ^test_h87_p1_dlk1_1440\b
 tests/test_h87_p1_dlk1_1440.c          ^test_h87_p1_dlk1_1440\b
+src/msvcrt_io.cpp                      ^test_h87_p2_perf1_1440\b
+src/d2d1_internal.h                    ^test_h87_p2_perf1_1440\b
+src/d2d1.cpp                           ^test_h87_p2_perf1_1440\b
+src/user32_window.cpp                  ^test_h87_p2_perf1_1440\b
+src/unixlib.cpp                        ^test_h87_p2_perf1_1440\b
+src/user32_misc.cpp                    ^test_h87_p2_perf1_1440\b
+src/opengl.cpp                         ^test_h87_p2_perf1_1440\b
+src/audio.cpp                          ^test_h87_p2_perf1_1440\b
+src/ninput.cpp                         ^test_h87_p2_perf1_1440\b
+src/xaudio2.cpp                        ^test_h87_p2_perf1_1440\b
+tests/test_h87_p2_perf1_1440.c         ^test_h87_p2_perf1_1440\b

@@ -3060,11 +3060,31 @@ static EGLSurface make_pbuffer_on(EGLDisplay edpy, EGLConfig cfg, int w, int h)
     if (s == EGL_NO_SURFACE && a[4] != EGL_NONE) { a[4] = EGL_NONE; s = h_eglCreatePbufferSurface(edpy, cfg, a); }
     return s;
 }
+/* gl_lock held: true if s is a detached Wayland surface whose window now belongs to a live toplevel */
+static bool glsurf_detached_reattachable_locked(glsurf *s, HWND hwnd)
+{
+    if (!s || !s->wayland || s->ww || (!s->detached_wls && !s->detached_role)) return false;
+    tt_window *w = tt_window_get(hwnd);
+    tt_window *top = top_level(w);
+    return top && __atomic_load_n(&top->wl, __ATOMIC_ACQUIRE) != nullptr;
+}
 /* the surface of a window (gl_lock held) */
 static glsurf *surface_for(HWND hwnd, DWORD *err, EGLDisplay want_edpy = EGL_NO_DISPLAY)
 {
     auto it = surfaces.find(hwnd);
-    if (it != surfaces.end() && it->second->surf != EGL_NO_SURFACE) return it->second;
+    if (it != surfaces.end() && it->second->surf != EGL_NO_SURFACE) {
+        glsurf *old = it->second;
+        if (!glsurf_detached_reattachable_locked(old, hwnd)) return old;
+        /* Window was reparented while bound and now resolves to a live Wayland toplevel:
+         * retire the stale detached entry and fall through to create a fresh attached glsurf. */
+        __atomic_store_n(&old->dead, true, __ATOMIC_RELEASE);
+        old->hwnd = nullptr;
+        surfaces.erase(it);
+        __atomic_add_fetch(&old->frame_seq, 1, __ATOMIC_RELEASE);
+        syscall(SYS_futex, &old->frame_seq, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+        glsurf_unref_locked(old);
+        it = surfaces.end();
+    }
     auto wf = win_format.find(hwnd);
     if (wf == win_format.end()) { *err = ERROR_INVALID_PIXEL_FORMAT; return nullptr; }
     const pixfmt &f = fmts[wf->second - 1];
@@ -3893,7 +3913,31 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw, int want_iv)
         if (p_glFlush && cur_ctx) p_glFlush();
         gl_exchange_front_back(s);
         pthread_mutex_lock(&gl_lock);
-        bool rebind = !s->dead && track_size(s) && cur_draw == s && cur_ctx && !cur_ctx->is_peer;
+        bool rebind = false;
+        glsurf *od = nullptr, *or_ = nullptr;
+        if (!s->dead && glsurf_detached_reattachable_locked(s, hw)) {
+            DWORD serr = 0;
+            int saved_interval = s->interval;
+            EGLDisplay want_edpy = (cur_draw == s && cur_ctx && !cur_ctx->is_peer) ? cur_ctx->edpy : EGL_NO_DISPLAY;
+            glsurf *ns = surface_for(hw, &serr, want_edpy);
+            if (ns && ns != s) {
+                ns->interval = saved_interval;
+                if (cur_draw == s && cur_ctx && !cur_ctx->is_peer && !cur_ctx->is_bitmap && cur_ctx->edpy == ns->edpy) {
+                    od = cur_draw;
+                    cur_draw = ns;
+                    glsurf_ref_locked(cur_draw);
+                    if (cur_read == s) {
+                        or_ = cur_read;
+                        cur_read = ns;
+                        glsurf_ref_locked(cur_read);
+                    }
+                    __atomic_store_n(&ns->bound_tid, (pid_t)syscall(SYS_gettid), __ATOMIC_RELEASE);
+                    rebind = true;
+                }
+            }
+        } else if (!s->dead && track_size(s) && cur_draw == s && cur_ctx && !cur_ctx->is_peer) {
+            rebind = true;
+        }
         EGLDisplay redpy = rebind ? cur_ctx->edpy : EGL_NO_DISPLAY;
         EGLenum api = rebind ? cur_ctx->api : 0;
         EGLContext ectx = rebind ? cur_ctx->ctx : EGL_NO_CONTEXT;
@@ -3910,6 +3954,8 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw, int want_iv)
             pthread_mutex_lock(&gl_lock);
             glsurf_unref_locked(cd);
             glsurf_unref_locked(cr);
+            glsurf_unref_locked(od);
+            glsurf_unref_locked(or_);
             pthread_mutex_unlock(&gl_lock);
         }
         return TRUE;

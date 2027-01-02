@@ -232,6 +232,70 @@ void __attribute__((noinline, cold)) release_dropped_faces(std::vector<tt::IUnkn
     d->v.swap(src);
     face_drain_run(d);
 }
+void WINAPI __attribute__((noinline)) FUnlock::unlock_mt(bool defer_drain)
+{
+    if (t_flock_factory.get() != f) { f = nullptr; return; }
+    prev_f = nullptr;
+    saved_prev_flock = nullptr;
+    saved_depth = 0;
+    mask = 0;
+    new (saved_nested_raw.buf) NestedVec();
+    new (pending_drop_raw.buf) DropVec();
+    {
+        tt::NoStop ns;
+        static_assert(sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e <= 32);
+        unsigned lim = std::min(tt_unwind_locks.n, (unsigned)(sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e));
+        for (unsigned i = 0; i < lim; i++)
+            if (tt_unwind_locks.e[i].obj == f) { tt_unwind_locks.e[i].obj = nullptr; mask |= 1u << i; }
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        prev_f = t_flock_factory.get();
+        saved_prev_flock = f->prev_flock;
+        f->prev_flock = nullptr;
+        saved_nested().swap(f->nested_prev);
+        saved_depth = f->flock_depth;
+        f->flock_depth = 0;
+        t_flock_factory.set(nullptr);
+        if (saved_depth && !f->dropped_faces.empty()) pending_drop().swap(f->dropped_faces);
+        for (uint32_t k = 0; k < saved_depth; k++) f->lock.unlock();
+    }
+    if (!defer_drain) drain_mt();
+}
+void WINAPI __attribute__((noinline)) FUnlock::drain_mt()
+{
+    auto &pd = pending_drop();
+    if (__builtin_expect(!pd.empty(), 0)) release_dropped_faces(pd);
+}
+void WINAPI __attribute__((noinline)) FUnlock::relock_mt()
+{
+    drain_mt();
+    auto finish = [&]() {
+        for (uint32_t k = 1; k < saved_depth; k++) f->lock.try_lock();
+        f->flock_depth = saved_depth;
+        f->prev_flock = saved_prev_flock;
+        f->nested_prev.swap(saved_nested());
+        t_flock_factory.set(prev_f);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        for (uint32_t m = mask; m; m &= m - 1) tt_unwind_locks.e[__builtin_ctz(m)].obj = f;
+    };
+    if (saved_depth) {
+        {
+            tt::NoStop ns;
+            if (f->lock.try_lock()) { finish(); goto done; }
+        }
+        tt::may_end();
+        for (;;) {
+            tt::NoStop ns;
+            if (f->lock.wait()) { finish(); goto done; }
+        }
+    } else {
+        tt::NoStop ns;
+        finish();
+    }
+done:
+    pending_drop().~DropVec();
+    saved_nested().~NestedVec();
+    f = nullptr;
+}
 static void WINAPI __attribute__((noinline, cold)) flock_push_nested_ms(Factory *f, Factory *prev)
 {
     if (tt::try_vec_grow(f->nested_prev, f->nested_prev.size() + 1))
