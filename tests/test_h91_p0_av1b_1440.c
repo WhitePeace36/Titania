@@ -112,6 +112,7 @@ typedef HRESULT (WINAPI *fn_enum_reset)(void *);
  * ============================================================================ */
 typedef struct {
     void *page;
+    volatile LONG ready;
     volatile LONG stop;
 } FlipCtx;
 
@@ -122,11 +123,25 @@ static DWORD WINAPI flip_thread_proc(void *arg)
     while (!InterlockedCompareExchange(&ctx->stop, 0, 0)) {
         DWORD oldp = 0;
         VirtualProtect(ctx->page, 4096, ro ? PAGE_READONLY : PAGE_READWRITE, &oldp);
+        if (ro) {
+            InterlockedExchange(&ctx->ready, 1);
+            Sleep(0);
+        }
         ro = !ro;
     }
     DWORD oldp = 0;
     VirtualProtect(ctx->page, 4096, PAGE_READWRITE, &oldp);
     return 0;
+}
+
+static HANDLE start_flip_thread(FlipCtx *ctx, void *page)
+{
+    ctx->page = page;
+    ctx->ready = 0;
+    ctx->stop = 0;
+    HANDLE hth = CreateThread(NULL, 0, flip_thread_proc, ctx, 0, NULL);
+    while (hth && !InterlockedCompareExchange(&ctx->ready, 0, 0)) Sleep(0);
+    return hth;
 }
 
 /* ============================================================================
@@ -366,10 +381,10 @@ static void test_wic_enumerators(unsigned char *two_pages, unsigned char *ro_pag
                         VirtualProtect(two_pages, 8192, PAGE_READWRITE, &oldp);
                         memset(two_pages, 0, 8192);
                         WCHAR **out = (WCHAR **)(two_pages + 4096 - sizeof(WCHAR *));
-                        FlipCtx fctx = { two_pages + 4096, 0 };
-                        HANDLE hth = CreateThread(NULL, 0, flip_thread_proc, &fctx, 0, NULL);
+                        FlipCtx fctx;
+                        HANDLE hth = start_flip_thread(&fctx, two_pages + 4096);
                         int saw_fail = 0;
-                        for (int it = 0; it < 2000; it++) {
+                        for (int it = 0; it < 20000; it++) {
                             out[0] = NULL;
                             ULONG got = 0;
                             hr = ((fn_enum_str_next)esv[3])(es, 2, out, &got);
@@ -383,6 +398,7 @@ static void test_wic_enumerators(unsigned char *two_pages, unsigned char *ro_pag
                                 ((fn_enum_reset)esv[5])(es);
                             }
                             if (saw_fail >= 20 && it >= 200) break;
+                            if (!saw_fail && (it & 31) == 31) Sleep(0);
                         }
                         InterlockedExchange(&fctx.stop, 1);
                         if (hth) { WaitForSingleObject(hth, 5000); CloseHandle(hth); }
@@ -426,10 +442,10 @@ static void test_wic_enumerators(unsigned char *two_pages, unsigned char *ro_pag
         VirtualProtect(two_pages, 8192, PAGE_READWRITE, &oldp);
         memset(two_pages, 0, 8192);
         IUnknown **out = (IUnknown **)(two_pages + 4096 - sizeof(IUnknown *));
-        FlipCtx fctx = { two_pages + 4096, 0 };
-        HANDLE hth = CreateThread(NULL, 0, flip_thread_proc, &fctx, 0, NULL);
+        FlipCtx fctx;
+        HANDLE hth = start_flip_thread(&fctx, two_pages + 4096);
         int saw_fail = 0;
-        for (int it = 0; it < 2000; it++) {
+        for (int it = 0; it < 20000; it++) {
             out[0] = NULL;
             ULONG got = 0;
             hr = ((fn_enum_unk_next)euv[3])(eu, 2, out, &got);
@@ -443,6 +459,7 @@ static void test_wic_enumerators(unsigned char *two_pages, unsigned char *ro_pag
                 ((fn_enum_reset)euv[5])(eu);
             }
             if (saw_fail >= 20 && it >= 200) break;
+            if (!saw_fail && (it & 31) == 31) Sleep(0);
         }
         InterlockedExchange(&fctx.stop, 1);
         if (hth) { WaitForSingleObject(hth, 5000); CloseHandle(hth); }
@@ -642,10 +659,10 @@ static void test_shdocvw_propstg_enum(unsigned char *two_pages, unsigned char *r
             VirtualProtect(two_pages, 8192, PAGE_READWRITE, &oldp);
             memset(two_pages, 0, 8192);
             STATPROPSTG *out = (STATPROPSTG *)(two_pages + 4096 - sizeof(STATPROPSTG));
-            FlipCtx fctx = { two_pages + 4096, 0 };
-            HANDLE hth = CreateThread(NULL, 0, flip_thread_proc, &fctx, 0, NULL);
+            FlipCtx fctx;
+            HANDLE hth = start_flip_thread(&fctx, two_pages + 4096);
             int saw_fail = 0;
-            for (int it = 0; it < 2000; it++) {
+            for (int it = 0; it < 20000; it++) {
                 memset(&out[0], 0, sizeof(STATPROPSTG));
                 ULONG got = 0;
                 hr = ((fn_enum_prop_next)env[3])(en, 2, out, &got);
@@ -659,6 +676,7 @@ static void test_shdocvw_propstg_enum(unsigned char *two_pages, unsigned char *r
                     ((fn_enum_reset)env[5])(en);
                 }
                 if (saw_fail >= 20 && it >= 200) break;
+                if (!saw_fail && (it & 31) == 31) Sleep(0);
             }
             InterlockedExchange(&fctx.stop, 1);
             if (hth) { WaitForSingleObject(hth, 5000); CloseHandle(hth); }
@@ -717,10 +735,10 @@ static void test_urlmon_string_enum(unsigned char *two_pages, unsigned char *ro_
         VirtualProtect(two_pages, 8192, PAGE_READWRITE, &oldp);
         memset(two_pages, 0, 8192);
         WCHAR **out = (WCHAR **)(two_pages + 4096 - sizeof(WCHAR *));
-        FlipCtx fctx = { two_pages + 4096, 0 };
-        HANDLE hth = CreateThread(NULL, 0, flip_thread_proc, &fctx, 0, NULL);
+        FlipCtx fctx;
+        HANDLE hth = start_flip_thread(&fctx, two_pages + 4096);
         int saw_fail = 0;
-        for (int it = 0; it < 2000; it++) {
+        for (int it = 0; it < 20000; it++) {
             out[0] = NULL;
             ULONG got = 0;
             hr = ((fn_enum_str_next)env[3])(en, 2, out, &got);
@@ -734,6 +752,7 @@ static void test_urlmon_string_enum(unsigned char *two_pages, unsigned char *ro_
                 ((fn_enum_reset)env[5])(en);
             }
             if (saw_fail >= 20 && it >= 200) break;
+            if (!saw_fail && (it & 31) == 31) Sleep(0);
         }
         InterlockedExchange(&fctx.stop, 1);
         if (hth) { WaitForSingleObject(hth, 5000); CloseHandle(hth); }
