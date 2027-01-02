@@ -31504,3 +31504,6 @@ src/dinput.cpp                         ^test_h89_p1_perf1_1440\b
 src/d3dkmt.cpp                         ^test_h89_p1_perf1_1440\b
 src/winmm_timer.cpp                    ^test_h89_p1_perf1_1440\b
 tests/test_h89_p1_perf1_1440.c         ^test_h89_p1_perf1_1440\b
+# test_h89_p2_prf04_1440: Bug Hunt 89 P2 H89-PRF-04 (user32_window tt_GetTopWindow 0-spill fast path)
+src/user32_window.cpp                  ^test_h89_p2_prf04_1440\b
+tests/test_h89_p2_prf04_1440.c         ^test_h89_p2_prf04_1440\b

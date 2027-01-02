@@ -3764,33 +3764,24 @@ static WINAPI TT_NOSP HWND tt_GetWindow(HWND h, UINT cmd)
     if (!r && cmd == 5) return get_window_foreign_child(h);
     return r ? r->hwnd : NULL;
 }
-static WINAPI HWND tt_GetTopWindow(HWND h)
+static WINAPI __attribute__((noinline, cold)) HWND get_top_window_foreign(HWND h)
 {
-    if (h == tt_GetDesktopWindow()) h = NULL;
-    if (h == message_window()) {
-        pthread_mutex_lock(&win_lock);
-        tt_window *r = sibling_edge(NULL, true, true);
-        pthread_mutex_unlock(&win_lock);
-        return r ? r->hwnd : NULL;
-    }
-    if (h && !tt_window_get(h)) {
-        if (tt_xwin_owner(h, NULL)) {
-            std::vector<xm_win> kids;
-            foreign_children(h, kids);
-            return kids.empty() ? NULL : kids[0].hwnd;
-        }
-        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-        return NULL;
-    }
-    pthread_mutex_lock(&win_lock);
-    tt_window *r = sibling_edge(h, true, false);
-    pthread_mutex_unlock(&win_lock);
-    if (!r && h) {
-        std::vector<xm_win> kids;
-        foreign_children(h, kids);
-        if (!kids.empty()) return kids[0].hwnd;
-    }
-    return r ? r->hwnd : NULL;
+    if (tt_xwin_owner(h, NULL)) return get_window_foreign_child(h);
+    tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+    return NULL;
+}
+static WINAPI TT_NOSP HWND tt_GetTopWindow(HWND h)
+{
+    if (h == desktop_window()) h = NULL;
+    bool msg_only = (h == message_window());
+    if (msg_only) h = NULL;
+    else if (h && __builtin_expect(!tt_window_get(h), 0)) return get_top_window_foreign(h);
+    tt_mutex_lock_ms(&win_lock);
+    tt_window *r = sibling_edge(h, true, msg_only);
+    HWND ret = r ? r->hwnd : NULL;
+    tt_mutex_unlock_ms(&win_lock);
+    if (!ret && h) return get_window_foreign_child(h);
+    return ret;
 }
 /* SetWindowPos z-order: HWND_TOP/TOPMOST above all siblings, HWND_BOTTOM below, else just below 'after'.
  * Maintains WS_EX_TOPMOST band and owned-popup topmost propagation for top-level windows. */
