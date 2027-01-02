@@ -31024,3 +31024,8 @@ src/webservices_channel.cpp            ^test_h86_p3_com13_1440\b
 src/marshal.cpp                        ^test_h86_p3_com13_1440\b
 src/hlink.cpp                          ^test_h86_p3_com13_1440\b
 tests/test_h86_p3_com13_1440.c         ^test_h86_p3_com13_1440\b
+
+# test_h86_p3_com12_1440: Bug Hunt 86 P3 COM12 (H84-AV-12 Part 12 mfreader & mftransform)
+src/mfreader.cpp                       ^test_h86_p3_com12_1440\b
+src/mftransform.cpp                    ^test_h86_p3_com12_1440\b
+tests/test_h86_p3_com12_1440.c         ^test_h86_p3_com12_1440\b

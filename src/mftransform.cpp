@@ -26,8 +26,10 @@
 #include "util/com_alloc.h"
 #include "util/guid.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
+#include "util/sysv_lock.h"
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
@@ -2312,19 +2314,26 @@ public:
     ResizerPropsTearOff *resizer_props_ = nullptr;
     void delete_dmo();
     HRESULT WINAPI TT_NOSP [[gnu::noinline]] inner_qi(const GUID &iid, void **out);
+    HRESULT WINAPI [[gnu::noinline]] inner_qi_body(const GUID &iid, void **out);
     HRESULT WINAPI GetStreamLimits(DWORD *in_min, DWORD *in_max, DWORD *out_min, DWORD *out_max) override
     {
         if (!in_min || !in_max || !out_min || !out_max ||
             !tt_mem_writable(in_min, sizeof(*in_min)) || !tt_mem_writable(in_max, sizeof(*in_max)) ||
             !tt_mem_writable(out_min, sizeof(*out_min)) || !tt_mem_writable(out_max, sizeof(*out_max)))
             return E_POINTER;
-        *in_min = *in_max = *out_min = *out_max = 1;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(in_min), 1u) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(in_max), 1u) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(out_min), 1u) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(out_max), 1u))
+            return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetStreamCount(DWORD *in, DWORD *out) override
     {
         if (!in || !out || !tt_mem_writable(in, sizeof(*in)) || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *in = *out = 1;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(in), 1u) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(out), 1u))
+            return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetStreamIDs(DWORD, DWORD *, DWORD, DWORD *) override { return E_NOTIMPL; }   /* fixed streams 0 */
@@ -2374,7 +2383,7 @@ public:
                 if (!compressed() && in_ && in_->GetUINT32(info_->video ? MF_MT_SAMPLE_SIZE : MF_MT_AUDIO_BLOCK_ALIGNMENT, &v) >= 0) out.cbSize = v;
             }
         }
-        *info = out;
+        if (!tt_poke_copy(info, &out, sizeof(out))) return E_POINTER;
         return hr;
     }
     HRESULT WINAPI GetOutputStreamInfo(DWORD id, MFT_OUTPUT_STREAM_INFO_ *info) override
@@ -2441,36 +2450,36 @@ public:
                 }
             }
         }
-        *info = out;
+        if (!tt_poke_copy(info, &out, sizeof(out))) return E_POINTER;
         return hr;
     }
     HRESULT WINAPI GetAttributes(IMFAttributes_ **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         if (info_->no_attrs) return E_NOTIMPL;
-        *out = attrs_;
+        if (!attrs_) return E_OUTOFMEMORY;
         attrs_->AddRef();
-        return S_OK;
+        return tt::com_publish_guest_owned(out, attrs_);
     }
     HRESULT WINAPI GetInputStreamAttributes(DWORD, IMFAttributes_ **) override { return E_NOTIMPL; }
     HRESULT WINAPI GetOutputStreamAttributes(DWORD id, IMFAttributes_ **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         if (!out_stream_attrs_) return E_NOTIMPL;
-        *out = out_stream_attrs_;
         out_stream_attrs_->AddRef();
-        return S_OK;
+        return tt::com_publish_guest_owned(out, out_stream_attrs_);
     }
     HRESULT WINAPI DeleteInputStream(DWORD) override { return E_NOTIMPL; }
     HRESULT WINAPI AddInputStreams(DWORD, DWORD *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetInputAvailableType(DWORD id, DWORD i, IMFMediaType_ **type) override
+    HRESULT WINAPI TT_NOSP GetInputAvailableType(DWORD id, DWORD i, IMFMediaType_ **type) override
     {
-        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
-        if (!tt_poke(type, (IMFMediaType_ *)nullptr)) return E_POINTER;
+        if (!tt::com_clear(type)) return E_POINTER;
         if (id) return MF_E_INVALIDSTREAMNUMBER;
+        return get_input_available_type_body(i, type);
+    }
+    HRESULT WINAPI [[gnu::noinline]] get_input_available_type_body(DWORD i, IMFMediaType_ **type)
+    {
         IMFMediaType_ *mt = nullptr;
         if (is_aacdec()) {
             if (i >= 5) return MF_E_NO_MORE_TYPES;
@@ -2536,14 +2545,16 @@ public:
             mt->SetGUID(MF_MT_SUBTYPE, *info_->in[i]);
             if (is_mp3dec() || is_wmadec()) mt->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
         }
-        if (!tt_poke(type, mt)) { mt->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(type, mt);
     }
-    HRESULT WINAPI GetOutputAvailableType(DWORD id, DWORD i, IMFMediaType_ **type) override
+    HRESULT WINAPI TT_NOSP GetOutputAvailableType(DWORD id, DWORD i, IMFMediaType_ **type) override
     {
-        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
-        if (!tt_poke(type, (IMFMediaType_ *)nullptr)) return E_POINTER;
+        if (!tt::com_clear(type)) return E_POINTER;
         if (id) return MF_E_INVALIDSTREAMNUMBER;
+        return get_output_available_type_body(i, type);
+    }
+    HRESULT WINAPI [[gnu::noinline]] get_output_available_type_body(DWORD i, IMFMediaType_ **type)
+    {
         tt::CallRefs refs;
         pin_self(refs);
         IMFMediaType_ *res = nullptr;
@@ -2847,7 +2858,7 @@ public:
         }
         if (ret < 0) { if (res && !held) res->Release(); return ret; }
         if (res && !held) refs.hold(res);
-        if (!tt_poke(type, res)) return E_POINTER;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(type), res)) return E_POINTER;
         if (res) refs.give(res);
         return S_OK;
     }
@@ -3320,11 +3331,14 @@ public:
         if (drop_out_ref) refs.hold(drop_out_ref, guest_rel_unk);
         return res;
     }
-    HRESULT WINAPI GetInputCurrentType(DWORD id, IMFMediaType_ **type) override
+    HRESULT WINAPI TT_NOSP GetInputCurrentType(DWORD id, IMFMediaType_ **type) override
     {
-        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
-        if (!tt_poke(type, (IMFMediaType_ *)nullptr)) return E_POINTER;
+        if (!tt::com_clear(type)) return E_POINTER;
         if (id) return MF_E_INVALIDSTREAMNUMBER;
+        return get_input_current_type_body(type);
+    }
+    HRESULT WINAPI [[gnu::noinline]] get_input_current_type_body(IMFMediaType_ **type)
+    {
         tt::CallRefs refs;
         pin_self(refs);
         tt::ComBoxNode<IMFMediaType_> *in_snap = nullptr;
@@ -3340,15 +3354,18 @@ public:
         if (hr < 0 || !mt) return hr < 0 ? hr : E_OUTOFMEMORY;
         refs.hold(mt);
         { tt::AppCall app; in_snap->ptr->CopyAllItems(mt); }
-        if (!tt_poke(type, mt)) return E_POINTER;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(type), mt)) return E_POINTER;
         refs.give(mt);
         return S_OK;
     }
-    HRESULT WINAPI GetOutputCurrentType(DWORD id, IMFMediaType_ **type) override
+    HRESULT WINAPI TT_NOSP GetOutputCurrentType(DWORD id, IMFMediaType_ **type) override
     {
-        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
-        if (!tt_poke(type, (IMFMediaType_ *)nullptr)) return E_POINTER;
+        if (!tt::com_clear(type)) return E_POINTER;
         if (id) return MF_E_INVALIDSTREAMNUMBER;
+        return get_output_current_type_body(type);
+    }
+    HRESULT WINAPI [[gnu::noinline]] get_output_current_type_body(IMFMediaType_ **type)
+    {
         tt::CallRefs refs;
         IMFMediaType_ *mt = nullptr;
         HRESULT hr = S_OK;
@@ -3360,7 +3377,7 @@ public:
         }
         if (hr < 0 || !mt) return hr < 0 ? hr : E_OUTOFMEMORY;
         refs.hold(mt);
-        if (!tt_poke(type, mt)) return E_POINTER;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(type), mt)) return E_POINTER;
         refs.give(mt);
         return S_OK;
     }
@@ -3392,8 +3409,7 @@ public:
             if (!in_) return MF_E_TRANSFORM_TYPE_NOT_SET;
             st = (is_h264dec() || !output_ready()) ? 1 /* MFT_INPUT_STATUS_ACCEPT_DATA */ : 0;
         }
-        *flags = st;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(flags), st) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetOutputStatus(DWORD *flags) override
     {
@@ -3404,8 +3420,7 @@ public:
             if (!in_ || !out_) return MF_E_TRANSFORM_TYPE_NOT_SET;
             st = output_ready() ? 1 /* MFT_OUTPUT_STATUS_SAMPLE_READY */ : 0;
         }
-        *flags = st;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(flags), st) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetOutputBounds(LONGLONG lower, LONGLONG upper) override
     {
@@ -3596,11 +3611,13 @@ public:
     {
         (void)flags;
         if (!bufs || !status || !tt_mem_writable(bufs, sizeof(*bufs)) || !tt_mem_writable(status, sizeof(*status))) return E_POINTER;
-        *status = 0;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(status), 0u)) return E_POINTER;
         if (n != 1) return E_INVALIDARG;
-        if (bufs[0].dwStreamID) return MF_E_INVALIDSTREAMNUMBER;
-        bufs[0].dwStatus = 0;
-        IMFSample_ *dst = bufs[0].pSample;
+        MFT_OUTPUT_DATA_BUFFER_ ob_in{};
+        if (!tt_peek_copy(&ob_in, &bufs[0], sizeof(ob_in))) return E_POINTER;
+        if (ob_in.dwStreamID) return MF_E_INVALIDSTREAMNUMBER;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&bufs[0].dwStatus), 0u)) return E_POINTER;
+        IMFSample_ *dst = ob_in.pSample;
         tt::CallRefs refs;
         pin_self(refs);
         HRESULT res = S_OK;
@@ -3730,8 +3747,8 @@ public:
             if (drop_out) drop_out->Release();
             if (s) refs.hold(s);
             if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
-                if (!tt_poke(&bufs[0].dwStatus, (DWORD)MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE) ||
-                    (dst && !tt_poke(status, (DWORD)0x100 /* MFT_PROCESS_OUTPUT_STATUS_NEW_STREAMS */)))
+                if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&bufs[0].dwStatus), (uint32_t)MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE) ||
+                    (dst && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(status), 0x100u /* MFT_PROCESS_OUTPUT_STATUS_NEW_STREAMS */)))
                     res = E_POINTER;
                 else
                     res = hr;
@@ -3744,7 +3761,7 @@ public:
                         IMFSample_ *d3d_s = wrap_d3d11_sample(snap_mgr->ptr, s, snap_out_sub, conv_w, conv_h, is_h264dec());
                         if (d3d_s) { refs.hold(d3d_s); s = d3d_s; }
                     }
-                    if (!tt_poke(&bufs[0].pSample, s)) {
+                    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(&bufs[0].pSample), s)) {
                         res = E_POINTER;
                     } else {
                         refs.give(s);
@@ -4024,7 +4041,7 @@ public:
                     }
                 }
             }
-            if (pre_status && !tt_poke(&bufs[0].dwStatus, pre_status)) return E_POINTER;
+            if (pre_status && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&bufs[0].dwStatus), pre_status)) return E_POINTER;
             if (prep_hr < 0) {
                 res = prep_hr;
             } else {
@@ -4128,10 +4145,10 @@ public:
                         if (!take) {
                             res = empty_fifo ? MF_E_TRANSFORM_NEED_MORE_INPUT : MF_E_BUFFERTOOSMALL;
                         } else {
-                            if (incomplete && !tt_poke(&bufs[0].dwStatus, (DWORD)MFT_OUTPUT_DATA_BUFFER_INCOMPLETE)) {
+                            if (incomplete && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&bufs[0].dwStatus), (uint32_t)MFT_OUTPUT_DATA_BUFFER_INCOMPLETE)) {
                                 res = E_POINTER;
                             } else if (own) {
-                                if (!tt_poke(&bufs[0].pSample, dst)) res = E_POINTER;
+                                if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(&bufs[0].pSample), dst)) res = E_POINTER;
                                 else refs.give(dst);
                             }
                         }
@@ -4372,7 +4389,7 @@ class Transform::DmoTearOff final : public IMediaObject_mft {
     {
         IMediaBuffer_ *drop = nullptr;
         {
-            tt::ScopedLock l(mp3_lock_);
+            tt::SysvScopedLock l(mp3_lock_);
             drop = mp3_in_buf_;
             mp3_in_buf_ = nullptr;
             mp3_frames_.clear();
@@ -4402,15 +4419,15 @@ public:
     {
         if (!flags || !tt_mem_writable(flags, sizeof(*flags))) return E_POINTER;
         if (idx) return (HRESULT)0x80040201;
-        *flags = t_->is_mp3dec() ? 0u : (0x1u /* DMO_INPUT_STREAMF_WHOLE_SAMPLES */ | 0x2u /* DMO_INPUT_STREAMF_SINGLE_SAMPLE_PER_BUFFER */);
-        return S_OK;
+        uint32_t v = t_->is_mp3dec() ? 0u : (0x1u /* DMO_INPUT_STREAMF_WHOLE_SAMPLES */ | 0x2u /* DMO_INPUT_STREAMF_SINGLE_SAMPLE_PER_BUFFER */);
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(flags), v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetOutputStreamInfo(DWORD idx, DWORD *flags) override
     {
         if (!flags || !tt_mem_writable(flags, sizeof(*flags))) return E_POINTER;
         if (idx) return (HRESULT)0x80040201;
-        *flags = t_->is_mp3dec() ? 0u : (0x1u | 0x2u | 0x4u);
-        return S_OK;
+        uint32_t v = t_->is_mp3dec() ? 0u : (0x1u | 0x2u | 0x4u);
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(flags), v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetInputType(DWORD idx, DWORD type_idx, DMO_MEDIA_TYPE_ *pmt) override
     {
@@ -4876,16 +4893,18 @@ public:
                 tt::UnwindLock l(t_->lock_);
                 if (!t_->in_ || !t_->out_) return (HRESULT)0x80040203;
             }
-            *size = 0;
-            *align = 1;
+            if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(size), 0u) ||
+                !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(align), 1u))
+                return E_POINTER;
             return S_OK;
         }
         MFT_INPUT_STREAM_INFO_ info = {};
         HRESULT hr = t_->GetInputStreamInfo(0, &info);
         if (hr < 0) return hr == MF_E_TRANSFORM_TYPE_NOT_SET ? (HRESULT)0x80040203 : hr;
-        *size = info.cbSize ? info.cbSize : 1;
-        *max_lookahead = info.cbMaxLookahead;
-        *align = info.cbAlignment ? info.cbAlignment : 1;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(size), info.cbSize ? info.cbSize : 1u) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(max_lookahead), info.cbMaxLookahead) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(align), info.cbAlignment ? info.cbAlignment : 1u))
+            return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetOutputSizeInfo(DWORD idx, DWORD *size, DWORD *align) override
@@ -4906,15 +4925,17 @@ public:
                 if (!t_->in_ || !t_->out_) return (HRESULT)0x80040203;
                 t_->out_->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bps);
             }
-            *size = 2u * 1152u * (bps / 8u);
-            *align = 1;
+            if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(size), 2u * 1152u * (bps / 8u)) ||
+                !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(align), 1u))
+                return E_POINTER;
             return S_OK;
         }
         MFT_OUTPUT_STREAM_INFO_ info = {};
         HRESULT hr = t_->GetOutputStreamInfo(0, &info);
         if (hr < 0) return hr == MF_E_TRANSFORM_TYPE_NOT_SET ? (HRESULT)0x80040203 : hr;
-        *size = info.cbSize ? info.cbSize : 4608;
-        *align = info.cbAlignment ? info.cbAlignment : 1;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(size), info.cbSize ? info.cbSize : 4608u) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(align), info.cbAlignment ? info.cbAlignment : 1u))
+            return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetInputMaxLatency(DWORD idx, LONGLONG *max_lat) override
@@ -4926,7 +4947,10 @@ public:
             tt::UnwindLock l(t_->lock_);
             lat = max_latency_;
         }
-        *max_lat = lat;
+        uint64_t u = (uint64_t)lat;
+        uint32_t *dst = reinterpret_cast<uint32_t *>(max_lat);
+        if (!tt::com_poke_u32_ms(dst, (uint32_t)u) || !tt::com_poke_u32_ms(dst + 1, (uint32_t)(u >> 32)))
+            return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI SetInputMaxLatency(DWORD idx, LONGLONG max_lat) override
@@ -4940,7 +4964,7 @@ public:
     {
         if (t_->is_mp3dec()) {
             release_mp3_state();
-            tt::ScopedLock l(mp3_lock_);
+            tt::SysvScopedLock l(mp3_lock_);
             mp3_pts_ = 0;
         }
         return t_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
@@ -4960,7 +4984,7 @@ public:
         tt::CallRefs self_refs;
         t_->pin_self(self_refs);
         if (t_->is_mp3dec()) {
-            tt::ScopedLock l(mp3_lock_);
+            tt::SysvScopedLock l(mp3_lock_);
             if (mp3_in_buf_ || mp3_frame_idx_ < mp3_frames_.size())
                 return (HRESULT)0x80040204;
         }
@@ -4998,7 +5022,7 @@ public:
             { tt::AppCall app; buf->AddRef(); }
             IMediaBuffer_ *old_buf = nullptr;
             {
-                tt::ScopedLock l(mp3_lock_);
+                tt::SysvScopedLock l(mp3_lock_);
                 old_buf = mp3_in_buf_;
                 mp3_in_buf_ = buf;
                 if (flags & 2) mp3_pts_ = ts;
@@ -5012,12 +5036,13 @@ public:
     HRESULT WINAPI ProcessOutput(DWORD flags, DWORD n, DMO_OUTPUT_DATA_BUFFER_ *bufs, DWORD *status) override
     {
         (void)flags;
-        if (!bufs || !status || !tt_mem_writable(status, sizeof(*status))) return E_POINTER;
-        *status = 0;
+        if (!bufs || !status || !tt_mem_writable(status, sizeof(*status)) || !tt_mem_writable(bufs, sizeof(*bufs))) return E_POINTER;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(status), 0u)) return E_POINTER;
         if (n != 1) return E_INVALIDARG;
-        if (!tt_mem_writable(bufs, sizeof(*bufs))) return E_POINTER;
-        IMediaBuffer_ *out_buf = bufs[0].pBuffer;
-        bufs[0].dwStatus = 0;
+        DMO_OUTPUT_DATA_BUFFER_ ob_in{};
+        if (!tt_peek_copy(&ob_in, &bufs[0], sizeof(ob_in))) return E_POINTER;
+        IMediaBuffer_ *out_buf = ob_in.pBuffer;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&bufs[0].dwStatus), 0u)) return E_POINTER;
         tt::CallRefs self_refs;
         t_->pin_self(self_refs);
         if (t_->is_mp3dec()) {
@@ -5038,19 +5063,19 @@ public:
                 }
                 ob.pSample->Release();
                 if (frame.empty()) return false;
-                tt::ScopedLock l(mp3_lock_);
+                tt::SysvScopedLock l(mp3_lock_);
                 if (!tt::try_vec_grow(mp3_frames_, mp3_frames_.size() + 1)) return false;
                 mp3_frames_.push_back(std::move(frame));
                 return true;
             };
             bool has_data = false;
             {
-                tt::ScopedLock l(mp3_lock_);
+                tt::SysvScopedLock l(mp3_lock_);
                 has_data = (mp3_in_buf_ != nullptr || mp3_frame_idx_ < mp3_frames_.size());
             }
             if (!out_buf) {
-                bufs[0].dwStatus = has_data ? 0x01000000u /* O_INCOMPLETE */ : 0u;
-                return S_OK;
+                uint32_t st = has_data ? 0x01000000u /* O_INCOMPLETE */ : 0u;
+                return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&bufs[0].dwStatus), st) ? S_OK : E_POINTER;
             }
             if (!has_data) return S_FALSE;
             if (!tt_probe_com_iface(out_buf, 6, true)) return E_INVALIDARG;
@@ -5069,7 +5094,7 @@ public:
             if (!out_ba) out_ba = 1;
             bool need_pull = false;
             {
-                tt::ScopedLock l(mp3_lock_);
+                tt::SysvScopedLock l(mp3_lock_);
                 if (mp3_frame_idx_ >= mp3_frames_.size()) { mp3_frames_.clear(); mp3_frame_idx_ = 0; }
                 need_pull = mp3_frames_.empty();
             }
@@ -5081,7 +5106,7 @@ public:
             for (;;) {
                 bool refill = false;
                 {
-                    tt::ScopedLock l(mp3_lock_);
+                    tt::SysvScopedLock l(mp3_lock_);
                     while (mp3_frame_idx_ < mp3_frames_.size()) {
                         const auto &f = mp3_frames_[mp3_frame_idx_];
                         if (f.size() > avail) break;
@@ -5100,11 +5125,11 @@ public:
             }
             bool more = false;
             {
-                tt::ScopedLock l(mp3_lock_);
+                tt::SysvScopedLock l(mp3_lock_);
                 more = (mp3_frame_idx_ < mp3_frames_.size());
             }
             if (!more && pull_one()) {
-                tt::ScopedLock l(mp3_lock_);
+                tt::SysvScopedLock l(mp3_lock_);
                 more = (mp3_frame_idx_ < mp3_frames_.size());
             }
             DWORD copied = (DWORD)out_bytes->size();
@@ -5113,7 +5138,7 @@ public:
             LONGLONG pts = 0;
             LONGLONG dur = (copied > 0) ? (LONGLONG)10000000LL * (LONGLONG)(copied / out_ba) / (LONGLONG)out_sr : 0;
             {
-                tt::ScopedLock l(mp3_lock_);
+                tt::SysvScopedLock l(mp3_lock_);
                 if (!more && mp3_in_buf_) {
                     drop = mp3_in_buf_;
                     mp3_in_buf_ = nullptr;
@@ -5127,7 +5152,7 @@ public:
             if (!writable) return E_INVALIDARG;
             if (copied == 0) {
                 DWORD st = more ? (1u /* O_SYNCPOINT */ | 0x01000000u /* O_INCOMPLETE */) : 0u;
-                return tt_poke(&bufs[0].dwStatus, st) ? S_FALSE : E_POINTER;
+                return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&bufs[0].dwStatus), st) ? S_FALSE : E_POINTER;
             }
             if (!tt_poke_copy(dst + cur, out_bytes->data(), copied)) return E_POINTER;
             self_refs.undo(out_bytes);
@@ -5135,7 +5160,7 @@ public:
             DWORD st = 1u /* O_SYNCPOINT */ | 2u /* O_TIME */ | 4u /* O_TIMELENGTH */ | (more ? 0x01000000u : 0u);
             if (!tt_poke_copy(&bufs[0].rtTimestamp, &pts, sizeof(pts)) ||
                 !tt_poke_copy(&bufs[0].rtTimelength, &dur, sizeof(dur)) ||
-                !tt_poke(&bufs[0].dwStatus, st))
+                !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&bufs[0].dwStatus), st))
                 return E_POINTER;
             return S_OK;
         }
@@ -5194,7 +5219,7 @@ public:
         UINT32 cp = 0;
         if (t_->is_wmvdec() && ob.pSample->GetUINT32(MFSampleExtension_CleanPoint, &cp) >= 0 && cp) out_st |= 1;
         if (ob.dwStatus & MFT_OUTPUT_DATA_BUFFER_INCOMPLETE) out_st |= 0x01000000u;
-        if (!tt_poke(&bufs[0].dwStatus, out_st)) return E_POINTER;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&bufs[0].dwStatus), out_st)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI Lock(LONG lock) override
@@ -5266,7 +5291,7 @@ public:
     {
         if (!cProps || !tt_mem_writable(cProps, sizeof(*cProps))) return E_POINTER;
         IPropertyStore_mft *ps = ensure_store();
-        if (!ps) { *cProps = 0; return S_OK; }
+        if (!ps) return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(cProps), 0u) ? S_OK : E_POINTER;
         HRESULT hr = ps->GetCount(cProps);
         ps->Release();
         return hr;
@@ -5357,8 +5382,15 @@ public:
             rsx = t_->resizer_sx_; rsy = t_->resizer_sy_; rsw = t_->resizer_sw_; rsh = t_->resizer_sh_;
             rdx = t_->resizer_dx_; rdy = t_->resizer_dy_; rdw = t_->resizer_dw_; rdh = t_->resizer_dh_;
         }
-        *sx = rsx; *sy = rsy; *sw = rsw; *sh = rsh;
-        *dx = rdx; *dy = rdy; *dw = rdw; *dh = rdh;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(sx), static_cast<uint32_t>(rsx)) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(sy), static_cast<uint32_t>(rsy)) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(sw), static_cast<uint32_t>(rsw)) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(sh), static_cast<uint32_t>(rsh)) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(dx), static_cast<uint32_t>(rdx)) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(dy), static_cast<uint32_t>(rdy)) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(dw), static_cast<uint32_t>(rdw)) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(dh), static_cast<uint32_t>(rdh)))
+            return E_POINTER;
         return S_OK;
     }
 };
@@ -5379,10 +5411,15 @@ void Transform::delete_dmo()
 
 HRESULT WINAPI TT_NOSP [[gnu::noinline]] Transform::inner_qi(const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!out || !tt::com_clear(out)) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    return inner_qi_body(*piid, out);
+}
+
+HRESULT WINAPI [[gnu::noinline]] Transform::inner_qi_body(const GUID &iid, void **out)
+{
+    const GUID *piid = &iid;
     if (info_->is_dmo && *piid == IID_IMediaObject_mft) {
         DmoTearOff *d = nullptr;
         {
@@ -5391,9 +5428,7 @@ HRESULT WINAPI TT_NOSP [[gnu::noinline]] Transform::inner_qi(const GUID &iid, vo
             d = dmo_;
         }
         if (!d) return E_OUTOFMEMORY;
-        AddRef();
-        *out = static_cast<IMediaObject_mft *>(d);
-        return S_OK;
+        return tt::com_publish(out, static_cast<IMediaObject_mft *>(d), this);
     }
     if (info_->is_dmo && *piid == IID_IPropertyStore_mft) {
         PropStoreTearOff *ps = nullptr;
@@ -5403,9 +5438,7 @@ HRESULT WINAPI TT_NOSP [[gnu::noinline]] Transform::inner_qi(const GUID &iid, vo
             ps = propstore_;
         }
         if (!ps) return E_OUTOFMEMORY;
-        AddRef();
-        *out = static_cast<IPropertyStore_mft *>(ps);
-        return S_OK;
+        return tt::com_publish(out, static_cast<IPropertyStore_mft *>(ps), this);
     }
     if (has_propbag() && *piid == IID_IPropertyBag_mft) {
         PropBagTearOff *pb = nullptr;
@@ -5415,9 +5448,7 @@ HRESULT WINAPI TT_NOSP [[gnu::noinline]] Transform::inner_qi(const GUID &iid, vo
             pb = propbag_;
         }
         if (!pb) return E_OUTOFMEMORY;
-        AddRef();
-        *out = static_cast<IPropertyBag_mft *>(pb);
-        return S_OK;
+        return tt::com_publish(out, static_cast<IPropertyBag_mft *>(pb), this);
     }
     if (is_resizer() && *piid == IID_IWMResizerProps_mft) {
         ResizerPropsTearOff *rp = nullptr;
@@ -5427,9 +5458,7 @@ HRESULT WINAPI TT_NOSP [[gnu::noinline]] Transform::inner_qi(const GUID &iid, vo
             rp = resizer_props_;
         }
         if (!rp) return E_OUTOFMEMORY;
-        AddRef();
-        *out = static_cast<IWMResizerProps_mft *>(rp);
-        return S_OK;
+        return tt::com_publish(out, static_cast<IWMResizerProps_mft *>(rp), this);
     }
     if (*piid == tt_mf_ifaces::IID_IMFVideoProcessorControl ||
         *piid == tt_mf_ifaces::IID_IMFVideoProcessorControl2 ||
@@ -5457,8 +5486,7 @@ HRESULT WINAPI TT_NOSP [[gnu::noinline]] Transform::inner_qi(const GUID &iid, vo
 
 static HRESULT create_mft_agg(const MftInfo *info, tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (info->decoder && !tt_av_load()) return (HRESULT)0x80040154;   /* REGDB_E_CLASSNOTREG: no FFmpeg */
     (void)tt_av_load();
     return tt::finish_agg(new (std::nothrow) Transform(info), outer, iid, out);
@@ -5484,8 +5512,8 @@ HRESULT tt_mf_create_transform(IMFMediaType_ *in, IMFTransform_ **out)
     return MF_E_TOPO_CODEC_NOT_FOUND;
 }
 #else
-static HRESULT create_mft_agg(const MftInfo *, tt::IUnknown *, const GUID &, void **out) { if (!out) return E_POINTER; *out = nullptr; return (HRESULT)0x80040154; }
-static HRESULT create_mft(const MftInfo *, const GUID &, void **out) { if (!out) return E_POINTER; *out = nullptr; return (HRESULT)0x80040154; }
+static HRESULT create_mft_agg(const MftInfo *, tt::IUnknown *, const GUID &, void **out) { if (!tt::com_clear(out)) return E_POINTER; return (HRESULT)0x80040154; }
+static HRESULT create_mft(const MftInfo *, const GUID &, void **out) { if (!tt::com_clear(out)) return E_POINTER; return (HRESULT)0x80040154; }
 HRESULT tt_mf_create_transform(IMFMediaType_ *, IMFTransform_ **out) { *out = nullptr; return MF_E_TOPO_CODEC_NOT_FOUND; }
 #endif
 
@@ -5641,7 +5669,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes, &IID_IMFActivate }); }
     HRESULT WINAPI ActivateObject(const GUID &iid, void **out) override
     {
-        if (!out || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID iid_g{};
         if (!tt_probe_guid_ref(iid, &iid_g)) return E_INVALIDARG;
         tt::CallRefs refs;
@@ -5667,7 +5695,9 @@ public:
         if (existing) {
             refs.hold(existing, unpin_box);
             HRESULT hr = E_NOINTERFACE;
-            if (tt_probe_com_iface(existing->p, 3, true)) { tt::AppCall app; hr = static_cast<IMFTransform_ *>(existing->p)->QueryInterface(iid_g, out); }
+            void *res = nullptr;
+            if (tt_probe_com_iface(existing->p, 3, true)) { tt::AppCall app; hr = static_cast<IMFTransform_ *>(existing->p)->QueryInterface(iid_g, &res); }
+            if (hr >= 0 && tt::com_publish_guest_owned(out, res) < 0) return E_POINTER;
             return hr;
         }
         IMFTransform_ *created = nullptr;
@@ -5707,7 +5737,9 @@ public:
         }
         refs.hold(use, unpin_box);
         if (discard) discard->unpin();
-        { tt::AppCall app; hr = static_cast<IMFTransform_ *>(use->p)->QueryInterface(iid_g, out); }
+        void *res = nullptr;
+        { tt::AppCall app; hr = static_cast<IMFTransform_ *>(use->p)->QueryInterface(iid_g, &res); }
+        if (hr >= 0 && tt::com_publish_guest_owned(out, res) < 0) return E_POINTER;
         return hr;
     }
     HRESULT WINAPI ShutdownObject() override
@@ -5867,7 +5899,7 @@ std::vector<Candidate> enumerate(const GUID &category, UINT32 flags, const MFT_R
     if (!(flags & 0x3F)) flags |= 1 | 0x10 | 0x40;   /* SYNCMFT | LOCALMFT | SORTANDFILTER */
     std::vector<Candidate> all, res;
     if (flags & 0x10) {
-        tt::ScopedLock l(local_lock);
+        tt::SysvScopedLock l(local_lock);
         for (auto &c : local_mfts) {
             if (!tt_guid_eq(category, null) && !tt_guid_eq(c.category, category)) continue;
             Candidate copy;
@@ -5946,7 +5978,7 @@ static WINAPI HRESULT tt_MFTEnumEx(GUID category, UINT32 flags, const MFT_REGIST
     MFT_REGISTER_TYPE_INFO_ in_c, out_c;
     if (in) { if (!tt_peek_copy(&in_c, in, sizeof in_c)) return E_POINTER; in = &in_c; }
     if (out) { if (!tt_peek_copy(&out_c, out, sizeof out_c)) return E_POINTER; out = &out_c; }
-    if (!tt_poke(activates, (IMFActivate_ **)nullptr) || !tt_poke(count, (UINT32)0)) return E_POINTER;
+    if (!tt::com_clear(activates) || !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(count), 0u)) return E_POINTER;
     std::vector<Candidate> c = enumerate(category, flags, in, out);
     if (c.empty()) return S_OK;
     tt::BoxVec<IMFActivate_ *> staged;
@@ -5995,14 +6027,14 @@ static WINAPI HRESULT tt_MFTEnumEx(GUID category, UINT32 flags, const MFT_REGIST
         staged_u.end();
         return E_OUTOFMEMORY;
     }
-    if (!tt_poke_copy(arr, staged.v->data(), arr_bytes) || !tt_poke(count, (UINT32)n)) {
+    if (!tt_poke_copy(arr, staged.v->data(), arr_bytes) || !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(count), (uint32_t)n)) {
         tt_CoTaskMemFree(arr);
         drain_mft_activates(staged.v);
         staged_u.end();
         return E_POINTER;
     }
-    if (!tt_poke(activates, arr)) {
-        tt_poke(count, (UINT32)0);
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(activates), arr)) {
+        tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(count), 0u);
         tt_CoTaskMemFree(arr);
         drain_mft_activates(staged.v);
         staged_u.end();
@@ -6026,7 +6058,7 @@ static WINAPI HRESULT tt_MFTEnum(GUID category, UINT32 flags, const MFT_REGISTER
     MFT_REGISTER_TYPE_INFO_ in_c, out_c;
     if (in) { if (!tt_peek_copy(&in_c, in, sizeof in_c)) return E_POINTER; in = &in_c; }
     if (out) { if (!tt_peek_copy(&out_c, out, sizeof out_c)) return E_POINTER; out = &out_c; }
-    if (!tt_poke(clsids, (GUID *)nullptr) || !tt_poke(count, (UINT32)0)) return E_POINTER;
+    if (!tt::com_clear(clsids) || !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(count), 0u)) return E_POINTER;
     std::vector<Candidate> c = enumerate(category, 1 /* SYNCMFT: MFTEnum lists registered synchronous MFTs */, in, out);
     if (c.empty()) return S_OK;
     GUID *arr = (GUID *)tt_CoTaskMemAlloc(c.size() * sizeof(GUID));
@@ -6038,9 +6070,10 @@ static WINAPI HRESULT tt_MFTEnum(GUID category, UINT32 flags, const MFT_REGISTER
         arr[i] = c[i].clsid;
         if (c[i].factory) c[i].factory->unpin();
     }
-    if (!tt_poke(count, (UINT32)c.size()) || !tt_poke(clsids, arr)) {
-        tt_poke(count, (UINT32)0);
-        tt_poke(clsids, (GUID *)nullptr);
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(count), (uint32_t)c.size()) ||
+        !tt::com_poke_ptr_ms(reinterpret_cast<void **>(clsids), arr)) {
+        tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(count), 0u);
+        tt::com_clear(clsids);
         tt_CoTaskMemFree(arr);
         return E_POINTER;
     }
@@ -6105,12 +6138,12 @@ static WINAPI HRESULT tt_MFTGetInfo(GUID clsid, WCHAR **name, MFT_REGISTER_TYPE_
         (nout && !tt_mem_writable(nout, sizeof(*nout))) ||
         (attrs && !tt_mem_writable(attrs, sizeof(*attrs))))
         return E_POINTER;
-    if ((name && !tt_poke(name, (WCHAR *)nullptr)) ||
-        (in && !tt_poke(in, (MFT_REGISTER_TYPE_INFO_ *)nullptr)) ||
-        (nin && !tt_poke(nin, (UINT32)0)) ||
-        (out && !tt_poke(out, (MFT_REGISTER_TYPE_INFO_ *)nullptr)) ||
-        (nout && !tt_poke(nout, (UINT32)0)) ||
-        (attrs && !tt_poke(attrs, (IMFAttributes_ *)nullptr)))
+    if ((name && !tt::com_clear(name)) ||
+        (in && !tt::com_clear(in)) ||
+        (nin && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(nin), 0u)) ||
+        (out && !tt::com_clear(out)) ||
+        (nout && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(nout), 0u)) ||
+        (attrs && !tt::com_clear(attrs)))
         return E_POINTER;
     static const GUID MFT_CATEGORY_OTHER_ = { 0x90175d57, 0xb7ea, 0x4901, { 0xae, 0xb3, 0x93, 0x3a, 0x87, 0x47, 0x75, 0x6f } };
     const GUID *const cats[] = { &MFT_CATEGORY_VIDEO_DECODER, &MFT_CATEGORY_AUDIO_DECODER, &MFT_CATEGORY_VIDEO_PROCESSOR, &MFT_CATEGORY_VIDEO_EFFECT,
@@ -6155,19 +6188,19 @@ static WINAPI HRESULT tt_MFTGetInfo(GUID clsid, WCHAR **name, MFT_REGISTER_TYPE_
         if (attr_out) attr_out->Release();
         return E_OUTOFMEMORY;
     }
-    bool wrote = (!name || tt_poke(name, name_out)) &&
-                 (!in || tt_poke(in, in_out)) &&
-                 (!nin || tt_poke(nin, nin_val)) &&
-                 (!out || tt_poke(out, out_out)) &&
-                 (!nout || tt_poke(nout, nout_val)) &&
-                 (!attrs || tt_poke(attrs, attr_out));
+    bool wrote = (!name || tt::com_poke_ptr_ms(reinterpret_cast<void **>(name), name_out)) &&
+                 (!in || tt::com_poke_ptr_ms(reinterpret_cast<void **>(in), in_out)) &&
+                 (!nin || tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(nin), nin_val)) &&
+                 (!out || tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), out_out)) &&
+                 (!nout || tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(nout), nout_val)) &&
+                 (!attrs || tt::com_poke_ptr_ms(reinterpret_cast<void **>(attrs), attr_out));
     if (!wrote) {
-        if (name) tt_poke(name, (WCHAR *)nullptr);
-        if (in) tt_poke(in, (MFT_REGISTER_TYPE_INFO_ *)nullptr);
-        if (nin) tt_poke(nin, (UINT32)0);
-        if (out) tt_poke(out, (MFT_REGISTER_TYPE_INFO_ *)nullptr);
-        if (nout) tt_poke(nout, (UINT32)0);
-        if (attrs) tt_poke(attrs, (IMFAttributes_ *)nullptr);
+        if (name) tt::com_clear(name);
+        if (in) tt::com_clear(in);
+        if (nin) tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(nin), 0u);
+        if (out) tt::com_clear(out);
+        if (nout) tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(nout), 0u);
+        if (attrs) tt::com_clear(attrs);
         if (name_out) tt_CoTaskMemFree(name_out);
         if (in_out) tt_CoTaskMemFree(in_out);
         if (out_out) tt_CoTaskMemFree(out_out);
@@ -6212,7 +6245,7 @@ static HRESULT register_local(tt::IUnknown *factory, const GUID &clsid, const GU
         box_u.end();
     }
     c.factory = box;
-    tt::ScopedLock l(local_lock);
+    tt::SysvScopedLock l(local_lock);
     if (!tt::try_vec_grow(local_mfts, local_mfts.size() + 1)) {
         l.unlock();
         if (box) box->unpin();
@@ -6231,7 +6264,7 @@ template <class F> static HRESULT unregister_local(F match)
         more = false;
         MftBox *one = nullptr;
         {
-            tt::ScopedLock l(local_lock);
+            tt::SysvScopedLock l(local_lock);
             size_t w = 0;
             for (size_t i = 0; i < local_mfts.size(); i++) {
                 if (more || !match(local_mfts[i])) {
@@ -6293,11 +6326,8 @@ static WINAPI HRESULT tt_MFTUnregisterLocalByCLSID(GUID clsid)
 
 static WINAPI HRESULT tt_MFCreateTransformActivate(IMFActivate_ **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    IMFActivate_ *act = new (std::nothrow) MftActivate;
-    if (!act) return E_OUTOFMEMORY;
-    if (!tt_poke_copy(out, &act, sizeof(act))) { act->Release(); return E_POINTER; }
-    return S_OK;
+    if (!tt::com_clear(out)) return E_POINTER;
+    return tt::com_publish_owned(out, new (std::nothrow) MftActivate);
 }
 
 TT_EXPORTS("mfplat", mfplat_mft,
@@ -6309,14 +6339,12 @@ static WINAPI HRESULT tt_msvproc_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_msvproc_DllGetActivationFactory(void *name, void **factory)
 {
     (void)name;
-    if (!factory || !tt_mem_writable(factory, sizeof(*factory))) return E_POINTER;
-    *factory = nullptr;
+    if (!tt::com_clear(factory)) return E_POINTER;
     return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
 }
 static WINAPI HRESULT tt_msvproc_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(*clsid)) || !tt_mem_readable(iid, sizeof(*iid)))
         return E_INVALIDARG;
     if (!tt_guid_eq(*clsid, CLSID_VideoProcessorMFT))
