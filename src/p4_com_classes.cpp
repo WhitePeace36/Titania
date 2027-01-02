@@ -61,7 +61,7 @@ static inline __attribute__((always_inline)) bool guid_eq_fast(const GUID &a, co
     return ((a0 ^ b0) | (a1 ^ b1)) == 0;
 }
 template <typename Owner, typename Out, typename Ptr>
-static inline __attribute__((always_inline)) HRESULT p4_publish_addref(Owner *owner, Out **out, Ptr *iface, HRESULT fail_hr = E_POINTER)
+static inline __attribute__((always_inline)) HRESULT p4_publish_addref(Owner *owner, Out **out, Ptr *iface)
 {
     owner->AddRef();
     Out *v = static_cast<Out *>(iface);
@@ -69,19 +69,19 @@ static inline __attribute__((always_inline)) HRESULT p4_publish_addref(Owner *ow
         tt::IUnknown *u = static_cast<tt::IUnknown *>(iface);
         asm volatile("" : "+r"(u));
         u->Release();
-        return fail_hr;
+        return E_POINTER;
     }
     return S_OK;
 }
 template <typename Out, typename Ptr>
-static inline __attribute__((always_inline)) HRESULT p4_publish_owned(Out **out, Ptr *iface, HRESULT fail_hr = E_POINTER)
+static inline __attribute__((always_inline)) HRESULT p4_publish_owned(Out **out, Ptr *iface)
 {
     Out *v = static_cast<Out *>(iface);
     if (__builtin_expect(!out || !tt_poke_copy(out, &v, sizeof(v)), 0)) {
         tt::IUnknown *u = static_cast<tt::IUnknown *>(iface);
         asm volatile("" : "+r"(u));
         u->Release();
-        return fail_hr;
+        return E_POINTER;
     }
     return S_OK;
 }
@@ -13969,11 +13969,8 @@ class SourcesRowsetObj final : public tt::Com<SourcesRowsetObj, IRowset_> {
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI GetColumnInfo(ULONG_PTR *pcColumns, DBCOLUMNINFO_ **prgInfo, WCHAR **ppStringsBuffer) override
         {
-            if (!pcColumns || !tt_mem_writable(pcColumns, sizeof(ULONG_PTR)) ||
-                !prgInfo || !tt_mem_writable(prgInfo, sizeof(DBCOLUMNINFO_ *)) ||
-                !ppStringsBuffer || !tt_mem_writable(ppStringsBuffer, sizeof(WCHAR *)))
+            if (!p4_poke(pcColumns, (ULONG_PTR)0) || !zero_out(prgInfo) || !zero_out(ppStringsBuffer))
                 return E_INVALIDARG;
-            *pcColumns = 0; *prgInfo = nullptr; *ppStringsBuffer = nullptr;
             static const struct {
                 const char16_t *name; ULONG_PTR ord; DWORD flags; ULONG_PTR size; WORD type; BYTE prec; BYTE scale;
             } kCols[6] = {
@@ -14109,11 +14106,8 @@ class SourcesRowsetObj final : public tt::Com<SourcesRowsetObj, IRowset_> {
         }
         HRESULT WINAPI GetBindings(ULONG_PTR h, DWORD *pdwFlags, ULONG_PTR *pcBindings, DBBINDING_ **prgBindings) override
         {
-            if (!pdwFlags || !tt_mem_writable(pdwFlags, sizeof(DWORD)) ||
-                !pcBindings || !tt_mem_writable(pcBindings, sizeof(ULONG_PTR)) ||
-                !prgBindings || !tt_mem_writable(prgBindings, sizeof(DBBINDING_ *)))
+            if (!p4_poke(pdwFlags, (DWORD)0) || !p4_poke(pcBindings, (ULONG_PTR)0) || !zero_out(prgBindings))
                 return E_INVALIDARG;
-            *pdwFlags = 0; *pcBindings = 0; *prgBindings = nullptr;
             AccEntry snap{};
             pthread_mutex_lock(&mu_);
             auto it = accs_.find(h);
@@ -14127,6 +14121,9 @@ class SourcesRowsetObj final : public tt::Com<SourcesRowsetObj, IRowset_> {
                 memcpy(out, snap.bindings.data(), snap.bindings.size() * sizeof(DBBINDING_));
             }
             if (!p4_poke(pdwFlags, snap.flags) || !p4_poke(pcBindings, (ULONG_PTR)snap.bindings.size()) || !p4_poke(prgBindings, out)) {
+                (void)p4_poke(pdwFlags, (DWORD)0);
+                (void)p4_poke(pcBindings, (ULONG_PTR)0);
+                (void)zero_out(prgBindings);
                 if (out) tt_CoTaskMemFree(out);
                 return E_POINTER;
             }
@@ -14153,11 +14150,10 @@ class SourcesRowsetObj final : public tt::Com<SourcesRowsetObj, IRowset_> {
         HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
-        HRESULT WINAPI GetProperties(ULONG, const DBPROPIDSET_ [], ULONG *pc, DBPROPSET_ **prg) override
+        HRESULT WINAPI TT_NOSP GetProperties(ULONG, const DBPROPIDSET_ [], ULONG *pc, DBPROPSET_ **prg) override
         {
-            if (!pc || !tt_mem_writable(pc, sizeof(ULONG)) || !prg || !tt_mem_writable(prg, sizeof(DBPROPSET_ *)))
+            if (!p4_poke(pc, (ULONG)0) || !zero_out(prg))
                 return E_INVALIDARG;
-            *pc = 0; *prg = nullptr;
             return S_OK;
         }
         HRESULT WINAPI GetReferencedRowset(ULONG_PTR, const GUID &, IUnknown **pp) override
@@ -15977,10 +15973,10 @@ public:
     HRESULT WINAPI GetTablet(IUnknown **pp) override { if (!zero_out(pp)) return E_POINTER; return E_FAIL; }
     HRESULT WINAPI GetTabletContextIdFromTablet(IUnknown *, ULONG *p) override { if (!p || !tt_mem_writable(p, sizeof(ULONG))) return E_POINTER; *p = 0; return E_FAIL; }
     HRESULT WINAPI GetTabletFromTabletContextId(ULONG, IUnknown **pp) override { if (!zero_out(pp)) return E_POINTER; return E_FAIL; }
-    HRESULT WINAPI GetAllTabletContextIds(ULONG *pc, ULONG **pp) override
+    HRESULT WINAPI TT_NOSP GetAllTabletContextIds(ULONG *pc, ULONG **pp) override
     {
-        if (!pc || !tt_mem_writable(pc, sizeof(ULONG)) || !pp || !tt_mem_writable(pp, sizeof(ULONG *))) return E_POINTER;
-        *pc = 0; *pp = nullptr; return S_OK;
+        if (!p4_poke(pc, (ULONG)0) || !zero_out(pp)) return E_POINTER;
+        return S_OK;
     }
     HRESULT WINAPI TT_NOSP GetStyluses(IUnknown **pp) override
     {
@@ -16097,7 +16093,11 @@ public:
         static const char16_t kPath[] = u"Identities\\{00000001-1D1B-11D2-B21A-00C04FA357FA}";
         LONG rc = pCreate((HANDLE)(uintptr_t)0x80000001u /* HKEY_CURRENT_USER */, reinterpret_cast<const WCHAR *>(kPath), 0, nullptr, 0, sam, nullptr, &hk, nullptr);
         if (rc != 0) return (HRESULT)(0x80070000u | (rc & 0xFFFFu));
-        *phKey = hk;
+        if (!p4_poke(phKey, hk)) {
+            auto pClose = LOOKUP_FN("advapi32", "RegCloseKey", LONG (WINAPI *)(HANDLE));
+            if (pClose) pClose(hk);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetIdentityFolder(DWORD, WCHAR *pszPath, ULONG ulBuffSize) override

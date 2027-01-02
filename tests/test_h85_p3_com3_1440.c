@@ -391,12 +391,25 @@ typedef struct {
 } IUpdateSession_Vtbl;
 struct IUpdateSession_T { const IUpdateSession_Vtbl *lpVtbl; };
 
+typedef struct IUserIdentity_T IUserIdentity_T;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IUserIdentity_T *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(IUserIdentity_T *);
+    ULONG   (WINAPI *Release)(IUserIdentity_T *);
+    HRESULT (WINAPI *GetCookie)(IUserIdentity_T *, GUID *);
+    HRESULT (WINAPI *GetName)(IUserIdentity_T *, WCHAR *, ULONG);
+    HRESULT (WINAPI *OpenIdentityRegKey)(IUserIdentity_T *, DWORD, HANDLE *);
+} IUserIdentity_Vtbl;
+struct IUserIdentity_T { const IUserIdentity_Vtbl *lpVtbl; };
+
 typedef struct IUserIdentityManager_T IUserIdentityManager_T;
 typedef struct {
     HRESULT (WINAPI *QueryInterface)(IUserIdentityManager_T *, REFIID, void **);
     ULONG   (WINAPI *AddRef)(IUserIdentityManager_T *);
     ULONG   (WINAPI *Release)(IUserIdentityManager_T *);
     HRESULT (WINAPI *EnumIdentities)(IUserIdentityManager_T *, void **);
+    HRESULT (WINAPI *ManageIdentities)(IUserIdentityManager_T *, HANDLE, DWORD);
+    HRESULT (WINAPI *Logon)(IUserIdentityManager_T *, HANDLE, DWORD, IUserIdentity_T **);
 } IUserIdentityManager_Vtbl;
 struct IUserIdentityManager_T { const IUserIdentityManager_Vtbl *lpVtbl; };
 
@@ -534,6 +547,16 @@ static void test_p4_com_classes(void)
         if (SUCCEEDED(uim->lpVtbl->EnumIdentities(uim, (void **)&en)) && en) {
             check_qi_fault_safety(en, &kIID_IEnumUserIdentity, "EnumUserIdentity");
             IUnknown_Release(en);
+        }
+        IUserIdentity_T *uid = NULL;
+        CHECK(uim->lpVtbl->Logon(uim, NULL, 0, (IUserIdentity_T **)g_ro_out) == E_INVALIDARG, "Logon(RO)");
+        if (SUCCEEDED(uim->lpVtbl->Logon(uim, NULL, 0, &uid)) && uid) {
+            CHECK(uid->lpVtbl->OpenIdentityRegKey(uid, 0, (HANDLE *)g_ro_out) == E_INVALIDARG, "OpenIdentityRegKey(RO)");
+            CHECK(uid->lpVtbl->OpenIdentityRegKey(uid, 0, (HANDLE *)g_na_out) == E_INVALIDARG, "OpenIdentityRegKey(NA)");
+            HANDLE hk = NULL;
+            if (SUCCEEDED(uid->lpVtbl->OpenIdentityRegKey(uid, 0, &hk)) && hk)
+                RegCloseKey((HKEY)hk);
+            uid->lpVtbl->Release(uid);
         }
         uim->lpVtbl->Release(uim);
     }

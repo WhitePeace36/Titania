@@ -103,14 +103,14 @@ static inline __attribute__((always_inline)) HRESULT dom_publish_addref(Owner *o
     return S_OK;
 }
 template <typename Out, typename Ptr>
-static inline __attribute__((always_inline)) HRESULT dom_publish_owned(Out **out, Ptr *iface, HRESULT fail_hr = E_POINTER)
+static inline __attribute__((always_inline)) HRESULT dom_publish_owned(Out **out, Ptr *iface)
 {
     Out *v = static_cast<Out *>(iface);
     if (__builtin_expect(!out || !tt_poke_copy(out, &v, sizeof(v)), 0)) {
         tt::IUnknown *u = static_cast<tt::IUnknown *>(iface);
         asm volatile("" : "+r"(u));
         u->Release();
-        return fail_hr;
+        return E_POINTER;
     }
     return S_OK;
 }
@@ -1542,12 +1542,17 @@ static bool variant_to_long(const VARIANT &in, LONG &out)
 static HRESULT variant_set_bstr_opt(const std::u16string &s, bool present, VARIANT *out)
 {
     if (!out || !tt_mem_writable(out, sizeof(VARIANT))) return E_POINTER;
-    tt_VariantInit(out);
-    if (!present) { out->vt = VT_NULL; return S_OK; }
+    VARIANT v{};
+    tt_VariantInit(&v);
+    if (!present) {
+        v.vt = VT_NULL;
+        return tt_poke_copy(out, &v, sizeof(v)) ? S_OK : E_POINTER;
+    }
     BSTR b = tt_alloc_bstr(s);
-    if (!b) return E_OUTOFMEMORY;
-    out->vt = VT_BSTR;
-    out->bstrVal = b;
+    if (!b) { (void)tt_poke_copy(out, &v, sizeof(v)); return E_OUTOFMEMORY; }
+    v.vt = VT_BSTR;
+    v.bstrVal = b;
+    if (!tt_poke_copy(out, &v, sizeof(v))) { tt_SysFreeString(b); return E_POINTER; }
     return S_OK;
 }
 
@@ -2232,7 +2237,7 @@ public:
         _tlk.unlock();
         return S_OK;
     }
-    HRESULT WINAPI get_nodeValue(VARIANT *p) override
+    [[gnu::noinline]] HRESULT WINAPI get_nodeValue(VARIANT *p) override
     {
         VARIANT zv{};
         tt_VariantInit(&zv);
@@ -8592,13 +8597,17 @@ public:
     HRESULT WINAPI item(VARIANT *idx, VARIANT *res) override
     {
         if (!res || !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        tt_VariantInit(res);
+        VARIANT v{};
+        tt_VariantInit(&v);
+        if (!tt_poke_copy(res, &v, sizeof(v))) return E_POINTER;
         if (!idx || !tt_mem_readable(idx, sizeof(VARIANT))) return E_INVALIDARG;
         LONG i = -1;
         if (!variant_to_long(*idx, i) || i != 0) return E_INVALIDARG;
         auto *r = new (std::nothrow) HtmlRectObj();
         if (!r) return E_OUTOFMEMORY;
-        res->vt = VT_DISPATCH; res->pdispVal = r;
+        v.vt = VT_DISPATCH;
+        v.pdispVal = r;
+        if (!tt_poke_copy(res, &v, sizeof(v))) { r->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -14546,8 +14555,11 @@ HRESULT tt_mshtml_dom_frame_item(const std::shared_ptr<DomTree> &tree, VARIANT *
     }
     found->Release();
     if (hr < 0 || !win) return E_FAIL;
-    out->vt = VT_DISPATCH;
-    out->pdispVal = static_cast<IDispatch *>(win);
+    VARIANT out_v{};
+    tt_VariantInit(&out_v);
+    out_v.vt = VT_DISPATCH;
+    out_v.pdispVal = static_cast<IDispatch *>(win);
+    if (!tt_poke_copy(out, &out_v, sizeof(out_v))) { static_cast<IDispatch *>(win)->Release(); return E_POINTER; }
     return S_OK;
 }
 
