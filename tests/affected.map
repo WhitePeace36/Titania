@@ -31261,3 +31261,8 @@ src/d3drm.cpp                          ^test_h87_p3_com20_1440\b
 src/d2d1_effect.cpp                    ^test_h87_p3_com20_1440\b
 src/shell32_ui.cpp                     ^test_h87_p3_com20_1440\b
 tests/test_h87_p3_com20_1440.c         ^test_h87_p3_com20_1440\b
+# test_h87_p3_com21_1440: Bug Hunt 87 P3 COM21 (H84-AV-12 Part 21 p4_com_classes/rpcrt4_ext/p3_kernel_sat out-params + SysvScopedLock sweep)
+src/p4_com_classes.cpp                 ^test_h87_p3_com21_1440\b
+src/rpcrt4_ext.cpp                     ^test_h87_p3_com21_1440\b
+src/p3_kernel_sat.cpp                  ^test_h87_p3_com21_1440\b
+tests/test_h87_p3_com21_1440.c         ^test_h87_p3_com21_1440\b

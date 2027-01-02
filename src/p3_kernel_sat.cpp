@@ -16,6 +16,15 @@
 #include "util/tpm.h"
 #include "com.h"
 #include "util/com_alloc.h"
+#include "util/com_publish.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+template <typename Out>
+static inline __attribute__((always_inline)) bool zero_out(Out **out)
+{
+    return out && tt_probe_out_ptr_ms(reinterpret_cast<void **>(out));
+}
 #include "util/oleaut_decl.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -140,18 +149,26 @@ std::set<HANDLE> g_winsta_lic_handles;
 uintptr_t g_winsta_next_srv = 0x57530001u;
 uintptr_t g_winsta_next_lic = 0x534C0001u;
 
-WINAPI __attribute__((no_stack_protector)) bool winsta_valid_server(HANDLE hServer)
+WINAPI [[gnu::noinline]] __attribute__((no_stack_protector)) bool winsta_valid_server_slow(HANDLE hServer)
 {
-    if (!hServer) return true; /* SERVERNAME_CURRENT */
     tt::ScopedLock lk(g_winsta_lock);
     return g_winsta_servers.count(hServer) != 0;
 }
 
-WINAPI __attribute__((no_stack_protector)) bool winsta_valid_lic(HANDLE hLic)
+static inline __attribute__((always_inline)) bool winsta_valid_server(HANDLE hServer)
 {
-    if (!hLic) return false;
+    return !hServer || winsta_valid_server_slow(hServer);
+}
+
+WINAPI [[gnu::noinline]] __attribute__((no_stack_protector)) bool winsta_valid_lic_slow(HANDLE hLic)
+{
     tt::ScopedLock lk(g_winsta_lock);
     return g_winsta_lic_handles.count(hLic) != 0;
+}
+
+static inline __attribute__((always_inline)) bool winsta_valid_lic(HANDLE hLic)
+{
+    return hLic && winsta_valid_lic_slow(hLic);
 }
 
 bool winsta_resolve_session(ULONG id, ULONG *resolved)
@@ -165,8 +182,8 @@ bool wstr_ieq_ascii(const WCHAR *ws, const char *asc)
 {
     if (!ws || !asc) return false;
     for (size_t i = 0; i < 64; i++) {
-        if (!tt_mem_readable(ws + i, sizeof(WCHAR))) return false;
-        WCHAR wc = ws[i];
+        uint16_t wc = 0;
+        if (!tt_peek_u16(ws + i, &wc)) return false;
         unsigned char ac = (unsigned char)asc[i];
         if (wc == 0 && ac == 0) return true;
         if (wc > 127 || tt_ascii_tolower((uint32_t)wc) != tt_ascii_tolower((uint32_t)ac)) return false;
@@ -178,8 +195,8 @@ bool astr_ieq_ascii(const char *s, const char *asc)
 {
     if (!s || !asc) return false;
     for (size_t i = 0; i < 64; i++) {
-        if (!tt_mem_readable(s + i, 1)) return false;
-        unsigned char sc = (unsigned char)s[i];
+        uint8_t sc = 0;
+        if (!tt_peek_u8(s + i, &sc)) return false;
         unsigned char ac = (unsigned char)asc[i];
         if (sc == 0 && ac == 0) return true;
         if (tt_ascii_tolower((uint32_t)sc) != tt_ascii_tolower((uint32_t)ac)) return false;
@@ -325,24 +342,29 @@ static WINAPI BOOLEAN tt_WinStationGetProcessSid(HANDLE hServer, DWORD ProcessId
 {
     (void)ProcessStartTime;
     if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!dwSidSize || !tt_mem_writable(dwSidSize, sizeof(*dwSidSize))) {
+    uint32_t cap = 0;
+    if (!dwSidSize || !tt_mem_writable(dwSidSize, sizeof(*dwSidSize)) || !tt_peek_u32(dwSidSize, &cap)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     bool kernel = !ProcessId || tt_system_process(tt_linux_id(ProcessId));   /* Idle and System: LocalSystem, as WinStationGetAllProcesses */
     const DWORD SID_LEN = kernel ? (DWORD)sizeof system_sid : 28;
-    if (!pProcessUserSid || *dwSidSize < SID_LEN) {
-        *dwSidSize = SID_LEN;
+    if (!pProcessUserSid || cap < SID_LEN) {
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(dwSidSize), SID_LEN)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    if (!tt_mem_writable(pProcessUserSid, SID_LEN)) {
+    BYTE sid_buf[28];
+    if (kernel) memcpy(sid_buf, system_sid, sizeof system_sid);
+    else build_default_user_sid(sid_buf);
+    if (!tt_probe_poke_copy(pProcessUserSid, sid_buf, SID_LEN) ||
+        !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(dwSidSize), SID_LEN)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (kernel) memcpy(pProcessUserSid, system_sid, sizeof system_sid);
-    else build_default_user_sid((BYTE *)pProcessUserSid);
-    *dwSidSize = SID_LEN;
     return TRUE;
 }
 
@@ -360,8 +382,11 @@ static WINAPI BOOLEAN tt_WinStationQueryInformationW(HANDLE hServer, ULONG Sessi
         return FALSE;
     }
     if (InfoClass == 8 /* WinStationInformation */) {
-        *pReturnLength = sizeof(WINSTATIONINFORMATIONW_);
         if (!pBuffer || BufferLength < sizeof(WINSTATIONINFORMATIONW_)) {
+            if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pReturnLength), (uint32_t)sizeof(WINSTATIONINFORMATIONW_))) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
             tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
             return FALSE;
         }
@@ -380,20 +405,26 @@ static WINAPI BOOLEAN tt_WinStationQueryInformationW(HANDLE hServer, ULONG Sessi
             memcpy(info.WinStationName, con, sizeof(con));
         }
         info.LogonId = resolved_sid;
-        memcpy(pBuffer, &info, sizeof(info));
+        if (!tt_probe_poke_copy(pBuffer, &info, sizeof(info)) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pReturnLength), (uint32_t)sizeof(WINSTATIONINFORMATIONW_))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         return TRUE;
     }
     if (!pBuffer || !BufferLength) {
-        *pReturnLength = 0;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pReturnLength), 0u)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    if (!tt_mem_writable(pBuffer, BufferLength)) {
+    if (!tt_poke_zero(pBuffer, BufferLength) ||
+        !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pReturnLength), BufferLength)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    memset(pBuffer, 0, BufferLength);
-    *pReturnLength = BufferLength;
     return TRUE;
 }
 
@@ -411,8 +442,11 @@ static WINAPI BOOLEAN tt_WinStationQueryInformationA(HANDLE hServer, ULONG Sessi
         return FALSE;
     }
     if (InfoClass == 8 /* WinStationInformation */) {
-        *pReturnLength = sizeof(WINSTATIONINFORMATIONA_);
         if (!pBuffer || BufferLength < sizeof(WINSTATIONINFORMATIONA_)) {
+            if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pReturnLength), (uint32_t)sizeof(WINSTATIONINFORMATIONA_))) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
             tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
             return FALSE;
         }
@@ -428,20 +462,26 @@ static WINAPI BOOLEAN tt_WinStationQueryInformationA(HANDLE hServer, ULONG Sessi
         ainfo.ConnectState = winfo.ConnectState;
         tt_utf16_to_acp(winfo.WinStationName, -1, ainfo.WinStationName, sizeof(ainfo.WinStationName));
         ainfo.LogonId = winfo.LogonId;
-        memcpy(pBuffer, &ainfo, sizeof(ainfo));
+        if (!tt_probe_poke_copy(pBuffer, &ainfo, sizeof(ainfo)) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pReturnLength), (uint32_t)sizeof(WINSTATIONINFORMATIONA_))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         return TRUE;
     }
     if (!pBuffer || !BufferLength) {
-        *pReturnLength = 0;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pReturnLength), 0u)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    if (!tt_mem_writable(pBuffer, BufferLength)) {
+    if (!tt_poke_zero(pBuffer, BufferLength) ||
+        !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pReturnLength), BufferLength)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    memset(pBuffer, 0, BufferLength);
-    *pReturnLength = BufferLength;
     return TRUE;
 }
 
@@ -497,7 +537,9 @@ static WINAPI HANDLE tt_WinStationVirtualOpen(HANDLE hServer, DWORD SessionId, c
 static bool winsta_is_local_server_nameW(const WCHAR *pServerName)
 {
     if (!pServerName) return true;
-    if (pServerName[0] == 0 || wstr_ieq_ascii(pServerName, ".") || wstr_ieq_ascii(pServerName, "localhost"))
+    uint16_t ch0 = 0;
+    if (!tt_peek_u16(pServerName, &ch0)) return false;
+    if (ch0 == 0 || wstr_ieq_ascii(pServerName, ".") || wstr_ieq_ascii(pServerName, "localhost"))
         return true;
     typedef BOOL (WINAPI *gcn_t)(WCHAR *, DWORD *);
     static void *s_;
@@ -506,8 +548,9 @@ static bool winsta_is_local_server_nameW(const WCHAR *pServerName)
     DWORD clen = 64;
     if (!gcn || !gcn(comp, &clen) || clen == 0) return false;
     for (DWORD i = 0; i <= clen; i++) {
-        if (!tt_mem_readable(pServerName + i, sizeof(WCHAR))) return false;
-        WCHAR a = pServerName[i], b = comp[i];
+        uint16_t a = 0;
+        if (!tt_peek_u16(pServerName + i, &a)) return false;
+        WCHAR b = comp[i];
         if (a < 128 && b < 128) {
             if (tt_ascii_tolower((uint32_t)a) != tt_ascii_tolower((uint32_t)b)) return false;
         } else if (a != b) return false;
@@ -702,8 +745,14 @@ static WINAPI BOOLEAN tt_LogonIdFromWinStationNameW(HANDLE hServer, const WCHAR 
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (wstr_ieq_ascii(pWinStationName, "Console")) { *pLogonId = 1; return TRUE; }
-    if (wstr_ieq_ascii(pWinStationName, "Services")) { *pLogonId = 0; return TRUE; }
+    if (wstr_ieq_ascii(pWinStationName, "Console")) {
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pLogonId), 1u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        return TRUE;
+    }
+    if (wstr_ieq_ascii(pWinStationName, "Services")) {
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pLogonId), 0u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        return TRUE;
+    }
     tt_set_last_error(ERROR_CTX_WINSTATION_NOT_FOUND_);
     return FALSE;
 }
@@ -715,8 +764,14 @@ static WINAPI BOOLEAN tt_LogonIdFromWinStationNameA(HANDLE hServer, const char *
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (astr_ieq_ascii(pWinStationName, "Console")) { *pLogonId = 1; return TRUE; }
-    if (astr_ieq_ascii(pWinStationName, "Services")) { *pLogonId = 0; return TRUE; }
+    if (astr_ieq_ascii(pWinStationName, "Console")) {
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pLogonId), 1u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        return TRUE;
+    }
+    if (astr_ieq_ascii(pWinStationName, "Services")) {
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pLogonId), 0u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        return TRUE;
+    }
     tt_set_last_error(ERROR_CTX_WINSTATION_NOT_FOUND_);
     return FALSE;
 }
@@ -730,12 +785,12 @@ static WINAPI BOOLEAN tt_WinStationNameFromLogonIdW(HANDLE hServer, DWORD LogonI
     }
     if (LogonId == 1 || LogonId == (DWORD)-1) {
         static const char16_t con[] = u"Console";
-        memcpy(pWinStationName, con, sizeof(con));
+        if (!tt_probe_poke_copy(pWinStationName, con, sizeof(con))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         return TRUE;
     }
     if (LogonId == 0) {
         static const char16_t svc[] = u"Services";
-        memcpy(pWinStationName, svc, sizeof(svc));
+        if (!tt_probe_poke_copy(pWinStationName, svc, sizeof(svc))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         return TRUE;
     }
     tt_set_last_error(ERROR_CTX_WINSTATION_NOT_FOUND_);
@@ -750,11 +805,11 @@ static WINAPI BOOLEAN tt_WinStationNameFromLogonIdA(HANDLE hServer, DWORD LogonI
         return FALSE;
     }
     if (LogonId == 1 || LogonId == (DWORD)-1) {
-        memcpy(pWinStationName, "Console", 8);
+        if (!tt_probe_poke_copy(pWinStationName, "Console", 8)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         return TRUE;
     }
     if (LogonId == 0) {
-        memcpy(pWinStationName, "Services", 9);
+        if (!tt_probe_poke_copy(pWinStationName, "Services", 9)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         return TRUE;
     }
     tt_set_last_error(ERROR_CTX_WINSTATION_NOT_FOUND_);
@@ -771,7 +826,11 @@ static WINAPI BOOLEAN tt_WinStationEnumerateProcesses(HANDLE hServer, void **ppP
     TS_SYS_PROCESS_INFORMATION_ *proc;
     ULONG n;
     if (!ts_process_list(0, &proc, &n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    *ppProcessBuffer = proc;
+    if (!tt::com_poke_ptr_ms(ppProcessBuffer, proc)) {
+        tt_LocalFree(proc);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -817,11 +876,10 @@ static WINAPI BOOLEAN tt_WinStationCheckLoopBack(HANDLE hServer, ULONG LogonId, 
 static WINAPI BOOLEAN tt_WinStationQueryUpdateRequired(HANDLE hServer, ULONG *pFlags)
 {
     if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!pFlags || !tt_mem_writable(pFlags, sizeof(ULONG))) {
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pFlags), 0u)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    *pFlags = 0;
     return TRUE;
 }
 
@@ -835,9 +893,11 @@ static WINAPI BOOLEAN tt_WinStationGetTermSrvCountersValue(HANDLE hServer, ULONG
             return FALSE;
         }
         for (ULONG i = 0; i < dwEntries; i++) {
-            pCounter[i].bResult = FALSE;
-            pCounter[i].dwValue = 0;
-            pCounter[i].StartTime = 0;
+            if (!tt_poke_zero((BYTE *)&pCounter[i] + offsetof(TS_COUNTER_, bResult),
+                              sizeof(TS_COUNTER_) - offsetof(TS_COUNTER_, bResult))) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
         }
     }
     return TRUE;
@@ -864,7 +924,10 @@ static WINAPI BOOLEAN tt_WinStationGetLanAdapterNameW(HANDLE hServer, ULONG Lana
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (pBufLen) *pBufLen = 0;
+    if (pBufLen && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pBufLen), 0u)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
 }
@@ -879,7 +942,10 @@ static WINAPI BOOLEAN tt_WinStationGetLanAdapterNameA(HANDLE hServer, ULONG Lana
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (pBufLen) *pBufLen = 0;
+    if (pBufLen && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pBufLen), 0u)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
 }
@@ -939,9 +1005,9 @@ static WINAPI BOOLEAN tt_WinStationSendWindowMessage(HANDLE hServer, ULONG Logon
 {
     (void)uMsg; (void)wParam; (void)lParam; (void)Timeout;
     if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (pResponse) {
-        if (!tt_mem_writable(pResponse, sizeof(ULONG))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        *pResponse = 0;
+    if (pResponse && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pResponse), 0u)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
     }
     ULONG sid = 0;
     if (!winsta_resolve_session(LogonId, &sid)) { tt_set_last_error(ERROR_CTX_WINSTATION_NOT_FOUND_); return FALSE; }
@@ -958,7 +1024,8 @@ static WINAPI LONG tt_WinStationBroadcastSystemMessage(HANDLE hServer, BOOLEAN s
     if ((lpdwRecipients && !tt_mem_writable(lpdwRecipients, sizeof(DWORD))) ||
         (pResponse && !tt_mem_writable(pResponse, sizeof(LONG))))
         return ERROR_INVALID_PARAMETER;
-    if (pResponse) *pResponse = 0;
+    if (pResponse && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pResponse), 0u))
+        return ERROR_INVALID_PARAMETER;
     if (!sendToAll) {
         ULONG sid = 0;
         if (!winsta_resolve_session(sessionID, &sid)) return ERROR_CTX_WINSTATION_NOT_FOUND_;
@@ -1096,11 +1163,10 @@ static WINAPI BOOLEAN tt_WinStationTerminateProcess(HANDLE hServer, ULONG Proces
 static WINAPI BOOLEAN tt_WinStationWaitSystemEvent(HANDLE hServer, ULONG EventMask, ULONG *pEventFlags)
 {
     if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!pEventFlags || !tt_mem_writable(pEventFlags, sizeof(ULONG))) {
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pEventFlags), 0u)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    *pEventFlags = 0;
     if (EventMask == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
@@ -1153,8 +1219,7 @@ static WINAPI BOOLEAN tt_WinStationEnumerateLicenses(HANDLE hServer, ULONG Index
 {
     (void)Index; (void)pBuffer;
     if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!pCount || !tt_mem_writable(pCount, sizeof(ULONG))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *pCount = 0;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pCount), 0u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
 }
@@ -1181,8 +1246,11 @@ static WINAPI BOOLEAN tt_ServerGetInternetConnectorStatus(HANDLE hServer, BOOLEA
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (pfEnabled) *pfEnabled = FALSE;
-    if (pStatus) *pStatus = 0;
+    if ((pfEnabled && !tt_poke_zero(pfEnabled, sizeof(BOOLEAN))) ||
+        (pStatus && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pStatus), 0u))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
 }
@@ -1201,7 +1269,10 @@ static WINAPI BOOLEAN tt_ServerQueryInetConnectorInformationW(HANDLE hServer, vo
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (pRetLen) *pRetLen = 0;
+    if (pRetLen && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pRetLen), 0u)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
 }
@@ -1265,18 +1336,15 @@ static WINAPI NTSTATUS tt_ServerLicensingUnloadPolicy(HANDLE hServer, ULONG Poli
 static WINAPI NTSTATUS tt_ServerLicensingSetPolicy(HANDLE hServer, ULONG PolicyId, ULONG *pNewPolicyId)
 {
     if (!winsta_valid_lic(hServer)) return STATUS_INVALID_HANDLE_WS_;
-    if (pNewPolicyId) {
-        if (!tt_mem_writable(pNewPolicyId, sizeof(ULONG))) return STATUS_INVALID_PARAM_WS_;
-        *pNewPolicyId = 0;
-    }
+    if (pNewPolicyId && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pNewPolicyId), 0u))
+        return STATUS_INVALID_PARAM_WS_;
     if (PolicyId == 0) return STATUS_INVALID_PARAM_WS_;
     return STATUS_NOT_SUPPORTED_WS_;
 }
 static WINAPI NTSTATUS tt_ServerLicensingGetPolicy(HANDLE hServer, ULONG *pPolicyId)
 {
     if (!winsta_valid_lic(hServer)) return STATUS_INVALID_HANDLE_WS_;
-    if (!pPolicyId || !tt_mem_writable(pPolicyId, sizeof(ULONG))) return STATUS_INVALID_PARAM_WS_;
-    *pPolicyId = 0;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pPolicyId), 0u)) return STATUS_INVALID_PARAM_WS_;
     return STATUS_NOT_SUPPORTED_WS_;
 }
 static WINAPI NTSTATUS tt_ServerLicensingDeactivateCurrentPolicy(HANDLE hServer)
@@ -1287,10 +1355,9 @@ static WINAPI NTSTATUS tt_ServerLicensingDeactivateCurrentPolicy(HANDLE hServer)
 static WINAPI NTSTATUS tt_ServerLicensingGetAvailablePolicyIds(HANDLE hServer, ULONG **ppPolicyIds, ULONG *pCount)
 {
     if (!winsta_valid_lic(hServer)) return STATUS_INVALID_HANDLE_WS_;
-    if (!ppPolicyIds || !pCount || !tt_mem_writable(ppPolicyIds, sizeof(*ppPolicyIds)) || !tt_mem_writable(pCount, sizeof(ULONG)))
+    if (!ppPolicyIds || !pCount || !tt_mem_writable(ppPolicyIds, sizeof(*ppPolicyIds)) || !tt_mem_writable(pCount, sizeof(ULONG)) ||
+        !tt::com_clear(ppPolicyIds) || !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pCount), 0u))
         return STATUS_INVALID_PARAM_WS_;
-    *ppPolicyIds = nullptr;
-    *pCount = 0;
     return STATUS_NOT_SUPPORTED_WS_;
 }
 static WINAPI NTSTATUS tt_ServerLicensingGetPolicyInformationW(HANDLE hServer, ULONG PolicyId, ULONG *pVersion, void *pPolicyInfo)
@@ -1368,11 +1435,10 @@ static WINAPI BOOLEAN tt__WinStationCheckForApplicationName(HANDLE hServer, ULON
 {
     if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     size_t len = 0;
-    if (!pAppName || !tt_peek_len(pAppName, &len) || !pfResult || !tt_mem_writable(pfResult, sizeof(BOOLEAN))) {
+    if (!pAppName || !tt_peek_len(pAppName, &len) || !pfResult || !tt_poke_zero(pfResult, sizeof(BOOLEAN))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    *pfResult = FALSE;
     ULONG sid = 0;
     if (!winsta_resolve_session(LogonId, &sid)) { tt_set_last_error(ERROR_CTX_WINSTATION_NOT_FOUND_); return FALSE; }
     tt_set_last_error(ERROR_SUCCESS);
@@ -1742,11 +1808,10 @@ public:
     HRESULT WINAPI QueryStatus(HRESULT *pHrResult, INT *pReserved) override
     {
         if (!pHrResult || !tt_mem_writable(pHrResult, sizeof(HRESULT))) return E_INVALIDARG;
-        *pHrResult = status_.load();
-        if (pReserved) {
-            if (!tt_mem_writable(pReserved, sizeof(INT))) return E_INVALIDARG;
-            *pReserved = 0;
-        }
+        if (pReserved && !tt_mem_writable(pReserved, sizeof(INT))) return E_INVALIDARG;
+        HRESULT st = status_.load();
+        if (pReserved && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pReserved), 0u)) return E_INVALIDARG;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pHrResult), static_cast<uint32_t>(st))) return E_INVALIDARG;
         return S_OK;
     }
 private:
@@ -1755,11 +1820,13 @@ private:
 
 static HRESULT vss_make_async(void **ppAsync, HRESULT status = VSS_S_ASYNC_FINISHED_)
 {
-    if (!ppAsync || !tt_mem_writable(ppAsync, sizeof(*ppAsync))) return E_INVALIDARG;
-    *ppAsync = nullptr;
+    if (!tt::com_clear(ppAsync)) return E_INVALIDARG;
     auto *a = new (std::nothrow) VssAsyncImpl(status);
     if (!a) return E_OUTOFMEMORY;
-    *ppAsync = static_cast<IVssAsync_ *>(a);
+    if (!tt::com_poke_ptr_ms(ppAsync, static_cast<IVssAsync_ *>(a))) {
+        a->Release();
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -1796,6 +1863,17 @@ static bool try_copy_vss_snap(const VssSnapEntry &src, VssSnapEntry &dst) noexce
     return true;
 }
 
+[[gnu::noinline]] static WINAPI void vss_free_snap_prop_fields(VSS_SNAPSHOT_PROP_ *p)
+{
+    if (!p) return;
+    if (p->m_pwszSnapshotDeviceObject) { tt_CoTaskMemFree(p->m_pwszSnapshotDeviceObject); p->m_pwszSnapshotDeviceObject = nullptr; }
+    if (p->m_pwszOriginalVolumeName) { tt_CoTaskMemFree(p->m_pwszOriginalVolumeName); p->m_pwszOriginalVolumeName = nullptr; }
+    if (p->m_pwszOriginatingMachine) { tt_CoTaskMemFree(p->m_pwszOriginatingMachine); p->m_pwszOriginatingMachine = nullptr; }
+    if (p->m_pwszServiceMachine) { tt_CoTaskMemFree(p->m_pwszServiceMachine); p->m_pwszServiceMachine = nullptr; }
+    if (p->m_pwszExposedName) { tt_CoTaskMemFree(p->m_pwszExposedName); p->m_pwszExposedName = nullptr; }
+    if (p->m_pwszExposedPath) { tt_CoTaskMemFree(p->m_pwszExposedPath); p->m_pwszExposedPath = nullptr; }
+}
+
 static HRESULT vss_fill_snap_prop(const VssSnapEntry &e, LONG set_count, VSS_SNAPSHOT_PROP_ *out)
 {
     memset(out, 0, sizeof(*out));
@@ -1806,16 +1884,22 @@ static HRESULT vss_fill_snap_prop(const VssSnapEntry &e, LONG set_count, VSS_SNA
     out->m_lSnapshotAttributes = e.attrs;
     out->m_tsCreationTimestamp = e.created;
     out->m_eStatus = e.status;
-    auto dup = [](const std::u16string &s) -> WCHAR * {
-        if (s.empty()) return nullptr;
-        return tt_co_wcsdup_alloc(reinterpret_cast<const WCHAR *>(s.c_str()));
+    auto dup = [](const std::u16string &s, WCHAR **dst) -> bool {
+        if (s.empty()) { *dst = nullptr; return true; }
+        WCHAR *p = tt_co_wcsdup_alloc(reinterpret_cast<const WCHAR *>(s.c_str()));
+        if (!p) return false;
+        *dst = p;
+        return true;
     };
-    out->m_pwszSnapshotDeviceObject = dup(e.device_obj);
-    out->m_pwszOriginalVolumeName = dup(e.volume);
-    out->m_pwszOriginatingMachine = tt_co_wcsdup_alloc(reinterpret_cast<const WCHAR *>(u"LOCALHOST"));
-    out->m_pwszServiceMachine = tt_co_wcsdup_alloc(reinterpret_cast<const WCHAR *>(u"LOCALHOST"));
-    out->m_pwszExposedName = dup(e.exposed_name);
-    out->m_pwszExposedPath = dup(e.exposed_path);
+    if (!dup(e.device_obj, &out->m_pwszSnapshotDeviceObject) ||
+        !dup(e.volume, &out->m_pwszOriginalVolumeName) ||
+        !(out->m_pwszOriginatingMachine = tt_co_wcsdup_alloc(reinterpret_cast<const WCHAR *>(u"LOCALHOST"))) ||
+        !(out->m_pwszServiceMachine = tt_co_wcsdup_alloc(reinterpret_cast<const WCHAR *>(u"LOCALHOST"))) ||
+        !dup(e.exposed_name, &out->m_pwszExposedName) ||
+        !dup(e.exposed_path, &out->m_pwszExposedPath)) {
+        vss_free_snap_prop_fields(out);
+        return E_OUTOFMEMORY;
+    }
     return S_OK;
 }
 
@@ -1831,8 +1915,10 @@ public:
         if (celt > 0 && (!rgelt || !tt_probe_write_array(rgelt, celt, sizeof(VSS_OBJECT_PROP_))))
             return E_INVALIDARG;
         std::vector<VssSnapEntry> batch;
+        size_t start_idx = 0;
         {
             tt::SysvScopedLock lk(mu_);
+            start_idx = idx_;
             size_t avail = idx_ < items_.size() ? (items_.size() - idx_) : 0;
             size_t take = std::min<size_t>(celt, avail);
             if (take > 0 && !tt::try_vec_grow(batch, take)) return E_OUTOFMEMORY;
@@ -1843,14 +1929,40 @@ public:
             }
             idx_ += take;
         }
+        std::vector<VSS_OBJECT_PROP_> props;
+        if (!batch.empty() && !tt::try_vec_grow(props, batch.size())) {
+            tt::SysvScopedLock lk(mu_);
+            if (idx_ == start_idx + batch.size()) idx_ = start_idx;
+            return E_OUTOFMEMORY;
+        }
         for (size_t i = 0; i < batch.size(); i++) {
             VSS_OBJECT_PROP_ prop{};
             prop.Type = 3; /* VSS_OBJECT_SNAPSHOT */
-            vss_fill_snap_prop(batch[i], 1, &prop.Snap);
-            memcpy(&rgelt[i], &prop, sizeof(prop));
+            if (vss_fill_snap_prop(batch[i], 1, &prop.Snap) < 0) {
+                for (auto &pr : props) vss_free_snap_prop_fields(&pr.Snap);
+                tt::SysvScopedLock lk(mu_);
+                if (idx_ == start_idx + batch.size()) idx_ = start_idx;
+                return E_OUTOFMEMORY;
+            }
+            props.push_back(prop);
         }
-        if (pceltFetched) *pceltFetched = (ULONG)batch.size();
-        return batch.size() == celt ? S_OK : S_FALSE;
+        bool ok = true;
+        if (pceltFetched && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pceltFetched), (uint32_t)props.size()))
+            ok = false;
+        size_t written = 0;
+        for (; ok && written < props.size(); written++) {
+            if (!tt_probe_poke_copy(&rgelt[written], &props[written], sizeof(props[written])))
+                ok = false;
+        }
+        if (!ok) {
+            for (size_t i = 0; i < written; i++) (void)tt_poke_zero(&rgelt[i], sizeof(rgelt[i]));
+            if (pceltFetched) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pceltFetched), 0u);
+            for (auto &pr : props) vss_free_snap_prop_fields(&pr.Snap);
+            tt::SysvScopedLock lk(mu_);
+            if (idx_ == start_idx + batch.size()) idx_ = start_idx;
+            return E_INVALIDARG;
+        }
+        return props.size() == celt ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
     {
@@ -1868,8 +1980,7 @@ public:
     }
     HRESULT WINAPI Clone(IVssEnumObject_ **ppenum) override
     {
-        if (!ppenum || !tt_mem_writable(ppenum, sizeof(*ppenum))) return E_INVALIDARG;
-        *ppenum = nullptr;
+        if (!ppenum || !tt::com_clear(ppenum)) return E_INVALIDARG;
         std::vector<VssSnapEntry> copy;
         size_t cur;
         {
@@ -1880,7 +1991,10 @@ public:
         auto *c = new (std::nothrow) VssEnumObjectImpl(std::move(copy));
         if (!c) return E_OUTOFMEMORY;
         c->idx_ = cur;
-        *ppenum = static_cast<IVssEnumObject_ *>(c);
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(ppenum), static_cast<IVssEnumObject_ *>(c))) {
+            c->Release();
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
 private:
@@ -1945,13 +2059,12 @@ public:
     { return qi(iid, out, { &IID_IVssBackupComponents_ }); }
     HRESULT WINAPI GetWriterComponentsCount(UINT *pc) override
     {
-        if (!pc || !tt_mem_writable(pc, sizeof(UINT))) return E_POINTER;
-        *pc = 0;
+        if (!tt::com_poke_u32_ms(pc, 0u)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetWriterComponents(UINT, void **pp) override
     {
-        if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr;
+        if (pp) (void)tt::com_clear(pp);
         return E_INVALIDARG;
     }
     HRESULT WINAPI InitializeForBackup(WCHAR *bstrXML) override
@@ -1989,8 +2102,7 @@ public:
     }
     HRESULT WINAPI GatherWriterMetadata(void **ppAsync) override
     {
-        if (!ppAsync || !tt_mem_writable(ppAsync, sizeof(*ppAsync))) return E_INVALIDARG;
-        *ppAsync = nullptr;
+        if (!ppAsync || !tt::com_clear(ppAsync)) return E_INVALIDARG;
         {
             tt::SysvScopedLock lk(mu_);
             if (!backup_init_) return VSS_E_BAD_STATE_;
@@ -1999,13 +2111,12 @@ public:
     }
     HRESULT WINAPI GetWriterMetadataCount(UINT *pc) override
     {
-        if (!pc || !tt_mem_writable(pc, sizeof(UINT))) return E_POINTER;
-        *pc = 0;
+        if (!tt::com_poke_u32_ms(pc, 0u)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetWriterMetadata(UINT, GUID *, void **pp) override
     {
-        if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr;
+        if (pp) (void)tt::com_clear(pp);
         return E_INVALIDARG;
     }
     HRESULT WINAPI FreeWriterMetadata() override { return S_OK; }
@@ -2022,8 +2133,7 @@ public:
     }
     HRESULT WINAPI PrepareForBackup(void **ppAsync) override
     {
-        if (!ppAsync || !tt_mem_writable(ppAsync, sizeof(*ppAsync))) return E_INVALIDARG;
-        *ppAsync = nullptr;
+        if (!ppAsync || !tt::com_clear(ppAsync)) return E_INVALIDARG;
         {
             tt::SysvScopedLock lk(mu_);
             if (!backup_init_) return VSS_E_BAD_STATE_;
@@ -2036,11 +2146,10 @@ public:
         has_snap_set_ = false;
         return S_OK;
     }
-    HRESULT WINAPI GatherWriterStatus(void **ppAsync) override { return vss_make_async(ppAsync); }
+    HRESULT WINAPI GatherWriterStatus(void **ppAsync) override { return ppAsync ? vss_make_async(ppAsync) : E_INVALIDARG; }
     HRESULT WINAPI GetWriterStatusCount(UINT *pc) override
     {
-        if (!pc || !tt_mem_writable(pc, sizeof(UINT))) return E_POINTER;
-        *pc = 0;
+        if (!tt::com_poke_u32_ms(pc, 0u)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI FreeWriterStatus() override { return S_OK; }
@@ -2111,8 +2220,7 @@ public:
     }
     HRESULT WINAPI SaveAsXML(WCHAR **pbstrXML) override
     {
-        if (!pbstrXML || !tt_mem_writable(pbstrXML, sizeof(*pbstrXML))) return E_INVALIDARG;
-        *pbstrXML = nullptr;
+        if (!tt::com_clear(pbstrXML)) return E_INVALIDARG;
         std::u16string xml;
         {
             tt::SysvScopedLock lk(mu_);
@@ -2158,13 +2266,15 @@ public:
         }
         WCHAR *bstr = vss_alloc_bstr(xml);
         if (!bstr) return E_OUTOFMEMORY;
-        *pbstrXML = bstr;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(pbstrXML), bstr)) {
+            tt_SysFreeString(bstr);
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI BackupComplete(void **ppAsync) override
     {
-        if (!ppAsync || !tt_mem_writable(ppAsync, sizeof(*ppAsync))) return E_INVALIDARG;
-        *ppAsync = nullptr;
+        if (!ppAsync || !tt::com_clear(ppAsync)) return E_INVALIDARG;
         {
             tt::SysvScopedLock lk(mu_);
             if (!backup_init_) return VSS_E_BAD_STATE_;
@@ -2277,8 +2387,7 @@ public:
     }
     HRESULT WINAPI PreRestore(void **ppAsync) override
     {
-        if (!ppAsync || !tt_mem_writable(ppAsync, sizeof(*ppAsync))) return E_INVALIDARG;
-        *ppAsync = nullptr;
+        if (!ppAsync || !tt::com_clear(ppAsync)) return E_INVALIDARG;
         {
             tt::SysvScopedLock lk(mu_);
             if (!restore_init_) return VSS_E_BAD_STATE_;
@@ -2287,8 +2396,7 @@ public:
     }
     HRESULT WINAPI PostRestore(void **ppAsync) override
     {
-        if (!ppAsync || !tt_mem_writable(ppAsync, sizeof(*ppAsync))) return E_INVALIDARG;
-        *ppAsync = nullptr;
+        if (!ppAsync || !tt::com_clear(ppAsync)) return E_INVALIDARG;
         {
             tt::SysvScopedLock lk(mu_);
             if (!restore_init_) return VSS_E_BAD_STATE_;
@@ -2301,16 +2409,14 @@ public:
         context_ = lContext;
         return S_OK;
     }
-    HRESULT WINAPI StartSnapshotSet(GUID *pSnapshotSetId) override
+    HRESULT WINAPI TT_NOSP StartSnapshotSet(GUID *pSnapshotSetId) override
     {
         if (!pSnapshotSetId || !tt_mem_writable(pSnapshotSetId, sizeof(GUID))) return E_INVALIDARG;
         GUID id = vss_new_guid();
-        {
-            tt::SysvScopedLock lk(mu_);
-            cur_snap_set_id_ = id;
-            has_snap_set_ = true;
-        }
-        *pSnapshotSetId = id;
+        if (!tt_probe_poke_copy(pSnapshotSetId, &id, sizeof(id))) return E_INVALIDARG;
+        tt::SysvScopedLock lk(mu_);
+        cur_snap_set_id_ = id;
+        has_snap_set_ = true;
         return S_OK;
     }
     HRESULT WINAPI AddToSnapshotSet(WCHAR *pwszVolumeName, GUID ProviderId, GUID *pidSnapshot) override
@@ -2341,13 +2447,17 @@ public:
             e.status = 1; /* VSS_SS_PREPARING */
             snapshots_.push_back(std::move(e));
         }
-        *pidSnapshot = sid;
+        if (!tt_probe_poke_copy(pidSnapshot, &sid, sizeof(sid))) {
+            tt::SysvScopedLock lk(mu_);
+            snapshots_.erase(std::remove_if(snapshots_.begin(), snapshots_.end(),
+                [&](const VssSnapEntry &e) { return tt_guid_eq(e.id, sid); }), snapshots_.end());
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI DoSnapshotSet(void **ppAsync) override
     {
-        if (!ppAsync || !tt_mem_writable(ppAsync, sizeof(*ppAsync))) return E_INVALIDARG;
-        *ppAsync = nullptr;
+        if (!ppAsync || !tt::com_clear(ppAsync)) return E_INVALIDARG;
         {
             tt::SysvScopedLock lk(mu_);
             if (!has_snap_set_) return VSS_E_BAD_STATE_;
@@ -2362,8 +2472,9 @@ public:
     {
         if (!plDeletedSnapshots || !tt_mem_writable(plDeletedSnapshots, sizeof(LONG))) return E_INVALIDARG;
         if (!pNondeletedSnapshotID || !tt_mem_writable(pNondeletedSnapshotID, sizeof(GUID))) return E_INVALIDARG;
-        *plDeletedSnapshots = 0;
-        memset(pNondeletedSnapshotID, 0, sizeof(GUID));
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(plDeletedSnapshots), 0u) ||
+            !tt_poke_zero(pNondeletedSnapshotID, sizeof(GUID)))
+            return E_INVALIDARG;
         LONG deleted = 0;
         {
             tt::SysvScopedLock lk(mu_);
@@ -2374,10 +2485,11 @@ public:
             }), snapshots_.end());
             deleted = (LONG)(before - snapshots_.size());
         }
-        *plDeletedSnapshots = deleted;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(plDeletedSnapshots), static_cast<uint32_t>(deleted)))
+            return E_INVALIDARG;
         return deleted > 0 ? S_OK : VSS_E_OBJECT_NOT_FOUND_;
     }
-    HRESULT WINAPI ImportSnapshots(void **ppAsync) override { return vss_make_async(ppAsync); }
+    HRESULT WINAPI ImportSnapshots(void **ppAsync) override { return ppAsync ? vss_make_async(ppAsync) : E_INVALIDARG; }
     HRESULT WINAPI BreakSnapshotSet(GUID SnapshotSetId) override
     {
         tt::SysvScopedLock lk(mu_);
@@ -2409,14 +2521,17 @@ public:
         }
         if (!ok) return VSS_E_OBJECT_NOT_FOUND_;
         VSS_SNAPSHOT_PROP_ prop{};
-        vss_fill_snap_prop(found, set_cnt, &prop);
-        memcpy(pProp, &prop, sizeof(prop));
+        HRESULT fhr = vss_fill_snap_prop(found, set_cnt, &prop);
+        if (fhr < 0) return fhr;
+        if (!tt_probe_poke_copy(pProp, &prop, sizeof(prop))) {
+            vss_free_snap_prop_fields(&prop);
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI Query(GUID QueriedObjectId, int eQueriedObjectType, int eReturnedObjectsType, void **ppEnum) override
     {
-        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(*ppEnum))) return E_INVALIDARG;
-        *ppEnum = nullptr;
+        if (!tt::com_clear(ppEnum)) return E_INVALIDARG;
         if (eReturnedObjectsType != 3 /* VSS_OBJECT_SNAPSHOT */) return S_FALSE;
         std::vector<VssSnapEntry> matched;
         {
@@ -2436,15 +2551,17 @@ public:
         if (matched.empty()) return S_FALSE;
         auto *en = new (std::nothrow) VssEnumObjectImpl(std::move(matched));
         if (!en) return E_OUTOFMEMORY;
-        *ppEnum = static_cast<IVssEnumObject_ *>(en);
+        if (!tt::com_poke_ptr_ms(ppEnum, static_cast<IVssEnumObject_ *>(en))) {
+            en->Release();
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI IsVolumeSupported(GUID, WCHAR *vol, BOOL *pb) override
     {
-        if (!pb || !tt_mem_writable(pb, sizeof(BOOL))) return E_INVALIDARG;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pb), 0u)) return E_INVALIDARG;
         std::u16string s;
-        if (!copy_req_wstr(vol, s)) { *pb = FALSE; return E_INVALIDARG; }
-        *pb = FALSE;
+        if (!copy_req_wstr(vol, s)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI DisableWriterClasses(const GUID *, UINT) override { return S_OK; }
@@ -2452,8 +2569,7 @@ public:
     HRESULT WINAPI DisableWriterInstances(const GUID *, UINT) override { return S_OK; }
     HRESULT WINAPI ExposeSnapshot(GUID SnapshotId, WCHAR *wszPathFromRoot, LONG lAttributes, WCHAR *wszExpose, WCHAR **pwszExposed) override
     {
-        if (!pwszExposed || !tt_mem_writable(pwszExposed, sizeof(*pwszExposed))) return E_INVALIDARG;
-        *pwszExposed = nullptr;
+        if (!tt::com_clear(pwszExposed)) return E_INVALIDARG;
         std::u16string path_root, exp_name;
         if (!copy_opt_wstr(wszPathFromRoot, path_root) || !copy_opt_wstr(wszExpose, exp_name)) return E_INVALIDARG;
         if (exp_name.empty()) exp_name = u"Z:\\";
@@ -2476,7 +2592,10 @@ public:
         }
         WCHAR *dup = tt_co_wcsdup_alloc(reinterpret_cast<const WCHAR *>(exp_name.c_str()));
         if (!dup) return E_OUTOFMEMORY;
-        *pwszExposed = dup;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(pwszExposed), dup)) {
+            tt_CoTaskMemFree(dup);
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI RevertToSnapshot(GUID SnapshotId, BOOL) override
@@ -2489,8 +2608,7 @@ public:
     }
     HRESULT WINAPI QueryRevertStatus(WCHAR *pwszVolume, void **ppAsync) override
     {
-        if (!ppAsync || !tt_mem_writable(ppAsync, sizeof(*ppAsync))) return E_INVALIDARG;
-        *ppAsync = nullptr;
+        if (!tt::com_clear(ppAsync)) return E_INVALIDARG;
         std::u16string vol;
         if (!copy_req_wstr(pwszVolume, vol)) return E_INVALIDARG;
         return vss_make_async(ppAsync);
@@ -2521,21 +2639,19 @@ public:
     { return qi(iid, out, { &IID_IVssSnapshotSetDescription_ }); }
     HRESULT WINAPI GetSnapshotSetId(GUID *pid) override
     {
-        if (!pid || !tt_mem_writable(pid, sizeof(GUID))) return E_INVALIDARG;
-        *pid = id_;
+        if (!pid || !tt_probe_poke_copy(pid, &id_, sizeof(GUID))) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI GetDescription(const WCHAR **pwsz) override
     {
-        if (!pwsz || !tt_mem_writable(pwsz, sizeof(*pwsz))) return E_INVALIDARG;
         static const WCHAR kEmpty[1] = { 0 };
-        *pwsz = kEmpty;
+        if (!pwsz || !tt::com_poke_ptr_ms(reinterpret_cast<void **>(const_cast<WCHAR **>(pwsz)), const_cast<WCHAR *>(kEmpty)))
+            return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI GetContext(LONG *pl) override
     {
-        if (!pl || !tt_mem_writable(pl, sizeof(LONG))) return E_INVALIDARG;
-        *pl = ctx_;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pl), static_cast<uint32_t>(ctx_))) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI GetSnapshotCount(UINT *pc) override
@@ -2546,13 +2662,12 @@ public:
             tt::SysvScopedLock lk(mu_);
             n = (UINT)snaps_.size();
         }
-        if (!tt_probe_poke_copy(pc, &n, sizeof(n))) return E_INVALIDARG;
+        if (!tt::com_poke_u32_ms(pc, n)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI GetSnapshotDescription(UINT i, void **pp) override
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_INVALIDARG;
-        *pp = nullptr;
+        if (!tt::com_clear(pp)) return E_INVALIDARG;
         tt::ScopedLock lk(mu_);
         if (i >= snaps_.size()) return E_INVALIDARG;
         return VSS_E_OBJECT_NOT_FOUND_;
@@ -2574,8 +2689,7 @@ public:
     }
     HRESULT WINAPI SaveAsXML(WCHAR **pbstrXML) override
     {
-        if (!pbstrXML || !tt_mem_writable(pbstrXML, sizeof(*pbstrXML))) return E_INVALIDARG;
-        *pbstrXML = nullptr;
+        if (!tt::com_clear(pbstrXML)) return E_INVALIDARG;
         std::u16string out;
         GUID id_copy{};
         {
@@ -2589,7 +2703,10 @@ public:
         if (out.empty()) out = u"<SNAPSHOT_SET snapshotSetId=\"" + tt_guid_format_w(id_copy, false, true) + u"\"/>";
         WCHAR *b = vss_alloc_bstr(out);
         if (!b) return E_OUTOFMEMORY;
-        *pbstrXML = b;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(pbstrXML), b)) {
+            tt_SysFreeString(b);
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetOriginalSnapshotCount(LONG *pc) override
@@ -2643,19 +2760,21 @@ public:
     { return qi(iid, out, { &IID_IVssExamineWriterMetadata_ }); }
     HRESULT WINAPI GetIdentity(GUID *pidInstance, GUID *pidWriter, WCHAR **pbstrWriterName, int *pUsage, int *pSource) override
     {
-        if (pbstrWriterName && tt_mem_writable(pbstrWriterName, sizeof(*pbstrWriterName))) *pbstrWriterName = nullptr;
         if (!pidInstance || !tt_mem_writable(pidInstance, sizeof(GUID))) return E_INVALIDARG;
         if (!pidWriter || !tt_mem_writable(pidWriter, sizeof(GUID))) return E_INVALIDARG;
-        if (!pbstrWriterName || !tt_mem_writable(pbstrWriterName, sizeof(*pbstrWriterName))) return E_INVALIDARG;
         if (!pUsage || !tt_mem_writable(pUsage, sizeof(int))) return E_INVALIDARG;
         if (!pSource || !tt_mem_writable(pSource, sizeof(int))) return E_INVALIDARG;
-        *pidInstance = inst_id_;
-        *pidWriter = writer_id_;
-        *pUsage = usage_;
-        *pSource = source_;
+        if (!zero_out(pbstrWriterName)) return E_INVALIDARG;
         WCHAR *b = vss_alloc_bstr(name_);
         if (!b) return E_OUTOFMEMORY;
-        *pbstrWriterName = b;
+        if (!tt_probe_poke_copy(pidInstance, &inst_id_, sizeof(GUID)) ||
+            !tt_probe_poke_copy(pidWriter, &writer_id_, sizeof(GUID)) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pUsage), static_cast<uint32_t>(usage_)) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pSource), static_cast<uint32_t>(source_)) ||
+            !tt::com_poke_ptr_ms(reinterpret_cast<void **>(pbstrWriterName), b)) {
+            tt_SysFreeString(b);
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetFileCounts(UINT *pcInc, UINT *pcExc, UINT *pcComp) override
@@ -2663,45 +2782,44 @@ public:
         if (!pcInc || !tt_mem_writable(pcInc, sizeof(UINT))) return E_INVALIDARG;
         if (!pcExc || !tt_mem_writable(pcExc, sizeof(UINT))) return E_INVALIDARG;
         if (!pcComp || !tt_mem_writable(pcComp, sizeof(UINT))) return E_INVALIDARG;
-        *pcInc = 0; *pcExc = 0; *pcComp = 0;
+        if (!tt::com_poke_u32_ms(pcInc, 0u) || !tt::com_poke_u32_ms(pcExc, 0u) || !tt::com_poke_u32_ms(pcComp, 0u))
+            return E_INVALIDARG;
         return S_OK;
     }
-    HRESULT WINAPI GetIncludeFile(UINT, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_INVALIDARG; }
-    HRESULT WINAPI GetExcludeFile(UINT, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_INVALIDARG; }
-    HRESULT WINAPI GetComponent(UINT, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_INVALIDARG; }
+    HRESULT WINAPI GetIncludeFile(UINT, void **pp) override { if (pp) (void)tt::com_clear(pp); return E_INVALIDARG; }
+    HRESULT WINAPI GetExcludeFile(UINT, void **pp) override { if (pp) (void)tt::com_clear(pp); return E_INVALIDARG; }
+    HRESULT WINAPI GetComponent(UINT, void **pp) override { if (pp) (void)tt::com_clear(pp); return E_INVALIDARG; }
     HRESULT WINAPI GetRestoreMethod(int *pMethod, WCHAR **pbstrSvc, WCHAR **pbstrProc, int *pWr, BOOLEAN *pbReb, UINT *pcMap) override
     {
-        if (pbstrSvc && tt_mem_writable(pbstrSvc, sizeof(*pbstrSvc))) *pbstrSvc = nullptr;
-        if (pbstrProc && tt_mem_writable(pbstrProc, sizeof(*pbstrProc))) *pbstrProc = nullptr;
         if (!pMethod || !tt_mem_writable(pMethod, sizeof(int))) return E_INVALIDARG;
-        if (!pbstrSvc || !tt_mem_writable(pbstrSvc, sizeof(*pbstrSvc))) return E_INVALIDARG;
-        if (!pbstrProc || !tt_mem_writable(pbstrProc, sizeof(*pbstrProc))) return E_INVALIDARG;
         if (!pWr || !tt_mem_writable(pWr, sizeof(int))) return E_INVALIDARG;
         if (!pbReb || !tt_mem_writable(pbReb, sizeof(BOOLEAN))) return E_INVALIDARG;
         if (!pcMap || !tt_mem_writable(pcMap, sizeof(UINT))) return E_INVALIDARG;
-        *pMethod = 1; /* VSS_RME_RESTORE_IF_NOT_THERE */
-        *pWr = 1; /* VSS_WRE_NEVER */
-        *pbReb = FALSE;
-        *pcMap = 0;
+        if (!pbstrSvc || !tt_mem_writable(pbstrSvc, sizeof(*pbstrSvc)) ||
+            !pbstrProc || !tt_mem_writable(pbstrProc, sizeof(*pbstrProc)))
+            return E_INVALIDARG;
+        if (!zero_out(pbstrSvc) || !zero_out(pbstrProc) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pMethod), 1u /* VSS_RME_RESTORE_IF_NOT_THERE */) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pWr), 1u /* VSS_WRE_NEVER */) ||
+            !tt_poke_zero(pbReb, sizeof(BOOLEAN)) ||
+            !tt::com_poke_u32_ms(pcMap, 0u))
+            return E_INVALIDARG;
         return S_OK;
     }
-    HRESULT WINAPI GetAlternateLocationMapping(UINT, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_INVALIDARG; }
+    HRESULT WINAPI GetAlternateLocationMapping(UINT, void **pp) override { if (pp) (void)tt::com_clear(pp); return E_INVALIDARG; }
     HRESULT WINAPI GetBackupSchema(DWORD *pdw) override
     {
-        if (!pdw || !tt_mem_writable(pdw, sizeof(DWORD))) return E_INVALIDARG;
-        *pdw = 0;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pdw), 0u)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI GetDocument(void **pDoc) override
     {
-        if (!pDoc || !tt_mem_writable(pDoc, sizeof(*pDoc))) return E_INVALIDARG;
-        *pDoc = nullptr;
+        if (!tt::com_clear(pDoc)) return E_INVALIDARG;
         return S_FALSE;
     }
     HRESULT WINAPI SaveAsXML(WCHAR **pbstrXML) override
     {
-        if (!pbstrXML || !tt_mem_writable(pbstrXML, sizeof(*pbstrXML))) return E_INVALIDARG;
-        *pbstrXML = nullptr;
+        if (!tt::com_clear(pbstrXML)) return E_INVALIDARG;
         std::u16string copy;
         {
             tt::SysvScopedLock lk(mu_);
@@ -2710,7 +2828,10 @@ public:
         }
         WCHAR *b = vss_alloc_bstr(copy);
         if (!b) return E_OUTOFMEMORY;
-        *pbstrXML = b;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(pbstrXML), b)) {
+            tt_SysFreeString(b);
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI LoadFromXML(WCHAR *bstrXML) override
@@ -2737,15 +2858,17 @@ public:
     { return qi(iid, out, { &IID_IVssExpressWriter_ }); }
     HRESULT WINAPI CreateMetadata(GUID writerId, const WCHAR *writerName, int, DWORD, DWORD, DWORD, void **ppMetadata) override
     {
-        if (!ppMetadata || !tt_mem_writable(ppMetadata, sizeof(*ppMetadata))) return E_INVALIDARG;
-        *ppMetadata = nullptr;
+        if (!tt::com_clear(ppMetadata)) return E_INVALIDARG;
         std::u16string name;
         if (!writerName || !tt_peek_guest_wstr(writerName, name) || name.empty()) return E_INVALIDARG;
         std::u16string xml = u"<WRITER_METADATA writerId=\"" + tt_guid_format_w(writerId, false, true) + u"\" name=\"" + name + u"\"/>";
         auto *m = new (std::nothrow) VssExamineWriterMetadataImpl(std::move(xml));
         if (!m) return E_OUTOFMEMORY;
+        if (!tt::com_poke_ptr_ms(ppMetadata, static_cast<IVssExamineWriterMetadata_ *>(m))) {
+            m->Release();
+            return E_INVALIDARG;
+        }
         { tt::SysvScopedLock lk(mu_); writer_id_ = writerId; }
-        *ppMetadata = static_cast<IVssExamineWriterMetadata_ *>(m);
         return S_OK;
     }
     HRESULT WINAPI LoadMetadata(const WCHAR *metadata, DWORD) override
@@ -3021,7 +3144,7 @@ static WINAPI int vss_writer_get_current_level(const void *self)
     return (it != g_vss_writers.end()) ? (int)it->second.level : 0;
 }
 /* MSVC member function returning 16B GUID by value: (this, GUID *sret) -> sret on both x64 & i386 */
-static WINAPI GUID *vss_writer_get_snapshot_set_id(const void *self, GUID *sret)
+static WINAPI TT_NOSP GUID *vss_writer_get_snapshot_set_id(const void *self, GUID *sret)
 {
     if (sret && tt_mem_writable(sret, sizeof(GUID))) {
         GUID id = {};
@@ -3030,7 +3153,7 @@ static WINAPI GUID *vss_writer_get_snapshot_set_id(const void *self, GUID *sret)
             auto it = g_vss_writers.find(const_cast<void *>(self));
             if (it != g_vss_writers.end()) id = it->second.snapshot_set_id;
         }
-        *sret = id;
+        (void)tt_probe_poke_copy(sret, &id, sizeof(id));
     }
     return sret;
 }
@@ -3054,7 +3177,7 @@ static WINAPI HRESULT vss_writer_get_snap_dev_name(const void *self, const WCHAR
     if (!self || !orig || !snap || !tt_mem_writable(snap, sizeof(*snap))) return E_INVALIDARG;
     size_t olen = 0;
     if (!tt_peek_len(orig, &olen) || olen == 0) return E_INVALIDARG;
-    *snap = nullptr;
+    if (!snap || !tt::com_clear(const_cast<WCHAR **>(snap))) return E_INVALIDARG;
     return S_FALSE;
 }
 static WINAPI HRESULT vss_writer_install_alt(void *self, GUID idWriter, GUID idPersistentId)
@@ -3179,69 +3302,51 @@ static WINAPI HRESULT vss_writer_set_failure(void *self, HRESULT hr)
 
 static WINAPI HRESULT vss_create_snapshot_set_desc(GUID id, LONG ctx, void **ppDesc)
 {
-    if (!ppDesc || !tt_mem_writable(ppDesc, sizeof(*ppDesc))) return E_POINTER;
-    *ppDesc = nullptr;
+    if (!tt::com_clear(ppDesc)) return E_POINTER;
     auto *d = new (std::nothrow) VssSnapshotSetDescImpl(id, ctx, {});
-    if (!d) return E_OUTOFMEMORY;
-    *ppDesc = static_cast<IVssSnapshotSetDescription_ *>(d);
-    return S_OK;
+    return tt::com_publish_owned(ppDesc, static_cast<IVssSnapshotSetDescription_ *>(d), d);
 }
 
 static WINAPI HRESULT vss_load_snapshot_set_desc(const WCHAR *wszXML, void **ppDesc, GUID id)
 {
-    if (!ppDesc || !tt_mem_writable(ppDesc, sizeof(*ppDesc))) return E_POINTER;
-    *ppDesc = nullptr;
+    if (!tt::com_clear(ppDesc)) return E_POINTER;
     std::u16string xml;
     if (!wszXML || !tt_peek_guest_wstr(wszXML, xml) || xml.empty()) return E_INVALIDARG;
     auto *d = new (std::nothrow) VssSnapshotSetDescImpl(id, 0, std::move(xml));
-    if (!d) return E_OUTOFMEMORY;
-    *ppDesc = static_cast<IVssSnapshotSetDescription_ *>(d);
-    return S_OK;
+    return tt::com_publish_owned(ppDesc, static_cast<IVssSnapshotSetDescription_ *>(d), d);
 }
 
 } /* anonymous namespace */
 
 static WINAPI HRESULT tt_CreateVssBackupComponentsInternal(void **ppBackup)
 {
-    if (!ppBackup || !tt_mem_writable(ppBackup, sizeof(*ppBackup))) return E_POINTER;
-    *ppBackup = nullptr;
+    if (!ppBackup || !tt::com_clear(ppBackup)) return E_POINTER;
     auto *obj = new (std::nothrow) VssBackupComponentsImpl();
-    if (!obj) return E_OUTOFMEMORY;
-    *ppBackup = static_cast<IVssBackupComponents_ *>(obj);
-    return S_OK;
+    return tt::com_publish_owned(ppBackup, static_cast<IVssBackupComponents_ *>(obj), obj);
 }
 
 static WINAPI HRESULT tt_CreateVssExamineWriterMetadataInternal(WCHAR *bstrXML, void **ppMetadata)
 {
-    if (!ppMetadata || !tt_mem_writable(ppMetadata, sizeof(*ppMetadata))) return E_POINTER;
-    *ppMetadata = nullptr;
+    if (!zero_out(ppMetadata)) return E_POINTER;
     std::u16string xml;
     if (!bstrXML || !tt_peek_guest_wstr(bstrXML, xml) || xml.empty()) return E_INVALIDARG;
     auto *m = new (std::nothrow) VssExamineWriterMetadataImpl(std::move(xml));
-    if (!m) return E_OUTOFMEMORY;
-    *ppMetadata = static_cast<IVssExamineWriterMetadata_ *>(m);
-    return S_OK;
+    return tt::com_publish_owned(ppMetadata, static_cast<IVssExamineWriterMetadata_ *>(m), m);
 }
 
 static WINAPI HRESULT tt_CreateVssExpressWriterInternal(void **ppWriter)
 {
-    if (!ppWriter || !tt_mem_writable(ppWriter, sizeof(*ppWriter))) return E_POINTER;
-    *ppWriter = nullptr;
+    if (!ppWriter || !tt::com_clear(ppWriter)) return E_POINTER;
     auto *w = new (std::nothrow) VssExpressWriterImpl();
-    if (!w) return E_OUTOFMEMORY;
-    *ppWriter = static_cast<IVssExpressWriter_ *>(w);
-    return S_OK;
+    return tt::com_publish_owned(ppWriter, static_cast<IVssExpressWriter_ *>(w), w);
 }
 
 static WINAPI HRESULT tt_CreateWriter(void *a1, void **ppWriter)
 {
     (void)a1;
-    if (!ppWriter || !tt_mem_writable(ppWriter, sizeof(*ppWriter))) return E_POINTER;
-    *ppWriter = nullptr;
+    if (!ppWriter || !tt::com_clear(ppWriter)) return E_POINTER;
     auto *w = new (std::nothrow) VssInternalWriterImpl();
-    if (!w) return E_OUTOFMEMORY;
-    *ppWriter = static_cast<tt::IUnknown *>(w);
-    return S_OK;
+    return tt::com_publish_owned(ppWriter, static_cast<tt::IUnknown *>(w), w);
 }
 
 static WINAPI HRESULT tt_CreateWriterEx(void *a1, void **ppWriter)
@@ -3252,8 +3357,7 @@ static WINAPI HRESULT tt_CreateWriterEx(void *a1, void **ppWriter)
 static WINAPI HRESULT tt_GetProviderMgmtInterfaceInternal(GUID ProviderId, GUID InterfaceId, void **ppItf)
 {
     (void)ProviderId; (void)InterfaceId;
-    if (!ppItf || !tt_mem_writable(ppItf, sizeof(*ppItf))) return E_POINTER;
-    *ppItf = nullptr;
+    if (!tt::com_clear(ppItf)) return E_POINTER;
     return (HRESULT)0x80042308u /* VSS_E_OBJECT_NOT_FOUND */;
 }
 
@@ -3264,14 +3368,16 @@ static WINAPI HRESULT tt_GetProviderMgmtInterface(GUID ProviderId, GUID Interfac
 
 static WINAPI HRESULT tt_IsVolumeSnapshottedInternal(WCHAR *pwszVolumeName, BOOL *pbSnapshotsPresent, LONG *plSnapshotCapability)
 {
-    if (!pwszVolumeName || !tt_mem_readable(pwszVolumeName, sizeof(WCHAR)) || !pwszVolumeName[0])
+    uint16_t ch = 0;
+    if (!pwszVolumeName || !tt_peek_u16(pwszVolumeName, &ch) || !ch)
         return E_INVALIDARG;
     if (!pbSnapshotsPresent || !tt_mem_writable(pbSnapshotsPresent, sizeof(BOOL)))
         return E_INVALIDARG;
     if (!plSnapshotCapability || !tt_mem_writable(plSnapshotCapability, sizeof(LONG)))
         return E_INVALIDARG;
-    *pbSnapshotsPresent = FALSE;
-    *plSnapshotCapability = 0;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pbSnapshotsPresent), 0u) ||
+        !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(plSnapshotCapability), 0u))
+        return E_INVALIDARG;
     return S_OK;
 }
 
@@ -3282,11 +3388,11 @@ static WINAPI HRESULT tt_IsVolumeSnapshotted(WCHAR *pwszVolumeName, BOOL *pbSnap
 
 static WINAPI HRESULT tt_ShouldBlockRevertInternal(const WCHAR *wszVolumeName, BOOLEAN *pbBlock)
 {
-    if (!wszVolumeName || !tt_mem_readable(wszVolumeName, sizeof(WCHAR)) || !wszVolumeName[0])
+    uint16_t ch = 0;
+    if (!wszVolumeName || !tt_peek_u16(wszVolumeName, &ch) || !ch)
         return E_INVALIDARG;
-    if (!pbBlock || !tt_mem_writable(pbBlock, sizeof(BOOLEAN)))
+    if (!pbBlock || !tt_poke_zero(pbBlock, sizeof(BOOLEAN)))
         return E_INVALIDARG;
-    *pbBlock = FALSE;
     return S_OK;
 }
 
@@ -3295,19 +3401,16 @@ static WINAPI HRESULT tt_ShouldBlockRevert(const WCHAR *wszVolumeName, BOOLEAN *
     return tt_ShouldBlockRevertInternal(wszVolumeName, pbBlock);
 }
 
-static WINAPI void tt_VssFreeSnapshotPropertiesInternal(VSS_SNAPSHOT_PROP_ *pProp)
+static WINAPI TT_NOSP void tt_VssFreeSnapshotPropertiesInternal(VSS_SNAPSHOT_PROP_ *pProp)
 {
     if (!pProp || !tt_mem_writable(pProp, sizeof(VSS_SNAPSHOT_PROP_))) return;
-    if (pProp->m_pwszSnapshotDeviceObject) tt_CoTaskMemFree(pProp->m_pwszSnapshotDeviceObject);
-    if (pProp->m_pwszOriginalVolumeName) tt_CoTaskMemFree(pProp->m_pwszOriginalVolumeName);
-    if (pProp->m_pwszOriginatingMachine) tt_CoTaskMemFree(pProp->m_pwszOriginatingMachine);
-    if (pProp->m_pwszServiceMachine) tt_CoTaskMemFree(pProp->m_pwszServiceMachine);
-    if (pProp->m_pwszExposedName) tt_CoTaskMemFree(pProp->m_pwszExposedName);
-    if (pProp->m_pwszExposedPath) tt_CoTaskMemFree(pProp->m_pwszExposedPath);
-    memset(pProp, 0, sizeof(VSS_SNAPSHOT_PROP_));
+    VSS_SNAPSHOT_PROP_ snap;
+    if (!tt_probe_peek_copy(&snap, pProp, sizeof(snap))) return;
+    if (!tt_poke_zero(pProp, sizeof(snap))) return;
+    vss_free_snap_prop_fields(&snap);
 }
 
-static WINAPI void tt_VssFreeSnapshotProperties(VSS_SNAPSHOT_PROP_ *pProp)
+static WINAPI TT_NOSP void tt_VssFreeSnapshotProperties(VSS_SNAPSHOT_PROP_ *pProp)
 {
     tt_VssFreeSnapshotPropertiesInternal(pProp);
 }
@@ -3317,8 +3420,7 @@ static WINAPI HRESULT tt_vssapi_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_vssapi_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
     (void)rclsid; (void)riid;
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     return (HRESULT)0x80040111u /* CLASS_E_CLASSNOTAVAILABLE */;
 }
 
@@ -3568,7 +3670,7 @@ static WINAPI UINT32 tt_Tbsip_Context_Close(void *hContext)
     return TBS_SUCCESS_;
 }
 
-static WINAPI UINT32 tt_Tbsi_GetDeviceInfo(UINT32 Size, void *Info)
+static WINAPI TT_NOSP UINT32 tt_Tbsi_GetDeviceInfo(UINT32 Size, void *Info)
 {
     if (!Info) return TBS_E_BAD_PARAMETER_;
     if (Size < sizeof(TPM_DEVICE_INFO_)) return TBS_E_BUFFER_TOO_SMALL_;
@@ -3581,8 +3683,7 @@ static WINAPI UINT32 tt_Tbsi_GetDeviceInfo(UINT32 Size, void *Info)
         1u,                                 /* tpmInterfaceType: TPM_IFTYPE_1 */
         0u                                  /* tpmImpRevision */
     };
-    memcpy(Info, &di, sizeof(di));
-    return TBS_SUCCESS_;
+    return tt_probe_poke_copy(Info, &di, sizeof(di)) ? TBS_SUCCESS_ : TBS_E_BAD_PARAMETER_;
 }
 
 static bool tbs_read_tcg_log(std::vector<BYTE> *out)
@@ -3609,30 +3710,21 @@ static bool tbs_read_tcg_log(std::vector<BYTE> *out)
     return !out->empty();
 }
 
-static WINAPI UINT32 tt_Tbsip_Submit_Command(void *hContext, UINT32 Locality, UINT32 Priority,
-                                             const BYTE *pabCommand, UINT32 cbCommand,
-                                             BYTE *pabResult, UINT32 *pcbResult)
+[[gnu::noinline]] static WINAPI UINT32 tbs_submit_cmd_slow(void *hContext, const BYTE *pabCommand, UINT32 cbCommand,
+                                                           BYTE *pabResult, UINT32 *pcbResult, UINT32 rlen)
 {
-    (void)Locality; (void)Priority;
-    if (cbCommand > 0 && (!pabCommand || !tt_mem_readable(pabCommand, cbCommand)))
-        return TBS_E_BAD_PARAMETER_;
-    if (!pcbResult || !tt_mem_writable(pcbResult, sizeof(*pcbResult)))
-        return TBS_E_BAD_PARAMETER_;
-    UINT32 rlen = *pcbResult;
-    if (rlen > 0 && (!pabResult || !tt_mem_writable(pabResult, rlen)))
-        return TBS_E_BAD_PARAMETER_;
     if (!tbs_valid_ctx(hContext)) return TBS_E_INVALID_CONTEXT_;
     if (cbCommand < 10) return TBS_E_BAD_PARAMETER_;
+    std::vector<BYTE> cmd;
+    if (!tt::try_vec_grow(cmd, cbCommand)) return 0x80284001u /* TBS_E_INTERNAL_ERROR */;
+    cmd.resize(cbCommand);
+    if (!tt_probe_peek_copy(cmd.data(), pabCommand, cbCommand)) return TBS_E_BAD_PARAMETER_;
     int fd;
     do { fd = open("/dev/tpmrm0", O_RDWR | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         do { fd = open("/dev/tpm0", O_RDWR | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
     }
     if (fd < 0) return TBS_E_TPM_NOT_FOUND_;
-    std::vector<BYTE> cmd;
-    if (!tt::try_vec_grow(cmd, cbCommand)) { close(fd); return 0x80284001u /* TBS_E_INTERNAL_ERROR */; }
-    cmd.resize(cbCommand);
-    memcpy(cmd.data(), pabCommand, cbCommand);
     size_t woff = 0;
     while (woff < cmd.size()) {
         ssize_t wn = write(fd, cmd.data() + woff, cmd.size() - woff);
@@ -3660,13 +3752,27 @@ static WINAPI UINT32 tt_Tbsip_Submit_Command(void *hContext, UINT32 Locality, UI
     if (rn < 10) return 0x80284001u;
     UINT32 resp_sz = tt_rd32_be(resp.data() + 2);
     if (resp_sz < 10 || resp_sz > (UINT32)rn) return 0x80284001u;
-    *pcbResult = resp_sz;
+    if (!tt::com_poke_u32_ms(pcbResult, resp_sz)) return TBS_E_BAD_PARAMETER_;
     if (!pabResult || rlen < resp_sz) return TBS_E_BUFFER_TOO_SMALL_;
-    memcpy(pabResult, resp.data(), resp_sz);
-    return TBS_SUCCESS_;
+    return tt_probe_poke_copy(pabResult, resp.data(), resp_sz) ? TBS_SUCCESS_ : TBS_E_BAD_PARAMETER_;
 }
 
-static WINAPI UINT32 tt_Tbsip_Submit_Command_NonBlocking(void *hContext, UINT32 Locality, UINT32 Priority,
+static WINAPI TT_NOSP UINT32 tt_Tbsip_Submit_Command(void *hContext, UINT32 Locality, UINT32 Priority,
+                                             const BYTE *pabCommand, UINT32 cbCommand,
+                                             BYTE *pabResult, UINT32 *pcbResult)
+{
+    (void)Locality; (void)Priority;
+    if (cbCommand > 0 && (!pabCommand || !tt_mem_readable(pabCommand, cbCommand)))
+        return TBS_E_BAD_PARAMETER_;
+    UINT32 rlen = 0;
+    if (!pcbResult || !tt_mem_writable(pcbResult, sizeof(*pcbResult)) || !tt_peek_copy(&rlen, pcbResult, sizeof(rlen)))
+        return TBS_E_BAD_PARAMETER_;
+    if (rlen > 0 && (!pabResult || !tt_mem_writable(pabResult, rlen)))
+        return TBS_E_BAD_PARAMETER_;
+    return tbs_submit_cmd_slow(hContext, pabCommand, cbCommand, pabResult, pcbResult, rlen);
+}
+
+static WINAPI TT_NOSP UINT32 tt_Tbsip_Submit_Command_NonBlocking(void *hContext, UINT32 Locality, UINT32 Priority,
                                                          const BYTE *pabCommand, UINT32 cbCommand,
                                                          BYTE *pabResult, UINT32 *pcbResult)
 {
@@ -3681,31 +3787,35 @@ static WINAPI UINT32 tt_Tbsip_Cancel_Commands(void *hContext)
     return TBS_SUCCESS_;
 }
 
-static WINAPI UINT32 tt_Tbsi_Get_TCG_Log(void *hContext, BYTE *pOutputBuf, UINT32 *pOutputBufLen)
+[[gnu::noinline]] static WINAPI UINT32 tbs_get_tcg_log_slow(BYTE *pOutputBuf, UINT32 *pOutputBufLen, UINT32 len)
 {
-    (void)hContext;
-    if (!pOutputBufLen || !tt_mem_writable(pOutputBufLen, sizeof(*pOutputBufLen)))
-        return TBS_E_BAD_PARAMETER_;
-    UINT32 len = *pOutputBufLen;
-    if (pOutputBuf && len > 0 && !tt_mem_writable(pOutputBuf, len))
-        return TBS_E_BAD_PARAMETER_;
     std::vector<BYTE> log;
     if (!tbs_read_tcg_log(&log)) return TBS_E_TPM_NOT_FOUND_;
     if (log.size() > UINT32_MAX) return 0x80284001u;
     UINT32 need = (UINT32)log.size();
-    *pOutputBufLen = need;
+    if (!tt::com_poke_u32_ms(pOutputBufLen, need)) return TBS_E_BAD_PARAMETER_;
     if (!pOutputBuf || len < need) return TBS_E_BUFFER_TOO_SMALL_;
-    memcpy(pOutputBuf, log.data(), need);
-    return TBS_SUCCESS_;
+    return tt_probe_poke_copy(pOutputBuf, log.data(), need) ? TBS_SUCCESS_ : TBS_E_BAD_PARAMETER_;
 }
 
-static WINAPI UINT32 tt_Tbsi_Get_TCG_Log_Ex(UINT32 logType, BYTE *pbOutput, UINT32 *pcbOutput)
+static WINAPI TT_NOSP UINT32 tt_Tbsi_Get_TCG_Log(void *hContext, BYTE *pOutputBuf, UINT32 *pOutputBufLen)
+{
+    (void)hContext;
+    UINT32 len = 0;
+    if (!pOutputBufLen || !tt_mem_writable(pOutputBufLen, sizeof(*pOutputBufLen)) || !tt_peek_copy(&len, pOutputBufLen, sizeof(len)))
+        return TBS_E_BAD_PARAMETER_;
+    if (pOutputBuf && len > 0 && !tt_mem_writable(pOutputBuf, len))
+        return TBS_E_BAD_PARAMETER_;
+    return tbs_get_tcg_log_slow(pOutputBuf, pOutputBufLen, len);
+}
+
+static WINAPI TT_NOSP UINT32 tt_Tbsi_Get_TCG_Log_Ex(UINT32 logType, BYTE *pbOutput, UINT32 *pcbOutput)
 {
     (void)logType;
     return tt_Tbsi_Get_TCG_Log(nullptr, pbOutput, pcbOutput);
 }
 
-static WINAPI UINT32 tt_Tbsi_Get_TCG_Logs(UINT32 firstLog, UINT32 lastLog, BYTE *pbOutput,
+static WINAPI TT_NOSP UINT32 tt_Tbsi_Get_TCG_Logs(UINT32 firstLog, UINT32 lastLog, BYTE *pbOutput,
                                           UINT32 *pcbOutput, UINT32 *pCount, UINT32 flags)
 {
     (void)firstLog; (void)lastLog; (void)flags;
@@ -3714,7 +3824,8 @@ static WINAPI UINT32 tt_Tbsi_Get_TCG_Logs(UINT32 firstLog, UINT32 lastLog, BYTE 
     if (pCount && !tt_mem_writable(pCount, sizeof(*pCount)))
         return TBS_E_BAD_PARAMETER_;
     UINT32 r = tt_Tbsi_Get_TCG_Log(nullptr, pbOutput, pcbOutput);
-    if (pCount) *pCount = (r == TBS_SUCCESS_ || r == TBS_E_BUFFER_TOO_SMALL_) ? 1u : 0u;
+    if (pCount && !tt::com_poke_u32_ms(pCount, (r == TBS_SUCCESS_ || r == TBS_E_BUFFER_TOO_SMALL_) ? 1u : 0u))
+        return TBS_E_BAD_PARAMETER_;
     return r;
 }
 
@@ -3724,21 +3835,21 @@ static WINAPI UINT32 tt_Tbsi_Physical_Presence_Command(void *hContext, const BYT
     (void)hContext;
     if (cbInput > 0 && (!pabInput || !tt_mem_readable(pabInput, cbInput)))
         return TBS_E_BAD_PARAMETER_;
-    if (!pcbOutput || !tt_mem_writable(pcbOutput, sizeof(*pcbOutput)))
+    UINT32 olen = 0;
+    if (!pcbOutput || !tt_mem_writable(pcbOutput, sizeof(*pcbOutput)) || !tt_peek_u32(pcbOutput, &olen))
         return TBS_E_BAD_PARAMETER_;
-    UINT32 olen = *pcbOutput;
     if (olen > 0 && (!pabOutput || !tt_mem_writable(pabOutput, olen)))
         return TBS_E_BAD_PARAMETER_;
     return TBS_E_INVALID_CONTEXT_;
 }
 
-static WINAPI UINT32 tt_Tbsi_Get_OwnerAuth(void *hContext, UINT32 ownerauthType,
+static WINAPI TT_NOSP UINT32 tt_Tbsi_Get_OwnerAuth(void *hContext, UINT32 ownerauthType,
                                            BYTE *pOutputBuf, UINT32 *pOutputBufLen)
 {
     (void)hContext; (void)ownerauthType;
-    if (!pOutputBufLen || !tt_mem_writable(pOutputBufLen, sizeof(*pOutputBufLen)))
+    UINT32 len = 0;
+    if (!pOutputBufLen || !tt_mem_writable(pOutputBufLen, sizeof(*pOutputBufLen)) || !tt_peek_copy(&len, pOutputBufLen, sizeof(len)))
         return TBS_E_BAD_PARAMETER_;
-    UINT32 len = *pOutputBufLen;
     if (pOutputBuf && len > 0 && !tt_mem_writable(pOutputBuf, len))
         return TBS_E_BAD_PARAMETER_;
     return TBS_E_INVALID_CONTEXT_;
@@ -3771,8 +3882,9 @@ static WINAPI HRESULT tt_GetDeviceID(BYTE *pbWindowsAIK, UINT32 cbWindowsAIK,
         return E_INVALIDARG;
     if (pbWindowsAIK && cbWindowsAIK > 0 && !tt_mem_writable(pbWindowsAIK, cbWindowsAIK))
         return E_INVALIDARG;
-    if (pfProtectedByTPM) *pfProtectedByTPM = FALSE;
-    *pcbResult = 0;
+    if ((pfProtectedByTPM && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pfProtectedByTPM), 0u)) ||
+        !tt::com_poke_u32_ms(pcbResult, 0u))
+        return E_INVALIDARG;
     return (HRESULT)TBS_E_TPM_NOT_FOUND_;
 }
 
@@ -3780,13 +3892,14 @@ static WINAPI HRESULT tt_GetDeviceIDString(WCHAR *pszWindowsAIK, ULONG cchWindow
 {
     if (!pcchResult || !tt_mem_writable(pcchResult, sizeof(*pcchResult)))
         return E_INVALIDARG;
-    if (pfProtectedByTPM) {
-        if (!tt_mem_writable(pfProtectedByTPM, sizeof(*pfProtectedByTPM))) return E_INVALIDARG;
-        *pfProtectedByTPM = FALSE;
-    }
-    if (pszWindowsAIK && cchWindowsAIK > 0 && tt_mem_writable(pszWindowsAIK, sizeof(WCHAR)))
-        pszWindowsAIK[0] = 0;
-    *pcchResult = 0;
+    if (pfProtectedByTPM && !tt_mem_writable(pfProtectedByTPM, sizeof(*pfProtectedByTPM)))
+        return E_INVALIDARG;
+    if (pszWindowsAIK && cchWindowsAIK > 0 && !tt_mem_writable(pszWindowsAIK, sizeof(WCHAR)))
+        return E_INVALIDARG;
+    if (pfProtectedByTPM && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pfProtectedByTPM), 0u))
+        return E_INVALIDARG;
+    if (pszWindowsAIK && cchWindowsAIK > 0) (void)tt_poke_zero(pszWindowsAIK, sizeof(WCHAR));
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pcchResult), 0u)) return E_INVALIDARG;
     return (HRESULT)TBS_E_TPM_NOT_FOUND_;
 }
 
@@ -3807,20 +3920,18 @@ static WINAPI UINT32 tt_Tbsi_Create_Attestation_From_Log(void *a1, void *a2, UIN
 static WINAPI UINT32 tt_Tbsi_FilterLog(const BYTE *pabInLog, UINT32 cbInLog, UINT32 dwFilterFlags,
                                        BYTE *pabOutLog, UINT32 *pcbOutLog, UINT32 dwReserved)
 {
-    if (dwReserved != 0 || !pcbOutLog || !tt_mem_writable(pcbOutLog, sizeof(*pcbOutLog)))
+    UINT32 cap = 0;
+    if (dwReserved != 0 || !pcbOutLog || !tt_mem_writable(pcbOutLog, sizeof(*pcbOutLog)) || !tt_peek_u32(pcbOutLog, &cap))
         return TBS_E_BAD_PARAMETER_;
     if (cbInLog == 0 || !pabInLog || !tt_mem_readable(pabInLog, cbInLog))
         return TBS_E_BAD_PARAMETER_;
     (void)dwFilterFlags;
-    UINT32 cap = *pcbOutLog;
     if (!pabOutLog || cap < cbInLog) {
-        *pcbOutLog = cbInLog;
+        if (!tt::com_poke_u32_ms(pcbOutLog, cbInLog)) return TBS_E_BAD_PARAMETER_;
         return TBS_E_BUFFER_TOO_SMALL_;
     }
-    if (!tt_mem_writable(pabOutLog, cbInLog))
+    if (!tt_copy_guest(pabOutLog, pabInLog, cbInLog) || !tt::com_poke_u32_ms(pcbOutLog, cbInLog))
         return TBS_E_BAD_PARAMETER_;
-    memmove(pabOutLog, pabInLog, cbInLog);
-    *pcbOutLog = cbInLog;
     return TBS_SUCCESS_;
 }
 
@@ -4417,12 +4528,13 @@ static WINAPI DWORD tt_GetStorageDependencyInformation(HANDLE obj, DWORD flags, 
     if (!obj || obj == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
     if (!info || size == 0 || !tt_mem_writable(info, std::min<ULONG>(size, sizeof(*info)))) return ERROR_INVALID_PARAMETER;
     if (size < sizeof(STORAGE_DEPENDENCY_INFO_)) {
-        if (used && tt_mem_writable(used, sizeof(*used))) *used = sizeof(STORAGE_DEPENDENCY_INFO_);
+        if (used) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(used), (uint32_t)sizeof(STORAGE_DEPENDENCY_INFO_));
         return ERROR_INSUFFICIENT_BUFFER;
     }
-    if (info->Version != 1 && info->Version != 2) return ERROR_INVALID_PARAMETER;
-    info->NumberEntries = 0;
-    if (used && tt_mem_writable(used, sizeof(*used))) *used = sizeof(STORAGE_DEPENDENCY_INFO_);
+    uint32_t ver = 0;
+    if (!tt_peek_u32(&info->Version, &ver) || (ver != 1 && ver != 2)) return ERROR_INVALID_PARAMETER;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&info->NumberEntries), 0u)) return ERROR_INVALID_PARAMETER;
+    if (used) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(used), (uint32_t)sizeof(STORAGE_DEPENDENCY_INFO_));
     tt::Ref ref;
     if (virtdisk_get(obj, ref)) return ERROR_SUCCESS;
     if (tt_is_pseudo_handle(obj) || !tt::handle(obj)) return ERROR_INVALID_HANDLE;
@@ -4463,10 +4575,8 @@ static WINAPI DWORD tt_CompactVirtualDisk(HANDLE h, DWORD flags, void *params, v
     VirtDiskObj *obj = virtdisk_get(h, ref);
     if (!obj) return ERROR_INVALID_HANDLE;
     if (params) {
-        if (!tt_mem_readable(params, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
-        DWORD ver = 0;
-        memcpy(&ver, params, sizeof ver);
-        if (ver != 1) return ERROR_INVALID_PARAMETER;
+        uint32_t ver = 0;
+        if (!tt_peek_u32(params, &ver) || ver != 1) return ERROR_INVALID_PARAMETER;
     }
     std::string ux;
     bool is_vhdx = false;
@@ -4512,9 +4622,8 @@ static DWORD vd_resize_common(HANDLE h, void *params, bool expand_only)
     tt::Ref ref;
     VirtDiskObj *obj = virtdisk_get(h, ref);
     if (!obj) return ERROR_INVALID_HANDLE;
-    if (!params || !tt_mem_readable(params, sizeof(EXPAND_RESIZE_VD_PARAMS_))) return ERROR_INVALID_PARAMETER;
     EXPAND_RESIZE_VD_PARAMS_ p{};
-    memcpy(&p, params, sizeof p);
+    if (!params || !tt_probe_peek_copy(&p, params, sizeof p)) return ERROR_INVALID_PARAMETER;
     if (p.Version != 1 || p.NewSize < 512ull || (p.NewSize % 512ull) != 0) return ERROR_INVALID_PARAMETER;
     std::string ux;
     bool is_vhdx = false;
@@ -4689,11 +4798,15 @@ static WINAPI DWORD tt_GetAllAttachedVirtualDiskPhysicalPaths(ULONG *paths_buf_s
     }
     multi.push_back(0);
     ULONG need = (ULONG)(multi.size() * sizeof(WCHAR));
-    ULONG cap = *paths_buf_size;
-    *paths_buf_size = need;
-    if (!paths_buf || cap < need) return ERROR_INSUFFICIENT_BUFFER;
-    if (!tt_mem_writable(paths_buf, need)) return ERROR_INVALID_PARAMETER;
-    memcpy(paths_buf, multi.data(), need);
+    uint32_t cap = 0;
+    if (!tt_peek_u32(paths_buf_size, &cap)) return ERROR_INVALID_PARAMETER;
+    if (!paths_buf || cap < need) {
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(paths_buf_size), need)) return ERROR_INVALID_PARAMETER;
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
+    if (!tt_probe_poke_copy(paths_buf, multi.data(), need) ||
+        !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(paths_buf_size), need))
+        return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 
@@ -4703,18 +4816,19 @@ static WINAPI DWORD tt_GetVirtualDiskInformation(HANDLE h, ULONG *info_size, voi
     tt::Ref ref;
     VirtDiskObj *obj = virtdisk_get(h, ref);
     if (!obj) return ERROR_INVALID_HANDLE;
-    if (!info_size || !tt_mem_writable(info_size, sizeof(ULONG)))
+    uint32_t cap = 0;
+    if (!info_size || !tt_mem_writable(info_size, sizeof(ULONG)) || !tt_peek_u32(info_size, &cap))
         return ERROR_INVALID_PARAMETER;
-    ULONG cap = 0;
-    tt_read_once(cap, info_size);
-    if (!info || cap < sizeof(DWORD) || !tt_mem_writable(info, cap))
+    uint32_t ver = 0;
+    if (!info || cap < sizeof(DWORD) || !tt_mem_writable(info, cap) || !tt_peek_u32(info, &ver))
         return ERROR_INVALID_PARAMETER;
-    DWORD ver = 0;
-    memcpy(&ver, info, sizeof(ver));
     if (ver == 1 /* GET_VIRTUAL_DISK_INFO_SIZE */) {
         ULONG need = sizeof(GET_VIRTUAL_DISK_INFO_SIZE_);
-        if (size_used && tt_mem_writable(size_used, sizeof(ULONG))) *size_used = need;
-        if (cap < need) { *info_size = need; return ERROR_INSUFFICIENT_BUFFER; }
+        if (size_used) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(size_used), need);
+        if (cap < need) {
+            if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(info_size), need)) return ERROR_INVALID_PARAMETER;
+            return ERROR_INSUFFICIENT_BUFFER;
+        }
         GET_VIRTUAL_DISK_INFO_SIZE_ out = {};
         out.Version = 1;
         std::string ux;
@@ -4728,19 +4842,24 @@ static WINAPI DWORD tt_GetVirtualDiskInformation(HANDLE h, ULONG *info_size, voi
         }
         struct stat st{};
         if (!ux.empty() && stat(ux.c_str(), &st) == 0) out.PhysicalSize = (ULONGLONG)st.st_size;
-        memcpy(info, &out, sizeof out);
-        *info_size = need;
+        if (!tt_probe_poke_copy(info, &out, sizeof out) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(info_size), need))
+            return ERROR_INVALID_PARAMETER;
         return ERROR_SUCCESS;
     }
     if (ver == 6 /* GET_VIRTUAL_DISK_INFO_VIRTUAL_STORAGE_TYPE */) {
         ULONG need = sizeof(GET_VIRTUAL_DISK_INFO_HDR_);
-        if (size_used && tt_mem_writable(size_used, sizeof(ULONG))) *size_used = need;
-        if (cap < need) { *info_size = need; return ERROR_INSUFFICIENT_BUFFER; }
+        if (size_used) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(size_used), need);
+        if (cap < need) {
+            if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(info_size), need)) return ERROR_INVALID_PARAMETER;
+            return ERROR_INSUFFICIENT_BUFFER;
+        }
         GET_VIRTUAL_DISK_INFO_HDR_ out = {};
         out.Version = 6;
         out.VirtualStorageType = obj->type;
-        memcpy(info, &out, sizeof(out));
-        *info_size = need;
+        if (!tt_probe_poke_copy(info, &out, sizeof(out)) ||
+            !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(info_size), need))
+            return ERROR_INVALID_PARAMETER;
         return ERROR_SUCCESS;
     }
     return ERROR_NOT_SUPPORTED;
@@ -4761,7 +4880,9 @@ static WINAPI DWORD tt_GetVirtualDiskPhysicalPath(HANDLE h, ULONG *disk_path_siz
     tt::Ref ref;
     VirtDiskObj *obj = virtdisk_get(h, ref);
     if (!obj) return ERROR_INVALID_HANDLE;
-    if (!disk_path_size || !tt_mem_writable(disk_path_size, sizeof(ULONG))) return ERROR_INVALID_PARAMETER;
+    uint32_t cap = 0;
+    if (!disk_path_size || !tt_mem_writable(disk_path_size, sizeof(ULONG)) || !tt_peek_u32(disk_path_size, &cap))
+        return ERROR_INVALID_PARAMETER;
     std::u16string p;
     bool att = false;
     {
@@ -4772,11 +4893,13 @@ static WINAPI DWORD tt_GetVirtualDiskPhysicalPath(HANDLE h, ULONG *disk_path_siz
     }
     if (!att || p.empty()) return 55 /* ERROR_DEV_NOT_EXIST */;
     ULONG need = (ULONG)((p.size() + 1) * sizeof(WCHAR));
-    ULONG cap = *disk_path_size;
-    *disk_path_size = need;
-    if (!disk_path || cap < need) return ERROR_INSUFFICIENT_BUFFER;
-    if (!tt_mem_writable(disk_path, need)) return ERROR_INVALID_PARAMETER;
-    memcpy(disk_path, p.c_str(), need);
+    if (!disk_path || cap < need) {
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(disk_path_size), need)) return ERROR_INVALID_PARAMETER;
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
+    if (!tt_probe_poke_copy(disk_path, p.c_str(), need) ||
+        !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(disk_path_size), need))
+        return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 
@@ -4786,8 +4909,7 @@ static WINAPI DWORD tt_GetVirtualDiskOperationProgress(HANDLE h, void *overlappe
     if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
     tt::Ref ref;
     if (!virtdisk_get(h, ref)) return ERROR_INVALID_HANDLE;
-    if (!progress || !tt_mem_writable(progress, sizeof(VIRTUAL_DISK_PROGRESS_))) return ERROR_INVALID_PARAMETER;
-    memset(progress, 0, sizeof(VIRTUAL_DISK_PROGRESS_));
+    if (!progress || !tt_poke_zero(progress, sizeof(VIRTUAL_DISK_PROGRESS_))) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 
@@ -4797,16 +4919,15 @@ static WINAPI DWORD tt_SetVirtualDiskMetadata(HANDLE h, const GUID *item, ULONG 
     tt::Ref ref;
     VirtDiskObj *obj = virtdisk_get(h, ref);
     if (!obj) return ERROR_INVALID_HANDLE;
-    if (!item || !tt_mem_readable(item, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    GUID g = {};
+    if (!tt_probe_read_guid(item, &g)) return ERROR_INVALID_PARAMETER;
     if (meta_size > 0 && (!meta_data || !tt_mem_readable(meta_data, meta_size)))
         return ERROR_INVALID_PARAMETER;
-    GUID g = {};
-    memcpy(&g, item, sizeof(GUID));
     std::vector<uint8_t> data;
     if (meta_size) {
         if (!tt::try_vec_grow(data, meta_size)) return ERROR_NOT_ENOUGH_MEMORY;
         data.resize(meta_size);
-        memcpy(data.data(), meta_data, meta_size);
+        if (!tt_probe_peek_copy(data.data(), meta_data, meta_size)) return ERROR_INVALID_PARAMETER;
     }
     tt::SysvScopedLock lk(g_vd_lock);
     auto it = obj->metadata.find(g);
@@ -4826,11 +4947,10 @@ static WINAPI DWORD tt_GetVirtualDiskMetadata(HANDLE h, const GUID *item, ULONG 
     tt::Ref ref;
     VirtDiskObj *obj = virtdisk_get(h, ref);
     if (!obj) return ERROR_INVALID_HANDLE;
-    if (!item || !tt_mem_readable(item, sizeof(GUID)) || !meta_size || !tt_mem_writable(meta_size, sizeof(ULONG)))
-        return ERROR_INVALID_PARAMETER;
     GUID g = {};
-    memcpy(&g, item, sizeof(GUID));
-    ULONG cap = *meta_size;
+    uint32_t cap = 0;
+    if (!tt_probe_read_guid(item, &g) || !meta_size || !tt_mem_writable(meta_size, sizeof(ULONG)) || !tt_peek_u32(meta_size, &cap))
+        return ERROR_INVALID_PARAMETER;
     ULONG need = 0;
     std::vector<uint8_t> data;
     {
@@ -4844,12 +4964,12 @@ static WINAPI DWORD tt_GetVirtualDiskMetadata(HANDLE h, const GUID *item, ULONG 
         }
     }
     if (!meta_data || cap < need) {
-        *meta_size = need;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(meta_size), need)) return ERROR_INVALID_PARAMETER;
         return ERROR_INSUFFICIENT_BUFFER;
     }
-    if (need > 0 && !tt_mem_writable(meta_data, need)) return ERROR_INVALID_PARAMETER;
-    if (need > 0) memcpy(meta_data, data.data(), need);
-    *meta_size = need;
+    if ((need > 0 && !tt_probe_poke_copy(meta_data, data.data(), need)) ||
+        !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(meta_size), need))
+        return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 
@@ -4859,21 +4979,21 @@ static WINAPI DWORD tt_DeleteVirtualDiskMetadata(HANDLE h, const GUID *item)
     tt::Ref ref;
     VirtDiskObj *obj = virtdisk_get(h, ref);
     if (!obj) return ERROR_INVALID_HANDLE;
-    if (!item || !tt_mem_readable(item, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
     GUID g = {};
-    memcpy(&g, item, sizeof(GUID));
+    if (!tt_probe_read_guid(item, &g)) return ERROR_INVALID_PARAMETER;
     tt::SysvScopedLock lk(g_vd_lock);
     return obj->metadata.erase(g) ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
 }
 
-static WINAPI DWORD tt_EnumerateVirtualDiskMetadata(HANDLE h, ULONG *num_items, GUID *items)
+static WINAPI TT_NOSP DWORD tt_EnumerateVirtualDiskMetadata(HANDLE h, ULONG *num_items, GUID *items)
 {
     if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
     tt::Ref ref;
     VirtDiskObj *obj = virtdisk_get(h, ref);
     if (!obj) return ERROR_INVALID_HANDLE;
-    if (!num_items || !tt_mem_writable(num_items, sizeof(ULONG))) return ERROR_INVALID_PARAMETER;
-    ULONG cap = *num_items;
+    uint32_t cap = 0;
+    if (!num_items || !tt_mem_writable(num_items, sizeof(ULONG)) || !tt_peek_copy(&cap, num_items, sizeof(cap)))
+        return ERROR_INVALID_PARAMETER;
     ULONG count = 0;
     std::vector<GUID> keys;
     {
@@ -4885,16 +5005,15 @@ static WINAPI DWORD tt_EnumerateVirtualDiskMetadata(HANDLE h, ULONG *num_items, 
         }
     }
     if (!items || cap < count) {
-        *num_items = count;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(num_items), count)) return ERROR_INVALID_PARAMETER;
         return count ? ERROR_MORE_DATA : ERROR_SUCCESS;
     }
     if (count > 0) {
         size_t bytes = 0;
-        if (__builtin_mul_overflow((size_t)count, sizeof(GUID), &bytes) || !tt_mem_writable(items, bytes))
+        if (__builtin_mul_overflow((size_t)count, sizeof(GUID), &bytes) || !tt_probe_poke_copy(items, keys.data(), bytes))
             return ERROR_INVALID_PARAMETER;
-        memcpy(items, keys.data(), bytes);
     }
-    *num_items = count;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(num_items), count)) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 
@@ -4947,8 +5066,9 @@ static WINAPI DWORD tt_QueryChangesVirtualDisk(HANDLE h, const WCHAR *change_tra
         return ERROR_INVALID_PARAMETER;
     if (!processed_length || !tt_mem_writable(processed_length, sizeof(ULONG64)))
         return ERROR_INVALID_PARAMETER;
-    *range_count = 0;
-    *processed_length = 0;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(range_count), 0u) ||
+        !tt_poke_zero(processed_length, sizeof(ULONG64)))
+        return ERROR_INVALID_PARAMETER;
     return ERROR_NOT_SUPPORTED;
 }
 
@@ -5125,24 +5245,20 @@ void cf_erase_placeholder(HANDLE h)
 }
 }
 
-static WINAPI HRESULT tt_CfGetPlatformInfo(CF_PLATFORM_INFO_ *info)
+static WINAPI TT_NOSP HRESULT tt_CfGetPlatformInfo(CF_PLATFORM_INFO_ *info)
 {
-    if (!info || !tt_mem_writable(info, sizeof(*info))) return E_INVALIDARG;
-    info->BuildNumber = TT_WIN_BUILD;
-    info->RevisionNumber = 0;
-    info->IntegrationNumber = 1;
-    return S_OK;
+    if (!info) return E_INVALIDARG;
+    CF_PLATFORM_INFO_ out = { TT_WIN_BUILD, 0u, 1u };
+    return tt_probe_poke_copy(info, &out, sizeof out) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_CfGetPlaceholderInfo(HANDLE file_handle, DWORD info_class, void *buf, DWORD len, DWORD *ret_len)
 {
-    if (ret_len) {
-        if (!tt_mem_writable(ret_len, sizeof(*ret_len))) return E_POINTER;
-        *ret_len = 0;
-    }
+    if (ret_len && !tt_mem_writable(ret_len, sizeof(*ret_len))) return E_POINTER;
     if (!cf_valid_handle(file_handle)) return CF_HR_INVALID_HANDLE_;
     if (!buf || len == 0 || !tt_mem_writable(buf, len))
         return E_INVALIDARG;
+    if (ret_len && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(ret_len), 0u)) return E_POINTER;
     CfPlaceholderMeta meta;
     if (!cf_load_placeholder(file_handle, &meta))
         return (HRESULT)0x80070001u /* HRESULT_FROM_WIN32(ERROR_INVALID_FUNCTION) */;
@@ -5153,16 +5269,16 @@ static WINAPI HRESULT tt_CfGetPlaceholderInfo(HANDLE file_handle, DWORD info_cla
     if (meta.identity.size() > (size_t)UINT32_MAX) return E_FAIL;
     DWORD need = 0;
     if (!tt::checked_add(kBasicFixed, (DWORD)meta.identity.size(), &need)) return E_FAIL;
-    if (ret_len) *ret_len = need;
+    if (ret_len && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(ret_len), need)) return E_POINTER;
     if (len < kBasicFixed) return (HRESULT)0x8007007Au /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */;
-    memset(buf, 0, std::min<DWORD>(len, need));
-    BYTE *b = (BYTE *)buf;
-    tt_wr32_le(b + 0, meta.pin_state);
-    tt_wr32_le(b + 4, meta.in_sync);
-    tt_wr32_le(b + 24, (DWORD)meta.identity.size());
+    BYTE hdr[kBasicFixed] = {};
+    tt_wr32_le(hdr + 0, meta.pin_state);
+    tt_wr32_le(hdr + 4, meta.in_sync);
+    tt_wr32_le(hdr + 24, (DWORD)meta.identity.size());
+    if (!tt_probe_poke_copy(buf, hdr, kBasicFixed)) return E_INVALIDARG;
     DWORD avail = len - kBasicFixed;
     DWORD cpy = std::min<DWORD>(avail, (DWORD)meta.identity.size());
-    if (cpy > 0) memcpy(b + kBasicFixed, meta.identity.data(), cpy);
+    if (cpy > 0 && !tt_probe_poke_copy((BYTE *)buf + kBasicFixed, meta.identity.data(), cpy)) return E_INVALIDARG;
     return (len < need) ? (HRESULT)0x800700EAu /* ERROR_MORE_DATA */ : S_OK;
 }
 
@@ -5183,11 +5299,10 @@ static WINAPI DWORD tt_CfGetPlaceholderStateFromFileInfo(const void *info_buf, i
 
 static WINAPI DWORD tt_CfGetPlaceholderStateFromFindData(const void *find_data)
 {
-    if (!find_data || !tt_mem_readable(find_data, 44))
+    uint32_t attrs = 0, tag = 0;
+    if (!find_data || !tt_mem_readable(find_data, 44) ||
+        !tt_peek_u32(find_data, &attrs) || !tt_peek_u32((const BYTE *)find_data + 36, &tag))
         return 0xFFFFFFFFu /* CF_PLACEHOLDER_STATE_INVALID */;
-    DWORD attrs = 0, tag = 0;
-    memcpy(&attrs, find_data, sizeof(DWORD));
-    memcpy(&tag, (const BYTE *)find_data + 36, sizeof(DWORD));
     return tt_CfGetPlaceholderStateFromAttributeTag(attrs, tag);
 }
 
@@ -5202,8 +5317,7 @@ static WINAPI void tt_CfCloseHandle(HANDLE h)
 
 static WINAPI HRESULT tt_CfOpenFileWithOplock(const WCHAR *file_path, DWORD flags, HANDLE *protected_handle)
 {
-    if (!protected_handle || !tt_mem_writable(protected_handle, sizeof(HANDLE))) return E_INVALIDARG;
-    *protected_handle = INVALID_HANDLE_VALUE;
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(protected_handle), INVALID_HANDLE_VALUE)) return E_INVALIDARG;
     std::u16string wpath;
     if (!file_path || !tt_read_guest_wstr(file_path, wpath) || wpath.empty())
         return (HRESULT)0x8007007Bu /* HRESULT_FROM_WIN32(ERROR_INVALID_NAME) */;
@@ -5222,7 +5336,10 @@ static WINAPI HRESULT tt_CfOpenFileWithOplock(const WCHAR *file_path, DWORD flag
         DWORD e = tt_get_last_error();
         return e ? (HRESULT)(0x80070000u | (e & 0xFFFFu)) : E_FAIL;
     }
-    *protected_handle = h;
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(protected_handle), h)) {
+        tt_CfCloseHandle(h);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -5260,9 +5377,9 @@ static WINAPI HRESULT tt_CfConnectSyncRoot(const WCHAR *sync_root_path, const vo
                                            DWORD flags, LONGLONG *conn_key)
 {
     (void)cb_table; (void)cb_ctx; (void)flags;
-    if (!conn_key || !tt_mem_writable(conn_key, sizeof(LONGLONG))) return E_INVALIDARG;
-    *conn_key = 0;
-    if (!sync_root_path || !tt_mem_readable(sync_root_path, sizeof(WCHAR)) || !sync_root_path[0])
+    if (!conn_key || !tt_poke_zero(conn_key, sizeof(LONGLONG))) return E_INVALIDARG;
+    uint16_t ch = 0;
+    if (!sync_root_path || !tt_peek_u16(sync_root_path, &ch) || !ch)
         return E_INVALIDARG;
     return CF_HR_NOT_SUPPORTED_;
 }
@@ -5280,14 +5397,16 @@ static WINAPI HRESULT tt_CfDisconnectSyncRoot(LONGLONG conn_key)
 static WINAPI HRESULT tt_CfRegisterSyncRoot(const WCHAR *sync_root_path, const void *reg, const void *policies, DWORD flags)
 {
     (void)reg; (void)policies; (void)flags;
-    if (!sync_root_path || !tt_mem_readable(sync_root_path, sizeof(WCHAR)) || !sync_root_path[0])
+    uint16_t ch = 0;
+    if (!sync_root_path || !tt_peek_u16(sync_root_path, &ch) || !ch)
         return E_INVALIDARG;
     return CF_HR_NOT_SUPPORTED_;
 }
 
 static WINAPI HRESULT tt_CfUnregisterSyncRoot(const WCHAR *sync_root_path)
 {
-    if (!sync_root_path || !tt_mem_readable(sync_root_path, sizeof(WCHAR)) || !sync_root_path[0])
+    uint16_t ch = 0;
+    if (!sync_root_path || !tt_peek_u16(sync_root_path, &ch) || !ch)
         return E_INVALIDARG;
     return CF_HR_NOT_FOUND_;
 }
@@ -5295,18 +5414,16 @@ static WINAPI HRESULT tt_CfUnregisterSyncRoot(const WCHAR *sync_root_path)
 static WINAPI HRESULT tt_CfCreatePlaceholders(const WCHAR *base_dir, void *ph_arr, DWORD ph_count, DWORD flags, DWORD *entries_processed)
 {
     (void)ph_arr; (void)ph_count; (void)flags;
-    if (entries_processed && tt_mem_writable(entries_processed, sizeof(DWORD))) *entries_processed = 0;
-    if (!base_dir || !tt_mem_readable(base_dir, sizeof(WCHAR)) || !base_dir[0]) return E_INVALIDARG;
+    if (entries_processed) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(entries_processed), 0u);
+    uint16_t ch = 0;
+    if (!base_dir || !tt_peek_u16(base_dir, &ch) || !ch) return E_INVALIDARG;
     return CF_HR_NOT_SUPPORTED_;
 }
 
 static WINAPI HRESULT tt_CfConvertToPlaceholder(HANDLE h, const void *id, DWORD id_len, DWORD flags, LONGLONG *usn, void *ov)
 {
     (void)ov;
-    if (usn) {
-        if (!tt_mem_writable(usn, sizeof(LONGLONG))) return E_POINTER;
-        *usn = 0;
-    }
+    if (usn && !tt_poke_zero(usn, sizeof(LONGLONG))) return E_POINTER;
     if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
     if (id_len > 0 && (!id || !tt_mem_readable(id, id_len))) return E_INVALIDARG;
     tt::Ref fref;
@@ -5318,10 +5435,11 @@ static WINAPI HRESULT tt_CfConvertToPlaceholder(HANDLE h, const void *id, DWORD 
     if (id_len > 0) {
         if (!tt::try_vec_grow(meta.identity, id_len)) return E_OUTOFMEMORY;
         meta.identity.resize(id_len);
-        memcpy(meta.identity.data(), id, id_len);
+        if (!tt_probe_peek_copy(meta.identity.data(), id, id_len)) return E_INVALIDARG;
     }
     cf_save_placeholder(h, meta);
-    if (usn) *usn = 1;
+    LONGLONG one = 1;
+    if (usn && !tt_probe_poke_copy(usn, &one, sizeof one)) return E_POINTER;
     return S_OK;
 }
 
@@ -5382,7 +5500,7 @@ static WINAPI HRESULT tt_CfUpdatePlaceholder(HANDLE h, const void *fs_meta, cons
                                              LONGLONG *usn, void *ov)
 {
     (void)fs_meta; (void)file_id; (void)file_id_len; (void)dehydrate_arr; (void)dehydrate_cnt; (void)flags; (void)ov;
-    if (usn && tt_mem_writable(usn, sizeof(LONGLONG))) *usn = 0;
+    if (usn) (void)tt_poke_zero(usn, sizeof(LONGLONG));
     if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
     return CF_HR_NOT_A_CLOUD_FILE_;
 }
@@ -5397,7 +5515,7 @@ static WINAPI HRESULT tt_CfSetPinState(HANDLE h, DWORD pin_state, DWORD flags, v
 static WINAPI HRESULT tt_CfSetInSyncState(HANDLE h, DWORD state, DWORD flags, LONGLONG *usn)
 {
     (void)state; (void)flags;
-    if (usn && tt_mem_writable(usn, sizeof(LONGLONG))) *usn = 0;
+    if (usn) (void)tt_poke_zero(usn, sizeof(LONGLONG));
     if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
     return CF_HR_NOT_A_CLOUD_FILE_;
 }
@@ -5413,7 +5531,7 @@ static WINAPI HRESULT tt_CfGetPlaceholderRangeInfo(HANDLE h, DWORD info_class, L
                                                    void *buf, DWORD buf_len, DWORD *ret_len)
 {
     (void)info_class; (void)offset; (void)len; (void)buf; (void)buf_len;
-    if (ret_len && tt_mem_writable(ret_len, sizeof(DWORD))) *ret_len = 0;
+    if (ret_len) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(ret_len), 0u);
     if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
     return CF_HR_NOT_A_CLOUD_FILE_;
 }
@@ -5423,29 +5541,30 @@ static WINAPI HRESULT tt_CfGetPlaceholderRangeInfoForHydration(LONGLONG conn_key
                                                                void *buf, DWORD buf_len, DWORD *ret_len)
 {
     (void)conn_key; (void)xfer_key; (void)file_id; (void)info_class; (void)offset; (void)len; (void)buf; (void)buf_len;
-    if (ret_len && tt_mem_writable(ret_len, sizeof(DWORD))) *ret_len = 0;
+    if (ret_len) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(ret_len), 0u);
     return CF_HR_NOT_A_CLOUD_FILE_;
 }
 
 static WINAPI HRESULT tt_CfGetSyncRootInfoByPath(const WCHAR *path, DWORD info_class, void *buf, DWORD buf_len, DWORD *ret_len)
 {
     (void)info_class; (void)buf; (void)buf_len;
-    if (ret_len && tt_mem_writable(ret_len, sizeof(DWORD))) *ret_len = 0;
-    if (!path || !tt_mem_readable(path, sizeof(WCHAR)) || !path[0]) return E_INVALIDARG;
+    if (ret_len) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(ret_len), 0u);
+    uint16_t ch = 0;
+    if (!path || !tt_peek_u16(path, &ch) || !ch) return E_INVALIDARG;
     return CF_HR_NOT_A_CLOUD_FILE_;
 }
 
 static WINAPI HRESULT tt_CfGetSyncRootInfoByHandle(HANDLE h, DWORD info_class, void *buf, DWORD buf_len, DWORD *ret_len)
 {
     (void)info_class; (void)buf; (void)buf_len;
-    if (ret_len && tt_mem_writable(ret_len, sizeof(DWORD))) *ret_len = 0;
+    if (ret_len) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(ret_len), 0u);
     if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
     return CF_HR_NOT_A_CLOUD_FILE_;
 }
 
 static WINAPI HRESULT tt_CfGetTransferKey(HANDLE h, LONGLONG *xfer_key)
 {
-    if (xfer_key && tt_mem_writable(xfer_key, sizeof(LONGLONG))) *xfer_key = 0;
+    if (xfer_key) (void)tt_poke_zero(xfer_key, sizeof(LONGLONG));
     if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
     return CF_HR_NOT_A_CLOUD_FILE_;
 }
@@ -5453,7 +5572,7 @@ static WINAPI HRESULT tt_CfGetTransferKey(HANDLE h, LONGLONG *xfer_key)
 static WINAPI void tt_CfReleaseTransferKey(HANDLE h, LONGLONG *xfer_key)
 {
     if (!cf_valid_handle(h)) return;
-    if (xfer_key && tt_mem_writable(xfer_key, sizeof(LONGLONG))) *xfer_key = 0;
+    if (xfer_key) (void)tt_poke_zero(xfer_key, sizeof(LONGLONG));
 }
 
 static WINAPI HRESULT tt_CfReportProviderProgress(LONGLONG conn_key, LONGLONG xfer_key, LONGLONG total, LONGLONG completed)
@@ -5485,14 +5604,14 @@ static WINAPI HRESULT tt_CfReportProviderProgress2(LONGLONG conn_key, LONGLONG x
 static WINAPI HRESULT tt_CfReportSyncStatus(const WCHAR *sync_root_path, const void *sync_status)
 {
     (void)sync_status;
-    if (!sync_root_path || !tt_mem_readable(sync_root_path, sizeof(WCHAR)) || !sync_root_path[0]) return E_INVALIDARG;
+    uint16_t ch = 0;
+    if (!sync_root_path || !tt_peek_u16(sync_root_path, &ch) || !ch) return E_INVALIDARG;
     return CF_HR_NOT_A_CLOUD_FILE_;
 }
 
 static WINAPI HRESULT tt_CfQuerySyncProviderStatus(LONGLONG conn_key, DWORD *provider_status)
 {
-    if (!provider_status || !tt_mem_writable(provider_status, sizeof(DWORD))) return E_INVALIDARG;
-    *provider_status = 0;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(provider_status), 0u)) return E_INVALIDARG;
     if (conn_key == 0) return E_INVALIDARG;
     DWORD st = 0;
     bool found = false;
@@ -5505,7 +5624,7 @@ static WINAPI HRESULT tt_CfQuerySyncProviderStatus(LONGLONG conn_key, DWORD *pro
         }
     }
     if (!found) return CF_HR_INVALID_REQUEST_;
-    *provider_status = st;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(provider_status), st)) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -5542,8 +5661,7 @@ static WINAPI HRESULT tt_CfAbortOperation(HANDLE h, LONGLONG req_key)
 static WINAPI HRESULT tt_CfOpenAppPolicy(DWORD flags, HANDLE *policy_handle)
 {
     (void)flags;
-    if (!policy_handle || !tt_mem_writable(policy_handle, sizeof(HANDLE))) return E_INVALIDARG;
-    *policy_handle = nullptr;
+    if (!tt::com_clear(policy_handle)) return E_INVALIDARG;
     return CF_HR_NOT_SUPPORTED_;
 }
 static WINAPI HRESULT tt_CfCloseAppPolicy(HANDLE policy_handle)
@@ -5555,7 +5673,7 @@ static WINAPI HRESULT tt_CfCloseAppPolicy(HANDLE policy_handle)
 }
 static WINAPI HRESULT tt_CfEnumAppPolicy(HANDLE policy_handle, void *buf, DWORD len, DWORD *ret_len)
 {
-    if (ret_len && tt_mem_writable(ret_len, sizeof(DWORD))) *ret_len = 0;
+    if (ret_len) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(ret_len), 0u);
     if (!policy_handle || policy_handle == INVALID_HANDLE_VALUE) return CF_HR_INVALID_HANDLE_;
     if (len && (!buf || !tt_mem_writable(buf, len))) return E_INVALIDARG;
     tt::ScopedLock lk(g_cf_lock);
@@ -5572,8 +5690,9 @@ static WINAPI HRESULT tt_CfSetAppPolicy(HANDLE policy_handle, const void *policy
 }
 static WINAPI HRESULT tt_CfGetLastSyncStatus(const WCHAR *path, void *buf, DWORD len, DWORD *ret_len)
 {
-    if (ret_len && tt_mem_writable(ret_len, sizeof(DWORD))) *ret_len = 0;
-    if (!path || !tt_mem_readable(path, sizeof(WCHAR)) || !path[0]) return E_INVALIDARG;
+    if (ret_len) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(ret_len), 0u);
+    uint16_t ch = 0;
+    if (!path || !tt_peek_u16(path, &ch) || !ch) return E_INVALIDARG;
     if (len && (!buf || !tt_mem_writable(buf, len))) return E_INVALIDARG;
     return CF_HR_NOT_A_CLOUD_FILE_;
 }
@@ -5588,15 +5707,14 @@ static WINAPI HRESULT tt_CfHydratePlaceholderWithAttributionPrivate(HANDLE h, LO
 }
 static WINAPI HRESULT tt_CfOpenProgressEvent(HANDLE h, HANDLE *evt)
 {
-    if (!evt || !tt_mem_writable(evt, sizeof(HANDLE))) return E_INVALIDARG;
-    *evt = nullptr;
+    if (!tt::com_clear(evt)) return E_INVALIDARG;
     if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
     return CF_HR_NOT_A_CLOUD_FILE_;
 }
 static WINAPI HRESULT tt_CfQueryProgress(HANDLE h, LONGLONG *total, LONGLONG *completed)
 {
-    if (total && tt_mem_writable(total, sizeof(LONGLONG))) *total = 0;
-    if (completed && tt_mem_writable(completed, sizeof(LONGLONG))) *completed = 0;
+    if (total) (void)tt_poke_zero(total, sizeof(LONGLONG));
+    if (completed) (void)tt_poke_zero(completed, sizeof(LONGLONG));
     if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
     return CF_HR_NOT_A_CLOUD_FILE_;
 }
@@ -5614,7 +5732,7 @@ static WINAPI HRESULT tt_CfUnlockProperties(HANDLE h, DWORD flags)
 }
 static WINAPI HRESULT tt_CfRetrieveProperties(HANDLE h, void *props, DWORD count, DWORD *ret_count)
 {
-    if (ret_count && tt_mem_writable(ret_count, sizeof(DWORD))) *ret_count = 0;
+    if (ret_count) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(ret_count), 0u);
     if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
     if (count > 0 && (!props || !tt_mem_writable(props, sizeof(DWORD)))) return E_INVALIDARG;
     return CF_HR_NOT_A_CLOUD_FILE_;
@@ -5776,7 +5894,7 @@ static WINAPI BOOL tt_VDMKillWOW(void)
 static WINAPI BOOL tt_VDMGetModuleSelector(HANDLE hProcess, HANDLE hThread, UINT wSeg, char *lpModName, WORD *lpSel)
 {
     (void)hProcess; (void)hThread; (void)wSeg; (void)lpModName;
-    if (lpSel && tt_mem_writable(lpSel, sizeof(WORD))) *lpSel = 0;
+    if (lpSel) (void)tt_poke_zero(lpSel, sizeof(WORD));
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
 }
@@ -5793,7 +5911,7 @@ static WINAPI ULONG tt_VDMGetPointer(HANDLE hProcess, HANDLE hThread, WORD wSel,
 static WINAPI BOOL tt_VDMGetSelectorModule(HANDLE hProcess, HANDLE hThread, WORD wSel, UINT *lpSeg, char *lpModName, UINT nNameSize, char *lpModPath, UINT nPathSize)
 {
     (void)hProcess; (void)hThread; (void)wSel; (void)lpModName; (void)nNameSize; (void)lpModPath; (void)nPathSize;
-    if (lpSeg && tt_mem_writable(lpSeg, sizeof(UINT))) *lpSeg = 0;
+    if (lpSeg) (void)tt::com_poke_u32_ms(lpSeg, 0u);
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
 }
@@ -5830,11 +5948,10 @@ static WINAPI BOOL tt_VDMGetThreadSelectorEntry(HANDLE hProcess, HANDLE hThread,
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    if (!lpSelEntry || !tt_mem_writable(lpSelEntry, 8 /* sizeof(VDMLDT_ENTRY) */)) {
+    if (!lpSelEntry || !tt_poke_zero(lpSelEntry, 8 /* sizeof(VDMLDT_ENTRY) */)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    memset(lpSelEntry, 0, 8);
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
 }
@@ -5844,12 +5961,13 @@ static BOOL vdm_enum_global_validate(HANDLE hProcess, HANDLE hThread, void *lpGl
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
+    uint32_t sz = 0;
     if (!lpGlobal || !tt_mem_writable(lpGlobal, sizeof(VDM_GLOBALENTRY_)) || wFlags > 2 /* GLOBAL_FREE */
-        || (lpEventProc && !tt_mem_readable(lpEventProc, 1))) {
+        || (lpEventProc && !tt_mem_readable(lpEventProc, 1)) || !tt_peek_u32(lpGlobal, &sz)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (((const VDM_GLOBALENTRY_ *)lpGlobal)->dwSize < sizeof(VDM_GLOBALENTRY_)) {
+    if (sz < sizeof(VDM_GLOBALENTRY_)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -5872,12 +5990,13 @@ static BOOL vdm_enum_module_validate(HANDLE hProcess, HANDLE hThread, void *lpMo
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
+    uint32_t sz = 0;
     if (!lpMod || !tt_mem_writable(lpMod, sizeof(VDM_MODULEENTRY_))
-        || (lpEventProc && !tt_mem_readable(lpEventProc, 1))) {
+        || (lpEventProc && !tt_mem_readable(lpEventProc, 1)) || !tt_peek_u32(lpMod, &sz)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (((const VDM_MODULEENTRY_ *)lpMod)->dwSize < sizeof(VDM_MODULEENTRY_)) {
+    if (sz < sizeof(VDM_MODULEENTRY_)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -5899,13 +6018,12 @@ static WINAPI BOOL tt_VDMProcessException(void *lpDebugEvent)
     /* DEBUG_EVENT: dwDebugEventCode (0), dwProcessId (4), dwThreadId (8),
      * 4B pad on x64 before u.Exception.ExceptionRecord.ExceptionCode (x64: 16, i386: 12). */
     constexpr size_t kExcOff = TT_64 ? 16u : 12u;
-    if (!lpDebugEvent || !tt_mem_readable(lpDebugEvent, kExcOff + sizeof(DWORD))) {
+    uint32_t dwCode = 0, dwExc = 0;
+    if (!lpDebugEvent || !tt_mem_readable(lpDebugEvent, kExcOff + sizeof(DWORD)) ||
+        !tt_peek_u32(lpDebugEvent, &dwCode) || !tt_peek_u32((const BYTE *)lpDebugEvent + kExcOff, &dwExc)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    DWORD dwCode = 0, dwExc = 0;
-    memcpy(&dwCode, lpDebugEvent, sizeof(dwCode));
-    memcpy(&dwExc, (const BYTE *)lpDebugEvent + kExcOff, sizeof(dwExc));
     if (dwCode == 1u /* EXCEPTION_DEBUG_EVENT */ && dwExc == 0x40000005u /* STATUS_VDM_EVENT */)
         tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
@@ -6027,8 +6145,8 @@ BOOL sr_set_restore_point(DWORD event_type, LONGLONG seq_in, STATEMGRSTATUS_ *st
         return FALSE;
     }
     if (event_type < 100 || event_type > 103) {
-        status->nStatus = ERROR_INVALID_DATA;
-        status->llSequenceNumber = 0;
+        STATEMGRSTATUS_ out = { ERROR_INVALID_DATA, 0 };
+        (void)tt_probe_poke_copy(status, &out, sizeof out);
         tt_set_last_error(ERROR_INVALID_DATA);
         return FALSE;
     }
@@ -6048,41 +6166,50 @@ BOOL sr_set_restore_point(DWORD event_type, LONGLONG seq_in, STATEMGRSTATUS_ *st
         }
     }
     if (oom) {
-        status->nStatus = ERROR_NOT_ENOUGH_MEMORY;
-        status->llSequenceNumber = 0;
+        STATEMGRSTATUS_ out = { ERROR_NOT_ENOUGH_MEMORY, 0 };
+        (void)tt_probe_poke_copy(status, &out, sizeof out);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
     if (!enabled) {
-        status->nStatus = 1058u /* ERROR_SERVICE_DISABLED */;
-        status->llSequenceNumber = 0;
+        STATEMGRSTATUS_ out = { 1058u /* ERROR_SERVICE_DISABLED */, 0 };
+        (void)tt_probe_poke_copy(status, &out, sizeof out);
         tt_set_last_error(1058u);
         return FALSE;
     }
-    status->nStatus = ERROR_SUCCESS;
-    status->llSequenceNumber = seq_out;
+    STATEMGRSTATUS_ out = { ERROR_SUCCESS, seq_out };
+    if (!tt_probe_poke_copy(status, &out, sizeof out)) {
+        if (event_type == 100 || event_type == 102) {
+            tt::SysvScopedLock lk(g_sr_lock);
+            g_sr_points.erase((DWORD)seq_out);
+        }
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 } /* anonymous namespace */
 
 static WINAPI BOOL tt_SRSetRestorePointW(RESTOREPOINTINFOW_ *spec, STATEMGRSTATUS_ *status)
 {
-    if (!spec || !tt_mem_readable(spec, sizeof(*spec))) {
-        if (status && tt_mem_writable(status, sizeof(*status))) status->nStatus = ERROR_INVALID_DATA;
+    RESTOREPOINTINFOW_ snap{};
+    if (!spec || !tt_probe_peek_copy(&snap, spec, sizeof(snap))) {
+        if (status) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&status->nStatus), ERROR_INVALID_DATA);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    return sr_set_restore_point(spec->dwEventType, spec->llSequenceNumber, status);
+    return sr_set_restore_point(snap.dwEventType, snap.llSequenceNumber, status);
 }
 
 static WINAPI BOOL tt_SRSetRestorePointA(RESTOREPOINTINFOA_ *spec, STATEMGRSTATUS_ *status)
 {
-    if (!spec || !tt_mem_readable(spec, sizeof(*spec))) {
-        if (status && tt_mem_writable(status, sizeof(*status))) status->nStatus = ERROR_INVALID_DATA;
+    RESTOREPOINTINFOA_ snap{};
+    if (!spec || !tt_probe_peek_copy(&snap, spec, sizeof(snap))) {
+        if (status) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(&status->nStatus), ERROR_INVALID_DATA);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    return sr_set_restore_point(spec->dwEventType, spec->llSequenceNumber, status);
+    return sr_set_restore_point(snap.dwEventType, snap.llSequenceNumber, status);
 }
 
 static WINAPI BOOL tt_SRSetRestorePointInternal(RESTOREPOINTINFOW_ *spec, STATEMGRSTATUS_ *status, BOOL fForceSwitch)
@@ -6222,19 +6349,24 @@ static WINAPI HRESULT tt_WofIsExternalFile(const WCHAR *filepath, BOOL *is_exter
         if (buf_len && !tt_probe_poke_copy(buf_len, &z, sizeof z)) return E_POINTER;
         return S_OK;
     }
-    BOOL t = TRUE;
-    if (is_external && !tt_probe_poke_copy(is_external, &t, sizeof t)) return E_POINTER;
-    if (provider && !tt_probe_poke_copy(provider, &meta.provider, sizeof meta.provider)) return E_POINTER;
     if (buf_len) {
         ULONG cap = 0;
         if (!tt_probe_peek_copy(&cap, buf_len, sizeof cap)) return E_POINTER;
         ULONG need = (ULONG)meta.info.size();
+        if (ext_info && need > 0 && cap >= need && !tt_mem_writable(ext_info, need)) return E_POINTER;
+        BOOL t = TRUE;
+        if (is_external && !tt_probe_poke_copy(is_external, &t, sizeof t)) return E_POINTER;
+        if (provider && !tt_probe_poke_copy(provider, &meta.provider, sizeof meta.provider)) return E_POINTER;
         if (!tt_probe_poke_copy(buf_len, &need, sizeof need)) return E_POINTER;
         if (ext_info && need > 0) {
             if (cap < need) return (HRESULT)0x8007007Au /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */;
-            if (!tt_mem_writable(ext_info, need) || !tt_probe_poke_copy(ext_info, meta.info.data(), need)) return E_POINTER;
+            if (!tt_probe_poke_copy(ext_info, meta.info.data(), need)) return E_POINTER;
         }
+        return S_OK;
     }
+    BOOL t = TRUE;
+    if (is_external && !tt_probe_poke_copy(is_external, &t, sizeof t)) return E_POINTER;
+    if (provider && !tt_probe_poke_copy(provider, &meta.provider, sizeof meta.provider)) return E_POINTER;
     return S_OK;
 }
 
