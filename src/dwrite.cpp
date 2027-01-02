@@ -23,6 +23,7 @@
 #include "util/ascii.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/east_asian_fonts.h"
 #include "util/endian.h"
@@ -1777,19 +1778,16 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p->AddRef(); }
         ULONG WINAPI TT_NOSP Release() override { return p->Release(); }
-        HRESULT WINAPI CreateFontFace(IDWriteFontFace3 **fontface) override
+        HRESULT WINAPI TT_NOSP CreateFontFace(IDWriteFontFace3 **fontface) override
         {
             if (!fontface) return E_INVALIDARG;
-            *fontface = static_cast<IDWriteFontFace3 *>(p);
-            p->AddRef();
-            return S_OK;
+            return tt::com_publish(fontface, static_cast<IDWriteFontFace3 *>(p), p);
         }
-        HRESULT WINAPI CreateFontFaceWithSimulations(int simulations, IDWriteFontFace3 **fontface) override
+        HRESULT WINAPI TT_NOSP CreateFontFaceWithSimulations(int simulations, IDWriteFontFace3 **fontface) override
         {
-            if (!fontface) return E_INVALIDARG;
-            *fontface = NULL;
+            if (!tt::com_clear(fontface)) return fontface ? E_POINTER : E_INVALIDARG;
             if ((simulations & ~3) != 0) return E_INVALIDARG;
-            if (simulations == p->sims) { *fontface = static_cast<IDWriteFontFace3 *>(p); p->AddRef(); return S_OK; }
+            if (simulations == p->sims) return tt::com_publish(fontface, static_cast<IDWriteFontFace3 *>(p), p);
             return dwrite_create_face_from_file(p->files.empty() ? nullptr : p->files[0].get(), p->unix_path, p->index, simulations, fontface);
         }
         void std_axes(DWRITE_FONT_AXIS_VALUE_ out[4]) const
@@ -6158,27 +6156,29 @@ struct RemoteFontFileLoader final : tt::Com<RemoteFontFileLoader, IDWriteRemoteF
     }
     HRESULT WINAPI CreateStreamFromKey(const void *key, UINT32 key_size, IDWriteFontFileStream **stream) override
     {
-        if (!stream || !tt_mem_writable(stream, sizeof *stream)) return E_INVALIDARG;
-        *stream = NULL;
+        if (!tt::com_clear(stream)) return E_INVALIDARG;
         IDWriteRemoteFontFileStream *rs = NULL;
         HRESULT hr = CreateRemoteStreamFromKey(key, key_size, &rs);
-        *stream = rs;
-        return hr;
+        if (FAILED(hr)) return hr;
+        return tt::com_publish_owned(stream, rs);
     }
-    HRESULT WINAPI CreateRemoteStreamFromKey(const void *key, UINT32 key_size, IDWriteRemoteFontFileStream **stream) override
+    [[gnu::noinline]] static HRESULT create_remote_stream_slow(const void *key, UINT32 key_size, IDWriteRemoteFontFileStream **stream)
     {
-        if (!stream || !tt_mem_writable(stream, sizeof *stream)) return E_INVALIDARG;
-        *stream = NULL;
+        if (!tt::com_clear(stream)) return E_INVALIDARG;
         if (!key || key_size < 2 || (key_size & 1) || !tt_mem_readable(key, key_size)) return E_INVALIDARG;
         auto *rs = new (std::nothrow) RemoteFontFileStream();
         if (!rs) return E_OUTOFMEMORY;
-        auto probe = tt::try_make_unique<char16_t[]>(key_size / 2);
-        if (!probe) { rs->Release(); return E_OUTOFMEMORY; }
-        probe.reset();
-        rs->url.assign((const char16_t *)key, key_size / 2);
+        size_t nchars = key_size / 2u;
+        if (!tt::try_str_reserve(rs->url, nchars)) { rs->Release(); return E_OUTOFMEMORY; }
+        rs->url.resize(nchars);
+        if (!tt_peek_copy(&rs->url[0], key, key_size)) { rs->Release(); return E_INVALIDARG; }
         while (!rs->url.empty() && rs->url.back() == 0) rs->url.pop_back();
-        *stream = rs;
-        return S_OK;
+        return tt::com_publish_owned(stream, rs);
+    }
+    HRESULT WINAPI TT_NOSP CreateRemoteStreamFromKey(const void *key, UINT32 key_size, IDWriteRemoteFontFileStream **stream) override
+    {
+        if (!stream) return E_INVALIDARG;
+        return create_remote_stream_slow(key, key_size, stream);
     }
     HRESULT WINAPI GetLocalityFromKey(const void *key, UINT32 key_size, int *locality) override
     {

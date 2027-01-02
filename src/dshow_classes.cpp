@@ -3590,6 +3590,18 @@ struct VfwBuf {
     size_t n = 0;
     BYTE *data() const { return p.get(); }
     size_t size() const { return n; }
+    bool assign(const void *src, size_t len)
+    {
+        p.reset();
+        n = 0;
+        if (!len) return true;
+        BYTE *q = (BYTE *)malloc(len);
+        if (!q) return false;
+        memcpy(q, src, len);
+        p.reset(q);
+        n = len;
+        return true;
+    }
 };
 
 /* The BITMAPINFOHEADER of a VideoInfo format block plus what a VfW codec reads behind it: biSize bytes (codec
@@ -5248,163 +5260,182 @@ public:
     REFERENCE_TIME stream_pts_ = 0;
     DsRefPtr<ColorConvState> color_state_;
     /* AVI Decompressor: the VfW codec stays open from the first sample until Stop/disconnect/destroy so
-     * inter-frame codecs keep their reference frames. vfw_mu_ is a leaf lock held only around codec calls. */
+     * inter-frame codecs keep their reference frames. vfw_mu_ is a pure data leaf lock (lock_ -> vfw_mu_)
+     * and is NEVER held across guest ICOpen/ICSendMessage/ICClose calls. */
     typedef LONG_PTR (WINAPI *vfw_send_t)(void *, UINT, uintptr_t, uintptr_t);
     typedef LONG_PTR (WINAPI *vfw_close_t)(void *);
+    struct VfwCodec {
+        LONG refs = 1;
+        void *hic = nullptr;
+        vfw_send_t send_fn = nullptr;
+        vfw_close_t close_fn = nullptr;
+        bool ex = false;
+        VfwBuf in_bih;
+        VIDEOINFOHEADER_ out{};
+        void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+        void release()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                void *h = hic;
+                bool is_ex = ex;
+                vfw_send_t sf = send_fn;
+                vfw_close_t cf = close_fn;
+                delete this;
+                if (h) {
+                    tt::AppCall app;
+                    if (sf) sf(h, is_ex ? 0x403fu /* ICM_DECOMPRESSEX_END */ : 0x400eu /* ICM_DECOMPRESS_END */, 0, 0);
+                    if (cf) cf(h);
+                }
+            }
+        }
+    };
     tt::CallMutex vfw_mu_;
-    void *vfw_hic_ = nullptr;
-    vfw_send_t vfw_send_ = nullptr;
-    vfw_close_t vfw_close_ = nullptr;
-    bool vfw_ex_ = false;               /* ICM_DECOMPRESSEX_* (source/target rects) instead of ICM_DECOMPRESS_* */
-    VfwBuf vfw_in_;                     /* input header + extradata/palette; biSizeImage set per frame */
-    VIDEOINFOHEADER_ vfw_out_{};
-    ICDECOMPRESSEX_DS vfw_ex_desc(DWORD flags, const void *src, void *dst) const
+    VfwCodec *vfw_codec_ = nullptr;
+    static ICDECOMPRESSEX_DS vfw_ex_desc(const BITMAPINFOHEADER_ *in_bi, const VIDEOINFOHEADER_ &out_vh,
+                                         DWORD flags, const void *src, void *dst)
     {
         ICDECOMPRESSEX_DS ex{};
         ex.dwFlags = flags;
-        ex.lpbiSrc = (const BITMAPINFOHEADER_ *)vfw_in_.data();
+        ex.lpbiSrc = in_bi;
         ex.lpSrc = src;
-        ex.lpbiDst = &vfw_out_.bmiHeader;
+        ex.lpbiDst = &out_vh.bmiHeader;
         ex.lpDst = dst;
-        ex.xDst = vfw_out_.rcTarget.left;
-        ex.yDst = vfw_out_.rcTarget.top;
-        ex.dxDst = vfw_out_.rcTarget.right - vfw_out_.rcTarget.left;
-        ex.dyDst = vfw_out_.rcTarget.bottom - vfw_out_.rcTarget.top;
-        ex.xSrc = vfw_out_.rcSource.left;
-        ex.ySrc = vfw_out_.rcSource.top;
-        ex.dxSrc = vfw_out_.rcSource.right - vfw_out_.rcSource.left;
-        ex.dySrc = vfw_out_.rcSource.bottom - vfw_out_.rcSource.top;
+        ex.xDst = out_vh.rcTarget.left;
+        ex.yDst = out_vh.rcTarget.top;
+        ex.dxDst = out_vh.rcTarget.right - out_vh.rcTarget.left;
+        ex.dyDst = out_vh.rcTarget.bottom - out_vh.rcTarget.top;
+        ex.xSrc = out_vh.rcSource.left;
+        ex.ySrc = out_vh.rcSource.top;
+        ex.dxSrc = out_vh.rcSource.right - out_vh.rcSource.left;
+        ex.dySrc = out_vh.rcSource.bottom - out_vh.rcSource.top;
         return ex;
-    }
-    void vfw_close_locked()
-    {
-        if (!vfw_hic_) return;
-        void *hic = vfw_hic_;
-        bool ex = vfw_ex_;
-        vfw_send_t send_fn = vfw_send_;
-        vfw_close_t close_fn = vfw_close_;
-        vfw_hic_ = nullptr;
-        tt::CallMutexTempUnlock vul;
-        vul.unlock(&vfw_mu_);
-        ds::BaseFilter::RecursiveUnwindUnlock unl;
-        unl.unlock(&lock_);
-        {
-            tt::AppCall app;
-            if (send_fn) send_fn(hic, ex ? 0x403fu /* ICM_DECOMPRESSEX_END */ : 0x400eu /* ICM_DECOMPRESS_END */, 0, 0);
-            if (close_fn) close_fn(hic);
-        }
-        unl.relock();
-        vul.relock();
     }
     void vfw_close()
     {
-        void *hic = nullptr;
-        bool ex = false;
-        vfw_send_t send_fn = nullptr;
-        vfw_close_t close_fn = nullptr;
+        VfwCodec *old = nullptr;
         {
             tt::UnwindLock vl(vfw_mu_);
-            hic = vfw_hic_;
-            ex = vfw_ex_;
-            send_fn = vfw_send_;
-            close_fn = vfw_close_;
-            vfw_hic_ = nullptr;
+            old = vfw_codec_;
+            vfw_codec_ = nullptr;
         }
-        if (!hic) return;
+        if (!old) return;
         ds::BaseFilter::RecursiveUnwindUnlock unl;
         unl.unlock(&lock_);
-        {
-            tt::AppCall app;
-            if (send_fn) send_fn(hic, ex ? 0x403fu /* ICM_DECOMPRESSEX_END */ : 0x400eu /* ICM_DECOMPRESS_END */, 0, 0);
-            if (close_fn) close_fn(hic);
-        }
+        old->release();
         unl.relock();
     }
-    /* ACM Wrapper: persistent msacm32 stream open across samples until Stop/disconnect/destroy. */
+    /* ACM Wrapper: persistent msacm32 stream open across samples until Stop/disconnect/destroy.
+     * acm_mu_ is a pure data leaf lock (lock_ -> acm_mu_) never held across guest acmStream* calls. */
     typedef UINT (WINAPI *acm_open_t)(HANDLE *, HANDLE, const void *, const void *, const void *, DWORD_PTR, DWORD_PTR, DWORD);
     typedef UINT (WINAPI *acm_close_t)(HANDLE, DWORD);
     typedef UINT (WINAPI *acm_hdr_t)(HANDLE, ACMSTREAMHEADER_DS *, DWORD);
     typedef UINT (WINAPI *acm_reset_t)(HANDLE, DWORD);
-    tt::CallMutex acm_mu_;
-    HANDLE acm_has_ = nullptr;
-    acm_close_t acm_close_fn_ = nullptr;
-    acm_hdr_t acm_prep_fn_ = nullptr;
-    acm_hdr_t acm_conv_fn_ = nullptr;
-    acm_hdr_t acm_unprep_fn_ = nullptr;
-    acm_reset_t acm_reset_fn_ = nullptr;
-    std::vector<BYTE> acm_in_fmt_, acm_out_fmt_;
-    bool acm_started_ = false;
-    void acm_close_locked()
-    {
-        HANDLE has = acm_has_;
-        acm_close_t close_fn = acm_close_fn_;
-        acm_has_ = nullptr;
-        acm_in_fmt_.clear();
-        acm_out_fmt_.clear();
-        acm_started_ = false;
-        if (has && close_fn) {
-            tt::CallMutexTempUnlock aul;
-            aul.unlock(&acm_mu_);
-            ds::BaseFilter::RecursiveUnwindUnlock unl;
-            unl.unlock(&lock_);
-            {
-                tt::AppCall app;
-                close_fn(has, 0);
-            }
-            unl.relock();
-            aul.relock();
-        }
-    }
-    void acm_close()
-    {
+    struct AcmCodec {
+        LONG refs = 1;
         HANDLE has = nullptr;
         acm_close_t close_fn = nullptr;
+        acm_hdr_t prep_fn = nullptr;
+        acm_hdr_t conv_fn = nullptr;
+        acm_hdr_t unprep_fn = nullptr;
+        acm_reset_t reset_fn = nullptr;
+        std::vector<BYTE> in_fmt, out_fmt;
+        int started = 0;
+        void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+        void release()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                HANDLE h = has;
+                acm_close_t cf = close_fn;
+                delete this;
+                if (h && cf) {
+                    tt::AppCall app;
+                    cf(h, 0);
+                }
+            }
+        }
+    };
+    tt::CallMutex acm_mu_;
+    AcmCodec *acm_codec_ = nullptr;
+    void acm_close()
+    {
+        AcmCodec *old = nullptr;
         {
             tt::UnwindLock al(acm_mu_);
-            has = acm_has_;
-            close_fn = acm_close_fn_;
-            acm_has_ = nullptr;
-            acm_in_fmt_.clear();
-            acm_out_fmt_.clear();
-            acm_started_ = false;
+            old = acm_codec_;
+            acm_codec_ = nullptr;
         }
-        if (has && close_fn) {
-            ds::BaseFilter::RecursiveUnwindUnlock unl;
-            unl.unlock(&lock_);
-            {
-                tt::AppCall app;
-                close_fn(has, 0);
-            }
-            unl.relock();
-        }
+        if (!old) return;
+        ds::BaseFilter::RecursiveUnwindUnlock unl;
+        unl.unlock(&lock_);
+        old->release();
+        unl.relock();
     }
-    bool acm_open_locked(const std::vector<BYTE> &in_fmt, const std::vector<BYTE> &out_fmt)
+    AcmCodec *acm_acquire(const std::vector<BYTE> &in_fmt, const std::vector<BYTE> &out_fmt, tt::CallRefs &arefs)
     {
-        if (in_fmt.size() < 16 || out_fmt.size() < 16) return false;
-        if (acm_has_ && acm_in_fmt_ == in_fmt && acm_out_fmt_ == out_fmt)
-            return true;
-        acm_close_locked();
+        if (in_fmt.size() < 16 || out_fmt.size() < 16) return nullptr;
+        AcmCodec *cur = nullptr;
+        AcmCodec *old = nullptr;
+        {
+            tt::UnwindLock al(acm_mu_);
+            if (acm_codec_) {
+                if (acm_codec_->in_fmt == in_fmt && acm_codec_->out_fmt == out_fmt) {
+                    cur = acm_codec_;
+                    cur->addref();
+                } else {
+                    old = acm_codec_;
+                    acm_codec_ = nullptr;
+                }
+            }
+        }
+        if (cur) {
+            arefs.hold(cur, [](void *p) { static_cast<AcmCodec *>(p)->release(); });
+            return cur;
+        }
+        if (old) old->release();
         auto fn_open = (acm_open_t)DS_API("msacm32", "acmStreamOpen");
-        acm_close_fn_ = (acm_close_t)DS_API("msacm32", "acmStreamClose");
-        acm_prep_fn_ = (acm_hdr_t)DS_API("msacm32", "acmStreamPrepareHeader");
-        acm_conv_fn_ = (acm_hdr_t)DS_API("msacm32", "acmStreamConvert");
-        acm_unprep_fn_ = (acm_hdr_t)DS_API("msacm32", "acmStreamUnprepareHeader");
-        acm_reset_fn_ = (acm_reset_t)DS_API("msacm32", "acmStreamReset");
-        if (!fn_open || !acm_close_fn_ || !acm_prep_fn_ || !acm_conv_fn_ || !acm_unprep_fn_)
-            return false;
+        auto fn_close = (acm_close_t)DS_API("msacm32", "acmStreamClose");
+        auto fn_prep = (acm_hdr_t)DS_API("msacm32", "acmStreamPrepareHeader");
+        auto fn_conv = (acm_hdr_t)DS_API("msacm32", "acmStreamConvert");
+        auto fn_unprep = (acm_hdr_t)DS_API("msacm32", "acmStreamUnprepareHeader");
+        auto fn_reset = (acm_reset_t)DS_API("msacm32", "acmStreamReset");
+        if (!fn_open || !fn_close || !fn_prep || !fn_conv || !fn_unprep)
+            return nullptr;
+        auto *ac = new (std::nothrow) AcmCodec();
+        if (!ac) return nullptr;
+        if (!tt::try_vec_grow(ac->in_fmt, in_fmt.size()) || !tt::try_vec_grow(ac->out_fmt, out_fmt.size())) {
+            delete ac;
+            return nullptr;
+        }
+        ac->in_fmt = in_fmt;
+        ac->out_fmt = out_fmt;
+        ac->close_fn = fn_close;
+        ac->prep_fn = fn_prep;
+        ac->conv_fn = fn_conv;
+        ac->unprep_fn = fn_unprep;
+        ac->reset_fn = fn_reset;
         HANDLE has = nullptr;
         UINT r;
-        { tt::AppCall app; r = fn_open(&has, nullptr, in_fmt.data(), out_fmt.data(), nullptr, 0, 0, 0); }
-        if (r != 0 || !has) return false;
-        acm_has_ = has;
-        if (!tt::try_vec_grow(acm_in_fmt_, in_fmt.size()) || !tt::try_vec_grow(acm_out_fmt_, out_fmt.size())) {
-            acm_close_locked();
-            return false;
+        { tt::AppCall app; r = fn_open(&has, nullptr, ac->in_fmt.data(), ac->out_fmt.data(), nullptr, 0, 0, 0); }
+        if (r != 0 || !has) { delete ac; return nullptr; }
+        ac->has = has;
+        arefs.hold(ac, [](void *p) { static_cast<AcmCodec *>(p)->release(); });
+        AcmCodec *drop = nullptr;
+        {
+            tt::UnwindLock l(lock_);
+            if (state_ != State_Stopped) {
+                tt::UnwindLock al(acm_mu_);
+                if (!acm_codec_) {
+                    acm_codec_ = ac;
+                    ac->addref();
+                } else if (acm_codec_->in_fmt != in_fmt || acm_codec_->out_fmt != out_fmt) {
+                    drop = acm_codec_;
+                    acm_codec_ = ac;
+                    ac->addref();
+                }
+            }
         }
-        acm_in_fmt_ = in_fmt;
-        acm_out_fmt_ = out_fmt;
-        acm_started_ = false;
-        return true;
+        if (drop) drop->release();
+        return ac;
     }
     /* FFmpeg avcodec state for CMpegAudioCodec, MPEGLayer3Decoder, and CMpegVideoCodec. */
     pthread_mutex_t mpeg_mu_ = PTHREAD_MUTEX_INITIALIZER;
@@ -5569,33 +5600,77 @@ public:
     void mpeg_flush() {}
     void mpeg_close() {}
 #endif
-    /* stream start: validated copy of the input format, ICOpen + DECOMPRESS(EX)_BEGIN once */
-    bool vfw_open_locked(const VIDEOINFOHEADER_ &out, VfwBuf &&in_bih, DWORD in_sub_d1)
+    /* stream start: borrow active codec or stage ICOpen + DECOMPRESS(EX)_BEGIN completely off-lock */
+    VfwCodec *vfw_acquire(const VIDEOINFOHEADER_ &out_vh, bool have_in, const VfwBuf &in_bih, DWORD in_sub_d1, tt::CallRefs &vrefs)
     {
         typedef void *(WINAPI *icopen_t)(DWORD, DWORD, UINT);
-        if (state_ == State_Stopped || in_bih.size() < sizeof(BITMAPINFOHEADER_)) return false;
-        vfw_in_ = std::move(in_bih);
+        VfwCodec *cur = nullptr;
+        VfwCodec *old = nullptr;
+        {
+            tt::UnwindLock vl(vfw_mu_);
+            if (vfw_codec_) {
+                if (memcmp(&vfw_codec_->out, &out_vh, sizeof(out_vh)) == 0) {
+                    cur = vfw_codec_;
+                    cur->addref();
+                } else {
+                    old = vfw_codec_;
+                    vfw_codec_ = nullptr;
+                }
+            }
+        }
+        if (cur) {
+            vrefs.hold(cur, [](void *p) { static_cast<VfwCodec *>(p)->release(); });
+            return cur;
+        }
+        if (old) old->release();
+        if (!have_in || in_bih.size() < sizeof(BITMAPINFOHEADER_)) return nullptr;
+        {
+            tt::UnwindLock l(lock_);
+            if (state_ == State_Stopped) return nullptr;
+        }
         auto fn_open = (icopen_t)DS_API("msvfw32", "ICOpen");
-        vfw_send_ = (vfw_send_t)DS_API("msvfw32", "ICSendMessage");
-        vfw_close_ = (vfw_close_t)DS_API("msvfw32", "ICClose");
-        const auto *bi = (const BITMAPINFOHEADER_ *)vfw_in_.data();
+        auto fn_send = (vfw_send_t)DS_API("msvfw32", "ICSendMessage");
+        auto fn_close = (vfw_close_t)DS_API("msvfw32", "ICClose");
+        const auto *bi = (const BITMAPINFOHEADER_ *)in_bih.data();
         DWORD fcc = bi->biCompression ? bi->biCompression : in_sub_d1;
-        if (!fn_open || !vfw_send_ || !vfw_close_ || !fcc) return false;
+        if (!fn_open || !fn_send || !fn_close || !fcc) return nullptr;
+        auto *vc = new (std::nothrow) VfwCodec();
+        if (!vc) return nullptr;
+        if (!vc->in_bih.assign(in_bih.data(), in_bih.size())) { delete vc; return nullptr; }
+        vc->send_fn = fn_send;
+        vc->close_fn = fn_close;
+        vc->out = out_vh;
+        vc->ex = has_nontrivial_rects(out_vh);
         void *hic = nullptr;
         { tt::AppCall app; hic = fn_open(0x63646976u /* 'vidc' */, fcc, 2 /* ICMODE_DECOMPRESS */); }
-        if (!hic) return false;
-        vfw_hic_ = hic;
-        vfw_out_ = out;
-        vfw_ex_ = has_nontrivial_rects(out);
-        if (vfw_ex_) {
-            ICDECOMPRESSEX_DS ex = vfw_ex_desc(0, nullptr, nullptr);
+        if (!hic) { delete vc; return nullptr; }
+        vc->hic = hic;
+        vrefs.hold(vc, [](void *p) { static_cast<VfwCodec *>(p)->release(); });
+        if (vc->ex) {
+            ICDECOMPRESSEX_DS ex = vfw_ex_desc((const BITMAPINFOHEADER_ *)vc->in_bih.data(), vc->out, 0, nullptr, nullptr);
             tt::AppCall app;
-            vfw_send_(vfw_hic_, 0x403cu /* ICM_DECOMPRESSEX_BEGIN */, (uintptr_t)&ex, sizeof(ex));
+            vc->send_fn(vc->hic, 0x403cu /* ICM_DECOMPRESSEX_BEGIN */, (uintptr_t)&ex, sizeof(ex));
         } else {
             tt::AppCall app;
-            vfw_send_(vfw_hic_, 0x400cu /* ICM_DECOMPRESS_BEGIN */, (uintptr_t)bi, (uintptr_t)&vfw_out_.bmiHeader);
+            vc->send_fn(vc->hic, 0x400cu /* ICM_DECOMPRESS_BEGIN */, (uintptr_t)vc->in_bih.data(), (uintptr_t)&vc->out.bmiHeader);
         }
-        return true;
+        VfwCodec *drop = nullptr;
+        {
+            tt::UnwindLock l(lock_);
+            if (state_ != State_Stopped) {
+                tt::UnwindLock vl(vfw_mu_);
+                if (!vfw_codec_) {
+                    vfw_codec_ = vc;
+                    vc->addref();
+                } else if (memcmp(&vfw_codec_->out, &out_vh, sizeof(out_vh)) != 0) {
+                    drop = vfw_codec_;
+                    vfw_codec_ = vc;
+                    vc->addref();
+                }
+            }
+        }
+        if (drop) drop->release();
+        return vc;
     }
     void clear_color_pending()
     {
@@ -6323,31 +6398,33 @@ public:
                     return E_POINTER;
                 DWORD flags = is_sync ? 0 : 0x08000000u /* ICDECOMPRESS_NOTKEYFRAME */;
                 if (is_preroll) flags |= 0x20000000u /* ICDECOMPRESS_PREROLL */;
-                tt::UnwindLock vl(vfw_mu_);
-                /* a dynamic output format change restarts the codec with the new target */
-                if (vfw_hic_ && memcmp(&vfw_out_, &out_vh, sizeof(out_vh))) vfw_close_locked();
-                if (vfw_hic_ || (have_in && vfw_open_locked(out_vh, std::move(in_bih), in_sub_d1))) {
-                    ((BITMAPINFOHEADER_ *)vfw_in_.data())->biSizeImage = (DWORD)(src_len > 0 ? src_len : 0);
-                    if (vfw_ex_) {
-                        ICDECOMPRESSEX_DS ex = vfw_ex_desc(flags, src_p, dst_p);
-                        tt::AppCall app;
-                        vfw_send_(vfw_hic_, 0x403eu /* ICM_DECOMPRESSEX */, (uintptr_t)&ex, sizeof(ex));
-                    } else {
-                        struct {
-                            DWORD dwFlags;
-                            const BITMAPINFOHEADER_ *lpbiInput;
-                            const void *lpInput;
-                            const BITMAPINFOHEADER_ *lpbiOutput;
-                            void *lpOutput;
-                            DWORD ckid;
-                        } icd{};
-                        icd.dwFlags = flags;
-                        icd.lpbiInput = (const BITMAPINFOHEADER_ *)vfw_in_.data();
-                        icd.lpInput = src_p;
-                        icd.lpbiOutput = &vfw_out_.bmiHeader;
-                        icd.lpOutput = dst_p;
-                        tt::AppCall app;
-                        vfw_send_(vfw_hic_, 0x400du /* ICM_DECOMPRESS */, (uintptr_t)&icd, sizeof(icd));
+                tt::CallRefs vrefs;
+                if (VfwCodec *vc = vfw_acquire(out_vh, have_in, in_bih, in_sub_d1, vrefs)) {
+                    VfwBuf frame_bih;
+                    const VfwBuf &src_bih = (have_in && in_bih.size() >= sizeof(BITMAPINFOHEADER_)) ? in_bih : vc->in_bih;
+                    if (src_bih.size() >= sizeof(BITMAPINFOHEADER_) && frame_bih.assign(src_bih.data(), src_bih.size())) {
+                        ((BITMAPINFOHEADER_ *)frame_bih.data())->biSizeImage = (DWORD)(src_len > 0 ? src_len : 0);
+                        if (vc->ex) {
+                            ICDECOMPRESSEX_DS ex = vfw_ex_desc((const BITMAPINFOHEADER_ *)frame_bih.data(), vc->out, flags, src_p, dst_p);
+                            tt::AppCall app;
+                            vc->send_fn(vc->hic, 0x403eu /* ICM_DECOMPRESSEX */, (uintptr_t)&ex, sizeof(ex));
+                        } else {
+                            struct {
+                                DWORD dwFlags;
+                                const BITMAPINFOHEADER_ *lpbiInput;
+                                const void *lpInput;
+                                const BITMAPINFOHEADER_ *lpbiOutput;
+                                void *lpOutput;
+                                DWORD ckid;
+                            } icd{};
+                            icd.dwFlags = flags;
+                            icd.lpbiInput = (const BITMAPINFOHEADER_ *)frame_bih.data();
+                            icd.lpInput = src_p;
+                            icd.lpbiOutput = &vc->out.bmiHeader;
+                            icd.lpOutput = dst_p;
+                            tt::AppCall app;
+                            vc->send_fn(vc->hic, 0x400du /* ICM_DECOMPRESS */, (uintptr_t)&icd, sizeof(icd));
+                        }
                     }
                 }
             }
@@ -6413,8 +6490,8 @@ public:
                     DWORD used = 0, made = 0;
                     bool ok_conv = false;
                     {
-                        tt::UnwindLock al(acm_mu_);
-                        if (acm_open_locked(*in_fmt.v, *out_fmt.v)) {
+                        tt::CallRefs arefs;
+                        if (AcmCodec *ac = acm_acquire(*in_fmt.v, *out_fmt.v, arefs)) {
                             ACMSTREAMHEADER_DS hdr{};
                             hdr.cbStruct = sizeof(hdr);
                             hdr.pbSrc = src_p + src_off;
@@ -6422,16 +6499,17 @@ public:
                             hdr.pbDst = dst_p;
                             hdr.cbDstLength = (DWORD)dst_cap;
                             UINT pr;
-                            { tt::AppCall app; pr = acm_prep_fn_(acm_has_, &hdr, 0); }
+                            { tt::AppCall app; pr = ac->prep_fn(ac->has, &hdr, 0); }
                             if (pr == 0) {
-                                DWORD cflags = (!acm_started_ || (disc && src_off == 0)) ? 0x10u /* ACM_STREAMCONVERTF_START */ : 0u;
+                                DWORD cflags = (!__atomic_load_n(&ac->started, __ATOMIC_ACQUIRE) || (disc && src_off == 0))
+                                    ? 0x10u /* ACM_STREAMCONVERTF_START */ : 0u;
                                 UINT cr;
-                                { tt::AppCall app; cr = acm_conv_fn_(acm_has_, &hdr, cflags); }
+                                { tt::AppCall app; cr = ac->conv_fn(ac->has, &hdr, cflags); }
                                 ok_conv = (cr == 0);
-                                if (ok_conv) acm_started_ = true;
+                                if (ok_conv) __atomic_store_n(&ac->started, 1, __ATOMIC_RELEASE);
                                 used = hdr.cbSrcLengthUsed;
                                 made = hdr.cbDstLengthUsed;
-                                { tt::AppCall app; acm_unprep_fn_(acm_has_, &hdr, 0); }
+                                { tt::AppCall app; ac->unprep_fn(ac->has, &hdr, 0); }
                             }
                         }
                     }
@@ -6855,12 +6933,23 @@ public:
         need_keyframe_ = false;
         stream_pts_ = 0;
         {
-            tt::UnwindLock al(acm_mu_);
-            if (acm_has_ && acm_reset_fn_) {
-                tt::AppCall app;
-                acm_reset_fn_(acm_has_, 0);
+            AcmCodec *ac = nullptr;
+            {
+                tt::UnwindLock al(acm_mu_);
+                if (acm_codec_) {
+                    ac = acm_codec_;
+                    ac->addref();
+                    __atomic_store_n(&ac->started, 0, __ATOMIC_RELEASE);
+                }
             }
-            acm_started_ = false;
+            if (ac) {
+                tt::CallRefs arefs;
+                arefs.hold(ac, [](void *p) { static_cast<AcmCodec *>(p)->release(); });
+                if (ac->reset_fn) {
+                    tt::AppCall app;
+                    ac->reset_fn(ac->has, 0);
+                }
+            }
         }
         mpeg_flush();
         for (auto *op : outs_) if (op->connected_locked()) op->deliver_end_flush();
@@ -7376,8 +7465,11 @@ public:
         unl.relock();
     }
 
-    void publish_outputs()
+    bool publish_outputs()
     {
+        size_t need = 0;
+        if (__builtin_add_overflow(outs_.size(), (size_t)1, &need) || !tt::try_vec_grow(pins_, need))
+            return false;
         pins_.clear();
         if (kind_ == SPLIT_MPEG1) {
             pins_.push_back(in_);
@@ -7387,6 +7479,7 @@ public:
             for (auto *o : outs_) pins_.push_back(o);
             pins_.push_back(in_);
         }
+        return true;
     }
 
     struct ByteSpan {
@@ -7430,6 +7523,11 @@ public:
         op->stop_pos_100ns_ = op->duration_100ns_;
         if (data_sz > 0) {
             PullSplitterOutPin::Packet pkt;
+            if (!tt::try_vec_grow(pkt.data, data_sz) || !tt::try_vec_grow(op->packets_, op->packets_.size() + 1)) {
+                delete op;
+                ds::mt_free(&mt);
+                return E_OUTOFMEMORY;
+            }
             pkt.data.assign(buf.begin() + (ptrdiff_t)data_off, buf.begin() + (ptrdiff_t)(data_off + data_sz));
             pkt.start = 0;
             pkt.stop = op->duration_100ns_;
@@ -7437,8 +7535,13 @@ public:
             op->packets_.push_back(std::move(pkt));
         }
         ds::mt_free(&mt);
+        if (!tt::try_vec_grow(outs_, outs_.size() + 1)) { delete op; return E_OUTOFMEMORY; }
         outs_.push_back(op);
-        publish_outputs();
+        if (!publish_outputs()) {
+            for (auto *p : outs_) delete p;
+            outs_.clear();
+            return E_OUTOFMEMORY;
+        }
         return S_OK;
     }
 
@@ -7489,6 +7592,7 @@ public:
                     memcpy(&s.rate, buf.data() + data + 24, 4);
                     memcpy(&s.length, buf.data() + data + 32, 4);
                 } else if (memcmp(buf.data() + pos, "strf", 4) == 0 && !streams.empty()) {
+                    if (!tt::try_vec_grow(streams.back().strf, csz)) return E_OUTOFMEMORY;
                     streams.back().strf.assign(buf.data() + data, buf.data() + data + csz);
                 }
                 if (step > end - data) break;
@@ -7496,7 +7600,9 @@ public:
             }
         }
         if (streams.empty()) return VFW_E_TYPE_NOT_ACCEPTED;
-        std::vector<int> pin_of(streams.size(), -1);   /* AVI stream number -> outs_ index (skipped streams: -1) */
+        std::vector<int> pin_of;
+        if (!tt::try_vec_grow(pin_of, streams.size())) return E_OUTOFMEMORY;
+        pin_of.assign(streams.size(), -1);   /* AVI stream number -> outs_ index (skipped streams: -1) */
         for (size_t idx = 0; idx < streams.size(); ++idx) {
             const auto &s = streams[idx];
             if (!s.is_vid && !s.is_aud) continue;
@@ -7553,10 +7659,16 @@ public:
                 if (!pb) { delete op; for (auto *p : outs_) delete p; outs_.clear(); return E_OUTOFMEMORY; }
                 memcpy(pb, s.strf.data(), s.strf.size() < cb ? s.strf.size() : cb);
                 auto *wf = (WAVEFORMATEX_DS *)pb;
+                size_t avail_extra = (size_t)cb - sizeof(WAVEFORMATEX_DS);
+                WORD max_extra = avail_extra > 0xFFFFu ? (WORD)0xFFFFu : (WORD)avail_extra;
+                if (wf->cbSize > max_extra) wf->cbSize = max_extra;
                 op->sample_rate_ = wf->nSamplesPerSec;
                 op->block_align_ = wf->nBlockAlign ? wf->nBlockAlign : 1;
                 mt.majortype = MEDIATYPE_Audio;
-                mt.subtype = (wf->wFormatTag == 1) ? MEDIASUBTYPE_PCM : GUID{ wf->wFormatTag, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+                if (wf->wFormatTag == 0xFFFEu && cb >= 40 && wf->cbSize >= 22)
+                    memcpy(&mt.subtype, pb + 24, sizeof(GUID));
+                else
+                    mt.subtype = (wf->wFormatTag == 1) ? MEDIASUBTYPE_PCM : GUID{ wf->wFormatTag, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
                 mt.bFixedSizeSamples = TRUE;
                 mt.lSampleSize = 1;
                 mt.formattype = kFORMAT_WaveFormatEx;
@@ -7565,12 +7677,15 @@ public:
                 op->add_type(mt);
                 ds::mt_free(&mt);
             }
+            if (!tt::try_vec_grow(outs_, outs_.size() + 1)) { delete op; for (auto *p : outs_) delete p; outs_.clear(); return E_OUTOFMEMORY; }
             pin_of[idx] = (int)outs_.size();
             outs_.push_back(op);
         }
         if (outs_.empty()) return VFW_E_TYPE_NOT_ACCEPTED;
         if (movi_off && movi_end > movi_off) {
-            std::vector<uint64_t> fidx(outs_.size(), 0);
+            std::vector<uint64_t> fidx;
+            if (!tt::try_vec_grow(fidx, outs_.size())) { for (auto *p : outs_) delete p; outs_.clear(); return E_OUTOFMEMORY; }
+            fidx.assign(outs_.size(), 0);
             size_t pos = movi_off;
             while (pos + 8 <= movi_end) {
                 DWORD csz = 0;
@@ -7584,6 +7699,11 @@ public:
                         sid = (size_t)pin_of[sid];
                         auto *op = outs_[sid];
                         PullSplitterOutPin::Packet pkt;
+                        if (!tt::try_vec_grow(pkt.data, csz) || !tt::try_vec_grow(op->packets_, op->packets_.size() + 1)) {
+                            for (auto *p : outs_) delete p;
+                            outs_.clear();
+                            return E_OUTOFMEMORY;
+                        }
                         pkt.data.assign(buf.data() + data, buf.data() + data + csz);
                         if (op->dw_rate_ > 0) {
                             pkt.start = (REFERENCE_TIME)(fidx[sid] * op->dw_scale_ * 10000000ull / op->dw_rate_);
@@ -7599,7 +7719,11 @@ public:
                 pos = data + step;
             }
         }
-        publish_outputs();
+        if (!publish_outputs()) {
+            for (auto *p : outs_) delete p;
+            outs_.clear();
+            return E_OUTOFMEMORY;
+        }
         return S_OK;
     }
 
@@ -7649,13 +7773,20 @@ public:
                         }
                     }
                     if (p < pend) {
+                        size_t chunk = pend - p;
                         if (code >= 0xE0) {
                             vid_sid = code;
                             if (pts >= 0) { if (first_v_pts < 0) first_v_pts = pts; last_v_pts = pts; }
+                            size_t need = 0;
+                            if (__builtin_add_overflow(vid_bytes.size(), chunk, &need) || !tt::try_vec_grow(vid_bytes, need))
+                                return E_OUTOFMEMORY;
                             vid_bytes.insert(vid_bytes.end(), buf.begin() + (ptrdiff_t)p, buf.begin() + (ptrdiff_t)pend);
                         } else {
                             aud_sid = code;
                             if (pts >= 0) { if (first_a_pts < 0) first_a_pts = pts; last_a_pts = pts; }
+                            size_t need = 0;
+                            if (__builtin_add_overflow(aud_bytes.size(), chunk, &need) || !tt::try_vec_grow(aud_bytes, need))
+                                return E_OUTOFMEMORY;
                             aud_bytes.insert(aud_bytes.end(), buf.begin() + (ptrdiff_t)p, buf.begin() + (ptrdiff_t)pend);
                         }
                     }
@@ -7666,10 +7797,13 @@ public:
             MPEG1WAVEFORMAT_DS mwf{};
             bool is_l3 = false;
             DWORD br = 0;
-            if (parse_mpeg1_audio_hdr(buf.data(), buf.size(), &mwf, nullptr, &is_l3, &br))
+            if (parse_mpeg1_audio_hdr(buf.data(), buf.size(), &mwf, nullptr, &is_l3, &br)) {
+                if (!tt::try_vec_grow(aud_bytes, buf.size())) return E_OUTOFMEMORY;
                 aud_bytes.assign(buf.data(), buf.data() + buf.size());
-            else
+            } else {
+                if (!tt::try_vec_grow(vid_bytes, buf.size())) return E_OUTOFMEMORY;
                 vid_bytes.assign(buf.data(), buf.data() + buf.size());
+            }
         }
         LONGLONG base_pts = -1;
         if (first_v_pts >= 0) base_pts = first_v_pts;
@@ -7732,6 +7866,10 @@ public:
                 op->stop_pos_100ns_ = op->duration_100ns_;
                 op->add_type(mt);
                 ds::mt_free(&mt);
+                if (!tt::try_vec_grow(op->packets_, 1) || !tt::try_vec_grow(outs_, outs_.size() + 1)) {
+                    delete op;
+                    return E_OUTOFMEMORY;
+                }
                 PullSplitterOutPin::Packet pkt;
                 pkt.data = std::move(vid_bytes);
                 pkt.start = (first_v_pts >= 0 && base_pts >= 0) ? (first_v_pts - base_pts) : 0;
@@ -7774,6 +7912,12 @@ public:
                     mt.pbFormat = (BYTE *)&mp3;
                     op->add_type(mt);
                 }
+                if (!tt::try_vec_grow(op->packets_, 1) || !tt::try_vec_grow(outs_, outs_.size() + 1)) {
+                    delete op;
+                    for (auto *p : outs_) delete p;
+                    outs_.clear();
+                    return E_OUTOFMEMORY;
+                }
                 PullSplitterOutPin::Packet pkt;
                 pkt.data = std::move(aud_bytes);
                 pkt.start = (first_a_pts >= 0 && base_pts >= 0) ? (first_a_pts - base_pts) : 0;
@@ -7784,7 +7928,11 @@ public:
             }
         }
         if (outs_.empty()) return VFW_E_TYPE_NOT_ACCEPTED;
-        publish_outputs();
+        if (!publish_outputs()) {
+            for (auto *p : outs_) delete p;
+            outs_.clear();
+            return E_OUTOFMEMORY;
+        }
         return S_OK;
     }
 

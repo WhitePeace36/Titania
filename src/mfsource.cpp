@@ -2310,7 +2310,7 @@ public:
                 } else if (tag == 3u /* WAVE_FORMAT_IEEE_FLOAT */) {
                     sub = MFAudioFormat_Float;
                     have_fmt = (ch > 0 && sr > 0 && (bps == 32u || bps == 64u));
-                } else if (tag == 0xFFFEu /* WAVE_FORMAT_EXTENSIBLE */ && want >= 40) {
+                } else if (tag == 0xFFFEu /* WAVE_FORMAT_EXTENSIBLE */ && want >= 40 && tt_rd16_le(fbuf + 16) >= 22) {
                     valid_bps = tt_rd16_le(fbuf + 18);
                     ch_mask = tt_rd32_le(fbuf + 20);
                     GUID sg{};

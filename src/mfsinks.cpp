@@ -24,6 +24,7 @@
 #include "util/fiber_tls.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/istream_read.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
@@ -967,12 +968,11 @@ public:
             c = (DWORD)MEDIASINK_FIXED_STREAMS | (r_->rateless() ? (DWORD)MEDIASINK_RATELESS : 0u) |
                 (r_->time_source() ? (DWORD)MEDIASINK_CAN_PREROLL : 0u);
         }
-        *caps = c;
-        return S_OK;
+        return tt::com_poke_u32_ms((uint32_t *)caps, c) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI AddStreamSink(DWORD, IMFMediaType_ *, IMFStreamSink_ **out) override
     {
-        if (out) *out = nullptr;
+        if (out && !tt::com_clear(out)) return E_POINTER;
         tt::UnwindLock l(lock_);
         return shutdown_ ? MF_E_SHUTDOWN : MF_E_STREAMSINKS_FIXED;
     }
@@ -984,34 +984,29 @@ public:
             tt::UnwindLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
         }
-        *n = 1;
-        return S_OK;
+        return tt::com_poke_u32_ms((uint32_t *)n, 1u) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetStreamSinkByIndex(DWORD i, IMFStreamSink_ **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         {
             tt::UnwindLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (i) return MF_E_INVALIDINDEX;
             stream_addref_locked();
         }
-        *out = &stream_;
-        return S_OK;
+        return tt::com_publish_owned(out, &stream_);
     }
     HRESULT WINAPI GetStreamSinkById(DWORD id, IMFStreamSink_ **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         {
             tt::UnwindLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (id) return MF_E_INVALIDSTREAMNUMBER;
             stream_addref_locked();
         }
-        *out = &stream_;
-        return S_OK;
+        return tt::com_publish_owned(out, &stream_);
     }
     HRESULT WINAPI SetPresentationClock(IMFPresentationClock_ *clock) override
     {
@@ -1456,15 +1451,13 @@ HRESULT WINAPI StreamSink::QueueEvent(MediaEventType type, const GUID &ext, HRES
 }
 HRESULT WINAPI StreamSink::GetMediaSink(IMFMediaSink_ **out)
 {
-    if (!out) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     {
         tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
         sink->grab_ref();
     }
-    *out = sink;
-    return S_OK;
+    return tt::com_publish_owned(out, sink);
 }
 HRESULT WINAPI StreamSink::GetIdentifier(DWORD *id)
 {
@@ -1473,20 +1466,18 @@ HRESULT WINAPI StreamSink::GetIdentifier(DWORD *id)
         tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
     }
-    *id = 0;
-    return S_OK;
+    return tt::com_poke_u32_ms((uint32_t *)id, 0u) ? S_OK : E_POINTER;
 }
 HRESULT WINAPI StreamSink::GetMediaTypeHandler(IMFMediaTypeHandler_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    if (!sink->r_->is_grabber()) *out = nullptr;
+    if (!sink->r_->is_grabber() && !tt_poke(out, (IMFMediaTypeHandler_ *)nullptr)) return E_POINTER;
     {
         tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
         sink->stream_addref_locked();
     }
-    *out = &sink->type_handler_;
-    return S_OK;
+    return tt::com_publish_owned(out, &sink->type_handler_, &sink->stream_);
 }
 HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
 {
@@ -5370,30 +5361,24 @@ HRESULT WINAPI ArchiveSinkEventGen::QueueEvent(MediaEventType type, const GUID &
 
 HRESULT WINAPI ArchiveStreamSink::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-    if (guid_eq(*piid, IID_IMFMediaTypeHandler)) {
-        *out = static_cast<IMFMediaTypeHandler_ *>(&type_handler_);
-        AddRef();
-        return S_OK;
-    }
+    if (guid_eq(*piid, IID_IMFMediaTypeHandler))
+        return tt::com_publish(out, static_cast<IMFMediaTypeHandler_ *>(&type_handler_), this);
     return qi(*piid, out, { &IID_IMFMediaEventGenerator, &IID_IMFStreamSink });
 }
 ULONG WINAPI ArchiveStreamSink::AddRef() { return sink_->AddRef(); }
 ULONG WINAPI TT_NOSP ArchiveStreamSink::Release() { return sink_->Release(); }
 HRESULT WINAPI ArchiveStreamSink::GetMediaSink(IMFMediaSink_ **out)
 {
-    if (!out) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     {
         tt::ScopedLock l(sink_->lock_);
         if (sink_->shutdown_ || removed_) return MF_E_STREAMSINK_REMOVED;
         sink_->grab_ref();
     }
-    *out = sink_;
-    return S_OK;
+    return tt::com_publish_owned(out, sink_);
 }
 HRESULT WINAPI ArchiveStreamSink::GetIdentifier(DWORD *id)
 {
@@ -5404,20 +5389,17 @@ HRESULT WINAPI ArchiveStreamSink::GetIdentifier(DWORD *id)
         if (sink_->shutdown_ || removed_) return MF_E_STREAMSINK_REMOVED;
         v = id_;
     }
-    *id = v;
-    return S_OK;
+    return tt::com_poke_u32_ms((uint32_t *)id, v) ? S_OK : E_POINTER;
 }
 HRESULT WINAPI ArchiveStreamSink::GetMediaTypeHandler(IMFMediaTypeHandler_ **out)
 {
-    if (!out) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     {
         tt::ScopedLock l(sink_->lock_);
         if (sink_->shutdown_ || removed_) return MF_E_STREAMSINK_REMOVED;
         AddRef();
     }
-    *out = static_cast<IMFMediaTypeHandler_ *>(&type_handler_);
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<IMFMediaTypeHandler_ *>(&type_handler_), this);
 }
 HRESULT WINAPI ArchiveStreamSink::ProcessSample(IMFSample_ *sample)
 {

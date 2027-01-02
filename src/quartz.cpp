@@ -511,9 +511,17 @@ public:
 };
 
 /* forwarders to the first filter with the interface */
+static void release_com_safe_undo(void *p);
 template <class I> I *find_iface(Graph *g, const GUID &iid);
 #define DS_FWD(I, iid, missing, name, decl, args) \
-    HRESULT WINAPI name decl override { I *i = find_iface<I>(g, iid); if (!i) return missing; HRESULT hr = i->name args; i->Release(); return hr; }
+    HRESULT WINAPI name decl override { \
+        tt::CallRefs refs; \
+        I *i = find_iface<I>(g, iid); \
+        if (!i) return missing; \
+        refs.hold(i, release_com_safe_undo); \
+        tt::AppCall app; \
+        return i->name args; \
+    }
 class BasicAudio final : public IBasicAudio_ {
 public:
     Graph *g; tt::IUnknown *u;
@@ -553,14 +561,22 @@ public:
     DS_GRAPH_UNKNOWN
     DS_GRAPH_DISPATCH(IID_IVideoWindow, IVideoWindow_, kVideoWindowTable)
     WINAPI bool in_fs() const;
-#define F(name, decl, args) HRESULT WINAPI name decl override { if (in_fs()) return (HRESULT)0x8004023B; IVideoWindow_ *i = find_iface<IVideoWindow_>(g, IID_IVideoWindow); if (!i) return E_NOINTERFACE; HRESULT hr = i->name args; i->Release(); return hr; }
+#define F(name, decl, args) HRESULT WINAPI name decl override { \
+        if (in_fs()) return (HRESULT)0x8004023B; \
+        tt::CallRefs refs; \
+        IVideoWindow_ *i = find_iface<IVideoWindow_>(g, IID_IVideoWindow); \
+        if (!i) return E_NOINTERFACE; \
+        refs.hold(i, release_com_safe_undo); \
+        tt::AppCall app; \
+        return i->name args; \
+    }
 #define P(name, T) F(put_##name, (T v), (v)) F(get_##name, (T *v), (v))
     P(Caption, BSTR) P(WindowStyle, LONG) P(WindowStyleEx, LONG) P(AutoShow, LONG) P(WindowState, LONG) P(BackgroundPalette, LONG)
     P(Visible, LONG) P(Left, LONG) P(Width, LONG) P(Top, LONG) P(Height, LONG) P(Owner, OAHWND)
     HRESULT WINAPI put_MessageDrain(OAHWND v) override;
     F(get_MessageDrain, (OAHWND *v), (v))
     F(get_BorderColor, (LONG *v), (v)) F(put_BorderColor, (LONG v), (v))
-    HRESULT WINAPI get_FullScreenMode(LONG *v) override;
+    HRESULT WINAPI TT_NOSP get_FullScreenMode(LONG *v) override;
     HRESULT WINAPI put_FullScreenMode(LONG v) override;
     F(SetWindowForeground, (LONG f), (f)) F(NotifyOwnerMessage, (OAHWND h, LONG m, LONG_PTR w, LONG_PTR l), (h, m, w, l))
     F(SetWindowPosition, (LONG l, LONG t, LONG w, LONG h), (l, t, w, h)) F(GetWindowPosition, (LONG *l, LONG *t, LONG *w, LONG *h), (l, t, w, h))
@@ -3610,24 +3626,37 @@ public:
 template <class I> I *find_iface(Graph *g, const GUID &iid)
 {
     I *found = nullptr;
-    std::vector<I *> to_release;
+    I *first = nullptr;
+    tt::CallRefs refs;
     Graph::BoxList boxes;
     LONG ver = 0;
     g->snapshot_filter_boxes(boxes.v, &ver);
     for (size_t i = 0, j = boxes.v.size(); i + 1 < j; i++, j--) std::swap(boxes.v[i], boxes.v[j - 1]);
-    I *first = nullptr;
     for (auto *b : boxes.v) {
+        if (!b || !b->f) continue;
         I *i = nullptr;
-        if (b->f->QueryInterface(iid, (void **)&i) < 0 || !i) continue;
-        std::vector<IPin_ *> ins = filter_pins(b->f, PINDIR_INPUT);
+        if (q_qi(b->f, iid, (void **)&i) < 0 || !i) continue;
+        if (!tt_probe_com_iface(i, 3, true)) { tt::com_release_safe(i); continue; }
+        refs.hold(i, release_com_safe_undo);
         bool conn = false;
-        for (auto *p : ins) conn = conn || is_connected(p);
-        release_all(ins);
-        if (conn) { if (first) to_release.push_back(first); found = i; break; }
-        if (!first) first = i; else to_release.push_back(i);
+        {
+            tt::BoxVec<IPin_ *> ins;
+            tt::CallRefs pin_refs;
+            if (ins.v) {
+                filter_pins(b->f, PINDIR_INPUT, *ins.v, pin_refs);
+                for (auto *p : *ins.v) conn = conn || is_connected(p);
+            }
+        }
+        if (conn) {
+            if (first) { refs.undo(first); first = nullptr; }
+            found = i;
+            break;
+        }
+        if (!first) first = i;
+        else refs.undo(i);
     }
     if (!found) found = first;
-    for (auto *x : to_release) x->Release();
+    if (found) refs.give(found);
     return found;
 }
 
@@ -4426,21 +4455,30 @@ WINAPI bool VideoWindow::in_fs() const
 HRESULT VideoWindow::put_MessageDrain(OAHWND v)
 {
     if (in_fs()) return (HRESULT)0x8004023B;
+    tt::CallRefs refs;
     IVideoWindow_ *i = find_iface<IVideoWindow_>(g, IID_IVideoWindow);
     if (!i) return E_NOINTERFACE;
-    HRESULT hr = i->put_MessageDrain(v);
-    i->Release();
+    refs.hold(i, release_com_safe_undo);
+    HRESULT hr;
+    { tt::AppCall app; hr = i->put_MessageDrain(v); }
+    refs.undo(i);
     if (hr >= 0) { tt::CallLock l(&g->lock_); g->fs_.last_drain = v; }
     return hr;
+}
+[[gnu::noinline]] static HRESULT get_fullscreen_mode_slow(const VideoWindow *self, LONG *v)
+{
+    tt::CallRefs refs;
+    IVideoWindow_ *vw = find_iface<IVideoWindow_>(self->g, IID_IVideoWindow);
+    if (!vw) return E_NOINTERFACE;
+    refs.hold(vw, release_com_safe_undo);
+    refs.undo(vw);
+    if (!tt_poke(v, (LONG)(self->in_fs() ? -1 : 0))) return E_POINTER;
+    return S_OK;
 }
 HRESULT VideoWindow::get_FullScreenMode(LONG *v)
 {
     if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-    IVideoWindow_ *vw = find_iface<IVideoWindow_>(g, IID_IVideoWindow);
-    if (!vw) return E_NOINTERFACE;
-    vw->Release();
-    *v = in_fs() ? -1 : 0;
-    return S_OK;
+    return get_fullscreen_mode_slow(this, v);
 }
 HRESULT VideoWindow::put_FullScreenMode(LONG v)
 {

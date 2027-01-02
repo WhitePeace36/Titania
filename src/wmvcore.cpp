@@ -1199,7 +1199,16 @@ public:
     WmStream *by_number(WORD n) { for (auto &s : streams) if (s.number == n) return &s; return nullptr; }
     WmStream *by_output(DWORD o) { return o < outputs.size() ? &streams[outputs[o]] : nullptr; }
 
-    void close() { if (IMFSourceReader_ *m = close_detach()) m->Release(); }
+    void close() { if (IMFSourceReader_ *m = close_detach()) tt::com_release_safe(m); }
+    void close_off_lock()
+    {
+        IMFSourceReader_ *old_mf = nullptr;
+        {
+            tt::UnwindLock l(lock);
+            if (is_open()) old_mf = close_detach();
+        }
+        if (old_mf) tt::com_release_safe(old_mf);
+    }
     /* detaches mf and stream refs under lock so caller releases mf (and guest IStream) off lock */
     IMFSourceReader_ *close_detach()
     {
@@ -1218,8 +1227,27 @@ public:
         return old_mf;
     }
 
-    /* a path (Unix, from tt_mf_unix_url) or an application stream; `decode` sets up the default outputs (caller hoists open_refs off lock) */
-    HRESULT open(const char *path, IStream_ *stm, bool decode, tt::CallRefs &open_refs)
+    void adopt_staged(WmCore &src)
+    {
+        mf = src.mf; src.mf = nullptr;
+        streams = std::move(src.streams);
+        outputs = std::move(src.outputs);
+        attrs = std::move(src.attrs);
+        attr_stream_counts = std::move(src.attr_stream_counts);
+        markers = std::move(src.markers);
+        scripts = std::move(src.scripts);
+        extra_codecs = std::move(src.extra_codecs);
+        duration = src.duration;
+        range_start = src.range_start;
+        range_end = src.range_end;
+        asf_rates = src.asf_rates;
+        seekable = src.seekable;
+        moved = false;
+        alloc_locked = false;
+    }
+
+    /* stages into a local unshared WmCore completely off io_lock and lock */
+    HRESULT open_staged_body(const char *path, IStream_ *stm, bool decode, tt::CallRefs &open_refs)
     {
         asf_rates = {};
         if (path && *path) {
@@ -1227,7 +1255,9 @@ public:
             if (fd < 0) {
                 if (errno == EISDIR || errno == EINVAL) return NS_E_UNRECOGNIZED_STREAM_TYPE;
             } else {
-                std::vector<BYTE> buf(65536);
+                std::vector<BYTE> buf;
+                if (!tt::try_vec_grow(buf, 65536)) { ::close(fd); return E_OUTOFMEMORY; }
+                buf.resize(65536);
                 ssize_t r;
                 do { r = ::read(fd, buf.data(), buf.size()); } while (r < 0 && errno == EINTR);
                 ::close(fd);
@@ -1243,16 +1273,17 @@ public:
             open_refs.give(stm);
             open_refs.hold(sb, [](void *p) { auto *b = static_cast<StreamBytes *>(p); b->detach(); b->Release(); });
         }
-        HRESULT hr = tt_mf_create_reader(path, sb, &mf);
+        HRESULT hr;
+        { tt::AppCall app; hr = tt_mf_create_reader(path, sb, &mf); }
         if (sb) {
             if (hr >= 0 && !asf_rates.valid && !sb->head.empty())
                 tt_asf_parse_header_rates(sb->head.data(), sb->head.size(), &asf_rates);
-            /* the plain Release (not detach) runs in ~open_refs, off the caller's lock */
             open_refs.give(sb);
             open_refs.hold(sb, [](void *p) { static_cast<StreamBytes *>(p)->Release(); });
         }
         if (hr < 0) { mf = nullptr; return hr == (HRESULT)0x80070002 ? hr : NS_E_UNRECOGNIZED_STREAM_TYPE; }
         if (!scan()) { close(); return NS_E_UNRECOGNIZED_STREAM_TYPE; }
+        if (!tt::try_vec_grow(outputs, streams.size())) { close(); return E_OUTOFMEMORY; }
         /* outputs: audio streams first, then video (Windows' numbering) */
         for (int pass = 0; pass < 2; pass++)
             for (size_t i = 0; i < streams.size(); i++)
@@ -1263,6 +1294,40 @@ public:
             if (decode) apply(s);
         }
         return S_OK;
+    }
+
+    /* a path (Unix, from tt_mf_unix_url) or an application stream; stages completely off lock */
+    HRESULT open(const char *path, IStream_ *stm, bool decode, HRESULT already_open_hr = E_UNEXPECTED_)
+    {
+        {
+            tt::UnwindLock l(lock);
+            if (is_open()) return already_open_hr;
+        }
+        tt::CallRefs open_refs;
+        WmCore *staged = new (std::nothrow) WmCore();
+        if (!staged) return E_OUTOFMEMORY;
+        open_refs.hold(staged, [](void *p) {
+            auto *c = static_cast<WmCore *>(p);
+            if (!tt_unwind_ending) c->drain_com_refs();
+            delete c;
+        });
+        staged->async = async;
+        HRESULT hr = staged->open_staged_body(path, stm, decode, open_refs);
+        if (hr < 0) return hr;
+        IMFSourceReader_ *drop_mf = nullptr;
+        {
+            tt::UnwindLock iol(io_lock);
+            tt::UnwindLock l(lock);
+            if (is_open()) {
+                drop_mf = staged->close_detach();
+                hr = already_open_hr;
+            } else {
+                adopt_staged(*staged);
+                hr = S_OK;
+            }
+        }
+        if (drop_mf) tt::com_release_safe(drop_mf);
+        return hr;
     }
 
     /* ---- output types ---- */
@@ -4319,7 +4384,7 @@ class SyncReader final : public tt::Com<SyncReader, IWMSyncReader2_> {
         if (f.compressed) return a->AllocateForStreamEx(f.number, size, out, 0, 0, 0, nullptr);
         return a->AllocateForOutputEx(f.out_num, size, out, 0, 0, 0, nullptr);
     }
-    HRESULT open(const WCHAR *path, IStream_ *stm)
+    [[gnu::noinline]] HRESULT open(const WCHAR *path, IStream_ *stm)
     {
         std::string url_s;
         if (path) {
@@ -4331,11 +4396,7 @@ class SyncReader final : public tt::Com<SyncReader, IWMSyncReader2_> {
         tt::CallRefs self_pin;
         AddRef();
         self_pin.hold(this);
-        tt::CallRefs open_refs;
-        tt::UnwindLock l(core_.lock);
-        if (core_.is_open()) return E_UNEXPECTED_;
-        tt::AppCall app;
-        return core_.open(path ? url_s.c_str() : nullptr, stm, true, open_refs);
+        return core_.open(path ? url_s.c_str() : nullptr, stm, true);
     }
 public:
     ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
@@ -5264,7 +5325,7 @@ struct AsyncState {
         }
         /* closed: stop helper threads and close core before releasing callbacks */
         stop_out_workers();
-        auto do_close = [self = this]() { tt::UnwindLock c(self->core.lock); if (self->core.is_open()) self->core.close(); };
+        auto do_close = [self = this]() { self->core.close_off_lock(); };
         if (!io_worker.call(do_close)) do_close();
         io_worker.stop();
         drop_pending();
@@ -5309,7 +5370,7 @@ struct AsyncState {
         if (rid && tl_thr_run_id == rid) tl_thr_run_id = 0;
         s->stop_out_workers();
         {
-            auto do_close = [s]() { tt::UnwindLock c(s->core.lock); if (s->core.is_open()) s->core.close(); };
+            auto do_close = [s]() { s->core.close_off_lock(); };
             if (!s->io_worker.call(do_close)) do_close();
         }
         s->io_worker.stop();
@@ -5790,7 +5851,7 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
         AsyncState *s = (AsyncState *)p;
         if (!s) return;
         s->stop_out_workers();
-        auto do_close = [s]() { tt::UnwindLock c(s->core.lock); if (s->core.is_open()) s->core.close(); };
+        auto do_close = [s]() { s->core.close_off_lock(); };
         if (!s->io_worker.call(do_close)) do_close();
         s->io_worker.stop();
     }
@@ -5835,7 +5896,7 @@ public:
         /* stop any leftover workers and close core BEFORE extracting/releasing stale callbacks */
         st_->stop_out_workers();
         {
-            auto do_close = [st = st_]() { tt::UnwindLock c(st->core.lock); if (st->core.is_open()) st->core.close(); };
+            auto do_close = [st = st_]() { st->core.close_off_lock(); };
             if (!st_->io_worker.call(do_close)) do_close();
         }
         st_->io_worker.stop();
@@ -5860,16 +5921,13 @@ public:
         HRESULT hr = E_OUTOFMEMORY;
         if (st_->io_worker.start(st_)) {
             auto do_open = [st = st_, path = saved_path, stm](HRESULT &out_hr) {
-                tt::CallRefs open_refs;
-                tt::UnwindLock c(st->core.lock);
-                if (st->core.is_open()) { out_hr = E_UNEXPECTED_; return; }
-                out_hr = st->core.open(path.empty() ? nullptr : path.c_str(), stm, true, open_refs);
+                out_hr = st->core.open(path.empty() ? nullptr : path.c_str(), stm, true);
             };
             if (!st_->io_worker.call(do_open, hr)) do_open(hr);
         }
         if (hr < 0) {
             {
-                auto do_close = [st = st_]() { tt::UnwindLock c(st->core.lock); if (st->core.is_open()) st->core.close(); };
+                auto do_close = [st = st_]() { st->core.close_off_lock(); };
                 if (!st_->io_worker.call(do_close)) do_close();
             }
             guest_guard.end();
@@ -5920,7 +5978,7 @@ public:
         if (!op_ok) {
             if (cba) refs.undo(cba);
             if (cb) refs.undo(cb);
-            auto do_close = [st = st_]() { tt::UnwindLock c(st->core.lock); if (st->core.is_open()) st->core.close(); };
+            auto do_close = [st = st_]() { st->core.close_off_lock(); };
             if (!st_->io_worker.call(do_close)) do_close();
             guest_guard.end();
             st_->io_worker.stop();
@@ -5950,7 +6008,7 @@ public:
             if (cba) refs.undo(cba);
             if (cb) refs.undo(cb);
             fail_guest.end();
-            auto do_close = [st = st_]() { tt::UnwindLock c(st->core.lock); st->core.close(); };
+            auto do_close = [st = st_]() { st->core.close_off_lock(); };
             if (!st_->io_worker.call(do_close)) do_close();
             st_->io_worker.stop();
             {
@@ -6730,9 +6788,10 @@ public:
         if (!tt_peek_guest_wstr(path, pw, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
         char *u = tt_mf_unix_url((const WCHAR *)pw.c_str());
         if (!u) return E_OUTOFMEMORY;
-        tt::CallRefs open_refs;
-        tt::UnwindLock l(core_.lock);
-        if (core_.is_open()) { free(u); return NS_E_INVALID_REQUEST; }
+        {
+            tt::UnwindLock l(core_.lock);
+            if (core_.is_open()) { free(u); return NS_E_INVALID_REQUEST; }
+        }
         int fd = tt_open_regular_ro(u);
         if (fd < 0) {
             int e = errno;
@@ -6774,7 +6833,7 @@ public:
             return ASF_E_INVALIDHEADER;
         }
         std::vector<BYTE> hdr;
-        if (!tt::try_alloc_probe((size_t)hdr_sz)) {
+        if (!tt::try_vec_grow(hdr, (size_t)hdr_sz)) {
             ::close(fd);
             free(u);
             return E_OUTOFMEMORY;
@@ -6827,13 +6886,38 @@ public:
             top_pos += osz;
         }
         ::close(fd);
-        /* Open via FFmpeg core when available (populates streams/duration/markers), then overlay exact ASF metadata */
-        (void)core_.open(u, nullptr, false, open_refs);
-        asf_parse_header_metadata(hdr.data(), hdr.size(), core_);
-        core_.editor_open = true;
-        edit_path_ = u;
+        /* Stage FFmpeg core and exact ASF metadata off core_.lock, then publish briefly under io_lock -> lock. */
+        std::string edit_path_copy;
+        size_t ulen = strlen(u);
+        if (!tt::try_str_reserve(edit_path_copy, ulen)) { free(u); return E_OUTOFMEMORY; }
+        edit_path_copy.assign(u, ulen);
         free(u);
-        return S_OK;
+        tt::CallRefs open_refs;
+        WmCore *staged = new (std::nothrow) WmCore();
+        if (!staged) return E_OUTOFMEMORY;
+        open_refs.hold(staged, [](void *p) {
+            auto *c = static_cast<WmCore *>(p);
+            if (!tt_unwind_ending) c->drain_com_refs();
+            delete c;
+        });
+        (void)staged->open_staged_body(edit_path_copy.c_str(), nullptr, false, open_refs);
+        asf_parse_header_metadata(hdr.data(), hdr.size(), *staged);
+        IMFSourceReader_ *drop_mf = nullptr;
+        HRESULT res = S_OK;
+        {
+            tt::UnwindLock iol(core_.io_lock);
+            tt::UnwindLock l(core_.lock);
+            if (core_.is_open()) {
+                drop_mf = staged->close_detach();
+                res = NS_E_INVALID_REQUEST;
+            } else {
+                core_.adopt_staged(*staged);
+                core_.editor_open = true;
+                edit_path_.swap(edit_path_copy);
+            }
+        }
+        if (drop_mf) tt::com_release_safe(drop_mf);
+        return res;
     }
     HRESULT WINAPI OpenEx(const WCHAR *path, DWORD, DWORD) override { return Open(path); }
     HRESULT WINAPI Close() override
@@ -6842,6 +6926,7 @@ public:
         AddRef();
         self_pin.hold(this);
         AllocBox *old_allocs = nullptr;
+        IMFSourceReader_ *old_mf = nullptr;
         {
             tt::UnwindLock l(core_.lock);
             if (!core_.is_open()) return S_OK;
@@ -6849,9 +6934,10 @@ public:
                 if (s.alloc_stream) { s.alloc_stream->drop_next = old_allocs; old_allocs = s.alloc_stream; s.alloc_stream = nullptr; }
                 if (s.alloc_output) { s.alloc_output->drop_next = old_allocs; old_allocs = s.alloc_output; s.alloc_output = nullptr; }
             }
-            core_.close();
+            old_mf = core_.close_detach();
             edit_path_.clear();
         }
+        if (old_mf) tt::com_release_safe(old_mf);
         while (old_allocs) { AllocBox *b = old_allocs; old_allocs = b->drop_next; b->drop_next = nullptr; b->release(); }
         return S_OK;
     }

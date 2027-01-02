@@ -1109,15 +1109,14 @@ public:
         IMFMediaType_ *native_copy = nullptr;
         IMFMediaType_ *t = nullptr;
         bool t_adopted = false;
-        {
-            UnwindLock iol(io_lock_);   /* io_lock_ -> lock_ order */
-            do {
-            Stream *s = stream(index);
-            if (!s) { res = MF_E_INVALIDSTREAMNUMBER; break; }
+        /* Snapshot immutable native type and execute all guest IMFMediaType COM calls off io_lock_. */
+        do {
             if (HRESULT nhr = tt_mf_create_media_type(&native_copy); nhr < 0) { res = nhr; break; }
             native_u.held(native_copy);
             {
                 UnwindLock l(lock_);
+                Stream *s = stream(index);
+                if (!s) { res = MF_E_INVALIDSTREAMNUMBER; break; }
                 s->native->CopyAllItems(native_copy);
             }
             GUID major, sub, nmajor, nsub;
@@ -1136,65 +1135,78 @@ public:
             bool same_native = tt_guid_eq(sub, nsub);
             if (same_native && tt_guid_eq(major, MFMediaType_Audio))
                 same_native = audio_params_match_native(type, native_copy);
-            bool new_decode = false;
+            TtAvOut *o = nullptr;
             if (same_native) {   /* the native type */
                 if (tt_mf_create_media_type(&t) < 0 || !t) { res = E_OUTOFMEMORY; break; }
                 t_u.held(t);
                 if (tt_guid_eq(major, MFMediaType_Audio)) native_copy->CopyAllItems(t);
                 { tt::AppCall app; type->CopyAllItems(t); }
-                s->swr_flushed = false;
             } else {
-                TtAvOut *o = new (std::nothrow) TtAvOut;
+                o = new (std::nothrow) TtAvOut;
                 if (!o) { res = E_OUTOFMEMORY; break; }
                 free_o.held(o);
                 HRESULT hr;
                 { tt::AppCall app; hr = tt_av_output_type(type, native_copy, o, &t); }
-                free_o.end();
-                if (hr < 0) { delete o; res = hr; break; }
+                if (hr < 0) { free_o.end(); delete o; res = hr; break; }
                 if (t) t_u.held(t);
-                if (!s->dec && !s->raw) {   /* a decoder for this stream */
-                    AVCodecParameters *cp = s->st->codecpar;
-                    const AVCodec *codec = av.avcodec_find_decoder(cp->codec_id);
-                    AVCodecContext *dc = codec ? av.avcodec_alloc_context3(codec) : nullptr;
-                    if (!codec && tt_av_raw_format(cp) != AV_PIX_FMT_NONE) s->raw = true;   /* the bundled FFmpeg has no rawvideo decoder */
-                    else if (!dc || av.avcodec_parameters_to_context(dc, cp) < 0 || av.avcodec_open2(dc, codec, nullptr) < 0) {
-                        if (dc) av.avcodec_free_context(&dc);
-                        delete o;
-                        res = MF_E_TOPO_CODEC_NOT_FOUND;
-                    } else {
-                        s->dec = dc;
+            }
+            {
+                UnwindLock iol(io_lock_);   /* io_lock_ -> lock_ order */
+                Stream *s = stream(index);
+                if (!s) {
+                    if (o) { free_o.end(); delete o; }
+                    res = MF_E_INVALIDSTREAMNUMBER;
+                    break;
+                }
+                bool new_decode = false;
+                if (same_native) {
+                    s->swr_flushed = false;
+                } else {
+                    if (!s->dec && !s->raw) {   /* a decoder for this stream */
+                        AVCodecParameters *cp = s->st->codecpar;
+                        const AVCodec *codec = av.avcodec_find_decoder(cp->codec_id);
+                        AVCodecContext *dc = codec ? av.avcodec_alloc_context3(codec) : nullptr;
+                        if (!codec && tt_av_raw_format(cp) != AV_PIX_FMT_NONE) s->raw = true;   /* the bundled FFmpeg has no rawvideo decoder */
+                        else if (!dc || av.avcodec_parameters_to_context(dc, cp) < 0 || av.avcodec_open2(dc, codec, nullptr) < 0) {
+                            if (dc) av.avcodec_free_context(&dc);
+                            free_o.end();
+                            delete o;
+                            res = MF_E_TOPO_CODEC_NOT_FOUND;
+                        } else {
+                            s->dec = dc;
+                        }
+                    }
+                    if (res >= 0) {
+                        free_o.end();
+                        delete s->out;
+                        s->out = o;
+                        new_decode = true;
+                        s->swr_flushed = false;
+                        want_dec_mft = true;
+                        is_video = s->video;
+                        nsub_saved = nsub;
                     }
                 }
                 if (res >= 0) {
-                    delete s->out;
-                    s->out = o;
-                    new_decode = true;
-                    s->swr_flushed = false;
-                    want_dec_mft = true;
-                    is_video = s->video;
-                    nsub_saved = nsub;
+                    UnwindLock l(lock_);
+                    s->decode = new_decode;
+                    if (has_bind) bind_extra_ = bind;
+                    if (has_misc) misc_flags_ = misc;
+                    drop = s->current;
+                    s->current = t;
+                    if (t) { t_u.end(); t_adopted = true; }
+                    expected_cur = t;
+                    drop_mft = s->dec_mft;
+                    s->dec_mft = nullptr;
+                    if (want_dec_mft) {
+                        if (s->native && tt_mf_create_media_type(&native_ref) >= 0 && native_ref)
+                            s->native->CopyAllItems(native_ref);
+                        if (s->current && tt_mf_create_media_type(&cur_ref) >= 0 && cur_ref)
+                            s->current->CopyAllItems(cur_ref);
+                    }
                 }
             }
-            if (res >= 0) {
-                UnwindLock l(lock_);
-                s->decode = new_decode;
-                if (has_bind) bind_extra_ = bind;
-                if (has_misc) misc_flags_ = misc;
-                drop = s->current;
-                s->current = t;
-                if (t) { t_u.end(); t_adopted = true; }
-                expected_cur = t;
-                drop_mft = s->dec_mft;
-                s->dec_mft = nullptr;
-                if (want_dec_mft) {
-                    if (s->native && tt_mf_create_media_type(&native_ref) >= 0 && native_ref)
-                        s->native->CopyAllItems(native_ref);
-                    if (s->current && tt_mf_create_media_type(&cur_ref) >= 0 && cur_ref)
-                        s->current->CopyAllItems(cur_ref);
-                }
-            }
-            } while (0);
-        }
+        } while (0);
         native_u.end();
         t_u.end();
         if (native_copy) native_copy->Release();

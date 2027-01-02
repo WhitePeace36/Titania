@@ -30758,6 +30758,17 @@ src/winhttp.cpp                        ^test_h85_p2_perf3_1440\b
 src/wgi.cpp                            ^test_h85_p2_perf3_1440\b
 src/shobj.cpp                          ^test_h85_p2_perf3_1440\b
 src/registry.cpp                       ^test_h85_p2_perf3_1440\b
+src/wmvcore.cpp                        ^test_h86_p1_wsi1_1440\b
+src/dshow_classes.cpp                  ^test_h86_p1_wsi1_1440\b
+src/mftransform.cpp                    ^test_h86_p1_wsi1_1440\b
+src/mfreader.cpp                       ^test_h86_p1_wsi1_1440\b
+src/quartz.cpp                         ^test_h86_p1_wsi1_1440\b
+src/mfsource.cpp                       ^test_h86_p1_wsi1_1440\b
+src/mfsinks.cpp                        ^test_h86_p1_wsi1_1440\b
+src/dwrite.cpp                         ^test_h86_p1_wsi1_1440\b
+src/dwrite_layout.cpp                  ^test_h86_p1_wsi1_1440\b
+src/gdi_text.cpp                       ^test_h86_p1_wsi1_1440\b
+tests/test_h86_p1_wsi1_1440.c          ^test_h86_p1_wsi1_1440\b
 tests/test_h85_p2_perf3_1440.c         ^test_h85_p2_perf3_1440\b
 src/d3drm.cpp                          ^test_h85_p3_perf6_1440\b
 src/taskschd.cpp                       ^test_h85_p3_perf6_1440\b

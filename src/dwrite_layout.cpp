@@ -60,6 +60,18 @@ static __attribute__((noinline, used)) bool WINAPI TT_NOSP dw_poke_ptr(void *dst
 {
     return tt_poke((void **)dst, v);
 }
+static __attribute__((noinline, used)) bool WINAPI TT_NOSP dw_writable_ms(void *p, size_t n)
+{
+    if (!n) return true;
+    if (!p) return false;
+    uintptr_t a = (uintptr_t)p, last = a + n - 1u;
+    if (last < a) return false;
+    for (;;) {
+        if (!tt_touch_write_byte((void *)a)) return false;
+        if ((a | 4095u) >= last) return true;
+        a = (a | 4095u) + 1u;
+    }
+}
 static inline __attribute__((always_inline)) bool probe_out_ptr(void **ppv) { return tt_probe_out_ptr_ms(ppv); }
 template <typename T> static inline bool layout_poke(T *p, T v)
 {
@@ -1274,12 +1286,34 @@ struct Analysis final : IDWriteTextAnalysisSource1 {
     }
     ULONG WINAPI AddRef() override { return 1; }
     ULONG WINAPI Release() override { return 1; }
-    HRESULT WINAPI GetTextAtPosition(UINT32 pos, const WCHAR **t, UINT32 *n) override
-    { if (pos >= text->size()) { *t = NULL; *n = 0; } else { *t = (guest_text ? guest_text : (const WCHAR *)text->data()) + pos; *n = (UINT32)text->size() - pos; } return S_OK; }
-    HRESULT WINAPI GetTextBeforePosition(UINT32 pos, const WCHAR **t, UINT32 *n) override
-    { if (!pos || pos > text->size()) { *t = NULL; *n = 0; } else { *t = guest_text ? guest_text : (const WCHAR *)text->data(); *n = pos; } return S_OK; }
+    HRESULT WINAPI TT_NOSP GetTextAtPosition(UINT32 pos, const WCHAR **t, UINT32 *n) override
+    {
+        if (!t || !n || !dw_writable_ms(t, sizeof *t) || !dw_writable_ms(n, sizeof *n)) return E_INVALIDARG;
+        size_t tlen = text ? text->size() : 0;
+        const WCHAR *out_t = pos >= tlen ? NULL : (guest_text ? guest_text : (const WCHAR *)text->data()) + pos;
+        UINT32 out_n = pos >= tlen ? 0u : (UINT32)(tlen - pos);
+        if (!layout_poke(t, out_t) || !layout_poke(n, out_n)) return E_INVALIDARG;
+        return S_OK;
+    }
+    HRESULT WINAPI TT_NOSP GetTextBeforePosition(UINT32 pos, const WCHAR **t, UINT32 *n) override
+    {
+        if (!t || !n || !dw_writable_ms(t, sizeof *t) || !dw_writable_ms(n, sizeof *n)) return E_INVALIDARG;
+        size_t tlen = text ? text->size() : 0;
+        const WCHAR *out_t = (!pos || pos > tlen) ? NULL : (guest_text ? guest_text : (const WCHAR *)text->data());
+        UINT32 out_n = (!pos || pos > tlen) ? 0u : pos;
+        if (!layout_poke(t, out_t) || !layout_poke(n, out_n)) return E_INVALIDARG;
+        return S_OK;
+    }
     int WINAPI GetParagraphReadingDirection() override { return (int)para_dir; }
-    HRESULT WINAPI GetLocaleName(UINT32 pos, UINT32 *n, const WCHAR **l) override { *n = (UINT32)text->size() - std::min<UINT32>(pos, (UINT32)text->size()); *l = guest_locale ? guest_locale : (const WCHAR *)locale->c_str(); return S_OK; }
+    HRESULT WINAPI TT_NOSP GetLocaleName(UINT32 pos, UINT32 *n, const WCHAR **l) override
+    {
+        if (!n || !l || !dw_writable_ms(n, sizeof *n) || !dw_writable_ms(l, sizeof *l)) return E_INVALIDARG;
+        UINT32 tlen = text ? (UINT32)text->size() : 0;
+        UINT32 out_n = pos < tlen ? tlen - pos : 0u;
+        const WCHAR *out_l = guest_locale ? guest_locale : (locale ? (const WCHAR *)locale->c_str() : NULL);
+        if (!layout_poke(n, out_n) || !layout_poke(l, out_l)) return E_INVALIDARG;
+        return S_OK;
+    }
     HRESULT WINAPI TT_NOSP GetNumberSubstitution(UINT32 pos, UINT32 *n, IDWriteNumberSubstitution **s) override
     {
         /* Win11 26100 (p8s3/dw_numsubst): IDWriteTextLayout does not auto-synthesize locale number substitution. */
@@ -1291,11 +1325,15 @@ struct Analysis final : IDWriteTextAnalysisSource1 {
         return S_OK;
     }
     /* the format's orientation over runs of one bidi level */
-    HRESULT WINAPI GetVerticalGlyphOrientation(UINT32 pos, UINT32 *n, int *o, UINT8 *l) override
+    HRESULT WINAPI TT_NOSP GetVerticalGlyphOrientation(UINT32 pos, UINT32 *n, int *o, UINT8 *l) override
     {
+        if (!n || !o || !l || !dw_writable_ms(n, sizeof *n) || !dw_writable_ms(o, sizeof *o) || !dw_writable_ms(l, sizeof *l))
+            return E_INVALIDARG;
         UINT32 e = pos;
         while (e < level.size() && level[e] == level[pos]) e++;
-        *n = e - pos; *o = vorient; *l = pos < level.size() ? level[pos] : 0;
+        UINT32 out_n = e - pos;
+        UINT8 out_l = pos < level.size() ? level[pos] : 0;
+        if (!layout_poke(n, out_n) || !layout_poke(o, vorient) || !layout_poke(l, out_l)) return E_INVALIDARG;
         return S_OK;
     }
 };

@@ -1551,7 +1551,9 @@ glyph rasterize_glyph(ft_file *file, FT_Size size, bool mono_render, bool synth_
     g.left = s->bitmap_left; g.top = s->bitmap_top; g.w = (int)b.width; g.h = (int)b.rows;
     g.mono = b.pixel_mode == FT_PIXEL_MODE_MONO;
     g.pitch = g.w;
-    g.bits.resize((size_t)g.w * g.h);
+    size_t nbits = (size_t)g.w * (size_t)g.h;
+    if (!tt::try_vec_grow(g.bits, nbits)) { g.w = g.h = g.pitch = 0; return g; }
+    g.bits.resize(nbits);
     for (int y = 0; y < g.h; y++)
         for (int x = 0; x < g.w; x++) {
             const uint8_t *row = b.buffer + (long)y * b.pitch;
