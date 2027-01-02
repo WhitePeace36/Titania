@@ -279,7 +279,9 @@ const ntdll_gotplt_entry *ntdll_gotplt_ptr;
 size_t ntdll_gotplt_n;
 char ntdll_so_path[PATH_MAX];
 uintptr_t ntdll_so_base;
+uintptr_t ntdll_so_hdr_hi;
 uintptr_t ntdll_so_ro_lo, ntdll_so_ro_hi;
+uintptr_t ntdll_so_relro_lo, ntdll_so_relro_hi;
 uintptr_t ntdll_so_rx_foff;
 size_t ntdll_so_rx_fsz;
 #ifdef __x86_64__
@@ -338,7 +340,7 @@ void record_shim(void *h)
         Dl_info di = {};
         if (dladdr((const void *)fn, &di) && di.dli_fbase) {
             struct phdr_scan {
-                uintptr_t fbase, rx_lo, rx_hi, rx_foff, ro_lo, ro_hi;
+                uintptr_t fbase, hdr_hi, rx_lo, rx_hi, rx_foff, ro_lo, ro_hi, relro_lo, relro_hi;
                 size_t rx_fsz;
                 char path[PATH_MAX];
                 uintptr_t jmprel, symtab, strtab;
@@ -371,12 +373,22 @@ void record_shim(void *h)
                                 s->rx_fsz = (size_t)ph.p_filesz;
                             }
                             if (hi > s->rx_hi) s->rx_hi = hi;
-                        } else if (ph.p_type == PT_LOAD && !(ph.p_flags & (PF_X | PF_W)) && (ph.p_flags & PF_R) && ph.p_vaddr > 0) {
+                        } else if (ph.p_type == PT_LOAD && !(ph.p_flags & (PF_X | PF_W)) && (ph.p_flags & PF_R)) {
                             uintptr_t lo = (uintptr_t)(info->dlpi_addr + ph.p_vaddr) & ~(uintptr_t)0xFFFu;
                             uintptr_t hi = ((uintptr_t)(info->dlpi_addr + ph.p_vaddr + ph.p_memsz) + 0xFFFu) & ~(uintptr_t)0xFFFu;
-                            if (hi > lo && !s->ro_lo) {
+                            if (ph.p_vaddr == 0) {
+                                if (hi > s->hdr_hi) s->hdr_hi = hi;
+                            } else if (hi > lo && !s->ro_lo) {
                                 s->ro_lo = lo;
                                 s->ro_hi = hi;
+                            }
+                        } else if (ph.p_type == PT_GNU_RELRO) {
+                            /* Truncate end to page boundary matching ld.so _dl_protect_relro so trailing RW .got.plt/.data is never included. */
+                            uintptr_t lo = (uintptr_t)(info->dlpi_addr + ph.p_vaddr) & ~(uintptr_t)0xFFFu;
+                            uintptr_t hi = (uintptr_t)(info->dlpi_addr + ph.p_vaddr + ph.p_memsz) & ~(uintptr_t)0xFFFu;
+                            if (hi > lo && !s->relro_lo) {
+                                s->relro_lo = lo;
+                                s->relro_hi = hi;
                             }
                         } else if (ph.p_type == PT_DYNAMIC) {
                             const ElfW(Dyn) *dyn = (const ElfW(Dyn) *)(uintptr_t)(info->dlpi_addr + ph.p_vaddr);
@@ -450,6 +462,7 @@ void record_shim(void *h)
                 }
                 return nullptr;
             };
+            uintptr_t min_gotplt_pg = 0;
             if (sc.jmprel && sc.pltrelsz && sc.symtab && sc.strtab) {
                 const ElfW(Sym) *syms = (const ElfW(Sym) *)sc.symtab;
                 const char *strs = (const char *)sc.strtab;
@@ -476,6 +489,8 @@ void record_shim(void *h)
 #endif
                     }
                     uintptr_t slot_a = sc.fbase + roff;
+                    uintptr_t slot_pg = slot_a & ~(uintptr_t)0xFFFu;
+                    if (!min_gotplt_pg || slot_pg < min_gotplt_pg) min_gotplt_pg = slot_pg;
                     void *init_v = nullptr;
                     if (!tt_peek_copy(&init_v, (const void *)slot_a, sizeof init_v)) continue;
                     const char *nm = strs + syms[rsym].st_name;
@@ -486,6 +501,13 @@ void record_shim(void *h)
             }
             if (sc.path[0]) snprintf(ntdll_so_path, sizeof ntdll_so_path, "%s", sc.path);
             __atomic_store_n(&ntdll_so_base, sc.fbase, __ATOMIC_RELEASE);
+            if (sc.hdr_hi > sc.fbase) {
+                uintptr_t h_hi = sc.hdr_hi;
+                if (sc.rx_lo && h_hi > (sc.rx_lo & ~(uintptr_t)0xFFFu))
+                    h_hi = sc.rx_lo & ~(uintptr_t)0xFFFu;
+                if (h_hi > sc.fbase)
+                    __atomic_store_n(&ntdll_so_hdr_hi, h_hi, __ATOMIC_RELEASE);
+            }
             ntdll_so_rx_foff = sc.rx_foff;
             ntdll_so_rx_fsz = sc.rx_fsz;
             if (sc.rx_lo && sc.rx_hi > sc.rx_lo) {
@@ -495,6 +517,16 @@ void record_shim(void *h)
             if (sc.ro_lo && sc.ro_hi > sc.ro_lo && (!sc.rx_hi || sc.ro_lo >= sc.rx_hi)) {
                 __atomic_store_n(&ntdll_so_ro_hi, sc.ro_hi, __ATOMIC_RELAXED);
                 __atomic_store_n(&ntdll_so_ro_lo, sc.ro_lo, __ATOMIC_RELEASE);
+            }
+            if (sc.relro_lo && sc.relro_hi > sc.relro_lo) {
+                uintptr_t r_hi = sc.relro_hi;
+                if (min_gotplt_pg && r_hi > min_gotplt_pg) r_hi = min_gotplt_pg;
+                if ((!sc.rx_hi || sc.relro_lo >= sc.rx_hi) &&
+                    (!sc.ro_hi || sc.relro_lo >= sc.ro_hi) &&
+                    r_hi > sc.relro_lo) {
+                    __atomic_store_n(&ntdll_so_relro_hi, r_hi, __ATOMIC_RELAXED);
+                    __atomic_store_n(&ntdll_so_relro_lo, sc.relro_lo, __ATOMIC_RELEASE);
+                }
             }
             if (!ntdll_gotplt_snap.empty()) {
                 __atomic_store_n(&ntdll_gotplt_ptr, ntdll_gotplt_snap.data(), __ATOMIC_RELAXED);
@@ -671,6 +703,17 @@ void tt_unixlib_ntdll_so_rodata(uintptr_t *lo, uintptr_t *hi)
 {
     uintptr_t a = __atomic_load_n(&ntdll_so_ro_lo, __ATOMIC_ACQUIRE);
     uintptr_t b = a ? __atomic_load_n(&ntdll_so_ro_hi, __ATOMIC_RELAXED) : 0;
+    if (lo) *lo = a;
+    if (hi) *hi = b;
+}
+uintptr_t tt_unixlib_ntdll_so_hdr_hi(void)
+{
+    return __atomic_load_n(&ntdll_so_hdr_hi, __ATOMIC_ACQUIRE);
+}
+void tt_unixlib_ntdll_so_relro(uintptr_t *lo, uintptr_t *hi)
+{
+    uintptr_t a = __atomic_load_n(&ntdll_so_relro_lo, __ATOMIC_ACQUIRE);
+    uintptr_t b = a ? __atomic_load_n(&ntdll_so_relro_hi, __ATOMIC_RELAXED) : 0;
     if (lo) *lo = a;
     if (hi) *hi = b;
 }

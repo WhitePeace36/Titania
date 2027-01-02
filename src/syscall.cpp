@@ -2490,6 +2490,14 @@ bool tt_syscall_is_eos_orig_teb(const void *teb)
     uint8_t *sel = __atomic_load_n(&eos_orig_sel, __ATOMIC_ACQUIRE);
     return sel && sel == (const uint8_t *)teb + 0x340;
 }
+bool tt_syscall_eos_orig_sud(const void *teb, uintptr_t *lo, uintptr_t *len, void **sel)
+{
+    if (!sud_on || !tt_syscall_is_eos_orig_teb(teb)) return false;
+    if (lo) *lo = sud_eos_len ? sud_eos_lo : sud_lo;
+    if (len) *len = sud_eos_len ? sud_eos_len : sud_len;
+    if (sel) *sel = (void *)((uint8_t *)const_cast<void *>(teb) + 0x340);
+    return true;
+}
 void tt_syscall_arm_eos_orig_thread(void *teb)
 {
     if (!sud_on) return;

@@ -6747,7 +6747,6 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
                         lo &= ~(uintptr_t)0xFFFull;
                         hi = (hi + 0xFFFu) & ~(uintptr_t)0xFFFull;
                         if (hi <= lo || wp_n >= TT_EOS_WP_MAX_RANGES) return;
-                        if (teb_pg && lo < teb_pg + 0x2000u && hi > teb_pg) return;
                         for (int j = 0; j < wp_n; j++)
                             if (lo < wp_ranges[j].hi && hi > wp_ranges[j].lo) return;
                         uint32_t np = (uint32_t)((hi - lo) >> 12);
@@ -6784,7 +6783,9 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
                         }
                     }
                     extern uintptr_t tt_unixlib_ntdll_so_base(void);
+                    extern uintptr_t tt_unixlib_ntdll_so_hdr_hi(void);
                     extern void tt_unixlib_ntdll_so_rodata(uintptr_t *lo, uintptr_t *hi);
+                    extern void tt_unixlib_ntdll_so_relro(uintptr_t *lo, uintptr_t *hi);
                     uintptr_t so_b = tt_unixlib_ntdll_so_base();
                     if (so_b && (so_b & 0xFFFu) == 0 && !tt_unixlib_is_ntdll_code((const void *)so_b))
                         add_wp(so_b, so_b + 0x1000u, so_b, PROT_READ, 3u);
@@ -6799,6 +6800,34 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
                     tt_unixlib_ntdll_so_rodata(&ro_lo, &ro_hi);
                     if (ro_lo && ro_hi > ro_lo && (ro_lo & 0xFFFu) == 0 && !tt_unixlib_is_ntdll_code((const void *)ro_lo))
                         add_wp(ro_lo, ro_hi, so_b ? so_b : ro_lo, PROT_READ, 6u);
+                    uintptr_t teb_self = 0;
+                    if (wp_teb && teb_pg && tt_peek_copy(&teb_self, wp_teb + 0x30, sizeof teb_self)) {
+                        add_wp(teb_pg, teb_pg + 0x1000u, (uintptr_t)wp_teb, PROT_READ | PROT_WRITE, 7u);
+                        extern bool tt_syscall_eos_orig_sud(const void *teb, uintptr_t *lo, uintptr_t *len, void **sel);
+                        tt_syscall_eos_orig_sud(wp_teb, &req.wp_sud_lo, &req.wp_sud_len, &req.wp_sud_sel);
+                    }
+                    uintptr_t teb378 = 0;
+                    if (wp_teb && tt_peek_copy(&teb378, wp_teb + 0x378, sizeof teb378) && teb378) {
+                        uintptr_t sf_pg = teb378 & ~(uintptr_t)0xFFFull;
+                        uintptr_t sf_probe = 0;
+                        uintptr_t req_lo = (uintptr_t)&req & ~(uintptr_t)0xFFFull;
+                        uintptr_t req_hi = ((uintptr_t)&req + sizeof req + 0xFFFu) & ~(uintptr_t)0xFFFull;
+                        uintptr_t wpr_lo = (uintptr_t)wp_ranges & ~(uintptr_t)0xFFFull;
+                        uintptr_t wpr_hi = ((uintptr_t)wp_ranges + sizeof wp_ranges + 0xFFFu) & ~(uintptr_t)0xFFFull;
+                        if (sf_pg && !(sf_pg < req_hi && sf_pg + 0x1000u > req_lo) &&
+                            !(sf_pg < wpr_hi && sf_pg + 0x1000u > wpr_lo) &&
+                            tt_peek_copy(&sf_probe, (const void *)sf_pg, sizeof sf_probe))
+                            add_wp(sf_pg, sf_pg + 0x1000u, (teb378 & 0xFFFu) == 0 ? teb378 : sf_pg, PROT_READ | PROT_WRITE, 8u);
+                    }
+                    uintptr_t so_hdr_hi = tt_unixlib_ntdll_so_hdr_hi();
+                    if (so_b && (so_b & 0xFFFu) == 0 && so_hdr_hi > so_b + 0x1000u &&
+                        !tt_unixlib_is_ntdll_code((const void *)(so_b + 0x1000u)))
+                        add_wp(so_b + 0x1000u, so_hdr_hi, so_b, PROT_READ, 9u);
+                    uintptr_t relro_lo = 0, relro_hi = 0;
+                    tt_unixlib_ntdll_so_relro(&relro_lo, &relro_hi);
+                    if (relro_lo && relro_hi > relro_lo && (relro_lo & 0xFFFu) == 0 &&
+                        !tt_unixlib_is_ntdll_code((const void *)relro_lo))
+                        add_wp(relro_lo, relro_hi, so_b ? so_b : relro_lo, PROT_READ, 10u);
                     size_t nwords = ((size_t)wp_total_pages + 63u) / 64u;
                     if (wp_n > 0 && nwords > 0 &&
                         tt::try_vec_grow(wp_bits, nwords) &&
@@ -6842,46 +6871,44 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
                     (void)eos_map_fn(&req);
                 }
                 if (req.watchpoint_diag) {
-                    static const char *const wp_tags[7] = { "ntdll", "peb", "peb_ldr", "ntdll.so", "kuser", "kuser_disp", "ntdll.so.rodata" };
+                    static const char *const wp_tags[11] = {
+                        "ntdll", "peb", "peb_ldr", "ntdll.so", "kuser", "kuser_disp", "ntdll.so.rodata",
+                        "teb", "sysframe", "so_hdr_sym", "so_relro"
+                    };
                     uint32_t total = req.wp_total_hits;
                     uint32_t rec = total < req.wp_max_hits ? total : req.wp_max_hits;
-                    if (req.watchpoint_diag == 1) {
-                        const char *phase = is_ntdll_d ? "ntdll-hdr" : "kb-hdr";
-                        uint32_t show = rec < 64u ? rec : 64u;
-                        tt_log("eos-diag(watchpoint:%s): total=%u recorded=%u ranges=%d\n", phase, total, rec, req.wp_n_ranges);
-                        for (uint32_t hi = 0; hi < show; hi++) {
-                            const tt_eos_wp_hit &h = req.wp_hits[hi];
-                            const char *tg = h.tag_id < 7u ? wp_tags[h.tag_id] : "?";
-                            tt_log("eos-diag(watchpoint:%s): [%u] %s+0x%lx fault=0x%lx rip=0x%lx w=%u\n",
-                                   phase, hi, tg, (unsigned long)h.offset, (unsigned long)h.fault_addr,
-                                   (unsigned long)h.rip, (unsigned)((h.err_code & 2u) != 0));
-                        }
-                        if (total > show)
-                            tt_log("eos-diag(watchpoint:%s): ... (%u more hits omitted, total=%u)\n", phase, total - show, total);
-                    } else {
-                        uint32_t hdr_tot = req.wp_sec_hits[0];
-                        uint32_t sec_tot = total >= hdr_tot ? (total - hdr_tot) : 0u;
-                        tt_log("eos-diag(watchpoint:k32-hdr): total=%u ranges=%d\n", hdr_tot, req.wp_n_ranges);
-                        uint32_t shown_h = 0, shown_s = 0;
+                    auto log_phase = [&](const char *phase, int8_t want_sec, uint32_t ptot) {
+                        tt_log("eos-diag(watchpoint:%s): total=%u ranges=%d\n", phase, ptot, req.wp_n_ranges);
+                        uint32_t shown = 0;
                         for (uint32_t hi = 0; hi < rec; hi++) {
                             const tt_eos_wp_hit &h = req.wp_hits[hi];
-                            if (h.sec_idx >= 0) continue;
-                            if (shown_h < 64u) {
-                                const char *tg = h.tag_id < 7u ? wp_tags[h.tag_id] : "?";
-                                tt_log("eos-diag(watchpoint:k32-hdr): [%u] %s+0x%lx fault=0x%lx rip=0x%lx w=%u\n",
-                                       shown_h, tg, (unsigned long)h.offset, (unsigned long)h.fault_addr,
+                            if (h.sec_idx != want_sec) continue;
+                            if (shown < 64u) {
+                                const char *tg = h.tag_id < 11u ? wp_tags[h.tag_id] : "?";
+                                tt_log("eos-diag(watchpoint:%s): [%u] %s+0x%lx fault=0x%lx rip=0x%lx w=%u\n",
+                                       phase, shown, tg, (unsigned long)h.offset, (unsigned long)h.fault_addr,
                                        (unsigned long)h.rip, (unsigned)((h.err_code & 2u) != 0));
                             }
-                            shown_h++;
+                            shown++;
                         }
-                        if (hdr_tot > 64u)
-                            tt_log("eos-diag(watchpoint:k32-hdr): ... (%u more hits omitted, total=%u)\n", hdr_tot - 64u, hdr_tot);
+                        if (ptot > 64u)
+                            tt_log("eos-diag(watchpoint:%s): ... (%u more hits omitted, total=%u)\n", phase, ptot - 64u, ptot);
+                    };
+                    if (req.watchpoint_diag == 1) {
+                        log_phase(is_ntdll_d ? "ntdll-hdr" : "kb-hdr", -1, req.wp_sec_hits[0]);
+                        log_phase(is_ntdll_d ? "ntdll-mprot" : "kb-mprot", -2, req.wp_mprot_hits);
+                    } else {
+                        log_phase("k32-hdr", -1, req.wp_sec_hits[0]);
+                        uint32_t sec_tot = 0u;
+                        for (int si = 0; si < req.nsecs && si < TT_EOS_MAX_SECS; si++)
+                            sec_tot += req.wp_sec_hits[1 + si];
                         tt_log("eos-diag(watchpoint:k32-sec): total=%u secs=%d ranges=%d\n", sec_tot, req.nsecs, req.wp_n_ranges);
+                        uint32_t shown_s = 0;
                         for (uint32_t hi = 0; hi < rec; hi++) {
                             const tt_eos_wp_hit &h = req.wp_hits[hi];
                             if (h.sec_idx < 0) continue;
                             if (shown_s < 64u) {
-                                const char *tg = h.tag_id < 7u ? wp_tags[h.tag_id] : "?";
+                                const char *tg = h.tag_id < 11u ? wp_tags[h.tag_id] : "?";
                                 tt_log("eos-diag(watchpoint:k32-sec): [%u] sec=%d %s+0x%lx fault=0x%lx rip=0x%lx w=%u\n",
                                        shown_s, (int)h.sec_idx, tg, (unsigned long)h.offset, (unsigned long)h.fault_addr,
                                        (unsigned long)h.rip, (unsigned)((h.err_code & 2u) != 0));
@@ -6890,6 +6917,7 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
                         }
                         if (sec_tot > 64u)
                             tt_log("eos-diag(watchpoint:k32-sec): ... (%u more hits omitted, total=%u)\n", sec_tot - 64u, sec_tot);
+                        log_phase("k32-mprot", -2, req.wp_mprot_hits);
                     }
                 }
                 if (req.executed) {

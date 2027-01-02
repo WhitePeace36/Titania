@@ -11704,7 +11704,7 @@ leaked = re.findall(r"\b__tt_\w+", dynsym)
 if leaked:
     fail("%s leaked __tt_* in .dynsym: %r" % (ntso, leaked))
 base_env = os.environ.copy()
-for k in ("EAC_LAUNCHERDIR", "TITANIA_EAC", "TITANIA_DEBUG", "TITANIA_LOG", "TITANIA_EOS_DIAG", "LD_PRELOAD", "TT_V19_LOG", "TT_V19_TARGET", "TT_V19_STRICT_P5", "TT_V19_STRICT_P6", "TT_V19_STRICT_P10", "TT_V19_LOG_LDR", "TT_V19_LOG_P25", "TT_V19_LOG_P26", "TT_V19_LOG_P27", "TT_V19_LOG_P28", "TT_V19_LOG_P29", "TT_V19_LOG_P30", "TT_V19_LOG_P31", "TT_V19_LOG_P32", "TT_V19_LOG_P33", "TT_V19_P32_SYNTH_PATCH", "TT_V19_P33_WP_READ"):
+for k in ("EAC_LAUNCHERDIR", "TITANIA_EAC", "TITANIA_DEBUG", "TITANIA_LOG", "TITANIA_EOS_DIAG", "LD_PRELOAD", "TT_V19_LOG", "TT_V19_TARGET", "TT_V19_STRICT_P5", "TT_V19_STRICT_P6", "TT_V19_STRICT_P10", "TT_V19_LOG_LDR", "TT_V19_LOG_P25", "TT_V19_LOG_P26", "TT_V19_LOG_P27", "TT_V19_LOG_P28", "TT_V19_LOG_P29", "TT_V19_LOG_P30", "TT_V19_LOG_P31", "TT_V19_LOG_P32", "TT_V19_LOG_P33", "TT_V19_P32_SYNTH_PATCH", "TT_V19_P33_WP_READ", "TT_V19_P36_WP_READ"):
     base_env.pop(k, None)
 base_env.update({"WAYLAND_DISPLAY": "titania-none-%d" % os.getpid(), "PIPEWIRE_REMOTE": "titania-no-such-server", "TITANIA_STRICT": "1"})
 exe = os.path.abspath("test_bodycam_p33_1440.exe")
@@ -11714,9 +11714,12 @@ td = tempfile.mkdtemp(prefix="tt-p33-")
 try:
     if not x64:
         e32 = base_env.copy()
-        e32.update({"EAC_LAUNCHERDIR": "/nowhere"})
+        d32_log = os.path.join(td, "d32.log")
+        e32.update({"EAC_LAUNCHERDIR": "/nowhere", "TITANIA_EOS_DIAG": "2", "TITANIA_DEBUG": "1", "TITANIA_LOG": d32_log})
         r32 = subprocess.run([os.path.abspath("../titania"), exe, "--eos-p33"], env=e32, capture_output=True, text=True)
-        if r32.returncode != 0: fail("i386 --eos-p33 failed rc=%d out=%r err=%r" % (r32.returncode, r32.stdout, r32.stderr))
+        if r32.returncode != 0: fail("i386 --eos-p33 DIAG=2 failed rc=%d out=%r err=%r" % (r32.returncode, r32.stdout, r32.stderr))
+        d32_txt = open(d32_log).read() if os.path.exists(d32_log) else ""
+        if "eos-diag(watchpoint" in d32_txt: fail("i386 unexpected watchpoint log:\n%s" % d32_txt[-800:])
         st32_log = os.path.join(td, "st32.log")
         est32 = e32.copy(); est32["TITANIA_LOG"] = st32_log
         rst32 = subprocess.run([os.path.abspath("../titania"), exe, "--self-ntterm"], env=est32, capture_output=True, text=True)
@@ -11783,6 +11786,32 @@ try:
         fail("EOS --self-ntterm rc=%d expected 0x33 log=%r" % (rst.returncode, st_txt))
     if "self-NtTerminateProcess(code=0x33) from test_bodycam_p33_1440.exe+0x" not in st_txt:
         fail("EOS --self-ntterm failed to unwrap ntdll.so .Lsvc_dispatch:\n%s" % st_txt)
+    # 5. Pass 36 expanded watchpoints (TEB, sysframe, so_hdr_sym, so_relro, mprotect(RX))
+    lg36 = os.path.join(td, "v19_36.log"); dbg36 = os.path.join(td, "dbg_36.log")
+    e36 = e0.copy()
+    e36.update({"TITANIA_EOS_DIAG": "2", "TITANIA_LOG": dbg36, "TT_V19_LOG": lg36, "TT_V19_P36_WP_READ": "1"})
+    r36 = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"),
+                          exe, "--eos-p33", "--check-maps"], env=e36, capture_output=True, text=True)
+    l36 = open(lg36).read() if os.path.exists(lg36) else ""
+    d36 = open(dbg36).read() if os.path.exists(dbg36) else ""
+    if r36.returncode != 0:
+        fail("P36 DIAG=2 failed rc=%d out=%r err=%r v19=%r dbg=%r" % (r36.returncode, r36.stdout, r36.stderr, l36, d36[-1500:]))
+    m36 = re.search(r"V19_P36_WP_MMAP teb_ok=1 sf_rip=0x([0-9a-f]+) sf_id=0x28 sym_ok=1 relro=0x([0-9a-f]+)", l36)
+    if not m36 or int(m36.group(1), 16) == 0 or int(m36.group(2), 16) == 0:
+        fail("bad or missing V19_P36_WP_MMAP in v19_36.log:\n%s" % l36)
+    for dll in ("ntdll.dll", "kernel32.dll", "kernelbase.dll"):
+        want_mp = "V19_P36_WP_MPROT %s teb_ok=1 sf_ok=1 sym_ok=1 relro_ok=1" % dll
+        if want_mp not in l36:
+            fail("missing %r in v19_36.log:\n%s" % (want_mp, l36))
+    for want in ("eos-diag(watchpoint:ntdll-mprot): total=", "eos-diag(watchpoint:k32-mprot): total=",
+                 "eos-diag(watchpoint:kb-mprot): total=",
+                 " teb+0x30 ", " sysframe+0x70 ", " so_hdr_sym+0x", " so_relro+0x"):
+        if want not in d36:
+            fail("missing %r in P36 DIAG=2 log:\n%s" % (want, d36[-2500:]))
+    for phase in ("ntdll-mprot", "k32-mprot", "kb-mprot"):
+        for tg in (" teb+0x30 ", " sysframe+0x70 ", " so_hdr_sym+0x", " so_relro+0x"):
+            if not any(("eos-diag(watchpoint:%s):" % phase) in ln and tg in ln for ln in d36.splitlines()):
+                fail("missing %s hit for %s in P36 DIAG=2 log:\n%s" % (tg.strip(), phase, d36[-2500:]))
 finally:
     shutil.rmtree(td, ignore_errors=True)
 print("TEST_BODYCAM_P33_1440 OK")

@@ -63,20 +63,25 @@ static int check_ntdll_so_hdr_perm(void)
     FILE *f = fopen("Z:\\proc\\self\\maps", "rb");
     if (!f) return 0;
     char line[1024];
-    int ok = 0;
+    int ok = 0, r_vmas = 0, none_vmas = 0;
     while (fgets(line, sizeof line, f)) {
         unsigned long long lo = 0, hi = 0, off = 0;
         char perms[16] = "";
         if (sscanf(line, "%llx-%llx %15s %llx", &lo, &hi, perms, &off) == 4 &&
-            off == 0 && strstr(line, "ntdll.so") != NULL) {
-            ok = (strcmp(perms, "r--p") == 0) ? 1 : -1;
-            CHECK(ok == 1, "ntdll.so+0x0 perm='%s' expected 'r--p'", perms);
-            break;
+            strstr(line, "ntdll.so") != NULL) {
+            if (strcmp(perms, "---p") == 0) none_vmas++;
+            if (strcmp(perms, "r--p") == 0) r_vmas++;
+            if (off == 0) {
+                ok = (strcmp(perms, "r--p") == 0 && (hi - lo) >= 0x2000ull) ? 1 : -1;
+                CHECK(ok == 1, "ntdll.so+0x0 perm='%s' span=0x%llx expected 'r--p' >=0x2000", perms, hi - lo);
+            }
         }
     }
     fclose(f);
     CHECK(ok == 1, "ntdll.so offset-0 mapping not found in /proc/self/maps");
-    return ok == 1;
+    CHECK(none_vmas == 0, "ntdll.so left %d PROT_NONE VMAs", none_vmas);
+    CHECK(r_vmas >= 3, "ntdll.so r--p VMAs=%d expected >=3 (hdr+sym, rodata, relro)", r_vmas);
+    return ok == 1 && none_vmas == 0 && r_vmas >= 3;
 }
 #endif
 
@@ -182,6 +187,13 @@ int main(int argc, char **argv)
         }
         uint8_t *teb = NULL;
         __asm__ volatile("movq %%gs:0x30, %0" : "=r"(teb));
+        CHECK(teb != NULL, "EOS TEB == NULL");
+        if (teb) {
+            check_map_perm((uintptr_t)teb, "rw-p", "TEB");
+            uintptr_t sf = *(const uintptr_t *)(teb + 0x378);
+            CHECK(sf != 0u, "EOS TEB+0x378 == NULL");
+            if (sf) check_map_perm(sf, "rw-p", "syscall_frame");
+        }
         uintptr_t peb = teb ? *(const uintptr_t *)(teb + 0x60) : 0u;
         CHECK(peb == 0x7FFDF000ull, "EOS PEB=0x%llx != 0x7FFDF000", (unsigned long long)peb);
         if (peb) check_map_perm(peb, "rw-p", "PEB");

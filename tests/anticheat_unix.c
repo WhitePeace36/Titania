@@ -275,7 +275,7 @@ static void **v19_got_munmap;
 static int v19_p32_got_all_libc, v19_p32_sa_libc, v19_p32_sm_libc, v19_p32_no_tt;
 static volatile int v19_p32_teb128k_seen, v19_p32_ptracer_seen;
 static int v19_armed, v19_pre_pe, v19_prctl3, v19_ntdll_hdr, v19_k32_hdr, v19_main_exe_hdr;
-static uintptr_t v19_ntso_rx_lo, v19_ntso_rx_hi, v19_ntso_base, v19_ntso_ro_lo;
+static uintptr_t v19_ntso_rx_lo, v19_ntso_rx_hi, v19_ntso_base, v19_ntso_ro_lo, v19_ntso_relro_lo, v19_ntso_dynsym;
 static void *v19_ntso_ucall, *v19_ntso_scall, *v19_ntso_ufuncs;
 static int v19_ntso_non_ff25;
 static uintptr_t v19_res_addr;
@@ -401,7 +401,7 @@ static int v19_patch_nt_stub(uint8_t *fn, void *dst_fn)
 }
 struct v19_phdr_res {
     int found, has_pfx, has_libc, has_stdcxx, has_textrel, is_libwine, has_symbolic;
-    uintptr_t rx_lo, rx_hi, ro_lo;
+    uintptr_t rx_lo, rx_hi, ro_lo, relro_lo, dynsym;
     int p31_plt8_ok, p31_gotplt_rw_ok, p31_no_bind_now;
     int p32_got_all_libc, p32_sa_libc, p32_sm_libc, p32_tt_exports;
     void **got_mmap;
@@ -458,8 +458,11 @@ static int v19_check_ntdll_phdr(struct dl_phdr_info *info, size_t size, void *da
             rw_lo = (uintptr_t)(info->dlpi_addr + ph->p_vaddr);
             rw_hi = rw_lo + (uintptr_t)ph->p_memsz;
         }
-        if (ph->p_type == PT_GNU_RELRO)
+        if (ph->p_type == PT_GNU_RELRO) {
+            uintptr_t rlo = (uintptr_t)(info->dlpi_addr + ph->p_vaddr) & ~(uintptr_t)0xFFFull;
             relro_end = (uintptr_t)(info->dlpi_addr + ph->p_vaddr + ph->p_memsz);
+            if (!r->relro_lo && (relro_end & ~(uintptr_t)0xFFFull) > rlo) r->relro_lo = rlo;
+        }
     }
     for (Elf64_Half i = 0; i < info->dlpi_phnum; i++) {
         const Elf64_Phdr *ph = &info->dlpi_phdr[i];
@@ -474,7 +477,7 @@ static int v19_check_ntdll_phdr(struct dl_phdr_info *info, size_t size, void *da
                 uintptr_t p = (uintptr_t)d->d_un.d_ptr;
                 uintptr_t fp = (p && p < (uintptr_t)info->dlpi_addr) ? (uintptr_t)info->dlpi_addr + p : p;
                 if (d->d_tag == DT_STRTAB) strtab = (const char *)fp;
-                else if (d->d_tag == DT_SYMTAB) symtab = (const Elf64_Sym *)fp;
+                else if (d->d_tag == DT_SYMTAB) { symtab = (const Elf64_Sym *)fp; if (!r->dynsym) r->dynsym = fp; }
                 else if (d->d_tag == DT_JMPREL) jmprel = (const Elf64_Rela *)fp;
                 else if (d->d_tag == DT_PLTRELSZ) pltrelsz = (size_t)d->d_un.d_val;
                 else if (d->d_tag == DT_HASH) sysv_hash = (const uint32_t *)fp;
@@ -607,6 +610,10 @@ void *dlopen(const char *path, int flags)
                 __atomic_store_n(&v19_ntso_rx_hi, pr.rx_hi, __ATOMIC_RELEASE);
                 if (pr.ro_lo && (!pr.rx_hi || pr.ro_lo >= pr.rx_hi))
                     __atomic_store_n(&v19_ntso_ro_lo, pr.ro_lo, __ATOMIC_RELEASE);
+                if (pr.relro_lo && (!pr.rx_hi || pr.relro_lo >= pr.rx_hi))
+                    __atomic_store_n(&v19_ntso_relro_lo, pr.relro_lo, __ATOMIC_RELEASE);
+                if (pr.dynsym)
+                    __atomic_store_n(&v19_ntso_dynsym, pr.dynsym, __ATOMIC_RELEASE);
                 {
                     Dl_info di33;
                     memset(&di33, 0, sizeof di33);
@@ -825,6 +832,21 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                                  (unsigned)mz34, (unsigned long)dv);
                         v19_log_line(logp, line);
                     }
+                }
+                if (getenv("TT_V19_P36_WP_READ") && off == 0 && orig && p3 && gs_ok && !strcmp(dll, "kernel32.dll")) {
+                    uintptr_t teb_self36 = *(const volatile uintptr_t *)(gs + 0x30);
+                    uint8_t *sf36 = *(uint8_t **)(gs + 0x378);
+                    uint64_t sf_rip36 = sf36 ? *(const volatile uint64_t *)(sf36 + 0x70) : 0ull;
+                    uint32_t sf_id36 = sf36 ? *(const volatile uint32_t *)(sf36 + 0xb0) : 0u;
+                    uintptr_t dynsym36 = __atomic_load_n(&v19_ntso_dynsym, __ATOMIC_ACQUIRE);
+                    uintptr_t relro36 = __atomic_load_n(&v19_ntso_relro_lo, __ATOMIC_ACQUIRE);
+                    uint32_t sym_v36 = dynsym36 ? *(const volatile uint32_t *)(dynsym36 + 24u) : 0u;
+                    uint64_t rel_v36 = relro36 ? *(const volatile uint64_t *)(relro36 + 0x1000u) : 0ull;
+                    snprintf(line, sizeof line, "V19_P36_WP_MMAP teb_ok=%d sf_rip=0x%llx sf_id=0x%x sym_ok=%d relro=0x%llx\n",
+                             teb_self36 == gs ? 1 : 0, (unsigned long long)sf_rip36, (unsigned)sf_id36,
+                             dynsym36 != 0 ? 1 : 0, (unsigned long long)rel_v36);
+                    (void)sym_v36;
+                    v19_log_line(logp, line);
                 }
                 if (getenv("TT_V19_P33_WP_READ") && off == 0 && orig && p3 && gs_ok && !strcmp(dll, "kernel32.dll")) {
                     uint8_t *peb33 = *(uint8_t **)(gs + 0x60);
@@ -1705,6 +1727,30 @@ int mprotect(void *addr, size_t len, int prot)
                 snprintf(line, sizeof line, "V19_MPROTECT %s off=0x%lx len=0x%lx prot=%d caller_ntso=%d\n",
                          v19_last_dll, (unsigned long)((uintptr_t)addr - res_addr), (unsigned long)len, prot, caller_ntso);
                 v19_log_line(logp, line);
+                if (getenv("TT_V19_P36_WP_READ") && prot == (PROT_READ | PROT_EXEC) &&
+                    (!strcmp(v19_last_dll, "ntdll.dll") || !strcmp(v19_last_dll, "kernel32.dll") ||
+                     !strcmp(v19_last_dll, "kernelbase.dll"))) {
+                    unsigned long gs36 = 0;
+                    int teb_ok36 = 0, sf_ok36 = 0;
+                    if (syscall(SYS_arch_prctl, ARCH_GET_GS, &gs36) == 0 && gs36) {
+                        teb_ok36 = (*(const volatile uintptr_t *)(gs36 + 0x30) == gs36) ? 1 : 0;
+                        uint8_t *sf36 = *(uint8_t **)(gs36 + 0x378);
+                        if (sf36) {
+                            volatile uint64_t sf_v = *(const volatile uint64_t *)(sf36 + 0x70);
+                            (void)sf_v;
+                            sf_ok36 = 1;
+                        }
+                    }
+                    uintptr_t dynsym36 = __atomic_load_n(&v19_ntso_dynsym, __ATOMIC_ACQUIRE);
+                    uintptr_t relro36 = __atomic_load_n(&v19_ntso_relro_lo, __ATOMIC_ACQUIRE);
+                    int sym_ok36 = 0, rel_ok36 = 0;
+                    if (dynsym36) { volatile uint32_t v = *(const volatile uint32_t *)(dynsym36 + 24u); (void)v; sym_ok36 = 1; }
+                    if (relro36) { volatile uint64_t v = *(const volatile uint64_t *)(relro36 + 0x1000u); (void)v; rel_ok36 = 1; }
+                    char mp36[192];
+                    snprintf(mp36, sizeof mp36, "V19_P36_WP_MPROT %s teb_ok=%d sf_ok=%d sym_ok=%d relro_ok=%d\n",
+                             v19_last_dll, teb_ok36, sf_ok36, sym_ok36, rel_ok36);
+                    v19_log_line(logp, mp36);
+                }
                 v19_in_hook = 0;
             } else if (!v19_last_dll[0] && getenv("TT_V19_LOG_P26")) {
                 v19_in_hook = 1;
