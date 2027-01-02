@@ -17,8 +17,10 @@
 #include "display.h"
 #include "user.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/nosuspend.h"
 #include "util/plain_lock.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include <dlfcn.h>
 #include <elf.h>
@@ -291,7 +293,7 @@ static bool host_get_monitor_info(void *hmon, uint16_t name32[32], int32_t rect[
         tt_display_mon dm = {};
         tt_display_monitor(idx, &dm);
         if (dm.edid_ok && dm.edid_len > 0 && dm.edid_len <= (int)sizeof dm.edid) {
-            tt::ScopedLock l(g_edid_lock);
+            tt::SysvScopedLock l(g_edid_lock);
             auto *cache = edid_cache();
             auto it = cache->find(m->id);
             CachedEdid *ce = (it != cache->end()) ? it->second : nullptr;
@@ -512,7 +514,7 @@ static bool host_wait_handle(void *h, uint32_t timeout_ms)
 static int32_t host_create_dxgi_factory1(const void *iid, void **out)
 {
     if (!iid || !out) return (int32_t)0x80070057u; /* E_INVALIDARG */
-    *out = nullptr;
+    if (!tt_mem_readable(iid, 16) || !tt_probe_out_ptr_ms(out)) return (int32_t)0x80004003u; /* E_POINTER */
     tt_ensure_thread();
     DWORD err = 0;
     tt_module *m = tt_load_library("dxgi.dll", &err);
@@ -689,7 +691,7 @@ static bool load_stack_if_enabled(int s)
 
     std::string path = native_so_path(s);
 
-    tt::ScopedLock lk(g_native_lock);
+    tt::SysvScopedLock lk(g_native_lock);
     st = __atomic_load_n(&g_stacks[s].state, __ATOMIC_RELAXED);
     if (st != 0) return st > 0;
 

@@ -10,6 +10,7 @@
 #include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/endian.h"
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
@@ -2102,13 +2103,13 @@ struct LibReflType final : ID3D11ShaderReflectionType_ {
         }
         return raw;
     }
-    HRESULT WINAPI GetDesc(D3D11_SHADER_TYPE_DESC_ *desc) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetDesc(D3D11_SHADER_TYPE_DESC_ *desc) override
     {
-        if (!desc || !data || !tt_mem_writable(desc, sizeof(*desc))) return E_INVALIDARG;
-        *desc = data->desc;
-        desc->Offset = offset_override;
-        desc->Name = data->name.empty() ? nullptr : data->name.c_str();
-        return S_OK;
+        if (!desc || !data) return E_INVALIDARG;
+        D3D11_SHADER_TYPE_DESC_ tmp = data->desc;
+        tmp.Offset = offset_override;
+        tmp.Name = data->name.empty() ? nullptr : data->name.c_str();
+        return tt_poke_copy(desc, &tmp, sizeof(tmp)) ? S_OK : E_INVALIDARG;
     }
     ID3D11ShaderReflectionType_ *WINAPI GetMemberTypeByIndex(UINT i) override
     { return i < member_objs.size() ? member_objs[i] : (ID3D11ShaderReflectionType_ *)&g_invalid_type; }
@@ -2145,19 +2146,20 @@ struct LibReflVar final : ID3D11ShaderReflectionVariable_ {
     const parsed_var *v = nullptr;
     ID3D11ShaderReflectionConstantBuffer_ *cb = nullptr;
     LibReflType *type_obj = nullptr;
-    HRESULT WINAPI GetDesc(D3D11_SHADER_VARIABLE_DESC_ *desc) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetDesc(D3D11_SHADER_VARIABLE_DESC_ *desc) override
     {
-        if (!desc || !v || !tt_mem_writable(desc, sizeof(*desc))) return E_INVALIDARG;
-        desc->Name = v->name.c_str();
-        desc->StartOffset = v->start_offset;
-        desc->Size = v->size;
-        desc->uFlags = v->flags;
-        desc->DefaultValue = v->default_val.size() == 0 ? nullptr : (void *)v->default_val.data();
-        desc->StartTexture = v->start_tex;
-        desc->TextureSize = v->tex_size;
-        desc->StartSampler = v->start_samp;
-        desc->SamplerSize = v->samp_size;
-        return S_OK;
+        if (!desc || !v) return E_INVALIDARG;
+        D3D11_SHADER_VARIABLE_DESC_ tmp{};
+        tmp.Name = v->name.c_str();
+        tmp.StartOffset = v->start_offset;
+        tmp.Size = v->size;
+        tmp.uFlags = v->flags;
+        tmp.DefaultValue = v->default_val.size() == 0 ? nullptr : (void *)v->default_val.data();
+        tmp.StartTexture = v->start_tex;
+        tmp.TextureSize = v->tex_size;
+        tmp.StartSampler = v->start_samp;
+        tmp.SamplerSize = v->samp_size;
+        return tt_poke_copy(desc, &tmp, sizeof(tmp)) ? S_OK : E_INVALIDARG;
     }
     ID3D11ShaderReflectionType_ *WINAPI GetType() override { return type_obj ? (ID3D11ShaderReflectionType_ *)type_obj : &g_invalid_type; }
     ID3D11ShaderReflectionConstantBuffer_ *WINAPI GetBuffer() override { return cb ? cb : &g_invalid_cb; }
@@ -2185,15 +2187,16 @@ struct LibReflCB final : ID3D11ShaderReflectionConstantBuffer_ {
         }
         return true;
     }
-    HRESULT WINAPI GetDesc(D3D11_SHADER_BUFFER_DESC_ *desc) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetDesc(D3D11_SHADER_BUFFER_DESC_ *desc) override
     {
-        if (!desc || !cb || !tt_mem_writable(desc, sizeof(*desc))) return E_INVALIDARG;
-        desc->Name = cb->name.c_str();
-        desc->Type = cb->type;
-        desc->Variables = (UINT)cb->vars.size();
-        desc->Size = cb->size;
-        desc->uFlags = cb->flags;
-        return S_OK;
+        if (!desc || !cb) return E_INVALIDARG;
+        D3D11_SHADER_BUFFER_DESC_ tmp{};
+        tmp.Name = cb->name.c_str();
+        tmp.Type = cb->type;
+        tmp.Variables = (UINT)cb->vars.size();
+        tmp.Size = cb->size;
+        tmp.uFlags = cb->flags;
+        return tt_poke_copy(desc, &tmp, sizeof(tmp)) ? S_OK : E_INVALIDARG;
     }
     ID3D11ShaderReflectionVariable_ *WINAPI GetVariableByIndex(UINT i) override
     { return i < vars.size() ? (ID3D11ShaderReflectionVariable_ *)vars[i].get() : &g_invalid_var; }
@@ -2208,13 +2211,13 @@ struct LibReflCB final : ID3D11ShaderReflectionConstantBuffer_ {
 
 struct LibParamRefl final : ID3D11FunctionParameterReflection_ {
     const parsed_param *p = nullptr;
-    HRESULT WINAPI GetDesc(D3D11_PARAMETER_DESC_ *desc) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetDesc(D3D11_PARAMETER_DESC_ *desc) override
     {
-        if (!desc || !p || !tt_mem_writable(desc, sizeof(*desc))) return E_INVALIDARG;
-        *desc = p->desc;
-        desc->Name = p->name.empty() ? nullptr : p->name.c_str();
-        desc->SemanticName = p->semantic.empty() ? nullptr : p->semantic.c_str();
-        return S_OK;
+        if (!desc || !p) return E_INVALIDARG;
+        D3D11_PARAMETER_DESC_ tmp = p->desc;
+        tmp.Name = p->name.empty() ? nullptr : p->name.c_str();
+        tmp.SemanticName = p->semantic.empty() ? nullptr : p->semantic.c_str();
+        return tt_poke_copy(desc, &tmp, sizeof(tmp)) ? S_OK : E_INVALIDARG;
     }
 };
 
@@ -2259,11 +2262,10 @@ struct LibFuncRefl final : ID3D11FunctionReflection_ {
         }
         return true;
     }
-    HRESULT WINAPI GetDesc(D3D11_FUNCTION_DESC_ *desc) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetDesc(D3D11_FUNCTION_DESC_ *desc) override
     {
-        if (!desc || !tt_mem_writable(desc, sizeof(*desc))) return E_INVALIDARG;
-        *desc = fn.desc;
-        return S_OK;
+        if (!desc) return E_INVALIDARG;
+        return tt_poke_copy(desc, &fn.desc, sizeof(*desc)) ? S_OK : E_INVALIDARG;
     }
     ID3D11ShaderReflectionConstantBuffer_ *WINAPI GetConstantBufferByIndex(UINT i) override
     { return i < cbs.size() ? (ID3D11ShaderReflectionConstantBuffer_ *)cbs[i].get() : &g_invalid_cb; }
@@ -2274,19 +2276,20 @@ struct LibFuncRefl final : ID3D11FunctionReflection_ {
         for (auto &c : cbs) if (nc.eq(c->cb->name)) return c.get();
         return &g_invalid_cb;
     }
-    HRESULT WINAPI GetResourceBindingDesc(UINT i, D3D11_SHADER_INPUT_BIND_DESC_ *desc) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetResourceBindingDesc(UINT i, D3D11_SHADER_INPUT_BIND_DESC_ *desc) override
     {
-        if (!desc || !tt_mem_writable(desc, sizeof(*desc)) || i >= fn.rdef.bindings.size()) return E_INVALIDARG;
+        if (!desc || i >= fn.rdef.bindings.size()) return E_INVALIDARG;
         const auto &b = fn.rdef.bindings[i];
-        desc->Name = b.name.c_str();
-        desc->Type = b.type;
-        desc->BindPoint = b.bind_point;
-        desc->BindCount = b.bind_count;
-        desc->uFlags = b.flags;
-        desc->ReturnType = b.return_type;
-        desc->Dimension = b.dimension;
-        desc->NumSamples = b.num_samples;
-        return S_OK;
+        D3D11_SHADER_INPUT_BIND_DESC_ tmp{};
+        tmp.Name = b.name.c_str();
+        tmp.Type = b.type;
+        tmp.BindPoint = b.bind_point;
+        tmp.BindCount = b.bind_count;
+        tmp.uFlags = b.flags;
+        tmp.ReturnType = b.return_type;
+        tmp.Dimension = b.dimension;
+        tmp.NumSamples = b.num_samples;
+        return tt_poke_copy(desc, &tmp, sizeof(tmp)) ? S_OK : E_INVALIDARG;
     }
     ID3D11ShaderReflectionVariable_ *WINAPI GetVariableByName(const char *n) override
     {
@@ -2317,13 +2320,14 @@ struct LibraryReflection final : tt::Com<LibraryReflection, ID3D11LibraryReflect
     UINT flags = 0;
     std::vector<std::unique_ptr<LibFuncRefl>> funcs;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID3D11LibraryReflection_ }); }
-    HRESULT WINAPI GetDesc(D3D11_LIBRARY_DESC_ *desc) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetDesc(D3D11_LIBRARY_DESC_ *desc) override
     {
-        if (!desc || !tt_mem_writable(desc, sizeof(*desc))) return E_INVALIDARG;
-        desc->Creator = creator.empty() ? nullptr : creator.c_str();
-        desc->Flags = flags;
-        desc->FunctionCount = (UINT)funcs.size();
-        return S_OK;
+        if (!desc) return E_INVALIDARG;
+        D3D11_LIBRARY_DESC_ tmp{};
+        tmp.Creator = creator.empty() ? nullptr : creator.c_str();
+        tmp.Flags = flags;
+        tmp.FunctionCount = (UINT)funcs.size();
+        return tt_poke_copy(desc, &tmp, sizeof(tmp)) ? S_OK : E_INVALIDARG;
     }
     ID3D11FunctionReflection_ *WINAPI GetFunctionByIndex(INT idx) override
     {
@@ -2549,7 +2553,7 @@ struct Module final : tt::LiveCom<Module, ID3D11Module_> {
     }
     HRESULT WINAPI CreateInstance(const char *ns, ID3D11ModuleInstance_ **out) override
     {
-        if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
+        if (!tt::com_clear(out)) return E_INVALIDARG;
         std::string ns_copy;
         if (ns && !read_guest_str_unbounded(ns, ns_copy)) return E_INVALIDARG;
         auto *inst = new (std::nothrow) ModuleInstance();
@@ -2557,9 +2561,7 @@ struct Module final : tt::LiveCom<Module, ID3D11Module_> {
         inst->mod = data;
         inst->ns = std::move(ns_copy);
         if (!inst->publish()) { inst->Release(); return E_OUTOFMEMORY; }
-        ID3D11ModuleInstance_ *iface = static_cast<ID3D11ModuleInstance_ *>(inst);
-        if (!tt_probe_poke_copy(out, &iface, sizeof iface)) { inst->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, inst);
     }
 };
 
@@ -3619,8 +3621,11 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
     HRESULT WINAPI Link(ID3D11ModuleInstance_ *entry_inst, const char *entry_name, const char *target_name,
                         UINT flags, ID3DBlob_ **shader, ID3DBlob_ **messages) override
     {
-        if (shader && !tt_probe_out_ptr((void **)shader)) return E_INVALIDARG;
-        if (messages && !tt_probe_out_ptr((void **)messages)) return E_INVALIDARG;
+        if ((shader && !tt_mem_writable(shader, sizeof(*shader))) ||
+            (messages && !tt_mem_writable(messages, sizeof(*messages))))
+            return E_INVALIDARG;
+        if ((shader && !tt::com_clear(shader)) || (messages && !tt::com_clear(messages)))
+            return E_INVALIDARG;
         GuestCStr entry_copy, target_copy;
         if (!entry_inst || !shader ||
             !entry_name || !read_guest_cstr_buf(entry_name, entry_copy) || entry_copy.empty() ||
@@ -3638,16 +3643,15 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
         };
         auto finish = [&](HRESULT hr) -> HRESULT {
             if (hr != S_OK && loc_shader) { loc_shader->Release(); loc_shader = nullptr; }
-            if (loc_shader && !tt_probe_poke_copy(shader, &loc_shader, sizeof(loc_shader))) {
+            if (loc_shader && !tt::com_poke_ptr_ms(reinterpret_cast<void **>(shader), loc_shader)) {
                 loc_shader->Release();
                 if (loc_msg) loc_msg->Release();
                 return E_INVALIDARG;
             }
-            if (messages && loc_msg && !tt_probe_poke_copy(messages, &loc_msg, sizeof(loc_msg))) {
+            if (messages && loc_msg && !tt::com_poke_ptr_ms(reinterpret_cast<void **>(messages), loc_msg)) {
                 loc_msg->Release();
                 if (loc_shader) {
-                    ID3DBlob_ *z = nullptr;
-                    tt_probe_poke_copy(shader, &z, sizeof(z));
+                    (void)tt::com_clear(shader);
                     loc_shader->Release();
                 }
                 return E_INVALIDARG;
@@ -4040,7 +4044,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
 
     HRESULT set_sig(const D3D11_PARAMETER_DESC_ *descs, UINT count, FlgNodeKind kind, ID3D11LinkingNode_ **out_node)
     {
-        if (!tt_probe_out_ptr((void **)out_node)) return fail(E_INVALIDARG, "error: output node pointer is NULL\n");
+        if (!tt::com_clear(out_node)) return fail(E_INVALIDARG, "error: output node pointer is NULL\n");
         if (count > 0 && !descs) return fail(E_INVALIDARG, "error: parameter descriptor array is NULL\n");
         size_t dbytes = 0;
         if (count > 0 && !tt::checked_mul((size_t)count, sizeof(D3D11_PARAMETER_DESC_), &dbytes))
@@ -4105,8 +4109,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
             node->Release();
             return fail(E_FAIL, "error: signature already set on function linking graph\n");
         }
-        ID3D11LinkingNode_ *out_iface = static_cast<ID3D11LinkingNode_ *>(node);
-        if (!tt_probe_poke_copy(out_node, &out_iface, sizeof out_iface)) {
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out_node), static_cast<ID3D11LinkingNode_ *>(node))) {
             {
                 tt::SysvScopedLock lk(lock);
                 if (kind == FlgNodeKind::Input && input_node == nd) input_node.reset();
@@ -4127,7 +4130,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
 
     HRESULT WINAPI CallFunction(const char *ns, ID3D11Module_ *mod, const char *fn_name, ID3D11LinkingNode_ **out_node) override
     {
-        if (!out_node || !tt_mem_writable(out_node, sizeof(*out_node)) || !tt_poke_zero(out_node, sizeof(*out_node)))
+        if (!tt::com_clear(out_node))
             return fail(E_INVALIDARG, "error: output call node pointer is NULL\n");
         size_t fn_len = 0, ns_len = 0;
         if (!mod || !fn_name || !tt_peek_len(fn_name, &fn_len) || !fn_len)
@@ -4195,6 +4198,10 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         auto *node = new (std::nothrow) LinkingNode();
         if (!node) return fail(E_OUTOFMEMORY, "error: out of memory\n");
         node->data = nd;
+        if (!node->publish()) {
+            node->Release();
+            return fail(E_OUTOFMEMORY, "error: out of memory\n");
+        }
         bool pushed = false;
         {
             tt::SysvScopedLock lk(lock);
@@ -4206,12 +4213,10 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
             }
         }
         if (!pushed) {
-            delete node;
+            node->Release();
             return fail(E_OUTOFMEMORY, "error: out of memory\n");
         }
-        node->publish();
-        ID3D11LinkingNode_ *out_iface = static_cast<ID3D11LinkingNode_ *>(node);
-        if (!tt_poke(out_node, out_iface)) {
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out_node), static_cast<ID3D11LinkingNode_ *>(node))) {
             {
                 tt::SysvScopedLock lk(lock);
                 auto it = std::find(call_nodes.begin(), call_nodes.end(), nd);
@@ -4295,7 +4300,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
 
     HRESULT WINAPI GetLastError(ID3DBlob_ **error) override
     {
-        if (!error || !tt_mem_writable(error, sizeof(*error)) || !tt_poke_zero(error, sizeof(*error))) return E_INVALIDARG;
+        if (!tt::com_clear(error)) return E_INVALIDARG;
         std::string err_copy;
         {
             tt::SysvScopedLock lk(lock);
@@ -4303,7 +4308,8 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
             err_copy = last_error;
         }
         if (err_copy.empty()) return S_OK;
-        return new_blob(err_copy.c_str(), err_copy.size() + 1, error);
+        HRESULT hr = new_blob(err_copy.c_str(), err_copy.size() + 1, error);
+        return hr == E_POINTER ? E_INVALIDARG : hr;
     }
 
     bool build_hlsl(const char *entry_placeholder, bool for_linker, std::string &hlsl, bool *out_oom = nullptr)
@@ -4482,7 +4488,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
 
     HRESULT WINAPI GenerateHlsl(UINT flags, ID3DBlob_ **buffer) override
     {
-        if (!buffer || !tt_mem_writable(buffer, sizeof(*buffer)) || !tt_poke_zero(buffer, sizeof(*buffer)))
+        if (!tt::com_clear(buffer))
             return fail(E_INVALIDARG, "error: output buffer pointer is NULL\n");
         if (flags != 0) return fail(E_INVALIDARG, "error: unsupported GenerateHlsl flags\n");
         std::string hlsl;
@@ -4492,17 +4498,20 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
             if (!build_hlsl("main", false, hlsl, &oom)) return oom ? E_OUTOFMEMORY : E_FAIL;
             last_error.clear();
         }
-        return new_blob(hlsl.c_str(), hlsl.size() + 1, buffer);
+        HRESULT hr = new_blob(hlsl.c_str(), hlsl.size() + 1, buffer);
+        return hr == E_POINTER ? E_INVALIDARG : hr;
     }
 
     HRESULT WINAPI CreateModuleInstance(ID3D11ModuleInstance_ **instance, ID3DBlob_ **messages) override
     {
-        if (messages) {
-            if (!tt_mem_writable(messages, sizeof(*messages)) || !tt_poke_zero(messages, sizeof(*messages)))
-                return fail(E_INVALIDARG, "error: output messages pointer is invalid\n");
-        }
-        if (!instance || !tt_mem_writable(instance, sizeof(*instance)) || !tt_poke_zero(instance, sizeof(*instance)))
+        if (!instance || !tt_mem_writable(instance, sizeof(*instance)))
             return fail(E_INVALIDARG, "error: output module instance pointer is NULL\n");
+        if (messages && !tt_mem_writable(messages, sizeof(*messages)))
+            return fail(E_INVALIDARG, "error: output messages pointer is invalid\n");
+        if (!tt_poke_zero(instance, sizeof(*instance)))
+            return fail(E_INVALIDARG, "error: output module instance pointer is NULL\n");
+        if (messages && !tt_poke_zero(messages, sizeof(*messages)))
+            return fail(E_INVALIDARG, "error: output messages pointer is invalid\n");
         std::string hlsl, err_copy, pos_field;
         std::vector<FlgCallRef> calls_snap;
         bool built = false, has_calls = false, has_out = false, oom = false;
@@ -4578,10 +4587,11 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         mi->flg_pos_field = std::move(pos_field);
         mi->flg_hlsl_body = std::move(hlsl);
         mi->flg_calls = std::move(calls_snap);
-        mi->publish();
-        ID3D11ModuleInstance_ *res = static_cast<ID3D11ModuleInstance_ *>(mi);
-        if (!tt_probe_poke_copy(instance, &res, sizeof res)) { mi->Release(); return E_POINTER; }
-        return S_OK;
+        if (!mi->publish()) {
+            mi->Release();
+            return fail(E_OUTOFMEMORY, "error: out of memory\n");
+        }
+        return tt::com_publish_owned(instance, mi);
     }
 };
 
@@ -4595,14 +4605,11 @@ static WINAPI HRESULT tt_D3DAssemble(const void *data, SIZE_T data_size, const c
                                      ID3DBlob_ **shader, ID3DBlob_ **error_messages)
 {
     (void)flags;
-    if (shader) {
-        if (!tt_mem_writable(shader, sizeof(*shader)) || !tt_poke(shader, (ID3DBlob_ *)nullptr))
-            return D3DXERR_INVALIDDATA_;
-    }
-    if (error_messages) {
-        if (!tt_mem_writable(error_messages, sizeof(*error_messages)) || !tt_poke(error_messages, (ID3DBlob_ *)nullptr))
-            return D3DXERR_INVALIDDATA_;
-    }
+    if ((shader && !tt_mem_writable(shader, sizeof(*shader))) ||
+        (error_messages && !tt_mem_writable(error_messages, sizeof(*error_messages))))
+        return D3DXERR_INVALIDDATA_;
+    if ((shader && !tt::com_clear(shader)) || (error_messages && !tt::com_clear(error_messages)))
+        return D3DXERR_INVALIDDATA_;
     if (!data || !data_size || !tt_mem_readable(data, data_size))
         return D3DXERR_INVALIDDATA_;
 
@@ -4624,15 +4631,23 @@ static WINAPI HRESULT tt_D3DAssemble(const void *data, SIZE_T data_size, const c
     ID3DBlob_ *loc_err = nullptr;
     if (!preprocess_asm((const char *)data, data_size, fn_ptr, defines, include, is_guest_inc, ctx->pp, ctx->pp_err)) {
         if (error_messages && !ctx->pp_err.empty() && new_blob(ctx->pp_err.c_str(), ctx->pp_err.size() + 1, &loc_err) == S_OK) {
-            if (!tt_poke(error_messages, loc_err)) loc_err->Release();
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(error_messages), loc_err)) loc_err->Release();
         }
         return D3DXERR_INVALIDDATA_;
     }
     ID3DBlob_ *loc_sh = nullptr;
     HRESULT hr = assemble_sm13(ctx->pp.data() ? ctx->pp.data() : "", ctx->pp.size(), fn_ptr, shader ? &loc_sh : nullptr, error_messages ? &loc_err : nullptr);
-    if (loc_err && !tt_poke(error_messages, loc_err)) loc_err->Release();
-    if (loc_sh && !tt_poke(shader, loc_sh)) {
+    if (loc_sh && !tt::com_poke_ptr_ms(reinterpret_cast<void **>(shader), loc_sh)) {
         loc_sh->Release();
+        if (loc_err) loc_err->Release();
+        return D3DXERR_INVALIDDATA_;
+    }
+    if (loc_err && !tt::com_poke_ptr_ms(reinterpret_cast<void **>(error_messages), loc_err)) {
+        loc_err->Release();
+        if (loc_sh) {
+            (void)tt::com_clear(shader);
+            loc_sh->Release();
+        }
         return D3DXERR_INVALIDDATA_;
     }
     return hr;
@@ -4641,8 +4656,7 @@ static WINAPI HRESULT tt_D3DAssemble(const void *data, SIZE_T data_size, const c
 static WINAPI HRESULT tt_D3DLoadModule(const void *data, SIZE_T size, ID3D11Module_ **module)
 {
     if (!data || !size) return E_INVALIDARG;
-    ID3D11Module_ *null_p = nullptr;
-    if (!module || !tt_mem_writable(module, sizeof(*module)) || !tt_probe_poke_copy(module, &null_p, sizeof null_p)) return E_INVALIDARG;
+    if (!tt::com_clear(module)) return E_INVALIDARG;
     if (size < 32) return E_FAIL;
 
     auto md = tt::try_make_shared<ModuleData>();
@@ -4674,39 +4688,30 @@ static WINAPI HRESULT tt_D3DLoadModule(const void *data, SIZE_T size, ID3D11Modu
     auto *m = new (std::nothrow) Module();
     if (!m) return E_OUTOFMEMORY;
     m->data = std::move(md);
-    m->publish();
-    ID3D11Module_ *res = static_cast<ID3D11Module_ *>(m);
-    if (!tt_probe_poke_copy(module, &res, sizeof res)) { m->Release(); return E_POINTER; }
-    return S_OK;
+    if (!m->publish()) { m->Release(); return E_OUTOFMEMORY; }
+    return tt::com_publish_owned(module, m);
 }
 
 static WINAPI HRESULT tt_D3DCreateLinker(ID3D11Linker_ **linker)
 {
-    ID3D11Linker_ *null_p = nullptr;
-    if (!linker || !tt_mem_writable(linker, sizeof(*linker)) || !tt_probe_poke_copy(linker, &null_p, sizeof null_p)) return E_INVALIDARG;
+    if (!tt::com_clear(linker)) return E_INVALIDARG;
     auto *l = new (std::nothrow) Linker();
-    if (!l) return E_OUTOFMEMORY;
-    ID3D11Linker_ *res = static_cast<ID3D11Linker_ *>(l);
-    if (!tt_probe_poke_copy(linker, &res, sizeof res)) { l->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(linker, l);
 }
 
 static WINAPI HRESULT tt_D3DCreateFunctionLinkingGraph(UINT flags, ID3D11FunctionLinkingGraph_ **graph)
 {
-    if (flags != 0 || !tt_probe_out_ptr((void **)graph)) return E_INVALIDARG;
+    if (flags != 0 || !tt::com_clear(graph)) return E_INVALIDARG;
     auto *g = new (std::nothrow) FunctionLinkingGraph();
-    if (!g) return E_OUTOFMEMORY;
-    ID3D11FunctionLinkingGraph_ *iface = static_cast<ID3D11FunctionLinkingGraph_ *>(g);
-    if (!tt_probe_poke_copy(graph, &iface, sizeof iface)) { g->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(graph, g);
 }
 
 static WINAPI HRESULT tt_D3DReflectLibrary(const void *data, SIZE_T size, const GUID *iid, void **out)
 {
-    if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
+    if (!tt::com_clear(out)) return E_INVALIDARG;
     if (!data || size < 32 || !iid) return E_INVALIDARG;
     GUID giid{};
-    if (!tt_peek_copy(&giid, iid, sizeof(giid))) return E_INVALIDARG;
+    if (!tt_probe_read_guid_ms(iid, &giid)) return E_INVALIDARG;
     if (!(giid == IID_ID3D11LibraryReflection_)) return E_NOINTERFACE;
 
     DxbcBuf snap;
@@ -4738,12 +4743,7 @@ static WINAPI HRESULT tt_D3DReflectLibrary(const void *data, SIZE_T size, const 
         }
         lr->funcs.push_back(std::move(fo));
     }
-    ID3D11LibraryReflection_ *out_lr = static_cast<ID3D11LibraryReflection_ *>(lr);
-    if (!tt_probe_poke_copy(out, &out_lr, sizeof out_lr)) {
-        lr->Release();
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish_owned(out, static_cast<ID3D11LibraryReflection_ *>(lr), lr);
 }
 
 TT_EXPORTS("d3dcompiler", d3dc_asm, TT_X(D3DAssemble))

@@ -31430,3 +31430,10 @@ src/qedit.cpp                          ^test_h88_p3_com31_1440\b
 src/xaudio2.cpp                        ^test_h88_p3_com31_1440\b
 src/d2d1.cpp                           ^test_h88_p3_com31_1440\b
 tests/test_h88_p3_com31_1440.c         ^test_h88_p3_com31_1440\b
+
+# test_h88_p3_com32_1440: Bug Hunt 88 P3 COM32 (H84-AV-12 Part 32 + H87-PRF-06)
+src/d3d10.cpp                          ^test_h88_p3_com32_1440\b
+src/d3dcompiler.cpp                    ^test_h88_p3_com32_1440\b
+src/d3dcompiler_link.cpp               ^test_h88_p3_com32_1440\b
+src/d3d_native.cpp                     ^test_h88_p3_com32_1440\b
+tests/test_h88_p3_com32_1440.c         ^test_h88_p3_com32_1440\b
