@@ -13,6 +13,7 @@
  * d3dcompiler's ID3D11ShaderReflection: the D3D10 interfaces are its prefixes, only some descriptions are shorter.
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "com.h"
 #include "d3dcompiler_int.h"
 #include "d3d10_effect_ifaces.h"
@@ -1549,7 +1550,7 @@ struct EffectImpl final : ID3D10Effect_ {
     bool reg_pool()
     {
         if (!is_pool) return true;
-        tt::ScopedLock l(live_effect_pools().lock);
+        tt::SysvScopedLock l(live_effect_pools().lock);
         auto &m = live_effect_pools().map;
         if (!tt::try_hash_insert_probe(m)) return false;
         m[static_cast<const void *>(static_cast<ID3D10EffectPool_ *>(&pool_v))] = this;
@@ -1558,7 +1559,7 @@ struct EffectImpl final : ID3D10Effect_ {
     void unreg_pool()
     {
         if (!is_pool) return;
-        tt::ScopedLock l(live_effect_pools().lock);
+        tt::SysvScopedLock l(live_effect_pools().lock);
         auto &m = live_effect_pools().map;
         auto it = m.find(static_cast<const void *>(static_cast<ID3D10EffectPool_ *>(&pool_v)));
         if (it != m.end() && it->second == this) m.erase(it);
@@ -3573,7 +3574,7 @@ WINAPI EffectVarImpl *EffectVarImpl::get_struct_member(UINT i)
 {
     if (!valid || !owner || !type || type->cls != 5 || type->elements != 0 || i >= type->members.size())
         return invalid_var();
-    tt::ScopedLock l(owner->lazy_mu);
+    tt::SysvScopedLock l(owner->lazy_mu);
     if (members.size() < type->members.size()) {
         if (!tt::try_vec_grow(members, type->members.size())) return invalid_var();
         members.resize(type->members.size(), nullptr);
@@ -3600,7 +3601,7 @@ ID3D10EffectVariable_ *WINAPI EffectVarImpl::GetElement(UINT i)
 {
     if (!valid || !owner || !type || type->elements == 0 || i >= type->elements)
         return invalid_var();
-    tt::ScopedLock l(owner->lazy_mu);
+    tt::SysvScopedLock l(owner->lazy_mu);
     auto it = elements.find(i);
     if (it != elements.end()) return it->second;
     if (!elem_type) {
@@ -4268,7 +4269,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
 static tt::ComPtr<EffectImpl> acquire_pool(const void *pool)
 {
     if (!pool) return {};
-    tt::ScopedLock l(live_effect_pools().lock);
+    tt::SysvScopedLock l(live_effect_pools().lock);
     auto &m = live_effect_pools().map;
     auto it = m.find(pool);
     if (it == m.end() || !it->second->try_addref()) return {};
@@ -4715,14 +4716,14 @@ struct Refl10 final : tt::Com<Refl10, tt::IUnknown> {
         size_t len = strlen(s);
         if (!len) return d3d10_empty_str();
         {
-            tt::ScopedLock lk(lock);
+            tt::SysvScopedLock lk(lock);
             auto it = low_ptrs.find((const void *)s);
             if (it != low_ptrs.end() && it->second.second >= len + 1u) return (const char *)it->second.first;
         }
         char *copy = (char *)tt_heap_alloc(len + 1u, false);
         if (!copy) return nullptr;
         memcpy(copy, s, len + 1u);
-        tt::ScopedLock lk(lock);
+        tt::SysvScopedLock lk(lock);
         auto it = low_ptrs.find((const void *)s);
         if (it != low_ptrs.end() && it->second.second >= len + 1u) {
             tt_heap_free(copy);
@@ -4741,14 +4742,14 @@ struct Refl10 final : tt::Com<Refl10, tt::IUnknown> {
     {
         if (!p || !sz) return nullptr;
         {
-            tt::ScopedLock lk(lock);
+            tt::SysvScopedLock lk(lock);
             auto it = low_ptrs.find(p);
             if (it != low_ptrs.end() && it->second.second >= sz) return it->second.first;
         }
         void *copy = tt_heap_alloc(sz, false);
         if (!copy) return nullptr;
         memcpy(copy, p, sz);
-        tt::ScopedLock lk(lock);
+        tt::SysvScopedLock lk(lock);
         auto it = low_ptrs.find(p);
         if (it != low_ptrs.end() && it->second.second >= sz) {
             tt_heap_free(copy);
@@ -4766,7 +4767,7 @@ struct Refl10 final : tt::Com<Refl10, tt::IUnknown> {
     template <class W, class I> W *wrap(I *i)
     {
         if (!i) return nullptr;
-        tt::ScopedLock lk(lock);
+        tt::SysvScopedLock lk(lock);
         auto it = wrappers.find((void *)i);
         W *w = (it != wrappers.end()) ? (W *)it->second : nullptr;
         if (!w) {

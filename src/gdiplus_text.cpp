@@ -8,6 +8,7 @@
  * than the line at characters, '\n' always) and pads each side by 1/6 em unless the format is typographic.
  */
 #include "gdiplus_draw.h"
+#include "util/sysv_lock.h"
 #include "util/endian.h"
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
@@ -265,7 +266,7 @@ void gp_font_dc_release(void *tok, tt::UnwindUndo *u)
         tt::NoStop ns;
         bool pooled = false;
         {
-            tt::ScopedLock l(g_scratch_dc_mu);
+            tt::SysvScopedLock l(g_scratch_dc_mu);
             if (g_scratch_dc_cnt < 64) {
                 s->next = g_scratch_dc_free;
                 g_scratch_dc_free = s;
@@ -286,7 +287,7 @@ HDC gp_font_dc_acquire(const WCHAR *face, REAL em, INT style, BYTE quality, void
     {
         tt::NoStop ns;
         {
-            tt::ScopedLock l(g_scratch_dc_mu);
+            tt::SysvScopedLock l(g_scratch_dc_mu);
             if (g_scratch_dc_free) {
                 s = g_scratch_dc_free;
                 g_scratch_dc_free = s->next;
@@ -459,7 +460,7 @@ bool is_listed(const GpFontFamily *f)
 bool gp_collection_has(const GpFontCollection *c, const WCHAR *name, WCHAR canon[32])
 {
     std::u16string l = lower(name);
-    tt::ScopedLock lk(const_cast<GpFontCollection *>(c)->mu);
+    tt::SysvScopedLock lk(const_cast<GpFontCollection *>(c)->mu);
     auto it = c->families.find(l);
     if (it == c->families.end()) return false;
     const std::u16string &f = it->second;
@@ -494,7 +495,7 @@ GpFontFamily *gp_collection_family(const GpFontCollection *cc, const WCHAR *name
             if (GpFontFamily *f = listed_family(inst, name)) return f;
     }
     std::u16string l = lower(name, 31);
-    tt::ScopedLock lk(family_mu);
+    tt::SysvScopedLock lk(family_mu);
     const auto &live = live_private();
     GpFontCollection *c = cc && std::find(live.begin(), live.end(), cc) != live.end() ? const_cast<GpFontCollection *>(cc) : installed();
     if (!c) return nullptr;
@@ -515,14 +516,14 @@ GpFontFamily *gp_collection_family(const GpFontCollection *cc, const WCHAR *name
 void gp_family_addref(GpFontFamily *f)
 {
     if (!f || is_listed(f)) return;
-    tt::ScopedLock lk(family_mu);
+    tt::SysvScopedLock lk(family_mu);
     if (!gp_obj_valid(f, GP_KIND_FAMILY)) return;
     f->refs++;
 }
 bool gp_family_release(GpFontFamily *f)   /* false: not a family object */
 {
     if (is_listed(f)) return true;
-    tt::ScopedLock lk(family_mu);
+    tt::SysvScopedLock lk(family_mu);
     if (!gp_obj_valid(f, GP_KIND_FAMILY)) return false;
     if (f->refs > 0 && !--f->refs && !f->owner) { gp_obj_unreg(f, GP_KIND_FAMILY); delete f; }   /* an extra delete of a listed family changes nothing */
     return true;
@@ -547,7 +548,7 @@ static WINAPI GpStatus tt_GdipNewPrivateFontCollection(GpFontCollection **out)
     GpFontCollection *col = new (std::nothrow) GpFontCollection();
     if (!col) return OutOfMemory;
     {
-        tt::ScopedLock lk(family_mu);
+        tt::SysvScopedLock lk(family_mu);
         auto &live = live_private();
         if (!tt::try_vec_grow(live, live.size() + 1)) {
             lk.unlock();
@@ -559,7 +560,7 @@ static WINAPI GpStatus tt_GdipNewPrivateFontCollection(GpFontCollection **out)
     if (!tt_probe_poke_copy(out, &col, sizeof col)) {
         bool owned = false;
         {
-            tt::ScopedLock lk(family_mu);
+            tt::SysvScopedLock lk(family_mu);
             auto &live = live_private();
             auto it = std::find(live.begin(), live.end(), col);
             if (it != live.end()) {
@@ -580,7 +581,7 @@ static WINAPI GpStatus tt_GdipDeletePrivateFontCollection(GpFontCollection **c)
     GpFontCollection *col = *c;
     if (!col) return InvalidParameter;
     {
-        tt::ScopedLock lk(family_mu);
+        tt::SysvScopedLock lk(family_mu);
         auto &live = live_private();
         auto it = std::find(live.begin(), live.end(), col);
         if (it == live.end()) return InvalidParameter;
@@ -628,7 +629,7 @@ static GpStatus add_font_bytes(GpFontCollection *c, const BYTE *p, size_t n, con
     }
     size_t map_probe = 0;
     if (!tt::checked_mul(pairs.size(), (size_t)256, &map_probe)) return OutOfMemory;
-    tt::ScopedLock lk(c->mu);
+    tt::SysvScopedLock lk(c->mu);
     if (file_opt) {
         size_t need = 0;
         if (!tt::checked_add(c->files.size(), (size_t)1, &need) || !tt::try_vec_grow(c->files, need)) return OutOfMemory;
@@ -687,7 +688,7 @@ static WINAPI GpStatus tt_GdipPrivateAddMemoryFont(GpFontCollection *c, const vo
     if (!h) return FileNotFound;
     bool oom = false;
     {
-        tt::ScopedLock lk(c->mu);
+        tt::SysvScopedLock lk(c->mu);
         size_t need = 0;
         if (!tt::checked_add(c->mem.size(), (size_t)1, &need) || !tt::try_vec_grow(c->mem, need) ||
             (map_probe && !tt::try_alloc_probe(map_probe))) {
@@ -727,7 +728,7 @@ static WINAPI GpStatus tt_GdipGetFontCollectionFamilyList(GpFontCollection *c, I
     std::vector<Name32> names;
     bool oom = false;
     {
-        tt::ScopedLock lk(c->mu);
+        tt::SysvScopedLock lk(c->mu);
         size_t lim = std::min<size_t>((size_t)want, c->families.size());
         if (lim && !tt::try_vec_grow(names, lim)) {
             oom = true;
@@ -801,7 +802,7 @@ WINAPI bool gp_design_metrics(const GpFontFamily *fam, INT style, UINT m[4])
         key.fam[i] = (c >= 'A' && c <= 'Z') ? (WCHAR)(c + 32) : c;
     }
     {
-        tt::ScopedRdLock rl(g_dm_rw);
+        tt::SysvScopedRdLock rl(g_dm_rw);
         if (g_dm_gen == gen) {
             auto it = g_dm_cache.find(key);
             if (it != g_dm_cache.end()) {
@@ -833,7 +834,7 @@ WINAPI bool gp_design_metrics(const GpFontFamily *fam, INT style, UINT m[4])
     }
     if (ok) {
         {
-            tt::ScopedWrLock wl(g_dm_rw);
+            tt::SysvScopedWrLock wl(g_dm_rw);
             unsigned cur = tt_gdi_font_generation();
             if (g_dm_gen != cur) { g_dm_cache.clear(); g_dm_gen = cur; }
             if (cur == gen && tt::try_hash_insert_probe(g_dm_cache))

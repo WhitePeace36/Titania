@@ -36,6 +36,7 @@
 #include "util/retire_obj.h"
 #include "util/try_shared.h"
 #include "util/unwind_lock.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_undo.h"
 #include <optional>
 #include "frame_trace.h"
@@ -491,7 +492,7 @@ static int add_watches(tt_dirwatch *w, const std::string &rel, int depth)   /* i
     std::string root_path = rel.empty() ? w->at : w->at + "/" + rel;
     int root_wd;
     {
-        tt::ScopedLock l(dw_lock);
+        tt::SysvScopedLock l(dw_lock);
         root_wd = watch_add_locked(w, root_path.c_str());
     }
     if (root_wd < 0) return -1;
@@ -526,7 +527,7 @@ static int add_watches(tt_dirwatch *w, const std::string &rel, int depth)   /* i
             std::string cpath = w->at + "/" + crel;
             int wd;
             {
-                tt::ScopedLock l(dw_lock);
+                tt::SysvScopedLock l(dw_lock);
                 wd = watch_add_locked(w, cpath.c_str());
             }
             if (wd < 0) {
@@ -1413,7 +1414,7 @@ void tt_dirwatch_root_removed(dev_t dev, ino_t ino)
     if (!__atomic_load_n(&live_count, __ATOMIC_RELAXED)) return;
     std::vector<dw_completion> comps;
     {
-        tt::ScopedLock lk(dw_lock);
+        tt::SysvScopedLock lk(dw_lock);
         for (auto &kv : live) {
             tt_dirwatch *w = kv.second;
             if (w->event || w->root_dev != dev || w->root_ino != ino) continue;
@@ -1563,7 +1564,7 @@ static void *watcher(void *)
 static bool start()
 {
     if (__atomic_load_n(&started, __ATOMIC_ACQUIRE)) return true;
-    tt::ScopedLock l(start_lock);
+    tt::SysvScopedLock l(start_lock);
     if (started) return true;
     if (ep < 0) {
         int new_ep = epoll_create1(EPOLL_CLOEXEC);

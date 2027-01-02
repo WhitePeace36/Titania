@@ -4,6 +4,7 @@
  * device directory, names from pci.ids.
  */
 #include "display.h"
+#include "util/sysv_lock.h"
 #include "util/nested_suspend.h"
 #include "user.h"
 #include "util/boot_id.h"
@@ -128,14 +129,14 @@ static int amdgpu_is_fusion(const std::string &dev_dir)
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     static std::vector<std::pair<std::string, int>> *memo;
     {
-        tt::ScopedLock l(mu);
+        tt::SysvScopedLock l(mu);
         if (memo) for (auto &e : *memo) if (e.first == dev_dir) return e.second;
     }
     int r = amdgpu_is_fusion_uncached(dev_dir);
     std::string key;
     if (!tt::try_str_reserve(key, dev_dir.size())) return r;
     key.assign(dev_dir);
-    tt::ScopedLock l(mu);
+    tt::SysvScopedLock l(mu);
     if (!memo) memo = new (std::nothrow) std::vector<std::pair<std::string, int>>();
     if (memo) {
         for (auto &e : *memo) if (e.first == key) return e.second;
@@ -463,7 +464,7 @@ void tt_display_set_hdr_override(int i, int mode)
     tt_display_mon dm;
     tt_display_monitor(i, &dm);
     uint64_t key = hdr_override_key(i, wm, &dm);
-    tt::ScopedLock l(hdr_override_lock);
+    tt::SysvScopedLock l(hdr_override_lock);
     for (size_t k = 0; k < hdr_override_len; k++) {
         if (hdr_mode_override[k].key == key) {
             if (mode < 0) hdr_mode_override[k] = hdr_mode_override[--hdr_override_len];
@@ -572,7 +573,7 @@ WINAPI void tt_display_monitor_hdr(int i, tt_display_hdr_info *out)
     int ov = -1;
     if (i >= 0) {
         uint64_t key = hdr_override_key(i, wm, &dm);
-        tt::ScopedLock l(hdr_override_lock);
+        tt::SysvScopedLock l(hdr_override_lock);
         for (size_t k = 0; k < hdr_override_len; k++) {
             if (hdr_mode_override[k].key == key) { ov = hdr_mode_override[k].mode; break; }
         }
@@ -624,7 +625,7 @@ static void pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *
     uint32_t key = (uint32_t)ven << 16 | dev;
     bool need_load = false;
     {
-        tt::ScopedLock l(names_lock);
+        tt::SysvScopedLock l(names_lock);
         if (!names_loaded) {
             need_load = true;
         } else {
@@ -663,7 +664,7 @@ static void pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *
                 }
             }
         }
-        tt::ScopedLock l(names_lock);
+        tt::SysvScopedLock l(names_lock);
         if (!names_loaded) {
             names_loaded = true;
             names_have_bid = have_bid;
@@ -717,7 +718,7 @@ static void pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *
     struct { pci_name_disk_hdr hdr; pci_name_cache_entry entries[8]; } snap{};
     size_t snap_len = 0;
     {
-        tt::ScopedLock l(names_lock);
+        tt::SysvScopedLock l(names_lock);
         bool exists = false;
         for (int i = 0; i < names_count; i++) {
             if (names_cache[i].key == key) { entry = names_cache[i]; exists = true; break; }
@@ -784,7 +785,7 @@ uint64_t tt_display_vram_used_sysfs(const char *sysfs_dev, uint64_t vram_total)
     if (n <= 0 || (size_t)n >= sizeof path) return 0;
     uint64_t used = read_u64_path(path, 0);
     if (use_cache) {
-        tt::ScopedLock l(mu);
+        tt::SysvScopedLock l(mu);
         int slot = -1;
         for (int i = 0; i < cache_count; i++) if (!strcmp(cache[i].dev, sysfs_dev)) { slot = i; break; }
         if (slot >= 0 || cache_count < 8) {
@@ -1202,7 +1203,7 @@ static const std::vector<vk_gpu_name_rec> &vk_gpu_names_cached(void)
     static std::vector<vk_gpu_name_rec> *cached;
     static const std::vector<vk_gpu_name_rec> empty;
     if (__atomic_load_n(&cached, __ATOMIC_ACQUIRE)) return *cached;
-    tt::ScopedLock l(mu);
+    tt::SysvScopedLock l(mu);
     if (cached) return *cached;
     auto *list = new (std::nothrow) std::vector<vk_gpu_name_rec>();
     if (!list) return empty;
@@ -1324,7 +1325,7 @@ const AdapterSnap *get_adapter_snap(uint32_t topo, std::vector<tt_display_adapte
     if (__builtin_expect(s && s->topo == topo, 1)) return s;
     std::vector<tt_display_adapter> scanned;
     scan_adapters(scanned);
-    tt::ScopedLock l(g_adapter_snap_mu);
+    tt::SysvScopedLock l(g_adapter_snap_mu);
     s = __atomic_load_n(&g_adapter_snap, __ATOMIC_ACQUIRE);
     if (s && s->topo == topo) return s;
     AdapterSnap *ns = new (std::nothrow) AdapterSnap();
@@ -1575,7 +1576,7 @@ void tt_display_primary_luid(DWORD *low, LONG *high)
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     uint64_t topo = (uint64_t)tt_user_monitor_topology() + 1;
     if (__builtin_expect(__atomic_load_n(&luid_topo, __ATOMIC_ACQUIRE) != topo, 0)) {
-        tt::ScopedLock l(mu);   /* one looks up at a time, for the topology of now: a slow one cannot store an older LUID */
+        tt::SysvScopedLock l(mu);   /* one looks up at a time, for the topology of now: a slow one cannot store an older LUID */
         topo = (uint64_t)tt_user_monitor_topology() + 1;
         if (luid_topo != topo) {
             tt_display_adapter a;

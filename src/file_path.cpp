@@ -37,6 +37,7 @@
 #include "util/traced.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
+#include "util/sysv_lock.h"
 #include "util/retire_drain.h"
 #include "util/readlink_str.h"
 #include "util/readdir.h"
@@ -495,14 +496,14 @@ static bool has_streams(const char *u, bool copying)
         if (!no_marks) {
             if (!after_wait && __atomic_load_n(&read_dirs_fast[dk & 255u], __ATOMIC_RELAXED) == dk) return 0;
             if (__atomic_load_n(&read_before_count, __ATOMIC_ACQUIRE) > 0) {
-                tt::ScopedRdLock l(lock);
+                tt::SysvScopedRdLock l(lock);
                 if (read_before && read_before->count(dkey)) {
                     __atomic_store_n(&read_dirs_fast[dk & 255u], dk, __ATOMIC_RELAXED);
                     return after_wait ? (tt_has_streams(u) ? 1 : 0) : 0;
                 }
             }
         } else if (__atomic_load_n(&no_xattr_clean_count, __ATOMIC_ACQUIRE) > 0) {
-            tt::ScopedRdLock l(lock);
+            tt::SysvScopedRdLock l(lock);
             if (no_xattr_clean) {
                 auto it = no_xattr_clean->find(dkey);
                 if (it != no_xattr_clean->end() && it->second.sec == cur_ctim.sec && it->second.nsec == cur_ctim.nsec)
@@ -522,7 +523,7 @@ static bool has_streams(const char *u, bool copying)
     }, /*at_end=*/true);
     AdsSfNode *sf_node = nullptr;
     {
-        tt::ScopedLock slk(sf_lock);
+        tt::SysvScopedLock slk(sf_lock);
         bool waited = false;
         while (in_flight) {
             auto it = in_flight->find(dkey);
@@ -557,7 +558,7 @@ static bool has_streams(const char *u, bool copying)
         ~SfRelease() {
             if (!node) return;
             {
-                tt::ScopedLock slk(sf_lock);
+                tt::SysvScopedLock slk(sf_lock);
                 if (in_flight) {
                     auto it = in_flight->find(k);
                     if (it != in_flight->end() && it->second == node) in_flight->erase(it);
@@ -595,14 +596,14 @@ static bool has_streams(const char *u, bool copying)
     closedir(d);
     if (!no_marks && all) {
         __atomic_store_n(&read_dirs_fast[dk & 255u], dk, __ATOMIC_RELAXED);
-        tt::ScopedWrLock l(lock);
+        tt::SysvScopedWrLock l(lock);
         if (!read_before) read_before = new (std::nothrow) std::unordered_set<std::pair<dev_t, ino_t>, DirIdHash>();
         if (read_before && !read_before->count(dkey)) {
             if (tt::try_hash_insert_probe(*read_before) && read_before->insert(dkey).second)
                 __atomic_fetch_add(&read_before_count, 1u, __ATOMIC_RELEASE);
         }
     } else if (no_marks && read && with.empty()) {
-        tt::ScopedWrLock l(lock);
+        tt::SysvScopedWrLock l(lock);
         if (!no_xattr_clean) no_xattr_clean = new (std::nothrow) std::unordered_map<std::pair<dev_t, ino_t>, DirCtim, DirIdHash>();
         if (no_xattr_clean) {
             if (no_xattr_clean->size() >= 4096u) {
@@ -2138,7 +2139,7 @@ static BOOL u8_SetCurrentDirectory(LPCSTR p)
         }
         tt::NoSuspend whole;
         {
-            tt::ScopedLock l(set_cwd_lock);
+            tt::SysvScopedLock l(set_cwd_lock);
             r = (fd >= 0 ? fchdir(fd) : chdir(u)) == 0;
             err = errno;
             if (r && has_drive_cw) {
@@ -2736,7 +2737,7 @@ static bool drive_present_impl(int i, bool refresh)
     struct stat st;
     bool ok = !stat(link, &st) && S_ISDIR(st.st_mode);
 
-    tt::ScopedLock lk(g_drv_cache_mu);
+    tt::SysvScopedLock lk(g_drv_cache_mu);
     uint64_t cur_ns = fp_mono_coarse_ns();
     uint32_t s = __atomic_load_n(&g_drv_cache.seq, __ATOMIC_RELAXED);
     __atomic_store_n(&g_drv_cache.seq, s + 1u, __ATOMIC_RELAXED);
@@ -2808,7 +2809,7 @@ static UINT unix_drive_type(const char *u)
     uint64_t now_ms = tt_monotonic_100ns() / 10000ull;
     if (!now_ms) now_ms = 1;
     {
-        tt::ScopedLock l(drive_type_lock);
+        tt::SysvScopedLock l(drive_type_lock);
         for (const DriveTypeSlot &e : drive_type_cache) {
             if (e.ts_ms && e.dev == st.st_dev && (now_ms <= e.ts_ms || now_ms - e.ts_ms < 2000u)) return e.type;
         }
@@ -2826,7 +2827,7 @@ static UINT unix_drive_type(const char *u)
         if (n > 0) break;
     }
     {
-        tt::ScopedLock l(drive_type_lock);
+        tt::SysvScopedLock l(drive_type_lock);
         bool updated = false;
         for (DriveTypeSlot &e : drive_type_cache) {
             if (e.ts_ms && e.dev == st.st_dev) { if (now_ms > e.ts_ms) e.ts_ms = now_ms; e.type = type; updated = true; break; }
@@ -3803,7 +3804,7 @@ static bool find_next(tt_object *o, char *name, size_t n, struct stat *st, find_
     m.skip_dos = false;
     m.dos_mode_ptr = nullptr;
     if (__atomic_load_n(&find_pipe_count, __ATOMIC_ACQUIRE)) {
-        tt::ScopedLock l(find_pipe_lock);
+        tt::SysvScopedLock l(find_pipe_lock);
         if (find_pipe_map) {
             auto it = find_pipe_map->find(o);
             if (it != find_pipe_map->end()) {
@@ -3822,7 +3823,7 @@ static bool find_next(tt_object *o, char *name, size_t n, struct stat *st, find_
         std::string next;
         int dfd = -1;
         {
-            tt::ScopedLock lk(l->lock);
+            tt::SysvScopedLock lk(l->lock);
             if (l->pos == l->names.size() && l->dir) { l->names.clear(); l->pos = 0; find_read(o, *l); }
             if (l->pos == l->names.size()) { m.err = l->err; return false; }
             next = std::move(l->names[l->pos++]);
@@ -3979,7 +3980,7 @@ static tt_object *find_open(const char *wpat)
         if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
         bool inserted = false;
         {
-            tt::ScopedLock l(find_pipe_lock);
+            tt::SysvScopedLock l(find_pipe_lock);
             if (!find_pipe_map) find_pipe_map = new (std::nothrow) std::unordered_map<tt_object *, find_pipe_state>();
             if (find_pipe_map && tt::try_hash_insert_probe(*find_pipe_map)) {
                 if (find_pipe_map->emplace(o, std::move(st)).second)
@@ -4323,12 +4324,12 @@ void tt_find_stream_destroy(tt_object *o)
 {
     if (!o) return;
     if (__atomic_load_n(&find_pipe_count, __ATOMIC_ACQUIRE)) {
-        tt::ScopedLock l(find_pipe_lock);
+        tt::SysvScopedLock l(find_pipe_lock);
         if (find_pipe_map && find_pipe_map->erase(o)) __atomic_sub_fetch(&find_pipe_count, 1, __ATOMIC_RELEASE);
     }
     delete (find_list *)o->u.find.dir;
     o->u.find.dir = nullptr;
-    tt::ScopedLock l(find_stream_lock);
+    tt::SysvScopedLock l(find_stream_lock);
     if (find_stream_map) find_stream_map->erase(o);
 }
 
@@ -4407,7 +4408,7 @@ static WINAPI HANDLE tt_FindFirstStreamW(LPCWSTR path, int level, void *data, DW
     if (items.size() > 1) {
         bool inserted = false;
         {
-            tt::ScopedLock l(find_stream_lock);
+            tt::SysvScopedLock l(find_stream_lock);
             if (!find_stream_map) find_stream_map = new (std::nothrow) std::unordered_map<tt_object *, find_stream_state>();
             if (find_stream_map && tt::try_hash_insert_probe(*find_stream_map)) {
                 find_stream_state st_enum;
@@ -4434,7 +4435,7 @@ static WINAPI BOOL tt_FindNextStreamW(HANDLE h, void *data)
     size_t idx = 0;
     bool found = false;
     {
-        tt::ScopedLock l(find_stream_lock);
+        tt::SysvScopedLock l(find_stream_lock);
         if (find_stream_map) {
             auto it = find_stream_map->find(o.get());
             if (it != find_stream_map->end() && it->second.next < it->second.items.size()) {
@@ -4451,7 +4452,7 @@ static WINAPI BOOL tt_FindNextStreamW(HANDLE h, void *data)
         return FALSE;
     }
     {
-        tt::ScopedLock l(find_stream_lock);
+        tt::SysvScopedLock l(find_stream_lock);
         if (find_stream_map) {
             auto it = find_stream_map->find(o.get());
             if (it != find_stream_map->end() && it->second.next == idx)

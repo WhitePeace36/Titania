@@ -14,6 +14,7 @@
  *    OleQueryCreateFromData / OleQueryLinkFromData; IsEqualGUID, StringFromIID.
  */
 #include "sxs_com.h"
+#include "util/sysv_lock.h"
 #include "user.h"
 #include "util/box_vec.h"
 #include "util/call_refs.h"
@@ -341,7 +342,7 @@ public:
         tt::SelfPin<tt::IUnknown> pin(this);
         size_t start = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             start = pos_;
         }
         const auto &vec = *v_;
@@ -402,7 +403,7 @@ public:
         st_u.end();
         delete st;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (pos_ == start) pos_ = start + take;
         }
         return k == n ? S_OK : S_FALSE;
@@ -1002,7 +1003,7 @@ public:
         tt::SelfPin<tt::IUnknown> pin(this);
         size_t start = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             start = pos_;
         }
         size_t avail = start < v_.size() ? v_.size() - start : 0;
@@ -1051,7 +1052,7 @@ public:
         staged_u.end();
         delete staged;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (pos_ == start) pos_ = start + take;
         }
         return k == n ? S_OK : S_FALSE;
@@ -1076,7 +1077,7 @@ public:
         tt::SelfPin<tt::IUnknown> pin(this);
         size_t pos;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             pos = pos_;
         }
         StatEnum *e = StatEnum::create(v_, pos);
@@ -1171,7 +1172,7 @@ public:
         DWORD id = 0;
         bool pushed = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (tt::try_vec_grow(s_, s_.size() + 1)) {
                 id = sd.dwConnection = next_++;
                 tt::ComBoxNode<IAdviseSink_> *node = prime ? sink_pin.node() : sink_pin.detach();
@@ -1196,7 +1197,7 @@ public:
     {
         tt::ComBoxNode<IAdviseSink_> *node = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (size_t i = 0; i < s_.size(); i++)
                 if (s_[i].sd.dwConnection == conn) { node = s_[i].sink; s_.erase(s_.begin() + (long)i); break; }
         }
@@ -1214,7 +1215,7 @@ public:
         if (!snap.v || !v.v) return E_OUTOFMEMORY_;
         bool ok_snap = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (tt::try_vec_grow(*snap.v, s_.size()) && tt::try_vec_grow(*v.v, s_.size())) {
                 for (const auto &e : s_) {
                     e.sink->pin();
@@ -1238,7 +1239,7 @@ public:
         if (!now.v) return E_OUTOFMEMORY_;
         bool ok_snap = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (tt::try_vec_grow(*now.v, s_.size())) {
                 for (const auto &e : s_) {
                     e.sink->pin();
@@ -1266,7 +1267,7 @@ class OleAdviseHolder final : public tt::Com<OleAdviseHolder, IOleAdviseHolder_>
         if (!v.v) return;
         bool ok_snap = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (tt::try_vec_grow(*v.v, s_.size())) {
                 for (const auto &e : s_) {
                     e.sink->pin();
@@ -1322,7 +1323,7 @@ public:
         DWORD id = 0;
         bool pushed = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (tt::try_vec_grow(s_, s_.size() + 1)) {
                 id = sd.dwConnection = next_++;
                 s_.push_back({ sd, sink_pin.detach() });
@@ -1340,7 +1341,7 @@ public:
     {
         tt::ComBoxNode<IAdviseSink_> *node = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (size_t i = 0; i < s_.size(); i++)
                 if (s_[i].sd.dwConnection == conn) { node = s_[i].sink; s_.erase(s_.begin() + (long)i); break; }
         }

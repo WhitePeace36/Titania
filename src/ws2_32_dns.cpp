@@ -17,6 +17,7 @@
 #include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_undo.h"
 #include <array>
 #include <limits>
@@ -132,7 +133,7 @@ static void *ai_alloc(size_t sz, AiNodeKind kind)
     void *p = calloc(1, sz);
     if (!p) return nullptr;
     {
-        tt::ScopedLock l(g_ai_lock);
+        tt::SysvScopedLock l(g_ai_lock);
         if (!g_ai_nodes.count(p) && !tt::try_hash_insert_probe(g_ai_nodes)) {
             l.unlock();
             free(p);
@@ -389,7 +390,7 @@ static void dns_sf_drain_retired()
     tt::UnwindUndo repush(nullptr, dns_sf_repush, /*at_end=*/true);
     dns_inflight *list = nullptr;
     {
-        tt::ScopedLock lk(dns_sf_lock);
+        tt::SysvScopedLock lk(dns_sf_lock);
         if (__atomic_load_n(&dns_sf_abandoned, __ATOMIC_ACQUIRE) != 0) {
             for (auto it = dns_sf_map.begin(); it != dns_sf_map.end(); ) {
                 if (it->second->done) {
@@ -492,14 +493,14 @@ static void dns_check_resolv(uint64_t now)
     resolv_stamp cur = stat_resolv();
     uint64_t stamp_ms = now ? now : 1;
     {
-        tt::ScopedRdLock l(dns_lock);
+        tt::SysvScopedRdLock l(dns_lock);
         if (dns_resolv_stamp.valid && dns_resolv_stamp.eq(cur)) {
             uint64_t expected = last;
             __atomic_compare_exchange_n(&dns_resolv_checked_ms, &expected, stamp_ms, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
             return;
         }
     }
-    tt::ScopedWrLock l(dns_lock);
+    tt::SysvScopedWrLock l(dns_lock);
     cur = stat_resolv();   /* re-stat under WrLock so concurrent RdLock CAS cannot drop a live edit */
     if (dns_resolv_stamp.valid && !dns_resolv_stamp.eq(cur)) {
         dns_gen++;
@@ -515,7 +516,7 @@ static int dns_lookup(const std::string &key, ws_addrinfo **out, unsigned *gen)
     dns_check_resolv(now);
     std::shared_ptr<const ws_addrinfo> ref;
     {
-        tt::ScopedRdLock l(dns_lock);
+        tt::SysvScopedRdLock l(dns_lock);
         *gen = dns_gen;
         auto it = dns_index.find(key);
         if (it == dns_index.end()) return -1;
@@ -533,7 +534,7 @@ static std::shared_ptr<const ws_addrinfo> dns_store(const std::string &key, int 
     std::shared_ptr<const ws_addrinfo> sp = make_shared_ai(copy);
     uint64_t now = dns_now_ms();
     dns_check_resolv(now);
-    tt::ScopedWrLock l(dns_lock);
+    tt::SysvScopedWrLock l(dns_lock);
     if (gen != dns_gen) return sp;   /* flushed while it was looked up */
     uint16_t slot_idx = 0;
     auto it = dns_index.find(key);
@@ -555,7 +556,7 @@ void tt_dns_cache_flush(const char *host)
     std::string h;
     for (const char *c = host; c && *c; c++) h += (char)tolower((unsigned char)*c);
     if (!h.empty() && h.back() == '.') h.pop_back();
-    tt::ScopedWrLock l(dns_lock);
+    tt::SysvScopedWrLock l(dns_lock);
     dns_gen++;
     for (dns_entry &e : dns_cache) {
         if (e.key.empty()) continue;
@@ -617,7 +618,7 @@ static WINAPI int getaddrinfo_core(const char *node, const char *service, const 
             bool exiting = false;
             {
                 tt::UnwindUndo wait_undo(nullptr, dns_sf_wait_undo, /*at_end=*/true);
-                tt::ScopedLock lk(dns_sf_lock);
+                tt::SysvScopedLock lk(dns_sf_lock);
                 auto it = dns_sf_map.find(key);
                 if (it != dns_sf_map.end() && it->second->done) {
                     dns_inflight *stale = it->second;
@@ -688,7 +689,7 @@ static WINAPI int getaddrinfo_core(const char *node, const char *service, const 
             if (!inf) return;
             dns_inflight *to_del = nullptr;
             {
-                tt::ScopedLock lk(dns_sf_lock);
+                tt::SysvScopedLock lk(dns_sf_lock);
                 if (set_valid) {
                     inf->err = err;
                     inf->res = std::move(sp);
@@ -1514,7 +1515,7 @@ bool dns_native_submit(dns_native_task *task, void (*fn)(void *), void *arg, boo
     task->next = nullptr;
     bool need_spawn = false;
     {
-        tt::ScopedLock lk(dns_native_mu);
+        tt::SysvScopedLock lk(dns_native_mu);
         for (;;) {
             if (dns_native_idle > 0) {
                 if (dns_native_tail) dns_native_tail->next = task; else dns_native_head = task;
@@ -1579,7 +1580,7 @@ bool dns_native_submit(dns_native_task *task, void (*fn)(void *), void *arg, boo
     }
     bool ok = false;
     {
-        tt::ScopedLock lk(dns_native_mu);
+        tt::SysvScopedLock lk(dns_native_mu);
         if (dns_native_spawning > 0) dns_native_spawning--;
         pthread_cond_broadcast(&dns_native_cv);
         /* Only return true if an already-started worker exists or already popped this task. */
@@ -1705,7 +1706,7 @@ static HANDLE async_start(async_req *q)
     if (q->kind == DB_HOST) { (void)tt_fp::dns_host_name(); (void)tt_fp::computer_name(); }
     uintptr_t h = 0;
     {
-        tt::ScopedLock l(async_lock);
+        tt::SysvScopedLock l(async_lock);
         if (tt::try_vec_grow(async_pending, async_pending.size() + 1)) {
             do q->handle = ++async_next & 0xFFFFFFFF; while (!q->handle);
             async_pending.push_back(q);
@@ -1719,7 +1720,7 @@ static HANDLE async_start(async_req *q)
             tt_nosuspend_leave();
             ok = true;
         } else {
-            tt::ScopedLock l(async_lock);
+            tt::SysvScopedLock l(async_lock);
             async_unlist(q);
             q_undo.end();
         }
@@ -1945,7 +1946,7 @@ void gai_drain_retired()
     tt::UnwindUndo repush(nullptr, gai_repush_doomed, /*at_end=*/true);
     gai_req *doomed = nullptr;
     {
-        tt::ScopedLock l(gai_lock);
+        tt::SysvScopedLock l(gai_lock);
         while (gai_req *q = gai_retired) {
             __atomic_store_n(&gai_retired, q->next_retire, __ATOMIC_RELEASE);
             q->next_retire = nullptr;
@@ -1980,7 +1981,7 @@ void gai_drain_and_respawn()
     if (__atomic_exchange_n(&gai_need_respawn, false, __ATOMIC_ACQ_REL)) {
         bool need = false;
         {
-            tt::ScopedLock l(gai_lock);
+            tt::SysvScopedLock l(gai_lock);
             need = !gai_pending.empty() && gai_win_started <= gai_win_in_cb && gai_win_spawning == 0;
         }
         if (need) (void)gai_win_ensure_worker();
@@ -2038,7 +2039,7 @@ static bool gai_win_ensure_worker()
     ws2_dns_register_atfork();
     bool need_spawn = false;
     {
-        tt::ScopedLock l(gai_lock);
+        tt::SysvScopedLock l(gai_lock);
         for (;;) {
             unsigned non_cb_started = gai_win_started > gai_win_in_cb ? gai_win_started - gai_win_in_cb : 0;
             if (gai_win_idle > 0 || non_cb_started > 0) return true;
@@ -2068,7 +2069,7 @@ static bool gai_win_ensure_worker()
     }
     bool ok = false;
     {
-        tt::ScopedLock l(gai_lock);
+        tt::SysvScopedLock l(gai_lock);
         if (gai_win_spawning > 0) gai_win_spawning--;
         ok = gai_win_started > gai_win_in_cb;
         pthread_cond_broadcast(&gai_cv);
@@ -2104,7 +2105,7 @@ static WINAPI DWORD gai_win_worker(void *)
     tt_own_thread own;
     tt::UnwindUndo worker_undo((void *)4, gai_win_worker_unwind, /*at_end=*/true);
     {
-        tt::ScopedLock l(gai_lock);
+        tt::SysvScopedLock l(gai_lock);
         if (gai_win_spawning > 0) gai_win_spawning--;
         gai_win_started++;
         worker_undo.held((void *)1);
@@ -2120,7 +2121,7 @@ static WINAPI DWORD gai_win_worker(void *)
         WSAOV *ov = nullptr;
         bool need_helper = false;
         {
-            tt::ScopedLock l(gai_lock);
+            tt::SysvScopedLock l(gai_lock);
             int64_t now_ns = -1;
             int64_t min_deadline_ns = -1;
             bool terminating = tt_process_is_terminating();
@@ -2220,7 +2221,7 @@ static WINAPI DWORD gai_win_worker(void *)
         ev = tt::Ref();
         bool call_cb = cb && tt_code_callable((const void *)cb);
         {
-            tt::ScopedLock l(gai_lock);
+            tt::SysvScopedLock l(gai_lock);
             q->ov_done = true;
             gai_unlink_locked(q);
             if (call_cb) {
@@ -2241,7 +2242,7 @@ static WINAPI DWORD gai_win_worker(void *)
                 tt::AppCall app;
                 cb((DWORD)r, 0, ov);
             }
-            tt::ScopedLock l(gai_lock);
+            tt::SysvScopedLock l(gai_lock);
             if (gai_win_in_cb > 0) gai_win_in_cb--;
             worker_undo.held((void *)1);
             pthread_cond_broadcast(&gai_cv);
@@ -2362,7 +2363,7 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
         tt::UnwindUndo q_undo(q, gai_submit_undo, /*at_end=*/true);
         bool queued = false;
         {
-            tt::ScopedLock l(gai_lock);
+            tt::SysvScopedLock l(gai_lock);
             if (tt::try_vec_grow(gai_pending, gai_pending.size() + 1)) {
                 q->id = gai_next++;
                 gai_pending.push_back(q);
@@ -2374,7 +2375,7 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
             if (gai_win_ensure_worker() && dns_native_submit(&q->task, gai_lookup_task, q, /*keep_ns=*/true)) {
                 if (cancel) (void)tt_poke(cancel, (HANDLE)q->id);
                 {
-                    tt::ScopedLock l(gai_lock);
+                    tt::SysvScopedLock l(gai_lock);
                     q->armed = true;
                     pthread_cond_broadcast(&gai_cv);
                 }
@@ -2382,7 +2383,7 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
                 tt_nosuspend_leave();
                 ok = true;
             } else {
-                tt::ScopedLock l(gai_lock);
+                tt::SysvScopedLock l(gai_lock);
                 gai_unlink_locked(q);
                 q_undo.end();
                 pthread_cond_broadcast(&gai_cv);
@@ -2411,7 +2412,7 @@ static WINAPI int tt_GetAddrInfoExCancel(HANDLE *h)
     bool won_cancel = false;
     tt::UnwindUndo found_undo(nullptr, gai_cancel_ref_unwind, /*at_end=*/true);
     {
-        tt::ScopedLock l(gai_lock);
+        tt::SysvScopedLock l(gai_lock);
         for (size_t i = 0; i < gai_pending.size(); i++) {
             if (gai_pending[i]->id == (uintptr_t)hv && gai_pending[i]->armed) {
                 found = gai_pending[i];
@@ -2432,7 +2433,7 @@ static WINAPI int tt_GetAddrInfoExCancel(HANDLE *h)
                 if (gai_win_started <= gai_win_in_cb && gai_win_spawning == 0 && !found->completing) {
                     l.unlock();
                     bool spawned = gai_win_ensure_worker();
-                    tt::ScopedLock l2(gai_lock);
+                    tt::SysvScopedLock l2(gai_lock);
                     if (!spawned && gai_win_started <= gai_win_in_cb && gai_win_spawning == 0) {
                         found_undo.end();
                         l2.unlock();

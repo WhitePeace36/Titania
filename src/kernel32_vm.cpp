@@ -38,6 +38,7 @@ extern "C" { extern __attribute__((visibility("hidden"))) uint8_t tt_syscall_rec
 #include "util/readlink_str.h"
 #include "util/unwind_undo.h"
 #include "util/unwind_lock.h"
+#include "util/sysv_lock.h"
 #include "util/plain_lock.h"
 #include "util/io_threads.h"
 #include "util/nosuspend.h"
@@ -3545,7 +3546,7 @@ static void vm_mapped_view_add_resolved(void *alloc_base, size_t size, dev_t dev
 {
     if (!alloc_base || !ino) return;
     uint8_t *base = (uint8_t *)alloc_base;
-    tt::ScopedWrLock l(mapped_files_lock);
+    tt::SysvScopedWrLock l(mapped_files_lock);
     size_t idx = vm_view_ht_find_locked(base);
     if (idx != SIZE_MAX) {
         if (size > vm_mapped_views[idx].size) vm_mapped_views[idx].size = size;
@@ -3568,7 +3569,7 @@ static void vm_mapped_view_add_lazy(void *alloc_base, size_t size, tt_map_hold *
 {
     if (!alloc_base || !size) return;
     uint8_t *base = (uint8_t *)alloc_base;
-    tt::ScopedWrLock l(mapped_files_lock);
+    tt::SysvScopedWrLock l(mapped_files_lock);
     size_t idx = vm_view_ht_find_locked(base);
     if (idx != SIZE_MAX) {
         if (size > vm_mapped_views[idx].size) vm_mapped_views[idx].size = size;
@@ -3591,7 +3592,7 @@ static void vm_mapped_view_remove(void *alloc_base, tt_map_hold &mark)   /* mark
 {
     if (!alloc_base) return;
     uint8_t *base = (uint8_t *)alloc_base;
-    tt::ScopedWrLock l(mapped_files_lock);
+    tt::SysvScopedWrLock l(mapped_files_lock);
     size_t idx = vm_view_ht_find_locked(base);
     if (idx == SIZE_MAX) return;
     mark.s = vm_mapped_views[idx].mark;
@@ -4857,7 +4858,7 @@ static void *vm_away_reaper_main(void *)
     for (;;) {
         vm_away_batch *b = nullptr;
         {
-            tt::ScopedLock lk(vm_reaper_mu);
+            tt::SysvScopedLock lk(vm_reaper_mu);
             while (!vm_reaper_head && !vm_reaper_stop)
                 pthread_cond_wait(&vm_reaper_cv, &vm_reaper_mu);
             if (!vm_reaper_head && vm_reaper_stop) {
@@ -4873,7 +4874,7 @@ static void *vm_away_reaper_main(void *)
         vm_away_drop_parts(b->part, b->n);
         vm_away_batch *to_free = nullptr;
         {
-            tt::ScopedLock lk(vm_reaper_mu);
+            tt::SysvScopedLock lk(vm_reaper_mu);
             if (vm_reaper_spare_cnt < VM_REAPER_MAX_SPARES) {
                 b->next = vm_reaper_spare;
                 vm_reaper_spare = b;
@@ -4894,7 +4895,7 @@ static int vm_away_reaper_ensure_started(void)
 {
     static pthread_once_t hooks_once = PTHREAD_ONCE_INIT;
     pthread_once(&hooks_once, [] { pthread_atfork(nullptr, nullptr, vm_away_reaper_atfork_child); });
-    tt::ScopedLock sl(vm_reaper_start_mu);
+    tt::SysvScopedLock sl(vm_reaper_start_mu);
     int st = __atomic_load_n(&vm_reaper_started, __ATOMIC_ACQUIRE);
     if (st != 0) return st;
     if (__atomic_load_n(&vm_reaper_sync_mode, __ATOMIC_ACQUIRE) ||
@@ -4935,7 +4936,7 @@ static __attribute__((noinline, cold)) bool vm_away_reaper_enqueue(const vm_away
     if (st == 0) st = vm_away_reaper_ensure_started();
     if (st != 1) return false;
     {
-        tt::ScopedLock lk(vm_reaper_mu);
+        tt::SysvScopedLock lk(vm_reaper_mu);
         if (vm_reaper_stop || __atomic_load_n(&vm_reaper_sync_mode, __ATOMIC_ACQUIRE)) return false;
         if (vm_away_batch *b = vm_reaper_spare) {
             vm_reaper_spare = b->next;
@@ -4957,7 +4958,7 @@ static __attribute__((noinline, cold)) bool vm_away_reaper_enqueue(const vm_away
     b->n = n;
     memcpy(b->part, parts, (size_t)n * sizeof(vm_away_part));
     {
-        tt::ScopedLock lk(vm_reaper_mu);
+        tt::SysvScopedLock lk(vm_reaper_mu);
         if (vm_reaper_stop || __atomic_load_n(&vm_reaper_sync_mode, __ATOMIC_ACQUIRE)) {
             lk.unlock();
             free(b);
@@ -4987,7 +4988,7 @@ static __attribute__((noinline, cold)) bool vm_away_drain_impl(bool stop_reaper)
     for (;;) {
         vm_away_batch *b = nullptr;
         {
-            tt::ScopedLock lk(vm_reaper_mu);
+            tt::SysvScopedLock lk(vm_reaper_mu);
             if (stop_reaper && !signaled_stop) {
                 vm_reaper_stop = true;
                 pthread_cond_signal(&vm_reaper_cv);
@@ -5017,7 +5018,7 @@ static __attribute__((noinline, cold)) bool vm_away_drain_impl(bool stop_reaper)
         vm_away_drop_parts(b->part, b->n);
         vm_away_batch *to_free = nullptr;
         {
-            tt::ScopedLock lk(vm_reaper_mu);
+            tt::SysvScopedLock lk(vm_reaper_mu);
             if (vm_reaper_spare_cnt < VM_REAPER_MAX_SPARES) {
                 b->next = vm_reaper_spare;
                 vm_reaper_spare = b;
@@ -5997,7 +5998,7 @@ bool tt_vm_file_is_mapped(dev_t dev, ino_t ino)
     struct pending_view { uint8_t *base; size_t size; dev_t dev; ino_t ino; uint64_t gen; bool found; bool approx; };
     std::vector<pending_view> pending;
     {
-        tt::ScopedRdLock l(mapped_files_lock);
+        tt::SysvScopedRdLock l(mapped_files_lock);
         if (!vm_mapped_views_n) return false;
         if (vm_mapped_unresolved == 0) return vm_mapped_has_ref_locked(dev, ino);
         if (!tt::try_vec_grow(pending, vm_mapped_unresolved))
@@ -6066,7 +6067,7 @@ bool tt_vm_file_is_mapped(dev_t dev, ino_t ino)
                     }
                 }
                 fclose(f);
-                tt::ScopedWrLock l(mapped_files_lock);
+                tt::SysvScopedWrLock l(mapped_files_lock);
                 for (const auto &p : pending) {
                     size_t idx = vm_view_ht_find_locked(p.base);
                     if (idx != SIZE_MAX) {
@@ -6087,7 +6088,7 @@ bool tt_vm_file_is_mapped(dev_t dev, ino_t ino)
             }
         }
     }
-    tt::ScopedRdLock l(mapped_files_lock);
+    tt::SysvScopedRdLock l(mapped_files_lock);
     return vm_mapped_has_ref_locked(dev, ino);
 }
 /* MEM_RESET / MEM_RESET_UNDO (under mem_lock) on the committed private writable pages of [a, a + size): only those can
@@ -9046,7 +9047,7 @@ static void host_private(const void *a, uintptr_t lo, uintptr_t hi, uintptr_t li
     uintptr_t abase = lo, stack_lo = 0, stack_hi = 0, stack_lim = 0;
     bool in_stack = false, guard_armed = false;
     {
-        tt::ScopedRdLock rlk(tt_threads_lock);
+        tt::SysvScopedRdLock rlk(tt_threads_lock);
         for (tt_thread *t = tt_threads; t; t = t->next) {
             uintptr_t slo = 0, shi = 0, slim = 0;
             if (!thread_live_stack_bounds(t, &slo, &shi, &slim) || shi <= lo || slo >= hi) continue;
@@ -9117,7 +9118,7 @@ static inline bool is_kuser_ro(uintptr_t lo, uintptr_t hi)
 static bool overlaps_guest_stack(uintptr_t lo, uintptr_t hi)
 {
     bool hit = false;
-    tt::ScopedRdLock rlk(tt_threads_lock);
+    tt::SysvScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
         uintptr_t slo = 0, shi = 0;
         if (thread_live_stack_bounds(t, &slo, &shi) && shi > lo && slo < hi) { hit = true; break; }
@@ -10481,7 +10482,7 @@ static WINAPI __attribute__((noinline, cold)) void fpwb_slow(void)
     tt::KeepErrno keep_errno;
     int st = __atomic_load_n(&fpwb_state, __ATOMIC_ACQUIRE);
     if (st == 0) {
-        tt::ScopedLock l(fpwb_lock);
+        tt::SysvScopedLock l(fpwb_lock);
         st = __atomic_load_n(&fpwb_state, __ATOMIC_RELAXED);
         if (st == 0) {
             if (syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0) {
@@ -10501,7 +10502,7 @@ static WINAPI __attribute__((noinline, cold)) void fpwb_slow(void)
     }
     if (st == 1) { syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0); return; }
     if (st == 3) return;
-    tt::ScopedLock l(fpwb_lock);
+    tt::SysvScopedLock l(fpwb_lock);
     char *page = fpwb_page;
     mprotect(page, 4096, PROT_READ | PROT_WRITE);
     __atomic_add_fetch(page, 1, __ATOMIC_SEQ_CST);   /* the page in the TLB, so taking access must flush it everywhere */
@@ -11141,7 +11142,7 @@ static void seal_high_vmas_work(tt::UnwindUndo *u)
 {
     uint64_t my_gen = 0;
     {
-        tt::ScopedLock l(g_high_seal.lock);
+        tt::SysvScopedLock l(g_high_seal.lock);
         const uint64_t arrived_gen = g_high_seal.start_gen;
         while (g_high_seal.active && !tt_process_only_exiter())
             tt_cond_wait_look(&g_high_seal.cv, &g_high_seal.lock);
@@ -11162,7 +11163,7 @@ static void seal_high_vmas_work(tt::UnwindUndo *u)
         {
             tt::NoStop ns;
             do { fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
-            if (fd >= 0) { tt::ScopedLock l(g_high_seal.lock); g_high_seal.fd = fd; }
+            if (fd >= 0) { tt::SysvScopedLock l(g_high_seal.lock); g_high_seal.fd = fd; }
         }
         if (fd < 0) break;
 
@@ -11209,7 +11210,7 @@ static void seal_high_vmas_work(tt::UnwindUndo *u)
             parse_line(g_high_seal.line_buf);
         }
         {
-            tt::ScopedLock l(g_high_seal.lock);
+            tt::SysvScopedLock l(g_high_seal.lock);
             g_high_seal.fd = -1;
             close(fd);
         }
@@ -11237,7 +11238,7 @@ static void seal_high_vmas_work(tt::UnwindUndo *u)
     }
 
     {
-        tt::ScopedLock l(g_high_seal.lock);
+        tt::SysvScopedLock l(g_high_seal.lock);
         if (sealed_ok) g_high_seal.done_gen = my_gen;
         g_high_seal.active = false;
         if (u) u->end();

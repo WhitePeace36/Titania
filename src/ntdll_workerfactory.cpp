@@ -16,6 +16,7 @@
 #include "util/retire_drain.h"
 #include "util/nosuspend.h"
 #include "util/unwind_lock.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "nt_due.h"
@@ -292,7 +293,7 @@ TT_COLD_FN static uintptr_t drain_retired_wf_waits_slow(uintptr_t, uintptr_t)
         }
         list = nxt;
         if (g->entered) {
-            tt::ScopedLock lk(g->wf->lock);
+            tt::SysvScopedLock lk(g->wf->lock);
             g->wf->waiting.leave(g->tid);
         }
         if (g->th) tt_thread_unref(g->th);
@@ -692,7 +693,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS wf_wait_exec_ms(HANDLE h, void 
     {
         tt::NoSuspend ns;
         {
-            tt::ScopedLock lk(wf->lock);
+            tt::SysvScopedLock lk(wf->lock);
             if (wf->shutdown) {
                 is_shutdown = true;
                 drop_obj = guard->obj; guard->obj = nullptr;
@@ -726,7 +727,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS wf_wait_exec_ms(HANDLE h, void 
     {
         tt::NoSuspend ns;
         {
-            tt::ScopedLock lk(wf->lock);
+            tt::SysvScopedLock lk(wf->lock);
             wf->waiting.leave(guard->tid);
             guard->entered = false;
             drop_obj = guard->obj; guard->obj = nullptr;

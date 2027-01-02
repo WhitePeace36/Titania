@@ -17,6 +17,7 @@
 #include "util/try_alloc.h"
 #include "util/retire_obj.h"
 #include "util/unwind_lock.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_undo.h"
 #include "util/unflocked_mmap.h"
 #include <sys/resource.h>
@@ -611,7 +612,7 @@ static bool hint_set_on(tt_flocks *l, int *retries, uint32_t *sweep_gen_out)
 {
     if (l->hinted) return true;
     uint32_t b = hint_counter(l->dev, l->ino);
-    tt::ScopedLock hl(hint_stripes[b & 31].mu);
+    tt::SysvScopedLock hl(hint_stripes[b & 31].mu);
     volatile uint32_t *page = __atomic_load_n(&hint_page, __ATOMIC_ACQUIRE);
     if (page && !__atomic_load_n(&hint_local[b], __ATOMIC_RELAXED)) {
         uint32_t sg = __atomic_load_n(&hint_sweep_gen, __ATOMIC_SEQ_CST);
@@ -636,7 +637,7 @@ static void hint_set_off(tt_flocks *l)
 {
     if (!l->hinted) return;
     uint32_t b = hint_counter(l->dev, l->ino);
-    tt::ScopedLock hl(hint_stripes[b & 31].mu);
+    tt::SysvScopedLock hl(hint_stripes[b & 31].mu);
     l->hinted = false;
     __atomic_sub_fetch(&flocks_locked_files, 1, __ATOMIC_SEQ_CST);
     volatile uint32_t *page = __atomic_load_n(&hint_page, __ATOMIC_ACQUIRE);
@@ -729,7 +730,7 @@ __attribute__((noinline)) bool tt_file::io_lock_conflict(tt_object *o, int fd, c
     uint64_t len = off && n > 0 - off ? 0 - off : n;
     tt_flocks *l = nullptr;
     {
-        tt::ScopedLock mg(flocks_map_m);
+        tt::SysvScopedLock mg(flocks_map_m);
         l = o->u.file.locks;
         if (!l) l = fl_find_file(st.st_dev, st.st_ino);
         if (l) fl_ref(l);
@@ -895,7 +896,7 @@ void tt_flocks_release(tt_object *o)
 {
     tt_flocks *l = nullptr;
     {
-        tt::ScopedLock mg(flocks_map_m);
+        tt::SysvScopedLock mg(flocks_map_m);
         l = o->u.file.locks;
         if (!l) return;
         __atomic_store_n(&o->u.file.locks, (tt_flocks *)nullptr, __ATOMIC_RELEASE);
@@ -979,7 +980,7 @@ void tt_flocks_release(tt_object *o)
     }
     bool last = false;
     {
-        tt::ScopedLock mg(flocks_map_m);
+        tt::SysvScopedLock mg(flocks_map_m);
         if (!--l->handles) {
             flocks_files.erase({ l->dev, l->ino });
             last = true;
@@ -1106,7 +1107,7 @@ void tt_flocks_thread_gone(tt_thread *t)
         size_t bn = 0;
         bool more = false;
         {
-            tt::ScopedLock wg(flocks_wait_m);
+            tt::SysvScopedLock wg(flocks_wait_m);
             bool removed = false;
             size_t w = 0;
             for (size_t i = 0; i < flocks_sync_waits.size(); i++) {
@@ -1298,7 +1299,7 @@ static void lock_waiter_run(lk_wait *w)
     tt_object_release(w->o);   /* before the wait leaves the list: the last CloseHandle waits for that, then lets go of the locks (bug: they stayed a moment longer) */
     bool wake_done = false;
     {
-        tt::ScopedLock wg(flocks_wait_m);
+        tt::SysvScopedLock wg(flocks_wait_m);
         for (size_t i = 0; i < flocks_waits.size(); i++) if (flocks_waits[i] == w) { flocks_waits[i] = flocks_waits.back(); flocks_waits.pop_back(); break; }
         fl_update_nwaits();
         wake_done = fl_mark_done();
@@ -1447,7 +1448,7 @@ static WINAPI BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, b
         sync_lk_wait *w = c->sw;
         bool removed = false;
         {
-            tt::ScopedLock wg(flocks_wait_m);
+            tt::SysvScopedLock wg(flocks_wait_m);
             for (size_t i = 0; i < flocks_sync_waits.size(); i++) {
                 if (flocks_sync_waits[i] == w) {
                     flocks_sync_waits[i] = flocks_sync_waits.back();
@@ -1478,7 +1479,7 @@ static WINAPI BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, b
         if (!sw_listed && !on.has_value()) return;
         tt::NoStop ns;
         if (sw_listed) {
-            tt::ScopedLock wg(flocks_wait_m);
+            tt::SysvScopedLock wg(flocks_wait_m);
             tt_wait_q_pop(&wait_hook);
             sw_listed = false;
             for (size_t i = 0; i < flocks_sync_waits.size(); i++)
@@ -1522,7 +1523,7 @@ static WINAPI BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, b
             fl_unlock(l);
             bool oom = false;
             {
-                tt::ScopedLock wg(flocks_wait_m);
+                tt::SysvScopedLock wg(flocks_wait_m);
                 if (!tt::try_vec_grow(flocks_sync_waits, flocks_sync_waits.size() + 1)) {
                     oom = true;
                 } else {
@@ -1575,7 +1576,7 @@ static WINAPI BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, b
             __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
             bool closed = false, oom = false;
             {
-                tt::ScopedLock wg(flocks_wait_m);
+                tt::SysvScopedLock wg(flocks_wait_m);
                 if (__atomic_load_n(&o->handles, __ATOMIC_SEQ_CST) <= 0) {
                     closed = true;
                 } else if (!tt::try_vec_grow(flocks_waits, flocks_waits.size() + 1)) {
@@ -1600,7 +1601,7 @@ static WINAPI BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, b
             if (!fl_pool_submit(w)) {
                 bool wake_done = false;
                 {
-                    tt::ScopedLock wg(flocks_wait_m);
+                    tt::SysvScopedLock wg(flocks_wait_m);
                     for (size_t i = 0; i < flocks_waits.size(); i++)
                         if (flocks_waits[i] == w) { flocks_waits[i] = flocks_waits.back(); flocks_waits.pop_back(); break; }
                     fl_update_nwaits();
@@ -1641,7 +1642,7 @@ static WINAPI BOOL unlock_range(HANDLE h, uint64_t off, uint64_t len, ULONG key 
     if (!o) return FALSE;
     tt_flocks *l = nullptr;
     {
-        tt::ScopedLock mg(flocks_map_m);
+        tt::SysvScopedLock mg(flocks_map_m);
         l = o->u.file.locks;
         if (l) fl_ref(l);
     }

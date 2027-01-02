@@ -10,6 +10,7 @@
  * COLR version 1 glyphs, which Windows reports through IDWriteFactory4 and later.
  */
 #include "dwrite.h"
+#include "util/sysv_lock.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/com_cold.h"
@@ -117,7 +118,7 @@ void dwrite_metrics1(FaceData *d, DWRITE_FONT_METRICS1_ *m)
 {
     DWRITE_FONT_METRICS1_ out = *m;
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         FT_Face f = d->face;
         if (const TT_Header *hdr = (const TT_Header *)FT_Get_Sfnt_Table(f, FT_SFNT_HEAD)) {
             out.glyphBoxLeft = hdr->xMin; out.glyphBoxTop = hdr->yMax;
@@ -143,7 +144,7 @@ void dwrite_caret_metrics(FaceData *d, int sims, DWRITE_CARET_METRICS_ *m)
 {
     DWRITE_CARET_METRICS_ out = { 1, 0, 0 };
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         TT_HoriHeader *hh = (TT_HoriHeader *)FT_Get_Sfnt_Table(d->face, FT_SFNT_HHEA);
         if (hh && (hh->caret_Slope_Rise || hh->caret_Slope_Run)) out = { hh->caret_Slope_Rise, hh->caret_Slope_Run, hh->caret_Offset };
         if ((sims & 2) && !out.slopeRun) {   /* a simulated oblique face leans by our slant */
@@ -159,7 +160,7 @@ void dwrite_panose(FaceData *d, DWRITE_PANOSE_ *p)
 {
     DWRITE_PANOSE_ out = {};
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         if (const TT_OS2 *o = os2_of(d->face)) memcpy(out.values, o->panose, sizeof out.values);
     }
     *p = out;
@@ -167,7 +168,7 @@ void dwrite_panose(FaceData *d, DWRITE_PANOSE_ *p)
 
 BOOL dwrite_is_monospaced(FaceData *d)
 {
-    tt::ScopedLock l(d->lock);
+    tt::SysvScopedLock l(d->lock);
     if (FT_IS_FIXED_WIDTH(d->face)) return TRUE;   /* post.isFixedPitch */
     const TT_OS2 *o = os2_of(d->face);
     return o && o->panose[3] == 9;                 /* DWRITE_PANOSE_PROPORTION_MONOSPACED */
@@ -180,7 +181,7 @@ HRESULT dwrite_unicode_ranges(FaceData *d, UINT32 max, DWRITE_UNICODE_RANGE_ *ra
     if (max && !ranges) return E_INVALIDARG;
     bool oom = false;
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         if (!d->have_ranges) {
             FT_Face f = d->face;
             bool from_cmap = false;
@@ -275,7 +276,7 @@ HRESULT dwrite_unicode_ranges(FaceData *d, UINT32 max, DWRITE_UNICODE_RANGE_ *ra
 
 /* ================================================================== kerning: the 'kern' table (GPOS is the text analyzer's) */
 
-BOOL dwrite_has_kerning(FaceData *d) { tt::ScopedLock l(d->lock); return FT_HAS_KERNING(d->face) != 0; }
+BOOL dwrite_has_kerning(FaceData *d) { tt::SysvScopedLock l(d->lock); return FT_HAS_KERNING(d->face) != 0; }
 
 void dwrite_kerning(FaceData *d, const UINT16 *glyphs, UINT32 n, INT32 *adjustments)
 {
@@ -288,7 +289,7 @@ void dwrite_kerning(FaceData *d, const UINT16 *glyphs, UINT32 n, INT32 *adjustme
         UINT32 copy_n = off + k < n ? k + 1 : k;
         memcpy(gin, glyphs + off, (size_t)copy_n * sizeof(UINT16));
         {
-            tt::ScopedLock l(d->lock);
+            tt::SysvScopedLock l(d->lock);
             bool kern = FT_HAS_KERNING(d->face);
             for (UINT32 i = 0; i < k; i++) {
                 if (off + i + 1 < n) {
@@ -399,7 +400,7 @@ const std::unordered_map<UINT16, UINT16> &vertical_locked(FaceData *d)
 }
 } // namespace
 
-BOOL dwrite_has_vertical_glyphs(FaceData *d) { tt::ScopedLock l(d->lock); return !vertical_locked(d).empty(); }
+BOOL dwrite_has_vertical_glyphs(FaceData *d) { tt::SysvScopedLock l(d->lock); return !vertical_locked(d).empty(); }
 void dwrite_vertical_glyphs(FaceData *d, const UINT16 *nominal, UINT32 n, UINT16 *vertical)
 {
     if (!n) return;
@@ -409,7 +410,7 @@ void dwrite_vertical_glyphs(FaceData *d, const UINT16 *nominal, UINT32 n, UINT16
         k = std::min(CHUNK, n - off);
         memcpy(nin, nominal + off, (size_t)k * sizeof(UINT16));
         {
-            tt::ScopedLock l(d->lock);
+            tt::SysvScopedLock l(d->lock);
             const auto &map = vertical_locked(d);
             for (UINT32 i = 0; i < k; i++) {
                 auto it = map.find(nin[i]);
@@ -428,7 +429,7 @@ void dwrite_recommended_mode(FaceData *d, double ppem, bool aliased_threshold, i
     int gasp = 0;
     bool no_gasp = false;
     if (!outline && measuring == 0) {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         gasp = FT_Get_Gasp(d->face, (FT_UInt)ceil(std::max(0.0, ppem)) /* NaN: 0 */);
         if (gasp == FT_GASP_NO_TABLE) { no_gasp = true; gasp = 0; }
     }
@@ -457,7 +458,7 @@ FT_Palette_Data palettes_locked(FaceData *d)
 
 BOOL dwrite_is_color_font(FaceData *d)
 {
-    tt::ScopedLock l(d->lock);
+    tt::SysvScopedLock l(d->lock);
     FT_ULong len = 0;
     return palettes_locked(d).num_palettes && !FT_Load_Sfnt_Table(d->face, 0x434F4C52 /* COLR */, 0, nullptr, &len) && len;
 }
@@ -465,7 +466,7 @@ void dwrite_palette_size(FaceData *d, UINT32 *palettes, UINT32 *entries)
 {
     FT_Palette_Data p = {};
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         p = palettes_locked(d);
     }
     *palettes = p.num_palettes; *entries = p.num_palette_entries;
@@ -476,7 +477,7 @@ HRESULT dwrite_palette_entries(FaceData *d, UINT32 palette, UINT32 first, UINT32
     if (n && (!entries || !tt::checked_mul((size_t)n, sizeof(DWRITE_COLOR_F_), &bytes))) return E_INVALIDARG;
     std::vector<DWRITE_COLOR_F_> tmp;
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         FT_Palette_Data p = palettes_locked(d);
         if (palette >= p.num_palettes) return DWRITE_E_NOCOLOR;
         if (first > p.num_palette_entries || n > p.num_palette_entries - first) return E_INVALIDARG;
@@ -1099,7 +1100,7 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
         uint32_t v1_root = 0;
         bool found_v1 = false;
         {
-            tt::ScopedLock l(data->lock);
+            tt::SysvScopedLock l(data->lock);
             nglyphs = (UINT32)data->face->num_glyphs;
             if (glyph_index >= nglyphs) return E_INVALIDARG;
             if (level >= DWRITE_PAINT_FEATURE_LEVEL_COLR_V1_) {
@@ -1316,7 +1317,7 @@ HRESULT dwrite_translate_color_run1(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *a
         ? DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE_ : DWRITE_GLYPH_IMAGE_FORMATS_COLR_;
     bool color = false;
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         for (UINT16 g : r->glyphs) {
             auto lit = r->layers.find(g);
             bool is_new = (lit == r->layers.end());
@@ -1412,7 +1413,7 @@ HRESULT dwrite_translate_color_run(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *ru
 DWRITE_GLYPH_IMAGE_FORMATS_ dwrite_face_image_formats(FaceData *d)
 {
     int fmt = DWRITE_GLYPH_IMAGE_FORMATS_NONE_;
-    tt::ScopedLock l(d->lock);
+    tt::SysvScopedLock l(d->lock);
     auto has_tbl = [&](FT_ULong tag, FT_ULong *out_len = nullptr) {
         FT_ULong len = 0;
         bool ok = !FT_Load_Sfnt_Table(d->face, tag, 0, nullptr, &len) && len > 0;
@@ -1462,7 +1463,7 @@ DWRITE_GLYPH_IMAGE_FORMATS_ dwrite_face_image_formats(FaceData *d)
 DWRITE_GLYPH_IMAGE_FORMATS_ dwrite_glyph_image_formats(FaceData *d, UINT16 glyph)
 {
     int fmt = DWRITE_GLYPH_IMAGE_FORMATS_NONE_;
-    tt::ScopedLock l(d->lock);
+    tt::SysvScopedLock l(d->lock);
     if (glyph >= (UINT32)d->face->num_glyphs) return DWRITE_GLYPH_IMAGE_FORMATS_NONE_;
     const char *ff = FT_Get_Font_Format(d->face);
     if (ff && !strcmp(ff, "CFF")) fmt |= DWRITE_GLYPH_IMAGE_FORMATS_CFF_;
@@ -1478,7 +1479,7 @@ DWRITE_GLYPH_IMAGE_FORMATS_ dwrite_glyph_image_formats(FaceData *d, UINT16 glyph
 
 DWRITE_PAINT_FEATURE_LEVEL_ dwrite_face_paint_feature_level(FaceData *d)
 {
-    tt::ScopedLock l(d->lock);
+    tt::SysvScopedLock l(d->lock);
     if (!palettes_locked(d).num_palettes) return DWRITE_PAINT_FEATURE_LEVEL_NONE_;
     FT_ULong len = 0;
     if (FT_Load_Sfnt_Table(d->face, 0x434F4C52 /* COLR */, 0, nullptr, &len) || len < 2) return DWRITE_PAINT_FEATURE_LEVEL_NONE_;
@@ -1508,7 +1509,7 @@ void dwrite_face_style_props(FaceData *d, int *weight, int *stretch, int *style)
 {
     int w = 400, st = 5, sl = 0;
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         FT_Face f = d->face;
         const TT_OS2 *o = os2_of(f);
         w = o && o->usWeightClass ? (int)o->usWeightClass : (f->style_flags & FT_STYLE_FLAG_BOLD ? 700 : 400);
@@ -1527,7 +1528,7 @@ void dwrite_face_font_signature(FaceData *d, FONTSIGNATURE_ *sig)
 {
     FONTSIGNATURE_ out = {};
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         const TT_OS2 *o = os2_of(d->face);
         if (o) {
             out.fsUsb[0] = (DWORD)o->ulUnicodeRange1;
@@ -1670,7 +1671,7 @@ std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_info_strings(
     const char *fb2 = nullptr;
     std::vector<std::pair<std::u16string, std::u16string>> r;
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         r = sfnt_names_locked(d->face, (UINT16)sfnt_id);
         if (!r.empty()) return r;
         /* Fallback to FreeType strings when the font has no explicit SFNT name entry */
@@ -1705,7 +1706,7 @@ std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_family_names(
 {
     const char *fam = nullptr;
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         for (UINT16 id : { (UINT16)TT_NAME_ID_WWS_FAMILY, (UINT16)TT_NAME_ID_TYPOGRAPHIC_FAMILY, (UINT16)TT_NAME_ID_FONT_FAMILY }) {
             auto r = sfnt_names_locked(d->face, id);
             if (!r.empty()) return r;
@@ -1723,7 +1724,7 @@ std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_face_names(Fa
 {
     const char *st = nullptr;
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         for (UINT16 id : { (UINT16)TT_NAME_ID_WWS_SUBFAMILY, (UINT16)TT_NAME_ID_TYPOGRAPHIC_SUBFAMILY, (UINT16)TT_NAME_ID_FONT_SUBFAMILY }) {
             auto r = sfnt_names_locked(d->face, id);
             if (!r.empty()) return r;
@@ -1742,7 +1743,7 @@ std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_family_names_
     if (model == DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE_) return dwrite_face_family_names(d);
     const char *fam = nullptr;
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         for (UINT16 id : { (UINT16)TT_NAME_ID_TYPOGRAPHIC_FAMILY, (UINT16)TT_NAME_ID_FONT_FAMILY }) {
             auto r = sfnt_names_locked(d->face, id);
             if (!r.empty()) return r;
@@ -1761,7 +1762,7 @@ std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_face_names_mo
     if (model == DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE_) return dwrite_face_face_names(d);
     const char *st = nullptr;
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         for (UINT16 id : { (UINT16)TT_NAME_ID_TYPOGRAPHIC_SUBFAMILY, (UINT16)TT_NAME_ID_FONT_SUBFAMILY }) {
             auto r = sfnt_names_locked(d->face, id);
             if (!r.empty()) return r;
@@ -1777,7 +1778,7 @@ std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_face_names_mo
 
 std::vector<std::pair<std::u16string, std::u16string>> dwrite_sfnt_name_by_id(FaceData *d, UINT16 name_id)
 {
-    tt::ScopedLock l(d->lock);
+    tt::SysvScopedLock l(d->lock);
     return sfnt_names_locked(d->face, name_id);
 }
 
@@ -1877,7 +1878,7 @@ void dwrite_face_axes(FaceData *d, std::vector<DWriteAxisInfo> &axes, bool *has_
         return (UINT32)(((t & 0xFFu) << 24) | ((t & 0xFF00u) << 8) | ((t >> 8) & 0xFF00u) | ((t >> 24) & 0xFFu));
     };
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         FT_MM_Var *mm = nullptr;
         if (FT_HAS_MULTIPLE_MASTERS(d->face) && !FT_Get_MM_Var(d->face, &mm) && mm) {
             var = mm->num_axis > 0;

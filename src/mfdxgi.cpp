@@ -22,6 +22,7 @@
 #include "util/io_threads.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
 #include <sched.h>
@@ -286,7 +287,7 @@ static WINAPI HRESULT tt_MFLockDXGIDeviceManager(UINT *token, IMFDXGIDeviceManag
     if (token && !tt_probe_write_obj(token)) return E_POINTER;
     SharedMgrBox *box = nullptr;
     {
-        tt::ScopedLock l(shared_lock);
+        tt::SysvScopedLock l(shared_lock);
         if (shared_manager) {
             box = shared_manager;
             box->pin();
@@ -299,7 +300,7 @@ static WINAPI HRESULT tt_MFLockDXGIDeviceManager(UINT *token, IMFDXGIDeviceManag
         SharedMgrBox *nb = new (std::nothrow) SharedMgrBox(fresh);
         if (!nb) { fresh->Release(); return E_OUTOFMEMORY; }
         {
-            tt::ScopedLock l(shared_lock);
+            tt::SysvScopedLock l(shared_lock);
             if (!shared_manager) {
                 shared_manager = nb;
                 nb = nullptr;
@@ -323,7 +324,7 @@ static WINAPI HRESULT tt_MFUnlockDXGIDeviceManager(void)
     tex_pool_drain_retired();
     SharedMgrBox *drop = nullptr;
     {
-        tt::ScopedLock l(shared_lock);
+        tt::SysvScopedLock l(shared_lock);
         if (!shared_manager) return S_OK;
         if (!--shared_locks) {
             drop = shared_manager;
@@ -540,7 +541,7 @@ struct TtTexturePool {
         D3D11_TEXTURE2D_DESC_ d = {};
         tt_d3d::tex_desc(t, &d);
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (!owner_gone && idle.size() < 8 && dev == device && !memcmp(&d, &desc, sizeof d) &&
                 tt::try_vec_grow(idle, idle.size() + 1u)) {
                 idle.push_back({ t, q });
@@ -659,7 +660,7 @@ void tt_mf_texture_pool_release(TtTexturePool *p)
     tt::UnwindUndo pool_undo(p, [](void *q) { static_cast<TtTexturePool *>(q)->unref(); });
     std::vector<TtTexturePool::Slot> drop;
     {
-        tt::ScopedLock l(p->lock);
+        tt::SysvScopedLock l(p->lock);
         p->owner_gone = true;
         drop.swap(p->idle);
     }
@@ -1117,7 +1118,7 @@ public:
                 void *sq = nullptr;
                 tt::UnwindUndo sq_undo(nullptr, unwind_d3d_release);
                 {
-                    tt::ScopedLock l(lock_);
+                    tt::SysvScopedLock l(lock_);
                     if (!syncing_) { sq = sync_query_; sync_query_ = nullptr; sync_pending_ = false; sq_undo.held(sq); }
                 }
                 sync_shared_write_ex(dev, ctx, d.MiscFlags, &sq, false);
@@ -1125,7 +1126,7 @@ public:
                 if (sq) {
                     void *drop_sq = nullptr;
                     {
-                        tt::ScopedLock l(lock_);
+                        tt::SysvScopedLock l(lock_);
                         if (!sync_query_) { sync_query_ = sq; sq_undo.end(); sq = nullptr; }
                         else drop_sq = sq;
                     }
@@ -1151,7 +1152,7 @@ public:
             tt_mutex_unlock_plain(&self->lock_);
         }, /*at_end=*/true);
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             while (syncing_ && !tt_process_only_exiter())
                 tt_cond_wait_look(&map_cv_, &lock_);
             if (!sync_pending_ || !sync_query_) return;
@@ -1177,7 +1178,7 @@ public:
         }
         void *drop_q = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!sync_query_) { sync_query_ = q; q_undo.end(); q = nullptr; }
             else drop_q = q;
             syncing_ = false;
@@ -1200,7 +1201,7 @@ public:
         tt::UnwindUndo map_undo(nullptr, finish_map_host_unwind, true);
         bool need_map = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             while (mapping_ && !tt_process_only_exiter()) {
                 if (map_owned_by_self(self_tid)) return MF_E_UNEXPECTED;
                 tt_cond_wait_look(&map_cv_, &lock_);
@@ -1247,7 +1248,7 @@ public:
                 }
             }
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (hr >= 0) {
                     lock_flags_ = flags;
                     locks_ = 1;
@@ -1272,7 +1273,7 @@ public:
         bool need_unmap = false;
         DWORD uflags = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             while (mapping_ && !tt_process_only_exiter()) {
                 if (map_owned_by_self(self_tid)) return MF_E_UNEXPECTED;
                 tt_cond_wait_look(&map_cv_, &lock_);
@@ -1293,7 +1294,7 @@ public:
         if (need_unmap) {
             unmap(uflags);
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (map_pinned_) { tt_pin_drop(&map_cv_); map_pinned_ = false; }
                 mapping_ = false;
                 map_owner_ = 0;
@@ -1325,7 +1326,7 @@ public:
         tt::UnwindUndo map_undo(nullptr, finish_map_host_unwind, true);
         bool need_map = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             while (mapping_ && !tt_process_only_exiter()) {
                 if (map_owned_by_self(self_tid)) return MF_E_UNEXPECTED;
                 tt_cond_wait_look(&map_cv_, &lock_);
@@ -1386,7 +1387,7 @@ public:
                 }
             }
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (hr >= 0) {
                     linear_ptr_ = lin_ptr;
                     linear_direct_ = lin_direct;
@@ -1412,7 +1413,7 @@ public:
         bool need_unmap = false;
         bool was_direct = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             while (mapping_ && !tt_process_only_exiter()) {
                 if (map_owned_by_self(self_tid)) return MF_E_UNEXPECTED;
                 tt_cond_wait_look(&map_cv_, &lock_);
@@ -1445,7 +1446,7 @@ public:
             }
             unmap(upload);
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (map_pinned_) { tt_pin_drop(&map_cv_); map_pinned_ = false; }
                 mapping_ = false;
                 map_owner_ = 0;
@@ -1617,7 +1618,7 @@ HRESULT WINAPI DxgiIface::GetUnknown(const GUID &key, const GUID &iid, void **ou
     if (!tt_probe_guid_ref(key, &k) || !tt_probe_guid_ref(iid, &g)) return E_POINTER;
     tt::ComBoxPin<tt::IUnknown> sp;
     {
-        tt::ScopedLock l(b->lock_);
+        tt::SysvScopedLock l(b->lock_);
         for (auto &p : b->private_) if (p.first == k) {
             if (auto *n = p.second.node()) { n->pin(); sp.set(n); }
             break;
@@ -1643,7 +1644,7 @@ HRESULT WINAPI DxgiIface::SetUnknown(const GUID &key, tt::IUnknown *unk)
     tt::ComBox<tt::IUnknown> old;
     HRESULT res = S_OK;
     {
-        tt::ScopedLock l(b->lock_);
+        tt::SysvScopedLock l(b->lock_);
         for (size_t i = 0; i < b->private_.size(); i++)
             if (b->private_[i].first == k) {
                 if (incoming) { old = std::move(incoming); res = HRESULT_ERROR_OBJECT_ALREADY_EXISTS; break; }
@@ -1742,7 +1743,7 @@ HRESULT tt_mf_texture_pool_buffer_ex(TtTexturePool *p, void *device, UINT w, UIN
     void *query = nullptr;
     std::vector<TtTexturePool::Slot> stale;
     {
-        tt::ScopedLock l(p->lock);
+        tt::SysvScopedLock l(p->lock);
         if (p->device != device || memcmp(&d, &p->desc, sizeof d)) {
             stale.swap(p->idle);
             p->device = device;

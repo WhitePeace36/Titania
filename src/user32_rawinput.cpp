@@ -4,6 +4,7 @@
 #include "util/nosuspend.h"
 #include "util/plain_lock.h"
 #include "util/unwind_lock.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_undo.h"
 #include "util/steam_input_filter.h"
 #include "util/tls_pointer.h"
@@ -362,7 +363,7 @@ static WINAPI __attribute__((noinline)) int ms_raw_hid_bytes(HANDLE h, uint8_t *
     if (!b) return 0;
     bool ok = false;
     {
-        tt::ScopedLock l(raw_lock);
+        tt::SysvScopedLock l(raw_lock);
         int i = raw_index_locked((uintptr_t)h);
         if (i >= 0 && raw_hid[i]) {
             if (n) memcpy(b, raw_hid[i], n);
@@ -658,7 +659,7 @@ static void reap_retired(void)
     tt::UnwindUndo repush(nullptr, repush_retired_q, /*at_end=*/true);
     struct retired_q *gone = nullptr;
     {
-        tt::ScopedLock l(retired_lock);
+        tt::SysvScopedLock l(retired_lock);
         /* no lookup in progress: whoever loaded a retired queue's pointer counts in its users */
         if (__atomic_load_n(&q_lookups, __ATOMIC_SEQ_CST) == 0)
             for (struct retired_q **pp = &retired; *pp; ) {
@@ -913,7 +914,7 @@ static bool raw_device_name(HANDLE dev, char *out, size_t n)
         auto &kept = raw_names[v - 1];
         tt_si_file_id nodes = tt_si_file_id_of(tt_hid_dev_dir());
         {
-            tt::ScopedLock l(raw_names_lock);
+            tt::SysvScopedLock l(raw_names_lock);
             if (kept.nodes == nodes && kept.src.same()) { snprintf(out, n, "%s", kept.name); return true; }
         }
         tt_si_source src = tt_si_source::now();
@@ -930,7 +931,7 @@ static bool raw_device_name(HANDLE dev, char *out, size_t n)
         snprintf(out, n, "\\\\?\\%s#{%s}", inst,
                  v == 1 ? "378de44c-56ef-11d1-bc8c-00a0c91405dd"
                         : "884b96c3-56ef-11d1-bc8c-00a0c91405dd");
-        tt::ScopedLock l(raw_names_lock);
+        tt::SysvScopedLock l(raw_names_lock);
         kept.src = std::move(src);
         kept.nodes = nodes;
         snprintf(kept.name, sizeof kept.name, "%s", out);

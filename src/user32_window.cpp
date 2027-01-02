@@ -1,5 +1,6 @@
 /* user32_window.cpp: WinEvent hooks, CreateWindow, update regions, DestroyWindow, ShowWindow, the window tree, FindWindow and EnumWindows (split from user32.cpp) */
 #include "user32_internal.h"
+#include "util/sysv_lock.h"
 #include "controls_ref.h"
 #include "user_focus.h"
 #include "proclist.h"
@@ -69,7 +70,7 @@ static void implicit_attach_detach(HWND h)
     if (!h || __builtin_expect(__atomic_load_n(&implicit_attach_count, __ATOMIC_ACQUIRE) == 0, 1)) return;
     std::pair<DWORD, DWORD> pair = { 0, 0 };
     {
-        tt::ScopedLock g(implicit_attach_lock);
+        tt::SysvScopedLock g(implicit_attach_lock);
         auto it = implicit_attach_map.find(h);
         if (it == implicit_attach_map.end()) return;
         pair = it->second;
@@ -88,7 +89,7 @@ static void implicit_attach_update(HWND h, DWORD child_tid, DWORD parent_tid)
         return;
     }
     {
-        tt::ScopedLock g(implicit_attach_lock);
+        tt::SysvScopedLock g(implicit_attach_lock);
         auto it = implicit_attach_map.find(h);
         if (it != implicit_attach_map.end() && it->second.first == child_tid && it->second.second == parent_tid)
             return;
@@ -98,7 +99,7 @@ static void implicit_attach_update(HWND h, DWORD child_tid, DWORD parent_tid)
     if (attach_thread_input_internal(child_tid, parent_tid, TRUE)) {
         bool tracked = false;
         {
-            tt::ScopedLock g(implicit_attach_lock);
+            tt::SysvScopedLock g(implicit_attach_lock);
             auto it = implicit_attach_map.find(h);
             if (it != implicit_attach_map.end()) {
                 it->second = { child_tid, parent_tid };
@@ -526,7 +527,7 @@ static WINAPI HANDLE tt_SetWinEventHook(DWORD min, DWORD max, HMODULE mod, void 
     if (idthread && (!idproc || idproc == tt_self_pid())) {
         bool live = false;
         {
-            tt::ScopedRdLock rlk(tt_threads_lock);
+            tt::SysvScopedRdLock rlk(tt_threads_lock);
             for (tt_thread *t = tt_threads; t; t = t->next) {
                 if ((DWORD)t->tid == idthread && !t->finished) { live = true; break; }
             }
@@ -3532,7 +3533,7 @@ WINAPI HWND tt_user32::tt_SetParent(HWND h, HWND p)
         tt_set_last_error(5023 /* ERROR_INVALID_STATE */); return NULL;
     }
     if (pw) {
-        tt::ScopedLock l(win_lock);
+        tt::SysvScopedLock l(win_lock);
         if (setparent_local_cycle_locked(h, tt_window_get(new_parent))) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return NULL;
@@ -3555,7 +3556,7 @@ WINAPI HWND tt_user32::tt_SetParent(HWND h, HWND p)
     bool was_msg = false, changed = false, local_parent = false;
     LONG rx = 0, ry = 0;
     {
-        tt::ScopedLock l(win_lock);
+        tt::SysvScopedLock l(win_lock);
         w = tt_window_get(h);
         if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
         tt_window *lpw = new_parent ? tt_window_get(new_parent) : nullptr;
@@ -4303,7 +4304,7 @@ static LRESULT WINAPI shell_tray_wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                 std::vector<HWND> saved;
                 bool saved_ok = tt::try_vec_grow(saved, to_min.v->size());
                 if (saved_ok) saved = *to_min.v;
-                tt::ScopedLock tl(g_tray_lock);
+                tt::SysvScopedLock tl(g_tray_lock);
                 if (saved_ok) g_tray_minimized = std::move(saved);
                 else g_tray_minimized.clear();
             }
@@ -4314,7 +4315,7 @@ static LRESULT WINAPI shell_tray_wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             tt::BoxVec<HWND> to_res;
             if (!to_res.v) return 0;
             {
-                tt::ScopedLock tl(g_tray_lock);
+                tt::SysvScopedLock tl(g_tray_lock);
                 *to_res.v = std::move(g_tray_minimized);
                 g_tray_minimized.clear();
             }
@@ -4332,7 +4333,7 @@ static HWND ensure_shell_tray_wnd()
 {
     HWND existing = __atomic_load_n(&g_shell_tray_hwnd, __ATOMIC_ACQUIRE);
     if (existing) return existing;
-    tt::ScopedLock tl(g_tray_lock);
+    tt::SysvScopedLock tl(g_tray_lock);
     if (g_shell_tray_hwnd) return g_shell_tray_hwnd;
     static tt_class tray_cls = {};
     static const WCHAR tray_name[] = { 'S','h','e','l','l','_','T','r','a','y','W','n','d',0 };
@@ -4541,7 +4542,7 @@ static WINAPI BOOL tt_EnumThreadWindows(DWORD tid, wndenum_fn fn, LPARAM lp)
     if (list.v->empty()) {
         bool alive = false;
         if (tid) {
-            tt::ScopedRdLock rlk(tt_threads_lock);
+            tt::SysvScopedRdLock rlk(tt_threads_lock);
             for (tt_thread *t = tt_threads; t; t = t->next)
                 if ((DWORD)t->tid == tid) { alive = true; break; }
         }

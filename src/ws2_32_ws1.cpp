@@ -1,5 +1,6 @@
 /* ws2_32_ws1.cpp: Winsock 1.1 leftovers, A variants, wsock32, catalogue administration (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
+#include "util/sysv_lock.h"
 #define TT_BUILTIN_CACHED(dll, name) __extension__ ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #include "util/apc_hold.h"
 #include "util/ascii.h"
@@ -84,7 +85,7 @@ static WINAPI DWORD post_thread_main(void *)
     for (;;) {
         post_item it;
         {
-            tt::ScopedLock lk(post_lock);
+            tt::SysvScopedLock lk(post_lock);
             while (post_queue.empty() && !tt_process_is_terminating()) tt_cond_wait_look(&post_cv, &post_lock);
             if (post_queue.empty()) { post_thread_up = false; return 0; }
             it = post_queue.front();
@@ -97,7 +98,7 @@ bool tt_ws2::post_msg(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     ws_post_fn fn = __atomic_load_n(&post_routine, __ATOMIC_ACQUIRE);
     if (__builtin_expect(!fn, 1)) return tt_post_native(h, msg, wp, lp);
-    tt::ScopedLock lk(post_lock);
+    tt::SysvScopedLock lk(post_lock);
     if (!tt::try_deque_push_ok(post_queue)) return false;
     post_queue.push_back({ fn, h, msg, wp, lp });
     pthread_cond_signal(&post_cv);
@@ -823,7 +824,7 @@ static int set_service_impl(DWORD ns, DWORD op, DWORD flags, const void *info_p,
         }
     }
 
-    tt::ScopedLock lk(g_rnr_svc_lock);
+    tt::SysvScopedLock lk(g_rnr_svc_lock);
     auto match_exact = [&](const RnrSvcEntry &e) {
         return e.ns == rec.ns && !memcmp(&e.type, &rec.type, sizeof(WS_GUID)) && !strcasecmp(e.name.c_str(), rec.name.c_str());
     };
@@ -870,7 +871,7 @@ static int get_service_impl(DWORD ns, const WS_GUID *g, const void *name_p, DWOR
     std::vector<RnrSvcEntry> found;
     bool oom = false;
     {
-        tt::ScopedLock lk(g_rnr_svc_lock);
+        tt::SysvScopedLock lk(g_rnr_svc_lock);
         for (const auto &e : g_rnr_svcs) {
             if ((ns == 0 || e.ns == ns) && !memcmp(&e.type, g, sizeof(WS_GUID)) && !strcasecmp(e.name.c_str(), qname.c_str())) {
                 RnrSvcEntry cp;
@@ -1147,7 +1148,7 @@ void nsp_waiter_release(nsp_waiter *w)
 void nsp_waiter_complete(nsp_waiter *w, DWORD status, DWORD wsa_err)
 {
     {
-        tt::ScopedLock lk(rnr_lock);
+        tt::SysvScopedLock lk(rnr_lock);
         int expected = 0;
         if (!w->done.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) return;
         g_nsp_completing.begin();
@@ -1176,7 +1177,7 @@ void nsp_waiter_complete(nsp_waiter *w, DWORD status, DWORD wsa_err)
         }
     }
     {
-        tt::ScopedLock lk(rnr_lock);
+        tt::SysvScopedLock lk(rnr_lock);
         g_nsp_completing.end(&rnr_cv);
     }
 }
@@ -1278,7 +1279,7 @@ static int rnr_begin(const WS_QUERYSET *q, const std::string &inst, DWORD flags,
     } else { delete l; set_wsa(WSASERVICE_NOT_FOUND); return SOCKET_ERROR; }
     bool reg_ok = false;
     {
-        tt::ScopedLock lk(rnr_lock);
+        tt::SysvScopedLock lk(rnr_lock);
         if (tt::try_vec_grow(rnr_live, rnr_live.size() + 1u)) {
             rnr_live.push_back(l);
             reg_ok = true;
@@ -1343,7 +1344,7 @@ static int rnr_next(HANDLE h, DWORD flags, DWORD *len, void *res, bool wide)
     DWORD f;
     size_t need;
     {
-        tt::ScopedLock lk(rnr_lock);
+        tt::SysvScopedLock lk(rnr_lock);
         rnr_lookup *l = rnr_get(h);
         if (!l) { set_wsa(WSA_INVALID_HANDLE); return SOCKET_ERROR; }
         if (!len_ok) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
@@ -1407,7 +1408,7 @@ static bool rnr_remove_and_free(HANDLE h)
     std::vector<nsp_waiter *> waiters;
     bool completing = false;
     {
-        tt::ScopedLock lk(rnr_lock);
+        tt::SysvScopedLock lk(rnr_lock);
         for (size_t i = 0; i < rnr_live.size(); i++) {
             if ((HANDLE)rnr_live[i] == h) {
                 victim = rnr_live[i];
@@ -1426,7 +1427,7 @@ static bool rnr_remove_and_free(HANDLE h)
         nsp_waiter_release(w);
     }
     {
-        tt::ScopedLock lk(rnr_lock);
+        tt::SysvScopedLock lk(rnr_lock);
         if (completing) g_nsp_completing.end(&rnr_cv);
         g_nsp_completing.wait(&rnr_cv, &rnr_lock);
     }
@@ -1454,7 +1455,7 @@ void tt_nsp_thread_gone(uint64_t serial)
         bool completing = false;
         bool more = false;
         {
-            tt::ScopedLock lk(rnr_lock);
+            tt::SysvScopedLock lk(rnr_lock);
             for (rnr_lookup *l : rnr_live) {
                 size_t wr = 0;
                 for (size_t i = 0; i < l->waiters.size(); i++) {
@@ -1484,7 +1485,7 @@ void tt_nsp_thread_gone(uint64_t serial)
         if (one) drain_one(one);
         for (nsp_waiter *w : cancel) drain_one(w);
         {
-            tt::ScopedLock lk(rnr_lock);
+            tt::SysvScopedLock lk(rnr_lock);
             if (completing) g_nsp_completing.end(&rnr_cv);
             if (!more) g_nsp_completing.wait(&rnr_cv, &rnr_lock);
         }
@@ -1506,7 +1507,7 @@ static WINAPI int tt_WSANSPIoctl(HANDLE h, DWORD code, void *in, DWORD inl, void
 {
     (void)in; (void)inl; (void)out; (void)outl;
     if (not_started()) return SOCKET_ERROR;
-    { tt::ScopedLock lk(rnr_lock); if (!rnr_get(h)) { set_wsa(WSA_INVALID_HANDLE); return SOCKET_ERROR; } }
+    { tt::SysvScopedLock lk(rnr_lock); if (!rnr_get(h)) { set_wsa(WSA_INVALID_HANDLE); return SOCKET_ERROR; } }
     if (code != 0x88000019 /* SIO_NSP_NOTIFY_CHANGE */) { set_wsa(WSAEOPNOTSUPP); return SOCKET_ERROR; }
     if (ret && !user_writable(ret, sizeof *ret)) return fault();
     WS_COMPLETION comp = {};
@@ -1576,7 +1577,7 @@ static WINAPI int tt_WSANSPIoctl(HANDLE h, DWORD code, void *in, DWORD inl, void
     {
         tt::NoSuspend ns;
         {
-            tt::ScopedLock lk(rnr_lock);
+            tt::SysvScopedLock lk(rnr_lock);
             if (rnr_lookup *l = rnr_get(h)) {
                 size_t wr = 0;
                 for (size_t i = 0; i < l->waiters.size(); i++) {

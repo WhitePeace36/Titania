@@ -24,6 +24,7 @@
  *           where the threads run, through their Linux affinity)
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "util/keep_last_error.h"
 #include "util/handle_rights.h"
 #include "util/rwlock.h"
@@ -1194,11 +1195,11 @@ static WINAPI BOOL tt_SetProcessDefaultCpuSets(HANDLE process, const ULONG *ids,
     std::vector<ULONG> local;
     uint64_t mask;
     if (!copy_ids(ids, count, local, &mask)) return FALSE;
-    tt::ScopedLock l(cpuset_lock);
+    tt::SysvScopedLock l(cpuset_lock);
     process_sets = std::move(local);
     __atomic_store_n(&tt_proc_cpu_sets, mask, __ATOMIC_RELAXED);
     {
-        tt::ScopedRdLock rlk(tt_threads_lock);
+        tt::SysvScopedRdLock rlk(tt_threads_lock);
         for (tt_thread *t = tt_threads; t; t = t->next)
             if (!t->finished && !t->cpu_sets) tt_thread_apply_affinity(t);
     }
@@ -1213,7 +1214,7 @@ static WINAPI BOOL tt_GetProcessDefaultCpuSets(HANDLE process, ULONG *ids, ULONG
     if (st) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     std::vector<ULONG> snap;
     if (is_self) {
-        tt::ScopedLock l(cpuset_lock);
+        tt::SysvScopedLock l(cpuset_lock);
         if (!tt::try_vec_grow(snap, process_sets.size())) {
             l.unlock();
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -1232,14 +1233,14 @@ static WINAPI BOOL tt_SetThreadSelectedCpuSets(HANDLE thread, const ULONG *ids, 
     std::vector<ULONG> local;
     uint64_t mask;
     if (!copy_ids(ids, count, local, &mask)) return FALSE;
-    tt::ScopedLock l(cpuset_lock);
+    tt::SysvScopedLock l(cpuset_lock);
     if (t->finished) return TRUE;
     if (count) {
         if (thread_sets.size() >= thread_sets_prune_at) {
             std::unordered_set<uint64_t> live;
             bool live_ok = true;
             {
-                tt::ScopedRdLock rlk(tt_threads_lock);
+                tt::SysvScopedRdLock rlk(tt_threads_lock);
                 for (tt_thread *lt = tt_threads; lt; lt = lt->next) {
                     if (!lt->finished) {
                         if (!tt::try_hash_insert_probe(live)) { live_ok = false; break; }
@@ -1279,7 +1280,7 @@ static WINAPI BOOL tt_GetThreadSelectedCpuSets(HANDLE thread, ULONG *ids, ULONG 
     if (!tt_rights_any(rights, 0x0840u /* THREAD_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     std::vector<ULONG> snap;
     {
-        tt::ScopedLock l(cpuset_lock);
+        tt::SysvScopedLock l(cpuset_lock);
         auto it = thread_sets.find(t->serial);
         if (it != thread_sets.end()) {
             if (!tt::try_vec_grow(snap, it->second.size())) {

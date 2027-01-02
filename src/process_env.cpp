@@ -1,5 +1,6 @@
 /* process_env.cpp: Windows<->Unix path mapping, the prefix, the environment and its APIs, the command line (split from process.cpp) */
 #include "process_internal.h"
+#include "util/sysv_lock.h"
 #define TT_BUILTIN_CACHED(dll, name) __extension__ ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #include "prefix_tools.h"
 #include "nls.h"
@@ -365,7 +366,7 @@ static void ci_rm_watch_locked(CiDirCache &c, int wd, uint64_t tok)
 static void ci_rm_watch(CiDirCache &c, DroppedWatch dw)
 {
     if (dw.wd < 0) return;
-    tt::ScopedLock il(c.ino_mu);
+    tt::SysvScopedLock il(c.ino_mu);
     ci_rm_watch_locked(c, dw.wd, dw.token);
 }
 /* Drop a specific watched entry by (key, token); ino_mu held, briefly acquires shard.mu wrlock. */
@@ -679,7 +680,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
         int chk_wd = -1;
         uint64_t chk_tok = 0, chk_gen = 0;
         if (waited) {
-            tt::ScopedLock il(c.ino_mu);
+            tt::SysvScopedLock il(c.ino_mu);
             if (c.ino >= 0) {
                 ci_events_locked(c);
                 bool touched = false;
@@ -711,7 +712,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
             /* Off-lock lstat + ci_wait so blocking VFS syscalls never stall CiDirCache. */
             if (there()) return true;
             if (ci_wait(dir_path, key)) {
-                tt::ScopedLock il(c.ino_mu);
+                tt::SysvScopedLock il(c.ino_mu);
                 ci_events_locked(c);
                 DroppedWatch drop_w;
                 {
@@ -781,7 +782,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
     if (watch && !try_short && have_fstat && ci_all_events(dirfd(d))) {
         bool already_watched = false;
         {
-            tt::ScopedLock il(c.ino_mu);
+            tt::SysvScopedLock il(c.ino_mu);
             for (const auto &[wwd, ww] : c.watched)
                 if (ww.key == fkey) { already_watched = true; break; }
             if (!already_watched) {
@@ -869,7 +870,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
             return true;
         };
         if (wd >= 0) {
-            tt::ScopedLock il(c.ino_mu);
+            tt::SysvScopedLock il(c.ino_mu);
             bool more = false;
             auto lw_it = c.loading_wds.find(wd);
             if (lw_it == c.loading_wds.end() || lw_it->second.token != loading_tok) {
@@ -939,7 +940,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
         } else {
             bool skip = false;
             if (c.loading_count.load(std::memory_order_acquire) > 0) {
-                tt::ScopedLock il(c.ino_mu);
+                tt::SysvScopedLock il(c.ino_mu);
                 for (const auto &[lwd, lw] : c.loading_wds)
                     if (lw.key == fkey) { skip = true; break; }
                 if (!skip) {
@@ -959,7 +960,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
                     (void)insert_into_shard(false, -1, 0, evicted, evicted_n);
                 }
                 if (evicted_n) {
-                    tt::ScopedLock il(c.ino_mu);
+                    tt::SysvScopedLock il(c.ino_mu);
                     for (size_t i = 0; i < evicted_n; i++) ci_rm_watch_locked(c, evicted[i].wd, evicted[i].token);
                 }
             }
@@ -994,7 +995,7 @@ void tt_ci_cache_invalidate_dir(const char *unix_path)
     if (stat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return;
     CiDirKey key{ st.st_dev, st.st_ino };
     if (c.loading_count.load(std::memory_order_acquire) > 0) {
-        tt::ScopedLock il(c.ino_mu);
+        tt::SysvScopedLock il(c.ino_mu);
         for (auto &[lwd, lw] : c.loading_wds)
             if (lw.key == key) lw.unsettled = true;
     }
@@ -3114,7 +3115,7 @@ void tt_process::peb_env_sync(void)
 {
     void *evict;
     {
-        tt::ScopedLock ml(tt_env_lock);
+        tt::SysvScopedLock ml(tt_env_lock);
         tt::ScopedFastWrLock wl(env_rwlock);
         peb_env_active = true;
         evict = peb_env_sync_locked();
@@ -3180,7 +3181,7 @@ bool tt_env_adopt_peb_block(WCHAR *env, WCHAR **old_out)
     WCHAR *prev_peb = NULL;
     bool done;
     {
-        tt::ScopedLock ml(tt_env_lock);
+        tt::SysvScopedLock ml(tt_env_lock);
         tt::ScopedFastWrLock wl(env_rwlock);
         RTL_USER_PROCESS_PARAMETERS *pp = peb_params_locked();
         void *prev = NULL;
@@ -3323,7 +3324,7 @@ static bool env_set(const char *name, const char *value)
     void *evict;
     bool fault = false;
     {
-        tt::ScopedLock ml(tt_env_lock);
+        tt::SysvScopedLock ml(tt_env_lock);
         tt::ScopedFastWrLock wl(env_rwlock);
         evict = env_set_wrlocked(name, strlen(name), value, &fault);
     }
@@ -3551,7 +3552,7 @@ static void spawn_environment(void)
         }
     if (spawn_service) e = end;
     else {
-        tt::ScopedLock ml(tt_env_lock);
+        tt::SysvScopedLock ml(tt_env_lock);
         tt::ScopedFastWrLock wl(env_rwlock);
         for (int i = 0; i < tt_env_n; i++) free(tt_env[i]);
         tt_env_n = 0;
@@ -4173,7 +4174,7 @@ static WINAPI BOOL tt_SetEnvironmentStringsW(LPWSTR env)
     int old_n = 0;
     void *evict = NULL;
     {
-        tt::ScopedLock ml(tt_env_lock);
+        tt::SysvScopedLock ml(tt_env_lock);
         tt::ScopedFastWrLock wl(env_rwlock);
         old = tt_env;
         old_n = tt_env_n;
@@ -4694,7 +4695,7 @@ static void pfr_execute_all_locked(void)
 
     /* Held until the values are gone, so that nothing a concurrent writer (e.g. an internal service host) queues is
      * deleted with them (bug: they were deleted first, a start killed during the renames lost the rest) */
-    tt::ScopedLock sl(pfr_reg_mu);
+    tt::SysvScopedLock sl(pfr_reg_mu);
     tt::ScopedFlockFd fl;
     const char *rdir = tt_prefix_run_dir();
     if (rdir && *rdir) {
@@ -4785,7 +4786,7 @@ bool tt_pfr_record_rename(const char *src_nt_u8, const char *dst_nt_u8)
     auto reg_close = (close_t)TT_BUILTIN_CACHED("advapi32", "RegCloseKey");
     if (!reg_create || !reg_query || !reg_setv || !reg_close) return false;
 
-    tt::ScopedLock sl(pfr_reg_mu);
+    tt::SysvScopedLock sl(pfr_reg_mu);
     tt::ScopedFlockFd fl;
     const char *rdir = tt_prefix_run_dir();
     if (rdir && *rdir) {

@@ -4,6 +4,7 @@
  * IDWriteFontDownloadQueue (dwrite_3.h).
  */
 #include "dwrite.h"
+#include "util/sysv_lock.h"
 #include "util/ascii.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
@@ -208,7 +209,7 @@ struct FontDownloadQueue final : tt::Com<FontDownloadQueue, IDWriteFontDownloadQ
         UINT32 t = 0;
         bool oom = false;
         {
-            tt::ScopedLock g(lock);
+            tt::SysvScopedLock g(lock);
             if (!vec_ready(listeners)) {
                 oom = true;
             } else {
@@ -224,7 +225,7 @@ struct FontDownloadQueue final : tt::Com<FontDownloadQueue, IDWriteFontDownloadQ
         if (!tt_probe_poke_copy(token, &t, sizeof(t))) {
             IDWriteFontDownloadListener *dropped = NULL;
             {
-                tt::ScopedLock g(lock);
+                tt::SysvScopedLock g(lock);
                 for (size_t i = listeners.size(); i > 0; i--) {
                     if (listeners[i - 1].first == t) {
                         dropped = listeners[i - 1].second;
@@ -1818,7 +1819,7 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
             }
         }
         if (raw_f) { refs.give(raw_f); e->file = tt::ComPtr<IDWriteFontFile>(raw_f); }
-        tt::ScopedLock g(lock);
+        tt::SysvScopedLock g(lock);
         if (!vec_ready(entries)) return E_OUTOFMEMORY;
         entries.push_back(std::move(e));
         return S_OK;
@@ -1872,7 +1873,7 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
         if (FAILED(hr)) return hr;
         if (raw_f) { refs.give(raw_f); e->file = tt::ComPtr<IDWriteFontFile>(raw_f); }
 
-        tt::ScopedLock g(lock);
+        tt::SysvScopedLock g(lock);
         if (!vec_ready(entries)) return E_OUTOFMEMORY;
         entries.push_back(std::move(e));
         return S_OK;
@@ -1882,7 +1883,7 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
     {
         if (!fontset) return E_INVALIDARG;
         if (auto fs = as_font_set(fontset)) {
-            tt::ScopedLock g(lock);
+            tt::SysvScopedLock g(lock);
             if (!vec_ready(entries, fs->entries.size())) return E_OUTOFMEMORY;
             entries.insert(entries.end(), fs->entries.begin(), fs->entries.end());
             return S_OK;
@@ -1944,7 +1945,7 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
             refs.give(p.ref);
             p.e->ref = tt::ComPtr<IDWriteFontFaceReference>(p.ref);
         }
-        tt::ScopedLock g(lock);
+        tt::SysvScopedLock g(lock);
         if (!vec_ready(entries, added->size())) return E_OUTOFMEMORY;
         for (auto &p : *added) entries.push_back(std::move(p.e));
         return S_OK;
@@ -1956,7 +1957,7 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
         auto *fs = new (std::nothrow) FontSet();
         if (!fs) return E_OUTOFMEMORY;
         {
-            tt::ScopedLock g(lock);
+            tt::SysvScopedLock g(lock);
             if (!vec_ready(fs->entries, entries.size())) { g.unlock(); delete fs; return E_OUTOFMEMORY; }
             fs->entries = entries;
         }
@@ -2063,7 +2064,7 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
         }
         refs.give(fontfile);
         e->file = tt::ComPtr<IDWriteFontFile>(fontfile);
-        tt::ScopedLock g(lock);
+        tt::SysvScopedLock g(lock);
         if (!vec_ready(entries)) return E_OUTOFMEMORY;
         entries.push_back(std::move(e));
         return S_OK;

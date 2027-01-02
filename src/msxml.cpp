@@ -806,7 +806,7 @@ template <class Owner> struct MsxCollDispExTearOff final : IDispatchEx_ {
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return tt::com_poke_u32_ms(n, 1u) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { return owner->GetTypeInfo(i, l, t); }
     HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *id) override { return owner->GetIDsOfNames(r, n, c, l, id); }
-    HRESULT WINAPI TT_NOSP Invoke(DISPID id, const GUID &g, LCID l, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *e, UINT *ae) override
+    __attribute__((noinline)) HRESULT WINAPI TT_NOSP Invoke(DISPID id, const GUID &g, LCID l, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *e, UINT *ae) override
     {
         if (!tt_mem_writable(res, sizeof(VARIANT))) res = nullptr;
         tt::DispResult result(res);
@@ -1535,6 +1535,7 @@ struct MiscLock {
     MsxCallLock lock_{ msx_misc_lock };
     PolicyScope policy_{ &no_loads };
     __attribute__((always_inline)) MiscLock() = default;
+    __attribute__((always_inline)) ~MiscLock() = default;
     MiscLock(const MiscLock &) = delete;
     MiscLock &operator=(const MiscLock &) = delete;
 };
@@ -1586,6 +1587,7 @@ struct NodeDocLock {
         : hold_(doc, (uintptr_t)__builtin_frame_address(0)) {}
     __attribute__((always_inline)) NodeDocLock(NodeUnk *u, Document *fallback)
         : hold_(u, fallback, (uintptr_t)__builtin_frame_address(0)) {}
+    __attribute__((always_inline)) ~NodeDocLock() = default;
     NodeDocLock(const NodeDocLock &) = delete;
     NodeDocLock &operator=(const NodeDocLock &) = delete;
 };
@@ -1652,6 +1654,7 @@ struct DocMultiLock {
     PolicyScope policy_{ &no_loads };
     __attribute__((always_inline)) DocMultiLock(NodeUnk *u0, Document *fb0, const void *p1, const void *p2 = nullptr)
         : hold_(u0, fb0, p1, p2, (uintptr_t)__builtin_frame_address(0)) {}
+    __attribute__((always_inline)) ~DocMultiLock() = default;
     DocMultiLock(const DocMultiLock &) = delete;
     DocMultiLock &operator=(const DocMultiLock &) = delete;
 };

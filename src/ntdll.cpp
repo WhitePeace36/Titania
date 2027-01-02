@@ -3966,14 +3966,14 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_sysinfo(int cls, void
                 if (fd >= 0) undo.held((void *)(intptr_t)(fd + 1));
                 return fd;
             }
-            int open_at(int dirfd, const char *rel, int flags)
+            __attribute__((always_inline)) int open_at(int dirfd, const char *rel, int flags)
             {
                 tt::NoStop ns;
                 do { fd = openat(dirfd, rel, flags | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
                 if (fd >= 0) undo.held((void *)(intptr_t)(fd + 1));
                 return fd;
             }
-            void reset()
+            __attribute__((always_inline)) void reset()
             {
                 if (fd >= 0) {
                     tt::NoStop ns;
@@ -3983,7 +3983,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_sysinfo(int cls, void
                     close(f);
                 }
             }
-            ~ProcFdGuard() { reset(); }
+            __attribute__((always_inline)) ~ProcFdGuard() { reset(); }
             ProcFdGuard(const ProcFdGuard &) = delete;
             ProcFdGuard &operator=(const ProcFdGuard &) = delete;
         };

@@ -13,6 +13,7 @@
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_undo.h"
 #include "util/retire_drain.h"
 #include "util/wow64_mirror.h"
@@ -1227,7 +1228,7 @@ retry:
             {
                 /* H82-DLK-02 #3: commit_undo was constructed in xh_take before h->lock / tt_nosuspend_enter(). */
                 {
-                    tt::ScopedLock plk(xh_pin_lock);
+                    tt::SysvScopedLock plk(xh_pin_lock);
                     pin->h = h;
                     pin->next = xh_pins_head;
                     xh_pins_head = pin;
@@ -1241,7 +1242,7 @@ retry:
                 if (commit_undo) commit_undo->back();
                 tt_nosuspend_enter();
                 {
-                    tt::ScopedLock plk(xh_pin_lock);
+                    tt::SysvScopedLock plk(xh_pin_lock);
                     if (commit_undo) commit_undo->held(nullptr);
                     tt_pin_drop(pin);
                     for (xh_commit_pin **pp = &xh_pins_head; *pp; pp = &(*pp)->next) {
@@ -6275,7 +6276,7 @@ static WINAPI BOOLEAN tt_RtlSetUserValueHeap(HANDLE h, ULONG f, void *ptr, void 
     bool has_inline = false;
     size_t inline_off = 0;
     {
-        tt::ScopedLock lk(g_heap_meta_lock);
+        tt::SysvScopedLock lk(g_heap_meta_lock);
         auto it = g_heap_user_info.find(ptr);
         if (it != g_heap_user_info.end()) {
             it->second.heap = h;
@@ -6302,7 +6303,7 @@ static WINAPI BOOLEAN tt_RtlSetUserFlagsHeap(HANDLE h, ULONG f, void *ptr, ULONG
     if (!ptr || !heap_validate_sysv(h, f, ptr)) return FALSE;
     void *mh = (!h || h == (HANDLE)process_heap()) ? mem_lookup_moveable_handle(ptr) : NULL;
     {
-        tt::ScopedLock lk(g_heap_meta_lock);
+        tt::SysvScopedLock lk(g_heap_meta_lock);
         auto it = g_heap_user_info.find(ptr);
         bool inserted = false;
         if (it == g_heap_user_info.end()) {

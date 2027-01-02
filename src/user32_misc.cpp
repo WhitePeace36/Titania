@@ -1,5 +1,6 @@
 /* user32_misc.cpp: message box policy, atoms, window stations, properties, hit-testing, children embedded across processes, character functions, DeferWindowPos and thread info (split from user32.cpp) */
 #include "user32_internal.h"
+#include "util/sysv_lock.h"
 #include "user_focus.h"
 #include "nls.h"
 #include "proclist.h"
@@ -221,7 +222,7 @@ fg_ctrl_shm *fg_ctrl_map(void)
 {
     fg_ctrl_shm *p = __atomic_load_n(&fg_ctrl_ptr, __ATOMIC_ACQUIRE);
     if (__builtin_expect(p != nullptr, 1)) return p;
-    tt::ScopedLock lk(fg_ctrl_init_lock);
+    tt::SysvScopedLock lk(fg_ctrl_init_lock);
     if (fg_ctrl_ptr) return fg_ctrl_ptr;
     char name[96];
     void *m = MAP_FAILED;
@@ -789,7 +790,7 @@ static DWORD user_obj_check_access(const std::vector<BYTE> &stored, bool desktop
         bool need_dacl = false;
         DWORD level = 0;
         {
-            tt::ScopedLock l(tok->lock);
+            tt::SysvScopedLock l(tok->lock);
             need_dacl = tok->appcontainer || tok->nrestrict > 0 || (tok->kind & IMP_ANONYMOUS) != 0;
             level = (tok->kind & IMP_ANONYMOUS) ? 0u : token_effective_il_locked(tok.t);
         }
@@ -2287,7 +2288,7 @@ static uint32_t *idle_watchers_ensure(const std::string &dir)
 {
     uint32_t *w = __atomic_load_n(&idle_watchers_ptr, __ATOMIC_ACQUIRE);
     if (__builtin_expect(w != nullptr, 1)) return w;
-    tt::ScopedLock lk(idle_init_lock);
+    tt::SysvScopedLock lk(idle_init_lock);
     return idle_watchers_open_locked(dir);
 }
 
@@ -2298,7 +2299,7 @@ static void idle_watcher_leave(void *p)
 
 static WINAPI __attribute__((noinline, cold)) tt_idle_shm *idle_shm_ensure_slow(void)
 {
-    tt::ScopedLock lk(idle_init_lock);
+    tt::SysvScopedLock lk(idle_init_lock);
     if (idle_shm_ptr) return idle_shm_ptr;
     std::string dir;
     if (!idle_dir_path(dir)) return nullptr;
@@ -2577,7 +2578,7 @@ static WINAPI BOOL tt_ChangeWindowMessageFilterEx(HWND h, UINT m, DWORD a, void 
     bool dead = false, oom = false;
     __atomic_add_fetch(&wnd_msg_filter_writers, 1u, __ATOMIC_SEQ_CST);
     {
-        tt::ScopedLock l(wnd_msg_filter_lock);
+        tt::SysvScopedLock l(wnd_msg_filter_lock);
         if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE)) {
             dead = true;
         } else if (a == 0) {
@@ -3006,7 +3007,7 @@ void tt_user32::props_free(tt_window *w)
 {
     if (__builtin_expect(__atomic_load_n(&wnd_msg_filters_count, __ATOMIC_ACQUIRE) != 0 ||
                          __atomic_load_n(&wnd_msg_filter_writers, __ATOMIC_SEQ_CST) != 0, 0)) {
-        tt::ScopedLock fl(wnd_msg_filter_lock);
+        tt::SysvScopedLock fl(wnd_msg_filter_lock);
         if (wnd_msg_filters.erase(w))
             __atomic_store_n(&wnd_msg_filters_count, (uint32_t)wnd_msg_filters.size(), __ATOMIC_RELEASE);
     }
@@ -3722,7 +3723,7 @@ void tt_user32::embed_sync(tt_window *w)
 }
 HWND tt_user_embed_root(HWND h)
 {
-    tt::ScopedLock l(win_lock);
+    tt::SysvScopedLock l(win_lock);
     tt_window *w = tt_window_get(h);
     return w && !w->destroyed ? embed_root(w) : NULL;
 }
@@ -3730,7 +3731,7 @@ HWND tt_user_embed_root(HWND h)
  * that composes root and children of other processes under h */
 bool tt_user_sub_geometry(HWND h, HWND root, RECT *client, RECT *clip, bool *visible)
 {
-    tt::ScopedLock l(win_lock);
+    tt::SysvScopedLock l(win_lock);
     tt_window *w = tt_window_get(h), *r = tt_window_get(root);
     if (!w || !r || w->destroyed || r->destroyed || embed_root(w) != root) return false;
     LONG rx, ry; client_origin(r, &rx, &ry);
@@ -3810,7 +3811,7 @@ void tt_user32::sync_toplevel(tt_window *w)
 /* the parent's side (any thread): where the embedded child goes on the toplevel's surface */
 bool tt_user_embed_geometry(HWND parent, RECT rel, bool visible, HWND *top, RECT *pos, RECT *vis, POINT *origin, bool *input, bool *shown)
 {
-    tt::ScopedLock l(win_lock);
+    tt::SysvScopedLock l(win_lock);
     tt_window *p = tt_window_get(parent);
     if (!p || p->destroyed) return false;
     *shown = shown_on_screen(p);
@@ -3939,7 +3940,7 @@ int tt_user_xembed_focus_changed(HWND parent, HWND focus)
     }
     tt_window *top = NULL;
     {
-        tt::ScopedLock l(win_lock);
+        tt::SysvScopedLock l(win_lock);
         tt_window *p = tt_window_get(parent);
         for (int d = 0; p && d < 64; d++) {
             if (p->destroyed || !p->visible || !p->enabled) return 0;
@@ -4475,7 +4476,7 @@ struct GUITHREADINFO_ { DWORD cbSize, flags; HWND hwndActive, hwndFocus, hwndCap
 static bool thread_exists(DWORD tid)
 {
     if (!tid) return false;
-    tt::ScopedRdLock rlk(tt_threads_lock);
+    tt::SysvScopedRdLock rlk(tt_threads_lock);
     bool found = false;
     for (tt_thread *t = tt_threads; t && !found; t = t->next) {
         found = (DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == tid
@@ -4692,7 +4693,7 @@ void tt_user_attach_thread_exit(DWORD tid) { tt_user32::attach_thread_exit(tid);
 static bool thread_has_queue(DWORD tid)
 {
     if (!tid) return false;
-    tt::ScopedRdLock rlk(tt_threads_lock);
+    tt::SysvScopedRdLock rlk(tt_threads_lock);
     bool found = false;
     for (tt_thread *t = tt_threads; t && !found; t = t->next) {
         if ((DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == tid &&

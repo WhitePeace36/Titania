@@ -26,6 +26,7 @@
 #include "util/guest_copy.h"
 #include "util/locked_copy.h"
 #include "util/unwind_lock.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_undo.h"
 #include "util/try_alloc.h"
 #include <math.h>
@@ -226,7 +227,7 @@ public:
     {
         if (closed()) return E_ILLEGAL_METHOD_CALL;
         if (!h) {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (closed()) return E_ILLEGAL_METHOD_CALL;
             if (handler_set_) return E_ILLEGAL_DELEGATE_ASSIGNMENT;   /* a handler can be set once */
             handler_set_ = true;
@@ -239,7 +240,7 @@ public:
         undo_store.held(h);
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (closed()) hr = E_ILLEGAL_METHOD_CALL;
             else if (handler_set_) hr = E_ILLEGAL_DELEGATE_ASSIGNMENT;
             else { handler_set_ = true; handler_ = h; undo_store.end(); }
@@ -264,7 +265,7 @@ public:
         tt::SelfPin<AsyncOp> self_pin(this);
         IAsyncOpHandler *cur = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (closed()) return E_ILLEGAL_METHOD_CALL;
             cur = handler_;
         }
@@ -443,7 +444,7 @@ public:
     Effect(Type t, int k) : type(t), kind(k) {}
     bool register_live()
     {
-        tt::ScopedLock l(effect_live_lock);
+        tt::SysvScopedLock l(effect_live_lock);
         void *k0 = static_cast<IInspectable *>(this), *k1 = typed_ptr();
         if (!tt::try_hash_insert_probe(live_effects)) return false;
         live_effects[k0] = this;
@@ -457,7 +458,7 @@ public:
     void unreg()
     {
         if (!registered_) return;
-        tt::ScopedLock l(effect_live_lock);
+        tt::SysvScopedLock l(effect_live_lock);
         live_effects.erase(static_cast<IInspectable *>(this));
         live_effects.erase(typed_ptr());
         registered_ = false;
@@ -539,10 +540,10 @@ public:
     bool over_at(uint64_t now) const { uint64_t t = total(); return t && now >= started && now - started >= t; }
     bool over() const { return over_at(tt_qpc_fast_100ns()); }   /* the last start's time is up */
     WINAPI HRESULT upload_locked();   /* a loaded effect's new parameters into its slot */
-    HRESULT set(const Params &n) { tt::ScopedLock l(lock); p = n; return upload_locked(); }
+    HRESULT set(const Params &n) { tt::SysvScopedLock l(lock); p = n; return upload_locked(); }
 
     HRESULT WINAPI get_Gain(DOUBLE *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = tt::locked_copy(lock, gain); return S_OK; }
-    HRESULT WINAPI put_Gain(DOUBLE v) override { tt::ScopedLock l(lock); gain = clamp(v, 0, 1); return upload_locked(); }
+    HRESULT WINAPI put_Gain(DOUBLE v) override { tt::SysvScopedLock l(lock); gain = clamp(v, 0, 1); return upload_locked(); }
     HRESULT WINAPI get_State(int *v) override;
     HRESULT WINAPI Start() override;
     HRESULT WINAPI Stop() override;
@@ -638,7 +639,7 @@ public:
     {
         std::vector<Effect *> drop;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             for (Effect *e : loaded) unload(e);
             drop.swap(loaded);
             if (has_gain() && (paused || !enabled)) tt_joy_ff_set(joy, FF_GAIN, 0xFFFF);   /* the device gain outlives us */
@@ -654,7 +655,7 @@ public:
     uint64_t paused_at_now() { uint64_t v; __atomic_load(&paused_at, &v, __ATOMIC_ACQUIRE); return v; }
     void unload(Effect *e)   /* lock held */
     {
-        tt::ScopedLock l(e->lock);
+        tt::SysvScopedLock l(e->lock);
         tt_joy_ff_play(joy, e->slot, 0);
         tt_joy_ff_erase(joy, e->slot);
         e->motor = nullptr; e->slot = -1; e->playing = false; e->paused_at = 0;
@@ -680,10 +681,10 @@ public:
     HRESULT WINAPI get_MasterGain(DOUBLE *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = tt::locked_copy(lock, master); return S_OK; }
     HRESULT WINAPI put_MasterGain(DOUBLE v) override
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         set_master(clamp(v, 0, 1));   /* applied to the effects' levels: works on devices without FF_GAIN */
         HRESULT hr = S_OK;
-        for (Effect *e : loaded) { tt::ScopedLock el(e->lock); HRESULT r = e->upload_locked(); if (r < 0) hr = r; }
+        for (Effect *e : loaded) { tt::SysvScopedLock el(e->lock); HRESULT r = e->upload_locked(); if (r < 0) hr = r; }
         return hr;
     }
     HRESULT WINAPI get_IsEnabled(BYTE *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = tt::locked_copy(lock, enabled); return S_OK; }
@@ -691,7 +692,7 @@ public:
     static Effect *acquire_own(IInspectable *fx)
     {
         if (!fx) return nullptr;
-        tt::ScopedLock l(effect_live_lock);
+        tt::SysvScopedLock l(effect_live_lock);
         auto it = live_effects.find(fx);
         if (it == live_effects.end()) return nullptr;
         return it->second->try_addref() ? it->second : nullptr;
@@ -709,8 +710,8 @@ public:
         int32_t status = LOAD_SUCCEEDED;
         HRESULT async_err = S_OK;
         {
-            tt::ScopedLock l(lock);
-            tt::ScopedLock el(e->lock);
+            tt::SysvScopedLock l(lock);
+            tt::SysvScopedLock el(e->lock);
             /* loaded on another motor: Windows' code for this is undocumented and unobserved here; E_INVALIDARG as for a bad effect */
             if (e->motor && e->motor != this) {
                 hr = E_INVALIDARG;
@@ -744,7 +745,7 @@ public:
     }
     HRESULT pause(bool on)
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (on == paused) {
             if (has_gain() && device_gain_locked() < 0) return E_DEVICE_NOT_CONNECTED;
             return S_OK;
@@ -756,7 +757,7 @@ public:
             set_paused_at(now);
             set_paused(true);
             for (Effect *e : loaded) {
-                tt::ScopedLock el(e->lock);
+                tt::SysvScopedLock el(e->lock);
                 if (!e->playing) continue;
                 if (e->over_at(now)) { e->playing = false; e->paused_at = 0; continue; }
                 e->paused_at = now;
@@ -767,7 +768,7 @@ public:
         set_paused(false);
         set_paused_at(0);
         for (Effect *e : loaded) {
-            tt::ScopedLock el(e->lock);
+            tt::SysvScopedLock el(e->lock);
             uint64_t pat = e->paused_at;
             e->paused_at = 0;
             if (!e->playing || !pat) continue;
@@ -809,7 +810,7 @@ public:
         std::vector<Effect *> drop;
         bool ok;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             for (Effect *e : loaded) unload(e);
             drop.swap(loaded);
             set_master(1); set_paused(false); set_paused_at(0); enabled = true;

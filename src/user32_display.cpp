@@ -11,6 +11,7 @@
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_lock.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_undo.h"
 #include "util/unflocked_mmap.h"
 #include "util/win_id.h"
@@ -489,7 +490,7 @@ static void maybe_prune_disp_state(void)
     if (__builtin_expect(topo == __atomic_load_n(&disp_state_topo, __ATOMIC_ACQUIRE), 1)) return;
     int n = tt_wl_monitor_count();
     uint32_t lim = n > 0 ? (uint32_t)n : 0u;
-    tt::ScopedLock l(disp_state_lock);
+    tt::SysvScopedLock l(disp_state_lock);
     if (topo == disp_state_topo) return;
     __atomic_store_n(&disp_state_topo, topo, __ATOMIC_RELEASE);
     for (auto it = mon_orient_map.begin(); it != mon_orient_map.end(); )
@@ -505,7 +506,7 @@ static uint32_t get_mon_orient(int mon)
     if (mon < 0) return 0;
     if (__builtin_expect(__atomic_load_n(&mon_orient_nonzero, __ATOMIC_ACQUIRE) == 0, 1)) return 0;
     maybe_prune_disp_state();
-    tt::ScopedLock l(disp_state_lock);
+    tt::SysvScopedLock l(disp_state_lock);
     auto it = mon_orient_map.find((uint32_t)mon);
     return it == mon_orient_map.end() ? 0u : it->second;
 }
@@ -513,7 +514,7 @@ static void set_mon_orient(int mon, uint32_t v)
 {
     if (mon < 0) return;
     maybe_prune_disp_state();
-    tt::ScopedLock l(disp_state_lock);
+    tt::SysvScopedLock l(disp_state_lock);
     uint32_t k = (uint32_t)mon;
     if (v == 0) {
         mon_orient_map.erase(k);
@@ -541,7 +542,7 @@ static int get_dc_dpi_step(UINT id)
 }
 static void set_dc_dpi_step(UINT id, int step)
 {
-    tt::ScopedLock l(disp_state_lock);
+    tt::SysvScopedLock l(disp_state_lock);
     dc_dpi_snap *s = __atomic_load_n(&dc_dpi_cur, __ATOMIC_RELAXED);
     if (s) {
         for (size_t i = 0; i < s->n; i++) {
@@ -579,13 +580,13 @@ static void set_dc_dpi_step(UINT id, int step)
 static bool get_dc_flag(const std::unordered_set<uint32_t> &s, UINT id)
 {
     maybe_prune_disp_state();
-    tt::ScopedLock l(disp_state_lock);
+    tt::SysvScopedLock l(disp_state_lock);
     return s.count(id) != 0;
 }
 static void set_dc_flag(std::unordered_set<uint32_t> &s, UINT id, bool on)
 {
     maybe_prune_disp_state();
-    tt::ScopedLock l(disp_state_lock);
+    tt::SysvScopedLock l(disp_state_lock);
     if (!on) { s.erase(id); return; }
     if (s.find(id) != s.end()) return;
     if (!tt::try_hash_insert_probe(s)) return;
@@ -732,7 +733,7 @@ static inline void disp_shm_bump_seq_locked(void)
 static void disp_reg_cache_store_locked(int mon, const disp_shm_mon &sm)
 {
     if (mon < 0) return;
-    tt::ScopedLock l(disp_state_lock);
+    tt::SysvScopedLock l(disp_state_lock);
     size_t idx = (size_t)mon;
     if (idx >= disp_reg_cache.size()) {
         if (!tt::try_vec_grow(disp_reg_cache, idx + 1)) return;
@@ -833,7 +834,7 @@ static BOOL enum_display_settings_w_core(LPCWSTR dev, DWORD idx, DEVMODEW *out, 
         w = nw; h = nh; bpp = 32;
         disp_sync_if_needed(mon);
         if (__atomic_load_n(&disp_reg_any_valid, __ATOMIC_ACQUIRE)) {
-            tt::ScopedLock l(disp_state_lock);
+            tt::SysvScopedLock l(disp_state_lock);
             if ((size_t)mon < disp_reg_cache.size() && disp_reg_cache[(size_t)mon].valid) {
                 const auto &rc = disp_reg_cache[(size_t)mon];
                 if (rc.w > 0 && rc.h > 0) { w = rc.w; h = rc.h; }
@@ -1990,7 +1991,7 @@ static void notify_children_dpi_msg(tt_window *parent, UINT msg)
     tt::BoxVec<HWND> kids;
     if (!kids.v) return;
     {
-        tt::ScopedLock l(win_lock);
+        tt::SysvScopedLock l(win_lock);
         for (tt_window *c = parent->first_child; c; c = c->next_sib) {
             if (!c->destroyed) {
                 if (!tt::try_vec_grow(*kids.v, kids.v->size() + 1u)) break;

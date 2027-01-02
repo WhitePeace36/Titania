@@ -27,6 +27,7 @@
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
 #include "util/unwind_lock.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_undo.h"
 #include <sys/mman.h>
 #include <time.h>
@@ -210,7 +211,7 @@ DWORD WINAPI timer_thread(void *)
         MmTimer *slot = nullptr;
         bool fn = false, sync = false;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (tt_process_only_exiter()) break;
             MmTimer *next = nullptr;
             for (MmTimer &x : timers)
@@ -261,7 +262,7 @@ DWORD WINAPI timer_thread(void *)
         }
         UINT drop_period = 0;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             fire_undo.held(nullptr);
             g_firing = {};
             if (sync) { sync_id = 0; sync_fid = 0; pthread_cond_broadcast(&sync_done); }
@@ -287,7 +288,7 @@ DWORD WINAPI timer_thread(void *)
 template <class F> bool with_timer_lock(bool try_only, F &&fn)
 {
     if (!try_only) {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         fn();
         return true;
     }
@@ -364,7 +365,7 @@ static WINAPI UINT tt_timeKillEvent(UINT id)
     period_ref(period, false);
     if (flags & TIME_KILL_SYNCHRONOUS) {
         uint64_t self_fid = tt_fiber_id();
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         while (sync_id == id && sync_fid != self_fid && !tt_process_only_exiter())
             tt_cond_wait_look(&sync_done, &lock);
     }

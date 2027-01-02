@@ -36,6 +36,7 @@
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_lock.h"
+#include "util/sysv_lock.h"
 #include <linux/futex.h>
 #include <pthread.h>
 #include <string.h>
@@ -1095,14 +1096,14 @@ public:
     }
     bool publish()
     {
-        tt::ScopedLock l(live_storage_lock);
+        tt::SysvScopedLock l(live_storage_lock);
         if (!tt::try_hash_insert_probe(live_storages)) return false;
         live_storages[static_cast<const void *>(static_cast<IStorage *>(this))] = this;
         return true;
     }
     void unpublish()
     {
-        tt::ScopedLock l(live_storage_lock);
+        tt::SysvScopedLock l(live_storage_lock);
         live_storages.erase(static_cast<const void *>(static_cast<IStorage *>(this)));
     }
     bool try_addref()
@@ -2328,7 +2329,7 @@ IEnumSTATSTG *make_stat_enum(Storage *s) { return new (std::nothrow) StatEnum(s)
 tt::ComPtr<Storage> as_ours(IStorage *s)
 {
     if (!s) return {};
-    tt::ScopedLock l(live_storage_lock);
+    tt::SysvScopedLock l(live_storage_lock);
     auto it = live_storages.find(static_cast<const void *>(s));
     if (it == live_storages.end()) return {};
     return it->second->try_addref() ? tt::ComPtr<Storage>(it->second) : tt::ComPtr<Storage>();

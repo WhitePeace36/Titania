@@ -1,5 +1,6 @@
 /* dsound_capture.cpp: capture, full duplex, the COM classes, DirectSoundPrivate, the exports (split from dsound.cpp) */
 #include "dsound_internal.h"
+#include "util/sysv_lock.h"
 #include "com_server.h"
 #include "util/code_ptr.h"
 #include "util/com_alloc.h"
@@ -145,10 +146,10 @@ public:
             hs_out.clear();
             {
                 /* Serialize capture drain against Stop()'s Reset() in ctrl_lock -> lock order (H13A-5) */
-                tt::ScopedLock cl_guard(ctrl_lock);
+                tt::SysvScopedLock cl_guard(ctrl_lock);
                 IAudioClient_ *cl_stop = nullptr;
                 {
-                    tt::ScopedLock l(lock);
+                    tt::SysvScopedLock l(lock);
                     for (;;) {
                         BYTE *d = nullptr;
                         UINT32 n = 0;
@@ -169,7 +170,7 @@ public:
                 if (cl_stop) {
                     cl_stop->Stop();
                     cl_stop->Reset();
-                    tt::ScopedLock l(lock);
+                    tt::SysvScopedLock l(lock);
                     running = false;
                     take_pend_locked(hs_out);
                     rests = !running;
@@ -185,9 +186,9 @@ public:
         IAudioClient_ *c = nullptr;
         void *s = nullptr;
         {
-            tt::ScopedLock cl_guard(ctrl_lock);
+            tt::SysvScopedLock cl_guard(ctrl_lock);
             if (!keep.renew(lost, running, 0, keep.spec.fmt.Format.nSamplesPerSec / 5 /* 200 ms */, &c, &s)) return;
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             std::swap(c, client);
             void *old = cap;
             cap = (IAudioCaptureClient_ *)s;
@@ -265,10 +266,10 @@ public:
     HRESULT WINAPI Start(DWORD sflags) override
     {
         {
-            tt::ScopedLock cl_guard(ctrl_lock);
+            tt::SysvScopedLock cl_guard(ctrl_lock);
             IAudioClient_ *cl = nullptr;
             {
-                tt::ScopedLock l(lock);
+                tt::SysvScopedLock l(lock);
                 looping = sflags & DSCBSTART_LOOPING;
                 if (capturing) return DS_OK_;
                 if (running) { capturing = true; return DS_OK_; }
@@ -276,7 +277,7 @@ public:
             }
             HRESULT hr = cl ? cl->Start() : E_FAIL;
             if (hr != S_OK && hr != tt::AUDIO_DEVICE_LOST) return DSERR_NODRIVER;   /* lost: the thread is about to renew it */
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             running = true;
             capturing = true;
         }
@@ -288,23 +289,23 @@ public:
     {
         std::vector<HANDLE> hs_out;
         {
-            tt::ScopedLock cl_guard(ctrl_lock);
+            tt::SysvScopedLock cl_guard(ctrl_lock);
             IAudioClient_ *cl = nullptr;
             {
-                tt::ScopedLock l(lock);
+                tt::SysvScopedLock l(lock);
                 if (running) cl = client;
                 stop_locked();
             }
             if (cl) { cl->Stop(); cl->Reset(); }
             {
-                tt::ScopedLock l(lock);
+                tt::SysvScopedLock l(lock);
                 if (cl) running = false;
                 take_pend_locked(hs_out);
             }
         }
         for (HANDLE h : hs_out) k32().SetEvent(h);
         if (!hs_out.empty()) {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (pend.empty()) { hs_out.clear(); pend.swap(hs_out); }
         }
         return DS_OK_;
@@ -333,7 +334,7 @@ HRESULT WINAPI CaptureNotify::SetNotificationPositions(DWORD count, const DSBPOS
     std::vector<DSBPOSITIONNOTIFY> n;
     if (HRESULT hr = notify_positions_sorted(count, pos, n); hr < 0) return hr;
     CaptureBuffer *b = o_;
-    tt::ScopedLock l(b->lock);
+    tt::SysvScopedLock l(b->lock);
     if (b->capturing) return DSERR_INVALIDCALL;
     for (const DSBPOSITIONNOTIFY &x : n) if (x.dwOffset != DSBPN_OFFSETSTOP && x.dwOffset >= b->len) return DSERR_INVALIDPARAM;
     b->notifies.swap(n);
@@ -743,7 +744,7 @@ private:
         if (store) {
             WCHAR *desc, *mod, *ifc;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 desc = keep(wkeep_, d.name.data(), d.name.size());
                 mod = keep(wkeep_, d.id.data(), d.id.size());
                 ifc = keep(wkeep_, iface.data(), iface.size());
@@ -762,7 +763,7 @@ private:
         a->Type = DSDEV_TYPE_WDM; a->DataFlow = d.flow; a->DeviceId = d.guid; a->WaveDeviceId = d.wave_id;
         char *desc, *mod, *ifc;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             desc = keep(akeep_, dn.data(), dn.size());
             mod = keep(akeep_, di.data(), di.size());
             ifc = keep(akeep_, ifc_s.data(), ifc_s.size());

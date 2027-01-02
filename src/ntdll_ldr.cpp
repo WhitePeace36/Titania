@@ -32,6 +32,7 @@
 #include "util/try_alloc.h"
 #include "util/retire_drain.h"
 #include "util/unwind_lock.h"
+#include "util/sysv_lock.h"
 #include "util/loader_lock.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
@@ -1615,7 +1616,7 @@ static WINAPI NTSTATUS tt_LdrCreateOutOfProcessImage(ULONG flags, HANDLE process
     if (!tt_peek_copy(copy, base, hdr_sz)) { tt_heap_free(copy); return ST_INVALID_IMAGE_FORMAT; }
     bool oop_inserted = false;
     {
-        tt::ScopedLock l(g_oop_img_lock);
+        tt::SysvScopedLock l(g_oop_img_lock);
         if (tt::try_hash_insert_probe(g_oop_img_bufs)) {
             g_oop_img_bufs.insert(copy);
             oop_inserted = true;
@@ -1641,7 +1642,7 @@ static WINAPI void tt_LdrDestroyOutOfProcessImage(LDR_OUT_OF_PROCESS_IMAGE_ *ima
     if (!tt_peek_copy(&buf, &image->HeadersBuffer.Buffer, sizeof buf)) return;
     if (buf && buf != image->HeadersBuffer.StaticBuffer) {
         bool owned = false;
-        { tt::ScopedLock l(g_oop_img_lock); owned = (g_oop_img_bufs.erase(buf) != 0); }
+        { tt::SysvScopedLock l(g_oop_img_lock); owned = (g_oop_img_bufs.erase(buf) != 0); }
         if (owned) tt_heap_free(buf);
     }
     (void)tt_poke_zero(image, sizeof(*image));
@@ -1842,7 +1843,7 @@ extern "C" void tt_alt_res_unload(HMODULE h)
     tt_cursoricon_module_gone(h);
     std::unordered_map<USHORT, AltResEntry> loaded;
     {
-        tt::ScopedLock l(g_alt_res_lock);
+        tt::SysvScopedLock l(g_alt_res_lock);
         auto it = g_alt_res_map.find(h);
         if (it != g_alt_res_map.end()) {
             loaded.swap(it->second.loaded);
@@ -1862,7 +1863,7 @@ extern "C" WINAPI bool tt_alt_res_resolve(HMODULE h, WORD lang_id, HMODULE *out_
     USHORT key = (lang_id & 0x3FFu) ? lang_id : 0u;
     USHORT miss_key = (lang_id & 0x3FFu) ? (USHORT)(lang_id & 0x3FFu) : 0u;
     {
-        tt::ScopedLock l(g_alt_res_lock);
+        tt::SysvScopedLock l(g_alt_res_lock);
         auto it = g_alt_res_map.find(h);
         if (it != g_alt_res_map.end()) {
             auto lit = it->second.loaded.find(key);
@@ -1883,7 +1884,7 @@ extern "C" WINAPI bool tt_alt_res_resolve(HMODULE h, WORD lang_id, HMODULE *out_
     if (!alt) {
         bool already_missed = false;
         {
-            tt::ScopedLock l(g_alt_res_lock);
+            tt::SysvScopedLock l(g_alt_res_lock);
             if (is_live_alt_res_owner(h)) {
                 auto it = g_alt_res_map.find(h);
                 if (it == g_alt_res_map.end() && tt::try_hash_insert_probe(g_alt_res_map))
@@ -1903,7 +1904,7 @@ extern "C" WINAPI bool tt_alt_res_resolve(HMODULE h, WORD lang_id, HMODULE *out_
     HMODULE res_mod = nullptr;
     bool oom = false;
     {
-        tt::ScopedLock l(g_alt_res_lock);
+        tt::SysvScopedLock l(g_alt_res_lock);
         if (!is_live_alt_res_owner(h)) {
             dup = alt;
         } else {
@@ -1977,7 +1978,7 @@ static WINAPI NTSTATUS tt_LdrLoadAlternateResourceModuleEx(HMODULE h, USHORT lan
         SIZE_T hit_size = 0;
         bool hit = false;
         {
-            tt::ScopedLock l(g_alt_res_lock);
+            tt::SysvScopedLock l(g_alt_res_lock);
             auto it = g_alt_res_map.find(h);
             if (it != g_alt_res_map.end()) {
                 auto lit = it->second.loaded.find(key);
@@ -2008,7 +2009,7 @@ static WINAPI NTSTATUS tt_LdrLoadAlternateResourceModuleEx(HMODULE h, USHORT lan
     SIZE_T res_size = 0;
     bool oom = false;
     {
-        tt::ScopedLock l(g_alt_res_lock);
+        tt::SysvScopedLock l(g_alt_res_lock);
         if (!is_live_alt_res_owner(h)) {
             duplicate_to_free = alt;
         } else {
@@ -2056,7 +2057,7 @@ static WINAPI BOOLEAN tt_LdrUnloadAlternateResourceModuleEx(HMODULE h, ULONG fla
     if (!h) return FALSE;
     std::unordered_map<USHORT, AltResEntry> loaded;
     {
-        tt::ScopedLock l(g_alt_res_lock);
+        tt::SysvScopedLock l(g_alt_res_lock);
         auto it = g_alt_res_map.find(h);
         if (it == g_alt_res_map.end() || it->second.loaded.empty()) return FALSE;
         loaded.swap(it->second.loaded);
@@ -2075,7 +2076,7 @@ static WINAPI BOOLEAN tt_LdrFlushAlternateResourceModules(void)
 {
     std::unordered_map<HMODULE, AltResModState> flushed;
     {
-        tt::ScopedLock l(g_alt_res_lock);
+        tt::SysvScopedLock l(g_alt_res_lock);
         flushed.swap(g_alt_res_map);
     }
     for (const auto &kv : flushed)

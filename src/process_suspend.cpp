@@ -12,6 +12,7 @@
 #include "util/nested_suspend.h"
 #include "util/eos_mprotect.h"
 #include "util/unwind_lock.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
 #include "util/keep_errno.h"
@@ -2571,7 +2572,7 @@ void CallRefs::tls_dtor(void *)
     if (!head) return;
     Refs *excess = nullptr;
     {
-        ScopedLock l(g_cr_free_lock);
+        SysvScopedLock l(g_cr_free_lock);
         while (head && g_cr_free_cnt < kCallRefsGlobalCap) {
             Refs *r = head;
             head = r->next_retired;
@@ -2629,7 +2630,7 @@ void CallRefs::recycle(Refs *r)
         }
     }
     {
-        ScopedLock l(g_cr_free_lock);
+        SysvScopedLock l(g_cr_free_lock);
         if (g_cr_free_cnt < kCallRefsGlobalCap) {
             r->next_retired = (Refs *)g_cr_free_head;
             g_cr_free_head = r;
@@ -2675,7 +2676,7 @@ WINAPI __attribute__((noinline, cold)) CallRefs::Refs *CallRefs::alloc_slow_ms(C
 {
     Refs *r = nullptr;
     if (!tt_unwind_ending) {
-        ScopedLock l(g_cr_free_lock);
+        SysvScopedLock l(g_cr_free_lock);
         if (g_cr_free_head) {
             r = (Refs *)g_cr_free_head;
             g_cr_free_head = r->next_retired;
@@ -3391,7 +3392,7 @@ bool tt_special_apc_ready(tt_thread *t)
 {
     int st = __atomic_load_n(&g_xsave_fits_state, __ATOMIC_ACQUIRE);
     bool can = __builtin_expect(st != 0, 1) ? (st == 2) : xsave_fits_slow();
-    if (can && (!__atomic_load_n(&t->susp_shown, __ATOMIC_ACQUIRE) || !__atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE))) { tt::ScopedLock l(suspend_lock); susp_alloc(t); }
+    if (can && (!__atomic_load_n(&t->susp_shown, __ATOMIC_ACQUIRE) || !__atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE))) { tt::SysvScopedLock l(suspend_lock); susp_alloc(t); }
     return can;   /* (a processor without XSAVE: at the end of its next wait) */
 }
 /* SAV-4: thread already parked in suspend_handler will check special_apcs on ResumeThread without needing another RT signal */
@@ -3412,7 +3413,7 @@ void tt_special_apc_lead(tt_thread *t)
 void tt_special_apc_tick(void)
 {
     __atomic_store_n(&tt_apc_late, false, __ATOMIC_SEQ_CST);
-    tt::ScopedRdLock rlk(tt_threads_lock);
+    tt::SysvScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next)
         if (__atomic_load_n(&t->special_apcs, __ATOMIC_ACQUIRE) && __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) &&
             !t->suspended && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) && !special_apc_parked_stopped(t) &&
@@ -4083,7 +4084,7 @@ static TempResumeRetire *temp_resume_node_alloc(void)
 {
     TempResumeRetire *n = nullptr;
     {
-        tt::ScopedLock l(g_temp_resume_free_lock);
+        tt::SysvScopedLock l(g_temp_resume_free_lock);
         if (g_temp_resume_free) {
             n = g_temp_resume_free;
             g_temp_resume_free = n->next;
@@ -4098,7 +4099,7 @@ static void temp_resume_node_free(TempResumeRetire *n)
 {
     if (!n) return;
     {
-        tt::ScopedLock l(g_temp_resume_free_lock);
+        tt::SysvScopedLock l(g_temp_resume_free_lock);
         if (g_temp_resume_free_cnt < 64) {
             n->t = nullptr;
             n->wake_kuser = false;
