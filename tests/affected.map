@@ -31140,3 +31140,8 @@ src/dshow_source.cpp                   ^test_h87_p3_perf3_1440\b
 src/dshow_base.cpp                     ^test_h87_p3_perf3_1440\b
 src/cursoricon.cpp                     ^test_h87_p3_perf3_1440\b
 tests/test_h87_p3_perf3_1440.c         ^test_h87_p3_perf3_1440\b
+src/ieframe_webbrowser.cpp             ^test_h87_p2_dlk2_1440\b
+src/mapi32.cpp                         ^test_h87_p2_dlk2_1440\b
+src/opcservices.cpp                    ^test_h87_p2_dlk2_1440\b
+src/shcore_ext.cpp                     ^test_h87_p2_dlk2_1440\b
+tests/test_h87_p2_dlk2_1440.c          ^test_h87_p2_dlk2_1440\b

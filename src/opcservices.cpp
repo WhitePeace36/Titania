@@ -20,6 +20,7 @@
 #include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/com_cold.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/crc32.h"
 #include "util/endian.h"
@@ -50,7 +51,22 @@ extern WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID 
 namespace tt_opc {
 
 using BSTR_ = WCHAR *;
-template <class T> static inline bool probe_out(T **p) { return tt_probe_out_ptr((void **)p); }
+template <class T> __attribute__((always_inline)) static inline bool probe_out(T **p) { return tt::com_clear(p); }
+template <class T> __attribute__((always_inline)) static inline bool probe_out_ptr(T **p) { return tt::com_clear(p); }
+template <class T> __attribute__((always_inline)) static inline bool opc_poke_ptr(T **dst, T *v)
+{
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(dst), const_cast<void *>(static_cast<const void *>(v)));
+}
+template <class T> __attribute__((always_inline)) static inline bool opc_poke_u32(T *dst, T v)
+{
+    static_assert(sizeof(T) == sizeof(uint32_t));
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(dst), static_cast<uint32_t>(v));
+}
+__attribute__((always_inline)) static inline bool opc_poke_u64(void *dst, uint64_t v)
+{
+    uintptr_t a = (uintptr_t)dst;
+    return a != 0u && a + sizeof(uint64_t) - 1u >= a && tt_probe_poke_u64(dst, v);
+}
 
 TT_GUID(CLSID_OpcFactory,                0x6B2D6BA0, 0x9F3E, 0x4F27, 0x92, 0x0B, 0x31, 0x3C, 0xC4, 0x26, 0xA3, 0x9E);
 TT_GUID(IID_IUri,                        0xA39EE748, 0x6A27, 0x4817, 0xA6, 0xF2, 0x13, 0x91, 0x4B, 0xEF, 0x58, 0x90);
@@ -519,8 +535,7 @@ public:
         if (hr < 0) return hr;
         auto *u = new (std::nothrow) OpcUriObj(u"/", inner, false);
         if (!u) { inner->Release(); return E_OUTOFMEMORY; }
-        *out = static_cast<IOpcUri *>(u);
-        return S_OK;
+        return tt::com_publish_owned(out, static_cast<IOpcUri *>(u), u);
     }
 
     static HRESULT create_part_u16(const std::u16string &input, IOpcPartUri **out)
@@ -533,8 +548,7 @@ public:
         if (hr < 0) return hr;
         auto *u = new (std::nothrow) OpcUriObj(std::move(norm), inner, true);
         if (!u) { inner->Release(); return E_OUTOFMEMORY; }
-        *out = static_cast<IOpcPartUri *>(u);
-        return S_OK;
+        return tt::com_publish_owned(out, static_cast<IOpcPartUri *>(u), u);
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -543,11 +557,8 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(iid, &id)) return E_POINTER;
         if (id == IID_IUnknown || id == IID_IUri || id == IID_IOpcUri ||
-            (is_part_ && id == IID_IOpcPartUri)) {
-            AddRef();
-            *out = static_cast<IOpcPartUri *>(this);
-            return S_OK;
-        }
+            (is_part_ && id == IID_IOpcPartUri))
+            return tt::com_publish(out, static_cast<IOpcPartUri *>(this), this);
         return E_NOINTERFACE;
     }
 
@@ -572,7 +583,7 @@ public:
         if (!probe_out(s)) return E_POINTER;
         BSTR_ b = tt_alloc_bstr(raw_);
         if (!b) return E_OUTOFMEMORY;
-        *s = b;
+        if (!opc_poke_ptr(s, b)) { tt_SysFreeString(b); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetSchemeName(BSTR_ *s) override { return inner_->GetSchemeName(s); }
@@ -591,18 +602,14 @@ public:
             /* Win11: package root URI rejects NULL other with E_POINTER (leaving *pfEqual untouched);
              * part URI returns S_OK with *pfEqual = FALSE. */
             if (!is_part_) return E_POINTER;
-            *pfEqual = FALSE;
-            return S_OK;
+            return opc_poke_u32(pfEqual, (BOOL)FALSE) ? S_OK : E_POINTER;
         }
-        if (other == static_cast<IUri *>(this)) { *pfEqual = TRUE; return S_OK; }
+        if (other == static_cast<IUri *>(this)) return opc_poke_u32(pfEqual, (BOOL)TRUE) ? S_OK : E_POINTER;
         std::u16string oraw;
-        if (!get_uri_raw_u16(other, oraw)) { *pfEqual = FALSE; return S_OK; }
-        if (is_part_) {
-            *pfEqual = (tt_u16_ascii_lower(oraw) == lower_) ? TRUE : FALSE;
-        } else {
-            *pfEqual = (oraw == raw_) ? TRUE : FALSE;
-        }
-        return S_OK;
+        if (!get_uri_raw_u16(other, oraw)) return opc_poke_u32(pfEqual, (BOOL)FALSE) ? S_OK : E_POINTER;
+        BOOL eq = is_part_ ? ((tt_u16_ascii_lower(oraw) == lower_) ? TRUE : FALSE)
+                           : ((oraw == raw_) ? TRUE : FALSE);
+        return opc_poke_u32(pfEqual, eq) ? S_OK : E_POINTER;
     }
 
     /* IOpcUri */
@@ -652,8 +659,8 @@ public:
         if (!get_uri_raw_u16(part_uri, oraw)) return E_INVALIDARG;
         std::u16string olow = tt_u16_ascii_lower(oraw);
         int cmp = lower_.compare(olow);
-        *result = cmp < 0 ? -1 : (cmp > 0 ? 1 : 0);
-        return S_OK;
+        int32_t r = cmp < 0 ? -1 : (cmp > 0 ? 1 : 0);
+        return opc_poke_u32(result, r) ? S_OK : E_POINTER;
     }
 
     HRESULT WINAPI GetSourceUri(IOpcUri **source_uri) override
@@ -666,15 +673,14 @@ public:
         IOpcPartUri *pu = nullptr;
         HRESULT hr = create_part_u16(src, &pu);
         if (hr < 0) return hr;
-        *source_uri = pu;
-        return S_OK;
+        return tt::com_publish_owned(source_uri, static_cast<IOpcUri *>(pu), pu);
     }
 
     HRESULT WINAPI IsRelationshipsPartUri(BOOL *result) override
     {
-        if (!result || !tt_mem_writable(result, sizeof *result)) return E_POINTER;
-        *result = is_rels_part_path(raw_) ? TRUE : FALSE;
-        return S_OK;
+        if (!result) return E_POINTER;
+        BOOL v = is_rels_part_path(raw_) ? TRUE : FALSE;
+        return opc_poke_u32(result, v) ? S_OK : E_POINTER;
     }
 };
 
@@ -747,16 +753,12 @@ public:
         if (!probe_out(out)) return E_POINTER;
         GUID g{};
         if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
-        if (g == IID_IUnknown || g == IID_IStream_) {
-            IStream_ *s = static_cast<IStream_ *>(this);
-            AddRef();
-            if (!tt_probe_poke_copy(out, &s, sizeof s)) { Release(); return E_POINTER; }
-            return S_OK;
-        }
+        if (g == IID_IUnknown || g == IID_IStream_)
+            return tt::com_publish(out, static_cast<IStream_ *>(this), this);
         return E_NOINTERFACE;
     }
 
-    HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
+    __attribute__((no_stack_protector)) HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
     {
         if (pcbRead && !tt_mem_writable(pcbRead, sizeof *pcbRead)) return E_POINTER;
         if (cb && (!pv || !tt_mem_writable(pv, cb))) return E_POINTER;
@@ -771,15 +773,15 @@ public:
                 if (pos_ < buf_->sz) {
                     uint64_t avail = buf_->sz - pos_;
                     got = (ULONG)(want < avail ? want : avail);
-                    if (got) memcpy(chunk, buf_->ptr + pos_, got);
+                    if (got) tt_peek_copy_ms(chunk, buf_->ptr + pos_, got, nullptr);
                     pos_ += got;
                 }
             }
             if (!got) break;
-            memcpy((uint8_t *)pv + total, chunk, got);
+            if (!tt_poke_copy((uint8_t *)pv + total, chunk, got)) return E_POINTER;
             total += got;
         }
-        if (pcbRead) *pcbRead = total;
+        if (pcbRead && !opc_poke_u32(pcbRead, total)) return E_POINTER;
         return S_OK;
     }
 
@@ -792,9 +794,10 @@ public:
             tt::TryBuf bounce;
             const uint8_t *src = sbuf;
             if (cb <= sizeof sbuf) {
-                memcpy(sbuf, pv, cb);
+                if (!tt_peek_copy(sbuf, pv, cb)) return E_POINTER;
             } else {
-                if (!bounce.append(pv, cb)) return E_OUTOFMEMORY;
+                if (!bounce.resize(cb)) return E_OUTOFMEMORY;
+                if (!tt_peek_copy(bounce.bytes(), pv, cb)) return E_POINTER;
                 src = (const uint8_t *)bounce.data();
             }
             tt::SysvScopedLock l(buf_->lock);
@@ -804,7 +807,7 @@ public:
             memcpy(buf_->ptr + pos_, src, cb);
             pos_ = end;
         }
-        if (pcbWritten) *pcbWritten = cb;
+        if (pcbWritten && !opc_poke_u32(pcbWritten, cb)) return E_POINTER;
         return S_OK;
     }
 
@@ -829,7 +832,7 @@ public:
             pos_ = (uint64_t)np;
             out_pos = pos_;
         }
-        if (new_pos) memcpy(new_pos, &out_pos, sizeof out_pos);
+        if (new_pos && !opc_poke_u64(new_pos, out_pos)) return E_POINTER;
         return S_OK;
     }
 
@@ -843,6 +846,8 @@ public:
 
     HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t cb, uint64_t *pcbRead, uint64_t *pcbWritten) override
     {
+        if (pcbRead && !tt_mem_writable(pcbRead, sizeof *pcbRead)) return E_POINTER;
+        if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof *pcbWritten)) return E_POINTER;
         if (!dst) return E_POINTER;
         if (!tt_probe_com_iface(dst, 5, true)) return E_INVALIDARG;
         tt::CallRefs self;
@@ -887,8 +892,8 @@ public:
                 if (hr < 0 || wr < got) break;
             }
         }
-        if (pcbRead) tt_probe_poke_copy(pcbRead, &rd64, sizeof rd64);
-        if (pcbWritten) tt_probe_poke_copy(pcbWritten, &wr64, sizeof wr64);
+        if (pcbRead && !opc_poke_u64(pcbRead, rd64)) return E_POINTER;
+        if (pcbWritten && !opc_poke_u64(pcbWritten, wr64)) return E_POINTER;
         return hr;
     }
 
@@ -916,9 +921,7 @@ public:
         if (!c) return E_OUTOFMEMORY;
         c->pos_ = pos_;
         c->publish();
-        IStream_ *res = c;
-        if (!tt_probe_poke_copy(out, &res, sizeof res)) { c->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, static_cast<IStream_ *>(c), c);
     }
 };
 
@@ -961,8 +964,7 @@ public:
 
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
     {
-        if (pcbRead && !tt_mem_writable(pcbRead, sizeof *pcbRead)) return E_POINTER;
-        if (pcbRead) *pcbRead = 0;
+        if (pcbRead && !opc_poke_u32(pcbRead, (ULONG)0)) return E_POINTER;
         if (cb && (!pv || !tt_mem_writable(pv, cb))) return E_POINTER;
         if (mode_ != OPC_STREAM_IO_READ_) return hr_from_win32(5 /* ERROR_ACCESS_DENIED */);
         if (!box_) return E_FAIL;
@@ -991,14 +993,13 @@ public:
             total += got;
             if (got < want) break;
         }
-        if (pcbRead) *pcbRead = total;
+        if (pcbRead && !opc_poke_u32(pcbRead, total)) return E_POINTER;
         return total < cb ? S_FALSE : S_OK;
     }
 
     HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override
     {
-        if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof *pcbWritten)) return E_POINTER;
-        if (pcbWritten) *pcbWritten = 0;
+        if (pcbWritten && !opc_poke_u32(pcbWritten, (ULONG)0)) return E_POINTER;
         if (cb && (!pv || !tt_mem_readable(pv, cb))) return E_POINTER;
         if (mode_ != OPC_STREAM_IO_WRITE_) return hr_from_win32(5 /* ERROR_ACCESS_DENIED */);
         if (!box_) return E_FAIL;
@@ -1026,7 +1027,7 @@ public:
             total += wr;
             if (wr < want) break;
         }
-        if (pcbWritten) *pcbWritten = total;
+        if (pcbWritten && !opc_poke_u32(pcbWritten, total)) return E_POINTER;
         return S_OK;
     }
 
@@ -1037,7 +1038,7 @@ public:
         if (!box_) return E_FAIL;
         uint64_t u = 0;
         {
-            tt::ScopedLock l(box_->lock);
+            tt::SysvScopedLock l(box_->lock);
             int64_t base = 0;
             if (origin == 1) {
                 base = (int64_t)pos_;
@@ -1053,7 +1054,7 @@ public:
             pos_ = (uint64_t)np;
             u = pos_;
         }
-        if (new_pos) memcpy(new_pos, &u, sizeof u);
+        if (new_pos && !opc_poke_u64(new_pos, u)) return E_POINTER;
         return S_OK;
     }
 
@@ -1072,6 +1073,8 @@ public:
 
     HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t cb, uint64_t *pcbRead, uint64_t *pcbWritten) override
     {
+        if (pcbRead && !tt_mem_writable(pcbRead, sizeof *pcbRead)) return E_POINTER;
+        if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof *pcbWritten)) return E_POINTER;
         if (!dst) return E_POINTER;
         if (!tt_probe_com_iface(dst, 5, true)) return E_INVALIDARG;
         if (mode_ != OPC_STREAM_IO_READ_) return hr_from_win32(5);
@@ -1101,8 +1104,8 @@ public:
             tt_heap_free(gbuf);
             if (hr < 0) return hr;
         }
-        if (pcbRead) tt_probe_poke_copy(pcbRead, &tot_r, sizeof tot_r);
-        if (pcbWritten) tt_probe_poke_copy(pcbWritten, &tot_w, sizeof tot_w);
+        if (pcbRead && !opc_poke_u64(pcbRead, tot_r)) return E_POINTER;
+        if (pcbWritten && !opc_poke_u64(pcbWritten, tot_w)) return E_POINTER;
         return S_OK;
     }
 
@@ -1115,17 +1118,17 @@ public:
     {
         if (!st || !tt_mem_writable(st, sizeof *st)) return E_POINTER;
         if (!box_) return E_FAIL;
-        memset(st, 0, sizeof *st);
-        st->type = 2; /* STGTY_STREAM */
-        st->grfMode = 0; /* STGM_READ (Win11 reports 0 for OPC file streams regardless of mode) */
+        STATSTG_ tmp = {};
+        tmp.type = 2; /* STGTY_STREAM */
+        tmp.grfMode = 0; /* STGM_READ (Win11 reports 0 for OPC file streams regardless of mode) */
         int64_t sz = 0;
         {
             tt::SysvScopedLock l(box_->lock);
             if (!((BOOL (WINAPI *)(HANDLE, int64_t *))TT_CACHED_FN("kernel32", "GetFileSizeEx"))(box_->h, &sz))
                 return hr_from_win32(last_err());
         }
-        st->cbSize = (uint64_t)sz;
-        return S_OK;
+        tmp.cbSize = (uint64_t)sz;
+        return tt_poke_copy(st, &tmp, sizeof tmp) ? S_OK : E_POINTER;
     }
 
     HRESULT WINAPI Clone(IStream_ **out) override
@@ -1140,8 +1143,7 @@ public:
         box_->add();
         auto *c = new (std::nothrow) OpcFileStream(box_, mode_, p);
         if (!c) { box_->drop(); return E_OUTOFMEMORY; }
-        *out = c;
-        return S_OK;
+        return tt::com_publish_owned(out, static_cast<IStream_ *>(c), c);
     }
 };
 
@@ -1225,7 +1227,7 @@ public:
         if (!probe_out(id)) return E_POINTER;
         WCHAR *s = tt_co_wcsdup((const WCHAR *)id_.c_str());
         if (!s) return E_OUTOFMEMORY;
-        if (!tt_probe_poke_copy(id, &s, sizeof s)) { tt_CoTaskMemFree(s); return E_POINTER; }
+        if (!opc_poke_ptr(id, s)) { tt_CoTaskMemFree(s); return E_POINTER; }
         return S_OK;
     }
 
@@ -1234,16 +1236,16 @@ public:
         if (!probe_out(type)) return E_POINTER;
         WCHAR *s = tt_co_wcsdup((const WCHAR *)type_.c_str());
         if (!s) return E_OUTOFMEMORY;
-        if (!tt_probe_poke_copy(type, &s, sizeof s)) { tt_CoTaskMemFree(s); return E_POINTER; }
+        if (!opc_poke_ptr(type, s)) { tt_CoTaskMemFree(s); return E_POINTER; }
         return S_OK;
     }
 
     HRESULT WINAPI GetSourceUri(IOpcUri **uri) override
     {
         if (!probe_out(uri)) return E_POINTER;
-        source_->AddRef();
-        *uri = source_;
-        return S_OK;
+        IOpcUri *s = source_;
+        if (!s || !tt::com_addref_safe(s)) return E_INVALIDARG;
+        return tt::com_publish_guest_owned(uri, s);
     }
 
     HRESULT WINAPI GetTargetUri(IUri **target) override
@@ -1251,18 +1253,12 @@ public:
         if (!probe_out(target)) return E_POINTER;
         IUri *t = target_;
         if (!t || !tt::com_addref_safe(t)) return E_INVALIDARG;
-        if (!tt_probe_poke_copy(target, &t, sizeof t)) {
-            tt::com_release_safe(t);
-            return E_POINTER;
-        }
-        return S_OK;
+        return tt::com_publish_guest_owned(target, t);
     }
 
     HRESULT WINAPI GetTargetMode(DWORD *target_mode) override
     {
-        if (!target_mode || !tt_mem_writable(target_mode, sizeof *target_mode)) return E_POINTER;
-        *target_mode = mode_;
-        return S_OK;
+        return opc_poke_u32(target_mode, mode_) ? S_OK : E_POINTER;
     }
 };
 
@@ -1379,12 +1375,7 @@ public:
             }
         }
         if (!found) return OPC_E_NO_SUCH_RELATIONSHIP_;
-        IOpcRelationship *out_ptr = found;
-        if (!tt_probe_poke_copy(relationship, &out_ptr, sizeof(out_ptr))) {
-            found->Release();
-            return E_POINTER;
-        }
-        return S_OK;
+        return tt::com_publish_owned(relationship, static_cast<IOpcRelationship *>(found), found);
     }
 
     HRESULT WINAPI CreateRelationship(const WCHAR *id, const WCHAR *type, IUri *target_uri,
@@ -1461,8 +1452,7 @@ public:
                 continue;
             }
             if (relationship) {
-                IOpcRelationship *out_rel = obj;
-                if (!tt_probe_poke_copy(relationship, &out_rel, sizeof out_rel)) {
+                if (!opc_poke_ptr(relationship, static_cast<IOpcRelationship *>(obj))) {
                     bool erased = false;
                     {
                         tt::SysvScopedLock l(lock_);
@@ -1514,7 +1504,7 @@ public:
                 if (r->id() == sid) { found = TRUE; break; }
             }
         }
-        return tt_probe_poke_copy(exists, &found, sizeof found) ? S_OK : E_POINTER;
+        return opc_poke_u32(exists, found) ? S_OK : E_POINTER;
     }
 
     HRESULT WINAPI GetEnumerator(IOpcRelationshipEnumerator **enumerator) override
@@ -1533,8 +1523,7 @@ public:
             for (auto *r : snap) r->Release();
             return E_OUTOFMEMORY;
         }
-        *enumerator = e;
-        return S_OK;
+        return tt::com_publish_owned(enumerator, static_cast<IOpcRelationshipEnumerator *>(e), e);
     }
 
     HRESULT WINAPI GetEnumeratorForType(const WCHAR *type, IOpcRelationshipEnumerator **enumerator) override
@@ -1563,8 +1552,7 @@ public:
             for (auto *r : snap) r->Release();
             return E_OUTOFMEMORY;
         }
-        *enumerator = e;
-        return S_OK;
+        return tt::com_publish_owned(enumerator, static_cast<IOpcRelationshipEnumerator *>(e), e);
     }
 
     HRESULT WINAPI GetRelationshipsContentStream(IStream_ **stream) override
@@ -1601,9 +1589,7 @@ public:
         sb->release();
         if (!st) return E_OUTOFMEMORY;
         st->publish();
-        IStream_ *res = st;
-        if (!tt_probe_poke_copy(stream, &res, sizeof res)) { st->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(stream, static_cast<IStream_ *>(st), st);
     }
 };
 
@@ -1642,8 +1628,9 @@ HRESULT WINAPI OpcRelationshipEnumObj::MoveNext(BOOL *has_next)
     if (set_->generation() != gen_) return OPC_E_ENUM_COLLECTION_CHANGED_;
     int64_t n = (int64_t)items_.size();
     if (pos_ >= n) return OPC_E_ENUM_CANNOT_MOVE_NEXT_;
+    BOOL v = (pos_ + 1 < n) ? TRUE : FALSE;
+    if (!opc_poke_u32(has_next, v)) return E_POINTER;
     pos_++;
-    *has_next = (pos_ < n) ? TRUE : FALSE;
     return S_OK;
 }
 
@@ -1652,8 +1639,9 @@ HRESULT WINAPI OpcRelationshipEnumObj::MovePrevious(BOOL *has_previous)
     if (!has_previous || !tt_mem_writable(has_previous, sizeof *has_previous)) return E_POINTER;
     if (set_->generation() != gen_) return OPC_E_ENUM_COLLECTION_CHANGED_;
     if (pos_ < 0) return OPC_E_ENUM_CANNOT_MOVE_PREVIOUS_;
+    BOOL v = (pos_ - 1 >= 0) ? TRUE : FALSE;
+    if (!opc_poke_u32(has_previous, v)) return E_POINTER;
     pos_--;
-    *has_previous = (pos_ >= 0) ? TRUE : FALSE;
     return S_OK;
 }
 
@@ -1662,9 +1650,8 @@ HRESULT WINAPI OpcRelationshipEnumObj::GetCurrent(IOpcRelationship **relationshi
     if (!probe_out(relationship)) return E_POINTER;
     if (set_->generation() != gen_) return OPC_E_ENUM_COLLECTION_CHANGED_;
     if (pos_ < 0 || pos_ >= (int64_t)items_.size()) return OPC_E_ENUM_INVALID_POSITION_;
-    items_[(size_t)pos_]->AddRef();
-    *relationship = items_[(size_t)pos_];
-    return S_OK;
+    auto *item = items_[(size_t)pos_];
+    return tt::com_publish(relationship, static_cast<IOpcRelationship *>(item), item);
 }
 
 HRESULT WINAPI OpcRelationshipEnumObj::Clone(IOpcRelationshipEnumerator **enumerator)
@@ -1678,8 +1665,7 @@ HRESULT WINAPI OpcRelationshipEnumObj::Clone(IOpcRelationshipEnumerator **enumer
         for (auto *r : copy) r->Release();
         return E_OUTOFMEMORY;
     }
-    *enumerator = c;
-    return S_OK;
+    return tt::com_publish_owned(enumerator, static_cast<IOpcRelationshipEnumerator *>(c), c);
 }
 
 /* ================================================================== Parts & Package */
@@ -1743,9 +1729,7 @@ public:
     HRESULT WINAPI GetRelationshipSet(IOpcRelationshipSet **relationship_set) override
     {
         if (!probe_out(relationship_set)) return E_POINTER;
-        rels_->AddRef();
-        *relationship_set = rels_;
-        return S_OK;
+        return tt::com_publish(relationship_set, static_cast<IOpcRelationshipSet *>(rels_), rels_);
     }
 
     HRESULT WINAPI GetContentStream(IStream_ **stream) override
@@ -1754,17 +1738,15 @@ public:
         auto *s = new (std::nothrow) PartContentStream(buf_);
         if (!s) return E_OUTOFMEMORY;
         s->publish();
-        IStream_ *res = s;
-        if (!tt_probe_poke_copy(stream, &res, sizeof res)) { s->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(stream, static_cast<IStream_ *>(s), s);
     }
 
     HRESULT WINAPI GetName(IOpcPartUri **name) override
     {
         if (!probe_out(name)) return E_POINTER;
-        name_->AddRef();
-        *name = name_;
-        return S_OK;
+        IOpcPartUri *n = name_;
+        if (!n || !tt::com_addref_safe(n)) return E_INVALIDARG;
+        return tt::com_publish_guest_owned(name, n);
     }
 
     HRESULT WINAPI GetContentType(WCHAR **type) override
@@ -1772,15 +1754,13 @@ public:
         if (!probe_out(type)) return E_POINTER;
         WCHAR *s = tt_co_wcsdup((const WCHAR *)content_type_.c_str());
         if (!s) return E_OUTOFMEMORY;
-        if (!tt_probe_poke_copy(type, &s, sizeof s)) { tt_CoTaskMemFree(s); return E_POINTER; }
+        if (!opc_poke_ptr(type, s)) { tt_CoTaskMemFree(s); return E_POINTER; }
         return S_OK;
     }
 
     HRESULT WINAPI GetCompressionOptions(int32_t *options) override
     {
-        if (!options || !tt_mem_writable(options, sizeof *options)) return E_POINTER;
-        *options = compression_;
-        return S_OK;
+        return opc_poke_u32(options, compression_) ? S_OK : E_POINTER;
     }
 };
 
@@ -1881,12 +1861,7 @@ public:
             }
         }
         if (!found) return OPC_E_NO_SUCH_PART_;
-        IOpcPart *out_ptr = found;
-        if (!tt_probe_poke_copy(part, &out_ptr, sizeof(out_ptr))) {
-            found->Release();
-            return E_POINTER;
-        }
-        return S_OK;
+        return tt::com_publish_owned(part, static_cast<IOpcPart *>(found), found);
     }
 
     HRESULT WINAPI CreatePart(IOpcPartUri *name, const WCHAR *content_type, int32_t compression_options,
@@ -1931,7 +1906,18 @@ public:
             p->Release();
             return OPC_E_DUPLICATE_PART_;
         }
-        *part = p;
+        if (!opc_poke_ptr(part, static_cast<IOpcPart *>(p))) {
+            bool erased = false;
+            {
+                tt::SysvScopedLock l(lock_);
+                for (size_t i = 0; i < parts_.size(); i++) {
+                    if (parts_[i] == p) { parts_.erase(parts_.begin() + (ptrdiff_t)i); gen_++; erased = true; break; }
+                }
+            }
+            if (erased) p->Release();
+            p->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
 
@@ -1970,7 +1956,7 @@ public:
                 if (p->name_lower() == key) { found = TRUE; break; }
             }
         }
-        return tt_probe_poke_copy(exists, &found, sizeof found) ? S_OK : E_POINTER;
+        return opc_poke_u32(exists, found) ? S_OK : E_POINTER;
     }
 
     HRESULT WINAPI GetEnumerator(IOpcPartEnumerator **enumerator) override
@@ -1989,8 +1975,7 @@ public:
             for (auto *p : snap) p->Release();
             return E_OUTOFMEMORY;
         }
-        *enumerator = e;
-        return S_OK;
+        return tt::com_publish_owned(enumerator, static_cast<IOpcPartEnumerator *>(e), e);
     }
 };
 
@@ -2028,8 +2013,9 @@ HRESULT WINAPI OpcPartEnumObj::MoveNext(BOOL *has_next)
     if (set_->generation() != gen_) return OPC_E_ENUM_COLLECTION_CHANGED_;
     int64_t n = (int64_t)items_.size();
     if (pos_ >= n) return OPC_E_ENUM_CANNOT_MOVE_NEXT_;
+    BOOL v = (pos_ + 1 < n) ? TRUE : FALSE;
+    if (!opc_poke_u32(has_next, v)) return E_POINTER;
     pos_++;
-    *has_next = (pos_ < n) ? TRUE : FALSE;
     return S_OK;
 }
 
@@ -2038,8 +2024,9 @@ HRESULT WINAPI OpcPartEnumObj::MovePrevious(BOOL *has_previous)
     if (!has_previous || !tt_mem_writable(has_previous, sizeof *has_previous)) return E_POINTER;
     if (set_->generation() != gen_) return OPC_E_ENUM_COLLECTION_CHANGED_;
     if (pos_ < 0) return OPC_E_ENUM_CANNOT_MOVE_PREVIOUS_;
+    BOOL v = (pos_ - 1 >= 0) ? TRUE : FALSE;
+    if (!opc_poke_u32(has_previous, v)) return E_POINTER;
     pos_--;
-    *has_previous = (pos_ >= 0) ? TRUE : FALSE;
     return S_OK;
 }
 
@@ -2048,9 +2035,8 @@ HRESULT WINAPI OpcPartEnumObj::GetCurrent(IOpcPart **part)
     if (!probe_out(part)) return E_POINTER;
     if (set_->generation() != gen_) return OPC_E_ENUM_COLLECTION_CHANGED_;
     if (pos_ < 0 || pos_ >= (int64_t)items_.size()) return OPC_E_ENUM_INVALID_POSITION_;
-    items_[(size_t)pos_]->AddRef();
-    *part = items_[(size_t)pos_];
-    return S_OK;
+    auto *item = items_[(size_t)pos_];
+    return tt::com_publish(part, static_cast<IOpcPart *>(item), item);
 }
 
 HRESULT WINAPI OpcPartEnumObj::Clone(IOpcPartEnumerator **enumerator)
@@ -2064,8 +2050,7 @@ HRESULT WINAPI OpcPartEnumObj::Clone(IOpcPartEnumerator **enumerator)
         for (auto *p : copy) p->Release();
         return E_OUTOFMEMORY;
     }
-    *enumerator = c;
-    return S_OK;
+    return tt::com_publish_owned(enumerator, static_cast<IOpcPartEnumerator *>(c), c);
 }
 
 static HRESULT populate_package_from_stream(IStream_ *stream, OpcPartSetObj *parts, OpcRelationshipSetObj *rels);
@@ -2208,13 +2193,7 @@ public:
         refs.hold(this);
         HRESULT hr = ensure_loaded();
         if (hr < 0) return hr;
-        parts_->AddRef();
-        IOpcPartSet *out = parts_;
-        if (!tt_probe_poke_copy(part_set, &out, sizeof out)) {
-            parts_->Release();
-            return E_POINTER;
-        }
-        return S_OK;
+        return tt::com_publish(part_set, static_cast<IOpcPartSet *>(parts_), parts_);
     }
 
     HRESULT WINAPI GetRelationshipSet(IOpcRelationshipSet **relationship_set) override
@@ -2225,13 +2204,7 @@ public:
         refs.hold(this);
         HRESULT hr = ensure_loaded();
         if (hr < 0) return hr;
-        rels_->AddRef();
-        IOpcRelationshipSet *out = rels_;
-        if (!tt_probe_poke_copy(relationship_set, &out, sizeof out)) {
-            rels_->Release();
-            return E_POINTER;
-        }
-        return S_OK;
+        return tt::com_publish(relationship_set, static_cast<IOpcRelationshipSet *>(rels_), rels_);
     }
 };
 
@@ -2558,8 +2531,7 @@ public:
             else ((BOOL (WINAPI *)(HANDLE))TT_CACHED_FN("kernel32", "CloseHandle"))(h);
             return E_OUTOFMEMORY;
         }
-        *stream = st;
-        return S_OK;
+        return tt::com_publish_owned(stream, static_cast<IStream_ *>(st), st);
     }
 
     HRESULT WINAPI CreatePackage(IOpcPackage **package) override
@@ -2568,8 +2540,7 @@ public:
         OpcPackageObj *pkg = nullptr;
         HRESULT hr = OpcPackageObj::create(&pkg);
         if (hr < 0) return hr;
-        *package = pkg;
-        return S_OK;
+        return tt::com_publish_owned(package, static_cast<IOpcPackage *>(pkg), pkg);
     }
 
     HRESULT WINAPI WritePackageToStream(IOpcPackage *package, DWORD, IStream_ *stream) override
@@ -2745,8 +2716,7 @@ public:
             refs.hold(pkg);
             hr = pkg->load_eager(stream);
             if (hr < 0) return hr;
-            IOpcPackage *out_pkg = pkg;
-            if (!tt_probe_poke_copy(package, &out_pkg, sizeof out_pkg)) return E_POINTER;
+            if (!opc_poke_ptr(package, static_cast<IOpcPackage *>(pkg))) return E_POINTER;
             refs.give(pkg);
             return S_OK;
         }
@@ -2757,12 +2727,7 @@ public:
         OpcPackageObj *pkg = nullptr;
         HRESULT hr = OpcPackageObj::create(&pkg, snode);
         if (hr < 0) return hr;
-        IOpcPackage *out_pkg = pkg;
-        if (!tt_probe_poke_copy(package, &out_pkg, sizeof out_pkg)) {
-            pkg->Release();
-            return E_POINTER;
-        }
-        return S_OK;
+        return tt::com_publish_owned(package, static_cast<IOpcPackage *>(pkg), pkg);
     }
 
     HRESULT WINAPI CreateDigitalSignatureManager(IOpcPackage *package, void **signature_manager) override;
@@ -3056,9 +3021,8 @@ public:
             !tt_mem_writable(namespaces, sizeof *namespaces) ||
             !tt_mem_writable(count, sizeof *count))
             return E_POINTER;
-        *prefixes = nullptr;
-        *namespaces = nullptr;
-        *count = 0;
+        if (!tt::com_clear(prefixes) || !tt::com_clear(namespaces) || !opc_poke_u32(count, 0u))
+            return E_POINTER;
         return S_OK;
     }
 
@@ -3068,7 +3032,7 @@ public:
         std::string id = extract_xml_attr(xml_, "<Signature", "Id");
         WCHAR *s = opc_co_dup_u8(id);
         if (!s) return E_OUTOFMEMORY;
-        if (!tt_probe_poke_copy(signatureId, &s, sizeof s)) { tt_CoTaskMemFree(s); return E_POINTER; }
+        if (!opc_poke_ptr(signatureId, s)) { tt_CoTaskMemFree(s); return E_POINTER; }
         return S_OK;
     }
 
@@ -3083,7 +3047,7 @@ public:
             if (!tt::com_addref_safe(u)) return E_FAIL;
             out_ref.hold(u, [](void *p) { tt::com_release_safe(static_cast<IOpcPartUri *>(p)); });
         }
-        if (!tt_probe_poke_copy(signaturePartName, &u, sizeof u)) return E_POINTER;
+        if (!opc_poke_ptr(signaturePartName, u)) return E_POINTER;
         out_ref.give(u);
         return S_OK;
     }
@@ -3094,30 +3058,34 @@ public:
         std::string m = extract_xml_attr(xml_, "<SignatureMethod", "Algorithm");
         WCHAR *s = opc_co_dup_u8(m);
         if (!s) return E_OUTOFMEMORY;
-        if (!tt_probe_poke_copy(signatureMethod, &s, sizeof s)) { tt_CoTaskMemFree(s); return E_POINTER; }
+        if (!opc_poke_ptr(signatureMethod, s)) { tt_CoTaskMemFree(s); return E_POINTER; }
         return S_OK;
     }
 
     HRESULT WINAPI GetCanonicalizationMethod(DWORD *canonicalizationMethod) override
     {
-        if (!canonicalizationMethod || !tt_mem_writable(canonicalizationMethod, sizeof *canonicalizationMethod))
-            return E_POINTER;
-        *canonicalizationMethod = 1; /* OPC_CANONICALIZATION_C14N */
-        return S_OK;
+        return opc_poke_u32(canonicalizationMethod, (DWORD)1) ? S_OK : E_POINTER; /* OPC_CANONICALIZATION_C14N */
     }
 
     HRESULT WINAPI GetSignatureValue(uint8_t **signatureValue, uint32_t *count) override
     {
-        if (!probe_out(signatureValue) || !count || !tt_mem_writable(count, sizeof *count)) return E_POINTER;
-        *count = 0;
+        if (!signatureValue || !count ||
+            !tt_mem_writable(signatureValue, sizeof *signatureValue) ||
+            !tt_mem_writable(count, sizeof *count))
+            return E_POINTER;
+        if (!probe_out_ptr(signatureValue) || !opc_poke_u32(count, 0u)) return E_POINTER;
         std::string b64 = extract_xml_elem_text(xml_, "SignatureValue");
         std::vector<uint8_t> dec;
         if (!b64.empty()) tt_base64_decode(b64.c_str(), b64.size(), dec, TT_B64_SKIP_WS | TT_B64_IGNORE_BAD);
         uint8_t *buf = (uint8_t *)tt_CoTaskMemAlloc(dec.size() ? dec.size() : 1);
         if (!buf) return E_OUTOFMEMORY;
         if (!dec.empty()) memcpy(buf, dec.data(), dec.size());
-        *signatureValue = buf;
-        *count = (uint32_t)dec.size();
+        if (!opc_poke_ptr(signatureValue, buf)) { tt_CoTaskMemFree(buf); return E_POINTER; }
+        if (!opc_poke_u32(count, (uint32_t)dec.size())) {
+            (void)tt::com_clear(signatureValue);
+            tt_CoTaskMemFree(buf);
+            return E_POINTER;
+        }
         return S_OK;
     }
 
@@ -3138,15 +3106,13 @@ public:
         std::string t = extract_xml_elem_text(xml_, "Value");
         WCHAR *s = opc_co_dup_u8(t);
         if (!s) return E_OUTOFMEMORY;
-        if (!tt_probe_poke_copy(signingTime, &s, sizeof s)) { tt_CoTaskMemFree(s); return E_POINTER; }
+        if (!opc_poke_ptr(signingTime, s)) { tt_CoTaskMemFree(s); return E_POINTER; }
         return S_OK;
     }
 
     HRESULT WINAPI GetTimeFormat(DWORD *timeFormat) override
     {
-        if (!timeFormat || !tt_mem_writable(timeFormat, sizeof *timeFormat)) return E_POINTER;
-        *timeFormat = 0; /* OPC_SIGNATURE_TIME_FORMAT_MILLISECONDS */
-        return S_OK;
+        return opc_poke_u32(timeFormat, (DWORD)0) ? S_OK : E_POINTER; /* OPC_SIGNATURE_TIME_FORMAT_MILLISECONDS */
     }
 
     HRESULT WINAPI GetPackageObjectReference(void **out) override
@@ -3172,13 +3138,20 @@ public:
 
     HRESULT WINAPI GetSignatureXml(uint8_t **signatureXml, uint32_t *count) override
     {
-        if (!probe_out(signatureXml) || !count || !tt_mem_writable(count, sizeof *count)) return E_POINTER;
-        *count = 0;
+        if (!signatureXml || !count ||
+            !tt_mem_writable(signatureXml, sizeof *signatureXml) ||
+            !tt_mem_writable(count, sizeof *count))
+            return E_POINTER;
+        if (!probe_out_ptr(signatureXml) || !opc_poke_u32(count, 0u)) return E_POINTER;
         uint8_t *buf = (uint8_t *)tt_CoTaskMemAlloc(xml_.size() ? xml_.size() : 1);
         if (!buf) return E_OUTOFMEMORY;
         if (!xml_.empty()) memcpy(buf, xml_.data(), xml_.size());
-        *signatureXml = buf;
-        *count = (uint32_t)xml_.size();
+        if (!opc_poke_ptr(signatureXml, buf)) { tt_CoTaskMemFree(buf); return E_POINTER; }
+        if (!opc_poke_u32(count, (uint32_t)xml_.size())) {
+            (void)tt::com_clear(signatureXml);
+            tt_CoTaskMemFree(buf);
+            return E_POINTER;
+        }
         return S_OK;
     }
 };
@@ -3226,18 +3199,24 @@ public:
     HRESULT WINAPI MoveNext(BOOL *has_next) override
     {
         if (!has_next || !tt_mem_writable(has_next, sizeof *has_next)) return E_POINTER;
-        if (idx_ >= (int64_t)items_.size()) { *has_next = FALSE; return OPC_E_ENUM_CANNOT_MOVE_NEXT_; }
+        if (idx_ >= (int64_t)items_.size()) {
+            return opc_poke_u32(has_next, (BOOL)FALSE) ? OPC_E_ENUM_CANNOT_MOVE_NEXT_ : E_POINTER;
+        }
+        BOOL v = (idx_ + 1 < (int64_t)items_.size()) ? TRUE : FALSE;
+        if (!opc_poke_u32(has_next, v)) return E_POINTER;
         idx_++;
-        *has_next = (idx_ < (int64_t)items_.size()) ? TRUE : FALSE;
         return S_OK;
     }
 
     HRESULT WINAPI MovePrevious(BOOL *has_previous) override
     {
         if (!has_previous || !tt_mem_writable(has_previous, sizeof *has_previous)) return E_POINTER;
-        if (idx_ < 0) { *has_previous = FALSE; return OPC_E_ENUM_CANNOT_MOVE_PREVIOUS_; }
+        if (idx_ < 0) {
+            return opc_poke_u32(has_previous, (BOOL)FALSE) ? OPC_E_ENUM_CANNOT_MOVE_PREVIOUS_ : E_POINTER;
+        }
+        BOOL v = (idx_ - 1 >= 0) ? TRUE : FALSE;
+        if (!opc_poke_u32(has_previous, v)) return E_POINTER;
         idx_--;
-        *has_previous = (idx_ >= 0) ? TRUE : FALSE;
         return S_OK;
     }
 
@@ -3245,9 +3224,9 @@ public:
     {
         if (!probe_out(signature)) return E_POINTER;
         if (idx_ < 0 || idx_ >= (int64_t)items_.size()) return OPC_E_ENUM_INVALID_POSITION_;
-        items_[(size_t)idx_]->AddRef();
-        *signature = items_[(size_t)idx_].get();
-        return S_OK;
+        IOpcDigitalSignature *s = items_[(size_t)idx_].get();
+        if (!s || !tt::com_addref_safe(s)) return E_FAIL;
+        return tt::com_publish_guest_owned(signature, s);
     }
 
     HRESULT WINAPI Clone(IOpcDigitalSignatureEnumerator **copy) override
@@ -3255,8 +3234,7 @@ public:
         if (!probe_out(copy)) return E_POINTER;
         auto *c = new (std::nothrow) OpcDigitalSignatureEnumeratorObj(items_, idx_);
         if (!c) return E_OUTOFMEMORY;
-        *copy = c;
-        return S_OK;
+        return tt::com_publish_owned(copy, static_cast<IOpcDigitalSignatureEnumerator *>(c), c);
     }
 };
 
@@ -3278,7 +3256,7 @@ class OpcSigningOptionsObj final : public tt::Com<OpcSigningOptionsObj, IOpcSign
         if (!p) return E_OUTOFMEMORY;
         if (!s.empty()) memcpy(p, s.data(), s.size() * sizeof(WCHAR));
         p[s.size()] = 0;
-        if (!tt_probe_poke_copy(out, &p, sizeof(p))) {
+        if (!opc_poke_ptr(out, p)) {
             tt_CoTaskMemFree(p);
             return E_POINTER;
         }
@@ -3382,7 +3360,7 @@ public:
             tt::SysvScopedLock l(lock_);
             v = cert_embed_;
         }
-        return tt_probe_poke_copy(out, &v, sizeof v) ? S_OK : E_POINTER;
+        return opc_poke_u32(out, v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetCertificateEmbeddingOption(DWORD v) override
     {
@@ -3398,7 +3376,7 @@ public:
             tt::SysvScopedLock l(lock_);
             v = time_fmt_;
         }
-        return tt_probe_poke_copy(out, &v, sizeof v) ? S_OK : E_POINTER;
+        return opc_poke_u32(out, v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetTimeFormat(DWORD v) override
     {
@@ -3429,7 +3407,7 @@ public:
             if (!tt::com_addref_safe(p)) return E_FAIL;
             out_ref.hold(p, [](void *x) { tt::com_release_safe(static_cast<IOpcPartUri *>(x)); });
         }
-        if (!tt_probe_poke_copy(out, &p, sizeof p)) return E_POINTER;
+        if (!opc_poke_ptr(out, p)) return E_POINTER;
         out_ref.give(p);
         return S_OK;
     }
@@ -3514,7 +3492,7 @@ class OpcDigitalSignatureManagerObj final : public tt::Com<OpcDigitalSignatureMa
             if (hr < 0 || !combined) return hr;
             hold_safe(out_ref, combined);
         }
-        if (!tt_probe_poke_copy(out, &combined, sizeof combined)) return E_POINTER;
+        if (!opc_poke_ptr(out, combined)) return E_POINTER;
         out_ref.give(combined);
         return S_OK;
     }
@@ -3612,7 +3590,7 @@ public:
         }
         if (hr < 0) return hr;
         if (res) {
-            if (!tt_probe_poke_copy(signatureOriginPartName, &res, sizeof res)) return E_POINTER;
+            if (!opc_poke_ptr(signatureOriginPartName, res)) return E_POINTER;
             out_ref.give(res);
         }
         return S_OK;
@@ -3733,8 +3711,7 @@ public:
             if (!en_obj) return E_OUTOFMEMORY;
             hold_safe(out_ref, en_obj);
         }
-        IOpcDigitalSignatureEnumerator *en_iface = en_obj;
-        if (!tt_probe_poke_copy(signatureEnumerator, &en_iface, sizeof en_iface)) return E_POINTER;
+        if (!opc_poke_ptr(signatureEnumerator, static_cast<IOpcDigitalSignatureEnumerator *>(en_obj))) return E_POINTER;
         out_ref.give(en_obj);
         return S_OK;
     }
@@ -3826,8 +3803,7 @@ public:
         if (!probe_out(signingOptions)) return E_POINTER;
         auto *o = new (std::nothrow) OpcSigningOptionsObj();
         if (!o) return E_OUTOFMEMORY;
-        *signingOptions = o;
-        return S_OK;
+        return tt::com_publish_owned(signingOptions, static_cast<IOpcSigningOptions *>(o), o);
     }
 
     HRESULT WINAPI Validate(IOpcDigitalSignature *signature, const void *, DWORD *validationResult) override
@@ -3854,8 +3830,7 @@ public:
         }
         if (xml) tt_CoTaskMemFree(xml);
         bool ok = s.find("<Signature") != std::string::npos && s.find("<SignatureValue") != std::string::npos;
-        *validationResult = ok ? 0u /* OPC_SIGNATURE_VALID */ : 1u /* OPC_SIGNATURE_INVALID */;
-        return S_OK;
+        return opc_poke_u32(validationResult, ok ? (DWORD)0u : (DWORD)1u) ? S_OK : E_POINTER;
     }
 
     HRESULT WINAPI Sign(const void *certificate, IOpcSigningOptions *signingOptions, IOpcDigitalSignature **digitalSignature) override
@@ -4057,8 +4032,7 @@ public:
             }
         }
         if (digitalSignature) {
-            IOpcDigitalSignature *so_iface = so_out;
-            if (!tt_probe_poke_copy(digitalSignature, &so_iface, sizeof so_iface)) return E_POINTER;
+            if (!opc_poke_ptr(digitalSignature, static_cast<IOpcDigitalSignature *>(so_out))) return E_POINTER;
             out_ref.give(so_out);
         }
         return S_OK;
@@ -4115,8 +4089,7 @@ public:
             }
         }
         if (digitalSignature) {
-            IOpcDigitalSignature *so_iface = so_out;
-            if (!tt_probe_poke_copy(digitalSignature, &so_iface, sizeof so_iface)) return E_POINTER;
+            if (!opc_poke_ptr(digitalSignature, static_cast<IOpcDigitalSignature *>(so_out))) return E_POINTER;
             out_ref.give(so_out);
         }
         return S_OK;
@@ -4125,7 +4098,7 @@ public:
 
 HRESULT WINAPI OpcFactoryObj::CreateDigitalSignatureManager(IOpcPackage *package, void **signature_manager)
 {
-    if (!tt_probe_out_ptr(signature_manager)) return E_POINTER;
+    if (!tt::com_clear(signature_manager)) return E_POINTER;
     if (!package) return E_POINTER;
     if (!tt_probe_com_iface(package, 5, true)) return E_INVALIDARG;
     auto *mgr = new (std::nothrow) OpcDigitalSignatureManagerObj(package);
@@ -4133,8 +4106,7 @@ HRESULT WINAPI OpcFactoryObj::CreateDigitalSignatureManager(IOpcPackage *package
         if (mgr) mgr->Release();
         return E_OUTOFMEMORY;
     }
-    *signature_manager = static_cast<IOpcDigitalSignatureManager *>(mgr);
-    return S_OK;
+    return tt::com_publish_owned(signature_manager, static_cast<IOpcDigitalSignatureManager *>(mgr), mgr);
 }
 
 static HRESULT create_opc_factory(const GUID &iid, void **out)
@@ -4156,7 +4128,7 @@ static WINAPI HRESULT tt_opc_DllUnregisterServer(void) { return S_OK; }
 
 static WINAPI HRESULT tt_opc_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
-    if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
         return E_INVALIDARG;
     if (*rclsid == tt_opc::CLSID_OpcFactory)

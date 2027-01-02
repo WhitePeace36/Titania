@@ -4867,6 +4867,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         }
         auto *ct_p = take_guest(refs, ct);
         cancel_fetch_job(old_fetch);
+        old_fetch.reset();
         if (stop_initial) {
             fire_command_state(CSC_NAVIGATEBACK_ie, false);
             fire_command_state(CSC_NAVIGATEFORWARD_ie, false);
@@ -4905,6 +4906,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 else n = 0;
             }
             for (size_t i = 0; i < n; i++) arr[i] = take_guest(refs, advs[i]);
+            std::vector<SharedGuest<IAdviseSink_ie>>().swap(advs);
             for (size_t i = 0; i < n; i++) {
                 IAdviseSink_ie *a = arr[i];
                 if (a && tt_probe_com_iface(a, 8, true)) {
