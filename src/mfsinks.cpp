@@ -3669,17 +3669,17 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI SetVideoPosition(const MFVideoNormalizedRect_ *src, const RECT *dst) override
+    HRESULT WINAPI TT_NOSP SetVideoPosition(const MFVideoNormalizedRect_ *src, const RECT *dst) override
     {
         if (!src && !dst) return E_POINTER;
         MFVideoNormalizedRect_ sl = {};
         RECT dl = {};
         if (src) {
-            sl = *src;
-            if (sl.left < 0 || sl.top < 0 || sl.right > 1 || sl.bottom > 1 || sl.left >= sl.right || sl.top >= sl.bottom) return E_INVALIDARG;
+            if (!tt_peek_copy(&sl, src, sizeof sl)) return E_POINTER;
+            if (!(sl.left >= 0 && sl.top >= 0 && sl.right <= 1 && sl.bottom <= 1 && sl.left < sl.right && sl.top < sl.bottom)) return E_INVALIDARG;
         }
         if (dst) {
-            dl = *dst;
+            if (!tt_peek_copy(&dl, dst, sizeof dl)) return E_POINTER;
             if (dl.left > dl.right || dl.top > dl.bottom) return E_INVALIDARG;
         }
         {

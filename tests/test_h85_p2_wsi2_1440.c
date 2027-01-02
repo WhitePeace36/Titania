@@ -18,6 +18,7 @@
 #include <mfapi.h>
 #include <mfidl.h>
 #include <evr.h>
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -359,6 +360,40 @@ static void test_display_wsi06(void)
     }
 }
 
+/* Minimal mock IDirect3DSurface9 for MFCreateDXSurfaceBuffer (D3D9SurfaceBuffer/D3D9TwoD getters) */
+static const GUID kIID_IDirect3DSurface9 = { 0x0cfbaf3a, 0x9ff6, 0x429a, { 0x99,0xb3,0xa2,0x79,0x6a,0xf8,0xb8,0x9b } };
+typedef struct { DWORD Format, Type, Usage, Pool, MultiSampleType, MultiSampleQuality; UINT Width, Height; } MockD3DSurfDesc;
+typedef struct { INT Pitch; void *pBits; } MockD3DLockedRect;
+typedef struct MockD3D9Surf MockD3D9Surf;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(MockD3D9Surf *, REFIID, void **);
+    ULONG (WINAPI *AddRef)(MockD3D9Surf *);
+    ULONG (WINAPI *Release)(MockD3D9Surf *);
+    void *pad[9];
+    HRESULT (WINAPI *GetDesc)(MockD3D9Surf *, MockD3DSurfDesc *);
+    HRESULT (WINAPI *LockRect)(MockD3D9Surf *, MockD3DLockedRect *, const RECT *, DWORD);
+    HRESULT (WINAPI *UnlockRect)(MockD3D9Surf *);
+} MockD3D9SurfVtbl;
+struct MockD3D9Surf { const MockD3D9SurfVtbl *vtbl; LONG refs; };
+static HRESULT WINAPI mock_d3d9_qi(MockD3D9Surf *s, REFIID iid, void **out) {
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(iid, &kIID_IDirect3DSurface9) || IsEqualGUID(iid, &IID_IUnknown)) {
+        InterlockedIncrement(&s->refs); *out = s; return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI mock_d3d9_addref(MockD3D9Surf *s) { return (ULONG)InterlockedIncrement(&s->refs); }
+static ULONG WINAPI mock_d3d9_release(MockD3D9Surf *s) { return (ULONG)InterlockedDecrement(&s->refs); }
+static HRESULT WINAPI mock_d3d9_getdesc(MockD3D9Surf *s, MockD3DSurfDesc *d) {
+    (void)s; memset(d, 0, sizeof *d); d->Format = 22; /* D3DFMT_X8R8G8B8 */ d->Width = 16; d->Height = 16; return S_OK;
+}
+static HRESULT WINAPI mock_d3d9_lock(MockD3D9Surf *s, MockD3DLockedRect *r, const RECT *rc, DWORD fl) { (void)s; (void)r; (void)rc; (void)fl; return E_FAIL; }
+static HRESULT WINAPI mock_d3d9_unlock(MockD3D9Surf *s) { (void)s; return S_OK; }
+static const MockD3D9SurfVtbl kMockD3D9SurfVtbl = {
+    mock_d3d9_qi, mock_d3d9_addref, mock_d3d9_release, { 0 },
+    mock_d3d9_getdesc, mock_d3d9_lock, mock_d3d9_unlock
+};
+
 /* ------------------------------------------------------------------ 4. H85-WSI-09 + H85-PRF-04: MF Buffer2D & EVR DisplayControl */
 #define FCC4(a,b,c,d) ((DWORD)(BYTE)(a) | ((DWORD)(BYTE)(b) << 8) | ((DWORD)(BYTE)(c) << 16) | ((DWORD)(BYTE)(d) << 24))
 static void test_mf_wsi09_prf04(void)
@@ -371,13 +406,15 @@ static void test_mf_wsi09_prf04(void)
     typedef HRESULT (WINAPI *fn_MFStartup)(ULONG, DWORD);
     typedef HRESULT (WINAPI *fn_MFShutdown)(void);
     typedef HRESULT (WINAPI *fn_MFCreate2DMediaBuffer)(DWORD, DWORD, DWORD, BOOL, IMFMediaBuffer **);
+    typedef HRESULT (WINAPI *fn_MFCreateDXSurfaceBuffer)(REFIID, IUnknown *, BOOL, IMFMediaBuffer **);
     typedef HRESULT (WINAPI *fn_MFCreateVideoRenderer)(REFIID, void **);
     fn_MFStartup pMFStartup = (fn_MFStartup)(void *)GetProcAddress(hplat, "MFStartup");
     fn_MFShutdown pMFShutdown = (fn_MFShutdown)(void *)GetProcAddress(hplat, "MFShutdown");
     fn_MFCreate2DMediaBuffer pCreate2D = (fn_MFCreate2DMediaBuffer)(void *)GetProcAddress(hplat, "MFCreate2DMediaBuffer");
+    fn_MFCreateDXSurfaceBuffer pCreateDX = (fn_MFCreateDXSurfaceBuffer)(void *)GetProcAddress(hplat, "MFCreateDXSurfaceBuffer");
     fn_MFCreateVideoRenderer pCreateVR = (fn_MFCreateVideoRenderer)(void *)GetProcAddress(hmf, "MFCreateVideoRenderer");
-    CHECK(pMFStartup && pMFShutdown && pCreate2D && pCreateVR, "MF exports present");
-    if (!pMFStartup || !pMFShutdown || !pCreate2D || !pCreateVR) return;
+    CHECK(pMFStartup && pMFShutdown && pCreate2D && pCreateDX && pCreateVR, "MF exports present");
+    if (!pMFStartup || !pMFShutdown || !pCreate2D || !pCreateDX || !pCreateVR) return;
 
     HRESULT hr = pMFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
     CHECK(hr == S_OK, "MFStartup hr=0x%08lx", (unsigned long)hr);
@@ -435,6 +472,43 @@ static void test_mf_wsi09_prf04(void)
         IMFMediaBuffer_Release(buf);
     }
 
+    /* D3D9SurfaceBuffer & D3D9TwoD fault-safe getters (review #7134 finding #1) */
+    {
+        MockD3D9Surf ms = { &kMockD3D9SurfVtbl, 1 };
+        IMFMediaBuffer *dxbuf = NULL;
+        hr = pCreateDX(&kIID_IDirect3DSurface9, (IUnknown *)&ms, FALSE, &dxbuf);
+        CHECK(hr == S_OK && dxbuf != NULL, "MFCreateDXSurfaceBuffer hr=0x%08lx", (unsigned long)hr);
+        if (hr == S_OK && dxbuf) {
+            DWORD cur = 0, mx = 0;
+            CHECK(IMFMediaBuffer_SetCurrentLength(dxbuf, 64) == S_OK, "D3D9 SetCurrentLength");
+            CHECK(IMFMediaBuffer_GetCurrentLength(dxbuf, &cur) == S_OK && cur == 64, "D3D9 GetCurrentLength");
+            CHECK(IMFMediaBuffer_GetMaxLength(dxbuf, &mx) == S_OK && mx == 16 * 16 * 4, "D3D9 GetMaxLength=%lu", (unsigned long)mx);
+            CHECK(IMFMediaBuffer_GetCurrentLength(dxbuf, NULL) == E_POINTER, "D3D9 GetCurrentLength NULL");
+            CHECK(IMFMediaBuffer_GetCurrentLength(dxbuf, (DWORD *)g_ro_page) == E_POINTER, "D3D9 GetCurrentLength RO");
+            CHECK(IMFMediaBuffer_GetCurrentLength(dxbuf, (DWORD *)g_na_page) == E_POINTER, "D3D9 GetCurrentLength NA");
+            CHECK(IMFMediaBuffer_GetMaxLength(dxbuf, NULL) == E_POINTER, "D3D9 GetMaxLength NULL");
+            CHECK(IMFMediaBuffer_GetMaxLength(dxbuf, (DWORD *)g_ro_page) == E_POINTER, "D3D9 GetMaxLength RO");
+            CHECK(IMFMediaBuffer_GetMaxLength(dxbuf, (DWORD *)g_na_page) == E_POINTER, "D3D9 GetMaxLength NA");
+            IMF2DBuffer *dx2d = NULL;
+            hr = IMFMediaBuffer_QueryInterface(dxbuf, &IID_IMF2DBuffer, (void **)&dx2d);
+            CHECK(hr == S_OK && dx2d != NULL, "D3D9 QI IMF2DBuffer hr=0x%08lx", (unsigned long)hr);
+            if (hr == S_OK && dx2d) {
+                BOOL c = TRUE; DWORD cl = 0;
+                CHECK(IMF2DBuffer_IsContiguousFormat(dx2d, &c) == S_OK && c == FALSE, "D3D9 IsContiguousFormat");
+                CHECK(IMF2DBuffer_GetContiguousLength(dx2d, &cl) == S_OK && cl == 16 * 16 * 4, "D3D9 GetContiguousLength");
+                CHECK(IMF2DBuffer_IsContiguousFormat(dx2d, NULL) == E_POINTER, "D3D9 IsContiguousFormat NULL");
+                CHECK(IMF2DBuffer_IsContiguousFormat(dx2d, (BOOL *)g_ro_page) == E_POINTER, "D3D9 IsContiguousFormat RO");
+                CHECK(IMF2DBuffer_IsContiguousFormat(dx2d, (BOOL *)g_na_page) == E_POINTER, "D3D9 IsContiguousFormat NA");
+                CHECK(IMF2DBuffer_GetContiguousLength(dx2d, NULL) == E_POINTER, "D3D9 GetContiguousLength NULL");
+                CHECK(IMF2DBuffer_GetContiguousLength(dx2d, (DWORD *)g_ro_page) == E_POINTER, "D3D9 GetContiguousLength RO");
+                CHECK(IMF2DBuffer_GetContiguousLength(dx2d, (DWORD *)g_na_page) == E_POINTER, "D3D9 GetContiguousLength NA");
+                IMF2DBuffer_Release(dx2d);
+            }
+            IMFMediaBuffer_Release(dxbuf);
+        }
+        CHECK(ms.refs == 1, "MockD3D9Surf refcount balanced (%ld)", (long)ms.refs);
+    }
+
     /* EVR DisplayControl (H85-WSI-09 + SysvScopedLock in mfsinks.cpp) */
     IMFMediaSink *sink = NULL;
     hr = pCreateVR(&IID_IMFMediaSink, (void **)&sink);
@@ -467,6 +541,14 @@ static void test_mf_wsi09_prf04(void)
                 CHECK(IMFVideoDisplayControl_GetRenderingPrefs(dc, &rp) == S_OK && rp == MFVideoRenderPrefs_DoNotClipToDevice, "GetRenderingPrefs valid");
                 BOOL fs = TRUE;
                 CHECK(IMFVideoDisplayControl_GetFullscreen(dc, &fs) == E_NOTIMPL && fs == FALSE, "GetFullscreen valid");
+
+                /* SetVideoPosition fault-safe peek & NaN rejection (review #7134 finding #2) */
+                CHECK(IMFVideoDisplayControl_SetVideoPosition(dc, (const MFVideoNormalizedRect *)g_na_page, NULL) == E_POINTER, "SetVideoPosition NA src");
+                CHECK(IMFVideoDisplayControl_SetVideoPosition(dc, NULL, (LPRECT)g_na_page) == E_POINTER, "SetVideoPosition NA dst");
+                MFVideoNormalizedRect nan_rect = { NAN, 0.0f, 1.0f, 1.0f };
+                CHECK(IMFVideoDisplayControl_SetVideoPosition(dc, &nan_rect, NULL) == E_INVALIDARG, "SetVideoPosition NaN left");
+                MFVideoNormalizedRect nan_rect2 = { 0.0f, 0.0f, NAN, 1.0f };
+                CHECK(IMFVideoDisplayControl_SetVideoPosition(dc, &nan_rect2, NULL) == E_INVALIDARG, "SetVideoPosition NaN right");
 
                 /* Fault-safe NULL / RO / NOACCESS checks -> E_POINTER */
                 CHECK(IMFVideoDisplayControl_GetVideoPosition(dc, NULL, &dst_out) == E_POINTER, "GetVideoPosition NULL src");

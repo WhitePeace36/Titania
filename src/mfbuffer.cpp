@@ -1301,7 +1301,7 @@ public:
     HRESULT WINAPI Lock2D(BYTE **scanline0, LONG *pitch) override;
     HRESULT WINAPI Unlock2D() override;
     HRESULT WINAPI GetScanline0AndPitch(BYTE **scanline0, LONG *pitch) override;
-    HRESULT WINAPI IsContiguousFormat(BOOL *contiguous) override { if (!contiguous) return E_POINTER; *contiguous = FALSE; return S_OK; }
+    HRESULT WINAPI IsContiguousFormat(BOOL *contiguous) override { if (!contiguous || !tt_poke(contiguous, (BOOL)FALSE)) return E_POINTER; return S_OK; }
     HRESULT WINAPI GetContiguousLength(DWORD *len) override;
     HRESULT WINAPI ContiguousCopyTo(BYTE *dst, DWORD len) override;
     HRESULT WINAPI ContiguousCopyFrom(const BYTE *src, DWORD len) override;
@@ -1745,9 +1745,9 @@ public:
         Release();
         return hr;
     }
-    HRESULT WINAPI GetCurrentLength(DWORD *len) override { if (!len) return E_POINTER; *len = __atomic_load_n(&cur_, __ATOMIC_RELAXED); return S_OK; }
+    HRESULT WINAPI GetCurrentLength(DWORD *len) override { if (!len || !tt_poke(len, __atomic_load_n(&cur_, __ATOMIC_RELAXED))) return E_POINTER; return S_OK; }
     HRESULT WINAPI SetCurrentLength(DWORD len) override { __atomic_store_n(&cur_, len, __ATOMIC_RELAXED); return S_OK; }   /* Windows does not clamp to max */
-    HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len) return E_POINTER; *len = plane_size_; return S_OK; }
+    HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len || !tt_poke(len, plane_size_)) return E_POINTER; return S_OK; }
 };
 
 HRESULT WINAPI D3D9TwoD::QueryInterface(const GUID &iid, void **out) { return b->QueryInterface(iid, out); }
@@ -1779,7 +1779,7 @@ HRESULT WINAPI D3D9TwoD::GetScanline0AndPitch(BYTE **scan0, LONG *pitch)
     if (!tt_poke(scan0, s0) || !tt_poke(pitch, p)) return E_POINTER;
     return S_OK;
 }
-HRESULT WINAPI D3D9TwoD::GetContiguousLength(DWORD *len) { if (!len) return E_POINTER; *len = b->plane_size_; return S_OK; }
+HRESULT WINAPI D3D9TwoD::GetContiguousLength(DWORD *len) { if (!len || !tt_poke(len, b->plane_size_)) return E_POINTER; return S_OK; }
 HRESULT WINAPI D3D9TwoD::ContiguousCopyTo(BYTE *dst, DWORD len)
 {
     if (!dst) return E_POINTER;
