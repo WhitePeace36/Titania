@@ -497,7 +497,7 @@ public:
         }
         return E_NOINTERFACE;
     }
-    bool WINAPI locked()
+    bool WINAPI __attribute__((noinline)) locked()
     {
         {
             FxLockHold l(lock_);
@@ -766,7 +766,7 @@ public:
         fx_poke_copy(p, &v, sizeof v);
     }
     bool idle() { return false; }   /* the effect leaves the samples as they are */
-    bool WINAPI locked()
+    bool WINAPI __attribute__((noinline)) locked()
     {
         {
             FxLockHold l(lock_);

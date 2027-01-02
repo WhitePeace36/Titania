@@ -613,7 +613,7 @@ struct EmptySingleton {
 template <class T> const T *EmptySingleton<T>::ptr = nullptr;
 template <class T> pthread_once_t EmptySingleton<T>::once = PTHREAD_ONCE_INIT;
 
-[[gnu::noinline, gnu::cold]] static const topo &get_topo_slow(void)
+[[gnu::noinline, gnu::cold]] static WINAPI const topo &get_topo_slow_ms(void)
 {
     topo *nt = topo_build();
     if (!nt) return EmptySingleton<topo>::get();
@@ -621,17 +621,17 @@ template <class T> pthread_once_t EmptySingleton<T>::once = PTHREAD_ONCE_INIT;
     if (!__atomic_compare_exchange_n(&topo_cur, &expected, nt, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { delete nt; return *expected; }
     return *nt;
 }
-static inline const topo &get_topo(void)
+static inline __attribute__((always_inline)) const topo &get_topo(void)
 {
     if (topo *t = __atomic_load_n(&topo_cur, __ATOMIC_ACQUIRE)) return *t;
-    return get_topo_slow();
+    return get_topo_slow_ms();
 }
 static int topo_count(void) { int n = get_topo().n; return n > 0 ? n : 1; }
-static WINAPI __attribute__((noinline, cold)) int topo_count_slow_ms(void) { return topo_count(); }
-extern "C" WINAPI int tt_ncpus_ms(void)
+extern "C" WINAPI TT_NOSP int tt_ncpus_ms(void)
 {
-    if (const topo *t = __atomic_load_n(&topo_cur, __ATOMIC_ACQUIRE)) return t->n > 0 ? t->n : 1;
-    return topo_count_slow_ms();
+    const topo *t = __atomic_load_n(&topo_cur, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!t, 0)) t = &get_topo_slow_ms();
+    return t->n > 0 ? t->n : 1;
 }
 [[gnu::noinline, gnu::cold]] static const std::vector<uint64_t> &get_nodes_slow(topo &t)
 {

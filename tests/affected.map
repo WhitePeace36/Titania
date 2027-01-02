@@ -30570,3 +30570,10 @@ src/crypto_ncrypt.inc                  ^test_h85_p3_crypto_1440\b
 src/crypto_ssl.inc                     ^test_h85_p3_crypto_1440\b
 src/crypt_asn1.cpp                     ^test_h85_p3_crypto_1440\b
 tests/test_h85_p3_crypto_1440.c        ^test_h85_p3_crypto_1440\b
+src/rpcrt4_ext.cpp                     ^test_h85_p3_perf1_1440\b
+src/xaudio2_fx.cpp                     ^test_h85_p3_perf1_1440\b
+src/xaudio2_voice.cpp                  ^test_h85_p3_perf1_1440\b
+src/user32_display.cpp                 ^test_h85_p3_perf1_1440\b
+src/ntdll_thread.cpp                   ^test_h85_p3_perf1_1440\b
+src/kernel32_sysinfo.cpp               ^test_h85_p3_perf1_1440\b
+tests/test_h85_p3_perf1_1440.c         ^test_h85_p3_perf1_1440\b

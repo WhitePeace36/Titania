@@ -27,6 +27,7 @@
 #include "util/retire_drain.h"
 #include "util/stack_room.h"
 #include "util/str_conv.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include "util/builtin_api.h"
 #include "util/try_shared.h"
@@ -292,7 +293,7 @@ void async_call_unref(AsyncCall *ac)
     if (!ac) return;
     bool del = false;
     {
-        tt::ScopedLock l(ac->lock);
+        tt::SysvScopedLock l(ac->lock);
         del = (--ac->refs == 0);
     }
     if (del) async_call_delete(ac);
@@ -379,7 +380,7 @@ void async_notify_drain_stranded(AsyncNotifyPool *p)
         cur->rx_prev = cur->rx_next = nullptr;
         bool del = false, drop_if = false;
         {
-            tt::ScopedLock l(cur->lock);
+            tt::SysvScopedLock l(cur->lock);
             if (!cur->worker_done) {
                 cur->wire_st = RPC_S_OUT_OF_MEMORY_;
                 cur->fault = 0;
@@ -426,7 +427,7 @@ void async_notify_drop_inflight_plain(AsyncNotifyPool *p)
 void async_notify_drop_inflight(AsyncNotifyPool *p)
 {
     if (!p) return;
-    tt::ScopedLock lk(p->mu);
+    tt::SysvScopedLock lk(p->mu);
     if (p->in_flight > 0) p->in_flight--;
     if (p->in_flight == 0) pthread_cond_broadcast(&p->cv);
 }
@@ -549,7 +550,7 @@ void async_notify_deliver_one(AsyncNotifyPool *pool, AsyncCall *ac)
     uint32_t adopted_len = 0;
     bool already_cancelled = false;
     {
-        tt::ScopedLock l(ac->lock);
+        tt::SysvScopedLock l(ac->lock);
         already_cancelled = ac->abort_cancel;
     }
     if (!already_cancelled && !wst && !fault) {
@@ -571,7 +572,7 @@ void async_notify_deliver_one(AsyncNotifyPool *pool, AsyncCall *ac)
     HANDLE apc_th = nullptr;
     DWORD final_st = 0;
     {
-        tt::ScopedLock l(ac->lock);
+        tt::SysvScopedLock l(ac->lock);
         if (ac->abort_cancel) {
             if (adopted_buf) { rpc_free_buf(adopted_buf); adopted_buf = nullptr; }
             ac->reply_buf = nullptr;
@@ -599,13 +600,13 @@ void async_notify_deliver_one(AsyncNotifyPool *pool, AsyncCall *ac)
     const bool is_cb = (ntype == 5 && nu.NotificationRoutine != nullptr);
     bool need_cb_helper = false;
     {
-        tt::ScopedLock l(ac->lock);
+        tt::SysvScopedLock l(ac->lock);
         ac->worker_done = true;
         ac->notifying = true;
         ac->notify_fid = tt_fiber_id();
         if (is_cb) {
             ac->in_cb_counted = true;
-            tt::ScopedLock plk(pool->mu);
+            tt::SysvScopedLock plk(pool->mu);
             pool->in_cb++;
             need_cb_helper = (pool->q_head != nullptr && pool->idle == 0 && pool->in_cb >= pool->total);
         }
@@ -619,7 +620,7 @@ void async_notify_deliver_one(AsyncNotifyPool *pool, AsyncCall *ac)
     {
         tt::NoStop ns;
         {
-            tt::ScopedLock l(ac->lock);
+            tt::SysvScopedLock l(ac->lock);
             ac->notifying = false;
             if (ac->in_cb_counted) {
                 ac->in_cb_counted = false;
@@ -634,7 +635,7 @@ void async_notify_deliver_one(AsyncNotifyPool *pool, AsyncCall *ac)
             worker_undo.end();
         }
         if (drop_if || drop_cb) {
-            tt::ScopedLock plk(pool->mu);
+            tt::SysvScopedLock plk(pool->mu);
             if (drop_cb && pool->in_cb > 0) pool->in_cb--;
             if (drop_if && pool->in_flight > 0) pool->in_flight--;
             if (pool->in_flight == 0) pthread_cond_broadcast(&pool->cv);
@@ -653,7 +654,7 @@ DWORD WINAPI async_notify_worker_main(void *arg)
     for (;;) {
         AsyncCall *ac = nullptr;
         {
-            tt::ScopedLock lk(p->mu);
+            tt::SysvScopedLock lk(p->mu);
             int64_t deadline_ns = -1;
             while (!p->q_head) {
                 if (tt_process_is_shutting_down() || tt_process_in_exit_process() || tt_process_only_exiter()) {
@@ -810,7 +811,7 @@ bool async_rpc_sys_ensure(AsyncRpcReactor **r_out, AsyncNotifyPool **p_out)
     AsyncRpcReactor *r = g_async_reactor.load(std::memory_order_acquire);
     AsyncNotifyPool *p = g_async_notify_pool.load(std::memory_order_acquire);
     if (__builtin_expect(!r || !p, 0)) {
-        tt::ScopedLock lk(g_async_sys_init_mu);
+        tt::SysvScopedLock lk(g_async_sys_init_mu);
         r = g_async_reactor.load(std::memory_order_relaxed);
         p = g_async_notify_pool.load(std::memory_order_relaxed);
         if (!p) {
@@ -831,7 +832,7 @@ bool async_rpc_sys_ensure(AsyncRpcReactor **r_out, AsyncNotifyPool **p_out)
                       epoll_ctl(nr->epfd, EPOLL_CTL_ADD, nr->wake_efd, &wev) == 0;
             if (ok) {
                 {
-                    tt::ScopedLock plk(p->mu);
+                    tt::SysvScopedLock plk(p->mu);
                     p->reactor = nr;
                 }
                 pthread_t th{};
@@ -854,7 +855,7 @@ bool async_rpc_sys_ensure(AsyncRpcReactor **r_out, AsyncNotifyPool **p_out)
                 pthread_sigmask(SIG_SETMASK, &prev, nullptr);
                 pthread_attr_destroy(&a);
                 if (!ok) {
-                    tt::ScopedLock plk(p->mu);
+                    tt::SysvScopedLock plk(p->mu);
                     p->reactor = nullptr;
                 }
             }
@@ -878,7 +879,7 @@ bool async_notify_reserve_inflight(AsyncNotifyPool *p, AsyncCall *ac)
     bool need_spawn = false;
     {
         tt::NoStop ns;
-        tt::ScopedLock lk(p->mu);
+        tt::SysvScopedLock lk(p->mu);
         p->in_flight++;
         ac->in_flight_counted = true;
         need_spawn = (p->total == 0);
@@ -1081,7 +1082,7 @@ DWORD tt_rpc_async_dispatch(void *as_raw, const MIDL_STUB_DESC_ *desc, const uin
     uint8_t oi_flags = 0;
     if (!as || !desc || !f || !tt_mem_writable(as, sizeof(*as)) || !tt_peek_u8(f + 1, &oi_flags)) return RPC_S_INVALID_ARG;
     {
-        tt::ScopedLock l(g_rpc_ext_lock);
+        tt::SysvScopedLock l(g_rpc_ext_lock);
         if (g_async_calls.count(as)) return RPC_S_INVALID_ASYNC_HANDLE;
     }
     if (oi_flags & 4 /* OI_OBJECT */) {
@@ -1139,7 +1140,7 @@ DWORD tt_rpc_async_dispatch(void *as_raw, const MIDL_STUB_DESC_ *desc, const uin
     bool dup = false;
     bool oom = false;
     if (poke_ok) {
-        tt::ScopedLock l(g_rpc_ext_lock);
+        tt::SysvScopedLock l(g_rpc_ext_lock);
         if (g_async_calls.find(as) != g_async_calls.end()) {
             dup = true;
         } else if (!rpc_map_can_insert(g_async_calls, 64u)) {
@@ -1150,7 +1151,7 @@ DWORD tt_rpc_async_dispatch(void *as_raw, const MIDL_STUB_DESC_ *desc, const uin
                 tt::NoStop ns;
                 ac->rx_prev = ac->rx_next = nullptr;
                 {
-                    tt::ScopedLock rl(reactor->mu);
+                    tt::SysvScopedLock rl(reactor->mu);
                     if (reactor->add_tail) reactor->add_tail->rx_next = ac;
                     else reactor->add_head = ac;
                     reactor->add_tail = ac;
@@ -1186,11 +1187,11 @@ static AsyncCall *async_find_ref(RPC_ASYNC_STATE_ *as)
 {
     void *rt = nullptr;
     if (!as || !tt_peek_ptr(&as->RuntimeInfo, &rt) || !rt) return nullptr;
-    tt::ScopedLock l(g_rpc_ext_lock);
+    tt::SysvScopedLock l(g_rpc_ext_lock);
     auto it = g_async_calls.find(as);
     if (it == g_async_calls.end() || it->second != rt) return nullptr;
     AsyncCall *ac = it->second;
-    { tt::ScopedLock al(ac->lock); ac->refs++; }
+    { tt::SysvScopedLock al(ac->lock); ac->refs++; }
     return ac;
 }
 
@@ -1221,7 +1222,7 @@ static WINAPI LONG tt_RpcAsyncGetCallStatus(RPC_ASYNC_STATE_ *as)
     if (AsyncCall *ac = async_find_ref(as)) {
         LONG st;
         {
-            tt::ScopedLock l(ac->lock);
+            tt::SysvScopedLock l(ac->lock);
             st = ac->worker_done ? (LONG)(ac->wire_st ? ac->wire_st : ac->fault)
                  : ac->abort_cancel ? (LONG)(ac->cancel_code ? ac->cancel_code : RPC_S_CALL_CANCELLED_)
                  : (LONG)RPC_S_ASYNC_CALL_PENDING_;
@@ -1247,7 +1248,7 @@ static WINAPI LONG tt_RpcAsyncCompleteCall(RPC_ASYNC_STATE_ *as, void *reply)
         uint64_t self = tt_fiber_id();
         bool pending = false;
         {
-            tt::ScopedLock l(ac->lock);
+            tt::SysvScopedLock l(ac->lock);
             if (!ac->worker_done) {
                 if (!ac->abort_cancel) {
                     pending = true;
@@ -1267,7 +1268,7 @@ static WINAPI LONG tt_RpcAsyncCompleteCall(RPC_ASYNC_STATE_ *as, void *reply)
             {
                 tt::NoStop ns;
                 lookup_undo.end();
-                tt::ScopedLock l(ac->lock);
+                tt::SysvScopedLock l(ac->lock);
                 del = (--ac->refs == 0);
             }
             if (del) async_call_delete(ac);
@@ -1277,7 +1278,7 @@ static WINAPI LONG tt_RpcAsyncCompleteCall(RPC_ASYNC_STATE_ *as, void *reply)
         tt::UnwindUndo map_undo((void *)nullptr, async_one_ref_unwind, /*at_end=*/true);
         bool claimed = false;
         {
-            tt::ScopedLock l(g_rpc_ext_lock);
+            tt::SysvScopedLock l(g_rpc_ext_lock);
             auto it = g_async_calls.find(as);
             if (it != g_async_calls.end() && it->second == ac) { g_async_calls.erase(it); map_undo.held(ac); claimed = true; }
         }
@@ -1286,7 +1287,7 @@ static WINAPI LONG tt_RpcAsyncCompleteCall(RPC_ASYNC_STATE_ *as, void *reply)
             {
                 tt::NoStop ns;
                 lookup_undo.end();
-                tt::ScopedLock l(ac->lock);
+                tt::SysvScopedLock l(ac->lock);
                 del = (--ac->refs == 0);
             }
             if (del) async_call_delete(ac);
@@ -1311,7 +1312,7 @@ static WINAPI LONG tt_RpcAsyncCompleteCall(RPC_ASYNC_STATE_ *as, void *reply)
             map_undo.end();
             lookup_undo.end();
             {
-                tt::ScopedLock l(ac->lock);
+                tt::SysvScopedLock l(ac->lock);
                 ac->refs -= 2;
                 del = (ac->refs == 0);
             }
@@ -1354,7 +1355,7 @@ static WINAPI LONG tt_RpcAsyncAbortCall(RPC_ASYNC_STATE_ *as, ULONG code)
     if (AsyncCall *ac = async_find_ref(as)) {
         bool do_cancel = false;
         {
-            tt::ScopedLock l(ac->lock);
+            tt::SysvScopedLock l(ac->lock);
             if (!ac->worker_done && !ac->completing) {
                 ac->cancelled = true;
                 ac->abort_cancel = true;
@@ -1378,7 +1379,7 @@ static WINAPI LONG tt_RpcAsyncCancelCall(RPC_ASYNC_STATE_ *as, BOOL abort_call)
     if (AsyncCall *ac = async_find_ref(as)) {
         bool do_cancel = false;
         {
-            tt::ScopedLock l(ac->lock);
+            tt::SysvScopedLock l(ac->lock);
             if (!ac->worker_done && !ac->completing) {
                 ac->cancelled = true;
                 if (abort_call) {
@@ -1509,14 +1510,14 @@ extern "C" {
 void tt_rpcrt4_thread_exit(uint64_t serial)
 {
     if (!serial || g_cancelled_serials_count.load(std::memory_order_acquire) == 0) return;
-    tt::ScopedLock l(g_rpc_ext_lock);
+    tt::SysvScopedLock l(g_rpc_ext_lock);
     if (g_cancelled_serials.erase(serial))
         g_cancelled_serials_count.fetch_sub(1, std::memory_order_release);
 }
 void tt_rpcrt4_ext_binding_freed(void *binding)
 {
     if (!binding || !g_async_bindings_used.load(std::memory_order_acquire)) return;
-    tt::ScopedLock l(g_rpc_ext_lock);
+    tt::SysvScopedLock l(g_rpc_ext_lock);
     g_async_bindings.erase(binding);
 }
 }
@@ -1535,7 +1536,7 @@ static WINAPI LONG tt_RpcCancelThreadEx(void *thread_handle, LONG timeout)
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return ERROR_ACCESS_DENIED;
     }
-    tt::ScopedLock l(g_rpc_ext_lock);
+    tt::SysvScopedLock l(g_rpc_ext_lock);
     if (g_cancelled_serials.find(serial) == g_cancelled_serials.end()) {
         if (!rpc_map_can_insert(g_cancelled_serials, 64u)) return RPC_S_OUT_OF_MEMORY_;
         if (g_cancelled_serials.insert(serial).second)
@@ -1553,7 +1554,7 @@ static WINAPI LONG tt_RpcCancelThread(void *thread_handle)
 static LONG ee_publish_handle(EeChain *c, RPC_ERROR_ENUM_HANDLE_ *h)
 {
     {
-        tt::ScopedLock l(g_rpc_ext_lock);
+        tt::SysvScopedLock l(g_rpc_ext_lock);
         if (!rpc_map_can_insert(g_live_ee, 64u)) {
             delete c;
             return RPC_S_OUT_OF_MEMORY_;
@@ -1564,7 +1565,7 @@ static LONG ee_publish_handle(EeChain *c, RPC_ERROR_ENUM_HANDLE_ *h)
     if (!tt_poke_copy(h, &out, sizeof(out))) {
         bool owned = false;
         {
-            tt::ScopedLock l(g_rpc_ext_lock);
+            tt::SysvScopedLock l(g_rpc_ext_lock);
             if (g_live_ee.erase(c)) {
                 c->magic = 0;
                 owned = true;
@@ -1598,7 +1599,7 @@ static WINAPI LONG tt_RpcErrorGetNextRecord(RPC_ERROR_ENUM_HANDLE_ *h, BOOL copy
         return RPC_S_INVALID_ARG;
     EeRecord r{};
     {
-        tt::ScopedLock l(g_rpc_ext_lock);
+        tt::SysvScopedLock l(g_rpc_ext_lock);
         EeChain *c = (EeChain *)snap.Head;
         if (g_live_ee.find(c) == g_live_ee.end() || c->magic != EE_MAGIC)
             return RPC_S_INVALID_ARG;
@@ -1631,7 +1632,7 @@ static WINAPI LONG tt_RpcErrorEndEnumeration(RPC_ERROR_ENUM_HANDLE_ *h)
     if (!tt_peek_copy(&snap, h, sizeof(snap))) return RPC_S_INVALID_ARG;
     EeChain *c = nullptr;
     if (snap.Head && snap.Signature == EE_MAGIC) {
-        tt::ScopedLock l(g_rpc_ext_lock);
+        tt::SysvScopedLock l(g_rpc_ext_lock);
         auto it = g_live_ee.find(snap.Head);
         if (it != g_live_ee.end()) {
             g_live_ee.erase(it);
@@ -1660,7 +1661,7 @@ static WINAPI LONG tt_RpcErrorSaveErrorInfo(RPC_ERROR_ENUM_HANDLE_ *h, void **bl
     auto push_u32 = [&](uint32_t v) { const uint8_t *p = (const uint8_t *)&v; buf.insert(buf.end(), p, p + 4); };
     auto push_u16 = [&](uint16_t v) { const uint8_t *p = (const uint8_t *)&v; buf.insert(buf.end(), p, p + 2); };
     {
-        tt::ScopedLock l(g_rpc_ext_lock);
+        tt::SysvScopedLock l(g_rpc_ext_lock);
         EeChain *c = (EeChain *)snap.Head;
         if (g_live_ee.find(c) == g_live_ee.end() || c->magic != EE_MAGIC)
             return RPC_S_INVALID_ARG;
@@ -1783,7 +1784,7 @@ static WINAPI LONG tt_RpcMgmtEpEltInqBegin(void *ep_binding, ULONG inquiry_type,
     if (if_id) { c->ifid = if_snap; c->has_ifid = true; }
     bool oom = false;
     {
-        tt::ScopedLock l(g_rpc_ext_lock);
+        tt::SysvScopedLock l(g_rpc_ext_lock);
         if (!tt::try_vec_grow(g_ep_inq_ctxs, g_ep_inq_ctxs.size() + 1u))
             oom = true;
         else
@@ -1794,7 +1795,7 @@ static WINAPI LONG tt_RpcMgmtEpEltInqBegin(void *ep_binding, ULONG inquiry_type,
     if (!tt_probe_poke_copy(ctx_out, &out_p, sizeof out_p)) {
         bool erased = false;
         {
-            tt::ScopedLock l(g_rpc_ext_lock);
+            tt::SysvScopedLock l(g_rpc_ext_lock);
             for (auto it = g_ep_inq_ctxs.begin(); it != g_ep_inq_ctxs.end(); ++it) {
                 if (*it == c) { g_ep_inq_ctxs.erase(it); erased = true; break; }
             }
@@ -1969,7 +1970,7 @@ static WINAPI LONG tt_RpcObjectSetType(const GUID *obj, const GUID *type)
         if (!tt_mem_readable(type, sizeof *type)) return RPC_S_INVALID_ARG;
         t = *type;
     }
-    tt::ScopedLock l(g_rpc_ext_lock);
+    tt::SysvScopedLock l(g_rpc_ext_lock);
     if (t == nil_g) {
         g_obj_types.erase(o);
     } else {
@@ -2011,7 +2012,7 @@ static WINAPI LONG tt_RpcServerRegisterAuthInfoA(const char *princ, ULONG authn_
     bool oom = false;
     if (princ && !tt_peek_guest_astr(princ, ps, false, &oom))
         return oom ? RPC_S_OUT_OF_MEMORY_ : RPC_S_INVALID_ARG;
-    tt::ScopedLock l(g_rpc_ext_lock);
+    tt::SysvScopedLock l(g_rpc_ext_lock);
     auto it = g_server_auth.find(authn_svc);
     if (it != g_server_auth.end()) {
         it->second = { std::move(ps), get_key_fn, arg };
@@ -2050,7 +2051,7 @@ static WINAPI LONG tt_RpcServerUseProtseqEpExW(const WCHAR *ps, unsigned max_cal
 }
 static WINAPI void tt_RpcSsDontSerializeContext(void)
 {
-    tt::ScopedLock l(g_rpc_ext_lock);
+    tt::SysvScopedLock l(g_rpc_ext_lock);
     g_dont_serialize_ctx = true;
     tt_rpc_set_dont_serialize_ctx();
 }
@@ -2248,7 +2249,7 @@ static WINAPI LONG tt_I_RpcBindingInqTransportType(void *binding, unsigned int *
 static WINAPI LONG tt_I_RpcBindingSetAsync(void *binding, void *blocking_fn)
 {
     if (!binding || tt_rpc_server_is_valid_binding(binding) != 0) return RPC_S_INVALID_BINDING;
-    tt::ScopedLock l(g_rpc_ext_lock);
+    tt::SysvScopedLock l(g_rpc_ext_lock);
     auto it = g_async_bindings.find(binding);
     if (it != g_async_bindings.end()) {
         it->second = blocking_fn;
@@ -2391,14 +2392,14 @@ struct RpcSsThreadSlot {
     std::weak_ptr<RpcSsThreadState> active;
     RpcSsThreadSlot() : own(tt::try_make_shared<RpcSsThreadState>()) {
         if (own) {
-            tt::ScopedLock l(g_rpc_ext_lock);
+            tt::SysvScopedLock l(g_rpc_ext_lock);
             if (rpc_map_can_insert(g_live_rpcss, 64u))
                 g_live_rpcss[own.get()] = own;
         }
     }
     ~RpcSsThreadSlot() {
         if (own) {
-            tt::ScopedLock l(g_rpc_ext_lock);
+            tt::SysvScopedLock l(g_rpc_ext_lock);
             g_live_rpcss.erase(own.get());
         }
     }
@@ -2410,7 +2411,7 @@ static std::shared_ptr<RpcSsThreadState> rpcss_cur(void)
     t_rpcss.active.reset();
     if (!t_rpcss.own) {
         if (auto sp = tt::try_make_shared<RpcSsThreadState>()) {
-            tt::ScopedLock l(g_rpc_ext_lock);
+            tt::SysvScopedLock l(g_rpc_ext_lock);
             if (rpc_map_can_insert(g_live_rpcss, 64u))
                 g_live_rpcss[sp.get()] = sp;
             t_rpcss.own = std::move(sp);
@@ -2473,7 +2474,7 @@ static void trans_ev_drain_hook(void)
     TransEventSlot *dead = nullptr;
     bool any_live = false;
     {
-        tt::ScopedLock l(g_trans_ev_lock);
+        tt::SysvScopedLock l(g_trans_ev_lock);
         for (TransEventSlot *s = g_trans_ev_head; s; ) {
             TransEventSlot *nx = s->next;
             if (s->owner && __atomic_load_n(&s->owner->finished, __ATOMIC_ACQUIRE) != 0) {
@@ -2511,7 +2512,7 @@ struct TransEventTls {
         ev = nullptr;
         TransEventSlot *found = nullptr;
         {
-            tt::ScopedLock l(g_trans_ev_lock);
+            tt::SysvScopedLock l(g_trans_ev_lock);
             for (TransEventSlot *s = g_trans_ev_head; s; s = s->next) {
                 if (s->serial == serial && s->ev == want) {
                     if (s->prev) s->prev->next = s->next; else g_trans_ev_head = s->next;
@@ -2838,7 +2839,7 @@ static WINAPI void tt_RpcSsEnableAllocate(void)
 {
     auto st = rpcss_cur();
     if (!st) return;
-    tt::ScopedLock l(st->mu);
+    tt::SysvScopedLock l(st->mu);
     st->enabled = true;
 }
 static WINAPI void tt_RpcSsDisableAllocate(void)
@@ -2849,7 +2850,7 @@ static WINAPI void tt_RpcSsDisableAllocate(void)
     {
         auto st = rpcss_cur();
         if (!st) return;
-        tt::ScopedLock l(st->mu);
+        tt::SysvScopedLock l(st->mu);
         n = st->allocs.size();
         if (n) {
             ptrs = (void **)malloc(n * sizeof(void *));
@@ -2882,7 +2883,7 @@ static WINAPI void *tt_RpcSsAllocate(SIZE_T sz)
     {
         auto st = rpcss_cur();
         if (!st) return nullptr;
-        tt::ScopedLock l(st->mu);
+        tt::SysvScopedLock l(st->mu);
         af = st->alloc_fn;
     }
     void *p = nullptr;
@@ -2896,7 +2897,7 @@ static WINAPI void *tt_RpcSsAllocate(SIZE_T sz)
     if (p) {
         auto st = rpcss_cur();
         if (st) {
-            tt::ScopedLock l(st->mu);
+            tt::SysvScopedLock l(st->mu);
             if (st->enabled) {
                 if (rpc_map_can_insert(st->allocs, 64u))
                     st->allocs.insert(p);
@@ -2912,7 +2913,7 @@ static WINAPI void tt_RpcSsFree(void *p)
     {
         auto st = rpcss_cur();
         if (!st) { tt_heap_free(p); return; }
-        tt::ScopedLock l(st->mu);
+        tt::SysvScopedLock l(st->mu);
         st->allocs.erase(p);
         ff = st->free_fn;
     }
@@ -2928,7 +2929,7 @@ static WINAPI void tt_RpcSsSetThreadHandle(void *id)
     if (!id) { t_rpcss.active.reset(); return; }
     std::shared_ptr<RpcSsThreadState> target;
     {
-        tt::ScopedLock l(g_rpc_ext_lock);
+        tt::SysvScopedLock l(g_rpc_ext_lock);
         auto it = g_live_rpcss.find(id);
         if (it != g_live_rpcss.end()) target = it->second.lock();
     }
@@ -2938,7 +2939,7 @@ static WINAPI void tt_RpcSsSetClientAllocFree(void *(WINAPI *af)(SIZE_T), void (
 {
     auto st = rpcss_cur();
     if (!st) return;
-    tt::ScopedLock l(st->mu);
+    tt::SysvScopedLock l(st->mu);
     st->alloc_fn = af;
     st->free_fn = ff;
 }
@@ -2949,7 +2950,7 @@ static WINAPI void tt_RpcSsSwapClientAllocFree(void *(WINAPI *af)(SIZE_T), void 
     void *(WINAPI *prev_a)(SIZE_T) = default_rpcss_alloc;
     void (WINAPI *prev_f)(void *) = default_rpcss_free;
     if (st) {
-        tt::ScopedLock l(st->mu);
+        tt::SysvScopedLock l(st->mu);
         prev_a = st->alloc_fn ? st->alloc_fn : default_rpcss_alloc;
         prev_f = st->free_fn ? st->free_fn : default_rpcss_free;
         st->alloc_fn = af;
@@ -2962,7 +2963,7 @@ static WINAPI LONG tt_RpcSmEnableAllocate(void)
 {
     auto st = rpcss_cur();
     if (!st) return (LONG)RPC_S_OUT_OF_MEMORY_;
-    tt::ScopedLock l(st->mu);
+    tt::SysvScopedLock l(st->mu);
     st->enabled = true;
     return RPC_S_OK_LOCAL;
 }
@@ -2986,7 +2987,7 @@ static WINAPI LONG tt_RpcSmSetClientAllocFree(void *(WINAPI *af)(SIZE_T), void (
 {
     auto st = rpcss_cur();
     if (!st) return (LONG)RPC_S_OUT_OF_MEMORY_;
-    tt::ScopedLock l(st->mu);
+    tt::SysvScopedLock l(st->mu);
     st->alloc_fn = af;
     st->free_fn = ff;
     return RPC_S_OK_LOCAL;
@@ -2999,7 +3000,7 @@ static WINAPI LONG tt_RpcSmSwapClientAllocFree(void *(WINAPI *af)(SIZE_T), void 
     void *(WINAPI *prev_a)(SIZE_T) = default_rpcss_alloc;
     void (WINAPI *prev_f)(void *) = default_rpcss_free;
     {
-        tt::ScopedLock l(st->mu);
+        tt::SysvScopedLock l(st->mu);
         prev_a = st->alloc_fn ? st->alloc_fn : default_rpcss_alloc;
         prev_f = st->free_fn ? st->free_fn : default_rpcss_free;
         st->alloc_fn = af;
@@ -3165,7 +3166,7 @@ static WINAPI LONG tt_RpcMgmtEpEltInqDone(void **ctx)
     if (!p) return RPC_S_OK_LOCAL;
     EpInqCtx *found = nullptr;
     {
-        tt::ScopedLock l(g_rpc_ext_lock);
+        tt::SysvScopedLock l(g_rpc_ext_lock);
         for (auto it = g_ep_inq_ctxs.begin(); it != g_ep_inq_ctxs.end(); ++it) {
             if (*it == p) {
                 found = *it;
@@ -3288,7 +3289,7 @@ static WINAPI LONG tt_RpcServerTestCancel(void *binding)
     if (binding && tt_rpc_server_is_valid_binding(binding) != 0) return RPC_S_INVALID_BINDING;
     uint64_t serial = tt_issuer();
     if (!serial) return RPC_S_NO_CALL_ACTIVE;
-    tt::ScopedLock l(g_rpc_ext_lock);
+    tt::SysvScopedLock l(g_rpc_ext_lock);
     if (g_cancelled_serials.erase(serial)) {
         g_cancelled_serials_count.fetch_sub(1, std::memory_order_release);
         return RPC_S_OK_LOCAL;
@@ -3487,7 +3488,7 @@ static WINAPI void tt_NdrPipesInitialize(void *sm_v, void *pipes, const void *de
 {
     (void)desc; (void)stack;
     if (!sm_v || !pipes || !tt_mem_writable(sm_v, sizeof(MIDL_STUB_MESSAGE_))) return;
-    tt::ScopedLock l(g_rpc_ext_lock);
+    tt::SysvScopedLock l(g_rpc_ext_lock);
     NdrPipeState ps;
     ps.stub_msg = sm_v;
     auto it = g_ndr_pipes.find(pipes);
@@ -3500,7 +3501,7 @@ static WINAPI void tt_NdrPipesInitialize(void *sm_v, void *pipes, const void *de
 static WINAPI void tt_NdrPipesDone(void *sm_v)
 {
     if (!sm_v) return;
-    tt::ScopedLock l(g_rpc_ext_lock);
+    tt::SysvScopedLock l(g_rpc_ext_lock);
     for (auto it = g_ndr_pipes.begin(); it != g_ndr_pipes.end(); ) {
         if (it->second.stub_msg == sm_v || it->first == sm_v) {
             it = g_ndr_pipes.erase(it);
@@ -3539,7 +3540,7 @@ static WINAPI void tt_NdrPipePull(char *state, void *buf, ULONG max_cnt, ULONG *
     if (!state || !max_cnt || !buf || !tt_mem_writable(buf, max_cnt)) return;
     tt::TryBuf out;
     {
-        tt::ScopedLock l(g_rpc_ext_lock);
+        tt::SysvScopedLock l(g_rpc_ext_lock);
         auto it = g_ndr_pipes.find(state);
         if (it == g_ndr_pipes.end()) return;
         size_t avail = it->second.data.size() - it->second.read_pos;
@@ -3562,7 +3563,7 @@ static WINAPI void tt_NdrPipePush(char *state, void *buf, ULONG cnt)
     if (cnt > 0 && (!buf || !tt_mem_readable(buf, cnt))) return;
     tt::TryBuf chunk;
     if (cnt > 0 && !chunk.append(buf, cnt)) return;
-    tt::ScopedLock l(g_rpc_ext_lock);
+    tt::SysvScopedLock l(g_rpc_ext_lock);
     auto it = g_ndr_pipes.find(state);
     if (it == g_ndr_pipes.end()) return;
     if (cnt == 0) {
@@ -3593,7 +3594,7 @@ static WINAPI void tt_NdrPipeSendReceive(void *sm_v, void *pipes)
     if (!payload || !tt_peek_copy(payload.get(), snap.BufferStart, len)) return;
     bool reset_buf = false;
     {
-        tt::ScopedLock l(g_rpc_ext_lock);
+        tt::SysvScopedLock l(g_rpc_ext_lock);
         auto it = g_ndr_pipes.find(pipes);
         if (it != g_ndr_pipes.end()) {
             if (it->second.data.append(payload.get(), len)) reset_buf = true;
@@ -3930,7 +3931,7 @@ static WINAPI HRESULT tt_NdrpGetProcFormatString(void *cookie, void *ti, void *f
     if (!tt_peek_copy(&fd, fd_p, sizeof(fd)))
         return (HRESULT)0x80070057u;
     {
-        tt::ScopedLock l(g_rpc_ext_lock);
+        tt::SysvScopedLock l(g_rpc_ext_lock);
         if (!g_typegen_cookies.count(cookie)) return (HRESULT)0x80070057u;
     }
     if (fd.cParams < 0) return (HRESULT)0x80070057u;
@@ -4011,7 +4012,7 @@ static WINAPI HRESULT tt_NdrpGetTypeFormatString(void *cookie, void **fmt, USHOR
     if (!cookie) return (HRESULT)0x80070057u;
     std::vector<uint8_t> copy;
     {
-        tt::ScopedLock l(g_rpc_ext_lock);
+        tt::SysvScopedLock l(g_rpc_ext_lock);
         if (!g_typegen_cookies.count(cookie)) return (HRESULT)0x80070057u;
         const auto &src = ((TypeGenCookieObj *)cookie)->fmt;
         if (!src.empty()) {
@@ -4025,7 +4026,7 @@ static WINAPI HRESULT tt_NdrpGetTypeFormatString(void *cookie, void **fmt, USHOR
     if (!copy.empty()) memcpy(buf, copy.data(), copy.size());
     bool reg_ok = false;
     {
-        tt::ScopedLock l(g_rpc_ext_lock);
+        tt::SysvScopedLock l(g_rpc_ext_lock);
         if (rpc_map_can_insert(g_typegen_fmts, 64u)) {
             g_typegen_fmts.insert(buf);
             reg_ok = true;
@@ -4038,7 +4039,7 @@ static WINAPI HRESULT tt_NdrpGetTypeFormatString(void *cookie, void **fmt, USHOR
         (void)tt_probe_poke_copy(len, &zlen, sizeof zlen);
         bool erased = false;
         {
-            tt::ScopedLock l(g_rpc_ext_lock);
+            tt::SysvScopedLock l(g_rpc_ext_lock);
             erased = g_typegen_fmts.erase(buf) > 0;
         }
         if (erased) tt_heap_free(buf);
@@ -4054,7 +4055,7 @@ static WINAPI HRESULT tt_NdrpGetTypeGenCookie(void **cookie)
     if (!c) return (HRESULT)0x8007000Eu;
     bool reg_ok = false;
     {
-        tt::ScopedLock l(g_rpc_ext_lock);
+        tt::SysvScopedLock l(g_rpc_ext_lock);
         if (rpc_map_can_insert(g_typegen_cookies, 64u)) {
             g_typegen_cookies.insert(c);
             reg_ok = true;
@@ -4065,7 +4066,7 @@ static WINAPI HRESULT tt_NdrpGetTypeGenCookie(void **cookie)
     if (!tt_probe_poke_copy(cookie, &out_p, sizeof out_p)) {
         bool erased = false;
         {
-            tt::ScopedLock l(g_rpc_ext_lock);
+            tt::SysvScopedLock l(g_rpc_ext_lock);
             erased = g_typegen_cookies.erase(c) > 0;
         }
         if (erased) delete c;
@@ -4167,7 +4168,7 @@ static WINAPI void tt_I_RpcRequestMutex(void **m)
     if (!m || !tt_mem_writable(m, sizeof(void *))) return;
     std::shared_ptr<RpcMutexObj> obj;
     {
-        tt::ScopedLock l(g_rpc_ext_lock);
+        tt::SysvScopedLock l(g_rpc_ext_lock);
         void *cur = nullptr;
         if (!tt_peek_ptr(m, &cur)) return;
         if (!cur) {
@@ -4187,7 +4188,7 @@ static WINAPI void tt_I_RpcClearMutex(void *m)
 {
     std::shared_ptr<RpcMutexObj> obj;
     {
-        tt::ScopedLock l(g_rpc_ext_lock);
+        tt::SysvScopedLock l(g_rpc_ext_lock);
         auto it = g_rpc_mutexes.find(m);
         if (it != g_rpc_mutexes.end()) obj = it->second;
     }
@@ -4197,7 +4198,7 @@ static WINAPI void tt_I_RpcDeleteMutex(void *m)
 {
     std::shared_ptr<RpcMutexObj> obj;
     {
-        tt::ScopedLock l(g_rpc_ext_lock);
+        tt::SysvScopedLock l(g_rpc_ext_lock);
         auto it = g_rpc_mutexes.find(m);
         if (it != g_rpc_mutexes.end()) { obj = std::move(it->second); g_rpc_mutexes.erase(it); }
     }
@@ -4288,7 +4289,7 @@ static WINAPI LONG tt_I_RpcIfInqTransferSyntaxes(void *if_h, RPC_SYNTAX_IDENTIFI
 }
 static WINAPI void tt_I_RpcLogEvent(unsigned char sub, unsigned char verb, void *obj, void *sub_obj, ULONG status, int ext, ULONG flags)
 {
-    tt::ScopedLock l(g_rpc_ext_lock);
+    tt::SysvScopedLock l(g_rpc_ext_lock);
     if (tt::try_vec_grow(g_rpc_event_log, g_rpc_event_log.size() + 1))
         g_rpc_event_log.push_back(RpcLogEventRec{ sub, verb, obj, sub_obj, status, ext, flags });
 }
@@ -4325,7 +4326,7 @@ static WINAPI LONG tt_I_RpcNsInterfaceExported(ULONG syntax, WCHAR *name, void *
         return RPC_S_OUT_OF_MEMORY_;
     key.assign(pfx, (size_t)pn);
     key.append(u8.c_str(), ulen);
-    tt::ScopedLock l(g_rpc_ext_lock);
+    tt::SysvScopedLock l(g_rpc_ext_lock);
     auto it = g_ns_exported_ifs.find(key);
     if (it == g_ns_exported_ifs.end()) {
         std::unordered_set<void *> s;
@@ -4360,7 +4361,7 @@ static WINAPI LONG tt_I_RpcNsInterfaceUnexported(ULONG syntax, WCHAR *name, void
         return RPC_S_OUT_OF_MEMORY_;
     key.assign(pfx, (size_t)pn);
     key.append(u8.c_str(), ulen);
-    tt::ScopedLock l(g_rpc_ext_lock);
+    tt::SysvScopedLock l(g_rpc_ext_lock);
     auto it = g_ns_exported_ifs.find(key);
     if (it == g_ns_exported_ifs.end() || !it->second.erase(if_spec))
         return 1735 /* RPC_S_NO_ENTRY_NAME */;
@@ -4521,7 +4522,7 @@ static WINAPI HANDLE tt_I_RpcTransGetThreadEvent(void)
             s->ev = h;
             s->ev_obj = obj.release();
             {
-                tt::ScopedLock l(g_trans_ev_lock);
+                tt::SysvScopedLock l(g_trans_ev_lock);
                 s->next = g_trans_ev_head;
                 if (g_trans_ev_head) g_trans_ev_head->prev = s;
                 g_trans_ev_head = s;
@@ -4742,7 +4743,7 @@ static WINAPI LONG tt_RpcServerInterfaceGroupCreateA(void *if_arr, ULONG num_if,
     if (!g) return (LONG)RPC_S_OUT_OF_MEMORY_;
     bool oom = false;
     {
-        tt::ScopedLock l(g_rpc_ext_lock);
+        tt::SysvScopedLock l(g_rpc_ext_lock);
         if (!tt::try_vec_grow(g_rpc_if_groups, g_rpc_if_groups.size() + 1u))
             oom = true;
         else
@@ -4753,7 +4754,7 @@ static WINAPI LONG tt_RpcServerInterfaceGroupCreateA(void *if_arr, ULONG num_if,
     if (!tt_probe_poke_copy(out_group, &out_p, sizeof out_p)) {
         bool erased = false;
         {
-            tt::ScopedLock l(g_rpc_ext_lock);
+            tt::SysvScopedLock l(g_rpc_ext_lock);
             for (auto it = g_rpc_if_groups.begin(); it != g_rpc_if_groups.end(); ++it) {
                 if (*it == g) { g_rpc_if_groups.erase(it); erased = true; break; }
             }
@@ -4792,7 +4793,7 @@ static WINAPI LONG tt_RpcServerInterfaceGroupClose(void *group)
     if (!group) return RPC_S_INVALID_ARG;
     RpcIfGroup_ *dead = nullptr;
     {
-        tt::ScopedLock l(g_rpc_ext_lock);
+        tt::SysvScopedLock l(g_rpc_ext_lock);
         for (size_t i = 0; i < g_rpc_if_groups.size(); i++) {
             if (g_rpc_if_groups[i] == group && g_rpc_if_groups[i]->magic == RPC_IFGROUP_MAGIC) {
                 dead = g_rpc_if_groups[i];
@@ -5195,7 +5196,7 @@ static WINAPI LONG tt_I_RpcSetSystemHandle(void *handle, BYTE type, ULONG access
     ULONG idx = 0;
     bool oom = false;
     {
-        tt::ScopedLock l(g_rpc_ext_lock);
+        tt::SysvScopedLock l(g_rpc_ext_lock);
         auto it = g_sys_handles.find(call_obj);
         if (it == g_sys_handles.end()) {
             RpcSysHandleTable tbl;
@@ -5231,7 +5232,7 @@ static WINAPI LONG tt_I_RpcSetSystemHandle(void *handle, BYTE type, ULONG access
     if (!tt_poke_copy(index, &idx, sizeof idx)) {
         bool erased = false;
         {
-            tt::ScopedLock l(g_rpc_ext_lock);
+            tt::SysvScopedLock l(g_rpc_ext_lock);
             auto tit = g_sys_handles.find(call_obj);
             if (tit != g_sys_handles.end()) {
                 auto eit = tit->second.items.find(idx);
@@ -5260,7 +5261,7 @@ static WINAPI LONG tt_I_RpcGetSystemHandle(BYTE *pMem, BYTE type, ULONG access_m
     HANDLE dup = nullptr;
     tt::Ref dup_hold;
     {
-        tt::ScopedLock l(g_rpc_ext_lock);
+        tt::SysvScopedLock l(g_rpc_ext_lock);
         auto tit = g_sys_handles.find(call_obj);
         if (tit == g_sys_handles.end()) return RPC_S_INVALID_ARG;
         auto it = tit->second.items.find(index);
@@ -5288,7 +5289,7 @@ static WINAPI LONG tt_I_RpcFreeSystemHandleCollection(void *call_obj, ULONG flag
     (void)flags;
     RpcSysHandleTable moved;
     {
-        tt::ScopedLock l(g_rpc_ext_lock);
+        tt::SysvScopedLock l(g_rpc_ext_lock);
         auto it = g_sys_handles.find(call_obj);
         if (it != g_sys_handles.end()) {
             moved = std::move(it->second);

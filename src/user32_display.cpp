@@ -1207,11 +1207,24 @@ static WINAPI BOOL tt_EnumDisplayDevicesA(LPCSTR dev, DWORD idx, void *dd, DWORD
 /* ---- QueryDisplayConfig: one source and one target per monitor on the D3DKMT adapter (misc.cpp's LUID) ---- */
 namespace {
 struct DC_LUID { DWORD LowPart; LONG HighPart; };
-static DC_LUID get_dc_luid()
+static DWORD g_dc_luid_low;
+static LONG g_dc_luid_high;
+static WINAPI __attribute__((noinline, cold)) DC_LUID get_dc_luid_init_ms()
 {
     tt_display_adapter a;
     tt_display_adapter_info(&a);
-    return { a.luid_low ? a.luid_low : 0x54540001u, a.luid_high };
+    DWORD lo = a.luid_low ? a.luid_low : 0x54540001u;
+    LONG hi = a.luid_high;
+    __atomic_store_n(&g_dc_luid_high, hi, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_dc_luid_low, lo, __ATOMIC_RELEASE);
+    return { lo, hi };
+}
+static inline __attribute__((always_inline)) DC_LUID get_dc_luid()
+{
+    DWORD lo = __atomic_load_n(&g_dc_luid_low, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(lo != 0, 1))
+        return { lo, __atomic_load_n(&g_dc_luid_high, __ATOMIC_RELAXED) };
+    return get_dc_luid_init_ms();
 }
 struct DC_RATIONAL { UINT Numerator, Denominator; };
 struct DC_PATH {
@@ -1574,7 +1587,69 @@ static int dc_max_dpi_step(int idx)
     return max_step;
 }
 
-static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
+static WINAPI __attribute__((noinline)) LONG dc_get_device_info_body(UINT type, UINT id, uint8_t *body)
+{
+    auto write_body = [&](const void *src, size_t len) -> LONG {
+        if (!tt_poke_copy(body, src, len)) { tt_set_last_error(ERROR_NOACCESS_); return 31; }
+        return 0;
+    };
+    tt_display_mon dm;
+    if (type == 2 || type == 3 || type == 6) tt_display_monitor((int)id, &dm);
+    switch (type) {
+    case (UINT)-3: {   /* DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_DPI_SCALE */
+        int max_step = dc_max_dpi_step((int)id);
+        int cur_step = get_dc_dpi_step(id);
+        if (cur_step < 0) cur_step = 0;
+        if (cur_step > max_step) cur_step = max_step;
+        int vals[3] = { 0, cur_step, max_step };
+        return write_body(vals, sizeof vals);
+    }
+    case 1:   /* GET_SOURCE_NAME */
+        return write_body(tt_wl_monitor((int)id)->device, 64);
+    case 2: {   /* GET_TARGET_NAME */
+        struct T { UINT flags, outputTechnology; USHORT edidManufactureId, edidProductCodeId; UINT connectorInstance; WCHAR friendly[64]; WCHAR path[128]; } t = {};
+        t.flags = (dm.edid_ok ? 4 /* edidIdsValid */ : 0) | (dm.name[0] ? 1 /* friendlyNameFromEdid */ : 0);
+        t.outputTechnology = (UINT)dm.otech;
+        if (dm.edid_ok) { t.edidManufactureId = dm.mfg_raw; t.edidProductCodeId = dm.product; }
+        t.connectorInstance = dm.conn_instance;
+        put_w(t.friendly, 64, dm.name);
+        put_w(t.path, 128, tt_devenum_iface_path(tt_display_monitor_id(dm)).c_str());
+        return write_body(&t, sizeof t);
+    }
+    case 3: {   /* GET_TARGET_PREFERRED_MODE */
+        /* the mode's 64-bit pixel rate aligns it to 8 (offset 32 from the header) on Win32 as well */
+        struct P { DC_HEADER hdr; UINT width, height; DC_SIGNAL mode; };
+        static_assert(sizeof(P) == 80 && offsetof(P, width) == 20 && offsetof(P, height) == 24 && offsetof(P, mode) == 32);
+        tt_monitor *m = tt_wl_monitor((int)id);
+        int w = dm.pref_w ? dm.pref_w : m->native_w, hh = dm.pref_h ? dm.pref_h : m->native_h;
+        P out;
+        memset(&out, 0, sizeof out);
+        out.width = (UINT)w; out.height = (UINT)hh;
+        out.mode = signal_of((int)id, w, hh);
+        return write_body((const uint8_t *)&out + sizeof(DC_HEADER), sizeof(P) - sizeof(DC_HEADER));
+    }
+    case 4: {   /* GET_ADAPTER_NAME: Win11 emits GUID_DISPLAY_DEVICE_ARRIVAL ({1ca05180-...}) */
+        tt_display_adapter a;
+        tt_display_adapter_info(&a);
+        std::string p = tt_devenum_iface_path(tt_display_adapter_id(a));
+        size_t pos = p.rfind("#{");
+        if (pos != std::string::npos) p.replace(pos, std::string::npos, "#{1ca05180-a699-450a-9a0c-de4fbe3ddd89}");
+        WCHAR wpath[128] = {};
+        put_w(wpath, 128, p.c_str());
+        return write_body(wpath, sizeof wpath);
+    }
+    case 6: {   /* GET_TARGET_BASE_TYPE */
+        UINT v = (UINT)dm.otech;
+        return write_body(&v, sizeof v);
+    }
+    case 7: {   /* GET_SUPPORT_VIRTUAL_RESOLUTION */
+        UINT32 v = get_dc_flag(dc_disable_virt_res_set, id) ? 1u : 0u;
+        return write_body(&v, sizeof v);
+    }
+    }
+    return ERROR_INVALID_PARAMETER;
+}
+static WINAPI TT_NOSP LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
 {
     NTSTATUS pst = 0;
     DC_HEADER hdr;
@@ -1593,63 +1668,7 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
     int n = tt_wl_monitor_count();
     if (hdr.type != 4 && hdr.id >= (UINT)n) return ERROR_INVALID_PARAMETER;
     uint8_t *body = (uint8_t *)(h + 1);
-    auto write_body = [&](const void *src, size_t len) -> LONG {
-        if (!tt_poke_copy(body, src, len)) { tt_set_last_error(ERROR_NOACCESS_); return 31; }
-        return 0;
-    };
-    tt_display_mon dm;
-    if (hdr.type != 4) tt_display_monitor((int)hdr.id, &dm);
     switch (hdr.type) {
-    case (UINT)-3: {   /* DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_DPI_SCALE */
-        int max_step = dc_max_dpi_step((int)hdr.id);
-        int cur_step = get_dc_dpi_step(hdr.id);
-        if (cur_step < 0) cur_step = 0;
-        if (cur_step > max_step) cur_step = max_step;
-        int vals[3] = { 0, cur_step, max_step };
-        return write_body(vals, sizeof vals);
-    }
-    case 1:   /* GET_SOURCE_NAME */
-        return write_body(tt_wl_monitor((int)hdr.id)->device, 64);
-    case 2: {   /* GET_TARGET_NAME */
-        struct T { UINT flags, outputTechnology; USHORT edidManufactureId, edidProductCodeId; UINT connectorInstance; WCHAR friendly[64]; WCHAR path[128]; } t = {};
-        t.flags = (dm.edid_ok ? 4 /* edidIdsValid */ : 0) | (dm.name[0] ? 1 /* friendlyNameFromEdid */ : 0);
-        t.outputTechnology = (UINT)dm.otech;
-        if (dm.edid_ok) { t.edidManufactureId = dm.mfg_raw; t.edidProductCodeId = dm.product; }
-        t.connectorInstance = dm.conn_instance;
-        put_w(t.friendly, 64, dm.name);
-        put_w(t.path, 128, tt_devenum_iface_path(tt_display_monitor_id(dm)).c_str());
-        return write_body(&t, sizeof t);
-    }
-    case 3: {   /* GET_TARGET_PREFERRED_MODE */
-        /* the mode's 64-bit pixel rate aligns it to 8 (offset 32 from the header) on Win32 as well */
-        struct P { DC_HEADER hdr; UINT width, height; DC_SIGNAL mode; };
-        static_assert(sizeof(P) == 80 && offsetof(P, width) == 20 && offsetof(P, height) == 24 && offsetof(P, mode) == 32);
-        tt_monitor *m = tt_wl_monitor((int)hdr.id);
-        int w = dm.pref_w ? dm.pref_w : m->native_w, hh = dm.pref_h ? dm.pref_h : m->native_h;
-        P out;
-        memset(&out, 0, sizeof out);
-        out.width = (UINT)w; out.height = (UINT)hh;
-        out.mode = signal_of((int)hdr.id, w, hh);
-        return write_body((const uint8_t *)&out + sizeof(DC_HEADER), sizeof(P) - sizeof(DC_HEADER));
-    }
-    case 4: {   /* GET_ADAPTER_NAME: Win11 emits GUID_DISPLAY_DEVICE_ARRIVAL ({1ca05180-...}) */
-        tt_display_adapter a;
-        tt_display_adapter_info(&a);
-        std::string p = tt_devenum_iface_path(tt_display_adapter_id(a));
-        size_t pos = p.rfind("#{");
-        if (pos != std::string::npos) p.replace(pos, std::string::npos, "#{1ca05180-a699-450a-9a0c-de4fbe3ddd89}");
-        WCHAR wpath[128] = {};
-        put_w(wpath, 128, p.c_str());
-        return write_body(wpath, sizeof wpath);
-    }
-    case 6: {   /* GET_TARGET_BASE_TYPE */
-        UINT v = (UINT)dm.otech;
-        return write_body(&v, sizeof v);
-    }
-    case 7: {   /* GET_SUPPORT_VIRTUAL_RESOLUTION */
-        UINT32 v = get_dc_flag(dc_disable_virt_res_set, hdr.id) ? 1u : 0u;
-        return write_body(&v, sizeof v);
-    }
     case 9: {   /* GET_ADVANCED_COLOR_INFO */
         tt_display_hdr_info hi;
         tt_display_monitor_hdr((int)hdr.id, &hi);
@@ -1657,17 +1676,20 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
                        (hi.hdr_enabled || hi.wcg_enabled ? 2u /* advancedColorEnabled */ : 0u) |
                        (hi.wcg_enabled && !hi.hdr_enabled ? 4u /* wideColorEnforced */ : 0u);
         UINT32 vals[3] = { flags, 0u /* DISPLAYCONFIG_COLOR_ENCODING_RGB */, hi.bpc ? hi.bpc : 8u };
-        return write_body(vals, sizeof vals);
+        if (!tt_poke_copy(body, vals, sizeof vals)) { tt_set_last_error(ERROR_NOACCESS_); return 31; }
+        return 0;
     }
     case 11: {   /* GET_SDR_WHITE_LEVEL: 1000 = 80 nits */
         tt_display_hdr_info hi;
         tt_display_monitor_hdr((int)hdr.id, &hi);
         ULONG level = hi.sdr_white_nits ? (ULONG)((uint64_t)hi.sdr_white_nits * 1000u / 80u) : 1000u;
-        return write_body(&level, sizeof level);
+        if (!tt_poke_copy(body, &level, sizeof level)) { tt_set_last_error(ERROR_NOACCESS_); return 31; }
+        return 0;
     }
     case 12: {   /* GET_MONITOR_SPECIALIZATION: none */
         UINT32 v = 0;
-        return write_body(&v, sizeof v);
+        if (!tt_poke_copy(body, &v, sizeof v)) { tt_set_last_error(ERROR_NOACCESS_); return 31; }
+        return 0;
     }
     case 15: {   /* GET_ADVANCED_COLOR_INFO_2 (Win11 24H2) */
         tt_display_hdr_info hi;
@@ -1680,12 +1702,39 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
                        (hi.wcg_enabled ? 0x80u /* wideColorUserEnabled */ : 0u);
         UINT32 mode = hi.hdr_enabled ? 2u /* HDR */ : (hi.wcg_enabled ? 1u /* WCG */ : 0u /* SDR */);
         UINT32 vals[4] = { flags, 0u /* RGB */, hi.bpc ? hi.bpc : 8u, mode };
-        return write_body(vals, sizeof vals);
+        if (!tt_poke_copy(body, vals, sizeof vals)) { tt_set_last_error(ERROR_NOACCESS_); return 31; }
+        return 0;
     }
+    default:
+        return dc_get_device_info_body(hdr.type, hdr.id, body);
+    }
+}
+static WINAPI __attribute__((noinline)) LONG dc_set_device_info_body(UINT type, UINT id, UINT32 val)
+{
+    switch (type) {
+    case (UINT)-4: {   /* DISPLAYCONFIG_DEVICE_INFO_SET_SOURCE_DPI_SCALE */
+        int step = (int)val, max_step = dc_max_dpi_step((int)id);
+        if (step < 0 || step > max_step) return ERROR_INVALID_PARAMETER;
+        set_dc_dpi_step(id, step);
+        return ERROR_SUCCESS;
+    }
+    case 5:   /* SET_TARGET_PERSISTENCE */
+        if (val & ~1u) return ERROR_INVALID_PARAMETER;
+        set_dc_flag(dc_boot_persist_set, id, (val & 1u) != 0);
+        return ERROR_SUCCESS;
+    case 8:   /* SET_SUPPORT_VIRTUAL_RESOLUTION */
+        if (val & ~1u) return ERROR_INVALID_PARAMETER;
+        set_dc_flag(dc_disable_virt_res_set, id, (val & 1u) != 0);
+        return ERROR_SUCCESS;
+    case 10:  /* SET_ADVANCED_COLOR_STATE */
+    case 16:  /* SET_HDR_STATE */
+    case 17:  /* SET_WCG_STATE */
+        tt_display_set_hdr_override((int)id, (val & 1u) ? (type == 17 ? 1 : 2) : 0);
+        return ERROR_SUCCESS;
     }
     return ERROR_INVALID_PARAMETER;
 }
-static WINAPI LONG tt_DisplayConfigSetDeviceInfo(const void *h)
+static WINAPI TT_NOSP LONG tt_DisplayConfigSetDeviceInfo(const void *h)
 {
     if (!h) return 31;   /* ERROR_GEN_FAILURE, as DisplayConfigGetDeviceInfo */
     DC_HEADER hdr;
@@ -1711,40 +1760,24 @@ static WINAPI LONG tt_DisplayConfigSetDeviceInfo(const void *h)
     UINT32 val = 0;
     if (!tt_peek_copy(&val, (const uint8_t *)h + sizeof hdr, sizeof val)) return ERROR_NOACCESS;
     switch (hdr.type) {
-    case (UINT)-4: {   /* DISPLAYCONFIG_DEVICE_INFO_SET_SOURCE_DPI_SCALE */
-        int step = (int)val, max_step = dc_max_dpi_step((int)hdr.id);
-        if (step < 0 || step > max_step) return ERROR_INVALID_PARAMETER;
-        set_dc_dpi_step(hdr.id, step);
-        return ERROR_SUCCESS;
-    }
-    case 5:   /* SET_TARGET_PERSISTENCE */
-        if (val & ~1u) return ERROR_INVALID_PARAMETER;
-        set_dc_flag(dc_boot_persist_set, hdr.id, (val & 1u) != 0);
-        return ERROR_SUCCESS;
-    case 8:   /* SET_SUPPORT_VIRTUAL_RESOLUTION */
-        if (val & ~1u) return ERROR_INVALID_PARAMETER;
-        set_dc_flag(dc_disable_virt_res_set, hdr.id, (val & 1u) != 0);
-        return ERROR_SUCCESS;
     case 10:  /* SET_ADVANCED_COLOR_STATE */
     case 16:  /* SET_HDR_STATE */
     case 17: { /* SET_WCG_STATE */
         if (val & ~1u) return ERROR_INVALID_PARAMETER;
-        tt_display_hdr_info hi;
-        tt_display_monitor_hdr((int)hdr.id, &hi);
         if (val & 1u) {
+            tt_display_hdr_info hi;
+            tt_display_monitor_hdr((int)hdr.id, &hi);
             bool ok = (hdr.type == 17) ? (hi.wcg_supported || hi.hdr_supported) : hi.hdr_supported;
             if (!ok) return ERROR_NOT_SUPPORTED;
-            tt_display_set_hdr_override((int)hdr.id, hdr.type == 17 ? 1 : 2);
-        } else {
-            tt_display_set_hdr_override((int)hdr.id, 0);
         }
-        return ERROR_SUCCESS;
+        return dc_set_device_info_body(hdr.type, hdr.id, val);
     }
     case 13:  /* SET_MONITOR_SPECIALIZATION */
         if (val & ~1u) return ERROR_INVALID_PARAMETER;
         return ERROR_NOT_SUPPORTED;
+    default:
+        return dc_set_device_info_body(hdr.type, hdr.id, val);
     }
-    return ERROR_INVALID_PARAMETER;
 }
 
 /* Auto-rotation state and process preference (desktop: no orientation sensor) */

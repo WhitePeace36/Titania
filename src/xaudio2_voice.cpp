@@ -964,7 +964,13 @@ public:
         size_t old = v_->flushed.size();   /* entries already reported (a flush from OnBufferEnd) keep their place */
         size_t add = v_->q.size() > keep ? v_->q.size() - keep : 0;
         if (add && !tt::try_vec_grow(v_->flushed, old + add)) return E_OUTOFMEMORY;
-        while (v_->q.size() > keep) { void *ctx = v_->q.back().b.pContext; v_->flushed.push_back(ctx); v_->q.pop_back(); }
+        while (v_->q.size() > keep) {
+            QBuf &bk = v_->q.back();
+            void *ctx = bk.b.pContext;
+            if (__builtin_expect(bk.dpds.p != nullptr, 0)) { free(bk.dpds.p); bk.dpds.p = nullptr; bk.dpds.n = 0; }
+            v_->q.len--;
+            v_->flushed.push_back(ctx);
+        }
         v_->publish_state();
         std::reverse(v_->flushed.begin() + (ptrdiff_t)old, v_->flushed.end());   /* in queue order */
         if (!v_->started) { v_->was.started = false; v_->was.tails = v_->tails; }   /* HELD: what comes now is not for the pass that runs */
@@ -1006,11 +1012,8 @@ public:
         { EngineHold l(e()->lock); val = v_->ratio; }
         *r = val;
     }
-    HRESULT WINAPI SetSourceSampleRate(UINT32 rate) override
+    static WINAPI __attribute__((noinline, cold)) HRESULT set_source_sample_rate_slow(Engine *en, Voice *v, UINT32 rate)
     {
-        if (__builtin_expect(rate < XAUDIO2_MIN_SAMPLE_RATE || rate > XAUDIO2_MAX_SAMPLE_RATE, 0)) return XAUDIO2_E_INVALID_CALL;
-        Engine *en = e();
-        Voice *v = v_;
         FxHold relock_fx;
         if (!relock_fx) return E_OUTOFMEMORY;
         UINT32 old_in_rate = 0, old_fx_rate = 0, new_rate = 0, in_ch = 0;
@@ -1060,6 +1063,26 @@ public:
             new_rate = next_rate;
         }
         return hr;
+    }
+    HRESULT WINAPI TT_NOSP SetSourceSampleRate(UINT32 rate) override
+    {
+        if (__builtin_expect(rate < XAUDIO2_MIN_SAMPLE_RATE || rate > XAUDIO2_MAX_SAMPLE_RATE, 0)) return XAUDIO2_E_INVALID_CALL;
+        Engine *en = e();
+        Voice *v = v_;
+        {
+            EngineHold l(en->lock);
+            if (__builtin_expect(__atomic_load_n(&en->fx_busy, __ATOMIC_ACQUIRE) != v &&
+                                 __atomic_load_n(&en->dsp_busy, __ATOMIC_ACQUIRE) != v && !v->dead, 1)) {
+                if (__builtin_expect(!v->q.empty(), 0)) return XAUDIO2_E_INVALID_CALL;
+                UINT32 orate = en->out_rate(v);
+                if (__builtin_expect((v->flags & XAUDIO2_VOICE_NOSRC) && rate != orate, 0)) return XAUDIO2_E_INVALID_CALL;
+                if (__builtin_expect(v->fx.empty() || v->fx_rate == orate, 1)) {
+                    v->in_rate = v->fmt.rate = rate;
+                    return S_OK;
+                }
+            }
+        }
+        return set_source_sample_rate_slow(en, v, rate);
     }
 };
 class SourceVoice final : public SourceVoiceT<IXAudio2SourceVoice> {

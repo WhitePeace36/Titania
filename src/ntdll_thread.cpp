@@ -691,8 +691,14 @@ static WINAPI NTSTATUS tt_NtAlertResumeThread(HANDLE h, ULONG *prev)
     tt::Ref r; DWORD rights = 0;
     if (NTSTATUS st = thread_ref(h, r, &rights)) return st;
     if (!tt_rights_any(rights, 0x2 /* THREAD_SUSPEND_RESUME */)) return ST_ACCESS_DENIED;
-    if (r->u.thread.t && !r->u.thread.t->finished)
-        tt_alert_thread(r->u.thread.t);
+    if (tt_thread *t = r->u.thread.t; t && !t->finished) {
+        extern void tt_sock_apc_kick(tt_thread *t);
+        __atomic_store_n(&t->user_alerted, 1, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(__atomic_load_n(&t->sock_wait, __ATOMIC_RELAXED) != 0, 0))
+            tt_sock_apc_kick(t);
+        tt_thread_wake(t);
+    }
     API(rt, "kernel32", ResumeThread, DWORD (WINAPI *ResumeThread_t)(HANDLE));
     KeepLastError keep;
     DWORD n = rt(h);
