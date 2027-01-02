@@ -56,6 +56,8 @@ static WINAPI TT_NOSP __attribute__((noinline, noipa, used, section(".text"))) b
 static WINAPI TT_NOSP __attribute__((noinline, noipa, used, section(".text"))) bool wr_ptr(void *dst, void *val) { return tt_poke_copy(dst, &val, sizeof(val)); }
 static WINAPI TT_NOSP __attribute__((noinline, noipa, used, section(".text"))) bool fx_peek_copy(void *dst, const void *src, size_t n) { return tt_peek_copy(dst, src, n); }
 static WINAPI TT_NOSP __attribute__((noinline, noipa, used, section(".text"))) bool fx_poke_copy(void *dst, const void *src, size_t n) { return tt_poke_copy(dst, src, n); }
+static WINAPI TT_NOSP __attribute__((noinline, noipa, used, section(".text"))) bool fx_poke_u32(UINT32 *dst, UINT32 val) { return tt_poke(dst, val); }
+static_assert(sizeof(XAPO_PROCESS_BUFFER_PARAMETERS::BufferFlags) == sizeof(UINT32));
 static WINAPI __attribute__((noinline, cold)) void com_release_cold(tt::IUnknown *u) { u->Release(); }
 
 static inline __attribute__((always_inline)) void copy_bytes_inline(void *dst, const void *src, size_t n)
@@ -264,7 +266,9 @@ public:
             if (!probe_w(out_s.pBuffer, bytes)) return;
             copy_or_zero(out_s.pBuffer, silent ? nullptr : in_s.pBuffer, bytes);
         }
-        if (out) { out->ValidFrameCount = in_s.ValidFrameCount; out->BufferFlags = in_s.BufferFlags; }
+        if (out && (!fx_poke_u32(&out->ValidFrameCount, in_s.ValidFrameCount) ||
+                    !fx_poke_u32((UINT32 *)&out->BufferFlags, (UINT32)in_s.BufferFlags)))
+            return;
         if (!enabled) return;
         UINT32 n = in_s.ValidFrameCount, ch = in_ch_;
         if (silent || !n) {
@@ -555,8 +559,9 @@ public:
         if (__builtin_expect(__atomic_load_n(&dirty_, __ATOMIC_ACQUIRE), 0)) sync_params_slow();
         const float *s = valid_in ? (const float *)in_s.pBuffer : nullptr;
         float *o = (float *)out_s.pBuffer;
-        out->ValidFrameCount = n;
-        out->BufferFlags = enabled ? 1 /* XAPO_BUFFER_VALID */ : in_s.BufferFlags;
+        if (!fx_poke_u32(&out->ValidFrameCount, n) ||
+            !fx_poke_u32((UINT32 *)&out->BufferFlags, enabled ? 1u /* XAPO_BUFFER_VALID */ : (UINT32)in_s.BufferFlags))
+            return;
         /* a program may call this itself: its samples are copied in and out without the lock */
         if (n) render_buf(s, o, n, ich, och, enabled);
     }
@@ -564,12 +569,14 @@ public:
     {
         UINT32 step = FX_CHUNK / (ich > och ? ich : och);
         float si[FX_CHUNK], so[FX_CHUNK];
-        for (UINT32 k = 0; k < n; k += step, o += (size_t)step * och) {
+        for (UINT32 k = 0; k < n; ) {
             UINT32 m = n - k < step ? n - k : step;
-            if (s) { copy_floats(si, s, (size_t)m * ich); s += (size_t)step * ich; }
+            if (s) { copy_floats(si, s, (size_t)m * ich); s += (size_t)m * ich; }
             else zero_floats(si, (size_t)m * ich);
             if (!render(si, so, m, ich, och, enabled)) return;
             copy_floats(o, so, (size_t)m * och);
+            k += m;
+            o += (size_t)m * och;
         }
     }
     inline __attribute__((always_inline)) bool render(const float *s, float *o, UINT32 n, UINT32 in_ch, UINT32 out_ch, BOOL enabled)
@@ -814,20 +821,22 @@ public:
                 zero_floats((float *)out_s.pBuffer, (size_t)n * ch);
             }
         }
-        out->ValidFrameCount = n;
+        if (!fx_poke_u32(&out->ValidFrameCount, n)) return;
         if (__builtin_expect(__atomic_load_n(&dirty_, __ATOMIC_ACQUIRE), 0)) sync_params_slow();
         if (!enabled || static_cast<D *>(this)->idle()) {
-            out->BufferFlags = in_s.BufferFlags;
+            fx_poke_u32((UINT32 *)&out->BufferFlags, (UINT32)in_s.BufferFlags);
             return;
         }
-        out->BufferFlags = 1 /* XAPO_BUFFER_VALID */;
+        if (!fx_poke_u32((UINT32 *)&out->BufferFlags, 1u /* XAPO_BUFFER_VALID */)) return;
         /* a program may call this itself: its samples are copied in and out on the stack */
         float x[FX_CHUNK], *o = (float *)out_s.pBuffer;
-        for (UINT32 k = 0, step = FX_CHUNK / ch; k < n; k += step, o += (size_t)step * ch) {
+        for (UINT32 k = 0, step = FX_CHUNK / ch; k < n; ) {
             UINT32 m = n - k < step ? n - k : step;
             copy_floats(x, o, (size_t)m * ch);
             static_cast<D *>(this)->run(x, m, ch, valid_in);
             copy_floats(o, x, (size_t)m * ch);
+            k += m;
+            o += (size_t)m * ch;
         }
     }
 };

@@ -776,8 +776,13 @@ DWORD server_call(MIDL_STUB_DESC_ const *desc, const uint8_t *types, const uint8
     }
     DWORD st = 0;
     bool unmarshal_failed = false;
-    if (!ndr_buf_readable(msg->Buffer, msg->BufferLength)) st = RPC_X_BAD_STUB_DATA;
-    else if ((uintptr_t)msg->Buffer & 7) st = RPC_S_INTERNAL_ERROR;
+    void *in_buf = nullptr;
+    unsigned in_len = 0;
+    if (!tt_peek_copy(&in_buf, &msg->Buffer, sizeof(in_buf)) ||
+        !tt_peek_copy(&in_len, &msg->BufferLength, sizeof(in_len)) ||
+        !ndr_buf_readable(in_buf, in_len))
+        st = RPC_X_BAD_STUB_DATA;
+    else if ((uintptr_t)in_buf & 7) st = RPC_S_INTERNAL_ERROR;
     /* [in] parameters */
     if (!st) {
         Eng e(&m, M_UNMARSHAL);
@@ -785,10 +790,14 @@ DWORD server_call(MIDL_STUB_DESC_ const *desc, const uint8_t *types, const uint8
         e.checks = &c.checks;
         e.log = &c.log;
         if (pr.oi_flags & OI_FULL_PTR) e.full = &c.full;
-        m.Buffer = m.BufferStart = (uint8_t *)msg->Buffer;
-        m.BufferEnd = m.Buffer + msg->BufferLength;
+        m.Buffer = m.BufferStart = (uint8_t *)in_buf;
+        m.BufferEnd = m.Buffer + in_len;
         /* an explicit primitive handle is the call's binding */
-        if (pr.handle && pr.handle[0] == FC_BIND_PRIMITIVE) *(void **)(c.frame + u16(pr.handle + 2)) = msg->Handle;
+        if (pr.handle && pr.handle[0] == FC_BIND_PRIMITIVE) {
+            void *h = nullptr;
+            if (!tt_peek_copy(&h, &msg->Handle, sizeof(h))) e.fail(RPC_X_BAD_STUB_DATA);
+            else *(void **)(c.frame + u16(pr.handle + 2)) = h;
+        }
         for (unsigned i = 0; i < pr.nparams && !e.err; i++) if (pr.p[i].attr & P_IN) do_param(e, c, pr.p[i]);
         e.finish_checks();
         c.checks.clear();
@@ -838,9 +847,16 @@ DWORD server_call(MIDL_STUB_DESC_ const *desc, const uint8_t *types, const uint8
                 { tt::AppCall app; hr = chan->GetBuffer(msg, *iid); }
                 if (hr < 0) st = (DWORD)hr;
                 else {
-                    buf = (uint8_t *)msg->Buffer;
-                    if (len && (!buf || msg->BufferLength < len || !ndr_buf_writable(buf, len)))
+                    void *out_buf = nullptr;
+                    unsigned out_len = 0;
+                    if (!tt_peek_copy(&out_buf, &msg->Buffer, sizeof(out_buf)) ||
+                        !tt_peek_copy(&out_len, &msg->BufferLength, sizeof(out_len)))
                         st = RPC_S_OUT_OF_MEMORY;
+                    else {
+                        buf = (uint8_t *)out_buf;
+                        if (len && (!buf || out_len < len || !ndr_buf_writable(buf, len)))
+                            st = RPC_S_OUT_OF_MEMORY;
+                    }
                 }
             } else {
                 buf = (uint8_t *)rpc_alloc_buf(len + 8);

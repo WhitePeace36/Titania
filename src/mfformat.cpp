@@ -1789,9 +1789,15 @@ static WINAPI HRESULT tt_MFCreateAMMediaTypeFromMFMediaType(IMFMediaType_ *t, GU
     return S_OK;
 }
 
+static inline __attribute__((always_inline)) bool mf_peek_field(const BYTE *block, size_t off, void *dst, size_t n)
+{
+    uintptr_t a = (uintptr_t)block, p = a + off;
+    return p >= a && tt_probe_peek_copy(dst, (const void *)p, n);
+}
+
 /* Validate that a DirectShow/MF format block buffer is large enough and self-consistent. Windows 11: GUID_NULL
  * (no format type) takes any block, an unknown format type is MF_E_UNSUPPORTED_FORMAT. */
-static WINAPI HRESULT tt_MFValidateMediaTypeSize(GUID format_type, BYTE *block, UINT32 size)
+static WINAPI TT_NOSP HRESULT tt_MFValidateMediaTypeSize(GUID format_type, BYTE *block, UINT32 size)
 {
     static const GUID null_guid = {};
     if (size && !block) return E_INVALIDARG;
@@ -1802,44 +1808,45 @@ static WINAPI HRESULT tt_MFValidateMediaTypeSize(GUID format_type, BYTE *block, 
     if (format_type == FORMAT_WaveFormatEx) {
         if (size < 16) return MF_E_INVALIDMEDIATYPE;
         WORD tag = 0;
-        memcpy(&tag, block, 2);
+        if (!mf_peek_field(block, 0, &tag, 2)) return E_POINTER;
         if (tag == 1 /* WAVE_FORMAT_PCM */ && size == 16) return S_OK;
         if (size < 18) return MF_E_INVALIDMEDIATYPE;
         WORD extra = 0;
-        memcpy(&extra, block + 16, 2);
+        if (!mf_peek_field(block, 16, &extra, 2)) return E_POINTER;
         return extra <= size - 18 ? S_OK : MF_E_INVALIDMEDIATYPE;
     }
     if (format_type == FORMAT_VideoInfo_) {
         if (size < sizeof(VIDEOINFOHEADER_)) return MF_E_INVALIDMEDIATYPE;
         DWORD bisz = 0;
-        memcpy(&bisz, block + offsetof(VIDEOINFOHEADER_, bmi), 4);
+        if (!mf_peek_field(block, offsetof(VIDEOINFOHEADER_, bmi), &bisz, 4)) return E_POINTER;
         if (bisz < sizeof(BITMAPINFOHEADER_) || bisz > size - offsetof(VIDEOINFOHEADER_, bmi)) return MF_E_INVALIDMEDIATYPE;
         return S_OK;
     }
     if (format_type == FORMAT_VideoInfo2_) {
         if (size < sizeof(VIDEOINFOHEADER2_)) return MF_E_INVALIDMEDIATYPE;
         DWORD bisz = 0;
-        memcpy(&bisz, block + offsetof(VIDEOINFOHEADER2_, bmi), 4);
+        if (!mf_peek_field(block, offsetof(VIDEOINFOHEADER2_, bmi), &bisz, 4)) return E_POINTER;
         if (bisz < sizeof(BITMAPINFOHEADER_) || bisz > size - offsetof(VIDEOINFOHEADER2_, bmi)) return MF_E_INVALIDMEDIATYPE;
         return S_OK;
     }
     if (format_type == FORMAT_MPEGVideo_) {
         if (size < MPEG1_HEADER) return MF_E_INVALIDMEDIATYPE;
         DWORD cb_seq = 0;
-        memcpy(&cb_seq, block + offsetof(MPEG1VIDEOINFO_, cb_sequence_header), 4);
+        if (!mf_peek_field(block, offsetof(MPEG1VIDEOINFO_, cb_sequence_header), &cb_seq, 4)) return E_POINTER;
         return cb_seq <= size - MPEG1_HEADER ? S_OK : MF_E_INVALIDMEDIATYPE;
     }
     if (format_type == FORMAT_MPEG2Video_) {
         if (size < MPEG2_HEADER) return MF_E_INVALIDMEDIATYPE;
         DWORD cb_seq = 0;
-        memcpy(&cb_seq, block + offsetof(MPEG2VIDEOINFO_, cb_sequence_header), 4);
+        if (!mf_peek_field(block, offsetof(MPEG2VIDEOINFO_, cb_sequence_header), &cb_seq, 4)) return E_POINTER;
         return cb_seq <= size - MPEG2_HEADER ? S_OK : MF_E_INVALIDMEDIATYPE;
     }
     if (format_type == FORMAT_MFVideoFormat_) {
         if (size < sizeof(MFVIDEOFORMAT_)) return MF_E_INVALIDMEDIATYPE;
         DWORD fsz = 0, pal = 0;
-        memcpy(&fsz, block, 4);
-        memcpy(&pal, block + offsetof(MFVIDEOFORMAT_, surface.palette_entries), 4);
+        if (!mf_peek_field(block, 0, &fsz, 4) ||
+            !mf_peek_field(block, offsetof(MFVIDEOFORMAT_, surface.palette_entries), &pal, 4))
+            return E_POINTER;
         if (fsz < sizeof(MFVIDEOFORMAT_) || fsz > size) return MF_E_INVALIDMEDIATYPE;
         if (PALETTE_OFFSET + ((uint64_t)pal + 1) * 4 > fsz) return MF_E_INVALIDMEDIATYPE;
         return S_OK;

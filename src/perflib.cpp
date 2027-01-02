@@ -420,6 +420,16 @@ static void append_multi_counters(std::vector<BYTE> &out, const std::vector<Perf
     pad_to_8(out);
 }
 
+static std::u16string_view ident_name_view(const BYTE *entry_ptr, ULONG entry_size)
+{
+    if (entry_size <= sizeof(PerfCounterIdentifier)) return {};
+    size_t max_w = (entry_size - sizeof(PerfCounterIdentifier)) / sizeof(WCHAR);
+    const char16_t *p = reinterpret_cast<const char16_t *>(entry_ptr + sizeof(PerfCounterIdentifier));
+    size_t len = 0;
+    while (len < max_w && p[len]) len++;
+    return std::u16string_view(p, len);
+}
+
 static bool extract_ident_name(const BYTE *entry_ptr, ULONG entry_size, std::u16string &out)
 {
     out.clear();
@@ -818,6 +828,31 @@ static WINAPI ULONG tt_PerfCloseQueryHandle(HANDLE hQuery)
     return ERROR_SUCCESS;
 }
 
+static void rollback_added_locked(Query *q, const BYTE *base, DWORD end_off)
+{
+    bool erased = false;
+    DWORD off = 0;
+    while (off < end_off) {
+        PerfCounterIdentifier id;
+        memcpy(&id, base + off, sizeof id);
+        if (id.Status == ERROR_SUCCESS) {
+            std::u16string_view iname = ident_name_view(base + off, id.Size);
+            for (auto it = q->items.begin(); it != q->items.end(); ++it) {
+                if (it->set_guid == id.CounterSetGuid && it->counter_id == id.CounterId &&
+                    it->instance_id == id.InstanceId && tt_u16_ieq(it->instance_name, iname)) {
+                    q->items.erase(it);
+                    erased = true;
+                    break;
+                }
+            }
+        }
+        off += id.Size;
+    }
+    if (erased) {
+        for (size_t i = 0; i < q->items.size(); i++) q->items[i].index = (ULONG)i;
+    }
+}
+
 static WINAPI ULONG tt_PerfAddCounters(HANDLE hQuery, PerfCounterIdentifier *pCounters, DWORD cbCounters)
 {
     if (!pCounters || cbCounters < sizeof(PerfCounterIdentifier))
@@ -826,9 +861,10 @@ static WINAPI ULONG tt_PerfAddCounters(HANDLE hQuery, PerfCounterIdentifier *pCo
         return ERR_INVALID_PARAMETER;
     if (!tt::try_alloc_probe(cbCounters)) return ERR_OUTOFMEMORY;
     std::vector<BYTE> local(cbCounters);
-    memcpy(local.data(), pCounters, cbCounters);
+    if (!tt_peek_copy(local.data(), pCounters, cbCounters)) return ERR_NOACCESS;
     if (!validate_ident_buffer(local.data(), cbCounters)) return ERR_INVALID_PARAMETER;
 
+    bool any_added = false;
     {
         tt::SysvScopedLock l(perf_lock);
         Query *q = query_locked(hQuery);
@@ -841,7 +877,10 @@ static WINAPI ULONG tt_PerfAddCounters(HANDLE hQuery, PerfCounterIdentifier *pCo
             memcpy(&id, base + off, sizeof id);
             ULONG entry_sz = id.Size;
             std::u16string iname;
-            if (!extract_ident_name(base + off, entry_sz, iname)) return ERR_OUTOFMEMORY;
+            if (!extract_ident_name(base + off, entry_sz, iname)) {
+                if (any_added) rollback_added_locked(q, base, off);
+                return ERR_OUTOFMEMORY;
+            }
 
             Counterset *cs = find_any_set_locked(id.CounterSetGuid);
             if (!cs) {
@@ -891,8 +930,12 @@ static WINAPI ULONG tt_PerfAddCounters(HANDLE hQuery, PerfCounterIdentifier *pCo
             item.instance_id = id.InstanceId;
             item.instance_name = std::move(iname);
             item.index = (ULONG)q->items.size();
-            if (!tt::try_vec_grow(q->items, q->items.size() + 1)) return ERR_OUTOFMEMORY;
+            if (!tt::try_vec_grow(q->items, q->items.size() + 1)) {
+                if (any_added) rollback_added_locked(q, base, off);
+                return ERR_OUTOFMEMORY;
+            }
             q->items.push_back(std::move(item));
+            any_added = true;
 
             id.Status = ERROR_SUCCESS;
             id.Index = q->items.back().index;
@@ -900,7 +943,14 @@ static WINAPI ULONG tt_PerfAddCounters(HANDLE hQuery, PerfCounterIdentifier *pCo
             off += entry_sz;
         }
     }
-    memcpy(pCounters, local.data(), cbCounters);
+    if (!tt_poke_copy(pCounters, local.data(), cbCounters)) {
+        if (any_added) {
+            tt::SysvScopedLock l(perf_lock);
+            if (Query *q = query_locked(hQuery))
+                rollback_added_locked(q, local.data(), cbCounters);
+        }
+        return ERR_NOACCESS;
+    }
     return ERROR_SUCCESS;
 }
 
@@ -912,9 +962,10 @@ static WINAPI ULONG tt_PerfDeleteCounters(HANDLE hQuery, PerfCounterIdentifier *
         return ERR_INVALID_PARAMETER;
     if (!tt::try_alloc_probe(cbCounters)) return ERR_OUTOFMEMORY;
     std::vector<BYTE> local(cbCounters);
-    memcpy(local.data(), pCounters, cbCounters);
+    if (!tt_peek_copy(local.data(), pCounters, cbCounters)) return ERR_NOACCESS;
     if (!validate_ident_buffer(local.data(), cbCounters)) return ERR_INVALID_PARAMETER;
 
+    std::vector<QueryItem> removed;
     {
         tt::SysvScopedLock l(perf_lock);
         Query *q = query_locked(hQuery);
@@ -926,13 +977,18 @@ static WINAPI ULONG tt_PerfDeleteCounters(HANDLE hQuery, PerfCounterIdentifier *
             PerfCounterIdentifier id;
             memcpy(&id, base + off, sizeof id);
             ULONG entry_sz = id.Size;
-            std::u16string iname;
-            if (!extract_ident_name(base + off, entry_sz, iname)) return ERR_OUTOFMEMORY;
+            std::u16string_view iname = ident_name_view(base + off, entry_sz);
 
             bool erased = false;
             for (auto it = q->items.begin(); it != q->items.end(); ++it) {
                 if (it->set_guid == id.CounterSetGuid && it->counter_id == id.CounterId &&
-                    it->instance_id == id.InstanceId && u16_ieq(it->instance_name, iname)) {
+                    it->instance_id == id.InstanceId && tt_u16_ieq(it->instance_name, iname)) {
+                    if (!tt::try_vec_grow(removed, removed.size() + 1)) {
+                        for (QueryItem &r : removed) q->items.push_back(std::move(r));
+                        for (size_t i = 0; i < q->items.size(); i++) q->items[i].index = (ULONG)i;
+                        return ERR_OUTOFMEMORY;
+                    }
+                    removed.push_back(std::move(*it));
                     q->items.erase(it);
                     erased = true;
                     break;
@@ -946,7 +1002,32 @@ static WINAPI ULONG tt_PerfDeleteCounters(HANDLE hQuery, PerfCounterIdentifier *
             off += entry_sz;
         }
     }
-    memcpy(pCounters, local.data(), cbCounters);
+    if (!tt_poke_copy(pCounters, local.data(), cbCounters)) {
+        if (!removed.empty()) {
+            tt::SysvScopedLock l(perf_lock);
+            if (Query *q = query_locked(hQuery)) {
+                bool restored = false;
+                for (QueryItem &r : removed) {
+                    bool dup = false;
+                    for (const QueryItem &ex : q->items) {
+                        if (ex.set_guid == r.set_guid && ex.counter_id == r.counter_id &&
+                            ex.instance_id == r.instance_id && u16_ieq(ex.instance_name, r.instance_name)) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup && tt::try_vec_grow(q->items, q->items.size() + 1)) {
+                        q->items.push_back(std::move(r));
+                        restored = true;
+                    }
+                }
+                if (restored) {
+                    for (size_t i = 0; i < q->items.size(); i++) q->items[i].index = (ULONG)i;
+                }
+            }
+        }
+        return ERR_NOACCESS;
+    }
     return ERROR_SUCCESS;
 }
 

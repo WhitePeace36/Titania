@@ -1009,9 +1009,16 @@ static WINAPI DWORD tt_BluetoothRemoveDevice(const BLUETOOTH_ADDRESS_ *pAddress)
     return ERR_NOT_FOUND_;
 }
 
+static inline bool bth_dev_info_valid(const BLUETOOTH_DEVICE_INFO_ *pbtdi)
+{
+    DWORD sz = 0;
+    return pbtdi && tt_mem_readable(pbtdi, sizeof(*pbtdi)) &&
+           tt_peek_u32(&pbtdi->dwSize, &sz) && sz == sizeof(*pbtdi);
+}
+
 static WINAPI DWORD tt_BluetoothUpdateDeviceRecord(const BLUETOOTH_DEVICE_INFO_ *pbtdi)
 {
-    if (!pbtdi || !tt_mem_readable(pbtdi, sizeof(*pbtdi)) || pbtdi->dwSize != sizeof(*pbtdi))
+    if (!bth_dev_info_valid(pbtdi))
         return ERROR_INVALID_PARAMETER;
     return ERR_NOT_FOUND_;
 }
@@ -1110,7 +1117,7 @@ static WINAPI DWORD tt_BluetoothAuthenticateDevice(HANDLE hwndParent, HANDLE hRa
                                                    BLUETOOTH_DEVICE_INFO_ *pbtdi, WCHAR *pszPasskey, ULONG ulPasskeyLength)
 {
     (void)hwndParent; (void)hRadio; (void)pszPasskey; (void)ulPasskeyLength;
-    if (!pbtdi || !tt_mem_readable(pbtdi, sizeof(*pbtdi)) || pbtdi->dwSize != sizeof(*pbtdi))
+    if (!bth_dev_info_valid(pbtdi))
         return ERROR_INVALID_PARAMETER;
     return ERR_CANCELLED_;
 }
@@ -1119,7 +1126,7 @@ static WINAPI DWORD tt_BluetoothAuthenticateDeviceEx(HANDLE hwndParent, HANDLE h
                                                      BLUETOOTH_DEVICE_INFO_ *pbtdi, void *pbtOobData, DWORD authReq)
 {
     (void)hwndParent; (void)hRadio; (void)pbtOobData; (void)authReq;
-    if (!pbtdi || !tt_mem_readable(pbtdi, sizeof(*pbtdi)) || pbtdi->dwSize != sizeof(*pbtdi))
+    if (!bth_dev_info_valid(pbtdi))
         return ERROR_INVALID_PARAMETER;
     return ERR_CANCELLED_;
 }
@@ -1154,7 +1161,7 @@ static WINAPI DWORD tt_BluetoothAuthenticationAgent(void *a1, void *a2, void *a3
 static WINAPI DWORD tt_BluetoothSendAuthenticationResponse(HANDLE hRadio, const BLUETOOTH_DEVICE_INFO_ *pbtdi, WCHAR *pszPasskey)
 {
     (void)hRadio; (void)pszPasskey;
-    if (!pbtdi || !tt_mem_readable(pbtdi, sizeof(*pbtdi)) || pbtdi->dwSize != sizeof(*pbtdi))
+    if (!bth_dev_info_valid(pbtdi))
         return ERROR_INVALID_PARAMETER;
     return ERR_NOT_FOUND_;
 }
@@ -1249,8 +1256,7 @@ static WINAPI DWORD tt_BluetoothSetServiceState(HANDLE hRadio, const BLUETOOTH_D
                                                 const GUID_BT_ *pGuidService, DWORD dwServiceFlags)
 {
     (void)hRadio; (void)dwServiceFlags;
-    if (!pbtdi || !pGuidService || !tt_mem_readable(pbtdi, sizeof(*pbtdi)) ||
-        pbtdi->dwSize != sizeof(*pbtdi) || !tt_mem_readable(pGuidService, sizeof(*pGuidService)))
+    if (!bth_dev_info_valid(pbtdi) || !pGuidService || !tt_mem_readable(pGuidService, sizeof(*pGuidService)))
         return ERROR_INVALID_PARAMETER;
     return ERR_NOT_FOUND_;
 }
@@ -1335,7 +1341,7 @@ static WINAPI BOOL   tt_BluetoothFindServiceClose(HANDLE h)
 static WINAPI BOOL tt_BluetoothDisplayDeviceProperties(HANDLE hwndParent, BLUETOOTH_DEVICE_INFO_ *pbtdi)
 {
     (void)hwndParent;
-    if (!pbtdi || !tt_mem_readable(pbtdi, sizeof(*pbtdi)) || pbtdi->dwSize != sizeof(*pbtdi)) {
+    if (!bth_dev_info_valid(pbtdi)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -1585,7 +1591,8 @@ static WINAPI DWORD tt_BthpEnableAllServices(HANDLE hRadio, const BLUETOOTH_DEVI
         bth_raise_av(0, pbtdi);
         return ERROR_INVALID_PARAMETER;
     }
-    if (pbtdi->dwSize != sizeof(*pbtdi)) return ERROR_INVALID_PARAMETER;
+    DWORD sz = 0;
+    if (!tt_peek_u32(&pbtdi->dwSize, &sz) || sz != sizeof(*pbtdi)) return ERROR_INVALID_PARAMETER;
     return ERR_NOT_FOUND_;
 }
 static WINAPI DWORD tt_BthpEnableConnectableAndDiscoverable(HANDLE hRadio, BOOL conn, BOOL disc)
@@ -1720,13 +1727,17 @@ static WINAPI DWORD tt_InstallIncomingComPort(void *a1, void *a2)
 }
 static WINAPI BOOL  tt_ShouldForceAuthentication(const BLUETOOTH_DEVICE_INFO_ *pbtdi)
 {
-    if (!pbtdi || !tt_mem_readable(pbtdi, sizeof(*pbtdi)) || pbtdi->dwSize != sizeof(*pbtdi)) {
+    DWORD sz = 0, auth = 0, cod = 0;
+    if (!pbtdi || !tt_mem_readable(pbtdi, sizeof(*pbtdi)) ||
+        !tt_peek_u32(&pbtdi->dwSize, &sz) || sz != sizeof(*pbtdi) ||
+        !tt_peek_u32((const DWORD *)&pbtdi->fAuthenticated, &auth) ||
+        !tt_peek_u32(&pbtdi->ulClassofDevice, &cod)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (pbtdi->fAuthenticated) return FALSE;
+    if (auth) return FALSE;
     /* HID peripherals (Major Device Class 0x05) require forced authentication */
-    DWORD major_class = (pbtdi->ulClassofDevice >> 8) & 0x1Fu;
+    DWORD major_class = (cod >> 8) & 0x1Fu;
     return major_class == 0x05u ? TRUE : FALSE;
 }
 

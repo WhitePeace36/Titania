@@ -11757,6 +11757,22 @@ run "test_h89_p3_com44_1440 (Bug Hunt 89 P3 COM44 H84-AV-12 Wave 44 + H87-PRF-06
 run "test_h89_p3_com47_1440 (Bug Hunt 89 P3 COM47 H84-AV-12 Wave 47 + H87-PRF-06: final 3 COM TUs dxcore, xaudio2_hrtf & amd_ags fault-safe COM/export probes, rollback, padding zeroing & XMM6-15)" "TEST_H89_P3_COM47_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null prlimit --core=1 ../titania test_h89_p3_com47_1440.exe
 run "test_h88_p3_com39_1440 (Bug Hunt 88 P3 COM39 H84-AV-12 Wave 39 + H87-PRF-06: fault-safe COM/pointer/scalar/struct out-params, multi-out non-clobber, zero ref/lock leaks & XMM6-15 across mfsource, mfbuffer, mf_video_classes & mfdxgi)" "TEST_H88_P3_COM39_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null prlimit --core=1 ../titania test_h88_p3_com39_1440.exe
 run "test_vrr_present_mode_1440 (VRR-aware Vulkan present mode: titania_{hwnd,surface}_vrr_active, wp_presentation refresh 0 vs >0, synthetic DRM VRR_ENABLED seed, XMM6-15 preservation)" "TEST_VRR_PRESENT_MODE_1440 OK" sh -c 'D=$(mktemp -d /tmp/titania-vrr-test.XXXXXX); trap "rm -rf \"$D\"" EXIT; mkdir -p "$D/card0-HEADLESS-1"; printf "1\n" >"$D/card0-HEADLESS-1/vrr_enabled"; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_vrr_present_mode_1440.exe && env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_TEST_HOOKS=1 TITANIA_DRM_ROOT="$D" prlimit --core=1 ../titania test_vrr_present_mode_1440.exe --drm-vrr-on'
+run "test_h90_p0_av1_1440 (Bug Hunt 90 P0+P1 AV1: WIC unsigned CopyPixels bands/tiles, XAudio2 FX clamped chunk + poke, NDR server_call TOCTOU, MFValidateMediaTypeSize probes, perflib peek/poke, bluetooth dwSize peek, >32 KiB URI validate)" "TEST_H90_P0_AV1_1440 OK" sh -c 'env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null prlimit --core=1 ../titania test_h90_p0_av1_1440.exe && python3 -I -c "
+import os, subprocess, sys, tempfile
+with tempfile.TemporaryDirectory(prefix=\"tt-h90-uri-\") as td:
+    env = os.environ.copy()
+    env.update({\"WAYLAND_DISPLAY\": \"titania-none-%d\" % os.getpid(), \"PIPEWIRE_REMOTE\": \"titania-no-such-server\", \"TITANIA_STRICT\": \"1\", \"TITANIA_AUDIO\": \"null\", \"TITANIA_PREFIX\": td})
+    long_ok = \"h90longuri:\" + (\"a\" * 40000)
+    r1 = subprocess.run([\"../titania\", \"--open-uri\", long_ok], env=env, capture_output=True, text=True)
+    if r1.returncode == 2 or \"invalid URI\" in r1.stderr:
+        sys.stderr.write(\"H90-AV-14 FAIL: >32KiB valid URI rejected rc=%d err=%r\\n\" % (r1.returncode, r1.stderr[:300]))
+        sys.exit(1)
+    long_bad = long_ok + \"\\x7f\"
+    r2 = subprocess.run([\"../titania\", \"--open-uri\", long_bad], env=env, capture_output=True, text=True)
+    if r2.returncode != 2 or \"invalid URI\" not in r2.stderr:
+        sys.stderr.write(\"H90-AV-14 FAIL: >32KiB control-char URI not rejected rc=%d err=%r\\n\" % (r2.returncode, r2.stderr[:300]))
+        sys.exit(1)
+"'
 run "test_bodycam_p33_1440 (Bodycam Pass 33: builtin_view_fill init_block base, mapview_wrap rbx==0, clean Wine DOS stub, tt_sud_unwrap_caller ntdll.so .Lsvc_dispatch, TITANIA_EOS_DIAG=2 read-watchpoint probe)" "TEST_BODYCAM_P33_1440 OK" python3 -I -c '
 import os, re, shutil, signal, subprocess, sys, tempfile
 signal.signal(signal.SIGINT, signal.SIG_DFL)

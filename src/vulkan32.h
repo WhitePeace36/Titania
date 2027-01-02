@@ -442,7 +442,7 @@ static void vk32_gpl_record(VkDevice dev, const VkGraphicsPipelineCreateInfo *in
     if (!infos || !pipes) return;
     struct rec { uint64_t pipe, h; VkGraphicsPipelineLibraryFlagsEXT flags; uint8_t shard; };
     NTSTATUS pst = 0;
-    for (uint32_t off = 0; off < count; off += 64u) {
+    for (uint32_t off = 0; off < count; ) {
         rec batch[64];
         uint32_t lim = count - off < 64u ? count - off : 64u, got = 0, shard_mask = 0;
         bool bad = false;
@@ -480,6 +480,7 @@ static void vk32_gpl_record(VkDevice dev, const VkGraphicsPipelineCreateInfo *in
             }
         }
         if (bad) break;
+        off += lim;
     }
 }
 static void vk32_gpl_forget(VkDevice dev, VkPipeline p)
@@ -547,12 +548,15 @@ static vk32_cb_table *vk32_sec_cb_map(vk32_cb_shard &sh, bool create)
 }
 static void vk32_cb_record(VkDevice dev, const VkCommandBufferAllocateInfo *ai, const VkCommandBuffer *cbs)
 {
-    if (!ai || !cbs || ai->level != VK_COMMAND_BUFFER_LEVEL_SECONDARY || !ai->commandBufferCount) return;
+    if (!ai || !cbs || ai->level != VK_COMMAND_BUFFER_LEVEL_SECONDARY) return;
+    const uint32_t count = ai->commandBufferCount;
+    const VkCommandPool pool = ai->commandPool;
+    if (!count) return;
     struct rec { VkCommandBuffer cb; uint64_t h; uint8_t shard; };
     NTSTATUS pst = 0;
-    for (uint32_t off = 0; off < ai->commandBufferCount; off += 64u) {
+    for (uint32_t off = 0; off < count; ) {
         rec buf[64];
-        uint32_t lim = ai->commandBufferCount - off < 64u ? ai->commandBufferCount - off : 64u, got = 0, shard_mask = 0;
+        uint32_t lim = count - off < 64u ? count - off : 64u, got = 0, shard_mask = 0;
         bool bad = false;
         for (uint32_t i = 0; i < lim; i++) {
             VkCommandBuffer cb = VK_NULL_HANDLE;
@@ -575,9 +579,9 @@ static void vk32_cb_record(VkDevice dev, const VkCommandBufferAllocateInfo *ai, 
                     if (buf[i].shard != s) continue;
                     auto it = m->find(buf[i].cb);
                     if (it != m->end()) {
-                        it->second = { dev, ai->commandPool };
+                        it->second = { dev, pool };
                     } else if (tt::try_hash_insert_probe(*m)) {
-                        m->emplace(buf[i].cb, vk32_sec_cb_val{ dev, ai->commandPool });
+                        m->emplace(buf[i].cb, vk32_sec_cb_val{ dev, pool });
                         sh.bloom.add_hash_locked(buf[i].h >> 4);
                     }
                 }
@@ -586,6 +590,7 @@ static void vk32_cb_record(VkDevice dev, const VkCommandBufferAllocateInfo *ai, 
             }
         }
         if (bad) break;
+        off += lim;
     }
 }
 static void vk32_cb_forget(uint32_t count, const VkCommandBuffer *cbs)
@@ -593,7 +598,7 @@ static void vk32_cb_forget(uint32_t count, const VkCommandBuffer *cbs)
     if (!count || !cbs || !__atomic_load_n(&vk32_sec_cb_count, __ATOMIC_ACQUIRE)) return;
     struct rec { VkCommandBuffer cb; uint64_t h; uint8_t shard; };
     NTSTATUS pst = 0;
-    for (uint32_t off = 0; off < count; off += 64u) {
+    for (uint32_t off = 0; off < count; ) {
         rec buf[64];
         uint32_t lim = count - off < 64u ? count - off : 64u, got = 0, shard_mask = 0;
         bool bad = false;
@@ -625,6 +630,7 @@ static void vk32_cb_forget(uint32_t count, const VkCommandBuffer *cbs)
             }
         }
         if (bad || !__atomic_load_n(&vk32_sec_cb_count, __ATOMIC_ACQUIRE)) break;
+        off += lim;
     }
 }
 static void vk32_cb_forget_owner(VkDevice dev, VkCommandPool pool, bool match_pool)

@@ -386,15 +386,14 @@ bool tt_uri_is_reserved_host_scheme(const std::string &scheme)
 bool tt_uri_validate(const char *uri, std::string *scheme_out)
 {
     if (!uri || !*uri || uri[0] == '-') return false;
-    size_t len = strnlen(uri, 32769);
-    if (len < 3 || len > 32768) return false;
     size_t colon = std::string::npos;
-    for (size_t i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)uri[i];
+    size_t len = 0;
+    for (; uri[len]; len++) {
+        unsigned char c = (unsigned char)uri[len];
         if (c < 0x20 || c == 0x7f) return false;
-        if (colon == std::string::npos && c == ':') colon = i;
+        if (colon == std::string::npos && c == ':') colon = len;
     }
-    if (colon == std::string::npos || colon < 2 || colon > 64) return false;
+    if (len < 3 || colon == std::string::npos || colon < 2 || colon > 64) return false;
     std::string scheme;
     scheme.reserve(colon);
     for (size_t i = 0; i < colon; i++)

@@ -1412,6 +1412,9 @@ public:
         /* tiles of at most 64Ki pixels and 1 MiB of source/dest per row, bands of rows up to 1 MiB: a wide
          * source (2^28 pixels of 128 bpp is a 4 GiB row) never needs a 32-bit stride it cannot have
          * or a giant buffer. Tile widths are multiples of 8 pixels: each starts on a destination byte. */
+        if ((uint64_t)r.X + (UINT)r.Width > (uint64_t)INT_MAX + 1 ||
+            (uint64_t)r.Y + (UINT)r.Height > (uint64_t)INT_MAX + 1)
+            return WIC_E_OVERFLOW;
         UINT drb_full = wic_row_bytes(dpf->bpp, r.Width);
         uint64_t dspan = (uint64_t)stride * (uint64_t)(r.Height - 1) + drb_full;
         if (dspan > SIZE_MAX || !tt_mem_writable(buf, (size_t)dspan)) return E_INVALIDARG;
@@ -1426,12 +1429,12 @@ public:
         tt::UnwindUndo tmp_undo(tmp, tt_heap_free);
         tt::Box<wic_buf> dst_tmp;
         if (!dst_tmp || !dst_tmp->alloc((size_t)dtstride * band)) { tmp_undo.end(); tt_heap_free(tmp); return E_OUTOFMEMORY; }
-        for (UINT x = 0; x < (UINT)r.Width; x += tw) {
+        for (UINT x = 0; x < (UINT)r.Width; ) {
             UINT n = std::min<UINT>(tw, (UINT)r.Width - x);
             UINT drow = wic_row_bytes(dpf->bpp, n);
-            for (INT y = 0; y < r.Height; y += band) {
-                UINT rows = std::min<UINT>(band, r.Height - y);
-                WICRect sr = { r.X + (INT)x, r.Y + y, (INT)n, (INT)rows };
+            for (UINT y = 0; y < (UINT)r.Height; ) {
+                UINT rows = std::min<UINT>(band, (UINT)r.Height - y);
+                WICRect sr = { (INT)((UINT)r.X + x), (INT)((UINT)r.Y + y), (INT)n, (INT)rows };
                 { tt::AppCall app; hr = src->CopyPixels(&sr, sstride, sstride * rows, tmp); }
                 if (FAILED(hr)) { tmp_undo.end(); tt_heap_free(tmp); return hr; }
                 if (dpf->bpp < 8) memset(dst_tmp->p, 0, (size_t)dtstride * rows);
@@ -1449,7 +1452,9 @@ public:
                         }
                     }
                 }
+                y += rows;
             }
+            x += n;
         }
         tmp_undo.end();
         tt_heap_free(tmp);

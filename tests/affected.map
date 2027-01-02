@@ -31599,3 +31599,15 @@ src/wayland_internal.h                 ^test_vrr_present_mode_1440\b
 src/user32_display.cpp                 ^test_vrr_present_mode_1440\b
 src/vulkan.cpp                         ^test_vrr_present_mode_1440\b
 tests/test_vrr_present_mode_1440.c     ^test_vrr_present_mode_1440\b
+
+# test_h90_p0_av1_1440: Bug Hunt 90 P0+P1 AV/Overflow/TOCTOU Batch 1 (H90-AV-02/03/05/06/08/12/13/14)
+src/wic.cpp                            ^test_h90_p0_av1_1440\b
+src/xaudio2_fx.cpp                     ^test_h90_p0_av1_1440\b
+src/vulkan32.h                         ^test_h90_p0_av1_1440\b
+src/vulkan.cpp                         ^test_h90_p0_av1_1440\b
+src/ndr_call.cpp                       ^test_h90_p0_av1_1440\b
+src/mfformat.cpp                       ^test_h90_p0_av1_1440\b
+src/perflib.cpp                        ^test_h90_p0_av1_1440\b
+src/bluetooth_bth.cpp                  ^test_h90_p0_av1_1440\b
+src/uri_handler.cpp                    ^test_h90_p0_av1_1440\b
+tests/test_h90_p0_av1_1440.c           ^test_h90_p0_av1_1440\b
