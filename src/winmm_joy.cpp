@@ -14,6 +14,7 @@
 #include "util/pad_layout.h"
 #include "util/plain_lock.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 
 namespace {
 
@@ -105,7 +106,7 @@ UINT caps_w(UINT_PTR id, JOYCAPSW *c, UINT size)
     if (id >= MAX_JOY) return tt_poke_copy(c, &out, size) ? MMSYSERR_NODRIVER : MMSYSERR_INVALPARAM;
     tt_joy_info j;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         refresh();
         if (!slots[id].id || slots[id].unplugged || !tt_joy_info_of(slots[id].id, &j))
             return tt_poke_copy(c, &out, size) ? JOYERR_PARMS : MMSYSERR_INVALPARAM;
@@ -146,7 +147,7 @@ UINT pos_ex(UINT id, JOYINFOEX *info)
     uint32_t joy;
     UINT threshold;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         refresh();
         if (!slots[id].id) return JOYERR_PARMS;
         if (slots[id].unplugged) return JOYERR_UNPLUGGED;
@@ -222,7 +223,7 @@ void WINAPI capture_timer(HWND hwnd, UINT, UINT_PTR timer, DWORD)
         BOOL changed;
         UINT t;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             Slot &s = slots[id];
             if (s.capture != hwnd || s.timer != timer) continue;
             before = s.last; changed = s.changed; t = s.threshold;
@@ -236,7 +237,7 @@ void WINAPI capture_timer(HWND hwnd, UINT, UINT_PTR timer, DWORD)
         UINT diff = (now.wButtons ^ before.wButtons) & 0xF;
         if (diff & now.wButtons) send(hwnd, MM_JOY1BUTTONDOWN + id, (WPARAM)((diff & now.wButtons) << 8 | now.wButtons), xy);
         if (diff & before.wButtons) send(hwnd, MM_JOY1BUTTONUP + id, (WPARAM)((diff & before.wButtons) << 8 | now.wButtons), xy);
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (slots[id].capture == hwnd) slots[id].last = now;
     }
 }
@@ -246,13 +247,13 @@ void WINAPI capture_timer(HWND hwnd, UINT, UINT_PTR timer, DWORD)
 uint32_t tt_joy_winmm_id(unsigned id)
 {
     if (id >= MAX_JOY) return 0;
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     refresh();
     return slots[id].unplugged ? 0 : slots[id].id;
 }
 int tt_joy_winmm_index(uint32_t joy_id)
 {
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     refresh();
     for (unsigned i = 0; i < MAX_JOY; i++) if (slots[i].id == joy_id) return (int)i;
     return -1;
@@ -289,7 +290,7 @@ static WINAPI UINT tt_joyGetThreshold(UINT id, UINT *t)
     if (id >= MAX_JOY) return MMSYSERR_INVALPARAM;
     UINT out = 0;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         refresh();
         if (slots[id].unplugged) return MMSYSERR_INVALPARAM;
         out = slots[id].threshold;
@@ -299,7 +300,7 @@ static WINAPI UINT tt_joyGetThreshold(UINT id, UINT *t)
 static WINAPI UINT tt_joySetThreshold(UINT id, UINT t)
 {
     if (id >= MAX_JOY || t > 0xFFFF) return MMSYSERR_INVALPARAM;
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     refresh();
     if (slots[id].unplugged) return MMSYSERR_INVALPARAM;
     slots[id].threshold = t;
@@ -313,7 +314,7 @@ static WINAPI UINT tt_joySetCapture(HWND hwnd, UINT id, UINT period, BOOL change
     auto is_window = api<BOOL (WINAPI *)(HWND), "user32", "IsWindow">();
     if (!is_window(hwnd)) return JOYERR_PARMS;
     HWND before;
-    { tt::ScopedLock l(lock); before = slots[id].capture; }
+    { tt::SysvScopedLock l(lock); before = slots[id].capture; }
     bool gone = before && !is_window(before);   /* "or destroy the window to release the joystick automatically" (learn.microsoft.com, joySetCapture) */
     tt::UnwindUndo cap_undo(nullptr, [](void *p) {
         if (!p) return;
@@ -321,7 +322,7 @@ static WINAPI UINT tt_joySetCapture(HWND hwnd, UINT id, UINT period, BOOL change
         static_cast<Slot *>(p)->capturing = false;
     }, /*at_end=*/true);
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (gone && slots[id].capture == before) slots[id].capture = nullptr;
         if (slots[id].capture || slots[id].capturing) return JOYERR_NOCANDO;
         slots[id].capturing = true;
@@ -329,7 +330,7 @@ static WINAPI UINT tt_joySetCapture(HWND hwnd, UINT id, UINT period, BOOL change
     }
     JOYINFO first;
     if (pos(id, &first)) {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         slots[id].capturing = false;
         cap_undo.end();
         return JOYERR_UNPLUGGED;
@@ -337,13 +338,13 @@ static WINAPI UINT tt_joySetCapture(HWND hwnd, UINT id, UINT period, BOOL change
     UINT_PTR t = api<UINT_PTR (WINAPI *)(HWND, UINT_PTR, UINT, void (WINAPI *)(HWND, UINT, UINT_PTR, DWORD)), "user32", "SetTimer">()(
         hwnd, 0x7A4A0 + id, period, capture_timer);
     if (!t) {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         slots[id].capturing = false;
         cap_undo.end();
         return JOYERR_NOCANDO;
     }
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         slots[id].capturing = false;
         cap_undo.end();
         if (!slots[id].capture) {

@@ -7,6 +7,7 @@
 #include "util/sent_messages.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <atomic>
 #include <vector>
@@ -66,7 +67,7 @@ void call_back(uint32_t id, ULONG pbt, void *setting)
     tt_power_subscribe sub = {};
     {
         tt::NoSuspend region;
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         for (auto &e : listeners) if (e.id == id) sub = e.sub;
         if (!sub.cb) return;   /* unregistered meanwhile */
         running = id;
@@ -74,7 +75,7 @@ void call_back(uint32_t id, ULONG pbt, void *setting)
     }
     if (tt_code_callable((const void *)sub.cb)) { tt::AppCall app; sub.cb(sub.ctx, pbt, setting); }
     tt::NoSuspend region;
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     running = 0;
     undo.end();
     pthread_cond_broadcast(&changed);
@@ -96,7 +97,7 @@ void tell_setting(const Event &ev, const std::vector<Listener> &list)
         else if (e.slot) {   /* (a message still in the queue shows the new value too) */
             {
                 tt::NoSuspend region;
-                tt::ScopedLock l(lock);
+                tt::SysvScopedLock l(lock);
                 if (std::none_of(listeners.begin(), listeners.end(), [&](const Listener &x) { return x.id == e.id; })) continue;
                 memcpy(e.slot, &s, offsetof(tt_power_setting, data) + s.len);
             }
@@ -130,7 +131,7 @@ WINAPI DWORD tell(void *arg)
     tt::UnwindUndo teller_undo(nullptr, clear_teller, true);
     {
         tt::NoSuspend region;
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (teller_gen != my_gen || teller_state != 1) return 0;
         teller_state = 2;
         teller_undo.held((void *)my_gen);
@@ -140,7 +141,7 @@ WINAPI DWORD tell(void *arg)
         std::vector<Listener> list;
         {
             tt::NoSuspend region;
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (events.empty()) { teller_state = 0; teller = nullptr; teller_gen++; teller_undo.end(); pthread_cond_broadcast(&changed); return 0; }
             teller = tt_current();
             ev = events.front();
@@ -154,7 +155,7 @@ WINAPI DWORD tell(void *arg)
         }
         if (ev.pbt == TT_PBT_SETTING_CHANGE) tell_setting(ev, list); else tell_all(ev, list);
         tt::NoSuspend region;
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         told = ev.number;
         pthread_cond_broadcast(&changed);
     }
@@ -166,7 +167,7 @@ uint32_t queue(ULONG pbt, uint32_t only, const uint8_t *guid)
     tt::UnwindUndo spawn_undo(nullptr, clear_teller_spawn, true);
     uintptr_t my_gen = 0;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (!tt::try_vec_grow(events, events.size() + 1u)) return 0;
         ev.number = ++last_number;
         events.push_back(ev);
@@ -183,7 +184,7 @@ uint32_t queue(ULONG pbt, uint32_t only, const uint8_t *guid)
         spawn_undo.end();
         ho = tt::handle(t, TT_OBJ_THREAD);
     } else {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (teller_gen == my_gen && teller_state == 1) {
             teller_state = 0;
             teller_gen++;
@@ -201,7 +202,7 @@ uint64_t supply_read() { return 1ull << 32 | tt_power_status_refresh(); }
 uint32_t tt_power_new_id()
 {
     tt::NoSuspend region;
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     if (!tt::try_vec_grow(listeners, listeners.size() + 1u)) return 0;
     static uint32_t last;
     if (!++last) last = 1;   /* (0: no listener) */
@@ -215,7 +216,7 @@ void tt_power_listen(uint32_t id, const void *setting, HWND hwnd, tt_power_setti
     const bool supply = setting && is_supply(setting);
     {
         tt::NoSuspend region;
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         const auto it = std::find_if(listeners.begin(), listeners.end(), [&](const Listener &x) { return x.id == id; });
         if (it == listeners.end()) return;   /* another thread has ended the registration already */
         *it = e;
@@ -231,7 +232,7 @@ void tt_power_unlisten(uint32_t id)
 {
     if (!id) return;
     for (const uint64_t end = tt_monotonic_100ns() + 20000000;; tt::answer_sent_messages()) {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         std::erase_if(listeners, [&](const Listener &e) { return e.id == id; });
         if (running != id || teller == tt_current() || tt_monotonic_100ns() >= end || tt_process_only_exiter()) return;
         struct timespec ts;
@@ -248,7 +249,7 @@ void tt_power_wait_told(uint32_t number, int ms)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     int64_t deadline_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + (int64_t)ms * 1000000LL;
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     while ((int32_t)(told - number) < 0 && teller_state != 0 && !tt_process_only_exiter()) {
         if (!tt_cond_wait_look(&changed, &lock, deadline_ns)) break;
     }
@@ -256,7 +257,7 @@ void tt_power_wait_told(uint32_t number, int ms)
 bool tt_power_supply_wanted()
 {
     tt::NoSuspend region;
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     for (auto &e : listeners) if (!e.suspend && is_supply(e.guid)) return true;
     return false;
 }

@@ -17,6 +17,7 @@
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <limits.h>
 #include <new>
@@ -183,19 +184,19 @@ class ContextMenu final : public tt::Com<ContextMenu, IContextMenu3_> {
 
     tt::ComBoxNode<IShellFolder_s32> *pin_psf() const
     {
-        tt::ScopedLock l(site_mu_);
+        tt::SysvScopedLock l(site_mu_);
         if (psf_) psf_->pin();
         return psf_;
     }
     tt::ComBoxNode<IDataObject_s32> *pin_data() const
     {
-        tt::ScopedLock l(site_mu_);
+        tt::SysvScopedLock l(site_mu_);
         if (data_) data_->pin();
         return data_;
     }
     Pidl snapshot_folder() const
     {
-        tt::ScopedLock l(site_mu_);
+        tt::SysvScopedLock l(site_mu_);
         Pidl out;
         if (!folder_.empty() && tt::try_vec_grow(out, folder_.size()))
             out.assign(folder_.begin(), folder_.end());
@@ -238,7 +239,7 @@ class ContextMenu final : public tt::Com<ContextMenu, IContextMenu3_> {
             tt::ComBoxNode<IDataObject_s32> *old_data = nullptr;
             tt::ComBoxNode<IShellFolder_s32> *old_sf = nullptr;
             {
-                tt::ScopedLock l(o->site_mu_);
+                tt::SysvScopedLock l(o->site_mu_);
                 if (!dir.empty()) o->folder_ = std::move(dir);
                 if (next_sf) { old_sf = o->psf_; o->psf_ = next_sf; }
                 old_data = o->data_;
@@ -265,7 +266,7 @@ class ContextMenu final : public tt::Com<ContextMenu, IContextMenu3_> {
                 if (!next) return E_OUTOFMEMORY;
             }
             {
-                tt::ScopedLock l(o->site_mu_);
+                tt::SysvScopedLock l(o->site_mu_);
                 old = o->site_;
                 o->site_ = next;
             }
@@ -280,7 +281,7 @@ class ContextMenu final : public tt::Com<ContextMenu, IContextMenu3_> {
             tt::SelfPin<ContextMenu> pin(o);
             tt::ComBoxNode<tt::IUnknown> *cur = nullptr;
             {
-                tt::ScopedLock l(o->site_mu_);
+                tt::SysvScopedLock l(o->site_mu_);
                 cur = o->site_;
                 if (cur) cur->pin();
             }
@@ -388,7 +389,7 @@ public:
             if (set_default && end) set_default(menu, first + ID_OPEN, FALSE);
         }
         {
-            tt::ScopedLock l(site_mu_);
+            tt::SysvScopedLock l(site_mu_);
             cb_count_ = 0;
         }
         if (rest && cb()) {
@@ -397,7 +398,7 @@ public:
                 index = q.indexMenu;
                 UINT added = q.idCmdFirst - first - ID_CALLBACK;
                 {
-                    tt::ScopedLock l(site_mu_);
+                    tt::SysvScopedLock l(site_mu_);
                     cb_count_ = added;
                 }
                 end = ID_CALLBACK + added;
@@ -449,7 +450,7 @@ public:
         LPARAM cb_params = (is_unicode && snapex.lpParametersW) ? (LPARAM)snapex.lpParametersW : (LPARAM)snap.lpParameters;
         UINT cb_cnt = 0;
         {
-            tt::ScopedLock l(site_mu_);
+            tt::SysvScopedLock l(site_mu_);
             cb_cnt = cb_count_;
         }
         if (cb() && id >= ID_CALLBACK && id - ID_CALLBACK < cb_cnt)
@@ -482,7 +483,7 @@ public:
         const UINT base_type = type & ~4u;
         UINT cb_cnt = 0;
         {
-            tt::ScopedLock l(site_mu_);
+            tt::SysvScopedLock l(site_mu_);
             cb_cnt = cb_count_;
         }
         if (cb() && id >= ID_CALLBACK && id - ID_CALLBACK < cb_cnt) {
@@ -551,7 +552,7 @@ private:
             if (created) {
                 tt::ComBoxNode<IDataObject_s32> *discard = nullptr;
                 {
-                    tt::ScopedLock lk(site_mu_);
+                    tt::SysvScopedLock lk(site_mu_);
                     if (!data_) {
                         data_ = created;
                         data_->pin();
@@ -669,7 +670,7 @@ private:
                         cur = tt_shell::pidl_copy(p);
                         tt_CoTaskMemFree(p);
                         if (!cur.empty()) {
-                            tt::ScopedLock l(site_mu_);
+                            tt::SysvScopedLock l(site_mu_);
                             if (folder_.empty() && tt::try_vec_grow(folder_, cur.size()))
                                 folder_.assign(cur.begin(), cur.end());
                         }

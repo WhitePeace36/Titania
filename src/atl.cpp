@@ -41,6 +41,7 @@
 #include "util/try_alloc.h"
 #include "com.h"
 #include "com_server.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <ctype.h>
 #include <fcntl.h>
@@ -783,7 +784,7 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
         if (nul != std::string_view::npos) script = script.substr(0, nul);   /* a script in a file can hold a NUL: it ends there (Win11 26100) */
         std::vector<ReplPair> repl_snap;
         {
-            tt::ScopedLock lk(repl_lock_);
+            tt::SysvScopedLock lk(repl_lock_);
             if (!replacements_.empty()) {
                 if (!tt::try_vec_grow(repl_snap, replacements_.size())) return E_OUTOFMEMORY;
                 for (const auto &kv : replacements_) {
@@ -847,7 +848,7 @@ public:
         if (!peek_wstr_utf8(key, k, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
         k = upper_ascii(std::move(k));
         if (!peek_wstr_utf8(item, v, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
-        tt::ScopedLock lk(repl_lock_);
+        tt::SysvScopedLock lk(repl_lock_);
         auto it = replacements_.find(k);
         if (it != replacements_.end()) {
             it->second = std::move(v);
@@ -862,7 +863,7 @@ public:
     {
         std::map<std::string, std::string> old;
         {
-            tt::ScopedLock lk(repl_lock_);
+            tt::SysvScopedLock lk(repl_lock_);
             old.swap(replacements_);
         }
         return S_OK;
@@ -1071,7 +1072,7 @@ public:
             if (!next) return E_OUTOFMEMORY;
         }
         tt::ComBoxNode<tt::IUnknown> *old = nullptr;
-        { tt::ScopedLock lk(mu_); old = control_; control_ = next; }
+        { tt::SysvScopedLock lk(mu_); old = control_; control_ = next; }
         if (old) old->release();
         return S_OK;
     }
@@ -1132,7 +1133,7 @@ public:
     {
         if (!tt_probe_com_iface(pUnkControl, 3, true)) return E_INVALIDARG;
         tt::SelfPin<AxHostWindow> self_pin(this);
-        { tt::ScopedLock lk(mu_); hwnd_ = hWnd; }
+        { tt::SysvScopedLock lk(mu_); hwnd_ = hWnd; }
         HRESULT shr = set_control(pUnkControl);
         if (shr < 0) return shr;
         /* no window: no WM_NCDESTROY would ever break a control <-> client site cycle, so none is made (H2) */
@@ -1170,7 +1171,7 @@ public:
         tt::ComBoxNode<tt::IUnknown> *old_ctrl = nullptr;
         bool oom = false;
         {
-            tt::ScopedLock lk(g_ax_lock);
+            tt::SysvScopedLock lk(g_ax_lock);
             auto it = g_ax_hosts.find(hWnd);
             if (it != g_ax_hosts.end()) {
                 old_host = it->second.host;
@@ -1222,7 +1223,7 @@ public:
         GUID target = *piid;
         tt::ComBoxNode<tt::IUnknown> *c = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             c = control_;
             if (c) c->pin();
         }
@@ -1248,7 +1249,7 @@ public:
             if (!next) return E_OUTOFMEMORY;
         }
         tt::ComBoxNode<tt::IUnknown> *old = nullptr;
-        { tt::ScopedLock lk(mu_); old = ext_disp_; ext_disp_ = next; }
+        { tt::SysvScopedLock lk(mu_); old = ext_disp_; ext_disp_ = next; }
         if (old) old->release();
         return S_OK;
     }
@@ -1263,7 +1264,7 @@ public:
             if (!next) return E_OUTOFMEMORY;
         }
         tt::ComBoxNode<tt::IUnknown> *old = nullptr;
-        { tt::ScopedLock lk(mu_); old = ext_ui_; ext_ui_ = next; }
+        { tt::SysvScopedLock lk(mu_); old = ext_ui_; ext_ui_ = next; }
         if (old) old->release();
         return S_OK;
     }
@@ -1323,7 +1324,7 @@ static WINAPI LRESULT atl_ax_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     if (wm_host && msg == wm_host) {
         tt::ComBoxNode<tt::IUnknown> *host = nullptr;
         {
-            tt::ScopedLock lk(g_ax_lock);
+            tt::SysvScopedLock lk(g_ax_lock);
             auto it = g_ax_hosts.find(hwnd);
             if (it != g_ax_hosts.end() && it->second.host) {
                 host = it->second.host;
@@ -1345,7 +1346,7 @@ static WINAPI LRESULT atl_ax_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     if (wm_ctrl && msg == wm_ctrl) {
         tt::ComBoxNode<tt::IUnknown> *ctrl = nullptr;
         {
-            tt::ScopedLock lk(g_ax_lock);
+            tt::SysvScopedLock lk(g_ax_lock);
             auto it = g_ax_hosts.find(hwnd);
             if (it != g_ax_hosts.end() && it->second.control) {
                 ctrl = it->second.control;
@@ -1368,7 +1369,7 @@ static WINAPI LRESULT atl_ax_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         tt::ComBoxNode<tt::IUnknown> *ctrl = nullptr;
         tt::ComBoxNode<tt::IUnknown> *host = nullptr;
         {
-            tt::ScopedLock lk(g_ax_lock);
+            tt::SysvScopedLock lk(g_ax_lock);
             auto it = g_ax_hosts.find(hwnd);
             if (it != g_ax_hosts.end()) {
                 ctrl = it->second.control;
@@ -1422,7 +1423,7 @@ extern "C" void tt_atl_window_destroyed(HWND h)
     if (!h || !__atomic_load_n(&g_ax_hosts_live, __ATOMIC_ACQUIRE)) return;
     AxHostRecord drop{};
     {
-        tt::ScopedLock lk(g_ax_lock);
+        tt::SysvScopedLock lk(g_ax_lock);
         auto it = g_ax_hosts.find(h);
         if (it != g_ax_hosts.end()) {
             drop = it->second;
@@ -2790,7 +2791,7 @@ static WINAPI WORD tt_AtlModuleRegisterWndClassInfoA(ATL_MODULEW_ *pm, ATL_WNDCL
 
 static WINAPI BOOL tt_AtlAxWinInit(void)
 {
-    tt::ScopedLock lk(g_ax_lock);
+    tt::SysvScopedLock lk(g_ax_lock);
     if (g_ax_win_atom) return (BOOL)g_ax_win_atom;
     typedef WORD (WINAPI *rcx_t)(const WNDCLASSEXW_ *);
     typedef BOOL (WINAPI *gci_t)(HINSTANCE, const WCHAR *, WNDCLASSEXW_ *);
@@ -2897,7 +2898,7 @@ static WINAPI HRESULT tt_AtlAxGetControl(HWND hWnd, tt::IUnknown **pp)
     }
     tt::ComBoxNode<tt::IUnknown> *ctrl = nullptr;
     {
-        tt::ScopedLock lk(g_ax_lock);
+        tt::SysvScopedLock lk(g_ax_lock);
         auto it = g_ax_hosts.find(hWnd);
         if (it != g_ax_hosts.end() && it->second.control) {
             ctrl = it->second.control;
@@ -2928,7 +2929,7 @@ static WINAPI HRESULT tt_AtlAxGetHost(HWND hWnd, tt::IUnknown **pp)
     }
     tt::ComBoxNode<tt::IUnknown> *host = nullptr;
     {
-        tt::ScopedLock lk(g_ax_lock);
+        tt::SysvScopedLock lk(g_ax_lock);
         auto it = g_ax_hosts.find(hWnd);
         if (it != g_ax_hosts.end() && it->second.host) {
             host = it->second.host;

@@ -18,6 +18,7 @@
 #include "util/keep_errno.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
+#include "util/sysv_lock.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -278,17 +279,23 @@ bool ensure_dir_unix(const std::string &dir)
 
 /* Lock two Database objects in canonical pointer order to prevent ABBA deadlocks. */
 struct DualDbLock {
-    std::optional<tt::ScopedLock> la, lb;
-    DualDbLock(Database *d1, Database *d2)
+    pthread_mutex_t *ma_ = nullptr;
+    pthread_mutex_t *mb_ = nullptr;
+    __attribute__((always_inline)) DualDbLock(Database *d1, Database *d2)
     {
         if (d1 == d2) {
-            if (d1) la.emplace(d1->lock);
+            if (d1) { ma_ = &d1->lock; ::tt_mutex_lock_ns(ma_); }
         } else {
             Database *a = (uintptr_t)d1 < (uintptr_t)d2 ? d1 : d2;
             Database *b = (uintptr_t)d1 < (uintptr_t)d2 ? d2 : d1;
-            if (a) la.emplace(a->lock);
-            if (b) lb.emplace(b->lock);
+            if (a) { ma_ = &a->lock; ::tt_mutex_lock_ns(ma_); }
+            if (b) { mb_ = &b->lock; ::tt_mutex_lock_ns(mb_); }
         }
+    }
+    __attribute__((always_inline)) ~DualDbLock()
+    {
+        if (mb_) ::tt_mutex_unlock_ns(mb_);
+        if (ma_) ::tt_mutex_unlock_ns(ma_);
     }
     DualDbLock(const DualDbLock &) = delete;
     DualDbLock &operator=(const DualDbLock &) = delete;
@@ -399,7 +406,7 @@ UINT db_export_impl(DWORD hdb, const ustr &table_name, const ustr &folder, const
         return escape ? append_escaped(enc) : out.append(enc.data(), enc.size());
     };
     {
-        tt::ScopedLock lock(db->lock);
+        tt::SysvScopedLock lock(db->lock);
         if (table_name == u"_ForceCodepage") {
             unsigned cp = (unsigned)db->codepage;
             lock.unlock();
@@ -526,7 +533,7 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
     if (folder.empty() || filename.empty()) return ERROR_INVALID_PARAMETER;
     if (!is_safe_filename_component(filename)) return E_FUNCTION_FAILED;
 
-    tt::ScopedLock lock(db->lock);
+    tt::SysvScopedLock lock(db->lock);
     if (db->read_only) return E_FUNCTION_FAILED;
 
     std::string file_unix = unix_path(join_win_path(folder, filename));
@@ -1235,7 +1242,7 @@ UINT preview_dialog_impl(DWORD hprev, const ustr *dlg_name)
 {
     Ptr<Preview> pv = get_obj<Preview>(hprev, O_PREVIEW);
     if (!pv) return ERROR_INVALID_HANDLE;
-    tt::ScopedLock l(pv->lock);
+    tt::SysvScopedLock l(pv->lock);
     if (!dlg_name || dlg_name->empty()) {
         pv->dialog.clear();
         pv->control.clear();
@@ -1243,7 +1250,7 @@ UINT preview_dialog_impl(DWORD hprev, const ustr *dlg_name)
         return ERROR_SUCCESS;
     }
     /* Verify dialog exists in the database's Dialog table */
-    tt::ScopedLock dl(pv->db->lock);
+    tt::SysvScopedLock dl(pv->db->lock);
     Table *dt = pv->db->table(u"Dialog");
     if (!dt) return E_FUNCTION_FAILED;
     int col = dt->col(u"Dialog");
@@ -1264,14 +1271,14 @@ UINT preview_billboard_impl(DWORD hprev, const ustr &ctrl, const ustr *bb)
     Ptr<Preview> pv = get_obj<Preview>(hprev, O_PREVIEW);
     if (!pv) return ERROR_INVALID_HANDLE;
     if (ctrl.empty()) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock l(pv->lock);
+    tt::SysvScopedLock l(pv->lock);
     if (pv->dialog.empty()) return E_INVALID_HANDLE_STATE;
     if (!bb || bb->empty()) {
         pv->control.clear();
         pv->billboard.clear();
         return ERROR_SUCCESS;
     }
-    tt::ScopedLock dl(pv->db->lock);
+    tt::SysvScopedLock dl(pv->db->lock);
     Table *bt = pv->db->table(u"Billboard");
     if (bt) {
         int col = bt->col(u"Billboard");
@@ -1333,7 +1340,7 @@ UINT begin_tx_impl(const ustr &name, DWORD attrs, DWORD *ph_tx, HANDLE *ph_event
     tt::Ref ev_ref;
     Ptr<Transaction> created;
     {
-        tt::ScopedLock l(tx_lock);
+        tt::SysvScopedLock l(tx_lock);
         if (active_tx) return E_INSTALL_ALREADY_RUNNING;
 
         typedef HANDLE (WINAPI *cev_t)(void *, BOOL, BOOL, const WCHAR *);
@@ -1372,7 +1379,7 @@ UINT begin_tx_impl(const ustr &name, DWORD attrs, DWORD *ph_tx, HANDLE *ph_event
         Transaction *drop = nullptr;
         HANDLE ev_to_close = nullptr;
         {
-            tt::ScopedLock l(tx_lock);
+            tt::SysvScopedLock l(tx_lock);
             if (active_tx == created.get()) {
                 active_tx->active = false;
                 ev_to_close = std::exchange(active_tx->owner_event, nullptr);
@@ -1761,7 +1768,7 @@ static WINAPI UINT tt_MsiJoinTransaction(DWORD h_tx, DWORD attrs, HANDLE *ph_eve
     HANDLE nev = nullptr, ndup = nullptr, old_ev = nullptr;
     tt::Ref nev_ref;
     {
-        tt::ScopedLock l(tx_lock);
+        tt::SysvScopedLock l(tx_lock);
         if (!tx->active || active_tx != tx.get()) return E_INVALID_HANDLE_STATE;
 
         nev = create_ev ? create_ev(nullptr, TRUE, FALSE, nullptr) : nullptr;
@@ -1780,7 +1787,7 @@ static WINAPI UINT tt_MsiJoinTransaction(DWORD h_tx, DWORD attrs, HANDLE *ph_eve
         bool restored = false;
         bool signal_old = false;
         {
-            tt::ScopedLock l(tx_lock);
+            tt::SysvScopedLock l(tx_lock);
             if (tx->owner_event == ndup) {
                 tx->owner_event = old_ev;
                 restored = true;
@@ -1809,7 +1816,7 @@ static WINAPI UINT tt_MsiEndTransaction(DWORD state)
     HANDLE ev_to_close = nullptr;
     Transaction *old = nullptr;
     {
-        tt::ScopedLock l(tx_lock);
+        tt::SysvScopedLock l(tx_lock);
         if (!active_tx) return E_INVALID_HANDLE_STATE;
         active_tx->active = false;
         ev_to_close = std::exchange(active_tx->owner_event, nullptr);

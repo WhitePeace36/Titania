@@ -14,6 +14,7 @@
 #include "util/guest_probe.h"
 #include "util/random.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <algorithm>
@@ -447,7 +448,7 @@ WsRef ws_get(WEB_SOCKET_HANDLE hh)
 {
     WsHandle *h = nullptr;
     {
-        tt::ScopedLock lk(g_map_mu);
+        tt::SysvScopedLock lk(g_map_mu);
         if (g_hmap) {
             auto it = g_hmap->find((uintptr_t)hh);
             if (it != g_hmap->end() && !it->second->deleted)
@@ -459,7 +460,7 @@ WsRef ws_get(WEB_SOCKET_HANDLE hh)
 
 WEB_SOCKET_HANDLE ws_publish(WsHandle *h)
 {
-    tt::ScopedLock lk(g_map_mu);
+    tt::SysvScopedLock lk(g_map_mu);
     if (!g_hmap) g_hmap = new (std::nothrow) std::unordered_map<uintptr_t, WsHandle *>();
     if (!g_hmap) return nullptr;
     uintptr_t id = ++g_hnext;
@@ -470,7 +471,7 @@ WEB_SOCKET_HANDLE ws_publish(WsHandle *h)
 WsHandle *ws_detach(WEB_SOCKET_HANDLE hh)
 {
     WsHandle *h = nullptr;
-    tt::ScopedLock lk(g_map_mu);
+    tt::SysvScopedLock lk(g_map_mu);
     if (g_hmap) {
         auto it = g_hmap->find((uintptr_t)hh);
         if (it != g_hmap->end()) {
@@ -1164,7 +1165,7 @@ static WINAPI void tt_WebSocketAbortHandle(WEB_SOCKET_HANDLE hWebSocket)
 {
     WsRef h = ws_get(hWebSocket);
     if (!h) return;
-    tt::ScopedLock lk(h->mu);
+    tt::SysvScopedLock lk(h->mu);
     h->aborted = true;
     /* Keep any in-flight SEND_TO_NETWORK wire buffer alive until CompleteAction / DeleteHandle. */
     if (h->send_in_flight && h->send_act_kind == ACT_SEND_NET && !h->send_queue.empty()) {
@@ -1187,7 +1188,7 @@ static WINAPI void tt_WebSocketDeleteHandle(WEB_SOCKET_HANDLE hWebSocket)
     WsHandle *h = ws_detach(hWebSocket);
     if (!h) return;
     {
-        tt::ScopedLock lk(h->mu);
+        tt::SysvScopedLock lk(h->mu);
         h->aborted = true;
     }
     ws_unref(h);
@@ -1225,7 +1226,7 @@ static WINAPI HRESULT tt_WebSocketBeginClientHandshake(
     WEB_SOCKET_HTTP_HEADER *out_hdrs = nullptr;
     ULONG out_cnt = 0;
     {
-        tt::ScopedLock lk(h->mu);
+        tt::SysvScopedLock lk(h->mu);
         if (!h->is_client || h->aborted || h->state != WS_CREATED)
             return WS_E_ILLEGAL_METHOD_CALL;
         if (bad_hdr || bad_sub || bad_ext) return WS_E_INVALIDARG;
@@ -1322,7 +1323,7 @@ static WINAPI HRESULT tt_WebSocketEndClientHandshake(
     std::vector<ULONG> sel_exts;
     bool insuf = false;
     {
-        tt::ScopedLock lk(h->mu);
+        tt::SysvScopedLock lk(h->mu);
         if (!h->is_client || h->aborted || h->state != WS_HANDSHAKE_STARTED)
             return WS_E_ILLEGAL_METHOD_CALL;
         if (bad_hdr) return WS_E_INVALIDARG;
@@ -1471,7 +1472,7 @@ static WINAPI HRESULT tt_WebSocketBeginServerHandshake(
     WEB_SOCKET_HTTP_HEADER *out_hdrs = nullptr;
     ULONG out_cnt = 0;
     {
-        tt::ScopedLock lk(h->mu);
+        tt::SysvScopedLock lk(h->mu);
         if (h->is_client || h->aborted || h->state != WS_CREATED)
             return WS_E_ILLEGAL_METHOD_CALL;
         if (bad_hdr || bad_ext) return WS_E_INVALIDARG;
@@ -1585,7 +1586,7 @@ static WINAPI HRESULT tt_WebSocketEndServerHandshake(WEB_SOCKET_HANDLE hWebSocke
     WsRef h = ws_get(hWebSocket);
     if (!h) return WS_E_INVALIDARG;
 
-    tt::ScopedLock lk(h->mu);
+    tt::SysvScopedLock lk(h->mu);
     if (h->is_client || h->aborted || h->state != WS_HANDSHAKE_STARTED)
         return WS_E_ILLEGAL_METHOD_CALL;
     h->hdr_slab.reset();
@@ -1634,7 +1635,7 @@ static WINAPI HRESULT tt_WebSocketSend(WEB_SOCKET_HANDLE hWebSocket,
         }
     }
 
-    tt::ScopedLock lk(h->mu);
+    tt::SysvScopedLock lk(h->mu);
     if (h->state != WS_OPEN || h->aborted) return WS_E_ILLEGAL_METHOD_CALL;
     if (h->close_sent) return WS_E_INVALID_PROTOCOL_OPERATION;
 
@@ -1745,7 +1746,7 @@ static WINAPI HRESULT tt_WebSocketReceive(WEB_SOCKET_HANDLE hWebSocket,
             return WS_E_INVALIDARG;
     }
 
-    tt::ScopedLock lk(h->mu);
+    tt::SysvScopedLock lk(h->mu);
     if (h->state != WS_OPEN || h->aborted) return WS_E_ILLEGAL_METHOD_CALL;
     if (pBuffer && (!bsnap.Data.pbBuffer || bsnap.Data.ulBufferLength < 256))
         return WS_E_INVALIDARG;
@@ -1815,7 +1816,7 @@ static WINAPI HRESULT tt_WebSocketGetAction(WEB_SOCKET_HANDLE hWebSocket,
     StagedRecvCopy staged;
     bool handled = false;
     {
-        tt::ScopedLock lk(h->mu);
+        tt::SysvScopedLock lk(h->mu);
         if (h->state != WS_OPEN) {
             hr = WS_E_ILLEGAL_METHOD_CALL;
             final_count = 0;
@@ -1871,7 +1872,7 @@ static WINAPI HRESULT tt_WebSocketGetAction(WEB_SOCKET_HANDLE hWebSocket,
     if (!ok) {
         if (out_ctx) {
             uintptr_t tok = (uintptr_t)out_ctx;
-            tt::ScopedLock lk(h->mu);
+            tt::SysvScopedLock lk(h->mu);
             if (h->recv_in_flight && h->recv_act_token == tok) {
                 if (h->recv_act_kind == ACT_RECV_DONE) {
                     if (!h->recv_queue.empty()) h->recv_queue.pop_front();
@@ -1905,7 +1906,7 @@ static WINAPI void tt_WebSocketCompleteAction(WEB_SOCKET_HANDLE hWebSocket,
     if (!h) return;
 
     uintptr_t tok = (uintptr_t)pvActionContext;
-    tt::ScopedLock lk(h->mu);
+    tt::SysvScopedLock lk(h->mu);
     if (h->aborted) {
         if (h->aborted_send_token && h->aborted_send_token == tok) {
             h->aborted_send_wire.reset();

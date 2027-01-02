@@ -16,6 +16,7 @@
 #include "util/guest_probe.h"
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <memory>
 #include <new>
 #include <pthread.h>
@@ -260,7 +261,7 @@ static void msgcheck_box_cleanup(void *p)
     if (!m) return;
     MsgCheck *detached = nullptr;
     {
-        tt::ScopedLock l(msgcheck_lock);
+        tt::SysvScopedLock l(msgcheck_lock);
         g_msgcheck_valid.erase(m);
         if (m->bound_hwnd && !tt_window_get(m->bound_hwnd)) {
             auto it = g_msgchecks.find(m->bound_hwnd);
@@ -279,7 +280,7 @@ static WINAPI INT_PTR msgcheck_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == 0x110 /* WM_INITDIALOG */) {
         UINT ic = 0;
         {
-            tt::ScopedLock l(msgcheck_lock);
+            tt::SysvScopedLock l(msgcheck_lock);
             auto it = g_msgchecks.find(h);
             MsgCheck *m = it != g_msgchecks.end() ? it->second : nullptr;
             if (!m) {
@@ -303,7 +304,7 @@ static WINAPI INT_PTR msgcheck_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == 0x0082 /* WM_NCDESTROY */) {
         MsgCheck *m = nullptr;
         {
-            tt::ScopedLock l(msgcheck_lock);
+            tt::SysvScopedLock l(msgcheck_lock);
             auto it = g_msgchecks.find(h);
             if (it != g_msgchecks.end()) {
                 m = it->second;
@@ -319,7 +320,7 @@ static WINAPI INT_PTR msgcheck_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (id != 1 && id != 2 && id != 6 && id != 7) return FALSE;   /* IDOK IDCANCEL IDYES IDNO */
         bool has_id = false;
         {
-            tt::ScopedLock l(msgcheck_lock);
+            tt::SysvScopedLock l(msgcheck_lock);
             auto it = g_msgchecks.find(h);
             has_id = it != g_msgchecks.end() && it->second->has_id;
         }
@@ -327,7 +328,7 @@ static WINAPI INT_PTR msgcheck_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             std::u16string id_copy;
             bool ok = false;
             {
-                tt::ScopedLock l(msgcheck_lock);
+                tt::SysvScopedLock l(msgcheck_lock);
                 auto it = g_msgchecks.find(h);
                 if (it != g_msgchecks.end() && it->second->has_id) { ok = true; id_copy = it->second->id; }
             }
@@ -389,7 +390,7 @@ static int msgcheck_box(HWND owner, const WCHAR *text, const WCHAR *caption, UIN
     MsgCheck *m = new (std::nothrow) MsgCheck{ 1, id ? std::u16string((const char16_t *)id) : std::u16string(), id != nullptr, type, nullptr };
     if (!m) return -1;
     {
-        tt::ScopedLock l(msgcheck_lock);
+        tt::SysvScopedLock l(msgcheck_lock);
         if (g_msgcheck_valid.find(m) == g_msgcheck_valid.end() && !tt::try_hash_insert_probe(g_msgcheck_valid)) {
             l.unlock();
             delete m;
@@ -471,7 +472,7 @@ static void msgcheckex_box_cleanup(void *p)
     if (!m) return;
     MsgCheckEx *detached = nullptr;
     {
-        tt::ScopedLock l(msgcheck_lock);
+        tt::SysvScopedLock l(msgcheck_lock);
         g_msgcheckex_valid.erase(m);
         if (m->bound_hwnd && !tt_window_get(m->bound_hwnd)) {
             auto it = g_msgcheckexs.find(m->bound_hwnd);
@@ -498,7 +499,7 @@ static WINAPI INT_PTR msgcheckex_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         void *proc = nullptr;
         LPARAM mlp = 0;
         {
-            tt::ScopedLock l(msgcheck_lock);
+            tt::SysvScopedLock l(msgcheck_lock);
             auto it = g_msgcheckexs.find(h);
             MsgCheckEx *m = it != g_msgcheckexs.end() ? it->second : nullptr;
             if (!m) {
@@ -519,7 +520,7 @@ static WINAPI INT_PTR msgcheckex_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         MsgCheckEx *m = nullptr;
         void *proc = nullptr;
         {
-            tt::ScopedLock l(msgcheck_lock);
+            tt::SysvScopedLock l(msgcheck_lock);
             auto it = g_msgcheckexs.find(h);
             if (it != g_msgcheckexs.end()) {
                 m = it->second;
@@ -534,7 +535,7 @@ static WINAPI INT_PTR msgcheckex_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     void *proc = nullptr;
     bool has_id = false;
     {
-        tt::ScopedLock l(msgcheck_lock);
+        tt::SysvScopedLock l(msgcheck_lock);
         auto it = g_msgcheckexs.find(h);
         if (it != g_msgcheckexs.end()) {
             proc = it->second->proc;
@@ -550,7 +551,7 @@ static WINAPI INT_PTR msgcheckex_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 std::u16string id_copy;
                 bool ok = false;
                 {
-                    tt::ScopedLock l(msgcheck_lock);
+                    tt::SysvScopedLock l(msgcheck_lock);
                     auto it = g_msgcheckexs.find(h);
                     if (it != g_msgcheckexs.end() && it->second->has_id) { ok = true; id_copy = it->second->id; }
                 }
@@ -573,7 +574,7 @@ static WINAPI INT_PTR tt_SHMessageBoxCheckExW(HWND h, HINSTANCE inst, const WCHA
     MsgCheckEx *m = new (std::nothrow) MsgCheckEx{ 1, proc, lp, id ? std::u16string((const char16_t *)id) : std::u16string(), id != nullptr, nullptr };
     if (!m) return -1;
     {
-        tt::ScopedLock l(msgcheck_lock);
+        tt::SysvScopedLock l(msgcheck_lock);
         if (g_msgcheckex_valid.find(m) == g_msgcheckex_valid.end() && !tt::try_hash_insert_probe(g_msgcheckex_valid)) {
             l.unlock();
             delete m;

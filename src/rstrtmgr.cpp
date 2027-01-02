@@ -22,6 +22,7 @@
 #include "util/try_shared.h"
 #include "util/win_id.h"
 #include "proclist.h"
+#include "util/sysv_lock.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -691,7 +692,7 @@ static WINAPI DWORD tt_RmStartSession(DWORD *pSessionHandle, DWORD dwSessionFlag
     DWORD handle = 0;
     uint64_t gen = 0;
     {
-        tt::ScopedLock lock(rm_lock);
+        tt::SysvScopedLock lock(rm_lock);
         if (rm_sessions_by_key.size() >= RM_MAX_SESSIONS)
             return RM_ERR_MAX_SESSIONS_REACHED;
         handle = alloc_handle_locked();
@@ -709,7 +710,7 @@ static WINAPI DWORD tt_RmStartSession(DWORD *pSessionHandle, DWORD dwSessionFlag
 
     if (!tt_poke_copy(pSessionHandle, &handle, sizeof(handle)) ||
         !tt_poke_copy(strSessionKey, key_w, (CCH_RM_SESSION_KEY_ + 1) * sizeof(WCHAR))) {
-        tt::ScopedLock lock(rm_lock);
+        tt::SysvScopedLock lock(rm_lock);
         auto hit = rm_handles.find(handle);
         if (hit != rm_handles.end() && hit->second.gen == gen && hit->second.session == sess) {
             rm_handles.erase(hit);
@@ -742,7 +743,7 @@ static WINAPI DWORD tt_RmJoinSession(DWORD *pSessionHandle, const WCHAR *strSess
     uint64_t gen = 0;
     std::shared_ptr<RmSession> joined;
     {
-        tt::ScopedLock lock(rm_lock);
+        tt::SysvScopedLock lock(rm_lock);
         auto it = rm_sessions_by_key.find(key_ascii);
         if (it == rm_sessions_by_key.end() || !it->second || it->second->ended)
             return RM_ERR_INVALID_HANDLE;
@@ -757,7 +758,7 @@ static WINAPI DWORD tt_RmJoinSession(DWORD *pSessionHandle, const WCHAR *strSess
     }
 
     if (!tt_poke_copy(pSessionHandle, &handle, sizeof(handle))) {
-        tt::ScopedLock lock(rm_lock);
+        tt::SysvScopedLock lock(rm_lock);
         auto hit = rm_handles.find(handle);
         if (hit != rm_handles.end() && hit->second.gen == gen && hit->second.session == joined && !hit->second.is_primary) {
             rm_handles.erase(hit);
@@ -776,7 +777,7 @@ static WINAPI DWORD tt_RmJoinSession(DWORD *pSessionHandle, const WCHAR *strSess
 
 static WINAPI DWORD tt_RmEndSession(DWORD dwSessionHandle)
 {
-    tt::ScopedLock lock(rm_lock);
+    tt::SysvScopedLock lock(rm_lock);
     auto it = rm_handles.find(dwSessionHandle);
     if (it == rm_handles.end()) return RM_ERR_INVALID_HANDLE;
 
@@ -863,7 +864,7 @@ static WINAPI DWORD tt_RmRegisterResources(DWORD dwSessionHandle,
         }
     }
 
-    tt::ScopedLock lock(rm_lock);
+    tt::SysvScopedLock lock(rm_lock);
     auto sess = lookup_session_locked(dwSessionHandle);
     if (!sess) return RM_ERR_INVALID_HANDLE;
 
@@ -929,7 +930,7 @@ static WINAPI DWORD tt_RmGetList(DWORD dwSessionHandle, UINT *pnProcInfoNeeded, 
 
     SessionSnapshot snap;
     {
-        tt::ScopedLock lock(rm_lock);
+        tt::SysvScopedLock lock(rm_lock);
         auto sess = lookup_session_locked(dwSessionHandle);
         if (!sess) return RM_ERR_INVALID_HANDLE;
         snap.files = sess->files;
@@ -1045,7 +1046,7 @@ static WINAPI DWORD tt_RmShutdown(DWORD dwSessionHandle, ULONG lActionFlags, RM_
     tt::Box<ShutdownState> st;
     if (!st) return RM_ERR_NOT_ENOUGH_MEMORY;
     {
-        tt::ScopedLock lock(rm_lock);
+        tt::SysvScopedLock lock(rm_lock);
         st->sess = lookup_session_locked(dwSessionHandle);
         if (!st->sess) return RM_ERR_INVALID_HANDLE;
         st->sess->cancelled.store(false, std::memory_order_release);
@@ -1071,7 +1072,7 @@ static WINAPI DWORD tt_RmShutdown(DWORD dwSessionHandle, ULONG lActionFlags, RM_
 
     auto commit_stopped = [&]() {
         if (st->newly_stopped.empty()) return;
-        tt::ScopedLock lock(rm_lock);
+        tt::SysvScopedLock lock(rm_lock);
         if (!st->sess->ended) {
             for (auto &sp : st->newly_stopped) {
                 auto it = st->sess->stopped_procs.find(sp.proc.dwProcessId);
@@ -1135,7 +1136,7 @@ static WINAPI DWORD tt_RmRestart(DWORD dwSessionHandle, DWORD dwRestartFlags, RM
     tt::Box<std::shared_ptr<RmSession>> sess_box;
     if (!sess_box) return RM_ERR_NOT_ENOUGH_MEMORY;
     {
-        tt::ScopedLock lock(rm_lock);
+        tt::SysvScopedLock lock(rm_lock);
         *sess_box = lookup_session_locked(dwSessionHandle);
         if (!*sess_box) return RM_ERR_INVALID_HANDLE;
         (*sess_box)->cancelled.store(false, std::memory_order_release);
@@ -1149,7 +1150,7 @@ static WINAPI DWORD tt_RmRestart(DWORD dwSessionHandle, DWORD dwRestartFlags, RM
 
 static WINAPI DWORD tt_RmCancelCurrentTask(DWORD dwSessionHandle)
 {
-    tt::ScopedLock lock(rm_lock);
+    tt::SysvScopedLock lock(rm_lock);
     auto sess = lookup_session_locked(dwSessionHandle);
     if (!sess) return RM_ERR_INVALID_HANDLE;
     sess->cancelled.store(true, std::memory_order_release);
@@ -1186,7 +1187,7 @@ static WINAPI DWORD tt_RmAddFilter(DWORD dwSessionHandle, const WCHAR *strModule
         entry.trigger = RM_FILTER_TRIGGER_SERVICE;
     }
 
-    tt::ScopedLock lock(rm_lock);
+    tt::SysvScopedLock lock(rm_lock);
     auto sess = lookup_session_locked(dwSessionHandle);
     if (!sess) return RM_ERR_INVALID_HANDLE;
 
@@ -1234,7 +1235,7 @@ static WINAPI DWORD tt_RmRemoveFilter(DWORD dwSessionHandle, const WCHAR *strMod
         trigger = RM_FILTER_TRIGGER_SERVICE;
     }
 
-    tt::ScopedLock lock(rm_lock);
+    tt::SysvScopedLock lock(rm_lock);
     auto sess = lookup_session_locked(dwSessionHandle);
     if (!sess) return RM_ERR_INVALID_HANDLE;
 
@@ -1262,7 +1263,7 @@ static WINAPI DWORD tt_RmGetFilterList(DWORD dwSessionHandle, BYTE *pbFilterBuf,
 
     std::vector<RmFilterEntry> filters;
     {
-        tt::ScopedLock lock(rm_lock);
+        tt::SysvScopedLock lock(rm_lock);
         auto sess = lookup_session_locked(dwSessionHandle);
         if (!sess) return RM_ERR_INVALID_HANDLE;
         filters = sess->filters;

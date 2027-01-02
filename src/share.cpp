@@ -56,6 +56,7 @@ extern bool tt_anticheat_eos_game(void);
 #include "util/keep_errno.h"
 #include "util/run_dir.h"
 #include "util/fnv1a.h"
+#include "util/sysv_lock.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -493,7 +494,7 @@ void id_in(dev_t vdev, uint64_t id)
     if (!id) return;
     const int fd = lock_file(vdev, (ino_t)id);
     id_shard &s = id_shard_for(vdev, id);
-    tt::ScopedLock l(s.mu);
+    tt::SysvScopedLock l(s.mu);
     auto it = s.counts.find({ vdev, (ino_t)id });
     if (it != s.counts.end()) { it->second++; return; }
     if (!tt::try_hash_insert_probe(s.counts)) return;
@@ -505,7 +506,7 @@ void id_out(dev_t vdev, uint64_t id)
     if (!id) return;
     const int fd = lock_file(vdev, (ino_t)id);
     id_shard &s = id_shard_for(vdev, id);
-    tt::ScopedLock l(s.mu);
+    tt::SysvScopedLock l(s.mu);
     auto it = s.counts.find({ vdev, (ino_t)id });
     if (it == s.counts.end()) return;
     if (!--it->second) {
@@ -517,7 +518,7 @@ bool id_held_here(dev_t vdev, uint64_t id)
 {
     if (!id) return false;
     id_shard &s = id_shard_for(vdev, id);
-    tt::ScopedLock l(s.mu);
+    tt::SysvScopedLock l(s.mu);
     auto it = s.counts.find({ vdev, (ino_t)id });
     return it != s.counts.end() && it->second > 0;
 }
@@ -976,7 +977,7 @@ void clear_stale_inode_lnks(entry *e)
 entry *lookup_entry(dev_t dev, ino_t ino)
 {
     shard &sh = shard_for(dev, ino);
-    tt::ScopedRdLock rl(sh.mu);
+    tt::SysvScopedRdLock rl(sh.mu);
     auto it = sh.entries.find({ dev, ino });
     if (it == sh.entries.end()) return nullptr;
     entry *e = it->second;
@@ -993,7 +994,7 @@ entry *enter(dev_t dev, ino_t ino)
             const int fd = lock_file(dev, ino);
             if (fd < 0) return NULL;
             shard &sh = shard_for(dev, ino);
-            tt::ScopedWrLock wl(sh.mu);
+            tt::SysvScopedWrLock wl(sh.mu);
             auto it = sh.entries.find({ dev, ino });
             if (it == sh.entries.end()) {
                 entry *ne = new (std::nothrow) entry{ dev, ino, fd, lock_place(ino), {}, 1, false, PTHREAD_MUTEX_INITIALIZER };
@@ -1016,7 +1017,7 @@ void leave(entry *e)
     const bool unused = !e->cnt[B_OPEN] && !e->maps;
     if (unused) {
         shard &sh = shard_for(e->dev, e->ino);
-        tt::ScopedWrLock wl(sh.mu);
+        tt::SysvScopedWrLock wl(sh.mu);
         e->removed = true;
         sh.entries.erase({ e->dev, e->ino });
     }
@@ -1906,7 +1907,7 @@ void tt_share_settle(bool own)
     if (own) {
         std::vector<entry *> mine;
         for (size_t i = 0; i < SHARD_COUNT; i++) {
-            tt::ScopedRdLock rl(shards[i].mu);
+            tt::SysvScopedRdLock rl(shards[i].mu);
             for (const auto &kv : shards[i].entries) {
                 if (kv.second->cnt[B_OPEN] > 0) {
                     if (!tt::try_vec_grow(mine, mine.size() + 1)) break;
@@ -2133,7 +2134,7 @@ void tt_name_hold(const std::string &key, bool on)
 {
     tt::KeepErrno keep_errno;
     const uint64_t id = tt_fnv1a_64(key.data(), key.size());
-    tt::ScopedLock lock(names_mu);
+    tt::SysvScopedLock lock(names_mu);
     auto it = names_held.find(id);
     if (on) {
         if (it != names_held.end()) { it->second++; return; }
@@ -2158,7 +2159,7 @@ bool tt_name_held(const std::string &key)
 {
     tt::KeepErrno keep_errno;
     const uint64_t id = tt_fnv1a_64(key.data(), key.size());
-    tt::ScopedLock lock(names_mu);
+    tt::SysvScopedLock lock(names_mu);
     if (names_held.count(id)) return true;
     const int fd = lock_file(NAMES_DEV, 0);
     if (fd < 0) return false;
@@ -2552,7 +2553,7 @@ const void *tt_share_image_by_stat(const struct stat &st)
 {
     if (!S_ISREG(st.st_mode)) return nullptr;
     const void *dying = nullptr;
-    tt::ScopedLock il(images_mu);
+    tt::SysvScopedLock il(images_mu);
     for (const auto &h : images) {
         if (!h.e || h.e->dev != st.st_dev || h.e->ino != st.st_ino) continue;
         const int is = tt::with_module_by_addr(h.key, [&](tt_module *m) { return !m || m->base != h.key ? 0 : module_dying(m) ? 1 : 2; });
@@ -2575,7 +2576,7 @@ void tt_share_image_add(const void *key, const char *path)
     entry *e = attach(st.st_dev, st.st_ino);
     if (!e) return;
     {
-        tt::ScopedLock il(images_mu);
+        tt::SysvScopedLock il(images_mu);
         if (tt::try_vec_grow(images, images.size() + 1)) {
             count_in(e, IMAGE_BYTES);
             entry_ref(e);
@@ -2590,7 +2591,7 @@ void tt_share_image_remove(const void *key)
     tt::KeepErrno keep_errno;
     entry *e = nullptr;
     {
-        tt::ScopedLock il(images_mu);
+        tt::SysvScopedLock il(images_mu);
         for (size_t i = 0; i < images.size(); i++) {
             if (images[i].key != key) continue;
             e = images[i].e;
@@ -2618,7 +2619,7 @@ bool tt_share_datafile_add_fd(const void *key, int fd)
     }
     bool ok = false;
     {
-        tt::ScopedLock il(images_mu);
+        tt::SysvScopedLock il(images_mu);
         if (tt::try_vec_grow(df_excl, df_excl.size() + 1)) {
             count_in(e, DATAFILE_BYTES);
             entry_ref(e);
@@ -2634,7 +2635,7 @@ void tt_share_datafile_remove(const void *key)
     tt::KeepErrno keep_errno;
     entry *e = nullptr;
     {
-        tt::ScopedLock il(images_mu);
+        tt::SysvScopedLock il(images_mu);
         for (size_t i = 0; i < df_excl.size(); i++) {
             if (df_excl[i].key != key) continue;
             e = df_excl[i].e;

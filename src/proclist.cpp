@@ -28,6 +28,7 @@
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/win_id.h"
+#include "util/sysv_lock.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -189,7 +190,7 @@ static void sync_own_extra_tids_locked(tt_proc_page *p)
 
 static void extra_tids_add(tt_proc_page *p, uint32_t tid)
 {
-    tt::ScopedLock lk(extra_tids_lock);
+    tt::SysvScopedLock lk(extra_tids_lock);
     for (uint32_t t : own_extra_tids) if (t == tid) return;
     if (!tt::try_vec_grow(own_extra_tids, own_extra_tids.size() + 1u)) return;
     own_extra_tids.push_back(tid);
@@ -199,7 +200,7 @@ static void extra_tids_add(tt_proc_page *p, uint32_t tid)
 
 static void extra_tids_remove(tt_proc_page *p, uint32_t tid)
 {
-    tt::ScopedLock lk(extra_tids_lock);
+    tt::SysvScopedLock lk(extra_tids_lock);
     for (size_t i = 0; i < own_extra_tids.size(); i++) {
         if (own_extra_tids[i] == tid) {
             own_extra_tids[i] = own_extra_tids.back();
@@ -216,7 +217,7 @@ static void read_extra_tids(DWORD pid, uint64_t start, const tt_proc_page *pg, s
     tt::KeepErrno keep_errno;
     if (!(__atomic_load_n(&pg->sds, __ATOMIC_ACQUIRE) & SDS_EXTRA_TIDS)) return;
     if (pg == __atomic_load_n(&own_page, __ATOMIC_ACQUIRE)) {
-        tt::ScopedLock lk(extra_tids_lock);
+        tt::SysvScopedLock lk(extra_tids_lock);
         if (tt::try_vec_grow(out, out.size() + own_extra_tids.size())) {
             for (uint32_t t : own_extra_tids) if (t) out.push_back(t);
         }
@@ -252,7 +253,7 @@ static bool extra_tids_has(DWORD pid, uint64_t start, const tt_proc_page *pg, ui
 {
     if (!(__atomic_load_n(&pg->sds, __ATOMIC_ACQUIRE) & SDS_EXTRA_TIDS)) return false;
     if (pg == __atomic_load_n(&own_page, __ATOMIC_ACQUIRE)) {
-        tt::ScopedLock lk(extra_tids_lock);
+        tt::SysvScopedLock lk(extra_tids_lock);
         for (uint32_t t : own_extra_tids) if (t == tid) return true;
         return false;
     }
@@ -269,7 +270,7 @@ static bool extra_tids_has_page(const tt_proc_page *pg, uint32_t tid)
     DWORD pid = 0;
     uint64_t start = 0;
     {
-        tt::ScopedLock lk(extra_tids_lock);
+        tt::SysvScopedLock lk(extra_tids_lock);
         if (pg == __atomic_load_n(&own_page, __ATOMIC_ACQUIRE)) {
             for (uint32_t t : own_extra_tids) if (t == tid) return true;
             return false;
@@ -290,7 +291,7 @@ static pthread_mutex_t tid_sd_lock = PTHREAD_MUTEX_INITIALIZER;
 static __attribute__((noinline, cold)) void page_add_clear_sd(tt_proc_page *p, uint32_t tid)
 {
     tt::KeepErrno keep_errno;
-    tt::ScopedLock lk(tid_sd_lock);
+    tt::SysvScopedLock lk(tid_sd_lock);
     if (page_has(p, tid) || extra_tids_has(0, 0, p, tid)) return;
     const int fd = p == &first_page ? -1 : page_file(0, 0);
     bool placed = false;
@@ -479,7 +480,7 @@ static void publish_page(const std::string &f)
     /* (a thread that came meanwhile; one that went meanwhile stays in the list: there is one thread this early) */
     for (uint32_t t : first_page.tids) if (t && !page_has(p, t)) page_add(p, t);
     {
-        tt::ScopedLock lk(extra_tids_lock);
+        tt::SysvScopedLock lk(extra_tids_lock);
         if (!own_extra_tids.empty()) {
             __atomic_fetch_or(&p->sds, SDS_EXTRA_TIDS, __ATOMIC_RELEASE);
             sync_own_extra_tids_locked(p);
@@ -827,14 +828,14 @@ page_ref map_page(DWORD pid, uint64_t start, int *err = nullptr)
     close(fd);
     if (m == MAP_FAILED) { if (err) *err = se; return nullptr; }
     page_ref p = tt::try_wrap_shared<tt_proc_page>((tt_proc_page *)m, [](tt_proc_page *x) {
-        { tt::ScopedLock lk(extra_tids_lock); mapped_page_ids.erase(x); }
+        { tt::SysvScopedLock lk(extra_tids_lock); mapped_page_ids.erase(x); }
         munmap(x, sizeof *x);
     });
     if (!p) { if (err) *err = ENOMEM; return nullptr; }
     if (__atomic_load_n(&p->magic, __ATOMIC_ACQUIRE) != PAGE_MAGIC) return nullptr;
     bool mapped_ok = false;
     {
-        tt::ScopedLock lk(extra_tids_lock);
+        tt::SysvScopedLock lk(extra_tids_lock);
         if (mapped_page_ids.find(p.get()) != mapped_page_ids.end() || tt::try_hash_insert_probe(mapped_page_ids)) {
             mapped_page_ids[p.get()] = { pid, start };
             mapped_ok = true;
@@ -858,7 +859,7 @@ tt_exit_ref tt_proclist_exit_code(DWORD pid, uint64_t start) { return start ? ex
 static bool live_member(DWORD pid, tt_procinfo &out, tt_exit_ref *exit = nullptr, int *err = nullptr)
 {
     tt::KeepErrno keep_errno;
-    tt::ScopedLock l(members_lock);
+    tt::SysvScopedLock l(members_lock);
     if (member *m = kept(pid)) {
         out = m->info;
         if (pid == (DWORD)getpid()) out.session = live_peb_session_id();
@@ -896,7 +897,7 @@ template <class F> static bool with_page(DWORD pid, F f, int *err = nullptr)
     tt::KeepErrno keep_errno;
     for (bool again = true;; again = false) {
         {
-            tt::ScopedLock l(members_lock);
+            tt::SysvScopedLock l(members_lock);
             if (const member *m = kept(pid)) { f(m->page.get(), m->start); return true; }
         }
         tt_procinfo pi;
@@ -950,7 +951,7 @@ std::vector<tt_procinfo> tt_proclist(void)
     bool read = each_member([&](DWORD pid) {
         if (live_member(pid, pi)) { if (tt::try_vec_grow(r, r.size() + 1)) r.push_back(pi); else oom = true; }
     });
-    tt::ScopedLock l(members_lock);
+    tt::SysvScopedLock l(members_lock);
     if (!read) {   /* (no descriptor left: the ones that are kept) */
         const DWORD self = (DWORD)getpid();
         for (auto it = members.begin(); it != members.end(); ) {
@@ -1117,7 +1118,7 @@ constexpr bool SHOW_HOST_PARENT = false;
 static bool has_entry(DWORD pid)
 {
     tt::KeepErrno keep_errno;
-    { tt::ScopedLock l(members_lock); if (const member *m = kept(pid)) return tt_proc_proven(m->start); }
+    { tt::SysvScopedLock l(members_lock); if (const member *m = kept(pid)) return tt_proc_proven(m->start); }
     const char *d = proc_dir_cstr();
     if (!*d) return false;
     const uint64_t start = tt_proc_start((pid_t)pid);
@@ -1234,7 +1235,7 @@ tt_scope tt_thread_scope(DWORD tid, pid_t *owner)
     if (page_has(__atomic_load_n(&own_page, __ATOMIC_ACQUIRE), tid) ||
         extra_tids_has(0, 0, __atomic_load_n(&own_page, __ATOMIC_ACQUIRE), tid)) { *owner = getpid(); return TT_SCOPE_PREFIX; }
     {
-        tt::ScopedLock l(members_lock);
+        tt::SysvScopedLock l(members_lock);
         for (auto &m : members)
             if (m.second.page && (page_has(m.second.page.get(), tid) || extra_tids_has(m.first, m.second.start, m.second.page.get(), tid)))
                 { *owner = (pid_t)m.first; break; }
@@ -1350,12 +1351,12 @@ bool tt_listed_handle_table(const tt_procinfo &p, uint64_t *start, tt_handle_tab
     }
     const uint64_t tag = proc_start >= 2 ? proc_start : p.create_time;
     {
-        tt::ScopedLock l(members_lock);
+        tt::SysvScopedLock l(members_lock);
         if (auto w = waited.find(p.pid); w != waited.end() && w->second == tag) return false;
     }
     if (tt_process_handle_table(p.pid, start, t, open, until)) return true;
     if (tt_monotonic_100ns() >= until) {
-        tt::ScopedLock l(members_lock);
+        tt::SysvScopedLock l(members_lock);
         if (waited.size() >= 64) waited.clear();
         if (waited.find(p.pid) != waited.end() || tt::try_hash_insert_probe(waited))
             waited[p.pid] = tag;

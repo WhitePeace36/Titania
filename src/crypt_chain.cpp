@@ -26,6 +26,7 @@
 #include "util/reg_internal.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -125,7 +126,7 @@ pthread_rwlock_t engine_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_set<void *> *live_engines;
 bool engine_register(engine *e)
 {
-    tt::ScopedWrLock l(engine_lock);
+    tt::SysvScopedWrLock l(engine_lock);
     if (!live_engines) live_engines = new (std::nothrow) std::unordered_set<void *>();
     if (!live_engines || !tt::try_hash_insert_probe(*live_engines)) return false;
     live_engines->insert(e);
@@ -136,7 +137,7 @@ engine *get_engine(void *h, bool use_machine, DWORD *err)
 {
     uintptr_t id = (uintptr_t)h;
     if (id > 2) {
-        tt::ScopedRdLock l(engine_lock);
+        tt::SysvScopedRdLock l(engine_lock);
         if (!live_engines || !live_engines->count(h)) { *err = E_INVALIDARG_; return nullptr; }
         engine *e = (engine *)h;
         __atomic_add_fetch(&e->refs, 1, __ATOMIC_ACQ_REL);
@@ -144,7 +145,7 @@ engine *get_engine(void *h, bool use_machine, DWORD *err)
     }
     if (use_machine && !id) id = 1;
     if (engine *e = __atomic_load_n(&default_engines[id], __ATOMIC_ACQUIRE)) return e;
-    tt::ScopedWrLock l(engine_lock);
+    tt::SysvScopedWrLock l(engine_lock);
     engine *e = default_engines[id];
     if (!e) {
         e = make_engine(id != 0, nullptr);
@@ -484,13 +485,13 @@ uint64_t auto_offline_until;               /* RootDirUrl unreachable: no network
 auto_resolv_stamp auto_offline_resolv;
 void *auto_store()
 {
-    tt::ScopedLock l(auto_lock);
+    tt::SysvScopedLock l(auto_lock);
     if (!auto_roots) auto_roots = store_new_memory();
     return auto_roots;
 }
 void *aia_store()
 {
-    tt::ScopedLock l(auto_lock);
+    tt::SysvScopedLock l(auto_lock);
     if (!aia_certs) aia_certs = store_new_memory();
     return aia_certs;
 }
@@ -729,14 +730,14 @@ bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_
         {
             uint64_t off_until = 0;
             {
-                tt::ScopedLock l(auto_lock);
+                tt::SysvScopedLock l(auto_lock);
                 off_until = auto_offline_until;
                 if (off_until && boottime_ms() >= off_until) { auto_offline_until = 0; off_until = 0; }
                 if (!off_until && auto_failed && !hex_key.empty() && auto_failed->has(hex_key)) continue;
             }
             if (off_until) {
                 auto_resolv_stamp cur = stat_auto_resolv();
-                tt::ScopedLock l(auto_lock);
+                tt::SysvScopedLock l(auto_lock);
                 if (auto_offline_until) {
                     if (boottime_ms() >= auto_offline_until || (auto_offline_resolv.valid && !auto_offline_resolv.eq(cur))) {
                         auto_offline_until = 0;
@@ -755,7 +756,7 @@ bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_
         fetch_result fr = fetch_root_file(url, deadline, fetched);
         if (fr == FETCH_OK && fetched.size() && authroot_match((const BYTE *)fetched.data(), fetched.size(), &a)) { auto_install((const BYTE *)fetched.data(), fetched.size(), &a); added = true; continue; }
         TT_TRACE("crypt32: automatic root update: %s not retrieved or not the listed certificate\n", url.c_str());
-        tt::ScopedLock l(auto_lock);
+        tt::SysvScopedLock l(auto_lock);
         if (fr == FETCH_UNREACHABLE) { auto_offline_until = boottime_ms() + 5 * 60 * 1000; auto_offline_resolv = pre_resolv; break; }
         auto_failed_add_locked(hex_key);
     }
@@ -779,7 +780,7 @@ bool auto_retrieve_aia(const CERT_CONTEXT *top, uint64_t deadline)
             std::string url = w2u(ad.AccessLocation.pwsz);
             if (strncasecmp(url.c_str(), "http://", 7) && strncasecmp(url.c_str(), "https://", 8)) continue;
             {
-                tt::ScopedLock l(auto_lock);
+                tt::SysvScopedLock l(auto_lock);
                 if (auto_failed && auto_failed->has(url)) continue;
             }
             ++tries;
@@ -822,7 +823,7 @@ bool auto_retrieve_aia(const CERT_CONTEXT *top, uint64_t deadline)
                     }
                 }
             }
-            tt::ScopedLock l(auto_lock);
+            tt::SysvScopedLock l(auto_lock);
             auto_failed_add_locked(url);
         }
         tt_heap_free(aia);
@@ -962,7 +963,7 @@ std::unordered_set<chain_holder *> g_chains;
 chain_holder *holder_of_safe(const CHAIN *c) {
     if (!c) return nullptr;
     chain_holder *h = (chain_holder *)c;
-    tt::ScopedRdLock l(g_chains_lock);
+    tt::SysvScopedRdLock l(g_chains_lock);
     if (!g_chains.count(h) || h->magic != CHAIN_MAGIC) return nullptr;
     __atomic_add_fetch(&h->refs, 1, __ATOMIC_ACQ_REL);   /* caller drops temporary pin via tt_CertFreeCertificateChain */
     return h;
@@ -1457,7 +1458,7 @@ again:
     }
     bool ins_ok = false;
     {
-        tt::ScopedWrLock l(g_chains_lock);
+        tt::SysvScopedWrLock l(g_chains_lock);
         if (tt::try_hash_insert_probe(g_chains)) {
             g_chains.insert(h);
             ins_ok = true;
@@ -1550,7 +1551,7 @@ static WINAPI BOOL tt_CertCreateCertificateChainEngine(ENGINE_CONFIG *cfg, void 
     if (!tt_poke_copy(out, &ep, sizeof ep)) {
         engine *drop = nullptr;
         {
-            tt::ScopedWrLock l(engine_lock);
+            tt::SysvScopedWrLock l(engine_lock);
             if (live_engines) {
                 auto it = live_engines->find(e);
                 if (it != live_engines->end()) {
@@ -1573,7 +1574,7 @@ static WINAPI void tt_CertFreeCertificateChainEngine(void *h)
     if ((uintptr_t)h <= 2) return;
     engine *drop = nullptr;
     {
-        tt::ScopedWrLock l(engine_lock);
+        tt::SysvScopedWrLock l(engine_lock);
         if (live_engines) {
             auto it = live_engines->find(h);
             if (it != live_engines->end()) {
@@ -1689,7 +1690,7 @@ static WINAPI void tt_CertFreeCertificateChain(const CHAIN *c)
     if (!c) return;
     chain_holder *h = (chain_holder *)c;
     {
-        tt::ScopedWrLock l(g_chains_lock);
+        tt::SysvScopedWrLock l(g_chains_lock);
         if (!g_chains.count(h) || h->magic != CHAIN_MAGIC) return;
         if (__atomic_sub_fetch(&h->refs, 1, __ATOMIC_ACQ_REL)) return;
         g_chains.erase(h);

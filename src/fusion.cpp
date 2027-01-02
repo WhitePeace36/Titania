@@ -35,6 +35,7 @@
 #include "util/stream_copy.h"
 #include "util/unwind_undo.h"
 #include "com.h"
+#include "util/sysv_lock.h"
 #include <openssl/evp.h>
 #include <dirent.h>
 #include <errno.h>
@@ -3435,7 +3436,7 @@ public:
             size_t want = (size_t)(cb - total) < cap ? (size_t)(cb - total) : cap;
             ssize_t r = 0;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (!box_ || box_->fd < 0) { hr = E_FAIL; break; }
                 if (pos_ > (uint64_t)INT64_MAX) { hr = E_FAIL; break; }
                 do { r = pread(box_->fd, chunk, want, (off_t)pos_); } while (r < 0 && errno == EINTR);
@@ -3468,7 +3469,7 @@ public:
             size_t want = (size_t)(cb - total) < cap ? (size_t)(cb - total) : cap;
             if (!tt_probe_peek_copy(chunk, (const uint8_t *)pv + total, want)) { hr = E_POINTER; break; }
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (!box_ || box_->fd < 0) { hr = E_FAIL; break; }
                 size_t written = 0;
                 while (written < want) {
@@ -3495,7 +3496,7 @@ public:
         if (origin > 2) return (HRESULT)0x80030001; /* STG_E_INVALIDFUNCTION */
         uint64_t np = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!box_ || box_->fd < 0) return E_FAIL;
             int64_t base = 0;
             if (origin == 1) base = (int64_t)pos_;
@@ -3516,7 +3517,7 @@ public:
     {
         tt::KeepErrno ke;
         if (sz > (uint64_t)INT64_MAX) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (!box_ || box_->fd < 0) return E_FAIL;
         return tt_ftruncate_eintr(box_->fd, (off_t)sz) == 0 ? S_OK : E_FAIL;
     }
@@ -3536,7 +3537,7 @@ public:
             if (!same) {
                 peer = FusionStagingStream::acquire(dst);
                 if (peer) {
-                    tt::ScopedLock l(lock_);
+                    tt::SysvScopedLock l(lock_);
                     same = (peer->box_ && peer->box_ == box_);
                 }
             }
@@ -3579,7 +3580,7 @@ public:
         STATSTG_ tmp = {};
         tmp.type = 2; /* STGTY_STREAM */
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!box_ || box_->fd < 0) return E_FAIL;
             struct stat sb{};
             if (fstat(box_->fd, &sb) != 0) return E_FAIL;
@@ -3594,7 +3595,7 @@ public:
         FdBox *b = nullptr;
         uint64_t p = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             b = box_;
             p = pos_;
             if (b) b->add();
@@ -3644,7 +3645,7 @@ public:
     ~AssemblyCacheItemImpl()
     {
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             cleanup_stage_locked();
         }
         IAssemblyCache_ *c = cache_;
@@ -3674,7 +3675,7 @@ public:
         std::string dl_cache = get_download_cache_win();
         int fd = -1;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (aborted_ || committed_) return HR_UNEXPECTED;
             if (stage_dir_unix_.empty()) {
                 static std::atomic<uint64_t> s_stage_seq{0};
@@ -3757,7 +3758,7 @@ public:
         bool has_ref = false;
         StoredInstallRef ref_copy;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (aborted_) return E_NOTIMPL;
             if (committed_ || manifest_win_path_.empty() || !cache_) return E_FAIL;
             manifest = manifest_win_path_;
@@ -3781,7 +3782,7 @@ public:
         HRESULT hr = cache_->InstallAssembly(dwFlags, (const WCHAR *)manifest.c_str(), ref_ptr);
         if (hr_ok(hr)) {
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 committed_ = true;
                 cleanup_stage_locked();
             }
@@ -3792,7 +3793,7 @@ public:
 
     HRESULT WINAPI AbortItem() override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         aborted_ = true;
         cleanup_stage_locked();
         return S_OK;

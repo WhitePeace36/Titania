@@ -16,6 +16,7 @@
 #include "nt_io.h"
 #include "util/page_writes.h"
 #include "util/handle_rights.h"
+#include "util/sysv_lock.h"
 #include <optional>
 #include <stdint.h>
 #include <sys/mman.h>
@@ -112,7 +113,7 @@ struct WwRegionGuard {
         for (;;) {
             uint64_t gen = 0;
             {
-                tt::ScopedLock l(ww_lock);
+                tt::SysvScopedLock l(ww_lock);
                 size_t i = find_fn();
                 if (i >= tt_write_watch_count) return;
                 gen = watches[i].gen;
@@ -233,7 +234,7 @@ static __attribute__((noinline)) void ww_pretouch_stack(void)
 bool tt_write_watch_add(void *base, size_t size)
 {
     ww_pretouch_stack();
-    tt::ScopedLock l(ww_lock);
+    tt::SysvScopedLock l(ww_lock);
     if (!kernel.open_once()) return false;
     if (tt_write_watch_count == capwatches) {
         size_t cap = capwatches ? capwatches * 2 : 4096 / sizeof(watch);
@@ -415,7 +416,7 @@ bool tt_write_watch_overlaps_iov(const struct iovec *iov, size_t n)
     }
     if (!maybe) return false;
     ww_pretouch_stack();
-    tt::ScopedLock l(ww_lock);
+    tt::SysvScopedLock l(ww_lock);
     if (kernel.uffd < 0 || !tt_write_watch_count) return false;
     for (size_t k = 0; k < n; k++) {
         if (!iov[k].iov_len || !iov[k].iov_base) continue;
@@ -470,7 +471,7 @@ bool tt_write_watch_copy_no_trigger(void *dst, const void *src, size_t len)
     for (;;) {
         size_t need_snaps = 0;
         {
-            tt::ScopedLock l(ww_lock);
+            tt::SysvScopedLock l(ww_lock);
             nsnaps = 0;
             if (kernel.uffd >= 0) {
                 pagemap_fd = kernel.pagemap;
@@ -539,7 +540,7 @@ bool tt_write_watch_copy_no_trigger(void *dst, const void *src, size_t len)
 
         bool match = true;
         {
-            tt::ScopedLock l(ww_lock);
+            tt::SysvScopedLock l(ww_lock);
             if (kernel.uffd < 0) {
                 match = false;
             } else {
@@ -624,15 +625,15 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_get_write_watch_body(ULONG f
         uint64_t wgen = 0;
         int pagemap_fd = -1;
         {
-            tt::ScopedLock l(ww_lock);
+            tt::SysvScopedLock l(ww_lock);
             watch *w = kernel.uffd >= 0 ? find_locked(a, e - a) : nullptr;
             if (!w) return ST_BAD_PARAM;
             wgen = w->gen;
             pagemap_fd = kernel.pagemap;
         }
-        tt::ScopedLock op_l(ww_op_stripes[wgen & 63u].mu);
+        tt::SysvScopedLock op_l(ww_op_stripes[wgen & 63u].mu);
         {
-            tt::ScopedLock l(ww_lock);
+            tt::SysvScopedLock l(ww_lock);
             watch *w = kernel.uffd >= 0 ? find_locked(a, e - a) : nullptr;
             if (!w) return ST_BAD_PARAM;
             if (w->gen != wgen) continue;
@@ -680,7 +681,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_get_write_watch_body(ULONG f
             do { n = ioctl(pagemap_fd, PAGEMAP_SCAN, &s); } while (n < 0 && errno == EINTR);
             if (n < 0) return ST_BAD_PARAM;
             if (n > 0) {
-                tt::ScopedLock l(ww_lock);
+                tt::SysvScopedLock l(ww_lock);
                 watch *w = kernel.uffd >= 0 ? find_locked(a, e - a) : nullptr;
                 if (!w || w->gen != wgen) return ST_BAD_PARAM;
                 for (long i = 0; i < n; i++)
@@ -710,7 +711,7 @@ done_scan_locked:
             at = s.walk_end;
         }
         {
-            tt::ScopedLock l(ww_lock);
+            tt::SysvScopedLock l(ww_lock);
             watch *w = kernel.uffd >= 0 ? find_locked(a, e - a) : nullptr;
             if (!w || w->gen != wgen) return ST_BAD_PARAM;
             flush_latched_before(w, e);
@@ -756,21 +757,21 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_reset_write_watch_body(uintp
     for (;;) {
         uint64_t wgen = 0;
         {
-            tt::ScopedLock l(ww_lock);
+            tt::SysvScopedLock l(ww_lock);
             watch *w = kernel.uffd >= 0 ? find_locked(a, e - a) : nullptr;
             if (!w) return ST_BAD_PARAM;
             wgen = w->gen;
         }
-        tt::ScopedLock op_l(ww_op_stripes[wgen & 63u].mu);
+        tt::SysvScopedLock op_l(ww_op_stripes[wgen & 63u].mu);
         {
-            tt::ScopedLock l(ww_lock);
+            tt::SysvScopedLock l(ww_lock);
             watch *w = kernel.uffd >= 0 ? find_locked(a, e - a) : nullptr;
             if (!w) return ST_BAD_PARAM;
             if (w->gen != wgen) continue;
         }
         if (!kernel.protect(a, e - a)) return ST_BAD_PARAM;
         {
-            tt::ScopedLock l(ww_lock);
+            tt::SysvScopedLock l(ww_lock);
             watch *w = kernel.uffd >= 0 ? find_locked(a, e - a) : nullptr;
             if (!w || w->gen != wgen) return ST_BAD_PARAM;
             latched_clear_range(w, a, e);

@@ -25,6 +25,7 @@
 #include "nls.h"
 #include "codepage.h"
 #include "fingerprint.h"
+#include "util/sysv_lock.h"
 
 #include <algorithm>
 #include <atomic>
@@ -897,7 +898,7 @@ std::unordered_map<const void *, DWORD> g_console_nls_modes;
 extern "C" void tt_console_nls_destroy(const void *key)
 {
     if (!key) return;
-    tt::ScopedLock l(g_console_nls_lock);
+    tt::SysvScopedLock l(g_console_nls_lock);
     g_console_nls_modes.erase(key);
 }
 
@@ -989,7 +990,7 @@ static DWORD add_alt_comp_name_impl(const std::u16string &name, ULONG ulFlags)
     std::u16string copy;
     if (!tt::try_str_reserve(copy, name.size())) return ERR_NOT_ENOUGH_MEMORY_K2;
     copy.assign(name);
-    tt::ScopedLock l(g_comp_names_lock);
+    tt::SysvScopedLock l(g_comp_names_lock);
     if (!ensure_comp_names_init_locked()) return ERR_NOT_ENOUGH_MEMORY_K2;
     if (u16_ieq(g_primary_comp_name, copy)) return ERR_ALREADY_EXISTS_K2;
     for (const auto &e : g_alt_comp_names) {
@@ -1004,7 +1005,7 @@ static DWORD add_alt_comp_name_impl(const std::u16string &name, ULONG ulFlags)
 static DWORD remove_alt_comp_name_impl(const std::u16string &name, ULONG ulFlags)
 {
     if (ulFlags != 0 || name.empty() || name.size() > 255) return ERR_INVALID_PARAMETER_K2;
-    tt::ScopedLock l(g_comp_names_lock);
+    tt::SysvScopedLock l(g_comp_names_lock);
     if (!ensure_comp_names_init_locked()) return ERR_NOT_ENOUGH_MEMORY_K2;
     for (auto it = g_alt_comp_names.begin(); it != g_alt_comp_names.end(); ++it) {
         if (u16_ieq(*it, name)) {
@@ -1021,7 +1022,7 @@ static DWORD set_primary_comp_name_impl(const std::u16string &name, ULONG ulFlag
     std::u16string copy;
     if (!tt::try_str_reserve(copy, name.size())) return ERR_NOT_ENOUGH_MEMORY_K2;
     copy.assign(name);
-    tt::ScopedLock l(g_comp_names_lock);
+    tt::SysvScopedLock l(g_comp_names_lock);
     if (!ensure_comp_names_init_locked()) return ERR_NOT_ENOUGH_MEMORY_K2;
     if (u16_ieq(g_primary_comp_name, copy)) return ERR_SUCCESS_K2;
     /* Promote existing alternate or replace primary */
@@ -1038,7 +1039,7 @@ static DWORD set_primary_comp_name_impl(const std::u16string &name, ULONG ulFlag
 static DWORD collect_comp_names(int nameType, ULONG ulFlags, std::vector<std::u16string> &out)
 {
     if (ulFlags != 0 || nameType < 0 || nameType > 2) return ERR_INVALID_PARAMETER_K2;
-    tt::ScopedLock l(g_comp_names_lock);
+    tt::SysvScopedLock l(g_comp_names_lock);
     if (!ensure_comp_names_init_locked()) return ERR_NOT_ENOUGH_MEMORY_K2;
     out.clear();
     size_t want = (nameType == 0 || nameType == 2 ? 1u : 0u) +
@@ -1701,7 +1702,7 @@ static WINAPI BOOL tt_GetConsoleNlsMode(HANDLE hConsole, DWORD *lpdwNlsMode)
     }
     DWORD mode = 0u;
     {
-        tt::ScopedLock l(g_console_nls_lock);
+        tt::SysvScopedLock l(g_console_nls_lock);
         auto it = g_console_nls_modes.find(key);
         if (it != g_console_nls_modes.end()) mode = it->second;
     }
@@ -1723,7 +1724,7 @@ static WINAPI BOOL tt_SetConsoleNlsMode(HANDLE hConsole, DWORD fdwNlsMode)
         return FALSE;
     }
     {
-        tt::ScopedLock l(g_console_nls_lock);
+        tt::SysvScopedLock l(g_console_nls_lock);
         auto it = g_console_nls_modes.find(key);
         if (it != g_console_nls_modes.end()) {
             it->second = fdwNlsMode;
@@ -1957,7 +1958,7 @@ static WINAPI HANDLE tt_SortGetHandle(const WCHAR *lpLocaleName, DWORD dwFlags, 
         }
     }
 
-    tt::ScopedLock l(g_sort_lock);
+    tt::SysvScopedLock l(g_sort_lock);
     if (!tt::try_hash_insert_probe(g_sort_slots)) {
         tt_set_last_error(ERR_OUTOFMEMORY_K2);
         return nullptr;
@@ -1979,7 +1980,7 @@ static WINAPI BOOL tt_SortCloseHandle(HANDLE hSortHandle)
         tt_set_last_error(ERR_INVALID_HANDLE_K2);
         return FALSE;
     }
-    tt::ScopedLock l(g_sort_lock);
+    tt::SysvScopedLock l(g_sort_lock);
     auto it = g_sort_slots.find(raw);
     if (it == g_sort_slots.end()) {
         tt_set_last_error(ERR_INVALID_HANDLE_K2);
@@ -2249,7 +2250,7 @@ static WINAPI BOOL tt_FreeVirtualBuffer(VIRTUAL_BUFFER_K2 *Buffer)
     VIRTUAL_BUFFER_K2 vb = {};
     bool overlaps = false;
     {
-        tt::ScopedLock l(g_vbuf_lock);
+        tt::SysvScopedLock l(g_vbuf_lock);
         if (!tt_peek_copy(&vb, Buffer, sizeof(vb))) {
             tt_set_last_error(ERR_NOACCESS_K2);
             return FALSE;
@@ -2274,7 +2275,7 @@ static WINAPI BOOL tt_FreeVirtualBuffer(VIRTUAL_BUFFER_K2 *Buffer)
     NTSTATUS st = tt_virtual_free(vb.Base, 0, MEM_RELEASE_K2);
     if (st < 0) {
         if (!overlaps) {
-            tt::ScopedLock l(g_vbuf_lock);
+            tt::SysvScopedLock l(g_vbuf_lock);
             tt_poke_copy(Buffer, &vb, sizeof(vb));
         }
         tt_set_last_nt_error(st);
@@ -2429,7 +2430,7 @@ static WINAPI DWORD tt_HeapCreateTagsW(HANDLE hHeap, DWORD dwFlags, const WCHAR 
     DWORD first_index = 0;
     bool ok = false;
     {
-        tt::ScopedLock l(g_heap_k2_lock);
+        tt::SysvScopedLock l(g_heap_k2_lock);
         auto it = g_heap_tags_k2.find(hHeap);
         if (it != g_heap_tags_k2.end()) {
             HeapTagState &st = it->second;
@@ -2465,7 +2466,7 @@ static WINAPI DWORD tt_HeapCreateTagsW(HANDLE hHeap, DWORD dwFlags, const WCHAR 
 void tt_k32_heap_destroy_hook(HANDLE h, std::vector<void *> *to_free)
 {
     if (!h) return;
-    tt::ScopedLock l(g_heap_k2_lock);
+    tt::SysvScopedLock l(g_heap_k2_lock);
     auto it = g_heap_tags_k2.find(h);
     if (it != g_heap_tags_k2.end()) {
         size_t want = 0;
@@ -2542,7 +2543,7 @@ static WINAPI BOOL tt_HeapSetFlags(HANDLE hHeap, DWORD dwFlags)
         tt_set_last_error(ERR_INVALID_HANDLE_K2);
         return FALSE;
     }
-    tt::ScopedLock l(g_heap_k2_lock);
+    tt::SysvScopedLock l(g_heap_k2_lock);
     auto it = g_heap_flags_k2.find(hHeap);
     if (it != g_heap_flags_k2.end()) {
         it->second = dwFlags;

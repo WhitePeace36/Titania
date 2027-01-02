@@ -10,6 +10,7 @@
 #include "util/endian.h"
 #include "util/guest_copy.h"
 #include "util/str_conv.h"
+#include "util/sysv_lock.h"
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 #include <cstdio>
 #include <cstdlib>
@@ -272,7 +273,7 @@ static BOOL bth_find_close_kind(HANDLE hFind, BthFindKind kind)
         return FALSE;
     }
     auto &st = bth_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (kind == BthFindKind::Radio) {
         auto rit = st.radio_finds.find(hFind);
         if (rit != st.radio_finds.end()) {
@@ -325,7 +326,7 @@ static BOOL bth_find_next_sdp(HANDLE hFind, void *pOut, BthFindKind kind)
     bool valid = false;
     {
         auto &st = bth_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = st.find_handles.find(hFind);
         valid = (it != st.find_handles.end() && it->second == kind);
     }
@@ -657,7 +658,7 @@ static WINAPI HANDLE tt_BluetoothFindFirstRadio(const BLUETOOTH_FIND_RADIO_PARAM
     HANDLE hFind = nullptr;
     {
         auto &st = bth_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         size_t n1 = 0, n2 = 0, total = 0;
         if (!tt::hash_insert_probe_bytes(st.find_handles, &n1) ||
             !tt::hash_insert_probe_bytes(st.radio_finds, &n2) ||
@@ -675,7 +676,7 @@ static WINAPI HANDLE tt_BluetoothFindFirstRadio(const BLUETOOTH_FIND_RADIO_PARAM
     if (phRadio && !tt_probe_poke_copy(phRadio, &hRadio, sizeof(hRadio))) {
         {
             auto &st = bth_state();
-            tt::ScopedLock lk(st.mu);
+            tt::SysvScopedLock lk(st.mu);
             st.find_handles.erase(hFind);
             st.radio_finds.erase(hFind);
         }
@@ -703,7 +704,7 @@ static WINAPI BOOL tt_BluetoothFindNextRadio(HANDLE hFind, HANDLE *phRadio)
     bool valid = false;
     {
         auto &st = bth_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = st.radio_finds.find(hFind);
         if (it != st.radio_finds.end()) {
             valid = true;
@@ -804,7 +805,7 @@ static WINAPI HANDLE tt_BluetoothFindFirstDevice(const BLUETOOTH_DEVICE_SEARCH_P
     HANDLE hFind = nullptr;
     {
         auto &st = bth_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         size_t n1 = 0, n2 = 0, total = 0;
         if (!tt::hash_insert_probe_bytes(st.find_handles, &n1) ||
             !tt::hash_insert_probe_bytes(st.device_finds, &n2) ||
@@ -819,7 +820,7 @@ static WINAPI HANDLE tt_BluetoothFindFirstDevice(const BLUETOOTH_DEVICE_SEARCH_P
     }
     if (!tt_probe_poke_copy(pbtdi, &out, sizeof(out))) {
         auto &st = bth_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.find_handles.erase(hFind);
         st.device_finds.erase(hFind);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -850,7 +851,7 @@ static WINAPI BOOL tt_BluetoothFindNextDevice(HANDLE hFind, BLUETOOTH_DEVICE_INF
     bool have_next = false;
     {
         auto &st = bth_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = st.device_finds.find(hFind);
         if (it != st.device_finds.end()) {
             valid = true;
@@ -1044,7 +1045,7 @@ static WINAPI DWORD tt_BluetoothAddressToString(const BLUETOOTH_ADDRESS_ *addr, 
 
 /* ---- 3. Authentication Registration & Responses ---- */
 
-static WINAPI DWORD tt_BluetoothRegisterForAuthentication(const BLUETOOTH_DEVICE_INFO_ *pbtdi, HANDLE *phRegHandle,
+static WINAPI __attribute__((noinline)) DWORD tt_BluetoothRegisterForAuthentication(const BLUETOOTH_DEVICE_INFO_ *pbtdi, HANDLE *phRegHandle,
                                                           void *pfnCallback, void *pvParam)
 {
     if (!phRegHandle || !tt_mem_writable(phRegHandle, sizeof(*phRegHandle)) || !pfnCallback)
@@ -1058,21 +1059,21 @@ static WINAPI DWORD tt_BluetoothRegisterForAuthentication(const BLUETOOTH_DEVICE
     HANDLE h = nullptr;
     {
         auto &st = bth_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!tt::try_hash_insert_probe(st.auth_regs)) return ERROR_NOT_ENOUGH_MEMORY;
         h = (HANDLE)(st.next_auth++);
         st.auth_regs[h] = AuthRegEntry{ pfnCallback, pvParam, false };
     }
     if (!tt_probe_poke_copy(phRegHandle, &h, sizeof(h))) {
         auto &st = bth_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.auth_regs.erase(h);
         return ERROR_INVALID_PARAMETER;
     }
     return ERROR_SUCCESS;
 }
 
-static WINAPI DWORD tt_BluetoothRegisterForAuthenticationEx(const BLUETOOTH_DEVICE_INFO_ *pbtdi, HANDLE *phRegHandle,
+static WINAPI __attribute__((noinline)) DWORD tt_BluetoothRegisterForAuthenticationEx(const BLUETOOTH_DEVICE_INFO_ *pbtdi, HANDLE *phRegHandle,
                                                             void *pfnCallback, void *pvParam)
 {
     if (!phRegHandle || !tt_mem_writable(phRegHandle, sizeof(*phRegHandle)) || !pfnCallback)
@@ -1082,13 +1083,13 @@ static WINAPI DWORD tt_BluetoothRegisterForAuthenticationEx(const BLUETOOTH_DEVI
     auto &st = bth_state();
     HANDLE h = nullptr;
     {
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!tt::try_hash_insert_probe(st.auth_regs)) return ERROR_NOT_ENOUGH_MEMORY;
         h = (HANDLE)(st.next_auth++);
         st.auth_regs[h] = AuthRegEntry{ pfnCallback, pvParam, true };
     }
     if (!tt_probe_poke_copy(phRegHandle, &h, sizeof(h))) {
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.auth_regs.erase(h);
         return ERROR_INVALID_PARAMETER;
     }
@@ -1099,7 +1100,7 @@ static WINAPI DWORD tt_BluetoothRegisterForAuthenticationEx(const BLUETOOTH_DEVI
 static WINAPI BOOL tt_BluetoothUnregisterAuthentication(HANDLE hRegHandle)
 {
     auto &st = bth_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (st.auth_regs.erase(hRegHandle)) return TRUE;
     tt_set_last_error(ERROR_INVALID_HANDLE);
     return FALSE;

@@ -22,6 +22,7 @@
 #include "util/fiber_tls.h"
 #include "util/try_alloc.h"
 #include "util/wow64_mirror.h"
+#include "util/sysv_lock.h"
 #include <unordered_set>
 #include <vector>
 
@@ -193,7 +194,7 @@ extern "C" bool tt_fiber_owner_pinned(uint64_t serial)
 {
     if (__builtin_expect(!__atomic_load_n(&exited_park_owners_n, __ATOMIC_ACQUIRE), 1))
         return false;
-    tt::ScopedLock l(conv_fiber_lock);
+    tt::SysvScopedLock l(conv_fiber_lock);
     for (const auto &e : exited_park_owners)
         if (e.owner_serial == serial) return true;
     return false;
@@ -202,7 +203,7 @@ extern "C" bool tt_fiber_held_sys_bounds(uintptr_t sp, uintptr_t *lo, uintptr_t 
 {
     if (__builtin_expect(!__atomic_load_n(&held_park_pending, __ATOMIC_ACQUIRE), 1))
         return false;
-    tt::ScopedLock l(conv_fiber_lock);
+    tt::SysvScopedLock l(conv_fiber_lock);
     for (const auto &h : held_parks) {
         if (h.dec_sys && h.sys_lo && h.sys_hi > h.sys_lo && sp >= h.sys_lo && sp <= h.sys_hi) {
             *lo = h.sys_lo;
@@ -305,7 +306,7 @@ static bool ntb_rec_in_range(const tt_ntb_host_frame *r, uintptr_t lo, uintptr_t
 /* Release any migrated host-stack park holds owned by another thread once this thread has left them. */
 static void fiber_release_held_slow(tt_thread *t, uintptr_t cur_sp, bool exiting)
 {
-    tt::ScopedLock l(conv_fiber_lock);
+    tt::SysvScopedLock l(conv_fiber_lock);
     for (size_t i = 0; i < held_parks.size(); ) {
         tt_held_park &h = held_parks[i];
         if (h.holder_serial != t->serial) { i++; continue; }
@@ -456,14 +457,14 @@ static pthread_mutex_t live_fibers_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<tt_fiber *> live_fibers;
 static bool live_fiber_add(tt_fiber *f)
 {
-    tt::ScopedLock l(live_fibers_lock);
+    tt::SysvScopedLock l(live_fibers_lock);
     if (!tt::try_hash_insert_probe(live_fibers)) return false;
     live_fibers.insert(f);
     return true;
 }
 static bool live_fiber(tt_fiber *f, bool erase)
 {
-    tt::ScopedLock l(live_fibers_lock);
+    tt::SysvScopedLock l(live_fibers_lock);
     return erase ? live_fibers.erase(f) != 0 : live_fibers.count(f) != 0;
 }
 
@@ -717,7 +718,7 @@ extern "C" void tt_fiber_thread_terminated(tt_thread *t)
     if (__builtin_expect(__atomic_load_n(&held_park_pending, __ATOMIC_ACQUIRE) != 0, 0))
         fiber_release_held_slow(t, 0, true);
     if (__builtin_expect(__atomic_load_n(&cross_park_pending, __ATOMIC_ACQUIRE) != 0, 0)) {
-        tt::ScopedLock l(conv_fiber_lock);
+        tt::SysvScopedLock l(conv_fiber_lock);
         for (size_t i = 0; i < cross_parks.size(); ) {
             if (cross_parks[i].owner_serial == t->serial) {
                 cross_parks[i] = cross_parks.back();
@@ -733,7 +734,7 @@ extern "C" void tt_fiber_thread_terminated(tt_thread *t)
     tt_fiber_park *to_wake = nullptr;
     tt_conv_stack *to_unmap = nullptr;
     {
-        tt::ScopedLock l(conv_fiber_lock);
+        tt::SysvScopedLock l(conv_fiber_lock);
         for (size_t i = 0; i < conv_stacks.size(); ) {
             tt_conv_stack *e = conv_stacks[i];
             if (e->orig_serial == t->serial) {
@@ -1079,14 +1080,14 @@ static WINAPI void *tt_ConvertThreadToFiberEx(void *param, DWORD flags)
     tt_conv_stack *pre_e = (tt_conv_stack *)calloc(1, sizeof *pre_e);
     if (!pre_e) { fiber_free(f); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     {
-        tt::ScopedLock l(conv_fiber_lock);
+        tt::SysvScopedLock l(conv_fiber_lock);
         if (!tt::try_vec_grow(conv_stacks, conv_stacks.size() + 1u)) {
             l.unlock();
             free(pre_e); fiber_free(f); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
         }
     }
     {
-        tt::ScopedLock l(live_fibers_lock);
+        tt::SysvScopedLock l(live_fibers_lock);
         if (!tt::try_hash_insert_probe(live_fibers)) {
             l.unlock();
             free(pre_e); fiber_free(f); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
@@ -1141,7 +1142,7 @@ static WINAPI BOOL tt_ConvertFiberToThread(void)
         /* Allocate and reserve before mutating live_fibers/TEB so OOM cannot leak f->mem or corrupt fiber state. */
         new_e = (tt_conv_stack *)calloc(1, sizeof *new_e);
         if (!new_e) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        tt::ScopedLock l(conv_fiber_lock);
+        tt::SysvScopedLock l(conv_fiber_lock);
         if (!tt::try_vec_grow(conv_stacks, conv_stacks.size() + 1u)) {
             l.unlock();
             free(new_e); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
@@ -1663,7 +1664,7 @@ static WINAPI __attribute__((noinline, cold)) void fiber_drain_retired_slow(void
     tt_conv_stack *clist = nullptr;
     tt_fiber_park *plist = nullptr;
     {
-        tt::ScopedLock l(conv_fiber_lock);
+        tt::SysvScopedLock l(conv_fiber_lock);
         flist = retired_fibers; retired_fibers = nullptr;
         clist = retired_conv_stacks; retired_conv_stacks = nullptr;
         plist = retired_parks; retired_parks = nullptr;

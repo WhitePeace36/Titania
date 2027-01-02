@@ -34,6 +34,7 @@
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "codepage.h"
+#include "util/sysv_lock.h"
 
 #include <algorithm>
 #include <atomic>
@@ -739,7 +740,7 @@ static WINAPI BOOL tt_SetFileBandwidthReservation(HANDLE file, DWORD period_ms, 
     BandwidthReservation prev{};
     uint64_t gen = 0;
     if (period_ms == 0 && bytes_per_period == 0) {
-        tt::ScopedLock lk(g_file_meta_lock);
+        tt::SysvScopedLock lk(g_file_meta_lock);
         g_bw_res.erase(key);
     } else {
         /* Page-aligned transfer unit up to 64 KiB, outstanding count 1..64 (uint64_t avoids 32-bit overflow). */
@@ -747,7 +748,7 @@ static WINAPI BOOL tt_SetFileBandwidthReservation(HANDLE file, DWORD period_ms, 
         xfer = (bpp <= 4096ull) ? 4096u
              : (DWORD)std::min<uint64_t>(65536ull, (bpp + 4095ull) & ~4095ull);
         outs = (DWORD)std::clamp<uint64_t>((bpp + xfer - 1ull) / xfer, 1ull, 64ull);
-        tt::ScopedLock lk(g_file_meta_lock);
+        tt::SysvScopedLock lk(g_file_meta_lock);
         auto it = g_bw_res.find(key);
         if (it == g_bw_res.end() && !tt::try_hash_insert_probe(g_bw_res)) {
             lk.unlock();
@@ -768,7 +769,7 @@ static WINAPI BOOL tt_SetFileBandwidthReservation(HANDLE file, DWORD period_ms, 
     if (!tt_poke_copy(transfer_size, &xfer, sizeof(xfer)) ||
         !tt_poke_copy(num_outstanding, &outs, sizeof(outs))) {
         if (did_set) {
-            tt::ScopedLock lk(g_file_meta_lock);
+            tt::SysvScopedLock lk(g_file_meta_lock);
             auto it = g_bw_res.find(key);
             if (it != g_bw_res.end() && it->second.gen == gen) {
                 if (had_prev) it->second = prev;
@@ -806,7 +807,7 @@ static WINAPI BOOL tt_GetFileBandwidthReservation(HANDLE file, DWORD * period_ms
 
     BandwidthReservation r{};
     {
-        tt::ScopedLock lk(g_file_meta_lock);
+        tt::SysvScopedLock lk(g_file_meta_lock);
         auto it = g_bw_res.find(key);
         if (it != g_bw_res.end()) r = it->second;
     }
@@ -866,7 +867,7 @@ static BOOL set_file_short_name_impl(HANDLE file, const std::u16string &sn)
         }
         sn_copy.assign(sn);
     }
-    tt::ScopedLock lk(g_file_meta_lock);
+    tt::SysvScopedLock lk(g_file_meta_lock);
     if (sn_copy.empty()) {
         g_short_names.erase(key);
     } else {
@@ -1447,7 +1448,7 @@ static void pvc_drain_hook(void)
     PvcThreadSlot *dead = nullptr;
     bool any_live = false;
     {
-        tt::ScopedLock l(g_pvc_lock);
+        tt::SysvScopedLock l(g_pvc_lock);
         for (PvcThreadSlot *s = g_pvc_slots_head; s; ) {
             PvcThreadSlot *nx = s->next;
             if (s->owner && __atomic_load_n(&s->owner->finished, __ATOMIC_ACQUIRE) != 0) {
@@ -1495,7 +1496,7 @@ struct PvcStack {
         slot = nullptr;
         PvcThreadSlot *found = nullptr;
         {
-            tt::ScopedLock l(g_pvc_lock);
+            tt::SysvScopedLock l(g_pvc_lock);
             for (PvcThreadSlot *s = g_pvc_slots_head; s; s = s->next) {
                 if (s == target && s->serial == serial) {
                     if (s->prev) s->prev->next = s->next; else g_pvc_slots_head = s->next;
@@ -1527,7 +1528,7 @@ static WINAPI HRESULT tt_CreatePackageVirtualizationContext(const WCHAR *package
     if (!ctx) return (HRESULT)0x8007000E; /* E_OUTOFMEMORY */
     uintptr_t key = 0;
     {
-        tt::ScopedLock l(g_pvc_lock);
+        tt::SysvScopedLock l(g_pvc_lock);
         if (!tt::try_hash_insert_probe(g_pvc_map)) { delete ctx; return (HRESULT)0x8007000E; }
         key = g_pvc_next_id;
         g_pvc_next_id += 4;
@@ -1548,7 +1549,7 @@ static WINAPI HRESULT tt_DuplicatePackageVirtualizationContext(HANDLE sourceCont
     if (!sourceContext) return (HRESULT)0x80070006; /* E_HANDLE */
     uintptr_t key = 0;
     {
-        tt::ScopedLock l(g_pvc_lock);
+        tt::SysvScopedLock l(g_pvc_lock);
         auto it = g_pvc_map.find((uintptr_t)sourceContext);
         if (it == g_pvc_map.end()) return (HRESULT)0x80070006;
         if (!tt::try_hash_insert_probe(g_pvc_map)) return (HRESULT)0x8007000E;
@@ -1601,7 +1602,7 @@ static WINAPI HRESULT tt_ActivatePackageVirtualizationContext(HANDLE context, UL
     tt_thread *me = new_slot && tt_thread_has_teb() ? tt_current() : nullptr;
     uint64_t ser = me ? me->serial : ((uint64_t)(uintptr_t)pthread_self() | (1ull << 63));
     {
-        tt::ScopedLock l(g_pvc_lock);
+        tt::SysvScopedLock l(g_pvc_lock);
         auto it = g_pvc_map.find((uintptr_t)context);
         if (it == g_pvc_map.end()) {
             if (new_slot) delete slot;
@@ -1635,7 +1636,7 @@ static WINAPI HRESULT tt_ActivatePackageVirtualizationContext(HANDLE context, UL
         PvcThreadSlot *del_slot = nullptr;
         PkgVirtCtx *to_del = nullptr;
         {
-            tt::ScopedLock l(g_pvc_lock);
+            tt::SysvScopedLock l(g_pvc_lock);
             slot->frames.pop_back();
             if (slot->frames.empty()) {
                 g_pvc_stack.slot = nullptr;
@@ -1669,7 +1670,7 @@ static WINAPI void tt_DeactivatePackageVirtualizationContext(ULONG_PTR cookie)
     PvcThreadSlot *del_slot = nullptr;
     PkgVirtCtx *to_del = nullptr;
     {
-        tt::ScopedLock l(g_pvc_lock);
+        tt::SysvScopedLock l(g_pvc_lock);
         for (auto it = slot->frames.rbegin(); it != slot->frames.rend(); ++it) {
             if (it->cookie == cookie) {
                 uintptr_t key = it->handle_key;

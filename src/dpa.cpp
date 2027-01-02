@@ -16,6 +16,7 @@
 #include "util/unwind_undo.h"
 #include "com.h"
 #include "merge_sort.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <limits.h>
 #include <pthread.h>
@@ -123,7 +124,7 @@ void dpa_free_undo(void *p)
     if (!p) return;
     bool do_free = false;
     {
-        tt::ScopedLock l(g_dpa_lock);
+        tt::SysvScopedLock l(g_dpa_lock);
         auto it = g_dpa_live.find(p);
         if (it != g_dpa_live.end() && it->second.pins == 0 && it->second.destroyed && !it->second.retired) {
             g_dpa_live.erase(it);
@@ -149,7 +150,7 @@ void dsa_free_undo(void *p)
     if (!p) return;
     bool do_free = false;
     {
-        tt::ScopedLock l(g_dpa_lock);
+        tt::SysvScopedLock l(g_dpa_lock);
         auto it = g_dsa_live.find(p);
         if (it != g_dsa_live.end() && it->second.pins == 0 && it->second.destroyed && !it->second.retired) {
             g_dsa_live.erase(it);
@@ -167,7 +168,7 @@ struct DpaPin {
           pin_undo((void *)nullptr, dpa_unpin_undo, /*at_end=*/true)
     {
         if (!p) return;
-        tt::ScopedLock l(g_dpa_lock);
+        tt::SysvScopedLock l(g_dpa_lock);
         auto it = g_dpa_live.find(p);
         if (it != g_dpa_live.end() && !it->second.retired) {
             it->second.pins++;
@@ -181,7 +182,7 @@ struct DpaPin {
         if (!d) return;
         bool do_free = false;
         {
-            tt::ScopedLock l(g_dpa_lock);
+            tt::SysvScopedLock l(g_dpa_lock);
             pin_undo.end();
             free_undo.end();
             auto it = g_dpa_live.find(d);
@@ -199,7 +200,7 @@ struct DpaPin {
     bool destroyed() const
     {
         if (!d) return false;
-        tt::ScopedLock l(g_dpa_lock);
+        tt::SysvScopedLock l(g_dpa_lock);
         auto it = g_dpa_live.find(d);
         return it == g_dpa_live.end() || it->second.destroyed;
     }
@@ -213,7 +214,7 @@ struct DsaPin {
           pin_undo((void *)nullptr, dsa_unpin_undo, /*at_end=*/true)
     {
         if (!p) return;
-        tt::ScopedLock l(g_dpa_lock);
+        tt::SysvScopedLock l(g_dpa_lock);
         auto it = g_dsa_live.find(p);
         if (it != g_dsa_live.end() && !it->second.retired) {
             it->second.pins++;
@@ -227,7 +228,7 @@ struct DsaPin {
         if (!d) return;
         bool do_free = false;
         {
-            tt::ScopedLock l(g_dpa_lock);
+            tt::SysvScopedLock l(g_dpa_lock);
             pin_undo.end();
             free_undo.end();
             auto it = g_dsa_live.find(d);
@@ -245,7 +246,7 @@ struct DsaPin {
     bool destroyed() const
     {
         if (!d) return false;
-        tt::ScopedLock l(g_dpa_lock);
+        tt::SysvScopedLock l(g_dpa_lock);
         auto it = g_dsa_live.find(d);
         return it == g_dsa_live.end() || it->second.destroyed;
     }
@@ -299,7 +300,7 @@ static WINAPI DPA *tt_DPA_CreateEx(int grow, HANDLE heap)
     d->grow = grow > 0 ? grow : 8; d->heap = h;
     bool inserted = false;
     {
-        tt::ScopedLock l(g_dpa_lock);
+        tt::SysvScopedLock l(g_dpa_lock);
         dpa_sweep_locked();
         if (g_dpa_live.find(d) != g_dpa_live.end() || tt::try_hash_insert_probe(g_dpa_live)) {
             g_dpa_live[d] = { 0, false, false };
@@ -763,7 +764,7 @@ static WINAPI DSA *tt_DSA_Create(int size, int grow)
     d->item_size = size; d->grow = grow > 0 ? grow : 1;
     bool inserted = false;
     {
-        tt::ScopedLock l(g_dpa_lock);
+        tt::SysvScopedLock l(g_dpa_lock);
         dsa_sweep_locked();
         if (g_dsa_live.find(d) != g_dsa_live.end() || tt::try_hash_insert_probe(g_dsa_live)) {
             g_dsa_live[d] = { 0, false, false };

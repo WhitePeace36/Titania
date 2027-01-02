@@ -25,6 +25,7 @@
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include <atomic>
 #include <dlfcn.h>
 #include <memory>
@@ -863,7 +864,7 @@ static uintptr_t alloc_cb_id_locked(void)
 
 static uintptr_t register_oneshot_cb(void *guest_fn, void *guest_user)
 {
-    tt::ScopedLock lk(cl_cb_lock);
+    tt::SysvScopedLock lk(cl_cb_lock);
     if (!tt::try_hash_insert_probe(cl_oneshot_cbs)) return 0;
     uintptr_t id = alloc_cb_id_locked();
     if (id) cl_oneshot_cbs.emplace(id, CallbackRecord{ guest_fn, guest_user });
@@ -873,13 +874,13 @@ static uintptr_t register_oneshot_cb(void *guest_fn, void *guest_user)
 static void cancel_oneshot_cb(uintptr_t id)
 {
     if (!id) return;
-    tt::ScopedLock lk(cl_cb_lock);
+    tt::SysvScopedLock lk(cl_cb_lock);
     cl_oneshot_cbs.erase(id);
 }
 
 static bool take_oneshot_cb(uintptr_t id, CallbackRecord *out)
 {
-    tt::ScopedLock lk(cl_cb_lock);
+    tt::SysvScopedLock lk(cl_cb_lock);
     auto it = cl_oneshot_cbs.find(id);
     if (it == cl_oneshot_cbs.end()) return false;
     *out = it->second;
@@ -889,7 +890,7 @@ static bool take_oneshot_cb(uintptr_t id, CallbackRecord *out)
 
 static uintptr_t register_ctx_notify_cb(win_cl_context_notify_fn fn, void *user)
 {
-    tt::ScopedLock lk(cl_cb_lock);
+    tt::SysvScopedLock lk(cl_cb_lock);
     if (!tt::try_hash_insert_probe(cl_ctx_notify_cbs)) return 0;
     uintptr_t id = alloc_cb_id_locked();
     if (id) cl_ctx_notify_cbs.emplace(id, CallbackRecord{ (void *)fn, user });
@@ -899,7 +900,7 @@ static uintptr_t register_ctx_notify_cb(win_cl_context_notify_fn fn, void *user)
 static void unregister_ctx_notify_cb(uintptr_t id)
 {
     if (!id) return;
-    tt::ScopedLock lk(cl_cb_lock);
+    tt::SysvScopedLock lk(cl_cb_lock);
     cl_ctx_notify_cbs.erase(id);
 }
 
@@ -908,7 +909,7 @@ static void host_ctx_notify_tramp(const char *errinfo, const void *private_info,
     uintptr_t id = (uintptr_t)user_data;
     CallbackRecord rec = { nullptr, nullptr };
     {
-        tt::ScopedLock lk(cl_cb_lock);
+        tt::SysvScopedLock lk(cl_cb_lock);
         auto it = cl_ctx_notify_cbs.find(id);
         if (it != cl_ctx_notify_cbs.end()) rec = it->second;
     }
@@ -923,7 +924,7 @@ static void host_ctx_notify_cleanup_tramp(cl_context ctx, void *user_data)
 {
     (void)ctx;
     uintptr_t id = (uintptr_t)user_data;
-    tt::ScopedLock lk(cl_cb_lock);
+    tt::SysvScopedLock lk(cl_cb_lock);
     cl_ctx_notify_cbs.erase(id);
 }
 
@@ -939,7 +940,7 @@ static bool attach_ctx_notify_track(cl_context ctx, uintptr_t notify_id)
      * Note: external refcount drops to 0 when the guest releases its last handle (even if
      * internal driver objects still hold refs), safely dropping any late reports without UAF.
      * Erase any stale record for a reused context address before overwriting. */
-    tt::ScopedLock lk(cl_cb_lock);
+    tt::SysvScopedLock lk(cl_cb_lock);
     auto old_it = cl_ctx_tracks.find(ctx);
     if (old_it != cl_ctx_tracks.end()) {
         cl_ctx_notify_cbs.erase(old_it->second.notify_id);
@@ -1382,7 +1383,7 @@ static WINAPI cl_int tt_clRetainContext(cl_context context)
     if (!host_clRetainContext || !valid_cl_obj(context)) return CL_INVALID_CONTEXT;
     cl_int r = host_clRetainContext(context);
     if (r == CL_SUCCESS) {
-        tt::ScopedLock lk(cl_cb_lock);
+        tt::SysvScopedLock lk(cl_cb_lock);
         auto it = cl_ctx_tracks.find(context);
         if (it != cl_ctx_tracks.end()) it->second.ext_refs++;
     }
@@ -1397,14 +1398,14 @@ static WINAPI cl_int tt_clReleaseContext(cl_context context)
      * from another thread's clCreateContext cannot trigger an ABA mismatch. */
     uintptr_t snapped_id = 0;
     {
-        tt::ScopedLock lk(cl_cb_lock);
+        tt::SysvScopedLock lk(cl_cb_lock);
         auto pre = cl_ctx_tracks.find(context);
         if (pre != cl_ctx_tracks.end()) snapped_id = pre->second.notify_id;
     }
 
     cl_int r = host_clReleaseContext(context);
     if (r == CL_SUCCESS && snapped_id) {
-        tt::ScopedLock lk(cl_cb_lock);
+        tt::SysvScopedLock lk(cl_cb_lock);
         auto it = cl_ctx_tracks.find(context);
         if (it != cl_ctx_tracks.end() && it->second.notify_id == snapped_id) {
             if (it->second.ext_refs > 0) it->second.ext_refs--;
@@ -3423,7 +3424,7 @@ std::unordered_map<PlatExtKey, void *, PlatExtHash> cl_plat_exts;
 
 static bool record_plat_ext(cl_platform_id plat, uint8_t id, void *fn)
 {
-    tt::ScopedLock lk(cl_cb_lock);
+    tt::SysvScopedLock lk(cl_cb_lock);
     PlatExtKey k{ plat, id };
     auto it = cl_plat_exts.find(k);
     if (it != cl_plat_exts.end()) {
@@ -3438,7 +3439,7 @@ static bool record_plat_ext(cl_platform_id plat, uint8_t id, void *fn)
 static void *lookup_plat_ext(cl_platform_id plat, uint8_t id)
 {
     if (!plat) return nullptr;
-    tt::ScopedLock lk(cl_cb_lock);
+    tt::SysvScopedLock lk(cl_cb_lock);
     auto it = cl_plat_exts.find(PlatExtKey{ plat, id });
     return it != cl_plat_exts.end() ? it->second : nullptr;
 }

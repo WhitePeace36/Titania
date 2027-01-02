@@ -20,6 +20,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <atomic>
 #include <vector>
@@ -128,7 +129,7 @@ void reap_retired_drivers()
         tt::UnwindUndo repush(nullptr, repush_retired_drivers, /*at_end=*/true);
         Driver *list = nullptr;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             list = retired_drivers;
             __atomic_store_n(&retired_drivers, (Driver *)nullptr, __ATOMIC_RELEASE);
             repush.held(list);
@@ -252,10 +253,10 @@ void teardown(Driver *d, tt::UnwindUndo *handoff_td = nullptr)
         tt::UnwindLock s(seq);
         call_driver(d->proc, d->id, d->h, DRV_CLOSE, d->close_lp1, d->close_lp2);
         bool last;
-        { tt::ScopedLock l(lock); last = !module_in_use(mod, d); }
+        { tt::SysvScopedLock l(lock); last = !module_in_use(mod, d); }
         if (last) { call_driver(d->proc, d->id, d->h, DRV_DISABLE, 0, 0); call_driver(d->proc, d->id, d->h, DRV_FREE, 0, 0); }
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             auto it = std::find(drivers.begin(), drivers.end(), d);
             if (it != drivers.end()) drivers.erase(it);
             on_td.end();
@@ -291,7 +292,7 @@ HANDLE try_open(const WCHAR *spec, LPARAM lp2)
         tt::UnwindLock s(seq);
         bool first = false, oom = false;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (!tt::try_vec_grow(drivers, drivers.size() + 1u)) {
                 oom = true;
             } else {
@@ -313,7 +314,7 @@ HANDLE try_open(const WCHAR *spec, LPARAM lp2)
             if (id) {
                 HANDLE h;
                 {
-                    tt::ScopedLock l(lock);
+                    tt::SysvScopedLock l(lock);
                     d->id = id; d->ready = true;
                     h = d->h;
                     on_open.end();
@@ -323,7 +324,7 @@ HANDLE try_open(const WCHAR *spec, LPARAM lp2)
             }
             if (ok && first) { call_driver(proc, 0, d->h, DRV_DISABLE, 0, 0); call_driver(proc, 0, d->h, DRV_FREE, 0, 0); }
             {
-                tt::ScopedLock l(lock);
+                tt::SysvScopedLock l(lock);
                 auto it = std::find(drivers.begin(), drivers.end(), d);
                 if (it != drivers.end()) drivers.erase(it);
                 on_open.end();
@@ -343,7 +344,7 @@ void finish_unwind(void *p)
     Driver *d = nullptr;
     tt::UnwindUndo on_td((void *)nullptr, teardown_host_unwind, true);
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         for (auto *x : drivers)
             if (x->h == h && x->finish_on_unwind) { x->finish_on_unwind = false; d = x; on_td.held(d); break; }
     }
@@ -400,7 +401,7 @@ static WINAPI LRESULT tt_SendDriverMessage(HANDLE h, UINT msg, LPARAM lp1, LPARA
     tt::UnwindUndo on_fin((void *)nullptr, finish_unwind);
     tt::UnwindUndo on_inf((void *)nullptr, inflight_unwind, true);
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         d = find(h);
         if (!d) return 0;
         d->inflight++;
@@ -412,7 +413,7 @@ static WINAPI LRESULT tt_SendDriverMessage(HANDLE h, UINT msg, LPARAM lp1, LPARA
     bool finish;
     tt::UnwindUndo on_td((void *)nullptr, teardown_host_unwind, true);
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         on_inf.end();
         on_fin.end();
         finish = !--d->inflight && d->closing;
@@ -428,7 +429,7 @@ static WINAPI LRESULT tt_CloseDriver(HANDLE h, LPARAM lp1, LPARAM lp2)
     bool now;
     tt::UnwindUndo on_td((void *)nullptr, teardown_host_unwind, true);
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         d = find(h);
         if (!d) { if (!h) tt_set_last_error(0); return FALSE; }
         d->closing = true; d->close_lp1 = lp1; d->close_lp2 = lp2;
