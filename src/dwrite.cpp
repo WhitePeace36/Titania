@@ -1341,7 +1341,7 @@ struct GdiMemLoader final : tt::Com<GdiMemLoader, IDWriteFontFileLoader> {
         if (!key || size != sizeof(uint32_t) || !tt_peek_copy(&id, key, sizeof id)) return E_INVALIDARG;
         std::shared_ptr<MemBlob> data;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             auto it = entries.find(id);
             if (it != entries.end()) data = it->second.lock();
         }
@@ -5087,7 +5087,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         if (!l || !tt_probe_com_iface(l, 4, true) || !dwrite_addref_safe(l)) return E_INVALIDARG;
         bool dup = false, oom = false;
         {
-            tt::ScopedLock g(lock);
+            tt::SysvScopedLock g(lock);
             dup = has_loader(list, l);
             if (!dup) {
                 if (!tt::try_vec_grow(list, list.size() + 1u)) oom = true;
@@ -5115,7 +5115,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         dwrite_release_safe(dropped);
         return S_OK;
     }
-    HRESULT WINAPI RegisterFontCollectionLoader(IDWriteFontCollectionLoader *l) override { return reg(collection_loaders, l); }
+    HRESULT WINAPI RegisterFontCollectionLoader(IDWriteFontCollectionLoader *l) override { return !l ? E_INVALIDARG : reg(collection_loaders, l); }
     HRESULT WINAPI UnregisterFontCollectionLoader(IDWriteFontCollectionLoader *l) override { return unreg(collection_loaders, l); }
     HRESULT WINAPI CreateFontFileReference(const WCHAR *path, const FILETIME *t, IDWriteFontFile **f) override
     {
@@ -6067,7 +6067,7 @@ struct InMemoryFontFileLoader final : tt::Com<InMemoryFontFileLoader, IDWriteInM
         if (!key || size != sizeof(uint32_t) || !tt_peek_copy(&id, key, sizeof id)) return E_INVALIDARG;
         std::shared_ptr<InMemBuffer> buf;
         {
-            tt::ScopedLock g(lock);
+            tt::SysvScopedLock g(lock);
             if (id >= entries.size()) return E_INVALIDARG;
             buf = entries[id];
         }

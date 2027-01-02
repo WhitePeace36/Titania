@@ -5401,7 +5401,8 @@ public:
         if (hr < 0) return hr;
         VarBoxPin cur_pin(adopt_var(cur));
         if (!cur_pin) return E_OUTOFMEMORY;
-        bool bin_field = is_binary_type(tt::locked_copy(mu_, type_));
+        LONG ft = 0; { tt::SysvScopedLock l(mu_); ft = type_; }
+        bool bin_field = is_binary_type(ft);
 
         VARIANT next; tt_VariantInit(&next);
         if (cp_pin->v.vt == VT_EMPTY || cp_pin->v.vt == VT_NULL) {
@@ -8007,7 +8008,8 @@ public:
     {
         SelfPin pin(this);
         if (!v || !tt_poke_zero(v, sizeof(VARIANT))) return E_POINTER;
-        if (tt::locked_copy(mu_, state_) == 0) return AD_ERR_OBJECTCLOSED_;
+        LONG st = 0; { tt::SysvScopedLock l(mu_); st = state_; }
+        if (st == 0) return AD_ERR_OBJECTCLOSED_;
         if (rows == 0) return AD_ERR_ILLEGALOPERATION_;
         using fn_create = SAFEARRAY *(WINAPI *)(VARTYPE, UINT, const SAFEARRAYBOUND *);
         using fn_put = HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *);
@@ -15274,7 +15276,8 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
             }
             if (p_->has_prop_store_)
                 return (HRESULT)0x80070490; /* E_PROP_ID_UNSUPPORTED: no capture input device */
-            if (!tt::locked_copy(p_->mu_, p_->has_queued_))
+            bool has_q = false; { tt::SysvScopedLock l(p_->mu_); has_q = p_->has_queued_; }
+            if (!has_q)
                 return MF_E_TRANSFORM_NEED_MORE_INPUT_;
 
             MFT_OUTPUT_DATA_BUFFER_ out0{};
@@ -15634,7 +15637,8 @@ public:
     {
         if (idx >= num_in_) return DMO_E_INVALIDSTREAMINDEX_;
         if (!lat || !tt_mem_writable(lat, sizeof(REFERENCE_TIME))) return E_POINTER;
-        *lat = tt::locked_copy(mu_, latencies_[idx]);
+        REFERENCE_TIME v = 0; { tt::SysvScopedLock l(mu_); v = latencies_[idx]; }
+        *lat = v;
         return S_OK;
     }
     HRESULT WINAPI SetInputMaxLatency(DWORD idx, REFERENCE_TIME lat) override
@@ -21715,7 +21719,7 @@ class SpVoiceObj final : public ISpVoice_ {
     }
 
     /* Acquires lk on mu_. Returns true if idle, false if caller is the active speaker/worker or ExitProcess is active. */
-    bool lock_until_idle(std::optional<tt::ScopedLock> &lk, bool abort_first)
+    bool lock_until_idle(std::optional<tt::SysvScopedLock> &lk, bool abort_first)
     {
         tt::UnwindUndo join_ref_undo(nullptr, undo_life_ref);
         tt::UnwindUndo join_undo(nullptr, undo_joining, /*at_end=*/true);
@@ -22049,15 +22053,17 @@ class SpVoiceObj final : public ISpVoice_ {
                     bool ok = (v.vt == VT_I4 || v.vt == VT_I2);
                     tt_VariantClear(&v);
                     if (!ok) return DISP_E_TYPEMISMATCH;
-                    return put_Rate(r);
+                    { tt::SysvScopedLock lk(p_->mu_); p_->rate_ = r; }
+                    return S_OK;
                 }
                 if (flags & 0x2u) {
-                    LONG r = 0; HRESULT hr = get_Rate(&r);
-                    if (hr >= 0 && res) {
+                    LONG r = 0;
+                    { tt::SysvScopedLock lk(p_->mu_); r = p_->rate_; }
+                    if (res) {
                         VARIANT tv; tt_VariantInit(&tv); tv.vt = VT_I4; tv.lVal = r;
                         return publish_variant_out(res, &tv);
                     }
-                    return hr;
+                    return S_OK;
                 }
             }
             if (id == 6) {
@@ -22071,15 +22077,18 @@ class SpVoiceObj final : public ISpVoice_ {
                     bool ok = (v.vt == VT_I4 || v.vt == VT_I2);
                     tt_VariantClear(&v);
                     if (!ok) return DISP_E_TYPEMISMATCH;
-                    return put_Volume(vol);
+                    if (vol < 0 || vol > 100) return E_INVALIDARG;
+                    { tt::SysvScopedLock lk(p_->mu_); p_->volume_ = (USHORT)vol; }
+                    return S_OK;
                 }
                 if (flags & 0x2u) {
-                    LONG vol = 0; HRESULT hr = get_Volume(&vol);
-                    if (hr >= 0 && res) {
+                    LONG vol = 0;
+                    { tt::SysvScopedLock lk(p_->mu_); vol = p_->volume_; }
+                    if (res) {
                         VARIANT tv; tt_VariantInit(&tv); tv.vt = VT_I4; tv.lVal = vol;
                         return publish_variant_out(res, &tv);
                     }
-                    return hr;
+                    return S_OK;
                 }
             }
             if (id == 2 && (flags & 0x2u)) { /* Voice (get) */
@@ -22144,8 +22153,8 @@ class SpVoiceObj final : public ISpVoice_ {
                 }
                 return hr;
             }
-            if (id == 14 && (flags & 0x1u)) return Pause();
-            if (id == 15 && (flags & 0x1u)) return Resume();
+            if (id == 14 && (flags & 0x1u)) { tt::SysvScopedLock lk(p_->mu_); if (p_->pause_count_ < INT32_MAX) p_->pause_count_++; return S_OK; }
+            if (id == 15 && (flags & 0x1u)) { tt::SysvScopedLock lk(p_->mu_); if (p_->pause_count_ > 0) p_->pause_count_--; return S_OK; }
             if (id == 17 && (flags & 0x1u)) {
                 BSTR req = nullptr, opt = nullptr;
                 VarBoxPin vreq_pin, vopt_pin;
@@ -22203,8 +22212,13 @@ class SpVoiceObj final : public ISpVoice_ {
         {
             if (!zero_out(s)) return E_POINTER;
             SPVOICESTATUS_ st{};
-            HRESULT hr = p_->GetStatus(&st, nullptr);
-            if (hr < 0) return hr;
+            {
+                tt::SysvScopedLock lk(p_->mu_);
+                st.ulCurrentStream = p_->cur_stream_;
+                st.ulLastStreamQueued = p_->last_queued_;
+                st.dwRunningState = (p_->pause_count_ > 0) ? 0u : p_->running_state_;
+                st.hrLastResult = p_->last_hr_;
+            }
             auto *o = new (std::nothrow) SpVoiceStatusObj(st);
             if (!o) return E_OUTOFMEMORY;
             return p4_publish_owned(s, static_cast<IUnknown *>(o));
@@ -22290,7 +22304,9 @@ class SpVoiceObj final : public ISpVoice_ {
         HRESULT WINAPI get_Volume(LONG *v) override
         {
             if (!v || !tt_mem_writable(v, sizeof(LONG))) return E_POINTER;
-            USHORT us = 0; HRESULT hr = p_->GetVolume(&us); if (hr >= 0) *v = us; return hr;
+            USHORT us = 0; { tt::SysvScopedLock lk(p_->mu_); us = p_->volume_; }
+            *v = us;
+            return S_OK;
         }
         HRESULT WINAPI put_Volume(LONG v) override
         {
@@ -22331,7 +22347,9 @@ class SpVoiceObj final : public ISpVoice_ {
         HRESULT WINAPI get_SynchronousSpeakTimeout(LONG *t) override
         {
             if (!t || !tt_mem_writable(t, sizeof(LONG))) return E_POINTER;
-            ULONG u = 0; HRESULT hr = p_->GetSyncSpeakTimeout(&u); if (hr >= 0) *t = (LONG)u; return hr;
+            ULONG u = 0; { tt::SysvScopedLock lk(p_->mu_); u = p_->sync_timeout_; }
+            *t = (LONG)u;
+            return S_OK;
         }
         HRESULT WINAPI Speak(BSTR text, DWORD flags, LONG *num) override
         {
@@ -22446,7 +22464,7 @@ class SpVoiceObj final : public ISpVoice_ {
         ComBoxPin<ISpStreamFormat_> drop_s;
         { tt::SysvScopedLock lk(mu_); dead_ = true; }
         {
-            std::optional<tt::ScopedLock> lk;
+            std::optional<tt::SysvScopedLock> lk;
             lock_until_idle(lk, true);
             drop_v.set(std::move(voice_tok_));
             drop_o.set(std::move(out_tok_));
@@ -22652,7 +22670,7 @@ public:
         ensure_mta();
         if (!pwcs) {
             if (dwFlags & SPF_PURGEBEFORESPEAK_) {
-                std::optional<tt::ScopedLock> lk;
+                std::optional<tt::SysvScopedLock> lk;
                 lock_until_idle(lk, true);
                 return S_OK;
             }
@@ -22693,7 +22711,7 @@ public:
         tt::UnwindUndo spawn_undo(nullptr, undo_spawning, /*at_end=*/true);
         tt::UnwindUndo spawn_mark_undo(nullptr, undo_spawning_mark);
 
-        std::optional<tt::ScopedLock> lk;
+        std::optional<tt::SysvScopedLock> lk;
         if (!lock_until_idle(lk, (dwFlags & SPF_PURGEBEFORESPEAK_) != 0) || dead_) {
             lk.reset();
             job_undo.end();

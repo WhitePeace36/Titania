@@ -480,7 +480,7 @@ public:
     }
     ~ByteCount()
     {
-        tt::ScopedWrLock l(g_mfsrc_live_lock);
+        tt::SysvScopedWrLock l(g_mfsrc_live_lock);
         g_live_byte_counts.erase(static_cast<void *>(static_cast<IByteCount *>(this)));
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_TtByteCount }); }
@@ -3691,7 +3691,11 @@ HRESULT WINAPI TT_NOSP MediaSource::QueryInterface(const GUID &iid, void **out)
 
 HRESULT WINAPI SourceStream::RequestSample(tt::IUnknown *token)
 {
-    MediaSource *src = acquire_source();
+    MediaSource *src = nullptr;
+    {
+        tt::SysvScopedLock l(source_lock_);
+        if (source) { source->grab_ref(); src = source; }
+    }
     if (!src) return MF_E_SHUTDOWN;
     tt::CallRefs refs;
     refs.hold(src);

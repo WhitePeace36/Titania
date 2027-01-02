@@ -8130,7 +8130,7 @@ static void WINAPI tt_D3DFree(void *p)
     if (!p) return;
     bool owned = false;
     {
-        tt::ScopedLock l(g_d3dim_alloc_mu);
+        tt::SysvScopedLock l(g_d3dim_alloc_mu);
         owned = g_d3dim_allocs.erase(p) > 0;
     }
     if (owned) tt_heap_free(p);

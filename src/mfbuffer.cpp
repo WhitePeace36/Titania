@@ -209,6 +209,7 @@ public:
             if (!tt_poke_copy(dst + (size_t)i * (dpitch / 2), src + (size_t)i * (spitch / 2), width_ / 2)) return false;
         return true;
     }
+    template <class Lock = tt::ScopedLock>
     HRESULT lock2d(DWORD flags, BYTE **scan0, LONG *pitch, BYTE **start, DWORD *len)
     {
         if (!scan0 || !pitch || !tt_mem_writable(scan0, sizeof(*scan0)) || !tt_mem_writable(pitch, sizeof(*pitch))) return E_POINTER;
@@ -219,7 +220,7 @@ public:
         BYTE *st = nullptr;
         DWORD mx = 0;
         {
-            tt::ScopedLock l(lock_);
+            Lock l(lock_);
             if (linear_locks_) return MF_E_UNEXPECTED;
             if (!locks_) lock_flags_ = flags;
             else if (lock_flags_ == LOCK_WRITE && flags != LOCK_WRITE) return HRESULT_ERROR_WAS_LOCKED;   /* the first lock's flags count */
@@ -235,14 +236,15 @@ public:
             !tt::com_poke_ptr_ms(reinterpret_cast<void **>(scan0), s0)) {
             if (start) (void)tt::com_clear(start);
             (void)tt::com_clear(scan0);
-            unlock2d();
+            unlock2d<Lock>();
             return E_POINTER;
         }
         return S_OK;
     }
+    template <class Lock = tt::ScopedLock>
     HRESULT unlock2d()
     {
-        tt::ScopedLock l(lock_);
+        Lock l(lock_);
         if (!locks_) return HRESULT_ERROR_WAS_UNLOCKED;
         if (!--locks_) lock_flags_ = 0;
         return S_OK;
@@ -350,13 +352,13 @@ HRESULT WINAPI TwoD::ContiguousCopyTo(BYTE *dst, DWORD len)
     if (len < b->plane_size_) return E_INVALIDARG;
     if (b->plane_size_ && !tt_mem_writable(dst, b->plane_size_)) return E_POINTER;
     BYTE *p, *start; LONG pitch;
-    tt::UnwindUndo unlock_undo(nullptr, [](void *o) { if (o) static_cast<Buffer2D *>(o)->unlock2d(); });
-    HRESULT hr = b->lock2d(LOCK_READ, &p, &pitch, &start, nullptr);
+    tt::UnwindUndo unlock_undo(nullptr, [](void *o) { if (o) static_cast<Buffer2D *>(o)->unlock2d<tt::SysvScopedLock>(); });
+    HRESULT hr = b->lock2d<tt::SysvScopedLock>(LOCK_READ, &p, &pitch, &start, nullptr);
     if (hr < 0) return hr;
     unlock_undo.held(b);
     if (!b->copy_image_safe(dst, b->width_, start, b->pitch_)) hr = E_POINTER;
     unlock_undo.end();
-    b->unlock2d();
+    b->unlock2d<tt::SysvScopedLock>();
     return hr;
 }
 HRESULT WINAPI TwoD::ContiguousCopyFrom(const BYTE *src, DWORD len)
@@ -365,13 +367,13 @@ HRESULT WINAPI TwoD::ContiguousCopyFrom(const BYTE *src, DWORD len)
     if (len < b->plane_size_) return E_INVALIDARG;
     if (b->plane_size_ && !tt_mem_readable(src, b->plane_size_)) return E_POINTER;
     BYTE *p, *start; LONG pitch;
-    tt::UnwindUndo unlock_undo(nullptr, [](void *o) { if (o) static_cast<Buffer2D *>(o)->unlock2d(); });
-    HRESULT hr = b->lock2d(LOCK_WRITE, &p, &pitch, &start, nullptr);
+    tt::UnwindUndo unlock_undo(nullptr, [](void *o) { if (o) static_cast<Buffer2D *>(o)->unlock2d<tt::SysvScopedLock>(); });
+    HRESULT hr = b->lock2d<tt::SysvScopedLock>(LOCK_WRITE, &p, &pitch, &start, nullptr);
     if (hr < 0) return hr;
     unlock_undo.held(b);
     if (!b->copy_image_safe(start, b->pitch_, src, b->width_)) hr = E_POINTER;
     unlock_undo.end();
-    b->unlock2d();
+    b->unlock2d<tt::SysvScopedLock>();
     return hr;
 }
 HRESULT WINAPI TwoD::Lock2DSize(DWORD flags, BYTE **scan0, LONG *pitch, BYTE **start, DWORD *len)
@@ -393,9 +395,9 @@ HRESULT WINAPI TwoD::Copy2DTo(IMF2DBuffer2_ *dst)
     if (ghr < 0 || dlen != b->plane_size_) return E_INVALIDARG;
     BYTE *s, *sstart, *d, *dstart; LONG sp, dp; DWORD n;
     tt::CallRefs refs;
-    HRESULT hr = b->lock2d(LOCK_READ, &s, &sp, &sstart, nullptr);
+    HRESULT hr = b->lock2d<tt::SysvScopedLock>(LOCK_READ, &s, &sp, &sstart, nullptr);
     if (hr < 0) return hr;
-    refs.hold(b, [](void *o) { static_cast<Buffer2D *>(o)->unlock2d(); });
+    refs.hold(b, [](void *o) { static_cast<Buffer2D *>(o)->unlock2d<tt::SysvScopedLock>(); });
     { tt::AppCall app; hr = dst->Lock2DSize(LOCK_WRITE, &d, &dp, &dstart, &n); }
     if (hr >= 0) {
         refs.hold(dst, [](void *o) { tt::AppCall app; static_cast<IMF2DBuffer2_ *>(o)->Unlock2D(); });
