@@ -6705,230 +6705,238 @@ static void *mem_block_realloc(void *p, size_t n, bool zero, bool in_place)
     if (z) heap_zero_grown(p, old, n);
     return p;
 }
-extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
+static WINAPI __attribute__((noinline)) void *local_realloc_moveable(void *h, SIZE_T n, UINT f)
 {
     void *ret = NULL; DWORD err = 0;
-    bool zero = f & LMEM_ZEROINIT_;
-    if (mem_handle_shaped(h)) {
-        void *np = NULL;   /* the block it moves to, made for one that had np_for bytes */
-        size_t np_for = 0;
-        for (;;) {
-            void *old = NULL, *free_after = NULL, *moved_from = NULL, *moved_to = NULL;
-            bool do_resize = false, in_place = false;
-            mem_handles_wrlock();
-            mem_entry *m = mem_from_handle_idle_wr(h);
-            if (!m) err = ERROR_INVALID_HANDLE;
-            else if (f & LMEM_MODIFY_) { if (f & LMEM_DISCARDABLE_) m->flags |= MEM_DISCARDABLE; ret = h; }
-            else if (f & LMEM_DISCARDABLE_) err = ERROR_INVALID_PARAMETER;
-            else if (n) {
-                in_place = m->lock && !(f & LMEM_MOVEABLE_);
-                old = m->ptr;
-                /* (a region: others wait until it is not busy any more, so SuspendThread and TerminateThread stop the thread after
-                 * that. So nothing in it touches the program's memory in a way that may fault, and no block is allocated in it) */
-                tt_nosuspend_enter();
-                m->flags |= MEM_BUSY;   /* pin entry across unlocked alloc/copy/zero against GlobalFree+GlobalAlloc ABA */
-                do_resize = true;
-            } else if ((f & LMEM_MOVEABLE_) && !m->lock) {
-                free_after = m->ptr;
-                mem_set_ptr(m, NULL); m->flags |= MEM_DISCARDED; ret = h;
-            } else err = ERROR_INVALID_PARAMETER;
-            mem_handles_unlock();
+    bool zero = (f & LMEM_ZEROINIT_) != 0;
+    void *np = NULL;   /* the block it moves to, made for one that had np_for bytes */
+    size_t np_for = 0;
+    for (;;) {
+        void *old = NULL, *free_after = NULL, *moved_from = NULL, *moved_to = NULL;
+        bool do_resize = false, in_place = false;
+        mem_handles_wrlock();
+        mem_entry *m = mem_from_handle_idle_wr(h);
+        if (!m) err = ERROR_INVALID_HANDLE;
+        else if (f & LMEM_MODIFY_) { if (f & LMEM_DISCARDABLE_) m->flags |= MEM_DISCARDABLE; ret = h; }
+        else if (f & LMEM_DISCARDABLE_) err = ERROR_INVALID_PARAMETER;
+        else if (n) {
+            in_place = m->lock && !(f & LMEM_MOVEABLE_);
+            old = m->ptr;
+            /* (a region: others wait until it is not busy any more, so SuspendThread and TerminateThread stop the thread after
+             * that. So nothing in it touches the program's memory in a way that may fault, and no block is allocated in it) */
+            tt_nosuspend_enter();
+            m->flags |= MEM_BUSY;   /* pin entry across unlocked alloc/copy/zero against GlobalFree+GlobalAlloc ABA */
+            do_resize = true;
+        } else if ((f & LMEM_MOVEABLE_) && !m->lock) {
+            free_after = m->ptr;
+            mem_set_ptr(m, NULL); m->flags |= MEM_DISCARDED; ret = h;
+        } else err = ERROR_INVALID_PARAMETER;
+        mem_handles_unlock();
 
-            if (free_after) { tt_heap_free(free_after); break; }
-            if (!do_resize) break;
+        if (free_after) { tt_heap_free(free_after); break; }
+        if (!do_resize) break;
 
-            bool z = zero || tt_proton_heap_zero;
-            bool resized_in_place = false, need_alloc = false, moved = false;
-            size_t old_sz = 0;
-            NTSTATUS fault_st = 0;
-            bool fault_write = false;
-            const void *fault_addr = NULL;
+        bool z = zero || tt_proton_heap_zero;
+        bool resized_in_place = false, need_alloc = false, moved = false;
+        size_t old_sz = 0;
+        NTSTATUS fault_st = 0;
+        bool fault_write = false;
+        const void *fault_addr = NULL;
 
-            if (!old) {
-                need_alloc = true;
-            } else {
+        if (!old) {
+            need_alloc = true;
+        } else {
+            tt_peek_fault_vm = 0;
+            heap_kind k = heap_classify(old);
+            if (k == HEAP_NOACCESS) {
+                fault_st = mem_fault_status();
+                fault_addr = (const size_t *)old - 1;
+            } else if (k == HEAP_BAD) {
+                err = ERROR_INVALID_HANDLE;
+            } else if (k == HEAP_OURS) {
+                lfh_slab *s = lfh_slab_of(old);
+                void *xh_raw = NULL;
+                uint32_t cap = 0;
                 tt_peek_fault_vm = 0;
-                heap_kind k = heap_classify(old);
-                if (k == HEAP_NOACCESS) {
+                if (!peek_inline((const size_t *)old - 2, &old_sz) ||
+                    !tt_peek_ptr(&s->heap, &xh_raw) ||
+                    !tt_peek_u32(&s->cap, &cap)) {
                     fault_st = mem_fault_status();
-                    fault_addr = (const size_t *)old - 1;
-                } else if (k == HEAP_BAD) {
+                    fault_addr = (const void *)tt_peek_fault_addr;
+                } else if (!xh_raw) {
                     err = ERROR_INVALID_HANDLE;
-                } else if (k == HEAP_OURS) {
-                    lfh_slab *s = lfh_slab_of(old);
-                    void *xh_raw = NULL;
-                    uint32_t cap = 0;
-                    tt_peek_fault_vm = 0;
-                    if (!peek_inline((const size_t *)old - 2, &old_sz) ||
-                        !tt_peek_ptr(&s->heap, &xh_raw) ||
-                        !tt_peek_u32(&s->cap, &cap)) {
-                        fault_st = mem_fault_status();
-                        fault_addr = (const void *)tt_peek_fault_addr;
-                    } else if (!xh_raw) {
-                        err = ERROR_INVALID_HANDLE;
-                    } else {
-                        xheap *xh = (xheap *)xh_raw;
-                        bool can_inplace = in_place ? (n <= cap)
-                                                    : (n <= cap && !(cap > 256 && n * 4 < cap));
-                        if (can_inplace) {
-                            xh_held taken = (xh_held)0;
-                            if (__builtin_expect(__atomic_load_n(&xh->owner, __ATOMIC_ACQUIRE) != 0, 0)) {
-                                taken = xh_enter(xh);
+                } else {
+                    xheap *xh = (xheap *)xh_raw;
+                    bool can_inplace = in_place ? (n <= cap)
+                                                : (n <= cap && !(cap > 256 && n * 4 < cap));
+                    if (can_inplace) {
+                        xh_held taken = (xh_held)0;
+                        if (__builtin_expect(__atomic_load_n(&xh->owner, __ATOMIC_ACQUIRE) != 0, 0)) {
+                            taken = xh_enter(xh);
+                            tt_peek_fault_vm = 0;
+                            heap_kind rk = heap_classify(old);
+                            if (rk == HEAP_NOACCESS) {
+                                fault_st = mem_fault_status();
+                                fault_addr = (const size_t *)old - 1;
+                                xh_leave(xh, taken);
+                                can_inplace = false;
+                            } else if (rk != HEAP_OURS) {
+                                err = ERROR_INVALID_HANDLE;
+                                xh_leave(xh, taken);
+                                can_inplace = false;
+                            } else {
+                                s = lfh_slab_of(old);
                                 tt_peek_fault_vm = 0;
-                                heap_kind rk = heap_classify(old);
-                                if (rk == HEAP_NOACCESS) {
+                                if (!tt_peek_u32(&s->cap, &cap) || !peek_inline((const size_t *)old - 2, &old_sz)) {
                                     fault_st = mem_fault_status();
-                                    fault_addr = (const size_t *)old - 1;
-                                    xh_leave(xh, taken);
-                                    can_inplace = false;
-                                } else if (rk != HEAP_OURS) {
-                                    err = ERROR_INVALID_HANDLE;
+                                    fault_addr = (const void *)tt_peek_fault_addr;
                                     xh_leave(xh, taken);
                                     can_inplace = false;
                                 } else {
-                                    s = lfh_slab_of(old);
-                                    tt_peek_fault_vm = 0;
-                                    if (!tt_peek_u32(&s->cap, &cap) || !peek_inline((const size_t *)old - 2, &old_sz)) {
-                                        fault_st = mem_fault_status();
-                                        fault_addr = (const void *)tt_peek_fault_addr;
-                                        xh_leave(xh, taken);
-                                        can_inplace = false;
-                                    } else {
-                                        can_inplace = in_place ? (n <= cap) : (n <= cap && !(cap > 256 && n * 4 < cap));
-                                        if (!can_inplace) xh_leave(xh, taken);
-                                    }
+                                    can_inplace = in_place ? (n <= cap) : (n <= cap && !(cap > 256 && n * 4 < cap));
+                                    if (!can_inplace) xh_leave(xh, taken);
                                 }
                             }
-                            if (can_inplace) {
-                                if (!mem_probe_fault((const size_t *)old - 2, sizeof(size_t), true, &fault_st, &fault_addr)) {
+                        }
+                        if (can_inplace) {
+                            if (!mem_probe_fault((const size_t *)old - 2, sizeof(size_t), true, &fault_st, &fault_addr)) {
+                                fault_write = true;
+                            } else {
+                                heap_user_info_detach_inline(old);   /* (it reads what the zeros go over) */
+                                if (z && !mem_zero_grown(old, old_sz, n, &fault_st, &fault_addr)) {
                                     fault_write = true;
                                 } else {
-                                    heap_user_info_detach_inline(old);   /* (it reads what the zeros go over) */
-                                    if (z && !mem_zero_grown(old, old_sz, n, &fault_st, &fault_addr)) {
-                                        fault_write = true;
-                                    } else {
-                                        tt_peek_fault_vm = 0;
-                                        if (!tt_poke((size_t *)old - 2, n)) {
-                                            fault_st = mem_fault_status(); fault_addr = (const size_t *)old - 2; fault_write = true;
-                                        } else resized_in_place = true;
-                                    }
+                                    tt_peek_fault_vm = 0;
+                                    if (!tt_poke((size_t *)old - 2, n)) {
+                                        fault_st = mem_fault_status(); fault_addr = (const size_t *)old - 2; fault_write = true;
+                                    } else resized_in_place = true;
                                 }
-                                if (taken) xh_leave(xh, taken);
-                            } else if (!fault_st && !err) {
-                                if (in_place) err = ERROR_NOT_ENOUGH_MEMORY;
-                                else need_alloc = true;
                             }
-                        } else if (in_place) {
-                            err = ERROR_NOT_ENOUGH_MEMORY;
-                        } else {
-                            need_alloc = true;
+                            if (taken) xh_leave(xh, taken);
+                        } else if (!fault_st && !err) {
+                            if (in_place) err = ERROR_NOT_ENOUGH_MEMORY;
+                            else need_alloc = true;
                         }
-                    }
-                } else if (k == HEAP_PRIVATE) {
-                    xchunk *c = xh_chunk(old);
-                    size_t csz = 0, c_size = 0;
-                    tt_peek_fault_vm = 0;
-                    if (!xh_peek_sizes(old, &old_sz, &csz, &c_size)) {
-                        fault_st = mem_fault_status();
-                        fault_addr = (const void *)tt_peek_fault_addr;
+                    } else if (in_place) {
+                        err = ERROR_NOT_ENOUGH_MEMORY;
                     } else {
-                        size_t need = xh_need(n);
-                        bool hdr_ok = mem_probe_fault(c, sizeof(xchunk), true, &fault_st, &fault_addr);
-                        if (hdr_ok && need <= csz) {
-                            if (c_size & XH_VBLK) {
-                                size_t new_commit = (XVBLK_OFF + need + XFENCE + 0xFFFu) & ~(size_t)0xFFFu;
-                                if (n < old_sz && new_commit < XVBLK_OFF + csz + XFENCE)
-                                    hdr_ok = mem_probe_fault((uint8_t *)c - XVBLK_OFF + new_commit - XFENCE, sizeof(xchunk), true, &fault_st, &fault_addr);
-                            } else if (csz <= XFIXED_MAX && csz - need >= XMIN) {
-                                hdr_ok = mem_probe_fault((const uint8_t *)c + need, XMIN, true, &fault_st, &fault_addr) &&
-                                         mem_probe_fault((const uint8_t *)c + csz - sizeof(size_t), sizeof(size_t), true, &fault_st, &fault_addr);
-                            }
+                        need_alloc = true;
+                    }
+                }
+            } else if (k == HEAP_PRIVATE) {
+                xchunk *c = xh_chunk(old);
+                size_t csz = 0, c_size = 0;
+                tt_peek_fault_vm = 0;
+                if (!xh_peek_sizes(old, &old_sz, &csz, &c_size)) {
+                    fault_st = mem_fault_status();
+                    fault_addr = (const void *)tt_peek_fault_addr;
+                } else {
+                    size_t need = xh_need(n);
+                    bool hdr_ok = mem_probe_fault(c, sizeof(xchunk), true, &fault_st, &fault_addr);
+                    if (hdr_ok && need <= csz) {
+                        if (c_size & XH_VBLK) {
+                            size_t new_commit = (XVBLK_OFF + need + XFENCE + 0xFFFu) & ~(size_t)0xFFFu;
+                            if (n < old_sz && new_commit < XVBLK_OFF + csz + XFENCE)
+                                hdr_ok = mem_probe_fault((uint8_t *)c - XVBLK_OFF + new_commit - XFENCE, sizeof(xchunk), true, &fault_st, &fault_addr);
+                        } else if (csz <= XFIXED_MAX && csz - need >= XMIN) {
+                            hdr_ok = mem_probe_fault((const uint8_t *)c + need, XMIN, true, &fault_st, &fault_addr) &&
+                                     mem_probe_fault((const uint8_t *)c + csz - sizeof(size_t), sizeof(size_t), true, &fault_st, &fault_addr);
                         }
-                        if (!hdr_ok) {
+                    }
+                    if (!hdr_ok) {
+                        fault_write = true;
+                    } else if (heap_resize_in_place(old, n, !in_place)) {
+                        if (z && !mem_zero_grown(old, old_sz, n, &fault_st, &fault_addr)) {
                             fault_write = true;
-                        } else if (heap_resize_in_place(old, n, !in_place)) {
-                            if (z && !mem_zero_grown(old, old_sz, n, &fault_st, &fault_addr)) {
-                                fault_write = true;
-                                tt_heap_resize_in_place(old, old_sz);
-                            } else resized_in_place = true;
-                        } else if (in_place) {
-                            err = ERROR_NOT_ENOUGH_MEMORY;
-                        } else {
-                            need_alloc = true;
-                        }
+                            tt_heap_resize_in_place(old, old_sz);
+                        } else resized_in_place = true;
+                    } else if (in_place) {
+                        err = ERROR_NOT_ENOUGH_MEMORY;
+                    } else {
+                        need_alloc = true;
                     }
-                } else {
-                    old_sz = malloc_usable_size(old);
-                    if (in_place) err = ERROR_NOT_ENOUGH_MEMORY;
-                    else need_alloc = true;
                 }
+            } else {
+                old_sz = malloc_usable_size(old);
+                if (in_place) err = ERROR_NOT_ENOUGH_MEMORY;
+                else need_alloc = true;
             }
+        }
 
-            if (need_alloc && !fault_st) {
-                size_t cp = old ? (old_sz < n ? old_sz : n) : 0;
-                if (cp && !mem_probe_fault(old, cp, false, &fault_st, &fault_addr))
-                    fault_write = false;
-                if (!fault_st && np && np_for == old_sz) {
-                    /* (another thread may have protected it since it was looked at: a fault of the program's) */
-                    size_t done = 0;
-                    tt_peek_fault_vm = 0;
-                    moved = !cp || tt_poke_copy(np, old, cp, &done);
-                    if (!moved) { fault_st = mem_fault_status(); fault_addr = (const uint8_t *)old + done; }
+        if (need_alloc && !fault_st) {
+            size_t cp = old ? (old_sz < n ? old_sz : n) : 0;
+            if (cp && !mem_probe_fault(old, cp, false, &fault_st, &fault_addr))
+                fault_write = false;
+            if (!fault_st && np && np_for == old_sz) {
+                /* (another thread may have protected it since it was looked at: a fault of the program's) */
+                size_t done = 0;
+                tt_peek_fault_vm = 0;
+                moved = !cp || tt_poke_copy(np, old, cp, &done);
+                if (!moved) { fault_st = mem_fault_status(); fault_addr = (const uint8_t *)old + done; }
+            }
+        }
+
+        bool wake_idle = false;
+        {
+            tt::ScopedFastWrLock lk(mem_handle_lock);
+            m = mem_from_handle(h);
+            if (m) {
+                m->flags &= ~MEM_BUSY;
+                __atomic_fetch_add(&mem_idle_gen, 1u, __ATOMIC_SEQ_CST);
+                wake_idle = __atomic_load_n(&mem_idle_waiters, __ATOMIC_SEQ_CST) != 0;
+                if (moved) {
+                    if (old) { moved_from = old; moved_to = np; free_after = old; }
+                    mem_set_ptr(m, np);
+                    np = NULL;
+                    m->flags &= ~MEM_DISCARDED;
+                    ret = h;
+                } else if (resized_in_place) {
+                    m->flags &= ~MEM_DISCARDED;
+                    ret = h;
                 }
+            } else {
+                moved = true;
+                if (!fault_st) err = ERROR_INVALID_HANDLE;
             }
+        }
+        if (wake_idle) syscall(SYS_futex, &mem_idle_gen, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+        tt_nosuspend_leave();
 
-            bool wake_idle = false;
-            {
-                tt::ScopedFastWrLock lk(mem_handle_lock);
-                m = mem_from_handle(h);
-                if (m) {
-                    m->flags &= ~MEM_BUSY;
-                    __atomic_fetch_add(&mem_idle_gen, 1u, __ATOMIC_SEQ_CST);
-                    wake_idle = __atomic_load_n(&mem_idle_waiters, __ATOMIC_SEQ_CST) != 0;
-                    if (moved) {
-                        if (old) { moved_from = old; moved_to = np; free_after = old; }
-                        mem_set_ptr(m, np);
-                        np = NULL;
-                        m->flags &= ~MEM_DISCARDED;
-                        ret = h;
-                    } else if (resized_in_place) {
-                        m->flags &= ~MEM_DISCARDED;
-                        ret = h;
-                    }
-                } else {
-                    moved = true;
-                    if (!fault_st) err = ERROR_INVALID_HANDLE;
-                }
-            }
-            if (wake_idle) syscall(SYS_futex, &mem_idle_gen, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
-            tt_nosuspend_leave();
-
-            if (np) { tt_heap_free(np); np = NULL; }
-            if (need_alloc && !fault_st && !moved) {   /* now that nobody waits for this thread: a block, zero where it has to be, and again */
-                np = heap_alloc_moveable_backing(n, !old && zero, xh_room(old ? old_sz : n, n));
-                np_for = old_sz;
-                if (np && old && z) heap_zero_grown(np, old_sz, n);
-                if (np) continue;
-                err = ERROR_NOT_ENOUGH_MEMORY;
-                break;
-            }
-            if (moved_from) heap_user_info_moved(moved_from, moved_to);
-            if (free_after) tt_heap_free(free_after);
-            if (fault_st) {
-                ULONG_PTR info[2] = { fault_write ? 1u : 0u, (ULONG_PTR)fault_addr };
-                tt_RaiseException((DWORD)fault_st, 0, 2, info);
-                continue;
-            }
+        if (np) { tt_heap_free(np); np = NULL; }
+        if (need_alloc && !fault_st && !moved) {   /* now that nobody waits for this thread: a block, zero where it has to be, and again */
+            np = heap_alloc_moveable_backing(n, !old && zero, xh_room(old ? old_sz : n, n));
+            np_for = old_sz;
+            if (np && old && z) heap_zero_grown(np, old_sz, n);
+            if (np) continue;
+            err = ERROR_NOT_ENOUGH_MEMORY;
             break;
         }
-        if (np) tt_heap_free(np);
-    } else if (!mem_fixed_valid(h)) {
-        size_t w;
-        err = (mem_ptr_shaped(h) && ((uintptr_t)h < 2 * sizeof(size_t) || !tt_peek_word((const size_t *)h - 1, &w)))
-            ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_HANDLE;
-    } else if (f & LMEM_MODIFY_) ret = h;
-    else if (f & LMEM_DISCARDABLE_) err = ERROR_INVALID_PARAMETER;
-    else if (heap_classify(h) == HEAP_OURS) {
+        if (moved_from) heap_user_info_moved(moved_from, moved_to);
+        if (free_after) tt_heap_free(free_after);
+        if (fault_st) {
+            ULONG_PTR info[2] = { fault_write ? 1u : 0u, (ULONG_PTR)fault_addr };
+            tt_RaiseException((DWORD)fault_st, 0, 2, info);
+            continue;
+        }
+        break;
+    }
+    if (np) tt_heap_free(np);
+    if (!ret) tt_set_last_error(err);
+    return ret;
+}
+static WINAPI __attribute__((noinline, cold)) void *local_realloc_bad_ptr(void *h)
+{
+    size_t w;
+    DWORD err = (mem_ptr_shaped(h) && ((uintptr_t)h < 2 * sizeof(size_t) || !tt_peek_word((const size_t *)h - 1, &w)))
+        ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_HANDLE;
+    tt_set_last_error(err);
+    return NULL;
+}
+static WINAPI __attribute__((noinline)) void *local_realloc_fixed_slow(void *h, SIZE_T n, UINT f)
+{
+    void *ret = NULL; DWORD err = 0;
+    bool zero = (f & LMEM_ZEROINIT_) != 0;
+    if (heap_classify(h) == HEAP_OURS) {
         /* Windows LFH fixed blocks never resize in place: fail without LMEM_MOVEABLE, always relocate with it. */
         if (!(f & LMEM_MOVEABLE_)) err = ERROR_NOT_ENOUGH_MEMORY;
         else {
@@ -6947,6 +6955,19 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
     } else if (!(ret = mem_block_realloc(h, n, zero, !(f & LMEM_MOVEABLE_)))) err = ERROR_NOT_ENOUGH_MEMORY;
     if (!ret) tt_set_last_error(err);
     return ret;
+}
+extern "C" WINAPI TT_NOSP void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
+{
+    if (__builtin_expect(mem_handle_shaped(h), 0))
+        return local_realloc_moveable(h, n, f);
+    if (__builtin_expect(!mem_fixed_valid_fast(h), 0))
+        return local_realloc_bad_ptr(h);
+    if (f & LMEM_MODIFY_) return h;
+    if (__builtin_expect(f & LMEM_DISCARDABLE_, 0)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    return local_realloc_fixed_slow(h, n, f);
 }
 /* LocalFlags / GlobalFlags: the lock count and the discard state of a moveable handle, 0 for a
  * fixed block */

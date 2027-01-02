@@ -8857,7 +8857,7 @@ static void builtin_richedit_attach(const char *lname)
 }
 tt::FiberVal<int> tt_loader::tl_loader_callout_depth;
 void tt_loader::loader_callout_dec_undo(void *p) { if (p) tl_loader_callout_depth.dec(); }
-bool tt_loader_in_callout(void)
+WINAPI __attribute__((no_stack_protector)) bool tt_loader_in_callout(void)
 {
     tt_undo_left();
     return tt_loader::tl_loader_callout_depth.get() > 0;

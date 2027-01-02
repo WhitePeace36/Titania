@@ -488,13 +488,14 @@ void tt_gdi::gdi_return_cached_slot_locked(uint32_t i, int stripe)
     }
 }
 extern void tt_user_ensure_gui_thread(void);
+extern "C" WINAPI bool tt_thread_has_teb_ms(void);
 static WINAPI [[gnu::noinline, gnu::cold]] void gdi_ensure_gui_thread_cold(void)
 {
     tt_user_ensure_gui_thread();
 }
 static inline void gdi_ensure_gui_thread(void)
 {
-    if (__builtin_expect(!tt_thread_has_teb(), 0)) return;
+    if (__builtin_expect(!tt_thread_has_teb_ms(), 0)) return;
     tt_thread *me = tt_current();
     if (__builtin_expect(me != nullptr && !__atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE), 0))
         gdi_ensure_gui_thread_cold();
@@ -677,7 +678,7 @@ HGDIOBJ tt_gdi::stock[22];
 gdi_bitmap *tt_gdi::default_bitmap;
 static pthread_once_t stock_once = PTHREAD_ONCE_INIT;
 int tt_gdi::stock_ready = 0;
-static WINAPI gdi_brush *new_brush(int style, COLORREF c, int hatch)
+static WINAPI __attribute__((noinline)) gdi_brush *new_brush(int style, COLORREF c, int hatch)
 {
     gdi_brush *b = new (std::nothrow) gdi_brush();
     if (!b) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
@@ -735,6 +736,12 @@ WINAPI __attribute__((noinline, cold)) void tt_gdi::ensure_stock_slow()
     if (__builtin_expect(!__atomic_load_n(&stock_ready, __ATOMIC_ACQUIRE), 0)) pthread_once(&stock_once, init_stock);
 }
 static WINAPI __attribute__((noinline, cold)) void ensure_stock_cold(void) { pthread_once(&stock_once, init_stock); }
+static inline __attribute__((always_inline)) void ensure_stock_ms(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&stock_ready, __ATOMIC_ACQUIRE) ||
+                         (tt_thread_has_teb_ms() && tt_current() && !__atomic_load_n(&tt_current()->msgq, __ATOMIC_ACQUIRE)), 0))
+        ensure_stock_slow();
+}
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
@@ -774,9 +781,25 @@ static WINAPI TT_NOSP HGDIOBJ tt_CreatePenIndirect(const LOGPEN_ *lp)
 /* ExtCreatePen validates as win32k does: style entries only for PS_USERSTYLE (1..16 of them, for
  * geometric pens not all zero and none negative), PS_INSIDEFRAME only geometric, PS_ALTERNATE only
  * cosmetic, cosmetic pens 1 wide with a solid brush; a NULL brush makes a geometric pen PS_NULL. */
-static WINAPI HGDIOBJ tt_ExtCreatePen(DWORD style, DWORD width, const LOGBRUSH_ *lb, DWORD nstyle, const DWORD *ustyle)
+static WINAPI __attribute__((noinline)) HGDIOBJ ext_create_pen_alloc_ms(DWORD style, DWORD width, const LOGBRUSH_ *lbc, DWORD nstyle, const DWORD *us_snap)
 {
-    ensure_stock();
+    std::vector<DWORD> uvec;
+    if ((style & 0xF) == 7) {
+        if (!tt::try_vec_grow(uvec, nstyle)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+        uvec.assign(us_snap, us_snap + nstyle);
+    }
+    bool pat = lbc->lbStyle == 3 || lbc->lbStyle == 5 || lbc->lbStyle == 6;
+    gdi_pen *p = new_pen((int)style, (int)width < 0 ? (int)(0u - width) : (int)width, pat ? 0 : lbc->lbColor);
+    if (!p) return nullptr;
+    p->type = G_EXTPEN; p->ext = true;
+    p->brush_style = lbc->lbStyle == 5 ? 6 /* BS_DIBPATTERNPT */ : (int)lbc->lbStyle;
+    p->hatch = lbc->lbHatch;
+    if ((style & 0xF) == 7) p->user_style = std::move(uvec);
+    return gdi_add_ms(p);
+}
+static WINAPI TT_NOSP HGDIOBJ tt_ExtCreatePen(DWORD style, DWORD width, const LOGBRUSH_ *lb, DWORD nstyle, const DWORD *ustyle)
+{
+    ensure_stock_ms();
     LOGBRUSH_ lbc{};
     if (!lb || !tt_mem_readable(lb, sizeof lbc) || !tt_peek_copy(&lbc, lb, sizeof lbc)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -809,21 +832,9 @@ static WINAPI HGDIOBJ tt_ExtCreatePen(DWORD style, DWORD width, const LOGBRUSH_ 
         if (lbc.lbStyle == 1 /* BS_NULL */) return stock[8];
         if (lbc.lbStyle != 0 && lbc.lbStyle != 2 && lbc.lbStyle != 3 && lbc.lbStyle != 5 && lbc.lbStyle != 6) return invalid();
     } else if (width != 1 || lbc.lbStyle != 0 /* BS_SOLID */) return invalid();
-    std::vector<DWORD> uvec;
-    if ((style & 0xF) == 7) {
-        if (!tt::try_vec_grow(uvec, nstyle)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-        uvec.assign(us_snap, us_snap + nstyle);
-    }
-    bool pat = lbc.lbStyle == 3 || lbc.lbStyle == 5 || lbc.lbStyle == 6;
-    gdi_pen *p = new_pen((int)style, (int)width < 0 ? (int)(0u - width) : (int)width, pat ? 0 : lbc.lbColor);
-    if (!p) return nullptr;
-    p->type = G_EXTPEN; p->ext = true;
-    p->brush_style = lbc.lbStyle == 5 ? 6 /* BS_DIBPATTERNPT */ : (int)lbc.lbStyle;
-    p->hatch = lbc.lbHatch;
-    if ((style & 0xF) == 7) p->user_style = std::move(uvec);
-    return gdi_add_ms(p);
+    return ext_create_pen_alloc_ms(style, width, &lbc, nstyle, us_snap);
 }
-WINAPI HGDIOBJ tt_gdi::tt_CreateSolidBrush(COLORREF c) { ensure_stock(); gdi_brush *b = new_brush(0, c, 0); return b ? gdi_add_ms(b) : nullptr; }
+WINAPI TT_NOSP HGDIOBJ tt_gdi::tt_CreateSolidBrush(COLORREF c) { ensure_stock_ms(); gdi_brush *b = new_brush(0, c, 0); return b ? gdi_add_ms(b) : nullptr; }
 static WINAPI __attribute__((noinline)) HGDIOBJ create_hatch_brush_slow_ms(int hatch, COLORREF c)
 {
     ensure_stock();
@@ -1446,9 +1457,8 @@ static WINAPI HGDIOBJ tt_CreateBitmapIndirect(const BITMAP_ *b)
     if (b->bmPlanes != 1 || b->bmBitsPixel > 32) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     return tt_CreateBitmap(b->bmWidth, b->bmHeight, b->bmPlanes, b->bmBitsPixel, b->bmBits);
 }
-static WINAPI HGDIOBJ tt_CreateCompatibleBitmap(HDC hdc, int w, int h)
+static WINAPI __attribute__((noinline)) HGDIOBJ create_compatible_bitmap_slow_ms(HDC hdc, int w, int h)
 {
-    ensure_stock();
     bool is_dib = false, mono = false, dib_bitfields = false;
     int dib_bpp = 0, dib_pitch = 0, dib_ncolors = 0;
     uint32_t dib_pal[256], dib_masks[4];
@@ -1456,8 +1466,6 @@ static WINAPI HGDIOBJ tt_CreateCompatibleBitmap(HDC hdc, int w, int h)
         gdi_guard g;
         gdi_dc *dc = gdi_get_dc(hdc);
         if (!dc) return nullptr;
-        if (w < 0 || h < 0) { if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }   /* (WOW64 leaves the error alone) */
-        if (w == 0 || h == 0) return stock[21];
         /* a memory DC with a DIB section selected produces a compatible DIB section (Win32) */
         if (dc->kind == 0 && dc->surface && dc->surface->dib) {
             gdi_bitmap *src = dc->surface;
@@ -1495,6 +1503,17 @@ static WINAPI HGDIOBJ tt_CreateCompatibleBitmap(HDC hdc, int w, int h)
     if (!bitmap_size(w, h, mono ? 1 : 32, &stride, &size)) return nullptr;   /* the last error stays (own test gdi.c:859 on Windows) */
     gdi_bitmap *b = new_bitmap(w, h, mono ? 1 : 32);
     return b ? gdi_add_ms(b) : nullptr;
+}
+static WINAPI TT_NOSP HGDIOBJ tt_CreateCompatibleBitmap(HDC hdc, int w, int h)
+{
+    ensure_stock_ms();
+    if (__builtin_expect(!hdc, 0)) return nullptr;
+    if (__builtin_expect(w <= 0 || h <= 0, 0)) {
+        if (!gdi_get_dc(hdc)) return nullptr;
+        if (w < 0 || h < 0) { if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }   /* (WOW64 leaves the error alone) */
+        return stock[21];
+    }
+    return create_compatible_bitmap_slow_ms(hdc, w, h);
 }
 static WINAPI HGDIOBJ tt_CreateDiscardableBitmap(HDC dc, int w, int h) { return tt_CreateCompatibleBitmap(dc, w, h); }
 /* Get/SetBitmapBits copy more than this without gdi_lock(), as SetDIBits does (bug: 32 MB held up the other threads for 4 ms) */

@@ -154,7 +154,7 @@ static WINAPI TT_NOSP HMONITOR tt_MonitorFromPoint(POINT p, DWORD f)
 /* MONITORINFO (40 bytes) or MONITORINFOEX: Windows validates the monitor handle first
  * (ERROR_INVALID_MONITOR_HANDLE), then accepts exactly sizeof(MONITORINFO) or the EX size of the
  * call's character set (GetMonitorInfoA passes anything but MONITORINFOEXA on to the W call). */
-static BOOL get_monitor_info_impl(HMONITOR h, void *mi, bool ansi)
+static WINAPI __attribute__((noinline)) BOOL get_monitor_info_slow_ms(HMONITOR h, void *mi, bool ansi)
 {
     int i = monitor_index(h);
     bool vis = is_interactive_winsta();
@@ -208,8 +208,27 @@ static BOOL get_monitor_info_impl(HMONITOR h, void *mi, bool ansi)
     if (!tt_poke_copy(mi, &w, sz)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL tt_GetMonitorInfoW(HMONITOR h, MONITORINFOEXW *mi) { return get_monitor_info_impl(h, mi, false); }
-static WINAPI BOOL tt_GetMonitorInfoA(HMONITOR h, MONITORINFOEXA *mi) { return get_monitor_info_impl(h, mi, true); }
+static inline __attribute__((always_inline)) bool monitor_handle_plausible(HMONITOR h)
+{
+    uint32_t u = (uint32_t)(uintptr_t)h;
+    return (u >= 0x6D000u && u < 0x6E000u) || (!TT_64 && u >= 0xD000u && u < 0xE000u);
+}
+static WINAPI TT_NOSP BOOL tt_GetMonitorInfoW(HMONITOR h, MONITORINFOEXW *mi)
+{
+    if (__builtin_expect(!monitor_handle_plausible(h), 0)) {
+        tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */);
+        return FALSE;
+    }
+    return get_monitor_info_slow_ms(h, mi, false);
+}
+static WINAPI TT_NOSP BOOL tt_GetMonitorInfoA(HMONITOR h, MONITORINFOEXA *mi)
+{
+    if (__builtin_expect(!monitor_handle_plausible(h), 0)) {
+        tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */);
+        return FALSE;
+    }
+    return get_monitor_info_slow_ms(h, mi, true);
+}
 typedef BOOL (WINAPI *monenum_fn)(HMONITOR, HDC, RECT *, LPARAM);
 static WINAPI BOOL tt_EnumDisplayMonitors(HDC dc, const RECT *clip, monenum_fn fn, LPARAM lp)
 {

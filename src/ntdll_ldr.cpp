@@ -942,7 +942,7 @@ static WINAPI NTSTATUS tt_LdrQueryImageFileExecutionOptions(const UNICODE_STRING
 
 /* ================================================================== PE checksum & import hash */
 
-extern bool tt_loader_in_callout(void); /* src/loader.cpp */
+extern WINAPI bool tt_loader_in_callout(void); /* src/loader.cpp */
 
 namespace {
 
@@ -2187,7 +2187,7 @@ static WINAPI void tt_LdrSetDllManifestProber(void *prober, void *create_actctx_
     g_manifest_release_actctx = release_actctx;
 }
 
-static WINAPI BOOLEAN tt_RtlIsThreadWithinLoaderCallout(void)
+static WINAPI TT_NOSP BOOLEAN tt_RtlIsThreadWithinLoaderCallout(void)
 {
     return tt_loader_in_callout() ? (BOOLEAN)1 : (BOOLEAN)0;
 }

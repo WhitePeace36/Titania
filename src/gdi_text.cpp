@@ -4623,7 +4623,16 @@ static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR
     if (rc && !tt_peek_copy(&lrc, rc, sizeof lrc)) { str.heap.reset(); ldx.heap.reset(); tt_raise_av(false, rc); return FALSE; }
     return text_out_host(h, x, y, opts, rc ? &lrc : nullptr, n ? str.p : nullptr, n, (n && dx) ? ldx.p : nullptr);
 }
-static WINAPI BOOL tt_ExtTextOutW(HDC h, int x, int y, UINT opts, const RECT *rc, LPCWSTR s, UINT n, const INT *dx) { return (s || !n) && text_done(text_out(h, x, y, opts, rc, s, (int)n, dx), n); }
+static WINAPI __attribute__((noinline)) BOOL ext_text_out_w_ms(HDC h, int x, int y, UINT opts, const RECT *rc, LPCWSTR s, UINT n, const INT *dx)
+{
+    return text_done(text_out(h, x, y, opts, rc, s, (int)n, dx), n);
+}
+static WINAPI TT_NOSP BOOL tt_ExtTextOutW(HDC h, int x, int y, UINT opts, const RECT *rc, LPCWSTR s, UINT n, const INT *dx)
+{
+    if (__builtin_expect((!s && n) || (int)n < 0 || ((opts & 0x2000u /* ETO_PDY */) && !dx && n > 0), 0))
+        return FALSE;
+    return ext_text_out_w_ms(h, x, y, opts, rc, s, n, dx);
+}
 static WINAPI BOOL tt_ExtTextOutA(HDC h, int x, int y, UINT opts, const RECT *rc, LPCSTR s, UINT n, const INT *dx)
 {
     if (!gdi_has_dc(h, true)) return FALSE;
@@ -4686,10 +4695,11 @@ static WINAPI BOOL tt_ExtTextOutA(HDC h, int x, int y, UINT opts, const RECT *rc
     }
     return text_done(text_out_host(h, x, y, opts, rc ? &lrc : nullptr, w.p, len, sdx), n);
 }
-static WINAPI BOOL tt_TextOutW(HDC h, int x, int y, LPCWSTR s, int n)
+static WINAPI TT_NOSP BOOL tt_TextOutW(HDC h, int x, int y, LPCWSTR s, int n)
 {
-    if (!s && n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return tt_ExtTextOutW(h, x, y, 0, nullptr, s, (UINT)n, nullptr);
+    if (__builtin_expect(!s && n, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (__builtin_expect(n < 0, 0)) return FALSE;
+    return ext_text_out_w_ms(h, x, y, 0, nullptr, s, (UINT)n, nullptr);
 }
 static WINAPI BOOL tt_TextOutA(HDC h, int x, int y, LPCSTR s, int n)
 {
@@ -6280,7 +6290,15 @@ static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXT
     }
     return total_h;
 }
-static WINAPI int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params) { return draw_text_ex_w(h, str, n, rc, fmt, params); }
+static WINAPI __attribute__((noinline)) int draw_text_ex_w_ms(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params)
+{
+    return draw_text_ex_w(h, str, n, rc, fmt, params);
+}
+static WINAPI TT_NOSP int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params)
+{
+    if (__builtin_expect(!str || n < -1, 0)) return 0;
+    return draw_text_ex_w_ms(h, str, n, rc, fmt, params);
+}
 /* DrawText's format has the tab length in bits 8-15 with DT_TABSTOP (which then name no options); DrawTextEx's has not */
 struct tab_format {
     DRAWTEXTPARAMS_ p;
@@ -6288,7 +6306,16 @@ struct tab_format {
     tab_format(UINT f) : p{ sizeof p, (int)((f >> 8) & 0xFF), 0, 0, 0 }, fmt(f & (f & DT_TABSTOP ? ~0xFF00u : ~0u)) {}
     DRAWTEXTPARAMS_ *params() { return fmt & DT_TABSTOP ? &p : nullptr; }
 };
-static WINAPI int tt_DrawTextW(HDC h, LPCWSTR s, int n, RECT *rc, UINT fmt) { tab_format t(fmt); return draw_text_ex_w(h, (LPWSTR)s, n, rc, t.fmt, t.params(), nullptr, false, true); }
+static WINAPI __attribute__((noinline)) int draw_text_w_ms(HDC h, LPCWSTR s, int n, RECT *rc, UINT fmt)
+{
+    tab_format t(fmt);
+    return draw_text_ex_w(h, (LPWSTR)s, n, rc, t.fmt, t.params(), nullptr, false, true);
+}
+static WINAPI TT_NOSP int tt_DrawTextW(HDC h, LPCWSTR s, int n, RECT *rc, UINT fmt)
+{
+    if (__builtin_expect(!s || n < -1, 0)) return 0;
+    return draw_text_w_ms(h, s, n, rc, fmt);
+}
 /* Windows' order (Wine's DrawTextExA): the DC before the string, a count of 0 draws nothing, a NULL string is an
  * empty one; the text goes by its length (bug: it ended at an embedded NUL) */
 static int draw_text_ex_a(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params, bool host_params = false)

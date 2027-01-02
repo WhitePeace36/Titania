@@ -3416,7 +3416,7 @@ static WINAPI __attribute__((noinline, cold)) DWORD get_module_file_name_w_heap_
     free(heap_path);
     return r;
 }
-static __attribute__((noinline)) DWORD get_module_file_name_w_sysv(HMODULE h, LPWSTR buf, DWORD size)
+static WINAPI __attribute__((noinline, no_stack_protector)) DWORD get_module_file_name_w_ms(HMODULE h, LPWSTR buf, DWORD size)
 {
     /* Win11 26100 (S121-LC-43): validate hModule before checking size == 0; NULL resolves via live PEB->ImageBaseAddress */
     void *target = (void *)h;
@@ -3476,9 +3476,9 @@ static __attribute__((noinline)) DWORD get_module_file_name_w_sysv(HMODULE h, LP
     tt_set_last_error(0);
     return (DWORD)n;
 }
-static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
+static WINAPI __attribute__((no_stack_protector)) DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
 {
-    return get_module_file_name_w_sysv(h, buf, size);
+    return get_module_file_name_w_ms(h, buf, size);
 }
 /* *size is in characters, without the terminator; PROCESS_NAME_NATIVE (0x1) returns the NT device path. */
 /* the image of the process a handle refers to: ours, or another one a program can see (proclist.h). Of one that has
@@ -3609,63 +3609,63 @@ static WINAPI BOOL tt_QueryFullProcessImageNameA(HANDLE process, DWORD flags, LP
     free(s);
     return ok;
 }
-static __attribute__((noinline)) DWORD get_module_file_name_a_sysv(HMODULE h, LPSTR buf, DWORD size)
+static inline __attribute__((always_inline)) DWORD get_module_file_name_a_write(const char *s, size_t l, LPSTR buf, DWORD size)
 {
-    WCHAR ws[1024];
-    std::vector<WCHAR> wdyn;
-    WCHAR *w = ws;
-    DWORD wcap = 1024;
-    DWORD n = get_module_file_name_w_sysv(h, w, wcap);
-    while (n >= wcap) {
-        if (wcap == UINT32_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-        wcap = (wcap <= UINT32_MAX / 2u) ? (wcap * 2u) : UINT32_MAX;
-        if (!tt::try_vec_grow(wdyn, wcap)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-        wdyn.resize(wcap);
-        w = wdyn.data();
-        n = get_module_file_name_w_sysv(h, w, wcap);
-    }
-    if (!n) return 0;
-    if (!size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    char abuf[1024];
-    char *s_heap = NULL;
-    const char *s = NULL;
-    size_t l = 0;
-    if (n < sizeof abuf) {
-        bool ascii = true;
-        for (DWORD i = 0; i < n; i++) {
-            if (w[i] >= 0x80u) { ascii = false; break; }
-            abuf[i] = (char)w[i];
-        }
-        if (ascii) { abuf[n] = '\0'; s = abuf; l = n; }
-    }
-    if (!s) {
-        s_heap = tt_w2acp(w, -1);
-        if (!s_heap) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-        s = s_heap;
-        l = strlen(s);
-    }
-    if (!buf) { free(s_heap); tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     size_t write_len = l >= size ? (size_t)size : l + 1;
-    if (!tt_mem_writable(buf, write_len)) { free(s_heap); tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+    if (!tt_mem_writable(buf, write_len)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
     if (l >= size) {
         char z = 0;
         if ((size > 1 && !tt_probe_poke_copy(buf, s, size - 1)) || !tt_probe_poke_copy(buf + size - 1, &z, 1)) {
-            free(s_heap);
             tt_set_last_error(998 /* ERROR_NOACCESS */);
             return 0;
         }
-        free(s_heap);
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return size;
     }
-    if (!tt_probe_poke_copy(buf, s, l + 1)) { free(s_heap); tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
-    free(s_heap);
+    if (!tt_probe_poke_copy(buf, s, l + 1)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
     tt_set_last_error(0);
     return (DWORD)l;
 }
-static WINAPI DWORD tt_GetModuleFileNameA(HMODULE h, LPSTR buf, DWORD size)
+static WINAPI __attribute__((noinline, cold)) DWORD get_module_file_name_a_acp_ms(const WCHAR *w, LPSTR buf, DWORD size)
 {
-    return get_module_file_name_a_sysv(h, buf, size);
+    char *s = tt_w2acp(w, -1);
+    if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    size_t l = strlen(s);
+    DWORD r = get_module_file_name_a_write(s, l, buf, size);
+    free(s);
+    return r;
+}
+static WINAPI __attribute__((noinline, cold)) DWORD get_module_file_name_a_long_ms(HMODULE h, LPSTR buf, DWORD size)
+{
+    std::vector<WCHAR> wdyn;
+    DWORD wcap = 2048;
+    for (;;) {
+        if (!tt::try_vec_grow(wdyn, wcap)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        wdyn.resize(wcap);
+        DWORD n = get_module_file_name_w_ms(h, wdyn.data(), wcap);
+        if (!n) return 0;
+        if (n < wcap) break;
+        if (wcap == UINT32_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        wcap = (wcap <= UINT32_MAX / 2u) ? (wcap * 2u) : UINT32_MAX;
+    }
+    if (!size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    return get_module_file_name_a_acp_ms(wdyn.data(), buf, size);
+}
+static WINAPI __attribute__((no_stack_protector)) DWORD tt_GetModuleFileNameA(HMODULE h, LPSTR buf, DWORD size)
+{
+    WCHAR ws[1024];
+    DWORD n = get_module_file_name_w_ms(h, ws, 1024);
+    if (__builtin_expect(n >= 1024, 0)) return get_module_file_name_a_long_ms(h, buf, size);
+    if (!n) return 0;
+    if (!size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    char abuf[1024];
+    for (DWORD i = 0; i < n; i++) {
+        if (__builtin_expect(ws[i] >= 0x80u, 0)) return get_module_file_name_a_acp_ms(ws, buf, size);
+        abuf[i] = (char)ws[i];
+    }
+    abuf[n] = '\0';
+    return get_module_file_name_a_write(abuf, n, buf, size);
 }
 /* a module's base only: NULL, an address inside a module or a datafile handle is ERROR_MOD_NOT_FOUND (Windows) */
 static WINAPI BOOL tt_DisableThreadLibraryCalls(HMODULE h)
