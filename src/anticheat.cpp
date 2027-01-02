@@ -898,7 +898,18 @@ static void replay_main_exe_via_ntdll(void)
         any_hole = true;
         for (size_t p = va >> 12, p1 = (va + len) >> 12; p < p1; p++) owner[p] = 2u;
     };
-    void *hp = exe_mmap(main_base, hdr_map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, exe_fd, 0);
+    void *hp = MAP_FAILED;
+    extern bool tt_eos_wp_active(void);   /* loader.cpp */
+    if (eos_map && tt_eos_wp_active()) {
+        extern void *tt_eos_wp_run_mmap(const char *phase, void *teb, void *addr, size_t len,
+                                        int prot, int flags, int fd, off_t off, int *err_out);   /* loader.cpp */
+        int err = 0;
+        hp = tt_eos_wp_run_mmap("exe-hdr", game_main_teb, main_base, hdr_map_len,
+                                PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, exe_fd, 0, &err);
+        if (hp == MAP_FAILED) errno = err;
+    } else {
+        hp = exe_mmap(main_base, hdr_map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, exe_fd, 0);
+    }
     if (hp != main_base) {
         if (hp != MAP_FAILED) syscall(SYS_munmap, hp, hdr_map_len);
         if (!restore_anon_from_file(0, hdr_map_len, 0)) mark_hole(0, hdr_map_len);
@@ -1116,6 +1127,24 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
         static const char *const k32_kb[] = { "kernel32", "kernelbase" };
         static const char *const gui_dlls[] = { "win32u", "user32", "gdi32" };
         tt_builtin_file_back_dlls_cb(ntdll_only, 1, gs_borrowed ? +after_core_dll : nullptr, &actx);
+        /* Under TITANIA_EOS_DIAG >= 2, run a watched dlopen on a real unloaded stub DSO before k32-hdr so
+         * ld-linux actually fires _dl_debug_state(RT_ADD/RT_CONSISTENT) while all ntdll.so ranges are armed. */
+        extern bool tt_eos_wp_active(void);   /* loader.cpp */
+        if (gs_borrowed && tt_eos_wp_active()) {
+            extern void tt_eos_wp_run_call(const char *phase, void *teb, const char *self_dll,
+                                           uintptr_t skip_lo, uintptr_t skip_hi, void (*fn)(void *), void *ctx);   /* loader.cpp */
+            static const char *const probe_libs[] = { "libanl.so.1", "libdl.so.2", "libutil.so.1", "librt.so.1" };
+            for (const char *cand : probe_libs) {
+                if (void *already = dlopen(cand, RTLD_NOLOAD | RTLD_LAZY)) { dlclose(already); continue; }
+                void *h = nullptr;
+                struct dl_arg { const char *path; void **out; } da = { cand, &h };
+                tt_eos_wp_run_call("dlopen-probe", game_main_teb, nullptr, 0u, 0u, [](void *p) {
+                    auto *a = (dl_arg *)p;
+                    *a->out = dlopen(a->path, RTLD_NOW | RTLD_LOCAL);
+                }, &da);
+                if (h) { dlclose(h); break; }
+            }
+        }
         /* Phase 2: execute real ntdll.dll!NtMapViewOfSection -> 0x7FFE1000 -> ntdll.so!__wine_syscall_dispatcher ->
          * ntdll.so!NtMapViewOfSection -> map_image_into_view -> map_pe_header -> mmap on SYSSTACK for kernel32/kernelbase
          * (saving/restoring pristine syscall_frame around Phase 2 so Phase 3 GUI DLLs see unseeded TEB+0x378). */

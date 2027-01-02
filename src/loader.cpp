@@ -6862,6 +6862,56 @@ void tt_eos_wp_run_call(const char *phase, void *teb, const char *self_dll,
     }
     eos_wp_log_phase(phase, req, -1, 0);
 }
+void *tt_eos_wp_run_mmap(const char *phase, void *teb, void *addr, size_t len, int prot, int flags, int fd, off_t off, int *err_out)
+{
+    extern uint32_t (*tt_unixlib_eos_map_image(void))(struct tt_eos_map_req *);
+    auto eos_map = tt_unixlib_eos_map_image();
+    if (!eos_map) { if (err_out) *err_out = ENOSYS; return MAP_FAILED; }
+    tt_eos_map_req req{};
+    req.op = 1;
+    req.op_addr = addr;
+    req.op_len = len;
+    req.op_prot = prot;
+    req.op_flags = flags;
+    req.fd = fd;
+    req.op_off = off;
+    req.mmap_ret = MAP_FAILED;
+    tt_eos_wp_range wp_ranges[TT_EOS_WP_MAX_RANGES];
+    std::vector<uint64_t> wp_bits;
+    std::vector<tt_eos_wp_hit> wp_hits;
+    if (eos_diag_level() >= 2) {
+        int wp_n = 0;
+        uint32_t wp_total_pages = 0;
+        uintptr_t req_lo = (uintptr_t)&req & ~(uintptr_t)0xFFFull;
+        uintptr_t req_hi = ((uintptr_t)&req + sizeof req + 0xFFFu) & ~(uintptr_t)0xFFFull;
+        uintptr_t wpr_lo = (uintptr_t)wp_ranges & ~(uintptr_t)0xFFFull;
+        uintptr_t wpr_hi = ((uintptr_t)wp_ranges + sizeof wp_ranges + 0xFFFu) & ~(uintptr_t)0xFFFull;
+        eos_wp_build_ranges(wp_ranges, &wp_n, &wp_total_pages, teb, /*include_ntdll=*/true,
+                            0u, nullptr, 0, nullptr, req_lo, req_hi, wpr_lo, wpr_hi,
+                            &req.wp_sud_lo, &req.wp_sud_len, &req.wp_sud_sel);
+        size_t nwords = ((size_t)wp_total_pages + 63u) / 64u;
+        if (wp_n > 0 && nwords > 0 &&
+            tt::try_vec_grow(wp_bits, nwords) &&
+            tt::try_vec_grow(wp_hits, TT_EOS_WP_MAX_HITS)) {
+            wp_bits.assign(nwords, ~0ULL);
+            if (wp_total_pages & 63u)
+                wp_bits[nwords - 1u] = (1ULL << (wp_total_pages & 63u)) - 1ULL;
+            wp_hits.resize(TT_EOS_WP_MAX_HITS);
+            req.watchpoint_diag = 1;
+            req.wp_ranges = wp_ranges;
+            req.wp_n_ranges = wp_n;
+            req.wp_total_pages = wp_total_pages;
+            req.wp_armed_bits = wp_bits.data();
+            req.wp_armed_words = nwords;
+            req.wp_hits = wp_hits.data();
+            req.wp_max_hits = TT_EOS_WP_MAX_HITS;
+        }
+    }
+    eos_map(&req);
+    if (req.watchpoint_diag) eos_wp_log_phase(phase, req, -1, 0);
+    if (err_out) *err_out = req.ok ? 0 : (req.err_out ? req.err_out : EIO);
+    return req.mmap_ret;
+}
 #endif
 /* When ntdll.so is preloaded (EOS EAC), reserve [0, SizeOfImage) with PROT_READ|PROT_WRITE + MAP_FIXED_NOREPLACE
  * (matching Proton 11.0 virtual_map_image/map_view/anon_mmap_tryfixed, preserving live .data); map header and each
@@ -7784,20 +7834,30 @@ void tt_eos_log_pre_k32(void *teb)
     hex_n(nb ? (uintptr_t)(nb + NT_BODY_KUED_OFF) : 0, 16, kued16);
     hex_n(ntmap_addr, 32, ntmap32);
     extern void tt_unixlib_libc_mm_addrs(void **libc_mmap, void **libc_mprot);
+    extern void tt_unixlib_ntdll_diag_info(uintptr_t *r_brk, uint64_t *dlopen_ns, uintptr_t *so_base, const char **so_name);
     void *libc_mmap = nullptr, *libc_mprot = nullptr;
     tt_unixlib_libc_mm_addrs(&libc_mmap, &libc_mprot);
-    char lmmap8[17], lmprot8[17];
+    uintptr_t r_brk = 0, ntso_base = 0;
+    uint64_t ntso_dl_ns = 0;
+    const char *ntso_name = "-";
+    tt_unixlib_ntdll_diag_info(&r_brk, &ntso_dl_ns, &ntso_base, &ntso_name);
+    char lmmap8[17], lmprot8[17], rbrk8[17];
     hex_n((uintptr_t)libc_mmap, 8, lmmap8);
     hex_n((uintptr_t)libc_mprot, 8, lmprot8);
-    char line[1024];
+    hex_n(r_brk, 8, rbrk8);
+    char line[1536];
     unsigned long live_rsp = (unsigned long)(uintptr_t)&line;
     int n = snprintf(line, sizeof line,
-        "eos-diag(pre-k32): kuser_disp=0x%lx nt_sys=0x%lx nt_udisp=0x%lx nt_uh=0x%lx nt_fa=0x%x nt_lfa=0x%x ldr_n=%d nt_base=0x%lx teb370=0x%lx teb378=0x%lx live_rsp=0x%lx teb33c=0x%x f_rip=0x%lx f_ins=0x%04x f_rsp=0x%lx f_ret=0x%lx sys16=%s udisp16=%s ldr16=%s gpa16=%s ldrload16=%s ruts16=%s libc_mmap=%s libc_mprot=%s\n",
+        "eos-diag(pre-k32): kuser_disp=0x%lx nt_sys=0x%lx nt_udisp=0x%lx nt_uh=0x%lx nt_fa=0x%x nt_lfa=0x%x ldr_n=%d nt_base=0x%lx teb370=0x%lx teb378=0x%lx live_rsp=0x%lx teb33c=0x%x f_rip=0x%lx f_ins=0x%04x f_rsp=0x%lx f_ret=0x%lx sys16=%s udisp16=%s ldr16=%s gpa16=%s ldrload16=%s ruts16=%s libc_mmap=%s libc_mprot=%s r_brk=0x%lx(%s) ntso_dl_ns=%llu ntso_base=0x%lx ntso_name=%s\n",
         kuser_disp, nt_sys, nt_udisp, nt_uh, nt_fa, nt_lfa, ldr_n, (unsigned long)(uintptr_t)nt_base, teb370, teb378, live_rsp, teb33c,
         (unsigned long)f_rip, (unsigned)f_ins, (unsigned long)f_rsp, (unsigned long)f_ret,
-        sys16, udisp16, ldr16, gpa16, ldrload16, ruts16, lmmap8, lmprot8);
-    if (n > 0)
-        tt_process::tt_log_write_raw(line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
+        sys16, udisp16, ldr16, gpa16, ldrload16, ruts16, lmmap8, lmprot8,
+        (unsigned long)r_brk, rbrk8, (unsigned long long)ntso_dl_ns, (unsigned long)ntso_base, ntso_name ? ntso_name : "-");
+    if (n > 0) {
+        size_t len = (size_t)n < sizeof line ? (size_t)n : sizeof line - 1;
+        if ((size_t)n >= sizeof line) line[sizeof line - 2] = '\n';
+        tt_process::tt_log_write_raw(line, len);
+    }
     unsigned long ldr_base[2] = { 0, 0 };
     char ldr_name[2][48] = { "-", "-" };
     if (live_ldr) {

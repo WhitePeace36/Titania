@@ -630,7 +630,19 @@ static NTSTATUS map_pe_header(struct tt_eos_map_req *req) __asm__("map_pe_header
 static NTSTATUS map_pe_header(struct tt_eos_map_req *req)
 {
     if (req->op == 1) {
+        uint64_t wp_t0 = 0;
+        if (req->watchpoint_diag) {
+            uintptr_t slo = (uintptr_t)req->op_addr;
+            uintptr_t shi = (req->op_len <= UINTPTR_MAX - slo) ? (slo + req->op_len) : UINTPTR_MAX;
+            nt_wp_arm(req, -1, slo, shi);
+            wp_t0 = nt_raw_clock_ns();
+        }
         void *r = mmap(req->op_addr, req->op_len, req->op_prot, req->op_flags, req->fd, req->op_off);
+        if (req->watchpoint_diag) {
+            uint64_t wp_t1 = nt_raw_clock_ns();
+            if (wp_t0 && wp_t1 >= wp_t0) req->wp_phase_dur_ns[0] += wp_t1 - wp_t0;
+            nt_wp_disarm(req);
+        }
         __asm__ __volatile__("" : "+r"(r) :: "memory");
         req->mmap_ret = r;
         req->err_out = (r == MAP_FAILED) ? errno : 0;

@@ -55,6 +55,7 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <memory>
 #include <mutex>
@@ -266,11 +267,7 @@ using ntdll_sigaction_fn = int (*)(int, const struct sigaction *, struct sigacti
 using ntdll_set_sigsys_fn = void (*)(void *);
 using ntdll_set_sig_fn = void (*)(int, void *);
 using ntdll_get_counters_fn = void (*)(uint64_t[4]);
-#if defined(RTLD_DEEPBIND) && !defined(__SANITIZE_ADDRESS__)
-static constexpr int NTDLL_DLOPEN_FLAGS = RTLD_NOW | RTLD_DEEPBIND;
-#else
 static constexpr int NTDLL_DLOPEN_FLAGS = RTLD_NOW;
-#endif
 int shim_state;                      /* 0 untried, 1 ok, -1 failed (under libs_lock) */
 void *shim_handle;                   /* dlopen handle for ntdll.so (under libs_lock) */
 struct ntdll_gotplt_entry { uintptr_t slot_addr; void *init_val; void *def_val; };
@@ -279,6 +276,8 @@ const ntdll_gotplt_entry *ntdll_gotplt_ptr;
 size_t ntdll_gotplt_n;
 char ntdll_so_path[PATH_MAX];
 uintptr_t ntdll_so_base;
+uintptr_t ntdll_r_brk_addr;
+uint64_t ntdll_dlopen_ns;
 uintptr_t ntdll_so_hdr_hi;
 uintptr_t ntdll_so_ro_lo, ntdll_so_ro_hi;
 uintptr_t ntdll_so_relro_lo, ntdll_so_relro_hi;
@@ -348,7 +347,7 @@ void record_shim(void *h)
         Dl_info di = {};
         if (dladdr((const void *)fn, &di) && di.dli_fbase) {
             struct phdr_scan {
-                uintptr_t fbase, hdr_hi, rx_lo, rx_hi, rx_foff, ro_lo, ro_hi, relro_lo, relro_hi, rw_lo, rw_hi;
+                uintptr_t fbase, hdr_hi, rx_lo, rx_hi, rx_foff, ro_lo, ro_hi, relro_lo, relro_hi, rw_lo, rw_hi, r_brk;
                 size_t rx_fsz;
                 char path[PATH_MAX];
                 uintptr_t jmprel, symtab, strtab;
@@ -412,6 +411,24 @@ void record_shim(void *h)
                                 else if (d->d_tag == DT_SYMTAB) s->symtab = fix_ptr((uintptr_t)d->d_un.d_ptr);
                                 else if (d->d_tag == DT_STRTAB) s->strtab = fix_ptr((uintptr_t)d->d_un.d_ptr);
                             }
+                        }
+                    }
+                    return 0;
+                }
+                if ((!info->dlpi_name || !info->dlpi_name[0]) && !s->r_brk) {
+                    for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++) {
+                        const ElfW(Phdr) &ph = info->dlpi_phdr[i];
+                        if (ph.p_type == PT_DYNAMIC) {
+                            const ElfW(Dyn) *dyn = (const ElfW(Dyn) *)(uintptr_t)(info->dlpi_addr + ph.p_vaddr);
+                            for (const ElfW(Dyn) *d = dyn; d->d_tag != DT_NULL; d++) {
+                                if (d->d_tag == DT_DEBUG && d->d_un.d_ptr) {
+                                    struct r_debug rd = {};
+                                    if (tt_peek_copy(&rd, (const void *)(uintptr_t)d->d_un.d_ptr, sizeof rd) && rd.r_brk)
+                                        s->r_brk = (uintptr_t)rd.r_brk;
+                                    break;
+                                }
+                            }
+                            break;
                         }
                     }
                     return 0;
@@ -514,10 +531,19 @@ void record_shim(void *h)
                         if (!strcmp(nm, "mmap")) __atomic_store_n(&ntdll_libc_mmap_addr, def_v, __ATOMIC_RELEASE);
                         else if (!strcmp(nm, "mprotect")) __atomic_store_n(&ntdll_libc_mprot_addr, def_v, __ATOMIC_RELEASE);
                     }
+                    if (!strcmp(nm, "sigaction") || !strcmp(nm, "sigprocmask") || !strcmp(nm, "__errno_location")) {
+                        void *self_v = dlsym(RTLD_DEFAULT, nm);
+                        if (self_v && tt_code_is_titania(self_v)) def_v = self_v;
+                    }
                     if (tt::try_vec_grow(ntdll_gotplt_snap, ntdll_gotplt_snap.size() + 1))
                         ntdll_gotplt_snap.push_back({ slot_a, init_v, def_v });
                 }
             }
+            if (!sc.r_brk) {
+                struct r_debug rd = {};
+                if (tt_peek_copy(&rd, &_r_debug, sizeof rd) && rd.r_brk) sc.r_brk = (uintptr_t)rd.r_brk;
+            }
+            if (sc.r_brk) __atomic_store_n(&ntdll_r_brk_addr, sc.r_brk, __ATOMIC_RELEASE);
             if (!__atomic_load_n(&ntdll_libc_mmap_addr, __ATOMIC_ACQUIRE))
                 __atomic_store_n(&ntdll_libc_mmap_addr, find_libc_sym("mmap"), __ATOMIC_RELEASE);
             if (!__atomic_load_n(&ntdll_libc_mprot_addr, __ATOMIC_ACQUIRE))
@@ -661,6 +687,20 @@ void record_shim(void *h)
 #endif
     shim_state = 1;
 }
+void *dlopen_ntdll_timed(const char *path)
+{
+    if (!tt_debug) return dlopen(path, NTDLL_DLOPEN_FLAGS);
+    struct timespec t0{}, t1{};
+    int ok0 = (clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
+    void *h = dlopen(path, NTDLL_DLOPEN_FLAGS);
+    int ok1 = (clock_gettime(CLOCK_MONOTONIC, &t1) == 0);
+    if (h && ok0 && ok1) {
+        uint64_t n0 = (uint64_t)t0.tv_sec * 1000000000ULL + (uint64_t)t0.tv_nsec;
+        uint64_t n1 = (uint64_t)t1.tv_sec * 1000000000ULL + (uint64_t)t1.tv_nsec;
+        if (n1 >= n0) __atomic_store_n(&ntdll_dlopen_ns, n1 - n0, __ATOMIC_RELEASE);
+    }
+    return h;
+}
 bool load_shim()
 {
     if (shim_state) return shim_state > 0;
@@ -668,7 +708,7 @@ bool load_shim()
     if (dir.empty()) return false;
     std::string shim = ntdll_shim_path(dir);
     if (shim.empty()) return false;
-    if (void *h = dlopen(shim.c_str(), NTDLL_DLOPEN_FLAGS)) {
+    if (void *h = dlopen_ntdll_timed(shim.c_str())) {
         record_shim(h);
     } else {
         shim_state = -1;
@@ -688,7 +728,7 @@ void tt_unixlib_preload_shim()
         if (dir.empty()) return;
         std::string shim = ntdll_shim_path(dir);
         if (shim.empty()) return;
-        if (void *h = dlopen(shim.c_str(), NTDLL_DLOPEN_FLAGS)) record_shim(h);
+        if (void *h = dlopen_ntdll_timed(shim.c_str())) record_shim(h);
     }
 #ifdef __x86_64__
     /* process.cpp preloads ntdll.so before tt_anticheat_name_prepare() sets eos_on;
@@ -783,6 +823,13 @@ void tt_unixlib_libc_mm_addrs(void **libc_mmap, void **libc_mprot)
 {
     if (libc_mmap) *libc_mmap = __atomic_load_n(&ntdll_libc_mmap_addr, __ATOMIC_ACQUIRE);
     if (libc_mprot) *libc_mprot = __atomic_load_n(&ntdll_libc_mprot_addr, __ATOMIC_ACQUIRE);
+}
+void tt_unixlib_ntdll_diag_info(uintptr_t *r_brk, uint64_t *dlopen_ns, uintptr_t *so_base, const char **so_name)
+{
+    if (r_brk) *r_brk = __atomic_load_n(&ntdll_r_brk_addr, __ATOMIC_ACQUIRE);
+    if (dlopen_ns) *dlopen_ns = __atomic_load_n(&ntdll_dlopen_ns, __ATOMIC_ACQUIRE);
+    if (so_base) *so_base = __atomic_load_n(&ntdll_so_base, __ATOMIC_ACQUIRE);
+    if (so_name) *so_name = ntdll_so_path[0] ? ntdll_so_path : "-";
 }
 long tt_unixlib_ntdll_gotplt_diff(size_t *total_out)
 {

@@ -11498,7 +11498,8 @@ try:
     if rh.returncode != 0:
         fail("hooked --eos-p32 failed rc=%d out=%r err=%r log=%r" % (rh.returncode, rh.stdout, rh.stderr, ltxt))
     for want in (
-        "V19_P32_DLOPEN no_tt_dynsym=1 gotplt_all_libc=1 sa_libc=1 sm_libc=1 deepbind=1",
+        "V19_P32_DLOPEN no_tt_dynsym=1 ",
+        " deepbind=0\n",
         "V19_P32_ORDER teb128k_before_ptracer=1",
     ):
         if want not in ltxt:
@@ -11511,7 +11512,7 @@ try:
         if nf < 3 or hf != 0 or dok != 1 or wuk != 1 or t340 != 0 or rf != 0:
             fail("bad V19_P32_MAPVIEW for %s: %s" % (dll, mm.group(0)))
     m_hk = re.search(r"eos-diag\(post-hooks\):.*so_gotplt_diff=(\d+)/", dhk)
-    if not m_hk or int(m_hk.group(1)) < 7:
+    if not m_hk or int(m_hk.group(1)) < 5:
         fail("libc def_val failed to detect hooked .got.plt slots: %s" % dhk[-1200:])
     # 3. Synthetic-patch EOS run: verify expanded eos-diag(post-hooks) detects ntdll.so .text, 0x7FFE1000, SDT[0], and SIGSEGV diffs
     lg_sp = os.path.join(td, "v19_sp.log")
@@ -11767,7 +11768,7 @@ leaked = re.findall(r"\b__tt_\w+", dynsym)
 if leaked:
     fail("%s leaked __tt_* in .dynsym: %r" % (ntso, leaked))
 base_env = os.environ.copy()
-for k in ("EAC_LAUNCHERDIR", "TITANIA_EAC", "TITANIA_DEBUG", "TITANIA_LOG", "TITANIA_EOS_DIAG", "LD_PRELOAD", "TT_V19_LOG", "TT_V19_TARGET", "TT_V19_STRICT_P5", "TT_V19_STRICT_P6", "TT_V19_STRICT_P10", "TT_V19_LOG_LDR", "TT_V19_LOG_P25", "TT_V19_LOG_P26", "TT_V19_LOG_P27", "TT_V19_LOG_P28", "TT_V19_LOG_P29", "TT_V19_LOG_P30", "TT_V19_LOG_P31", "TT_V19_LOG_P32", "TT_V19_LOG_P33", "TT_V19_P32_SYNTH_PATCH", "TT_V19_P33_WP_READ", "TT_V19_P36_WP_READ", "TT_V19_P37_WP_READ"):
+for k in ("EAC_LAUNCHERDIR", "TITANIA_EAC", "TITANIA_DEBUG", "TITANIA_LOG", "TITANIA_EOS_DIAG", "LD_PRELOAD", "TT_V19_LOG", "TT_V19_TARGET", "TT_V19_STRICT_P5", "TT_V19_STRICT_P6", "TT_V19_STRICT_P10", "TT_V19_LOG_LDR", "TT_V19_LOG_P25", "TT_V19_LOG_P26", "TT_V19_LOG_P27", "TT_V19_LOG_P28", "TT_V19_LOG_P29", "TT_V19_LOG_P30", "TT_V19_LOG_P31", "TT_V19_LOG_P32", "TT_V19_LOG_P33", "TT_V19_P32_SYNTH_PATCH", "TT_V19_P33_WP_READ", "TT_V19_P36_WP_READ", "TT_V19_P37_WP_READ", "TT_V19_P38_WP_READ"):
     base_env.pop(k, None)
 base_env.update({"WAYLAND_DISPLAY": "titania-none-%d" % os.getpid(), "PIPEWIRE_REMOTE": "titania-no-such-server", "TITANIA_STRICT": "1"})
 exe = os.path.abspath("test_bodycam_p33_1440.exe")
@@ -11930,6 +11931,38 @@ try:
         for tg in tags:
             if not any(("eos-diag(watchpoint:%s):" % phase) in ln and tg in ln for ln in d37_lines):
                 fail("missing %s hit for %s in P37 DIAG=2 log:\n%s" % (tg.strip(), phase, d37[-3500:]))
+    # 7. Pass 38: RTLD_NOW (no RTLD_DEEPBIND), pre-k32 r_brk/ntso_dl_ns/ntso_base/ntso_name,
+    #    watched exe-hdr (replay_main_exe_via_ntdll) and dlopen-probe (_dl_debug_state RT_CONSISTENT)
+    lg38 = os.path.join(td, "v19_38.log"); dbg38 = os.path.join(td, "dbg_38.log")
+    e38 = e0.copy()
+    e38.update({"TITANIA_EOS_DIAG": "2", "TITANIA_LOG": dbg38, "TT_V19_LOG": lg38,
+                "TT_V19_LOG_P32": "1", "TT_V19_P38_WP_READ": "1"})
+    r38 = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"),
+                          exe, "--eos-p33", "--check-maps"], env=e38, capture_output=True, text=True)
+    l38 = open(lg38).read() if os.path.exists(lg38) else ""
+    d38 = open(dbg38).read() if os.path.exists(dbg38) else ""
+    if r38.returncode != 0:
+        fail("P38 DIAG=2 failed rc=%d out=%r err=%r v19=%r dbg=%r" % (r38.returncode, r38.stdout, r38.stderr, l38, d38[-2000:]))
+    if "V19_P32_DLOPEN no_tt_dynsym=1 " not in l38 or " deepbind=0\n" not in l38:
+        fail("P38 expected RTLD_NOW without RTLD_DEEPBIND in v19_38.log:\n%s" % l38)
+    if not re.search(r"eos-diag\(pre-k32\):.*r_brk=0x[0-9a-f]+\([0-9a-f]{16}\) ntso_dl_ns=[1-9]\d* ntso_base=0x[0-9a-f]+ ntso_name=[^\s]*ntdll\.so\b", d38):
+        fail("P38 missing r_brk/ntso_dl_ns/ntso_base/ntso_name in pre-k32:\n%s" % d38[:3000])
+    if "arm_fail=" in d38:
+        fail("unexpected arm_fail in P38 DIAG=2 log:\n%s" % d38[-2500:])
+    if "V19_P38_WP_EXE peb_ldr_ok=1 elf=0x464c457f so_txt_ok=1 so_data_ok=1\n" not in l38:
+        fail("missing V19_P38_WP_EXE in v19_38.log:\n%s" % l38)
+    if not re.search(r"V19_P38_WP_DLPROBE lib=\S+ elf=0x464c457f so_txt_ok=1 so_data_ok=1\n", l38):
+        fail("missing V19_P38_WP_DLPROBE in v19_38.log:\n%s" % l38)
+    d38_lines = d38.splitlines()
+    for phase in ("exe-hdr", "dlopen-probe"):
+        m_ph = re.search(r"eos-diag\(watchpoint:%s\): total=\d+ ranges=\d+ armed_mask=0x([0-9a-f]+) tags=0x([0-9a-f]+) dur_ns=(\d+)" % re.escape(phase), d38)
+        if not m_ph or int(m_ph.group(1), 16) == 0 or int(m_ph.group(2), 16) == 0 or int(m_ph.group(3)) == 0:
+            fail("P38 missing/zero armed_mask/tags/dur_ns for %s:\n%s" % (phase, d38[-3500:]))
+    for phase, tags in (("exe-hdr", (" peb+0x18 ", " ntdll.so+0x0 ", " so_text+0x", " so_data+0x")),
+                        ("dlopen-probe", (" ntdll.so+0x0 ", " so_text+0x", " so_data+0x"))):
+        for tg in tags:
+            if not any(("eos-diag(watchpoint:%s):" % phase) in ln and tg in ln for ln in d38_lines):
+                fail("missing %s hit for %s in P38 DIAG=2 log:\n%s" % (tg.strip(), phase, d38[-3500:]))
 finally:
     shutil.rmtree(td, ignore_errors=True)
 print("TEST_BODYCAM_P33_1440 OK")

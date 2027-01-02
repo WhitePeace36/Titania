@@ -272,7 +272,7 @@ static int (*v_real_sigaltstack)(const stack_t *, stack_t *);
 static void **v19_got_sigaction;
 static void **v19_got_sigprocmask;
 static void **v19_got_munmap;
-static int v19_p32_got_all_libc, v19_p32_sa_libc, v19_p32_sm_libc, v19_p32_no_tt;
+static int v19_p32_got_all_libc, v19_p32_sa_libc, v19_p32_sm_libc, v19_p32_no_tt, v19_p31_mm_not_titania;
 static volatile int v19_p32_teb128k_seen, v19_p32_ptracer_seen;
 static int v19_armed, v19_pre_pe, v19_prctl3, v19_ntdll_hdr, v19_k32_hdr, v19_main_exe_hdr;
 static uintptr_t v19_ntso_rx_lo, v19_ntso_rx_hi, v19_ntso_base, v19_ntso_ro_lo, v19_ntso_relro_lo, v19_ntso_dynsym;
@@ -402,7 +402,7 @@ static int v19_patch_nt_stub(uint8_t *fn, void *dst_fn)
 struct v19_phdr_res {
     int found, has_pfx, has_libc, has_stdcxx, has_textrel, is_libwine, has_symbolic;
     uintptr_t rx_lo, rx_hi, ro_lo, relro_lo, dynsym;
-    int p31_plt8_ok, p31_gotplt_rw_ok, p31_no_bind_now;
+    int p31_plt8_ok, p31_gotplt_rw_ok, p31_no_bind_now, p31_mm_not_titania;
     int p32_got_all_libc, p32_sa_libc, p32_sm_libc, p32_tt_exports;
     void **got_mmap;
     void **got_mprotect;
@@ -535,6 +535,7 @@ static int v19_check_ntdll_phdr(struct dl_phdr_info *info, size_t size, void *da
                 }
                 r->p31_plt8_ok = (mask == 0xFFu) ? 1 : 0;
                 r->p31_gotplt_rw_ok = (n >= 8u && all_rw) ? 1 : 0;
+                r->p31_mm_not_titania = (r->got_munmap && *r->got_munmap && !v19_addr_in_host_exe(*r->got_munmap)) ? 1 : 0;
                 r->p32_got_all_libc = (n >= 8u && all_libc) ? 1 : 0;
             }
         }
@@ -569,18 +570,18 @@ void *dlopen(const char *path, int flags)
             __atomic_store_n(&v19_p32_sa_libc, pr.p32_sa_libc, __ATOMIC_RELEASE);
             __atomic_store_n(&v19_p32_sm_libc, pr.p32_sm_libc, __ATOMIC_RELEASE);
             __atomic_store_n(&v19_p32_no_tt, no_tt, __ATOMIC_RELEASE);
+            __atomic_store_n(&v19_p31_mm_not_titania, pr.p31_mm_not_titania, __ATOMIC_RELEASE);
             __atomic_store_n(&v19_got_sigaction, pr.got_sigaction, __ATOMIC_RELEASE);
             __atomic_store_n(&v19_got_sigprocmask, pr.got_sigprocmask, __ATOMIC_RELEASE);
             __atomic_store_n(&v19_got_munmap, pr.got_munmap, __ATOMIC_RELEASE);
-            /* Under RTLD_DEEPBIND, ntdll.so binds its .got.plt directly to libc.so.6 (bypassing LD_PRELOAD);
-             * patch its .got.plt slots here after verifying libc bindings so v19 hooks still observe every call. */
-            if (pr.got_mmap) { if (!v_real_mmap) v_real_mmap = (void *(*)(void *, size_t, int, int, int, off_t))*pr.got_mmap; *pr.got_mmap = (void *)mmap; }
-            if (pr.got_mprotect) { if (!v_real_mprotect) v_real_mprotect = (int (*)(void *, size_t, int))*pr.got_mprotect; *pr.got_mprotect = (void *)mprotect; }
-            if (pr.got_munmap) { if (!v_real_munmap) v_real_munmap = (int (*)(void *, size_t))*pr.got_munmap; *pr.got_munmap = (void *)munmap; }
-            if (pr.got_prctl) { if (!v_real_prctl) v_real_prctl = (int (*)(int, unsigned long, unsigned long, unsigned long, unsigned long))*pr.got_prctl; *pr.got_prctl = (void *)prctl; }
-            if (pr.got_sigaction) { if (!v_real_sigaction) v_real_sigaction = (int (*)(int, const struct sigaction *, struct sigaction *))*pr.got_sigaction; *pr.got_sigaction = (void *)sigaction; }
-            if (pr.got_sigprocmask) { if (!v_real_sigprocmask) v_real_sigprocmask = (int (*)(int, const sigset_t *, sigset_t *))*pr.got_sigprocmask; *pr.got_sigprocmask = (void *)sigprocmask; }
-            if (pr.got_sigaltstack) { if (!v_real_sigaltstack) v_real_sigaltstack = (int (*)(const stack_t *, stack_t *))*pr.got_sigaltstack; *pr.got_sigaltstack = (void *)sigaltstack; }
+            /* Ensure v19 hooks observe every ntdll.so .got.plt call (only capture libc originals if not yet cached). */
+            if (pr.got_mmap) { if (!v_real_mmap && v19_addr_in_libc(*pr.got_mmap)) v_real_mmap = (void *(*)(void *, size_t, int, int, int, off_t))*pr.got_mmap; *pr.got_mmap = (void *)mmap; }
+            if (pr.got_mprotect) { if (!v_real_mprotect && v19_addr_in_libc(*pr.got_mprotect)) v_real_mprotect = (int (*)(void *, size_t, int))*pr.got_mprotect; *pr.got_mprotect = (void *)mprotect; }
+            if (pr.got_munmap) { if (!v_real_munmap && v19_addr_in_libc(*pr.got_munmap)) v_real_munmap = (int (*)(void *, size_t))*pr.got_munmap; *pr.got_munmap = (void *)munmap; }
+            if (pr.got_prctl) { if (!v_real_prctl && v19_addr_in_libc(*pr.got_prctl)) v_real_prctl = (int (*)(int, unsigned long, unsigned long, unsigned long, unsigned long))*pr.got_prctl; *pr.got_prctl = (void *)prctl; }
+            if (pr.got_sigaction) { if (!v_real_sigaction && v19_addr_in_libc(*pr.got_sigaction)) v_real_sigaction = (int (*)(int, const struct sigaction *, struct sigaction *))*pr.got_sigaction; *pr.got_sigaction = (void *)sigaction; }
+            if (pr.got_sigprocmask) { if (!v_real_sigprocmask && v19_addr_in_libc(*pr.got_sigprocmask)) v_real_sigprocmask = (int (*)(int, const sigset_t *, sigset_t *))*pr.got_sigprocmask; *pr.got_sigprocmask = (void *)sigprocmask; }
+            if (pr.got_sigaltstack) { if (!v_real_sigaltstack && v19_addr_in_libc(*pr.got_sigaltstack)) v_real_sigaltstack = (int (*)(const stack_t *, stack_t *))*pr.got_sigaltstack; *pr.got_sigaltstack = (void *)sigaltstack; }
             if (getenv("TT_V19_LOG_P31")) {
                 char p31l[192];
                 snprintf(p31l, sizeof p31l, "V19_P31_ELF plt8_ok=%d gotplt_rw_ok=%d no_bind_now=%d\n",
@@ -655,6 +656,25 @@ void *dlopen(const char *path, int flags)
             char dline[512];
             snprintf(dline, sizeof dline, "V19_PRE_K32_DLOPEN path=%s\n", path);
             v19_log_line(logp, dline);
+        }
+    }
+    if (logp && path && h && !(flags & RTLD_NOLOAD) && getenv("TT_V19_P38_WP_READ") && __atomic_load_n(&v19_armed, __ATOMIC_ACQUIRE)) {
+        if (!strcmp(path, "libanl.so.1") || !strcmp(path, "libdl.so.2") ||
+            !strcmp(path, "libutil.so.1") || !strcmp(path, "librt.so.1")) {
+            uintptr_t so_b38 = __atomic_load_n(&v19_ntso_base, __ATOMIC_ACQUIRE);
+            uint32_t elf38 = so_b38 ? *(const volatile uint32_t *)so_b38 : 0u;
+            void *sc38 = __atomic_load_n(&v19_ntso_scall, __ATOMIC_ACQUIRE);
+            int txt_ok = 0, dat_ok = 0;
+            if (sc38) { volatile uint32_t v = *(const volatile uint32_t *)sc38; (void)v; txt_ok = 1; }
+            unsigned long gs38 = 0;
+            if (syscall(SYS_arch_prctl, ARCH_GET_GS, &gs38) == 0 && gs38) {
+                void *sdt38 = *(void **)(gs38 + 0x370);
+                if (sdt38) { volatile uintptr_t v = *(const volatile uintptr_t *)sdt38; (void)v; dat_ok = 1; }
+            }
+            char dl38[192];
+            snprintf(dl38, sizeof dl38, "V19_P38_WP_DLPROBE lib=%s elf=0x%x so_txt_ok=%d so_data_ok=%d\n",
+                     path, (unsigned)elf38, txt_ok, dat_ok);
+            v19_log_line(logp, dl38);
         }
     }
     if (logp && path && !h && getenv("TT_V19_P37_WP_READ") && __atomic_load_n(&v19_armed, __ATOMIC_ACQUIRE)) {
@@ -1343,11 +1363,11 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                         int got_sa_hit = 0, got_sm_hit = 0, got_mm_hit = 0, mm_not_titania = 0;
                         extern volatile int v19_p31_sa_hits;
                         extern volatile int v19_p31_sm_hits;
-                        int all_libc = __atomic_load_n(&v19_p32_got_all_libc, __ATOMIC_ACQUIRE);
-                        got_sa_hit = (all_libc && __atomic_load_n(&v19_p31_sa_hits, __ATOMIC_ACQUIRE) > 0) ? 1 : 0;
-                        got_sm_hit = (all_libc && __atomic_load_n(&v19_p31_sm_hits, __ATOMIC_ACQUIRE) > 0) ? 1 : 0;
-                        got_mm_hit = (all_libc && __atomic_load_n(&v19_got_munmap, __ATOMIC_ACQUIRE) != NULL) ? 1 : 0;
-                        mm_not_titania = all_libc;
+                        int mm_nt = __atomic_load_n(&v19_p31_mm_not_titania, __ATOMIC_ACQUIRE);
+                        got_sa_hit = (__atomic_load_n(&v19_p31_sa_hits, __ATOMIC_ACQUIRE) > 0) ? 1 : 0;
+                        got_sm_hit = (__atomic_load_n(&v19_p31_sm_hits, __ATOMIC_ACQUIRE) > 0) ? 1 : 0;
+                        got_mm_hit = (mm_nt && __atomic_load_n(&v19_got_munmap, __ATOMIC_ACQUIRE) != NULL) ? 1 : 0;
+                        mm_not_titania = mm_nt;
                         snprintf(line, sizeof line, "V19_P31 %s fcw=0x%x mxcsr=0x%x mxmask=0x%x got_sa_hit=%d got_sm_hit=%d got_mm_hit=%d mm_not_titania=%d\n",
                                  dll, (unsigned)fcw, (unsigned)mxcsr, (unsigned)mxmask, got_sa_hit, got_sm_hit, got_mm_hit, mm_not_titania);
                         v19_log_line(logp, line);
@@ -1587,6 +1607,24 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                 int f1_ntso = (rx_lo && f1 >= rx_lo && f1 < rx_hi) ? 1 : 0;
                 char eline[128];
                 snprintf(eline, sizeof eline, "V19_P34_EXE f0_ntso=%d f1_ntso=%d\n", caller_ntso, f1_ntso);
+                v19_log_line(logp, eline);
+            }
+            if (getenv("TT_V19_P38_WP_READ") && is_exe && armed && fixed && orig && !p3 && off == 0) {
+                unsigned long gs38 = 0;
+                int ldr_ok = 0, txt_ok = 0, dat_ok = 0;
+                uintptr_t so_b38 = __atomic_load_n(&v19_ntso_base, __ATOMIC_ACQUIRE);
+                uint32_t elf38 = so_b38 ? *(const volatile uint32_t *)so_b38 : 0u;
+                void *sc38 = __atomic_load_n(&v19_ntso_scall, __ATOMIC_ACQUIRE);
+                if (sc38) { volatile uint32_t v = *(const volatile uint32_t *)sc38; (void)v; txt_ok = 1; }
+                if (syscall(SYS_arch_prctl, ARCH_GET_GS, &gs38) == 0 && gs38) {
+                    uint8_t *peb38 = *(uint8_t **)(gs38 + 0x60);
+                    if (peb38 && *(const volatile uintptr_t *)(peb38 + 0x18)) ldr_ok = 1;
+                    void *sdt38 = *(void **)(gs38 + 0x370);
+                    if (sdt38) { volatile uintptr_t v = *(const volatile uintptr_t *)sdt38; (void)v; dat_ok = 1; }
+                }
+                char eline[192];
+                snprintf(eline, sizeof eline, "V19_P38_WP_EXE peb_ldr_ok=%d elf=0x%x so_txt_ok=%d so_data_ok=%d\n",
+                         ldr_ok, (unsigned)elf38, txt_ok, dat_ok);
                 v19_log_line(logp, eline);
             }
             if (is_reg_gen && !armed) {
