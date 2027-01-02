@@ -493,8 +493,11 @@ struct RT {
         void *old_staging = nullptr;
         Bitmap *old = swap_target(b, &old_staging);
         if (old || old_staging) {
-            FUnlock u(factory);
+            FUnlock u(factory, /*defer_drain=*/true);
+            tt::UnwindUndo ou(old, [](void *p) { if (p) static_cast<Bitmap *>(p)->Release(); });
             tt::UnwindUndo su(old_staging, d3d::rel_unwind);
+            u.drain();
+            ou.end();
             if (old) old->Release();
             su.end();
             d3d::release(old_staging);
@@ -1117,9 +1120,9 @@ struct RT {
         HRESULT hr = S_OK;
         bool have_mask = false, too_big = false;
         {
-            FUnlock u(factory);
-            tt::CallRefs crefs;
-            crefs.hold(ps, [](void *x) { path_sink_release((PathSink *)x); });
+            FUnlock u(factory, /*defer_drain=*/true);
+            tt::UnwindUndo ps_u(ps, [](void *x) { path_sink_release((PathSink *)x); });
+            u.drain();
             { tt::AppCall ac; hr = face->GetGlyphRunOutline(k.em, &k.glyph, nullptr, nullptr, 1, FALSE, FALSE, path_sink_iface(ps)); }
             if (SUCCEEDED(hr)) {
                 {
@@ -1137,11 +1140,16 @@ struct RT {
                     else addref_failed = true;
                 }
             }
+            ps_u.end();
+            path_sink_release(ps);
         }
         auto drop_ref = [&]() {
             if (took_ref) {
                 took_ref = false;
-                FUnlock u(factory);
+                FUnlock u(factory, /*defer_drain=*/true);
+                tt::UnwindUndo fu(face, [](void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+                u.drain();
+                fu.end();
                 tt::com_release_safe(face);
             }
         };
@@ -1398,15 +1406,15 @@ struct RT {
         if (!ps) { set_error(E_OUTOFMEMORY); return; }
         HRESULT hr;
         {
-            FUnlock u(factory);
-            tt::CallRefs crefs;
-            crefs.hold(ps, [](void *x) { path_sink_release((PathSink *)x); });
+            FUnlock u(factory, /*defer_drain=*/true);
+            tt::UnwindUndo ps_u(ps, [](void *x) { path_sink_release((PathSink *)x); });
+            u.drain();
             {
                 tt::AppCall ac;
                 hr = run->fontFace->GetGlyphRunOutline(run->fontEmSize, run->glyphIndices, run->glyphAdvances, run->glyphOffsets,
                                                        run->glyphCount, run->isSideways, run->bidiLevel & 1, path_sink_iface(ps));
             }
-            crefs.give(ps);
+            ps_u.end();
         }
         if (SUCCEEDED(hr)) {
             Params p; void *srv, *samp;
@@ -1568,7 +1576,13 @@ void WINAPI __attribute__((noipa)) RT::push_layer(const D2D1_LAYER_PARAMETERS *l
         if (FAILED(hr)) {
             if (lo) lo->in_use = false;
             set_error(hr);
-            if (lo) { FUnlock u(factory); lo->Release(); }
+            if (lo) {
+                FUnlock u(factory, /*defer_drain=*/true);
+                tt::UnwindUndo lu(lo, [](void *p) { if (p) static_cast<Layer *>(p)->Release(); });
+                u.drain();
+                lu.end();
+                lo->Release();
+            }
             return;
         }
     }
@@ -1580,8 +1594,11 @@ void WINAPI __attribute__((noipa)) RT::push_layer(const D2D1_LAYER_PARAMETERS *l
             if (lo) lo->in_use = false;
             set_error(E_OUTOFMEMORY);
             {
-                FUnlock u(factory);
+                FUnlock u(factory, /*defer_drain=*/true);
+                tt::UnwindUndo tu(t, [](void *p) { if (p) static_cast<Bitmap *>(p)->Release(); });
                 tt::UnwindUndo lu(lo, [](void *p) { if (p) static_cast<Layer *>(p)->Release(); });
+                u.drain();
+                tu.end();
                 t->Release();
                 lu.end();
                 if (lo) lo->Release();
@@ -2450,8 +2467,9 @@ void WINAPI __attribute__((noipa)) RT::draw_text_layout(D2D1_POINT_2F origin, ID
     }
     HRESULT hr;
     {
-        FUnlock u(factory);
+        FUnlock u(factory, /*defer_drain=*/true);
         tt::UnwindUndo r_u(r, [](void *p) { if (p && !tt_unwind_ending) static_cast<TextRenderer *>(p)->Release(); });
+        u.drain();
         hr = d3d::call<HRESULT>(layout, 58 /* IDWriteTextLayout::Draw */, (void *)nullptr, (IDWriteTextRenderer *)r, origin.x, origin.y);
         r_u.end();
     }
@@ -2631,21 +2649,26 @@ HRESULT WINAPI Bitmap::CopyFromRenderTarget(const D2D1_POINT_2U *dst, tt::IUnkno
     refs.hold(r.ref_obj, pin_release_v);
     RT *rt = r.get();
     r.detach();
-    FLock l(dev->factory);
-    if (rt->factory != dev->factory) return D2DERR_WRONG_FACTORY;
-    if (!rt->target) return D2DERR_RECREATE_TARGET;   /* also when it records into a command list */
-    if (!rt->target->tex) return D2DERR_WRONG_STATE;
-    if (rt->dev != dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
-    if (rt->target->pf.format != pf.format) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
-    D2D1_RECT_U s = src ? sr : D2D1_RECT_U{ 0, 0, rt->width(), rt->height() };
-    if (s.left >= s.right || s.top >= s.bottom) return S_OK;
-    if (s.right > rt->width() || s.bottom > rt->height() || p.x > w || p.y > h) return E_INVALIDARG;
-    if (src && (s.right - s.left > w - p.x || s.bottom - s.top > h - p.y)) return E_INVALIDARG;
-    UINT32 cw = std::min(s.right - s.left, w - p.x);
-    UINT32 ch = std::min(s.bottom - s.top, h - p.y);
-    if (!cw || !ch || !tex) return S_OK;
-    Bitmap *src_bmp = rt->target;
-    src_bmp->AddRef();
+    Bitmap *src_bmp = nullptr;
+    D2D1_RECT_U s{};
+    UINT32 cw = 0, ch = 0;
+    {
+        FLock l(dev->factory);
+        if (rt->factory != dev->factory) return D2DERR_WRONG_FACTORY;
+        if (!rt->target) return D2DERR_RECREATE_TARGET;   /* also when it records into a command list */
+        if (!rt->target->tex) return D2DERR_WRONG_STATE;
+        if (rt->dev != dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
+        if (rt->target->pf.format != pf.format) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
+        s = src ? sr : D2D1_RECT_U{ 0, 0, rt->width(), rt->height() };
+        if (s.left >= s.right || s.top >= s.bottom) return S_OK;
+        if (s.right > rt->width() || s.bottom > rt->height() || p.x > w || p.y > h) return E_INVALIDARG;
+        if (src && (s.right - s.left > w - p.x || s.bottom - s.top > h - p.y)) return E_INVALIDARG;
+        cw = std::min(s.right - s.left, w - p.x);
+        ch = std::min(s.bottom - s.top, h - p.y);
+        if (!cw || !ch || !tex) return S_OK;
+        src_bmp = rt->target;
+        src_bmp->AddRef();
+    }
     refs.hold(static_cast<ID2D1Bitmap1 *>(src_bmp));
     return copy_in(p.x, p.y, { s.left, s.top, 0, s.left + cw, s.top + ch, 1 }, src_bmp->tex);
 }
@@ -6031,9 +6054,13 @@ static void play_pop_frame(PlayState *st, bool unwinding)
     if (done_tile) pin_release(static_cast<ID2D1Bitmap1 *>(done_tile));
     if (cl) pin_release(static_cast<ID2D1CommandList *>(cl));
     if (replaced || old_staging) {
-        FUnlock u(cur_r->factory);
+        auto *rep = replaced.detach();
+        FUnlock u(cur_r->factory, /*defer_drain=*/true);
+        tt::UnwindUndo ru(rep, [](void *p) { if (p && !tt_unwind_ending) static_cast<tt::ComBoxNode<IDWriteRenderingParams> *>(p)->release(); });
         tt::UnwindUndo su(old_staging, d3d::rel_unwind);
-        if (replaced) replaced.reset();
+        u.drain();
+        ru.end();
+        if (rep) rep->release();
         su.end();
         d3d::release(old_staging);
     }

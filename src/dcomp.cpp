@@ -5353,29 +5353,44 @@ void *compose_with(Target *t, ComNode *dev_node, const Ctx &c, ComNode **other, 
         if (!items.empty()) {
             drop = item_drop_pool_n > 0 ? item_drop_pool[--item_drop_pool_n] : new (std::nothrow) std::vector<Item>();
             if (drop) drop->swap(items);
-            else items.clear();
         }
-        pthread_mutex_unlock(&lock);
-        {
-            tt::UnwindUndo d_u(d, com_unpin_cb);
-            tt::UnwindUndo drop_u(drop, drop_item_vec_free);
-            if (drop) {
-                while (!drop->empty()) {
-                    Item &back = drop->back();
-                    if (SrvBox *sb = back.srv_box) { back.srv_box = NULL; srv_box_unpin(sb); continue; }
-                    ComNode *tx = back.tex; drop->pop_back(); if (tx) com_unpin(tx);
+        if (drop || d) {
+            pthread_mutex_unlock(&lock);
+            {
+                tt::UnwindUndo d_u(d, com_unpin_cb);
+                tt::UnwindUndo drop_u(drop, drop_item_vec_free);
+                if (drop) {
+                    while (!drop->empty()) {
+                        Item &back = drop->back();
+                        if (SrvBox *sb = back.srv_box) { back.srv_box = NULL; srv_box_unpin(sb); continue; }
+                        ComNode *tx = back.tex; drop->pop_back(); if (tx) com_unpin(tx);
+                    }
+                    drop_u.end();
                 }
-                drop_u.end();
+                d_u.end();
+                com_unpin(d);
             }
-            d_u.end();
-            com_unpin(d);
+            pthread_mutex_lock(&lock);
+            if (drop) {
+                if (!t->dead && !t->presenting && t->scratch_items.empty() && t->scratch_items.capacity() < drop->capacity())
+                    t->scratch_items.swap(*drop);
+                if (item_drop_pool_n < 8 && drop->capacity() <= 256) item_drop_pool[item_drop_pool_n++] = drop;
+                else delete drop;
+            }
         }
-        pthread_mutex_lock(&lock);
-        if (drop) {
-            if (!t->dead && !t->presenting && t->scratch_items.empty() && t->scratch_items.capacity() < drop->capacity())
-                t->scratch_items.swap(*drop);
-            if (item_drop_pool_n < 8 && drop->capacity() <= 256) item_drop_pool[item_drop_pool_n++] = drop;
-            else delete drop;
+        if (!drop) {
+            while (!t->dead && !t->presenting && !t->claims && !t->scratch_items.empty()) {
+                Item it = t->scratch_items.back();
+                t->scratch_items.pop_back();
+                pthread_mutex_unlock(&lock);
+                {
+                    tt::UnwindUndo tx_u(it.tex, com_unpin_cb);
+                    if (it.srv_box) srv_box_unpin(it.srv_box);
+                    tx_u.end();
+                    if (it.tex) com_unpin(it.tex);
+                }
+                pthread_mutex_lock(&lock);
+            }
         }
     }
     return NULL;

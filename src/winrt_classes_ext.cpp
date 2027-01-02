@@ -5149,7 +5149,7 @@ class ThreadPoolFactory final : public tt::IActivationFactory {
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
 
-        HRESULT WINAPI RunAsync(IWorkItemHandler_ *handler, IAsyncAction_ **operation) override
+        [[gnu::noinline]] HRESULT WINAPI RunAsync(IWorkItemHandler_ *handler, IAsyncAction_ **operation) override
         {
             if (!tt_probe_out_ptr((void **)operation)) return E_POINTER;
             if (!tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
@@ -12027,8 +12027,9 @@ HRESULT WINAPI GraphicsCaptureSessionImpl::StartCapture()
         if (started_) return S_OK;
         started_ = true;
         p = pool_;
-        if (p) { p->grab(); refs.hold(p); }
+        if (p) p->grab();
     }
+    if (p) refs.hold(p);
     if (item_) {
         WgcSizeInt32_ isz{};
         HRESULT ihr;
@@ -21203,7 +21204,7 @@ struct XmlDomLock {
     explicit XmlDomLock(bool imm = false) : immortal(imm) {}
     ~XmlDomLock() { pthread_mutex_destroy(&mu); }
     void addref() { if (!immortal) refs.fetch_add(1, std::memory_order_relaxed); }
-    void release() { if (!immortal && refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this; }
+    __attribute__((always_inline)) void release() { if (!immortal && refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this; }
     [[gnu::noinline, gnu::cold]] static XmlDomLock *fallback_slow() {
         alignas(XmlDomLock) static unsigned char buf[sizeof(XmlDomLock)];
         static pthread_once_t once = PTHREAD_ONCE_INIT;

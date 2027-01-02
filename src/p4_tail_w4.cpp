@@ -6982,8 +6982,9 @@ static WINAPI HRESULT tt_HrFreeAttachData(void *pAttach)
         tt::SysvScopedLock lk(g_ic_mu);
         if (!g_attach_data.erase(ad)) return E_INVALIDARG;
     }
-    if (ad->stream && tt_probe_com_slots(ad->stream, {2}, false)) tt::com_release_safe(ad->stream);
+    void *stm = ad->stream;
     delete ad;
+    if (stm && tt_probe_com_slots(stm, {2}, false)) tt::com_release_safe(stm);
     return S_OK;
 }
 

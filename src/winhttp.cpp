@@ -42,6 +42,7 @@ DWORD tt_ws_close_wait(tt_ws_conn *c);                                          
 DWORD tt_ws_query_close(tt_ws_conn *c, USHORT *status, std::string &reason);                       /* src/http.cpp */
 int tt_http_add_headers_sv(std::vector<std::pair<std::string, std::string>> &h, const char *data, size_t len, DWORD flags, bool keep_trailing = false); /* src/http.cpp */
 #include "util/unwind_undo.h"
+#include "util/call_refs.h"
 #include "util/fiber_tls.h"
 #include "util/unwind_lock.h"
 #include "util/plain_lock.h"
@@ -3176,10 +3177,11 @@ static WINAPI BOOL tt_WinHttpCloseHandle(void *hh)
     h->worker = nullptr;
     pthread_mutex_unlock(&h->mu);
     auto release = [h, w] {
+        tt::CallRefs r;
+        r.hold(h, [](void *p) { unref(static_cast<whandle *>(p)); });
+        if (w) r.hold(w, [](void *p) { delete static_cast<tt_http_worker *>(p); });
         void *self = h->self;
         if (!__atomic_load_n(&h->left, __ATOMIC_ACQUIRE)) notify(h, 0x800 /* HANDLE_CLOSING */, &self, sizeof self);   /* the handle's last callback */
-        delete w;
-        unref(h);
     };
     if (w) w->finish(release); else release();
     tt_set_last_error(ERROR_SUCCESS);
@@ -3717,11 +3719,15 @@ static void ws_close_handle(whandle *h)   /* blocked receives/sends end; after b
         w->close_n.store(1 + (w->rworker ? 1 : 0) + (w->sworker ? 1 : 0), std::memory_order_relaxed);
         auto drop = [h, w] {
             if (--w->close_n) return;
+            tt::CallRefs r;
+            r.hold(h, [](void *p) {
+                auto *hp = static_cast<whandle *>(p);
+                __atomic_store_n(&hp->ws, nullptr, __ATOMIC_RELEASE);
+                unref(hp);
+            });
+            r.hold(w, [](void *p) { delete static_cast<wsock *>(p); });
             void *self = h->self;
             notify(h, 0x800 /* HANDLE_CLOSING */, &self, sizeof self);
-            __atomic_store_n(&h->ws, nullptr, __ATOMIC_RELEASE);
-            delete w;
-            unref(h);
         };
         if (w->rworker) w->rworker->finish(drop);
         if (w->sworker) w->sworker->finish(drop);

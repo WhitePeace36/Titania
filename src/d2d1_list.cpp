@@ -265,23 +265,42 @@ HRESULT CommandList::glyphs(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, c
     }
     if (!ok) { free(raw); return E_INVALIDARG; }
     AddRef();
-    tt::CallRefs self_ref;
-    self_ref.hold(static_cast<ID2D1CommandList *>(this), [](void *p) {
-        FUnlock u(t_flock_factory.get());
-        static_cast<ID2D1CommandList *>(p)->Release();
-    });
+    bool alive = true;
     {
-        FUnlock u(dev->factory);
-        tt::CallRefs crefs;
-        crefs.hold(raw, free);
+        FUnlock u(dev->factory, /*defer_drain=*/true);
+        tt::UnwindUndo self_u(static_cast<ID2D1CommandList *>(this), [](void *p) {
+            if (p) static_cast<ID2D1CommandList *>(p)->Release();
+        });
+        tt::UnwindUndo raw_u(raw, free);
+        tt::UnwindUndo face_u(nullptr, [](void *p) {
+            if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p));
+        });
+        u.drain();
         { tt::AppCall ac; face->AddRef(); }
-        crefs.give(raw);
+        face_u.held(face);
+        self_u.end();
+        alive = (Release() != 0);
+        if (!alive) {
+            raw_u.end();
+            free(raw);
+            face_u.end();
+            tt::com_release_safe(face);
+        } else {
+            face_u.end();
+            raw_u.end();
+        }
     }
+    if (!alive) return D2DERR_WRONG_STATE;
     void *br = nullptr;
     HRESULT hr = (closed || !attached) ? D2DERR_WRONG_STATE : brush(b, &br);
     if (FAILED(hr)) {
         free(raw);
-        FUnlock u(dev->factory);
+        FUnlock u(dev->factory, /*defer_drain=*/true);
+        tt::UnwindUndo face_u(face, [](void *p) {
+            if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p));
+        });
+        u.drain();
+        face_u.end();
         tt::com_release_safe(face);
         return hr;
     }
@@ -780,15 +799,15 @@ struct Measure final : SinkT<Measure> {
         if (!ps) return E_OUTOFMEMORY;
         HRESULT hr;
         {
-            FUnlock u(factory);
-            tt::CallRefs crefs;
-            crefs.hold(ps, [](void *p) { path_sink_release((PathSink *)p); });
+            FUnlock u(factory, /*defer_drain=*/true);
+            tt::UnwindUndo ps_u(ps, [](void *p) { path_sink_release((PathSink *)p); });
+            u.drain();
             {
                 tt::AppCall ac;
                 hr = run->fontFace->GetGlyphRunOutline(run->fontEmSize, run->glyphIndices, run->glyphAdvances, run->glyphOffsets, run->glyphCount,
                                                       run->isSideways, run->bidiLevel & 1, path_sink_iface(ps));
             }
-            crefs.give(ps);
+            ps_u.end();
         }
         if (SUCCEEDED(hr)) {
             std::vector<Poly> polys;

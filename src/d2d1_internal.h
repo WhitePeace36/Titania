@@ -1518,20 +1518,21 @@ struct GradientStops final : Com<GradientStops, ID2D1GradientStopCollection1> {
         d3d::SUBRESOURCE_DATA init = { px, sizeof px, 0 };
         void *ddev = d->dev;
         Ramp r = { ddev, nullptr, nullptr };
-        tt::SelfPin<ID2D1GradientStopCollection1> self_pin(static_cast<ID2D1GradientStopCollection1 *>(this));
+        this->AddRef();
+        d->AddRef();
+        bool alive = true;
         {
-            tt::SelfPin<ID2D1Device7> dev_pin(static_cast<ID2D1Device7 *>(d));
-            FUnlock unl(factory);
+            FUnlock unl(factory, /*defer_drain=*/true);
+            tt::UnwindUndo self_u(static_cast<ID2D1GradientStopCollection1 *>(this), [](void *p) { if (p) static_cast<ID2D1GradientStopCollection1 *>(p)->Release(); });
+            tt::UnwindUndo dev_u(static_cast<ID2D1Device7 *>(d), [](void *p) { if (p) static_cast<ID2D1Device7 *>(p)->Release(); });
             tt::UnwindUndo tex_u(nullptr, d3d::rel_unwind), srv_u(nullptr, d3d::rel_unwind), ddev_u(nullptr, d3d::rel_unwind);
+            unl.drain();
             if (SUCCEEDED(d3d::create_tex2d(ddev, &td, &init, &r.tex)) && r.tex) {
                 tex_u.held(r.tex);
                 if (SUCCEEDED(d3d::create_srv(ddev, r.tex, &r.srv)) && r.srv) {
                     srv_u.held(r.srv);
                     d3d::addref(ddev);
                     ddev_u.held(ddev);
-                    ddev_u.end();
-                    srv_u.end();
-                    tex_u.end();
                 } else {
                     tex_u.end();
                     d3d::release(r.tex);
@@ -1540,18 +1541,44 @@ struct GradientStops final : Com<GradientStops, ID2D1GradientStopCollection1> {
             } else {
                 r.tex = r.srv = nullptr;
             }
+            dev_u.end();
+            d->Release();
+            self_u.end();
+            alive = (this->Release() != 0);
+            if (!alive && r.srv) {
+                srv_u.end();
+                d3d::release(r.srv);
+                tex_u.end();
+                d3d::release(r.tex);
+                ddev_u.end();
+                d3d::release(r.dev);
+                r.tex = r.srv = nullptr;
+            } else {
+                ddev_u.end();
+                srv_u.end();
+                tex_u.end();
+            }
         }
-        if (!r.srv) return nullptr;
-        for (auto &ex : ramps) {
-            if (ex.dev == ddev) {
-                tt::UnwindUndo dev_ru(r.dev, d3d::rel_unwind), tex_ru(r.tex, d3d::rel_unwind);
+        if (!alive || !r.srv) return nullptr;
+        void *found = nullptr;
+        for (auto &ex : ramps) if (ex.dev == ddev) { found = ex.srv; break; }
+        if (found || !tt::try_vec_grow(ramps, ramps.size() + 1u)) {
+            this->AddRef();
+            {
+                FUnlock unl(factory, /*defer_drain=*/true);
+                tt::UnwindUndo self_u(static_cast<ID2D1GradientStopCollection1 *>(this), [](void *p) { if (p) static_cast<ID2D1GradientStopCollection1 *>(p)->Release(); });
+                tt::UnwindUndo dev_ru(r.dev, d3d::rel_unwind), tex_ru(r.tex, d3d::rel_unwind), srv_ru(r.srv, d3d::rel_unwind);
+                unl.drain();
+                srv_ru.end();
                 d3d::release(r.srv);
                 tex_ru.end();
                 d3d::release(r.tex);
                 dev_ru.end();
                 d3d::release(r.dev);
-                return ex.srv;
+                self_u.end();
+                if (this->Release() == 0) found = nullptr;
             }
+            return found;
         }
         ramps.push_back(r);
         return r.srv;

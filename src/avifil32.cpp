@@ -29,7 +29,9 @@
 #include "util/k32_alloc.h"
 #include "util/stack_room.h"
 #include "com.h"
+#include "util/com_alloc.h"
 #include "util/com_cold.h"
+#include "util/com_publish.h"
 #include "ffmpeg_libs.h"
 #ifdef TT_HAVE_FFMPEG
 #include "util/av_palette.h"
@@ -710,8 +712,9 @@ struct ClipFileBox {
     void unpin()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) TT_COM_COLD({
-            if (file) { tt::AppCall app; file->Release(); }
+            IAVIFile_ *p = file;
             delete this;
+            tt::com_release_safe(p);
         });
     }
 };
@@ -1017,8 +1020,8 @@ HRESULT WINAPI AviFileImpl::PersistTearOff::GetClassID(GUID *pClassID)
         tt::SysvScopedLock lk(parent_->mutex_);
         is_wav = parent_->is_wav_;
     }
-    *pClassID = is_wav ? CLSID_WAVFile_ : CLSID_AVIFile_;
-    return S_OK;
+    const GUID *clsid = is_wav ? &CLSID_WAVFile_ : &CLSID_AVIFile_;
+    return tt_poke_copy(pClassID, clsid, sizeof *clsid) ? S_OK : E_POINTER;
 }
 
 HRESULT WINAPI AviFileImpl::PersistTearOff::IsDirty()
@@ -1130,8 +1133,7 @@ HRESULT WINAPI AviFileImpl::PersistTearOff::Save(const WCHAR *pszFileName, BOOL 
 
 HRESULT WINAPI AviFileImpl::PersistTearOff::GetCurFile(WCHAR **ppszFileName)
 {
-    if (!ppszFileName || !tt_mem_writable(ppszFileName, sizeof(*ppszFileName))) return E_POINTER;
-    *ppszFileName = nullptr;
+    if (!tt::com_clear(ppszFileName)) return E_POINTER;
     std::vector<WCHAR> cur;
     bool oom = false;
     {
@@ -1142,13 +1144,13 @@ HRESULT WINAPI AviFileImpl::PersistTearOff::GetCurFile(WCHAR **ppszFileName)
         }
     }
     if (oom) return E_OUTOFMEMORY;
-    if (cur.empty()) {
-        *ppszFileName = nullptr;
-        return S_FALSE;
-    }
+    if (cur.empty()) return S_FALSE;
     WCHAR *dup = tt_co_wcsdup(cur.data());
     if (!dup) return E_OUTOFMEMORY;
-    *ppszFileName = dup;
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(ppszFileName), dup)) {
+        tt_CoTaskMemFree(dup);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -2220,8 +2222,7 @@ HRESULT WINAPI AviFileImpl::Info(AVIFILEINFOW_ *pfi, LONG lSize)
 
 HRESULT WINAPI AviFileImpl::GetStream(IAVIStream_ **ppStream, DWORD fccType, LONG lParam)
 {
-    if (!ppStream || !tt_mem_writable(ppStream, sizeof(*ppStream))) return AVIERR_BADPARAM_;
-    *ppStream = nullptr;
+    if (!ppStream || !tt::com_clear(ppStream)) return AVIERR_BADPARAM_;
     if (lParam < 0) return AVIERR_NODATA_;
 
     AviStreamImpl *st = nullptr;
@@ -2242,19 +2243,16 @@ HRESULT WINAPI AviFileImpl::GetStream(IAVIStream_ **ppStream, DWORD fccType, LON
     if (!st) return AVIERR_NODATA_;
     /* AddRef outside mutex_ (reaches outer_->AddRef when aggregated); st cannot be freed before ~AviFileImpl. */
     st->AddRef();
-    *ppStream = st;
+    if (tt::com_publish_owned(ppStream, static_cast<IAVIStream_ *>(st), st) < 0) return AVIERR_BADPARAM_;
     return AVIERR_OK_;
 }
 
 HRESULT WINAPI AviFileImpl::CreateStream(IAVIStream_ **ppStream, AVISTREAMINFOW_ *psi)
 {
-    if (!ppStream || !psi || !tt_mem_writable(ppStream, sizeof(*ppStream)) ||
-        !tt_mem_readable(psi, sizeof(*psi)))
-        return AVIERR_BADPARAM_;
-    void *nul = nullptr;
-    if (!tt_poke_copy(ppStream, &nul, sizeof nul)) return AVIERR_BADPARAM_;
+    if (!ppStream || !psi) return AVIERR_BADPARAM_;
     AVISTREAMINFOW_ in_info{};
     if (!tt_peek_copy(&in_info, psi, sizeof in_info)) return AVIERR_BADPARAM_;
+    if (!ppStream || !tt::com_clear(ppStream)) return AVIERR_BADPARAM_;
 
     AviStreamImpl *st;
     {
@@ -2285,7 +2283,7 @@ HRESULT WINAPI AviFileImpl::CreateStream(IAVIStream_ **ppStream, AVISTREAMINFOW_
         streams_[idx].stream_obj = st;
     }
     st->AddRef();
-    *ppStream = st;
+    if (tt::com_publish_owned(ppStream, static_cast<IAVIStream_ *>(st), st) < 0) return AVIERR_BADPARAM_;
     return AVIERR_OK_;
 }
 
@@ -3458,8 +3456,9 @@ class CompressedStreamImpl final : public IAVIStream_ {
         void unpin()
         {
             if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) TT_COM_COLD({
-                if (stream) { tt::AppCall app; stream->Release(); }
+                IAVIStream_ *p = stream;
                 delete this;
+                tt::com_release_safe(p);
             });
         }
     };

@@ -565,27 +565,36 @@ struct ImageSource final : Com<ImageSource, ID2D1ImageSourceFromWic> {
     /* Decodes off FLock (dropping FLock if caller already holds it) so guest WIC callbacks never deadlock FLock. */
     HRESULT ensure()
     {
-        tt::SelfPin<ID2D1ImageSourceFromWic> self_pin(this);
         {
             FLock l(dev->factory);
             if (cache) return S_OK;
             if (!src) return D2DERR_WRONG_STATE;
         }
+        AddRef();
         Bitmap *bm = nullptr;
         HRESULT hr;
-        if (dev->factory->mt && t_flock_factory.get() == dev->factory) {
-            FUnlock u(dev->factory);
-            hr = bitmap_from_wic(dev, src, &pf, 96, 96, 0, &bm);
-        } else {
-            hr = bitmap_from_wic(dev, src, &pf, 96, 96, 0, &bm);
-        }
-        if (FAILED(hr)) return hr;
         {
-            FLock l(dev->factory);
-            if (!cache) { cache = bm; bm = nullptr; }
+            FUnlock u(dev->factory, /*defer_drain=*/true);
+            tt::UnwindUndo self_u(static_cast<ID2D1ImageSourceFromWic *>(this), [](void *p) {
+                if (p) static_cast<ID2D1ImageSourceFromWic *>(p)->Release();
+            });
+            u.drain();
+            hr = bitmap_from_wic(dev, src, &pf, 96, 96, 0, &bm);
+            if (SUCCEEDED(hr) && bm) {
+                tt::UnwindUndo bm_u(static_cast<ID2D1Bitmap1 *>(bm), [](void *p) {
+                    if (p) static_cast<ID2D1Bitmap1 *>(p)->Release();
+                });
+                {
+                    FLock l(dev->factory);
+                    if (!cache) { cache = bm; bm = nullptr; }
+                }
+                bm_u.end();
+                if (bm) bm->Release();
+            }
+            self_u.end();
+            Release();
         }
-        if (bm) bm->Release();
-        return S_OK;
+        return SUCCEEDED(hr) ? S_OK : hr;
     }
     void drop()
     {
