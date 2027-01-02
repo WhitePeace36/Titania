@@ -45,9 +45,46 @@
 #include "util/peek_len.h"
 #include "util/nosuspend.h"
 #include "util/retire_drain.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 /* Non-COMDAT wrappers so tt_peek_table relocs stay out of COMDAT class methods (H32-AV-05). */
 template <typename T>
-static inline bool p4_poke(T *dst, T val) { return tt_probe_poke_copy(dst, &val, sizeof(val)); }
+static inline __attribute__((always_inline)) bool p4_poke(T *dst, T val) { return dst && tt_poke_copy(dst, &val, sizeof(val)); }
+template <typename Out>
+static inline __attribute__((always_inline)) bool zero_out(Out **out) { return out && tt_probe_out_ptr(reinterpret_cast<void **>(out)); }
+static inline __attribute__((always_inline)) bool guid_eq_fast(const GUID &a, const GUID &b)
+{
+    uint64_t a0, a1, b0, b1;
+    memcpy(&a0, &a, 8); memcpy(&a1, reinterpret_cast<const char *>(&a) + 8, 8);
+    memcpy(&b0, &b, 8); memcpy(&b1, reinterpret_cast<const char *>(&b) + 8, 8);
+    return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+}
+template <typename Owner, typename Out, typename Ptr>
+static inline __attribute__((always_inline)) HRESULT p4_publish_addref(Owner *owner, Out **out, Ptr *iface, HRESULT fail_hr = E_POINTER)
+{
+    owner->AddRef();
+    Out *v = static_cast<Out *>(iface);
+    if (__builtin_expect(!out || !tt_poke_copy(out, &v, sizeof(v)), 0)) {
+        tt::IUnknown *u = static_cast<tt::IUnknown *>(iface);
+        asm volatile("" : "+r"(u));
+        u->Release();
+        return fail_hr;
+    }
+    return S_OK;
+}
+template <typename Out, typename Ptr>
+static inline __attribute__((always_inline)) HRESULT p4_publish_owned(Out **out, Ptr *iface, HRESULT fail_hr = E_POINTER)
+{
+    Out *v = static_cast<Out *>(iface);
+    if (__builtin_expect(!out || !tt_poke_copy(out, &v, sizeof(v)), 0)) {
+        tt::IUnknown *u = static_cast<tt::IUnknown *>(iface);
+        asm volatile("" : "+r"(u));
+        u->Release();
+        return fail_hr;
+    }
+    return S_OK;
+}
 [[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
 static bool p4_peek_len(const WCHAR *s, size_t *len) { return tt_peek_len(s, len); }
 [[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
@@ -750,13 +787,12 @@ static VarBox adopt_var(VARIANT v)
     return VarBox(VarBoxNode::adopt(v));
 }
 
-static inline bool probe_qi_args(const GUID *p, void **out, HRESULT *fail_hr)
+static inline __attribute__((always_inline)) bool probe_qi_args(const GUID *p, void **out, HRESULT *fail_hr)
 {
-    if (!out || !tt_mem_writable(out, sizeof(void *))) {
+    if (!zero_out(out)) {
         *fail_hr = E_POINTER;
         return false;
     }
-    *out = nullptr;
     if (!p || !tt_mem_readable(p, sizeof(GUID))) {
         *fail_hr = E_INVALIDARG;
         return false;
@@ -1018,10 +1054,7 @@ static HRESULT default_get_type_info_count(UINT *n)
 
 static HRESULT default_get_type_info(UINT, LCID, ITypeInfo **ti)
 {
-    if (ti) {
-        if (!tt_mem_writable(ti, sizeof(ITypeInfo *))) return E_POINTER;
-        *ti = nullptr;
-    }
+    if (ti && !zero_out(ti)) return E_POINTER;
     return E_NOTIMPL;
 }
 
@@ -1090,13 +1123,13 @@ public:
         return (ULONG)r;
     }
     ~SimpleEnumVariantObj() { pthread_mutex_destroy(&mu_); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IEnumVARIANT_) {
-            AddRef(); *out = static_cast<IEnumVARIANT_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IEnumVARIANT_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -1192,16 +1225,14 @@ public:
     HRESULT WINAPI Reset() override { pthread_mutex_lock(&mu_); idx_ = 0; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI Clone(IEnumVARIANT_ **pp) override
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(IEnumVARIANT_ *))) return E_POINTER;
-        *pp = nullptr;
+        if (!zero_out(pp)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         auto copy = items_;
         size_t cur = idx_;
         pthread_mutex_unlock(&mu_);
         auto *o = new (std::nothrow) SimpleEnumVariantObj(std::move(copy), cur);
         if (!o) return E_OUTOFMEMORY;
-        *pp = o;
-        return S_OK;
+        return p4_publish_owned(pp, o);
     }
 };
 
@@ -1310,7 +1341,7 @@ class ObjectSafetyTearOff final : public IObjectSafety_ {
     DWORD enabled_ = 0;
 public:
     explicit ObjectSafetyTearOff(Owner *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return owner_->AddRef(); }
     ULONG WINAPI Release() override { return owner_->Release(); }
     HRESULT WINAPI GetInterfaceSafetyOptions(const GUID &riid, DWORD *sup, DWORD *en) override
@@ -1653,15 +1684,13 @@ class DxDiagContainerObj final : public tt::Com<DxDiagContainerObj, IDxDiagConta
 public:
     explicit DxDiagContainerObj(SharedBox<DxDiagNode> n) : node_(std::move(n)) {}
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDxDiagContainer_) {
-            AddRef();
-            *out = static_cast<IDxDiagContainer_ *>(this);
-            return S_OK;
+            return p4_publish_addref(this, out, static_cast<IDxDiagContainer_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -1687,15 +1716,14 @@ public:
     {
         if (!ppInstance || !tt_mem_writable(ppInstance, sizeof(IDxDiagContainer_ *))) return E_INVALIDARG;
         if (!pwszContainer) return E_INVALIDARG;
-        *ppInstance = nullptr;
+        if (!zero_out(ppInstance)) return E_INVALIDARG;
         std::u16string path;
         if (!safe_read_wstr(pwszContainer, &path, false)) return E_INVALIDARG;
         if (path.empty()) {
             if (!node_->children.empty()) return E_INVALIDARG; /* only leaf containers accept L"" */
             auto *obj = new (std::nothrow) DxDiagContainerObj(node_);
             if (!obj) return E_OUTOFMEMORY;
-            *ppInstance = obj;
-            return S_OK;
+            return p4_publish_owned(ppInstance, obj);
         }
 
         SharedBox<DxDiagNode> cur = node_;
@@ -1715,8 +1743,7 @@ public:
 
         auto *obj = new (std::nothrow) DxDiagContainerObj(cur);
         if (!obj) return E_OUTOFMEMORY;
-        *ppInstance = obj;
-        return S_OK;
+        return p4_publish_owned(ppInstance, obj);
     }
 
     HRESULT WINAPI GetNumberOfProps(DWORD *pdwCount) override
@@ -1770,15 +1797,13 @@ class DxDiagProviderObj final : public tt::Com<DxDiagProviderObj, IDxDiagProvide
 public:
     ~DxDiagProviderObj() { pthread_mutex_destroy(&mu_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDxDiagProvider_) {
-            AddRef();
-            *out = static_cast<IDxDiagProvider_ *>(this);
-            return S_OK;
+            return p4_publish_addref(this, out, static_cast<IDxDiagProvider_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -1807,12 +1832,10 @@ public:
         SharedBox<DxDiagNode> r = root_;
         pthread_mutex_unlock(&mu_);
         if (!init || !r) return CO_E_NOTINITIALIZED_;
-        if (!ppInstance || !tt_mem_writable(ppInstance, sizeof(IDxDiagContainer_ *))) return E_INVALIDARG;
-        *ppInstance = nullptr;
+        if (!zero_out(ppInstance)) return E_INVALIDARG;
         auto *obj = new (std::nothrow) DxDiagContainerObj(std::move(r));
         if (!obj) return E_OUTOFMEMORY;
-        *ppInstance = obj;
-        return S_OK;
+        return p4_publish_owned(ppInstance, obj);
     }
 };
 
@@ -2128,7 +2151,7 @@ class GameExplorerObj final : public tt::Com<GameExplorerObj, IGameExplorer_> {
         GameExplorerObj *p_;
     public:
         explicit Explorer2TearOff(GameExplorerObj *p) : p_(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI InstallGame(const WCHAR *binaryGDFPath, const WCHAR *installDirectory, DWORD installScope) override
@@ -2183,16 +2206,16 @@ class GameExplorerObj final : public tt::Com<GameExplorerObj, IGameExplorer_> {
 
     Explorer2TearOff v2_{ this };
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IGameExplorer_) {
-            AddRef(); *out = static_cast<IGameExplorer_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IGameExplorer_ *>(this));
         }
         if (*riid == IID_IGameExplorer2_) {
-            AddRef(); *out = static_cast<IGameExplorer2_ *>(&v2_); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IGameExplorer2_ *>(&v2_));
         }
         return E_NOINTERFACE;
     }
@@ -2284,13 +2307,13 @@ public:
         pthread_mutex_unlock(&g_gameux_mu);
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IGameStatistics_) {
-            AddRef(); *out = static_cast<IGameStatistics_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IGameStatistics_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -2339,8 +2362,7 @@ public:
     }
     HRESULT WINAPI GetCategoryTitle(WORD categoryIndex, WCHAR **pTitle) override
     {
-        if (!pTitle || !tt_mem_writable(pTitle, sizeof(WCHAR *))) return E_INVALIDARG;
-        *pTitle = nullptr;
+        if (!zero_out(pTitle)) return E_INVALIDARG;
         if (categoryIndex >= kMaxCats) return E_INVALIDARG;
         pthread_mutex_lock(&g_gameux_mu);
         std::u16string t = local_.categories[categoryIndex].title;
@@ -2348,16 +2370,14 @@ public:
         if (t.empty()) return S_OK;
         WCHAR *p = alloc_cotask_wstr(t);
         if (!p) return E_OUTOFMEMORY;
-        *pTitle = p;
+        if (!p4_poke(pTitle, p)) { tt_CoTaskMemFree(p); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetStatistic(WORD categoryIndex, WORD statIndex, WCHAR **pName, WCHAR **pValue) override
     {
         if (categoryIndex >= kMaxCats || statIndex >= kMaxStats) return E_INVALIDARG;
-        if (pName && !tt_mem_writable(pName, sizeof(WCHAR *))) return E_POINTER;
-        if (pValue && !tt_mem_writable(pValue, sizeof(WCHAR *))) return E_POINTER;
-        if (pName) *pName = nullptr;
-        if (pValue) *pValue = nullptr;
+        if (pName && !zero_out(pName)) return E_POINTER;
+        if (pValue && !zero_out(pValue)) return E_POINTER;
         pthread_mutex_lock(&g_gameux_mu);
         std::u16string nm = local_.categories[categoryIndex].stats[statIndex].name;
         std::u16string vl = local_.categories[categoryIndex].stats[statIndex].value;
@@ -2371,8 +2391,17 @@ public:
             pv = alloc_cotask_wstr(vl);
             if (!pv) { if (pn) tt_CoTaskMemFree(pn); return E_OUTOFMEMORY; }
         }
-        if (pName) *pName = pn;
-        if (pValue) *pValue = pv;
+        if (pName && !p4_poke(pName, pn)) {
+            if (pn) tt_CoTaskMemFree(pn);
+            if (pv) tt_CoTaskMemFree(pv);
+            return E_POINTER;
+        }
+        if (pValue && !p4_poke(pValue, pv)) {
+            if (pName) (void)zero_out(pName);
+            if (pn) tt_CoTaskMemFree(pn);
+            if (pv) tt_CoTaskMemFree(pv);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI SetStatistic(WORD categoryIndex, WORD statIndex, const WCHAR *name, const WCHAR *value) override
@@ -2435,13 +2464,13 @@ public:
 
 class GameStatisticsMgrObj final : public tt::Com<GameStatisticsMgrObj, IGameStatisticsMgr_> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IGameStatisticsMgr_) {
-            AddRef(); *out = static_cast<IGameStatisticsMgr_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IGameStatisticsMgr_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -2656,13 +2685,13 @@ class AutomaticUpdatesSettingsObj final : public tt::Com<AutomaticUpdatesSetting
     LONG sched_day_ = 0;
     LONG sched_time_ = 3;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IAutomaticUpdatesSettings_) {
-            AddRef(); *out = static_cast<IAutomaticUpdatesSettings_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IAutomaticUpdatesSettings_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -2717,13 +2746,13 @@ public:
 
 class AutomaticUpdatesObj final : public tt::Com<AutomaticUpdatesObj, IAutomaticUpdates_> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IAutomaticUpdates_) {
-            AddRef(); *out = static_cast<IAutomaticUpdates_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IAutomaticUpdates_ *>(this));
         }
         return tt_com_qi_ftm(static_cast<IAutomaticUpdates_ *>(this), *riid, out);
     }
@@ -2756,13 +2785,12 @@ public:
     HRESULT WINAPI Pause() override { return S_OK; }
     HRESULT WINAPI Resume() override { return S_OK; }
     HRESULT WINAPI ShowSettingsDialog() override { return S_OK; }
-    HRESULT WINAPI get_Settings(IAutomaticUpdatesSettings_ **retval) override
+    HRESULT WINAPI TT_NOSP get_Settings(IAutomaticUpdatesSettings_ **retval) override
     {
         if (!retval || !tt_mem_writable(retval, sizeof(IAutomaticUpdatesSettings_ *))) return E_POINTER;
         auto *o = new (std::nothrow) AutomaticUpdatesSettingsObj();
-        if (!o) { *retval = nullptr; return E_OUTOFMEMORY; }
-        *retval = o;
-        return S_OK;
+        if (!o) { (void)zero_out(retval); return E_OUTOFMEMORY; }
+        return p4_publish_owned(retval, o);
     }
     HRESULT WINAPI get_ServiceEnabled(VARIANT_BOOL *retval) override
     {
@@ -2775,13 +2803,13 @@ public:
 
 class SystemInformationObj final : public tt::Com<SystemInformationObj, ISystemInformation_> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_ISystemInformation_) {
-            AddRef(); *out = static_cast<ISystemInformation_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ISystemInformation_ *>(this));
         }
         return tt_com_qi_ftm(static_cast<ISystemInformation_ *>(this), *riid, out);
     }
@@ -2821,13 +2849,13 @@ public:
 
 class WindowsUpdateAgentInfoObj final : public tt::Com<WindowsUpdateAgentInfoObj, IWindowsUpdateAgentInfo_> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IWindowsUpdateAgentInfo_) {
-            AddRef(); *out = static_cast<IWindowsUpdateAgentInfo_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IWindowsUpdateAgentInfo_ *>(this));
         }
         return tt_com_qi_ftm(static_cast<IWindowsUpdateAgentInfo_ *>(this), *riid, out);
     }
@@ -2892,13 +2920,13 @@ class StringCollectionObj final : public tt::Com<StringCollectionObj, IStringCol
     std::vector<std::u16string> items_;
 public:
     ~StringCollectionObj() { pthread_mutex_destroy(&lock_); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IStringCollection_) {
-            AddRef(); *out = static_cast<IStringCollection_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IStringCollection_ *>(this));
         }
         return tt_com_qi_ftm(static_cast<IStringCollection_ *>(this), *riid, out);
     }
@@ -2908,8 +2936,7 @@ public:
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
     HRESULT WINAPI get_Item(LONG index, BSTR *retval) override
     {
-        if (!retval || !tt_mem_writable(retval, sizeof(*retval))) return E_POINTER;
-        *retval = nullptr;
+        if (!zero_out(retval)) return E_POINTER;
         std::u16string s;
         {
             tt::ScopedLock l(lock_);
@@ -2918,7 +2945,7 @@ public:
         }
         BSTR b = tt_alloc_bstr(s);
         if (!b) return E_OUTOFMEMORY;
-        *retval = b;
+        if (!p4_poke(retval, b)) { tt_SysFreeString(b); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI put_Item(LONG index, BSTR value) override
@@ -2999,8 +3026,7 @@ public:
     }
     HRESULT WINAPI Copy(IStringCollection_ **retval) override
     {
-        if (!retval || !tt_mem_writable(retval, sizeof(*retval))) return E_POINTER;
-        *retval = nullptr;
+        if (!zero_out(retval)) return E_POINTER;
         auto *cp = new (std::nothrow) StringCollectionObj();
         if (!cp) return E_OUTOFMEMORY;
         bool oom = false;
@@ -3018,8 +3044,7 @@ public:
             }
         }
         if (oom) { cp->Release(); return E_OUTOFMEMORY; }
-        *retval = cp;
-        return S_OK;
+        return p4_publish_owned(retval, cp);
     }
     HRESULT WINAPI Insert(LONG index, BSTR value) override
     {
@@ -3042,13 +3067,13 @@ public:
 
 class InstallationResultObj final : public tt::Com<InstallationResultObj, IInstallationResult_> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IInstallationResult_) {
-            AddRef(); *out = static_cast<IInstallationResult_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IInstallationResult_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -3059,7 +3084,7 @@ public:
     HRESULT WINAPI get_HResult(LONG *r) override { if (!r || !tt_mem_writable(r, sizeof(LONG))) return E_POINTER; *r = 0; return S_OK; }
     HRESULT WINAPI get_RebootRequired(VARIANT_BOOL *r) override { if (!r || !tt_mem_writable(r, sizeof(VARIANT_BOOL))) return E_POINTER; *r = VARIANT_FALSE; return S_OK; }
     HRESULT WINAPI get_ResultCode(LONG *r) override { if (!r || !tt_mem_writable(r, sizeof(LONG))) return E_POINTER; *r = 2; /* orcSucceeded */ return S_OK; }
-    HRESULT WINAPI GetUpdateResult(LONG, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_INVALIDARG; }
+    HRESULT WINAPI GetUpdateResult(LONG, IUnknown **r) override { if (r) (void)zero_out(r); return E_INVALIDARG; }
 };
 
 struct IWuEmptyCollection_ : IDispatch {
@@ -3070,13 +3095,13 @@ struct IWuEmptyCollection_ : IDispatch {
 
 class WuEmptyCollectionObj final : public tt::Com<WuEmptyCollectionObj, IWuEmptyCollection_> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_) {
-            AddRef(); *out = static_cast<IWuEmptyCollection_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IWuEmptyCollection_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -3084,13 +3109,13 @@ public:
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
     HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
-    HRESULT WINAPI get_Item(LONG, IUnknown **r) override { if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER; *r = nullptr; return E_INVALIDARG; }
-    HRESULT WINAPI get__NewEnum(IUnknown **r) override
+    HRESULT WINAPI get_Item(LONG, IUnknown **r) override { if (!zero_out(r)) return E_POINTER; return E_INVALIDARG; }
+    HRESULT WINAPI TT_NOSP get__NewEnum(IUnknown **r) override
     {
         if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
         auto *en = new (std::nothrow) SimpleEnumVariantObj();
-        if (!en) { *r = nullptr; return E_OUTOFMEMORY; }
-        *r = en; return S_OK;
+        if (!en) { (void)zero_out(r); return E_OUTOFMEMORY; }
+        return p4_publish_owned(r, en);
     }
     HRESULT WINAPI get_Count(LONG *c) override { if (!c || !tt_mem_writable(c, sizeof(LONG))) return E_POINTER; *c = 0; return S_OK; }
 };
@@ -3130,13 +3155,13 @@ public:
         return (ULONG)r;
     }
     ~WuAsyncJobObj() = default;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_) {
-            AddRef(); *out = static_cast<IWuAsyncJob_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IWuAsyncJob_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -3186,13 +3211,13 @@ public:
     }
     ~UpdateInstallerObj() { pthread_mutex_destroy(&mu_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IUpdateInstaller_) {
-            AddRef(); *out = static_cast<IUpdateInstaller_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IUpdateInstaller_ *>(this));
         }
         return tt_com_qi_ftm(static_cast<IUpdateInstaller_ *>(this), *riid, out);
     }
@@ -3281,35 +3306,32 @@ public:
     {
         if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
         auto *j = new (std::nothrow) WuAsyncJobObj(state);
-        if (!j) { *r = nullptr; return E_OUTOFMEMORY; }
-        *r = static_cast<IUnknown *>(j);
-        return S_OK;
+        if (!j) { (void)zero_out(r); return E_OUTOFMEMORY; }
+        return p4_publish_owned(r, static_cast<IUnknown *>(j));
     }
     HRESULT WINAPI BeginUninstall(IUnknown *, IUnknown *, VARIANT state, IUnknown **r) override
     {
         if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
         auto *j = new (std::nothrow) WuAsyncJobObj(state);
-        if (!j) { *r = nullptr; return E_OUTOFMEMORY; }
-        *r = static_cast<IUnknown *>(j);
-        return S_OK;
+        if (!j) { (void)zero_out(r); return E_OUTOFMEMORY; }
+        return p4_publish_owned(r, static_cast<IUnknown *>(j));
     }
-    HRESULT WINAPI EndInstall(IUnknown *, IInstallationResult_ **r) override { return Install(r); }
-    HRESULT WINAPI EndUninstall(IUnknown *, IInstallationResult_ **r) override { return Uninstall(r); }
-    HRESULT WINAPI Install(IInstallationResult_ **r) override
+    HRESULT WINAPI TT_NOSP EndInstall(IUnknown *, IInstallationResult_ **r) override { return Install(r); }
+    HRESULT WINAPI TT_NOSP EndUninstall(IUnknown *, IInstallationResult_ **r) override { return Uninstall(r); }
+    HRESULT WINAPI TT_NOSP Install(IInstallationResult_ **r) override
     {
         if (!r || !tt_mem_writable(r, sizeof(IInstallationResult_ *))) return E_POINTER;
         auto *o = new (std::nothrow) InstallationResultObj();
-        if (!o) { *r = nullptr; return E_OUTOFMEMORY; }
-        *r = o;
-        return S_OK;
+        if (!o) { (void)zero_out(r); return E_OUTOFMEMORY; }
+        return p4_publish_owned(r, o);
     }
-    HRESULT WINAPI RunWizard(BSTR, IInstallationResult_ **r) override { return Install(r); }
+    HRESULT WINAPI TT_NOSP RunWizard(BSTR, IInstallationResult_ **r) override { return Install(r); }
     HRESULT WINAPI get_IsBusy(VARIANT_BOOL *r) override
     {
         if (!r || !tt_mem_writable(r, sizeof(VARIANT_BOOL))) return E_POINTER;
         *r = VARIANT_FALSE; return S_OK;
     }
-    HRESULT WINAPI Uninstall(IInstallationResult_ **r) override { return Install(r); }
+    HRESULT WINAPI TT_NOSP Uninstall(IInstallationResult_ **r) override { return Install(r); }
     HRESULT WINAPI get_AllowSourcePrompts(VARIANT_BOOL *r) override
     {
         if (!r || !tt_mem_writable(r, sizeof(VARIANT_BOOL))) return E_POINTER;
@@ -3328,13 +3350,13 @@ public:
 
 class SearchResultObj final : public tt::Com<SearchResultObj, ISearchResult_> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_ISearchResult_) {
-            AddRef(); *out = static_cast<ISearchResult_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ISearchResult_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -3343,29 +3365,26 @@ public:
     HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
     HRESULT WINAPI get_ResultCode(LONG *r) override { if (!r || !tt_mem_writable(r, sizeof(LONG))) return E_POINTER; *r = 2; return S_OK; }
-    HRESULT WINAPI get_RootCategories(IUnknown **r) override
+    HRESULT WINAPI TT_NOSP get_RootCategories(IUnknown **r) override
     {
         if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
         auto *c = new (std::nothrow) WuEmptyCollectionObj();
-        if (!c) { *r = nullptr; return E_OUTOFMEMORY; }
-        *r = static_cast<IUnknown *>(c);
-        return S_OK;
+        if (!c) { (void)zero_out(r); return E_OUTOFMEMORY; }
+        return p4_publish_owned(r, static_cast<IUnknown *>(c));
     }
-    HRESULT WINAPI get_Updates(IUnknown **r) override
+    HRESULT WINAPI TT_NOSP get_Updates(IUnknown **r) override
     {
         if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
         auto *c = new (std::nothrow) WuEmptyCollectionObj();
-        if (!c) { *r = nullptr; return E_OUTOFMEMORY; }
-        *r = static_cast<IUnknown *>(c);
-        return S_OK;
+        if (!c) { (void)zero_out(r); return E_OUTOFMEMORY; }
+        return p4_publish_owned(r, static_cast<IUnknown *>(c));
     }
-    HRESULT WINAPI get_Warnings(IUnknown **r) override
+    HRESULT WINAPI TT_NOSP get_Warnings(IUnknown **r) override
     {
         if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
         auto *c = new (std::nothrow) WuEmptyCollectionObj();
-        if (!c) { *r = nullptr; return E_OUTOFMEMORY; }
-        *r = static_cast<IUnknown *>(c);
-        return S_OK;
+        if (!c) { (void)zero_out(r); return E_OUTOFMEMORY; }
+        return p4_publish_owned(r, static_cast<IUnknown *>(c));
     }
 };
 
@@ -3380,13 +3399,13 @@ class UpdateSearcherObj final : public tt::Com<UpdateSearcherObj, IUpdateSearche
 public:
     ~UpdateSearcherObj() { pthread_mutex_destroy(&mu_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IUpdateSearcher_) {
-            AddRef(); *out = static_cast<IUpdateSearcher_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IUpdateSearcher_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -3436,11 +3455,10 @@ public:
     {
         if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
         auto *j = new (std::nothrow) WuAsyncJobObj(state);
-        if (!j) { *r = nullptr; return E_OUTOFMEMORY; }
-        *r = static_cast<IUnknown *>(j);
-        return S_OK;
+        if (!j) { (void)zero_out(r); return E_OUTOFMEMORY; }
+        return p4_publish_owned(r, static_cast<IUnknown *>(j));
     }
-    HRESULT WINAPI EndSearch(IUnknown *, ISearchResult_ **r) override { return Search(nullptr, r); }
+    HRESULT WINAPI TT_NOSP EndSearch(IUnknown *, ISearchResult_ **r) override { return Search(nullptr, r); }
     HRESULT WINAPI EscapeString(BSTR unescaped, BSTR *retval) override
     {
         if (!retval || !tt_mem_writable(retval, sizeof(BSTR))) return E_POINTER;
@@ -3454,23 +3472,20 @@ public:
         }
         return copy_bstr_out(out, retval);
     }
-    HRESULT WINAPI QueryHistory(LONG startIdx, LONG count, IUnknown **r) override
+    HRESULT WINAPI TT_NOSP QueryHistory(LONG startIdx, LONG count, IUnknown **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
-        *r = nullptr;
+        if (!zero_out(r)) return E_POINTER;
         if (startIdx < 0 || count < 0) return E_INVALIDARG;
         auto *c = new (std::nothrow) WuEmptyCollectionObj();
         if (!c) return E_OUTOFMEMORY;
-        *r = static_cast<IUnknown *>(c);
-        return S_OK;
+        return p4_publish_owned(r, static_cast<IUnknown *>(c));
     }
-    HRESULT WINAPI Search(BSTR, ISearchResult_ **r) override
+    HRESULT WINAPI TT_NOSP Search(BSTR, ISearchResult_ **r) override
     {
         if (!r || !tt_mem_writable(r, sizeof(ISearchResult_ *))) return E_POINTER;
         auto *o = new (std::nothrow) SearchResultObj();
-        if (!o) { *r = nullptr; return E_OUTOFMEMORY; }
-        *r = o;
-        return S_OK;
+        if (!o) { (void)zero_out(r); return E_OUTOFMEMORY; }
+        return p4_publish_owned(r, o);
     }
     HRESULT WINAPI get_Online(VARIANT_BOOL *r) override
     {
@@ -3500,13 +3515,13 @@ public:
 
 class DownloadResultObj final : public tt::Com<DownloadResultObj, IDownloadResult_> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IDownloadResult_) {
-            AddRef(); *out = static_cast<IDownloadResult_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IDownloadResult_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -3516,7 +3531,7 @@ public:
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
     HRESULT WINAPI get_HResult(LONG *r) override { if (!r || !tt_mem_writable(r, sizeof(LONG))) return E_POINTER; *r = 0; return S_OK; }
     HRESULT WINAPI get_ResultCode(LONG *r) override { if (!r || !tt_mem_writable(r, sizeof(LONG))) return E_POINTER; *r = 2; return S_OK; }
-    HRESULT WINAPI GetUpdateResult(LONG, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_INVALIDARG; }
+    HRESULT WINAPI GetUpdateResult(LONG, IUnknown **r) override { if (r) (void)zero_out(r); return E_INVALIDARG; }
 };
 
 class UpdateDownloaderObj final : public tt::Com<UpdateDownloaderObj, IUpdateDownloader_> {
@@ -3547,13 +3562,13 @@ public:
     }
     ~UpdateDownloaderObj() { pthread_mutex_destroy(&mu_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IUpdateDownloader_) {
-            AddRef(); *out = static_cast<IUpdateDownloader_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IUpdateDownloader_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -3617,19 +3632,17 @@ public:
     {
         if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
         auto *j = new (std::nothrow) WuAsyncJobObj(state);
-        if (!j) { *r = nullptr; return E_OUTOFMEMORY; }
-        *r = static_cast<IUnknown *>(j);
-        return S_OK;
+        if (!j) { (void)zero_out(r); return E_OUTOFMEMORY; }
+        return p4_publish_owned(r, static_cast<IUnknown *>(j));
     }
-    HRESULT WINAPI Download(IDownloadResult_ **r) override
+    HRESULT WINAPI TT_NOSP Download(IDownloadResult_ **r) override
     {
         if (!r || !tt_mem_writable(r, sizeof(IDownloadResult_ *))) return E_POINTER;
         auto *o = new (std::nothrow) DownloadResultObj();
-        if (!o) { *r = nullptr; return E_OUTOFMEMORY; }
-        *r = o;
-        return S_OK;
+        if (!o) { (void)zero_out(r); return E_OUTOFMEMORY; }
+        return p4_publish_owned(r, o);
     }
-    HRESULT WINAPI EndDownload(IUnknown *, IDownloadResult_ **r) override { return Download(r); }
+    HRESULT WINAPI TT_NOSP EndDownload(IUnknown *, IDownloadResult_ **r) override { return Download(r); }
 };
 
 class UpdateSessionObj final : public tt::Com<UpdateSessionObj, IUpdateSession_> {
@@ -3658,13 +3671,13 @@ public:
     }
     ~UpdateSessionObj() { pthread_mutex_destroy(&mu_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IUpdateSession_) {
-            AddRef(); *out = static_cast<IUpdateSession_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IUpdateSession_ *>(this));
         }
         return tt_com_qi_ftm(static_cast<IUpdateSession_ *>(this), *riid, out);
     }
@@ -3750,29 +3763,26 @@ public:
         pthread_mutex_lock(&mu_); old = std::move(proxy_); proxy_ = std::move(nb); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
-    HRESULT WINAPI CreateUpdateSearcher(IUpdateSearcher_ **r) override
+    HRESULT WINAPI TT_NOSP CreateUpdateSearcher(IUpdateSearcher_ **r) override
     {
         if (!r || !tt_mem_writable(r, sizeof(IUpdateSearcher_ *))) return E_POINTER;
         auto *o = new (std::nothrow) UpdateSearcherObj();
-        if (!o) { *r = nullptr; return E_OUTOFMEMORY; }
-        *r = o;
-        return S_OK;
+        if (!o) { (void)zero_out(r); return E_OUTOFMEMORY; }
+        return p4_publish_owned(r, o);
     }
-    HRESULT WINAPI CreateUpdateDownloader(IUpdateDownloader_ **r) override
+    HRESULT WINAPI TT_NOSP CreateUpdateDownloader(IUpdateDownloader_ **r) override
     {
         if (!r || !tt_mem_writable(r, sizeof(IUpdateDownloader_ *))) return E_POINTER;
         auto *o = new (std::nothrow) UpdateDownloaderObj();
-        if (!o) { *r = nullptr; return E_OUTOFMEMORY; }
-        *r = o;
-        return S_OK;
+        if (!o) { (void)zero_out(r); return E_OUTOFMEMORY; }
+        return p4_publish_owned(r, o);
     }
-    HRESULT WINAPI CreateUpdateInstaller(IUpdateInstaller_ **r) override
+    HRESULT WINAPI TT_NOSP CreateUpdateInstaller(IUpdateInstaller_ **r) override
     {
         if (!r || !tt_mem_writable(r, sizeof(IUpdateInstaller_ *))) return E_POINTER;
         auto *o = new (std::nothrow) UpdateInstallerObj();
-        if (!o) { *r = nullptr; return E_OUTOFMEMORY; }
-        *r = o;
-        return S_OK;
+        if (!o) { (void)zero_out(r); return E_OUTOFMEMORY; }
+        return p4_publish_owned(r, o);
     }
 };
 
@@ -4375,7 +4385,7 @@ class SimpleSupportErrorInfoTearOff final : public ISupportErrorInfo_ {
     Owner *p_;
 public:
     explicit SimpleSupportErrorInfoTearOff(Owner *p) : p_(p) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return p_->AddRef(); }
     ULONG WINAPI Release() override { return p_->Release(); }
     HRESULT WINAPI InterfaceSupportsErrorInfo(const GUID &riid) override
@@ -4390,7 +4400,7 @@ class P4NullDispatchTearOff final : public IDispatch {
     Owner *p_;
 public:
     explicit P4NullDispatchTearOff(Owner *p) : p_(p) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return p_->AddRef(); }
     ULONG WINAPI Release() override { return p_->Release(); }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override
@@ -4401,8 +4411,7 @@ public:
     }
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override
     {
-        if (!ti || !tt_mem_writable(ti, sizeof(ITypeInfo *))) return E_POINTER;
-        *ti = nullptr;
+        if (!zero_out(ti)) return E_POINTER;
         return E_NOTIMPL;
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return (HRESULT)0x80020006; }
@@ -4422,7 +4431,7 @@ class P4PersistStreamTearOff final : public IPersistStream_p4 {
     Owner *p_;
 public:
     explicit P4PersistStreamTearOff(Owner *p) : p_(p) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return p_->AddRef(); }
     ULONG WINAPI Release() override { return p_->Release(); }
     HRESULT WINAPI GetClassID(GUID *pclsid) override
@@ -4474,13 +4483,13 @@ public:
         return (ULONG)r;
     }
     ~SingleEnumConnectionsObj() { pthread_mutex_destroy(&mu_); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IEnumConnections_) {
-            AddRef(); *out = static_cast<IEnumConnections_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IEnumConnections_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -4568,7 +4577,7 @@ public:
         return S_OK;
     }
     HRESULT WINAPI Reset() override { pthread_mutex_lock(&mu_); idx_ = 0; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI Clone(IEnumConnections_ **pp) override
+    HRESULT WINAPI TT_NOSP Clone(IEnumConnections_ **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
         pthread_mutex_lock(&mu_);
@@ -4576,9 +4585,8 @@ public:
         size_t pos = idx_;
         pthread_mutex_unlock(&mu_);
         auto *o = new (std::nothrow) SingleEnumConnectionsObj(std::move(snap), pos);
-        if (!o) { *pp = nullptr; return E_OUTOFMEMORY; }
-        *pp = o;
-        return S_OK;
+        if (!o) { (void)zero_out(pp); return E_OUTOFMEMORY; }
+        return p4_publish_owned(pp, o);
     }
 };
 
@@ -4610,13 +4618,13 @@ public:
         return (ULONG)r;
     }
     ~SingleEnumCPObj() = default;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IEnumConnectionPoints_) {
-            AddRef(); *out = static_cast<IEnumConnectionPoints_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IEnumConnectionPoints_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -4644,13 +4652,12 @@ public:
         return S_FALSE;
     }
     HRESULT WINAPI Reset() override { done_ = false; return S_OK; }
-    HRESULT WINAPI Clone(IEnumConnectionPoints_ **pp) override
+    HRESULT WINAPI TT_NOSP Clone(IEnumConnectionPoints_ **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
         auto *o = new (std::nothrow) SingleEnumCPObj(cp_ ? cp_->ptr : nullptr, done_);
-        if (!o) { *pp = nullptr; return E_OUTOFMEMORY; }
-        *pp = o;
-        return S_OK;
+        if (!o) { (void)zero_out(pp); return E_OUTOFMEMORY; }
+        return p4_publish_owned(pp, o);
     }
 };
 
@@ -4665,13 +4672,13 @@ class SingleCPCTearOff final : public IConnectionPointContainer_ {
         SingleCPCTearOff *cpc_;
     public:
         explicit CPTearOff(SingleCPCTearOff *c) : cpc_(c) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
         {
             HRESULT hr = S_OK;
             const GUID *riid = tt_refiid_ptr(iid);
             if (!probe_qi_args(riid, out, &hr)) return hr;
             if (*riid == IID_IUnknown || *riid == IID_IConnectionPoint_) {
-                AddRef(); *out = static_cast<IConnectionPoint_ *>(this); return S_OK;
+                return p4_publish_addref(this, out, static_cast<IConnectionPoint_ *>(this));
             }
             return E_NOINTERFACE;
         }
@@ -4683,12 +4690,10 @@ class SingleCPCTearOff final : public IConnectionPointContainer_ {
             *pIID = cpc_->iid_;
             return S_OK;
         }
-        HRESULT WINAPI GetConnectionPointContainer(IConnectionPointContainer_ **ppCPC) override
+        HRESULT WINAPI TT_NOSP GetConnectionPointContainer(IConnectionPointContainer_ **ppCPC) override
         {
             if (!ppCPC || !tt_mem_writable(ppCPC, sizeof(void *))) return E_POINTER;
-            cpc_->AddRef();
-            *ppCPC = cpc_;
-            return S_OK;
+            return p4_publish_addref(cpc_, ppCPC, cpc_);
         }
         HRESULT WINAPI Advise(IUnknown *pUnkSink, DWORD *pdwCookie) override
         {
@@ -4746,7 +4751,7 @@ class SingleCPCTearOff final : public IConnectionPointContainer_ {
             pthread_mutex_unlock(&cpc_->mu_);
             return found ? S_OK : CONNECT_E_NOCONNECTION_;
         }
-        HRESULT WINAPI EnumConnections(IEnumConnections_ **ppEnum) override
+        HRESULT WINAPI TT_NOSP EnumConnections(IEnumConnections_ **ppEnum) override
         {
             if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
             std::vector<std::pair<DWORD, ComBox<IUnknown>>> snap;
@@ -4759,11 +4764,10 @@ class SingleCPCTearOff final : public IConnectionPointContainer_ {
                 }
             }
             pthread_mutex_unlock(&cpc_->mu_);
-            if (!ok) { *ppEnum = nullptr; return E_OUTOFMEMORY; }
+            if (!ok) { (void)zero_out(ppEnum); return E_OUTOFMEMORY; }
             auto *o = new (std::nothrow) SingleEnumConnectionsObj(std::move(snap));
-            if (!o) { *ppEnum = nullptr; return E_OUTOFMEMORY; }
-            *ppEnum = o;
-            return S_OK;
+            if (!o) { (void)zero_out(ppEnum); return E_OUTOFMEMORY; }
+            return p4_publish_owned(ppEnum, o);
         }
     };
 
@@ -4788,27 +4792,23 @@ public:
     {
         pthread_mutex_destroy(&mu_);
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return owner_->AddRef(); }
     ULONG WINAPI Release() override { return owner_->Release(); }
-    HRESULT WINAPI EnumConnectionPoints(IEnumConnectionPoints_ **ppEnum) override
+    HRESULT WINAPI TT_NOSP EnumConnectionPoints(IEnumConnectionPoints_ **ppEnum) override
     {
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
         auto *o = new (std::nothrow) SingleEnumCPObj(&cp_);
-        if (!o) { *ppEnum = nullptr; return E_OUTOFMEMORY; }
-        *ppEnum = o;
-        return S_OK;
+        if (!o) { (void)zero_out(ppEnum); return E_OUTOFMEMORY; }
+        return p4_publish_owned(ppEnum, o);
     }
-    HRESULT WINAPI FindConnectionPoint(const GUID &riid, IConnectionPoint_ **ppCP) override
+    HRESULT WINAPI TT_NOSP FindConnectionPoint(const GUID &riid, IConnectionPoint_ **ppCP) override
     {
-        if (!ppCP || !tt_mem_writable(ppCP, sizeof(void *))) return E_POINTER;
-        *ppCP = nullptr;
+        if (!zero_out(ppCP)) return E_POINTER;
         const GUID *g = tt_refiid_ptr(riid);
         if (!tt_mem_readable(g, sizeof(GUID))) return E_INVALIDARG;
         if (*g == iid_ || (has_alt_ && *g == alt_iid_)) {
-            cp_.AddRef();
-            *ppCP = &cp_;
-            return S_OK;
+            return p4_publish_addref(&cp_, ppCP, &cp_);
         }
         return CONNECT_E_NOCONNECTION_;
     }
@@ -5081,13 +5081,13 @@ static constexpr tt::DispTable kADOParametersTable = { kADOParameters, std::size
 
 class ADOPropertiesObj final : public tt::Com<ADOPropertiesObj, Properties_> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID__Collection_ || *riid == IID_Properties_) {
-            AddRef(); *out = static_cast<Properties_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<Properties_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -5095,15 +5095,15 @@ public:
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
     TT_DISPATCH_BY_NAME(Properties_, kADOPropertiesTable)
     HRESULT WINAPI get_Count(LONG *c) override { if (!c || !tt_mem_writable(c, sizeof(LONG))) return E_POINTER; *c = 0; return S_OK; }
-    HRESULT WINAPI _NewEnum(IUnknown **o) override
+    HRESULT WINAPI TT_NOSP _NewEnum(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
         auto *en = new (std::nothrow) SimpleEnumVariantObj();
-        if (!en) { *o = nullptr; return E_OUTOFMEMORY; }
-        *o = en; return S_OK;
+        if (!en) { (void)zero_out(o); return E_OUTOFMEMORY; }
+        return p4_publish_owned(o, en);
     }
     HRESULT WINAPI Refresh() override { return S_OK; }
-    HRESULT WINAPI get_Item(VARIANT, Property_ **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER; *o = nullptr; return AD_ERR_ITEMNOTFOUND_; }
+    HRESULT WINAPI get_Item(VARIANT, Property_ **o) override { if (!zero_out(o)) return E_POINTER; return AD_ERR_ITEMNOTFOUND_; }
 };
 
 struct ADOErrors_ : IDispatch {
@@ -5125,13 +5125,13 @@ static constexpr tt::DispTable kADOErrorsTable = { kADOErrors, std::size(kADOErr
 
 class ADOErrorsObj final : public tt::Com<ADOErrorsObj, ADOErrors_> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID__Collection_) {
-            AddRef(); *out = static_cast<ADOErrors_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ADOErrors_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -5139,15 +5139,15 @@ public:
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
     TT_DISPATCH_BY_NAME(ADOErrors_, kADOErrorsTable)
     HRESULT WINAPI get_Count(LONG *c) override { if (!c || !tt_mem_writable(c, sizeof(LONG))) return E_POINTER; *c = 0; return S_OK; }
-    HRESULT WINAPI _NewEnum(IUnknown **o) override
+    HRESULT WINAPI TT_NOSP _NewEnum(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
         auto *en = new (std::nothrow) SimpleEnumVariantObj();
-        if (!en) { *o = nullptr; return E_OUTOFMEMORY; }
-        *o = en; return S_OK;
+        if (!en) { (void)zero_out(o); return E_OUTOFMEMORY; }
+        return p4_publish_owned(o, en);
     }
     HRESULT WINAPI Refresh() override { return S_OK; }
-    HRESULT WINAPI get_Item(VARIANT, IUnknown **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER; *o = nullptr; return AD_ERR_ITEMNOTFOUND_; }
+    HRESULT WINAPI get_Item(VARIANT, IUnknown **o) override { if (!zero_out(o)) return E_POINTER; return AD_ERR_ITEMNOTFOUND_; }
     HRESULT WINAPI Clear() override { return S_OK; }
 };
 
@@ -5237,30 +5237,29 @@ public:
         pthread_mutex_lock(&mu_); std::u16string n = name_; pthread_mutex_unlock(&mu_);
         return n;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID__ADO_ ||
             *riid == IID_Field20_ || *riid == IID_Field_) {
-            AddRef(); *out = static_cast<Field_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<Field_ *>(this));
         }
         if (*riid == IID_ISupportErrorInfo_) {
-            AddRef(); *out = static_cast<ISupportErrorInfo_ *>(&sei_); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ISupportErrorInfo_ *>(&sei_));
         }
         return E_NOINTERFACE;
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
     TT_DISPATCH_BY_NAME(Field_, kADOFieldTable)
-    HRESULT WINAPI get_Properties(IUnknown **o) override
+    HRESULT WINAPI TT_NOSP get_Properties(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
         auto *p = new (std::nothrow) ADOPropertiesObj();
-        if (!p) { *o = nullptr; return E_OUTOFMEMORY; }
-        *o = static_cast<Properties_ *>(p);
-        return S_OK;
+        if (!p) { (void)zero_out(o); return E_OUTOFMEMORY; }
+        return p4_publish_owned(o, static_cast<Properties_ *>(p));
     }
     HRESULT WINAPI get_ActualSize(ADO_LONGPTR_ *s) override { if (!s || !tt_mem_writable(s, sizeof(ADO_LONGPTR_))) return E_POINTER; *s = tt::locked_copy(mu_, size_); return S_OK; }
     HRESULT WINAPI get_Attributes(LONG *a) override { if (!a || !tt_mem_writable(a, sizeof(LONG))) return E_POINTER; *a = tt::locked_copy(mu_, attrs_); return S_OK; }
@@ -5272,7 +5271,7 @@ public:
         bool det = detached_;
         std::u16string n = name_;
         pthread_mutex_unlock(&mu_);
-        if (det) { *s = nullptr; return AD_ERR_OBJECTNOTSET_; }
+        if (det) return zero_out(s) ? AD_ERR_OBJECTNOTSET_ : E_POINTER;
         return copy_bstr_out(n, s);
     }
     HRESULT WINAPI get_Type(LONG *t) override { if (!t || !tt_mem_writable(t, sizeof(LONG))) return E_POINTER; *t = tt::locked_copy(mu_, type_); return S_OK; }
@@ -5646,7 +5645,7 @@ public:
         for (auto &it : old) if (it && it->ptr) it->ptr->detach();
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
@@ -5654,10 +5653,10 @@ public:
         /* Win11: Fields does NOT expose IID__Collection (msado15.c:2493) */
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ ||
             *riid == IID_Fields15_ || *riid == IID_Fields20_ || *riid == IID_Fields_) {
-            AddRef(); *out = static_cast<Fields_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<Fields_ *>(this));
         }
         if (*riid == IID_ISupportErrorInfo_) {
-            AddRef(); *out = static_cast<ISupportErrorInfo_ *>(&sei_); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ISupportErrorInfo_ *>(&sei_));
         }
         return E_NOINTERFACE;
     }
@@ -5821,14 +5820,14 @@ public:
         return (ULONG)r;
     }
     ~ADOParametersObj() { pthread_mutex_destroy(&mu_); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID__Collection_ ||
             *riid == IID__DynaCollection_ || *riid == IID_Parameters_) {
-            AddRef(); *out = static_cast<Parameters_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<Parameters_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -5925,8 +5924,7 @@ public:
     HRESULT WINAPI get_Item(VARIANT index, _Parameter_ **o) override
     {
         SelfPin pin(this);
-        if (!o || !tt_mem_writable(o, sizeof(_Parameter_ *))) return E_POINTER;
-        *o = nullptr;
+        if (!zero_out(o)) return E_POINTER;
         LONG idx = 0;
         if (!ado_variant_to_index(&index, &idx)) return AD_ERR_ITEMNOTFOUND_;
         ComBox<_Parameter_> b;
@@ -6064,7 +6062,7 @@ class ADORowsetWrapperObj final : public tt::Com<ADORowsetWrapperObj, IRowsetExa
         ADORowsetWrapperObj *w_;
     public:
         explicit FindTearOff(ADORowsetWrapperObj *w) : w_(w) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return w_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return w_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return w_->AddRef(); }
         ULONG WINAPI Release() override { return w_->Release(); }
         HRESULT WINAPI FindNextRow(ULONG_PTR ch, ULONG_PTR hacc, void *val, DWORD op, ULONG_PTR cbBm,
@@ -6275,7 +6273,7 @@ class ADORowsetWrapperObj final : public tt::Com<ADORowsetWrapperObj, IRowsetExa
         ADORowsetWrapperObj *w_;
     public:
         explicit AccTearOff(ADORowsetWrapperObj *w) : w_(w) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return w_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return w_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return w_->AddRef(); }
         ULONG WINAPI Release() override { return w_->Release(); }
         HRESULT WINAPI AddRefAccessor(ULONG_PTR h, DWORD *rc) override
@@ -6417,17 +6415,17 @@ public:
         return (ULONG)r;
     }
     ~ADORowsetWrapperObj() { pthread_mutex_destroy(&mu_); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IRowset_ || *riid == IID_IRowsetLocate_ ||
             *riid == IID_IRowsetScroll_ || *riid == IID_IRowsetExactScroll_) {
-            AddRef(); *out = static_cast<IRowsetExactScroll_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IRowsetExactScroll_ *>(this));
         }
-        if (*riid == IID_IRowsetFind_) { AddRef(); *out = static_cast<IRowsetFind_ *>(&find_); return S_OK; }
-        if (*riid == IID_IAccessor_) { AddRef(); *out = static_cast<IAccessor_ *>(&acc_); return S_OK; }
+        if (*riid == IID_IRowsetFind_) { return p4_publish_addref(this, out, static_cast<IRowsetFind_ *>(&find_)); }
+        if (*riid == IID_IAccessor_) { return p4_publish_addref(this, out, static_cast<IAccessor_ *>(&acc_)); }
         if (inner_ && inner_->ptr && tt_probe_com_slots(inner_->ptr, {})) {
             tt::AppCall app;
             return inner_->ptr->QueryInterface(iid, out);
@@ -6675,21 +6673,23 @@ class ADORecordsetObj final : public _Recordset_ {
         ADORecordsetObj *owner_;
     public:
         explicit ConstructionTearOff(ADORecordsetObj *o) : owner_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return owner_->AddRef(); }
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
         HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
         HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
         HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
-        HRESULT WINAPI get_Rowset(IUnknown **row_set) override
+        HRESULT WINAPI TT_NOSP get_Rowset(IUnknown **row_set) override
         {
-            if (!row_set || !tt_mem_writable(row_set, sizeof(IUnknown *))) return E_POINTER;
+            if (!zero_out(row_set)) return E_POINTER;
             pthread_mutex_lock(&owner_->mu_);
             ComBox<IUnknown> rs = owner_->wrapped_rowset_;
             pthread_mutex_unlock(&owner_->mu_);
-            if (rs && rs->ptr) rs->ptr->AddRef();
-            *row_set = rs ? rs->ptr : nullptr;
+            if (rs && rs->ptr) {
+                { tt::AppCall app; rs->ptr->AddRef(); }
+                if (!p4_poke(row_set, rs->ptr)) { tt::com_release_safe(rs->ptr); return E_POINTER; }
+            }
             return S_OK;
         }
         HRESULT WINAPI put_Rowset(IUnknown *row_set) override
@@ -7459,38 +7459,36 @@ public:
         return hr;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        static const GUID kIID_IPersistStream = { 0x00000109, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+        static constexpr GUID kIID_IPersistStream = { 0x00000109, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
-        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID__ADO_ ||
-            *riid == IID_Recordset15_ || *riid == IID_Recordset15_60_ || *riid == IID_Recordset20_ ||
-            *riid == IID_Recordset21_ || *riid == IID__Recordset_ || *riid == IID__Recordset_60_) {
-            AddRef(); *out = static_cast<_Recordset_ *>(this); return S_OK;
+        tt::IUnknown *iface = nullptr;
+        if (guid_eq_fast(*riid, IID_IUnknown) || guid_eq_fast(*riid, IID_IDispatch_) || guid_eq_fast(*riid, IID__ADO_) ||
+            guid_eq_fast(*riid, IID_Recordset15_) || guid_eq_fast(*riid, IID_Recordset15_60_) || guid_eq_fast(*riid, IID_Recordset20_) ||
+            guid_eq_fast(*riid, IID_Recordset21_) || guid_eq_fast(*riid, IID__Recordset_) || guid_eq_fast(*riid, IID__Recordset_60_)) {
+            iface = static_cast<_Recordset_ *>(this);
+        } else if (guid_eq_fast(*riid, IID_ADORecordsetConstruction_)) {
+            iface = static_cast<ADORecordsetConstruction_ *>(&constr_);
+        } else if (guid_eq_fast(*riid, IID_ISupportErrorInfo_)) {
+            iface = static_cast<ISupportErrorInfo_ *>(&sei_);
+        } else if (guid_eq_fast(*riid, kIID_IPersistStream)) {
+            iface = static_cast<IPersistStream_p4 *>(&persist_stm_);
         }
-        if (*riid == IID_ADORecordsetConstruction_) {
-            AddRef(); *out = static_cast<ADORecordsetConstruction_ *>(&constr_); return S_OK;
-        }
-        if (*riid == IID_ISupportErrorInfo_) {
-            AddRef(); *out = static_cast<ISupportErrorInfo_ *>(&sei_); return S_OK;
-        }
-        if (*riid == kIID_IPersistStream) {
-            AddRef(); *out = static_cast<IPersistStream_p4 *>(&persist_stm_); return S_OK;
-        }
+        if (iface) return p4_publish_addref(this, out, iface);
         return tt_com_qi_ftm(static_cast<_Recordset_ *>(this), *riid, out);
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
     TT_DISPATCH_BY_NAME(_Recordset_, kADORecordsetTable)
-    HRESULT WINAPI get_Properties(IUnknown **o) override
+    HRESULT WINAPI TT_NOSP get_Properties(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
         auto *p = new (std::nothrow) ADOPropertiesObj();
-        if (!p) { *o = nullptr; return E_OUTOFMEMORY; }
-        *o = static_cast<Properties_ *>(p);
-        return S_OK;
+        if (!p) { (void)zero_out(o); return E_OUTOFMEMORY; }
+        return p4_publish_owned(o, static_cast<Properties_ *>(p));
     }
     HRESULT WINAPI get_AbsolutePosition(ADO_LONGPTR_ *p) override { if (!p || !tt_mem_writable(p, sizeof(ADO_LONGPTR_))) return E_POINTER; *p = -1; return S_OK; }
     HRESULT WINAPI put_AbsolutePosition(ADO_LONGPTR_) override { return S_OK; }
@@ -7655,13 +7653,12 @@ public:
         *eof = v;
         return S_OK;
     }
-    HRESULT WINAPI get_Fields(IUnknown **o) override
+    HRESULT WINAPI TT_NOSP get_Fields(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
         ADOFieldsObj *f = ensure_fields();
-        if (!f) { *o = nullptr; return E_OUTOFMEMORY; }
-        *o = static_cast<Fields_ *>(f);
-        return S_OK;
+        if (!f) { (void)zero_out(o); return E_OUTOFMEMORY; }
+        return p4_publish_owned(o, static_cast<Fields_ *>(f));
     }
     HRESULT WINAPI get_LockType(LONG *t) override { if (!t || !tt_mem_writable(t, sizeof(LONG))) return E_POINTER; *t = tt::locked_copy(mu_, lock_type_); return S_OK; }
     HRESULT WINAPI put_LockType(LONG t) override
@@ -8786,7 +8783,7 @@ public:
     HRESULT WINAPI put_Sort(BSTR c) override { std::u16string s; if (!safe_read_wstr(c, &s, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); sort_ = std::move(s); pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_Status(LONG *s) override { if (!s || !tt_mem_writable(s, sizeof(LONG))) return E_POINTER; *s = 0; return S_OK; }
     HRESULT WINAPI get_State(LONG *s) override { if (!s || !tt_mem_writable(s, sizeof(LONG))) return E_POINTER; *s = tt::locked_copy(mu_, state_); return S_OK; }
-    HRESULT WINAPI _xClone(_Recordset_ **o) override { return Clone(0, o); }
+    HRESULT WINAPI TT_NOSP _xClone(_Recordset_ **o) override { return Clone(0, o); }
     HRESULT WINAPI UpdateBatch(LONG) override
     {
         std::vector<std::vector<VarBox>> old_c, copy;
@@ -8833,12 +8830,11 @@ public:
     }
     HRESULT WINAPI get_CursorLocation(LONG *l) override { if (!l || !tt_mem_writable(l, sizeof(LONG))) return E_POINTER; *l = tt::locked_copy(mu_, cursor_loc_); return S_OK; }
     HRESULT WINAPI put_CursorLocation(LONG l) override { pthread_mutex_lock(&mu_); cursor_loc_ = l; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI NextRecordset(VARIANT *ra, _Recordset_ **rs) override
+    HRESULT WINAPI TT_NOSP NextRecordset(VARIANT *ra, _Recordset_ **rs) override
     {
         if (ra && !tt_mem_writable(ra, sizeof(VARIANT))) return E_POINTER;
-        if (!rs || !tt_mem_writable(rs, sizeof(_Recordset_ *))) return E_POINTER;
-        if (ra) { tt_VariantInit(ra); ra->vt = VT_I4; ra->lVal = 0; }
-        *rs = nullptr;
+        if (!zero_out(rs)) return E_POINTER;
+        if (ra) { VARIANT v{}; v.vt = VT_I4; v.lVal = 0; if (!tt_poke_copy(ra, &v, sizeof(v))) return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI Supports(LONG opts, VARIANT_BOOL *r) override
@@ -8996,8 +8992,7 @@ public:
     HRESULT WINAPI _xSave(BSTR, LONG) override { return S_OK; }
     HRESULT WINAPI get_ActiveCommand(IDispatch **cmd) override
     {
-        if (!cmd || !tt_mem_writable(cmd, sizeof(void *))) return E_POINTER;
-        *cmd = nullptr;
+        if (!zero_out(cmd)) return E_POINTER;
         pthread_mutex_lock(&mu_); VarBox b = source_; pthread_mutex_unlock(&mu_);
         VarBoxPin bp(std::move(b));
         if (bp && bp->v.vt == VT_DISPATCH && bp->v.pdispVal) {
@@ -9016,13 +9011,12 @@ public:
     HRESULT WINAPI get_DataMember(BSTR *s) override { pthread_mutex_lock(&mu_); std::u16string d = data_member_; pthread_mutex_unlock(&mu_); return copy_bstr_out(d, s); }
     HRESULT WINAPI put_DataMember(BSTR s) override { std::u16string d; if (!safe_read_wstr(s, &d, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); data_member_ = std::move(d); pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI CompareBookmarks(VARIANT, VARIANT, LONG *c) override { if (!c || !tt_mem_writable(c, sizeof(LONG))) return E_POINTER; *c = 3; return S_OK; }
-    HRESULT WINAPI Clone(LONG, _Recordset_ **o) override
+    HRESULT WINAPI TT_NOSP Clone(LONG, _Recordset_ **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(_Recordset_ *))) return E_POINTER;
         auto *r = new (std::nothrow) ADORecordsetObj();
-        if (!r) { *o = nullptr; return E_OUTOFMEMORY; }
-        *o = r;
-        return S_OK;
+        if (!r) { (void)zero_out(o); return E_OUTOFMEMORY; }
+        return p4_publish_owned(o, r);
     }
     HRESULT WINAPI Resync(LONG, LONG) override { return S_OK; }
     HRESULT WINAPI Seek(VARIANT key_vals, LONG seek_opt) override
@@ -9372,13 +9366,13 @@ public:
     }
     ~ADOParameterObj() { pthread_mutex_destroy(&mu_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID__ADO_ || *riid == IID__Parameter_) {
-            AddRef(); *out = static_cast<_Parameter_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<_Parameter_ *>(this));
         }
         return tt_com_qi_ftm(static_cast<_Parameter_ *>(this), *riid, out);
     }
@@ -9386,13 +9380,12 @@ public:
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
     TT_DISPATCH_BY_NAME(_Parameter_, kADOParameterTable)
 
-    HRESULT WINAPI get_Properties(IUnknown **o) override
+    HRESULT WINAPI TT_NOSP get_Properties(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
         auto *p = new (std::nothrow) ADOPropertiesObj();
-        if (!p) { *o = nullptr; return E_OUTOFMEMORY; }
-        *o = static_cast<Properties_ *>(p);
-        return S_OK;
+        if (!p) { (void)zero_out(o); return E_OUTOFMEMORY; }
+        return p4_publish_owned(o, static_cast<Properties_ *>(p));
     }
     HRESULT WINAPI get_Name(BSTR *s) override { pthread_mutex_lock(&mu_); std::u16string u = name_; pthread_mutex_unlock(&mu_); return copy_bstr_out(u, s); }
     HRESULT WINAPI put_Name(BSTR s) override { std::u16string u; if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); name_ = std::move(u); pthread_mutex_unlock(&mu_); return S_OK; }
@@ -9436,13 +9429,12 @@ class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
         ADOConnectionObj *owner_;
     public:
         explicit ConstructionTearOff(ADOConnectionObj *o) : owner_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return owner_->AddRef(); }
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI get_DSO(tt::IUnknown **ppDSO) override
         {
-            if (!ppDSO || !tt_mem_writable(ppDSO, sizeof(void *))) return E_POINTER;
-            *ppDSO = nullptr;
+            if (!zero_out(ppDSO)) return E_POINTER;
             UnkNode *snap = nullptr;
             pthread_mutex_lock(&owner_->mu_);
             snap = owner_->dso_;
@@ -9462,8 +9454,7 @@ class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
         }
         HRESULT WINAPI get_Session(tt::IUnknown **ppSession) override
         {
-            if (!ppSession || !tt_mem_writable(ppSession, sizeof(void *))) return E_POINTER;
-            *ppSession = nullptr;
+            if (!zero_out(ppSession)) return E_POINTER;
             UnkNode *snap = nullptr;
             pthread_mutex_lock(&owner_->mu_);
             snap = owner_->session_;
@@ -9653,37 +9644,35 @@ public:
         pthread_mutex_destroy(&mu_);
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
-        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID__ADO_ ||
-            *riid == IID_Connection15_ || *riid == IID__Connection_ || *riid == IID__Connection_60_) {
-            AddRef(); *out = static_cast<_Connection_ *>(this); return S_OK;
+        tt::IUnknown *iface = nullptr;
+        if (guid_eq_fast(*riid, IID_IUnknown) || guid_eq_fast(*riid, IID_IDispatch_) || guid_eq_fast(*riid, IID__ADO_) ||
+            guid_eq_fast(*riid, IID_Connection15_) || guid_eq_fast(*riid, IID__Connection_) || guid_eq_fast(*riid, IID__Connection_60_)) {
+            iface = static_cast<_Connection_ *>(this);
+        } else if (guid_eq_fast(*riid, IID_ADOConnectionConstruction15_) || guid_eq_fast(*riid, IID_ADOConnectionConstruction_)) {
+            iface = static_cast<ADOConnectionConstruction15_ *>(&constr_);
+        } else if (guid_eq_fast(*riid, IID_IConnectionPointContainer_)) {
+            iface = static_cast<IConnectionPointContainer_ *>(&cpc_);
+        } else if (guid_eq_fast(*riid, IID_ISupportErrorInfo_)) {
+            iface = static_cast<ISupportErrorInfo_ *>(&sei_);
         }
-        if (*riid == IID_ADOConnectionConstruction15_ || *riid == IID_ADOConnectionConstruction_) {
-            AddRef(); *out = static_cast<ADOConnectionConstruction15_ *>(&constr_); return S_OK;
-        }
-        if (*riid == IID_IConnectionPointContainer_) {
-            AddRef(); *out = static_cast<IConnectionPointContainer_ *>(&cpc_); return S_OK;
-        }
-        if (*riid == IID_ISupportErrorInfo_) {
-            AddRef(); *out = static_cast<ISupportErrorInfo_ *>(&sei_); return S_OK;
-        }
+        if (iface) return p4_publish_addref(this, out, iface);
         return tt_com_qi_ftm(static_cast<_Connection_ *>(this), *riid, out);
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
     TT_DISPATCH_BY_NAME(_Connection_, kADOConnectionTable)
 
-    HRESULT WINAPI get_Properties(IUnknown **o) override
+    HRESULT WINAPI TT_NOSP get_Properties(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
         auto *p = new (std::nothrow) ADOPropertiesObj();
-        if (!p) { *o = nullptr; return E_OUTOFMEMORY; }
-        *o = static_cast<Properties_ *>(p);
-        return S_OK;
+        if (!p) { (void)zero_out(o); return E_OUTOFMEMORY; }
+        return p4_publish_owned(o, static_cast<Properties_ *>(p));
     }
     HRESULT WINAPI get_ConnectionString(BSTR *s) override
     {
@@ -9692,7 +9681,7 @@ public:
         bool set = conn_str_set_;
         std::u16string u = conn_str_;
         pthread_mutex_unlock(&mu_);
-        if (!set) { *s = nullptr; return S_OK; }
+        if (!set) return zero_out(s) ? S_OK : E_POINTER;
         return copy_bstr_out(u, s);
     }
     HRESULT WINAPI put_ConnectionString(BSTR s) override
@@ -9735,13 +9724,13 @@ public:
     HRESULT WINAPI Execute(BSTR, VARIANT *ra, LONG, _Recordset_ **rs) override
     {
         if (ra && !tt_mem_writable(ra, sizeof(VARIANT))) return E_POINTER;
-        if (rs && !tt_mem_writable(rs, sizeof(_Recordset_ *))) return E_POINTER;
+        if (rs && !zero_out(rs)) return E_POINTER;
+        if (ra) { VARIANT v{}; v.vt = VT_I4; v.lVal = 0; if (!tt_poke_copy(ra, &v, sizeof(v))) return E_POINTER; }
         if (rs) {
             auto *o = new (std::nothrow) ADORecordsetObj();
-            if (!o) { *rs = nullptr; return E_OUTOFMEMORY; }
-            *rs = o;
+            if (!o) return E_OUTOFMEMORY;
+            return p4_publish_owned(rs, o);
         }
-        if (ra) { tt_VariantInit(ra); ra->vt = VT_I4; ra->lVal = 0; }
         return S_OK;
     }
     HRESULT WINAPI BeginTrans(LONG *lvl) override
@@ -9818,13 +9807,12 @@ public:
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
-    HRESULT WINAPI get_Errors(IUnknown **o) override
+    HRESULT WINAPI TT_NOSP get_Errors(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
         auto *e = new (std::nothrow) ADOErrorsObj();
-        if (!e) { *o = nullptr; return E_OUTOFMEMORY; }
-        *o = static_cast<IUnknown *>(e);
-        return S_OK;
+        if (!e) { (void)zero_out(o); return E_OUTOFMEMORY; }
+        return p4_publish_owned(o, static_cast<IUnknown *>(e));
     }
     HRESULT WINAPI get_DefaultDatabase(BSTR *s) override { pthread_mutex_lock(&mu_); std::u16string u = default_db_; pthread_mutex_unlock(&mu_); return copy_bstr_out(u, s); }
     HRESULT WINAPI put_DefaultDatabase(BSTR s) override { std::u16string u; if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); default_db_ = std::move(u); pthread_mutex_unlock(&mu_); return S_OK; }
@@ -9852,9 +9840,8 @@ public:
     {
         if (!rs || !tt_mem_writable(rs, sizeof(_Recordset_ *))) return E_POINTER;
         auto *o = new (std::nothrow) ADORecordsetObj();
-        if (!o) { *rs = nullptr; return E_OUTOFMEMORY; }
-        *rs = o;
-        return S_OK;
+        if (!o) { (void)zero_out(rs); return E_OUTOFMEMORY; }
+        return p4_publish_owned(rs, o);
     }
     HRESULT WINAPI Cancel() override { return S_OK; }
 };
@@ -9868,7 +9855,7 @@ class ADOCommandObj final : public tt::Com<ADOCommandObj, _Command_> {
     struct ConstructionTearOff final : ADOCommandConstruction_ {
         ADOCommandObj *owner;
         explicit ConstructionTearOff(ADOCommandObj *o) : owner(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return owner->AddRef(); }
         ULONG WINAPI Release() override { return owner->Release(); }
         HRESULT WINAPI get_OLEDBCommand(tt::IUnknown **o) override {
@@ -9932,17 +9919,17 @@ public:
     }
     ~ADOCommandObj() { pthread_mutex_destroy(&mu_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID__ADO_ ||
             *riid == IID_Command15_ || *riid == IID_Command25_ || *riid == IID__Command_) {
-            AddRef(); *out = static_cast<_Command_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<_Command_ *>(this));
         }
         if (*riid == IID_ADOCommandConstruction_) {
-            AddRef(); *out = static_cast<ADOCommandConstruction_ *>(&construction_to_); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ADOCommandConstruction_ *>(&construction_to_));
         }
         return tt_com_qi_ftm(static_cast<_Command_ *>(this), *riid, out);
     }
@@ -9950,13 +9937,12 @@ public:
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
     TT_DISPATCH_BY_NAME(_Command_, kADOCommandTable)
 
-    HRESULT WINAPI get_Properties(IUnknown **o) override
+    HRESULT WINAPI TT_NOSP get_Properties(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
         auto *p = new (std::nothrow) ADOPropertiesObj();
-        if (!p) { *o = nullptr; return E_OUTOFMEMORY; }
-        *o = static_cast<Properties_ *>(p);
-        return S_OK;
+        if (!p) { (void)zero_out(o); return E_OUTOFMEMORY; }
+        return p4_publish_owned(o, static_cast<Properties_ *>(p));
     }
     HRESULT WINAPI get_ActiveConnection(_Connection_ **o) override
     {
@@ -10034,7 +10020,7 @@ public:
         bool set = text_set_;
         std::u16string u = text_;
         pthread_mutex_unlock(&mu_);
-        if (!set) { *s = nullptr; return S_OK; }
+        if (!set) return zero_out(s) ? S_OK : E_POINTER;
         return copy_bstr_out(u, s);
     }
     HRESULT WINAPI put_CommandText(BSTR s) override
@@ -10061,20 +10047,19 @@ public:
     HRESULT WINAPI Execute(VARIANT *ra, VARIANT *, LONG, _Recordset_ **rs) override
     {
         if (ra && !tt_mem_writable(ra, sizeof(VARIANT))) return E_POINTER;
-        if (rs && !tt_mem_writable(rs, sizeof(_Recordset_ *))) return E_POINTER;
+        if (rs && !zero_out(rs)) return E_POINTER;
+        if (ra) { VARIANT v{}; v.vt = VT_I4; v.lVal = 0; if (!tt_poke_copy(ra, &v, sizeof(v))) return E_POINTER; }
         if (rs) {
             auto *o = new (std::nothrow) ADORecordsetObj();
-            if (!o) { *rs = nullptr; return E_OUTOFMEMORY; }
-            *rs = o;
+            if (!o) return E_OUTOFMEMORY;
+            return p4_publish_owned(rs, o);
         }
-        if (ra) { tt_VariantInit(ra); ra->vt = VT_I4; ra->lVal = 0; }
         return S_OK;
     }
     HRESULT WINAPI CreateParameter(BSTR name, LONG type, LONG dir, ADO_LONGPTR_ size,
                                    VARIANT value, _Parameter_ **param) override
     {
-        if (!param || !tt_mem_writable(param, sizeof(_Parameter_ *))) return E_POINTER;
-        *param = nullptr;
+        if (!zero_out(param)) return E_POINTER;
         auto *p = new (std::nothrow) ADOParameterObj();
         if (!p) return E_OUTOFMEMORY;
         tt::UnwindUndo p_undo(p, [](void *q) { static_cast<ADOParameterObj *>(q)->Release(); });
@@ -10098,7 +10083,7 @@ public:
         p_undo.end();
         return S_OK;
     }
-    HRESULT WINAPI get_Parameters(IUnknown **o) override
+    HRESULT WINAPI TT_NOSP get_Parameters(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
         pthread_mutex_lock(&mu_);
@@ -10106,16 +10091,14 @@ public:
         pthread_mutex_unlock(&mu_);
         if (!cur || !cur->ptr) {
             auto *np = new (std::nothrow) ADOParametersObj();
-            if (!np) { *o = nullptr; return E_OUTOFMEMORY; }
+            if (!np) { (void)zero_out(o); return E_OUTOFMEMORY; }
             ComBox<ADOParametersObj> box = adopt_com(np);
             pthread_mutex_lock(&mu_);
             if (!params_) params_ = box;
             cur = params_;
             pthread_mutex_unlock(&mu_);
         }
-        cur->ptr->AddRef();
-        *o = static_cast<Parameters_ *>(cur->ptr);
-        return S_OK;
+        return p4_publish_addref(cur->ptr, o, static_cast<Parameters_ *>(cur->ptr));
     }
     HRESULT WINAPI put_CommandType(LONG t) override
     {
@@ -10192,13 +10175,13 @@ public:
     }
     ~ADORecordObj() { pthread_mutex_destroy(&mu_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID__ADO_ || *riid == IID__Record_) {
-            AddRef(); *out = static_cast<_Record_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<_Record_ *>(this));
         }
         return tt_com_qi_ftm(static_cast<_Record_ *>(this), *riid, out);
     }
@@ -10206,13 +10189,12 @@ public:
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
     TT_DISPATCH_BY_NAME(_Record_, kADORecordTable)
 
-    HRESULT WINAPI get_Properties(IUnknown **o) override
+    HRESULT WINAPI TT_NOSP get_Properties(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
         auto *p = new (std::nothrow) ADOPropertiesObj();
-        if (!p) { *o = nullptr; return E_OUTOFMEMORY; }
-        *o = static_cast<Properties_ *>(p);
-        return S_OK;
+        if (!p) { (void)zero_out(o); return E_OUTOFMEMORY; }
+        return p4_publish_owned(o, static_cast<Properties_ *>(p));
     }
     HRESULT WINAPI get_ActiveConnection(VARIANT *c) override
     {
@@ -10331,10 +10313,9 @@ public:
         return S_OK;
     }
     HRESULT WINAPI Close() override { pthread_mutex_lock(&mu_); state_ = 0; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_Fields(IUnknown **f) override
+    HRESULT WINAPI TT_NOSP get_Fields(IUnknown **f) override
     {
-        if (!f || !tt_mem_writable(f, sizeof(void *))) return E_POINTER;
-        *f = nullptr;
+        if (!zero_out(f)) return E_POINTER;
         ComBox<ADOFieldsObj> cur;
         pthread_mutex_lock(&mu_);
         cur = fields_;
@@ -10348,18 +10329,15 @@ public:
             cur = fields_;
             pthread_mutex_unlock(&mu_);
         }
-        cur->ptr->AddRef();
-        *f = static_cast<Fields_ *>(cur->ptr);
-        return S_OK;
+        return p4_publish_addref(cur->ptr, f, static_cast<Fields_ *>(cur->ptr));
     }
     HRESULT WINAPI get_RecordType(LONG *t) override { if (!t || !tt_mem_writable(t, sizeof(LONG))) return E_POINTER; *t = 0; return S_OK; }
-    HRESULT WINAPI GetChildren(_Recordset_ **rs) override
+    HRESULT WINAPI TT_NOSP GetChildren(_Recordset_ **rs) override
     {
         if (!rs || !tt_mem_writable(rs, sizeof(_Recordset_ *))) return E_POINTER;
         auto *o = new (std::nothrow) ADORecordsetObj();
-        if (!o) { *rs = nullptr; return E_OUTOFMEMORY; }
-        *rs = o;
-        return S_OK;
+        if (!o) { (void)zero_out(rs); return E_OUTOFMEMORY; }
+        return p4_publish_owned(rs, o);
     }
     HRESULT WINAPI Cancel() override { return S_OK; }
 };
@@ -10406,13 +10384,13 @@ class ADOStreamObj final : public tt::Com<ADOStreamObj, _Stream_> {
 public:
     ~ADOStreamObj() { pthread_mutex_destroy(&mu_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID__Stream_) {
-            AddRef(); *out = static_cast<_Stream_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<_Stream_ *>(this));
         }
         return tt_com_qi_ftm(static_cast<_Stream_ *>(this), *riid, out);
     }
@@ -11427,8 +11405,7 @@ static HRESULT datainit_create_db_instance(const GUID &clsidProvider, IUnknown *
 {
     if (pUnkOuter) return CLASS_E_NOAGGREGATION;
     if (!tt_mem_readable(tt_refiid_ptr(clsidProvider), sizeof(GUID)) || !tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID))) return E_INVALIDARG;
-    if (!ppDataSource || !tt_mem_writable(ppDataSource, sizeof(IUnknown *))) return E_INVALIDARG;
-    *ppDataSource = nullptr;
+    if (!zero_out(ppDataSource)) return E_INVALIDARG;
     return tt_com_create(clsidProvider, riid, reinterpret_cast<void **>(ppDataSource));
 }
 
@@ -11524,8 +11501,7 @@ static HRESULT datainit_load_string_from_storage(const WCHAR *pwszFileName, WCHA
 {
     std::u16string p;
     if (!safe_read_wstr(pwszFileName, &p, false) || p.empty()) return E_INVALIDARG;
-    if (!ppwszInitString || !tt_mem_writable(ppwszInitString, sizeof(WCHAR *))) return E_INVALIDARG;
-    *ppwszInitString = nullptr;
+    if (!zero_out(ppwszInitString)) return E_INVALIDARG;
     return STG_E_FILENOTFOUND_;
 }
 
@@ -11538,13 +11514,13 @@ static HRESULT datainit_write_string_to_storage(const WCHAR *pwszFileName, const
 
 class DataInitializeObj final : public tt::Com<DataInitializeObj, IDataInitialize_> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDataInitialize_) {
-            AddRef(); *out = static_cast<IDataInitialize_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IDataInitialize_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -11584,19 +11560,17 @@ class DataLinksObj final : public tt::Com<DataLinksObj, IDataSourceLocator_> {
         DataLinksObj *p_;
     public:
         explicit PromptTearOff(DataLinksObj *p) : p_(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI PromptDataSource(IUnknown *, HANDLE, DWORD, ULONG, DWORD *, WCHAR *, const GUID &, IUnknown **pp) override
         {
-            if (pp && !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-            if (pp) *pp = nullptr;
+            if (pp && !zero_out(pp)) return E_POINTER;
             return (HRESULT)0x80040E4E; /* DB_E_CANCELED */
         }
         HRESULT WINAPI PromptFileName(HANDLE, ULONG, WCHAR *, WCHAR *, WCHAR **pp) override
         {
-            if (pp && !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-            if (pp) *pp = nullptr;
+            if (pp && !zero_out(pp)) return E_POINTER;
             return (HRESULT)0x80040E4E;
         }
     };
@@ -11605,7 +11579,7 @@ class DataLinksObj final : public tt::Com<DataLinksObj, IDataSourceLocator_> {
         DataLinksObj *p_;
     public:
         explicit InitTearOff(DataLinksObj *p) : p_(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI GetDataSource(IUnknown *o, DWORD, const WCHAR *s, const GUID &r, IUnknown **pp) override
@@ -11637,19 +11611,19 @@ class DataLinksObj final : public tt::Com<DataLinksObj, IDataSourceLocator_> {
     PromptTearOff prompt_{ this };
     InitTearOff init_{ this };
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IDataSourceLocator_) {
-            AddRef(); *out = static_cast<IDataSourceLocator_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IDataSourceLocator_ *>(this));
         }
         if (*riid == IID_IDBPromptInitialize_) {
-            AddRef(); *out = static_cast<IDBPromptInitialize_ *>(&prompt_); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IDBPromptInitialize_ *>(&prompt_));
         }
         if (*riid == IID_IDataInitialize_) {
-            AddRef(); *out = static_cast<IDataInitialize_ *>(&init_); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IDataInitialize_ *>(&init_));
         }
         return E_NOINTERFACE;
     }
@@ -11666,8 +11640,7 @@ public:
     HRESULT WINAPI PromptNew(IDispatch **pp) override
     {
         if (!pp) return E_INVALIDARG;
-        if (!tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-        *pp = nullptr;
+        if (!zero_out(pp)) return E_POINTER;
         return (HRESULT)0x80040E4E; /* DB_E_CANCELED */
     }
     HRESULT WINAPI PromptEdit(IDispatch **, VARIANT_BOOL *pb) override
@@ -11690,13 +11663,12 @@ class DataConvertObj final : public tt::Com<DataConvertObj, IDataConvert_> {
         DataConvertObj *p_;
     public:
         explicit DCInfoTearOff(DataConvertObj *p) : p_(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
-        HRESULT WINAPI GetInfo(ULONG cInfo, DWORD rgeInfoType[], DCINFO_ **prgInfo) override
+        HRESULT WINAPI TT_NOSP GetInfo(ULONG cInfo, DWORD rgeInfoType[], DCINFO_ **prgInfo) override
         {
-            if (!prgInfo || !tt_mem_writable(prgInfo, sizeof(DCINFO_ *))) return E_INVALIDARG;
-            *prgInfo = nullptr;
+            if (!zero_out(prgInfo)) return E_INVALIDARG;
             if (cInfo == 0) return S_OK;
             size_t in_bytes = 0, out_bytes = 0;
             if (!tt::checked_mul((size_t)cInfo, sizeof(DWORD), &in_bytes) ||
@@ -11713,7 +11685,7 @@ class DataConvertObj final : public tt::Com<DataConvertObj, IDataConvert_> {
                     arr[i].vData.ulVal = __atomic_load_n(&p_->dc_version_, __ATOMIC_ACQUIRE);
                 }
             }
-            *prgInfo = arr;
+            if (!p4_poke(prgInfo, arr)) { tt_CoTaskMemFree(arr); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI SetInfo(ULONG cInfo, DCINFO_ prgInfo[]) override
@@ -12246,16 +12218,16 @@ class DataConvertObj final : public tt::Com<DataConvertObj, IDataConvert_> {
         return S_OK;
     }
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDataConvert_) {
-            AddRef(); *out = static_cast<IDataConvert_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IDataConvert_ *>(this));
         }
         if (*riid == IID_IDCInfo_) {
-            AddRef(); *out = static_cast<IDCInfo_ *>(&dcinfo_); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IDCInfo_ *>(&dcinfo_));
         }
         return tt_com_qi_ftm(static_cast<IDataConvert_ *>(this), *riid, out);
     }
@@ -13075,7 +13047,7 @@ class ExtendedErrorInfoObj final : public tt::Com<ExtendedErrorInfoObj, IErrorRe
         ExtendedErrorInfoObj *p_;
     public:
         explicit ErrInfoTearOff(ExtendedErrorInfoObj *p) : p_(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI GetGUID(GUID *g) override { return p_->get_record_guid(0, g); }
@@ -13115,13 +13087,13 @@ class ExtendedErrorInfoObj final : public tt::Com<ExtendedErrorInfoObj, IErrorRe
             if (__builtin_expect(!r, 0)) destroy(this);
             return (ULONG)r;
         }
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
         {
             HRESULT hr = S_OK;
             const GUID *riid = tt_refiid_ptr(iid);
             if (!probe_qi_args(riid, out, &hr)) return hr;
             if (*riid == IID_IUnknown || *riid == IID_IErrorInfo_) {
-                AddRef(); *out = static_cast<IErrorInfo_ *>(this); return S_OK;
+                return p4_publish_addref(this, out, static_cast<IErrorInfo_ *>(this));
             }
             return E_NOINTERFACE;
         }
@@ -13195,8 +13167,7 @@ public:
     HRESULT get_record_source(ULONG, BSTR *s)
     {
         if (!s) return E_INVALIDARG;
-        if (!tt_mem_writable(s, sizeof(BSTR))) return E_POINTER;
-        *s = nullptr;
+        if (!zero_out(s)) return E_POINTER;
         return E_FAIL;
     }
     HRESULT get_record_description(ULONG ulRecordNum, BSTR *s)
@@ -13206,14 +13177,13 @@ public:
         pthread_mutex_lock(&mu_);
         bool has = (ulRecordNum < recs_.size());
         pthread_mutex_unlock(&mu_);
-        if (!has) { *s = nullptr; return E_FAIL; }
+        if (!has) return zero_out(s) ? E_FAIL : E_POINTER;
         return copy_bstr_out(u"OLE DB Error", s);
     }
     HRESULT get_record_help_file(ULONG, BSTR *s)
     {
         if (!s) return E_INVALIDARG;
-        if (!tt_mem_writable(s, sizeof(BSTR))) return E_POINTER;
-        *s = nullptr;
+        if (!zero_out(s)) return E_POINTER;
         return E_FAIL;
     }
     HRESULT get_record_help_context(ULONG, DWORD *c)
@@ -13224,16 +13194,16 @@ public:
         return E_FAIL;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IErrorRecords_) {
-            AddRef(); *out = static_cast<IErrorRecords_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IErrorRecords_ *>(this));
         }
         if (*riid == IID_IErrorInfo_) {
-            AddRef(); *out = static_cast<IErrorInfo_ *>(&errinfo_); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IErrorInfo_ *>(&errinfo_));
         }
         return E_NOINTERFACE;
     }
@@ -13307,8 +13277,7 @@ public:
     HRESULT WINAPI GetCustomErrorObject(ULONG ulRecordNum, const GUID &riid, IUnknown **ppObject) override
     {
         SelfPin pin(this);
-        if (!ppObject || !tt_mem_writable(ppObject, sizeof(IUnknown *))) return E_INVALIDARG;
-        *ppObject = nullptr;
+        if (!zero_out(ppObject)) return E_INVALIDARG;
         if (!tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID))) return E_INVALIDARG;
         ComBox<IUnknown> custom;
         pthread_mutex_lock(&mu_);
@@ -13321,23 +13290,19 @@ public:
         tt::AppCall app;
         return c_pin.ptr()->QueryInterface(riid, reinterpret_cast<void **>(ppObject));
     }
-    HRESULT WINAPI GetErrorInfo(ULONG ulRecordNum, LCID, IErrorInfo_ **ppErrorInfo) override
+    HRESULT WINAPI TT_NOSP GetErrorInfo(ULONG ulRecordNum, LCID, IErrorInfo_ **ppErrorInfo) override
     {
-        if (!ppErrorInfo || !tt_mem_writable(ppErrorInfo, sizeof(IErrorInfo_ *))) return E_INVALIDARG;
-        *ppErrorInfo = nullptr;
+        if (!zero_out(ppErrorInfo)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         bool bad = (ulRecordNum >= recs_.size());
         pthread_mutex_unlock(&mu_);
         if (bad) return DB_E_BADRECORDNUM_;
         if (ulRecordNum == 0) {
-            AddRef();
-            *ppErrorInfo = static_cast<IErrorInfo_ *>(&errinfo_);
-            return S_OK;
+            return p4_publish_addref(this, ppErrorInfo, static_cast<IErrorInfo_ *>(&errinfo_));
         }
         auto *ei = new (std::nothrow) RecordErrInfoObj(this, ulRecordNum);
         if (!ei) return E_OUTOFMEMORY;
-        *ppErrorInfo = ei;
-        return S_OK;
+        return p4_publish_owned(ppErrorInfo, ei);
     }
     HRESULT WINAPI GetErrorParameters(ULONG ulRecordNum, DISPPARAMS *pdispparams) override
     {
@@ -13462,16 +13427,16 @@ public:
     }
     ~RowPositionObj() { pthread_mutex_destroy(&mu_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IRowPosition_) {
-            AddRef(); *out = static_cast<IRowPosition_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IRowPosition_ *>(this));
         }
         if (*riid == IID_IConnectionPointContainer_) {
-            AddRef(); *out = static_cast<IConnectionPointContainer_ *>(&cpc_); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IConnectionPointContainer_ *>(&cpc_));
         }
         return tt_com_qi_ftm(static_cast<IRowPosition_ *>(this), *riid, out);
     }
@@ -13502,8 +13467,7 @@ public:
     HRESULT WINAPI GetRowset(const GUID &riid, IUnknown **rowset) override
     {
         SelfPin pin(this);
-        if (!rowset || !tt_mem_writable(rowset, sizeof(IUnknown *))) return E_INVALIDARG;
-        *rowset = nullptr;
+        if (!zero_out(rowset)) return E_INVALIDARG;
         if (!tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID))) return E_INVALIDARG;
         pthread_mutex_lock(&mu_); ComBox<IUnknown> b = rowset_; pthread_mutex_unlock(&mu_);
         ComBoxPin b_pin(std::move(b));
@@ -13620,16 +13584,14 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
         };
     public:
         explicit PropsTearOff(MsdasqlObj *p) : p_(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI GetProperties(ULONG cPropIDSets, const void *rgPropIDSets, ULONG *pc, void **prg) override
         {
             SelfPin pin(p_);
             if (!pc || !prg) return E_INVALIDARG;
-            if (!tt_mem_writable(pc, sizeof(ULONG)) || !tt_mem_writable(prg, sizeof(void *))) return E_POINTER;
-            *pc = 0;
-            *prg = nullptr;
+            if (!p4_poke(pc, (ULONG)0) || !zero_out(prg)) return E_POINTER;
             const OleDbInitPropDef_ *tbl = dbinit_table();
 
             if (cPropIDSets == 0) {
@@ -13802,11 +13764,8 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
         {
             (void)cPropIDSets; (void)rgPropIDSets;
             if (!pc || !prg) return E_INVALIDARG;
-            if (!tt_mem_writable(pc, sizeof(ULONG)) || !tt_mem_writable(prg, sizeof(void *))) return E_POINTER;
-            if (desc && !tt_mem_writable(desc, sizeof(WCHAR *))) return E_POINTER;
-            *pc = 0;
-            *prg = nullptr;
-            if (desc) *desc = nullptr;
+            if (!p4_poke(pc, (ULONG)0) || !zero_out(prg)) return E_POINTER;
+            if (desc && !zero_out(desc)) return E_POINTER;
 
             const OleDbInitPropDef_ *kProps = dbinit_table();
             size_t infos_sz = sizeof(DBPROPINFO_) * kDbInitCount;
@@ -13932,7 +13891,7 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
         MsdasqlObj *p_;
     public:
         explicit PersistTearOff(MsdasqlObj *p) : p_(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
         virtual HRESULT WINAPI GetClassID(GUID *pclsid)
@@ -13947,8 +13906,7 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
         virtual HRESULT WINAPI SaveCompleted(const WCHAR *) { return S_OK; }
         virtual HRESULT WINAPI GetCurFile(WCHAR **pp)
         {
-            if (!pp || !tt_mem_writable(pp, sizeof(WCHAR *))) return E_POINTER;
-            *pp = nullptr;
+            if (!zero_out(pp)) return E_POINTER;
             return S_FALSE;
         }
     };
@@ -13979,7 +13937,7 @@ public:
     }
     ~MsdasqlObj() { pthread_mutex_destroy(&mu_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         static const GUID kIID_IPersist = { 0x0000010c, 0x0000, 0x0000, { 0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
         static const GUID kIID_IPersistFile = { 0x0000010b, 0x0000, 0x0000, { 0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
@@ -13987,13 +13945,13 @@ public:
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDBInitialize_) {
-            AddRef(); *out = static_cast<IDBInitialize_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IDBInitialize_ *>(this));
         }
         if (*riid == IID_IDBProperties_) {
-            AddRef(); *out = static_cast<IDBProperties_ *>(&props_); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IDBProperties_ *>(&props_));
         }
         if (*riid == kIID_IPersist || *riid == kIID_IPersistFile) {
-            AddRef(); *out = static_cast<PersistTearOff *>(&persist_); return S_OK;
+            return p4_publish_addref(this, out, static_cast<PersistTearOff *>(&persist_));
         }
         return E_NOINTERFACE;
     }
@@ -14006,7 +13964,7 @@ class SourcesRowsetObj final : public tt::Com<SourcesRowsetObj, IRowset_> {
         SourcesRowsetObj *p_;
     public:
         explicit ColumnsInfoTearOff(SourcesRowsetObj *p) : p_(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI GetColumnInfo(ULONG_PTR *pcColumns, DBCOLUMNINFO_ **prgInfo, WCHAR **ppStringsBuffer) override
@@ -14054,9 +14012,14 @@ class SourcesRowsetObj final : public tt::Com<SourcesRowsetObj, IRowset_> {
                 info[i].bPrecision = kCols[i].prec;
                 info[i].bScale = kCols[i].scale;
             }
-            *pcColumns = 6;
-            *prgInfo = info;
-            *ppStringsBuffer = sbuf;
+            if (!p4_poke(pcColumns, (ULONG_PTR)6) || !p4_poke(prgInfo, info) || !p4_poke(ppStringsBuffer, sbuf)) {
+                (void)p4_poke(pcColumns, (ULONG_PTR)0);
+                (void)zero_out(prgInfo);
+                (void)zero_out(ppStringsBuffer);
+                tt_CoTaskMemFree(info);
+                tt_CoTaskMemFree(sbuf);
+                return E_POINTER;
+            }
             return S_OK;
         }
         HRESULT WINAPI MapColumnIDs(ULONG_PTR cColumnIDs, const DBID_ rgColumnIDs[], ULONG_PTR rgColumns[]) override
@@ -14100,7 +14063,7 @@ class SourcesRowsetObj final : public tt::Com<SourcesRowsetObj, IRowset_> {
     public:
         explicit AccessorTearOff(SourcesRowsetObj *p) : p_(p) {}
         ~AccessorTearOff() { pthread_mutex_destroy(&mu_); }
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI AddRefAccessor(ULONG_PTR h, DWORD *rc) override
@@ -14163,9 +14126,10 @@ class SourcesRowsetObj final : public tt::Com<SourcesRowsetObj, IRowset_> {
                 if (!out) return E_OUTOFMEMORY;
                 memcpy(out, snap.bindings.data(), snap.bindings.size() * sizeof(DBBINDING_));
             }
-            *pdwFlags = snap.flags;
-            *pcBindings = snap.bindings.size();
-            *prgBindings = out;
+            if (!p4_poke(pdwFlags, snap.flags) || !p4_poke(pcBindings, (ULONG_PTR)snap.bindings.size()) || !p4_poke(prgBindings, out)) {
+                if (out) tt_CoTaskMemFree(out);
+                return E_POINTER;
+            }
             return S_OK;
         }
         HRESULT WINAPI ReleaseAccessor(ULONG_PTR h, DWORD *rc) override
@@ -14186,7 +14150,7 @@ class SourcesRowsetObj final : public tt::Com<SourcesRowsetObj, IRowset_> {
         SourcesRowsetObj *p_;
     public:
         explicit InfoTearOff(SourcesRowsetObj *p) : p_(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI GetProperties(ULONG, const DBPROPIDSET_ [], ULONG *pc, DBPROPSET_ **prg) override
@@ -14198,14 +14162,12 @@ class SourcesRowsetObj final : public tt::Com<SourcesRowsetObj, IRowset_> {
         }
         HRESULT WINAPI GetReferencedRowset(ULONG_PTR, const GUID &, IUnknown **pp) override
         {
-            if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
-            *pp = nullptr;
+            if (!zero_out(pp)) return E_INVALIDARG;
             return (HRESULT)0x80040E52u; /* DB_E_NOTAREFERENCECOLUMN */
         }
         HRESULT WINAPI GetSpecification(const GUID &riid, IUnknown **pp) override
         {
-            if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
-            *pp = nullptr;
+            if (!zero_out(pp)) return E_INVALIDARG;
             if (!tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID))) return E_INVALIDARG;
             return S_FALSE;
         }
@@ -14215,15 +14177,15 @@ class SourcesRowsetObj final : public tt::Com<SourcesRowsetObj, IRowset_> {
     AccessorTearOff acc_{ this };
     InfoTearOff info_{ this };
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
-        if (*riid == IID_IUnknown || *riid == IID_IRowset_) { AddRef(); *out = static_cast<IRowset_ *>(this); return S_OK; }
-        if (*riid == IID_IColumnsInfo_) { AddRef(); *out = static_cast<IColumnsInfo_ *>(&colinfo_); return S_OK; }
-        if (*riid == IID_IAccessor_) { AddRef(); *out = static_cast<IAccessor_ *>(&acc_); return S_OK; }
-        if (*riid == IID_IRowsetInfo_) { AddRef(); *out = static_cast<IRowsetInfo_ *>(&info_); return S_OK; }
+        if (*riid == IID_IUnknown || *riid == IID_IRowset_) { return p4_publish_addref(this, out, static_cast<IRowset_ *>(this)); }
+        if (*riid == IID_IColumnsInfo_) { return p4_publish_addref(this, out, static_cast<IColumnsInfo_ *>(&colinfo_)); }
+        if (*riid == IID_IAccessor_) { return p4_publish_addref(this, out, static_cast<IAccessor_ *>(&acc_)); }
+        if (*riid == IID_IRowsetInfo_) { return p4_publish_addref(this, out, static_cast<IRowsetInfo_ *>(&info_)); }
         return E_NOINTERFACE;
     }
     HRESULT WINAPI AddRefRows(ULONG_PTR, const ULONG_PTR [], DWORD [], DWORD []) override { return S_OK; }
@@ -14249,7 +14211,7 @@ class MsdasqlEnumeratorObj final : public tt::Com<MsdasqlEnumeratorObj, ISources
         MsdasqlEnumeratorObj *p_;
     public:
         explicit InitTearOff(MsdasqlEnumeratorObj *p) : p_(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI Initialize() override { return S_OK; }
@@ -14257,16 +14219,16 @@ class MsdasqlEnumeratorObj final : public tt::Com<MsdasqlEnumeratorObj, ISources
     };
     InitTearOff init_{ this };
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_ISourcesRowset_) {
-            AddRef(); *out = static_cast<ISourcesRowset_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ISourcesRowset_ *>(this));
         }
         if (*riid == IID_IDBInitialize_) {
-            AddRef(); *out = static_cast<IDBInitialize_ *>(&init_); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IDBInitialize_ *>(&init_));
         }
         return E_NOINTERFACE;
     }
@@ -14274,8 +14236,7 @@ public:
     {
         if (pUnkOuter) return CLASS_E_NOAGGREGATION;
         if (!tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID))) return E_INVALIDARG;
-        if (!pp || !tt_mem_writable(pp, sizeof(IUnknown *))) return E_INVALIDARG;
-        *pp = nullptr;
+        if (!zero_out(pp)) return E_INVALIDARG;
         auto *rs = new (std::nothrow) SourcesRowsetObj();
         if (!rs) return E_OUTOFMEMORY;
         HRESULT hr = rs->QueryInterface(riid, reinterpret_cast<void **>(pp));
@@ -14389,19 +14350,19 @@ public:
     }
     ~DHTMLEditObj() { pthread_mutex_destroy(&mu_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IDHTMLSafe_) {
-            AddRef(); *out = static_cast<IDHTMLSafe_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IDHTMLSafe_ *>(this));
         }
         if (is_edit_ && *riid == IID_IDHTMLEdit_) {
-            AddRef(); *out = static_cast<IDHTMLEdit_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IDHTMLEdit_ *>(this));
         }
         if (*riid == IID_IObjectSafety_) {
-            AddRef(); *out = static_cast<IObjectSafety_ *>(&safety_); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IObjectSafety_ *>(&safety_));
         }
         return E_NOINTERFACE;
     }
@@ -14443,8 +14404,7 @@ public:
     HRESULT WINAPI get_DOM(IUnknown **v) override
     {
         SelfPin pin(this);
-        if (!v || !tt_mem_writable(v, sizeof(void *))) return E_POINTER;
-        *v = nullptr;
+        if (!zero_out(v)) return E_POINTER;
         ComBox<IUnknown> cur;
         pthread_mutex_lock(&mu_); cur = dom_; pthread_mutex_unlock(&mu_);
         if (!cur || !cur->ptr) {
@@ -14788,7 +14748,7 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
         GenericDmoMftObj *p_;
     public:
         explicit MftTearOff(GenericDmoMftObj *p) : p_(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI GetStreamLimits(DWORD *imin, DWORD *imax, DWORD *omin, DWORD *omax) override
@@ -14843,25 +14803,29 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
             DWORD max_len_;
             DWORD cur_len_;
             DmoMemBuf(BYTE *p, DWORD m, DWORD c) : ptr_(p), max_len_(m), cur_len_(c) {}
-            HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+            HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
             {
                 HRESULT hr = S_OK;
                 const GUID *riid = tt_refiid_ptr(iid);
                 if (!probe_qi_args(riid, out, &hr)) return hr;
                 static constexpr GUID kIID_IMediaBuffer = {0x59eff8b9,0x938c,0x4a26,{0x82,0xf2,0x95,0xcb,0x84,0xcd,0xc8,0x37}};
-                if (*riid == IID_IUnknown || *riid == kIID_IMediaBuffer) { AddRef(); *out = this; return S_OK; }
+                if (*riid == IID_IUnknown || *riid == kIID_IMediaBuffer) { return p4_publish_addref(this, out, this); }
                 return E_NOINTERFACE;
             }
             ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
             ULONG WINAPI Release() override { return (ULONG)__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
             HRESULT WINAPI SetLength(DWORD cb) override { if (cb > max_len_) return E_INVALIDARG; cur_len_ = cb; return S_OK; }
             HRESULT WINAPI GetMaxLength(DWORD *cb) override { if (!cb) return E_POINTER; *cb = max_len_; return S_OK; }
-            HRESULT WINAPI GetBufferAndLength(BYTE **p, DWORD *cb) override { if (p) *p = ptr_; if (cb) *cb = cur_len_; return S_OK; }
+            HRESULT WINAPI TT_NOSP GetBufferAndLength(BYTE **p, DWORD *cb) override
+            {
+                if (p && !p4_poke(p, ptr_)) return E_POINTER;
+                if (cb && !p4_poke(cb, cur_len_)) return E_POINTER;
+                return S_OK;
+            }
         };
         static HRESULT get_or_create_mf_attrs(pthread_mutex_t &mu, ComBox<IUnknown> &slot, IUnknown **a)
         {
-            if (!a || !tt_mem_writable(a, sizeof(void *))) return E_POINTER;
-            *a = nullptr;
+            if (!zero_out(a)) return E_POINTER;
             pthread_mutex_lock(&mu);
             ComBox<IUnknown> cur = slot;
             pthread_mutex_unlock(&mu);
@@ -14885,24 +14849,21 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
             if (!p4_poke(a, pin_a.ptr())) { tt::com_release_safe(pin_a.ptr()); return E_POINTER; }
             return S_OK;
         }
-        HRESULT WINAPI GetAttributes(IUnknown **a) override
+        HRESULT WINAPI TT_NOSP GetAttributes(IUnknown **a) override
         {
-            if (!a || !tt_mem_writable(a, sizeof(void *))) return E_POINTER;
-            *a = nullptr;
+            if (!zero_out(a)) return E_POINTER;
             if (!p_->has_prop_store_) return E_NOTIMPL;
             return get_or_create_mf_attrs(p_->mu_, p_->mft_attrs_, a);
         }
-        HRESULT WINAPI GetInputStreamAttributes(DWORD id, IUnknown **a) override
+        HRESULT WINAPI TT_NOSP GetInputStreamAttributes(DWORD id, IUnknown **a) override
         {
-            if (!a || !tt_mem_writable(a, sizeof(void *))) return E_POINTER;
-            *a = nullptr;
+            if (!zero_out(a)) return E_POINTER;
             if (id >= p_->num_in_) return (HRESULT)0xC00D36B3;
             return get_or_create_mf_attrs(p_->mu_, p_->mft_in_attrs_[id], a);
         }
-        HRESULT WINAPI GetOutputStreamAttributes(DWORD id, IUnknown **a) override
+        HRESULT WINAPI TT_NOSP GetOutputStreamAttributes(DWORD id, IUnknown **a) override
         {
-            if (!a || !tt_mem_writable(a, sizeof(void *))) return E_POINTER;
-            *a = nullptr;
+            if (!zero_out(a)) return E_POINTER;
             if (id >= p_->num_out_) return (HRESULT)0xC00D36B3;
             return get_or_create_mf_attrs(p_->mu_, p_->mft_out_attrs_[id], a);
         }
@@ -14910,15 +14871,13 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
         HRESULT WINAPI AddInputStreams(DWORD, DWORD *) override { return E_NOTIMPL; }
         HRESULT WINAPI GetInputAvailableType(DWORD id, DWORD, IUnknown **t) override
         {
-            if (t && !tt_mem_writable(t, sizeof(void *))) return E_POINTER;
-            if (t) *t = nullptr;
+            if (t && !zero_out(t)) return E_POINTER;
             if (id >= p_->num_in_) return (HRESULT)0xC00D36B3;
             return MF_E_NO_MORE_TYPES_;
         }
         HRESULT WINAPI GetOutputAvailableType(DWORD id, DWORD idx, IUnknown **t) override
         {
-            if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER;
-            *t = nullptr;
+            if (!zero_out(t)) return E_POINTER;
             if (id >= p_->num_out_) return (HRESULT)0xC00D36B3;
             if (p_->has_prop_store_ && idx == 0) {
                 using create_t = HRESULT (WINAPI *)(IUnknown **);
@@ -14934,8 +14893,8 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
                     if (hr >= 0 && mt) hr = pInit(mt, &dmt);
                     if (dmt.pbFormat) tt_CoTaskMemFree(dmt.pbFormat);
                     if (hr < 0) { if (mt) mt->Release(); return hr; }
-                    *t = mt;
-                    return S_OK;
+                    if (!mt) return zero_out(t) ? S_OK : E_POINTER;
+                    return p4_publish_owned(t, mt);
                 }
             }
             return MF_E_NO_MORE_TYPES_;
@@ -14994,8 +14953,7 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
         HRESULT WINAPI GetInputCurrentType(DWORD id, IUnknown **t) override
         {
             SelfPin pin(p_);
-            if (!t || !tt_mem_writable(t, sizeof(IUnknown *))) return E_POINTER;
-            *t = nullptr;
+            if (!zero_out(t)) return E_POINTER;
             if (id >= p_->num_in_) return (HRESULT)0xC00D36B3;
             pthread_mutex_lock(&p_->mu_); ComBox<IUnknown> b = p_->mft_in_types_[id]; pthread_mutex_unlock(&p_->mu_);
             ComBoxPin b_pin(std::move(b));
@@ -15010,8 +14968,7 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
         HRESULT WINAPI GetOutputCurrentType(DWORD id, IUnknown **t) override
         {
             SelfPin pin(p_);
-            if (!t || !tt_mem_writable(t, sizeof(IUnknown *))) return E_POINTER;
-            *t = nullptr;
+            if (!zero_out(t)) return E_POINTER;
             if (id >= p_->num_out_) return (HRESULT)0xC00D36B3;
             pthread_mutex_lock(&p_->mu_); ComBox<IUnknown> b = p_->mft_out_types_[id]; pthread_mutex_unlock(&p_->mu_);
             ComBoxPin b_pin(std::move(b));
@@ -15183,7 +15140,7 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
         GenericDmoMftObj *p_;
     public:
         explicit PropStoreTearOff(GenericDmoMftObj *p) : p_(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI GetCount(DWORD *cProps) override
@@ -15303,19 +15260,19 @@ public:
         pthread_mutex_destroy(&mu_);
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IMediaObject_) {
-            AddRef(); *out = static_cast<IMediaObject_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IMediaObject_ *>(this));
         }
         if (*riid == IID_IMFTransform_) {
-            AddRef(); *out = static_cast<IMFTransform_ *>(&mft_); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IMFTransform_ *>(&mft_));
         }
         if (has_prop_store_ && *riid == IID_IPropertyStore_) {
-            AddRef(); *out = static_cast<IPropertyStore_ *>(&ps_); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IPropertyStore_ *>(&ps_));
         }
         return E_NOINTERFACE;
     }
@@ -15664,13 +15621,13 @@ struct IDsObjectPicker_ : IUnknown {
 class DsObjectPickerObj final : public tt::Com<DsObjectPickerObj, IDsObjectPicker_> {
     bool initialized_ = false;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDsObjectPicker_) {
-            AddRef(); *out = static_cast<IDsObjectPicker_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IDsObjectPicker_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -15684,8 +15641,7 @@ public:
     }
     HRESULT WINAPI InvokeDialog(HANDLE, IUnknown **ppdoSelections) override
     {
-        if (!ppdoSelections || !tt_mem_writable(ppdoSelections, sizeof(IUnknown *))) return E_POINTER;
-        *ppdoSelections = nullptr;
+        if (!zero_out(ppdoSelections)) return E_POINTER;
         if (!__atomic_load_n(&initialized_, __ATOMIC_ACQUIRE)) return E_UNEXPECTED_;
         return S_FALSE; /* user canceled */
     }
@@ -15736,13 +15692,13 @@ struct IInkCursors_ : IDispatch {
 
 class EmptyInkCursorsObj final : public tt::Com<EmptyInkCursorsObj, IInkCursors_> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IInkCursors_) {
-            AddRef(); *out = static_cast<IInkCursors_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IInkCursors_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -15775,19 +15731,16 @@ public:
         *c = 0;
         return S_OK;
     }
-    HRESULT WINAPI get__NewEnum(IUnknown **ppEnum) override
+    HRESULT WINAPI TT_NOSP get__NewEnum(IUnknown **ppEnum) override
     {
-        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
-        *ppEnum = nullptr;
+        if (!zero_out(ppEnum)) return E_POINTER;
         auto *en = new (std::nothrow) SimpleEnumVariantObj({});
         if (!en) return E_OUTOFMEMORY;
-        *ppEnum = static_cast<IUnknown *>(en);
-        return S_OK;
+        return p4_publish_owned(ppEnum, static_cast<IUnknown *>(en));
     }
     HRESULT WINAPI Item(LONG, IUnknown **cursor) override
     {
-        if (!cursor || !tt_mem_writable(cursor, sizeof(void *))) return E_POINTER;
-        *cursor = nullptr;
+        if (!zero_out(cursor)) return E_POINTER;
         return E_INVALIDARG;
     }
 };
@@ -15828,13 +15781,13 @@ public:
     }
     ~RealTimeStylusObj() { pthread_mutex_destroy(&mu_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IRealTimeStylus_) {
-            AddRef(); *out = static_cast<IRealTimeStylus_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IRealTimeStylus_ *>(this));
         }
         return tt_com_qi_ftm(static_cast<IRealTimeStylus_ *>(this), *riid, out);
     }
@@ -15905,8 +15858,7 @@ public:
     HRESULT WINAPI GetStylusSyncPlugin(ULONG idx, IUnknown **pp) override
     {
         SelfPin pin(this);
-        if (!pp || !tt_mem_writable(pp, sizeof(IUnknown *))) return E_POINTER;
-        *pp = nullptr;
+        if (!zero_out(pp)) return E_POINTER;
         ComBox<IUnknown> b;
         pthread_mutex_lock(&mu_);
         if (idx >= sync_plugins_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
@@ -15969,8 +15921,7 @@ public:
     HRESULT WINAPI GetStylusAsyncPlugin(ULONG idx, IUnknown **pp) override
     {
         SelfPin pin(this);
-        if (!pp || !tt_mem_writable(pp, sizeof(IUnknown *))) return E_POINTER;
-        *pp = nullptr;
+        if (!zero_out(pp)) return E_POINTER;
         ComBox<IUnknown> b;
         pthread_mutex_lock(&mu_);
         if (idx >= async_plugins_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
@@ -16023,27 +15974,24 @@ public:
     HRESULT WINAPI ClearStylusQueues() override { return S_OK; }
     HRESULT WINAPI SetAllTabletsMode(BOOL) override { return S_OK; }
     HRESULT WINAPI SetSingleTabletMode(IUnknown *) override { return S_OK; }
-    HRESULT WINAPI GetTablet(IUnknown **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER; *pp = nullptr; return E_FAIL; }
+    HRESULT WINAPI GetTablet(IUnknown **pp) override { if (!zero_out(pp)) return E_POINTER; return E_FAIL; }
     HRESULT WINAPI GetTabletContextIdFromTablet(IUnknown *, ULONG *p) override { if (!p || !tt_mem_writable(p, sizeof(ULONG))) return E_POINTER; *p = 0; return E_FAIL; }
-    HRESULT WINAPI GetTabletFromTabletContextId(ULONG, IUnknown **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER; *pp = nullptr; return E_FAIL; }
+    HRESULT WINAPI GetTabletFromTabletContextId(ULONG, IUnknown **pp) override { if (!zero_out(pp)) return E_POINTER; return E_FAIL; }
     HRESULT WINAPI GetAllTabletContextIds(ULONG *pc, ULONG **pp) override
     {
         if (!pc || !tt_mem_writable(pc, sizeof(ULONG)) || !pp || !tt_mem_writable(pp, sizeof(ULONG *))) return E_POINTER;
         *pc = 0; *pp = nullptr; return S_OK;
     }
-    HRESULT WINAPI GetStyluses(IUnknown **pp) override
+    HRESULT WINAPI TT_NOSP GetStyluses(IUnknown **pp) override
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-        *pp = nullptr;
+        if (!zero_out(pp)) return E_POINTER;
         auto *c = new (std::nothrow) EmptyInkCursorsObj();
         if (!c) return E_OUTOFMEMORY;
-        *pp = static_cast<IInkCursors_ *>(c);
-        return S_OK;
+        return p4_publish_owned(pp, static_cast<IInkCursors_ *>(c));
     }
     HRESULT WINAPI GetStylusForId(DWORD, IUnknown **pp) override
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-        *pp = nullptr;
+        if (!zero_out(pp)) return E_POINTER;
         return E_INVALIDARG;
     }
     HRESULT WINAPI SetDesiredPacketDescription(ULONG c, const GUID *g) override
@@ -16079,16 +16027,12 @@ public:
         if (!p4_poke(pc, cnt) || !p4_poke(pp, out)) { tt_CoTaskMemFree(out); return E_POINTER; }
         return S_OK;
     }
-    HRESULT WINAPI GetPacketDescriptionData(ULONG, float *sx, float *sy, ULONG *pc, void **pp) override
+    HRESULT WINAPI TT_NOSP GetPacketDescriptionData(ULONG, float *sx, float *sy, ULONG *pc, void **pp) override
     {
-        if (sx && !tt_mem_writable(sx, sizeof(float))) return E_POINTER;
-        if (sy && !tt_mem_writable(sy, sizeof(float))) return E_POINTER;
-        if (pc && !tt_mem_writable(pc, sizeof(ULONG))) return E_POINTER;
-        if (pp && !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-        if (sx) *sx = 1.0f;
-        if (sy) *sy = 1.0f;
-        if (pc) *pc = 0;
-        if (pp) *pp = nullptr;
+        if (sx && !p4_poke(sx, 1.0f)) return E_POINTER;
+        if (sy && !p4_poke(sy, 1.0f)) return E_POINTER;
+        if (pc && !p4_poke(pc, (ULONG)0)) return E_POINTER;
+        if (pp && !zero_out(pp)) return E_POINTER;
         return S_OK;
     }
 };
@@ -16122,13 +16066,13 @@ TT_GUID(kDefaultIdentityCookie_, 0x00000001, 0x1D1B, 0x11D2, 0xB2, 0x1A, 0x00, 0
 
 class UserIdentityObj final : public tt::Com<UserIdentityObj, IUserIdentity_> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IUserIdentity_) {
-            AddRef(); *out = static_cast<IUserIdentity_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IUserIdentity_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -16144,8 +16088,7 @@ public:
     }
     HRESULT WINAPI OpenIdentityRegKey(DWORD dwDesiredAccess, HANDLE *phKey) override
     {
-        if (!phKey || !tt_mem_writable(phKey, sizeof(HANDLE))) return E_INVALIDARG;
-        *phKey = nullptr;
+        if (!zero_out(phKey)) return E_INVALIDARG;
         using reg_create_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
         auto pCreate = LOOKUP_FN("advapi32", "RegCreateKeyExW", reg_create_t);
         if (!pCreate) return E_FAIL;
@@ -16166,13 +16109,13 @@ public:
 class EnumUserIdentityObj final : public tt::Com<EnumUserIdentityObj, IEnumUserIdentity_> {
     ULONG pos_ = 0;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IEnumUserIdentity_) {
-            AddRef(); *out = static_cast<IEnumUserIdentity_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IEnumUserIdentity_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -16206,14 +16149,13 @@ public:
         return S_OK;
     }
     HRESULT WINAPI Reset() override { __atomic_store_n(&pos_, 0u, __ATOMIC_RELEASE); return S_OK; }
-    HRESULT WINAPI Clone(IEnumUserIdentity_ **pp) override
+    HRESULT WINAPI TT_NOSP Clone(IEnumUserIdentity_ **pp) override
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(IEnumUserIdentity_ *))) return E_POINTER;
+        if (!zero_out(pp)) return E_POINTER;
         auto *c = new (std::nothrow) EnumUserIdentityObj();
-        if (!c) { *pp = nullptr; return E_OUTOFMEMORY; }
+        if (!c) return E_OUTOFMEMORY;
         c->pos_ = __atomic_load_n(&pos_, __ATOMIC_ACQUIRE);
-        *pp = c;
-        return S_OK;
+        return p4_publish_owned(pp, c);
     }
     HRESULT WINAPI GetCount(ULONG *p) override
     {
@@ -16224,44 +16166,40 @@ public:
 
 class UserIdentityManagerObj final : public tt::Com<UserIdentityManagerObj, IUserIdentityManager_> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IUserIdentityManager_) {
-            AddRef(); *out = static_cast<IUserIdentityManager_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IUserIdentityManager_ *>(this));
         }
         return E_NOINTERFACE;
     }
-    HRESULT WINAPI EnumIdentities(IEnumUserIdentity_ **pp) override
+    HRESULT WINAPI TT_NOSP EnumIdentities(IEnumUserIdentity_ **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(IEnumUserIdentity_ *))) return E_INVALIDARG;
         auto *e = new (std::nothrow) EnumUserIdentityObj();
-        if (!e) { *pp = nullptr; return E_OUTOFMEMORY; }
-        *pp = e;
-        return S_OK;
+        if (!e) { (void)zero_out(pp); return E_OUTOFMEMORY; }
+        return p4_publish_owned(pp, e);
     }
     HRESULT WINAPI ManageIdentities(HANDLE, DWORD) override { return S_OK; }
-    HRESULT WINAPI Logon(HANDLE, DWORD, IUserIdentity_ **pp) override
+    HRESULT WINAPI TT_NOSP Logon(HANDLE, DWORD, IUserIdentity_ **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(IUserIdentity_ *))) return E_INVALIDARG;
         auto *id = new (std::nothrow) UserIdentityObj();
-        if (!id) { *pp = nullptr; return E_OUTOFMEMORY; }
-        *pp = id;
-        return S_OK;
+        if (!id) { (void)zero_out(pp); return E_OUTOFMEMORY; }
+        return p4_publish_owned(pp, id);
     }
     HRESULT WINAPI Logoff(HANDLE) override { return S_OK; }
     HRESULT WINAPI GetIdentityByCookie(GUID *uidCookie, IUserIdentity_ **pp) override
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(IUserIdentity_ *))) return E_INVALIDARG;
-        *pp = nullptr;
+        if (!zero_out(pp)) return E_INVALIDARG;
         if (!uidCookie || !tt_mem_readable(uidCookie, sizeof(GUID))) return E_INVALIDARG;
         if (!(*uidCookie == kDefaultIdentityCookie_)) return E_IDENTITY_NOT_FOUND_;
         auto *id = new (std::nothrow) UserIdentityObj();
         if (!id) return E_OUTOFMEMORY;
-        *pp = id;
-        return S_OK;
+        return p4_publish_owned(pp, id);
     }
 };
 
@@ -16337,13 +16275,13 @@ class DisplaySpecifierObj final : public tt::Com<DisplaySpecifierObj, IDsDisplay
 public:
     ~DisplaySpecifierObj() { pthread_mutex_destroy(&mu_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDsDisplaySpecifier_) {
-            AddRef(); *out = static_cast<IDsDisplaySpecifier_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IDsDisplaySpecifier_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -16360,8 +16298,7 @@ public:
     {
         std::u16string s;
         if (!safe_read_wstr(obj, &s, false)) return E_INVALIDARG;
-        if (!tt_mem_readable(tt_refiid_ptr(iid), sizeof(GUID)) || !out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!tt_mem_readable(tt_refiid_ptr(iid), sizeof(GUID)) || !zero_out(out)) return E_POINTER;
         return E_FAIL;
     }
     HRESULT WINAPI GetIconLocation(const WCHAR *obj, DWORD, WCHAR *buf, INT size, INT *id) override
@@ -16398,8 +16335,7 @@ public:
     HRESULT WINAPI GetClassCreationInfo(const WCHAR *obj, void **info) override
     {
         std::u16string s; if (!safe_read_wstr(obj, &s, false)) return E_INVALIDARG;
-        if (!info || !tt_mem_writable(info, sizeof(void *))) return E_POINTER;
-        *info = nullptr;
+        if (!zero_out(info)) return E_POINTER;
         return E_FAIL;
     }
     HRESULT WINAPI EnumClassAttributes(const WCHAR *obj, void *, LPARAM) override
@@ -16418,13 +16354,13 @@ struct IMMCVersionInfo_ : IUnknown {
 
 class MMCVersionInfoObj final : public tt::Com<MMCVersionInfoObj, IMMCVersionInfo_> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IMMCVersionInfo_) {
-            AddRef(); *out = static_cast<IMMCVersionInfo_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IMMCVersionInfo_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -17059,28 +16995,28 @@ struct ISpTTSEngine_ : IUnknown {
 
 class SpSimpleTypeCompObj final : public tt::Com<SpSimpleTypeCompObj, ITypeComp> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         static constexpr GUID IID_ITypeComp_ = { 0x00020403, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
         if (*riid == IID_IUnknown || *riid == IID_ITypeComp_) {
-            AddRef(); *out = static_cast<ITypeComp *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ITypeComp *>(this));
         }
         return E_NOINTERFACE;
     }
     HRESULT WINAPI Bind(WCHAR *, ULONG, WORD, ITypeInfo **ppTInfo, int *pDescKind, BINDPTR *pBindPtr) override
     {
-        if (ppTInfo && tt_mem_writable(ppTInfo, sizeof(void *))) *ppTInfo = nullptr;
+        if (ppTInfo) (void)zero_out(ppTInfo);
         if (pDescKind && tt_mem_writable(pDescKind, sizeof(int))) *pDescKind = 0; /* DESCKIND_NONE */
         if (pBindPtr && tt_mem_writable(pBindPtr, sizeof(BINDPTR))) memset(pBindPtr, 0, sizeof(BINDPTR));
         return S_OK;
     }
     HRESULT WINAPI BindType(WCHAR *, ULONG, ITypeInfo **ppTInfo, ITypeComp **ppTComp) override
     {
-        if (ppTInfo && tt_mem_writable(ppTInfo, sizeof(void *))) *ppTInfo = nullptr;
-        if (ppTComp && tt_mem_writable(ppTComp, sizeof(void *))) *ppTComp = nullptr;
+        if (ppTInfo) (void)zero_out(ppTInfo);
+        if (ppTComp) (void)zero_out(ppTComp);
         return S_OK;
     }
 };
@@ -17089,43 +17025,41 @@ class SpSimpleTypeInfoObj final : public tt::Com<SpSimpleTypeInfoObj, ITypeInfo>
     GUID guid_;
 public:
     explicit SpSimpleTypeInfoObj(const GUID &g) : guid_(g) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_ITypeInfo_) {
-            AddRef(); *out = static_cast<ITypeInfo *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ITypeInfo *>(this));
         }
         return E_NOINTERFACE;
     }
-    HRESULT WINAPI GetTypeAttr(TYPEATTR **pp) override
+    HRESULT WINAPI TT_NOSP GetTypeAttr(TYPEATTR **pp) override
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(TYPEATTR *))) return E_POINTER;
+        if (!zero_out(pp)) return E_POINTER;
         auto *ta = (TYPEATTR *)tt_heap_alloc(sizeof(TYPEATTR), true);
-        if (!ta) { *pp = nullptr; return E_OUTOFMEMORY; }
+        if (!ta) return E_OUTOFMEMORY;
         ta->guid = guid_;
         ta->typekind = 4; /* TKIND_DISPATCH */
         ta->cbAlignment = sizeof(void *);
-        *pp = ta;
+        if (!p4_poke(pp, ta)) { tt_heap_free(ta); return E_POINTER; }
         return S_OK;
     }
-    HRESULT WINAPI GetTypeComp(ITypeComp **p) override
+    HRESULT WINAPI TT_NOSP GetTypeComp(ITypeComp **p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
         auto *tc = new (std::nothrow) SpSimpleTypeCompObj();
-        if (!tc) { *p = nullptr; return E_OUTOFMEMORY; }
-        *p = tc; return S_OK;
+        if (!tc) { (void)zero_out(p); return E_OUTOFMEMORY; }
+        return p4_publish_owned(p, tc);
     }
     HRESULT WINAPI GetFuncDesc(UINT, FUNCDESC **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr; return (HRESULT)0x8002802Bu; /* TYPE_E_ELEMENTNOTFOUND */
+        if (!zero_out(p)) return E_POINTER; return (HRESULT)0x8002802Bu; /* TYPE_E_ELEMENTNOTFOUND */
     }
     HRESULT WINAPI GetVarDesc(UINT, VARDESC **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr; return (HRESULT)0x8002802Bu;
+        if (!zero_out(p)) return E_POINTER; return (HRESULT)0x8002802Bu;
     }
     HRESULT WINAPI GetNames(MEMBERID, BSTR *, UINT, UINT *pc) override
     {
@@ -17152,54 +17086,50 @@ public:
     }
     HRESULT WINAPI GetDocumentation(MEMBERID memid, BSTR *pName, BSTR *pDoc, DWORD *pHelp, BSTR *pFile) override
     {
-        if (pName && !tt_mem_writable(pName, sizeof(BSTR))) return E_POINTER;
-        if (pDoc && !tt_mem_writable(pDoc, sizeof(BSTR))) return E_POINTER;
-        if (pHelp && !tt_mem_writable(pHelp, sizeof(DWORD))) return E_POINTER;
-        if (pFile && !tt_mem_writable(pFile, sizeof(BSTR))) return E_POINTER;
-        if (pName) *pName = nullptr;
-        if (pDoc) *pDoc = nullptr;
-        if (pHelp) *pHelp = 0;
-        if (pFile) *pFile = nullptr;
+        if (pName && !zero_out(pName)) return E_POINTER;
+        if (pDoc && !zero_out(pDoc)) return E_POINTER;
+        if (pHelp && !p4_poke(pHelp, (DWORD)0)) return E_POINTER;
+        if (pFile && !zero_out(pFile)) return E_POINTER;
         if (memid != -1 /* MEMBERID_NIL */) return (HRESULT)0x8002802Bu;
         if (pName) {
-            *pName = alloc_bstr(u"ISpeechObject");
-            if (!*pName) return E_OUTOFMEMORY;
+            BSTR b = alloc_bstr(u"ISpeechObject");
+            if (!b) return E_OUTOFMEMORY;
+            if (!p4_poke(pName, b)) { tt_SysFreeString(b); return E_POINTER; }
         }
         return S_OK;
     }
     HRESULT WINAPI GetDllEntry(MEMBERID, int, BSTR *pDll, BSTR *pName, WORD *pOrd) override
     {
-        if (pDll && tt_mem_writable(pDll, sizeof(BSTR))) *pDll = nullptr;
-        if (pName && tt_mem_writable(pName, sizeof(BSTR))) *pName = nullptr;
+        if (pDll) (void)zero_out(pDll);
+        if (pName) (void)zero_out(pName);
         if (pOrd && tt_mem_writable(pOrd, sizeof(WORD))) *pOrd = 0;
         return (HRESULT)0x8002802Bu;
     }
     HRESULT WINAPI GetRefTypeInfo(HREFTYPE, ITypeInfo **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr; return (HRESULT)0x8002802Bu;
+        if (!zero_out(p)) return E_POINTER; return (HRESULT)0x8002802Bu;
     }
     HRESULT WINAPI AddressOfMember(MEMBERID, int, void **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr; return (HRESULT)0x8002802Bu;
+        if (!zero_out(p)) return E_POINTER; return (HRESULT)0x8002802Bu;
     }
     HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **p) override
     {
-        if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
+        if (p) (void)zero_out(p);
         return (HRESULT)0x8002802Au; /* TYPE_E_WRONGTYPEKIND */
     }
     HRESULT WINAPI GetMops(MEMBERID memid, BSTR *p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         if (memid != -1 /* MEMBERID_NIL */) return (HRESULT)0x8002802Bu;
-        *p = alloc_bstr(u"");
-        return *p ? S_OK : E_OUTOFMEMORY;
+        BSTR b = alloc_bstr(u"");
+        if (!b) return E_OUTOFMEMORY;
+        if (!p4_poke(p, b)) { tt_SysFreeString(b); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI GetContainingTypeLib(ITypeLib **p, UINT *idx) override
     {
-        if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
+        if (p) (void)zero_out(p);
         if (idx && tt_mem_writable(idx, sizeof(UINT))) *idx = 0;
         return (HRESULT)0x80029C4Au; /* TYPE_E_CANTLOADLIBRARY */
     }
@@ -17533,16 +17463,16 @@ public:
         if (old) sp_reg_close(old);
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_ISpDataKey_ || *riid == IID_ISpRegDataKey_) {
-            AddRef(); *out = static_cast<ISpRegDataKey_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ISpRegDataKey_ *>(this));
         }
         if (*riid == IID_IDispatch_) {
-            AddRef(); *out = static_cast<IDispatch *>(&disp_); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IDispatch *>(&disp_));
         }
         return tt_com_qi_ftm(static_cast<ISpRegDataKey_ *>(this), *riid, out);
     }
@@ -17832,7 +17762,7 @@ public:
             std::u16string nm(reinterpret_cast<const char16_t *>(buf.data()), cch);
             WCHAR *p = alloc_cotask_wstr(nm);
             if (!p) return E_OUTOFMEMORY;
-            *out = p;
+            if (!p4_poke(out, p)) { tt_CoTaskMemFree(p); return E_POINTER; }
             return S_OK;
         }
         pthread_mutex_lock(&nd->mu);
@@ -17841,7 +17771,7 @@ public:
         pthread_mutex_unlock(&nd->mu);
         WCHAR *p = alloc_cotask_wstr(nm);
         if (!p) return E_OUTOFMEMORY;
-        *out = p;
+        if (!p4_poke(out, p)) { tt_CoTaskMemFree(p); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI EnumValues(ULONG idx, WCHAR **out) override
@@ -17868,7 +17798,7 @@ public:
             std::u16string nm(reinterpret_cast<const char16_t *>(buf.data()), cch);
             WCHAR *p = alloc_cotask_wstr(nm);
             if (!p) return E_OUTOFMEMORY;
-            *out = p;
+            if (!p4_poke(out, p)) { tt_CoTaskMemFree(p); return E_POINTER; }
             return S_OK;
         }
         pthread_mutex_lock(&nd->mu);
@@ -17877,7 +17807,7 @@ public:
         pthread_mutex_unlock(&nd->mu);
         WCHAR *p = alloc_cotask_wstr(nm);
         if (!p) return E_OUTOFMEMORY;
-        *out = p;
+        if (!p4_poke(out, p)) { tt_CoTaskMemFree(p); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI SetKey(HANDLE hkey, BOOL fReadOnly) override
@@ -17920,13 +17850,13 @@ public:
     }
     ~SpTokensEnumVariantObj() { pthread_mutex_destroy(&mu_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IEnumVARIANT_) {
-            AddRef(); *out = static_cast<IEnumVARIANT_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IEnumVARIANT_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -18018,7 +17948,7 @@ public:
         return s ? S_FALSE : S_OK;
     }
     HRESULT WINAPI Reset() override { pthread_mutex_lock(&mu_); pos_ = 0; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI Clone(IEnumVARIANT_ **pp) override
+    HRESULT WINAPI TT_NOSP Clone(IEnumVARIANT_ **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(IEnumVARIANT_ *))) return E_POINTER;
         pthread_mutex_lock(&mu_);
@@ -18026,9 +17956,8 @@ public:
         ULONG p = pos_;
         pthread_mutex_unlock(&mu_);
         auto *c = new (std::nothrow) SpTokensEnumVariantObj(std::move(toks), p);
-        if (!c) { *pp = nullptr; return E_OUTOFMEMORY; }
-        *pp = c;
-        return S_OK;
+        if (!c) { (void)zero_out(pp); return E_OUTOFMEMORY; }
+        return p4_publish_owned(pp, c);
     }
 };
 
@@ -18045,7 +17974,7 @@ class SpObjectTokenEnumObj final : public tt::Com<SpObjectTokenEnumObj, ISpObjec
         SpObjectTokenEnumObj *p_;
     public:
         explicit SpeechTokensTearOff(SpObjectTokenEnumObj *p) : p_(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
@@ -18137,7 +18066,7 @@ class SpObjectTokenEnumObj final : public tt::Com<SpObjectTokenEnumObj, ISpObjec
             }
             return hr;
         }
-        HRESULT WINAPI get__NewEnum(IUnknown **ppenum) override
+        HRESULT WINAPI TT_NOSP get__NewEnum(IUnknown **ppenum) override
         {
             if (!ppenum || !tt_mem_writable(ppenum, sizeof(IUnknown *))) return E_POINTER;
             pthread_mutex_lock(&p_->mu_);
@@ -18145,9 +18074,8 @@ class SpObjectTokenEnumObj final : public tt::Com<SpObjectTokenEnumObj, ISpObjec
             auto toks = p_->tokens_;
             pthread_mutex_unlock(&p_->mu_);
             auto *ev = new (std::nothrow) SpTokensEnumVariantObj(std::move(toks));
-            if (!ev) { *ppenum = nullptr; return E_OUTOFMEMORY; }
-            *ppenum = static_cast<IUnknown *>(ev);
-            return S_OK;
+            if (!ev) { (void)zero_out(ppenum); return E_OUTOFMEMORY; }
+            return p4_publish_owned(ppenum, static_cast<IUnknown *>(ev));
         }
     };
     SpeechTokensTearOff disp_{ this };
@@ -18179,16 +18107,16 @@ public:
         pthread_mutex_lock(&mu_); initialized_ = true; pthread_mutex_unlock(&mu_);
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IEnumSpObjectTokens_ || *riid == IID_ISpObjectTokenEnumBuilder_) {
-            AddRef(); *out = static_cast<ISpObjectTokenEnumBuilder_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ISpObjectTokenEnumBuilder_ *>(this));
         }
         if (expose_disp_ && (*riid == IID_IDispatch_ || *riid == IID_ISpeechObjectTokens_)) {
-            AddRef(); *out = static_cast<ISpeechObjectTokens_ *>(&disp_); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ISpeechObjectTokens_ *>(&disp_));
         }
         return tt_com_qi_ftm(static_cast<ISpObjectTokenEnumBuilder_ *>(this), *riid, out);
     }
@@ -18297,14 +18225,13 @@ public:
         std::u16string req = req_attribs_, opt = opt_attribs_;
         pthread_mutex_unlock(&mu_);
         auto *c = new (std::nothrow) SpObjectTokenEnumObj();
-        if (!c) { *pp = nullptr; return E_OUTOFMEMORY; }
+        if (!c) { (void)zero_out(pp); return E_OUTOFMEMORY; }
         c->initialized_ = true;
         c->tokens_ = std::move(toks);
         c->pos_ = p;
         c->req_attribs_ = std::move(req);
         c->opt_attribs_ = std::move(opt);
-        *pp = c;
-        return S_OK;
+        return p4_publish_owned(pp, c);
     }
     HRESULT WINAPI Item(ULONG idx, ISpObjectToken_ **pp) override
     {
@@ -18575,13 +18502,13 @@ public:
         return (ULONG)r;
     }
     ~SpeechDataKeyObj() = default;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_ISpeechDataKey_) {
-            AddRef(); *out = static_cast<ISpeechDataKey_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ISpeechDataKey_ *>(this));
         }
         if (*riid == IID_ISpDataKey_ && inner_ && inner_->ptr) {
             SelfPin pin(this);
@@ -18712,8 +18639,7 @@ public:
     HRESULT WINAPI GetStringValue(BSTR name, BSTR *value) override
     {
         SelfPin pin(this);
-        if (!value || !tt_mem_writable(value, sizeof(BSTR))) return E_POINTER;
-        *value = nullptr;
+        if (!zero_out(value)) return E_POINTER;
         if (!inner_ || !inner_->ptr) return E_UNEXPECTED_;
         ComBoxPin ipin(inner_);
         if (!tt_probe_com_slots(ipin.ptr(), {6})) return E_UNEXPECTED_;
@@ -18757,8 +18683,7 @@ public:
     HRESULT WINAPI OpenKey(BSTR name, ISpeechDataKey_ **key) override
     {
         SelfPin pin(this);
-        if (!key || !tt_mem_writable(key, sizeof(void *))) return E_POINTER;
-        *key = nullptr;
+        if (!zero_out(key)) return E_POINTER;
         if (!inner_ || !inner_->ptr) return E_UNEXPECTED_;
         ComBoxPin ipin(inner_);
         if (!tt_probe_com_slots(ipin.ptr(), {9})) return E_UNEXPECTED_;
@@ -18778,8 +18703,7 @@ public:
     HRESULT WINAPI CreateKey(BSTR name, ISpeechDataKey_ **key) override
     {
         SelfPin pin(this);
-        if (!key || !tt_mem_writable(key, sizeof(void *))) return E_POINTER;
-        *key = nullptr;
+        if (!zero_out(key)) return E_POINTER;
         if (!inner_ || !inner_->ptr) return E_UNEXPECTED_;
         ComBoxPin ipin(inner_);
         if (!tt_probe_com_slots(ipin.ptr(), {10})) return E_UNEXPECTED_;
@@ -18817,8 +18741,7 @@ public:
     HRESULT WINAPI EnumKeys(LONG index, BSTR *name) override
     {
         SelfPin pin(this);
-        if (!name || !tt_mem_writable(name, sizeof(BSTR))) return E_POINTER;
-        *name = nullptr;
+        if (!zero_out(name)) return E_POINTER;
         if (index < 0) return E_INVALIDARG;
         if (!inner_ || !inner_->ptr) return E_UNEXPECTED_;
         ComBoxPin ipin(inner_);
@@ -18839,8 +18762,7 @@ public:
     HRESULT WINAPI EnumValues(LONG index, BSTR *value) override
     {
         SelfPin pin(this);
-        if (!value || !tt_mem_writable(value, sizeof(BSTR))) return E_POINTER;
-        *value = nullptr;
+        if (!zero_out(value)) return E_POINTER;
         if (index < 0) return E_INVALIDARG;
         if (!inner_ || !inner_->ptr) return E_UNEXPECTED_;
         ComBoxPin ipin(inner_);
@@ -18871,7 +18793,7 @@ class SpObjectTokenCategoryObj final : public tt::Com<SpObjectTokenCategoryObj, 
         SpObjectTokenCategoryObj *p_;
     public:
         explicit SpeechCatTearOff(SpObjectTokenCategoryObj *p) : p_(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG   WINAPI AddRef() override { return p_->AddRef(); }
         ULONG   WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
@@ -18901,47 +18823,42 @@ class SpObjectTokenCategoryObj final : public tt::Com<SpObjectTokenCategoryObj, 
         }
         HRESULT WINAPI get_Id(BSTR *id) override
         {
-            if (!id || !tt_mem_writable(id, sizeof(BSTR))) return E_POINTER;
-            *id = nullptr;
+            if (!zero_out(id)) return E_POINTER;
             WCHAR *w = nullptr; HRESULT hr = p_->GetId(&w);
             if (hr < 0) return hr;
             BSTR b = tt_SysAllocString(w);
             tt_CoTaskMemFree(w);
             if (!b) return E_OUTOFMEMORY;
-            *id = b;
+            if (!p4_poke(id, b)) { tt_SysFreeString(b); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI put_Default(BSTR token) override { return p_->SetDefaultTokenId(token); }
         HRESULT WINAPI get_Default(BSTR *token) override
         {
-            if (!token || !tt_mem_writable(token, sizeof(BSTR))) return E_POINTER;
-            *token = nullptr;
+            if (!zero_out(token)) return E_POINTER;
             WCHAR *w = nullptr; HRESULT hr = p_->GetDefaultTokenId(&w);
             if (hr < 0) return hr;
             BSTR b = tt_SysAllocString(w);
             tt_CoTaskMemFree(w);
             if (!b) return E_OUTOFMEMORY;
-            *token = b;
+            if (!p4_poke(token, b)) { tt_SysFreeString(b); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI SetId(BSTR id, VARIANT_BOOL created) override { return p_->SetId(id, created ? TRUE : FALSE); }
         HRESULT WINAPI GetDataKey(LONG location, ISpeechDataKey_ **key) override
         {
-            if (!key || !tt_mem_writable(key, sizeof(void *))) return E_POINTER;
-            *key = nullptr;
+            if (!zero_out(key)) return E_POINTER;
             ISpDataKey_ *dk = nullptr;
             HRESULT hr = p_->GetDataKey((DWORD)location, &dk);
             if (hr < 0 || !dk) return hr < 0 ? hr : E_FAIL;
             auto *w = new (std::nothrow) SpeechDataKeyObj(dk);
             dk->Release();
             if (!w) return E_OUTOFMEMORY;
-            *key = static_cast<ISpeechDataKey_ *>(w);
-            return S_OK;
+            return p4_publish_owned(key, static_cast<ISpeechDataKey_ *>(w));
         }
         HRESULT WINAPI EnumerateTokens(BSTR req, BSTR opt, IUnknown **tokens) override
         {
-            if (!tokens || !tt_mem_writable(tokens, sizeof(void *))) return E_POINTER;
-            *tokens = nullptr;
+            if (!zero_out(tokens)) return E_POINTER;
             IEnumSpObjectTokens_ *en = nullptr;
             HRESULT hr = p_->EnumTokens(req, opt, &en);
             if (hr < 0 || !en) return hr < 0 ? hr : E_FAIL;
@@ -18954,16 +18871,16 @@ class SpObjectTokenCategoryObj final : public tt::Com<SpObjectTokenCategoryObj, 
 public:
     ~SpObjectTokenCategoryObj() { pthread_mutex_destroy(&mu_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_ISpDataKey_ || *riid == IID_ISpObjectTokenCategory_) {
-            AddRef(); *out = static_cast<ISpObjectTokenCategory_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ISpObjectTokenCategory_ *>(this));
         }
         if (*riid == IID_IDispatch_ || *riid == IID_ISpeechObjectTokenCategory_) {
-            AddRef(); *out = static_cast<ISpeechObjectTokenCategory_ *>(&disp_); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ISpeechObjectTokenCategory_ *>(&disp_));
         }
         return tt_com_qi_ftm(static_cast<ISpObjectTokenCategory_ *>(this), *riid, out);
     }
@@ -19023,11 +18940,10 @@ public:
         std::u16string u = cat_id_;
         pthread_mutex_unlock(&mu_);
         if (!init) return SPERR_UNINITIALIZED_;
-        if (!out || !tt_mem_writable(out, sizeof(WCHAR *))) return E_POINTER;
-        *out = nullptr;
+        if (!zero_out(out)) return E_POINTER;
         WCHAR *p = alloc_cotask_wstr(u);
         if (!p) return E_OUTOFMEMORY;
-        *out = p;
+        if (!p4_poke(out, p)) { tt_CoTaskMemFree(p); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetDataKey(DWORD, ISpDataKey_ **pp) override
@@ -19038,14 +18954,13 @@ public:
         std::u16string u = cat_id_;
         pthread_mutex_unlock(&mu_);
         if (!init) return SPERR_UNINITIALIZED_;
-        if (!pp || !tt_mem_writable(pp, sizeof(ISpDataKey_ *))) return E_POINTER;
-        *pp = nullptr;
+        if (!zero_out(pp)) return E_POINTER;
         if (synth) { /* no backing registry key: in-memory category key */
             auto nd = make_shared_nothrow<SpDataKeyNode>();
             if (!nd) return E_OUTOFMEMORY;
             auto *o = new (std::nothrow) SpDataKeyObj(std::move(nd));
-            *pp = o;
-            return o ? S_OK : E_OUTOFMEMORY;
+            if (!o) return E_OUTOFMEMORY;
+            return p4_publish_owned(pp, o);
         }
         HANDLE root = nullptr; std::u16string sub;
         if (!sp_parse_reg_path(u, &root, &sub)) return SPERR_INVALID_REGISTRY_KEY_;
@@ -19054,9 +18969,8 @@ public:
         if (err == 5) err = sp_reg_open(root, reinterpret_cast<const WCHAR *>(sub.c_str()), SP_KEY_READ_, &hk);
         if (err != 0) return sp_reg_err_to_hr(err);
         auto *o = new (std::nothrow) SpDataKeyObj(hk, false);
-        if (!o) { sp_reg_close(hk); *pp = nullptr; return E_OUTOFMEMORY; }
-        *pp = o;
-        return S_OK;
+        if (!o) { sp_reg_close(hk); return E_OUTOFMEMORY; }
+        return p4_publish_owned(pp, o);
     }
     HRESULT WINAPI EnumTokens(const WCHAR *req, const WCHAR *opt, IEnumSpObjectTokens_ **pp) override
     {
@@ -19065,9 +18979,9 @@ public:
         std::u16string cid = cat_id_;
         pthread_mutex_unlock(&mu_);
         if (!init) return SPERR_UNINITIALIZED_;
-        if (!pp || !tt_mem_writable(pp, sizeof(IEnumSpObjectTokens_ *))) return E_POINTER;
+        if (!zero_out(pp)) return E_POINTER;
         auto *e = new (std::nothrow) SpObjectTokenEnumObj();
-        if (!e) { *pp = nullptr; return E_OUTOFMEMORY; }
+        if (!e) return E_OUTOFMEMORY;
         HRESULT hr = e->SetAttribs(req, opt);
         if (hr < 0) { e->Release(); return hr; }
         static const WCHAR kTokens[] = { 'T','o','k','e','n','s',0 };
@@ -19105,8 +19019,7 @@ public:
         } else {
             e->Sort(nullptr);
         }
-        *pp = e;
-        return S_OK;
+        return p4_publish_owned(pp, e);
     }
     HRESULT WINAPI SetDefaultTokenId(const WCHAR *id) override
     {
@@ -19128,12 +19041,11 @@ public:
         std::u16string cid = cat_id_;
         pthread_mutex_unlock(&mu_);
         if (!init) return SPERR_UNINITIALIZED_;
-        if (!out || !tt_mem_writable(out, sizeof(WCHAR *))) return E_POINTER;
-        *out = nullptr;
+        if (!zero_out(out)) return E_POINTER;
         if (!u.empty()) {
             WCHAR *p = alloc_cotask_wstr(u);
             if (!p) return E_OUTOFMEMORY;
-            *out = p;
+            if (!p4_poke(out, p)) { tt_CoTaskMemFree(p); return E_POINTER; }
             return S_OK;
         }
         static const WCHAR kDef[] = { 'D','e','f','a','u','l','t','T','o','k','e','n','I','d',0 };
@@ -19143,13 +19055,13 @@ public:
         if (sp_is_spcat_voices(cid)) {
             WCHAR *p = alloc_cotask_wstr(sp_default_voice_id());
             if (!p) return E_OUTOFMEMORY;
-            *out = p;
+            if (!p4_poke(out, p)) { tt_CoTaskMemFree(p); return E_POINTER; }
             return S_OK;
         }
         if (sp_is_spcat_audioout(cid)) {
             WCHAR *p = alloc_cotask_wstr(sp_default_audioout_id());
             if (!p) return E_OUTOFMEMORY;
-            *out = p;
+            if (!p4_poke(out, p)) { tt_CoTaskMemFree(p); return E_POINTER; }
             return S_OK;
         }
         return SPERR_NOT_FOUND_;
@@ -19168,7 +19080,7 @@ class SpObjectTokenObj final : public tt::Com<SpObjectTokenObj, ISpObjectToken_>
         SpObjectTokenObj *p_;
     public:
         explicit SpeechTokenTearOff(SpObjectTokenObj *p) : p_(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
@@ -19227,22 +19139,19 @@ class SpObjectTokenObj final : public tt::Com<SpObjectTokenObj, ISpObjectToken_>
             BSTR b = tt_SysAllocString(w);
             tt_CoTaskMemFree(w);
             if (!b) return E_OUTOFMEMORY;
-            *id = b;
+            if (!p4_poke(id, b)) { tt_SysFreeString(b); return E_POINTER; }
             return S_OK;
         }
-        HRESULT WINAPI get_DataKey(IUnknown **k) override
+        HRESULT WINAPI TT_NOSP get_DataKey(IUnknown **k) override
         {
-            if (!k || !tt_mem_writable(k, sizeof(void *))) return E_POINTER;
-            *k = nullptr;
+            if (!zero_out(k)) return E_POINTER;
             auto *dk = new (std::nothrow) SpeechDataKeyObj(static_cast<ISpDataKey_ *>(p_));
             if (!dk) return E_OUTOFMEMORY;
-            *k = static_cast<ISpeechDataKey_ *>(dk);
-            return S_OK;
+            return p4_publish_owned(k, static_cast<ISpeechDataKey_ *>(dk));
         }
         HRESULT WINAPI get_Category(IUnknown **c) override
         {
-            if (!c || !tt_mem_writable(c, sizeof(void *))) return E_POINTER;
-            *c = nullptr;
+            if (!zero_out(c)) return E_POINTER;
             std::u16string cid;
             pthread_mutex_lock(&p_->mu_);
             bool init = p_->initialized_;
@@ -19275,7 +19184,7 @@ class SpObjectTokenObj final : public tt::Com<SpObjectTokenObj, ISpObjectToken_>
             BSTR b = tt_SysAllocString(w);
             tt_CoTaskMemFree(w);
             if (!b) return E_OUTOFMEMORY;
-            *desc = b;
+            if (!p4_poke(desc, b)) { tt_SysFreeString(b); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI SetId(BSTR id, BSTR cat, VARIANT_BOOL create) override
@@ -19296,7 +19205,7 @@ class SpObjectTokenObj final : public tt::Com<SpObjectTokenObj, ISpObjectToken_>
             BSTR b = tt_SysAllocString(w);
             tt_CoTaskMemFree(w);
             if (!b) return E_OUTOFMEMORY;
-            *val = b;
+            if (!p4_poke(val, b)) { tt_SysFreeString(b); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI CreateInstance(IUnknown *outer, DWORD ctx, IUnknown **obj) override
@@ -19306,8 +19215,7 @@ class SpObjectTokenObj final : public tt::Com<SpObjectTokenObj, ISpObjectToken_>
         HRESULT WINAPI Remove(BSTR) override { return p_->Remove(nullptr); }
         HRESULT WINAPI GetStorageFileName(BSTR clsid, BSTR key, BSTR name, DWORD folder, BSTR *p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
-            *p = nullptr;
+            if (!zero_out(p)) return E_POINTER;
             GUID g{};
             (void)clsid;
             WCHAR *w = nullptr;
@@ -19316,7 +19224,7 @@ class SpObjectTokenObj final : public tt::Com<SpObjectTokenObj, ISpObjectToken_>
             BSTR b = tt_SysAllocString(w);
             tt_CoTaskMemFree(w);
             if (!b) return E_OUTOFMEMORY;
-            *p = b;
+            if (!p4_poke(p, b)) { tt_SysFreeString(b); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI RemoveStorageFileName(BSTR, BSTR, VARIANT_BOOL) override { return S_OK; }
@@ -19361,16 +19269,16 @@ public:
         key_.reset_key(nullptr, false, sp_make_synthetic_voice_node());
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_ISpDataKey_ || *riid == IID_ISpObjectToken_) {
-            AddRef(); *out = static_cast<ISpObjectToken_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ISpObjectToken_ *>(this));
         }
         if (*riid == IID_IDispatch_ || *riid == IID_ISpeechObjectToken_) {
-            AddRef(); *out = static_cast<ISpeechObjectToken_ *>(&disp_); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ISpeechObjectToken_ *>(&disp_));
         }
         return tt_com_qi_ftm(static_cast<ISpObjectToken_ *>(this), *riid, out);
     }
@@ -19446,11 +19354,10 @@ public:
         std::u16string t = tok_id_;
         pthread_mutex_unlock(&mu_);
         if (!init) return SPERR_UNINITIALIZED_;
-        if (!out || !tt_mem_writable(out, sizeof(WCHAR *))) return E_POINTER;
-        *out = nullptr;
+        if (!zero_out(out)) return E_POINTER;
         WCHAR *p = alloc_cotask_wstr(t);
         if (!p) return E_OUTOFMEMORY;
-        *out = p;
+        if (!p4_poke(out, p)) { tt_CoTaskMemFree(p); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetCategory(ISpObjectTokenCategory_ **pp) override
@@ -19461,20 +19368,17 @@ public:
         pthread_mutex_unlock(&mu_);
         if (!init) return SPERR_UNINITIALIZED_;
         if (c.empty()) return pp ? SPERR_INVALID_REGISTRY_KEY_ : E_POINTER;
-        if (!pp || !tt_mem_writable(pp, sizeof(ISpObjectTokenCategory_ *))) return E_POINTER;
-        *pp = nullptr;
+        if (!zero_out(pp)) return E_POINTER;
         auto *cat = new (std::nothrow) SpObjectTokenCategoryObj();
         if (!cat) return E_OUTOFMEMORY;
         HRESULT hr = cat->SetId(reinterpret_cast<const WCHAR *>(c.c_str()), FALSE);
         if (hr < 0) { cat->Release(); return hr; }
-        *pp = cat;
-        return S_OK;
+        return p4_publish_owned(pp, cat);
     }
     HRESULT WINAPI CreateInstance(IUnknown *outer, DWORD dwClsContext, const GUID &riid, void **out) override
     {
         SelfPin pin(this);
-        if (!tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID)) || !out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID)) || !zero_out(out)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         bool init = initialized_;
         bool synth = synthetic_;
@@ -19516,8 +19420,7 @@ public:
     }
     HRESULT WINAPI GetStorageFileName(const GUID &, const WCHAR *key, const WCHAR *name, ULONG, WCHAR **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(WCHAR *))) return E_POINTER;
-        *out = nullptr;
+        if (!zero_out(out)) return E_POINTER;
         std::u16string ks, ns;
         if (!safe_read_wstr(key, &ks, false) || ks.empty()) return E_INVALIDARG;
         if (!safe_read_wstr(name, &ns, true)) return E_INVALIDARG;
@@ -19525,7 +19428,7 @@ public:
         path += ns.empty() ? ks : ns;
         WCHAR *res = alloc_cotask_wstr(path);
         if (!res) return E_OUTOFMEMORY;
-        *out = res;
+        if (!p4_poke(out, res)) { tt_CoTaskMemFree(res); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI RemoveStorageFileName(const GUID &, const WCHAR *, BOOL) override { return S_OK; }
@@ -19611,13 +19514,13 @@ public:
         return r;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IServiceProvider_ || *riid == IID_ISpResourceManager_) {
-            AddRef(); *out = static_cast<ISpResourceManager_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ISpResourceManager_ *>(this));
         }
         return tt_com_qi_ftm(static_cast<ISpResourceManager_ *>(this), *riid, out);
     }
@@ -19625,8 +19528,7 @@ public:
     {
         SelfPin pin(this);
         if (!tt_mem_readable(tt_refiid_ptr(svc), sizeof(GUID)) || !tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID))) return E_INVALIDARG;
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!zero_out(out)) return E_POINTER;
         GUID svc_id{};
         memcpy(&svc_id, tt_refiid_ptr(svc), sizeof(GUID));
         GUID req_iid{};
@@ -19669,8 +19571,7 @@ public:
         SelfPin pin(this);
         if (!tt_mem_readable(tt_refiid_ptr(svc), sizeof(GUID)) || !tt_mem_readable(tt_refiid_ptr(clsid), sizeof(GUID)) || !tt_mem_readable(tt_refiid_ptr(iid), sizeof(GUID)))
             return E_INVALIDARG;
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!zero_out(out)) return E_POINTER;
         GUID svc_id{}, cls_id{}, req_iid{};
         memcpy(&svc_id, tt_refiid_ptr(svc), sizeof(GUID));
         memcpy(&cls_id, tt_refiid_ptr(clsid), sizeof(GUID));
@@ -19771,13 +19672,13 @@ class SpAudioFormatObj final : public tt::Com<SpAudioFormatObj, ISpeechAudioForm
     LONG type_ = 22; /* SAFT22kHz16BitMono */
     std::u16string guid_str_ = u"{C31ADBAE-527F-4FF5-A230-F62BB61FF70C}";
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_) {
-            AddRef(); *out = static_cast<ISpeechAudioFormat_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ISpeechAudioFormat_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -19789,7 +19690,7 @@ public:
     HRESULT WINAPI put_Type(LONG t) override { type_ = t; return S_OK; }
     HRESULT WINAPI get_Guid(BSTR *g) override { return copy_bstr_out(guid_str_, g); }
     HRESULT WINAPI put_Guid(BSTR g) override { std::u16string s; if (!safe_read_wstr(g, &s, false)) return E_INVALIDARG; guid_str_ = std::move(s); return S_OK; }
-    HRESULT WINAPI GetWaveFormatEx(IUnknown **wf) override { if (!wf || !tt_mem_writable(wf, sizeof(void *))) return E_POINTER; *wf = nullptr; return S_FALSE; }
+    HRESULT WINAPI GetWaveFormatEx(IUnknown **wf) override { if (!zero_out(wf)) return E_POINTER; return S_FALSE; }
     HRESULT WINAPI SetWaveFormatEx(IUnknown *) override { return S_OK; }
 };
 
@@ -19819,20 +19720,19 @@ class SpStreamObj final : public tt::LiveCom<SpStreamObj, ISpStream_> {
         SpStreamObj *p_;
     public:
         explicit SpeechFileTearOff(SpStreamObj *p) : p_(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
         HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
         HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
         HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
-        HRESULT WINAPI get_Format(IUnknown **f) override
+        HRESULT WINAPI TT_NOSP get_Format(IUnknown **f) override
         {
             if (!f || !tt_mem_writable(f, sizeof(void *))) return E_POINTER;
             auto *af = new (std::nothrow) SpAudioFormatObj();
-            if (!af) { *f = nullptr; return E_OUTOFMEMORY; }
-            *f = static_cast<IUnknown *>(af);
-            return S_OK;
+            if (!af) { (void)zero_out(f); return E_OUTOFMEMORY; }
+            return p4_publish_owned(f, static_cast<IUnknown *>(af));
         }
         HRESULT WINAPI putref_Format(IUnknown *) override { return S_OK; }
         HRESULT WINAPI Read(VARIANT *buf, LONG, LONG *rd) override
@@ -19895,17 +19795,17 @@ public:
     }
     ~SpStreamObj() { pthread_mutex_destroy(&mu_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_ISequentialStream_ || *riid == IID_IStream_ ||
             *riid == IID_ISpStreamFormat_ || *riid == IID_ISpStream_) {
-            AddRef(); *out = static_cast<ISpStream_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ISpStream_ *>(this));
         }
         if (is_file_stream_ && (*riid == IID_IDispatch_ || *riid == IID_ISpeechBaseStream_ || *riid == IID_ISpeechFileStream_)) {
-            AddRef(); *out = static_cast<ISpeechFileStream_ *>(&file_disp_); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ISpeechFileStream_ *>(&file_disp_));
         }
         return tt_com_qi_ftm(static_cast<ISpStream_ *>(this), *riid, out);
     }
@@ -20192,15 +20092,13 @@ public:
     HRESULT WINAPI Clone(IStream_ **pp) override
     {
         /* Win11 26100 (S149-RP-04): ISpStream::Clone is not implemented. */
-        if (pp && !tt_mem_writable(pp, sizeof(void *))) return STG_E_INVALIDPOINTER_;
-        if (pp) *pp = nullptr;
+        if (pp && !zero_out(pp)) return STG_E_INVALIDPOINTER_;
         return E_NOTIMPL;
     }
     HRESULT WINAPI GetFormat(GUID *fmt, WAVEFORMATEX_ **wave) override
     {
-        if (!fmt || !tt_mem_writable(fmt, sizeof(GUID)) || !wave || !tt_mem_writable(wave, sizeof(WAVEFORMATEX_ *)))
+        if (!fmt || !tt_mem_writable(fmt, sizeof(GUID)) || !zero_out(wave))
             return E_POINTER;
-        *wave = nullptr;
         GUID fid{};
         std::vector<uint8_t> blob;
         pthread_mutex_lock(&mu_);
@@ -20210,14 +20108,12 @@ public:
         blob = wfx_blob_;
         pthread_mutex_unlock(&mu_);
         if (blob.empty()) {
-            *fmt = fid;
-            *wave = nullptr;
+            if (!tt_poke_copy(fmt, &fid, sizeof(fid)) || !zero_out(wave)) return E_POINTER;
             return S_OK;
         }
         WAVEFORMATEX_ *copy = alloc_wfx_blob(blob);
-        if (!copy) { *wave = nullptr; return E_OUTOFMEMORY; }
-        *fmt = fid;
-        *wave = copy;
+        if (!copy) { (void)zero_out(wave); return E_OUTOFMEMORY; }
+        if (!tt_poke_copy(fmt, &fid, sizeof(fid)) || !p4_poke(wave, copy)) { tt_CoTaskMemFree(copy); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI SetBaseStream(IStream_ *s, const GUID &fmt, const WAVEFORMATEX_ *w) override
@@ -20252,8 +20148,7 @@ public:
     HRESULT WINAPI GetBaseStream(IStream_ **s) override
     {
         SelfPin pin(this);
-        if (!s || !tt_mem_writable(s, sizeof(IStream_ *))) return E_POINTER;
-        *s = nullptr;
+        if (!zero_out(s)) return E_POINTER;
         ComBox<IStream_> b;
         HRESULT st = snap_open_stream(&b);
         if (st < 0) return st;
@@ -20386,7 +20281,7 @@ class SpMMAudioObj final : public tt::Com<SpMMAudioObj, ISpMMSysAudio_> {
         SpMMAudioObj *p_;
     public:
         explicit EvSrcTearOff(SpMMAudioObj *p) : p_(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI SetNotifySink(IUnknown *s) override { SelfPin pin(p_); return p_->evq_.set_notify_sink(s); }
@@ -20405,7 +20300,7 @@ class SpMMAudioObj final : public tt::Com<SpMMAudioObj, ISpMMSysAudio_> {
         SpMMAudioObj *p_;
     public:
         explicit EvSinkTearOff(SpMMAudioObj *p) : p_(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI AddEvents(const void *evs, ULONG count) override
@@ -20434,7 +20329,7 @@ class SpMMAudioObj final : public tt::Com<SpMMAudioObj, ISpMMSysAudio_> {
         SpMMAudioObj *p_;
     public:
         explicit WithTokTearOff(SpMMAudioObj *p) : p_(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI SetObjectToken(ISpObjectToken_ *tok) override
@@ -20450,8 +20345,7 @@ class SpMMAudioObj final : public tt::Com<SpMMAudioObj, ISpMMSysAudio_> {
         HRESULT WINAPI GetObjectToken(ISpObjectToken_ **tok) override
         {
             SelfPin pin(p_);
-            if (!tok || !tt_mem_writable(tok, sizeof(ISpObjectToken_ *))) return E_POINTER;
-            *tok = nullptr;
+            if (!zero_out(tok)) return E_POINTER;
             pthread_mutex_lock(&p_->mu_); ComBox<ISpObjectToken_> b = p_->token_; pthread_mutex_unlock(&p_->mu_);
             ComBoxPin b_pin(std::move(b));
             if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
@@ -20515,27 +20409,25 @@ public:
         pthread_mutex_destroy(&mu_);
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
-        if (*riid == IID_IUnknown || *riid == IID_ISequentialStream_ || *riid == IID_IStream_ ||
-            *riid == IID_ISpStreamFormat_ || *riid == IID_ISpAudio_ || *riid == IID_ISpMMSysAudio_) {
-            AddRef(); *out = static_cast<ISpMMSysAudio_ *>(this); return S_OK;
+        tt::IUnknown *iface = nullptr;
+        if (guid_eq_fast(*riid, IID_IUnknown) || guid_eq_fast(*riid, IID_ISequentialStream_) || guid_eq_fast(*riid, IID_IStream_) ||
+            guid_eq_fast(*riid, IID_ISpStreamFormat_) || guid_eq_fast(*riid, IID_ISpAudio_) || guid_eq_fast(*riid, IID_ISpMMSysAudio_)) {
+            iface = static_cast<ISpMMSysAudio_ *>(this);
+        } else if (guid_eq_fast(*riid, IID_ISpNotifySource_) || guid_eq_fast(*riid, IID_ISpEventSource_)) {
+            iface = static_cast<ISpEventSource_ *>(&ev_src_);
+        } else if (guid_eq_fast(*riid, IID_ISpEventSink_)) {
+            iface = static_cast<ISpEventSink_ *>(&ev_sink_);
+        } else if (guid_eq_fast(*riid, IID_ISpObjectWithToken_)) {
+            iface = static_cast<ISpObjectWithToken_ *>(&with_tok_);
+        } else if (guid_eq_fast(*riid, IID_IDispatch_)) {
+            iface = static_cast<IDispatch *>(&disp_);
         }
-        if (*riid == IID_ISpNotifySource_ || *riid == IID_ISpEventSource_) {
-            AddRef(); *out = static_cast<ISpEventSource_ *>(&ev_src_); return S_OK;
-        }
-        if (*riid == IID_ISpEventSink_) {
-            AddRef(); *out = static_cast<ISpEventSink_ *>(&ev_sink_); return S_OK;
-        }
-        if (*riid == IID_ISpObjectWithToken_) {
-            AddRef(); *out = static_cast<ISpObjectWithToken_ *>(&with_tok_); return S_OK;
-        }
-        if (*riid == IID_IDispatch_) {
-            AddRef(); *out = static_cast<IDispatch *>(&disp_); return S_OK;
-        }
+        if (iface) return p4_publish_addref(this, out, iface);
         return tt_com_qi_ftm(static_cast<ISpMMSysAudio_ *>(this), *riid, out);
     }
     HRESULT WINAPI Read(void *, ULONG, ULONG *r) override
@@ -20604,20 +20496,19 @@ public:
     HRESULT WINAPI Stat(STATSTG_ *st, DWORD) override { if (!st || !tt_mem_writable(st, sizeof(STATSTG_))) return STG_E_INVALIDPOINTER_; memset(st, 0, sizeof(*st)); st->type = 2; return S_OK; }
     HRESULT WINAPI Clone(IStream_ **pp) override
     {
-        if (pp && !tt_mem_writable(pp, sizeof(void *))) return STG_E_INVALIDPOINTER_;
-        if (pp) *pp = nullptr;
+        if (pp && !zero_out(pp)) return STG_E_INVALIDPOINTER_;
         return E_NOTIMPL;
     }
-    HRESULT WINAPI GetFormat(GUID *fmt, WAVEFORMATEX_ **wave) override
+    [[gnu::noinline]] HRESULT WINAPI GetFormat(GUID *fmt, WAVEFORMATEX_ **wave) override
     {
-        if (!fmt || !tt_mem_writable(fmt, sizeof(GUID)) || !wave || !tt_mem_writable(wave, sizeof(WAVEFORMATEX_ *))) return E_POINTER;
+        if (!fmt || !tt_mem_writable(fmt, sizeof(GUID)) || !zero_out(wave)) return E_POINTER;
         GUID fid{};
         std::vector<uint8_t> blob;
         pthread_mutex_lock(&mu_); fid = fmt_id_; blob = wfx_blob_; pthread_mutex_unlock(&mu_);
         WAVEFORMATEX_ *c = alloc_wfx_blob(blob);
-        if (!c) { *wave = nullptr; return E_OUTOFMEMORY; }
-        *fmt = fid;
-        *wave = c; return S_OK;
+        if (!c) { (void)zero_out(wave); return E_OUTOFMEMORY; }
+        if (!tt_poke_copy(fmt, &fid, sizeof(fid)) || !p4_poke(wave, c)) { tt_CoTaskMemFree(c); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI SetState(DWORD s, ULONGLONG) override
     {
@@ -20704,7 +20595,7 @@ public:
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
-    HRESULT WINAPI GetMMHandle(void **h) override { if (!h || !tt_mem_writable(h, sizeof(void *))) return E_POINTER; *h = nullptr; return E_FAIL; }
+    HRESULT WINAPI GetMMHandle(void **h) override { if (!zero_out(h)) return E_POINTER; return E_FAIL; }
     HRESULT WINAPI GetLineId(UINT *id) override { if (!id || !tt_mem_writable(id, sizeof(UINT))) return E_POINTER; pthread_mutex_lock(&mu_); UINT v = line_id_; pthread_mutex_unlock(&mu_); *id = v; return S_OK; }
     HRESULT WINAPI SetLineId(UINT id) override { pthread_mutex_lock(&mu_); line_id_ = id; pthread_mutex_unlock(&mu_); return S_OK; }
 };
@@ -20848,13 +20739,13 @@ public:
     }
     ~SpTTSEngineSiteObj() { pthread_mutex_destroy(&mu_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_ISpEventSink_ || *riid == IID_ISpTTSEngineSite_) {
-            AddRef(); *out = static_cast<ISpTTSEngineSite_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ISpTTSEngineSite_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -21268,13 +21159,13 @@ class SpVoiceStatusObj final : public tt::Com<SpVoiceStatusObj, ISpeechVoiceStat
     SPVOICESTATUS_ st_{};
 public:
     explicit SpVoiceStatusObj(const SPVOICESTATUS_ &st) : st_(st) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_) {
-            AddRef(); *out = static_cast<ISpeechVoiceStatus_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ISpeechVoiceStatus_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -21812,7 +21703,7 @@ class SpVoiceObj final : public ISpVoice_ {
         SpVoiceObj *p_;
     public:
         explicit SpeechVoiceTearOff(SpVoiceObj *p) : p_(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override
@@ -21821,15 +21712,13 @@ class SpVoiceObj final : public ISpVoice_ {
             *n = 1;
             return S_OK;
         }
-        HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override
+        HRESULT WINAPI TT_NOSP GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override
         {
-            if (!ti || !tt_mem_writable(ti, sizeof(ITypeInfo *))) return E_POINTER;
-            *ti = nullptr;
+            if (!zero_out(ti)) return E_POINTER;
             if (i != 0) return DISP_E_BADINDEX_;
             auto *o = new (std::nothrow) SpSimpleTypeInfoObj(IID_ISpeechVoice_);
             if (!o) return E_OUTOFMEMORY;
-            *ti = static_cast<ITypeInfo *>(o);
-            return S_OK;
+            return p4_publish_owned(ti, static_cast<ITypeInfo *>(o));
         }
         HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override
         {
@@ -22004,15 +21893,13 @@ class SpVoiceObj final : public ISpVoice_ {
         }
         HRESULT WINAPI get_Status(IUnknown **s) override
         {
-            if (!s || !tt_mem_writable(s, sizeof(void *))) return E_POINTER;
-            *s = nullptr;
+            if (!zero_out(s)) return E_POINTER;
             SPVOICESTATUS_ st{};
             HRESULT hr = p_->GetStatus(&st, nullptr);
             if (hr < 0) return hr;
             auto *o = new (std::nothrow) SpVoiceStatusObj(st);
             if (!o) return E_OUTOFMEMORY;
-            *s = static_cast<IUnknown *>(o);
-            return S_OK;
+            return p4_publish_owned(s, static_cast<IUnknown *>(o));
         }
         HRESULT WINAPI get_Voice(IUnknown **v) override
         {
@@ -22051,8 +21938,7 @@ class SpVoiceObj final : public ISpVoice_ {
         HRESULT WINAPI get_AudioOutput(IUnknown **o) override
         {
             SelfPin pin(p_);
-            if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
-            *o = nullptr;
+            if (!zero_out(o)) return E_POINTER;
             ISpObjectToken_ *tok = nullptr;
             HRESULT hr = p_->GetOutputObjectToken(&tok);
             if (hr < 0 || !tok) return hr < 0 ? hr : S_OK;
@@ -22073,8 +21959,7 @@ class SpVoiceObj final : public ISpVoice_ {
         HRESULT WINAPI get_AudioOutputStream(ISpeechBaseStream_ **o) override
         {
             SelfPin pin(p_);
-            if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
-            *o = nullptr;
+            if (!zero_out(o)) return E_POINTER;
             ISpStreamFormat_ *s = nullptr;
             HRESULT hr = p_->GetOutputStream(&s);
             if (hr < 0 || !s) return hr < 0 ? hr : S_OK;
@@ -22166,8 +22051,7 @@ class SpVoiceObj final : public ISpVoice_ {
         }
         HRESULT WINAPI GetVoices(BSTR req, BSTR opt, IUnknown **t) override
         {
-            if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER;
-            *t = nullptr;
+            if (!zero_out(t)) return E_POINTER;
             auto *cat = new (std::nothrow) SpObjectTokenCategoryObj();
             if (!cat) return E_OUTOFMEMORY;
             static constexpr char16_t kVoicesCat[] = u"HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices";
@@ -22181,13 +22065,11 @@ class SpVoiceObj final : public ISpVoice_ {
             hr = en->QueryInterface(IID_ISpeechObjectTokens_, (void **)&st);
             en->Release();
             if (hr < 0) return hr;
-            *t = static_cast<IUnknown *>(st);
-            return S_OK;
+            return p4_publish_owned(t, static_cast<IUnknown *>(st));
         }
         HRESULT WINAPI GetAudioOutputs(BSTR req, BSTR opt, IUnknown **t) override
         {
-            if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER;
-            *t = nullptr;
+            if (!zero_out(t)) return E_POINTER;
             auto *cat = new (std::nothrow) SpObjectTokenCategoryObj();
             if (!cat) return E_OUTOFMEMORY;
             static constexpr char16_t kAudioOutCat[] = u"HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\AudioOutput";
@@ -22202,15 +22084,13 @@ class SpVoiceObj final : public ISpVoice_ {
                 hr = empty->QueryInterface(IID_ISpeechObjectTokens_, (void **)&st);
                 empty->Release();
                 if (hr < 0) return hr;
-                *t = static_cast<IUnknown *>(st);
-                return S_OK;
+                return p4_publish_owned(t, static_cast<IUnknown *>(st));
             }
             ISpeechObjectTokens_ *st = nullptr;
             hr = en->QueryInterface(IID_ISpeechObjectTokens_, (void **)&st);
             en->Release();
             if (hr < 0) return hr;
-            *t = static_cast<IUnknown *>(st);
-            return S_OK;
+            return p4_publish_owned(t, static_cast<IUnknown *>(st));
         }
         HRESULT WINAPI WaitUntilDone(LONG ms, VARIANT_BOOL *done) override
         {
@@ -22232,21 +22112,19 @@ class SpVoiceObj final : public ISpVoice_ {
         SpVoiceObj *p_;
     public:
         explicit ConnPtContainerTearOff(SpVoiceObj *p) : p_(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
-        virtual HRESULT WINAPI EnumConnectionPoints(void **ppEnum)
+        virtual HRESULT WINAPI TT_NOSP EnumConnectionPoints(void **ppEnum)
         {
             if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
             auto *en = new (std::nothrow) SingleEnumCPObj(nullptr, true);
-            if (!en) { *ppEnum = nullptr; return E_OUTOFMEMORY; }
-            *ppEnum = static_cast<IEnumConnectionPoints_ *>(en);
-            return S_OK;
+            if (!en) { (void)zero_out(ppEnum); return E_OUTOFMEMORY; }
+            return p4_publish_owned(ppEnum, static_cast<IEnumConnectionPoints_ *>(en));
         }
         virtual HRESULT WINAPI FindConnectionPoint(const GUID &riid, void **ppCP)
         {
-            if (!ppCP || !tt_mem_writable(ppCP, sizeof(void *))) return E_POINTER;
-            *ppCP = nullptr;
+            if (!zero_out(ppCP)) return E_POINTER;
             if (!tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID))) return E_POINTER;
             return (HRESULT)0x80040200; /* CONNECT_E_NOCONNECTION */
         }
@@ -22287,20 +22165,20 @@ public:
         return (ULONG)r;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         static const GUID kIID_ICPC = { 0xb196b284, 0xbab4, 0x101a, { 0xb6,0x9c,0x00,0xaa,0x00,0x34,0x1d,0x07 } };
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_ISpNotifySource_ || *riid == IID_ISpEventSource_ || *riid == IID_ISpVoice_) {
-            AddRef(); *out = static_cast<ISpVoice_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ISpVoice_ *>(this));
         }
         if (*riid == IID_IDispatch_ || *riid == IID_ISpeechVoice_) {
-            AddRef(); *out = static_cast<ISpeechVoice_ *>(&disp_); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ISpeechVoice_ *>(&disp_));
         }
         if (*riid == kIID_ICPC) {
-            AddRef(); *out = static_cast<ConnPtContainerTearOff *>(&cpc_); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ConnPtContainerTearOff *>(&cpc_));
         }
         return tt_com_qi_ftm(static_cast<ISpVoice_ *>(this), *riid, out);
     }
@@ -22364,8 +22242,7 @@ public:
     HRESULT WINAPI GetOutputObjectToken(ISpObjectToken_ **tok) override
     {
         SelfPin pin(this);
-        if (!tok || !tt_mem_writable(tok, sizeof(ISpObjectToken_ *))) return E_POINTER;
-        *tok = nullptr;
+        if (!zero_out(tok)) return E_POINTER;
         ComBox<ISpObjectToken_> b;
         { tt::ScopedLock lk(mu_); b = out_tok_; }
         ComBoxPin b_pin(std::move(b));
@@ -22379,8 +22256,7 @@ public:
     HRESULT WINAPI GetOutputStream(ISpStreamFormat_ **s) override
     {
         SelfPin pin(this);
-        if (!s || !tt_mem_writable(s, sizeof(ISpStreamFormat_ *))) return E_POINTER;
-        *s = nullptr;
+        if (!zero_out(s)) return E_POINTER;
         ComBox<ISpStreamFormat_> b;
         { tt::ScopedLock lk(mu_); b = out_stream_; }
         ComBoxPin b_pin(std::move(b));
@@ -22637,8 +22513,7 @@ public:
     HRESULT WINAPI GetStatus(SPVOICESTATUS_ *st, WCHAR **bm) override
     {
         if (st && !tt_mem_writable(st, sizeof(SPVOICESTATUS_))) return E_POINTER;
-        if (bm && !tt_mem_writable(bm, sizeof(WCHAR *))) return E_POINTER;
-        if (bm) *bm = nullptr;
+        if (bm && !zero_out(bm)) return E_POINTER;
         if (st) {
             ULONG cur = 0, lastq = 0; DWORD rstate = 0; HRESULT lhr = S_OK;
             {
@@ -22768,14 +22643,14 @@ public:
     {
         pthread_mutex_destroy(&mu_);
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_ISpNotifySource_ ||
             *riid == IID_ISpEventSource_ || *riid == IID_ISpRecoContext_) {
-            AddRef(); *out = static_cast<ISpRecoContext_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ISpRecoContext_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -22795,8 +22670,7 @@ public:
     HRESULT WINAPI GetRecognizer(ISpRecognizer_ **recognizer) override
     {
         SelfPin pin(this);
-        if (!recognizer || !tt_mem_writable(recognizer, sizeof(void *))) return E_POINTER;
-        *recognizer = nullptr;
+        if (!zero_out(recognizer)) return E_POINTER;
         ComBox<ISpRecognizer_> r;
         pthread_mutex_lock(&mu_); r = reco_; pthread_mutex_unlock(&mu_);
         ComBoxPin r_pin(std::move(r));
@@ -22810,8 +22684,7 @@ public:
     }
     HRESULT WINAPI CreateGrammar(ULONGLONG, IUnknown **grammar) override
     {
-        if (!grammar || !tt_mem_writable(grammar, sizeof(void *))) return E_POINTER;
-        *grammar = nullptr;
+        if (!zero_out(grammar)) return E_POINTER;
         return SPERR_NOT_FOUND_;
     }
     HRESULT WINAPI GetStatus(SPRECOCONTEXTSTATUS_ *status) override
@@ -22851,8 +22724,7 @@ public:
     {
         if (options && !tt_mem_writable(options, sizeof(DWORD))) return E_POINTER;
         if (format && !tt_mem_writable(format, sizeof(GUID))) return E_POINTER;
-        if (wave && !tt_mem_writable(wave, sizeof(WAVEFORMATEX_ *))) return E_POINTER;
-        if (wave) *wave = nullptr;
+        if (wave && !zero_out(wave)) return E_POINTER;
         DWORD o = 0; GUID g{};
         pthread_mutex_lock(&mu_); o = audio_opts_; g = audio_fmt_; pthread_mutex_unlock(&mu_);
         if (options) *options = o;
@@ -22861,8 +22733,7 @@ public:
     }
     HRESULT WINAPI DeserializeResult(const void *serialized, IUnknown **result) override
     {
-        if (!result || !tt_mem_writable(result, sizeof(void *))) return E_POINTER;
-        *result = nullptr;
+        if (!zero_out(result)) return E_POINTER;
         if (!serialized || !tt_mem_readable(serialized, sizeof(ULONG))) return E_INVALIDARG;
         return E_INVALIDARG;
     }
@@ -22896,8 +22767,7 @@ public:
     HRESULT WINAPI GetVoice(ISpVoice_ **voice) override
     {
         SelfPin pin(this);
-        if (!voice || !tt_mem_writable(voice, sizeof(void *))) return E_POINTER;
-        *voice = nullptr;
+        if (!zero_out(voice)) return E_POINTER;
         ComBox<ISpVoice_> v;
         pthread_mutex_lock(&mu_); v = voice_; pthread_mutex_unlock(&mu_);
         if (!v || !v->ptr) {
@@ -22982,16 +22852,16 @@ public:
     }
     ~SpSharedRecognizerObj() { pthread_mutex_destroy(&mu_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_ISpProperties_ || *riid == IID_ISpRecognizer_) {
-            AddRef(); *out = static_cast<ISpRecognizer_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ISpRecognizer_ *>(this));
         }
         if (*riid == IID_IDispatch_) {
-            AddRef(); *out = static_cast<IDispatch *>(&disp_); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IDispatch *>(&disp_));
         }
         return tt_com_qi_ftm(static_cast<ISpRecognizer_ *>(this), *riid, out);
     }
@@ -23028,8 +22898,7 @@ public:
     HRESULT WINAPI GetPropertyString(const WCHAR *nm, WCHAR **val) override
     {
         std::u16string k; if (!safe_read_wstr(nm, &k, false)) return E_INVALIDARG;
-        if (!val || !tt_mem_writable(val, sizeof(WCHAR *))) return E_POINTER;
-        *val = nullptr;
+        if (!zero_out(val)) return E_POINTER;
         std::u16string s; bool found = false;
         pthread_mutex_lock(&mu_);
         for (const auto &p : str_props_) { if (ascii_ieq(p.first, k)) { s = p.second; found = true; break; } }
@@ -23037,7 +22906,8 @@ public:
         if (!found) return S_FALSE;
         WCHAR *p = alloc_cotask_wstr(s);
         if (!p) return E_OUTOFMEMORY;
-        *val = p; return S_OK;
+        if (!p4_poke(val, p)) { tt_CoTaskMemFree(p); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI SetRecognizer(ISpObjectToken_ *t) override
     {
@@ -23052,8 +22922,7 @@ public:
     HRESULT WINAPI GetRecognizer(ISpObjectToken_ **t) override
     {
         SelfPin pin(this);
-        if (!t || !tt_mem_writable(t, sizeof(ISpObjectToken_ *))) return E_POINTER;
-        *t = nullptr;
+        if (!zero_out(t)) return E_POINTER;
         pthread_mutex_lock(&mu_); ComBox<ISpObjectToken_> b = reco_tok_; pthread_mutex_unlock(&mu_);
         ComBoxPin b_pin(std::move(b));
         if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
@@ -23094,8 +22963,7 @@ public:
     HRESULT WINAPI GetInputObjectToken(ISpObjectToken_ **t) override
     {
         SelfPin pin(this);
-        if (!t || !tt_mem_writable(t, sizeof(ISpObjectToken_ *))) return E_POINTER;
-        *t = nullptr;
+        if (!zero_out(t)) return E_POINTER;
         pthread_mutex_lock(&mu_); ComBox<ISpObjectToken_> b = in_tok_; pthread_mutex_unlock(&mu_);
         ComBoxPin b_pin(std::move(b));
         if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
@@ -23108,8 +22976,7 @@ public:
     HRESULT WINAPI GetInputStream(ISpStreamFormat_ **s) override
     {
         SelfPin pin(this);
-        if (!s || !tt_mem_writable(s, sizeof(ISpStreamFormat_ *))) return E_POINTER;
-        *s = nullptr;
+        if (!zero_out(s)) return E_POINTER;
         pthread_mutex_lock(&mu_); ComBox<ISpStreamFormat_> b = in_stream_; pthread_mutex_unlock(&mu_);
         ComBoxPin b_pin(std::move(b));
         if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
@@ -23119,20 +22986,18 @@ public:
         }
         return b_pin ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI CreateRecoContext(IUnknown **c) override
+    HRESULT WINAPI TT_NOSP CreateRecoContext(IUnknown **c) override
     {
         if (!c || !tt_mem_writable(c, sizeof(void *))) return E_POINTER;
         constexpr size_t rc_probe = sizeof(SpRecoContextObj) + ((sizeof(SPEVENT_) > 512u ? sizeof(SPEVENT_) : 512u) + 16u * sizeof(void *));
         auto *ctx = tt::try_alloc_probe(rc_probe) ? new (std::nothrow) SpRecoContextObj(static_cast<ISpRecognizer_ *>(this)) : nullptr;
-        if (!ctx) { *c = nullptr; return E_OUTOFMEMORY; }
-        *c = static_cast<IUnknown *>(ctx);
-        return S_OK;
+        if (!ctx) { (void)zero_out(c); return E_OUTOFMEMORY; }
+        return p4_publish_owned(c, static_cast<IUnknown *>(ctx));
     }
     HRESULT WINAPI GetRecoProfile(ISpObjectToken_ **t) override
     {
         SelfPin pin(this);
-        if (!t || !tt_mem_writable(t, sizeof(ISpObjectToken_ *))) return E_POINTER;
-        *t = nullptr;
+        if (!zero_out(t)) return E_POINTER;
         pthread_mutex_lock(&mu_); ComBox<ISpObjectToken_> b = profile_tok_; pthread_mutex_unlock(&mu_);
         ComBoxPin b_pin(std::move(b));
         if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
@@ -23163,14 +23028,15 @@ public:
         st->aLangID[0] = 0x0409;
         return S_OK;
     }
-    HRESULT WINAPI GetFormat(DWORD, GUID *fmt, WAVEFORMATEX_ **w) override
+    HRESULT WINAPI TT_NOSP GetFormat(DWORD, GUID *fmt, WAVEFORMATEX_ **w) override
     {
-        if (!fmt || !tt_mem_writable(fmt, sizeof(GUID)) || !w || !tt_mem_writable(w, sizeof(WAVEFORMATEX_ *))) return E_POINTER;
-        *fmt = SPDFID_WaveFormatEx_;
+        if (!fmt || !tt_mem_writable(fmt, sizeof(GUID)) || !zero_out(w)) return E_POINTER;
+        GUID fid = SPDFID_WaveFormatEx_;
+        if (!tt_poke_copy(fmt, &fid, sizeof(fid))) return E_POINTER;
         WAVEFORMATEX_ *c = (WAVEFORMATEX_ *)tt_CoTaskMemAlloc(sizeof(WAVEFORMATEX_));
-        if (!c) { *w = nullptr; return E_OUTOFMEMORY; }
+        if (!c) { (void)zero_out(w); return E_OUTOFMEMORY; }
         *c = default_pcm_wfx();
-        *w = c;
+        if (!p4_poke(w, c)) { tt_CoTaskMemFree(c); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI IsUISupported(const WCHAR *, void *, ULONG, BOOL *s) override { if (!s || !tt_mem_writable(s, sizeof(BOOL))) return E_POINTER; *s = FALSE; return S_OK; }
@@ -23187,7 +23053,7 @@ class TTSEngineComObj final : public tt::Com<TTSEngineComObj, ISpTTSEngine_> {
         TTSEngineComObj *p_;
     public:
         explicit WithTokTearOff(TTSEngineComObj *p) : p_(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI SetObjectToken(ISpObjectToken_ *tok) override
@@ -23203,8 +23069,7 @@ class TTSEngineComObj final : public tt::Com<TTSEngineComObj, ISpTTSEngine_> {
         HRESULT WINAPI GetObjectToken(ISpObjectToken_ **tok) override
         {
             SelfPin pin(p_);
-            if (!tok || !tt_mem_writable(tok, sizeof(ISpObjectToken_ *))) return E_POINTER;
-            *tok = nullptr;
+            if (!zero_out(tok)) return E_POINTER;
             pthread_mutex_lock(&p_->mu_); ComBox<ISpObjectToken_> b = p_->token_; pthread_mutex_unlock(&p_->mu_);
             ComBoxPin b_pin(std::move(b));
             if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
@@ -23238,16 +23103,16 @@ public:
     }
     ~TTSEngineComObj() { pthread_mutex_destroy(&mu_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_ISpTTSEngine_) {
-            AddRef(); *out = static_cast<ISpTTSEngine_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ISpTTSEngine_ *>(this));
         }
         if (*riid == IID_ISpObjectWithToken_) {
-            AddRef(); *out = static_cast<ISpObjectWithToken_ *>(&with_tok_); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ISpObjectWithToken_ *>(&with_tok_));
         }
         return E_NOINTERFACE;
     }
@@ -23257,15 +23122,16 @@ public:
         if (!site || !tt_probe_com_iface(site, 3, true)) return E_INVALIDARG;
         return S_OK;
     }
-    HRESULT WINAPI GetOutputFormat(const GUID *, const WAVEFORMATEX_ *, GUID *outFmt, WAVEFORMATEX_ **outWfx) override
+    HRESULT WINAPI TT_NOSP GetOutputFormat(const GUID *, const WAVEFORMATEX_ *, GUID *outFmt, WAVEFORMATEX_ **outWfx) override
     {
-        if (!outFmt || !tt_mem_writable(outFmt, sizeof(GUID)) || !outWfx || !tt_mem_writable(outWfx, sizeof(WAVEFORMATEX_ *)))
+        if (!outFmt || !tt_mem_writable(outFmt, sizeof(GUID)) || !zero_out(outWfx))
             return E_POINTER;
-        *outFmt = SPDFID_WaveFormatEx_;
+        GUID fid = SPDFID_WaveFormatEx_;
+        if (!tt_poke_copy(outFmt, &fid, sizeof(fid))) return E_POINTER;
         WAVEFORMATEX_ *w = (WAVEFORMATEX_ *)tt_CoTaskMemAlloc(sizeof(WAVEFORMATEX_));
-        if (!w) { *outWfx = nullptr; return E_OUTOFMEMORY; }
+        if (!w) { (void)zero_out(outWfx); return E_OUTOFMEMORY; }
         *w = default_pcm_wfx();
-        *outWfx = w;
+        if (!p4_poke(outWfx, w)) { tt_CoTaskMemFree(w); return E_POINTER; }
         return S_OK;
     }
 };
@@ -23406,14 +23272,14 @@ public:
         if (data_) tt_heap_free(data_);
         pthread_mutex_destroy(&mu_);
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         static constexpr GUID IID_ID3DXBuffer_ = { 0x932E6A7E, 0xC68E, 0x45DD, { 0xA7, 0xBF, 0x53, 0xD1, 0x9C, 0x86, 0xDB, 0x1F } };
         if (*riid == IID_IUnknown || *riid == IID_ID3DXBuffer_) {
-            AddRef(); *out = static_cast<ID3DX8Buffer_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ID3DX8Buffer_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -23487,12 +23353,12 @@ public:
         return true;
     }
     ~Dx8MeshObj() { pthread_mutex_destroy(&mu_); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
-        if (*riid == IID_IUnknown) { AddRef(); *out = static_cast<IUnknown *>(this); return S_OK; }
+        if (*riid == IID_IUnknown) { return p4_publish_addref(this, out, static_cast<IUnknown *>(this)); }
         return E_NOINTERFACE;
     }
 };
@@ -23501,12 +23367,12 @@ class Dx8SubObj final : public tt::Com<Dx8SubObj, IUnknown> {
     GUID tag_;
 public:
     explicit Dx8SubObj(const GUID &tag = IID_IUnknown) : tag_(tag) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
-        if (*riid == IID_IUnknown || *riid == tag_) { AddRef(); *out = static_cast<IUnknown *>(this); return S_OK; }
+        if (*riid == IID_IUnknown || *riid == tag_) { return p4_publish_addref(this, out, static_cast<IUnknown *>(this)); }
         return E_NOINTERFACE;
     }
 };
@@ -23526,9 +23392,8 @@ static HRESULT dx8_make_sub(IUnknown **r)
 {
     if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
     auto *o = new (std::nothrow) Dx8SubObj();
-    if (!o) { *r = nullptr; return E_OUTOFMEMORY; }
-    *r = static_cast<IUnknown *>(o);
-    return S_OK;
+    if (!o) { (void)zero_out(r); return E_OUTOFMEMORY; }
+    return p4_publish_owned(r, static_cast<IUnknown *>(o));
 }
 
 static void dx8_compute_bbox_strided(const uint8_t *verts, size_t nverts, size_t stride, Dx8Vec3_ *mn, Dx8Vec3_ *mx)
@@ -23582,20 +23447,19 @@ static void dx8_compute_bsphere_pts(const std::vector<Dx8Vec3_> &pts, Dx8Vec3_ *
 
 class D3DX8Obj final : public tt::Com<D3DX8Obj, ID3DX8_> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_ID3DX8_) {
-            AddRef(); *out = static_cast<ID3DX8_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<ID3DX8_ *>(this));
         }
         return E_NOINTERFACE;
     }
-    HRESULT WINAPI CreateFont(IUnknown *dev, LONG, IUnknown **r) override
+    HRESULT WINAPI TT_NOSP CreateFont(IUnknown *dev, LONG, IUnknown **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
-        *r = nullptr;
+        if (!zero_out(r)) return E_POINTER;
         if (!dev) return E_INVALIDARG;
         return dx8_make_sub(r);
     }
@@ -23636,9 +23500,8 @@ public:
     }
     HRESULT WINAPI AssembleShaderFromFile(BSTR fname, LONG flags, BSTR *consts, IUnknown **errs, IUnknown **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
-        *r = nullptr;
-        if (errs && tt_mem_writable(errs, sizeof(void *))) *errs = nullptr;
+        if (!zero_out(r)) return E_POINTER;
+        if (errs) (void)zero_out(errs);
         std::u16string fp;
         if (!safe_read_wstr(fname, &fp, false) || fp.empty()) return E_INVALIDARG;
         std::string u8 = tt_u16_to_utf8(fp);
@@ -23656,9 +23519,8 @@ public:
     }
     HRESULT WINAPI AssembleShader(BSTR src, LONG, IUnknown **errs, BSTR *, IUnknown **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
-        *r = nullptr;
-        if (errs && tt_mem_writable(errs, sizeof(void *))) *errs = nullptr;
+        if (!zero_out(r)) return E_POINTER;
+        if (errs) (void)zero_out(errs);
         std::u16string s;
         if (!safe_read_wstr(src, &s, false) || s.empty()) return E_INVALIDARG;
         auto *buf = new (std::nothrow) Dx8BufferObj();
@@ -23708,23 +23570,20 @@ public:
     }
     HRESULT WINAPI CreateTexture(IUnknown *dev, LONG w, LONG h, LONG, LONG, DWORD, DWORD, IUnknown **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
-        *r = nullptr;
+        if (!zero_out(r)) return E_POINTER;
         if (!dev || w < 0 || h < 0) return E_INVALIDARG;
         return dx8_make_sub(r);
     }
     HRESULT WINAPI CreateTextureFromResource(IUnknown *dev, LONG, BSTR res, IUnknown **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
-        *r = nullptr;
+        if (!zero_out(r)) return E_POINTER;
         std::u16string s;
         if (!dev || !safe_read_wstr(res, &s, false) || s.empty()) return E_INVALIDARG;
         return dx8_make_sub(r);
     }
     HRESULT WINAPI CreateTextureFromFile(IUnknown *dev, BSTR fn, IUnknown **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
-        *r = nullptr;
+        if (!zero_out(r)) return E_POINTER;
         std::u16string s;
         if (!dev || !safe_read_wstr(fn, &s, false) || s.empty()) return E_INVALIDARG;
         return dx8_make_sub(r);
@@ -23735,8 +23594,7 @@ public:
     }
     HRESULT WINAPI CreateTextureFromFileInMemory(IUnknown *dev, void *src, LONG sz, IUnknown **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
-        *r = nullptr;
+        if (!zero_out(r)) return E_POINTER;
         if (!dev || !src || sz <= 0 || !tt_mem_readable(src, (size_t)sz)) return E_INVALIDARG;
         return dx8_make_sub(r);
     }
@@ -23754,8 +23612,7 @@ public:
     }
     HRESULT WINAPI CreateCubeTexture(IUnknown *dev, LONG sz, LONG, LONG, DWORD, DWORD, IUnknown **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
-        *r = nullptr;
+        if (!zero_out(r)) return E_POINTER;
         if (!dev || sz < 0) return E_INVALIDARG;
         return dx8_make_sub(r);
     }
@@ -23776,8 +23633,7 @@ public:
     HRESULT WINAPI CreateTextureFromResourceEx(IUnknown *dev, LONG h, BSTR res, LONG, LONG, LONG, LONG, DWORD, DWORD, LONG, LONG, LONG, void *, void *, IUnknown **r) override { return CreateTextureFromResource(dev, h, res, r); }
     HRESULT WINAPI CreateVolumeTexture(IUnknown *dev, LONG w, LONG h, LONG d, LONG, LONG, DWORD, DWORD, IUnknown **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
-        *r = nullptr;
+        if (!zero_out(r)) return E_POINTER;
         if (!dev || w < 0 || h < 0 || d < 0) return E_INVALIDARG;
         return dx8_make_sub(r);
     }
@@ -23796,8 +23652,7 @@ public:
     }
     HRESULT WINAPI CreateMesh(LONG nfaces, LONG nverts, LONG, void *, IUnknown *, IUnknown **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
-        *r = nullptr;
+        if (!zero_out(r)) return E_POINTER;
         if (nfaces < 0 || nverts < 0) return E_INVALIDARG;
         auto *m = new (std::nothrow) Dx8MeshObj(0x12);
         if (!m || !m->init(nfaces, nverts)) { if (m) m->Release(); return E_OUTOFMEMORY; }
@@ -23808,8 +23663,7 @@ public:
     }
     HRESULT WINAPI CreateMeshFVF(LONG nfaces, LONG nverts, LONG, LONG fvf, IUnknown *, IUnknown **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
-        *r = nullptr;
+        if (!zero_out(r)) return E_POINTER;
         if (nfaces < 0 || nverts < 0) return E_INVALIDARG;
         auto *m = new (std::nothrow) Dx8MeshObj(fvf);
         if (!m || !m->init(nfaces, nverts)) { if (m) m->Release(); return E_OUTOFMEMORY; }
@@ -23818,10 +23672,9 @@ public:
         if (!tt_poke_copy(r, &res, sizeof res)) { m->Release(); return E_POINTER; }
         return S_OK;
     }
-    HRESULT WINAPI CreateSPMesh(IUnknown *mesh, void *, void *, void *, IUnknown **r) override
+    [[gnu::noinline]] HRESULT WINAPI CreateSPMesh(IUnknown *mesh, void *, void *, void *, IUnknown **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
-        *r = nullptr;
+        if (!zero_out(r)) return E_POINTER;
         auto src = dx8_acquire_mesh(mesh);
         if (!src) return E_INVALIDARG;
         auto *m = new (std::nothrow) Dx8MeshObj(src->fvf_);
@@ -23937,8 +23790,7 @@ public:
     }
     HRESULT WINAPI CreateBuffer(LONG sz, IUnknown **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
-        *r = nullptr;
+        if (!zero_out(r)) return E_POINTER;
         if (sz < 0) return E_INVALIDARG;
         auto *b = new (std::nothrow) Dx8BufferObj();
         if (!b || !b->init((size_t)sz)) { if (b) b->Release(); return E_OUTOFMEMORY; }
@@ -23949,10 +23801,9 @@ public:
     }
     HRESULT WINAPI LoadMeshFromX(BSTR fn, LONG, IUnknown *, IUnknown **adj, IUnknown **mat, LONG *nmat, IUnknown **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
-        *r = nullptr;
-        if (adj && tt_mem_writable(adj, sizeof(void *))) *adj = nullptr;
-        if (mat && tt_mem_writable(mat, sizeof(void *))) *mat = nullptr;
+        if (!zero_out(r)) return E_POINTER;
+        if (adj) (void)zero_out(adj);
+        if (mat) (void)zero_out(mat);
         if (nmat && tt_mem_writable(nmat, sizeof(LONG))) *nmat = 0;
         std::u16string fp;
         if (!safe_read_wstr(fn, &fp, false) || fp.empty()) return E_INVALIDARG;
@@ -24194,9 +24045,8 @@ public:
     }
     HRESULT WINAPI CreatePolygon(IUnknown *, float len, LONG sides, IUnknown **adj, IUnknown **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
-        *r = nullptr;
-        if (adj && tt_mem_writable(adj, sizeof(void *))) *adj = nullptr;
+        if (!zero_out(r)) return E_POINTER;
+        if (adj) (void)zero_out(adj);
         if (sides < 3 || !(len > 0.0f)) return E_INVALIDARG;
         if (sides > INT32_MAX - 1) return E_OUTOFMEMORY;
         auto *m = new (std::nothrow) Dx8MeshObj(0x12);
@@ -24219,9 +24069,8 @@ public:
     }
     HRESULT WINAPI CreateBox(IUnknown *, float w, float h, float d, IUnknown **adj, IUnknown **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
-        *r = nullptr;
-        if (adj && tt_mem_writable(adj, sizeof(void *))) *adj = nullptr;
+        if (!zero_out(r)) return E_POINTER;
+        if (adj) (void)zero_out(adj);
         if (!(w > 0.0f) || !(h > 0.0f) || !(d > 0.0f)) return E_INVALIDARG;
         auto *m = new (std::nothrow) Dx8MeshObj(0x12);
         if (!m || !m->init(12, 8)) { if (m) m->Release(); return E_OUTOFMEMORY; }
@@ -24244,9 +24093,8 @@ public:
     }
     HRESULT WINAPI CreateCylinder(IUnknown *dev, float r1, float r2, float len, LONG slices, LONG stacks, IUnknown **adj, IUnknown **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
-        *r = nullptr;
-        if (adj && tt_mem_writable(adj, sizeof(void *))) *adj = nullptr;
+        if (!zero_out(r)) return E_POINTER;
+        if (adj) (void)zero_out(adj);
         if (r1 < 0.0f || r2 < 0.0f || !(len > 0.0f) || slices < 3 || stacks < 1) return E_INVALIDARG;
         float rad = r1 > r2 ? r1 : r2;
         if (!(rad > 0.0f)) rad = 0.5f;
@@ -24254,17 +24102,15 @@ public:
     }
     HRESULT WINAPI CreateSphere(IUnknown *dev, float radius, LONG slices, LONG stacks, IUnknown **adj, IUnknown **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
-        *r = nullptr;
-        if (adj && tt_mem_writable(adj, sizeof(void *))) *adj = nullptr;
+        if (!zero_out(r)) return E_POINTER;
+        if (adj) (void)zero_out(adj);
         if (!(radius > 0.0f) || slices < 2 || stacks < 2) return E_INVALIDARG;
         return CreateBox(dev, radius * 2.0f, radius * 2.0f, radius * 2.0f, adj, r);
     }
     HRESULT WINAPI CreateTorus(IUnknown *dev, float inner, float outer, LONG sides, LONG rings, IUnknown **adj, IUnknown **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
-        *r = nullptr;
-        if (adj && tt_mem_writable(adj, sizeof(void *))) *adj = nullptr;
+        if (!zero_out(r)) return E_POINTER;
+        if (adj) (void)zero_out(adj);
         if (inner < 0.0f || !(outer > 0.0f) || sides < 3 || rings < 3) return E_INVALIDARG;
         float span = (outer + inner) * 2.0f;
         return CreateBox(dev, span, span, inner > 0.0f ? inner * 2.0f : 1.0f, adj, r);
@@ -24272,37 +24118,34 @@ public:
     HRESULT WINAPI CreateTeapot(IUnknown *dev, IUnknown **adj, IUnknown **r) override { return CreateBox(dev, 2.0f, 1.5f, 2.0f, adj, r); }
     HRESULT WINAPI CreateText(IUnknown *dev, LONG, BSTR text, float, float extr, IUnknown **r, IUnknown **adj, void *) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
-        *r = nullptr;
-        if (adj && tt_mem_writable(adj, sizeof(void *))) *adj = nullptr;
+        if (!zero_out(r)) return E_POINTER;
+        if (adj) (void)zero_out(adj);
         std::u16string s;
         if (!safe_read_wstr(text, &s, false)) return E_INVALIDARG;
         return CreateBox(dev, (float)(s.size() ? s.size() : 1), 1.0f, extr > 0.0f ? extr : 0.1f, adj, r);
     }
     HRESULT WINAPI BufferGetBoneName(IUnknown *buf, LONG idx, BSTR *r) override { return BufferGetTextureName(buf, idx, r); }
-    HRESULT WINAPI CreateSprite(IUnknown *dev, IUnknown **r) override
+    HRESULT WINAPI TT_NOSP CreateSprite(IUnknown *dev, IUnknown **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
-        *r = nullptr;
+        if (!zero_out(r)) return E_POINTER;
         if (!dev) return E_INVALIDARG;
         return dx8_make_sub(r);
     }
     HRESULT WINAPI CreateRenderToSurface(IUnknown *dev, LONG w, LONG h, DWORD, LONG, DWORD, IUnknown **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
-        *r = nullptr;
+        if (!zero_out(r)) return E_POINTER;
         if (!dev || w <= 0 || h <= 0) return E_INVALIDARG;
         return dx8_make_sub(r);
     }
-    HRESULT WINAPI CleanMesh(IUnknown *mesh, void *, BSTR *err_out, IUnknown **adj_out, IUnknown **r) override
+    HRESULT WINAPI TT_NOSP CleanMesh(IUnknown *mesh, void *, BSTR *err_out, IUnknown **adj_out, IUnknown **r) override
     {
-        if (err_out && tt_mem_writable(err_out, sizeof(BSTR))) *err_out = nullptr;
-        if (adj_out && tt_mem_writable(adj_out, sizeof(void *))) *adj_out = nullptr;
+        if (err_out) (void)zero_out(err_out);
+        if (adj_out) (void)zero_out(adj_out);
         return CreateSPMesh(mesh, nullptr, nullptr, nullptr, r);
     }
     HRESULT WINAPI ValidMesh(IUnknown *mesh, void *, BSTR *err_out, VARIANT_BOOL *res) override
     {
-        if (err_out && tt_mem_writable(err_out, sizeof(BSTR))) *err_out = nullptr;
+        if (err_out) (void)zero_out(err_out);
         if (!res || !tt_mem_writable(res, sizeof(VARIANT_BOOL))) return E_POINTER;
         auto m = dx8_acquire_mesh(mesh);
         if (!m) return E_INVALIDARG;
@@ -24373,24 +24216,24 @@ public:
 class DirectX8Obj final : public tt::Com<DirectX8Obj, IDirectX8_> {
     LONG next_ev_ = 1;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDirectX8_) {
-            AddRef(); *out = static_cast<IDirectX8_ *>(this); return S_OK;
+            return p4_publish_addref(this, out, static_cast<IDirectX8_ *>(this));
         }
         return E_NOINTERFACE;
     }
-    HRESULT WINAPI DirectSoundCreate(BSTR, IUnknown **r) override { return dx8_make_sub(r); }
-    HRESULT WINAPI DirectSoundCaptureCreate(BSTR, IUnknown **r) override { return dx8_make_sub(r); }
-    HRESULT WINAPI GetDSEnum(IUnknown **r) override { return dx8_make_sub(r); }
-    HRESULT WINAPI GetDSCaptureEnum(IUnknown **r) override { return dx8_make_sub(r); }
-    HRESULT WINAPI DirectInputCreate(IUnknown **r) override { return dx8_make_sub(r); }
-    HRESULT WINAPI DirectMusicLoaderCreate(IUnknown **r) override { return dx8_make_sub(r); }
-    HRESULT WINAPI DirectMusicComposerCreate(IUnknown **r) override { return dx8_make_sub(r); }
-    HRESULT WINAPI DirectMusicPerformanceCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI TT_NOSP DirectSoundCreate(BSTR, IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI TT_NOSP DirectSoundCaptureCreate(BSTR, IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI TT_NOSP GetDSEnum(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI TT_NOSP GetDSCaptureEnum(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI TT_NOSP DirectInputCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI TT_NOSP DirectMusicLoaderCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI TT_NOSP DirectMusicComposerCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI TT_NOSP DirectMusicPerformanceCreate(IUnknown **r) override { return dx8_make_sub(r); }
     HRESULT WINAPI CreateEvent(IUnknown *, LONG *h) override
     {
         if (!h || !tt_mem_writable(h, sizeof(LONG))) return E_POINTER;
@@ -24404,17 +24247,17 @@ public:
         GUID g = make_unique_guid();
         return copy_bstr_out(tt_guid_format_w(g, true, true), retGuid);
     }
-    HRESULT WINAPI DirectPlayVoiceClientCreate(IUnknown **r) override { return dx8_make_sub(r); }
-    HRESULT WINAPI DirectPlayVoiceServerCreate(IUnknown **r) override { return dx8_make_sub(r); }
-    HRESULT WINAPI DirectPlayVoiceTestCreate(IUnknown **r) override { return dx8_make_sub(r); }
-    HRESULT WINAPI DirectXFileCreate(IUnknown **r) override { return dx8_make_sub(r); }
-    HRESULT WINAPI DirectPlayPeerCreate(IUnknown **r) override { return dx8_make_sub(r); }
-    HRESULT WINAPI DirectPlayServerCreate(IUnknown **r) override { return dx8_make_sub(r); }
-    HRESULT WINAPI DirectPlayClientCreate(IUnknown **r) override { return dx8_make_sub(r); }
-    HRESULT WINAPI DirectPlayAddressCreate(IUnknown **r) override { return dx8_make_sub(r); }
-    HRESULT WINAPI Direct3DCreate(IUnknown **r) override { return dx8_make_sub(r); }
-    HRESULT WINAPI DirectPlayLobbyClientCreate(IUnknown **r) override { return dx8_make_sub(r); }
-    HRESULT WINAPI DirectPlayLobbiedApplicationCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI TT_NOSP DirectPlayVoiceClientCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI TT_NOSP DirectPlayVoiceServerCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI TT_NOSP DirectPlayVoiceTestCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI TT_NOSP DirectXFileCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI TT_NOSP DirectPlayPeerCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI TT_NOSP DirectPlayServerCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI TT_NOSP DirectPlayClientCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI TT_NOSP DirectPlayAddressCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI TT_NOSP Direct3DCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI TT_NOSP DirectPlayLobbyClientCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI TT_NOSP DirectPlayLobbiedApplicationCreate(IUnknown **r) override { return dx8_make_sub(r); }
 };
 
 /* ================================================================== 16. Factories & 46 TT_COM_CLASS registrations */
@@ -24517,8 +24360,7 @@ static HRESULT create_sp_obj_tokcat(const GUID &i, void **o) { return create_com
 static HRESULT create_sp_obj_tokenum(const GUID &i, void **o) { return create_com_obj<SpObjectTokenEnumObj>(i, o); }
 static HRESULT create_sp_res_mgr(const GUID &i, void **o)
 {
-    if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
-    *o = nullptr;
+    if (!zero_out(o)) return E_POINTER;
     SpResourceManagerObj *p = nullptr;
     pthread_mutex_lock(&g_sp_rm_mu);
     if (g_sp_rm) {
@@ -24680,8 +24522,7 @@ static void register_p4_com_progids()
 static WINAPI HRESULT dll_get_class_object_checked(const GUID *const *allowed, size_t n,
                                                    const GUID *clsid, const GUID *iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-    *out = nullptr;
+    if (!zero_out(out)) return E_POINTER;
     if (!clsid || !tt_mem_readable(clsid, sizeof(GUID)) || !iid || !tt_mem_readable(iid, sizeof(GUID)))
         return E_INVALIDARG;
     for (size_t i = 0; i < n; i++) {

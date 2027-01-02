@@ -30580,3 +30580,6 @@ tests/test_h85_p3_perf1_1440.c         ^test_h85_p3_perf1_1440\b
 src/util/com_publish.h                 ^test_h85_p3_com1_1440\b
 src/winrt_classes_ext.cpp              ^test_h85_p3_com1_1440\b
 tests/test_h85_p3_com1_1440.c          ^test_h85_p3_com1_1440\b
+src/mshtml_dom.cpp                     ^test_h85_p3_com3_1440\b
+src/p4_com_classes.cpp                 ^test_h85_p3_com3_1440\b
+tests/test_h85_p3_com3_1440.c          ^test_h85_p3_com3_1440\b

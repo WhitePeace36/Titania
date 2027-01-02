@@ -86,7 +86,34 @@ namespace tt_mshtml {
 
 /* Non-COMDAT wrappers so tt_peek_table relocs stay out of COMDAT class methods (H32-AV-05). */
 template <typename T>
-static inline bool dom_poke(T *dst, T val) { return tt_probe_poke_copy(dst, &val, sizeof(val)); }
+static inline __attribute__((always_inline)) bool dom_poke(T *dst, T val) { return dst && tt_poke_copy(dst, &val, sizeof(val)); }
+template <typename Out>
+static inline __attribute__((always_inline)) bool zero_out(Out **out) { return out && tt_probe_out_ptr(reinterpret_cast<void **>(out)); }
+template <typename Owner, typename Out, typename Ptr>
+static inline __attribute__((always_inline)) HRESULT dom_publish_addref(Owner *owner, Out **out, Ptr *iface)
+{
+    owner->AddRef();
+    Out *v = static_cast<Out *>(iface);
+    if (__builtin_expect(!out || !tt_poke_copy(out, &v, sizeof(v)), 0)) {
+        tt::IUnknown *u = static_cast<tt::IUnknown *>(iface);
+        asm volatile("" : "+r"(u));
+        u->Release();
+        return E_POINTER;
+    }
+    return S_OK;
+}
+template <typename Out, typename Ptr>
+static inline __attribute__((always_inline)) HRESULT dom_publish_owned(Out **out, Ptr *iface, HRESULT fail_hr = E_POINTER)
+{
+    Out *v = static_cast<Out *>(iface);
+    if (__builtin_expect(!out || !tt_poke_copy(out, &v, sizeof(v)), 0)) {
+        tt::IUnknown *u = static_cast<tt::IUnknown *>(iface);
+        asm volatile("" : "+r"(u));
+        u->Release();
+        return fail_hr;
+    }
+    return S_OK;
+}
 [[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
 static bool dom_peek_wlen(const WCHAR *s, size_t *len) { return tt_peek_len(s, len); }
 [[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
@@ -1919,8 +1946,7 @@ class DomAttr final : public IHTMLDOMAttribute_d {
         HRESULT WINAPI hasChildNodes(VARIANT_BOOL *f) override { if (!f || !tt_mem_writable(f, sizeof(VARIANT_BOOL))) return E_POINTER; *f = VARIANT_FALSE; return S_OK; }
         HRESULT WINAPI cloneNode(VARIANT_BOOL, IHTMLDOMAttribute_d **out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-            *out = nullptr;
+            if (!zero_out(out)) return E_POINTER;
             std::u16string nm, val, ns;
             std::shared_ptr<DomTree> tree_ref;
             bool exp = false, ok = false;
@@ -1935,8 +1961,7 @@ class DomAttr final : public IHTMLDOMAttribute_d {
             if (!ok) return E_OUTOFMEMORY;
             auto *c = new (std::nothrow) DomAttr(std::move(tree_ref), std::move(nm), std::move(val), true, exp, std::move(ns));
             if (!c) return E_OUTOFMEMORY;
-            *out = c;
-            return S_OK;
+            return dom_publish_owned(out, c);
         }
     };
 
@@ -1984,9 +2009,9 @@ class DomAttr final : public IHTMLDOMAttribute_d {
         HRESULT WINAPI DeleteMemberByName(BSTR, DWORD) override { return S_OK; }
         HRESULT WINAPI DeleteMemberByDispID(DISPID) override { return S_OK; }
         HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { if (!p || !tt_mem_writable(p, sizeof(DWORD))) return E_POINTER; *p = 0; return S_OK; }
-        HRESULT WINAPI GetMemberName(DISPID, BSTR *p) override { if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER; *p = nullptr; return kDispEMember; }
+        HRESULT WINAPI GetMemberName(DISPID, BSTR *p) override { if (!zero_out(p)) return E_POINTER; return kDispEMember; }
         HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) override { if (!p || !tt_mem_writable(p, sizeof(DISPID))) return E_POINTER; *p = -1; return S_FALSE; }
-        HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { if (!zero_out(p)) return E_POINTER; return E_NOTIMPL; }
     };
 
     Attr2Sub  attr2_;
@@ -2016,9 +2041,9 @@ public:
         return false;
     }
     /* Win11 MSHTML parity: IHTMLDOMAttribute2 has no parent/siblings/children/attributes (returns S_OK + NULL) */
-    static HRESULT return_no_node(IHTMLDOMNode_d **p) { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return S_OK; }
-    static HRESULT return_no_node_opt(IHTMLDOMNode_d **p) { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return S_OK; }
-    static HRESULT return_no_disp(IDispatch **p) { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return S_OK; }
+    static HRESULT return_no_node(IHTMLDOMNode_d **p) { if (!zero_out(p)) return E_POINTER; return S_OK; }
+    static HRESULT return_no_node_opt(IHTMLDOMNode_d **p) { if (p) (void)zero_out(p); return S_OK; }
+    static HRESULT return_no_disp(IDispatch **p) { if (!zero_out(p)) return E_POINTER; return S_OK; }
     std::shared_ptr<DomTree> load_tree() const
     {
         pthread_mutex_t &m = dom_tree_bind_mu(this);
@@ -2070,8 +2095,7 @@ public:
 
     HRESULT get_owner_doc(IDispatch **p)
     {
-        if (!p || !tt_mem_writable(p, sizeof(IDispatch *))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         DomTreeLock _tlk(this);
         IMshtmlDocumentHost *h = _tlk->try_lock_host_locked();
         _tlk.unlock();
@@ -2109,12 +2133,12 @@ public:
         GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
         if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLDOMAttribute_d) {
-            AddRef(); *ppv = static_cast<IHTMLDOMAttribute_d *>(this); return S_OK;
+            return dom_publish_addref(this, ppv, static_cast<IHTMLDOMAttribute_d *>(this));
         }
-        if (giid == IID_IHTMLDOMAttribute2_d) { AddRef(); *ppv = static_cast<IHTMLDOMAttribute2_d *>(&attr2_); return S_OK; }
-        if (giid == IID_IHTMLDOMAttribute3_d) { AddRef(); *ppv = static_cast<IHTMLDOMAttribute3_d *>(&attr3_); return S_OK; }
-        if (giid == IID_IDispatchEx_d)        { AddRef(); *ppv = static_cast<IDispatchEx_d *>(&dispex_); return S_OK; }
-        if (giid == IID_TitaniaDomAttr_priv)  { AddRef(); *ppv = this; return S_OK; }
+        if (giid == IID_IHTMLDOMAttribute2_d) { return dom_publish_addref(this, ppv, static_cast<IHTMLDOMAttribute2_d *>(&attr2_)); }
+        if (giid == IID_IHTMLDOMAttribute3_d) { return dom_publish_addref(this, ppv, static_cast<IHTMLDOMAttribute3_d *>(&attr3_)); }
+        if (giid == IID_IDispatchEx_d)        { return dom_publish_addref(this, ppv, static_cast<IDispatchEx_d *>(&dispex_)); }
+        if (giid == IID_TitaniaDomAttr_priv)  { return dom_publish_addref(this, ppv, this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -2128,8 +2152,7 @@ public:
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override
     {
-        if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
-        *ti = nullptr;
+        if (!zero_out(ti)) return E_POINTER;
         if (i != 0) return (HRESULT)0x8002000Bu;
         return tt_mshtml_create_disp_typeinfo(DIID_DispHTMLDOMAttribute_d, ti);
     }
@@ -2966,8 +2989,7 @@ public:
         }
         HRESULT WINAPI splitText(LONG offset, IHTMLDOMNode_d **out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-            *out = nullptr;
+            if (!zero_out(out)) return E_POINTER;
             DomTreeLock _tlk(n_);
             if (offset < 0 || (size_t)offset > n_->data_.size()) {
                 _tlk.unlock();
@@ -3012,8 +3034,7 @@ public:
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae) override { return n_->Invoke(id, r, l, f, dp, vr, ei, ae); }
         HRESULT WINAPI substringData(LONG offset, LONG count, BSTR *out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_POINTER;
-            *out = nullptr;
+            if (!zero_out(out)) return E_POINTER;
             DomTreeLock _tlk(n_);
             if (offset < 0 || count < 0 || (size_t)offset > n_->data_.size()) {
                 _tlk.unlock();
@@ -3278,8 +3299,7 @@ public:
         HRESULT WINAPI GetNextDispID(DWORD grfdex, DISPID id, DISPID *pid) override;
         HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **ppunk) override
         {
-            if (!ppunk || !tt_mem_writable(ppunk, sizeof(void *))) return E_POINTER;
-            *ppunk = nullptr;
+            if (!zero_out(ppunk)) return E_POINTER;
             return E_NOTIMPL;
         }
     };
@@ -3311,8 +3331,7 @@ public:
         }
         HRESULT WINAPI get_parentElement(IHTMLElement_d **p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-            *p = nullptr;
+            if (!zero_out(p)) return E_POINTER;
             DomNode *got = nullptr;
             DomTreeLock _tlk(n_);
             DomNode *par = n_->parent_;
@@ -3398,8 +3417,7 @@ public:
         }
         HRESULT WINAPI get_offsetParent(IHTMLElement_d **p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-            *p = nullptr;
+            if (!zero_out(p)) return E_POINTER;
             DomNode *got = nullptr;
             DomTreeLock _tlk(n_);
             if (n_->name_ != u"BODY" && n_->name_ != u"HTML") {
@@ -3471,7 +3489,7 @@ public:
             self->Release();
             return S_OK;
         }
-        HRESULT WINAPI get_filters(void **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI get_filters(void **p) override { if (!zero_out(p)) return E_POINTER; return E_NOTIMPL; }
         HRESULT WINAPI put_ondragstart(VARIANT v) override { return n_->put_ev_on(u"dragstart", v); }
         HRESULT WINAPI get_ondragstart(VARIANT *p) override { return n_->get_ev_on(u"dragstart", p); }
         HRESULT WINAPI toString(BSTR *p) override { return mshtml_alloc_bstr(u"[object]", p); }
@@ -3635,7 +3653,7 @@ public:
         HRESULT WINAPI get_oncellchange(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
         HRESULT WINAPI put_dir(BSTR v) override { return n_->set_attr_bstr(u"dir", v); }
         HRESULT WINAPI get_dir(BSTR *p) override { return n_->get_attr_bstr_opt(u"dir", p); }
-        HRESULT WINAPI createControlRange(IDispatch **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI createControlRange(IDispatch **p) override { if (!zero_out(p)) return E_POINTER; return E_NOTIMPL; }
         HRESULT WINAPI get_scrollHeight(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return S_OK; }
         HRESULT WINAPI get_scrollWidth(LONG *p) override  { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return S_OK; }
         HRESULT WINAPI put_scrollTop(LONG v) override { { DomTreeLock _tlk(n_); n_->scroll_top_ = v < 0 ? 0 : v; } return S_OK; }
@@ -3706,7 +3724,7 @@ public:
         HRESULT WINAPI addBehavior(BSTR, VARIANT *, LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return E_NOTIMPL; }
         HRESULT WINAPI removeBehavior(LONG, VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
         HRESULT WINAPI get_runtimeStyle(void **p) override { return tt_mshtml_create_elem_style(&n_->style_bridge_, true, p); }
-        HRESULT WINAPI get_behaviorUrns(IDispatch **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI get_behaviorUrns(IDispatch **p) override { if (!zero_out(p)) return E_POINTER; return E_NOTIMPL; }
         HRESULT WINAPI put_tagUrn(BSTR) override { return S_OK; }
         HRESULT WINAPI get_tagUrn(BSTR *p) override { return mshtml_alloc_bstr(u"", p); }
         HRESULT WINAPI put_onbeforeeditfocus(VARIANT) override { return S_OK; }
@@ -3949,8 +3967,7 @@ public:
         HRESULT WINAPI removeAttribute(BSTR name) override { return n_->elem_remove_attribute(name, 0, nullptr); }
         HRESULT WINAPI getAttributeNode(BSTR name, IHTMLDOMAttribute2_d **out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-            *out = nullptr;
+            if (!zero_out(out)) return E_POINTER;
             IHTMLDOMAttribute_d *a = nullptr;
             HRESULT hr = n_->get_attr_node(name, &a, /*specified_only=*/true);
             if (hr < 0 || !a) return hr;
@@ -3960,7 +3977,7 @@ public:
         }
         HRESULT WINAPI setAttributeNode(IHTMLDOMAttribute2_d *pattr, IHTMLDOMAttribute2_d **out) override
         {
-            if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = nullptr; }
+            if (out && !zero_out(out)) return E_POINTER;
             DomSelfPin<DomNode> self_pin(n_);
             DomAttr *a = DomNode::downcast_attr(pattr);
             if (!a) return E_INVALIDARG;
@@ -3978,7 +3995,7 @@ public:
         }
         HRESULT WINAPI removeAttributeNode(IHTMLDOMAttribute2_d *pattr, IHTMLDOMAttribute2_d **out) override
         {
-            if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = nullptr; }
+            if (out && !zero_out(out)) return E_POINTER;
             DomSelfPin<DomNode> self_pin(n_);
             DomAttr *a = DomNode::downcast_attr(pattr);
             if (!a) return E_INVALIDARG;
@@ -4060,8 +4077,7 @@ public:
         ULONG WINAPI Release() override { return n_->Release(); }
         HRESULT WINAPI GetClassInfo(ITypeInfo **ppTI) override
         {
-            if (!ppTI || !tt_mem_writable(ppTI, sizeof(void *))) return E_POINTER;
-            *ppTI = nullptr;
+            if (!zero_out(ppTI)) return E_POINTER;
             return tt_mshtml_create_disp_typeinfo(n_->node_clsid(), ppTI, true);
         }
         HRESULT WINAPI GetGUID(DWORD dwGuidKind, GUID *pGUID) override
@@ -4103,13 +4119,11 @@ public:
         ULONG WINAPI Release() override { return n_->Release(); }
         HRESULT WINAPI EnumConnectionPoints(void **ppEnum) override
         {
-            if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
-            *ppEnum = nullptr; return E_NOTIMPL;
+            if (!zero_out(ppEnum)) return E_POINTER; return E_NOTIMPL;
         }
-        HRESULT WINAPI FindConnectionPoint(const GUID &riid, void **ppCP) override
+        HRESULT WINAPI TT_NOSP FindConnectionPoint(const GUID &riid, void **ppCP) override
         {
-            if (!ppCP || !tt_mem_writable(ppCP, sizeof(void *))) return E_POINTER;
-            *ppCP = nullptr;
+            if (!zero_out(ppCP)) return E_POINTER;
             if (!tt_mem_readable(&riid, sizeof(GUID))) return E_POINTER;
             static constexpr GUID DIID_HTMLElementEvents2_l = { 0x3050F60F, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
             static constexpr GUID DIID_HTMLElementEvents_l  = { 0x3050F33C, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
@@ -4275,7 +4289,7 @@ public:
         return false;
     }
     /* W3C DOM / IE9+ DocumentType has no DTD entities or notations (returns S_OK + NULL) */
-    static HRESULT return_no_disp(IDispatch **p) { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return S_OK; }
+    static HRESULT return_no_disp(IDispatch **p) { if (!zero_out(p)) return E_POINTER; return S_OK; }
     DomNode(std::shared_ptr<DomTree> tree, DomNodeType type, std::u16string name, std::u16string data = {})
         : tree_priv_(std::move(tree)), type_(type), name_(std::move(name)), data_(std::move(data)),
           node2_(this), node3_(this), text_(this), text2_(this), comment_(this), comment2_(this), doctype_(this),
@@ -4476,8 +4490,7 @@ public:
 
     HRESULT get_owner_doc_disp(IDispatch **p)
     {
-        if (!p || !tt_mem_writable(p, sizeof(IDispatch *))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         if (type_ == DOM_NODE_DOCUMENT) return S_OK; /* document.ownerDocument is NULL */
         DomTreeLock _tlk(this);
         IMshtmlDocumentHost *h = _tlk->try_lock_host_locked();
@@ -4631,8 +4644,7 @@ public:
 
     WINAPI HRESULT get_attr_node(BSTR name, IHTMLDOMAttribute_d **out, bool specified_only = false)
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!zero_out(out)) return E_POINTER;
         std::u16string nm;
         if (!read_bstr_d(name, nm) || nm.empty()) return S_OK;
         std::u16string nm_lo;
@@ -4658,7 +4670,7 @@ public:
     }
     WINAPI HRESULT set_attr_node(IHTMLDOMAttribute_d *pattr, IHTMLDOMAttribute_d **out)
     {
-        if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = nullptr; }
+        if (out && !zero_out(out)) return E_POINTER;
         DomSelfPin<DomNode> self_pin(this);
         DomAttr *a = downcast_attr(pattr);
         if (!a) return E_INVALIDARG;
@@ -4695,7 +4707,7 @@ public:
     }
     WINAPI HRESULT remove_attr_node(IHTMLDOMAttribute_d *pattr, IHTMLDOMAttribute_d **out)
     {
-        if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = nullptr; }
+        if (out && !zero_out(out)) return E_POINTER;
         DomSelfPin<DomNode> self_pin(this);
         DomAttr *a = downcast_attr(pattr);
         if (!a) return E_INVALIDARG;
@@ -4746,8 +4758,7 @@ public:
     }
     WINAPI HRESULT elem_get_inner_html(BSTR *p)
     {
-        if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         DomTreeLock _tlk(this);
         if (_tlk->is_xmlview_ && name_ == u"BODY" && !_tlk->raw_xmlview_body_.empty()) {
             std::u16string s;
@@ -4786,8 +4797,7 @@ public:
     }
     HRESULT elem_get_inner_text(BSTR *p)
     {
-        if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         DomTreeLock _tlk(this);
         std::u16string s = collect_text_locked(this);
         _tlk.unlock();
@@ -4840,8 +4850,7 @@ public:
     }
     HRESULT elem_get_outer_html(BSTR *p)
     {
-        if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         DomTreeLock _tlk(this);
         std::u16string s;
         bool ok = serialize_node_locked(this, _tlk->standards_mode_, s);
@@ -4946,7 +4955,7 @@ public:
     }
     HRESULT elem_insert_adjacent_element(BSTR where, IHTMLElement_d *ins, IHTMLElement_d **out)
     {
-        if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = nullptr; }
+        if (out && !zero_out(out)) return E_POINTER;
         bool before_begin = false, after_begin = false, before_end = false, after_end = false;
         {
             std::u16string w;
@@ -5005,7 +5014,7 @@ public:
     }
     HRESULT elem_apply_element(IHTMLElement_d *apply, BSTR where, IHTMLElement_d **out)
     {
-        if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = nullptr; }
+        if (out && !zero_out(out)) return E_POINTER;
         bool outside = false, inside = false;
         {
             std::u16string w;
@@ -5089,7 +5098,7 @@ public:
     }
     WINAPI HRESULT elem_replace_adjacent_text(BSTR where, BSTR newText, BSTR *out)
     {
-        if (out) { if (!tt_mem_writable(out, sizeof(BSTR))) return E_POINTER; *out = nullptr; }
+        if (out && !zero_out(out)) return E_POINTER;
         std::u16string w, nt;
         if (!read_bstr_d(where, w)) return E_INVALIDARG;
         if (newText && !read_bstr_d(newText, nt)) return E_INVALIDARG;
@@ -5139,8 +5148,7 @@ public:
     }
     WINAPI HRESULT elem_get_adjacent_text(BSTR where, BSTR *out)
     {
-        if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_POINTER;
-        *out = nullptr;
+        if (!zero_out(out)) return E_POINTER;
         std::u16string w;
         if (!read_bstr_d(where, w)) return E_INVALIDARG;
         std::u16string wl = to_lower_u16(w);
@@ -5175,72 +5183,72 @@ public:
         GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
         if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLDOMNode_d) {
-            AddRef(); *ppv = static_cast<IHTMLDOMNode_d *>(this); return S_OK;
+            return dom_publish_addref(this, ppv, static_cast<IHTMLDOMNode_d *>(this));
         }
-        if (giid == IID_IHTMLDOMNode2_d) { AddRef(); *ppv = static_cast<IHTMLDOMNode2_d *>(&node2_); return S_OK; }
-        if (giid == IID_IHTMLDOMNode3_d) { AddRef(); *ppv = static_cast<IHTMLDOMNode3_d *>(&node3_); return S_OK; }
-        if (giid == IID_IDispatchEx_d)   { AddRef(); *ppv = static_cast<IDispatchEx_d *>(&dispex_); return S_OK; }
-        if (giid == IID_TitaniaDomNode_priv) { AddRef(); *ppv = this; return S_OK; }
+        if (giid == IID_IHTMLDOMNode2_d) { return dom_publish_addref(this, ppv, static_cast<IHTMLDOMNode2_d *>(&node2_)); }
+        if (giid == IID_IHTMLDOMNode3_d) { return dom_publish_addref(this, ppv, static_cast<IHTMLDOMNode3_d *>(&node3_)); }
+        if (giid == IID_IDispatchEx_d)   { return dom_publish_addref(this, ppv, static_cast<IDispatchEx_d *>(&dispex_)); }
+        if (giid == IID_TitaniaDomNode_priv) { return dom_publish_addref(this, ppv, this); }
         if (giid == IID_IEventTarget_d) {
             DomTreeLock _tlk(this);
             bool ie9 = (_tlk->document_mode_ >= 9.0f);
             _tlk.unlock();
-            if (ie9) { AddRef(); *ppv = static_cast<IEventTarget_d *>(&event_target_); return S_OK; }
+            if (ie9) { return dom_publish_addref(this, ppv, static_cast<IEventTarget_d *>(&event_target_)); }
             return E_NOINTERFACE;
         }
         if (type_ == DOM_NODE_TEXT || type_ == DOM_NODE_CDATA_SECTION) {
-            if (giid == IID_IHTMLDOMTextNode_d)  { AddRef(); *ppv = static_cast<IHTMLDOMTextNode_d *>(&text_); return S_OK; }
-            if (giid == IID_IHTMLDOMTextNode2_d) { AddRef(); *ppv = static_cast<IHTMLDOMTextNode2_d *>(&text2_); return S_OK; }
+            if (giid == IID_IHTMLDOMTextNode_d)  { return dom_publish_addref(this, ppv, static_cast<IHTMLDOMTextNode_d *>(&text_)); }
+            if (giid == IID_IHTMLDOMTextNode2_d) { return dom_publish_addref(this, ppv, static_cast<IHTMLDOMTextNode2_d *>(&text2_)); }
             return E_NOINTERFACE;
         }
         if (type_ == DOM_NODE_DOCUMENT_TYPE) {
-            if (giid == IID_IDOMDocumentType_d)     { AddRef(); *ppv = static_cast<IDOMDocumentType_d *>(&doctype_); return S_OK; }
-            if (giid == IID_IHTMLCommentElement_d)  { AddRef(); *ppv = static_cast<IHTMLCommentElement_d *>(&comment_); return S_OK; }
-            if (giid == IID_IHTMLCommentElement2_d) { AddRef(); *ppv = static_cast<IHTMLCommentElement2_d *>(&comment2_); return S_OK; }
-            if (giid == IID_IHTMLElement_d)         { AddRef(); *ppv = static_cast<IHTMLElement_d *>(&elem_); return S_OK; }
-            if (giid == IID_IHTMLElement2_d)        { AddRef(); *ppv = static_cast<IHTMLElement2_d *>(&elem2_); return S_OK; }
-            if (giid == IID_IHTMLElement3_d)        { AddRef(); *ppv = static_cast<IHTMLElement3_d *>(&elem3_); return S_OK; }
-            if (giid == IID_IHTMLElement4_d)        { AddRef(); *ppv = static_cast<IHTMLElement4_d *>(&elem4_); return S_OK; }
-            if (giid == IID_IHTMLElement6_d)        { AddRef(); *ppv = static_cast<IHTMLElement6_d *>(&elem6_); return S_OK; }
-            if (giid == IID_IHTMLUniqueName_d)      { AddRef(); *ppv = static_cast<IHTMLUniqueName_d *>(&unique_name_); return S_OK; }
+            if (giid == IID_IDOMDocumentType_d)     { return dom_publish_addref(this, ppv, static_cast<IDOMDocumentType_d *>(&doctype_)); }
+            if (giid == IID_IHTMLCommentElement_d)  { return dom_publish_addref(this, ppv, static_cast<IHTMLCommentElement_d *>(&comment_)); }
+            if (giid == IID_IHTMLCommentElement2_d) { return dom_publish_addref(this, ppv, static_cast<IHTMLCommentElement2_d *>(&comment2_)); }
+            if (giid == IID_IHTMLElement_d)         { return dom_publish_addref(this, ppv, static_cast<IHTMLElement_d *>(&elem_)); }
+            if (giid == IID_IHTMLElement2_d)        { return dom_publish_addref(this, ppv, static_cast<IHTMLElement2_d *>(&elem2_)); }
+            if (giid == IID_IHTMLElement3_d)        { return dom_publish_addref(this, ppv, static_cast<IHTMLElement3_d *>(&elem3_)); }
+            if (giid == IID_IHTMLElement4_d)        { return dom_publish_addref(this, ppv, static_cast<IHTMLElement4_d *>(&elem4_)); }
+            if (giid == IID_IHTMLElement6_d)        { return dom_publish_addref(this, ppv, static_cast<IHTMLElement6_d *>(&elem6_)); }
+            if (giid == IID_IHTMLUniqueName_d)      { return dom_publish_addref(this, ppv, static_cast<IHTMLUniqueName_d *>(&unique_name_)); }
             if (giid == IID_IProvideClassInfo_d || giid == IID_IProvideClassInfo2_d || giid == IID_IProvideMultipleClassInfo_d) {
-                AddRef(); *ppv = static_cast<IProvideMultipleClassInfo_dom *>(&provide_cls_); return S_OK;
+                return dom_publish_addref(this, ppv, static_cast<IProvideMultipleClassInfo_dom *>(&provide_cls_));
             }
             if (giid == IID_IConnectionPointContainer_d) {
-                AddRef(); *ppv = static_cast<IConnectionPointContainer_dom *>(&cpc_); return S_OK;
+                return dom_publish_addref(this, ppv, static_cast<IConnectionPointContainer_dom *>(&cpc_));
             }
             return E_NOINTERFACE;
         }
         if (type_ == DOM_NODE_COMMENT) {
-            if (giid == IID_IHTMLCommentElement_d)  { AddRef(); *ppv = static_cast<IHTMLCommentElement_d *>(&comment_); return S_OK; }
-            if (giid == IID_IHTMLCommentElement2_d) { AddRef(); *ppv = static_cast<IHTMLCommentElement2_d *>(&comment2_); return S_OK; }
-            if (giid == IID_IHTMLElement_d)        { AddRef(); *ppv = static_cast<IHTMLElement_d *>(&elem_); return S_OK; }
-            if (giid == IID_IHTMLElement2_d)       { AddRef(); *ppv = static_cast<IHTMLElement2_d *>(&elem2_); return S_OK; }
-            if (giid == IID_IHTMLElement3_d)       { AddRef(); *ppv = static_cast<IHTMLElement3_d *>(&elem3_); return S_OK; }
-            if (giid == IID_IHTMLElement4_d)       { AddRef(); *ppv = static_cast<IHTMLElement4_d *>(&elem4_); return S_OK; }
-            if (giid == IID_IHTMLElement6_d)       { AddRef(); *ppv = static_cast<IHTMLElement6_d *>(&elem6_); return S_OK; }
-            if (giid == IID_IHTMLUniqueName_d)     { AddRef(); *ppv = static_cast<IHTMLUniqueName_d *>(&unique_name_); return S_OK; }
+            if (giid == IID_IHTMLCommentElement_d)  { return dom_publish_addref(this, ppv, static_cast<IHTMLCommentElement_d *>(&comment_)); }
+            if (giid == IID_IHTMLCommentElement2_d) { return dom_publish_addref(this, ppv, static_cast<IHTMLCommentElement2_d *>(&comment2_)); }
+            if (giid == IID_IHTMLElement_d)        { return dom_publish_addref(this, ppv, static_cast<IHTMLElement_d *>(&elem_)); }
+            if (giid == IID_IHTMLElement2_d)       { return dom_publish_addref(this, ppv, static_cast<IHTMLElement2_d *>(&elem2_)); }
+            if (giid == IID_IHTMLElement3_d)       { return dom_publish_addref(this, ppv, static_cast<IHTMLElement3_d *>(&elem3_)); }
+            if (giid == IID_IHTMLElement4_d)       { return dom_publish_addref(this, ppv, static_cast<IHTMLElement4_d *>(&elem4_)); }
+            if (giid == IID_IHTMLElement6_d)       { return dom_publish_addref(this, ppv, static_cast<IHTMLElement6_d *>(&elem6_)); }
+            if (giid == IID_IHTMLUniqueName_d)     { return dom_publish_addref(this, ppv, static_cast<IHTMLUniqueName_d *>(&unique_name_)); }
             if (giid == IID_IProvideClassInfo_d || giid == IID_IProvideClassInfo2_d || giid == IID_IProvideMultipleClassInfo_d) {
-                AddRef(); *ppv = static_cast<IProvideMultipleClassInfo_dom *>(&provide_cls_); return S_OK;
+                return dom_publish_addref(this, ppv, static_cast<IProvideMultipleClassInfo_dom *>(&provide_cls_));
             }
             if (giid == IID_IConnectionPointContainer_d) {
-                AddRef(); *ppv = static_cast<IConnectionPointContainer_dom *>(&cpc_); return S_OK;
+                return dom_publish_addref(this, ppv, static_cast<IConnectionPointContainer_dom *>(&cpc_));
             }
             return E_NOINTERFACE;
         }
         if (type_ == DOM_NODE_ELEMENT) {
-            if (giid == IID_IHTMLElement_d)    { AddRef(); *ppv = static_cast<IHTMLElement_d *>(&elem_); return S_OK; }
-            if (giid == IID_IHTMLElement2_d)   { AddRef(); *ppv = static_cast<IHTMLElement2_d *>(&elem2_); return S_OK; }
-            if (giid == IID_IHTMLElement3_d)   { AddRef(); *ppv = static_cast<IHTMLElement3_d *>(&elem3_); return S_OK; }
-            if (giid == IID_IHTMLElement4_d)   { AddRef(); *ppv = static_cast<IHTMLElement4_d *>(&elem4_); return S_OK; }
-            if (giid == IID_IHTMLElement6_d)   { AddRef(); *ppv = static_cast<IHTMLElement6_d *>(&elem6_); return S_OK; }
-            if (giid == IID_IElementSelector_d){ AddRef(); *ppv = static_cast<IElementSelector_dom *>(&elem_sel_); return S_OK; }
-            if (giid == IID_IHTMLUniqueName_d) { AddRef(); *ppv = static_cast<IHTMLUniqueName_d *>(&unique_name_); return S_OK; }
+            if (giid == IID_IHTMLElement_d)    { return dom_publish_addref(this, ppv, static_cast<IHTMLElement_d *>(&elem_)); }
+            if (giid == IID_IHTMLElement2_d)   { return dom_publish_addref(this, ppv, static_cast<IHTMLElement2_d *>(&elem2_)); }
+            if (giid == IID_IHTMLElement3_d)   { return dom_publish_addref(this, ppv, static_cast<IHTMLElement3_d *>(&elem3_)); }
+            if (giid == IID_IHTMLElement4_d)   { return dom_publish_addref(this, ppv, static_cast<IHTMLElement4_d *>(&elem4_)); }
+            if (giid == IID_IHTMLElement6_d)   { return dom_publish_addref(this, ppv, static_cast<IHTMLElement6_d *>(&elem6_)); }
+            if (giid == IID_IElementSelector_d){ return dom_publish_addref(this, ppv, static_cast<IElementSelector_dom *>(&elem_sel_)); }
+            if (giid == IID_IHTMLUniqueName_d) { return dom_publish_addref(this, ppv, static_cast<IHTMLUniqueName_d *>(&unique_name_)); }
             if (giid == IID_IProvideClassInfo_d || giid == IID_IProvideClassInfo2_d || giid == IID_IProvideMultipleClassInfo_d) {
-                AddRef(); *ppv = static_cast<IProvideMultipleClassInfo_dom *>(&provide_cls_); return S_OK;
+                return dom_publish_addref(this, ppv, static_cast<IProvideMultipleClassInfo_dom *>(&provide_cls_));
             }
             if (giid == IID_IConnectionPointContainer_d) {
-                AddRef(); *ppv = static_cast<IConnectionPointContainer_dom *>(&cpc_); return S_OK;
+                return dom_publish_addref(this, ppv, static_cast<IConnectionPointContainer_dom *>(&cpc_));
             }
             /* Lazy tag-specific typed interface sub-object */
             DomTreeLock _tlk(this);
@@ -5251,7 +5259,10 @@ public:
             ITypedElemSub *ts = typed_.get();
             std::shared_ptr<IActiveXObjectHost> ax = ax_host_;
             _tlk.unlock();
-            if (ts && ts->qi(giid, ppv) == S_OK) return S_OK;
+            if (ts) {
+                HRESULT qhr = ts->qi(giid, ppv);
+                if (qhr != E_NOINTERFACE) return qhr;
+            }
             if (ax) {
                 auto *axh = new (std::nothrow) std::shared_ptr<IActiveXObjectHost>(std::move(ax));
                 if (!axh) return E_OUTOFMEMORY;
@@ -5259,7 +5270,7 @@ public:
                 HRESULT ahr = (*axh)->query_wrapped_iface(giid, ppv, static_cast<IHTMLDOMNode_d *>(this));
                 ax_u.end();
                 dom_drop_sp_box<IActiveXObjectHost>(axh);
-                if (ahr == S_OK) return S_OK;
+                if (ahr == S_OK || ahr == E_POINTER) return ahr;
             }
         }
         return E_NOINTERFACE;
@@ -5338,8 +5349,7 @@ public:
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override
     {
-        if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
-        *ti = nullptr;
+        if (!zero_out(ti)) return E_POINTER;
         if (i != 0) return (HRESULT)0x8002000Bu;
         return tt_mshtml_create_disp_typeinfo(node_disp_iid(), ti);
     }
@@ -5362,8 +5372,7 @@ public:
     }
     HRESULT WINAPI get_parentNode(IHTMLDOMNode_d **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         DomNode *got = nullptr;
         DomTreeLock _tlk(this);
         DomNode *par = parent_;
@@ -5397,14 +5406,13 @@ public:
     }
     HRESULT WINAPI get_attributes(IDispatch **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         if (type_ != DOM_NODE_ELEMENT) return S_OK;
         return create_attr_collection(load_tree(), this, reinterpret_cast<void **>(p));
     }
     HRESULT WINAPI insertBefore(IHTMLDOMNode_d *newChild, VARIANT refChild, IHTMLDOMNode_d **out) override
     {
-        if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = nullptr; }
+        if (out && !zero_out(out)) return E_POINTER;
         DomSelfPin<DomNode> self_pin(this);
         auto rel_node = [](void *p) { static_cast<DomNode *>(p)->Release(); };
         DomNode *nc = downcast_node(newChild);
@@ -5601,7 +5609,7 @@ public:
     }
     HRESULT WINAPI removeChild(IHTMLDOMNode_d *oldChild, IHTMLDOMNode_d **out) override
     {
-        if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = nullptr; }
+        if (out && !zero_out(out)) return E_POINTER;
         DomSelfPin<DomNode> self_pin(this);
         DomNode *oc = downcast_node(oldChild);
         if (!oc) return E_INVALIDARG;
@@ -5630,7 +5638,7 @@ public:
     }
     HRESULT WINAPI replaceChild(IHTMLDOMNode_d *newChild, IHTMLDOMNode_d *oldChild, IHTMLDOMNode_d **out) override
     {
-        if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = nullptr; }
+        if (out && !zero_out(out)) return E_POINTER;
         DomSelfPin<DomNode> self_pin(this);
         DomNode *nc = downcast_node(newChild);
         tt::UnwindUndo nc_u(nc, [](void *p) { if (p) static_cast<DomNode *>(p)->Release(); });
@@ -5738,8 +5746,7 @@ public:
     }
     HRESULT WINAPI cloneNode(VARIANT_BOOL fDeep, IHTMLDOMNode_d **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!zero_out(out)) return E_POINTER;
         DomTreeLock _tlk(this);
         auto clone_one = [&](DomNode *src) -> DomNode * {
             DomNode *c = create_node_locked(_tlk.ptr(), src->type_, src->name_, src->data_);
@@ -5789,7 +5796,7 @@ public:
     }
     HRESULT WINAPI removeNode(VARIANT_BOOL fDeep, IHTMLDOMNode_d **out) override
     {
-        if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = nullptr; }
+        if (out && !zero_out(out)) return E_POINTER;
         bool drop_self = false;
         DomTreeLock _tlk(this);
         if (parent_) {
@@ -5827,7 +5834,7 @@ public:
     }
     HRESULT WINAPI swapNode(IHTMLDOMNode_d *otherNode, IHTMLDOMNode_d **out) override
     {
-        if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = nullptr; }
+        if (out && !zero_out(out)) return E_POINTER;
         DomSelfPin<DomNode> self_pin(this);
         DomNode *o = downcast_node(otherNode);
         if (!o) return E_INVALIDARG;
@@ -5856,7 +5863,7 @@ public:
     }
     HRESULT WINAPI replaceNode(IHTMLDOMNode_d *replacement, IHTMLDOMNode_d **out) override
     {
-        if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = nullptr; }
+        if (out && !zero_out(out)) return E_POINTER;
         DomTreeLock _tlk(this);
         DomNode *par = parent_;
         if (par && !par->try_addref()) par = nullptr;
@@ -5911,8 +5918,7 @@ public:
     }
     HRESULT WINAPI get_firstChild(IHTMLDOMNode_d **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         DomNode *got = nullptr;
         DomTreeLock _tlk(this);
         if (!children_.empty()) { children_.front()->AddRef(); got = children_.front(); }
@@ -5922,8 +5928,7 @@ public:
     }
     HRESULT WINAPI get_lastChild(IHTMLDOMNode_d **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         DomNode *got = nullptr;
         DomTreeLock _tlk(this);
         if (!children_.empty()) { children_.back()->AddRef(); got = children_.back(); }
@@ -5933,8 +5938,7 @@ public:
     }
     HRESULT WINAPI get_previousSibling(IHTMLDOMNode_d **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         DomNode *prev = nullptr;
         DomTreeLock _tlk(this);
         if (parent_) {
@@ -5951,8 +5955,7 @@ public:
     }
     HRESULT WINAPI get_nextSibling(IHTMLDOMNode_d **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         DomNode *next = nullptr;
         DomTreeLock _tlk(this);
         if (parent_) {
@@ -5971,8 +5974,7 @@ public:
 
 HRESULT WINAPI DomAttr::Attr3Sub::get_ownerElement(void **p)
 {
-    if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-    *p = nullptr;
+    if (!zero_out(p)) return E_POINTER;
     DomNode *got = nullptr;
     DomTreeLock _tlk(a_);
     DomNode *o = a_->owner_;
@@ -6975,8 +6977,7 @@ HRESULT WINAPI DomNode::DispExSub::DeleteMemberByDispID(DISPID id)
 
 HRESULT WINAPI DomNode::DispExSub::GetMemberName(DISPID id, BSTR *pbstrName)
 {
-    if (!pbstrName || !tt_mem_writable(pbstrName, sizeof(BSTR))) return E_POINTER;
-    *pbstrName = nullptr;
+    if (!zero_out(pbstrName)) return E_POINTER;
     if (id >= kNodeExpandoBase && id < kAxDispidBase) {
         size_t idx = (size_t)(id - kNodeExpandoBase);
         DomTreeLock _tlk(n_);
@@ -7028,7 +7029,7 @@ public:
         HRESULT err = E_NOINTERFACE;
         GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-        if (giid == IID_IUnknown || giid == IID_IEnumVARIANT_d) { AddRef(); *ppv = static_cast<IEnumVARIANT_d *>(this); return S_OK; }
+        if (giid == IID_IUnknown || giid == IID_IEnumVARIANT_d) { return dom_publish_addref(this, ppv, static_cast<IEnumVARIANT_d *>(this)); }
         return E_NOINTERFACE;
     }
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(DomEnumVariant *p) { delete p; }
@@ -7064,16 +7065,14 @@ public:
         return S_FALSE;
     }
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
-    HRESULT WINAPI Clone(IEnumVARIANT_d **ppEnum) override
+    HRESULT WINAPI TT_NOSP Clone(IEnumVARIANT_d **ppEnum) override
     {
-        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
-        *ppEnum = nullptr;
+        if (!zero_out(ppEnum)) return E_POINTER;
         std::vector<IDispatch *> copy = items_;
         for (IDispatch *d : copy) if (d) d->AddRef();
         auto *e = new (std::nothrow) DomEnumVariant(std::move(copy), pos_);
         if (!e) { for (IDispatch *d : copy) if (d) d->Release(); return E_OUTOFMEMORY; }
-        *ppEnum = e;
-        return S_OK;
+        return dom_publish_owned(ppEnum, e);
     }
 };
 
@@ -7093,9 +7092,9 @@ struct SimpleDispExSub final : IDispatchEx_d {
     HRESULT WINAPI DeleteMemberByName(BSTR, DWORD) override { return S_OK; }
     HRESULT WINAPI DeleteMemberByDispID(DISPID) override { return S_OK; }
     HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { if (!p || !tt_mem_writable(p, sizeof(DWORD))) return E_POINTER; *p = 0; return S_OK; }
-    HRESULT WINAPI GetMemberName(DISPID, BSTR *p) override { if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER; *p = nullptr; return kDispEMember; }
+    HRESULT WINAPI GetMemberName(DISPID, BSTR *p) override { if (!zero_out(p)) return E_POINTER; return kDispEMember; }
     HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) override { if (!p || !tt_mem_writable(p, sizeof(DISPID))) return E_POINTER; *p = -1; return S_FALSE; }
-    HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { if (!zero_out(p)) return E_POINTER; return E_NOTIMPL; }
 };
 
 class DomChildrenCollection final : public IHTMLDOMChildrenCollection_d {
@@ -7116,9 +7115,9 @@ public:
         GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
         if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLDOMChildrenCollection_d) {
-            AddRef(); *ppv = static_cast<IHTMLDOMChildrenCollection_d *>(this); return S_OK;
+            return dom_publish_addref(this, ppv, static_cast<IHTMLDOMChildrenCollection_d *>(this));
         }
-        if (giid == IID_IDispatchEx_d) { AddRef(); *ppv = static_cast<IDispatchEx_d *>(&dispex_); return S_OK; }
+        if (giid == IID_IDispatchEx_d) { return dom_publish_addref(this, ppv, static_cast<IDispatchEx_d *>(&dispex_)); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -7130,7 +7129,7 @@ public:
         return (ULONG)r;
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispDOMChildrenColl_d, t) : (HRESULT)0x8002000Bu; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispDOMChildrenColl_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT c, LCID, DISPID *ids) override
     {
         if (!ids || !names || c == 0) return E_INVALIDARG;
@@ -7218,8 +7217,7 @@ public:
     }
     HRESULT WINAPI get__newEnum(tt::IUnknown **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         std::vector<IDispatch *> snap;
         DomTreeLock _tlk(parent_);
         if (parent_) {
@@ -7232,13 +7230,11 @@ public:
         _tlk.unlock();
         auto *e = new (std::nothrow) DomEnumVariant(std::move(snap));
         if (!e) { for (IDispatch *d : snap) d->Release(); return E_OUTOFMEMORY; }
-        *p = e;
-        return S_OK;
+        return dom_publish_owned(p, e);
     }
     HRESULT WINAPI item(LONG index, IDispatch **ppItem) override
     {
-        if (!ppItem || !tt_mem_writable(ppItem, sizeof(void *))) return E_POINTER;
-        *ppItem = nullptr;
+        if (!zero_out(ppItem)) return E_POINTER;
         if (index < 0) return E_INVALIDARG;
         DomNode *ch = nullptr;
         DomTreeLock _tlk(parent_);
@@ -7255,12 +7251,10 @@ public:
 
 static HRESULT create_children_collection(const std::shared_ptr<DomTree> &tree, DomNode *parent, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!zero_out(ppv)) return E_POINTER;
     auto *c = new (std::nothrow) DomChildrenCollection(tree, parent);
     if (!c) return E_OUTOFMEMORY;
-    *ppv = c;
-    return S_OK;
+    return dom_publish_owned(ppv, c);
 }
 
 /* Match helpers for CSS class token list (pre-split once on DomElemCollection) */
@@ -7810,9 +7804,9 @@ public:
         GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
         if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLElementCollection_d) {
-            AddRef(); *ppv = static_cast<IHTMLElementCollection_d *>(this); return S_OK;
+            return dom_publish_addref(this, ppv, static_cast<IHTMLElementCollection_d *>(this));
         }
-        if (giid == IID_IDispatchEx_d) { AddRef(); *ppv = static_cast<IDispatchEx_d *>(&dispex_); return S_OK; }
+        if (giid == IID_IDispatchEx_d) { return dom_publish_addref(this, ppv, static_cast<IDispatchEx_d *>(&dispex_)); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -7824,7 +7818,7 @@ public:
         return (ULONG)r;
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLElementColl_d, t) : (HRESULT)0x8002000Bu; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLElementColl_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT c, LCID, DISPID *ids) override
     {
         if (!ids || !names || c == 0) return E_INVALIDARG;
@@ -7908,8 +7902,7 @@ public:
     }
     HRESULT WINAPI get__newEnum(tt::IUnknown **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         std::vector<IDispatch *> snap;
         DomTreeLock _tlk;
         _tlk.lock_or(scope_, tree_);
@@ -7921,8 +7914,7 @@ public:
         _tlk.unlock();
         auto *e = new (std::nothrow) DomEnumVariant(std::move(snap));
         if (!e) { for (IDispatch *d : snap) d->Release(); return E_OUTOFMEMORY; }
-        *p = e;
-        return S_OK;
+        return dom_publish_owned(p, e);
     }
     HRESULT WINAPI item(VARIANT name, VARIANT index, IDispatch **pdisp) override
     {
@@ -8040,15 +8032,15 @@ class DomAttrCollection final : public IHTMLAttributeCollection_d {
         HRESULT WINAPI setNamedItem(IHTMLDOMAttribute_d *n, IHTMLDOMAttribute_d **out) override { return c_->owner_->set_attr_node(n, out); }
         HRESULT WINAPI removeNamedItem(BSTR name, IHTMLDOMAttribute_d **out) override
         {
-            if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = nullptr; }
+            if (out && !zero_out(out)) return E_POINTER;
             std::u16string nm;
             if (!read_bstr_d(name, nm) || nm.empty()) return E_INVALIDARG;
             DomTreeLock _tlk(c_->owner_);
             DomAttr *removed = c_->owner_->remove_attr_locked(nm);
             _tlk.unlock();
             if (!removed) return S_OK;
-            if (out) *out = removed;
-            else removed->Release();
+            if (out) return dom_publish_owned(out, removed);
+            removed->Release();
             return S_OK;
         }
     };
@@ -8068,8 +8060,7 @@ class DomAttrCollection final : public IHTMLAttributeCollection_d {
         HRESULT WINAPI removeNamedItem(BSTR name, IHTMLDOMAttribute_d **out) override { return c_->col2_.removeNamedItem(name, out); }
         HRESULT WINAPI item(LONG index, IHTMLDOMAttribute_d **out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-            *out = nullptr;
+            if (!zero_out(out)) return E_POINTER;
             if (index < 0) return E_INVALIDARG;
             DomAttr *a = nullptr;
             DomTreeLock _tlk(c_->owner_);
@@ -8107,8 +8098,7 @@ class DomAttrCollection final : public IHTMLAttributeCollection_d {
         HRESULT WINAPI removeNamedItemNS(VARIANT *, BSTR name, IHTMLDOMAttribute2_d **out) override { return removeNamedItem(name, out); }
         HRESULT WINAPI getNamedItem(BSTR name, IHTMLDOMAttribute2_d **out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-            *out = nullptr;
+            if (!zero_out(out)) return E_POINTER;
             IHTMLDOMAttribute_d *a = nullptr;
             HRESULT hr = c_->owner_->get_attr_node(name, &a, /*specified_only=*/true);
             if (hr < 0 || !a) return hr;
@@ -8118,7 +8108,7 @@ class DomAttrCollection final : public IHTMLAttributeCollection_d {
         }
         HRESULT WINAPI setNamedItem(IHTMLDOMAttribute2_d *n, IHTMLDOMAttribute2_d **out) override
         {
-            if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = nullptr; }
+            if (out && !zero_out(out)) return E_POINTER;
             DomSelfPin<DomAttrCollection> self_pin(c_);
             DomAttr *a = DomNode::downcast_attr(n);
             if (!a) return E_INVALIDARG;
@@ -8136,7 +8126,7 @@ class DomAttrCollection final : public IHTMLAttributeCollection_d {
         }
         HRESULT WINAPI removeNamedItem(BSTR name, IHTMLDOMAttribute2_d **out) override
         {
-            if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = nullptr; }
+            if (out && !zero_out(out)) return E_POINTER;
             IHTMLDOMAttribute_d *prev = nullptr;
             HRESULT hr = c_->col2_.removeNamedItem(name, out ? &prev : nullptr);
             if (hr >= 0 && prev && out) {
@@ -8147,8 +8137,7 @@ class DomAttrCollection final : public IHTMLAttributeCollection_d {
         }
         HRESULT WINAPI item(LONG index, IHTMLDOMAttribute2_d **out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-            *out = nullptr;
+            if (!zero_out(out)) return E_POINTER;
             IHTMLDOMAttribute_d *a = nullptr;
             HRESULT hr = c_->col3_.item(index, &a);
             if (hr < 0 || !a) return hr;
@@ -8188,8 +8177,7 @@ class DomAttrCollection final : public IHTMLAttributeCollection_d {
         HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { if (!p || !tt_mem_writable(p, sizeof(DWORD))) return E_POINTER; *p = 0; return S_OK; }
         HRESULT WINAPI GetMemberName(DISPID id, BSTR *p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
-            *p = nullptr;
+            if (!zero_out(p)) return E_POINTER;
             std::u16string out;
             bool ok = false;
             DomTreeLock _tlk(c_->owner_);
@@ -8213,7 +8201,7 @@ class DomAttrCollection final : public IHTMLAttributeCollection_d {
             return mshtml_alloc_bstr(out, p);
         }
         HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) override { if (!p || !tt_mem_writable(p, sizeof(DISPID))) return E_POINTER; *p = -1; return S_FALSE; }
-        HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { if (!zero_out(p)) return E_POINTER; return E_NOTIMPL; }
     };
 
     Col2Sub col2_;
@@ -8235,12 +8223,12 @@ public:
         GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
         if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLAttributeCollection_d) {
-            AddRef(); *ppv = static_cast<IHTMLAttributeCollection_d *>(this); return S_OK;
+            return dom_publish_addref(this, ppv, static_cast<IHTMLAttributeCollection_d *>(this));
         }
-        if (giid == IID_IHTMLAttributeCollection2_d) { AddRef(); *ppv = static_cast<IHTMLAttributeCollection2_d *>(&col2_); return S_OK; }
-        if (giid == IID_IHTMLAttributeCollection3_d) { AddRef(); *ppv = static_cast<IHTMLAttributeCollection3_d *>(&col3_); return S_OK; }
-        if (giid == IID_IHTMLAttributeCollection4_d) { AddRef(); *ppv = static_cast<IHTMLAttributeCollection4_d *>(&col4_); return S_OK; }
-        if (giid == IID_IDispatchEx_d) { AddRef(); *ppv = static_cast<IDispatchEx_d *>(&dispex_); return S_OK; }
+        if (giid == IID_IHTMLAttributeCollection2_d) { return dom_publish_addref(this, ppv, static_cast<IHTMLAttributeCollection2_d *>(&col2_)); }
+        if (giid == IID_IHTMLAttributeCollection3_d) { return dom_publish_addref(this, ppv, static_cast<IHTMLAttributeCollection3_d *>(&col3_)); }
+        if (giid == IID_IHTMLAttributeCollection4_d) { return dom_publish_addref(this, ppv, static_cast<IHTMLAttributeCollection4_d *>(&col4_)); }
+        if (giid == IID_IDispatchEx_d) { return dom_publish_addref(this, ppv, static_cast<IDispatchEx_d *>(&dispex_)); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -8252,7 +8240,7 @@ public:
         return (ULONG)r;
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLAttributeColl_d, t) : (HRESULT)0x8002000Bu; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLAttributeColl_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT c, LCID, DISPID *ids) override
     {
         if (!ids || !names || c == 0) return E_INVALIDARG;
@@ -8433,8 +8421,7 @@ public:
     }
     HRESULT WINAPI get__newEnum(tt::IUnknown **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         std::vector<IDispatch *> snap;
         std::vector<const char16_t *> extra;
         std::shared_ptr<DomTree> cur_tree;
@@ -8461,8 +8448,7 @@ public:
         }
         auto *e = new (std::nothrow) DomEnumVariant(std::move(snap));
         if (!e) { for (IDispatch *d : snap) d->Release(); return E_OUTOFMEMORY; }
-        *p = e;
-        return S_OK;
+        return dom_publish_owned(p, e);
     }
     HRESULT WINAPI item(VARIANT *name, IDispatch **pdisp) override
     {
@@ -8524,12 +8510,10 @@ public:
 
 static HRESULT create_attr_collection(const std::shared_ptr<DomTree> &tree, DomNode *owner, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!zero_out(ppv)) return E_POINTER;
     auto *c = new (std::nothrow) DomAttrCollection(tree, owner);
     if (!c) return E_OUTOFMEMORY;
-    *ppv = c;
-    return S_OK;
+    return dom_publish_owned(ppv, c);
 }
 
 /* ================================================================== Rect, Implementation, Range, TxtRange */
@@ -8544,14 +8528,14 @@ public:
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-        if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLRect_d) { AddRef(); *ppv = static_cast<IHTMLRect_d *>(this); return S_OK; }
-        if (giid == IID_IDispatchEx_d) { AddRef(); *ppv = static_cast<IDispatchEx_d *>(&dispex_); return S_OK; }
+        if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLRect_d) { return dom_publish_addref(this, ppv, static_cast<IHTMLRect_d *>(this)); }
+        if (giid == IID_IDispatchEx_d) { return dom_publish_addref(this, ppv, static_cast<IDispatchEx_d *>(&dispex_)); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) tt_com_delete_ms(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(IID_IHTMLRect_d, t) : (HRESULT)0x8002000Bu; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(IID_IHTMLRect_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
@@ -8578,14 +8562,14 @@ public:
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-        if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLRectCollection_d) { AddRef(); *ppv = static_cast<IHTMLRectCollection_d *>(this); return S_OK; }
-        if (giid == IID_IDispatchEx_d) { AddRef(); *ppv = static_cast<IDispatchEx_d *>(&dispex_); return S_OK; }
+        if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLRectCollection_d) { return dom_publish_addref(this, ppv, static_cast<IHTMLRectCollection_d *>(this)); }
+        if (giid == IID_IDispatchEx_d) { return dom_publish_addref(this, ppv, static_cast<IDispatchEx_d *>(&dispex_)); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) tt_com_delete_ms(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(IID_IHTMLRectCollection_d, t) : (HRESULT)0x8002000Bu; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(IID_IHTMLRectCollection_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
@@ -8594,18 +8578,16 @@ public:
         return kDispEMember;
     }
     HRESULT WINAPI get_length(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 1; return S_OK; }
-    HRESULT WINAPI get__newEnum(tt::IUnknown **p) override
+    HRESULT WINAPI TT_NOSP get__newEnum(tt::IUnknown **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         auto *r = new (std::nothrow) HtmlRectObj();
         if (!r) return E_OUTOFMEMORY;
         std::vector<IDispatch *> items;
         items.push_back(r);
         auto *e = new (std::nothrow) DomEnumVariant(std::move(items));
         if (!e) { r->Release(); return E_OUTOFMEMORY; }
-        *p = e;
-        return S_OK;
+        return dom_publish_owned(p, e);
     }
     HRESULT WINAPI item(VARIANT *idx, VARIANT *res) override
     {
@@ -8703,8 +8685,7 @@ class DomImplementationObj final : public IHTMLDOMImplementation_d {
         }
         HRESULT WINAPI createDocument(VARIANT *, VARIANT *, void *, void **out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-            *out = nullptr;
+            if (!zero_out(out)) return E_POINTER;
             pthread_mutex_lock(&o_->tree_->mu_);
             IMshtmlDocumentHost *h = o_->tree_->try_lock_host_locked();
             pthread_mutex_unlock(&o_->tree_->mu_);
@@ -8715,8 +8696,7 @@ class DomImplementationObj final : public IHTMLDOMImplementation_d {
         }
         HRESULT WINAPI createHTMLDocument(BSTR title, void **out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-            *out = nullptr;
+            if (!zero_out(out)) return E_POINTER;
             std::u16string t;
             if (!read_bstr_d(title, t)) return E_INVALIDARG;
             pthread_mutex_lock(&o_->tree_->mu_);
@@ -8739,18 +8719,18 @@ public:
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
         if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLDOMImplementation_d) {
-            AddRef(); *ppv = static_cast<IHTMLDOMImplementation_d *>(this); return S_OK;
+            return dom_publish_addref(this, ppv, static_cast<IHTMLDOMImplementation_d *>(this));
         }
         if (giid == IID_IHTMLDOMImplementation2_d) {
-            AddRef(); *ppv = static_cast<IHTMLDOMImplementation2_d *>(&impl2_); return S_OK;
+            return dom_publish_addref(this, ppv, static_cast<IHTMLDOMImplementation2_d *>(&impl2_));
         }
-        if (giid == IID_IDispatchEx_d) { AddRef(); *ppv = static_cast<IDispatchEx_d *>(&dispex_); return S_OK; }
+        if (giid == IID_IDispatchEx_d) { return dom_publish_addref(this, ppv, static_cast<IDispatchEx_d *>(&dispex_)); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) tt_com_delete_ms(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLDOMImpl_d, t) : (HRESULT)0x8002000Bu; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLDOMImpl_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD f, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
@@ -8809,10 +8789,7 @@ class DomRangeObj final : public IHTMLDOMRange_d {
 
     static HRESULT node_to_doc_or_self(DomNode *n, IHTMLDOMNode_d **out)
     {
-        if (!n) {
-            *out = nullptr;
-            return S_OK;
-        }
+        if (!n) return zero_out(out) ? S_OK : E_POINTER;
         if (n->type_ == DOM_NODE_DOCUMENT) {
             DomTreeLock _tlk(n);
             IMshtmlDocumentHost *h = _tlk ? _tlk->try_lock_host_locked() : nullptr;
@@ -8844,16 +8821,16 @@ public:
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
         if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLDOMRange_d) {
-            AddRef(); *ppv = static_cast<IHTMLDOMRange_d *>(this); return S_OK;
+            return dom_publish_addref(this, ppv, static_cast<IHTMLDOMRange_d *>(this));
         }
-        if (giid == IID_IDispatchEx_d) { AddRef(); *ppv = static_cast<IDispatchEx_d *>(&dispex_); return S_OK; }
+        if (giid == IID_IDispatchEx_d) { return dom_publish_addref(this, ppv, static_cast<IDispatchEx_d *>(&dispex_)); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(DomRangeObj *p) { delete p; }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLDOMRange_d, t) : (HRESULT)0x8002000Bu; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLDOMRange_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD f, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
@@ -8871,8 +8848,7 @@ public:
 
     HRESULT WINAPI get_startContainer(IHTMLDOMNode_d **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         DomNode *sn = nullptr;
         pthread_mutex_lock(&mu_);
         sn = start_node_; if (sn) sn->add_ref();
@@ -8887,8 +8863,7 @@ public:
     }
     HRESULT WINAPI get_endContainer(IHTMLDOMNode_d **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         DomNode *en = nullptr;
         pthread_mutex_lock(&mu_);
         en = end_node_; if (en) en->add_ref();
@@ -8912,8 +8887,7 @@ public:
     }
     HRESULT WINAPI get_commonAncestorContainer(IHTMLDOMNode_d **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         DomNode *sn = nullptr, *en = nullptr;
         pthread_mutex_lock(&mu_);
         sn = start_node_; if (sn) sn->add_ref();
@@ -9132,16 +9106,14 @@ public:
         return S_OK;
     }
     HRESULT WINAPI deleteContents() override { return collapse(VARIANT_TRUE); }
-    HRESULT WINAPI extractContents(IDispatch **out) override
+    HRESULT WINAPI TT_NOSP extractContents(IDispatch **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!zero_out(out)) return E_POINTER;
         pthread_mutex_lock(&tree_->mu_);
         DomNode *frag = create_node_locked(tree_, DOM_NODE_DOCUMENT_FRAGMENT, u"#document-fragment");
         pthread_mutex_unlock(&tree_->mu_);
         if (!frag) return E_OUTOFMEMORY;
-        *out = frag;
-        return S_OK;
+        return dom_publish_owned(out, frag);
     }
     HRESULT WINAPI cloneContents(IDispatch **out) override { return extractContents(out); }
     HRESULT WINAPI insertNode(IDispatch *newNode) override
@@ -9166,8 +9138,7 @@ public:
     HRESULT WINAPI surroundContents(IDispatch *newParent) override { return insertNode(newParent); }
     HRESULT WINAPI cloneRange(IHTMLDOMRange_d **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!zero_out(out)) return E_POINTER;
         auto *r = new (std::nothrow) DomRangeObj(tree_);
         if (!r) return E_OUTOFMEMORY;
         DomNode *sn = nullptr, *en = nullptr;
@@ -9185,13 +9156,11 @@ public:
         r->end_off_ = eo;
         if (os) os->Release();
         if (oe) oe->Release();
-        *out = r;
-        return S_OK;
+        return dom_publish_owned(out, r);
     }
     HRESULT WINAPI toString(BSTR *p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         DomNode *sn = nullptr, *en = nullptr;
         LONG so = 0, eo = 0;
         pthread_mutex_lock(&mu_);
@@ -9538,17 +9507,17 @@ public:
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-        if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLTxtRange_d) { AddRef(); *ppv = static_cast<IHTMLTxtRange_d *>(this); return S_OK; }
-        if (giid == IID_IDispatchEx_d) { AddRef(); *ppv = static_cast<IDispatchEx_d *>(&dispex_); return S_OK; }
-        if (giid == IID_IOleCommandTarget_dom) { AddRef(); *ppv = static_cast<IOleCommandTarget_dom *>(&cmd_target_); return S_OK; }
-        if (giid == IID_TitaniaTxtRange_priv) { AddRef(); *ppv = this; return S_OK; }
+        if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLTxtRange_d) { return dom_publish_addref(this, ppv, static_cast<IHTMLTxtRange_d *>(this)); }
+        if (giid == IID_IDispatchEx_d) { return dom_publish_addref(this, ppv, static_cast<IDispatchEx_d *>(&dispex_)); }
+        if (giid == IID_IOleCommandTarget_dom) { return dom_publish_addref(this, ppv, static_cast<IOleCommandTarget_dom *>(&cmd_target_)); }
+        if (giid == IID_TitaniaTxtRange_priv) { return dom_publish_addref(this, ppv, this); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(HtmlTxtRangeObj *p) { delete p; }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(IID_IHTMLTxtRange_d, t) : (HRESULT)0x8002000Bu; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(IID_IHTMLTxtRange_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
@@ -9617,8 +9586,7 @@ public:
     }
     HRESULT WINAPI get_text(BSTR *p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         Snap sn = snapshot_self();
         if (!sn.sc) return S_OK;
         DomTreeLock _tlk(sn.sc);
@@ -9632,12 +9600,11 @@ public:
     }
     HRESULT WINAPI parentElement(void **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         Snap sn = snapshot_self();
         if (sn.sc) {
-            if (sn.sc->type_ == DOM_NODE_ELEMENT) *p = static_cast<IHTMLElement_d *>(&sn.sc->elem_);
-            else sn.sc->Release();
+            if (sn.sc->type_ == DOM_NODE_ELEMENT) return dom_publish_owned(p, static_cast<IHTMLElement_d *>(&sn.sc->elem_));
+            sn.sc->Release();
         }
         return S_OK;
     }
@@ -10079,8 +10046,7 @@ class HtmlSelectionObj final : public IHTMLSelectionObject_d {
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, vr, ei, ae); }
         HRESULT WINAPI createRangeCollection(IDispatch **out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-            *out = nullptr;
+            if (!zero_out(out)) return E_POINTER;
             return E_NOTIMPL;
         }
         HRESULT WINAPI get_typeDetail(BSTR *p) override { return mshtml_alloc_bstr(u"undefined", p); }
@@ -10093,15 +10059,15 @@ public:
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-        if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLSelectionObject_d) { AddRef(); *ppv = static_cast<IHTMLSelectionObject_d *>(this); return S_OK; }
-        if (giid == IID_IHTMLSelectionObject2_d) { AddRef(); *ppv = static_cast<IHTMLSelectionObject2_d *>(&sel2_); return S_OK; }
-        if (giid == IID_IDispatchEx_d) { AddRef(); *ppv = static_cast<IDispatchEx_d *>(&dispex_); return S_OK; }
+        if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLSelectionObject_d) { return dom_publish_addref(this, ppv, static_cast<IHTMLSelectionObject_d *>(this)); }
+        if (giid == IID_IHTMLSelectionObject2_d) { return dom_publish_addref(this, ppv, static_cast<IHTMLSelectionObject2_d *>(&sel2_)); }
+        if (giid == IID_IDispatchEx_d) { return dom_publish_addref(this, ppv, static_cast<IDispatchEx_d *>(&dispex_)); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) tt_com_delete_ms(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(IID_IHTMLSelectionObject_d, t) : (HRESULT)0x8002000Bu; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(IID_IHTMLSelectionObject_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
@@ -10111,8 +10077,7 @@ public:
     }
     HRESULT WINAPI createRange(IDispatch **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!zero_out(out)) return E_POINTER;
         DomSelfPin<HtmlSelectionObj> self_pin(this);
         void *body = nullptr;
         tt_mshtml_dom_get_body(tree_, &body);
@@ -10157,7 +10122,7 @@ public:
 struct HtmlHtmlSub final : ITypedElemSub, IHTMLHtmlElement_d {
     DomNode *n_; explicit HtmlHtmlSub(DomNode *n) : n_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLHtmlElement_d) { n_->AddRef(); *ppv = static_cast<IHTMLHtmlElement_d *>(this); return S_OK; }
+        if (iid == IID_IHTMLHtmlElement_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLHtmlElement_d *>(this)); }
         return E_NOINTERFACE;
     }
     TYPED_DISPATCH_DELEGATE(n_)
@@ -10168,7 +10133,7 @@ struct HtmlHtmlSub final : ITypedElemSub, IHTMLHtmlElement_d {
 struct HtmlHeadSub final : ITypedElemSub, IHTMLHeadElement_d {
     DomNode *n_; explicit HtmlHeadSub(DomNode *n) : n_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLHeadElement_d) { n_->AddRef(); *ppv = static_cast<IHTMLHeadElement_d *>(this); return S_OK; }
+        if (iid == IID_IHTMLHeadElement_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLHeadElement_d *>(this)); }
         return E_NOINTERFACE;
     }
     TYPED_DISPATCH_DELEGATE(n_)
@@ -10179,7 +10144,7 @@ struct HtmlHeadSub final : ITypedElemSub, IHTMLHeadElement_d {
 struct HtmlTitleSub final : ITypedElemSub, IHTMLTitleElement_d {
     DomNode *n_; explicit HtmlTitleSub(DomNode *n) : n_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLTitleElement_d) { n_->AddRef(); *ppv = static_cast<IHTMLTitleElement_d *>(this); return S_OK; }
+        if (iid == IID_IHTMLTitleElement_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLTitleElement_d *>(this)); }
         return E_NOINTERFACE;
     }
     TYPED_DISPATCH_DELEGATE(n_)
@@ -10231,7 +10196,7 @@ struct HtmlBodySub final : ITypedElemSub {
     struct TextContIf final : IHTMLTextContainer_d {
         DomNode *n_; explicit TextContIf(DomNode *n) : n_(n) {}
         TYPED_DISPATCH_DELEGATE(n_)
-        HRESULT WINAPI createControlRange(IDispatch **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI createControlRange(IDispatch **p) override { if (!zero_out(p)) return E_POINTER; return E_NOTIMPL; }
         HRESULT WINAPI get_scrollHeight(LONG *p) override { return n_->elem2_.get_scrollHeight(p); }
         HRESULT WINAPI get_scrollWidth(LONG *p) override  { return n_->elem2_.get_scrollWidth(p); }
         HRESULT WINAPI put_scrollTop(LONG v) override     { return n_->elem2_.put_scrollTop(v); }
@@ -10244,8 +10209,8 @@ struct HtmlBodySub final : ITypedElemSub {
     BodyIf body_; TextContIf tc_;
     explicit HtmlBodySub(DomNode *n) : n_(n), body_(n), tc_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLBodyElement_d)   { n_->AddRef(); *ppv = static_cast<IHTMLBodyElement_d *>(&body_); return S_OK; }
-        if (iid == IID_IHTMLTextContainer_d) { n_->AddRef(); *ppv = static_cast<IHTMLTextContainer_d *>(&tc_); return S_OK; }
+        if (iid == IID_IHTMLBodyElement_d)   { return dom_publish_addref(n_, ppv, static_cast<IHTMLBodyElement_d *>(&body_)); }
+        if (iid == IID_IHTMLTextContainer_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLTextContainer_d *>(&tc_)); }
         return E_NOINTERFACE;
     }
 };
@@ -10371,7 +10336,7 @@ static HRESULT set_elem_href_part(DomNode *n, HrefPart part, BSTR v)
 struct HtmlAnchorSub final : ITypedElemSub, IHTMLAnchorElement_d {
     DomNode *n_; explicit HtmlAnchorSub(DomNode *n) : n_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLAnchorElement_d) { n_->AddRef(); *ppv = static_cast<IHTMLAnchorElement_d *>(this); return S_OK; }
+        if (iid == IID_IHTMLAnchorElement_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLAnchorElement_d *>(this)); }
         return E_NOINTERFACE;
     }
     TYPED_DISPATCH_DELEGATE(n_)
@@ -10425,7 +10390,7 @@ struct HtmlAnchorSub final : ITypedElemSub, IHTMLAnchorElement_d {
 struct HtmlAreaSub final : ITypedElemSub, IHTMLAreaElement_d {
     DomNode *n_; explicit HtmlAreaSub(DomNode *n) : n_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLAreaElement_d) { n_->AddRef(); *ppv = static_cast<IHTMLAreaElement_d *>(this); return S_OK; }
+        if (iid == IID_IHTMLAreaElement_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLAreaElement_d *>(this)); }
         return E_NOINTERFACE;
     }
     TYPED_DISPATCH_DELEGATE(n_)
@@ -10467,8 +10432,7 @@ struct HtmlAreaSub final : ITypedElemSub, IHTMLAreaElement_d {
 
 static HRESULT get_ancestor_form(DomNode *n, IHTMLFormElement_d **p)
 {
-    if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-    *p = nullptr;
+    if (!zero_out(p)) return E_POINTER;
     DomTreeLock _tlk(n);
     DomNode *f = n->find_ancestor_tag_locked(u"FORM");
     if (f && !f->try_addref()) f = nullptr;
@@ -10482,7 +10446,7 @@ static HRESULT get_ancestor_form(DomNode *n, IHTMLFormElement_d **p)
 struct HtmlButtonSub final : ITypedElemSub, IHTMLButtonElement_d {
     DomNode *n_; explicit HtmlButtonSub(DomNode *n) : n_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLButtonElement_d) { n_->AddRef(); *ppv = static_cast<IHTMLButtonElement_d *>(this); return S_OK; }
+        if (iid == IID_IHTMLButtonElement_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLButtonElement_d *>(this)); }
         return E_NOINTERFACE;
     }
     TYPED_DISPATCH_DELEGATE(n_)
@@ -10512,7 +10476,7 @@ struct HtmlButtonSub final : ITypedElemSub, IHTMLButtonElement_d {
 struct HtmlFormSub final : ITypedElemSub, IHTMLFormElement_d {
     DomNode *n_; explicit HtmlFormSub(DomNode *n) : n_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLFormElement_d) { n_->AddRef(); *ppv = static_cast<IHTMLFormElement_d *>(this); return S_OK; }
+        if (iid == IID_IHTMLFormElement_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLFormElement_d *>(this)); }
         return E_NOINTERFACE;
     }
     TYPED_DISPATCH_DELEGATE(n_)
@@ -10721,7 +10685,7 @@ struct HtmlFormSub final : ITypedElemSub, IHTMLFormElement_d {
 struct HtmlInputSub final : ITypedElemSub, IHTMLInputElement_d {
     DomNode *n_; explicit HtmlInputSub(DomNode *n) : n_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLInputElement_d) { n_->AddRef(); *ppv = static_cast<IHTMLInputElement_d *>(this); return S_OK; }
+        if (iid == IID_IHTMLInputElement_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLInputElement_d *>(this)); }
         return E_NOINTERFACE;
     }
     TYPED_DISPATCH_DELEGATE(n_)
@@ -10859,7 +10823,7 @@ struct HtmlInputSub final : ITypedElemSub, IHTMLInputElement_d {
 struct HtmlSelectSub final : ITypedElemSub, IHTMLSelectElement_d {
     DomNode *n_; explicit HtmlSelectSub(DomNode *n) : n_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLSelectElement_d) { n_->AddRef(); *ppv = static_cast<IHTMLSelectElement_d *>(this); return S_OK; }
+        if (iid == IID_IHTMLSelectElement_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLSelectElement_d *>(this)); }
         return E_NOINTERFACE;
     }
     TYPED_DISPATCH_DELEGATE(n_)
@@ -10891,12 +10855,10 @@ struct HtmlSelectSub final : ITypedElemSub, IHTMLSelectElement_d {
     HRESULT WINAPI get_multiple(VARIANT_BOOL *p) override { return n_->get_bool_attr(u"multiple", p); }
     HRESULT WINAPI put_name(BSTR v) override { return n_->set_attr_bstr(u"name", v); }
     HRESULT WINAPI get_name(BSTR *p) override { return !p ? E_INVALIDARG : n_->get_attr_bstr_opt(u"name", p); }
-    HRESULT WINAPI get_options(IDispatch **p) override
+    [[gnu::noinline]] HRESULT WINAPI TT_NOSP get_options(IDispatch **p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        n_->AddRef();
-        *p = static_cast<IHTMLSelectElement_d *>(this);
-        return S_OK;
+        return dom_publish_addref(n_, p, static_cast<IHTMLSelectElement_d *>(this));
     }
     HRESULT WINAPI put_onchange(VARIANT) override { return S_OK; }
     HRESULT WINAPI get_onchange(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
@@ -11101,7 +11063,7 @@ struct HtmlSelectSub final : ITypedElemSub, IHTMLSelectElement_d {
 struct HtmlOptionSub final : ITypedElemSub, IHTMLOptionElement_d {
     DomNode *n_; explicit HtmlOptionSub(DomNode *n) : n_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLOptionElement_d) { n_->AddRef(); *ppv = static_cast<IHTMLOptionElement_d *>(this); return S_OK; }
+        if (iid == IID_IHTMLOptionElement_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLOptionElement_d *>(this)); }
         return E_NOINTERFACE;
     }
     TYPED_DISPATCH_DELEGATE(n_)
@@ -11204,7 +11166,7 @@ struct HtmlTextAreaSub final : ITypedElemSub {
     struct TcIf final : IHTMLTextContainer_d {
         DomNode *n_; explicit TcIf(DomNode *n) : n_(n) {}
         TYPED_DISPATCH_DELEGATE(n_)
-        HRESULT WINAPI createControlRange(IDispatch **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI createControlRange(IDispatch **p) override { if (!zero_out(p)) return E_POINTER; return E_NOTIMPL; }
         HRESULT WINAPI get_scrollHeight(LONG *p) override { return n_->elem2_.get_scrollHeight(p); }
         HRESULT WINAPI get_scrollWidth(LONG *p) override  { return n_->elem2_.get_scrollWidth(p); }
         HRESULT WINAPI put_scrollTop(LONG v) override     { return n_->elem2_.put_scrollTop(v); }
@@ -11217,8 +11179,8 @@ struct HtmlTextAreaSub final : ITypedElemSub {
     TaIf ta_; TcIf tc_;
     explicit HtmlTextAreaSub(DomNode *n) : n_(n), ta_(n), tc_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLTextAreaElement_d) { n_->AddRef(); *ppv = static_cast<IHTMLTextAreaElement_d *>(&ta_); return S_OK; }
-        if (iid == IID_IHTMLTextContainer_d)   { n_->AddRef(); *ppv = static_cast<IHTMLTextContainer_d *>(&tc_); return S_OK; }
+        if (iid == IID_IHTMLTextAreaElement_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLTextAreaElement_d *>(&ta_)); }
+        if (iid == IID_IHTMLTextContainer_d)   { return dom_publish_addref(n_, ppv, static_cast<IHTMLTextContainer_d *>(&tc_)); }
         return E_NOINTERFACE;
     }
 };
@@ -11226,7 +11188,7 @@ struct HtmlTextAreaSub final : ITypedElemSub {
 struct HtmlImgSub final : ITypedElemSub, IHTMLImgElement_d {
     DomNode *n_; explicit HtmlImgSub(DomNode *n) : n_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLImgElement_d) { n_->AddRef(); *ppv = static_cast<IHTMLImgElement_d *>(this); return S_OK; }
+        if (iid == IID_IHTMLImgElement_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLImgElement_d *>(this)); }
         return E_NOINTERFACE;
     }
     TYPED_DISPATCH_DELEGATE(n_)
@@ -11299,7 +11261,7 @@ struct HtmlImgSub final : ITypedElemSub, IHTMLImgElement_d {
 struct HtmlLabelSub final : ITypedElemSub, IHTMLLabelElement_d {
     DomNode *n_; explicit HtmlLabelSub(DomNode *n) : n_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLLabelElement_d) { n_->AddRef(); *ppv = static_cast<IHTMLLabelElement_d *>(this); return S_OK; }
+        if (iid == IID_IHTMLLabelElement_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLLabelElement_d *>(this)); }
         return E_NOINTERFACE;
     }
     TYPED_DISPATCH_DELEGATE(n_)
@@ -11312,7 +11274,7 @@ struct HtmlLabelSub final : ITypedElemSub, IHTMLLabelElement_d {
 struct HtmlTableSectionSub final : ITypedElemSub, IHTMLTableSection_d {
     DomNode *n_; explicit HtmlTableSectionSub(DomNode *n) : n_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLTableSection_d) { n_->AddRef(); *ppv = static_cast<IHTMLTableSection_d *>(this); return S_OK; }
+        if (iid == IID_IHTMLTableSection_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLTableSection_d *>(this)); }
         return E_NOINTERFACE;
     }
     TYPED_DISPATCH_DELEGATE(n_)
@@ -11325,8 +11287,7 @@ struct HtmlTableSectionSub final : ITypedElemSub, IHTMLTableSection_d {
     HRESULT WINAPI get_rows(IHTMLElementCollection_d **p) override { return create_elem_collection(n_->load_tree(), n_, 112, {}, reinterpret_cast<void **>(p)); }
     HRESULT WINAPI insertRow(LONG index, IDispatch **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!zero_out(out)) return E_POINTER;
         DomTreeLock _tlk(n_);
         size_t row_cnt = 0, ins = n_->children_.size();
         for (size_t i = 0; i < n_->children_.size(); i++) {
@@ -11445,8 +11406,7 @@ struct HtmlTableSub final : ITypedElemSub {
         HRESULT WINAPI previousPage() override { return S_OK; }
         HRESULT WINAPI get_tHead(IHTMLTableSection_d **p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-            *p = nullptr;
+            if (!zero_out(p)) return E_POINTER;
             DomTreeLock _tlk(n_);
             DomNode *h = find_child_tag_locked(u"THEAD");
             if (h) h->add_ref();
@@ -11458,8 +11418,7 @@ struct HtmlTableSub final : ITypedElemSub {
         }
         HRESULT WINAPI get_tFoot(IHTMLTableSection_d **p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-            *p = nullptr;
+            if (!zero_out(p)) return E_POINTER;
             DomTreeLock _tlk(n_);
             DomNode *f = find_child_tag_locked(u"TFOOT");
             if (f) f->add_ref();
@@ -11472,8 +11431,7 @@ struct HtmlTableSub final : ITypedElemSub {
         HRESULT WINAPI get_tBodies(IHTMLElementCollection_d **p) override { return create_elem_collection(n_->load_tree(), n_, 109, {}, reinterpret_cast<void **>(p)); }
         HRESULT WINAPI get_caption(void **p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-            *p = nullptr;
+            if (!zero_out(p)) return E_POINTER;
             DomTreeLock _tlk(n_);
             DomNode *c = find_child_tag_locked(u"CAPTION");
             if (c) c->add_ref();
@@ -11483,8 +11441,7 @@ struct HtmlTableSub final : ITypedElemSub {
         }
         HRESULT WINAPI createTHead(IDispatch **out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-            *out = nullptr;
+            if (!zero_out(out)) return E_POINTER;
             DomTreeLock _tlk(n_);
             DomNode *h = find_child_tag_locked(u"THEAD");
             if (!h) {
@@ -11514,8 +11471,7 @@ struct HtmlTableSub final : ITypedElemSub {
         }
         HRESULT WINAPI createTFoot(IDispatch **out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-            *out = nullptr;
+            if (!zero_out(out)) return E_POINTER;
             DomTreeLock _tlk(n_);
             DomNode *f = find_child_tag_locked(u"TFOOT");
             if (!f) {
@@ -11545,8 +11501,7 @@ struct HtmlTableSub final : ITypedElemSub {
         }
         HRESULT WINAPI createCaption(void **out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-            *out = nullptr;
+            if (!zero_out(out)) return E_POINTER;
             DomTreeLock _tlk(n_);
             DomNode *c = find_child_tag_locked(u"CAPTION");
             if (!c) {
@@ -11576,8 +11531,7 @@ struct HtmlTableSub final : ITypedElemSub {
         }
         HRESULT WINAPI insertRow(LONG index, IDispatch **out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-            *out = nullptr;
+            if (!zero_out(out)) return E_POINTER;
             DomTreeLock _tlk(n_);
             std::vector<DomNode *> rows;
             if (!gather_rows_locked(rows)) { _tlk.unlock(); return E_OUTOFMEMORY; }
@@ -11658,7 +11612,7 @@ struct HtmlTableSub final : ITypedElemSub {
         HRESULT WINAPI get_cells(IHTMLElementCollection_d **p) override { return create_elem_collection(n_->load_tree(), n_, 111, {}, reinterpret_cast<void **>(p)); }
         HRESULT WINAPI moveRow(LONG indexFrom, LONG indexTo, IDispatch **p) override
         {
-            if (p) { if (!tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; }
+            if (p && !zero_out(p)) return E_POINTER;
             DomTreeLock _tlk(n_);
             std::vector<DomNode *> rows;
             auto gather = [&](DomNode *cur, auto &self) -> bool {
@@ -11719,9 +11673,9 @@ struct HtmlTableSub final : ITypedElemSub {
     T1 t1_; T2 t2_; T3 t3_;
     explicit HtmlTableSub(DomNode *n) : n_(n), t1_(n), t2_(n), t3_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLTable_d)  { n_->AddRef(); *ppv = static_cast<IHTMLTable_d *>(&t1_); return S_OK; }
-        if (iid == IID_IHTMLTable2_d) { n_->AddRef(); *ppv = static_cast<IHTMLTable2_d *>(&t2_); return S_OK; }
-        if (iid == IID_IHTMLTable3_d) { n_->AddRef(); *ppv = static_cast<IHTMLTable3_d *>(&t3_); return S_OK; }
+        if (iid == IID_IHTMLTable_d)  { return dom_publish_addref(n_, ppv, static_cast<IHTMLTable_d *>(&t1_)); }
+        if (iid == IID_IHTMLTable2_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLTable2_d *>(&t2_)); }
+        if (iid == IID_IHTMLTable3_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLTable3_d *>(&t3_)); }
         return E_NOINTERFACE;
     }
 };
@@ -11729,7 +11683,7 @@ struct HtmlTableSub final : ITypedElemSub {
 struct HtmlTableRowSub final : ITypedElemSub, IHTMLTableRow_d {
     DomNode *n_; explicit HtmlTableRowSub(DomNode *n) : n_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLTableRow_d) { n_->AddRef(); *ppv = static_cast<IHTMLTableRow_d *>(this); return S_OK; }
+        if (iid == IID_IHTMLTableRow_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLTableRow_d *>(this)); }
         return E_NOINTERFACE;
     }
     TYPED_DISPATCH_DELEGATE(n_)
@@ -11792,8 +11746,7 @@ struct HtmlTableRowSub final : ITypedElemSub, IHTMLTableRow_d {
     HRESULT WINAPI get_cells(IHTMLElementCollection_d **p) override { return create_elem_collection(n_->load_tree(), n_, 110, {}, reinterpret_cast<void **>(p)); }
     HRESULT WINAPI insertCell(LONG index, IDispatch **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!zero_out(out)) return E_POINTER;
         DomTreeLock _tlk(n_);
         size_t ccnt = 0, ins = n_->children_.size();
         for (size_t i = 0; i < n_->children_.size(); i++) {
@@ -11842,7 +11795,7 @@ struct HtmlTableRowSub final : ITypedElemSub, IHTMLTableRow_d {
 struct HtmlTableCellSub final : ITypedElemSub, IHTMLTableCell_d {
     DomNode *n_; explicit HtmlTableCellSub(DomNode *n) : n_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLTableCell_d) { n_->AddRef(); *ppv = static_cast<IHTMLTableCell_d *>(this); return S_OK; }
+        if (iid == IID_IHTMLTableCell_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLTableCell_d *>(this)); }
         return E_NOINTERFACE;
     }
     TYPED_DISPATCH_DELEGATE(n_)
@@ -11893,7 +11846,7 @@ struct HtmlTableCellSub final : ITypedElemSub, IHTMLTableCell_d {
 struct HtmlScriptSub final : ITypedElemSub, IHTMLScriptElement_d {
     DomNode *n_; explicit HtmlScriptSub(DomNode *n) : n_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLScriptElement_d) { n_->AddRef(); *ppv = static_cast<IHTMLScriptElement_d *>(this); return S_OK; }
+        if (iid == IID_IHTMLScriptElement_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLScriptElement_d *>(this)); }
         return E_NOINTERFACE;
     }
     TYPED_DISPATCH_DELEGATE(n_)
@@ -11943,8 +11896,8 @@ struct HtmlStyleSub final : ITypedElemSub, IHTMLStyleElement_d {
     Style2Sub s2_{ this };
     explicit HtmlStyleSub(DomNode *n) : n_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLStyleElement_d)  { n_->AddRef(); *ppv = static_cast<IHTMLStyleElement_d *>(this); return S_OK; }
-        if (iid == IID_IHTMLStyleElement2_d) { n_->AddRef(); *ppv = static_cast<IHTMLStyleElement2_d *>(&s2_); return S_OK; }
+        if (iid == IID_IHTMLStyleElement_d)  { return dom_publish_addref(n_, ppv, static_cast<IHTMLStyleElement_d *>(this)); }
+        if (iid == IID_IHTMLStyleElement2_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLStyleElement2_d *>(&s2_)); }
         return E_NOINTERFACE;
     }
     TYPED_DISPATCH_DELEGATE(n_)
@@ -11967,7 +11920,7 @@ struct HtmlStyleSub final : ITypedElemSub, IHTMLStyleElement_d {
 struct HtmlMetaSub final : ITypedElemSub, IHTMLMetaElement_d {
     DomNode *n_; explicit HtmlMetaSub(DomNode *n) : n_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLMetaElement_d) { n_->AddRef(); *ppv = static_cast<IHTMLMetaElement_d *>(this); return S_OK; }
+        if (iid == IID_IHTMLMetaElement_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLMetaElement_d *>(this)); }
         return E_NOINTERFACE;
     }
     TYPED_DISPATCH_DELEGATE(n_)
@@ -11986,7 +11939,7 @@ struct HtmlMetaSub final : ITypedElemSub, IHTMLMetaElement_d {
 struct HtmlLinkSub final : ITypedElemSub, IHTMLLinkElement_d {
     DomNode *n_; explicit HtmlLinkSub(DomNode *n) : n_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLLinkElement_d) { n_->AddRef(); *ppv = static_cast<IHTMLLinkElement_d *>(this); return S_OK; }
+        if (iid == IID_IHTMLLinkElement_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLLinkElement_d *>(this)); }
         return E_NOINTERFACE;
     }
     TYPED_DISPATCH_DELEGATE(n_)
@@ -12060,8 +12013,7 @@ struct HtmlFrameSub final : ITypedElemSub {
 
     WINAPI HRESULT ensure_content_doc(IDispatch **out)
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!zero_out(out)) return E_POINTER;
         DomTreeLock _tlk(n_);
         auto keep = n_->content_doc_;
         IMshtmlDocumentHost *h = keep ? nullptr : _tlk->try_lock_host_locked();
@@ -12145,8 +12097,7 @@ struct HtmlFrameSub final : ITypedElemSub {
         TYPED_DISPATCH_DELEGATE(s_->n_)
         HRESULT WINAPI get_contentWindow(void **p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-            *p = nullptr;
+            if (!zero_out(p)) return E_POINTER;
             IDispatch *d = nullptr;
             HRESULT hr = s_->ensure_content_doc(&d);
             if (hr < 0 || !d) return hr;
@@ -12216,14 +12167,14 @@ struct HtmlFrameSub final : ITypedElemSub {
     FB fb_; FB2 fb2_; IF1 if1_; IF2 if2_; IF3 if3_; F3 f3_;
     HtmlFrameSub(DomNode *n, bool is_iframe) : n_(n), is_iframe_(is_iframe), fb_(n), fb2_(this), if1_(n), if2_(n), if3_(this), f3_(this) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLFrameBase_d)  { n_->AddRef(); *ppv = static_cast<IHTMLFrameBase_d *>(&fb_); return S_OK; }
-        if (iid == IID_IHTMLFrameBase2_d) { n_->AddRef(); *ppv = static_cast<IHTMLFrameBase2_d *>(&fb2_); return S_OK; }
+        if (iid == IID_IHTMLFrameBase_d)  { return dom_publish_addref(n_, ppv, static_cast<IHTMLFrameBase_d *>(&fb_)); }
+        if (iid == IID_IHTMLFrameBase2_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLFrameBase2_d *>(&fb2_)); }
         if (is_iframe_) {
-            if (iid == IID_IHTMLIFrameElement_d)  { n_->AddRef(); *ppv = static_cast<IHTMLIFrameElement_d *>(&if1_); return S_OK; }
-            if (iid == IID_IHTMLIFrameElement2_d) { n_->AddRef(); *ppv = static_cast<IHTMLIFrameElement2_d *>(&if2_); return S_OK; }
-            if (iid == IID_IHTMLIFrameElement3_d) { n_->AddRef(); *ppv = static_cast<IHTMLIFrameElement3_d *>(&if3_); return S_OK; }
+            if (iid == IID_IHTMLIFrameElement_d)  { return dom_publish_addref(n_, ppv, static_cast<IHTMLIFrameElement_d *>(&if1_)); }
+            if (iid == IID_IHTMLIFrameElement2_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLIFrameElement2_d *>(&if2_)); }
+            if (iid == IID_IHTMLIFrameElement3_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLIFrameElement3_d *>(&if3_)); }
         } else {
-            if (iid == IID_IHTMLFrameElement3_d)  { n_->AddRef(); *ppv = static_cast<IHTMLFrameElement3_d *>(&f3_); return S_OK; }
+            if (iid == IID_IHTMLFrameElement3_d)  { return dom_publish_addref(n_, ppv, static_cast<IHTMLFrameElement3_d *>(&f3_)); }
         }
         return E_NOINTERFACE;
     }
@@ -12236,7 +12187,7 @@ struct HtmlObjectSub final : ITypedElemSub, IHTMLObjectElement_d {
         TYPED_DISPATCH_DELEGATE(o_->n_)
         HRESULT WINAPI namedRecordset(BSTR, VARIANT *, IDispatch **p) override
         {
-            if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
+            if (p) (void)zero_out(p);
             return E_NOTIMPL;
         }
         HRESULT WINAPI put_classid(BSTR v) override
@@ -12252,15 +12203,14 @@ struct HtmlObjectSub final : ITypedElemSub, IHTMLObjectElement_d {
 
     explicit HtmlObjectSub(DomNode *n) : n_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLObjectElement_d)  { n_->AddRef(); *ppv = static_cast<IHTMLObjectElement_d *>(this); return S_OK; }
-        if (iid == IID_IHTMLObjectElement2_d) { n_->AddRef(); *ppv = static_cast<IHTMLObjectElement2_d *>(&obj2_); return S_OK; }
+        if (iid == IID_IHTMLObjectElement_d)  { return dom_publish_addref(n_, ppv, static_cast<IHTMLObjectElement_d *>(this)); }
+        if (iid == IID_IHTMLObjectElement2_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLObjectElement2_d *>(&obj2_)); }
         return E_NOINTERFACE;
     }
     TYPED_DISPATCH_DELEGATE(n_)
     HRESULT WINAPI get_object(IDispatch **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         std::shared_ptr<IActiveXObjectHost> ax;
         { DomTreeLock _tlk(n_); ax = n_->ax_host_; }
         if (!ax) {
@@ -12272,7 +12222,7 @@ struct HtmlObjectSub final : ITypedElemSub, IHTMLObjectElement_d {
     HRESULT WINAPI get_classid(BSTR *p) override { return n_->get_attr_bstr_opt(u"classid", p); }
     HRESULT WINAPI get_data(BSTR *p) override { return n_->get_attr_bstr_opt(u"data", p); }
     HRESULT WINAPI putref_recordset(IDispatch *) override { return E_NOTIMPL; }
-    HRESULT WINAPI get_recordset(IDispatch **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_recordset(IDispatch **p) override { if (!zero_out(p)) return E_POINTER; return E_NOTIMPL; }
     HRESULT WINAPI put_align(BSTR v) override { return n_->set_attr_bstr(u"align", v); }
     HRESULT WINAPI get_align(BSTR *p) override { return n_->get_attr_bstr_opt(u"align", p); }
     HRESULT WINAPI put_name(BSTR v) override { return n_->set_attr_bstr(u"name", v); }
@@ -12344,7 +12294,7 @@ struct HtmlObjectSub final : ITypedElemSub, IHTMLObjectElement_d {
 struct HtmlDivSub final : ITypedElemSub, IHTMLDivElement_d {
     DomNode *n_; explicit HtmlDivSub(DomNode *n) : n_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLDivElement_d) { n_->AddRef(); *ppv = static_cast<IHTMLDivElement_d *>(this); return S_OK; }
+        if (iid == IID_IHTMLDivElement_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLDivElement_d *>(this)); }
         return E_NOINTERFACE;
     }
     TYPED_DISPATCH_DELEGATE(n_)
@@ -12357,7 +12307,7 @@ struct HtmlDivSub final : ITypedElemSub, IHTMLDivElement_d {
 struct HtmlSpanSub final : ITypedElemSub, IHTMLSpanElement_d {
     DomNode *n_; explicit HtmlSpanSub(DomNode *n) : n_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLSpanElement_d) { n_->AddRef(); *ppv = static_cast<IHTMLSpanElement_d *>(this); return S_OK; }
+        if (iid == IID_IHTMLSpanElement_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLSpanElement_d *>(this)); }
         return E_NOINTERFACE;
     }
     TYPED_DISPATCH_DELEGATE(n_)
@@ -12366,12 +12316,12 @@ struct HtmlSpanSub final : ITypedElemSub, IHTMLSpanElement_d {
 struct HtmlGenericSub final : ITypedElemSub, IHTMLGenericElement_d {
     DomNode *n_; explicit HtmlGenericSub(DomNode *n) : n_(n) {}
     HRESULT qi(const GUID &iid, void **ppv) override {
-        if (iid == IID_IHTMLGenericElement_d) { n_->AddRef(); *ppv = static_cast<IHTMLGenericElement_d *>(this); return S_OK; }
+        if (iid == IID_IHTMLGenericElement_d) { return dom_publish_addref(n_, ppv, static_cast<IHTMLGenericElement_d *>(this)); }
         return E_NOINTERFACE;
     }
     TYPED_DISPATCH_DELEGATE(n_)
-    HRESULT WINAPI get_recordset(IDispatch **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI namedRecordset(BSTR, VARIANT *, IDispatch **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_recordset(IDispatch **p) override { if (!zero_out(p)) return E_POINTER; return E_NOTIMPL; }
+    HRESULT WINAPI namedRecordset(BSTR, VARIANT *, IDispatch **p) override { if (!zero_out(p)) return E_POINTER; return E_NOTIMPL; }
 };
 
 static std::unique_ptr<ITypedElemSub> create_typed_elem_sub(DomNode *node, const std::u16string &t)
@@ -13330,8 +13280,7 @@ std::u16string tt_mshtml_dom_next_unique_id(const std::shared_ptr<DomTree> &tree
 
 HRESULT tt_mshtml_dom_get_document_element(const std::shared_ptr<DomTree> &tree, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!zero_out(ppv)) return E_POINTER;
     if (!tree) return S_OK;
     pthread_mutex_lock(&tree->mu_);
     DomNode *el = nullptr;
@@ -13348,8 +13297,7 @@ HRESULT tt_mshtml_dom_get_document_element(const std::shared_ptr<DomTree> &tree,
 
 HRESULT tt_mshtml_dom_get_body(const std::shared_ptr<DomTree> &tree, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!zero_out(ppv)) return E_POINTER;
     if (!tree) return S_OK;
     pthread_mutex_lock(&tree->mu_);
     DomNode *b = find_first_tag_locked(tree->root_, u"BODY");
@@ -13362,8 +13310,7 @@ HRESULT tt_mshtml_dom_get_body(const std::shared_ptr<DomTree> &tree, void **ppv)
 
 HRESULT tt_mshtml_dom_get_head(const std::shared_ptr<DomTree> &tree, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!zero_out(ppv)) return E_POINTER;
     if (!tree) return S_OK;
     pthread_mutex_lock(&tree->mu_);
     DomNode *h = find_first_tag_locked(tree->root_, u"HEAD");
@@ -13375,8 +13322,7 @@ HRESULT tt_mshtml_dom_get_head(const std::shared_ptr<DomTree> &tree, void **ppv)
 
 HRESULT tt_mshtml_dom_get_doctype(const std::shared_ptr<DomTree> &tree, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!zero_out(ppv)) return E_POINTER;
     if (!tree) return S_OK;
     pthread_mutex_lock(&tree->mu_);
     DomNode *dt = nullptr;
@@ -13393,8 +13339,7 @@ HRESULT tt_mshtml_dom_get_doctype(const std::shared_ptr<DomTree> &tree, void **p
 
 HRESULT tt_mshtml_dom_get_doc_node(const std::shared_ptr<DomTree> &tree, const GUID &iid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!zero_out(ppv)) return E_POINTER;
     if (!tree) return E_FAIL;
     pthread_mutex_lock(&tree->mu_);
     DomNode *r = tree->root_;
@@ -13409,8 +13354,7 @@ HRESULT tt_mshtml_dom_get_doc_node(const std::shared_ptr<DomTree> &tree, const G
 HRESULT tt_mshtml_dom_create_element(const std::shared_ptr<DomTree> &tree, const std::u16string &raw_tag,
                                      void **ppv, bool ns_mode, const std::u16string &ns_uri)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!zero_out(ppv)) return E_POINTER;
     if (!tree || raw_tag.empty()) return E_INVALIDARG;
     /* IE allows createElement("<div id='x'>") syntax in quirks/IE<9! */
     std::u16string t = trim_u16(raw_tag);
@@ -13434,8 +13378,7 @@ HRESULT tt_mshtml_dom_create_element(const std::shared_ptr<DomTree> &tree, const
         pthread_mutex_unlock(&tree->mu_);
         if (frag) frag->Release();
         if (!first_el) return E_INVALIDARG;
-        *ppv = static_cast<IHTMLElement_d *>(&first_el->elem_);
-        return S_OK;
+        return dom_publish_owned(ppv, static_cast<IHTMLElement_d *>(&first_el->elem_));
     }
     std::u16string up = ns_mode ? t : to_upper_u16(t);
     pthread_mutex_lock(&tree->mu_);
@@ -13443,80 +13386,68 @@ HRESULT tt_mshtml_dom_create_element(const std::shared_ptr<DomTree> &tree, const
     if (el && !ns_uri.empty()) el->ns_uri_ = ns_uri;
     pthread_mutex_unlock(&tree->mu_);
     if (!el) return E_OUTOFMEMORY;
-    *ppv = static_cast<IHTMLElement_d *>(&el->elem_);
-    return S_OK;
+    return dom_publish_owned(ppv, static_cast<IHTMLElement_d *>(&el->elem_));
 }
 
 HRESULT tt_mshtml_dom_create_text(const std::shared_ptr<DomTree> &tree, const std::u16string &data, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!zero_out(ppv)) return E_POINTER;
     if (!tree) return E_FAIL;
     pthread_mutex_lock(&tree->mu_);
     DomNode *tn = create_node_locked(tree, DOM_NODE_TEXT, u"#text", data);
     pthread_mutex_unlock(&tree->mu_);
     if (!tn) return E_OUTOFMEMORY;
-    *ppv = static_cast<IHTMLDOMNode_d *>(tn);
-    return S_OK;
+    return dom_publish_owned(ppv, static_cast<IHTMLDOMNode_d *>(tn));
 }
 
 HRESULT tt_mshtml_dom_create_comment(const std::shared_ptr<DomTree> &tree, const std::u16string &data, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!zero_out(ppv)) return E_POINTER;
     if (!tree) return E_FAIL;
     pthread_mutex_lock(&tree->mu_);
     DomNode *cn = create_node_locked(tree, DOM_NODE_COMMENT, u"#comment", data);
     pthread_mutex_unlock(&tree->mu_);
     if (!cn) return E_OUTOFMEMORY;
-    *ppv = static_cast<IHTMLDOMNode_d *>(cn);
-    return S_OK;
+    return dom_publish_owned(ppv, static_cast<IHTMLDOMNode_d *>(cn));
 }
 
 HRESULT tt_mshtml_dom_create_cdata(const std::shared_ptr<DomTree> &tree, const std::u16string &data, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!zero_out(ppv)) return E_POINTER;
     if (!tree) return E_FAIL;
     pthread_mutex_lock(&tree->mu_);
     DomNode *cn = create_node_locked(tree, DOM_NODE_CDATA_SECTION, u"#cdata-section", data);
     pthread_mutex_unlock(&tree->mu_);
     if (!cn) return E_OUTOFMEMORY;
-    *ppv = static_cast<IHTMLDOMNode_d *>(cn);
-    return S_OK;
+    return dom_publish_owned(ppv, static_cast<IHTMLDOMNode_d *>(cn));
 }
 
 HRESULT tt_mshtml_dom_create_fragment(const std::shared_ptr<DomTree> &tree, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!zero_out(ppv)) return E_POINTER;
     if (!tree) return E_FAIL;
     pthread_mutex_lock(&tree->mu_);
     DomNode *fn = create_node_locked(tree, DOM_NODE_DOCUMENT_FRAGMENT, u"#document-fragment");
     pthread_mutex_unlock(&tree->mu_);
     if (!fn) return E_OUTOFMEMORY;
-    *ppv = static_cast<IHTMLDOMNode_d *>(fn);
-    return S_OK;
+    return dom_publish_owned(ppv, static_cast<IHTMLDOMNode_d *>(fn));
 }
 
 HRESULT tt_mshtml_dom_create_attribute(const std::shared_ptr<DomTree> &tree, const std::u16string &name,
                                        void **ppv, bool ns_mode, const std::u16string &ns_uri)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!zero_out(ppv)) return E_POINTER;
     if (!tree || name.empty()) return E_INVALIDARG;
     std::u16string nm = ns_mode ? name : to_lower_u16(name);
     auto *a = new (std::nothrow) DomAttr(tree, nm, u"", true, true, ns_uri);
     if (!a) return E_OUTOFMEMORY;
-    *ppv = static_cast<IHTMLDOMAttribute_d *>(a);
-    return S_OK;
+    return dom_publish_owned(ppv, static_cast<IHTMLDOMAttribute_d *>(a));
 }
 
 HRESULT tt_mshtml_dom_get_element_by_id(const std::shared_ptr<DomTree> &tree, const std::u16string &id,
                                         const GUID &iid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!zero_out(ppv)) return E_POINTER;
     if (!tree || id.empty()) return S_OK;
     DomNode *found = nullptr;
     pthread_mutex_lock(&tree->mu_);
@@ -13572,8 +13503,7 @@ WINAPI HRESULT tt_mshtml_dom_get_collection(const std::shared_ptr<DomTree> &tree
 
 HRESULT tt_mshtml_dom_get_doc_child_nodes(const std::shared_ptr<DomTree> &tree, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!zero_out(ppv)) return E_POINTER;
     if (!tree) return E_FAIL;
     pthread_mutex_lock(&tree->mu_);
     DomNode *r = tree->root_;
@@ -13623,15 +13553,15 @@ public:
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-        if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLDOMChildrenCollection_d) { AddRef(); *ppv = static_cast<IHTMLDOMChildrenCollection_d *>(this); return S_OK; }
-        if (giid == IID_IDispatchEx_d) { AddRef(); *ppv = static_cast<IDispatchEx_d *>(&dispex_); return S_OK; }
+        if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLDOMChildrenCollection_d) { return dom_publish_addref(this, ppv, static_cast<IHTMLDOMChildrenCollection_d *>(this)); }
+        if (giid == IID_IDispatchEx_d) { return dom_publish_addref(this, ppv, static_cast<IDispatchEx_d *>(&dispex_)); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(StaticNodeListObj *p) { delete p; }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispDOMChildrenColl_d, t) : (HRESULT)0x8002000Bu; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispDOMChildrenColl_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT c, LCID, DISPID *ids) override
     {
         if (!ids || !names || c == 0) return E_INVALIDARG;
@@ -13670,31 +13600,25 @@ public:
     HRESULT WINAPI get_length(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = (LONG)items_.size(); return S_OK; }
     HRESULT WINAPI get__newEnum(tt::IUnknown **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         std::vector<IDispatch *> snap;
         for (DomNode *n : items_) { n->AddRef(); snap.push_back(static_cast<IHTMLElement_d *>(&n->elem_)); }
         auto *e = new (std::nothrow) DomEnumVariant(std::move(snap));
         if (!e) { for (IDispatch *d : snap) d->Release(); return E_OUTOFMEMORY; }
-        *p = e;
-        return S_OK;
+        return dom_publish_owned(p, e);
     }
-    HRESULT WINAPI item(LONG index, IDispatch **ppItem) override
+    HRESULT WINAPI TT_NOSP item(LONG index, IDispatch **ppItem) override
     {
-        if (!ppItem || !tt_mem_writable(ppItem, sizeof(void *))) return E_POINTER;
-        *ppItem = nullptr;
+        if (!zero_out(ppItem)) return E_POINTER;
         if (index < 0 || (size_t)index >= items_.size()) return E_INVALIDARG;
-        items_[(size_t)index]->AddRef();
-        *ppItem = static_cast<IHTMLElement_d *>(&items_[(size_t)index]->elem_);
-        return S_OK;
+        return dom_publish_addref(items_[(size_t)index], ppItem, static_cast<IHTMLElement_d *>(&items_[(size_t)index]->elem_));
     }
 };
 
 static HRESULT query_selector_on_scope(const std::shared_ptr<DomTree> &tree, DomNode *scope,
                                        const std::u16string &sel, bool all, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!zero_out(ppv)) return E_POINTER;
     if (!tree || trim_u16(sel).empty()) return E_INVALIDARG;
     auto parsed = parse_simple_selector_list(sel);
     std::vector<DomNode *> matches;
@@ -13730,13 +13654,12 @@ static HRESULT query_selector_on_scope(const std::shared_ptr<DomTree> &tree, Dom
     }
     if (oom) { for (DomNode *n : matches) n->Release(); return E_OUTOFMEMORY; }
     if (!all) {
-        if (!matches.empty()) *ppv = static_cast<IHTMLElement_d *>(&matches[0]->elem_);
+        if (!matches.empty()) return dom_publish_owned(ppv, static_cast<IHTMLElement_d *>(&matches[0]->elem_));
         return S_OK;
     }
     auto *list = new (std::nothrow) StaticNodeListObj(std::move(matches));
     if (!list) { for (DomNode *n : matches) n->Release(); return E_OUTOFMEMORY; }
-    *ppv = static_cast<IHTMLDOMChildrenCollection_d *>(list);
-    return S_OK;
+    return dom_publish_owned(ppv, static_cast<IHTMLDOMChildrenCollection_d *>(list));
 }
 
 HRESULT tt_mshtml_dom_query_selector(const std::shared_ptr<DomTree> &tree, const std::u16string &sel,
@@ -13747,8 +13670,7 @@ HRESULT tt_mshtml_dom_query_selector(const std::shared_ptr<DomTree> &tree, const
 
 HRESULT tt_mshtml_dom_adopt_node(const std::shared_ptr<DomTree> &tree, void *src_node, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!zero_out(ppv)) return E_POINTER;
     if (!tree) return E_INVALIDARG;
     DomNode *n = DomNode::downcast_node(static_cast<tt::IUnknown *>(src_node));
     if (!n) return E_INVALIDARG;
@@ -13834,8 +13756,7 @@ HRESULT tt_mshtml_dom_adopt_node(const std::shared_ptr<DomTree> &tree, void *src
 
 HRESULT tt_mshtml_dom_element_from_point(const std::shared_ptr<DomTree> &tree, LONG x, LONG y, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!zero_out(ppv)) return E_POINTER;
     if (!tree || x < 0 || y < 0) return S_OK;
     DomNode *hit = nullptr;
     pthread_mutex_lock(&tree->mu_);
@@ -13848,14 +13769,13 @@ HRESULT tt_mshtml_dom_element_from_point(const std::shared_ptr<DomTree> &tree, L
         hit->add_ref();
     }
     pthread_mutex_unlock(&tree->mu_);
-    if (hit) *ppv = static_cast<IHTMLElement_d *>(&hit->elem_);
+    if (hit) return dom_publish_owned(ppv, static_cast<IHTMLElement_d *>(&hit->elem_));
     return S_OK;
 }
 
 HRESULT tt_mshtml_dom_elements_from_point(const std::shared_ptr<DomTree> &tree, float x, float y, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!zero_out(ppv)) return E_POINTER;
     if (!tree || x < 0.0f || y < 0.0f) return create_children_collection(tree, nullptr, ppv);
     return tt_mshtml_dom_get_doc_child_nodes(tree, ppv);
 }
@@ -13929,14 +13849,14 @@ public:
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-        if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLStyleSheetRule_d) { AddRef(); *ppv = static_cast<IHTMLStyleSheetRule_d *>(this); return S_OK; }
-        if (giid == IID_IDispatchEx_d) { AddRef(); *ppv = static_cast<IDispatchEx_d *>(&dispex_); return S_OK; }
+        if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLStyleSheetRule_d) { return dom_publish_addref(this, ppv, static_cast<IHTMLStyleSheetRule_d *>(this)); }
+        if (giid == IID_IDispatchEx_d) { return dom_publish_addref(this, ppv, static_cast<IDispatchEx_d *>(&dispex_)); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) tt_com_delete_ms(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLStyleSheetRule_d, t) : (HRESULT)0x8002000Bu; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLStyleSheetRule_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
@@ -13962,14 +13882,14 @@ public:
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-        if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLStyleSheetRulesCol_d) { AddRef(); *ppv = static_cast<IHTMLStyleSheetRulesCol_d *>(this); return S_OK; }
-        if (giid == IID_IDispatchEx_d) { AddRef(); *ppv = static_cast<IDispatchEx_d *>(&dispex_); return S_OK; }
+        if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLStyleSheetRulesCol_d) { return dom_publish_addref(this, ppv, static_cast<IHTMLStyleSheetRulesCol_d *>(this)); }
+        if (giid == IID_IDispatchEx_d) { return dom_publish_addref(this, ppv, static_cast<IDispatchEx_d *>(&dispex_)); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) tt_com_delete_ms(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLStyleSheetRules_d, t) : (HRESULT)0x8002000Bu; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLStyleSheetRules_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
@@ -13980,8 +13900,7 @@ public:
     HRESULT WINAPI get_length(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = (LONG)rules_.size(); return S_OK; }
     HRESULT WINAPI item(LONG index, IHTMLStyleSheetRule_d **ppRule) override
     {
-        if (!ppRule || !tt_mem_writable(ppRule, sizeof(void *))) return E_POINTER;
-        *ppRule = nullptr;
+        if (!zero_out(ppRule)) return E_POINTER;
         if (index < 0 || (size_t)index >= rules_.size()) return E_INVALIDARG;
         IHTMLStyleSheetRule_d *obj = new (std::nothrow) HtmlStyleSheetRuleObj(rules_[(size_t)index].first, rules_[(size_t)index].second, ie9_);
         if (!obj) return E_OUTOFMEMORY;
@@ -14037,15 +13956,15 @@ public:
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-        if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLStyleSheet_d) { AddRef(); *ppv = static_cast<IHTMLStyleSheet_d *>(this); return S_OK; }
-        if (giid == IID_IDispatchEx_d) { AddRef(); *ppv = static_cast<IDispatchEx_d *>(&dispex_); return S_OK; }
+        if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLStyleSheet_d) { return dom_publish_addref(this, ppv, static_cast<IHTMLStyleSheet_d *>(this)); }
+        if (giid == IID_IDispatchEx_d) { return dom_publish_addref(this, ppv, static_cast<IDispatchEx_d *>(&dispex_)); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(HtmlStyleSheetObj *p) { delete p; }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLStyleSheet_d, t) : (HRESULT)0x8002000Bu; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLStyleSheet_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
@@ -14055,18 +13974,16 @@ public:
     }
     HRESULT WINAPI put_title(BSTR v) override { return owner_ ? owner_->set_attr_bstr(u"title", v) : S_OK; }
     HRESULT WINAPI get_title(BSTR *p) override { return owner_ ? owner_->get_attr_bstr_opt(u"title", p) : mshtml_alloc_bstr_opt(u"", false, p); }
-    HRESULT WINAPI get_parentStyleSheet(IHTMLStyleSheet_d **p) override
+    HRESULT WINAPI TT_NOSP get_parentStyleSheet(IHTMLStyleSheet_d **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
-        if (parent_sheet_) { parent_sheet_->AddRef(); *p = parent_sheet_; }
+        if (!zero_out(p)) return E_POINTER;
+        if (parent_sheet_) return dom_publish_addref(parent_sheet_, p, parent_sheet_);
         return S_OK;
     }
-    HRESULT WINAPI get_owningElement(IHTMLElement_d **p) override
+    HRESULT WINAPI TT_NOSP get_owningElement(IHTMLElement_d **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
-        if (owner_) { owner_->AddRef(); *p = static_cast<IHTMLElement_d *>(&owner_->elem_); }
+        if (!zero_out(p)) return E_POINTER;
+        if (owner_) return dom_publish_addref(owner_, p, static_cast<IHTMLElement_d *>(&owner_->elem_));
         return S_OK;
     }
     HRESULT WINAPI put_disabled(VARIANT_BOOL v) override { return owner_ ? owner_->set_bool_attr(u"disabled", v != VARIANT_FALSE) : S_OK; }
@@ -14083,15 +14000,15 @@ public:
         {
             HRESULT err = E_NOINTERFACE; GUID giid{};
             if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-            if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLStyleSheetsCol_d) { AddRef(); *ppv = static_cast<IHTMLStyleSheetsCol_d *>(this); return S_OK; }
-            if (giid == IID_IDispatchEx_d) { AddRef(); *ppv = static_cast<IDispatchEx_d *>(&dispex_); return S_OK; }
+            if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLStyleSheetsCol_d) { return dom_publish_addref(this, ppv, static_cast<IHTMLStyleSheetsCol_d *>(this)); }
+            if (giid == IID_IDispatchEx_d) { return dom_publish_addref(this, ppv, static_cast<IDispatchEx_d *>(&dispex_)); }
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
         [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(ImportColObj *p) { delete p; }
         ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) destroy_cold(this); return (ULONG)r; }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
-        HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLStyleSheetsCol_d, t) : (HRESULT)0x8002000Bu; }
+        HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLStyleSheetsCol_d, t) : (HRESULT)0x8002000Bu; }
         HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
         HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
         {
@@ -14110,8 +14027,7 @@ public:
         }
         HRESULT WINAPI get__newEnum(tt::IUnknown **p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-            *p = nullptr;
+            if (!zero_out(p)) return E_POINTER;
             std::vector<std::u16string> urls;
             bool ok = true;
             pthread_mutex_lock(&parent_->tree_->mu_);
@@ -14138,8 +14054,7 @@ public:
             }
             auto *e = new (std::nothrow) DomEnumVariant(std::move(snap));
             if (!e) { for (IDispatch *d : snap) d->Release(); return E_OUTOFMEMORY; }
-            *p = e;
-            return S_OK;
+            return dom_publish_owned(p, e);
         }
         HRESULT WINAPI item(VARIANT *pvarIndex, VARIANT *pvarResult) override
         {
@@ -14160,19 +14075,19 @@ public:
             if (!found) return E_INVALIDARG;
             auto *ss = new (std::nothrow) HtmlStyleSheetObj(parent_->tree_, nullptr, u, parent_);
             if (!ss) return E_OUTOFMEMORY;
-            pvarResult->vt = VT_DISPATCH;
-            pvarResult->pdispVal = ss;
+            VARIANT out_v{};
+            out_v.vt = VT_DISPATCH;
+            out_v.pdispVal = ss;
+            if (!tt_poke_copy(pvarResult, &out_v, sizeof(out_v))) { ss->Release(); return E_POINTER; }
             return S_OK;
         }
     };
-    HRESULT WINAPI get_imports(IHTMLStyleSheetsCol_d **p) override
+    HRESULT WINAPI TT_NOSP get_imports(IHTMLStyleSheetsCol_d **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         auto *col = new (std::nothrow) ImportColObj(this);
         if (!col) return E_OUTOFMEMORY;
-        *p = col;
-        return S_OK;
+        return dom_publish_owned(p, col);
     }
     HRESULT WINAPI put_href(BSTR v) override
     {
@@ -14311,8 +14226,7 @@ public:
     }
     HRESULT WINAPI get_rules(IHTMLStyleSheetRulesCol_d **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         std::vector<std::pair<std::u16string, std::u16string>> rules;
         bool ie9 = false;
         if (owner_) {
@@ -14377,14 +14291,14 @@ public:
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-        if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLStyleSheetsCol_d) { AddRef(); *ppv = static_cast<IHTMLStyleSheetsCol_d *>(this); return S_OK; }
-        if (giid == IID_IDispatchEx_d) { AddRef(); *ppv = static_cast<IDispatchEx_d *>(&dispex_); return S_OK; }
+        if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLStyleSheetsCol_d) { return dom_publish_addref(this, ppv, static_cast<IHTMLStyleSheetsCol_d *>(this)); }
+        if (giid == IID_IDispatchEx_d) { return dom_publish_addref(this, ppv, static_cast<IDispatchEx_d *>(&dispex_)); }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) tt_com_delete_ms(this); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLStyleSheetsCol_d, t) : (HRESULT)0x8002000Bu; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLStyleSheetsCol_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
@@ -14405,8 +14319,7 @@ public:
     }
     HRESULT WINAPI get__newEnum(tt::IUnknown **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!zero_out(p)) return E_POINTER;
         std::vector<IDispatch *> snap;
         bool ok = true;
         pthread_mutex_lock(&tree_->mu_);
@@ -14424,8 +14337,7 @@ public:
         if (!ok) { for (IDispatch *d : snap) d->Release(); return E_OUTOFMEMORY; }
         auto *e = new (std::nothrow) DomEnumVariant(std::move(snap));
         if (!e) { for (IDispatch *d : snap) d->Release(); return E_OUTOFMEMORY; }
-        *p = e;
-        return S_OK;
+        return dom_publish_owned(p, e);
     }
     HRESULT WINAPI item(VARIANT *pvarIndex, VARIANT *pvarResult) override
     {
@@ -14444,16 +14356,17 @@ public:
         auto *ss = new (std::nothrow) HtmlStyleSheetObj(tree_, el);
         el->Release();
         if (!ss) return E_OUTOFMEMORY;
-        pvarResult->vt = VT_DISPATCH;
-        pvarResult->pdispVal = ss;
+        VARIANT out_v{};
+        out_v.vt = VT_DISPATCH;
+        out_v.pdispVal = ss;
+        if (!tt_poke_copy(pvarResult, &out_v, sizeof(out_v))) { ss->Release(); return E_POINTER; }
         return S_OK;
     }
 };
 
 HRESULT tt_mshtml_dom_get_computed_style(tt::IUnknown *elem_unk, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!zero_out(ppv)) return E_POINTER;
     if (!elem_unk || !tt_probe_com_slots(elem_unk, {})) return E_INVALIDARG;
     DomNode *n = DomNode::downcast_node(elem_unk);
     void *cs = nullptr;
@@ -14468,8 +14381,7 @@ HRESULT tt_mshtml_dom_get_computed_style(tt::IUnknown *elem_unk, void **ppv)
 
 static HRESULT get_or_create_stylesheet_for_node(const std::shared_ptr<DomTree> &tree, DomNode *owner, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!zero_out(ppv)) return E_POINTER;
     if (!tree || !owner) return E_INVALIDARG;
     HtmlStyleSheetObj *ss = nullptr;
     HtmlStyleSheetObj *drop_ss = nullptr;
@@ -14499,8 +14411,7 @@ static HRESULT get_or_create_stylesheet_for_node(const std::shared_ptr<DomTree> 
 
 HRESULT tt_mshtml_dom_create_stylesheet(const std::shared_ptr<DomTree> &tree, const std::u16string &href, LONG, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!zero_out(ppv)) return E_POINTER;
     if (!tree) return E_INVALIDARG;
     DomNode *el = nullptr;
     pthread_mutex_lock(&tree->mu_);
@@ -14642,8 +14553,7 @@ HRESULT tt_mshtml_dom_frame_item(const std::shared_ptr<DomTree> &tree, VARIANT *
 
 HRESULT tt_mshtml_dom_get_stylesheets(const std::shared_ptr<DomTree> &tree, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!zero_out(ppv)) return E_POINTER;
     if (!tree) return E_INVALIDARG;
     auto *obj = new (std::nothrow) HtmlStyleSheetsColObj(tree);
     if (!obj) return E_OUTOFMEMORY;
@@ -15044,8 +14954,7 @@ HRESULT tt_mshtml_dom_bind_activex_event(const std::shared_ptr<DomTree> &tree, c
 HRESULT tt_mshtml_dom_get_named_element(const std::shared_ptr<DomTree> &tree, const std::u16string &name,
                                         IDispatch **out_disp)
 {
-    if (!out_disp || !tt_mem_writable(out_disp, sizeof(void *))) return E_POINTER;
-    *out_disp = nullptr;
+    if (!zero_out(out_disp)) return E_POINTER;
     if (!tree || name.empty()) return kDispEUnknown;
     DomNode *n = nullptr;
     pthread_mutex_lock(&tree->mu_);
@@ -15053,8 +14962,7 @@ HRESULT tt_mshtml_dom_get_named_element(const std::shared_ptr<DomTree> &tree, co
     if (n) n->add_ref();
     pthread_mutex_unlock(&tree->mu_);
     if (!n) return kDispEUnknown;
-    *out_disp = static_cast<IDispatch *>(n);
-    return S_OK;
+    return dom_publish_owned(out_disp, static_cast<IDispatch *>(n));
 }
 
 } // namespace tt_mshtml
