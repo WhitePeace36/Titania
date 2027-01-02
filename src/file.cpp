@@ -5585,7 +5585,16 @@ static WINAPI BOOL tt_GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORM
     fi->nFileIndexHigh = (DWORD)(st.st_ino >> 32); fi->nFileIndexLow = (DWORD)st.st_ino;
     return TRUE;
 }
-static WINAPI BOOL tt_GetFileTime(HANDLE h, FILETIME *c, FILETIME *a, FILETIME *w)
+#if TT_64
+static WINAPI __attribute__((noinline, cold)) void file_stamp_ahead_ms(uint64_t t) { tt_kuser_stamp_ahead(t); }
+static inline __attribute__((always_inline)) uint64_t file_stamp_ft100_ms(const struct timespec &ts)
+{
+    uint64_t t = tt_unix_timespec_to_ft100(ts);
+    if (__builtin_expect(t > tt_kuser_system_time(), 0)) file_stamp_ahead_ms(t);
+    return t;
+}
+#endif
+static WINAPI __attribute__((noinline, cold)) BOOL get_file_time_slow_ms(HANDLE h, FILETIME *c, FILETIME *a, FILETIME *w)
 {
     static void *s_qif;
     if (void *fn = tt_ntdll_hooked(&s_qif, "NtQueryInformationFile")) {
@@ -5630,6 +5639,40 @@ static WINAPI BOOL tt_GetFileTime(HANDLE h, FILETIME *c, FILETIME *a, FILETIME *
     if (a) unix_to_ft(&tt_atime(st, birth), a);
     if (w) unix_to_ft(&tt_mtime(st, birth), w);
     return TRUE;
+}
+static WINAPI TT_NOSP BOOL tt_GetFileTime(HANDLE h, FILETIME *c, FILETIME *a, FILETIME *w)
+{
+#if TT_64
+    if (__builtin_expect(__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE) == 0 && !c, 1)) {
+        tt::RetireObjPin hold;
+        tt_object *o = nullptr;
+        {
+            tt::NoStop ns;
+            o = tt_handle_get_ms(h, TT_OBJ_FILE, nullptr);
+            if (__builtin_expect(o != nullptr, 1)) hold.take_locked(o);
+        }
+        if (__builtin_expect(o != nullptr && o->u.file.fd >= 0 && !o->u.file.pipe, 1)) {
+            struct stat st;
+            if (__builtin_expect(file_host_fstat_ms(o->u.file.fd, &st) == 0, 1)) {
+                if (__builtin_expect((a && !file_buf_writable_fast(a, sizeof(*a), false, nullptr)) ||
+                                     (w && !file_buf_writable_fast(w, sizeof(*w), false, nullptr)), 0)) {
+                    tt_set_last_error(ERROR_NOACCESS);
+                    return FALSE;
+                }
+                if (a && __builtin_expect(!file_poke_i64((LONGLONG *)a, (LONGLONG)file_stamp_ft100_ms(st.st_atim)), 0)) {
+                    tt_set_last_error(ERROR_NOACCESS);
+                    return FALSE;
+                }
+                if (w && __builtin_expect(!file_poke_i64((LONGLONG *)w, (LONGLONG)file_stamp_ft100_ms(st.st_mtim)), 0)) {
+                    tt_set_last_error(ERROR_NOACCESS);
+                    return FALSE;
+                }
+                return TRUE;
+            }
+        }
+    }
+#endif
+    return get_file_time_slow_ms(h, c, a, w);
 }
 /* NULL, 0, -1 (freeze) and -2 (unfreeze) leave the on-disk time unchanged; < -2 is invalid */
 static bool ft_to_ftime_val(int64_t v, tt_ftime *t)

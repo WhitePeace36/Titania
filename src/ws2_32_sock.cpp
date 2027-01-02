@@ -1393,7 +1393,7 @@ static void sock_teardown(tt_object *o)
 void tt_sock_last_close(tt_object *o) { if (o->u.file.sock) sock_teardown(o); }
 /* closesocket frees this descriptor; the socket itself ends with its last handle (WSADuplicateSocket,
  * DuplicateHandle, inheritance), as on Windows (bug: it tore the shared socket down for all) */
-WINAPI int tt_ws2::tt_closesocket(SOCKET h)
+static WINAPI __attribute__((noinline, cold)) int closesocket_slow(SOCKET h)
 {
     tt::KeepErrno keep_errno;
     if (h == INVALID_SOCKET) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
@@ -1418,6 +1418,36 @@ WINAPI int tt_ws2::tt_closesocket(SOCKET h)
     if (cs) __atomic_sub_fetch(&cs->closing_by_closesocket, 1, __ATOMIC_RELEASE);
     if (!ok) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
     return wsa_ok(0);
+}
+WINAPI TT_NOSP int tt_ws2::tt_closesocket(SOCKET h)
+{
+    if (__builtin_expect(h == INVALID_SOCKET, 0)) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
+#if TT_64
+    if (__builtin_expect(tt_debug < 2 && __atomic_load_n(&wsa_started, __ATOMIC_RELAXED) > 0 && !in_blocking.get(), 1)) {
+        tt_thread *me = sock_me;
+        pin_table *pt = me ? (pin_table *)me->sock_pins : nullptr;
+        if (__builtin_expect(!pt || !pt->n || pt->low >= (uintptr_t)&me, 1)) {
+            tt_object *o = tt_handle_get_ms((HANDLE)h, TT_OBJ_FILE, nullptr);
+            if (__builtin_expect(!o, 0)) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
+            tt_sock *cs = __atomic_load_n(&o->u.file.sock, __ATOMIC_ACQUIRE);
+            int fd = __atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST);
+            if (__builtin_expect(cs != nullptr && fd >= 0 &&
+                                 (!cs->nonblock || !__atomic_load_n(&cs->snd_buf_len, __ATOMIC_ACQUIRE)), 1)) {
+                __atomic_add_fetch(&cs->closing_by_closesocket, 1, __ATOMIC_ACQ_REL);
+                bool ok = tt_handle_close_if_ms((HANDLE)h, o);
+                __atomic_sub_fetch(&cs->closing_by_closesocket, 1, __ATOMIC_RELEASE);
+                if (__builtin_expect(__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0, 0))
+                    tt_object_destroy_ms(o);
+                if (__builtin_expect(!ok, 0)) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
+                return wsa_ok(0);
+            }
+            if (__builtin_expect(__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0, 0))
+                tt_object_destroy_ms(o);
+            return closesocket_slow(h);
+        }
+    }
+#endif
+    return closesocket_slow(h);
 }
 static WINAPI int tt_shutdown(SOCKET h, int how)
 {

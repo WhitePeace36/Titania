@@ -31537,3 +31537,8 @@ src/user32_input.cpp                   ^test_h89_p2_wsi1_1440\b
 src/audio_pw.cpp                       ^test_h89_p2_wsi1_1440\b
 src/wayland_clipboard.cpp              ^test_h89_p2_wsi1_1440\b
 tests/test_h89_p2_wsi1_1440.c          ^test_h89_p2_wsi1_1440\b
+# test_h89_p2_perf3_1440: Bug Hunt 89 P2 perf3 (H89-PRF-08/09 0-spill WINAPI GetFileTime/NtQueryObject/closesocket)
+src/file.cpp                           ^test_h89_p2_perf3_1440\b
+src/ntdll.cpp                          ^test_h89_p2_perf3_1440\b
+src/ws2_32_sock.cpp                    ^test_h89_p2_perf3_1440\b
+tests/test_h89_p2_perf3_1440.c         ^test_h89_p2_perf3_1440\b

@@ -7734,9 +7734,46 @@ static __attribute__((noinline, cold)) void trace_query_object_fail(NTSTATUS_ st
     tt_code_name(caller, c, sizeof c);
     TT_TRACE("NtQueryObject(h=%p, cls=%d, len=%u) -> %#x from %s\n", h, cls, (unsigned)len, (unsigned)st, c);
 }
-static WINAPI NTSTATUS_ tt_NtQueryObject(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
+static WINAPI __attribute__((noinline, cold)) NTSTATUS_ traced_query_object_ms(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret, const void *ra)
 {
-    return TT_TRACED(nt_query_object, trace_query_object_fail, h, cls, buf, len, ret);
+    NTSTATUS_ st = nt_query_object(h, cls, buf, len, ret);
+    trace_query_object_fail(st, ra, h, cls, buf, len, ret);
+    return st;
+}
+static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_object_slow_ms(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
+{
+    return nt_query_object(h, cls, buf, len, ret);
+}
+static WINAPI TT_NOSP NTSTATUS_ tt_NtQueryObject(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
+{
+    if (__builtin_expect(tt_syscall_record, 0))
+        return traced_query_object_ms(h, cls, buf, len, ret, __builtin_return_address(0));
+    if ((cls == 0 || cls == 4) && (h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2)) {
+        NTSTATUS pst = 0;
+        if (__builtin_expect(ret && !tt_probe_write_range(ret, sizeof *ret, &pst), 0)) return (NTSTATUS_)pst;
+        const bool pre_probe = len && (TT_64 || cls == 4);
+        if (__builtin_expect(pre_probe && buf && !tt_probe_write_range(buf, len, &pst), 0)) return (NTSTATUS_)pst;
+        if (__builtin_expect(pre_probe && !buf, 0)) return ST_ACCESS_VIOLATION;
+        if (cls == 0) {
+            if (__builtin_expect(len != 56, 0)) {
+                if (!TT_64 && ret) { static const ULONG k_zero = 0u; (void)tt_poke_copy(ret, &k_zero, sizeof k_zero); }
+                return ST_INFO_LENGTH_MISMATCH;
+            }
+            if (!TT_64 && !tt_probe_write_range(buf, 56, &pst)) return (NTSTATUS_)pst;
+            static const ULONG k_sz56 = 56u;
+            if (__builtin_expect(ret && !tt_poke_copy(ret, &k_sz56, sizeof k_sz56), 0)) return ST_ACCESS_VIOLATION;
+            static const ULONG k_self_bi[14] = { 0u, 0x1FFFFFu, 1u, 1u };
+            if (__builtin_expect(!tt_poke_copy(buf, k_self_bi, sizeof k_self_bi), 0)) return ST_ACCESS_VIOLATION;
+            return ST_SUCCESS;
+        }
+        static const ULONG k_sz2 = 2u;
+        if (__builtin_expect(ret && !tt_poke_copy(ret, &k_sz2, sizeof k_sz2), 0)) return ST_ACCESS_VIOLATION;
+        if (__builtin_expect(len < 2 || !buf, 0)) return ST_INFO_LENGTH_MISMATCH;
+        static const uint8_t k_z2[2] = { 0, 0 };
+        if (__builtin_expect(!tt_poke_copy(buf, k_z2, sizeof k_z2), 0)) return ST_ACCESS_VIOLATION;
+        return ST_SUCCESS;
+    }
+    return nt_query_object_slow_ms(h, cls, buf, len, ret);
 }
 static WINAPI NTSTATUS_ tt_NtDuplicateObject(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst, DWORD access, ULONG attrs, ULONG opts)
 {
