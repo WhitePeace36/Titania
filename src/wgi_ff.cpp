@@ -791,7 +791,7 @@ public:
         if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
         bool ok = on;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             if (has_gain()) {
                 bool was = enabled;
                 enabled = on;
@@ -827,7 +827,7 @@ public:
         if (!e) return E_INVALIDARG;
         bool found = false;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             for (size_t i = 0; i < loaded.size(); i++)
                 if (loaded[i] == e) { unload(e); loaded.erase(loaded.begin() + (long)i); found = true; break; }
         }

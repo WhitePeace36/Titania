@@ -26,6 +26,7 @@
 #include "util/com_slots.h"
 #include "util/unwind_undo.h"
 #include "util/fiber_tls.h"
+#include "util/sysv_lock.h"
 #include "util/box_vec.h"
 #include "util/com_box.h"
 #include "util/com_cold.h"
@@ -630,7 +631,7 @@ public:
 
     bool publish()
     {
-        tt::ScopedLock l(live_lock());
+        tt::SysvScopedLock l(live_lock());
         auto &s = live_set();
         if (!tt::try_hash_insert_probe(s)) return false;
         s.insert(static_cast<const void *>(static_cast<const tt::IUnknown *>(this)));
@@ -638,7 +639,7 @@ public:
     }
     void unpublish()
     {
-        tt::ScopedLock l(live_lock());
+        tt::SysvScopedLock l(live_lock());
         live_set().erase(static_cast<const void *>(static_cast<const tt::IUnknown *>(this)));
     }
     ULONG WINAPI AddRef() override
@@ -667,7 +668,7 @@ public:
     static XmlReaderInputObj *try_acquire(tt::IUnknown *p)
     {
         if (!p) return nullptr;
-        tt::ScopedLock l(live_lock());
+        tt::SysvScopedLock l(live_lock());
         if (!live_set().count(static_cast<const void *>(p))) return nullptr;
         auto *obj = static_cast<XmlReaderInputObj *>(p);
         return obj->try_addref() ? obj : nullptr;
@@ -675,7 +676,7 @@ public:
     static bool is_live(const void *p)
     {
         if (!p) return false;
-        tt::ScopedLock l(live_lock());
+        tt::SysvScopedLock l(live_lock());
         return live_set().count(p) != 0;
     }
 
@@ -761,7 +762,7 @@ public:
 
     bool publish()
     {
-        tt::ScopedLock l(live_lock());
+        tt::SysvScopedLock l(live_lock());
         auto &m = live_map();
         const void *k0 = static_cast<const void *>(static_cast<const tt::IUnknown *>(this));
         const void *k1 = static_cast<const void *>(static_cast<const tt::IUnknown *>(&output_iface_));
@@ -773,7 +774,7 @@ public:
     }
     void unpublish()
     {
-        tt::ScopedLock l(live_lock());
+        tt::SysvScopedLock l(live_lock());
         auto &m = live_map();
         m.erase(static_cast<const void *>(static_cast<const tt::IUnknown *>(this)));
         m.erase(static_cast<const void *>(static_cast<const tt::IUnknown *>(&output_iface_)));
@@ -804,7 +805,7 @@ public:
     static XmlWriterOutputObj *try_acquire(tt::IUnknown *p)
     {
         if (!p) return nullptr;
-        tt::ScopedLock l(live_lock());
+        tt::SysvScopedLock l(live_lock());
         auto &m = live_map();
         auto it = m.find(static_cast<const void *>(p));
         if (it == m.end()) return nullptr;
@@ -813,7 +814,7 @@ public:
     static const void *live_owner(const void *p)
     {
         if (!p) return nullptr;
-        tt::ScopedLock l(live_lock());
+        tt::SysvScopedLock l(live_lock());
         auto &m = live_map();
         auto it = m.find(p);
         return it != m.end() ? static_cast<const void *>(it->second) : nullptr;

@@ -431,33 +431,49 @@ pthread_cond_t idle = PTHREAD_COND_INITIALIZER;   /* a stream's last user left (
 std::set<Stream *> streams;
 /* a stream handle in use: the stream stays alive until this goes out of scope
  * (bug: a bare pointer lookup let a concurrent acmStreamClose free the stream mid-call) */
-class StreamUse {
+static void stream_use_left(Stream *st) { if (!--st->users && st->closing) pthread_cond_broadcast(&idle); }
+static void stream_use_drop(void *p)
+{
+    if (!p) return;
+    if (tt_unwind_ending) { tt::PlainLock l(lock); stream_use_left((Stream *)p); return; }
+    tt::SysvScopedLock l(lock);
+    stream_use_left((Stream *)p);
+}
+template <bool Sysv = true>
+class StreamUseT {
     Stream *st_ = nullptr;
     /* a fault on the program's buffers may leave the call, or the thread is ended in it: acmStreamClose must not wait for it for
      * ever. Counted and listed in one step, under the lock (a no-suspend region; an ended thread stops where that ends) */
     tt::CallEntry entry_;
-    static void left(Stream *st) { if (!--st->users && st->closing) pthread_cond_broadcast(&idle); }
-    static void drop(void *p)
-    {
-        if (!p) return;
-        if (tt_unwind_ending) { tt::PlainLock l(lock); left((Stream *)p); return; }
-        tt::SysvScopedLock l(lock);
-        left((Stream *)p);
-    }
 public:
-    __attribute__((always_inline)) explicit StreamUse(HANDLE h) : entry_(drop)
+    __attribute__((always_inline)) explicit StreamUseT(HANDLE h) : entry_(stream_use_drop)
     {
-        tt::ScopedLock l(lock);
-        if (!streams.count((Stream *)h) || ((Stream *)h)->closing) return;
-        st_ = (Stream *)h;
-        st_->users++;
-        entry_.held(st_);
+        if constexpr (Sysv) {
+            tt::SysvScopedLock l(lock);
+            if (!streams.count((Stream *)h) || ((Stream *)h)->closing) return;
+            st_ = (Stream *)h;
+            st_->users++;
+            entry_.held(st_);
+        } else {
+            tt::ScopedLock l(lock);
+            if (!streams.count((Stream *)h) || ((Stream *)h)->closing) return;
+            st_ = (Stream *)h;
+            st_->users++;
+            entry_.held(st_);
+        }
     }
-    ~StreamUse() { if (st_) { tt::ScopedLock l(lock); left(st_); entry_.pop(); } }
-    StreamUse(const StreamUse &) = delete;
-    StreamUse &operator=(const StreamUse &) = delete;
+    __attribute__((always_inline)) ~StreamUseT()
+    {
+        if (st_) {
+            if constexpr (Sysv) { tt::SysvScopedLock l(lock); stream_use_left(st_); entry_.pop(); }
+            else { tt::ScopedLock l(lock); stream_use_left(st_); entry_.pop(); }
+        }
+    }
+    StreamUseT(const StreamUseT &) = delete;
+    StreamUseT &operator=(const StreamUseT &) = delete;
     Stream *get() const { return st_; }
 };
+using StreamUse = StreamUseT<true>;
 bool stream_valid(HANDLE h)
 {
     tt::ScopedLock l(lock);
@@ -952,7 +968,7 @@ struct Notify { uint32_t magic = 0x4E4F5446; HANDLE hwnd; UINT msg; };
 std::vector<Notify *> notifies;     /* acmDriverAdd(ACM_DRIVERADDF_NOTIFYHWND), under `lock` */
 
 Drv *drv_id(HANDLE h) { for (auto &d : drvs) if ((HANDLE)&d == h) return &d; return nullptr; }
-Drv *drv_open(HANDLE h) { tt::ScopedLock l(lock); return open_drv_live_locked((OpenDrv *)h) ? ((OpenDrv *)h)->drv : nullptr; }
+Drv *drv_open(HANDLE h) { tt::SysvScopedLock l(lock); return open_drv_live_locked((OpenDrv *)h) ? ((OpenDrv *)h)->drv : nullptr; }
 FuncDrv *func_drv(HANDLE h, DWORD_PTR *id = nullptr)   /* of an open function driver */
 {
     tt::SysvScopedLock l(lock);
@@ -1060,7 +1076,7 @@ static WINAPI MMRESULT tt_acmStreamClose(HANDLE has, DWORD flags)
 static WINAPI MMRESULT tt_acmStreamSize(HANDLE has, DWORD in, DWORD *out, DWORD flags)
 {
     if (!out || !tt_mem_writable(out, sizeof(DWORD))) return MMSYSERR_INVALPARAM;
-    StreamUse use(has);
+    StreamUseT<false> use(has);
     Stream *st = use.get();
     if (!st) return MMSYSERR_INVALHANDLE;
     if (flags & ~1u) return MMSYSERR_INVALFLAG;
@@ -2037,7 +2053,9 @@ static WINAPI DWORD tt_acmMessage32(DWORD_PTR hobj, UINT uMsg, DWORD_PTR dwParam
     if (h) {
         if (stream_valid(h))
             return (DWORD)tt_acmStreamMessage(h, uMsg, (LPARAM)dwParam1, (LPARAM)dwParam2);
-        if (drv_open(h))
+        bool is_drv = false;
+        { tt::ScopedLock l(lock); is_drv = open_drv_live_locked((OpenDrv *)h); }
+        if (is_drv)
             return (DWORD)tt_acmDriverMessage(h, uMsg, (LPARAM)dwParam1, (LPARAM)dwParam2);
         if (drv_id(h))
             return MMSYSERR_NOTSUPPORTED;

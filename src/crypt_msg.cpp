@@ -9,6 +9,7 @@
 #include "util/fd_io.h"
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_undo.h"
 #include "util/fd_sync.h"
 #include "util/guest_copy.h"
@@ -695,7 +696,7 @@ bool dpapi_key(unsigned char key[32], bool reload = false)
     };
     tt::UnwindUndo undo(nullptr, dpapi_unwind, /*at_end=*/true);
     {
-        tt::ScopedLock g(l);
+        tt::SysvScopedLock g(l);
         while (loading) {
             if (tt_process_only_exiter()) return false;
             tt_cond_wait_look(&cv, &l);
@@ -768,7 +769,7 @@ bool dpapi_key(unsigned char key[32], bool reload = false)
         }
     }
     {
-        tt::ScopedLock g(l);
+        tt::SysvScopedLock g(l);
         if (local_have) {
             memcpy(k, local_k, 32);
             have = true;
@@ -2536,7 +2537,7 @@ bool verdict_key(Bytes sig, DWORD flags, unsigned char key[32])
 /* g: the trust generation from before the verdict was looked for */
 bool verdict_cached(const unsigned char key[32], unsigned g, uint64_t *ts_out)
 {
-    tt::ScopedLock l(verdict_lock);
+    tt::SysvScopedLock l(verdict_lock);
     uint64_t now = verdict_now_ms();
     if (verdicts) for (auto &v : *verdicts) if (!memcmp(v.key, key, 32) && v.gen == g && now - v.at < 30000) {
         *ts_out = v.ts;
@@ -2546,7 +2547,7 @@ bool verdict_cached(const unsigned char key[32], unsigned g, uint64_t *ts_out)
 }
 void verdict_remember(const unsigned char key[32], unsigned g, uint64_t ts)
 {
-    tt::ScopedLock l(verdict_lock);
+    tt::SysvScopedLock l(verdict_lock);
     if (!verdicts) {
         verdicts = new (std::nothrow) std::vector<verdict_entry>();
         if (!verdicts) return;
@@ -3094,7 +3095,7 @@ struct wvt_ref {
 };
 wvt_ref get_wvt(const void *h)
 {
-    tt::ScopedLock l(wvt_lock);
+    tt::SysvScopedLock l(wvt_lock);
     if (!h || !wvt_states) return wvt_ref();
     for (wvt_state *s : *wvt_states) {
         if (s == h) { s->refs.fetch_add(1, std::memory_order_relaxed); return wvt_ref(s); }
@@ -3103,7 +3104,7 @@ wvt_ref get_wvt(const void *h)
 }
 wvt_ref take_wvt(const void *h)
 {
-    tt::ScopedLock l(wvt_lock);
+    tt::SysvScopedLock l(wvt_lock);
     if (!h || !wvt_states) return wvt_ref();
     for (auto it = wvt_states->begin(); it != wvt_states->end(); ++it) {
         if (*it == h) { wvt_state *s = *it; wvt_states->erase(it); return wvt_ref(s); }
@@ -3244,7 +3245,7 @@ wvt_state *wvt_make_from_sig(HWND hwnd, Bytes sig, void *data, const GUID *actio
     }
     bool tracked = false;
     {
-        tt::ScopedLock lk(wvt_lock);
+        tt::SysvScopedLock lk(wvt_lock);
         alignas(std::vector<wvt_state *>) static unsigned char buf[sizeof(std::vector<wvt_state *>)];
         if (!wvt_states) wvt_states = new (buf) std::vector<wvt_state *>();
         if (tt::try_vec_grow(*wvt_states, wvt_states->size() + 1u)) {
@@ -3339,7 +3340,7 @@ wvt_state *wvt_make_from_cert(HWND hwnd, const CERT_CONTEXT *cert, void *extra_s
     }
     bool tracked = false;
     {
-        tt::ScopedLock lk(wvt_lock);
+        tt::SysvScopedLock lk(wvt_lock);
         alignas(std::vector<wvt_state *>) static unsigned char buf[sizeof(std::vector<wvt_state *>)];
         if (!wvt_states) wvt_states = new (buf) std::vector<wvt_state *>();
         if (tt::try_vec_grow(*wvt_states, wvt_states->size() + 1u)) {

@@ -22,6 +22,7 @@
 #include "util/keep_errno.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include "fingerprint.h"
 #include <ctype.h>
 #include <errno.h>
@@ -926,7 +927,7 @@ WINAPI DWORD tt_LoadPerfCounterTextStringsW(const WCHAR *cmd, BOOL quiet)
     auto toks = split_cmdline(c);
     if (toks.empty()) return LP_ERR_INVALID_PARAMETER;
 
-    tt::ScopedLock lock(perflib_lock);
+    tt::SysvScopedLock lock(perflib_lock);
     /* Check lodctr switches (/S:<backup>, /R:<restore>, /T:<service>) */
     std::vector<ustr> positional;
     for (size_t i = 0; i < toks.size(); i++) {
@@ -1001,7 +1002,7 @@ WINAPI DWORD tt_UnloadPerfCounterTextStringsW(const WCHAR *cmd, BOOL quiet)
     if (positional.empty()) return LP_ERR_INVALID_PARAMETER;
     /* Standard unlodctr convention: "<dummy> <ServiceName>" (or "<ServiceName>" if single token) */
     const ustr &svc = positional.size() >= 2 ? positional[1] : positional[0];
-    tt::ScopedLock lock(perflib_lock);
+    tt::SysvScopedLock lock(perflib_lock);
     return unload_perf_service_locked(svc);
 }
 
@@ -1023,7 +1024,7 @@ WINAPI DWORD tt_InstallPerfDllW(const WCHAR *computer, const WCHAR *ini_file, UL
     if (!probe_wstr(ini_file, ini) || ini.empty()) return LP_ERR_INVALID_PARAMETER;
     if (flags & ~(LP_FLAG_DELETE_MOF_ON_EXIT | LP_FLAG_LOAD_REGISTRY_ONLY | LP_FLAG_CREATE_MOF_ONLY | LP_FLAG_DISPLAY_USER_MSGS))
         return LP_ERR_INVALID_PARAMETER;
-    tt::ScopedLock lock(perflib_lock);
+    tt::SysvScopedLock lock(perflib_lock);
     bool dry = (flags & LP_FLAG_CREATE_MOF_ONLY) && !(flags & LP_FLAG_LOAD_REGISTRY_ONLY);
     return load_perf_ini_locked(ini, dry);
 }
@@ -1046,7 +1047,7 @@ WINAPI DWORD tt_BackupPerfRegistryToFileW(const WCHAR *file_name, const WCHAR *c
     ustr fn, cmt;
     if (!probe_wstr(file_name, fn) || fn.empty()) return LP_ERR_INVALID_PARAMETER;
     if (comment && !probe_wstr(comment, cmt)) return LP_ERR_INVALID_PARAMETER;
-    tt::ScopedLock lock(perflib_lock);
+    tt::SysvScopedLock lock(perflib_lock);
     return backup_perf_locked(fn, cmt);
 }
 
@@ -1055,7 +1056,7 @@ WINAPI DWORD tt_RestorePerfRegistryFromFileW(const WCHAR *file_name, const WCHAR
     ustr fn, lang;
     if (!probe_wstr(file_name, fn) || fn.empty()) return LP_ERR_INVALID_PARAMETER;
     if (lang_id && !probe_wstr(lang_id, lang)) return LP_ERR_INVALID_PARAMETER;
-    tt::ScopedLock lock(perflib_lock);
+    tt::SysvScopedLock lock(perflib_lock);
     return restore_perf_locked(fn, lang);
 }
 
@@ -1067,7 +1068,7 @@ WINAPI DWORD tt_SetServiceAsTrustedW(const WCHAR *reserved, const WCHAR *service
         if (!check_local_computer(res)) return LP_ERR_BAD_NETPATH;
     }
     if (!probe_wstr(service_name, svc) || !is_valid_reg_subkey_name(svc)) return LP_ERR_INVALID_PARAMETER;
-    tt::ScopedLock lock(perflib_lock);
+    tt::SysvScopedLock lock(perflib_lock);
     if (!reg_key_exists(SERVICES_ROOT + svc)) return LP_ERR_FILE_NOT_FOUND;
     ustr svc_perf = SERVICES_ROOT + svc + u"\\Performance";
     if (!reg_set_dword(svc_perf, u"Disable Performance Counters", 0) ||
@@ -1110,7 +1111,7 @@ WINAPI DWORD tt_UpdatePerfNameFilesW(const WCHAR *ctr_path, const WCHAR *hlp_pat
     std::vector<std::pair<DWORD, ustr>> hlps;
     if (hlp_path) hlps = parse_name_dat(hraw);
 
-    tt::ScopedLock lock(perflib_lock);
+    tt::SysvScopedLock lock(perflib_lock);
     ustr lang_key = PERFLIB_ROOT + u"\\" + to_upper_u16(lang);
     DWORD max_ctr = 0, max_hlp = 0;
     ensure_perflib_counters(max_ctr, max_hlp);
@@ -1153,7 +1154,7 @@ WINAPI DWORD tt_LoadMofFromInstalledServiceW(const WCHAR *service_name, const WC
     DWORD err = 0;
     if (!read_file_safe(mof_unix, raw, err)) return err;
 
-    tt::ScopedLock lock(perflib_lock);
+    tt::SysvScopedLock lock(perflib_lock);
     if (!reg_key_exists(SERVICES_ROOT + svc)) return LP_ERR_FILE_NOT_FOUND;
     ustr svc_perf = SERVICES_ROOT + svc + u"\\Performance";
     if (!reg_set_sz(svc_perf, u"MofFile", mof)) return LP_ERR_ACCESS_DENIED;

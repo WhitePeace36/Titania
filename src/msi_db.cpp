@@ -21,6 +21,7 @@
 #include "util/save_beside.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
@@ -611,7 +612,7 @@ std::unordered_map<const Database *, std::unique_ptr<DbAux>> g_db_aux;
 DbAux *db_aux_get(const Database *db, bool create)
 {
     if (!db) return nullptr;
-    tt::ScopedLock lk(g_db_aux_mu);
+    tt::SysvScopedLock lk(g_db_aux_mu);
     auto it = g_db_aux.find(db);
     if (it != g_db_aux.end()) return it->second.get();
     if (!create) return nullptr;
@@ -625,7 +626,7 @@ DbAux *db_aux_get(const Database *db, bool create)
 void db_aux_drop(const Database *db)
 {
     if (!db) return;
-    tt::ScopedLock lk(g_db_aux_mu);
+    tt::SysvScopedLock lk(g_db_aux_mu);
     g_db_aux.erase(db);
 }
 void db_aux_drop_table(const Database *db, const Table *t)
@@ -1141,7 +1142,7 @@ std::string canonical_db_key(const std::string &unix_path)
 
 bool db_lock_acquire(const std::string &key, bool write)
 {
-    tt::ScopedLock lk(g_db_lock_mu);
+    tt::SysvScopedLock lk(g_db_lock_mu);
     auto it = g_db_locks.find(key);
     if (it == g_db_locks.end()) {
         size_t extra = 0;
@@ -1163,7 +1164,7 @@ bool db_lock_acquire(const std::string &key, bool write)
 
 void db_lock_release(const std::string &key, bool write)
 {
-    tt::ScopedLock lk(g_db_lock_mu);
+    tt::SysvScopedLock lk(g_db_lock_mu);
     auto it = g_db_locks.find(key);
     if (it == g_db_locks.end()) return;
     if (write) { if (it->second.writers > 0) it->second.writers--; }
@@ -3103,7 +3104,7 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
 
 UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<Record>> *out)
 {
-    tt::ScopedLock l(db->lock);
+    tt::SysvScopedLock l(db->lock);
     return sql_execute_locked(db, q, params, out);
 }
 
@@ -3117,7 +3118,7 @@ UINT Database::run_locked(const ustr &sql, const Record *params, std::vector<Ptr
 
 UINT Database::run(const ustr &sql, const Record *params, std::vector<Ptr<Record>> *out)
 {
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     return run_locked(sql, params, out);
 }
 
@@ -3125,7 +3126,7 @@ UINT Database::run(const ustr &sql, const Record *params, std::vector<Ptr<Record
 UINT view_modify(View *v, int mode, Record *rec)
 {
     Database *db = v->db.get();
-    tt::ScopedLock l(db->lock);
+    tt::SysvScopedLock l(db->lock);
     v->last_error = 0;
     v->last_error_col = -1;
     Table *t = nullptr;

@@ -7223,7 +7223,7 @@ static WINAPI DWORD tt_MapLS(void *ptr)
 static WINAPI void tt_UnMapLS(DWORD segptr)
 {
     if (!segptr) return;
-    tt::ScopedLock lk(g_ls_lock);
+    tt::SysvScopedLock lk(g_ls_lock);
     auto it = g_ls_to_ptr.find(segptr);
     if (it != g_ls_to_ptr.end()) {
         if (--it->second.refs == 0) {
@@ -7323,7 +7323,7 @@ static WINAPI BOOL tt_UTRegister(HMODULE hmod, const char *dll16, const char *in
 static WINAPI void tt_UTUnRegister(HMODULE hmod)
 {
     if (!hmod) return;
-    tt::ScopedLock lk(g_ut_lock);
+    tt::SysvScopedLock lk(g_ut_lock);
     g_ut_mods.erase(hmod);
 }
 
@@ -7452,7 +7452,7 @@ static WINAPI BOOL tt_I_ScUnregisterDeviceNotification(void *handle)
     if (!handle) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     ScDevNotify *n = nullptr;
     {
-        tt::ScopedLock lk(g_sc_devnotify_lock);
+        tt::SysvScopedLock lk(g_sc_devnotify_lock);
         auto it = g_sc_devnotifies.find((ScDevNotify *)handle);
         if (it == g_sc_devnotifies.end() || (*it)->magic != SC_DEVNOTIFY_MAGIC) {
             tt_set_last_error(ERROR_INVALID_HANDLE);

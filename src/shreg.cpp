@@ -13,6 +13,7 @@
 #include "util/sized_read.h"
 #include "util/guid.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include <climits>
 #include <string>
 #include <unordered_set>
@@ -68,7 +69,7 @@ pthread_mutex_t us_table_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<USKey *> *us_live = nullptr;
 void invalidate_both(USKey *k)
 {
-    tt::ScopedLock l(k->lock);
+    tt::SysvScopedLock l(k->lock);
     k->both_keys_valid = false;
     k->both_vals_valid = false;
     k->both_keys.clear();
@@ -89,7 +90,7 @@ void us_release(USKey *k)
 }
 bool us_register(USKey *k)
 {
-    tt::ScopedLock l(us_table_lock);
+    tt::SysvScopedLock l(us_table_lock);
     if (!us_live) us_live = new (std::nothrow) std::unordered_set<USKey *>();
     if (!us_live || !tt::try_hash_insert_probe(*us_live)) return false;
     us_live->insert(k);
@@ -108,7 +109,7 @@ struct USRef {
 USRef us_acquire(void *h)
 {
     if (!h || is_predef(h)) return USRef();
-    tt::ScopedLock l(us_table_lock);
+    tt::SysvScopedLock l(us_table_lock);
     if (!us_live || !us_live->count((USKey *)h)) return USRef();
     USKey *k = (USKey *)h;
     __atomic_add_fetch(&k->refs, 1, __ATOMIC_ACQ_REL);
@@ -251,7 +252,7 @@ static WINAPI LONG tt_SHRegCloseUSKey(void *h)
     if (!h || is_predef(h)) return ERROR_INVALID_PARAMETER;
     USKey *k = nullptr;
     {
-        tt::ScopedLock l(us_table_lock);
+        tt::SysvScopedLock l(us_table_lock);
         if (us_live && us_live->erase((USKey *)h)) k = (USKey *)h;
     }
     if (!k) return ERROR_INVALID_PARAMETER;
@@ -367,7 +368,7 @@ static WINAPI LONG tt_SHRegWriteUSValueW(void *h, const WCHAR *value, DWORD type
             }
             HANDLE extra = nullptr;
             {
-                tt::ScopedLock l(k->lock);
+                tt::SysvScopedLock l(k->lock);
                 HANDLE *slot = cu ? &k->cu : &k->lm;
                 if (!*slot) { __atomic_store_n(slot, created, __ATOMIC_RELEASE); key = created; }
                 else { key = *slot; extra = created; }
@@ -557,7 +558,7 @@ void rebuild_both_locked(USKey *k, bool keys)
 }
 bool both_entry(USKey *k, DWORD i, bool keys, HANDLE *key, std::u16string *name, bool rebuild_zero = true)
 {
-    tt::ScopedLock l(k->lock);
+    tt::SysvScopedLock l(k->lock);
     bool &valid = keys ? k->both_keys_valid : k->both_vals_valid;
     if ((i == 0 && rebuild_zero) || !valid) rebuild_both_locked(k, keys);
     const auto &cache = keys ? k->both_keys : k->both_vals;
@@ -696,7 +697,7 @@ static WINAPI LONG tt_SHRegQueryInfoUSKeyW(void *h, DWORD *subs, DWORD *maxsub, 
         USKey *k = uk.k;
         DWORD ns = 0, nv = 0, ms = 0, mv = 0;
         {
-            tt::ScopedLock l(k->lock);
+            tt::SysvScopedLock l(k->lock);
             if (subs || maxsub) {
                 rebuild_both_locked(k, true);
                 ns = (DWORD)k->both_keys.size();

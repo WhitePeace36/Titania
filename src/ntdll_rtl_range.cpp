@@ -13,6 +13,7 @@
 #include "util/base64.h"
 #include "util/popcount.h"
 #include "util/rwlock.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -2123,7 +2124,7 @@ static WINAPI NTSTATUS tt_RtlAllocateMemoryBlockLookaside(void *h, ULONG size, v
     void *p = nullptr;
     bool from_free = false;
     if (sz <= o->block_size) {
-        tt::ScopedLock l(o->mu);
+        tt::SysvScopedLock l(o->mu);
         if (!o->free_list.empty()) {
             auto *ent = o->free_list.back();
             o->free_list.pop_back();
@@ -2137,7 +2138,7 @@ static WINAPI NTSTATUS tt_RtlAllocateMemoryBlockLookaside(void *h, ULONG size, v
         if (!p) return ST_INSUFFICIENT_RESOURCES;
         bool tracked = false;
         {
-            tt::ScopedLock l(o->mu);
+            tt::SysvScopedLock l(o->mu);
             if (tt::try_hash_insert_probe(o->all_blocks)) {
                 o->all_blocks.emplace(p, false);
                 tracked = true;
@@ -2151,7 +2152,7 @@ static WINAPI NTSTATUS tt_RtlAllocateMemoryBlockLookaside(void *h, ULONG size, v
     if (!tt_poke_copy(block, &p, sizeof p)) {
         bool do_free = false;
         {
-            tt::ScopedLock l(o->mu);
+            tt::SysvScopedLock l(o->mu);
             auto bit = o->all_blocks.find(p);
             if (bit != o->all_blocks.end() && !bit->second) {
                 if (from_free && tt::try_vec_grow(o->free_list, o->free_list.size() + 1u)) {
@@ -2176,7 +2177,7 @@ static WINAPI NTSTATUS tt_RtlFreeMemoryBlockLookaside(void *h, void *block)
     if (!o) return ST_INVALID_PARAMETER;
     bool free_now = false;
     {
-        tt::ScopedLock l(o->mu);
+        tt::SysvScopedLock l(o->mu);
         auto bit = o->all_blocks.find(block);
         if (bit == o->all_blocks.end() || bit->second) return ST_INVALID_PARAMETER;
         if (tt::try_vec_grow(o->free_list, o->free_list.size() + 1u)) {
@@ -2196,7 +2197,7 @@ static WINAPI NTSTATUS tt_RtlResetMemoryBlockLookaside(void *h)
 {
     MemRefPtr<MemLookasideObj> o = mem_handle_get(g_mla_shards, h);
     if (!o) return ST_INVALID_PARAMETER;
-    tt::ScopedLock l(o->mu);
+    tt::SysvScopedLock l(o->mu);
     if (!tt::try_vec_grow(o->free_list, o->all_blocks.size())) return ST_INSUFFICIENT_RESOURCES;
     o->free_list.clear();
     for (auto &kv : o->all_blocks) {
@@ -2250,7 +2251,7 @@ static WINAPI NTSTATUS tt_RtlAllocateMemoryZone(void *h, SIZE_T size, void **blo
     SIZE_T prev_used = 0;
     bool pushed_seg = false;
     {
-        tt::ScopedLock l(o->mu);
+        tt::SysvScopedLock l(o->mu);
         if (o->segs.empty() || o->segs.back().cap - o->segs.back().used < need) {
             if (!tt::try_vec_grow(o->segs, o->segs.size() + 1u)) return ST_INSUFFICIENT_RESOURCES;
             SIZE_T cap = std::max(o->seg_size, need);
@@ -2267,7 +2268,7 @@ static WINAPI NTSTATUS tt_RtlAllocateMemoryZone(void *h, SIZE_T size, void **blo
     if (!tt_poke_copy(block, &p, sizeof p)) {
         uint8_t *free_base = nullptr;
         {
-            tt::ScopedLock l(o->mu);
+            tt::SysvScopedLock l(o->mu);
             if (!o->segs.empty()) {
                 auto &last = o->segs.back();
                 if (pushed_seg && last.base == p && last.used == need) {
@@ -2289,7 +2290,7 @@ static WINAPI NTSTATUS tt_RtlResetMemoryZone(void *h)
 {
     MemRefPtr<MemZoneObj> o = mem_handle_get(g_mzone_shards, h);
     if (!o) return ST_INVALID_PARAMETER;
-    tt::ScopedLock l(o->mu);
+    tt::SysvScopedLock l(o->mu);
     for (auto &s : o->segs) s.used = 0;
     return ST_SUCCESS;
 }

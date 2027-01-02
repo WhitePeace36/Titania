@@ -7060,7 +7060,7 @@ static WINAPI void tt_DnsFreeAdapterInformation(DNS_ADAPTER_INFORMATION_ *pAdapt
     std::vector<void *> children;
     bool owned = false;
     {
-        tt::ScopedLock l(dns_alloc_lock);
+        tt::SysvScopedLock l(dns_alloc_lock);
         auto it = dns_adapter_infos.find(pAdapterInfo);
         if (it != dns_adapter_infos.end()) {
             owned = true;
@@ -7116,7 +7116,7 @@ static WINAPI void tt_DnsFreeSearchInformation(DNS_SEARCH_INFORMATION_ *pSearchI
     std::vector<void *> children;
     bool owned = false;
     {
-        tt::ScopedLock l(dns_alloc_lock);
+        tt::SysvScopedLock l(dns_alloc_lock);
         auto it = dns_search_infos.find(pSearchInfo);
         if (it != dns_search_infos.end()) {
             owned = true;
@@ -7197,7 +7197,7 @@ static WINAPI void tt_DnsFreeNetworkInformation(DNS_NETWORK_INFORMATION_ *pNetIn
     dns_net_info_owned own = {};
     bool owned = false;
     {
-        tt::ScopedLock l(dns_alloc_lock);
+        tt::SysvScopedLock l(dns_alloc_lock);
         auto it = dns_net_infos.find(pNetInfo);
         if (it != dns_net_infos.end()) {
             owned = true;
@@ -7466,7 +7466,7 @@ static WINAPI DWORD tt_DnsAsyncRegisterTerm(void)
     LONG prev = g_async_reg_refs.load(std::memory_order_acquire);
     while (prev > 0 && !g_async_reg_refs.compare_exchange_weak(prev, prev - 1, std::memory_order_acq_rel)) {}
     if (prev <= 1) {
-        tt::ScopedLock l(dns_policy_lock);
+        tt::SysvScopedLock l(dns_policy_lock);
         g_async_regs.clear();
     }
     return 0;
@@ -10083,7 +10083,7 @@ static WINAPI BOOL tt_HostsFile_Open(HostsFileCtx_ *ctx)
     bool exists = false;
     size_t lines = 0;
     {
-        tt::ScopedLock l(g_hosts_cache.lock);
+        tt::SysvScopedLock l(g_hosts_cache.lock);
         exists = g_hosts_cache.has_file;
         lines = g_hosts_cache.line_count;
     }

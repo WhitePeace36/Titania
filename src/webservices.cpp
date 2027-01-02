@@ -11,6 +11,7 @@
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/url_pct.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -260,7 +261,7 @@ static std::unordered_map<const void *, WsObjEntry> g_ws_objs;
 
 static bool ws_obj_try_register(void *ptr, uint32_t magic) {
     if (!ptr) return false;
-    tt::ScopedLock l(g_ws_obj_lock);
+    tt::SysvScopedLock l(g_ws_obj_lock);
     if (!g_ws_objs.count(ptr) && !tt::try_hash_insert_probe(g_ws_objs)) return false;
     g_ws_objs[ptr] = { magic, 1u, false };
     return true;
@@ -271,14 +272,14 @@ void ws_obj_register(void *ptr, uint32_t magic) {
 
 bool ws_obj_valid(const void *ptr, uint32_t magic) {
     if (!ptr) return false;
-    tt::ScopedLock l(g_ws_obj_lock);
+    tt::SysvScopedLock l(g_ws_obj_lock);
     auto it = g_ws_objs.find(ptr);
     return it != g_ws_objs.end() && !it->second.dying && it->second.magic == magic;
 }
 
 bool ws_obj_unregister(void *ptr, uint32_t magic) {
     if (!ptr) return false;
-    tt::ScopedLock l(g_ws_obj_lock);
+    tt::SysvScopedLock l(g_ws_obj_lock);
     auto it = g_ws_objs.find(ptr);
     if (it == g_ws_objs.end() || it->second.dying || it->second.magic != magic) return false;
     g_ws_objs.erase(it);
@@ -299,7 +300,7 @@ bool WINAPI ws_obj_acquire(const void *ptr, uint32_t magic) {
 
 bool WINAPI ws_obj_release(const void *ptr, uint32_t magic) {
     if (!ptr) return false;
-    tt::ScopedLock l(g_ws_obj_lock);
+    tt::SysvScopedLock l(g_ws_obj_lock);
     auto it = g_ws_objs.find(ptr);
     if (it == g_ws_objs.end() || it->second.magic != magic) return false;
     if (--it->second.refs == 0) {
@@ -811,8 +812,8 @@ HRESULT WINAPI WsCopyError(WS_ERROR *source, WS_ERROR *target) {
     if (!tt::try_alloc_probe((sizeof(WsErrorString) > 512u ? sizeof(WsErrorString) : 512u) + 8u * sizeof(void *)))
         return E_OUTOFMEMORY;
     std::deque<WsErrorString> copied;
-    tt::ScopedLock lk1(first->lock);
-    tt::ScopedLock lk2(second->lock);
+    tt::SysvScopedLock lk1(first->lock);
+    tt::SysvScopedLock lk2(second->lock);
 
     HRESULT hr = S_OK;
     for (const auto &s : source->strings) {

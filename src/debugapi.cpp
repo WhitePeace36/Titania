@@ -55,6 +55,7 @@ extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread u
 #include "console_session.h"
 #include "util/wow64_mirror.h"
 #include "util/rwlock.h"
+#include "util/sysv_lock.h"
 #include "util/filetime.h"
 #include "util/poll_eintr.h"
 #include "util/fd_pass.h"
@@ -657,7 +658,7 @@ bool attach_events(void)
     DWORD main_tid = tt_main_thread_id();
     bool have_main = false;
     {
-        tt::ScopedRdLock rlk(tt_threads_lock);
+        tt::SysvScopedRdLock rlk(tt_threads_lock);
         for (tt_thread *t = tt_threads; t; t = t->next) {   /* LIFO: each older thread goes before the newer ones, after main */
             if (t->finished || !t->tid || !t->teb || __atomic_load_n(&t->dbg_hidden, __ATOMIC_ACQUIRE)) continue;
             void *sa = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
@@ -685,7 +686,7 @@ bool attach_events(void)
         if (!susps.empty()) {
             bool recorded = false;
             {
-                tt::ScopedLock sl(state_lock);
+                tt::SysvScopedLock sl(state_lock);
                 size_t need = 0;
                 if (tt::checked_add(dbg_attach_susp.size(), susps.size(), &need) &&
                     tt::try_vec_grow(dbg_attach_susp, need)) {
@@ -1539,7 +1540,7 @@ bool dbg_unregister_named(debug_object *d)
 {
     tt_object *drop = nullptr;
     {
-        tt::ScopedLock l(dbg_name_lock);
+        tt::SysvScopedLock l(dbg_name_lock);
         auto &v = named_dbgs();
         for (auto it = v.begin(); it != v.end(); ++it) {
             if (it->obj->u.custom.data == d) {
@@ -2282,7 +2283,7 @@ DWORD tt_dbg_rights(DWORD access) { return map_dbg_access(access); }   /* Duplic
 bool tt_dbg_object_name(const tt_object *o, std::u16string &out)
 {
     if (!o || o->type != TT_OBJ_CUSTOM || o->u.custom.kind != DBG_OBJ_KIND) return false;
-    tt::ScopedLock l(dbg_name_lock);
+    tt::SysvScopedLock l(dbg_name_lock);
     for (const auto &e : named_dbgs()) {
         if (e.obj == o) { out = e.name; return true; }
     }
@@ -2364,7 +2365,7 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
         tt_object *existing_obj = nullptr;
         tt_object *res_obj = nullptr;
         {
-            tt::ScopedLock l(dbg_name_lock);
+            tt::SysvScopedLock l(dbg_name_lock);
             auto &v = named_dbgs();
             for (const auto &e : v) {
                 if (dbg_norm_name(e.name, ci) == key) {
@@ -3207,7 +3208,7 @@ void tt_fs_watch_tick(tt_sig_top *top)
 }
 void tt_fs_watch_end(tt_sig_top *top)
 {
-    tt::ScopedLock l(dr_lock);   /* (a SetThreadContext that found the TEB before is through with it) */
+    tt::SysvScopedLock l(dr_lock);   /* (a SetThreadContext that found the TEB before is through with it) */
     fs_watch_shut(top);
 }
 #endif
@@ -3310,7 +3311,7 @@ void tt_dr_set(tt_thread *t, const CONTEXT *c)
     /* Publish before writing t->dr* so no thread can observe non-zero DRs while tt_dr_ever_set is still 0. */
     if (dr7 || dr6 || dr[0] || dr[1] || dr[2] || dr[3])
         __atomic_store_n(&tt_dr_ever_set, 1u, __ATOMIC_RELEASE);
-    tt::ScopedLock l(dr_lock);
+    tt::SysvScopedLock l(dr_lock);
     for (int i = 0; i < 4; i++) {
         bool on = (dr7 >> (2 * i)) & 1;
 #ifndef __x86_64__
@@ -3373,7 +3374,7 @@ void tt_dr_get(tt_thread *t, CONTEXT *c)
 }
 void tt_dr_clear(tt_thread *t)
 {
-    tt::ScopedLock l(dr_lock);
+    tt::SysvScopedLock l(dr_lock);
     while (fs_place_free(t)) ;
     for (int i = 0; i < 4; i++) if (int old = __atomic_exchange_n(&t->dr_fd1[i], 0, __ATOMIC_ACQ_REL)) close(old - 1);
     __atomic_store_n(&t->dr7, 0u, __ATOMIC_RELEASE);

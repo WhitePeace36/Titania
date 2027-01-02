@@ -2708,7 +2708,7 @@ struct AccessListEntryIterObj final : IIterator_AccessListEntry_ws {
             return E_POINTER;
         size_t start = 0, take = 0;
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             start = idx;
             take = std::min((size_t)cap, items.size() - start);
             idx = start + take;
