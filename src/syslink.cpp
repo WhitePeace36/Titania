@@ -13,6 +13,7 @@
  *    last), Enter sends NM_RETURN (not with LWS_IGNORERETURN), Space NM_CLICK.
  */
 #include "ui.h"
+#include "util/sysv_lock.h"
 #include "controls_ref.h"
 #include "nls.h"
 #include "com.h"
@@ -106,7 +107,7 @@ void parse(syslink *s)
         text += t[i];
     }
     flush();
-    tt::ScopedLock lk(s->mu);
+    tt::SysvScopedLock lk(s->mu);
     /* states that applications set survive a new text for the same links */
     for (size_t i = 0; i < new_links.size() && i < s->links.size(); i++) new_links[i].state = s->links[i].state;
     s->runs = std::move(new_runs);
@@ -123,7 +124,7 @@ int layout(syslink *s, HDC dc, int w, bool draw, int *max_x_out = nullptr, bool 
     HANDLE font = nullptr;
     uint64_t gen = 0;
     {
-        tt::ScopedLock lk(s->mu);
+        tt::SysvScopedLock lk(s->mu);
         if (!tt::try_vec_grow(runs, s->runs.size()) || !tt::try_vec_grow(lstates, s->links.size()))
             return 0;
         for (const run &rn : s->runs) {
@@ -195,7 +196,7 @@ int layout(syslink *s, HDC dc, int w, bool draw, int *max_x_out = nullptr, bool 
     emit(true);
     if (of) g.select(of);
     if (update_rects) {
-        tt::ScopedLock lk(s->mu);
+        tt::SysvScopedLock lk(s->mu);
         if (s->layout_gen == gen && s->links.size() == new_rects.size()) {
             for (size_t i = 0; i < new_rects.size(); i++) s->links[i].rects = std::move(new_rects[i]);
         }
@@ -240,7 +241,7 @@ void paint(syslink *s, HDC dc)
     if (s->focused) {
         std::vector<RECT> frects;
         {
-            tt::ScopedLock lk(s->mu);
+            tt::SysvScopedLock lk(s->mu);
             if (s->focus >= 0 && (size_t)s->focus < s->links.size()) {
                 const auto &src = s->links[(size_t)s->focus].rects;
                 if (tt::try_vec_grow(frects, src.size())) frects.assign(src.begin(), src.end());
@@ -252,7 +253,7 @@ void paint(syslink *s, HDC dc)
 
 int hit(syslink *s, POINT p)
 {
-    tt::ScopedLock lk(s->mu);
+    tt::SysvScopedLock lk(s->mu);
     for (size_t i = 0; i < s->links.size(); i++) for (const RECT &r : s->links[i].rects) if (pt_in(r, p)) return (int)i;
     return -1;
 }
@@ -271,7 +272,7 @@ void send_notify(syslink *s, int i, int code)
     tt::UnwindUndo nm_u(nm, tt_heap_free);
     bool ok = false;
     {
-        tt::ScopedLock lk(s->mu);
+        tt::SysvScopedLock lk(s->mu);
         if (i >= 0 && i < (int)s->links.size()) {
             nm->item.mask = LIF_ITEMINDEX | LIF_STATE | LIF_ITEMID | LIF_URL;
             fill_item(s, i, &nm->item);
@@ -348,13 +349,13 @@ LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         parse(s); relayout(s); invalidate(h);
         return r;
     }
-    case 0x0030: { { tt::ScopedLock lk(s->mu); s->font = (HANDLE)wp; } relayout(s); if (lp) invalidate(h); return 0; }
-    case 0x0031: { tt::ScopedLock lk(s->mu); return (LRESULT)s->font; }
+    case 0x0030: { { tt::SysvScopedLock lk(s->mu); s->font = (HANDLE)wp; } relayout(s); if (lp) invalidate(h); return 0; }
+    case 0x0031: { tt::SysvScopedLock lk(s->mu); return (LRESULT)s->font; }
     case 0x0007: {   /* WM_SETFOCUS: the first link (Shift+Tab: the last) */
         s->focused = true;
         bool shift = key_down(0x10);
         {
-            tt::ScopedLock lk(s->mu);
+            tt::SysvScopedLock lk(s->mu);
             if (s->focus < 0) s->focus = shift ? next_link(s, (int)s->links.size(), -1) : next_link(s, -1, 1);
         }
         invalidate(h);
@@ -373,7 +374,7 @@ LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             bool shift = key_down(0x10);
             bool moved = false;
             {
-                tt::ScopedLock lk(s->mu);
+                tt::SysvScopedLock lk(s->mu);
                 int n = next_link(s, s->focus, shift ? -1 : 1);
                 if (n >= 0) { s->focus = n; moved = true; }
             }
@@ -388,7 +389,7 @@ LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         int i = hit(s, p);
         bool en = false;
         if (i >= 0) {
-            tt::ScopedLock lk(s->mu);
+            tt::SysvScopedLock lk(s->mu);
             if ((size_t)i < s->links.size() && (s->links[(size_t)i].state & LIS_ENABLED)) {
                 s->focus = i;
                 en = true;
@@ -458,7 +459,7 @@ LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         std::unique_ptr<LITEM_> it_copy(new (std::nothrow) LITEM_{});
         if (!lp || !it_copy || !tt_peek_copy(it_copy.get(), (const void *)lp, sizeof *it_copy)) return FALSE;
         {
-            tt::ScopedLock lk(s->mu);
+            tt::SysvScopedLock lk(s->mu);
             int i = find(s, it_copy.get());
             if (i < 0) return FALSE;
             link &l = s->links[(size_t)i];
@@ -490,7 +491,7 @@ LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         std::unique_ptr<LITEM_> it_copy(new (std::nothrow) LITEM_{});
         if (!lp || !it_copy || !tt_peek_copy(it_copy.get(), (const void *)lp, sizeof *it_copy)) return FALSE;
         {
-            tt::ScopedLock lk(s->mu);
+            tt::SysvScopedLock lk(s->mu);
             int i = find(s, it_copy.get());
             if (i < 0) return FALSE;
             link &l = s->links[(size_t)i];
@@ -612,7 +613,7 @@ public:
         syslink *s = r.get();
         LONG n = 0;
         if (s) {
-            tt::ScopedLock lk(s->mu);
+            tt::SysvScopedLock lk(s->mu);
             n = (LONG)s->links.size();
         }
         *cnt = n;
@@ -627,7 +628,7 @@ public:
         syslink *s = r.get();
         if (!child_id(v, &id) || !s || id < 0) return (HRESULT)0x80070057u;
         {
-            tt::ScopedLock lk(s->mu);
+            tt::SysvScopedLock lk(s->mu);
             if (id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
         }
         return 1 /* S_FALSE */;
@@ -642,7 +643,7 @@ public:
         if (!child_id(v, &id) || !s || id < 0) return (HRESULT)0x80070057u;
         std::u16string name;
         {
-            tt::ScopedLock lk(s->mu);
+            tt::SysvScopedLock lk(s->mu);
             if (id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
             size_t total = 0;
             for (const run &rn : s->runs) {
@@ -672,7 +673,7 @@ public:
         syslink *s = r.get();
         if (!child_id(v, &id) || !s || id < 0) return (HRESULT)0x80070057u;
         {
-            tt::ScopedLock lk(s->mu);
+            tt::SysvScopedLock lk(s->mu);
             if (id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
         }
         memset(out, 0, sizeof *out);
@@ -688,7 +689,7 @@ public:
         syslink *s = r.get();
         if (!child_id(v, &id) || !s || id < 0) return (HRESULT)0x80070057u;
         {
-            tt::ScopedLock lk(s->mu);
+            tt::SysvScopedLock lk(s->mu);
             if (id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
         }
         memset(out, 0, sizeof *out);
@@ -711,7 +712,7 @@ public:
         syslink *s = r.get();
         if (!child_id(v, &id) || !s || id < 0) return (HRESULT)0x80070057u;
         {
-            tt::ScopedLock lk(s->mu);
+            tt::SysvScopedLock lk(s->mu);
             if (id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
         }
         if (id == 0) return 1 /* S_FALSE */;
@@ -733,7 +734,7 @@ public:
         if (!child_id(v, &id) || !s || id < 0) return (HRESULT)0x80070057u;
         std::vector<RECT> rs;
         {
-            tt::ScopedLock lk(s->mu);
+            tt::SysvScopedLock lk(s->mu);
             if (id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
             if (id > 0) {
                 const auto &src = s->links[(size_t)(id - 1)].rects;
@@ -749,7 +750,7 @@ public:
         }
         if (rs.empty()) {
             relayout(s);
-            tt::ScopedLock lk(s->mu);
+            tt::SysvScopedLock lk(s->mu);
             if (id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
             const auto &src = s->links[(size_t)(id - 1)].rects;
             if (!tt::try_vec_grow(rs, src.size())) return (HRESULT)0x8007000Eu;
@@ -779,7 +780,7 @@ public:
         syslink *s = r.get();
         if (!child_id(v, &id) || !s || id <= 0) return (HRESULT)0x80070057u /* E_INVALIDARG */;
         {
-            tt::ScopedLock lk(s->mu);
+            tt::SysvScopedLock lk(s->mu);
             if (id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
         }
         send_notify(s, (int)(id - 1), NM_CLICK);

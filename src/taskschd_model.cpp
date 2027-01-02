@@ -1095,11 +1095,11 @@ bool save_state(const std::string &path, const TaskState &s)
     std::string d = std::string(b) + "sd=" + s.sd + "\n" + (s.hash.empty() ? "" : "hash=" + s.hash + "\n") + (s.hash_prev.empty() ? "" : "hashprev=" + s.hash_prev + "\n");
     return tt_write_file_atomic((state_dir("state") + "/" + key(path)).c_str(), d.data(), d.size(), 0644, true);
 }
-StateLock::StateLock() : fd(tt_open_eintr((state_dir("state") + "/.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600))
+[[gnu::cold]] StateLock::StateLock() : fd(tt_open_eintr((state_dir("state") + "/.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600))
 {
     if (fd >= 0 && tt_flock_lock_ns_for(fd, LOCK_EX, 1000) != 0) { close(fd); fd = -1; }
 }
-StateLock::~StateLock() { if (fd >= 0) tt_flock_close_ns(fd); }
+[[gnu::cold]] StateLock::~StateLock() { if (fd >= 0) tt_flock_close_ns(fd); }
 void drop_state(const std::string &path) { unlink((state_dir("state") + "/" + key(path)).c_str()); }
 std::string folder_sd(const std::string &path)
 {

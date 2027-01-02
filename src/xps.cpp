@@ -7,6 +7,7 @@
  *       CreateStreamSenderOnIStream, DDLogHelper
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "com.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -328,7 +329,7 @@ struct XpsPrintJobStreamObj final : tt::Com<XpsPrintJobStreamObj, IXpsPrintJobSt
             if (cb && !host_buf) return E_OUTOFMEMORY;
             if (cb && !tt_probe_peek_copy(host_buf.get(), pv, cb)) return STG_E_INVALIDPOINTER_;
             {
-                tt::ScopedLock g(st_->mu);
+                tt::SysvScopedLock g(st_->mu);
                 if (st_->status.completion == XPS_JOB_CANCELLED_) return HR_CANCELLED_;
                 if (st_->ticket_closed) return HR_INVALID_HANDLE_;
                 if (cb && !st_->ticket_buf.append(host_buf.get(), cb)) return E_OUTOFMEMORY;
@@ -345,7 +346,7 @@ struct XpsPrintJobStreamObj final : tt::Com<XpsPrintJobStreamObj, IXpsPrintJobSt
                 if (n > 0) memcpy(chunk, (const BYTE *)pv + off, n);
                 DWORD w = 0;
                 {
-                    tt::ScopedLock g(st_->mu);
+                    tt::SysvScopedLock g(st_->mu);
                     if (st_->status.completion == XPS_JOB_CANCELLED_) return HR_CANCELLED_;
                     if (st_->doc_closed || st_->status.completion != XPS_JOB_IN_PROGRESS_)
                         return HR_INVALID_HANDLE_;
@@ -585,7 +586,7 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
         BYTE *raw = nullptr;
         ULONG got = 0;
         {
-            tt::ScopedLock g(mu_);
+            tt::SysvScopedLock g(mu_);
             ULONGLONG avail = pos_ < data_.len ? (data_.len - pos_) : 0;
             ULONG n = (ULONG)std::min<ULONGLONG>(cb, avail);
             if (n > 0) {
@@ -613,7 +614,7 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
         if (cb && !tmp) return E_OUTOFMEMORY;
         if (cb && !tt_probe_peek_copy(tmp.get(), pv, cb)) return STG_E_INVALIDPOINTER_;
         {
-            tt::ScopedLock g(mu_);
+            tt::SysvScopedLock g(mu_);
             ULONGLONG end = 0;
             if (__builtin_add_overflow(pos_, (ULONGLONG)cb, &end) || end > (ULONGLONG)SIZE_MAX)
                 return E_OUTOFMEMORY;
@@ -649,7 +650,7 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
     HRESULT WINAPI SetSize(ULONGLONG libNewSize) override
     {
         if (libNewSize > (ULONGLONG)SIZE_MAX) return E_OUTOFMEMORY;
-        tt::ScopedLock g(mu_);
+        tt::SysvScopedLock g(mu_);
         if (!data_.resize((size_t)libNewSize)) return E_OUTOFMEMORY;
         return S_OK;
     }
@@ -669,7 +670,7 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
         tt::Box<tt::TryBuf> chunk;
         if (!chunk) return E_OUTOFMEMORY;
         {
-            tt::ScopedLock g(mu_);
+            tt::SysvScopedLock g(mu_);
             ULONGLONG avail = pos_ < data_.len ? (data_.len - pos_) : 0;
             n = (size_t)std::min<ULONGLONG>(cb, avail);
             if (n) {
@@ -700,7 +701,7 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
         if (!pstatstg || !tt_mem_writable(pstatstg, sizeof(*pstatstg))) return STG_E_INVALIDPOINTER_;
         ULONGLONG sz = 0;
         {
-            tt::ScopedLock g(mu_);
+            tt::SysvScopedLock g(mu_);
             sz = data_.len;
         }
         STATSTG_xps_ st = {};
@@ -827,7 +828,7 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
             BOOL ok = FALSE;
             HRESULT io_hr = S_OK;
             if (is_seek) {
-                tt::ScopedLock g(lock_->mu);
+                tt::SysvScopedLock g(lock_->mu);
                 if (pos_ > (ULONGLONG)INT64_MAX) {
                     io_hr = STG_E_SEEKERROR_;
                 } else if (!sfpe) {
@@ -887,7 +888,7 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
             BOOL ok = FALSE;
             HRESULT io_hr = S_OK;
             if (is_seek) {
-                tt::ScopedLock g(lock_->mu);
+                tt::SysvScopedLock g(lock_->mu);
                 if (pos_ > (ULONGLONG)INT64_MAX) {
                     io_hr = STG_E_SEEKERROR_;
                 } else if (!sfpe) {
@@ -925,7 +926,7 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
         if (!sfpe) return E_FAIL;
         LONGLONG np = 0;
         {
-            tt::ScopedLock g(lock_->mu);
+            tt::SysvScopedLock g(lock_->mu);
             LONGLONG base = 0;
             if (dwOrigin == 1 /* STREAM_SEEK_CUR */) {
                 if (pos_ > (ULONGLONG)INT64_MAX) return STG_E_SEEKERROR_;
@@ -1005,7 +1006,7 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
                 BOOL ok = FALSE;
                 HRESULT io_hr = S_OK;
                 if (is_seek) {
-                    tt::ScopedLock g(lock_->mu);
+                    tt::SysvScopedLock g(lock_->mu);
                     if (pos_ > (ULONGLONG)INT64_MAX) {
                         io_hr = STG_E_SEEKERROR_;
                     } else if (!sfpe) {
@@ -1087,7 +1088,7 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
         ULONGLONG cur_pos = 0;
         bool cur_seekable = false;
         {
-            tt::ScopedLock g(lock_->mu);
+            tt::SysvScopedLock g(lock_->mu);
             cur_pos = pos_;
             cur_seekable = seekable_;
         }

@@ -18,6 +18,7 @@
  * Interface\{iid}\ProxyStubClsid32 = PSOAInterface / PSDispatch and Interface\{iid}\TypeLib.
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "util/fd_io.h"
 #include "util/fiber_tls.h"
 #include "oaidl.h"
@@ -969,7 +970,7 @@ TypeInfoImpl *our_info(ITypeInfo *ti)
     auto *cand = static_cast<TypeInfoImpl *>(ti);
     TypeLibImpl *tl = nullptr;
     {
-        tt::ScopedLock l(g_live_typeinfos_lock);
+        tt::SysvScopedLock l(g_live_typeinfos_lock);
         if (g_live_typeinfos.find(cand) == g_live_typeinfos.end()) return nullptr;
         TypeLibImpl *lib = cand->lib;
         LONG r = __atomic_load_n(&lib->refs, __ATOMIC_ACQUIRE);
@@ -1062,7 +1063,7 @@ TypeInfoImpl::TypeInfoImpl(TypeLibImpl *l, Type *ty, bool iv) : lib(l), t(ty), i
 }
 bool TypeInfoImpl::publish()
 {
-    tt::ScopedLock lk(g_live_typeinfos_lock);
+    tt::SysvScopedLock lk(g_live_typeinfos_lock);
     if (g_live_typeinfos.find(this) == g_live_typeinfos.end() && !tt::try_hash_insert_probe(g_live_typeinfos))
         return false;
     g_live_typeinfos.insert(this);
@@ -1070,7 +1071,7 @@ bool TypeInfoImpl::publish()
 }
 TypeInfoImpl::~TypeInfoImpl()
 {
-    tt::ScopedLock lk(g_live_typeinfos_lock);
+    tt::SysvScopedLock lk(g_live_typeinfos_lock);
     g_live_typeinfos.erase(this);
 }
 HRESULT WINAPI TT_NOSP TypeInfoImpl::QueryInterface(const GUID &iid, void **out)
@@ -1156,7 +1157,7 @@ void TypeInfoImpl::build_disp()
     }
     if (cur) cur->Release();
     {
-        tt::ScopedLock l(lib->lock);
+        tt::SysvScopedLock l(lib->lock);
         if (!disp_state) {
             TypeInfoImpl *self_iv = iface();
             size_t n_owners = 0, n_funcs = 0;
@@ -1394,7 +1395,7 @@ HRESULT WINAPI TypeInfoImpl::GetFuncDesc(UINT i, FUNCDESC **out)
     }
     bool reg_ok = false;
     {
-        tt::ScopedLock l(lib->lock);
+        tt::SysvScopedLock l(lib->lock);
         if (live_funcdescs.find(d) != live_funcdescs.end() || tt::try_hash_insert_probe(live_funcdescs)) {
             live_funcdescs.insert(d);
             reg_ok = true;
@@ -1415,7 +1416,7 @@ void WINAPI TypeInfoImpl::ReleaseFuncDesc(FUNCDESC *d)
 {
     if (!d) return;
     {
-        tt::ScopedLock l(lib->lock);
+        tt::SysvScopedLock l(lib->lock);
         if (!live_funcdescs.erase(d)) return;
     }
     for (SHORT k = 0; k < d->cParams && d->lprgelemdescParam; k++) {
@@ -1446,7 +1447,7 @@ HRESULT WINAPI TypeInfoImpl::GetVarDesc(UINT i, VARDESC **out)
     td_copy(d->elemdescVar.tdesc, v.td, p);
     bool reg_ok = false;
     {
-        tt::ScopedLock l(lib->lock);
+        tt::SysvScopedLock l(lib->lock);
         if (live_vardescs.find(d) != live_vardescs.end() || tt::try_hash_insert_probe(live_vardescs)) {
             live_vardescs.insert(d);
             reg_ok = true;
@@ -1464,7 +1465,7 @@ void WINAPI TypeInfoImpl::ReleaseVarDesc(VARDESC *d)
 {
     if (!d) return;
     {
-        tt::ScopedLock l(lib->lock);
+        tt::SysvScopedLock l(lib->lock);
         if (!live_vardescs.erase(d)) return;
     }
     if (d->varkind == VAR_CONST && d->lpvarValue) tt_VariantClear(d->lpvarValue);
@@ -2883,14 +2884,14 @@ void tt_typelib_ctl_register(const WCHAR *path, ITypeLib *tl, bool (*try_addref)
 {
     if (!path || !path[0] || !tl || !try_addref || !ctx) return;
     std::basic_string<WCHAR> key = ctl_norm_path_key(path);
-    tt::ScopedLock l(cache_lock);
+    tt::SysvScopedLock l(cache_lock);
     g_active_ctls.push_back({ std::move(key), tl, try_addref, ctx });
 }
 
 void tt_typelib_ctl_unregister(void *ctx)
 {
     if (!ctx) return;
-    tt::ScopedLock l(cache_lock);
+    tt::SysvScopedLock l(cache_lock);
     for (auto it = g_active_ctls.begin(); it != g_active_ctls.end(); ++it) {
         if (it->ctx == ctx) { g_active_ctls.erase(it); return; }
     }
@@ -2900,7 +2901,7 @@ bool tt_typelib_disk_path_loaded(const WCHAR *path)
 {
     if (!path || !path[0]) return false;
     std::basic_string<WCHAR> key = ctl_norm_path_key(path);
-    tt::ScopedLock l(cache_lock);
+    tt::SysvScopedLock l(cache_lock);
     for (TypeLibImpl *c = cache_head; c; c = c->next) {
         if (c->key == key && __atomic_load_n(&c->refs, __ATOMIC_ACQUIRE) > 0)
             return true;
@@ -2921,7 +2922,7 @@ HRESULT tt_load_typelib(const WCHAR *file, DWORD regkind, ITypeLib **out)
         std::basic_string<WCHAR> ckey = ctl_norm_path_key(file);
         ITypeLib *live_ctl = nullptr;
         {
-            tt::ScopedLock l(cache_lock);
+            tt::SysvScopedLock l(cache_lock);
             for (size_t i = g_active_ctls.size(); i > 0; i--) {
                 auto &e = g_active_ctls[i - 1];
                 if (e.key == ckey && e.try_addref(e.ctx)) { live_ctl = e.tl; break; }
@@ -2959,7 +2960,7 @@ HRESULT tt_load_typelib(const WCHAR *file, DWORD regkind, ITypeLib **out)
     key.push_back('\\'); key.push_back((WCHAR)res);
     TypeLibImpl *tl = nullptr;
     {
-        tt::ScopedLock l(cache_lock);
+        tt::SysvScopedLock l(cache_lock);
         for (TypeLibImpl *c = cache_head; c; c = c->next) {
             if (c->key != key) continue;
             LONG r = __atomic_load_n(&c->refs, __ATOMIC_ACQUIRE);
@@ -2984,7 +2985,7 @@ HRESULT tt_load_typelib(const WCHAR *file, DWORD regkind, ITypeLib **out)
         tl->L.flags |= 0x8 /* LIBFLAG_FHASDISKIMAGE */;
         if (!tl->finish()) { TypeLibImpl::destroy(tl); return E_OUTOFMEMORY; }
         tl->key = key;
-        tt::ScopedLock l(cache_lock);
+        tt::SysvScopedLock l(cache_lock);
         tl->next = cache_head;
         cache_head = tl;
     }
@@ -4828,7 +4829,7 @@ private:
         refs.hold(this);
         tt::ComBoxNode<IRpcChannelBuffer_oa> *keep = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             keep = chan_;
             if (keep) keep->pin();
         }
@@ -5036,7 +5037,7 @@ public:
         if (!self || tt_unwind_ending) return;
         tt::ComBoxNode<IRpcChannelBuffer_oa> *old = nullptr;
         {
-            tt::ScopedLock l(self->mu_);
+            tt::SysvScopedLock l(self->mu_);
             old = self->chan_;
             self->chan_ = nullptr;
         }
@@ -5099,7 +5100,7 @@ public:
         if (!next) { tt::com_release_safe(static_cast<tt::IUnknown *>(ch_raw)); return E_OUTOFMEMORY; }
         tt::ComBoxNode<IRpcChannelBuffer_oa> *old = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             old = chan_;
             chan_ = next;
         }
@@ -5567,7 +5568,7 @@ public:
         if (!self || tt_unwind_ending) return;
         tt::ComBoxNode<tt::IUnknown> *old = nullptr;
         {
-            tt::ScopedLock l(self->mu_);
+            tt::SysvScopedLock l(self->mu_);
             old = self->server_;
             self->server_ = nullptr;
         }
@@ -5639,7 +5640,7 @@ public:
         refs.hold(this);
         tt::ComBoxNode<tt::IUnknown> *keep = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             keep = server_;
             if (keep) keep->pin();
         }

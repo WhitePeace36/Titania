@@ -66,6 +66,14 @@ pthread_mutex_t ui_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* ------------------------------------------------------------------ small helpers */
 
+struct PkgJournalScope {
+    Journal *prev;
+    [[gnu::always_inline]] explicit PkgJournalScope(Journal *j) : prev(journal.get()) { journal.set(j); }
+    [[gnu::always_inline]] ~PkgJournalScope() { journal.set(prev); }
+    PkgJournalScope(const PkgJournalScope &) = delete;
+    PkgJournalScope &operator=(const PkgJournalScope &) = delete;
+};
+
 static ustr S(const char *s) { return ustr(s, s + strlen(s)); }
 static bool ends_with_bs(const ustr &s) { return !s.empty() && s.back() == u'\\'; }
 static ustr with_bs(const ustr &s) { return s.empty() || ends_with_bs(s) ? s : s + u"\\"; }
@@ -5688,7 +5696,7 @@ UINT Package::do_action(const ustr &a)
     tt::UnwindUndo journal_undo(
         [] { return (void *)journal.get(); },
         [](void *up) { journal.set((Journal *)up); });
-    JournalScope journal_(rb_off ? nullptr : &rb);
+    PkgJournalScope journal_(rb_off ? nullptr : &rb);
     if (a == u"Rollback") {   /* the sequence failed or was cancelled: undo what it did, newest first */
         script.clear();
         commit_script.clear();
@@ -5886,7 +5894,7 @@ UINT Package::do_action(const ustr &a)
         c.swap(commit_script);
         if (rb_off) c.clear();   /* as Windows: "rollback and commit custom actions do not run when rollback is disabled" */
         {
-            JournalScope none(nullptr);
+            PkgJournalScope none(nullptr);
             commit_mode = true;
             for (auto &op : c) op();
             commit_mode = false;
@@ -6061,7 +6069,7 @@ UINT Package::sequence(const ustr &table)
     } else rb_commit(rb, this);
     /* terminal actions: -1 success, -2 user exit, -3 failure, -4 suspend */
     {
-        JournalScope none(nullptr);
+        PkgJournalScope none(nullptr);
         int term = result == ERROR_SUCCESS ? -1 : result == E_INSTALL_USEREXIT ? -2 : result == E_INSTALL_SUSPEND ? -4 : -3;
         std::vector<Ptr<Record>> fin;
         Ptr<Record> prm = make_rec(1);

@@ -19,6 +19,7 @@
 #include "util/k32_alloc.h"
 #include "util/reg_set.h"
 #include "util/rwlock.h"
+#include "util/sysv_lock.h"
 #include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -3083,7 +3084,7 @@ static WINAPI const OID_INFO_ *tt_CryptFindOIDInfo(DWORD keytype, void *key, DWO
     pthread_once(&oid_once, oid_init);
     if (!oid_infos) return nullptr;
     group &= 0xFFFF;   /* CRYPT_OID_INFO_OID_GROUP_BIT_LEN_MASK bits above */
-    tt::ScopedRdLock lk(oid_info_lock);
+    tt::SysvScopedRdLock lk(oid_info_lock);
     for (OID_INFO_ *ep : *oid_infos) {
         const OID_INFO_ &info = *ep;
         if (group && info.dwGroupId != group) continue;
@@ -3115,7 +3116,7 @@ static WINAPI BOOL tt_CryptEnumOIDInfo(DWORD group, DWORD flags, void *arg, enum
     std::unique_ptr<std::vector<const OID_INFO_ *>> snap(new (std::nothrow) std::vector<const OID_INFO_ *>());
     if (!snap) return fail(14 /* ERROR_OUTOFMEMORY */);
     {
-        tt::ScopedRdLock lk(oid_info_lock);
+        tt::SysvScopedRdLock lk(oid_info_lock);
         if (!tt::try_vec_grow(*snap, oid_infos->size())) return fail(14 /* ERROR_OUTOFMEMORY */);
         for (OID_INFO_ *ep : *oid_infos) {
             if (!group || ep->dwGroupId == group) snap->push_back(ep);
@@ -3817,11 +3818,11 @@ std::vector<oid_func_addr *> *oid_addrs;
 oid_set *find_set(const char *name, bool create)
 {
     {
-        tt::ScopedRdLock l(oid_lock);
+        tt::SysvScopedRdLock l(oid_lock);
         if (oid_sets) for (oid_set *s : *oid_sets) if (s->name == name) return s;
     }
     if (!create) return nullptr;
-    tt::ScopedWrLock l(oid_lock);
+    tt::SysvScopedWrLock l(oid_lock);
     if (!oid_sets) oid_sets = new (std::nothrow) std::vector<oid_set *>();
     if (!oid_sets) return nullptr;
     for (oid_set *s : *oid_sets) if (s->name == name) return s;   /* another thread made it meanwhile */
@@ -3840,7 +3841,7 @@ oid_set *find_set(const char *name, bool create)
 oid_set *as_oidset(void *h)
 {
     if (!h) return nullptr;
-    tt::ScopedRdLock l(oid_lock);
+    tt::SysvScopedRdLock l(oid_lock);
     if (!oid_sets) return nullptr;
     for (oid_set *s : *oid_sets) if (s == h && s->magic == 0x5344494F) return s;
     return nullptr;
@@ -3852,7 +3853,7 @@ oid_func_addr *alloc_func_addr(HMODULE lib, bool own_lib, int initial_refs = 1)
     a->refs = initial_refs;
     a->lib = lib;
     a->own_lib = own_lib;
-    tt::ScopedWrLock l(oid_lock);
+    tt::SysvScopedWrLock l(oid_lock);
     if (!oid_addrs) oid_addrs = new (std::nothrow) std::vector<oid_func_addr *>();
     if (!oid_addrs || !tt::try_vec_grow(*oid_addrs, oid_addrs->size() + 1u)) { delete a; return nullptr; }
     oid_addrs->push_back(a);
@@ -3861,7 +3862,7 @@ oid_func_addr *alloc_func_addr(HMODULE lib, bool own_lib, int initial_refs = 1)
 oid_func_addr *acquire_func_addr(void *h)
 {
     if (!h) return nullptr;
-    tt::ScopedWrLock l(oid_lock);
+    tt::SysvScopedWrLock l(oid_lock);
     if (!oid_addrs) return nullptr;
     for (auto *a : *oid_addrs) {
         if (a == h && a->magic == 0x4144494F && !a->closed) {
@@ -3877,7 +3878,7 @@ void release_func_addr_ref(oid_func_addr *a)
     HMODULE lib_to_free = nullptr;
     oid_func_addr *to_delete = nullptr;
     {
-        tt::ScopedWrLock l(oid_lock);
+        tt::SysvScopedWrLock l(oid_lock);
         if (--a->refs <= 0) {
             if (oid_addrs) {
                 for (auto it = oid_addrs->begin(); it != oid_addrs->end(); ++it) {
@@ -3898,7 +3899,7 @@ void release_func_addr_ref(oid_func_addr *a)
 void *lookup_oid_func(oid_set *s, DWORD enc, const char *oid)
 {
     if (!s) return nullptr;
-    tt::ScopedRdLock l(oid_lock);
+    tt::SysvScopedRdLock l(oid_lock);
     uintptr_t id = (uintptr_t)oid;
     for (auto &f : s->funcs) {
         if (f.enc != enc) {
@@ -4059,7 +4060,7 @@ static WINAPI BOOL tt_CryptInstallOIDFunctionAddress(HMODULE mod, DWORD enc, con
     oid_set *s = find_set(name_s.c_str(), true);
     if (!s) return fail(ERROR_NOT_ENOUGH_MEMORY);
     if (flags & 1 /* CRYPT_INSTALL_OID_FUNC_BEFORE_FLAG */) std::reverse(staged.begin(), staged.end());
-    tt::ScopedWrLock l(oid_lock);
+    tt::SysvScopedWrLock l(oid_lock);
     if (!staged.empty()) {
         size_t new_cnt = 0, new_bytes = 0;
         if (!tt::checked_add(s->funcs.size(), staged.size(), &new_cnt) ||
@@ -4114,7 +4115,7 @@ static WINAPI BOOL tt_CryptGetOIDFunctionAddress(void *set, DWORD enc, const cha
     }
     /* Fallback: check registry-registered OID function DLL */
     std::string set_name;
-    { tt::ScopedRdLock l(oid_lock); set_name = s->name; }
+    { tt::SysvScopedRdLock l(oid_lock); set_name = s->name; }
     typedef LONG (WINAPI *ro_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *rq_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *rc_t)(HANDLE);
@@ -4210,9 +4211,9 @@ static WINAPI BOOL tt_CryptGetDefaultOIDDllList(void *set, DWORD enc, WCHAR *lis
     oid_set *s = as_oidset(set);
     if (!s || !len || !tt_mem_writable(len, sizeof(DWORD))) return fail(E_INVALIDARG_);
     std::string set_name;
-    { tt::ScopedRdLock l(oid_lock); set_name = s->name; }
+    { tt::SysvScopedRdLock l(oid_lock); set_name = s->name; }
     std::vector<std::u16string> dlls;
-    { tt::ScopedLock rl(oid_reg_lock); dlls = read_default_dlls(enc, set_name.c_str()); }
+    { tt::SysvScopedLock rl(oid_reg_lock); dlls = read_default_dlls(enc, set_name.c_str()); }
     size_t need_sz = 1; /* terminating NUL */
     for (const auto &d : dlls) {
         if (!tt::checked_add(need_sz, d.size(), &need_sz) || !tt::checked_add(need_sz, (size_t)1, &need_sz))
@@ -4251,7 +4252,7 @@ static WINAPI BOOL tt_CryptGetDefaultOIDFunctionAddress(void *set, DWORD enc, co
         return fail(E_INVALIDARG_);
     if (!tt_poke(fn_out, (void *)nullptr)) return fail(E_INVALIDARG_);
     std::string set_name;
-    { tt::ScopedRdLock l(oid_lock); set_name = s->name; }
+    { tt::SysvScopedRdLock l(oid_lock); set_name = s->name; }
 
     if (dll) {
         std::u16string dll_copy;
@@ -4286,7 +4287,7 @@ static WINAPI BOOL tt_CryptGetDefaultOIDFunctionAddress(void *set, DWORD enc, co
     } else {
         std::vector<std::u16string> dlls;
         {
-            tt::ScopedLock rl(oid_reg_lock);
+            tt::SysvScopedLock rl(oid_reg_lock);
             dlls = read_default_dlls(enc, set_name.c_str());
         }
         cur = alloc_func_addr(nullptr, false, 2 /* 1 caller + 1 in-flight */);
@@ -4304,7 +4305,7 @@ static WINAPI BOOL tt_CryptGetDefaultOIDFunctionAddress(void *set, DWORD enc, co
     /* Release previously loaded DLL from prior iteration outside locks */
     HMODULE prev = nullptr;
     {
-        tt::ScopedLock cl(cur->mu);
+        tt::SysvScopedLock cl(cur->mu);
         if (cur->own_lib && cur->lib) {
             prev = cur->lib;
             cur->lib = nullptr;
@@ -4319,7 +4320,7 @@ static WINAPI BOOL tt_CryptGetDefaultOIDFunctionAddress(void *set, DWORD enc, co
     for (;;) {
         std::u16string d;
         {
-            tt::ScopedLock cl(cur->mu);
+            tt::SysvScopedLock cl(cur->mu);
             if (cur->dll_idx >= cur->dll_list.size()) break;
             d = cur->dll_list[cur->dll_idx++];
         }
@@ -4328,7 +4329,7 @@ static WINAPI BOOL tt_CryptGetDefaultOIDFunctionAddress(void *set, DWORD enc, co
         if (load_func_from_dll((const WCHAR *)d.c_str(), set_name.c_str(), &lib, &addr)) {
             HMODULE stale = nullptr;
             {
-                tt::ScopedLock cl(cur->mu);
+                tt::SysvScopedLock cl(cur->mu);
                 if (cur->own_lib && cur->lib) stale = cur->lib;
                 cur->lib = lib;
                 cur->own_lib = true;
@@ -4365,7 +4366,7 @@ static WINAPI BOOL tt_CryptRegisterDefaultOIDFunction(DWORD enc, const char *fun
     if (!dll || !tt_peek_guest_wstr(dll, target, false, &oom))
         return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_);
     if (target.empty()) return fail(E_INVALIDARG_);
-    tt::ScopedLock rl(oid_reg_lock);
+    tt::SysvScopedLock rl(oid_reg_lock);
     std::vector<std::u16string> dlls = read_default_dlls(enc, func_s.c_str());
     for (const auto &d : dlls) {
         if (!cr::wicmp((const WCHAR *)d.c_str(), (const WCHAR *)target.c_str()))
@@ -4387,7 +4388,7 @@ static WINAPI BOOL tt_CryptUnregisterDefaultOIDFunction(DWORD enc, const char *f
     if (!dll || !tt_peek_guest_wstr(dll, target, false, &oom))
         return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_);
     if (target.empty()) return fail(E_INVALIDARG_);
-    tt::ScopedLock rl(oid_reg_lock);
+    tt::SysvScopedLock rl(oid_reg_lock);
     std::vector<std::u16string> dlls = read_default_dlls(enc, func_s.c_str());
     bool found = false;
     for (auto it = dlls.begin(); it != dlls.end(); ++it) {

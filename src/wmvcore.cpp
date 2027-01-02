@@ -21,6 +21,7 @@
  * builds today) opening fails with NS_E_UNRECOGNIZED_STREAM_TYPE.
  */
 #include "mf_ffmpeg.h"
+#include "util/sysv_lock.h"
 #include "istream.h"
 #include "util/asf_bitrate.h"
 #include "util/box_vec.h"
@@ -2199,7 +2200,7 @@ public:
         if (arr && cap && !tt_mem_writable(arr, (size_t)cap * sizeof(WORD))) return E_POINTER;
         std::vector<WORD> snap;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(snap, streams_.size())) return E_OUTOFMEMORY;
             snap.assign(streams_.begin(), streams_.end());
         }
@@ -2211,7 +2212,7 @@ public:
     HRESULT WINAPI AddStream(WORD num) override
     {
         if (!num || num > 63) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (std::find(streams_.begin(), streams_.end(), num) == streams_.end()) {
             if (!tt::try_vec_grow(streams_, streams_.size() + 1u)) return E_OUTOFMEMORY;
             streams_.push_back(num);
@@ -2220,7 +2221,7 @@ public:
     }
     HRESULT WINAPI RemoveStream(WORD num) override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         auto it = std::find(streams_.begin(), streams_.end(), num);
         if (it == streams_.end()) return NS_E_NO_STREAM;
         streams_.erase(it);
@@ -2236,7 +2237,7 @@ public:
     {
         GUID g{};
         if (!tt_probe_guid_ref(t, &g)) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         type_ = g;
         return S_OK;
     }
@@ -2258,7 +2259,7 @@ public:
         if (arr && cap && !tt_mem_writable(arr, (size_t)cap * sizeof(WORD))) return E_POINTER;
         std::vector<WORD> snap;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(snap, streams_.size())) return E_OUTOFMEMORY;
             snap.assign(streams_.begin(), streams_.end());
         }
@@ -2270,7 +2271,7 @@ public:
     HRESULT WINAPI AddStream(WORD num) override
     {
         if (!num || num > 63) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (std::find(streams_.begin(), streams_.end(), num) == streams_.end()) {
             if (!tt::try_vec_grow(streams_, streams_.size() + 1u)) return E_OUTOFMEMORY;
             streams_.push_back(num);
@@ -2279,7 +2280,7 @@ public:
     }
     HRESULT WINAPI RemoveStream(WORD num) override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         auto it = std::find(streams_.begin(), streams_.end(), num);
         if (it == streams_.end()) return NS_E_NO_STREAM;
         streams_.erase(it);
@@ -2295,7 +2296,7 @@ public:
     {
         GUID g{};
         if (!tt_probe_guid_ref(t, &g)) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         type_ = g;
         return S_OK;
     }
@@ -2329,7 +2330,7 @@ public:
         if (arr && cap && !tt_mem_writable(arr, (size_t)cap * sizeof(*arr))) return E_POINTER;
         std::vector<WM_STREAM_PRIORITY_RECORD_> snap;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(snap, recs_.size())) return E_OUTOFMEMORY;
             snap = recs_;
         }
@@ -2347,7 +2348,7 @@ public:
             tmp.resize(count);
             if (!tt_peek_copy(tmp.data(), arr, (size_t)count * sizeof(*arr))) return E_INVALIDARG;
         }
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         recs_.swap(tmp);
         return S_OK;
     }
@@ -2415,14 +2416,14 @@ public:
     }
     void set_meta(int ver, int sf, const std::string &name, const std::string &desc)
     {
-        tt::ScopedLock l(plock_);
+        tt::SysvScopedLock l(plock_);
         version_ = ver; storage_fmt_ = sf; name_ = name; desc_ = desc;
     }
     HRESULT get_version(int *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = tt::locked_copy(plock_, version_); return S_OK; }
     HRESULT get_name(WCHAR *name, DWORD *len)
     {
         if (!len || !tt_mem_writable(len, sizeof(*len))) return E_INVALIDARG;
-        std::string s; { tt::ScopedLock l(plock_); s = name_; }
+        std::string s; { tt::SysvScopedLock l(plock_); s = name_; }
         return copy_wstr(s, name, len);
     }
     HRESULT set_name(const WCHAR *name)
@@ -2433,14 +2434,14 @@ public:
         bool oom = false;
         if (!tt_peek_guest_wstr(name, ws, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
         if (!tt_u16_to_utf8(ws, s)) return E_OUTOFMEMORY;
-        tt::ScopedLock l(plock_);
+        tt::SysvScopedLock l(plock_);
         name_ = std::move(s);
         return S_OK;
     }
     HRESULT get_desc(WCHAR *desc, DWORD *len)
     {
         if (!len || !tt_mem_writable(len, sizeof(*len))) return E_INVALIDARG;
-        std::string s; { tt::ScopedLock l(plock_); s = desc_; }
+        std::string s; { tt::SysvScopedLock l(plock_); s = desc_; }
         return copy_wstr(s, desc, len);
     }
     HRESULT set_desc(const WCHAR *desc)
@@ -2451,7 +2452,7 @@ public:
         bool oom = false;
         if (!tt_peek_guest_wstr(desc, ws, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
         if (!tt_u16_to_utf8(ws, s)) return E_OUTOFMEMORY;
-        tt::ScopedLock l(plock_);
+        tt::SysvScopedLock l(plock_);
         desc_ = std::move(s);
         return S_OK;
     }
@@ -2462,7 +2463,7 @@ public:
         DWORD total = 0;
         std::vector<WORD> rem;
         {
-            tt::ScopedLock l(plock_);
+            tt::SysvScopedLock l(plock_);
             rem = removed_core_streams_;
             total = (DWORD)extra_streams_.size();
         }
@@ -2483,7 +2484,7 @@ public:
         if (c_) {
             std::vector<WORD> rem;
             {
-                tt::ScopedLock l(plock_);
+                tt::SysvScopedLock l(plock_);
                 if (!tt::try_vec_grow(rem, removed_core_streams_.size())) return E_OUTOFMEMORY;
                 rem.assign(removed_core_streams_.begin(), removed_core_streams_.end());
             }
@@ -2511,7 +2512,7 @@ public:
         tt::CallRefs refs;
         tt::ComBoxNode<IWMStreamConfig_> *box = nullptr;
         {
-            tt::ScopedLock l(plock_);
+            tt::SysvScopedLock l(plock_);
             if (ei >= extra_streams_.size()) return E_INVALIDARG;
             box = extra_streams_[ei];
             box->pin();
@@ -2534,7 +2535,7 @@ public:
         refs.hold(snap, [](void *x) { delete static_cast<std::vector<tt::ComBoxNode<IWMStreamConfig_> *> *>(x); });
         bool core_removed = false;
         {
-            tt::ScopedLock l(plock_);
+            tt::SysvScopedLock l(plock_);
             core_removed = std::find(removed_core_streams_.begin(), removed_core_streams_.end(), n) != removed_core_streams_.end();
             *snap = extra_streams_;
             for (auto *b : *snap) b->pin();
@@ -2580,7 +2581,7 @@ public:
         if (!snap) return E_OUTOFMEMORY;
         refs.hold(snap, [](void *x) { delete static_cast<std::vector<tt::ComBoxNode<IWMStreamConfig_> *> *>(x); });
         {
-            tt::ScopedLock l(plock_);
+            tt::SysvScopedLock l(plock_);
             *snap = extra_streams_;
             for (auto *b : *snap) b->pin();
         }
@@ -2592,7 +2593,7 @@ public:
         if (match) {
             tt::ComBoxNode<IWMStreamConfig_> *drop = nullptr;
             {
-                tt::ScopedLock l(plock_);
+                tt::SysvScopedLock l(plock_);
                 for (auto it = extra_streams_.begin(); it != extra_streams_.end(); ++it) {
                     if (*it == match) { drop = *it; extra_streams_.erase(it); break; }
                 }
@@ -2603,7 +2604,7 @@ public:
             bool found = false;
             { tt::UnwindLock l(c_->lock); found = c_->by_number(n) != nullptr; }
             if (found) {
-                tt::ScopedLock l(plock_);
+                tt::SysvScopedLock l(plock_);
                 if (std::find(removed_core_streams_.begin(), removed_core_streams_.end(), n) == removed_core_streams_.end()) {
                     if (!tt::try_vec_grow(removed_core_streams_, removed_core_streams_.size() + 1u)) return E_OUTOFMEMORY;
                     removed_core_streams_.push_back(n);
@@ -2632,7 +2633,7 @@ public:
         if (!box) return E_OUTOFMEMORY;
         bool ok = false;
         {
-            tt::ScopedLock l(plock_);
+            tt::SysvScopedLock l(plock_);
             if (tt::try_vec_grow(extra_streams_, extra_streams_.size() + 1u)) {
                 extra_streams_.push_back(box);
                 ok = true;
@@ -2670,7 +2671,7 @@ public:
         if (!tt_poke(me, (tt::IUnknown *)nullptr)) return E_POINTER;
         tt::CallRefs refs;
         tt::ComBoxNode<tt::IUnknown> *b = nullptr;
-        { tt::ScopedLock l(plock_); if (i >= mutexes_.size()) return E_INVALIDARG; b = mutexes_[i]; b->pin(); }
+        { tt::SysvScopedLock l(plock_); if (i >= mutexes_.size()) return E_INVALIDARG; b = mutexes_[i]; b->pin(); }
         refs.hold(b, [](void *x) { static_cast<tt::ComBoxNode<tt::IUnknown> *>(x)->unpin(); });
         if (!tt::com_addref_safe(b->ptr)) return E_FAIL;
         if (!tt_poke(me, b->ptr)) { tt::com_release_safe(b->ptr); return E_POINTER; }
@@ -2686,7 +2687,7 @@ public:
         if (!b) return E_OUTOFMEMORY;
         bool ok = false;
         {
-            tt::ScopedLock l(plock_);
+            tt::SysvScopedLock l(plock_);
             if (tt::try_vec_grow(mutexes_, mutexes_.size() + 1u)) {
                 mutexes_.push_back(b);
                 ok = true;
@@ -2726,7 +2727,7 @@ public:
         *bs = nullptr;
         tt::CallRefs refs;
         tt::ComBoxNode<tt::IUnknown> *b = nullptr;
-        { tt::ScopedLock l(plock_); if (i >= bw_shares_.size()) return E_INVALIDARG; b = bw_shares_[i]; b->pin(); }
+        { tt::SysvScopedLock l(plock_); if (i >= bw_shares_.size()) return E_INVALIDARG; b = bw_shares_[i]; b->pin(); }
         refs.hold(b, [](void *x) { static_cast<tt::ComBoxNode<tt::IUnknown> *>(x)->unpin(); });
         if (!tt::com_addref_safe(b->ptr)) return E_FAIL;
         if (!tt_poke(bs, b->ptr)) { tt::com_release_safe(b->ptr); return E_POINTER; }
@@ -2742,7 +2743,7 @@ public:
         if (!b) return E_OUTOFMEMORY;
         bool ok = false;
         {
-            tt::ScopedLock l(plock_);
+            tt::SysvScopedLock l(plock_);
             if (tt::try_vec_grow(bw_shares_, bw_shares_.size() + 1u)) {
                 bw_shares_.push_back(b);
                 ok = true;
@@ -2778,7 +2779,7 @@ public:
         *sp = nullptr;
         tt::CallRefs refs;
         tt::ComBoxNode<tt::IUnknown> *b = nullptr;
-        { tt::ScopedLock l(plock_); b = prio_; if (b) b->pin(); }
+        { tt::SysvScopedLock l(plock_); b = prio_; if (b) b->pin(); }
         if (!b) return NS_E_NO_STREAM;
         refs.hold(b, [](void *x) { static_cast<tt::ComBoxNode<tt::IUnknown> *>(x)->unpin(); });
         if (!tt::com_addref_safe(b->ptr)) return E_FAIL;
@@ -2794,7 +2795,7 @@ public:
         auto *b = tt::ComBoxNode<tt::IUnknown>::retain(sp);
         if (!b) return E_OUTOFMEMORY;
         tt::ComBoxNode<tt::IUnknown> *old = nullptr;
-        { tt::ScopedLock l(plock_); old = prio_; prio_ = b; }
+        { tt::SysvScopedLock l(plock_); old = prio_; prio_ = b; }
         if (old) old->unpin();
         return S_OK;
     }
@@ -2826,7 +2827,7 @@ public:
         tt::BoxVec<WORD> rem;
         if (!snap.v || !rem.v) return E_OUTOFMEMORY;
         {
-            tt::ScopedLock l(plock_);
+            tt::SysvScopedLock l(plock_);
             if (!tt::try_vec_grow(*rem.v, removed_core_streams_.size()) ||
                 !tt::try_vec_grow(*snap.v, extra_streams_.size()))
                 return E_OUTOFMEMORY;
@@ -3625,7 +3626,7 @@ public:
         if (lang && cap && !tt_mem_writable(lang, (size_t)cap * sizeof(WCHAR))) return E_POINTER;
         std::string s;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (idx >= langs_.size()) return E_INVALIDARG;
             s = langs_[idx];
         }
@@ -3645,7 +3646,7 @@ public:
         if (!tt_u16_to_utf8(ws, s)) return E_OUTOFMEMORY;
         WORD pos = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             bool found = false;
             for (size_t i = 0; i < langs_.size(); i++) {
                 if (ieq(langs_[i], s)) { pos = (WORD)i; found = true; break; }
@@ -3810,7 +3811,7 @@ class RefClockStub final : public TearOff<IReferenceClock_> {
             std::vector<std::pair<HANDLE, bool>> fire;
             bool exit_loop = false;
             {
-                tt::ScopedLock l(st->lock);
+                tt::SysvScopedLock l(st->lock);
                 for (;;) {
                     if (st->stop_req || tt_process_only_exiter()) {
                         worker_guard.end();
@@ -3871,7 +3872,7 @@ class RefClockStub final : public TearOff<IReferenceClock_> {
             if (exit_loop) break;
             for (auto &f : fire) signal_handle(f.first, f.second);
             {
-                tt::ScopedLock l(st->lock);
+                tt::SysvScopedLock l(st->lock);
                 st->signaling = false;
                 pthread_cond_broadcast(&st->cv);
             }
@@ -3898,7 +3899,7 @@ public:
         if (st_) {
             bool retire_self = false;
             {
-                tt::ScopedLock l(st_->lock);
+                tt::SysvScopedLock l(st_->lock);
                 if (st_->running) {
                     st_->stop_req = true;
                     pthread_cond_broadcast(&st_->cv);
@@ -3927,11 +3928,11 @@ public:
         DWORD_PTR c = 0;
         if (due <= now_100ns()) {
             signal_handle(ev, false);
-            { tt::ScopedLock l(st_->lock); c = st_->next_cookie++; }
+            { tt::SysvScopedLock l(st_->lock); c = st_->next_cookie++; }
             return tt_probe_poke_copy(cookie, &c, sizeof c) ? S_OK : E_POINTER;
         }
         {
-            tt::ScopedLock l(st_->lock);
+            tt::SysvScopedLock l(st_->lock);
             if (!ensure_thread_locked()) return E_OUTOFMEMORY;
             if (!tt::try_vec_grow(st_->items, st_->items.size() + 1)) return E_OUTOFMEMORY;
             c = st_->next_cookie++;
@@ -3939,7 +3940,7 @@ public:
             pthread_cond_broadcast(&st_->cv);
         }
         if (!tt_probe_poke_copy(cookie, &c, sizeof c)) {
-            tt::ScopedLock l(st_->lock);
+            tt::SysvScopedLock l(st_->lock);
             for (auto it = st_->items.begin(); it != st_->items.end(); ++it) {
                 if (it->cookie == c) {
                     st_->items.erase(it);
@@ -3959,7 +3960,7 @@ public:
         if (!st_) return E_OUTOFMEMORY;
         DWORD_PTR c = 0;
         {
-            tt::ScopedLock l(st_->lock);
+            tt::SysvScopedLock l(st_->lock);
             if (!ensure_thread_locked()) return E_OUTOFMEMORY;
             if (!tt::try_vec_grow(st_->items, st_->items.size() + 1)) return E_OUTOFMEMORY;
             c = st_->next_cookie++;
@@ -3967,7 +3968,7 @@ public:
             pthread_cond_broadcast(&st_->cv);
         }
         if (!tt_probe_poke_copy(cookie, &c, sizeof c)) {
-            tt::ScopedLock l(st_->lock);
+            tt::SysvScopedLock l(st_->lock);
             for (auto it = st_->items.begin(); it != st_->items.end(); ++it) {
                 if (it->cookie == c) {
                     st_->items.erase(it);
@@ -3982,7 +3983,7 @@ public:
     HRESULT WINAPI Unadvise(DWORD_PTR cookie) override
     {
         if (!st_) return S_FALSE;
-        tt::ScopedLock l(st_->lock);
+        tt::SysvScopedLock l(st_->lock);
         bool found = false;
         for (auto it = st_->items.begin(); it != st_->items.end(); ++it) {
             if (it->cookie == cookie) {
@@ -4028,13 +4029,13 @@ public:
         if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER;
         DWORD tid = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(timers_, timers_.size() + 1u)) return E_OUTOFMEMORY;
             tid = next_id_++;
             timers_.push_back({ tid, when, param });
         }
         if (!tt_probe_poke_copy(id, &tid, sizeof tid)) {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (auto it = timers_.begin(); it != timers_.end(); ++it) {
                 if (it->id == tid && it->when == when && it->param == param) {
                     timers_.erase(it);
@@ -4047,7 +4048,7 @@ public:
     }
     HRESULT WINAPI KillTimer(DWORD id) override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         for (auto it = timers_.begin(); it != timers_.end(); ++it) {
             if (it->id == id) { timers_.erase(it); return S_OK; }
         }
@@ -4177,7 +4178,7 @@ public:
             if (!tt_peek_copy(v.data(), arr, bytes)) return E_INVALIDARG;
         }
         for (const auto &r : v) if (r.wPortBegin > r.wPortEnd) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         udp_ranges_.swap(v);
         return S_OK;
     }
@@ -4188,7 +4189,7 @@ public:
         HRESULT hr = peek_lower_proto(proto, p);
         if (hr < 0) return hr;
         int val = 0;
-        { tt::ScopedLock l(lock_); const ProxyCfg *c = find_proxy(p); val = c ? c->setting : 0; }
+        { tt::SysvScopedLock l(lock_); const ProxyCfg *c = find_proxy(p); val = c ? c->setting : 0; }
         *setting = val;
         return S_OK;
     }
@@ -4198,7 +4199,7 @@ public:
         std::string p;
         HRESULT hr = peek_lower_proto(proto, p);
         if (hr < 0) return hr;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         ProxyCfg *c = proxy_for(std::move(p));
         if (!c) return E_OUTOFMEMORY;
         c->setting = setting;
@@ -4210,7 +4211,7 @@ public:
         std::string p, h;
         HRESULT hr = peek_lower_proto(proto, p);
         if (hr < 0) return hr;
-        { tt::ScopedLock l(lock_); if (const ProxyCfg *c = find_proxy(p)) h = c->host; }
+        { tt::SysvScopedLock l(lock_); if (const ProxyCfg *c = find_proxy(p)) h = c->host; }
         return copy_wstr(h, host, len);
     }
     HRESULT WINAPI SetProxyHostName(const WCHAR *proto, const WCHAR *host) override
@@ -4223,7 +4224,7 @@ public:
         bool oom = false;
         if (!tt_peek_guest_wstr(host, hw, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         if (!tt_u16_to_utf8(hw, h)) return E_OUTOFMEMORY;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         ProxyCfg *c = proxy_for(std::move(p));
         if (!c) return E_OUTOFMEMORY;
         c->host = std::move(h);
@@ -4236,7 +4237,7 @@ public:
         HRESULT hr = peek_lower_proto(proto, p);
         if (hr < 0) return hr;
         DWORD val = 0;
-        { tt::ScopedLock l(lock_); const ProxyCfg *c = find_proxy(p); val = c ? c->port : 0; }
+        { tt::SysvScopedLock l(lock_); const ProxyCfg *c = find_proxy(p); val = c ? c->port : 0; }
         *port = val;
         return S_OK;
     }
@@ -4246,7 +4247,7 @@ public:
         std::string p;
         HRESULT hr = peek_lower_proto(proto, p);
         if (hr < 0) return hr;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         ProxyCfg *c = proxy_for(std::move(p));
         if (!c) return E_OUTOFMEMORY;
         c->port = port;
@@ -4258,7 +4259,7 @@ public:
         std::string p, ex;
         HRESULT hr = peek_lower_proto(proto, p);
         if (hr < 0) return hr;
-        { tt::ScopedLock l(lock_); if (const ProxyCfg *c = find_proxy(p)) ex = c->exceptions; }
+        { tt::SysvScopedLock l(lock_); if (const ProxyCfg *c = find_proxy(p)) ex = c->exceptions; }
         return copy_wstr(ex, list, len);
     }
     HRESULT WINAPI SetProxyExceptionList(const WCHAR *proto, const WCHAR *list) override
@@ -4271,7 +4272,7 @@ public:
         bool oom = false;
         if (!tt_peek_guest_wstr(list, lw, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         if (!tt_u16_to_utf8(lw, ex)) return E_OUTOFMEMORY;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         ProxyCfg *c = proxy_for(std::move(p));
         if (!c) return E_OUTOFMEMORY;
         c->exceptions = std::move(ex);
@@ -4284,7 +4285,7 @@ public:
         HRESULT hr = peek_lower_proto(proto, p);
         if (hr < 0) return hr;
         BOOL val = FALSE;
-        { tt::ScopedLock l(lock_); const ProxyCfg *c = find_proxy(p); val = c ? c->bypass_local : FALSE; }
+        { tt::SysvScopedLock l(lock_); const ProxyCfg *c = find_proxy(p); val = c ? c->bypass_local : FALSE; }
         *bypass = val;
         return S_OK;
     }
@@ -4294,7 +4295,7 @@ public:
         std::string p;
         HRESULT hr = peek_lower_proto(proto, p);
         if (hr < 0) return hr;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         ProxyCfg *c = proxy_for(std::move(p));
         if (!c) return E_OUTOFMEMORY;
         c->bypass_local = bypass ? TRUE : FALSE;
@@ -4340,7 +4341,7 @@ public:
         if (!tt_peek_guest_wstr(u, ws, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         if (ws.empty()) return E_INVALIDARG;
         if (!tt_u16_to_utf8(ws, s)) return E_OUTOFMEMORY;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (!tt::try_vec_grow(log_urls_, log_urls_.size() + 1)) return E_OUTOFMEMORY;
         log_urls_.push_back(std::move(s));
         return S_OK;
@@ -4349,11 +4350,11 @@ public:
     {
         if (!len || !tt_mem_writable(len, sizeof(*len))) return E_INVALIDARG;
         std::string s;
-        { tt::ScopedLock l(lock_); if (i >= log_urls_.size()) return E_INVALIDARG; s = log_urls_[i]; }
+        { tt::SysvScopedLock l(lock_); if (i >= log_urls_.size()) return E_INVALIDARG; s = log_urls_[i]; }
         return copy_wstr(s, u, len);
     }
     HRESULT WINAPI GetLoggingUrlCount(DWORD *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; DWORD c = 0; { tt::ScopedLock l(lock_); c = (DWORD)log_urls_.size(); } *n = c; return S_OK; }
-    HRESULT WINAPI ResetLoggingUrlList() override { tt::ScopedLock l(lock_); log_urls_.clear(); return S_OK; }
+    HRESULT WINAPI ResetLoggingUrlList() override { tt::SysvScopedLock l(lock_); log_urls_.clear(); return S_OK; }
     HRESULT WINAPI GetEnableContentCaching(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; *e = tt::locked_copy(lock_, content_cache_); return S_OK; }
     HRESULT WINAPI SetEnableContentCaching(BOOL e) override { tt::ScopedLock l(lock_); content_cache_ = e ? TRUE : FALSE; return S_OK; }
     HRESULT WINAPI GetEnableFastCache(BOOL *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; *e = tt::locked_copy(lock_, fast_cache_); return S_OK; }
@@ -4833,13 +4834,13 @@ struct AsyncState {
             AsyncState::tl_state.set(w->owner);
             AsyncState::tl_thr_run_id = rid;
             {
-                tt::ScopedLock l(w->mu);
+                tt::SysvScopedLock l(w->mu);
                 __atomic_store_n(&w->tid, tt_current()->tid, __ATOMIC_RELEASE);
             }
             for (;;) {
                 RpcJobBase *j = nullptr;
                 {
-                    tt::ScopedLock l(w->mu);
+                    tt::SysvScopedLock l(w->mu);
                     while (!w->job && !w->stop_req && !tt_process_only_exiter()) tt_cond_wait_look(&w->cv, &w->mu);
                     if (!w->job && (w->stop_req || tt_process_only_exiter())) {
                         worker_guard.end();
@@ -4852,13 +4853,13 @@ struct AsyncState {
                 }
                 j->run(j);
                 {
-                    tt::ScopedLock jl(j->mu);
+                    tt::SysvScopedLock jl(j->mu);
                     j->done = true;
                     pthread_cond_broadcast(&j->cv);
                 }
                 bool drop_now = false;
                 {
-                    tt::ScopedLock l(w->mu);
+                    tt::SysvScopedLock l(w->mu);
                     {
                         tt::NoStop ns;
                         w->job = nullptr;
@@ -4877,7 +4878,7 @@ struct AsyncState {
         }
         bool start(AsyncState *o)
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             if (running) return true;
             owner = o; run_id = __atomic_load_n(&o->run_id, __ATOMIC_ACQUIRE); stop_req = false; job = nullptr; running = true;
             __atomic_store_n(&tid, (pid_t)0, __ATOMIC_RELEASE);
@@ -4920,7 +4921,7 @@ struct AsyncState {
             tt::UnwindUndo job_undo(j, RpcJobBase::drop_at_end, /*at_end=*/true);
             bool submitted = false;
             {
-                tt::ScopedLock l(mu);
+                tt::SysvScopedLock l(mu);
                 while (job && running && !stop_req && !tt_process_only_exiter()) {
                     if (mark_stopped_locked(nullptr)) break;
                     tt_cond_wait_look(&cv, &mu);
@@ -4941,7 +4942,7 @@ struct AsyncState {
             }
             bool done = false, worker_dead = false;
             {
-                tt::ScopedLock jl(j->mu);
+                tt::SysvScopedLock jl(j->mu);
                 while (!j->done && !tt_process_only_exiter()) {
                     pid_t wtid = __atomic_load_n(&tid, __ATOMIC_ACQUIRE);
                     if (wtid && tt_thread_tid_stopped(wtid, false)) { worker_dead = true; break; }
@@ -4950,7 +4951,7 @@ struct AsyncState {
                 done = j->done;
             }
             if (worker_dead && !done) {
-                tt::ScopedLock l(mu);
+                tt::SysvScopedLock l(mu);
                 mark_stopped_locked(j);
             }
             finish_caller(j, job_undo);
@@ -4965,7 +4966,7 @@ struct AsyncState {
             tt::UnwindUndo job_undo(j, RpcJobBase::drop_at_end, /*at_end=*/true);
             bool submitted = false;
             {
-                tt::ScopedLock l(mu);
+                tt::SysvScopedLock l(mu);
                 while (job && running && !stop_req && !tt_process_only_exiter()) {
                     if (mark_stopped_locked(nullptr)) break;
                     tt_cond_wait_look(&cv, &mu);
@@ -4986,7 +4987,7 @@ struct AsyncState {
             }
             bool done = false, worker_dead = false;
             {
-                tt::ScopedLock jl(j->mu);
+                tt::SysvScopedLock jl(j->mu);
                 while (!j->done && !tt_process_only_exiter()) {
                     pid_t wtid = __atomic_load_n(&tid, __ATOMIC_ACQUIRE);
                     if (wtid && tt_thread_tid_stopped(wtid, false)) { worker_dead = true; break; }
@@ -4995,7 +4996,7 @@ struct AsyncState {
                 done = j->done;
             }
             if (worker_dead && !done) {
-                tt::ScopedLock l(mu);
+                tt::SysvScopedLock l(mu);
                 mark_stopped_locked(j);
             }
             if (done) out_dst = j->out;
@@ -5004,7 +5005,7 @@ struct AsyncState {
         }
         void stop()
         {
-            tt::ScopedLock l(mu);
+            tt::SysvScopedLock l(mu);
             if (!running) return;
             stop_req = true;
             pthread_cond_broadcast(&cv);
@@ -5176,7 +5177,7 @@ struct AsyncState {
             };
             if (!io_worker.call(do_seek)) do_seek();
             {
-                tt::ScopedLock l(lock);
+                tt::SysvScopedLock l(lock);
                 ctx = op.ctx; rate = op.rate; running = true; paused = false; eof = false;
                 clock_base = now_seconds(); user_time = -1; ontime_due = false;
             }
@@ -5184,22 +5185,22 @@ struct AsyncState {
             break;
         }
         case OP_STOP:   /* the pending sample stays for Start(WM_START_CURRENTPOSITION) */
-            { tt::ScopedLock l(lock); running = false; paused = false; }
+            { tt::SysvScopedLock l(lock); running = false; paused = false; }
             status(WMT_STOPPED, ctx);
             break;
         case OP_PAUSE: {
             bool was;
-            { tt::ScopedLock l(lock); was = running && !paused; if (was) { paused = true; paused_at = now_seconds(); } }
+            { tt::SysvScopedLock l(lock); was = running && !paused; if (was) { paused = true; paused_at = now_seconds(); } }
             if (was) status(WMT_STOPPED, ctx);
             break;
         }
         case OP_RESUME: {
             bool was;
-            { tt::ScopedLock l(lock); was = running && paused; if (was) { paused = false; clock_base += now_seconds() - paused_at; } }
+            { tt::SysvScopedLock l(lock); was = running && paused; if (was) { paused = false; clock_base += now_seconds() - paused_at; } }
             if (was) status(WMT_STARTED, ctx);
             break;
         }
-        case OP_DELIVER: { tt::ScopedLock l(lock); user_time = op.pos; ontime_due = true; break; }
+        case OP_DELIVER: { tt::SysvScopedLock l(lock); user_time = op.pos; ontime_due = true; break; }
         case OP_CLOSE:
             drop_pending();
             status(WMT_CLOSED, ctx);
@@ -5262,7 +5263,7 @@ struct AsyncState {
             LONGLONG ontime_t = 0;
             void *ontime_ctx = nullptr;
             {
-                tt::ScopedLock l(lock);
+                tt::SysvScopedLock l(lock);
                 if (!ops.empty()) {
                     op = ops.front();
                     ops.pop_front();
@@ -5334,10 +5335,10 @@ struct AsyncState {
                 if (hr < 0) {
                     status(WMT_END_OF_STREAMING, ctx);
                     status(WMT_EOF, ctx);
-                    tt::ScopedLock l(lock);
+                    tt::SysvScopedLock l(lock);
                     eof = true;
                 } else {
-                    tt::ScopedLock l(lock);
+                    tt::SysvScopedLock l(lock);
                     pending = r;
                 }
             } else if (act == ACT_DELIVER) {
@@ -5355,7 +5356,7 @@ struct AsyncState {
         IWMReaderCallback_ *c1 = nullptr;
         IWMReaderCallbackAdvanced_ *c2 = nullptr;
         {
-            tt::ScopedLock l(lock);
+            tt::SysvScopedLock l(lock);
             c1 = cb; c2 = cba;
             cba = nullptr; cb = nullptr;
         }
@@ -5402,7 +5403,7 @@ struct AsyncState {
             IWMReaderCallback_ *c1 = nullptr;
             IWMReaderCallbackAdvanced_ *c2 = nullptr;
             {
-                tt::ScopedLock l(s->lock);
+                tt::SysvScopedLock l(s->lock);
                 if (s->cb) { c1 = s->cb; s->cb = nullptr; }
                 else if (s->cba) { c2 = s->cba; s->cba = nullptr; }
             }
@@ -5421,13 +5422,13 @@ struct AsyncState {
         tl_state.set(s);
         tl_thr_run_id = rid;
         {
-            tt::ScopedLock l(s->lock);
+            tt::SysvScopedLock l(s->lock);
             s->thread_tid = tt_current()->tid;
         }
         s->run();
         bool last = false;
         {
-            tt::ScopedLock l(s->lock);
+            tt::SysvScopedLock l(s->lock);
             tt::NoStop ns;
             tl_state.set(nullptr);
             if (rid && tl_thr_run_id == rid) tl_thr_run_id = 0;
@@ -5576,7 +5577,7 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
         }
         HRESULT WINAPI DeliverTime(QWORD t) override
         {
-            tt::ScopedLock l(s_->lock);
+            tt::SysvScopedLock l(s_->lock);
             if (!s_->user_clock || !s_->thread || s_->closing) return E_UNEXPECTED_;
             if ((LONGLONG)t < 0) t = (QWORD)INT64_MAX;
             else if (t <= (QWORD)INT64_MAX - 9999) t = ((t + 9999) / 10000) * 10000;
@@ -5598,7 +5599,7 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
         HRESULT WINAPI SetAllocateForOutput(DWORD o, BOOL a) override
         {
             bool busy = false;
-            { tt::ScopedLock sl(s_->lock); busy = s_->running && !s_->eof; }
+            { tt::SysvScopedLock sl(s_->lock); busy = s_->running && !s_->eof; }
             if (busy) return E_UNEXPECTED_;
             tt::UnwindLock l(s_->core.lock);
             WmStream *s = s_->core.by_output(o);
@@ -5688,7 +5689,7 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
             if (pw.empty()) return E_INVALIDARG;
             std::string src_path;
             {
-                tt::ScopedLock l(s_->lock);
+                tt::SysvScopedLock l(s_->lock);
                 if (!s_->thread || s_->closing) return NS_E_INVALID_REQUEST;
                 if (!tt::try_str_reserve(src_path, s_->open_path.size())) return E_OUTOFMEMORY;
                 src_path.assign(s_->open_path);
@@ -5768,7 +5769,7 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
         /* IWMReaderAdvanced3..6 */
         HRESULT WINAPI StopNetStreaming() override
         {
-            tt::ScopedLock l(s_->lock);
+            tt::SysvScopedLock l(s_->lock);
             if (!s_->thread || s_->closing) return NS_E_INVALID_REQUEST;
             if (!tt::try_deque_push_ok(s_->ops)) return E_OUTOFMEMORY;
             s_->ops.push_back({ OP_STOP });
@@ -5829,7 +5830,7 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
             if (!len || !tt_mem_writable(len, sizeof(*len))) return E_INVALIDARG;
             std::string u;
             {
-                tt::ScopedLock l(s_->lock);
+                tt::SysvScopedLock l(s_->lock);
                 if (!s_->thread || s_->closing) return NS_E_INVALID_REQUEST;
                 u = s_->open_url;
             }
@@ -5899,7 +5900,7 @@ public:
         tt::CallRefs refs;
         {
             /* after a Close from a callback the thread is still ending: wait for it (not on that thread) */
-            tt::ScopedLock l(st_->lock);
+            tt::SysvScopedLock l(st_->lock);
             if (st_->opening || (st_->thread && (!st_->closing || AsyncState::is_self(st_)))) return E_UNEXPECTED_;
             while (st_->thread && !tt_process_only_exiter()) {
                 if (st_->thread_tid && tt_thread_tid_stopped(st_->thread_tid, false)) {
@@ -5927,7 +5928,7 @@ public:
         IWMReaderCallback_ *stale_cb = nullptr;
         IWMReaderCallbackAdvanced_ *stale_cba = nullptr;
         {
-            tt::ScopedLock l(st_->lock);
+            tt::SysvScopedLock l(st_->lock);
             stale_cb = st_->cb; st_->cb = nullptr;
             stale_cba = st_->cba; st_->cba = nullptr;
         }
@@ -5955,7 +5956,7 @@ public:
             }
             guest_guard.end();
             st_->io_worker.stop();
-            tt::ScopedLock l(st_->lock);
+            tt::SysvScopedLock l(st_->lock);
             host_guard.end();
             st_->opening = false;
             __atomic_store_n(&st_->run_id, (uint64_t)0, __ATOMIC_RELEASE);
@@ -5977,7 +5978,7 @@ public:
         tt::UnwindUndo fail_host((void *)nullptr, open_fail_host, /*at_end=*/true);
         bool op_ok = false;
         {
-            tt::ScopedLock l(st_->lock);
+            tt::SysvScopedLock l(st_->lock);
             op_ok = tt::try_deque_push_ok(st_->ops);
             if (op_ok) {
                 guest_guard.end();
@@ -6005,7 +6006,7 @@ public:
             if (!st_->io_worker.call(do_close)) do_close();
             guest_guard.end();
             st_->io_worker.stop();
-            tt::ScopedLock l(st_->lock);
+            tt::SysvScopedLock l(st_->lock);
             host_guard.end();
             st_->opening = false;
             __atomic_store_n(&st_->run_id, (uint64_t)0, __ATOMIC_RELEASE);
@@ -6023,7 +6024,7 @@ public:
         if (!started) {
             tt::UnwindUndo fail_guest(st_, open_unwind_guest, /*at_end=*/false);
             {
-                tt::ScopedLock l(st_->lock);
+                tt::SysvScopedLock l(st_->lock);
                 st_->opening = true; st_->cb = nullptr; st_->cba = nullptr;
             }
             if (cb) refs.hold(cb, [](void *p) { tt::com_release_safe(static_cast<IWMReaderCallback_ *>(p)); });
@@ -6035,7 +6036,7 @@ public:
             if (!st_->io_worker.call(do_close)) do_close();
             st_->io_worker.stop();
             {
-                tt::ScopedLock l(st_->lock);
+                tt::SysvScopedLock l(st_->lock);
                 fail_host.end();
                 st_->thread = st_->closing = st_->opening = false;
                 st_->thread_tid = 0;
@@ -6052,7 +6053,7 @@ public:
         if (!(rate > 0)) return E_INVALIDARG;
         if ((LONGLONG)t < 0 && t != WM_START_CURRENTPOSITION) return E_INVALIDARG;
         if ((LONGLONG)dur < 0) dur = 0;   /* past any end: to the end */
-        tt::ScopedLock l(st_->lock);
+        tt::SysvScopedLock l(st_->lock);
         if (!st_->thread || st_->closing) return NS_E_INVALID_REQUEST;
         Op op{ OP_START };
         op.pos = (LONGLONG)t; op.dur = (LONGLONG)dur; op.rate = rate; op.ctx = ctx;
@@ -6074,7 +6075,7 @@ public:
         }
         bool again;
         {
-            tt::ScopedLock l(st->lock);
+            tt::SysvScopedLock l(st->lock);
             again = st->closing || !st->thread;
             if (st->thread && !again) {
                 st->closing = true;
@@ -6168,7 +6169,7 @@ public:
     HRESULT WINAPI Start(QWORD t, QWORD dur, float rate, void *ctx) override { return start(t, dur, rate, ctx); }
     HRESULT post(OpType t)
     {
-        tt::ScopedLock l(st_->lock);
+        tt::SysvScopedLock l(st_->lock);
         if (!st_->thread || st_->closing) return E_UNEXPECTED_;
         if (!tt::try_deque_push_ok(st_->ops)) return E_OUTOFMEMORY;
         st_->ops.push_back({ t });
@@ -7188,7 +7189,7 @@ class Writer final : public IWMWriter_ {
     }
     HRESULT write_mux_sample(DWORD input_idx, WORD stream_num, QWORD ts, DWORD flags, const BYTE *data, DWORD len)
     {
-        tt::ScopedLock ml(mux_lock_);
+        tt::SysvScopedLock ml(mux_lock_);
         if (!mux_fmt_) return S_OK;
         if (mux_streams_.empty()) return S_OK;
         size_t idx = (size_t)input_idx;
@@ -7670,7 +7671,7 @@ public:
     ~Writer()
     {
 #ifdef TT_HAVE_FFMPEG
-        { tt::ScopedLock ml(mux_lock_); free_mux_locked(false, nullptr); }
+        { tt::SysvScopedLock ml(mux_lock_); free_mux_locked(false, nullptr); }
 #endif
         pthread_mutex_destroy(&mux_lock_);
     }
@@ -7917,7 +7918,7 @@ public:
             if (!tt_av_load()) { close(fd); cancel_start(); return E_FAIL; }
             HRESULT mhr = S_OK;
             {
-                tt::ScopedLock ml(mux_lock_);
+                tt::SysvScopedLock ml(mux_lock_);
                 free_mux_locked(false, nullptr);
                 mux_io_state_.fd = fd;
                 mux_io_state_.err = false;
@@ -8025,7 +8026,7 @@ public:
         }
         bool io_err = false;
 #ifdef TT_HAVE_FFMPEG
-        { tt::ScopedLock ml(mux_lock_); free_mux_locked(true, &io_err); }
+        { tt::SysvScopedLock ml(mux_lock_); free_mux_locked(true, &io_err); }
 #endif
         for (tt::IUnknown *s : live_sinks) {
             IWMWriterSink_ *ws = nullptr;
@@ -8063,7 +8064,7 @@ public:
             errno = saved;
         }, /*at_end=*/true);
         {
-            tt::ScopedLock ml(mux_lock_);
+            tt::SysvScopedLock ml(mux_lock_);
 #ifdef TT_HAVE_FFMPEG
             if (mux_fmt_ && av.av_interleaved_write_frame(mux_fmt_, nullptr) < 0) return E_FAIL;
 #endif
@@ -8145,7 +8146,7 @@ public:
         { tt::AppCall app; hr = hdr->GetBufferAndLength(&buf, &len); }
         if (hr < 0) return hr;
         if (len && (!buf || !tt_mem_readable(buf, len))) return E_POINTER;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (fd_ < 0 || !len) return S_OK;
         struct stat st{};
         bool empty = (fstat(fd_, &st) == 0 && st.st_size == 0);
@@ -8174,7 +8175,7 @@ public:
         { tt::AppCall app; hr = u->GetBufferAndLength(&buf, &len); }
         if (hr < 0) return hr;
         if (len && (!buf || !tt_mem_readable(buf, len))) return E_POINTER;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (fd_ < 0 || !len) return S_OK;
         if (!tt_write_all_fd(fd_, buf, len)) { write_err_ = true; return E_FAIL; }
         return S_OK;
@@ -8184,7 +8185,7 @@ public:
         int fd = -1;
         bool err = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             fd = fd_; fd_ = -1;
             err = write_err_;
             write_err_ = false;
@@ -8210,7 +8211,7 @@ public:
         if (fd < 0) return (HRESULT)(0x80070000u | tt_errno_to_win(saved));
         int old = -1;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             old = fd_; fd_ = fd;
             write_err_ = false;
         }
@@ -8249,7 +8250,7 @@ public:
     {
         std::string u;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             u = open_ ? ("http://localhost:" + std::to_string(port_) + "/") : "http://localhost/";
         }
         return copy_wstr(u, url, len);
@@ -8299,7 +8300,7 @@ public:
         if (!tt_peek_guest_wstr(url, uw, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         if (uw.empty()) return E_INVALIDARG;
         if (!tt_u16_to_utf8(uw, u)) return E_OUTOFMEMORY;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         url_ = std::move(u);
         connected_ = true;
         return S_OK;

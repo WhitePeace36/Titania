@@ -18,10 +18,146 @@
 #include "util/lru_map.h"
 #include "util/readlink_str.h"
 #include "util/keep_errno.h"
+#include "util/sysv_lock.h"
 #include <fcntl.h>
 #include <limits.h>
 #include <new>
 #include <unordered_set>
+
+/* ---- out-of-line tt_sd_tail_lock (shared across security_objects/spawn/proclist/pipe/rpc_rt/shobj) */
+struct alignas(64) tt_sd_tail_stripe {
+    pthread_rwlock_t rw = PTHREAD_RWLOCK_INITIALIZER;
+    pthread_mutex_t rd_mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    uint64_t next_gen = 0;
+    struct rd_entry {
+        int fd;
+        off_t at;
+        uint64_t gen;
+        uint32_t refs;
+        uint32_t waiters;
+        bool acquiring;
+        bool ok;
+    };
+    std::vector<rd_entry> readers;
+};
+static_assert(alignof(tt_sd_tail_stripe) >= 64 && (sizeof(tt_sd_tail_stripe) % 64) == 0);
+static tt_sd_tail_stripe tt_sd_tail_stripes[64];
+
+static tt_sd_tail_stripe &tt_sd_tail_stripe_for(int fd, off_t at)
+{
+    uint64_t h = ((uint64_t)(uint32_t)fd * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)at * 0xbf58476d1ce4e5b9ULL);
+    return tt_sd_tail_stripes[(size_t)((h ^ (h >> 32)) & 63u)];
+}
+
+static size_t tt_sd_tail_find_gen(const std::vector<tt_sd_tail_stripe::rd_entry> &v, uint64_t g)
+{
+    for (size_t i = 0; i < v.size(); i++) if (v[i].gen == g) return i;
+    return ~(size_t)0;
+}
+
+bool tt_sd_tail_lock::set(int cmd, short type)
+{
+    struct flock fl = {};
+    fl.l_type = type; fl.l_whence = SEEK_SET; fl.l_start = at; fl.l_len = 1;
+    int r;
+    do r = fcntl(fd, cmd, &fl); while (r < 0 && errno == EINTR);
+    return r == 0;
+}
+
+bool tt_sd_tail_lock::set_blocking(short type)
+{
+    tt_nosuspend_enter();
+    tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_promote_nested_suspend();
+    bool r = set(F_OFD_SETLKW, type);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+    tt_nosuspend_leave();
+    return r;
+}
+
+tt_sd_tail_lock::tt_sd_tail_lock(int f, off_t a, short type)
+    : st(&tt_sd_tail_stripe_for(f, a)), fd(f), at(a), rd_gen(0), is_wr(type == F_WRLCK), ok(false)
+{
+    if (is_wr) {
+        tt::tt_rwlock_wrlock_sysv(&st->rw);
+        ok = set_blocking(F_WRLCK);
+        return;
+    }
+    tt::tt_rwlock_rdlock_sysv(&st->rw);
+    bool acquire = false;
+    {
+        tt::SysvScopedLock l(st->rd_mu);
+        size_t idx = ~(size_t)0;
+        for (size_t i = 0; i < st->readers.size(); i++) {
+            const auto &e = st->readers[i];
+            if (e.fd == fd && e.at == at && (e.acquiring || e.ok)) { idx = i; break; }
+        }
+        if (idx != ~(size_t)0) {
+            auto &e = st->readers[idx];
+            e.refs++;
+            rd_gen = e.gen;
+            while (idx < st->readers.size() && st->readers[idx].acquiring) {
+                st->readers[idx].waiters++;
+                tt_nosuspend_enter();
+                tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_promote_nested_suspend();
+                pthread_cond_wait(&st->cv, &st->rd_mu);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+                tt_nosuspend_leave();
+                idx = tt_sd_tail_find_gen(st->readers, rd_gen);
+                if (idx == ~(size_t)0) break;
+                st->readers[idx].waiters--;
+            }
+            if (idx != ~(size_t)0) {
+                ok = st->readers[idx].ok;
+                if (!ok) {
+                    if (--st->readers[idx].refs == 0) st->readers.erase(st->readers.begin() + (ptrdiff_t)idx);
+                    rd_gen = 0;
+                }
+            }
+        } else {
+            if (!tt::try_vec_grow(st->readers, st->readers.size() + 1)) {
+                ok = false;
+            } else {
+                if (!++st->next_gen) ++st->next_gen;
+                rd_gen = st->next_gen;
+                st->readers.push_back({ fd, at, rd_gen, 1u, 0u, true, false });
+                acquire = true;
+            }
+        }
+    }
+    if (acquire) {
+        bool got = set_blocking(F_RDLCK);
+        tt::SysvScopedLock l(st->rd_mu);
+        size_t idx = tt_sd_tail_find_gen(st->readers, rd_gen);
+        if (idx != ~(size_t)0) {
+            st->readers[idx].acquiring = false;
+            st->readers[idx].ok = got;
+            if (st->readers[idx].waiters) pthread_cond_broadcast(&st->cv);
+            if (!got) {
+                if (--st->readers[idx].refs == 0) st->readers.erase(st->readers.begin() + (ptrdiff_t)idx);
+                rd_gen = 0;
+            }
+        }
+        ok = got;
+    }
+}
+
+tt_sd_tail_lock::~tt_sd_tail_lock()
+{
+    if (is_wr) {
+        if (ok) set(F_OFD_SETLK, F_UNLCK);
+    } else if (ok && rd_gen) {
+        tt::SysvScopedLock l(st->rd_mu);
+        size_t idx = tt_sd_tail_find_gen(st->readers, rd_gen);
+        if (idx != ~(size_t)0 && --st->readers[idx].refs == 0) {
+            st->readers.erase(st->readers.begin() + (ptrdiff_t)idx);
+            set(F_OFD_SETLK, F_UNLCK);
+        }
+    }
+    tt::tt_rwlock_unlock_sysv(&st->rw);
+}
 
 /* ---- files and directories */
 static std::string parent_dir(const std::string &p)
@@ -74,7 +210,7 @@ static uint64_t now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC
 static bool dir_cache_get(const std::string &p, const dir_id &id, eff_dacl &out)
 {
     uint64_t g = __atomic_load_n(&sd_gen, __ATOMIC_ACQUIRE), t = now_ms();
-    tt::ScopedLock l(dir_cache_lock);
+    tt::SysvScopedLock l(dir_cache_lock);
     if (!dir_cache) return false;
     dir_cache_val *e = dir_cache->find(p);
     if (!e || e->gen != g || t - e->when > 1000 || !(e->id == id)) return false;
@@ -92,7 +228,7 @@ static void dir_cache_put(const std::string &p, const dir_id &id, const eff_dacl
     if (!tt::try_vec_grow(copy.acl, d.acl.size())) return;
     copy.acl.assign(d.acl.begin(), d.acl.end());
     uint64_t t = now_ms();
-    tt::ScopedLock l(dir_cache_lock);
+    tt::SysvScopedLock l(dir_cache_lock);
     if (!dir_cache) {
         dir_cache = new (std::nothrow) tt::LruMap<std::string, dir_cache_val>();
         if (!dir_cache) return;
@@ -232,7 +368,7 @@ bool tt_caller_is_system_service(void)
 {
     if (!tt_session0 || tt_impersonation_serial()) return false;
     token *t = process_token();
-    tt::ScopedLock l(t->lock);
+    tt::SysvScopedLock l(t->lock);
     return !t->nrestrict && !t->deny_only && token_il(t) >= 12288 &&
            (t->acct == TOK_ACCT_SYSTEM || (t->acct == TOK_ACCT_USER && !t->src_advapi));
 }
@@ -250,7 +386,7 @@ static bool owner_allowed(const void *sid, token *tok = nullptr)
         return token_priv_enabled(t.t, 18 /* SeRestorePrivilege */);
     }
     if (sid_eq(sid, make_sid(5, { 18 }).b)) {
-        tt::ScopedLock l(tok->lock);
+        tt::SysvScopedLock l(tok->lock);
         if (tok->acct == TOK_ACCT_SYSTEM) return true;
     }
     sid_buf u = token_user_sid(tok), ba = make_sid(5, { 32, 544 });
@@ -391,10 +527,10 @@ static std::atomic<size_t> self_thr_sds_count{0};
 static pthread_mutex_t own_sd_lock = PTHREAD_MUTEX_INITIALIZER;
 static DWORD own_proc_put(std::vector<BYTE> b, bool always_keep = false)
 {
-    tt::ScopedLock own(own_sd_lock);
+    tt::SysvScopedLock own(own_sd_lock);
     const bool fail = tt_proclist_sd_put(nullptr, 0, 0, 0, b) != 0;
     if (fail && !always_keep) return 1450 /* ERROR_NO_SYSTEM_RESOURCES */;
-    tt::ScopedLock l(objsd_lock);
+    tt::SysvScopedLock l(objsd_lock);
     self_proc_sd = std::move(b);
     return fail ? 1450 : 0;
 }
@@ -402,10 +538,10 @@ static DWORD own_thr_put(tt_thread *t, std::vector<BYTE> b, bool always_keep = f
 {
     extern DWORD tt_thread_id(tt_thread *t);
     const DWORD tid = tt_thread_id(t);   /* (waits until a new thread is in the list) */
-    tt::ScopedLock own(own_sd_lock);
+    tt::SysvScopedLock own(own_sd_lock);
     const bool fail = tt_proclist_sd_put(nullptr, 0, 0, tid, b) != 0;
     if (fail && !always_keep) return 1450;
-    tt::ScopedLock l(objsd_lock);
+    tt::SysvScopedLock l(objsd_lock);
     auto it = self_thr_sds.find(t->serial);
     if (it != self_thr_sds.end()) {
         it->second = std::move(b);
@@ -420,7 +556,7 @@ static DWORD own_thr_put(tt_thread *t, std::vector<BYTE> b, bool always_keep = f
 void tt_thread_sd_erase(uint64_t serial)
 {
     if (self_thr_sds_count.load(std::memory_order_acquire) == 0) return;
-    tt::ScopedLock l(objsd_lock);
+    tt::SysvScopedLock l(objsd_lock);
     if (self_thr_sds.erase(serial) > 0)
         self_thr_sds_count.store(self_thr_sds.size(), std::memory_order_release);
 }
@@ -516,13 +652,13 @@ static std::vector<BYTE> kobj_read_sd(tt_object *o, HANDLE pseudo_h = nullptr)
     std::vector<BYTE> st;
     if (pseudo_h == (HANDLE)(LONG_PTR)-1 || (o && o->type == TT_OBJ_PROCESS && tt_process_is_self(o))) {
         if (tt_proclist_sd_get(nullptr, 0, 0, 0, &st)) return st;   /* (another process may have changed it) */
-        tt::ScopedLock l(objsd_lock);
+        tt::SysvScopedLock l(objsd_lock);
         return self_proc_sd;
     }
     if (tt_thread *t = self_thread(o, pseudo_h)) {
         if (DWORD tid = (DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE); tid && tt_proclist_sd_get(nullptr, 0, 0, tid, &st)) return st;
         if (self_thr_sds_count.load(std::memory_order_acquire) == 0) return st;
-        tt::ScopedLock l(objsd_lock);
+        tt::SysvScopedLock l(objsd_lock);
         auto it = self_thr_sds.find(t->serial);
         if (it != self_thr_sds.end()) return it->second;
         return st;
@@ -568,7 +704,7 @@ static std::vector<BYTE> kobj_sd(tt_object *o, const GENERIC_MAPPING_ *map, DWOR
 {
     TokRef t((HANDLE)(LONG_PTR)-6);
     sid_buf owner = token_owner_sid(t.t), group;
-    { tt::ScopedLock l(t->lock); group = t->group; }
+    { tt::SysvScopedLock l(t->lock); group = t->group; }
     eff_dacl d = default_dacl(map);
     sd_view v = { { owner.b, group.b, NULL, d.null ? NULL : d.acl.data() }, 0x4 };
     std::vector<BYTE> st = kobj_read_sd(o, pseudo_h);
@@ -965,7 +1101,7 @@ static std::vector<BYTE> kobj_creation_sd(const void *sa, const GENERIC_MAPPING_
     if (!v.part[0] || !v.part[1]) {
         TokRef t((HANDLE)(LONG_PTR)-6);
         if (!v.part[0]) { owner = token_owner_sid(t.t); v.part[0] = owner.b; }
-        if (!v.part[1]) { { tt::ScopedLock l(t->lock); group = t->group; } v.part[1] = group.b; }
+        if (!v.part[1]) { { tt::SysvScopedLock l(t->lock); group = t->group; } v.part[1] = group.b; }
     }
     if (!(v.ctrl & 0x4)) { d = default_dacl(map); v.part[3] = d.null ? NULL : d.acl.data(); v.ctrl |= 0x4; }
     return build_sd(v, 0xF);
@@ -1018,12 +1154,12 @@ void tt_self_thr_sd_adopt(const BYTE *data, size_t len)   /* of the calling thre
     extern DWORD tt_thread_id(tt_thread *t);
     const DWORD tid = tt_thread_id(t);
     std::vector<BYTE> b(data, data + len);
-    tt::ScopedLock own(own_sd_lock);
+    tt::SysvScopedLock own(own_sd_lock);
     std::vector<BYTE> cur;
     /* Keep any SD already published or updated by a CREATE_SUSPENDED parent before win_main_thread ran */
     if (tt_proclist_sd_get(nullptr, 0, 0, tid, &cur)) b = std::move(cur);
     else tt_proclist_sd_put(nullptr, 0, 0, tid, b);
-    tt::ScopedLock l(objsd_lock);
+    tt::SysvScopedLock l(objsd_lock);
     auto it = self_thr_sds.find(t->serial);
     if (it != self_thr_sds.end()) {
         it->second = std::move(b);
@@ -1055,7 +1191,7 @@ static DWORD unlabeled_mic_access_check(const GENERIC_MAPPING_ *m, DWORD desired
     bool need_dacl = false;
     DWORD level = 0;
     {
-        tt::ScopedLock l(tok->lock);
+        tt::SysvScopedLock l(tok->lock);
         need_dacl = check_default_dacl && (tok->appcontainer || tok->nrestrict > 0 || (tok->kind & IMP_ANONYMOUS) != 0);
         level = (tok->kind & IMP_ANONYMOUS) ? 0u : token_effective_il_locked(tok.t);
     }
@@ -1157,7 +1293,7 @@ static DWORD default_obj_il(tt_object *o)
     }
     if (o->type == TT_OBJ_CUSTOM && o->u.custom.kind == 'K' && o->u.custom.data) {
         token *tk = (token *)o->u.custom.data;
-        tt::ScopedLock l(tk->lock);
+        tt::SysvScopedLock l(tk->lock);
         return (tk->kind & IMP_ANONYMOUS) ? 0u : token_effective_il_locked(tk);
     }
     return 8192u;
@@ -1394,7 +1530,7 @@ static DWORD file_sec_access_check(int fd, const char *upath, const stored_t &st
             if (!t) return ERROR_ACCESS_DENIED;
             if (token_type_imp(t.t) && (t.t->kind & 0xFFu) < 2u /* SecurityImpersonation */)
                 return ERROR_ACCESS_DENIED;
-            tt::ScopedLock l(t->lock);
+            tt::SysvScopedLock l(t->lock);
             if (t->kind & IMP_ANONYMOUS) level = 0;
             appcontainer = t->appcontainer;
         }
@@ -1721,7 +1857,7 @@ static std::vector<BYTE> sd_for_handle(HANDLE h, int type, DWORD what, DWORD *er
     if (is_token(h)) {
         sid_buf il = token_integrity(process_token());
         bool auto_inh = true;
-        { TokRef tk(h); if (tk) { tt::ScopedLock l(tk->lock); auto_inh = !tk->label_explicit; } }
+        { TokRef tk(h); if (tk) { tt::SysvScopedLock l(tk->lock); auto_inh = !tk->label_explicit; } }
         return kobj_sd(r.get(), pseudo_mapping(h, r.get()), what, &il, auto_inh);
     }   /* a token object's label: the integrity of the process that made it (a linked token too) */
     return kobj_sd(r.get(), pseudo_mapping(h, r.get()), what, nullptr, true, h);
@@ -1864,7 +2000,7 @@ static DWORD set_handle_sd(HANDLE h, int type, DWORD what, const SD_ *sd, bool a
         if (DWORD e = check_set_sd(sd, what & 0x1F, v, false)) return e;
         if (what & 0x10 /* LABEL_SECURITY_INFORMATION */) {
             TokRef tk(h);
-            if (tk) { tt::ScopedLock l(tk->lock); tk->label_explicit = true; }
+            if (tk) { tt::SysvScopedLock l(tk->lock); tk->label_explicit = true; }
         }
         return r ? kobj_store(r.get(), what, sd, nullptr, false) : 0;
     }
@@ -2114,7 +2250,7 @@ static DWORD assign_sd(const SD_ *parent, const SD_ *creator, bool container, DW
     acl_overflow = false;
     if (!t && (!c.part[0] || !c.part[1])) return t.err ? t.err : ERROR_NO_TOKEN;
     sid_buf to, tg;
-    if (t) { to = token_owner_sid(t.t); tt::ScopedLock l(t->lock); tg = t->group; }
+    if (t) { to = token_owner_sid(t.t); tt::SysvScopedLock l(t->lock); tg = t->group; }
     sd_view v = { { c.part[0] ? c.part[0] : to.b, c.part[1] ? c.part[1] : tg.b, NULL, NULL }, 0 };
     if (c.part[0] && !(flags & SEF_AVOID_OWNER_CHECK) && !(token ? (t && owner_allowed(c.part[0], t.t)) : owner_allowed(c.part[0]))) return ERROR_INVALID_OWNER;
     /* the DACL */

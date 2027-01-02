@@ -15,6 +15,7 @@
  * Handles may be used from any thread of the process.
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "util/reg_internal.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -178,7 +179,7 @@ HANDLE set_characteristics(const WCHAR *name, const Task &t, DWORD *index)
     e->key = lower(name);
     uintptr_t h;
     {
-        tt::ScopedLock sl(mm_lock);
+        tt::SysvScopedLock sl(mm_lock);
         auto tit = task_indexes.find(e->key);
         DWORD cur_last = (tit != task_indexes.end()) ? tit->second : 0;
         if (idx > cur_last) { sl.unlock(); delete e; tt_set_last_error(ERR_INVALID_TASK_INDEX); return nullptr; }
@@ -216,7 +217,7 @@ HANDLE set_characteristics(const WCHAR *name, const Task &t, DWORD *index)
     if (fresh && !tt_probe_poke_copy(index, &idx, sizeof idx)) {
         Entry *doomed = nullptr;
         {
-            tt::ScopedLock sl(mm_lock);
+            tt::SysvScopedLock sl(mm_lock);
             auto it = handles.find(h);
             if (it != handles.end() && it->second == e) {
                 doomed = it->second;
@@ -349,7 +350,7 @@ static WINAPI BOOL tt_AvRevertMmThreadCharacteristics(HANDLE h)
 {
     Entry *e;
     {
-        tt::ScopedLock sl(mm_lock);
+        tt::SysvScopedLock sl(mm_lock);
         e = find(h);
         if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         handles.erase((uintptr_t)h);
@@ -371,7 +372,7 @@ static WINAPI BOOL tt_AvSetMmThreadPriority(HANDLE h, int prio)
 static WINAPI BOOL tt_AvQuerySystemResponsiveness(HANDLE h, ULONG *value)
 {
     {
-        tt::ScopedLock sl(mm_lock);
+        tt::SysvScopedLock sl(mm_lock);
         if (!find(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     }
     if (!value) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -504,7 +505,7 @@ int64_t sat_add(int64_t a, int64_t b) { return a > INT64_MAX - b ? INT64_MAX : a
 OrderCtx *to_find(HANDLE h) { auto it = to_handles.find((uintptr_t)h); return it == to_handles.end() ? nullptr : it->second; }
 uintptr_t to_new_handle()
 {
-    tt::ScopedLock sl(mm_lock);   /* one handle namespace with AvSetMmThreadCharacteristics */
+    tt::SysvScopedLock sl(mm_lock);   /* one handle namespace with AvSetMmThreadCharacteristics */
     uintptr_t h = next_handle;
     next_handle += 4;
     return h;
@@ -610,7 +611,7 @@ BOOL to_create(HANDLE * ctx, const int64_t * period, GUID *id, const int64_t * t
     uintptr_t h = 0;
     OrderCtx *my_c = nullptr;
     {
-        tt::ScopedLock l(to_lock);
+        tt::SysvScopedLock l(to_lock);
         to_reap_retired();
         if (g_id == null_guid) {
             do {
@@ -644,7 +645,7 @@ BOOL to_create(HANDLE * ctx, const int64_t * period, GUID *id, const int64_t * t
     }
     HANDLE out_h = (HANDLE)h;
     if (!tt_probe_poke_copy(id, &g_id, sizeof g_id) || !tt_probe_poke_copy(ctx, &out_h, sizeof out_h)) {
-        tt::ScopedLock l(to_lock);
+        tt::SysvScopedLock l(to_lock);
         auto it = to_handles.find(h);
         if (it != to_handles.end() && it->second == my_c)
             to_close(h, my_c, true);
@@ -661,7 +662,7 @@ void to_close(uintptr_t h, OrderCtx *c, bool mark_dead)
     to_handles.erase(h);
     bool free_c = false;
     {
-        tt::ScopedLock l(g->lock);
+        tt::SysvScopedLock l(g->lock);
         if (mark_dead) {
             g->dead = true;
             __atomic_store_n(&g->listed, false, __ATOMIC_RELEASE);   /* its GUID may be used again */
@@ -712,7 +713,7 @@ static WINAPI BOOL tt_AvRtJoinThreadOrderingGroup(HANDLE * ctx, GUID *id, BOOL b
     uintptr_t h = 0;
     OrderCtx *my_c = nullptr;
     {
-        tt::ScopedLock gl(to_lock);
+        tt::SysvScopedLock gl(to_lock);
         to_reap_retired();
         OrderGroup *g = to_group(g_id);
         if (!g) { tt_set_last_error(ERR_NOT_FOUND); return FALSE; }
@@ -720,7 +721,7 @@ static WINAPI BOOL tt_AvRtJoinThreadOrderingGroup(HANDLE * ctx, GUID *id, BOOL b
         OrderCtx *c = nullptr;
         DWORD jerr = 0;
         {
-            tt::ScopedLock l(g->lock);
+            tt::SysvScopedLock l(g->lock);
             if (g->dead) { jerr = ERR_NOT_FOUND; }
             else {
                 for (OrderCtx *m : g->members)   /* a thread joins a group once (its parent cannot join it either) */
@@ -754,7 +755,7 @@ static WINAPI BOOL tt_AvRtJoinThreadOrderingGroup(HANDLE * ctx, GUID *id, BOOL b
     }
     HANDLE out_h = (HANDLE)h;
     if (!tt_probe_poke_copy(ctx, &out_h, sizeof out_h)) {
-        tt::ScopedLock l(to_lock);
+        tt::SysvScopedLock l(to_lock);
         auto it = to_handles.find(h);
         if (it != to_handles.end() && it->second == my_c) to_close(h, my_c);
         tt_set_last_error(998 /* ERROR_NOACCESS */);
@@ -764,7 +765,7 @@ static WINAPI BOOL tt_AvRtJoinThreadOrderingGroup(HANDLE * ctx, GUID *id, BOOL b
 }
 static WINAPI BOOL tt_AvRtLeaveThreadOrderingGroup(HANDLE ctx)
 {
-    tt::ScopedLock l(to_lock);
+    tt::SysvScopedLock l(to_lock);
     to_reap_retired();
     OrderCtx *c = to_find(ctx);
     if (!c || c->role == 1) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }   /* the parent deletes, never leaves */
@@ -773,7 +774,7 @@ static WINAPI BOOL tt_AvRtLeaveThreadOrderingGroup(HANDLE ctx)
 }
 static WINAPI BOOL tt_AvRtDeleteThreadOrderingGroup(HANDLE ctx)
 {
-    tt::ScopedLock l(to_lock);
+    tt::SysvScopedLock l(to_lock);
     to_reap_retired();
     OrderCtx *c = to_find(ctx);
     if (!c || c->role != 1) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -786,20 +787,20 @@ static WINAPI BOOL tt_AvRtWaitOnThreadOrderingGroup(HANDLE ctx)
     OrderCtx *c = nullptr;
     OrderGroup *g = nullptr;
     {
-        tt::ScopedLock gl(to_lock);
+        tt::SysvScopedLock gl(to_lock);
         to_reap_retired();
         c = to_find(ctx);
         if (!c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         g = c->g;
         g->refs++;
-        tt::ScopedLock l(g->lock);
+        tt::SysvScopedLock l(g->lock);
         c->waiters++;   /* Leave/Delete from another thread meanwhile: c and g stay valid until we are out */
         wait_u.held(c);
     }
     BOOL ok = FALSE;
     DWORD err = 0;
     {
-        tt::ScopedLock l(g->lock);
+        tt::SysvScopedLock l(g->lock);
         if (!c->closed && c->in_turn) { c->done = c->turn; c->in_turn = false; }
         for (;;) {
             if (c->closed) { err = ERROR_INVALID_HANDLE; break; }
@@ -813,9 +814,9 @@ static WINAPI BOOL tt_AvRtWaitOnThreadOrderingGroup(HANDLE ctx)
     }
     bool free_c = false;
     {
-        tt::ScopedLock gl(to_lock);
+        tt::SysvScopedLock gl(to_lock);
         {
-            tt::ScopedLock l(g->lock);
+            tt::SysvScopedLock l(g->lock);
             wait_u.end();
             free_c = (!--c->waiters && c->closed);
         }
@@ -850,7 +851,7 @@ static WINAPI HANDLE tt_AvCreateTaskIndex(LPCWSTR name, DWORD *index, DWORD *pri
 static WINAPI BOOL tt_AvQueryTaskIndexValue(HANDLE h, DWORD *value)
 {
     {
-        tt::ScopedLock sl(mm_lock);
+        tt::SysvScopedLock sl(mm_lock);
         if (!find(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     }
     if (!value || !tt_mem_writable(value, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -872,7 +873,7 @@ static WINAPI BOOL tt_AvTaskIndexYield(HANDLE h, uint64_t deadline)
 {
     (void)deadline;
     {
-        tt::ScopedLock sl(mm_lock);
+        tt::SysvScopedLock sl(mm_lock);
         if (!find(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     }
     sched_yield();

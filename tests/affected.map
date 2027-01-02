@@ -31100,3 +31100,24 @@ src/audio.cpp                          ^test_h87_p2_perf1_1440\b
 src/ninput.cpp                         ^test_h87_p2_perf1_1440\b
 src/xaudio2.cpp                        ^test_h87_p2_perf1_1440\b
 tests/test_h87_p2_perf1_1440.c         ^test_h87_p2_perf1_1440\b
+
+# test_h87_p3_perf2_1440: Bug Hunt 87 P3 perf2 (H87-PRF-07 sd_tail/atom/taskschd/msi + H87-PRF-06 14-TU SysvScopedLock sweep)
+src/util/sd_tail.h                     ^test_h87_p3_perf2_1440\b
+src/security_objects.cpp               ^test_h87_p3_perf2_1440\b
+src/atom.cpp                           ^test_h87_p3_perf2_1440\b
+src/taskschd_model.cpp                 ^test_h87_p3_perf2_1440\b
+src/msi_package.cpp                    ^test_h87_p3_perf2_1440\b
+src/wmvcore.cpp                        ^test_h87_p3_perf2_1440\b
+src/quartz.cpp                         ^test_h87_p3_perf2_1440\b
+src/xembed.cpp                         ^test_h87_p3_perf2_1440\b
+src/shobj.cpp                          ^test_h87_p3_perf2_1440\b
+src/oleaut32_typelib.cpp               ^test_h87_p3_perf2_1440\b
+src/gdi_opm_icm_dpi.cpp                ^test_h87_p3_perf2_1440\b
+src/xps.cpp                            ^test_h87_p3_perf2_1440\b
+src/avrt.cpp                           ^test_h87_p3_perf2_1440\b
+src/syslink.cpp                        ^test_h87_p3_perf2_1440\b
+src/fltlib.cpp                         ^test_h87_p3_perf2_1440\b
+src/vfw_codecs.cpp                     ^test_h87_p3_perf2_1440\b
+src/usp10.cpp                          ^test_h87_p3_perf2_1440\b
+src/crypt_asn1.cpp                     ^test_h87_p3_perf2_1440\b
+tests/test_h87_p3_perf2_1440.c         ^test_h87_p3_perf2_1440\b

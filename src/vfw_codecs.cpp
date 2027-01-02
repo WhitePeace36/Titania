@@ -9,6 +9,7 @@
  *   - mciqtz32.dll : DriverProc (MCI DirectShow/Quartz Digital Video driver)
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #define TT_CACHED_FN(dll, name) ({ static void *slot_ = nullptr; tt_cached_builtin(&slot_, "" dll, "" name); })
 #include "util/dib.h"
@@ -627,7 +628,7 @@ static std::atomic<uint32_t> g_iyuv_next_id{ 0x49595501u };
 
 static std::shared_ptr<IyuvInst> iyuv_lookup(DWORD_PTR id)
 {
-    tt::ScopedLock l(g_iyuv_mtx);
+    tt::SysvScopedLock l(g_iyuv_mtx);
     auto it = g_iyuv_insts.find(id);
     return it == g_iyuv_insts.end() ? nullptr : it->second;
 }
@@ -644,7 +645,7 @@ static LRESULT WINAPI tt_iyuv32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPARA
         auto inst = tt::try_make_shared<IyuvInst>();
         if (!inst) return 0;
         DWORD_PTR new_id = (DWORD_PTR)g_iyuv_next_id.fetch_add(1, std::memory_order_relaxed);
-        tt::ScopedLock l(g_iyuv_mtx);
+        tt::SysvScopedLock l(g_iyuv_mtx);
         if (g_iyuv_insts.find(new_id) == g_iyuv_insts.end() &&
             !tt::try_alloc_probe(sizeof(decltype(g_iyuv_insts)::value_type) + 64u))
             return 0;
@@ -654,7 +655,7 @@ static LRESULT WINAPI tt_iyuv32_DriverProc(DWORD_PTR id, HANDLE, UINT msg, LPARA
     case DRV_CLOSE_: {
         std::shared_ptr<IyuvInst> inst;
         {
-            tt::ScopedLock l(g_iyuv_mtx);
+            tt::SysvScopedLock l(g_iyuv_mtx);
             auto it = g_iyuv_insts.find(id);
             if (it != g_iyuv_insts.end()) { inst = std::move(it->second); g_iyuv_insts.erase(it); }
         }
@@ -952,7 +953,7 @@ static std::atomic<uint32_t> g_av_vfw_next_id{ 0x5000 };
 
 static std::shared_ptr<AvVfwInst> av_vfw_lookup(DWORD_PTR id)
 {
-    tt::ScopedLock l(g_av_vfw_mtx);
+    tt::SysvScopedLock l(g_av_vfw_mtx);
     auto it = g_av_vfw_insts.find(id);
     return it == g_av_vfw_insts.end() ? nullptr : it->second;
 }
@@ -1004,7 +1005,7 @@ static LRESULT av_vfw_driver_proc(AvVfwKind kind, DWORD_PTR id, HANDLE, UINT msg
         if (!inst) return 0;
         inst->kind = kind;
         DWORD_PTR new_id = (DWORD_PTR)g_av_vfw_next_id.fetch_add(1, std::memory_order_relaxed);
-        tt::ScopedLock l(g_av_vfw_mtx);
+        tt::SysvScopedLock l(g_av_vfw_mtx);
         if (g_av_vfw_insts.find(new_id) == g_av_vfw_insts.end() &&
             !tt::try_alloc_probe(sizeof(decltype(g_av_vfw_insts)::value_type) + 64u))
             return 0;
@@ -1014,7 +1015,7 @@ static LRESULT av_vfw_driver_proc(AvVfwKind kind, DWORD_PTR id, HANDLE, UINT msg
     case DRV_CLOSE_: {
         std::shared_ptr<AvVfwInst> inst;
         {
-            tt::ScopedLock l(g_av_vfw_mtx);
+            tt::SysvScopedLock l(g_av_vfw_mtx);
             auto it = g_av_vfw_insts.find(id);
             if (it != g_av_vfw_insts.end()) { inst = std::move(it->second); g_av_vfw_insts.erase(it); }
         }
@@ -1063,7 +1064,7 @@ static LRESULT av_vfw_driver_proc(AvVfwKind kind, DWORD_PTR id, HANDLE, UINT msg
 #ifdef TT_HAVE_FFMPEG
         auto inst = av_vfw_lookup(id);
         if (!inst) return ICERR_BADHANDLE_;
-        tt::ScopedLock il(inst->mtx);
+        tt::SysvScopedLock il(inst->mtx);
         return av_vfw_begin_locked(inst.get(), meta, in);
 #else
         return ICERR_UNSUPPORTED_;
@@ -1072,7 +1073,7 @@ static LRESULT av_vfw_driver_proc(AvVfwKind kind, DWORD_PTR id, HANDLE, UINT msg
     case ICM_DECOMPRESS_END_: {
 #ifdef TT_HAVE_FFMPEG
         auto inst = av_vfw_lookup(id);
-        if (inst) { tt::ScopedLock il(inst->mtx); inst->reset(); }
+        if (inst) { tt::SysvScopedLock il(inst->mtx); inst->reset(); }
 #endif
         return ICERR_OK_;
     }
@@ -1119,7 +1120,7 @@ static LRESULT av_vfw_driver_proc(AvVfwKind kind, DWORD_PTR id, HANDLE, UINT msg
         {
             auto inst = av_vfw_lookup(id);
             if (!inst) return ICERR_BADHANDLE_;
-            tt::ScopedLock il(inst->mtx);
+            tt::SysvScopedLock il(inst->mtx);
             if (!inst->ctx) {
                 LRESULT br = av_vfw_begin_locked(inst.get(), meta, in);
                 if (br != ICERR_OK_) return br;
@@ -1270,7 +1271,7 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
         DWORD_PTR nid = (DWORD_PTR)g_mci_vid_next_id.fetch_add(1, std::memory_order_relaxed);
         MciVideoInst inst = {};
         inst.is_quartz = is_quartz;
-        tt::ScopedLock l(g_mci_vid_mtx);
+        tt::SysvScopedLock l(g_mci_vid_mtx);
         if (g_mci_vid_insts.find(nid) == g_mci_vid_insts.end() &&
             !tt::try_alloc_probe(sizeof(decltype(g_mci_vid_insts)::value_type) + 64u))
             return 0;
@@ -1278,14 +1279,14 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
         return (LRESULT)nid;
     }
     case DRV_CLOSE_: {
-        tt::ScopedLock l(g_mci_vid_mtx);
+        tt::SysvScopedLock l(g_mci_vid_mtx);
         g_mci_vid_insts.erase(id);
         return 1;
     }
     case MCI_OPEN_DRIVER_:
         return 0;
     case MCI_CLOSE_DRIVER_: {
-        tt::ScopedLock l(g_mci_vid_mtx);
+        tt::SysvScopedLock l(g_mci_vid_mtx);
         auto it = g_mci_vid_insts.find(id);
         if (it != g_mci_vid_insts.end()) it->second.mode = MCI_MODE_STOP_;
         return 0;
@@ -1338,7 +1339,7 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
         MCI_STATUS_P_ p = {};
         if (!tt_probe_peek_copy(&p, (const void *)lp2, sizeof(p))) return MCIERR_NULL_PARAMETER_BLOCK_;
         {
-            tt::ScopedLock l(g_mci_vid_mtx);
+            tt::SysvScopedLock l(g_mci_vid_mtx);
             auto it = g_mci_vid_insts.find(id);
             if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
             switch (p.dwItem) {
@@ -1354,28 +1355,28 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
         return tt_probe_poke_copy((void *)lp2, &p, sizeof(p)) ? 0 : MCIERR_NULL_PARAMETER_BLOCK_;
     }
     case MCI_PLAY_: {
-        tt::ScopedLock l(g_mci_vid_mtx);
+        tt::SysvScopedLock l(g_mci_vid_mtx);
         auto it = g_mci_vid_insts.find(id);
         if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         it->second.mode = MCI_MODE_PLAY_;
         return 0;
     }
     case MCI_STOP_: {
-        tt::ScopedLock l(g_mci_vid_mtx);
+        tt::SysvScopedLock l(g_mci_vid_mtx);
         auto it = g_mci_vid_insts.find(id);
         if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         it->second.mode = MCI_MODE_STOP_;
         return 0;
     }
     case MCI_PAUSE_: {
-        tt::ScopedLock l(g_mci_vid_mtx);
+        tt::SysvScopedLock l(g_mci_vid_mtx);
         auto it = g_mci_vid_insts.find(id);
         if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         if (it->second.mode == MCI_MODE_PLAY_) it->second.mode = MCI_MODE_PAUSE_;
         return 0;
     }
     case MCI_RESUME_: {
-        tt::ScopedLock l(g_mci_vid_mtx);
+        tt::SysvScopedLock l(g_mci_vid_mtx);
         auto it = g_mci_vid_insts.find(id);
         if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         if (it->second.mode == MCI_MODE_PAUSE_) it->second.mode = MCI_MODE_PLAY_;
@@ -1384,7 +1385,7 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
     case MCI_SEEK_: {
         MCI_SEEK_P_ p = {};
         bool has_p = lp2 && tt_probe_peek_copy(&p, (const void *)lp2, sizeof(p));
-        tt::ScopedLock l(g_mci_vid_mtx);
+        tt::SysvScopedLock l(g_mci_vid_mtx);
         auto it = g_mci_vid_insts.find(id);
         if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         if (has_p) it->second.position = p.dwTo;
@@ -1394,7 +1395,7 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
     case MCI_SET_: {
         MCI_SET_P_ p = {};
         bool has_p = lp2 && tt_probe_peek_copy(&p, (const void *)lp2, sizeof(p));
-        tt::ScopedLock l(g_mci_vid_mtx);
+        tt::SysvScopedLock l(g_mci_vid_mtx);
         auto it = g_mci_vid_insts.find(id);
         if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         if (has_p && ((DWORD)lp1 & 0x00000400u)) it->second.time_format = p.dwTimeFormat;
@@ -1405,7 +1406,7 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
         MCI_RECT_P_ p = {};
         if (!tt_probe_peek_copy(&p, (const void *)lp2, sizeof(p))) return MCIERR_NULL_PARAMETER_BLOCK_;
         {
-            tt::ScopedLock l(g_mci_vid_mtx);
+            tt::SysvScopedLock l(g_mci_vid_mtx);
             auto it = g_mci_vid_insts.find(id);
             if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
             p.left = it->second.rc[0]; p.top = it->second.rc[1];
@@ -1416,7 +1417,7 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
     case MCI_PUT_: {
         MCI_RECT_P_ p;
         if (lp2 && tt_probe_peek_copy(&p, (const void *)lp2, sizeof(p))) {
-            tt::ScopedLock l(g_mci_vid_mtx);
+            tt::SysvScopedLock l(g_mci_vid_mtx);
             auto it = g_mci_vid_insts.find(id);
             if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
             it->second.rc[0] = p.left; it->second.rc[1] = p.top;

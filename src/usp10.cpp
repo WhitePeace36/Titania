@@ -22,6 +22,7 @@
  *    queries (GSUB/GPOS script, language and feature lists), ScriptLayout (UAX #9 rule L2).
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #define TT_CACHED_FN(dll, name) ({ \
     static void *slot_ = nullptr; \
     tt_cached_builtin(&slot_, "" dll, "" name); \
@@ -999,7 +1000,7 @@ static bool usp_live_reg(usp_cache *c)
     unsigned h = usp_live_hash(c);
     UspLiveStripe &st = g_usp_live[h & (USP_LIVE_STRIPES - 1u)];
     UspLiveSlot &cs = st.cache[(h >> 6) & (USP_LIVE_SLOTS - 1u)];
-    tt::ScopedWrLock l(st.lock);
+    tt::SysvScopedWrLock l(st.lock);
     if (!st.set) {
         st.set = new (std::nothrow) std::unordered_set<usp_cache *>();
         if (!st.set) return false;
@@ -1014,7 +1015,7 @@ static void usp_live_publish(usp_cache *c)
     unsigned h = usp_live_hash(c);
     UspLiveStripe &st = g_usp_live[h & (USP_LIVE_STRIPES - 1u)];
     UspLiveSlot &cs = st.cache[(h >> 6) & (USP_LIVE_SLOTS - 1u)];
-    tt::ScopedWrLock l(st.lock);
+    tt::SysvScopedWrLock l(st.lock);
     usp_slot_write(cs, (uintptr_t)c);
 }
 static void usp_live_unpublish(usp_cache *c)
@@ -1022,7 +1023,7 @@ static void usp_live_unpublish(usp_cache *c)
     unsigned h = usp_live_hash(c);
     UspLiveStripe &st = g_usp_live[h & (USP_LIVE_STRIPES - 1u)];
     UspLiveSlot &cs = st.cache[(h >> 6) & (USP_LIVE_SLOTS - 1u)];
-    tt::ScopedWrLock l(st.lock);
+    tt::SysvScopedWrLock l(st.lock);
     if (__atomic_load_n(&cs.ptr, __ATOMIC_RELAXED) == (uintptr_t)c)
         usp_slot_write(cs, (uintptr_t)0);
 }
@@ -1031,7 +1032,7 @@ static void usp_live_unreg(usp_cache *c)
     unsigned h = usp_live_hash(c);
     UspLiveStripe &st = g_usp_live[h & (USP_LIVE_STRIPES - 1u)];
     UspLiveSlot &cs = st.cache[(h >> 6) & (USP_LIVE_SLOTS - 1u)];
-    tt::ScopedWrLock l(st.lock);
+    tt::SysvScopedWrLock l(st.lock);
     if (st.set) st.set->erase(c);
     if (__atomic_load_n(&cs.ptr, __ATOMIC_RELAXED) == (uintptr_t)c)
         usp_slot_write(cs, (uintptr_t)0);
@@ -1478,7 +1479,7 @@ static WINAPI __attribute__((noinline)) HRESULT get_cache(HDC hdc, void **psc, u
     };
     usp_cache *picked = nullptr;
     {
-        tt::ScopedLock l(caches_lock);
+        tt::SysvScopedLock l(caches_lock);
         for (usp_cache *c : caches) if (same(c)) { take(c); picked = c; break; }
     }
     if (!picked) {
@@ -1488,7 +1489,7 @@ static WINAPI __attribute__((noinline)) HRESULT get_cache(HDC hdc, void **psc, u
         c->font_id = font_id;
         bool insert_oom = false;
         {
-            tt::ScopedLock l(caches_lock);
+            tt::SysvScopedLock l(caches_lock);
             for (usp_cache *o : caches)
                 if (same(o)) {   /* another thread made it meanwhile */
                     take(o);
@@ -1521,7 +1522,7 @@ static WINAPI __attribute__((noinline)) HRESULT get_cache(HDC hdc, void **psc, u
  * SCRIPT_CACHEs free theirs after every use); the oldest idle one goes when the list is full */
 static WINAPI __attribute__((noinline)) void release_cache(usp_cache *c)
 {
-    tt::ScopedLock l(caches_lock);
+    tt::SysvScopedLock l(caches_lock);
     auto it = caches.find(c);
     if (it == caches.end() || c->refs <= 0) return;
     int next = c->refs - 1;
@@ -1876,7 +1877,7 @@ HRESULT shape(HDC hdc, void **psc, SCRIPT_ANALYSIS_ *psa, ULONG script_tag, ULON
     UspSmallBuf<SCRIPT_VISATTR_, 256> local_va;
     int ng = 0;
     {
-        tt::ScopedLock l(c->lock);
+        tt::SysvScopedLock l(c->lock);
         if (!c->sfnt && !sa_local.fNoGlyphIndex && !gdi.GetGlyphIndicesW) sa_local.fNoGlyphIndex = 1;
         UspSmallBuf<WCHAR, 256> s_buf;
         const WCHAR *s = chars_local;
@@ -2005,7 +2006,7 @@ HRESULT place(HDC hdc, void **psc, const WORD *glyphs, int n, const SCRIPT_VISAT
     }
     ABC_ total = {};
     {
-        tt::ScopedLock l(c->lock);
+        tt::SysvScopedLock l(c->lock);
         if (sa_local.fNoGlyphIndex) {
             for (int i = 0; i < n; i++) if ((hr = char_abc(hdc, c, gl_local.p[i], &abc.p[i])) != S_OK) return hr;
         } else if (n && (hr = glyph_abcs(hdc, c, gl_local.p, n, abc.p)) != S_OK) return hr;
@@ -2203,7 +2204,7 @@ static WINAPI __attribute__((noinline)) HRESULT script_get_glyph_abc_ms(HDC hdc,
     HRESULT hr = get_cache(hdc, psc, &c);
     if (hr != S_OK) return hr;
     ABC_ got;   /* the program's memory only without the lock */
-    { tt::ScopedLock l(c->lock); hr = glyph_abcs(hdc, c, &glyph, 1, &got); }
+    { tt::SysvScopedLock l(c->lock); hr = glyph_abcs(hdc, c, &glyph, 1, &got); }
     if (hr == S_OK) tt_guest_write(abc, &got, sizeof got);
     return hr;
 }
@@ -2231,7 +2232,7 @@ static WINAPI __attribute__((noinline)) HRESULT script_get_cmap_ms(HDC hdc, void
     HRESULT hr = get_cache(hdc, psc, &c);
     if (hr != S_OK) return hr;
     {
-        tt::ScopedLock l(c->lock);
+        tt::SysvScopedLock l(c->lock);
         hr = S_OK;
         for (int i = 0; i < n; i++) {
             uint32_t ch = pair_at(in_chars.p, i, n);
@@ -3043,7 +3044,7 @@ static WINAPI __attribute__((noinline)) HRESULT script_string_analyse_ms(HDC hdc
     if (d->sc) d->size.cy = ((usp_cache *)d->sc)->tm.tmHeight;
     else if (hdc) { pthread_once(&gdi_once, gdi_load); TEXTMETRICW_ tm = {}; if (gdi.GetTextMetricsW(hdc, &tm)) d->size.cy = tm.tmHeight; }
     {
-        tt::ScopedLock l(g_usp_ssa_lock);
+        tt::SysvScopedLock l(g_usp_ssa_lock);
         if (!tt::try_hash_insert_probe(g_usp_ssa_live)) {
             l.unlock();
             tt_ScriptFreeCache(&d->sc);
@@ -3055,7 +3056,7 @@ static WINAPI __attribute__((noinline)) HRESULT script_string_analyse_ms(HDC hdc
     if (!tt_poke(pssa, (void *)d)) {
         bool owned = false;
         {
-            tt::ScopedLock l(g_usp_ssa_lock);
+            tt::SysvScopedLock l(g_usp_ssa_lock);
             owned = g_usp_ssa_live.erase(d) != 0;
         }
         if (owned) {
@@ -3079,7 +3080,7 @@ static WINAPI __attribute__((noinline)) HRESULT script_string_free_ms(void **pss
     if (!tt_mem_writable(pssa, sizeof(*pssa)) || !tt_peek_ptr(pssa, &p) || !p) return E_INVALIDARG;
     bool tracked = false;
     {
-        tt::ScopedLock l(g_usp_ssa_lock);
+        tt::SysvScopedLock l(g_usp_ssa_lock);
         tracked = g_usp_ssa_live.erase(p) > 0;
     }
     if (!tracked) return E_INVALIDARG;
@@ -3287,7 +3288,7 @@ static WINAPI __attribute__((noinline)) HRESULT usp_alloc_ms(int size, void **pt
     void *p = calloc(1, size > 0 ? (size_t)size : 1u);
     if (!p) return (HRESULT)0x8007000E; /* E_OUTOFMEMORY */
     {
-        tt::ScopedLock l(g_usp_alloc_lock);
+        tt::SysvScopedLock l(g_usp_alloc_lock);
         if (!tt::try_hash_insert_probe(g_usp_allocs)) {
             l.unlock();
             free(p);
@@ -3298,7 +3299,7 @@ static WINAPI __attribute__((noinline)) HRESULT usp_alloc_ms(int size, void **pt
     if (!tt_poke(ptr, p)) {
         bool owned = false;
         {
-            tt::ScopedLock l(g_usp_alloc_lock);
+            tt::SysvScopedLock l(g_usp_alloc_lock);
             owned = g_usp_allocs.erase(p) != 0;
         }
         if (owned) free(p);
@@ -3320,7 +3321,7 @@ static WINAPI __attribute__((noinline)) HRESULT usp_free_mem_ms(void *ptr)
 {
     bool tracked = false;
     {
-        tt::ScopedLock l(g_usp_alloc_lock);
+        tt::SysvScopedLock l(g_usp_alloc_lock);
         tracked = g_usp_allocs.erase(ptr) > 0;
     }
     if (!tracked) return (HRESULT)0x80070057;

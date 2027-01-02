@@ -23,6 +23,7 @@
  *     GdiGetBitmapBitsSize, GdiGetDC, GdiIsScreenDC, GdiReleaseDC
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
@@ -204,7 +205,7 @@ uint32_t g_opm_has_obj = 0;
 extern "C" void tt_gdi_opm_dc_erase(HDC hdc)
 {
     if (!hdc || !__atomic_load_n(&g_opm_has_dc, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock l(g_opm_icm_lock);
+    tt::SysvScopedLock l(g_opm_icm_lock);
     g_dc_color_match.erase(hdc);
     if (g_dc_color_match.empty()) g_dc_color_match_prune_at = 64;
     g_dc_layout_width.erase(hdc);
@@ -222,7 +223,7 @@ extern "C" void tt_gdi_opm_dc_erase(HDC hdc)
 extern "C" void tt_gdi_opm_obj_erase(HGDIOBJ obj)
 {
     if (!obj || !__atomic_load_n(&g_opm_has_obj, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock l(g_opm_icm_lock);
+    tt::SysvScopedLock l(g_opm_icm_lock);
     g_bitmap_dpi_scale.erase(obj);
     if (g_bitmap_dpi_scale.empty()) g_bitmap_dpi_scale_prune_at = 64;
     g_dx_surface_bitmaps.erase(obj);
@@ -523,7 +524,7 @@ void prune_stale_gdi_map(MapT &m, size_t &prune_at, int gdi_type)
 {
     std::vector<std::pair<HGDIOBJ, const gdi_obj *>> snap;
     {
-        tt::ScopedLock l(g_opm_icm_lock);
+        tt::SysvScopedLock l(g_opm_icm_lock);
         if (m.size() < prune_at) return;
         if (!tt::try_vec_grow(snap, m.size())) return;
         for (const auto &kv : m) snap.push_back({ kv.first, kv.second.obj });
@@ -542,7 +543,7 @@ void prune_stale_gdi_map(MapT &m, size_t &prune_at, int gdi_type)
         }
     }
     if (!dead.empty()) {
-        tt::ScopedLock l(g_opm_icm_lock);
+        tt::SysvScopedLock l(g_opm_icm_lock);
         for (const auto &kv : dead) {
             auto it = m.find(kv.first);
             if (it != m.end() && it->second.obj == kv.second) m.erase(it);
@@ -912,7 +913,7 @@ static WINAPI BOOL tt_ColorMatchToTarget(HDC hdc, HDC hdcTarget, DWORD action)
         }
     }
     prune_stale_gdi_map(g_dc_color_match, g_dc_color_match_prune_at, G_DC);
-    tt::ScopedLock l(g_opm_icm_lock);
+    tt::SysvScopedLock l(g_opm_icm_lock);
     if (action == 1u) {
         if (!g_dc_color_match.count(hdc) && !tt::try_hash_insert_probe(g_dc_color_match)) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -1385,7 +1386,7 @@ static HGDIOBJ create_dx_surface_bitmap_common(HDC hdc, UINT uiWidth, UINT uiHei
     }
     prune_stale_gdi_map(g_dx_surface_bitmaps, g_dx_surface_bitmaps_prune_at, G_BITMAP);
     {
-        tt::ScopedLock l(g_opm_icm_lock);
+        tt::SysvScopedLock l(g_opm_icm_lock);
         if (!g_dx_surface_bitmaps.count(hb) && !tt::try_hash_insert_probe(g_dx_surface_bitmaps)) {
             l.unlock();
             typedef BOOL (WINAPI *del_t)(HGDIOBJ);
@@ -1525,7 +1526,7 @@ static WINAPI HGDIOBJ tt_CreateSessionMappedDIBSection(HDC hdc, HANDLE hSection,
     void *bits = nullptr;
     HGDIOBJ hbm = pCds(hdc, snap.data(), iUsage, &bits, hSection, dwOffset);
     if (hbm) {
-        tt::ScopedLock l(g_opm_icm_lock);
+        tt::SysvScopedLock l(g_opm_icm_lock);
         g_bitmap_dpi_scale.erase(hbm);
         g_dx_surface_bitmaps.erase(hbm);
     }
@@ -1561,7 +1562,7 @@ static WINAPI HGDIOBJ tt_SetBitmapAttributes(HGDIOBJ hbm, DWORD dwFlags)
     }
     if ((dwFlags & 1u) && !o->stock) {
         {
-            tt::ScopedLock l(g_opm_icm_lock);
+            tt::SysvScopedLock l(g_opm_icm_lock);
             if (g_user_stock_objs.find(o->handle) == g_user_stock_objs.end()) {
                 if (!tt::try_hash_insert_probe(g_user_stock_objs)) {
                     tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -1596,7 +1597,7 @@ static WINAPI HGDIOBJ tt_ClearBitmapAttributes(HGDIOBJ hbm, DWORD dwFlags)
     if ((dwFlags & 1u) && o->stock) {
         bool user_owned = false;
         {
-            tt::ScopedLock l(g_opm_icm_lock);
+            tt::SysvScopedLock l(g_opm_icm_lock);
             user_owned = (g_user_stock_objs.erase(o->handle) != 0);
             if (g_bitmap_dpi_scale.empty() && g_dx_surface_bitmaps.empty() && g_user_stock_objs.empty())
                 __atomic_store_n(&g_opm_has_obj, 0u, __ATOMIC_RELEASE);
@@ -1644,7 +1645,7 @@ static WINAPI HGDIOBJ tt_SetBrushAttributes(HGDIOBJ hbr, DWORD dwFlags)
     }
     if ((dwFlags & 1u) && !o->stock) {
         {
-            tt::ScopedLock l(g_opm_icm_lock);
+            tt::SysvScopedLock l(g_opm_icm_lock);
             if (g_user_stock_objs.find(o->handle) == g_user_stock_objs.end()) {
                 if (!tt::try_hash_insert_probe(g_user_stock_objs)) {
                     tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -1679,7 +1680,7 @@ static WINAPI HGDIOBJ tt_ClearBrushAttributes(HGDIOBJ hbr, DWORD dwFlags)
     if ((dwFlags & 1u) && o->stock) {
         bool user_owned = false;
         {
-            tt::ScopedLock l(g_opm_icm_lock);
+            tt::SysvScopedLock l(g_opm_icm_lock);
             user_owned = (g_user_stock_objs.erase(o->handle) != 0);
             if (g_bitmap_dpi_scale.empty() && g_dx_surface_bitmaps.empty() && g_user_stock_objs.empty())
                 __atomic_store_n(&g_opm_has_obj, 0u, __ATOMIC_RELEASE);
@@ -1773,7 +1774,7 @@ static WINAPI HGDIOBJ tt_CreateScaledCompatibleBitmap(HDC hdc, int cx, int cy, U
         prune_stale_gdi_map(g_bitmap_dpi_scale, g_bitmap_dpi_scale_prune_at, G_BITMAP);
         bool oom = false;
         {
-            tt::ScopedLock l(g_opm_icm_lock);
+            tt::SysvScopedLock l(g_opm_icm_lock);
             if (!g_bitmap_dpi_scale.count(hbm) && !tt::try_hash_insert_probe(g_bitmap_dpi_scale)) {
                 oom = true;
             } else {
@@ -1879,7 +1880,7 @@ static WINAPI HGDIOBJ tt_CreateDPIScaledDIBSection(HDC hdc, const BIH *pbmi, UIN
     prune_stale_gdi_map(g_bitmap_dpi_scale, g_bitmap_dpi_scale_prune_at, G_BITMAP);
     bool oom = false;
     {
-        tt::ScopedLock l(g_opm_icm_lock);
+        tt::SysvScopedLock l(g_opm_icm_lock);
         if (!g_bitmap_dpi_scale.count(hbm) && !tt::try_hash_insert_probe(g_bitmap_dpi_scale)) {
             oom = true;
         } else {
@@ -2106,7 +2107,7 @@ static WINAPI DWORD tt_SetLayoutWidth(HDC hdc, LONG wox, DWORD dwLayout)
     prune_stale_gdi_map(g_dc_layout_width, g_dc_layout_width_prune_at, G_DC);
     bool oom = false;
     {
-        tt::ScopedLock l(g_opm_icm_lock);
+        tt::SysvScopedLock l(g_opm_icm_lock);
         if (!g_dc_layout_width.count(hdc) && !tt::try_hash_insert_probe(g_dc_layout_width)) {
             oom = true;
         } else {
@@ -2244,7 +2245,7 @@ static WINAPI HDC tt_GdiGetDC(HANDLE SpoolFileHandle)
     }
     HDC cached = nullptr;
     {
-        tt::ScopedLock l(g_opm_icm_lock);
+        tt::SysvScopedLock l(g_opm_icm_lock);
         auto it = g_spool_dc_map.find(SpoolFileHandle);
         if (it != g_spool_dc_map.end()) cached = it->second;
     }
@@ -2255,7 +2256,7 @@ static WINAPI HDC tt_GdiGetDC(HANDLE SpoolFileHandle)
             alive = (gdi_get_dc(cached) != nullptr);
         }
         if (alive) return cached;
-        tt::ScopedLock l(g_opm_icm_lock);
+        tt::SysvScopedLock l(g_opm_icm_lock);
         auto it = g_spool_dc_map.find(SpoolFileHandle);
         if (it != g_spool_dc_map.end() && it->second == cached) {
             g_spool_dc_map.erase(it);
@@ -2271,7 +2272,7 @@ static WINAPI HDC tt_GdiGetDC(HANDLE SpoolFileHandle)
     HDC existing = nullptr;
     bool oom = false;
     {
-        tt::ScopedLock l(g_opm_icm_lock);
+        tt::SysvScopedLock l(g_opm_icm_lock);
         auto it = g_spool_dc_map.find(SpoolFileHandle);
         if (it != g_spool_dc_map.end()) {
             existing = it->second;
@@ -2306,7 +2307,7 @@ static WINAPI HDC tt_GdiGetDC(HANDLE SpoolFileHandle)
         existing_alive = (gdi_get_dc(existing) != nullptr);
     }
     if (!existing_alive) {
-        tt::ScopedLock l(g_opm_icm_lock);
+        tt::SysvScopedLock l(g_opm_icm_lock);
         auto it = g_spool_dc_map.find(SpoolFileHandle);
         if (it == g_spool_dc_map.end() || it->second == existing) {
             bool need_map = (it == g_spool_dc_map.end());
@@ -2504,7 +2505,7 @@ static WINAPI NTSTATUS tt_DDCCISetVCPFeature(HANDLE hMonitor, DWORD dwVCPCode, D
     tt::Ref ref;
     phys_mon_data *pm = resolve_phys_mon(hMonitor, ref);
     if (!pm) return ST_GRAPHICS_INVALID_PHYSICAL_MONITOR_HANDLE_;
-    tt::ScopedLock l(g_opm_icm_lock);
+    tt::SysvScopedLock l(g_opm_icm_lock);
     if (!pm->vcp_values.count(dwVCPCode) && !tt::try_hash_insert_probe(pm->vcp_values))
         return ST_NO_MEMORY_;
     pm->vcp_values[dwVCPCode] = dwNewValue;

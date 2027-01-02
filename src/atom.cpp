@@ -567,10 +567,8 @@ pthread_mutex_t local_lock = PTHREAD_MUTEX_INITIALIZER;
  * Uncontended ops issue zero SYS_futex syscalls; dead owners are recovered via OFD byte lock. */
 struct shared_lock {
     shared_file *f;
-    explicit shared_lock(shared_file *file) : f(file)
+    [[gnu::noinline, gnu::cold]] void lock_slow(uint32_t me)
     {
-        uint32_t me = tt_self_pid() | WORD_NEW;
-        pthread_mutex_lock(&local_lock);
         uint32_t seen = 0; uint64_t since = 0;
         uint32_t want = me;
         for (int spin = 0;; spin++) {
@@ -606,11 +604,23 @@ struct shared_lock {
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
         }
     }
-    ~shared_lock()
+    [[gnu::noinline, gnu::cold]] void wake_slow()
+    {
+        syscall(SYS_futex, &f->lock, FUTEX_WAKE, 1, NULL, NULL, 0);
+    }
+    [[gnu::always_inline]] explicit shared_lock(shared_file *file) : f(file)
+    {
+        uint32_t me = tt_self_pid() | WORD_NEW;
+        pthread_mutex_lock(&local_lock);
+        uint32_t cur = 0;
+        if (__builtin_expect(!__atomic_compare_exchange_n(&f->lock, &cur, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0))
+            lock_slow(me);
+    }
+    [[gnu::always_inline]] ~shared_lock()
     {
         uint32_t old = __atomic_exchange_n(&f->lock, 0, __ATOMIC_RELEASE);
         if (__builtin_expect((old & WORD_WAITERS) != 0, 0))
-            syscall(SYS_futex, &f->lock, FUTEX_WAKE, 1, NULL, NULL, 0);
+            wake_slow();
         pthread_mutex_unlock(&local_lock);
     }
 };

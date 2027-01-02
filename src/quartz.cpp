@@ -19,6 +19,7 @@
  * reaches the application once every renderer has finished, EC_REPAINT/EC_ACTIVATE/... are handled here.
  */
 #include "dshow.h"
+#include "util/sysv_lock.h"
 #define TT_BUILTIN_CACHED(dll, name) __extension__ ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #include "com_server.h"
 #include "util/com_alloc.h"
@@ -1020,7 +1021,7 @@ public:
         ChangeToken::drain_retired();
         std::vector<FilterBox *> drop, drop_worker;
         {
-            tt::ScopedLock al(async_lock_);
+            tt::SysvScopedLock al(async_lock_);
             drop.swap(abandoned_boxes_);
             if (async_dead_) drop_worker.swap(worker_boxes_);
         }
@@ -1077,7 +1078,7 @@ public:
         {
             tt::CallLock l(&self->lock_);
             {
-                tt::ScopedLock al(self->async_lock_);
+                tt::SysvScopedLock al(self->async_lock_);
                 self->async_quit_ = true;
                 pthread_cond_broadcast(&self->async_cond_);
             }
@@ -1089,7 +1090,7 @@ public:
         thread_join(t);
         if (gate) {
             {
-                tt::ScopedLock gl(gate->mu);
+                tt::SysvScopedLock gl(gate->mu);
                 if (gate->g && !gate->cleaned) {
                     gate->cleaned = true;
                     self->cleanup_dead_worker_locked();
@@ -1101,7 +1102,7 @@ public:
         for (;;) {
             FilterBox *b = nullptr;
             {
-                tt::ScopedLock al(self->async_lock_);
+                tt::SysvScopedLock al(self->async_lock_);
                 if (!self->abandoned_boxes_.empty()) {
                     b = self->abandoned_boxes_.back();
                     self->abandoned_boxes_.pop_back();
@@ -1120,7 +1121,7 @@ public:
             self->stop_filters();
             self->set_state(State_Stopped);
         }
-        { tt::ScopedLock el(self->ev_lock_); pthread_cond_broadcast(&self->ev_cond_); }
+        { tt::SysvScopedLock el(self->ev_lock_); pthread_cond_broadcast(&self->ev_cond_); }
         /* Move filters_ into private teardown_filters_ so reentrant AddFilter/RemoveFilter
          * cannot dangle Entry references or observe internal teardown flag bits. */
         for (;;) {
@@ -2793,7 +2794,7 @@ public:
                     rends.v->push_back(b->f);
             }
         }
-        tt::ScopedLock l(ev_lock_);
+        tt::SysvScopedLock l(ev_lock_);
         completed_ = 0; complete_ = false; completion_ = 0; completion_consumed_ = false;
         if (rends.v) {
             renderers_ = (int)rends.v->size();
@@ -2808,7 +2809,7 @@ public:
     void begin_running()
     {
         reset_completion();
-        tt::ScopedLock l(ev_lock_);
+        tt::SysvScopedLock l(ev_lock_);
         for (auto it = events_.begin(); it != events_.end();) it = it->code == EC_COMPLETE ? events_.erase(it) : it + 1;
         if (events_.empty() || (notify_flags_ & AM_MEDIAEVENT_NONOTIFY)) w32.ResetEvent(ev_handle_);
     }
@@ -2824,12 +2825,12 @@ public:
         started_ = false;
         __atomic_store_n(&state_, s, __ATOMIC_RELEASE);
         if (s != State_Running) {
-            tt::ScopedLock el(ev_lock_);
+            tt::SysvScopedLock el(ev_lock_);
             pthread_cond_broadcast(&ev_cond_);
         }
     }
     bool stopped() { return __atomic_load_n(&state_, __ATOMIC_ACQUIRE) == State_Stopped; }
-    bool is_run_pending() { tt::ScopedLock al(async_lock_); return run_pending_; }
+    bool is_run_pending() { tt::SysvScopedLock al(async_lock_); return run_pending_; }
     /* running with the filters started (not waiting for them to cue, and not cancelled before that; lock_ held) */
     bool running_now() { return state_ == State_Running && started_; }
     /* the stream time now (running: from the clock) */
@@ -2869,7 +2870,7 @@ public:
         Changing here(this);   /* before the state is looked at (bug: a Pause during another thread's seek or Run was lost) */
         if (stop_elsewhere()) return S_OK;
         unsigned stops;
-        { tt::ScopedLock al(async_lock_); stops = late_stops_; }
+        { tt::SysvScopedLock al(async_lock_); stops = late_stops_; }
         bool from_stopped = false;
         ComBoxQ *clk = nullptr;
         REFERENCE_TIME st = 0;
@@ -2901,7 +2902,7 @@ public:
             }
         }
         bool late;   /* stopped by another thread, which waits for this one or did not wait any longer */
-        { tt::ScopedLock al(async_lock_); late = stops != late_stops_ && want_ == State_Stopped; }
+        { tt::SysvScopedLock al(async_lock_); late = stops != late_stops_ && want_ == State_Stopped; }
         if (late) { stop_filters(); return ret; }
         tt::CallLock l(&lock_);
         set_state(State_Paused);
@@ -2930,7 +2931,7 @@ public:
     /* the number of a new run, for start_filters() */
     unsigned new_run()
     {
-        tt::ScopedLock al(async_lock_);
+        tt::SysvScopedLock al(async_lock_);
         want_ = State_Running;
         run_pending_ = false;
         return ++run_gen_;
@@ -2940,7 +2941,7 @@ public:
     void cancel_run(FILTER_STATE want)
     {
         tt::CallLock l(&lock_);
-        tt::ScopedLock al(async_lock_);
+        tt::SysvScopedLock al(async_lock_);
         want_ = want;
         run_pending_ = false;
         if (!changing_here_locked(true)) run_gen_++;
@@ -2954,7 +2955,7 @@ public:
     void wait_starts(ChangeToken *tok = nullptr)
     {
         const uint64_t deadline = tt_monotonic_100ns() + 10000000;
-        tt::ScopedLock al(async_lock_);
+        tt::SysvScopedLock al(async_lock_);
         for (;;) {
             want_ = State_Stopped;   /* also for a Run that came since cancel_run() */
             run_pending_ = false;
@@ -2989,7 +2990,7 @@ public:
     bool stop_elsewhere()
     {
         uint64_t self = tt_fiber_id();
-        tt::ScopedLock al(async_lock_);
+        tt::SysvScopedLock al(async_lock_);
         for (const Changer &c : changers_) if (c.kind == Changer::Stop && c.thread != self) return true;
         return false;
     }
@@ -3011,7 +3012,7 @@ public:
         {
             if (!tok) return;
             if (tok->g) {
-                tt::ScopedLock al(g->async_lock_);
+                tt::SysvScopedLock al(g->async_lock_);
                 g->change_over_locked(tok->tid);
                 entry.held(nullptr);
                 entry.end();
@@ -3026,7 +3027,7 @@ public:
     void change_begin(ChangeToken *tok)
     {
         const uint64_t deadline = tt_monotonic_100ns() + 10000000;
-        tt::ScopedLock al(async_lock_);
+        tt::SysvScopedLock al(async_lock_);
         while (changing_elsewhere_locked(true) && tt_monotonic_100ns() < deadline && !tt_process_only_exiter()) tt::cond_wait_answering(&async_cond_, &async_lock_);
         if (!tok || !tt::try_vec_grow(changers_, changers_.size() + 1)) return;
         uint64_t tid = tt_fiber_id();
@@ -3057,7 +3058,7 @@ public:
     {
         FILTER_STATE want;
         {
-            tt::ScopedLock al(async_lock_);
+            tt::SysvScopedLock al(async_lock_);
             if (gen == run_gen_) return false;
             want = want_;
         }
@@ -3075,7 +3076,7 @@ public:
         bool cancelled = false;
         {
             tt::CallLock l(&lock_);
-            tt::ScopedLock al(async_lock_);
+            tt::SysvScopedLock al(async_lock_);
             if (gen != run_gen_) {
                 cancelled = true;
             } else {
@@ -3106,7 +3107,7 @@ public:
         HRESULT hr = run_filters(start, gen);
         if (tok) {
             {
-                tt::ScopedLock al(async_lock_);
+                tt::SysvScopedLock al(async_lock_);
                 change_over_locked(tok->tid);
                 entry.held(nullptr);
                 entry.end();
@@ -3126,7 +3127,7 @@ public:
         bool oom = false;
         size_t base = 0;
         {
-            tt::ScopedLock al(async_lock_);
+            tt::SysvScopedLock al(async_lock_);
             on_worker = async_tid_set_ && async_tid_ == tt_fiber_id();
             if (on_worker) {
                 base = worker_boxes_.size();
@@ -3145,7 +3146,7 @@ public:
             for (;;) {
                 FilterBox *b = nullptr;
                 {
-                    tt::ScopedLock al(async_lock_);
+                    tt::SysvScopedLock al(async_lock_);
                     if (worker_boxes_.size() <= base) break;
                     b = worker_boxes_.back();
                     worker_boxes_.pop_back();
@@ -3233,11 +3234,11 @@ public:
         tt::UnwindUndo worker_undo(gate, worker_gate_undo, /*at_end=*/true);
         Graph *g = nullptr;
         {
-            tt::ScopedLock gl(gate->mu);
+            tt::SysvScopedLock gl(gate->mu);
             g = gate->g;
         }
         if (g) {
-            tt::ScopedLock al(g->async_lock_);
+            tt::SysvScopedLock al(g->async_lock_);
             while (g->async_spawning_ && !__atomic_load_n(&gate->abandoned, __ATOMIC_ACQUIRE) &&
                    !g->async_quit_ && !tt_process_only_exiter())
                 tt_cond_wait_look(&g->async_cond_, &g->async_lock_);
@@ -3252,7 +3253,7 @@ public:
             {
                 tt::NoStop ns;
                 {
-                    tt::ScopedLock gl(gate->mu);
+                    tt::SysvScopedLock gl(gate->mu);
                     gate->cleaned = true;
                     gate->g = nullptr;
                     worker_undo.end();
@@ -3265,7 +3266,7 @@ public:
         for (;;) {
             unsigned gen;
             {
-                tt::ScopedLock al(g->async_lock_);
+                tt::SysvScopedLock al(g->async_lock_);
                 while (!g->async_quit_ && !g->run_pending_ && !tt_process_only_exiter()) tt_cond_wait_look(&g->async_cond_, &g->async_lock_);
                 if (g->async_quit_ || tt_process_only_exiter()) break;
                 gen = g->run_gen_;
@@ -3281,7 +3282,7 @@ public:
             bool fs_ok = fs.v && tt::try_vec_grow(*fs.v, boxes.size());
             if (fs_ok) for (auto *b : boxes) fs.v->push_back(b->f);
             {
-                tt::ScopedLock al(g->async_lock_);
+                tt::SysvScopedLock al(g->async_lock_);
                 g->worker_boxes_.swap(boxes);
             }
             bool cued = fs_ok && all_cued(*fs.v, 10), ref = false;
@@ -3292,11 +3293,11 @@ public:
                 cued = all_cued(*fs.v, 0);
                 if (cued) {
                     {
-                        tt::ScopedLock al(g->async_lock_);
+                        tt::SysvScopedLock al(g->async_lock_);
                         g->worker_starting_ = true;
                     }
                     g->start_filters(g->default_start(), gen);
-                    tt::ScopedLock al(g->async_lock_);
+                    tt::SysvScopedLock al(g->async_lock_);
                     ref = g->worker_ref_;
                     g->worker_starting_ = false;
                 }
@@ -3304,7 +3305,7 @@ public:
             for (;;) {
                 FilterBox *b = nullptr;
                 {
-                    tt::ScopedLock al(g->async_lock_);
+                    tt::SysvScopedLock al(g->async_lock_);
                     if (g->worker_boxes_.empty()) break;
                     b = g->worker_boxes_.back();
                     g->worker_boxes_.pop_back();
@@ -3316,7 +3317,7 @@ public:
                     {
                         tt::NoStop ns;
                         {
-                            tt::ScopedLock gl(gate->mu);
+                            tt::SysvScopedLock gl(gate->mu);
                             gate->cleaned = true;
                             gate->g = nullptr;
                             worker_undo.end();
@@ -3326,12 +3327,12 @@ public:
                     AsyncGate::drain_retired();
                     return;   /* the graph is gone (~Graph detached gate->g = nullptr) */
                 }
-                tt::ScopedLock al(g->async_lock_);
+                tt::SysvScopedLock al(g->async_lock_);
                 g->worker_ref_ = false;
                 pthread_cond_broadcast(&g->async_cond_);
             }
             if (!cued) {
-                tt::ScopedLock al(g->async_lock_);
+                tt::SysvScopedLock al(g->async_lock_);
                 if (!g->async_quit_ && g->run_pending_ && gen == g->run_gen_)
                     cond_wait_ms(&g->async_cond_, &g->async_lock_, 10);
             }
@@ -3339,7 +3340,7 @@ public:
         {
             tt::NoStop ns;
             {
-                tt::ScopedLock gl(gate->mu);
+                tt::SysvScopedLock gl(gate->mu);
                 gate->cleaned = true;
                 gate->g = nullptr;
                 worker_undo.end();
@@ -3376,7 +3377,7 @@ public:
             bool dead_flag = false;
             {
                 tt::CallLock l(&lock_);
-                { tt::ScopedLock al(async_lock_); dead_flag = async_dead_; }
+                { tt::SysvScopedLock al(async_lock_); dead_flag = async_dead_; }
                 if (async_thread_ && !dead_flag)
                     th_ref = tt::handle(async_thread_, TT_OBJ_THREAD);
                 bool is_dead = async_thread_ && (dead_flag || !th_ref ||
@@ -3387,7 +3388,7 @@ public:
                     old_gate = async_gate_;
                     async_gate_ = nullptr;
                     if (old_gate) {
-                        tt::ScopedLock gl(old_gate->mu);
+                        tt::SysvScopedLock gl(old_gate->mu);
                         if (old_gate->g && !old_gate->cleaned) {
                             old_gate->cleaned = true;
                             cleanup_dead_worker_locked();
@@ -3399,7 +3400,7 @@ public:
                     have_thread = true;
                     break;
                 }
-                tt::ScopedLock al(async_lock_);
+                tt::SysvScopedLock al(async_lock_);
                 if (!async_spawning_) {
                     if (!worker_boxes_.empty()) {
                         if (abandoned_boxes_.empty()) {
@@ -3421,7 +3422,7 @@ public:
             }
             if (old_gate) { old_gate->drop(); old_gate = nullptr; }
             if (dead) { w32.CloseHandle(dead); dead = nullptr; }
-            tt::ScopedLock al(async_lock_);
+            tt::SysvScopedLock al(async_lock_);
             while (async_spawning_ && !tt_process_only_exiter())
                 tt_cond_wait_look(&async_cond_, &async_lock_);
             if (tt_process_only_exiter()) break;
@@ -3432,13 +3433,13 @@ public:
             AsyncGate *gate = new (std::nothrow) AsyncGate(this);
             if (gate) {
                 {
-                    tt::ScopedLock al(async_lock_);
+                    tt::SysvScopedLock al(async_lock_);
                     spawning_gate_ = gate;
                 }
                 new_th = thread_start(async_run_main, gate);
                 if (!new_th) {
                     {
-                        tt::ScopedLock al(async_lock_);
+                        tt::SysvScopedLock al(async_lock_);
                         spawning_gate_ = nullptr;
                     }
                     gate->g = nullptr;
@@ -3453,7 +3454,7 @@ public:
                     async_gate_ = gate;
                     have_thread = true;
                 }
-                tt::ScopedLock al(async_lock_);
+                tt::SysvScopedLock al(async_lock_);
                 spawning_gate_ = nullptr;
                 async_spawning_ = false;
                 spawn_undo.end();
@@ -3470,7 +3471,7 @@ public:
         drain_abandoned_boxes();
         if (!have_thread) return start_filters(default_start(), gen);   /* no worker: run at once */
         {
-            tt::ScopedLock al(async_lock_);
+            tt::SysvScopedLock al(async_lock_);
             if (gen == run_gen_) run_pending_ = true;
             pthread_cond_broadcast(&async_cond_);
         }
@@ -3481,7 +3482,7 @@ public:
     bool runs_already()
     {
         tt::CallLock l(&lock_);
-        tt::ScopedLock al(async_lock_);
+        tt::SysvScopedLock al(async_lock_);
         return state_ == State_Running && want_ == State_Running;
     }
     /* IMediaControl::Run: pause first; while a filter is still cueing, S_FALSE and the filters run later */
@@ -3517,7 +3518,7 @@ public:
                 tt::CallLock l(&lock_);
                 if (state_ == State_Running && !started_) {
                     set_state(State_Paused);
-                    tt::ScopedLock al(async_lock_);
+                    tt::SysvScopedLock al(async_lock_);
                     if (want_ == State_Running && run_gen_ == gen) want_ = State_Paused;
                 }
                 return E_OUTOFMEMORY;
@@ -3573,7 +3574,7 @@ public:
         Pin pin(this);
         {
             tt::CallLock l(&lock_);
-            tt::ScopedLock al(async_lock_);
+            tt::SysvScopedLock al(async_lock_);
             if (state_ == State_Stopped && !changing_elsewhere_locked()) return S_OK;
         }
         cancel_run(State_Stopped);
@@ -3622,7 +3623,7 @@ public:
          * lock_, so async_run_main can finish. */
         {
             const uint64_t start_deadline = std::max(deadline, now0 + 10000000);
-            tt::ScopedLock al(async_lock_);
+            tt::SysvScopedLock al(async_lock_);
             bool on_async = async_tid_set_ && async_tid_ == tt_fiber_id();
             const bool in_sent = in_sent_message();   /* that can be from the filter's Run, which waits for this very handler */
             while (!on_async) {
@@ -3666,7 +3667,7 @@ public:
     {
         HWND hwnd; LONG msg; LONG_PTR inst; bool notify;
         {
-            tt::ScopedLock l(ev_lock_);
+            tt::SysvScopedLock l(ev_lock_);
             if (code == EC_COMPLETE || code == EC_ERRORABORT || code == EC_USERABORT) {
                 if (!completion_ || completion_consumed_) { completion_ = code; completion_consumed_ = false; }
             }
@@ -3691,7 +3692,7 @@ public:
                 if (__atomic_load_n(&state_, __ATOMIC_ACQUIRE) != State_Running) return;
                 bool all;
                 {
-                    tt::ScopedLock l(ev_lock_);
+                    tt::SysvScopedLock l(ev_lock_);
                     /* only the renderers counted at the start, each once (bug: any filter's EC_COMPLETE,
                      * such as a one-shot Sample Grabber's or an unconnected renderer's, completed the graph early) */
                     bool counted = false;
@@ -4012,7 +4013,7 @@ HRESULT MediaEvent::WaitForCompletion(LONG ms, LONG *code)
         cue_ts.tv_sec += (time_t)(cue_ns / 1000000000ULL);
         cue_ts.tv_nsec = (long)(cue_ns % 1000000000ULL);
         int64_t cue_deadline = (int64_t)cue_ts.tv_sec * 1000000000LL + (int64_t)cue_ts.tv_nsec;
-        tt::ScopedLock al(g->async_lock_);
+        tt::SysvScopedLock al(g->async_lock_);
         while (g->run_pending_ && __atomic_load_n(&g->state_, __ATOMIC_ACQUIRE) == State_Running &&
                !tt_process_only_exiter() && !tt_process_is_terminating()) {
             if (!tt_cond_wait_look(&g->async_cond_, &g->async_lock_, cue_deadline))
@@ -4285,7 +4286,7 @@ HRESULT Seeking::GetCurrentPosition(LONGLONG *cur)
     }
     LONGLONG stop = 0;
     bool complete;
-    { tt::ScopedLock e(g->ev_lock_); complete = g->complete_; }
+    { tt::SysvScopedLock e(g->ev_lock_); complete = g->complete_; }
     if (GetStopPosition(&stop) >= 0 && stop > 0) {
         tt::CallLock l(&g->lock_);
         g->cached_stop_ = stop;

@@ -21,6 +21,7 @@
  * same directory and rules ("named sections" below).
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "util/nested_suspend.h"
 #include "util/handle_rights.h"
 #include "security_internal.h"
@@ -118,7 +119,7 @@ void *relay_main(void *arg)
     for (;;) {
         unsigned nf = 0;
         {
-            tt::ScopedLock l(g->lock);
+            tt::SysvScopedLock l(g->lock);
             auto take = [&](reg_entry &e) {
                 uint32_t s = __atomic_load_n(&e.s->p->seq, __ATOMIC_ACQUIRE);
                 if (s == e.last_seq) return;
@@ -180,7 +181,7 @@ reg_group *find_group(unsigned cap, bool running)
 }
 bool reg_add(tt_object *o, tt_shobj *s)
 {
-    tt::ScopedLock gl(groups_lock);
+    tt::SysvScopedLock gl(groups_lock);
     if (!groups) {
         groups = new (std::nothrow) std::vector<reg_group *>;
         if (!groups) return false;
@@ -206,7 +207,7 @@ bool reg_add(tt_object *o, tt_shobj *s)
     }
     uint32_t prev_refs = 0;
     {
-        tt::ScopedLock l(g->lock);
+        tt::SysvScopedLock l(g->lock);
         unsigned i = g->n;
         g->e[i] = { o, s, __atomic_load_n(&s->p->seq, __ATOMIC_ACQUIRE) };
         prev_refs = __atomic_fetch_add(&s->p->tm_pad, 1u, __ATOMIC_SEQ_CST);
@@ -227,7 +228,7 @@ void reg_remove(tt_shobj *s)
 {
     reg_group *g = (reg_group *)s->group;
     if (!g) return;
-    tt::ScopedLock l(g->lock);
+    tt::SysvScopedLock l(g->lock);
     unsigned i = s->slot, last = g->n - 1;
     if (i != last) { g->e[i] = g->e[last]; g->e[i].s->slot = i; }   /* (entries carry the tt_shobj: o->sh may already be NULL) */
     __atomic_store_n(&g->n, last, __ATOMIC_RELAXED);
@@ -331,7 +332,7 @@ static bool ns_dir_refresh(bool verify_dir, char *dir_out = nullptr, size_t dir_
     const char *pfx = tt_prefix ? tt_prefix : "";
     const uint64_t pidns = tt_pidns_id();
     {
-        tt::ScopedRdLock rl(ns_dir_rwlock);
+        tt::SysvScopedRdLock rl(ns_dir_rwlock);
         if (ns_dir_fast_ok_locked(pfx, pidns, verify_dir)) {
             if (dir_out && dir_cap) {
                 size_t n = ns_dir_len < dir_cap - 1 ? ns_dir_len : dir_cap - 1;
@@ -342,7 +343,7 @@ static bool ns_dir_refresh(bool verify_dir, char *dir_out = nullptr, size_t dir_
             return true;
         }
     }
-    tt::ScopedWrLock wl(ns_dir_rwlock);
+    tt::SysvScopedWrLock wl(ns_dir_rwlock);
     if (ns_dir_fast_ok_locked(pfx, pidns, verify_dir)) {
         if (dir_out && dir_cap) {
             size_t n = ns_dir_len < dir_cap - 1 ? ns_dir_len : dir_cap - 1;
@@ -433,7 +434,7 @@ std::string ns_dir(void)
 bool tt_shobj_host_path(const char *path)
 {
     if (ns_dir_refresh(false)) {
-        tt::ScopedRdLock rl(ns_dir_rwlock);
+        tt::SysvScopedRdLock rl(ns_dir_rwlock);
         if (ns_dir_real_len)
             return !strncmp(path, ns_dir_real_buf, ns_dir_real_len) && path[ns_dir_real_len] == '/';
     }
@@ -509,7 +510,7 @@ static void ns_discard_cached(int fd, const char *leaf, const char *full_path)
     if (ns_linked(fd)) {
         bool unlinked = false;
         if (leaf) {
-            tt::ScopedRdLock rl(ns_dir_rwlock);
+            tt::SysvScopedRdLock rl(ns_dir_rwlock);
             if (ns_dir_fd >= 0) { unlinkat(ns_dir_fd, leaf, 0); unlinked = true; }
         }
         if (!unlinked && full_path) unlink(full_path);
@@ -526,7 +527,7 @@ static int ns_create_cached(const char *leaf, bool use_cached_dfd, const char *d
     int fd = -1;
     bool used_dfd = false;
     if (use_cached_dfd) {
-        tt::ScopedRdLock rl(ns_dir_rwlock);
+        tt::SysvScopedRdLock rl(ns_dir_rwlock);
         if (ns_dir_fd >= 0) {
             fd = tt_openat_eintr(ns_dir_fd, ".", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
             used_dfd = true;
@@ -538,7 +539,7 @@ static int ns_create_cached(const char *leaf, bool use_cached_dfd, const char *d
         char p[40]; snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
         int lr = -1;
         if (used_dfd) {
-            tt::ScopedRdLock rl(ns_dir_rwlock);
+            tt::SysvScopedRdLock rl(ns_dir_rwlock);
             if (ns_dir_fd >= 0) lr = linkat(AT_FDCWD, p, ns_dir_fd, leaf, AT_SYMLINK_FOLLOW);
             else if (dir && *dir) {
                 char fp[PATH_MAX + 260];
@@ -562,14 +563,14 @@ static int ns_create_cached(const char *leaf, bool use_cached_dfd, const char *d
         char tmp[320];
         snprintf(tmp, sizeof tmp, "%s%s", leaf, sfx);
         {
-            tt::ScopedRdLock rl(ns_dir_rwlock);
+            tt::SysvScopedRdLock rl(ns_dir_rwlock);
             fd = ns_dir_fd >= 0 ? tt_openat_eintr(ns_dir_fd, tmp, O_RDWR | O_CLOEXEC | O_CREAT | O_EXCL, 0600) : (errno = ENOENT, -1);
         }
         if (fd < 0) return -1;
         tt_flock_eintr_blocked(fd, LOCK_EX);
         int r = -1, e = ENOENT;
         {
-            tt::ScopedRdLock rl(ns_dir_rwlock);
+            tt::SysvScopedRdLock rl(ns_dir_rwlock);
             if (ns_dir_fd >= 0) {
                 r = linkat(ns_dir_fd, tmp, ns_dir_fd, leaf, 0);
                 e = errno;
@@ -635,7 +636,7 @@ static int ns_open_cached(const char *leaf, bool use_cached_dfd, const char *dir
     for (int attempt = 0; attempt < 10000; attempt++) {
         int fd = -1;
         if (use_cached_dfd) {
-            tt::ScopedRdLock rl(ns_dir_rwlock);
+            tt::SysvScopedRdLock rl(ns_dir_rwlock);
             if (ns_dir_fd >= 0) fd = tt_openat_eintr(ns_dir_fd, leaf, O_RDWR | O_CLOEXEC);
             else if (full_path()) fd = tt_open_eintr(full_path(), O_RDWR | O_CLOEXEC);
             else { errno = ENOENT; fd = -1; }
@@ -759,7 +760,7 @@ static DWORD alive_token(void)
     int err = 0;
     bool published = false;
     {
-        tt::ScopedLock l(alive_init);
+        tt::SysvScopedLock l(alive_init);
         if (alive_fd >= 0) return 0;
         page_pid = (uint32_t)getpid();
         fd = alive_open();
@@ -767,7 +768,7 @@ static DWORD alive_token(void)
             err = errno;
             l.unlock();
             usleep(2000);
-            tt::ScopedLock l2(alive_init);
+            tt::SysvScopedLock l2(alive_init);
             if (alive_fd >= 0) return 0;
             page_pid = (uint32_t)getpid();
             fd = alive_open();
@@ -920,7 +921,7 @@ void tt_shobj_notify(tt_object *o)
     if (__atomic_load_n(&p->tm_pad, __ATOMIC_SEQ_CST) <= 1u) return;
     uint32_t prev_seq = __atomic_fetch_add(&p->seq, 1, __ATOMIC_RELEASE);
     if (reg_group *g = (reg_group *)__atomic_load_n(&s->group, __ATOMIC_ACQUIRE)) {
-        tt::ScopedLock l(g->lock);
+        tt::SysvScopedLock l(g->lock);
         if (s->group == g) {
             reg_entry &e = g->e[s->slot];
             if (e.last_seq == prev_seq) e.last_seq = prev_seq + 1;
@@ -1002,7 +1003,7 @@ static bool ns_held_cached(const char *leaf, bool use_cached_dfd, const char *di
 {
     int fd = -1;
     if (use_cached_dfd) {
-        tt::ScopedRdLock rl(ns_dir_rwlock);
+        tt::SysvScopedRdLock rl(ns_dir_rwlock);
         if (ns_dir_fd >= 0) fd = tt_openat_eintr(ns_dir_fd, leaf, O_RDONLY | O_CLOEXEC);
         else if (dir && *dir) {
             char fp[PATH_MAX + 260];
@@ -1479,7 +1480,7 @@ bool bd_valid(const void *p)
 {
     if (!p) return false;
     {
-        tt::ScopedLock l(g_bd_lock);
+        tt::SysvScopedLock l(g_bd_lock);
         if (!g_bds.count((uintptr_t)p)) return false;
     }
     bd_head h = {};
@@ -1502,7 +1503,7 @@ bool bd_add(void **bd, uint32_t type, const void *data, uint32_t size, bool reje
     }
     bd_head *old_h = nullptr;
     {
-        tt::ScopedLock l(g_bd_lock);
+        tt::SysvScopedLock l(g_bd_lock);
         bd_head *h = (bd_head *)cur;
         uintptr_t h_key = (uintptr_t)h;
         if (!g_bds.count(h_key)) return false;
@@ -1668,7 +1669,7 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool 
     if (!bd_probed) {
         bool known = false;
         if (bd) {
-            tt::ScopedLock l(g_bd_lock);
+            tt::SysvScopedLock l(g_bd_lock);
             known = g_bds.count((uintptr_t)bd) != 0;
         }
         if (!known) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
@@ -1776,7 +1777,7 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool 
     if (have_init_sd) tt_object_sd_set_raw(o, init_sd.data(), init_sd.size());
     bool dup_alias = false;
     {
-        tt::ScopedLock l(pns_lock);
+        tt::SysvScopedLock l(pns_lock);
         if (!n->alias.empty()) {
             for (pns *cur = pns_list; cur; cur = cur->next) {
                 if (cur->alias == n->alias) { dup_alias = true; break; }
@@ -1898,7 +1899,7 @@ static WINAPI HANDLE tt_CreateBoundaryDescriptorW(LPCWSTR name, ULONG flags)
     if (!bd) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     *(bd_head *)bd = { BD_MAGIC, 0, (uint32_t)sizeof(bd_head), flags };
     {
-        tt::ScopedLock l(g_bd_lock);
+        tt::SysvScopedLock l(g_bd_lock);
         if (!tt::try_hash_insert_probe(g_bds)) {
             free(bd);
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -1907,7 +1908,7 @@ static WINAPI HANDLE tt_CreateBoundaryDescriptorW(LPCWSTR name, ULONG flags)
         g_bds.insert((uintptr_t)bd);
     }
     if (!bd_add(&bd, BD_NAME, name_copy.data(), (uint32_t)(len * sizeof(WCHAR)))) {
-        { tt::ScopedLock l(g_bd_lock); g_bds.erase((uintptr_t)bd); }
+        { tt::SysvScopedLock l(g_bd_lock); g_bds.erase((uintptr_t)bd); }
         free(bd);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return NULL;

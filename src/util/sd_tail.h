@@ -33,45 +33,9 @@ constexpr size_t TT_SD_MAX = 0x20100;   /* the longest one: a SACL and a DACL of
  * its bytes, as tt_object::sd has them */
 inline constexpr struct { DWORD n; BYTE sd[28]; } TT_SD_NOBODY = { 28, { 1, 0, 0x04, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0, 2, 0, 8, 0, 0, 0, 0, 0 } };
 
-/* 64 cacheline-padded stripes keyed by (fd, at): unrelated objects never stall on another object's
- * F_OFD_SETLKW or 128 KiB I/O, and concurrent intra-process readers on the same (fd, at) share a single
- * OFD F_RDLCK via refcount so one reader's F_UNLCK never drops the kernel lock under another reader. */
-struct alignas(64) tt_sd_tail_stripe {
-    pthread_rwlock_t rw = PTHREAD_RWLOCK_INITIALIZER;
-    pthread_mutex_t rd_mu = PTHREAD_MUTEX_INITIALIZER;
-    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-    uint64_t next_gen = 0;
-    struct rd_entry {
-        int fd;
-        off_t at;
-        uint64_t gen;
-        uint32_t refs;
-        uint32_t waiters;
-        bool acquiring;
-        bool ok;
-    };
-    std::vector<rd_entry> readers;
-};
-static_assert(alignof(tt_sd_tail_stripe) >= 64 && (sizeof(tt_sd_tail_stripe) % 64) == 0);
-inline tt_sd_tail_stripe tt_sd_tail_stripes[64];
-
-static inline tt_sd_tail_stripe &tt_sd_tail_stripe_for(int fd, off_t at)
-{
-    uint64_t h = ((uint64_t)(uint32_t)fd * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)at * 0xbf58476d1ce4e5b9ULL);
-    return tt_sd_tail_stripes[(size_t)((h ^ (h >> 32)) & 63u)];
-}
-static inline void tt_sd_tail_rdlock_ns(pthread_rwlock_t *l)
-{
-    tt_nosuspend_enter();
-    if (__builtin_expect(pthread_rwlock_tryrdlock(l) != 0, 0)) {
-        tt_nosuspend_enter();
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        tt_promote_nested_suspend();
-        pthread_rwlock_rdlock(l);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        tt_nosuspend_leave();
-    }
-}
+/* 64 cacheline-padded stripes keyed by (fd, at) live out-of-line in security_objects.cpp so all
+ * includers share one non-COMDAT tt_sd_tail_lock ctor/dtor definition. */
+struct tt_sd_tail_stripe;
 
 struct tt_sd_tail_lock {
     tt_sd_tail_stripe *st;
@@ -79,110 +43,10 @@ struct tt_sd_tail_lock {
     uint64_t rd_gen;
     bool is_wr;
     bool ok;
-    bool set(int cmd, short type)
-    {
-        struct flock fl = {};
-        fl.l_type = type; fl.l_whence = SEEK_SET; fl.l_start = at; fl.l_len = 1;
-        int r;
-        do r = fcntl(fd, cmd, &fl); while (r < 0 && errno == EINTR);
-        return r == 0;
-    }
-    bool set_blocking(short type)
-    {
-        tt_nosuspend_enter();
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        tt_promote_nested_suspend();
-        bool r = set(F_OFD_SETLKW, type);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        tt_nosuspend_leave();
-        return r;
-    }
-    static size_t find_gen(const std::vector<tt_sd_tail_stripe::rd_entry> &v, uint64_t g)
-    {
-        for (size_t i = 0; i < v.size(); i++) if (v[i].gen == g) return i;
-        return ~(size_t)0;
-    }
-    tt_sd_tail_lock(int f, off_t a, short type)
-        : st(&tt_sd_tail_stripe_for(f, a)), fd(f), at(a), rd_gen(0), is_wr(type == F_WRLCK), ok(false)
-    {
-        if (is_wr) {
-            tt::tt_rwlock_wrlock_ns(&st->rw);
-            ok = set_blocking(F_WRLCK);
-            return;
-        }
-        tt_sd_tail_rdlock_ns(&st->rw);
-        bool acquire = false;
-        {
-            tt::SysvScopedLock l(st->rd_mu);
-            size_t idx = ~(size_t)0;
-            for (size_t i = 0; i < st->readers.size(); i++) {
-                const auto &e = st->readers[i];
-                if (e.fd == fd && e.at == at && (e.acquiring || e.ok)) { idx = i; break; }
-            }
-            if (idx != ~(size_t)0) {
-                auto &e = st->readers[idx];
-                e.refs++;
-                rd_gen = e.gen;
-                while (idx < st->readers.size() && st->readers[idx].acquiring) {
-                    st->readers[idx].waiters++;
-                    tt_nosuspend_enter();
-                    tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                    tt_promote_nested_suspend();
-                    pthread_cond_wait(&st->cv, &st->rd_mu);
-                    __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-                    tt_nosuspend_leave();
-                    idx = find_gen(st->readers, rd_gen);
-                    if (idx == ~(size_t)0) break;
-                    st->readers[idx].waiters--;
-                }
-                if (idx != ~(size_t)0) {
-                    ok = st->readers[idx].ok;
-                    if (!ok) {
-                        if (--st->readers[idx].refs == 0) st->readers.erase(st->readers.begin() + (ptrdiff_t)idx);
-                        rd_gen = 0;
-                    }
-                }
-            } else {
-                if (!tt::try_vec_grow(st->readers, st->readers.size() + 1)) {
-                    ok = false;
-                } else {
-                    if (!++st->next_gen) ++st->next_gen;
-                    rd_gen = st->next_gen;
-                    st->readers.push_back({ fd, at, rd_gen, 1u, 0u, true, false });
-                    acquire = true;
-                }
-            }
-        }
-        if (acquire) {
-            bool got = set_blocking(F_RDLCK);
-            tt::SysvScopedLock l(st->rd_mu);
-            size_t idx = find_gen(st->readers, rd_gen);
-            if (idx != ~(size_t)0) {
-                st->readers[idx].acquiring = false;
-                st->readers[idx].ok = got;
-                if (st->readers[idx].waiters) pthread_cond_broadcast(&st->cv);
-                if (!got) {
-                    if (--st->readers[idx].refs == 0) st->readers.erase(st->readers.begin() + (ptrdiff_t)idx);
-                    rd_gen = 0;
-                }
-            }
-            ok = got;
-        }
-    }
-    ~tt_sd_tail_lock()
-    {
-        if (is_wr) {
-            if (ok) set(F_OFD_SETLK, F_UNLCK);
-        } else if (ok && rd_gen) {
-            tt::SysvScopedLock l(st->rd_mu);
-            size_t idx = find_gen(st->readers, rd_gen);
-            if (idx != ~(size_t)0 && --st->readers[idx].refs == 0) {
-                st->readers.erase(st->readers.begin() + (ptrdiff_t)idx);
-                set(F_OFD_SETLK, F_UNLCK);
-            }
-        }
-        tt::tt_rwlock_unlock_ns(&st->rw);
-    }
+    bool set(int cmd, short type);
+    bool set_blocking(short type);
+    tt_sd_tail_lock(int f, off_t a, short type);
+    ~tt_sd_tail_lock();
     tt_sd_tail_lock(const tt_sd_tail_lock &) = delete;
     tt_sd_tail_lock &operator=(const tt_sd_tail_lock &) = delete;
 };

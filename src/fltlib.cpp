@@ -10,6 +10,7 @@
  *    and full guest pointer probing.
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "util/ascii.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -220,7 +221,7 @@ HRESULT probe_write_req(void *p, size_t n)
     return tt_probe_write(p, n) ? HR_OK : HR_NOACCESS;
 }
 
-HRESULT probe_write_buf(void *p, DWORD sz)
+[[gnu::always_inline]] inline HRESULT probe_write_buf(void *p, DWORD sz)
 {
     if (!sz) return HR_OK;
     if (!p) return HR_INVALID_PARAMETER;
@@ -447,7 +448,7 @@ flt_handle *lookup_handle_locked(flt_state &s, HANDLE h, flt_handle_kind kind)
 HRESULT close_handle(HANDLE h, flt_handle_kind kind)
 {
     flt_state &s = state();
-    tt::ScopedLock l(s.lock);
+    tt::SysvScopedLock l(s.lock);
     if (!h || h == INVALID_HANDLE_VALUE) return HR_INVALID_HANDLE;
     auto it = s.handles.find((uintptr_t)h);
     if (it == s.handles.end() || it->second->kind != kind) return HR_INVALID_HANDLE;
@@ -699,7 +700,7 @@ static WINAPI HRESULT tt_FilterUnload(LPCWSTR lpFilterName)
     HRESULT hr = read_guest_wstr(lpFilterName, name);
     if (hr != HR_OK) return hr;
     flt_state &s = state();
-    tt::ScopedLock l(s.lock);
+    tt::SysvScopedLock l(s.lock);
     auto it = std::find_if(s.filters.begin(), s.filters.end(), [&](const filter_record &f) { return u16_ieq(f.name, name); });
     if (it == s.filters.end()) return HR_FLT_FILTER_NOT_FOUND;
     s.instances.erase(std::remove_if(s.instances.begin(), s.instances.end(),
@@ -737,7 +738,7 @@ static WINAPI HRESULT tt_FilterAttachAtAltitude(LPCWSTR lpFilterName, LPCWSTR lp
 
     flt_state &s = state();
     {
-        tt::ScopedLock l(s.lock);
+        tt::SysvScopedLock l(s.lock);
         auto fit = std::find_if(s.filters.begin(), s.filters.end(), [&](const filter_record &f) { return u16_ieq(f.name, fname); });
         if (fit == s.filters.end()) return HR_FLT_FILTER_NOT_FOUND;
 
@@ -797,7 +798,7 @@ static WINAPI HRESULT tt_FilterDetach(LPCWSTR lpFilterName, LPCWSTR lpVolumeName
     std::u16string canon_vol = to_u16(tt_fp::nt_volume(drive));
 
     flt_state &s = state();
-    tt::ScopedLock l(s.lock);
+    tt::SysvScopedLock l(s.lock);
     auto fit = std::find_if(s.filters.begin(), s.filters.end(), [&](const filter_record &f) { return u16_ieq(f.name, fname); });
     if (fit == s.filters.end()) return HR_FLT_FILTER_NOT_FOUND;
 
@@ -845,7 +846,7 @@ static WINAPI HRESULT tt_FilterSendMessage(HANDLE hPort, LPVOID lpInBuffer, DWOR
     if (hr != HR_OK) return hr;
 
     flt_state &s = state();
-    tt::ScopedLock l(s.lock);
+    tt::SysvScopedLock l(s.lock);
     if (!lookup_handle_locked(s, hPort, flt_handle_kind::comm_port)) return HR_INVALID_HANDLE;
     return HR_FILE_NOT_FOUND;
 }
@@ -861,7 +862,7 @@ static WINAPI HRESULT tt_FilterGetMessage(HANDLE hPort, void *lpMessageBuffer, D
     }
 
     flt_state &s = state();
-    tt::ScopedLock l(s.lock);
+    tt::SysvScopedLock l(s.lock);
     if (!lookup_handle_locked(s, hPort, flt_handle_kind::comm_port)) return HR_INVALID_HANDLE;
     return HR_NO_MORE_ITEMS;
 }
@@ -873,7 +874,7 @@ static WINAPI HRESULT tt_FilterReplyMessage(HANDLE hPort, void *lpReplyBuffer, D
     if (hr != HR_OK) return hr;
 
     flt_state &s = state();
-    tt::ScopedLock l(s.lock);
+    tt::SysvScopedLock l(s.lock);
     if (!lookup_handle_locked(s, hPort, flt_handle_kind::comm_port)) return HR_INVALID_HANDLE;
     return HR_FILE_NOT_FOUND;
 }
@@ -893,7 +894,7 @@ static WINAPI HRESULT tt_FilterCreate(LPCWSTR lpFilterName, HANDLE *hFilter)
     HANDLE out_h = INVALID_HANDLE_VALUE;
     flt_state &s = state();
     {
-        tt::ScopedLock l(s.lock);
+        tt::SysvScopedLock l(s.lock);
         auto it = std::find_if(s.filters.begin(), s.filters.end(), [&](const filter_record &f) { return u16_ieq(f.name, name); });
         if (it == s.filters.end()) return HR_FLT_FILTER_NOT_FOUND;
         h->kind = flt_handle_kind::filter;
@@ -926,7 +927,7 @@ static WINAPI HRESULT tt_FilterGetInformation(HANDLE hFilter, DWORD dwInformatio
     std::vector<uint8_t> raw;
     flt_state &s = state();
     {
-        tt::ScopedLock l(s.lock);
+        tt::SysvScopedLock l(s.lock);
         flt_handle *fh = lookup_handle_locked(s, hFilter, flt_handle_kind::filter);
         if (!fh) return HR_INVALID_HANDLE;
         auto it = std::find_if(s.filters.begin(), s.filters.end(), [&](const filter_record &f) { return u16_ieq(f.name, fh->name); });
@@ -954,7 +955,7 @@ static WINAPI HRESULT tt_FilterFindFirst(DWORD dwInformationClass, LPVOID lpBuff
     std::vector<filter_record> snap;
     flt_state &s = state();
     {
-        tt::ScopedLock l(s.lock);
+        tt::SysvScopedLock l(s.lock);
         if (s.filters.empty()) return HR_NO_MORE_ITEMS;
         hr = serialize_filter_local(s.filters[0], count_filter_instances_locked(s, s.filters[0].name), dwInformationClass, raw);
         if (hr != HR_OK) return hr;
@@ -976,7 +977,7 @@ static WINAPI HRESULT tt_FilterFindFirst(DWORD dwInformationClass, LPVOID lpBuff
     h->index = 1;
     HANDLE out_h = INVALID_HANDLE_VALUE;
     {
-        tt::ScopedLock l(s.lock);
+        tt::SysvScopedLock l(s.lock);
         out_h = alloc_handle_locked(s, std::move(h));
         if (out_h == INVALID_HANDLE_VALUE) return HR_NOT_ENOUGH_MEMORY;
     }
@@ -1000,7 +1001,7 @@ static WINAPI HRESULT tt_FilterFindNext(HANDLE hFilterFind, DWORD dwInformationC
     std::vector<uint8_t> raw;
     flt_state &s = state();
     {
-        tt::ScopedLock l(s.lock);
+        tt::SysvScopedLock l(s.lock);
         flt_handle *fh = lookup_handle_locked(s, hFilterFind, flt_handle_kind::filter_find);
         if (!fh) return HR_INVALID_HANDLE;
         if (fh->index >= fh->filters.size()) return HR_NO_MORE_ITEMS;
@@ -1051,7 +1052,7 @@ static WINAPI HRESULT tt_FilterVolumeFindFirst(DWORD dwInformationClass, LPVOID 
     HANDLE out_h = INVALID_HANDLE_VALUE;
     flt_state &s = state();
     {
-        tt::ScopedLock l(s.lock);
+        tt::SysvScopedLock l(s.lock);
         out_h = alloc_handle_locked(s, std::move(h));
         if (out_h == INVALID_HANDLE_VALUE) return HR_NOT_ENOUGH_MEMORY;
     }
@@ -1075,7 +1076,7 @@ static WINAPI HRESULT tt_FilterVolumeFindNext(HANDLE hVolumeFind, DWORD dwInform
     std::vector<uint8_t> raw;
     flt_state &s = state();
     {
-        tt::ScopedLock l(s.lock);
+        tt::SysvScopedLock l(s.lock);
         flt_handle *fh = lookup_handle_locked(s, hVolumeFind, flt_handle_kind::volume_find);
         if (!fh) return HR_INVALID_HANDLE;
         if (fh->index >= fh->volumes.size()) return HR_NO_MORE_ITEMS;
@@ -1118,7 +1119,7 @@ static WINAPI HRESULT tt_FilterInstanceCreate(LPCWSTR lpFilterName, LPCWSTR lpVo
     HANDLE out_h = INVALID_HANDLE_VALUE;
     flt_state &s = state();
     {
-        tt::ScopedLock l(s.lock);
+        tt::SysvScopedLock l(s.lock);
         auto fit = std::find_if(s.filters.begin(), s.filters.end(), [&](const filter_record &f) { return u16_ieq(f.name, fname); });
         if (fit == s.filters.end()) return HR_FLT_FILTER_NOT_FOUND;
 
@@ -1161,7 +1162,7 @@ static WINAPI HRESULT tt_FilterInstanceGetInformation(HANDLE hInstance, DWORD dw
     std::vector<uint8_t> raw;
     flt_state &s = state();
     {
-        tt::ScopedLock l(s.lock);
+        tt::SysvScopedLock l(s.lock);
         flt_handle *fh = lookup_handle_locked(s, hInstance, flt_handle_kind::instance);
         if (!fh) return HR_INVALID_HANDLE;
         auto it = std::find_if(s.instances.begin(), s.instances.end(), [&](const filter_instance &inst) {
@@ -1196,7 +1197,7 @@ static WINAPI HRESULT tt_FilterInstanceFindFirst(LPCWSTR lpFilterName, DWORD dwI
     std::vector<filter_instance> matched;
     flt_state &s = state();
     {
-        tt::ScopedLock l(s.lock);
+        tt::SysvScopedLock l(s.lock);
         auto fit = std::find_if(s.filters.begin(), s.filters.end(), [&](const filter_record &f) { return u16_ieq(f.name, fname); });
         if (fit == s.filters.end()) return HR_FLT_FILTER_NOT_FOUND;
 
@@ -1220,7 +1221,7 @@ static WINAPI HRESULT tt_FilterInstanceFindFirst(LPCWSTR lpFilterName, DWORD dwI
     h->index = 1;
     HANDLE out_h = INVALID_HANDLE_VALUE;
     {
-        tt::ScopedLock l(s.lock);
+        tt::SysvScopedLock l(s.lock);
         out_h = alloc_handle_locked(s, std::move(h));
         if (out_h == INVALID_HANDLE_VALUE) return HR_NOT_ENOUGH_MEMORY;
     }
@@ -1244,7 +1245,7 @@ static WINAPI HRESULT tt_FilterInstanceFindNext(HANDLE hFilterInstanceFind, DWOR
     std::vector<uint8_t> raw;
     flt_state &s = state();
     {
-        tt::ScopedLock l(s.lock);
+        tt::SysvScopedLock l(s.lock);
         flt_handle *fh = lookup_handle_locked(s, hFilterInstanceFind, flt_handle_kind::instance_find);
         if (!fh) return HR_INVALID_HANDLE;
         if (fh->index >= fh->instances.size()) return HR_NO_MORE_ITEMS;
@@ -1286,7 +1287,7 @@ static WINAPI HRESULT tt_FilterVolumeInstanceFindFirst(LPCWSTR lpVolumeName, DWO
     std::vector<filter_instance> matched;
     flt_state &s = state();
     {
-        tt::ScopedLock l(s.lock);
+        tt::SysvScopedLock l(s.lock);
         for (const auto &inst : s.instances) {
             if (!u16_ieq(inst.volume_name, canon_vol)) continue;
             filter_instance copy;
@@ -1307,7 +1308,7 @@ static WINAPI HRESULT tt_FilterVolumeInstanceFindFirst(LPCWSTR lpVolumeName, DWO
     h->index = 1;
     HANDLE out_h = INVALID_HANDLE_VALUE;
     {
-        tt::ScopedLock l(s.lock);
+        tt::SysvScopedLock l(s.lock);
         out_h = alloc_handle_locked(s, std::move(h));
         if (out_h == INVALID_HANDLE_VALUE) return HR_NOT_ENOUGH_MEMORY;
     }
@@ -1331,7 +1332,7 @@ static WINAPI HRESULT tt_FilterVolumeInstanceFindNext(HANDLE hVolumeInstanceFind
     std::vector<uint8_t> raw;
     flt_state &s = state();
     {
-        tt::ScopedLock l(s.lock);
+        tt::SysvScopedLock l(s.lock);
         flt_handle *fh = lookup_handle_locked(s, hVolumeInstanceFind, flt_handle_kind::vol_instance_find);
         if (!fh) return HR_INVALID_HANDLE;
         if (fh->index >= fh->instances.size()) return HR_NO_MORE_ITEMS;
