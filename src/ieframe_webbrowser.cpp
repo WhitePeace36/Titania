@@ -26,6 +26,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_cold.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/file_url.h"
 #include "util/guest_copy.h"
@@ -1096,17 +1097,39 @@ static void release_unk_safe(void *p) { tt::com_release_safe(static_cast<tt::IUn
 static void free_bstr_ie(void *p) { tt_SysFreeString(static_cast<WCHAR *>(p)); }
 
 static WCHAR *alloc_bstr(const std::u16string &s) { return tt_alloc_bstr(s); }
-static inline HRESULT publish_bstr(WCHAR **out, WCHAR *b, HRESULT ok_hr = S_OK)
+static inline __attribute__((always_inline)) bool ie_poke_u16(void *dst, uint16_t v)
+{
+    uintptr_t a = (uintptr_t)dst;
+    return a != 0u && a + sizeof(uint16_t) - 1u >= a && tt_probe_poke_u16(dst, v);
+}
+template <class T> static inline __attribute__((always_inline)) bool ie_poke_u32(T *dst, T v)
+{
+    static_assert(sizeof(T) == sizeof(uint32_t));
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(dst), static_cast<uint32_t>(v));
+}
+static inline __attribute__((always_inline)) bool ie_poke_u64(void *dst, uint64_t v)
+{
+    uintptr_t a = (uintptr_t)dst;
+    return a != 0u && a + sizeof(uint64_t) - 1u >= a && tt_probe_poke_u64(dst, v);
+}
+template <class T> static inline __attribute__((always_inline)) bool ie_poke_ptr(T **dst, T *v)
+{
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(dst), const_cast<void *>(static_cast<const void *>(v)));
+}
+template <class T> static inline __attribute__((always_inline)) bool ie_poke_intptr(T *dst, T v)
+{
+    static_assert(sizeof(T) == sizeof(void *));
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(dst), reinterpret_cast<void *>(static_cast<uintptr_t>(v)));
+}
+static inline __attribute__((always_inline)) HRESULT publish_bstr(WCHAR **out, WCHAR *b, HRESULT ok_hr = S_OK)
 {
     if (!b) return E_OUTOFMEMORY;
-    if (!tt_poke_copy(out, &b, sizeof(b))) { free_bstr_ie(b); return E_POINTER; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), b)) { free_bstr_ie(b); return E_POINTER; }
     return ok_hr;
 }
-template <class T> static inline HRESULT publish_com_ie(T **out, T *obj)
+template <class T> static inline __attribute__((always_inline)) HRESULT publish_com_ie(T **out, T *obj)
 {
-    if (!obj) return E_OUTOFMEMORY;
-    if (!tt_poke_copy(out, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, obj);
 }
 
 static bool read_guest_wstr(const WCHAR *s, std::u16string &out, size_t max_chars = 32768)
@@ -1589,7 +1612,7 @@ public:
             }
             live_attrs_.insert(ta);
         }
-        if (!tt_probe_poke_copy(ppTypeAttr, &ta, sizeof ta)) {
+        if (!ie_poke_ptr(ppTypeAttr, ta)) {
             bool owned = false;
             {
                 tt::SysvScopedLock lk(attr_mu_);
@@ -1600,12 +1623,12 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetTypeComp(void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetFuncDesc(UINT, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetVarDesc(UINT, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetNames(LONG, WCHAR **, UINT, UINT *pc) override { if (pc && tt_mem_writable(pc, sizeof(*pc))) *pc = 0; return E_NOTIMPL; }
-    HRESULT WINAPI GetRefTypeOfImplType(UINT, DWORD *p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = 0; return E_NOTIMPL; }
-    HRESULT WINAPI GetImplTypeFlags(UINT, int *p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = 0; return E_NOTIMPL; }
+    HRESULT WINAPI GetTypeComp(void **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
+    HRESULT WINAPI GetFuncDesc(UINT, void **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
+    HRESULT WINAPI GetVarDesc(UINT, void **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
+    HRESULT WINAPI GetNames(LONG, WCHAR **, UINT, UINT *pc) override { if (pc) (void)ie_poke_u32(pc, 0u); return E_NOTIMPL; }
+    HRESULT WINAPI GetRefTypeOfImplType(UINT, DWORD *p) override { if (p) (void)ie_poke_u32(p, (DWORD)0); return E_NOTIMPL; }
+    HRESULT WINAPI GetImplTypeFlags(UINT, int *p) override { if (p) (void)ie_poke_u32(p, 0); return E_NOTIMPL; }
     HRESULT WINAPI GetIDsOfNames(WCHAR **names, UINT n, LONG *ids) override
     {
         return tt::disp_get_ids(kWebBrowserTable, names, n, ids);
@@ -1628,14 +1651,14 @@ public:
     }
     HRESULT WINAPI GetDocumentation(LONG, WCHAR **, WCHAR **, DWORD *, WCHAR **) override { return E_NOTIMPL; }
     HRESULT WINAPI GetDllEntry(LONG, int, WCHAR **, WCHAR **, WORD *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetRefTypeInfo(DWORD, ITypeInfo_ie **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI AddressOfMember(LONG, int, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetMops(LONG, WCHAR **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetRefTypeInfo(DWORD, ITypeInfo_ie **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
+    HRESULT WINAPI AddressOfMember(LONG, int, void **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
+    HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
+    HRESULT WINAPI GetMops(LONG, WCHAR **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
     HRESULT WINAPI GetContainingTypeLib(void **pp, UINT *pi) override
     {
-        if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr;
-        if (pi && tt_mem_writable(pi, sizeof(*pi))) *pi = 0;
+        if (pp) (void)tt::com_clear(pp);
+        if (pi) (void)ie_poke_u32(pi, 0u);
         return E_NOTIMPL;
     }
     void WINAPI ReleaseTypeAttr(TYPEATTR_ie *pTypeAttr) override
@@ -1676,22 +1699,19 @@ public:
     HRESULT WINAPI Next(ULONG celt, OLEVERB_ie *rgelt, ULONG *pceltFetched) override
     {
         if (celt == 0) {
-            if (pceltFetched && tt_mem_writable(pceltFetched, sizeof(*pceltFetched))) *pceltFetched = 0;
+            if (pceltFetched) (void)ie_poke_u32(pceltFetched, (ULONG)0);
             return S_OK;
         }
         if (!rgelt || !tt_mem_writable(rgelt, sizeof(OLEVERB_ie))) return E_POINTER;
         if (pceltFetched && !tt_mem_writable(pceltFetched, sizeof(*pceltFetched))) return E_POINTER;
         if (idx_ >= 6) {
-            if (pceltFetched) *pceltFetched = 0;
+            if (pceltFetched && !ie_poke_u32(pceltFetched, (ULONG)0)) return E_POINTER;
             return S_FALSE;
         }
         OLEVERB_ie v{};
         v.lVerb = kVerbs[idx_];
         if (!tt_poke_copy(rgelt, &v, sizeof(v))) return E_POINTER;
-        if (pceltFetched) {
-            ULONG f = (idx_ < 5) ? 0u : 1u;
-            if (!tt_poke_copy(pceltFetched, &f, sizeof(f))) return E_POINTER;
-        }
+        if (pceltFetched && !ie_poke_u32(pceltFetched, (ULONG)((idx_ < 5) ? 0u : 1u))) return E_POINTER;
         idx_++;
         return S_OK;
     }
@@ -1715,8 +1735,8 @@ public:
         if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
         return qi(g, out, { &IID_IDispatch_ie, &IID_IShellUIHelper_ie });
     }
-    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { if (!pct || !tt_mem_writable(pct, sizeof(*pct))) return E_POINTER; *pct = 0; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT, DWORD, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { return ie_poke_u32(pct, 0u) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetTypeInfo(UINT, DWORD, void **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, DWORD, LONG *ids) override
     {
         return tt::disp_get_ids(kShellUIHelperTable, names, n, ids);
@@ -1733,7 +1753,7 @@ public:
     HRESULT WINAPI AddFavorite(WCHAR *, VAR_ie *) override { return E_NOTIMPL; }
     HRESULT WINAPI AddChannel(WCHAR *) override { return E_NOTIMPL; }
     HRESULT WINAPI AddDesktopComponent(WCHAR *, WCHAR *, VAR_ie *, VAR_ie *, VAR_ie *, VAR_ie *) override { return E_NOTIMPL; }
-    HRESULT WINAPI IsSubscribed(WCHAR *, int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = VARIANT_FALSE_ie; return S_OK; }
+    HRESULT WINAPI IsSubscribed(WCHAR *, int16_t *p) override { return ie_poke_u16(p, (uint16_t)VARIANT_FALSE_ie) ? S_OK : E_POINTER; }
     HRESULT WINAPI NavigateAndFind(WCHAR *, WCHAR *, VAR_ie *) override { return E_NOTIMPL; }
     HRESULT WINAPI ImportExportFavorites(int16_t, WCHAR *) override { return E_NOTIMPL; }
     HRESULT WINAPI AutoCompleteSaveForm(VAR_ie *) override { return E_NOTIMPL; }
@@ -1873,14 +1893,11 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         explicit InnerUnk(WebBrowserImpl *s) : self_(s) {}
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
         {
-            if (!tt_probe_out_ptr(out)) return E_POINTER;
+            if (!tt::com_clear(out)) return E_POINTER;
             GUID g{};
             if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
-            if (g == IID_IUnknown) {
-                self_->inner_addref();
-                *out = static_cast<tt::IUnknown *>(this);
-                return S_OK;
-            }
+            if (g == IID_IUnknown)
+                return tt::com_publish(out, static_cast<tt::IUnknown *>(this), this);
             return self_->inner_qi(g, out);
         }
         ULONG WINAPI AddRef() override { return self_->inner_addref(); }
@@ -2698,7 +2715,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 tt::CallRefs refs;
                 auto *h = snap_guest(refs, o->mu_, o->host_ui_);
                 if (h && tt_probe_com_iface(h, 14, true)) { tt::AppCall app; return h->GetOptionKeyPath(pchKey, dw); }
-                if (pchKey && tt_mem_writable(pchKey, sizeof(*pchKey))) *pchKey = nullptr;
+                if (pchKey) (void)tt::com_clear(pchKey);
                 return S_FALSE;
             }
             HRESULT WINAPI GetDropTarget(void *a, void **b) override
@@ -2707,12 +2724,12 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 tt::CallRefs refs;
                 auto *h = snap_guest(refs, o->mu_, o->host_ui_);
                 if (h && tt_probe_com_iface(h, 15, true)) { tt::AppCall app; return h->GetDropTarget(a, b); }
-                if (b && tt_mem_writable(b, sizeof(*b))) *b = nullptr;
+                if (b) (void)tt::com_clear(b);
                 return E_NOTIMPL;
             }
             HRESULT WINAPI GetExternal(IDispatch_ie **ppDispatch) override
             {
-                if (!tt_probe_out_ptr((void **)ppDispatch)) return E_POINTER;
+                if (!tt::com_clear(ppDispatch)) return E_POINTER;
                 tt::SelfPin<InnerUnk> pin(&o->inner_);
                 tt::CallRefs refs;
                 auto *h = snap_guest(refs, o->mu_, o->host_ui_);
@@ -2720,10 +2737,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                     tt::AppCall app;
                     return h->GetExternal(ppDispatch);
                 }
-                auto *sh = new (std::nothrow) ShellUIHelperObj();
-                if (!sh) return E_OUTOFMEMORY;
-                *ppDispatch = sh;
-                return S_OK;
+                return tt::com_publish_owned(ppDispatch, static_cast<IDispatch_ie *>(new (std::nothrow) ShellUIHelperObj()));
             }
             HRESULT WINAPI TranslateUrl(DWORD a, WCHAR *b, WCHAR **c) override
             {
@@ -2731,7 +2745,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 tt::CallRefs refs;
                 auto *h = snap_guest(refs, o->mu_, o->host_ui_);
                 if (h && tt_probe_com_iface(h, 17, true)) { tt::AppCall app; return h->TranslateUrl(a, b, c); }
-                if (c && tt_mem_writable(c, sizeof(*c))) *c = nullptr;
+                if (c) (void)tt::com_clear(c);
                 return S_FALSE;
             }
             HRESULT WINAPI FilterDataObject(IDataObject_ie *a, IDataObject_ie **b) override
@@ -2740,7 +2754,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 tt::CallRefs refs;
                 auto *h = snap_guest(refs, o->mu_, o->host_ui_);
                 if (h && tt_probe_com_iface(h, 18, true)) { tt::AppCall app; return h->FilterDataObject(a, b); }
-                if (b && tt_mem_writable(b, sizeof(*b))) *b = nullptr;
+                if (b) (void)tt::com_clear(b);
                 return S_FALSE;
             }
             HRESULT WINAPI GetOverrideKeyPath(WCHAR **pchKey, DWORD dw) override
@@ -2749,7 +2763,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 tt::CallRefs refs;
                 auto *h2 = snap_guest(refs, o->mu_, o->host_ui2_);
                 if (h2 && tt_probe_com_iface(h2, 19, true)) { tt::AppCall app; return h2->GetOverrideKeyPath(pchKey, dw); }
-                if (pchKey && tt_mem_writable(pchKey, sizeof(*pchKey))) *pchKey = nullptr;
+                if (pchKey) (void)tt::com_clear(pchKey);
                 return S_FALSE;
             }
         } ui_;
@@ -2762,7 +2776,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             ULONG WINAPI Release() override { return o->Release(); }
             HRESULT WINAPI ShowMessage(HWND, WCHAR *, WCHAR *, DWORD, WCHAR *, DWORD, LRESULT *r) override
             {
-                if (r && tt_mem_writable(r, sizeof(*r))) *r = 0;
+                if (r) (void)ie_poke_intptr(r, (LRESULT)0);
                 return S_FALSE;
             }
             HRESULT WINAPI ShowHelp(HWND, WCHAR *, UINT, DWORD, POINT_ie, IDispatch_ie *) override { return S_FALSE; }
@@ -2776,7 +2790,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             ULONG WINAPI Release() override { return o->Release(); }
             HRESULT WINAPI OnControlInfoChanged() override { return E_NOTIMPL; }
             HRESULT WINAPI LockInPlaceActive(BOOL) override { return E_NOTIMPL; }
-            HRESULT WINAPI GetExtendedControl(IDispatch_ie **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+            HRESULT WINAPI GetExtendedControl(IDispatch_ie **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
             HRESULT WINAPI TransformCoords(void *, void *, DWORD) override { return E_NOTIMPL; }
             HRESULT WINAPI TranslateAccelerator(MSG_ie *pMsg, DWORD grfModifiers) override
             {
@@ -2821,10 +2835,10 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             HRESULT WINAPI EnableModelessSB(BOOL) override { return S_OK; }
             HRESULT WINAPI TranslateAcceleratorSB(MSG_ie *, WORD) override { return S_FALSE; }
             HRESULT WINAPI BrowseObject(const void *, UINT) override { return E_NOTIMPL; }
-            HRESULT WINAPI GetViewStateStream(DWORD, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
-            HRESULT WINAPI GetControlWindow(UINT, HWND *p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-            HRESULT WINAPI SendControlMsg(UINT, UINT, WPARAM, LPARAM, LRESULT *p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = 0; return E_NOTIMPL; }
-            HRESULT WINAPI QueryActiveShellView(void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+            HRESULT WINAPI GetViewStateStream(DWORD, void **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
+            HRESULT WINAPI GetControlWindow(UINT, HWND *p) override { if (p) (void)tt::com_clear(p); return E_NOTIMPL; }
+            HRESULT WINAPI SendControlMsg(UINT, UINT, WPARAM, LPARAM, LRESULT *p) override { if (p) (void)ie_poke_intptr(p, (LRESULT)0); return E_NOTIMPL; }
+            HRESULT WINAPI QueryActiveShellView(void **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
             HRESULT WINAPI OnViewWindowActive(void *) override { return S_OK; }
             HRESULT WINAPI SetToolbarItems(void *, UINT, UINT) override { return E_NOTIMPL; }
         } sb_;
@@ -2850,50 +2864,47 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 std::u16string s;
                 { tt::SysvScopedLock lk(o->mu_); s = o->location_name_; }
                 size_t n = std::min(s.size(), (size_t)(cch - 1));
-                WCHAR nul = 0;
                 if ((n && !tt_poke_copy(buf, s.data(), n * sizeof(WCHAR))) ||
-                    !tt_poke_copy(buf + n, &nul, sizeof(nul)))
+                    !ie_poke_u16(buf + n, 0u))
                     return E_INVALIDARG;
                 return S_OK;
             }
             HRESULT WINAPI GetOleObject(IOleObject_ie **pp) override
             {
-                if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
-                o->AddRef();
-                *pp = &o->ole_obj_;
-                return S_OK;
+                if (!tt::com_clear(pp)) return E_POINTER;
+                return tt::com_publish(pp, &o->ole_obj_, o);
             }
-            HRESULT WINAPI GetTravelLog(void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+            HRESULT WINAPI GetTravelLog(void **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
             HRESULT WINAPI ShowControlWindow(UINT, BOOL) override { return E_NOTIMPL; }
-            HRESULT WINAPI IsControlWindowShown(UINT, BOOL *p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = FALSE; return E_NOTIMPL; }
+            HRESULT WINAPI IsControlWindowShown(UINT, BOOL *p) override { if (p) (void)ie_poke_u32(p, (BOOL)FALSE); return E_NOTIMPL; }
             HRESULT WINAPI IEGetDisplayName(const void *, LPWSTR, UINT) override { return E_NOTIMPL; }
-            HRESULT WINAPI IEParseDisplayName(UINT, LPCWSTR, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+            HRESULT WINAPI IEParseDisplayName(UINT, LPCWSTR, void **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
             HRESULT WINAPI DisplayParseError(HRESULT, LPCWSTR) override { return E_NOTIMPL; }
             HRESULT WINAPI NavigateToPidl(const void *, DWORD) override { return E_NOTIMPL; }
             HRESULT WINAPI SetNavigateState(DWORD) override { return S_OK; }
-            HRESULT WINAPI GetNavigateState(DWORD *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return S_OK; }
-            HRESULT WINAPI NotifyRedirect(void *, const void *, BOOL *p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = FALSE; return E_NOTIMPL; }
+            HRESULT WINAPI GetNavigateState(DWORD *p) override { return ie_poke_u32(p, (DWORD)0) ? S_OK : E_POINTER; }
+            HRESULT WINAPI NotifyRedirect(void *, const void *, BOOL *p) override { if (p) (void)ie_poke_u32(p, (BOOL)FALSE); return E_NOTIMPL; }
             HRESULT WINAPI UpdateWindowList() override { return S_OK; }
             HRESULT WINAPI UpdateBackForwardState() override { return S_OK; }
             HRESULT WINAPI SetFlags(DWORD, DWORD) override { return S_OK; }
-            HRESULT WINAPI GetFlags(DWORD *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return S_OK; }
+            HRESULT WINAPI GetFlags(DWORD *p) override { return ie_poke_u32(p, (DWORD)0) ? S_OK : E_POINTER; }
             HRESULT WINAPI CanNavigateNow() override { return S_OK; }
-            HRESULT WINAPI GetPidl(void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+            HRESULT WINAPI GetPidl(void **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
             HRESULT WINAPI SetReferrer(const void *) override { return E_NOTIMPL; }
             DWORD WINAPI GetBrowserIndex() override { return 0; }
-            HRESULT WINAPI GetBrowserByIndex(DWORD, tt::IUnknown **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+            HRESULT WINAPI GetBrowserByIndex(DWORD, tt::IUnknown **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
             HRESULT WINAPI GetHistoryObject(IOleObject_ie **a, void **b, void **c) override
             {
-                if (a && tt_mem_writable(a, sizeof(*a))) *a = nullptr;
-                if (b && tt_mem_writable(b, sizeof(*b))) *b = nullptr;
-                if (c && tt_mem_writable(c, sizeof(*c))) *c = nullptr;
+                if (a) (void)tt::com_clear(a);
+                if (b) (void)tt::com_clear(b);
+                if (c) (void)tt::com_clear(c);
                 return E_NOTIMPL;
             }
             HRESULT WINAPI SetHistoryObject(IOleObject_ie *, BOOL) override { return E_NOTIMPL; }
             HRESULT WINAPI CacheOLEServer(IOleObject_ie *) override { return E_NOTIMPL; }
             HRESULT WINAPI GetSetCodePage(VAR_ie *, VAR_ie *) override { return E_NOTIMPL; }
             HRESULT WINAPI OnHttpEquiv(void *, BOOL, VAR_ie *, VAR_ie *) override { return S_OK; }
-            HRESULT WINAPI GetPalette(void *p) override { if (p) (void)tt_poke_zero(p, sizeof(void *)); return E_NOTIMPL; }
+            HRESULT WINAPI GetPalette(void *p) override { if (p) (void)tt::com_clear(static_cast<void **>(p)); return E_NOTIMPL; }
             HRESULT WINAPI RegisterWindow(BOOL, int) override { return E_NOTIMPL; }
         } bs_;
 
@@ -2909,7 +2920,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 if (!read_guest_wstr(url, u) || !read_guest_wstr(headers, h)) return E_INVALIDARG;
                 bool cancel = false;
                 o->fire_before_navigate2(u, (LONG)flags, h, cancel);
-                if (pfCancel && tt_mem_writable(pfCancel, sizeof(*pfCancel))) *pfCancel = cancel ? TRUE : FALSE;
+                if (pfCancel) (void)ie_poke_u32(pfCancel, cancel ? TRUE : FALSE);
                 return S_OK;
             }
             HRESULT WINAPI FireNavigateComplete2(void *, DWORD) override { return S_OK; }
@@ -2919,21 +2930,20 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             HRESULT WINAPI UpdateDesktopComponent(void *) override { return E_NOTIMPL; }
             HRESULT WINAPI GetPendingUrl(WCHAR **pp) override
             {
-                if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
+                if (!tt::com_clear(pp)) return E_POINTER;
                 std::u16string u;
                 { tt::SysvScopedLock lk(o->mu_); u = o->pending_url_; }
                 if (u.empty()) return S_FALSE;
                 return publish_bstr(pp, alloc_bstr(u));
             }
             HRESULT WINAPI ActiveElementChanged(void *) override { return S_OK; }
-            HRESULT WINAPI GetUrlSearchComponent(WCHAR **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+            HRESULT WINAPI GetUrlSearchComponent(WCHAR **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
             HRESULT WINAPI IsErrorUrl(LPCWSTR url, BOOL *pf) override
             {
                 if (!pf || !tt_mem_writable(pf, sizeof(*pf))) return E_POINTER;
                 std::u16string u;
-                if (!read_guest_wstr(url, u)) { *pf = FALSE; return E_INVALIDARG; }
-                *pf = starts_with_ci(u, "res://") ? TRUE : FALSE;
-                return S_OK;
+                if (!read_guest_wstr(url, u)) { (void)ie_poke_u32(pf, (BOOL)FALSE); return E_INVALIDARG; }
+                return ie_poke_u32(pf, starts_with_ci(u, "res://") ? TRUE : FALSE) ? S_OK : E_POINTER;
             }
         } dos_;
 
@@ -2945,7 +2955,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             ULONG WINAPI Release() override { return o->Release(); }
             HRESULT WINAPI QueryService(const GUID &guidService, const GUID &riid, void **ppv) override
             {
-                if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+                if (!tt::com_clear(ppv)) return E_POINTER;
                 GUID s{}, r{};
                 if (!tt_probe_guid_ref(guidService, &s) || !tt_probe_guid_ref(riid, &r)) return E_INVALIDARG;
                 if (s == IID_IHlinkFrame_ie || s == IID_IWebBrowserApp_ie || s == IID_ITargetFrame_ie)
@@ -2961,38 +2971,38 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         explicit DocHostTearoff(WebBrowserImpl *w) : o(w), cmd_(w), ui_(w), showui_(w), ctrlsite_(w), sb_(w), bs_(w), dos_(w), sp_(w) {}
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
         {
-            if (!tt_probe_out_ptr(out)) return E_POINTER;
+            if (!tt::com_clear(out)) return E_POINTER;
             GUID g{};
             if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+            void *iface = nullptr;
             if (g == IID_IUnknown || g == IID_IOleClientSite_ie) {
-                *out = static_cast<IOleClientSite_ie *>(this);
+                iface = static_cast<IOleClientSite_ie *>(this);
             } else if (g == IID_IOleCommandTarget_ie) {
-                *out = static_cast<IOleCommandTarget_ie *>(&cmd_);
+                iface = static_cast<IOleCommandTarget_ie *>(&cmd_);
             } else if (g == IID_IDocHostUIHandler_ie || g == IID_IDocHostUIHandler2_ie) {
-                *out = static_cast<IDocHostUIHandler2_ie *>(&ui_);
+                iface = static_cast<IDocHostUIHandler2_ie *>(&ui_);
             } else if (g == IID_IDocHostShowUI_ie) {
-                *out = static_cast<IDocHostShowUI_ie *>(&showui_);
+                iface = static_cast<IDocHostShowUI_ie *>(&showui_);
             } else if (g == IID_IOleControlSite_ie) {
-                *out = static_cast<IOleControlSite_ie *>(&ctrlsite_);
+                iface = static_cast<IOleControlSite_ie *>(&ctrlsite_);
             } else if (g == IID_IShellBrowser_ie) {
-                *out = static_cast<IShellBrowser_ie *>(&sb_);
+                iface = static_cast<IShellBrowser_ie *>(&sb_);
             } else if (g == IID_IBrowserService_ie) {
-                *out = static_cast<IBrowserService_ie *>(&bs_);
+                iface = static_cast<IBrowserService_ie *>(&bs_);
             } else if (g == IID_IDocObjectService_ie) {
-                *out = static_cast<IDocObjectService_ie *>(&dos_);
+                iface = static_cast<IDocObjectService_ie *>(&dos_);
             } else if (g == IID_IServiceProvider_ie) {
-                *out = static_cast<IServiceProvider_ie *>(&sp_);
+                iface = static_cast<IServiceProvider_ie *>(&sp_);
             } else {
                 return E_NOINTERFACE;
             }
-            o->AddRef();
-            return S_OK;
+            return tt::com_publish(out, iface, o);
         }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI SaveObject() override { return E_NOTIMPL; }
-        HRESULT WINAPI GetMoniker(DWORD, DWORD, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI GetContainer(IOleContainer_ie **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOINTERFACE; }
+        HRESULT WINAPI GetMoniker(DWORD, DWORD, void **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
+        HRESULT WINAPI GetContainer(IOleContainer_ie **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOINTERFACE; }
         HRESULT WINAPI ShowObject() override { return S_OK; }
         HRESULT WINAPI OnShowWindow(BOOL) override { return S_OK; }
         HRESULT WINAPI RequestNewObjectLayout() override { return E_NOTIMPL; }
@@ -3003,20 +3013,17 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         explicit WebLocationTearoff(WebBrowserImpl *w) : o(w) {}
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
         {
-            if (!tt_probe_out_ptr(out)) return E_POINTER;
+            if (!tt::com_clear(out)) return E_POINTER;
             GUID g{};
             if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
-            if (g == IID_IUnknown || g == IID_IDispatch_ie || g == IID_IHTMLLocation_ie) {
-                o->AddRef();
-                *out = static_cast<IHTMLLocation_ie *>(this);
-                return S_OK;
-            }
+            if (g == IID_IUnknown || g == IID_IDispatch_ie || g == IID_IHTMLLocation_ie)
+                return tt::com_publish(out, static_cast<IHTMLLocation_ie *>(this), o);
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
-        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = 0; return S_OK; }
-        HRESULT WINAPI GetTypeInfo(UINT, DWORD, void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return ie_poke_u32(n, 0u) ? S_OK : E_POINTER; }
+        HRESULT WINAPI GetTypeInfo(UINT, DWORD, void **p) override { if (p) (void)tt::com_clear(p); return E_NOTIMPL; }
         HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, DWORD, LONG *ids) override
         {
             return tt::disp_get_ids(kHtmlLocationTable, names, n, ids);
@@ -3097,20 +3104,17 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         explicit WebWindowTearoff(WebBrowserImpl *w) : o(w) {}
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
         {
-            if (!tt_probe_out_ptr(out)) return E_POINTER;
+            if (!tt::com_clear(out)) return E_POINTER;
             GUID g{};
             if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
-            if (g == IID_IUnknown || g == IID_IDispatch_ie || g == IID_IHTMLWindow2_ie) {
-                o->AddRef();
-                *out = static_cast<IHTMLWindow2_ie *>(this);
-                return S_OK;
-            }
+            if (g == IID_IUnknown || g == IID_IDispatch_ie || g == IID_IHTMLWindow2_ie)
+                return tt::com_publish(out, static_cast<IHTMLWindow2_ie *>(this), o);
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
-        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = 0; return S_OK; }
-        HRESULT WINAPI GetTypeInfo(UINT, DWORD, void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return ie_poke_u32(n, 0u) ? S_OK : E_POINTER; }
+        HRESULT WINAPI GetTypeInfo(UINT, DWORD, void **p) override { if (p) (void)tt::com_clear(p); return E_NOTIMPL; }
         HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, DWORD, LONG *ids) override
         {
             return tt::disp_get_ids(kHtmlWindowTable, names, n, ids);
@@ -3133,7 +3137,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             return hr;
         }
         HRESULT WINAPI item(VAR_ie *idx, VAR_ie *res) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->item(idx, res); }); }
-        HRESULT WINAPI get_length(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return S_OK; }
+        HRESULT WINAPI get_length(LONG *p) override { return ie_poke_u32(p, (LONG)0) ? S_OK : E_POINTER; }
         HRESULT WINAPI get_frames(void **p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_frames(p); }); }
         HRESULT WINAPI put_defaultStatus(WCHAR *v) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->put_defaultStatus(v); }); }
         HRESULT WINAPI get_defaultStatus(WCHAR **p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_defaultStatus(p); }); }
@@ -3142,15 +3146,13 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HRESULT WINAPI setTimeout(WCHAR *e, LONG ms, VAR_ie *l, LONG *id) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->setTimeout(e, ms, l, id); }); }
         HRESULT WINAPI clearTimeout(LONG id) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->clearTimeout(id); }); }
         HRESULT WINAPI alert(WCHAR *) override { return S_OK; }
-        HRESULT WINAPI confirm(WCHAR *, int16_t *c) override { if (c && tt_mem_writable(c, sizeof(*c))) *c = 0; return S_OK; }
+        HRESULT WINAPI confirm(WCHAR *, int16_t *c) override { if (c) (void)ie_poke_u16(c, 0u); return S_OK; }
         HRESULT WINAPI prompt(WCHAR *m, WCHAR *d, VAR_ie *t) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->prompt(m, d, t); }); }
         HRESULT WINAPI get_Image(void **p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_Image(p); }); }
         HRESULT WINAPI get_location(IHTMLLocation_ie **p) override
         {
-            if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
-            o->AddRef();
-            *p = &o->location_;
-            return S_OK;
+            if (!tt::com_clear(p)) return E_POINTER;
+            return tt::com_publish(p, &o->location_, o);
         }
         HRESULT WINAPI get_history(void **p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_history(p); }); }
         HRESULT WINAPI close() override { o->fire_window_closing(); return S_OK; }
@@ -3159,7 +3161,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HRESULT WINAPI get_navigator(void **p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_navigator(p); }); }
         HRESULT WINAPI put_name(WCHAR *v) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->put_name(v); }); }
         HRESULT WINAPI get_name(WCHAR **p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_name(p); }); }
-        HRESULT WINAPI get_parent(IHTMLWindow2_ie **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; o->AddRef(); *p = this; return S_OK; }
+        HRESULT WINAPI get_parent(IHTMLWindow2_ie **p) override { if (!tt::com_clear(p)) return E_POINTER; return tt::com_publish(p, static_cast<IHTMLWindow2_ie *>(this), o); }
         HRESULT WINAPI open(WCHAR *u, WCHAR *n, WCHAR *f, int16_t r, IHTMLWindow2_ie **p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->open(u, n, f, r, p); }); }
         HRESULT WINAPI get_self(IHTMLWindow2_ie **p) override { return get_parent(p); }
         HRESULT WINAPI get_top(IHTMLWindow2_ie **p) override { return get_parent(p); }
@@ -3185,10 +3187,8 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HRESULT WINAPI get_onscroll(VAR_ie *p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_onscroll(p); }); }
         HRESULT WINAPI get_document(void **p) override
         {
-            if (!tt_probe_out_ptr(p)) return E_POINTER;
-            o->AddRef();
-            *p = static_cast<IHTMLDocument2_ie *>(&o->doc_);
-            return S_OK;
+            if (!tt::com_clear(p)) return E_POINTER;
+            return tt::com_publish(p, static_cast<IHTMLDocument2_ie *>(&o->doc_), o);
         }
         HRESULT WINAPI get_event(void **p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_event(p); }); }
         HRESULT WINAPI get__newEnum(tt::IUnknown **p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get__newEnum(p); }); }
@@ -3197,7 +3197,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HRESULT WINAPI get_screen(void **p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_screen(p); }); }
         HRESULT WINAPI get_Option(void **p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_Option(p); }); }
         HRESULT WINAPI focus() override { return S_OK; }
-        HRESULT WINAPI get_closed(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = VARIANT_FALSE_ie; return S_OK; }
+        HRESULT WINAPI get_closed(int16_t *p) override { return ie_poke_u16(p, (uint16_t)VARIANT_FALSE_ie) ? S_OK : E_POINTER; }
         HRESULT WINAPI blur() override { return S_OK; }
         HRESULT WINAPI scroll(LONG, LONG) override { return S_OK; }
         HRESULT WINAPI get_clientInformation(void **p) override { return fwd_win([&](IHTMLWindow2_ie *w) { return w->get_clientInformation(p); }); }
@@ -3227,35 +3227,32 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             HRESULT WINAPI SetClientSite(IOleClientSite_ie *) override { return S_OK; }
             HRESULT WINAPI GetClientSite(IOleClientSite_ie **pp) override
             {
-                if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
-                o->AddRef();
-                *pp = &o->dochost_;
-                return S_OK;
+                if (!tt::com_clear(pp)) return E_POINTER;
+                return tt::com_publish(pp, &o->dochost_, o);
             }
             HRESULT WINAPI SetHostNames(LPCWSTR, LPCWSTR) override { return S_OK; }
             HRESULT WINAPI Close(DWORD) override { return S_OK; }
             HRESULT WINAPI SetMoniker(DWORD, void *) override { return E_NOTIMPL; }
-            HRESULT WINAPI GetMoniker(DWORD, DWORD, void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+            HRESULT WINAPI GetMoniker(DWORD, DWORD, void **p) override { if (p) (void)tt::com_clear(p); return E_NOTIMPL; }
             HRESULT WINAPI InitFromData(void *, BOOL, DWORD) override { return E_NOTIMPL; }
-            HRESULT WINAPI GetClipboardData(DWORD, void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+            HRESULT WINAPI GetClipboardData(DWORD, void **p) override { if (p) (void)tt::com_clear(p); return E_NOTIMPL; }
             HRESULT WINAPI DoVerb(LONG, MSG_ie *, IOleClientSite_ie *, LONG, HWND, const RECT_ie *) override { return S_OK; }
-            HRESULT WINAPI EnumVerbs(IEnumOLEVERB_ie **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+            HRESULT WINAPI EnumVerbs(IEnumOLEVERB_ie **p) override { if (p) (void)tt::com_clear(p); return E_NOTIMPL; }
             HRESULT WINAPI Update() override { return S_OK; }
             HRESULT WINAPI IsUpToDate() override { return S_OK; }
             HRESULT WINAPI GetUserClassID(GUID *g) override
             {
                 if (!g || !tt_mem_writable(g, sizeof(*g))) return E_POINTER;
                 static constexpr GUID kHtmlDoc = { 0x25336920,0x03f9,0x11cf,{0x8f,0xd0,0x00,0xaa,0x00,0x68,0x6f,0x13} };
-                *g = kHtmlDoc;
-                return S_OK;
+                return tt_poke_copy(g, &kHtmlDoc, sizeof(kHtmlDoc)) ? S_OK : E_POINTER;
             }
-            HRESULT WINAPI GetUserType(DWORD, WCHAR **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+            HRESULT WINAPI GetUserType(DWORD, WCHAR **p) override { if (p) (void)tt::com_clear(p); return E_NOTIMPL; }
             HRESULT WINAPI SetExtent(DWORD, const SIZE_ie *) override { return S_OK; }
-            HRESULT WINAPI GetExtent(DWORD, SIZE_ie *s) override { if (!s || !tt_mem_writable(s, sizeof(*s))) return E_POINTER; *s = SIZE_ie{ 0, 0 }; return S_OK; }
-            HRESULT WINAPI Advise(IAdviseSink_ie *, DWORD *c) override { if (c && tt_mem_writable(c, sizeof(*c))) *c = 0; return E_NOTIMPL; }
+            HRESULT WINAPI GetExtent(DWORD, SIZE_ie *s) override { if (!s || !tt_mem_writable(s, sizeof(*s))) return E_POINTER; return tt_poke_zero(s, sizeof(*s)) ? S_OK : E_POINTER; }
+            HRESULT WINAPI Advise(IAdviseSink_ie *, DWORD *c) override { if (c) (void)ie_poke_u32(c, (DWORD)0); return E_NOTIMPL; }
             HRESULT WINAPI Unadvise(DWORD) override { return E_NOTIMPL; }
-            HRESULT WINAPI EnumAdvise(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-            HRESULT WINAPI GetMiscStatus(DWORD, DWORD *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return S_OK; }
+            HRESULT WINAPI EnumAdvise(void **p) override { if (p) (void)tt::com_clear(p); return E_NOTIMPL; }
+            HRESULT WINAPI GetMiscStatus(DWORD, DWORD *p) override { return ie_poke_u32(p, (DWORD)0) ? S_OK : E_POINTER; }
             HRESULT WINAPI SetColorScheme(void *) override { return E_NOTIMPL; }
         } ole_;
 
@@ -3268,21 +3265,18 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             HRESULT WINAPI SetInPlaceSite(IOleInPlaceSite_ie *) override { return S_OK; }
             HRESULT WINAPI GetInPlaceSite(IOleInPlaceSite_ie **pp) override
             {
-                if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
+                if (!tt::com_clear(pp)) return E_POINTER;
                 tt::SelfPin<InnerUnk> pin(&o->inner_);
                 tt::CallRefs refs;
                 auto *ips = snap_guest(refs, o->mu_, o->inplace_site_);
                 if (!ips) return S_FALSE;
                 if (!tt::com_addref_safe(ips)) return E_FAIL;
-                if (!tt_poke_copy(pp, &ips, sizeof(ips))) { tt::com_release_safe(ips); return E_POINTER; }
-                return S_OK;
+                return tt::com_publish_guest_owned(pp, ips);
             }
             HRESULT WINAPI GetDocument(tt::IUnknown **pp) override
             {
-                if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
-                o->AddRef();
-                *pp = static_cast<IHTMLDocument2_ie *>(&o->doc_);
-                return S_OK;
+                if (!tt::com_clear(pp)) return E_POINTER;
+                return tt::com_publish(pp, static_cast<IHTMLDocument2_ie *>(&o->doc_), o);
             }
             HRESULT WINAPI SetRect(RECT_ie *r) override
             {
@@ -3294,7 +3288,8 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             HRESULT WINAPI GetRect(RECT_ie *r) override
             {
                 if (!r || !tt_mem_writable(r, sizeof(*r))) return E_POINTER;
-                RECT_ie rc = tt::locked_copy(o->mu_, o->pos_rect_);
+                RECT_ie rc{};
+                { tt::SysvScopedLock lk(o->mu_); rc = o->pos_rect_; }
                 return tt_poke_copy(r, &rc, sizeof(rc)) ? S_OK : E_POINTER;
             }
             HRESULT WINAPI SetRectComplex(RECT_ie *, RECT_ie *, RECT_ie *, RECT_ie *) override { return E_NOTIMPL; }
@@ -3337,35 +3332,35 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             HRESULT WINAPI CloseView(DWORD) override { return S_OK; }
             HRESULT WINAPI SaveViewState(void *) override { return E_NOTIMPL; }
             HRESULT WINAPI ApplyViewState(void *) override { return E_NOTIMPL; }
-            HRESULT WINAPI Clone(IOleInPlaceSite_ie *, IOleDocumentView_ie **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+            HRESULT WINAPI Clone(IOleInPlaceSite_ie *, IOleDocumentView_ie **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
         } view_;
 
         explicit WebDocTearoff(WebBrowserImpl *w) : o(w), ole_(w), view_(w) {}
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
         {
-            if (!tt_probe_out_ptr(out)) return E_POINTER;
+            if (!tt::com_clear(out)) return E_POINTER;
             GUID g{};
             if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+            void *iface = nullptr;
             if (g == IID_IUnknown || g == IID_IDispatch_ie || g == IID_IHTMLDocument_ie || g == IID_IHTMLDocument2_ie) {
-                *out = static_cast<IHTMLDocument2_ie *>(this);
+                iface = static_cast<IHTMLDocument2_ie *>(this);
             } else if (g == IID_IOleObject_ie) {
-                *out = static_cast<IOleObject_ie *>(&ole_);
+                iface = static_cast<IOleObject_ie *>(&ole_);
             } else if (g == IID_IOleDocumentView_ie) {
-                *out = static_cast<IOleDocumentView_ie *>(&view_);
+                iface = static_cast<IOleDocumentView_ie *>(&view_);
             } else if (g == IID_IPersistStreamInit_ie) {
-                *out = static_cast<IPersistStreamInit_ie *>(&o->persist_doc_);
+                iface = static_cast<IPersistStreamInit_ie *>(&o->persist_doc_);
             } else if (g == IID_IViewObject_ie || g == IID_IViewObject2_ie) {
-                *out = static_cast<IViewObject2_ie *>(&o->view_doc_);
+                iface = static_cast<IViewObject2_ie *>(&o->view_doc_);
             } else {
                 return E_NOINTERFACE;
             }
-            o->AddRef();
-            return S_OK;
+            return tt::com_publish(out, iface, o);
         }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
-        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = 0; return S_OK; }
-        HRESULT WINAPI GetTypeInfo(UINT, DWORD, void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return ie_poke_u32(n, 0u) ? S_OK : E_POINTER; }
+        HRESULT WINAPI GetTypeInfo(UINT, DWORD, void **p) override { if (p) (void)tt::com_clear(p); return E_NOTIMPL; }
         HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, DWORD, LONG *ids) override
         {
             return tt::disp_get_ids(kHtmlDocumentTable, names, n, ids);
@@ -3419,10 +3414,10 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                     hr = o->write_page(&sa, id == 1055);
                 }
                 if (hr < 0) {
-                    if (ex) ex->scode = hr;
+                    if (ex) (void)ie_poke_u32(&ex->scode, hr);
                     return tt::DISP_E_EXCEPTION_;
                 }
-                if (res) tt_VariantInit(reinterpret_cast<VARIANT *>(res));
+                if (res && !tt_poke_zero(res, sizeof(*res))) return E_POINTER;
                 return S_OK;
             }
             return tt::disp_invoke(kHtmlDocumentTable, static_cast<IHTMLDocument2_ie *>(this), id, lcid, flags,
@@ -3438,7 +3433,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             md->Release();
             return hr;
         }
-        HRESULT WINAPI get_Script(IDispatch_ie **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; o->AddRef(); *p = &o->window_; return S_OK; }
+        HRESULT WINAPI get_Script(IDispatch_ie **p) override { if (!tt::com_clear(p)) return E_POINTER; return tt::com_publish(p, static_cast<IDispatch_ie *>(&o->window_), o); }
         HRESULT WINAPI get_all(void **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_all(p); }); }
         HRESULT WINAPI get_body(void **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_body(p); }); }
         HRESULT WINAPI get_activeElement(void **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_activeElement(p); }); }
@@ -3490,7 +3485,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HRESULT WINAPI put_cookie(WCHAR *v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_cookie(v); }); }
         HRESULT WINAPI get_cookie(WCHAR **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_cookie(p); }); }
         HRESULT WINAPI put_expando(int16_t) override { return S_OK; }
-        HRESULT WINAPI get_expando(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = VARIANT_TRUE_ie; return S_OK; }
+        HRESULT WINAPI get_expando(int16_t *p) override { return ie_poke_u16(p, (uint16_t)VARIANT_TRUE_ie) ? S_OK : E_POINTER; }
         HRESULT WINAPI put_charset(WCHAR *) override { return S_OK; }
         HRESULT WINAPI get_charset(WCHAR **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return publish_bstr(p, alloc_bstr(u"utf-8")); }
         HRESULT WINAPI put_defaultCharset(WCHAR *) override { return S_OK; }
@@ -3507,9 +3502,9 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HRESULT WINAPI writeln(void *sa) override { return o->write_page(sa, true); }
         HRESULT WINAPI open(WCHAR *, VAR_ie, VAR_ie, VAR_ie, IDispatch_ie **p) override
         {
-            if (p && !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
+            if (p && !tt::com_clear(p)) return E_POINTER;
             o->clear_page(true);
-            if (p) { o->AddRef(); *p = &o->window_; }
+            if (p) return tt::com_publish(p, static_cast<IDispatch_ie *>(&o->window_), o);
             return S_OK;
         }
         HRESULT WINAPI close() override { tt::ScopedLock lk(o->mu_); o->page_open_ = false; return S_OK; }
@@ -3560,10 +3555,8 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HRESULT WINAPI elementFromPoint(LONG x, LONG y, void **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->elementFromPoint(x, y, p); }); }
         HRESULT WINAPI get_parentWindow(IHTMLWindow2_ie **p) override
         {
-            if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
-            o->AddRef();
-            *p = &o->window_;
-            return S_OK;
+            if (!tt::com_clear(p)) return E_POINTER;
+            return tt::com_publish(p, &o->window_, o);
         }
         HRESULT WINAPI get_styleSheets(void **p) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->get_styleSheets(p); }); }
         HRESULT WINAPI put_onbeforeupdate(VAR_ie v) override { return fwd_doc([&](IHTMLDocument2_ie *d) { return d->put_onbeforeupdate(v); }); }
@@ -3583,7 +3576,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI SetBrowseContext(void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetBrowseContext(void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetBrowseContext(void **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
         HRESULT WINAPI Navigate(DWORD, void *, void *, void *) override { return E_NOTIMPL; }
         HRESULT WINAPI OnNavigate(DWORD, void *, LPCWSTR, LPCWSTR, DWORD) override { return S_OK; }
         HRESULT WINAPI UpdateHlink(ULONG, void *, LPCWSTR, LPCWSTR) override { return E_NOTIMPL; }
@@ -3595,7 +3588,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
-        HRESULT WINAPI SetFrameName(LPCWSTR name) override
+        [[gnu::noinline]] HRESULT WINAPI SetFrameName(LPCWSTR name) override
         {
             std::u16string s;
             if (!read_guest_wstr(name, s)) return E_INVALIDARG;
@@ -3611,16 +3604,21 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             if (s.empty()) return S_FALSE;
             LPWSTR dup = tt_co_wcsdup_alloc((const WCHAR *)s.c_str());
             if (!dup) return E_OUTOFMEMORY;
-            if (!tt_poke_copy(pp, &dup, sizeof(dup))) { tt_CoTaskMemFree(dup); return E_POINTER; }
+            if (!ie_poke_ptr(pp, dup)) { tt_CoTaskMemFree(dup); return E_POINTER; }
             return S_OK;
         }
-        HRESULT WINAPI GetParentFrame(tt::IUnknown **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return S_FALSE; }
-        HRESULT WINAPI FindFrame(LPCWSTR, tt::IUnknown *, DWORD, tt::IUnknown **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetParentFrame(tt::IUnknown **pp) override { if (pp) (void)tt::com_clear(pp); return S_FALSE; }
+        HRESULT WINAPI FindFrame(LPCWSTR, tt::IUnknown *, DWORD, tt::IUnknown **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
         HRESULT WINAPI SetFrameSrc(LPCWSTR) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetFrameSrc(LPWSTR *pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI GetFramesContainer(IOleContainer_ie **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetFrameSrc(LPWSTR *pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
+        HRESULT WINAPI GetFramesContainer(IOleContainer_ie **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
         HRESULT WINAPI SetFrameOptions(DWORD f) override { tt::ScopedLock lk(o->mu_); o->frame_options_ = f; return S_OK; }
-        HRESULT WINAPI GetFrameOptions(DWORD *pf) override { if (!pf || !tt_mem_writable(pf, sizeof(*pf))) return E_POINTER; *pf = tt::locked_copy(o->mu_, o->frame_options_); return S_OK; }
+        HRESULT WINAPI GetFrameOptions(DWORD *pf) override
+        {
+            if (!pf || !tt_mem_writable(pf, sizeof(*pf))) return E_POINTER;
+            DWORD f = tt::locked_copy(o->mu_, o->frame_options_);
+            return ie_poke_u32(pf, f) ? S_OK : E_POINTER;
+        }
         HRESULT WINAPI SetFrameMargins(DWORD w, DWORD h) override { tt::ScopedLock lk(o->mu_); o->frame_margin_w_ = w; o->frame_margin_h_ = h; return S_OK; }
         HRESULT WINAPI GetFrameMargins(DWORD *pw, DWORD *ph) override
         {
@@ -3628,8 +3626,8 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             if (ph && !tt_mem_writable(ph, sizeof(*ph))) return E_POINTER;
             DWORD w = 0, h = 0;
             { tt::ScopedLock lk(o->mu_); w = o->frame_margin_w_; h = o->frame_margin_h_; }
-            if (pw) *pw = w;
-            if (ph) *ph = h;
+            if (pw && !ie_poke_u32(pw, w)) return E_POINTER;
+            if (ph && !ie_poke_u32(ph, h)) return E_POINTER;
             return S_OK;
         }
         HRESULT WINAPI RemoteNavigate(ULONG, ULONG *) override { return E_NOTIMPL; }
@@ -3643,7 +3641,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
-        HRESULT WINAPI SetFrameName(LPCWSTR name) override { return o->target_frame_.SetFrameName(name); }
+        [[gnu::noinline]] HRESULT WINAPI SetFrameName(LPCWSTR name) override { return o->target_frame_.SetFrameName(name); }
         HRESULT WINAPI GetFrameName(LPWSTR *pp) override { return o->target_frame_.GetFrameName(pp); }
         HRESULT WINAPI GetParentFrame(tt::IUnknown **pp) override { return o->target_frame_.GetParentFrame(pp); }
         HRESULT WINAPI SetFrameSrc(LPCWSTR s) override { return o->target_frame_.SetFrameSrc(s); }
@@ -3653,8 +3651,8 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HRESULT WINAPI GetFrameOptions(DWORD *pf) override { return o->target_frame_.GetFrameOptions(pf); }
         HRESULT WINAPI SetFrameMargins(DWORD w, DWORD h) override { return o->target_frame_.SetFrameMargins(w, h); }
         HRESULT WINAPI GetFrameMargins(DWORD *pw, DWORD *ph) override { return o->target_frame_.GetFrameMargins(pw, ph); }
-        HRESULT WINAPI FindFrame(LPCWSTR, DWORD, tt::IUnknown **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI GetTargetAlias(LPCWSTR, LPWSTR *pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI FindFrame(LPCWSTR, DWORD, tt::IUnknown **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
+        HRESULT WINAPI GetTargetAlias(LPCWSTR, LPWSTR *pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
     } target_frame2_;
 
     /* ---- WebBrowser OLE / Control / ConnectionPoint / Persist tearoffs ---- */
@@ -3668,22 +3666,22 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HRESULT WINAPI SetClientSite(IOleClientSite_ie *pClientSite) override { return o->set_client_site(pClientSite, false, false); }
         HRESULT WINAPI GetClientSite(IOleClientSite_ie **ppClientSite) override
         {
-            if (!tt_probe_out_ptr((void **)ppClientSite)) return E_POINTER;
+            if (!tt::com_clear(ppClientSite)) return E_POINTER;
             tt::SelfPin<InnerUnk> pin(&o->inner_);
             tt::CallRefs refs;
             auto *s = snap_guest(refs, o->mu_, o->site_);
             if (s) {
                 if (!tt::com_addref_safe(s)) return E_FAIL;
-                if (!tt_poke_copy(ppClientSite, &s, sizeof(s))) { tt::com_release_safe(s); return E_POINTER; }
+                return tt::com_publish_guest_owned(ppClientSite, s);
             }
             return S_OK;
         }
         HRESULT WINAPI SetHostNames(LPCWSTR, LPCWSTR) override { return S_OK; }
         HRESULT WINAPI Close(DWORD dwSaveOption) override { return o->ole_close(dwSaveOption); }
         HRESULT WINAPI SetMoniker(DWORD, void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetMoniker(DWORD, DWORD, void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetMoniker(DWORD, DWORD, void **p) override { if (p) (void)tt::com_clear(p); return E_NOTIMPL; }
         HRESULT WINAPI InitFromData(void *, BOOL, DWORD) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetClipboardData(DWORD, void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetClipboardData(DWORD, void **p) override { if (p) (void)tt::com_clear(p); return E_NOTIMPL; }
         HRESULT WINAPI DoVerb(LONG iVerb, MSG_ie *lpmsg, IOleClientSite_ie *pActiveSite, LONG lindex,
                               HWND hwndParent, const RECT_ie *lprcPosRect) override
         {
@@ -3691,24 +3689,23 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         }
         HRESULT WINAPI EnumVerbs(IEnumOLEVERB_ie **pp) override
         {
-            if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
-            return publish_com_ie(pp, static_cast<IEnumOLEVERB_ie *>(new (std::nothrow) WebBrowserEnumVerbs()));
+            if (!tt::com_clear(pp)) return E_POINTER;
+            return tt::com_publish_owned(pp, static_cast<IEnumOLEVERB_ie *>(new (std::nothrow) WebBrowserEnumVerbs()));
         }
         HRESULT WINAPI Update() override { return S_OK; }
         HRESULT WINAPI IsUpToDate() override { return S_OK; }
         HRESULT WINAPI GetUserClassID(GUID *pClsid) override
         {
             if (!pClsid || !tt_mem_writable(pClsid, sizeof(*pClsid))) return E_POINTER;
-            *pClsid = o->clsid_;
-            return S_OK;
+            return tt_poke_copy(pClsid, &o->clsid_, sizeof(o->clsid_)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI GetUserType(DWORD, WCHAR **psz) override
         {
-            if (!tt_probe_out_ptr((void **)psz)) return E_POINTER;
+            if (!tt::com_clear(psz)) return E_POINTER;
             static const WCHAR kType[] = { 'M','i','c','r','o','s','o','f','t',' ','W','e','b',' ','B','r','o','w','s','e','r',0 };
             WCHAR *dup = tt_co_wcsdup_alloc(kType);
             if (!dup) return E_OUTOFMEMORY;
-            if (!tt_poke_copy(psz, &dup, sizeof(dup))) { tt_CoTaskMemFree(dup); return E_POINTER; }
+            if (!ie_poke_ptr(psz, dup)) { tt_CoTaskMemFree(dup); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI SetExtent(DWORD, const SIZE_ie *psizel) override
@@ -3729,8 +3726,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         }
         HRESULT WINAPI Advise(IAdviseSink_ie *pAdvSink, DWORD *pdwConnection) override
         {
-            if (pdwConnection && !tt_mem_writable(pdwConnection, sizeof(*pdwConnection))) return E_POINTER;
-            if (pdwConnection) *pdwConnection = 0;
+            if (pdwConnection && !ie_poke_u32(pdwConnection, (DWORD)0)) return E_POINTER;
             if (!pAdvSink || !pdwConnection || !tt_probe_com_iface(pAdvSink, 3, true)) return E_INVALIDARG;
             tt::SelfPin<InnerUnk> pin(&o->inner_);
             SharedGuest<IAdviseSink_ie> ref = make_shared_guest(pAdvSink, true);
@@ -3740,13 +3736,12 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 tt::SysvScopedLock lk(o->mu_);
                 cookie = o->next_adv_cookie_++;
             }
-            if (!tt_poke_copy(pdwConnection, &cookie, sizeof(cookie))) return E_POINTER;
+            if (!ie_poke_u32(pdwConnection, cookie)) return E_POINTER;
             {
                 tt::SysvScopedLock lk(o->mu_);
                 if (!tt::try_vec_grow(o->ole_advises_, o->ole_advises_.size() + 1)) {
                     lk.unlock();
-                    DWORD z = 0;
-                    (void)tt_poke_copy(pdwConnection, &z, sizeof(z));
+                    (void)ie_poke_u32(pdwConnection, (DWORD)0);
                     return E_OUTOFMEMORY;
                 }
                 o->ole_advises_.emplace_back(cookie, std::move(ref));
@@ -3770,14 +3765,12 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         }
         HRESULT WINAPI EnumAdvise(void **pp) override
         {
-            if (!tt_probe_out_ptr(pp)) return E_POINTER;
+            if (!tt::com_clear(pp)) return E_POINTER;
             return E_NOTIMPL;
         }
         HRESULT WINAPI GetMiscStatus(DWORD, DWORD *pdw) override
         {
-            if (!pdw || !tt_mem_writable(pdw, sizeof(*pdw))) return E_POINTER;
-            *pdw = 0x20191u;
-            return S_OK;
+            return ie_poke_u32(pdw, (DWORD)0x20191u) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI SetColorScheme(void *) override { return E_NOTIMPL; }
     } ole_obj_;
@@ -3791,8 +3784,8 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HRESULT WINAPI GetWindow(HWND *phwnd) override
         {
             if (!phwnd || !tt_mem_writable(phwnd, sizeof(*phwnd))) return E_POINTER;
-            *phwnd = tt::locked_copy(o->mu_, o->hwnd_);
-            return S_OK;
+            HWND h = tt::locked_copy(o->mu_, o->hwnd_);
+            return ie_poke_ptr(phwnd, h) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI ContextSensitiveHelp(BOOL) override { return E_NOTIMPL; }
         HRESULT WINAPI InPlaceDeactivate() override { return o->deactivate_inplace(); }
@@ -3922,8 +3915,8 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             tt_ui::SCROLLINFO_ si;
             return tt_mshtml::tt_mshtml_draw_view(1, dc, use_rc, *pt, h ? scroll_info(h, si) : 0);
         }
-        HRESULT WINAPI GetColorSet(DWORD, LONG, void *, void *, HDC, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI Freeze(DWORD, LONG, void *, DWORD *p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = 0; return E_NOTIMPL; }
+        HRESULT WINAPI GetColorSet(DWORD, LONG, void *, void *, HDC, void **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
+        HRESULT WINAPI Freeze(DWORD, LONG, void *, DWORD *p) override { if (p) (void)ie_poke_u32(p, (DWORD)0); return E_NOTIMPL; }
         HRESULT WINAPI Unfreeze(DWORD) override { return E_NOTIMPL; }
         HRESULT WINAPI SetAdvise(DWORD aspects, DWORD advf, IAdviseSink_ie *pAdvSink) override
         {
@@ -3947,7 +3940,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         {
             if (pAspects && !tt_mem_writable(pAspects, sizeof(*pAspects))) return E_POINTER;
             if (pAdvf && !tt_mem_writable(pAdvf, sizeof(*pAdvf))) return E_POINTER;
-            if (ppAdvSink && !tt_probe_out_ptr((void **)ppAdvSink)) return E_POINTER;
+            if (ppAdvSink && !tt::com_clear(ppAdvSink)) return E_POINTER;
             tt::SelfPin<InnerUnk> pin(&o->inner_);
             tt::CallRefs refs;
             DWORD a = 0, f = 0;
@@ -3959,14 +3952,11 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 s = o->view_sink_;
             }
             auto *sp = take_guest(refs, s);
-            if (pAspects && !tt_poke_copy(pAspects, &a, sizeof(a))) return E_POINTER;
-            if (pAdvf && !tt_poke_copy(pAdvf, &f, sizeof(f))) return E_POINTER;
+            if (pAspects && !ie_poke_u32(pAspects, a)) return E_POINTER;
+            if (pAdvf && !ie_poke_u32(pAdvf, f)) return E_POINTER;
             if (ppAdvSink) {
                 if (sp && !tt::com_addref_safe(sp)) return E_FAIL;
-                if (!tt_poke_copy(ppAdvSink, &sp, sizeof(sp))) {
-                    if (sp) tt::com_release_safe(sp);
-                    return E_POINTER;
-                }
+                return tt::com_publish_guest_owned(ppAdvSink, sp);
             }
             return S_OK;
         }
@@ -3984,18 +3974,17 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI GetClassInfo(ITypeInfo_ie **ppTI) override
         {
-            if (!tt_probe_out_ptr((void **)ppTI)) return E_POINTER;
-            return publish_com_ie(ppTI, static_cast<ITypeInfo_ie *>(new (std::nothrow) ClassTypeInfo(o->clsid_)));
+            if (!tt::com_clear(ppTI)) return E_POINTER;
+            return tt::com_publish_owned(ppTI, static_cast<ITypeInfo_ie *>(new (std::nothrow) ClassTypeInfo(o->clsid_)));
         }
         HRESULT WINAPI GetGUID(DWORD dwGuidKind, GUID *pGUID) override
         {
             if (!pGUID || !tt_mem_writable(pGUID, sizeof(GUID))) return E_POINTER;
             if (dwGuidKind == 1 /* GUIDKIND_DEFAULT_SOURCE_DISP_IID */) {
-                *pGUID = (o->version_ == 1) ? DIID_DWebBrowserEvents_ie : DIID_DWebBrowserEvents2_ie;
-                return S_OK;
+                const GUID &g = (o->version_ == 1) ? DIID_DWebBrowserEvents_ie : DIID_DWebBrowserEvents2_ie;
+                return tt_poke_copy(pGUID, &g, sizeof(g)) ? S_OK : E_POINTER;
             }
-            *pGUID = GUID_NULL_ie;
-            return E_FAIL;
+            return tt_poke_copy(pGUID, &GUID_NULL_ie, sizeof(GUID_NULL_ie)) ? E_FAIL : E_POINTER;
         }
     } class_info_;
 
@@ -4005,14 +3994,11 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         ConnPoint(WebBrowserImpl *w, const GUID &id) : o(w), iid_(id) {}
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
         {
-            if (!tt_probe_out_ptr(out)) return E_POINTER;
+            if (!tt::com_clear(out)) return E_POINTER;
             GUID g{};
             if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
-            if (g == IID_IUnknown || g == IID_IConnectionPoint_ie) {
-                o->AddRef();
-                *out = static_cast<IConnectionPoint_ie *>(this);
-                return S_OK;
-            }
+            if (g == IID_IUnknown || g == IID_IConnectionPoint_ie)
+                return tt::com_publish(out, static_cast<IConnectionPoint_ie *>(this), o);
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
@@ -4020,20 +4006,16 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HRESULT WINAPI GetConnectionInterface(GUID *pIID) override
         {
             if (!pIID || !tt_mem_writable(pIID, sizeof(GUID))) return E_POINTER;
-            *pIID = iid_;
-            return S_OK;
+            return tt_poke_copy(pIID, &iid_, sizeof(iid_)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI GetConnectionPointContainer(IConnectionPointContainer_ie **ppCPC) override
         {
-            if (!tt_probe_out_ptr((void **)ppCPC)) return E_POINTER;
-            o->AddRef();
-            *ppCPC = &o->cpc_;
-            return S_OK;
+            if (!tt::com_clear(ppCPC)) return E_POINTER;
+            return tt::com_publish(ppCPC, &o->cpc_, o);
         }
         HRESULT WINAPI Advise(tt::IUnknown *pUnkSink, DWORD *pdwCookie) override
         {
-            if (!pdwCookie || !tt_mem_writable(pdwCookie, sizeof(*pdwCookie))) return E_POINTER;
-            *pdwCookie = 0;
+            if (!ie_poke_u32(pdwCookie, (DWORD)0)) return E_POINTER;
             if (!pUnkSink || !tt_probe_com_iface(pUnkSink, 3, true)) return E_POINTER;
             tt::SelfPin<InnerUnk> pin(&o->inner_);
             if (iid_ == IID_IPropertyNotifySink_ie) {
@@ -4047,13 +4029,12 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 if (!ref) return E_OUTOFMEMORY;
                 DWORD c = 0;
                 { tt::SysvScopedLock lk(o->mu_); c = o->next_cp_cookie_++; }
-                if (!tt_poke_copy(pdwCookie, &c, sizeof(c))) return E_POINTER;
+                if (!ie_poke_u32(pdwCookie, c)) return E_POINTER;
                 {
                     tt::SysvScopedLock lk(o->mu_);
                     if (!tt::try_vec_grow(o->prop_sinks_, o->prop_sinks_.size() + 1)) {
                         lk.unlock();
-                        DWORD z = 0;
-                        (void)tt_poke_copy(pdwCookie, &z, sizeof(z));
+                        (void)ie_poke_u32(pdwCookie, (DWORD)0);
                         return E_OUTOFMEMORY;
                     }
                     o->prop_sinks_.emplace_back(c, std::move(ref));
@@ -4076,13 +4057,12 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             if (!ref) return E_OUTOFMEMORY;
             DWORD c = 0;
             { tt::SysvScopedLock lk(o->mu_); c = o->next_cp_cookie_++; }
-            if (!tt_poke_copy(pdwCookie, &c, sizeof(c))) return E_POINTER;
+            if (!ie_poke_u32(pdwCookie, c)) return E_POINTER;
             {
                 tt::SysvScopedLock lk(o->mu_);
                 if (!tt::try_vec_grow(o->event_sinks_, o->event_sinks_.size() + 1)) {
                     lk.unlock();
-                    DWORD z = 0;
-                    (void)tt_poke_copy(pdwCookie, &z, sizeof(z));
+                    (void)ie_poke_u32(pdwCookie, (DWORD)0);
                     return E_OUTOFMEMORY;
                 }
                 o->event_sinks_.emplace_back(c, std::move(ref));
@@ -4118,7 +4098,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
             return CONNECT_E_NOCONNECTION_ie;
         }
-        HRESULT WINAPI EnumConnections(void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI EnumConnections(void **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
     } cp_events2_, cp_events_, cp_prop_;
 
     struct CPContainerTearoff final : IConnectionPointContainer_ie {
@@ -4127,15 +4107,15 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
-        HRESULT WINAPI EnumConnectionPoints(void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI EnumConnectionPoints(void **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
         HRESULT WINAPI FindConnectionPoint(const GUID &riid, IConnectionPoint_ie **ppCP) override
         {
-            if (!tt_probe_out_ptr((void **)ppCP)) return E_POINTER;
+            if (!tt::com_clear(ppCP)) return E_POINTER;
             GUID g{};
             if (!tt_probe_guid_ref(riid, &g)) return E_INVALIDARG;
-            if (g == DIID_DWebBrowserEvents2_ie) { o->AddRef(); *ppCP = &o->cp_events2_; return S_OK; }
-            if (g == DIID_DWebBrowserEvents_ie)  { o->AddRef(); *ppCP = &o->cp_events_;  return S_OK; }
-            if (g == IID_IPropertyNotifySink_ie) { o->AddRef(); *ppCP = &o->cp_prop_;    return S_OK; }
+            if (g == DIID_DWebBrowserEvents2_ie) return tt::com_publish(ppCP, &o->cp_events2_, o);
+            if (g == DIID_DWebBrowserEvents_ie)  return tt::com_publish(ppCP, &o->cp_events_, o);
+            if (g == IID_IPropertyNotifySink_ie) return tt::com_publish(ppCP, &o->cp_prop_, o);
             return CONNECT_E_NOCONNECTION_ie;
         }
     } cpc_;
@@ -4146,7 +4126,11 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
-        HRESULT WINAPI GetClassID(GUID *g) override { if (!g || !tt_mem_writable(g, sizeof(*g))) return E_POINTER; *g = o->clsid_; return S_OK; }
+        HRESULT WINAPI GetClassID(GUID *g) override
+        {
+            if (!g || !tt_mem_writable(g, sizeof(*g))) return E_POINTER;
+            return tt_poke_copy(g, &o->clsid_, sizeof(o->clsid_)) ? S_OK : E_POINTER;
+        }
         HRESULT WINAPI IsDirty() override { tt::ScopedLock lk(o->mu_); return o->persist_dirty_ ? S_OK : S_FALSE; }
         HRESULT WINAPI InitNew(void *) override { tt::ScopedLock lk(o->mu_); o->persist_dirty_ = false; return S_OK; }
         HRESULT WINAPI Load(void *stg) override { return o->load_control_storage(stg); }
@@ -4166,8 +4150,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         {
             if (is_document) return o->doc_.ole_.GetUserClassID(g);
             if (!g || !tt_mem_writable(g, sizeof(*g))) return E_POINTER;
-            *g = o->clsid_;
-            return S_OK;
+            return tt_poke_copy(g, &o->clsid_, sizeof(o->clsid_)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI IsDirty() override
         {
@@ -4184,7 +4167,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         {
             if (!cb || !tt_mem_writable(cb, sizeof(*cb))) return E_POINTER;
             const uint64_t n = is_document ? o->saved_page().size() : 8224u;
-            return tt_poke_copy(cb, &n, sizeof n) ? S_OK : E_POINTER;
+            return ie_poke_u64(cb, n) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI InitNew() override
         {
@@ -4205,10 +4188,10 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HRESULT WINAPI QueryGetData(void *) override { return E_NOTIMPL; }
         HRESULT WINAPI GetCanonicalFormatEtc(void *, void *) override { return E_NOTIMPL; }
         HRESULT WINAPI SetData(void *, void *, BOOL) override { return E_NOTIMPL; }
-        HRESULT WINAPI EnumFormatEtc(DWORD, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI DAdvise(void *, DWORD, IAdviseSink_ie *, DWORD *c) override { if (c && tt_mem_writable(c, sizeof(*c))) *c = 0; return E_NOTIMPL; }
+        HRESULT WINAPI EnumFormatEtc(DWORD, void **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
+        HRESULT WINAPI DAdvise(void *, DWORD, IAdviseSink_ie *, DWORD *c) override { if (c) (void)ie_poke_u32(c, (DWORD)0); return E_NOTIMPL; }
         HRESULT WINAPI DUnadvise(DWORD) override { return E_NOTIMPL; }
-        HRESULT WINAPI EnumDAdvise(void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI EnumDAdvise(void **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
     } data_obj_;
 
     struct OleCmdTargetTearoff final : IOleCommandTarget_ie {
@@ -5672,7 +5655,7 @@ public:
     {
         if (tt::IUnknown *o = outer_) {
             if (!tt::com_outer_slot_ok(o, 0)) {
-                if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+                if (out) (void)tt::com_clear(out);
                 return E_FAIL;
             }
             tt::AppCall app;
@@ -5727,7 +5710,7 @@ public:
 
     HRESULT inner_qi(const GUID &iid, void **out)
     {
-        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID g{};
         if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
 
@@ -5770,14 +5753,12 @@ public:
             return E_NOINTERFACE;
         }
         if (outer_ && !tt::com_outer_slot_ok(outer_, 1)) return E_FAIL;
-        AddRef();
-        *out = iface;
-        return S_OK;
+        return tt::com_publish(out, iface, this);
     }
 
     /* ---- IDispatch ---- */
-    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { if (!pct || !tt_mem_writable(pct, sizeof(*pct))) return E_POINTER; *pct = 0; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT, DWORD, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { return ie_poke_u32(pct, 0u) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetTypeInfo(UINT, DWORD, void **pp) override { if (pp) (void)tt::com_clear(pp); return E_NOTIMPL; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, DWORD, LONG *ids) override { return tt::disp_get_ids(kWebBrowserTable, names, n, ids); }
     HRESULT WINAPI Invoke(LONG id, const GUID &, DWORD lcid, WORD flags, DISPPARAMS_ie *dp, VAR_ie *res, void *ei, UINT *ae) override
     {
@@ -5980,57 +5961,51 @@ public:
     }
     HRESULT WINAPI get_Application(IDispatch_ie **ppDisp) override
     {
-        if (!tt_probe_out_ptr((void **)ppDisp)) return E_POINTER;
-        AddRef();
-        *ppDisp = static_cast<IDispatch_ie *>(this);
-        return S_OK;
+        if (!tt::com_clear(ppDisp)) return E_POINTER;
+        return tt::com_publish(ppDisp, static_cast<IDispatch_ie *>(this), this);
     }
     HRESULT WINAPI get_Parent(IDispatch_ie **ppDisp) override { return get_Application(ppDisp); }
     HRESULT WINAPI get_Container(IDispatch_ie **ppDisp) override
     {
-        if (!tt_probe_out_ptr((void **)ppDisp)) return E_POINTER;
+        if (!tt::com_clear(ppDisp)) return E_POINTER;
         return E_NOINTERFACE;
     }
     HRESULT WINAPI get_Document(IDispatch_ie **ppDisp) override
     {
-        if (!tt_probe_out_ptr((void **)ppDisp)) return E_POINTER;
+        if (!tt::com_clear(ppDisp)) return E_POINTER;
         {
             tt::ScopedLock lk(mu_);
             if (!has_doc_) return S_FALSE;
         }
-        AddRef();
-        *ppDisp = static_cast<IHTMLDocument2_ie *>(&doc_);
-        return S_OK;
+        return tt::com_publish(ppDisp, static_cast<IDispatch_ie *>(static_cast<IHTMLDocument2_ie *>(&doc_)), this);
     }
     HRESULT WINAPI get_TopLevelContainer(int16_t *p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
-        *p = is_ie_ ? VARIANT_TRUE_ie : VARIANT_FALSE_ie;
-        return S_OK;
+        return ie_poke_u16(p, (uint16_t)(is_ie_ ? VARIANT_TRUE_ie : VARIANT_FALSE_ie)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_Type(WCHAR **p) override
     {
-        if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
+        if (!tt::com_clear(p)) return E_POINTER;
         return publish_bstr(p, alloc_bstr(u"HTML Document"));
     }
-    HRESULT WINAPI get_Left(LONG *pl) override { if (!pl || !tt_mem_writable(pl, sizeof(*pl))) return E_POINTER; *pl = tt::locked_copy(mu_, left_); return S_OK; }
+    HRESULT WINAPI get_Left(LONG *pl) override { if (!pl || !tt_mem_writable(pl, sizeof(*pl))) return E_POINTER; LONG v = tt::locked_copy(mu_, left_); return ie_poke_u32(pl, v) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_Left(LONG v) override { tt::ScopedLock lk(mu_); left_ = v; return S_OK; }
-    HRESULT WINAPI get_Top(LONG *pl) override { if (!pl || !tt_mem_writable(pl, sizeof(*pl))) return E_POINTER; *pl = tt::locked_copy(mu_, top_); return S_OK; }
+    HRESULT WINAPI get_Top(LONG *pl) override { if (!pl || !tt_mem_writable(pl, sizeof(*pl))) return E_POINTER; LONG v = tt::locked_copy(mu_, top_); return ie_poke_u32(pl, v) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_Top(LONG v) override { tt::ScopedLock lk(mu_); top_ = v; return S_OK; }
-    HRESULT WINAPI get_Width(LONG *pl) override { if (!pl || !tt_mem_writable(pl, sizeof(*pl))) return E_POINTER; *pl = tt::locked_copy(mu_, width_); return S_OK; }
+    HRESULT WINAPI get_Width(LONG *pl) override { if (!pl || !tt_mem_writable(pl, sizeof(*pl))) return E_POINTER; LONG v = tt::locked_copy(mu_, width_); return ie_poke_u32(pl, v) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_Width(LONG v) override { tt::ScopedLock lk(mu_); width_ = v; return S_OK; }
-    HRESULT WINAPI get_Height(LONG *pl) override { if (!pl || !tt_mem_writable(pl, sizeof(*pl))) return E_POINTER; *pl = tt::locked_copy(mu_, height_); return S_OK; }
+    HRESULT WINAPI get_Height(LONG *pl) override { if (!pl || !tt_mem_writable(pl, sizeof(*pl))) return E_POINTER; LONG v = tt::locked_copy(mu_, height_); return ie_poke_u32(pl, v) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_Height(LONG v) override { tt::ScopedLock lk(mu_); height_ = v; return S_OK; }
     HRESULT WINAPI get_LocationName(WCHAR **p) override
     {
-        if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
+        if (!tt::com_clear(p)) return E_POINTER;
         std::u16string s;
         { tt::SysvScopedLock lk(mu_); s = location_name_; }
         return publish_bstr(p, alloc_bstr(s), s.empty() ? S_FALSE : S_OK);
     }
     HRESULT WINAPI get_LocationURL(WCHAR **p) override
     {
-        if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
+        if (!tt::com_clear(p)) return E_POINTER;
         std::u16string s;
         { tt::SysvScopedLock lk(mu_); s = current_url_; }
         return publish_bstr(p, alloc_bstr(s), s.empty() ? S_FALSE : S_OK);
@@ -6045,8 +6020,7 @@ public:
             busy = busy_;
         }
         if (!ok) return E_FAIL;
-        *p = busy ? VARIANT_TRUE_ie : VARIANT_FALSE_ie;
-        return S_OK;
+        return ie_poke_u16(p, (uint16_t)(busy ? VARIANT_TRUE_ie : VARIANT_FALSE_ie)) ? S_OK : E_POINTER;
     }
 
     /* ---- IWebBrowserApp ---- */
@@ -6116,32 +6090,32 @@ public:
     }
     HRESULT WINAPI get_Name(WCHAR **p) override
     {
-        if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
+        if (!tt::com_clear(p)) return E_POINTER;
         return publish_bstr(p, alloc_bstr(is_ie_ ? u"Internet Explorer" : u"Microsoft Web Browser Control"));
     }
     HRESULT WINAPI get_HWND(INT_PTR *pHWND) override
     {
         if (!pHWND || !tt_mem_writable(pHWND, sizeof(*pHWND))) return E_POINTER;
-        if (!is_ie_) { *pHWND = 0; return E_FAIL; }
+        if (!is_ie_) { (void)ie_poke_intptr(pHWND, (INT_PTR)0); return E_FAIL; }
         HWND h = tt::locked_copy(mu_, hwnd_);
-        *pHWND = (INT_PTR)h;
+        if (!ie_poke_intptr(pHWND, (INT_PTR)h)) return E_POINTER;
         return h ? S_OK : E_FAIL;
     }
     HRESULT WINAPI get_FullName(WCHAR **p) override
     {
-        if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
+        if (!tt::com_clear(p)) return E_POINTER;
         return publish_bstr(p, alloc_bstr(u"C:\\Program Files\\Internet Explorer\\iexplore.exe"));
     }
     HRESULT WINAPI get_Path(WCHAR **p) override
     {
-        if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
+        if (!tt::com_clear(p)) return E_POINTER;
         return publish_bstr(p, alloc_bstr(u"C:\\Program Files\\Internet Explorer\\"));
     }
     HRESULT WINAPI get_Visible(int16_t *p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
-        *p = tt::locked_copy(mu_, visible_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie;
-        return S_OK;
+        int16_t v = tt::locked_copy(mu_, visible_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie;
+        return ie_poke_u16(p, (uint16_t)v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI put_Visible(int16_t v) override
     {
@@ -6156,9 +6130,9 @@ public:
         fire_bool_event(DISPID_ONVISIBLE_ie, v);
         return S_OK;
     }
-    HRESULT WINAPI get_StatusBar(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, status_bar_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
+    HRESULT WINAPI get_StatusBar(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; int16_t v = tt::locked_copy(mu_, status_bar_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return ie_poke_u16(p, (uint16_t)v) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_StatusBar(int16_t v) override { { tt::SysvScopedLock lk(mu_); status_bar_ = (v != 0); persist_dirty_ = true; } fire_bool_event(DISPID_ONSTATUSBAR_ie, v); return S_OK; }
-    HRESULT WINAPI get_StatusText(WCHAR **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; std::u16string s; { tt::SysvScopedLock lk(mu_); s = status_text_; } return publish_bstr(p, alloc_bstr(s)); }
+    HRESULT WINAPI get_StatusText(WCHAR **p) override { if (!tt::com_clear(p)) return E_POINTER; std::u16string s; { tt::SysvScopedLock lk(mu_); s = status_text_; } return publish_bstr(p, alloc_bstr(s)); }
     HRESULT WINAPI put_StatusText(WCHAR *s) override
     {
         tt::Box<std::u16string> u;
@@ -6168,11 +6142,11 @@ public:
         fire_bstr_event(DISPID_STATUSTEXTCHANGE_ie, *u);
         return S_OK;
     }
-    HRESULT WINAPI get_ToolBar(int *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, tool_bar_); return S_OK; }
+    HRESULT WINAPI get_ToolBar(int *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; int v = tt::locked_copy(mu_, tool_bar_); return ie_poke_u32(p, v) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_ToolBar(int v) override { { tt::SysvScopedLock lk(mu_); tool_bar_ = v ? 1 : 0; persist_dirty_ = true; } fire_bool_event(DISPID_ONTOOLBAR_ie, v ? VARIANT_TRUE_ie : VARIANT_FALSE_ie); return S_OK; }
-    HRESULT WINAPI get_MenuBar(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, menu_bar_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
+    HRESULT WINAPI get_MenuBar(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; int16_t v = tt::locked_copy(mu_, menu_bar_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return ie_poke_u16(p, (uint16_t)v) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_MenuBar(int16_t v) override { { tt::SysvScopedLock lk(mu_); menu_bar_ = (v != 0); persist_dirty_ = true; } fire_bool_event(DISPID_ONMENUBAR_ie, v); return S_OK; }
-    HRESULT WINAPI get_FullScreen(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, full_screen_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
+    HRESULT WINAPI get_FullScreen(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; int16_t v = tt::locked_copy(mu_, full_screen_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return ie_poke_u16(p, (uint16_t)v) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_FullScreen(int16_t v) override { { tt::SysvScopedLock lk(mu_); full_screen_ = (v != 0); persist_dirty_ = true; } fire_bool_event(DISPID_ONFULLSCREEN_ie, v); return S_OK; }
 
     /* ---- IWebBrowser2 ---- */
@@ -6212,13 +6186,12 @@ public:
             HRESULT hr;
             { tt::AppCall app; hr = ct_p->QueryStatus(nullptr, 1, &cmd, nullptr); }
             if (SUCCEEDED(hr)) {
-                int out_cmdf = (int)cmd.cmdf;
-                if (!tt_poke_copy(pcmdf, &out_cmdf, sizeof(out_cmdf))) return E_POINTER;
+                if (!ie_poke_u32(pcmdf, (int)cmd.cmdf)) return E_POINTER;
             }
             return hr;
         }
         int out_cmdf = ((DWORD)cmdID == OLECMDID_STOP_ie || (DWORD)cmdID == OLECMDID_REFRESH_ie) ? (int)OLECMDF_ENABLED_ie : 0;
-        return tt_poke_copy(pcmdf, &out_cmdf, sizeof(out_cmdf)) ? S_OK : E_POINTER;
+        return ie_poke_u32(pcmdf, out_cmdf) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI ExecWB(int cmdID, int cmdexecopt, VAR_ie *pvaIn, VAR_ie *pvaOut) override
     {
@@ -6238,18 +6211,18 @@ public:
         return OLECMDERR_E_NOTSUPPORTED_ie;
     }
     HRESULT WINAPI ShowBrowserBar(VAR_ie *, VAR_ie *, VAR_ie *) override { return E_NOTIMPL; }
-    HRESULT WINAPI get_ReadyState(int *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, ready_state_); return S_OK; }
-    HRESULT WINAPI get_Offline(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, offline_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
+    HRESULT WINAPI get_ReadyState(int *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; int v = tt::locked_copy(mu_, ready_state_); return ie_poke_u32(p, v) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_Offline(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; int16_t v = tt::locked_copy(mu_, offline_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return ie_poke_u16(p, (uint16_t)v) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_Offline(int16_t v) override { tt::ScopedLock lk(mu_); offline_ = (v != 0); persist_dirty_ = true; return S_OK; }
-    HRESULT WINAPI get_Silent(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, silent_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
+    HRESULT WINAPI get_Silent(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; int16_t v = tt::locked_copy(mu_, silent_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return ie_poke_u16(p, (uint16_t)v) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_Silent(int16_t v) override { tt::ScopedLock lk(mu_); silent_ = (v != 0); persist_dirty_ = true; return S_OK; }
-    HRESULT WINAPI get_RegisterAsBrowser(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, reg_as_browser_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
+    HRESULT WINAPI get_RegisterAsBrowser(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; int16_t v = tt::locked_copy(mu_, reg_as_browser_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return ie_poke_u16(p, (uint16_t)v) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_RegisterAsBrowser(int16_t v) override { tt::ScopedLock lk(mu_); reg_as_browser_ = (v != 0); persist_dirty_ = true; return S_OK; }
-    HRESULT WINAPI get_RegisterAsDropTarget(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_INVALIDARG; *p = tt::locked_copy(mu_, reg_as_drop_target_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
+    HRESULT WINAPI get_RegisterAsDropTarget(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_INVALIDARG; int16_t v = tt::locked_copy(mu_, reg_as_drop_target_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return ie_poke_u16(p, (uint16_t)v) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI put_RegisterAsDropTarget(int16_t v) override { tt::ScopedLock lk(mu_); reg_as_drop_target_ = (v != 0); persist_dirty_ = true; return S_OK; }
-    HRESULT WINAPI get_TheaterMode(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, theater_mode_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
+    HRESULT WINAPI get_TheaterMode(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; int16_t v = tt::locked_copy(mu_, theater_mode_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return ie_poke_u16(p, (uint16_t)v) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_TheaterMode(int16_t v) override { { tt::SysvScopedLock lk(mu_); theater_mode_ = (v != 0); persist_dirty_ = true; } fire_bool_event(DISPID_ONTHEATERMODE_ie, v); return S_OK; }
-    HRESULT WINAPI get_AddressBar(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, address_bar_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
+    HRESULT WINAPI get_AddressBar(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; int16_t v = tt::locked_copy(mu_, address_bar_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return ie_poke_u16(p, (uint16_t)v) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_AddressBar(int16_t v) override { { tt::SysvScopedLock lk(mu_); address_bar_ = (v != 0); persist_dirty_ = true; } fire_bool_event(DISPID_ONADDRESSBAR_ie, v); return S_OK; }
     HRESULT WINAPI get_Resizable(int16_t *) override { return E_NOTIMPL; }
     HRESULT WINAPI put_Resizable(int16_t v) override { fire_bool_event(DISPID_WINDOWSETRESIZABLE_ie, v); return S_OK; }
@@ -6384,16 +6357,16 @@ __attribute__((constructor)) static void ieframe_register_progids()
 /* Extended ieframe!DllGetClassObject entry for CLSID_InternetShortcut + WebBrowser/IE classes. */
 HRESULT tt_ieframe_dll_get_class_object_ext(const GUID *rclsid, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_INVALIDARG;
-    *ppv = nullptr;
-    if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+    if (!tt::com_clear(ppv)) return E_INVALIDARG;
+    GUID c{}, i{};
+    if (!tt_probe_read_guid(rclsid, &c) || !tt_probe_read_guid(riid, &i))
         return E_INVALIDARG;
     static constexpr GUID kInternetShortcut = { 0xfbf23b40, 0xe3f0, 0x101b, { 0x84,0x88,0x00,0xaa,0x00,0x3e,0x56,0xf8 } };
-    if (*rclsid == kInternetShortcut || *rclsid == CLSID_WebBrowser_ie ||
-        *rclsid == CLSID_WebBrowser_V1_ie || *rclsid == CLSID_InternetExplorer_ie ||
-        *rclsid == CLSID_InternetExplorerMgr_ie) {
+    if (c == kInternetShortcut || c == CLSID_WebBrowser_ie ||
+        c == CLSID_WebBrowser_V1_ie || c == CLSID_InternetExplorer_ie ||
+        c == CLSID_InternetExplorerMgr_ie) {
         WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
-        HRESULT hr = tt_com_builtin_class_object(*rclsid, *riid, ppv);
+        HRESULT hr = tt_com_builtin_class_object(c, i, ppv);
         return (hr == REGDB_E_CLASSNOTREG) ? (HRESULT)0x80040111 /* CLASS_E_CLASSNOTAVAILABLE */ : hr;
     }
     return (HRESULT)0x80040111 /* CLASS_E_CLASSNOTAVAILABLE */;

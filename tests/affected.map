@@ -31032,3 +31032,7 @@ tests/test_h86_p3_com12_1440.c         ^test_h86_p3_com12_1440\b
 src/shell_ext.cpp                      ^test_h86_p3_com11_1440\b
 src/propsys.cpp                        ^test_h86_p3_com11_1440\b
 tests/test_h86_p3_com11_1440.c         ^test_h86_p3_com11_1440\b
+src/wmi.cpp                            ^test_h86_p3_com14_1440\b
+src/wbemdisp.cpp                       ^test_h86_p3_com14_1440\b
+src/ieframe_webbrowser.cpp             ^test_h86_p3_com14_1440\b
+tests/test_h86_p3_com14_1440.c         ^test_h86_p3_com14_1440\b
