@@ -54,6 +54,7 @@
 extern __thread bool tt_unwind_ending;
 #include "util/url_pct.h"
 #include "util/win_id.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <string_view>
 #include <fcntl.h>
@@ -115,7 +116,7 @@ struct ClipOpenGate {
     bool held_ = false;
     [[gnu::noinline]] void acquire(DWORD me)
     {
-        tt::ScopedLock l(clip_open_lock);
+        tt::SysvScopedLock l(clip_open_lock);
         while (clip_open_gate_tid && clip_open_gate_tid != me) {
             if (tt_process_only_exiter()) return;
             tt_cond_wait_look(&clip_open_cv, &clip_open_lock);
@@ -129,7 +130,7 @@ struct ClipOpenGate {
     [[gnu::noinline]] void unlock()
     {
         if (!held_) return;
-        tt::ScopedLock l(clip_open_lock);
+        tt::SysvScopedLock l(clip_open_lock);
         held_ = false;
         if (clip_open_gate_depth && --clip_open_gate_depth == 0) {
             clip_open_gate_tid = 0;
@@ -828,7 +829,7 @@ struct ClipShmGate {
     bool held_ = false;
     [[gnu::noinline]] void acquire()
     {
-        tt::ScopedLock l(clip_shm_lock);
+        tt::SysvScopedLock l(clip_shm_lock);
         while (clip_shm_busy) {
             if (tt_process_only_exiter()) return;
             tt_cond_wait_look(&clip_shm_cv, &clip_shm_lock);
@@ -843,11 +844,11 @@ struct ClipShmGate {
         if (!held_) return;
         int fd = -1;
         {
-            tt::ScopedLock l(clip_shm_lock);
+            tt::SysvScopedLock l(clip_shm_lock);
             fd = clip_shm_ofd_fd;
         }
         if (fd >= 0) lock_clip_shm(fd, F_UNLCK);
-        tt::ScopedLock l(clip_shm_lock);
+        tt::SysvScopedLock l(clip_shm_lock);
         clip_shm_ofd_fd = -1;
         held_ = false;
         clip_shm_busy = false;
@@ -862,11 +863,11 @@ struct ClipShmGate {
     {
         if (!held_ || fd < 0) return false;
         {
-            tt::ScopedLock l(clip_shm_lock);
+            tt::SysvScopedLock l(clip_shm_lock);
             clip_shm_ofd_fd = fd;
         }
         if (!lock_clip_shm(fd, type)) {
-            tt::ScopedLock l(clip_shm_lock);
+            tt::SysvScopedLock l(clip_shm_lock);
             if (clip_shm_ofd_fd == fd) clip_shm_ofd_fd = -1;
             return false;
         }
@@ -875,7 +876,7 @@ struct ClipShmGate {
     void unlock_ofd(int fd)
     {
         if (fd >= 0) lock_clip_shm(fd, F_UNLCK);
-        tt::ScopedLock l(clip_shm_lock);
+        tt::SysvScopedLock l(clip_shm_lock);
         if (clip_shm_ofd_fd == fd) clip_shm_ofd_fd = -1;
     }
     __attribute__((always_inline)) ~ClipShmGate() { release(); }
@@ -1652,7 +1653,7 @@ void clear_foreign_cache_locked()
 /* clip_lock held; lock order: clip_lock -> foreign_read_lock (leaf lock) */
 uint64_t begin_foreign_read_locked(uint64_t offer_id, const std::string &mime, pid_t tid = 0)
 {
-    tt::ScopedLock fl(foreign_read_lock);
+    tt::SysvScopedLock fl(foreign_read_lock);
     uint64_t tok = ++foreign_read_next_tok;
     foreign_read_id = offer_id;
     foreign_read_token = tok;
@@ -1663,7 +1664,7 @@ uint64_t begin_foreign_read_locked(uint64_t offer_id, const std::string &mime, p
 }
 void end_foreign_read_locked(uint64_t tok)
 {
-    tt::ScopedLock fl(foreign_read_lock);
+    tt::SysvScopedLock fl(foreign_read_lock);
     if (foreign_read_active && foreign_read_token == tok) {
         __atomic_store_n(&foreign_read_active, false, __ATOMIC_RELEASE);
         foreign_read_id = 0;
@@ -1679,7 +1680,7 @@ void wait_foreign_read_locked(uint64_t offer_id, const std::string &mime, int ma
     for (;;) {
         bool busy = false;
         {
-            tt::ScopedLock fl(foreign_read_lock);
+            tt::SysvScopedLock fl(foreign_read_lock);
             busy = foreign_read_active && foreign_read_id == offer_id &&
                    (mime.empty() || foreign_read_mime == mime);
         }
@@ -1687,7 +1688,7 @@ void wait_foreign_read_locked(uint64_t offer_id, const std::string &mime, int ma
         pthread_mutex_unlock(&clip_lock);
         bool keep = true;
         {
-            tt::ScopedLock fl(foreign_read_lock);
+            tt::SysvScopedLock fl(foreign_read_lock);
             while (foreign_read_active && foreign_read_id == offer_id &&
                    (mime.empty() || foreign_read_mime == mime) && !tt_process_only_exiter()) {
                 if (foreign_read_tid && tt_thread_tid_stopped(foreign_read_tid, false)) {
@@ -1775,7 +1776,7 @@ size_t text_hash(const char *data, size_t len)
 void set_resend_locked(bool on)
 {
     resend_pending = on;
-    tt::ScopedLock rl(resend_wait_lock);
+    tt::SysvScopedLock rl(resend_wait_lock);
     resend_active = on;
     if (!on) pthread_cond_broadcast(&resend_cv);
 }
@@ -1786,7 +1787,7 @@ void wait_resend_locked()
     while (resend_pending && !tt_process_only_exiter()) {
         pthread_mutex_unlock(&clip_lock);
         {
-            tt::ScopedLock rl(resend_wait_lock);
+            tt::SysvScopedLock rl(resend_wait_lock);
             while (resend_active && !tt_process_only_exiter())
                 tt_cond_wait_look(&resend_cv, &resend_wait_lock);
         }
@@ -1808,7 +1809,7 @@ void check_resend()
     uint32_t pgen;
     size_t want;
     {
-        tt::ScopedLock l(clip_lock);
+        tt::SysvScopedLock l(clip_lock);
         if (!resend_pending) return;
         mimes = resend_mimes; gen = resend_gen; pgen = resend_pending_gen; want = resend_want_hash;
     }
@@ -1822,7 +1823,7 @@ void check_resend()
     HWND old = nullptr;
     bool tell = false, remote_defer = false;
     {
-        tt::ScopedLock l(clip_lock);
+        tt::SysvScopedLock l(clip_lock);
         if (!resend_pending || resend_gen != gen) return;   /* a newer selection event or local set decides */
         if (!same && acted) {
             queued_foreign_hash = 0;
@@ -1875,7 +1876,7 @@ void *bridge_worker(void *)
         bool have_cached = false;
         bool skip_bridge = false;
         {
-            tt::ScopedLock l(clip_lock);
+            tt::SysvScopedLock l(clip_lock);
             if (resend_pending) continue;
             if (!bridge_want) { bridge_running = false; return nullptr; }
             bridge_want = false;
@@ -1929,7 +1930,7 @@ void *bridge_worker(void *)
             if (text.size() <= 2) text.clear();
         }
         if (read_tok) {
-            tt::ScopedLock l(clip_lock);
+            tt::SysvScopedLock l(clip_lock);
             if (cache_ok && foreign_offer_id == offer_id)
                 foreign_cache = { offer_id, got_mime, std::move(cache_sb), true };
             end_foreign_read_locked(read_tok);
@@ -1938,7 +1939,7 @@ void *bridge_worker(void *)
         if (!text.empty() || mine) {
             uint64_t gen;
             {
-                tt::ScopedLock l(clip_lock);
+                tt::SysvScopedLock l(clip_lock);
                 if (clip_seq != seq) continue;   /* a newer selection (bridge_want again) or a copy of ours */
                 gen = __atomic_load_n(&local_pub_gen, __ATOMIC_ACQUIRE);
             }
@@ -1947,7 +1948,7 @@ void *bridge_worker(void *)
         }
         bool notify_remote = false;
         {
-            tt::ScopedLock l(clip_lock);
+            tt::SysvScopedLock l(clip_lock);
             if (pub) advance_local_shm_seq(pub);
             bridged_shm_seq = text.empty() ? 0 : pub;   /* a withdrawal, or a write of someone else's: no mirror left */
             if (clip_seq != seq) continue;
@@ -2711,7 +2712,7 @@ void render_delayed(void *p)
 {
     tt_undo_left();
     delayed_job *j;
-    { tt::ScopedLock l(clip_lock); j = static_cast<delayed_job *>(delayed_jobs.take(p)); }
+    { tt::SysvScopedLock l(clip_lock); j = static_cast<delayed_job *>(delayed_jobs.take(p)); }
     if (!j) return;
     export_item x{ j->mime, 0, SharedBytes(), false, std::string() };
     tt_undo_left();
@@ -2720,7 +2721,7 @@ void render_delayed(void *p)
     tt::UnwindUndo rpid_undo((void *)nullptr, rpid_undo_fn);
     GetUndos gu{ render_tid_undo, render_flag_undo, rpid_undo };
     {
-        tt::ScopedLock l(clip_lock);
+        tt::SysvScopedLock l(clip_lock);
         if (j->gen == export_gen) {
             bool found = false;
             for (export_item &e : exports) if (e.mime == j->mime) { x = e; found = true; break; }
@@ -2756,7 +2757,7 @@ void notify_listeners(bool local_on, bool remote_on)
     {
         std::vector<HWND> l;
         {
-            tt::ScopedLock lk(clip_lock);
+            tt::SysvScopedLock lk(clip_lock);
             if (tt::try_vec_grow(l, clip_listeners.size())) l = clip_listeners;
             viewer = clip_viewer; owner = clip_owner;
         }
@@ -2805,7 +2806,7 @@ void notify_listeners(bool local_on, bool remote_on)
  * the MIME type each is read from; text also as CF_TEXT / CF_OEMTEXT */
 std::vector<std::pair<UINT, std::string>> tt_clip_formats_of_mimes(const std::vector<std::string> &mimes)
 {
-    tt::ScopedLock l(clip_lock);
+    tt::SysvScopedLock l(clip_lock);
     return foreign_formats(mimes, true);
 }
 /* bytes read in a MIME type -> moveable HGLOBAL in fmt (NULL: not convertible or OOM) */
@@ -2815,13 +2816,13 @@ HANDLE tt_clip_import(UINT fmt, const std::string &mime, const char *data, size_
 }
 std::vector<std::string> tt_clip_mimes_of_formats(const std::vector<UINT> &fmts)
 {
-    tt::ScopedLock l(clip_lock);
+    tt::SysvScopedLock l(clip_lock);
     std::vector<clip_entry> c;
     if (!tt::try_vec_grow(c, fmts.size())) return {};
     for (UINT f : fmts) c.push_back({ f, nullptr, false, false, std::string() });
     return mimes_for(c);
 }
-UINT tt_clip_format_of_mime(const std::string &mime) { tt::ScopedLock l(clip_lock); return format_of_mime(mime); }
+UINT tt_clip_format_of_mime(const std::string &mime) { tt::SysvScopedLock l(clip_lock); return format_of_mime(mime); }
 /* a format's raw HGLOBAL contents -> the bytes for a MIME type */
 std::string tt_clip_export(const std::string &mime, UINT fmt, const std::string &raw) { return convert_out(export_item{ mime, fmt, SharedBytes::copy_of(raw.data(), raw.size()), false, std::string() }); }
 void tt_clip_write_async(int fd, const std::string &bytes)
@@ -2885,7 +2886,7 @@ void tt_user_on_clip_offer(const std::vector<std::string> &mimes, uint32_t pendi
     bool commit_pending = false, drop_pending = false, remote_defer = false;
     unsigned my_gen = 0;
     {
-        tt::ScopedLock l(clip_lock);
+        tt::SysvScopedLock l(clip_lock);
         my_gen = ++resend_gen;
         if (pending_gen) {
             bool has_text = false;
@@ -2922,7 +2923,7 @@ void tt_user_on_clip_offer(const std::vector<std::string> &mimes, uint32_t pendi
     if (drop_pending) {
         if (!decide_pending_call(pending_gen, true)) return;
         {
-            tt::ScopedLock l(clip_lock);
+            tt::SysvScopedLock l(clip_lock);
             if (resend_gen != my_gen) return;
             queued_foreign_hash = 0;
             old = offer_locked(mimes, &remote_defer);
@@ -2945,7 +2946,7 @@ void tt_clip_owner_destroying(HWND h)
     if (!h || __atomic_load_n(&clip_owner, __ATOMIC_ACQUIRE) != h) return;
     bool delayed = false, is_owner = false;
     {
-        tt::ScopedLock l(clip_lock);
+        tt::SysvScopedLock l(clip_lock);
         if (h == clip_owner) {
             is_owner = true;
             for (clip_entry &e : clip) if (!e.data && e.mime.empty() && !e.synthesized) delayed = true;
@@ -2963,7 +2964,7 @@ void tt_clip_owner_destroying(HWND h)
     uint64_t pub_gen = 0;
     ShmBuf shm_blob;
     {
-        tt::ScopedLock l(clip_lock);
+        tt::SysvScopedLock l(clip_lock);
         clip_render_all_tid = 0;
         if (clip_owner != h) return;   /* emptied or taken meanwhile */
         size_t w = 0;
@@ -3006,7 +3007,7 @@ void tt_clip_owner_destroying(HWND h)
     }
     uint32_t seq = publish_clip_shm(std::move(shm_blob), pub_gen, -1, dropped_delayed ? 1 : 2, 1, true);
     if (seq) {
-        tt::ScopedLock l(clip_lock);
+        tt::SysvScopedLock l(clip_lock);
         advance_local_shm_seq(seq, true);
     }
     if (notify) notify_listeners();
@@ -3024,7 +3025,7 @@ void tt_clip_window_destroyed(HWND h)
     bool upd_shm = false;
     uint32_t h32 = hwnd32(h);
     {
-        tt::ScopedLock l(clip_lock);
+        tt::SysvScopedLock l(clip_lock);
         if (clip_viewer == h) { set_clip_viewer_locked(nullptr); upd_shm = true; }
         for (size_t k = 0; k < clip_listeners.size();) {
             if (clip_listeners[k] == h) {
@@ -3056,7 +3057,7 @@ void tt_clip_window_destroyed(HWND h)
  * thread, delayed formats are rendered on the owner's thread first */
 void tt_user_on_clip_send(const char *mime, int fd)
 {
-    tt::ScopedLock l(clip_lock);
+    tt::SysvScopedLock l(clip_lock);
     for (export_item &x : exports) {
         if (x.mime != mime) continue;
         if (!x.delayed) { start_writer(fd, x); return; }
@@ -3091,12 +3092,12 @@ static WINAPI BOOL tt_OpenClipboard(HWND h)
 {
     if (h && !is_valid_wnd(h)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
     DWORD me = K32("GetCurrentThreadId", DWORD (WINAPI *)(void))();
-    { tt::ScopedLock l(clip_lock); if (!clip_open_tid) wait_resend_locked(); }   /* (before clip_open_lock: up to a second) */
+    { tt::SysvScopedLock l(clip_lock); if (!clip_open_tid) wait_resend_locked(); }   /* (before clip_open_lock: up to a second) */
     ClipOpenGate ol(me);
     DWORD dead_open_tid = 0;
     pid_t dead_open_host = 0;
     {
-        tt::ScopedLock l(clip_lock);
+        tt::SysvScopedLock l(clip_lock);
         if (clip_open_tid && clip_open_tid != me && clip_open_host_tid) {
             dead_open_tid = clip_open_tid;
             dead_open_host = clip_open_host_tid;
@@ -3106,7 +3107,7 @@ static WINAPI BOOL tt_OpenClipboard(HWND h)
         close_clipboard_for(dead_open_tid, false);
     bool again = false;
     {
-        tt::ScopedLock l(clip_lock);
+        tt::SysvScopedLock l(clip_lock);
         if (clip_open_tid && (h != clip_open_wnd || (!h && clip_open_tid != me))) {
             tt_set_last_error(5 /* ERROR_ACCESS_DENIED */);
             return FALSE;
@@ -3129,7 +3130,7 @@ static WINAPI BOOL tt_OpenClipboard(HWND h)
         });
         gap();
         if (shm_busy) { tt_set_last_error(5 /* ERROR_ACCESS_DENIED */); return FALSE; }
-        tt::ScopedLock l(clip_lock);
+        tt::SysvScopedLock l(clip_lock);
         apply_foreign();
         /* Win11: when clipboard is not owned by a window in this process (e.g. OpenClipboard(NULL)),
          * moveable handles placed before CloseClipboard are freed and returned as GMEM_FIXED on next open. */
@@ -3168,7 +3169,7 @@ static WINAPI BOOL tt_OpenClipboard(HWND h)
         set_clip_open_locked(me, h);
     } else {
         {
-            tt::ScopedLock l(clip_lock);
+            tt::SysvScopedLock l(clip_lock);
             set_clip_open_locked(me, h);
         }
         gap();
@@ -3191,7 +3192,7 @@ static BOOL close_clipboard_for(DWORD owner_tid, bool set_err)
     ShmBuf shm_blob;
     ClipOpenGate ol(cur_tid());
     {
-        tt::ScopedLock l(clip_lock);
+        tt::SysvScopedLock l(clip_lock);
         if (!clip_open_tid || clip_open_tid != owner_tid) { if (set_err) tt_set_last_error(1418 /* ERROR_CLIPBOARD_NOT_OPEN */); return FALSE; }
         uint32_t pre_shm_seq = local_shm_seq;
         sync_shm_clip(true, false);
@@ -3229,7 +3230,7 @@ static BOOL close_clipboard_for(DWORD owner_tid, bool set_err)
     if (changed || added > 0) {
         uint32_t seq = publish_clip_shm(std::move(shm_blob), pub_gen, -1, added > 0 ? 1 : 2, (uint32_t)added, false);
         if (seq) {
-            tt::ScopedLock l(clip_lock);
+            tt::SysvScopedLock l(clip_lock);
             advance_local_shm_seq(seq, true);
         } else shm_set_closed();   /* a newer state was written meanwhile (a delayed format, the owner's window): it left the clipboard open */
     } else shm_set_closed();
@@ -3263,7 +3264,7 @@ void tt_clip_thread_exit(tt_thread *t)
         close_clipboard_for(tt_win_id(t->tid), false);
     if (t->tid && __atomic_load_n(&foreign_read_active, __ATOMIC_ACQUIRE) &&
         __atomic_load_n(&foreign_read_tid, __ATOMIC_ACQUIRE) == t->tid) {
-        tt::ScopedLock fl(foreign_read_lock);
+        tt::SysvScopedLock fl(foreign_read_lock);
         if (foreign_read_active && foreign_read_tid == t->tid) {
             __atomic_store_n(&foreign_read_active, false, __ATOMIC_RELEASE);
             foreign_read_id = 0;
@@ -3273,7 +3274,7 @@ void tt_clip_thread_exit(tt_thread *t)
         }
     }
     if (!__atomic_load_n(&clip_owner, __ATOMIC_ACQUIRE) && __atomic_load_n(&clip_owner_thread, __ATOMIC_ACQUIRE) != t && delayed_jobs.empty()) return;
-    tt::ScopedLock l(clip_lock);
+    tt::SysvScopedLock l(clip_lock);
     if (clip_owner_thread == t) __atomic_store_n(&clip_owner_thread, (tt_thread *)nullptr, __ATOMIC_RELEASE);
     if (clip_owner && !is_valid_wnd(clip_owner)) set_clip_owner_locked(nullptr, nullptr);
     while (delayed_job *j = static_cast<delayed_job *>(delayed_jobs.take_from(t))) {   /* asked for in its queue: what was rendered at the window's end, else nothing */
@@ -3287,7 +3288,7 @@ static WINAPI BOOL tt_EmptyClipboard(void)
     DWORD me = cur_tid();
     HWND old;
     {
-        tt::ScopedLock l(clip_lock);
+        tt::SysvScopedLock l(clip_lock);
         if (!clip_open_tid || clip_open_tid != me) { tt_set_last_error(1418); return FALSE; }
         old = clip_owner;
     }
@@ -3298,7 +3299,7 @@ static WINAPI BOOL tt_EmptyClipboard(void)
     uint64_t pub_gen = 0;
     ShmBuf shm_blob;
     {
-        tt::ScopedLock l(clip_lock);
+        tt::SysvScopedLock l(clip_lock);
         if (!clip_open_tid || clip_open_tid != me) { tt_set_last_error(1418); return FALSE; }
         for (clip_entry &e : clip) free_entry(e);
         clip.clear();
@@ -3314,7 +3315,7 @@ static WINAPI BOOL tt_EmptyClipboard(void)
     gap();
     uint32_t seq = publish_clip_shm(std::move(shm_blob), pub_gen, -1, 1, 1, true);   /* (its window may have closed it meanwhile) */
     if (seq) {
-        tt::ScopedLock l(clip_lock);
+        tt::SysvScopedLock l(clip_lock);
         advance_local_shm_seq(seq, true);
     }
     return TRUE;
@@ -3334,7 +3335,7 @@ static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
     };
     bool need_shm_check = false;
     {
-        tt::ScopedLock l(clip_lock);
+        tt::SysvScopedLock l(clip_lock);
         rendering = tid_is_rendering(tid);
         if (!can_set_local()) {
             need_shm_check = true;
@@ -3419,7 +3420,7 @@ static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
             tt_set_last_error(1418);
             return nullptr;
         }
-        tt::ScopedLock l(clip_lock);
+        tt::SysvScopedLock l(clip_lock);
         if (h) {
             bool replaced = false;
             for (clip_entry &e : clip) {
@@ -3451,7 +3452,7 @@ static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
     ShmBuf shm_blob;
     bool bump = false;
     {
-        tt::ScopedLock l(clip_lock);
+        tt::SysvScopedLock l(clip_lock);
         rendering = rendering || tid_is_rendering(tid);
         if (!can_set_local()) { tt_set_last_error(1418); return nullptr; }
         bool any_rendering = rendering || !clip_render_tids.empty();
@@ -3495,7 +3496,7 @@ static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
     }
     uint32_t seq = publish_clip_shm(std::move(shm_blob), pub_gen, -1, bump ? 1 : 2, 1, true);
     if (seq) {
-        tt::ScopedLock l(clip_lock);
+        tt::SysvScopedLock l(clip_lock);
         advance_local_shm_seq(seq, true);
     }
     return h;
@@ -3507,7 +3508,7 @@ static WINAPI HANDLE tt_GetClipboardData(UINT fmt)
     tt::UnwindUndo render_flag_undo((void *)nullptr, render_flag_undo_fn);
     tt::UnwindUndo rpid_undo((void *)nullptr, rpid_undo_fn);
     GetUndos gu{ render_tid_undo, render_flag_undo, rpid_undo };
-    tt::ScopedLock l(clip_lock);
+    tt::SysvScopedLock l(clip_lock);
     DWORD me = cur_tid();
     if (!clip_open_tid || clip_open_tid != me) { tt_set_last_error(1418); return nullptr; }
     sync_shm_clip(true, false);
@@ -3516,11 +3517,11 @@ static WINAPI HANDLE tt_GetClipboardData(UINT fmt)
     if (!h) tt_set_last_error(clip_get_oom ? ERROR_NOT_ENOUGH_MEMORY : 1168 /* ERROR_NOT_FOUND */);
     return h;
 }
-static WINAPI BOOL tt_IsClipboardFormatAvailable(UINT fmt) { tt::ScopedLock l(clip_lock); apply_foreign(); return available(fmt); }
-static WINAPI int tt_CountClipboardFormats(void) { tt::ScopedLock l(clip_lock); apply_foreign(); return (int)format_list().size(); }
+static WINAPI BOOL tt_IsClipboardFormatAvailable(UINT fmt) { tt::SysvScopedLock l(clip_lock); apply_foreign(); return available(fmt); }
+static WINAPI int tt_CountClipboardFormats(void) { tt::SysvScopedLock l(clip_lock); apply_foreign(); return (int)format_list().size(); }
 static WINAPI UINT tt_EnumClipboardFormats(UINT fmt)
 {
-    tt::ScopedLock l(clip_lock);
+    tt::SysvScopedLock l(clip_lock);
     DWORD me = cur_tid();
     tt_set_last_error(0);
     if (!clip_open_tid || clip_open_tid != me) { tt_set_last_error(1418); return 0; }
@@ -3533,7 +3534,7 @@ static WINAPI int tt_GetPriorityClipboardFormat(UINT *list, int n)
 {
     std::vector<UINT> fmts;
     {
-        tt::ScopedLock l(clip_lock);
+        tt::SysvScopedLock l(clip_lock);
         apply_foreign();
         fmts = format_list();
     }
@@ -3554,7 +3555,7 @@ static WINAPI BOOL tt_GetUpdatedClipboardFormats(UINT *out, UINT n, UINT *count)
     if (!count || !tt_probe_write_range(count, sizeof *count, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     std::vector<UINT> f;
     {
-        tt::ScopedLock l(clip_lock);
+        tt::SysvScopedLock l(clip_lock);
         apply_foreign();
         f = format_list();
     }
@@ -3648,8 +3649,8 @@ static WINAPI int tt_GetClipboardFormatNameA(UINT fmt, LPSTR buf, int n)
     tt_guest_write(buf, tmp, len + 1);
     return (int)len;
 }
-static WINAPI DWORD tt_GetClipboardSequenceNumber(void) { tt::ScopedLock l(clip_lock); apply_foreign(); return clip_seq; }
-static WINAPI HWND tt_GetClipboardOwner(void) { tt::ScopedLock l(clip_lock); apply_foreign(); return clip_owner; }
+static WINAPI DWORD tt_GetClipboardSequenceNumber(void) { tt::SysvScopedLock l(clip_lock); apply_foreign(); return clip_seq; }
+static WINAPI HWND tt_GetClipboardOwner(void) { tt::SysvScopedLock l(clip_lock); apply_foreign(); return clip_owner; }
 static WINAPI __attribute__((noinline, cold)) HWND get_open_clipboard_window_shm(void)
 {
     ShmClipHdr shdr{};
@@ -3668,7 +3669,7 @@ static WINAPI BOOL tt_AddClipboardFormatListener(HWND h)
 {
     if (!is_valid_wnd(h)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
     {
-        tt::ScopedLock l(clip_lock);
+        tt::SysvScopedLock l(clip_lock);
         for (HWND x : clip_listeners) if (x == h) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return FALSE; }
         if (!tt::try_vec_grow(clip_listeners, clip_listeners.size() + 1)) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -3690,7 +3691,7 @@ static WINAPI BOOL tt_RemoveClipboardFormatListener(HWND h)
     if (!is_valid_wnd(h)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
     bool found = false;
     {
-        tt::ScopedLock l(clip_lock);
+        tt::SysvScopedLock l(clip_lock);
         for (size_t k = 0; k < clip_listeners.size(); k++) {
             if (clip_listeners[k] == h) {
                 clip_listeners[k] = clip_listeners.back();
@@ -3713,7 +3714,7 @@ static WINAPI HWND tt_SetClipboardViewer(HWND h)
 {
     if (!is_valid_wnd(h)) { tt_set_last_error(1400); return nullptr; }
     HWND prev = nullptr, owner = nullptr;
-    { tt::ScopedLock l(clip_lock); prev = clip_viewer; set_clip_viewer_locked(h); owner = clip_owner; }
+    { tt::SysvScopedLock l(clip_lock); prev = clip_viewer; set_clip_viewer_locked(h); owner = clip_owner; }
     uint32_t h32 = hwnd32(h), prev32 = 0;
     shm_update_hdr([&](ShmClipHdr &hdr) {
         prev32 = hdr.viewer_hwnd;
@@ -3749,7 +3750,7 @@ static WINAPI BOOL tt_ChangeClipboardChain(HWND remove, HWND next)
     if (!is_valid_wnd(remove) || (next && !is_valid_wnd(next))) { tt_set_last_error(1400); return FALSE; }
     HWND first = nullptr;
     {
-        tt::ScopedLock l(clip_lock);
+        tt::SysvScopedLock l(clip_lock);
         first = clip_viewer;
         if (remove == clip_viewer) set_clip_viewer_locked(next);
     }
@@ -3869,7 +3870,7 @@ static WINAPI LONG tt_TitaniaClipTest(int op, void *p)
     } else if (op == 10) {
         if (!p) {
             tt_wl_clip_set_test_reader(nullptr);
-            tt::ScopedLock ml(mock.mu);
+            tt::SysvScopedLock ml(mock.mu);
             mock.entries.clear();
             mock.total_reads = 0;
             return 0x14400010;
@@ -3891,7 +3892,7 @@ static WINAPI LONG tt_TitaniaClipTest(int op, void *p)
             staged.push_back(std::move(me));
         }
         {
-            tt::ScopedLock ml(mock.mu);
+            tt::SysvScopedLock ml(mock.mu);
             mock.entries.swap(staged);
             mock.total_reads = 0;
         }
@@ -3900,7 +3901,7 @@ static WINAPI LONG tt_TitaniaClipTest(int op, void *p)
             std::string data;
             bool found = false;
             {
-                tt::ScopedLock ml(mock.mu);
+                tt::SysvScopedLock ml(mock.mu);
                 mock.total_reads++;
                 for (MockEntryHost &me : mock.entries) {
                     if (mime && me.mime == mime) {
@@ -3954,7 +3955,7 @@ static WINAPI LONG tt_TitaniaClipTest(int op, void *p)
         int64_t end = clip_mono_ns() + (int64_t)(ms > 0 ? ms : 1000) * 1000000LL;
         for (;;) {
             {
-                tt::ScopedLock l(clip_lock);
+                tt::SysvScopedLock l(clip_lock);
                 if (!bridge_running && !resend_pending) return 0x14400012;
             }
             if (clip_mono_ns() >= end) return 0;
@@ -3980,7 +3981,7 @@ static WINAPI LONG tt_TitaniaClipTest(int op, void *p)
         static uint32_t dec_seen = 0, dec_take = 0;
         dec_seen = 0; dec_take = 0;
         if (a.clear_queued_hash) {
-            tt::ScopedLock l(clip_lock);
+            tt::SysvScopedLock l(clip_lock);
             queued_foreign_hash = 0;
         }
         clip_test_decide_fn = [](uint32_t /*gen*/, bool take_foreign) -> bool {
@@ -4000,7 +4001,7 @@ static WINAPI LONG tt_TitaniaClipTest(int op, void *p)
         ClipMockCfgGuest g{};
         if (!p || !tt_peek_copy(&g, p, sizeof g)) return -3;
         {
-            tt::ScopedLock ml(mock.mu);
+            tt::SysvScopedLock ml(mock.mu);
             g.total_reads = mock.total_reads;
             for (uint32_t i = 0; i < g.count && i < mock.entries.size() && i < 8; i++)
                 g.entries[i].reads = mock.entries[i].reads;

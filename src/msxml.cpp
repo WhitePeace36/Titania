@@ -45,6 +45,7 @@
 #include "util/retire_drain.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <cmath>
 #include <locale.h>
@@ -1291,7 +1292,7 @@ static inline WrapperShard &wrapper_shard(const void *p)
 void wrapper_add(const void *w, NodeUnk *u, Document *d)
 {
     WrapperShard &sh = wrapper_shard(w);
-    tt::ScopedWrLock wl(sh.lock);
+    tt::SysvScopedWrLock wl(sh.lock);
     if (!sh.map) sh.map = new (sh.map_buf) WrapperMap();
     if (sh.map) {
         auto it = sh.map->find(w);
@@ -1302,13 +1303,13 @@ void wrapper_add(const void *w, NodeUnk *u, Document *d)
 void wrapper_remove(const void *w)
 {
     WrapperShard &sh = wrapper_shard(w);
-    tt::ScopedWrLock wl(sh.lock);
+    tt::SysvScopedWrLock wl(sh.lock);
     if (sh.map) sh.map->erase(w);
 }
 bool is_wrapper(const void *w)
 {
     WrapperShard &sh = wrapper_shard(w);
-    tt::ScopedRdLock rl(sh.lock);
+    tt::SysvScopedRdLock rl(sh.lock);
     return sh.map && sh.map->count(w);
 }
 /* tree links without libxml2's text-node merging (xmlAddChild & co. free a merged node) */
@@ -1542,7 +1543,7 @@ static WINAPI Document *node_doc_hold_unk(NodeUnk *u, Document *fallback, uintpt
     for (;;) {
         Document *cand = nullptr;
         if (u) {
-            tt::ScopedRdLock rl(doc_pin_lock);
+            tt::SysvScopedRdLock rl(doc_pin_lock);
             cand = doc_try_pin(node_unk_doc_read(u));
         } else if (fallback) {
             cand = doc_try_pin(fallback);
@@ -1594,7 +1595,7 @@ struct DocMultiHold {
             Document *docs[3] = {};
             int cnt = 0;
             {
-                tt::ScopedRdLock rl(doc_pin_lock);
+                tt::SysvScopedRdLock rl(doc_pin_lock);
                 Document *d0 = u0 ? doc_try_pin(node_unk_doc_read(u0)) : (fb0 ? doc_try_pin(fb0) : nullptr);
                 if (d0) docs[cnt++] = d0;
                 if (p1) {
@@ -3715,7 +3716,7 @@ static Document *unwrap_pin_entry(const void *p, NodeUnk **out_unk)
     if (out_unk) *out_unk = nullptr;
     if (!p) return nullptr;
     WrapperShard &sh = wrapper_shard(p);
-    tt::ScopedRdLock rl(sh.lock);
+    tt::SysvScopedRdLock rl(sh.lock);
     if (!sh.map) return nullptr;
     auto it = sh.map->find(p);
     if (it == sh.map->end()) return nullptr;
@@ -3898,7 +3899,7 @@ static void rebind_subtree(xmlNodePtr root, Document *new_doc, std::vector<Docum
                     new_doc->AddRef();
                     if (old) old_docs.push_back(old);
                     {
-                        tt::ScopedWrLock wl(doc_pin_lock);
+                        tt::SysvScopedWrLock wl(doc_pin_lock);
                         __atomic_store_n(&u->doc, new_doc, __ATOMIC_RELEASE);
                     }
                 }
@@ -4883,7 +4884,7 @@ static xmlNodePtr unwrap_locked(IXMLDOMNode *n)
 {
     if (!n) return NULL;
     WrapperShard &sh = wrapper_shard((const void *)n);
-    tt::ScopedRdLock rl(sh.lock);
+    tt::SysvScopedRdLock rl(sh.lock);
     if (!sh.map) return NULL;
     auto it = sh.map->find((const void *)n);
     if (it == sh.map->end()) return NULL;
@@ -4895,7 +4896,7 @@ static Document *unwrap_doc_locked(IUnknown *n)
 {
     if (!n) return NULL;
     WrapperShard &sh = wrapper_shard((const void *)n);
-    tt::ScopedRdLock rl(sh.lock);
+    tt::SysvScopedRdLock rl(sh.lock);
     if (!sh.map) return NULL;
     auto it = sh.map->find((const void *)n);
     if (it == sh.map->end()) return NULL;
@@ -6272,7 +6273,7 @@ struct ParseErrorCollection final : IXMLDOMParseErrorCollection_ {
             size_t start = 0;
             ULONG take = 0;
             {
-                tt::ScopedLock lk(mu);
+                tt::SysvScopedLock lk(mu);
                 start = idx;
                 size_t avail = idx < owner->items.size() ? owner->items.size() - idx : 0;
                 take = (ULONG)((size_t)celt < avail ? (size_t)celt : avail);
@@ -6282,7 +6283,7 @@ struct ParseErrorCollection final : IXMLDOMParseErrorCollection_ {
                 idx = start + take;
             }
             auto rollback_idx = [&]() {
-                tt::ScopedLock lk(mu);
+                tt::SysvScopedLock lk(mu);
                 if (idx == start + take) idx = start;
             };
             auto *staged = new (std::nothrow) OwnedVarVec();
@@ -6332,7 +6333,7 @@ struct ParseErrorCollection final : IXMLDOMParseErrorCollection_ {
             *ppEnum = NULL;
             size_t cur = 0;
             {
-                tt::ScopedLock lk(mu);
+                tt::SysvScopedLock lk(mu);
                 cur = idx;
             }
             auto *c = new (std::nothrow) Enum(owner, cur);
@@ -9237,7 +9238,7 @@ static Document *our_document_pinned(IUnknown *u)
 {
     if (!u) return NULL;
     WrapperShard &sh = wrapper_shard((const void *)u);
-    tt::ScopedRdLock rl(sh.lock);
+    tt::SysvScopedRdLock rl(sh.lock);
     if (!sh.map) return NULL;
     auto it = sh.map->find((const void *)u);
     if (it == sh.map->end() || it->second.first) return NULL;
@@ -10514,7 +10515,7 @@ struct XslProcessor final : IXSLProcessor {
         uint64_t self = tt_fiber_id();
         tt::UnwindUndo pin_unwind(nullptr, io_pin_undo, true);
         {
-            tt::ScopedLock l(io_lock);
+            tt::SysvScopedLock l(io_lock);
             obj = want_output ? output : (IUnknown *)input;
             if (out_is_resp) *out_is_resp = output_is_response;
             if (obj) {
@@ -10527,7 +10528,7 @@ struct XslProcessor final : IXSLProcessor {
         if (!obj) return S_OK;
         { tt::AppCall app; obj->AddRef(); }
         {
-            tt::ScopedLock l(io_lock);
+            tt::SysvScopedLock l(io_lock);
             unpin_io_rec_locked(rec);
             pin_unwind.end();
         }
@@ -10627,7 +10628,7 @@ struct XslProcessor final : IXSLProcessor {
         uint64_t self = tt_fiber_id();
         tt_undo_left_below();
         {
-            tt::ScopedLock l(io_lock);
+            tt::SysvScopedLock l(io_lock);
             old = input;
             input = n;
             if (n) refs.give(n);
@@ -10729,7 +10730,7 @@ struct XslProcessor final : IXSLProcessor {
         uint64_t self = tt_fiber_id();
         tt_undo_left_below();
         {
-            tt::ScopedLock l(io_lock);
+            tt::SysvScopedLock l(io_lock);
             old = output;
             old_extra = output_extra;
             output = o;
@@ -10832,7 +10833,7 @@ struct XslProcessor final : IXSLProcessor {
             tt::BoxVec<std::pair<std::string, IDispatch *>> raw_exts;
             bool oom = !raw_exts.v;
             if (!oom) {
-                tt::ScopedLock l(io_lock);
+                tt::SysvScopedLock l(io_lock);
                 for (const auto &eo : ext_objs) {
                     if (!eo.disp) continue;
                     auto *rec = new (std::nothrow) IoPinRec{ this, eo.disp, self };
@@ -10850,7 +10851,7 @@ struct XslProcessor final : IXSLProcessor {
             }
             if (oom) {
                 if (!epg->recs.empty()) {
-                    tt::ScopedLock l(io_lock);
+                    tt::SysvScopedLock l(io_lock);
                     for (IoPinRec *rec : epg->recs) { unpin_io_rec_locked(rec); delete rec; }
                     epg->recs.clear();
                 }
@@ -10866,7 +10867,7 @@ struct XslProcessor final : IXSLProcessor {
                 ext_snap.v->push_back({ std::move((*raw_exts.v)[i].first), d });
             }
             if (!epg->recs.empty()) {
-                tt::ScopedLock l(io_lock);
+                tt::SysvScopedLock l(io_lock);
                 for (IoPinRec *rec : epg->recs) { unpin_io_rec_locked(rec); delete rec; }
                 epg->recs.clear();
             }
@@ -11072,7 +11073,7 @@ struct XslProcessor final : IXSLProcessor {
         uint64_t self = tt_fiber_id();
         tt_undo_left_below();
         {
-            tt::ScopedLock l(io_lock);
+            tt::SysvScopedLock l(io_lock);
             size_t i = 0;
             while (i < ext_objs.size() && ext_objs[i].uri != u) i++;
             if (!obj) {
@@ -11835,7 +11836,7 @@ struct DocNamespacesCollection final : IXMLDOMSchemaCollection {
     {
         Document *d = nullptr;
         {
-            tt::ScopedRdLock rl(doc_pin_lock);
+            tt::SysvScopedRdLock rl(doc_pin_lock);
             d = doc_try_pin(doc);
         }
         if (!d) return {};
@@ -11925,7 +11926,7 @@ struct DocNamespacesCollection final : IXMLDOMSchemaCollection {
 static void clear_doc_ns_coll_locked(IUnknown *coll)
 {
     if (!coll) return;
-    tt::ScopedWrLock wl(doc_pin_lock);
+    tt::SysvScopedWrLock wl(doc_pin_lock);
     static_cast<DocNamespacesCollection *>(coll)->doc = nullptr;
 }
 HRESULT WINAPI Document::get_namespaces(IXMLDOMSchemaCollection **out)

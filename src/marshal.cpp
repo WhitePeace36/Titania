@@ -53,6 +53,7 @@ extern void tt_com_mark_security_initialized(void);   /* src/misc.cpp */
 #define TT_NOSP __attribute__((no_stack_protector))
 #include "util/io_threads.h"
 #include "util/win_id.h"
+#include "util/sysv_lock.h"
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -1036,7 +1037,7 @@ static StubMgr *stub_get_or_create(tt::IUnknown *id, long apt, tt::UnwindUndo *s
 {
     if (!id) return nullptr;
     {
-        tt::ScopedLock l(table_lock);
+        tt::SysvScopedLock l(table_lock);
         if (StubMgr *ex = stub_find_by_id_locked(id)) {
             ex->addref_cpp();
             if (sm_u) sm_u->held(ex);
@@ -1069,7 +1070,7 @@ static StubMgr *stub_get_or_create(tt::IUnknown *id, long apt, tt::UnwindUndo *s
     fresh->cpp_refs = 2; /* 1 for stubs_by_oid, 1 returned to caller */
     StubMgr *winner = nullptr;
     {
-        tt::ScopedLock l(table_lock);
+        tt::SysvScopedLock l(table_lock);
         if (StubMgr *ex = stub_find_by_id_locked(id)) {
             ex->addref_cpp();
             winner = ex;
@@ -1157,7 +1158,7 @@ static void marshal_drain_teardown_for(StubMgr *want, bool async_sta = true)
     if (!want || __builtin_expect(!__atomic_load_n(&pending_teardowns, __ATOMIC_RELAXED), 1)) return;
     StubTeardown td;
     {
-        tt::ScopedLock l(table_lock);
+        tt::SysvScopedLock l(table_lock);
         StubMgr *head = __atomic_load_n(&pending_teardowns, __ATOMIC_RELAXED);
         StubMgr *prev = nullptr;
         for (StubMgr *cur = head; cur; prev = cur, cur = cur->next_teardown) {
@@ -1179,7 +1180,7 @@ static void marshal_drain_teardowns()
     for (;;) {
         StubTeardown td;
         {
-            tt::ScopedLock l(table_lock);
+            tt::SysvScopedLock l(table_lock);
             StubMgr *sm = __atomic_load_n(&pending_teardowns, __ATOMIC_RELAXED);
             if (!sm) break;
             __atomic_store_n(&pending_teardowns, sm->next_teardown, __ATOMIC_RELEASE);
@@ -1259,7 +1260,7 @@ static bool stub_add_strong(StubMgr *sm)
     tt::UnwindUndo td_drain_u(nullptr, marshal_drain_teardowns_unwind);
     tt::UnwindUndo pin_u(nullptr, stub_unpin_undo_cb, true);
     {
-        tt::ScopedLock l(table_lock);
+        tt::SysvScopedLock l(table_lock);
         if (sm->disconnected) return false;
         if (sm->has_ec) {
             if (!tt::try_vec_grow(sm->pinners.tids, sm->pinners.tids.size() + 1)) return false;
@@ -1282,7 +1283,7 @@ static bool stub_add_strong(StubMgr *sm)
     if (pinned) {
         bool queued = false;
         {
-            tt::ScopedLock l(table_lock);
+            tt::SysvScopedLock l(table_lock);
             pin_u.end();
             td_drain_u.end();
             queued = stub_unpin_and_queue_locked(sm);
@@ -1310,7 +1311,7 @@ static void stub_release_strong(StubMgr *sm, bool last_release_closes, bool asyn
     tt::UnwindUndo td_drain_u(nullptr, marshal_drain_teardowns_unwind);
     tt::UnwindUndo pin_u(nullptr, stub_unpin_undo_cb, true);
     {
-        tt::ScopedLock l(table_lock);
+        tt::SysvScopedLock l(table_lock);
         sm->addref_cpp();
         sm_u.held(sm);
         if (!sm->disconnected) {
@@ -1337,7 +1338,7 @@ static void stub_release_strong(StubMgr *sm, bool last_release_closes, bool asyn
     if (pinned) {
         bool queued_unpin = false;
         {
-            tt::ScopedLock l(table_lock);
+            tt::SysvScopedLock l(table_lock);
             pin_u.end();
             td_drain_u.end();
             queued_unpin = stub_unpin_and_queue_locked(sm);
@@ -1357,7 +1358,7 @@ static void stub_release_weak(StubMgr *sm)
     bool queued_td = false;
     tt::UnwindUndo sm_u(nullptr, stub_release_cpp_unwind, true);
     {
-        tt::ScopedLock l(table_lock);
+        tt::SysvScopedLock l(table_lock);
         sm->addref_cpp();
         sm_u.held(sm);
         if (!sm->disconnected) {
@@ -1382,7 +1383,7 @@ static tt::IUnknown *stub_acquire_identity(StubMgr *sm)
     tt::UnwindUndo td_drain_u(nullptr, marshal_drain_teardowns_unwind);
     tt::UnwindUndo pin_u(nullptr, stub_unpin_undo_cb, true);
     {
-        tt::ScopedLock l(table_lock);
+        tt::SysvScopedLock l(table_lock);
         if (sm->disconnected || !sm->identity) return nullptr;
         if (!tt::try_vec_grow(sm->pinners.tids, sm->pinners.tids.size() + 1)) return nullptr;
         pu = new (std::nothrow) StubPinUndo{ sm, tt_current()->tid };
@@ -1402,7 +1403,7 @@ static tt::IUnknown *stub_acquire_identity(StubMgr *sm)
     bool queued = false;
     tt::IUnknown *drop_ret = nullptr;
     {
-        tt::ScopedLock l(table_lock);
+        tt::SysvScopedLock l(table_lock);
         pin_u.end();
         td_drain_u.end();
         if (ret && sm->disconnected) {
@@ -1432,7 +1433,7 @@ static HRESULT stub_ensure_iface(StubMgr *sm, const GUID &iid, tt::IUnknown **ou
     tt::UnwindUndo td_drain_u(nullptr, marshal_drain_teardowns_unwind);
     tt::UnwindUndo pin_u(nullptr, stub_unpin_undo_cb, true);
     {
-        tt::ScopedLock l(table_lock);
+        tt::SysvScopedLock l(table_lock);
         if (sm->disconnected) return RPC_E_DISCONNECTED_M;
         if (!tt::try_vec_grow(sm->pinners.tids, sm->pinners.tids.size() + 1)) return E_OUTOFMEMORY;
         pu = new (std::nothrow) StubPinUndo{ sm, tt_current()->tid };
@@ -1451,7 +1452,7 @@ static HRESULT stub_ensure_iface(StubMgr *sm, const GUID &iid, tt::IUnknown **ou
     auto unpin_normal = [&]() {
         bool queued = false;
         {
-            tt::ScopedLock l(table_lock);
+            tt::SysvScopedLock l(table_lock);
             pin_u.end();
             td_drain_u.end();
             queued = stub_unpin_and_queue_locked(sm);
@@ -1470,7 +1471,7 @@ static HRESULT stub_ensure_iface(StubMgr *sm, const GUID &iid, tt::IUnknown **ou
         }
         bool queued = false;
         {
-            tt::ScopedLock l(table_lock);
+            tt::SysvScopedLock l(table_lock);
             pin_u.end();
             td_drain_u.end();
             if (hr == S_OK && sm->disconnected) {
@@ -1508,7 +1509,7 @@ static HRESULT stub_ensure_iface(StubMgr *sm, const GUID &iid, tt::IUnknown **ou
     tt::IUnknown *drop_caller = nullptr;
     bool queued = false;
     {
-        tt::ScopedLock l(table_lock);
+        tt::SysvScopedLock l(table_lock);
         got_undo.end();
         pin_u.end();
         td_drain_u.end();
@@ -1568,7 +1569,7 @@ WINAPI HRESULT tt_marshal_lock_object_external(tt::IUnknown *obj, BOOL lock, BOO
     StubMgr *sm = nullptr;
     tt::UnwindUndo sm_u(nullptr, stub_release_cpp_unwind, true);
     {
-        tt::ScopedLock l(table_lock);
+        tt::SysvScopedLock l(table_lock);
         sm = stub_find_by_id_locked(id);
         if (sm) { sm->addref_cpp(); sm_u.held(sm); }
     }
@@ -1631,7 +1632,7 @@ public:
         void *old = msg->Buffer;
         void *drop = nullptr;
         if (old) {
-            tt::ScopedLock l(bufs_lock_);
+            tt::SysvScopedLock l(bufs_lock_);
             if (alloc_bufs_.erase(old) > 0) drop = old;
         }
         if (drop) tt_heap_free(drop);
@@ -1641,7 +1642,7 @@ public:
         if (!buf) return E_OUTOFMEMORY;
         bool ok = false;
         {
-            tt::ScopedLock l(bufs_lock_);
+            tt::SysvScopedLock l(bufs_lock_);
             if (tt::try_hash_insert_probe(alloc_bufs_)) {
                 alloc_bufs_.insert(buf);
                 ok = true;
@@ -1670,7 +1671,7 @@ public:
         msg->Buffer = nullptr;
         if (b) {
             bool owned = false;
-            { tt::ScopedLock l(bufs_lock_); owned = alloc_bufs_.erase(b) > 0; }
+            { tt::SysvScopedLock l(bufs_lock_); owned = alloc_bufs_.erase(b) > 0; }
             if (owned) tt_heap_free(b);
         }
         return S_OK;
@@ -1838,7 +1839,7 @@ public:
                 ps_found = true;
                 bool already = false;
                 {
-                    tt::ScopedLock l(table_lock);
+                    tt::SysvScopedLock l(table_lock);
                     if (StubMgr *ex = stub_find_by_id_locked(id)) {
                         for (const GUID &g : ex->ps_created_iids) if (g == iid) { already = true; break; }
                     }
@@ -1895,7 +1896,7 @@ public:
             {
                 bool drop_strong = false;
                 {
-                    tt::ScopedLock l(table_lock);
+                    tt::SysvScopedLock l(table_lock);
                     if (Entry *e = table_find(cookie)) {
                         if (e->flags == MSHLFLAGS_NORMAL && e->marshals > 1) e->marshals--;
                         else { table_erase(e); drop_strong = strong; }
@@ -1933,7 +1934,7 @@ public:
         tt::UnwindUndo td_drain_u(nullptr, marshal_drain_teardowns_unwind);
         tt::UnwindUndo pin_u(nullptr, stub_unpin_undo_cb, true);
         {
-            tt::ScopedLock l(table_lock);
+            tt::SysvScopedLock l(table_lock);
             if (sm->disconnected) {
                 disc = true;
             } else {
@@ -2027,7 +2028,7 @@ public:
             if (pinned) {
                 bool queued = false;
                 {
-                    tt::ScopedLock l(table_lock);
+                    tt::SysvScopedLock l(table_lock);
                     pin_u.end();
                     td_drain_u.end();
                     queued = stub_unpin_and_queue_locked(sm);
@@ -2114,7 +2115,7 @@ public:
         tt::UnwindUndo td_drain_u(nullptr, marshal_drain_teardowns_unwind);
         tt::UnwindUndo pin_u(nullptr, stub_unpin_undo_cb, true);
         {
-            tt::ScopedLock l(table_lock);
+            tt::SysvScopedLock l(table_lock);
             if (weak) {
                 /* TABLEWEAK looks up the live StubMgr by OID even if CoReleaseMarshalData already ran (marshal.c:2138). */
                 sm = stub_find_by_oid_locked(std_ref.oid);
@@ -2154,7 +2155,7 @@ public:
             if (!pinned) return;
             bool queued = false;
             {
-                tt::ScopedLock l(table_lock);
+                tt::SysvScopedLock l(table_lock);
                 pin_u.end();
                 td_drain_u.end();
                 queued = stub_unpin_and_queue_locked(sm);
@@ -2259,7 +2260,7 @@ public:
         bool drop_ref = false;
         tt::UnwindUndo sm_u(nullptr, stub_release_cpp_unwind, true);
         {
-            tt::ScopedLock l(table_lock);
+            tt::SysvScopedLock l(table_lock);
             Entry *e = table_find(cookie);
             if (!e) return S_OK; /* Windows: already-released or disconnected marshal data succeeds */
             entry_flags = e->flags;
@@ -2335,7 +2336,7 @@ struct InprocProxyManager {
             if (m->dst_apt >= 0 && cur != m->dst_apt) return RPC_E_WRONG_THREAD_M;
             if (!m->stub) return RPC_E_DISCONNECTED_M;
             {
-                tt::ScopedLock l(table_lock);
+                tt::SysvScopedLock l(table_lock);
                 if (m->stub->disconnected) return RPC_E_DISCONNECTED_M;
             }
             if (cur > 0 && m->src_apt != cur && tt_com_in_input_sync_call())
@@ -2777,7 +2778,7 @@ struct InprocProxyManager {
         if (!td) return nullptr;
         bool drop_strong = false;
         {
-            tt::ScopedLock l(table_lock);
+            tt::SysvScopedLock l(table_lock);
             list_del(active_proxies, this, &InprocProxyManager::at_active);
             if (stub) list_del(stub->proxies, this, &InprocProxyManager::at_stub);
             drop_strong = stub_strong_held;
@@ -2819,7 +2820,7 @@ struct InprocProxyManager {
         if (!__atomic_load_n(&g_proxymarshal_vtbl, __ATOMIC_RELAXED))
             __atomic_store_n(&g_proxymarshal_vtbl, *(void *const *)static_cast<IMarshal_ *>(&marshal), __ATOMIC_RELEASE);
         if (stub) stub->addref_cpp();
-        tt::ScopedLock l(table_lock);
+        tt::SysvScopedLock l(table_lock);
         if (stub && stub->disconnected) {
             __atomic_store_n(&disconnected, true, __ATOMIC_RELEASE);
             stub_strong_held = false;
@@ -2838,7 +2839,7 @@ struct InprocProxyManager {
             /* OOM fallback: detach and tear down safely without bare guest calls. */
             bool drop_strong = false;
             {
-                tt::ScopedLock l(table_lock);
+                tt::SysvScopedLock l(table_lock);
                 list_del(active_proxies, this, &InprocProxyManager::at_active);
                 if (stub) list_del(stub->proxies, this, &InprocProxyManager::at_stub);
                 drop_strong = stub_strong_held;
@@ -3207,7 +3208,7 @@ void disconnect(tt::IUnknown *identity)
     StubMgr *detached_sm = nullptr;
     tt::UnwindUndo disc_u(nullptr, disc_wait_undo_cb, true);
     {
-        tt::ScopedLock l(table_lock);
+        tt::SysvScopedLock l(table_lock);
         for (;;) {
             StubMgr *sm = stub_find_by_id_locked(identity);
             /* (the made-up apartment stands for one that is not known, the caller's own perhaps: a registered class object) */
@@ -3244,7 +3245,7 @@ void tt_marshal_revoke_apartment(long apt)
     StubSnap *client_snap = nullptr;
     tt::UnwindUndo client_u(nullptr, drop_stub_snap_unwind, true);
     {
-        tt::ScopedLock l(table_lock);
+        tt::SysvScopedLock l(table_lock);
         client_snap = new (std::nothrow) StubSnap();
         for (InprocProxyManager *pm : active_proxies) {
             if (pm->dst_apt == apt) {
@@ -3279,7 +3280,7 @@ void tt_marshal_revoke_apartment(long apt)
     StubSnap *targets_snap = nullptr;
     tt::UnwindUndo targets_u(nullptr, drop_stub_snap_unwind, true);
     {
-        tt::ScopedLock l(table_lock);
+        tt::SysvScopedLock l(table_lock);
         targets_snap = new (std::nothrow) StubSnap();
         if (targets_snap) {
             for (auto &it : stubs_by_oid) {
@@ -3305,7 +3306,7 @@ void tt_marshal_revoke_apartment(long apt)
             tt::UnwindUndo td_drain_u(nullptr, marshal_drain_teardowns_unwind);
             tt::UnwindUndo pin_u(nullptr, stub_unpin_undo_cb, true);
             {
-                tt::ScopedLock l(table_lock);
+                tt::SysvScopedLock l(table_lock);
                 if (!target->disconnected) {
                     rem_strong = target->ext_strong_refs;
                     has_ec = target->has_ec;
@@ -3332,7 +3333,7 @@ void tt_marshal_revoke_apartment(long apt)
             if (pinned) {
                 bool queued_unpin = false;
                 {
-                    tt::ScopedLock l(table_lock);
+                    tt::SysvScopedLock l(table_lock);
                     pin_u.end();
                     td_drain_u.end();
                     queued_unpin = stub_unpin_and_queue_locked(target);
@@ -3491,14 +3492,14 @@ HRESULT ftm_marshal_interface(IStream_ *st, const GUID &iid, void *pv, DWORD ctx
     if (!tt_probe_com_iface(itf, 3, true)) { itf_undo.end(); safe_release(itf); return E_INVALIDARG; }
     FtmData d = { flags, (uint64_t)(uintptr_t)itf, {} };
     {
-        tt::ScopedLock l(ftm_lock);
+        tt::SysvScopedLock l(ftm_lock);
         d.secret = ftm_get_secret_locked();
     }
     hr = write_all(st, &d, sizeof d);
     if (hr < 0) { itf_undo.end(); safe_release(itf); return hr; }
     bool tracked = false;
     {
-        tt::ScopedLock l(ftm_lock);
+        tt::SysvScopedLock l(ftm_lock);
         ftm_sweep_dirty_locked();
         FtmKey fk{ itf, flags };
         auto it = ftm_entries.find(fk);
@@ -3536,7 +3537,7 @@ HRESULT ftm_unmarshal_interface(IStream_ *st, const GUID &iid, void **out)
     tt::UnwindUndo pin_u(nullptr, ftm_unpin_host_cb, true);
     bool found = false;
     {
-        tt::ScopedLock l(ftm_lock);
+        tt::SysvScopedLock l(ftm_lock);
         ftm_sweep_dirty_locked();
         if (!ftm_secret_ready || !(d.secret == ftm_secret)) return CO_E_OBJNOTCONNECTED;
         auto it = ftm_entries.find({ itf, d.flags });
@@ -3577,7 +3578,7 @@ HRESULT ftm_unmarshal_interface(IStream_ *st, const GUID &iid, void **out)
     } else {
         size_t rels = 0;
         {
-            tt::ScopedLock l(ftm_lock);
+            tt::SysvScopedLock l(ftm_lock);
             pin_u.end();
             rel_u.end();
             auto it = ftm_entries.find({ itf, d.flags });
@@ -3605,7 +3606,7 @@ HRESULT ftm_release_marshal_data(IStream_ *st)
     tt::IUnknown *itf = (tt::IUnknown *)(uintptr_t)d.object;
     bool need_rel = !(d.flags & MSHLFLAGS_TABLEWEAK);
     {
-        tt::ScopedLock l(ftm_lock);
+        tt::SysvScopedLock l(ftm_lock);
         if (!ftm_secret_ready || !(d.secret == ftm_secret)) return CO_E_OBJNOTCONNECTED;
         auto it = ftm_entries.find({ itf, d.flags });
         if (it == ftm_entries.end() || it->second.count == 0) return CO_E_OBJNOTCONNECTED;
@@ -4063,7 +4064,7 @@ class Ole32StubBuffer final : public IRpcStubBuffer_m {
     tt::ComBoxNode<tt::IUnknown> *server_ = nullptr;
     tt::ComBoxNode<tt::IUnknown> *snap_server()
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (server_) server_->pin();
         return server_;
     }
@@ -4097,7 +4098,7 @@ public:
         }
         tt::ComBoxNode<tt::IUnknown> *old = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             old = server_;
             server_ = next;
         }
@@ -4252,7 +4253,7 @@ public:
     const GUID &iid() const { return iid_; }
     tt::ComBoxNode<tt::IUnknown> *snap_channel()
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (channel_) channel_->pin();
         return channel_;
     }
@@ -4302,7 +4303,7 @@ public:
         if (!next) return E_OUTOFMEMORY;
         tt::ComBoxNode<tt::IUnknown> *old = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             old = channel_;
             channel_ = next;
         }
@@ -4815,7 +4816,7 @@ uint32_t ps_registered_count = 0;
 bool tt_marshal_lookup_registered_ps(const GUID &iid, GUID *clsid)
 {
     if (__atomic_load_n(&ps_registered_count, __ATOMIC_ACQUIRE) == 0) return false;
-    tt::ScopedLock l(ps_lock);
+    tt::SysvScopedLock l(ps_lock);
     for (const auto &p : ps_registered) if (p.iid == iid) { *clsid = p.clsid; return true; }
     return false;
 }
@@ -4824,7 +4825,7 @@ void tt_marshal_clear_registered_ps(long apt)
     (void)apt;
     extern bool tt_com_has_any_apartment(void);
     if (tt_com_has_any_apartment()) return;   /* CoRegisterPSClsid is process-wide until the last COM apartment exits */
-    tt::ScopedLock l(ps_lock);
+    tt::SysvScopedLock l(ps_lock);
     ps_registered.clear();
     __atomic_store_n(&ps_registered_count, 0u, __ATOMIC_RELEASE);
     orpc::invalidate_neg_cache();
@@ -4837,7 +4838,7 @@ static WINAPI HRESULT tt_CoRegisterPSClsid(const GUID *iid, const GUID *clsid)
     memcpy(&local_clsid, clsid, sizeof(local_clsid));
     long cur_apt = tt_com_apartment();
     if (cur_apt < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
-    tt::ScopedLock l(ps_lock);
+    tt::SysvScopedLock l(ps_lock);
     for (auto &p : ps_registered) if (p.iid == local_iid) { p.clsid = local_clsid; p.apt = cur_apt; orpc::invalidate_neg_cache(); return S_OK; }
     if (!tt::try_vec_grow(ps_registered, ps_registered.size() + 1)) return E_OUTOFMEMORY;
     ps_registered.push_back({ local_iid, local_clsid, cur_apt });
@@ -4853,7 +4854,7 @@ static WINAPI HRESULT tt_CoGetPSClsid(const GUID *iid, GUID *clsid)
     bool found = false;
     memcpy(&local_iid, iid, sizeof(local_iid));
     if (__atomic_load_n(&ps_registered_count, __ATOMIC_ACQUIRE) != 0) {
-        tt::ScopedLock l(ps_lock);
+        tt::SysvScopedLock l(ps_lock);
         for (auto &p : ps_registered) if (p.iid == local_iid) { found_clsid = p.clsid; found = true; break; }
     }
     if (found) { memcpy(clsid, &found_clsid, sizeof(found_clsid)); return S_OK; }

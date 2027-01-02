@@ -88,21 +88,30 @@ static TT_COLD_FN void trace_set_text(HWND h, LPCWSTR t)
     tt_log("SetWindowTextW(%p): \"%.240s\"\n", h, u.c_str());
 }
 static TT_COLD_FN bool xwin_owner_cold(HWND h) { return tt_xwin_owner(h, NULL); }
+static WINAPI [[gnu::noinline, gnu::cold]] BOOL send_empty_text_cold(HWND h, int kind)
+{
+    tt::GuestScratch<WCHAR> empty;
+    if (!empty) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::UnwindUndo empty_u(empty.heap ? (void *)empty.get() : nullptr, tt_heap_free);
+    *empty.get() = 0;
+    return send_message_from(h, WM_SETTEXT, 0, (LPARAM)empty.get(), kind) != 0;
+}
 static WINAPI TT_NOSP BOOL tt_SetWindowTextW(HWND h, LPCWSTR t)
 {
-    static const WCHAR empty[1] = { 0 };
     if (__builtin_expect(!tt_window_get(h), 0) && !xwin_owner_cold(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }   /* another process's: sent there */
+    if (__builtin_expect(!t, 0)) return send_empty_text_cold(h, 2);
     size_t slen = 0;
-    if (t && !tt_peek_len(t, &slen)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (!tt_peek_len(t, &slen)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     if (__builtin_expect(tt_syscall_record, 0)) trace_set_text(h, t);
-    return send_message_from(h, WM_SETTEXT, 0, (LPARAM)(t ? t : empty), 2) != 0;
+    return send_message_from(h, WM_SETTEXT, 0, (LPARAM)t, 2) != 0;
 }
 static WINAPI TT_NOSP BOOL tt_SetWindowTextA(HWND h, LPCSTR t)
 {
     if (__builtin_expect(!tt_window_get(h), 0) && !xwin_owner_cold(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (__builtin_expect(!t, 0)) return send_empty_text_cold(h, 1);
     size_t slen = 0;
-    if (t && !tt_peek_len(t, &slen)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    return send_message_from(h, WM_SETTEXT, 0, (LPARAM)(t ? t : ""), 1) != 0;
+    if (!tt_peek_len(t, &slen)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    return send_message_from(h, WM_SETTEXT, 0, (LPARAM)t, 1) != 0;
 }
 /* the stored title (DefWindowProc's WM_GETTEXT / WM_GETTEXTLENGTH) */
 int tt_user32::title_text_w(HWND h, LPWSTR buf, int n)

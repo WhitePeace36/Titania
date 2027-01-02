@@ -444,7 +444,7 @@ static WINAPI UINT tt_GetSystemWow64Directory2W(WCHAR *buf, UINT n, WORD machine
     UINT len = wow64_dir2(dir, machine);
     if (!len) return 0;
     if (!buf || n <= len) return len + 1;
-    memcpy(buf, dir, (len + 1) * sizeof(WCHAR));
+    if (!tt_poke_copy(buf, dir, (len + 1) * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
     return len;
 }
 static WINAPI UINT tt_GetSystemWow64Directory2A(char *buf, UINT n, WORD machine)
@@ -453,7 +453,9 @@ static WINAPI UINT tt_GetSystemWow64Directory2A(char *buf, UINT n, WORD machine)
     UINT len = wow64_dir2(dir, machine);   /* ASCII: the Windows directory is C:\windows */
     if (!len) return 0;
     if (!buf || n <= len) return len + 1;
-    for (UINT i = 0; i <= len; i++) buf[i] = (char)dir[i];
+    char out[MAX_PATH];
+    for (UINT i = 0; i <= len; i++) out[i] = (char)dir[i];
+    if (!tt_poke_copy(buf, out, len + 1)) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
     return len;
 }
 static WINAPI BOOL tt_SetSystemTime(const void *st)

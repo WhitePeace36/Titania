@@ -20,6 +20,7 @@
 #include "nls.h"
 #include "util/ascii.h"
 #include "util/base64.h"
+#include "util/guest_copy.h"
 #include "util/utf16.h"
 #include <atomic>
 #include <ctype.h>
@@ -1487,9 +1488,11 @@ static WINAPI BOOL tt_GetCPInfo(UINT cp, CPINFO_ *out)
 {
     CPINFOEXW_ ci;
     if (!out || !cp_info(cp, &ci)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    out->MaxCharSize = ci.MaxCharSize;
-    memcpy(out->DefaultChar, ci.DefaultChar, 2);
-    memcpy(out->LeadByte, ci.LeadByte, 12);
+    CPINFO_ local = {};
+    local.MaxCharSize = ci.MaxCharSize;
+    memcpy(local.DefaultChar, ci.DefaultChar, 2);
+    memcpy(local.LeadByte, ci.LeadByte, 12);
+    if (!tt_poke_copy(out, &local, sizeof local)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_GetCPInfoExW(UINT cp, DWORD flags, CPINFOEXW_ *out)
@@ -1498,7 +1501,7 @@ static WINAPI BOOL tt_GetCPInfoExW(UINT cp, DWORD flags, CPINFOEXW_ *out)
     if (!out || !cp_info(cp, &ci)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     /* Win11 26100 ignores dwFlags on UTF-8 / UTF-7 fast path (GetCPInfoExW(CP_UTF8, 1, &ci) -> TRUE). */
     if (flags && ci.CodePage != 65001 && ci.CodePage != 65000) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
-    *out = ci;
+    if (!tt_poke_copy(out, &ci, sizeof ci)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_GetCPInfoExA(UINT cp, DWORD flags, CPINFOEXA_ *out)
@@ -1506,8 +1509,10 @@ static WINAPI BOOL tt_GetCPInfoExA(UINT cp, DWORD flags, CPINFOEXA_ *out)
     CPINFOEXW_ ci;
     if (!out || !cp_info(cp, &ci)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (flags && ci.CodePage != 65001 && ci.CodePage != 65000) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
-    memcpy(out, &ci, offsetof(CPINFOEXA_, CodePageName));
-    for (int i = 0; i < 260; i++) out->CodePageName[i] = (char)ci.CodePageName[i];   /* the names are ASCII */
+    CPINFOEXA_ a = {};
+    memcpy(&a, &ci, offsetof(CPINFOEXA_, CodePageName));
+    for (int i = 0; i < 260; i++) a.CodePageName[i] = (char)ci.CodePageName[i];   /* the names are ASCII */
+    if (!tt_poke_copy(out, &a, sizeof a)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_IsDBCSLeadByteEx(UINT cp, BYTE b)

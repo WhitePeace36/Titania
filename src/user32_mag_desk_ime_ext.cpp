@@ -15,6 +15,7 @@
 #include "proclist.h"
 #include "util/k32_alloc.h"
 #include "util/win_id.h"
+#include "util/sysv_lock.h"
 #include <cmath>
 #include <limits.h>
 #include <pthread.h>
@@ -349,7 +350,7 @@ static uint64_t find_live_thread_serial(DWORD tid)
 static bool is_thread_serial_live(uint64_t ser)
 {
     bool live = false;
-    tt::ScopedRdLock rlk(tt_threads_lock);
+    tt::SysvScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
         if (t->serial == ser && !t->finished) {
             live = true;
@@ -520,7 +521,7 @@ static void prune_tsf_dead_threads(void)
 {
     std::vector<uint64_t> snap;
     {
-        tt::ScopedLock l(g_u32_ime_lock);
+        tt::SysvScopedLock l(g_u32_ime_lock);
         size_t n = g_tsf_aware_threads.size();
         if (n <= g_tsf_prune_limit) return;
         if (!tt::try_vec_grow(snap, n)) {
@@ -535,7 +536,7 @@ static void prune_tsf_dead_threads(void)
     }
     snap.resize(w);
     {
-        tt::ScopedLock l(g_u32_ime_lock);
+        tt::SysvScopedLock l(g_u32_ime_lock);
         for (uint64_t ser : snap) g_tsf_aware_threads.erase(ser);
         g_tsf_prune_limit = next_prune_limit(g_tsf_aware_threads.size());
     }
@@ -560,7 +561,7 @@ static WINAPI BOOL tt_ControlMagnification(DWORD dwControl, void *pData)
         }
         BOOL active = FALSE;
         {
-            tt::ScopedLock l(g_u32_mag_lock);
+            tt::SysvScopedLock l(g_u32_mag_lock);
             active = g_mag_active ? TRUE : FALSE;
         }
         if (pData) {
@@ -575,7 +576,7 @@ static WINAPI BOOL tt_ControlMagnification(DWORD dwControl, void *pData)
     if (dwControl == MAG_CTRL_SET_INPUT_TRANSFORM_) {
         struct MagInputXform_ { BOOL enabled; RECT src; RECT dst; };
         if (!pData) {
-            tt::ScopedLock l(g_u32_mag_lock);
+            tt::SysvScopedLock l(g_u32_mag_lock);
             g_mag_input_xform_enabled = false;
             g_mag_input_src = {};
             g_mag_input_dst = {};
@@ -587,7 +588,7 @@ static WINAPI BOOL tt_ControlMagnification(DWORD dwControl, void *pData)
             return FALSE;
         }
         {
-            tt::ScopedLock l(g_u32_mag_lock);
+            tt::SysvScopedLock l(g_u32_mag_lock);
             g_mag_input_xform_enabled = (in.enabled != FALSE);
             g_mag_input_src = in.src;
             g_mag_input_dst = in.dst;
@@ -602,7 +603,7 @@ static WINAPI BOOL tt_ControlMagnification(DWORD dwControl, void *pData)
         }
         MagInputXform_ out{};
         {
-            tt::ScopedLock l(g_u32_mag_lock);
+            tt::SysvScopedLock l(g_u32_mag_lock);
             out.enabled = g_mag_input_xform_enabled ? TRUE : FALSE;
             out.src = g_mag_input_src;
             out.dst = g_mag_input_dst;
@@ -618,7 +619,7 @@ static WINAPI BOOL tt_ControlMagnification(DWORD dwControl, void *pData)
         return FALSE;
     }
     {
-        tt::ScopedLock l(g_u32_mag_lock);
+        tt::SysvScopedLock l(g_u32_mag_lock);
         if (dwControl == MAG_CTRL_START_) {
             g_mag_active = true;
         } else if (dwControl == MAG_CTRL_STOP_) {
@@ -651,7 +652,7 @@ static WINAPI BOOL tt_GetMagnificationDesktopColorEffect(MAGCOLOREFFECT_U32_ *pE
     }
     MAGCOLOREFFECT_U32_ copy;
     {
-        tt::ScopedLock l(g_u32_mag_lock);
+        tt::SysvScopedLock l(g_u32_mag_lock);
         copy = g_mag_color_effect;
     }
     if (!tt_poke_copy(pEffect, &copy, sizeof(copy))) {
@@ -675,7 +676,7 @@ static WINAPI BOOL tt_SetMagnificationDesktopColorEffect(const MAGCOLOREFFECT_U3
         }
     }
     {
-        tt::ScopedLock l(g_u32_mag_lock);
+        tt::SysvScopedLock l(g_u32_mag_lock);
         g_mag_color_effect = eff;
     }
     return TRUE;
@@ -789,7 +790,7 @@ static WINAPI BOOL tt_GetMagnificationLensCtxInformation(HWND hwnd, DWORD dwInfo
     std::vector<BYTE> out;
     bool found = false, too_small = false, oom = false;
     {
-        tt::ScopedLock l(g_u32_mag_lock);
+        tt::SysvScopedLock l(g_u32_mag_lock);
         auto wit = g_mag_lens_ctx.find(w);
         if (wit != g_mag_lens_ctx.end()) {
             auto iit = wit->second.find(dwInfoType);
@@ -893,7 +894,7 @@ static WINAPI BOOL tt_SetMagnificationLensCtxInformation(HWND hwnd, DWORD dwInfo
         }
     }
     {
-        tt::ScopedLock l(g_u32_mag_lock);
+        tt::SysvScopedLock l(g_u32_mag_lock);
         if (window_dead(w)) {
             tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
             return FALSE;
@@ -980,7 +981,7 @@ static WINAPI BOOL tt_SetMirrorRendering(HWND hwnd, BOOL fMirror)
         return FALSE;
     }
     {
-        tt::ScopedLock l(g_u32_mag_lock);
+        tt::SysvScopedLock l(g_u32_mag_lock);
         if (window_dead(w)) {
             tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
             return FALSE;
@@ -1059,7 +1060,7 @@ static WINAPI BOOL tt_BuildReasonArray(REASONDATA_U32_ *pData, BOOL bForUI, BOOL
 
     bool tracked = false;
     {
-        tt::ScopedLock l(g_u32_shutdown_lock);
+        tt::SysvScopedLock l(g_u32_shutdown_lock);
         if (tt::try_hash_insert_probe(g_reason_allocs)) {
             g_reason_allocs.emplace((void *)arr, std::move(tracked_items));
             tracked = true;
@@ -1080,7 +1081,7 @@ static WINAPI BOOL tt_BuildReasonArray(REASONDATA_U32_ *pData, BOOL bForUI, BOOL
     if (!tt_poke_copy(pData, &out_data, sizeof(out_data))) {
         std::vector<void *> rollback_items;
         {
-            tt::ScopedLock l(g_u32_shutdown_lock);
+            tt::SysvScopedLock l(g_u32_shutdown_lock);
             auto it = g_reason_allocs.find((void *)arr);
             if (it != g_reason_allocs.end()) {
                 rollback_items = std::move(it->second);
@@ -1116,7 +1117,7 @@ static WINAPI void tt_DestroyReasons(REASONDATA_U32_ *pData)
     std::vector<void *> tracked_items;
     bool found = false;
     {
-        tt::ScopedLock l(g_u32_shutdown_lock);
+        tt::SysvScopedLock l(g_u32_shutdown_lock);
         auto it = g_reason_allocs.find(arr);
         if (it != g_reason_allocs.end()) {
             tracked_items = std::move(it->second);
@@ -1137,7 +1138,7 @@ static WINAPI BOOL tt_CancelShutdown(void)
     bool was_pending = false;
     RecordedShutdownEntry old;
     {
-        tt::ScopedLock l(g_u32_shutdown_lock);
+        tt::SysvScopedLock l(g_u32_shutdown_lock);
         if (g_shutdown_pending) {
             g_shutdown_pending = false;
             old = std::move(g_last_shutdown_reason);
@@ -1289,7 +1290,7 @@ static WINAPI BOOL tt_RecordShutdownReason(const void *pReason)
 
     RecordedShutdownEntry old;
     {
-        tt::ScopedLock l(g_u32_shutdown_lock);
+        tt::SysvScopedLock l(g_u32_shutdown_lock);
         old = std::move(g_last_shutdown_reason);
         g_last_shutdown_reason = std::move(rec);
         g_shutdown_pending = true;
@@ -1417,7 +1418,7 @@ static bool get_desktop_id_internal(HANDLE hDesktop, ULONG_PTR *pDesktopId)
             return false;
         }
         rollback_key = name;
-        tt::ScopedLock l(g_u32_desk_lock);
+        tt::SysvScopedLock l(g_u32_desk_lock);
         auto it = g_desktop_ids.find(name);
         if (it != g_desktop_ids.end()) {
             id = it->second;
@@ -1433,7 +1434,7 @@ static bool get_desktop_id_internal(HANDLE hDesktop, ULONG_PTR *pDesktopId)
     }
     if (!tt_poke_copy(pDesktopId, &id, sizeof(id))) {
         if (inserted) {
-            tt::ScopedLock l(g_u32_desk_lock);
+            tt::SysvScopedLock l(g_u32_desk_lock);
             auto it = g_desktop_ids.find(rollback_key);
             if (it != g_desktop_ids.end() && it->second == id) {
                 g_desktop_ids.erase(it);
@@ -1499,7 +1500,7 @@ static WINAPI BOOL tt_GetWinStationInfo(void *pInfo)
     }
     std::u16string ws_name;
     if (ws && query_winsta_lower_name(ws, ws_name)) {
-        tt::ScopedLock l(g_u32_desk_lock);
+        tt::SysvScopedLock l(g_u32_desk_lock);
         auto it = g_winsta_lock_counts.find(ws_name);
         if (it != g_winsta_lock_counts.end() && it->second > 0) {
             flags |= 0x0002u; /* WSF_LOCKED */
@@ -1520,7 +1521,7 @@ static WINAPI BOOL tt_LockWindowStation(HANDLE hWinSta)
         return FALSE;
     }
     {
-        tt::ScopedLock l(g_u32_desk_lock);
+        tt::SysvScopedLock l(g_u32_desk_lock);
         auto it = g_winsta_lock_counts.find(ws_name);
         if (it != g_winsta_lock_counts.end()) {
             it->second++;
@@ -1543,7 +1544,7 @@ static WINAPI BOOL tt_UnlockWindowStation(HANDLE hWinSta)
         return FALSE;
     }
     {
-        tt::ScopedLock l(g_u32_desk_lock);
+        tt::SysvScopedLock l(g_u32_desk_lock);
         auto it = g_winsta_lock_counts.find(ws_name);
         if (it != g_winsta_lock_counts.end()) {
             if (it->second > 1u) it->second--;
@@ -1741,7 +1742,7 @@ static WINAPI BOOL tt_UpdateDefaultDesktopThumbnail(HANDLE hDesktop, HANDLE hBit
         }
     }
     {
-        tt::ScopedLock l(g_u32_desk_lock);
+        tt::SysvScopedLock l(g_u32_desk_lock);
         g_desktop_thumb.desktop = desk;
         g_desktop_thumb.bitmap = hBitmap;
         g_desktop_thumb.width = hBitmap ? dwWidth : 0u;
@@ -1894,7 +1895,7 @@ static WINAPI BOOL tt_IMPGetIMEW(HWND hWnd, IMEPROW_U32_ *lpIme)
     }
     IMEPROW_U32_ copy;
     {
-        tt::ScopedLock l(g_u32_ime_lock);
+        tt::SysvScopedLock l(g_u32_ime_lock);
         if (w) {
             auto it = g_window_ime_profiles.find(w);
             copy = (it != g_window_ime_profiles.end()) ? it->second : g_default_ime;
@@ -1929,7 +1930,7 @@ static WINAPI BOOL tt_IMPGetIMEA(HWND hWnd, IMEPROA_U32_ *lpIme)
     }
     IMEPROW_U32_ copy;
     {
-        tt::ScopedLock l(g_u32_ime_lock);
+        tt::SysvScopedLock l(g_u32_ime_lock);
         if (w) {
             auto it = g_window_ime_profiles.find(w);
             copy = (it != g_window_ime_profiles.end()) ? it->second : g_default_ime;
@@ -1969,7 +1970,7 @@ static WINAPI BOOL tt_IMPSetIMEW(HWND hWnd, const IMEPROW_U32_ *lpIme)
     in.szName[79] = 0;
     in.szOptions[29] = 0;
     {
-        tt::ScopedLock l(g_u32_ime_lock);
+        tt::SysvScopedLock l(g_u32_ime_lock);
         if (w && window_dead(w)) {
             tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
             return FALSE;
@@ -2013,7 +2014,7 @@ static WINAPI BOOL tt_IMPSetIMEA(HWND hWnd, const IMEPROA_U32_ *lpIme)
     IMEPROW_U32_ inw{};
     ime_a_to_w(ina, inw);
     {
-        tt::ScopedLock l(g_u32_ime_lock);
+        tt::SysvScopedLock l(g_u32_ime_lock);
         if (w && window_dead(w)) {
             tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
             return FALSE;
@@ -2051,7 +2052,7 @@ static WINAPI BOOL tt_IMPQueryIMEW(IMEPROW_U32_ *lpIme)
     IMEPROW_U32_ match{};
     bool found = false;
     {
-        tt::ScopedLock l(g_u32_ime_lock);
+        tt::SysvScopedLock l(g_u32_ime_lock);
         if (query.szName[0] == 0 || wcs_ieq(query.szName, g_default_ime.szName)) {
             match = g_default_ime;
             found = true;
@@ -2093,7 +2094,7 @@ static WINAPI BOOL tt_IMPQueryIMEA(IMEPROA_U32_ *lpIme)
     IMEPROW_U32_ match{};
     bool found = false;
     {
-        tt::ScopedLock l(g_u32_ime_lock);
+        tt::SysvScopedLock l(g_u32_ime_lock);
         if (qw.szName[0] == 0 || wcs_ieq(qw.szName, g_default_ime.szName)) {
             match = g_default_ime;
             found = true;
@@ -2123,7 +2124,7 @@ static WINAPI BOOL tt_IMPQueryIMEA(IMEPROA_U32_ *lpIme)
 static WINAPI void tt_InitializeLpkHooks(const LPK_HOOKS_U32_ *pHooks)
 {
     if (!pHooks) {
-        tt::ScopedLock l(g_u32_ime_lock);
+        tt::SysvScopedLock l(g_u32_ime_lock);
         g_lpk_hooks = {};
         g_lpk_hooks_installed = false;
         return;
@@ -2149,7 +2150,7 @@ static WINAPI void tt_InitializeLpkHooks(const LPK_HOOKS_U32_ *pHooks)
         return;
     }
     {
-        tt::ScopedLock l(g_u32_ime_lock);
+        tt::SysvScopedLock l(g_u32_ime_lock);
         g_lpk_hooks = copy;
         g_lpk_hooks_installed = true;
     }
@@ -2164,7 +2165,7 @@ static WINAPI BOOL tt_MakeThreadTSFEventAware(DWORD dwThreadId)
     }
     prune_tsf_dead_threads();
     {
-        tt::ScopedLock l(g_u32_ime_lock);
+        tt::SysvScopedLock l(g_u32_ime_lock);
         if (g_tsf_aware_threads.find(ser) == g_tsf_aware_threads.end()) {
             if (!tt::try_hash_insert_probe(g_tsf_aware_threads)) {
                 tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
@@ -2184,7 +2185,7 @@ static WINAPI BOOL tt_RemoveThreadTSFEventAwareness(DWORD dwThreadId)
         return FALSE;
     }
     {
-        tt::ScopedLock l(g_u32_ime_lock);
+        tt::SysvScopedLock l(g_u32_ime_lock);
         g_tsf_aware_threads.erase(ser);
     }
     return TRUE;
@@ -2449,7 +2450,7 @@ static WINAPI BOOL tt_UserLpkPSMTextOut(HDC hdc, int xLeft, int yTop, LPCWSTR lp
 
     void *hook_fn = nullptr;
     {
-        tt::ScopedLock l(g_u32_ime_lock);
+        tt::SysvScopedLock l(g_u32_ime_lock);
         if (g_lpk_hooks_installed) hook_fn = g_lpk_hooks.lpfnLpkPSMTextOut;
     }
     if (hook_fn) {
@@ -2591,7 +2592,7 @@ static WINAPI LONG tt_UserLpkTabbedTextOut(HDC hdc, int x, int y, LPCWSTR lpStri
 
     void *hook_fn = nullptr;
     {
-        tt::ScopedLock l(g_u32_ime_lock);
+        tt::SysvScopedLock l(g_u32_ime_lock);
         if (g_lpk_hooks_installed) hook_fn = g_lpk_hooks.lpfnLpkTabbedTextOut;
     }
     if (hook_fn) {

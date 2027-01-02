@@ -29,6 +29,7 @@
 #include "util/try_alloc.h"
 #include "util/nosuspend.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
 #include <algorithm>
@@ -505,7 +506,7 @@ static WINAPI NTSTATUS tt_RtlExtendHeap(HANDLE heap, ULONG flags, void *base, SI
 static WINAPI void tt_RtlProtectHeap(HANDLE heap, BOOLEAN make_readonly)
 {
     if (!is_valid_heap_handle(heap)) return;
-    tt::ScopedLock l(g_heap_extra_lock);
+    tt::SysvScopedLock l(g_heap_extra_lock);
     auto it = g_heap_protected.find(heap);
     if (it != g_heap_protected.end()) it->second = (make_readonly != 0);
     else if (tt::try_hash_insert_probe(g_heap_protected)) g_heap_protected[heap] = (make_readonly != 0);
@@ -636,7 +637,7 @@ static WINAPI ULONG tt_RtlCreateTagHeap(HANDLE heap, ULONG flags, const WCHAR *t
     ULONG first_index = 0;
     bool ok = false;
     {
-        tt::ScopedLock l(g_heap_extra_lock);
+        tt::SysvScopedLock l(g_heap_extra_lock);
         if (added.size() <= MAX_WIN32_HEAP_TAG_INDEX) {
             auto it = g_heap_tags.find(heap);
             if (it != g_heap_tags.end()) {
@@ -676,7 +677,7 @@ static WINAPI WCHAR *tt_RtlQueryTagHeap(HANDLE heap, ULONG flags, USHORT tag_ind
     RTL_HEAP_TAG_INFO_ out_info = {};
     WCHAR *name = nullptr;
     {
-        tt::ScopedLock l(g_heap_extra_lock);
+        tt::SysvScopedLock l(g_heap_extra_lock);
         auto it = g_heap_tags.find(heap);
         if (it == g_heap_tags.end()) return nullptr;
         if (tag_index > it->second.tags.size()) return nullptr;
@@ -705,7 +706,7 @@ void tt_ntdll_heap_destroy_hook(HANDLE h, std::vector<void *> *to_free)
     if (!h) return;
     decltype(g_heap_tags.begin()->second.tags) moved_tags;
     {
-        tt::ScopedLock l(g_heap_extra_lock);
+        tt::SysvScopedLock l(g_heap_extra_lock);
         auto it = g_heap_tags.find(h);
         if (it != g_heap_tags.end()) {
             moved_tags = std::move(it->second.tags);
@@ -843,7 +844,7 @@ std::vector<SecureMemCbEntry> g_sec_mem_cbs;
 NTSTATUS tt_secure_mem_cache_register(void *callback, bool returns_boolean)
 {
     if (!callback || !tt_code_callable(callback)) return ST_INVALID_PARAMETER;
-    tt::ScopedLock l(g_sec_mem_lock);
+    tt::SysvScopedLock l(g_sec_mem_lock);
     for (SecureMemCbEntry &existing : g_sec_mem_cbs) {
         if (existing.cb == callback) {
             existing.returns_boolean = returns_boolean;
@@ -879,7 +880,7 @@ static WINAPI BOOLEAN tt_RtlFlushSecureMemoryCache(void *addr, SIZE_T len)
     if (!snap) return FALSE;
     bool snap_ok = true;
     {
-        tt::ScopedLock l(g_sec_mem_lock);
+        tt::SysvScopedLock l(g_sec_mem_lock);
         if (!tt::try_vec_grow(*snap, g_sec_mem_cbs.size())) snap_ok = false;
         else *snap = g_sec_mem_cbs;
     }
@@ -1530,7 +1531,7 @@ static void rcu_domain_release_cb(void *p)
 static RcuDomain *rcu_domain_get_slow(void *domain, bool create, tt::UnwindUndo *ref_undo = nullptr)
 {
     {
-        tt::ScopedRdLock l(g_rtl_rcu_dom_rw);
+        tt::SysvScopedRdLock l(g_rtl_rcu_dom_rw);
         auto it = g_rtl_rcu_domains.find(domain);
         if (it != g_rtl_rcu_domains.end()) {
             rcu_domain_addref(it->second);
@@ -1539,7 +1540,7 @@ static RcuDomain *rcu_domain_get_slow(void *domain, bool create, tt::UnwindUndo 
         }
     }
     if (!create) return nullptr;
-    tt::ScopedWrLock l(g_rtl_rcu_dom_rw);
+    tt::SysvScopedWrLock l(g_rtl_rcu_dom_rw);
     auto it = g_rtl_rcu_domains.find(domain);
     if (it != g_rtl_rcu_domains.end()) {
         rcu_domain_addref(it->second);
@@ -1613,7 +1614,7 @@ static WINAPI void *tt_RtlRcuAllocate(SIZE_T size)
     if (!p) return nullptr;
     bool ok = false;
     {
-        tt::ScopedLock l(g_rtl_rcu_alloc_mu);
+        tt::SysvScopedLock l(g_rtl_rcu_alloc_mu);
         ok = tt::try_hash_insert_probe(g_rtl_rcu_allocs);
         if (ok) g_rtl_rcu_allocs.insert(p);
     }
@@ -1628,11 +1629,11 @@ static WINAPI void tt_RtlRcuFree(void *p)
     rcu_drain_retired();
     if (!p) return;
     bool owned = false;
-    { tt::ScopedLock l(g_rtl_rcu_alloc_mu); owned = (g_rtl_rcu_allocs.erase(p) != 0); }
+    { tt::SysvScopedLock l(g_rtl_rcu_alloc_mu); owned = (g_rtl_rcu_allocs.erase(p) != 0); }
     if (!owned) return;
     RcuDomain *d = nullptr;
     {
-        tt::ScopedWrLock l(g_rtl_rcu_dom_rw);
+        tt::SysvScopedWrLock l(g_rtl_rcu_dom_rw);
         auto it = g_rtl_rcu_domains.find(p);
         if (it != g_rtl_rcu_domains.end()) {
             d = it->second;
@@ -2008,7 +2009,7 @@ static WINAPI NTSTATUS tt_RtlCreateUmsCompletionList(void **out)
     uintptr_t id = 0;
     bool ins_ok = false;
     {
-        tt::ScopedLock l(g_ums_mu);
+        tt::SysvScopedLock l(g_ums_mu);
         if (tt::try_hash_insert_probe(g_ums_lists)) {
             id = (g_ums_next += 4u) | 2u;
             g_ums_lists[id] = std::move(o);
@@ -2027,7 +2028,7 @@ static WINAPI NTSTATUS tt_RtlCreateUmsCompletionList(void **out)
     if (!tt_poke_copy(out, &val, sizeof val)) {
         std::unique_ptr<UmsListObj> gone;
         {
-            tt::ScopedLock l(g_ums_mu);
+            tt::SysvScopedLock l(g_ums_mu);
             auto it = g_ums_lists.find(id);
             if (it != g_ums_lists.end()) {
                 gone = std::move(it->second);
@@ -2048,7 +2049,7 @@ static WINAPI NTSTATUS tt_RtlDeleteUmsCompletionList(void *list)
 {
     std::unique_ptr<UmsListObj> o;
     {
-        tt::ScopedLock l(g_ums_mu);
+        tt::SysvScopedLock l(g_ums_mu);
         auto it = g_ums_lists.find((uintptr_t)list);
         if (it == g_ums_lists.end()) return ST_INVALID_PARAMETER;
         o = std::move(it->second);
@@ -2100,7 +2101,7 @@ static WINAPI NTSTATUS tt_RtlCreateUmsThreadContext(void **out)
     uintptr_t id = 0;
     bool ins_ok = false;
     {
-        tt::ScopedLock l(g_ums_mu);
+        tt::SysvScopedLock l(g_ums_mu);
         if (tt::try_hash_insert_probe(g_ums_ctxs)) {
             id = (g_ums_next += 4u) | 2u;
             g_ums_ctxs[id] = std::move(o);
@@ -2110,7 +2111,7 @@ static WINAPI NTSTATUS tt_RtlCreateUmsThreadContext(void **out)
     if (!ins_ok) return ST_NO_MEMORY;
     void *val = (void *)id;
     if (!tt_poke_copy(out, &val, sizeof val)) {
-        tt::ScopedLock l(g_ums_mu);
+        tt::SysvScopedLock l(g_ums_mu);
         g_ums_ctxs.erase(id);
         return ST_ACCESS_VIOLATION;
     }
@@ -2119,7 +2120,7 @@ static WINAPI NTSTATUS tt_RtlCreateUmsThreadContext(void **out)
 
 static WINAPI NTSTATUS tt_RtlDeleteUmsThreadContext(void *ctx)
 {
-    tt::ScopedLock l(g_ums_mu);
+    tt::SysvScopedLock l(g_ums_mu);
     auto it = g_ums_ctxs.find((uintptr_t)ctx);
     if (it == g_ums_ctxs.end()) return ST_INVALID_PARAMETER;
     g_ums_ctxs.erase(it);
@@ -3042,7 +3043,7 @@ static WINAPI void *tt_RtlCommitDebugInfo(void *buf, SIZE_T size)
     if (!p) return nullptr;
     bool ok = false;
     {
-        tt::ScopedLock l(g_rtl_dbg_mu);
+        tt::SysvScopedLock l(g_rtl_dbg_mu);
         ok = tt::try_hash_insert_probe(g_rtl_dbg_allocs);
         if (ok) g_rtl_dbg_allocs.insert(p);
     }

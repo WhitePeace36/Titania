@@ -4490,7 +4490,9 @@ static WINAPI BOOL tt_StrRetToStrN(WCHAR *dst, DWORD cch, STRRET_s32 *sr, const 
 {
     if (!dst || !sr) return FALSE;
     if (!cch) return TRUE;
-    if (sr->uType > 2) { *dst = 0; return TRUE; }
+    uint32_t uType = 0;
+    if (!tt_peek_u32(&sr->uType, &uType)) return FALSE;
+    if (uType > 2) return tt_poke_zero(dst, sizeof(WCHAR)) ? TRUE : FALSE;
     auto s2b = TT_BUILTIN_FN("shlwapi", StrRetToBufW, HRESULT, STRRET_s32 *, const void *, WCHAR *, UINT);
     return s2b && s2b(sr, pidl, dst, (UINT)cch) == S_OK;
 }

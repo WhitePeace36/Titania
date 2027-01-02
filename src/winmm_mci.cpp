@@ -38,6 +38,7 @@
 #include "util/guest_raise.h"
 #include "util/host_io.h"
 #include "util/str_conv.h"
+#include "util/sysv_lock.h"
 #include "winmm_int.h"
 
 HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
@@ -486,7 +487,7 @@ void draw_video_to_dc(HDC hdc, HWND hwnd, const VideoSurfacePtr &surf)
     bool child = false;
     tt::TryBuf pix;
     {
-        tt::ScopedLock l(surf->mu);
+        tt::SysvScopedLock l(surf->mu);
         if (!surf->has_frame || surf->w <= 0 || surf->h <= 0 || surf->bgra.size() == 0) return;
         fw = surf->w; fh = surf->h;
         src = surf->src_rc; dst = surf->dest_rc;
@@ -522,9 +523,9 @@ WINAPI LONG_PTR mci_video_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == 0x0014 /* WM_ERASEBKGND */) {
         VideoSurfacePtr surf;
-        { tt::ScopedLock l(g_vid_map_lock); auto it = g_vid_surfaces.find(hwnd); if (it != g_vid_surfaces.end()) surf = it->second; }
+        { tt::SysvScopedLock l(g_vid_map_lock); auto it = g_vid_surfaces.find(hwnd); if (it != g_vid_surfaces.end()) surf = it->second; }
         if (surf) {
-            tt::ScopedLock l(surf->mu);
+            tt::SysvScopedLock l(surf->mu);
             if (surf->has_frame) return 1;
         }
     } else if (msg == 0x000F /* WM_PAINT */) {
@@ -534,13 +535,13 @@ WINAPI LONG_PTR mci_video_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             MCI_PAINTSTRUCT ps{};
             HDC dc = bp(hwnd, &ps);
             VideoSurfacePtr surf;
-            { tt::ScopedLock l(g_vid_map_lock); auto it = g_vid_surfaces.find(hwnd); if (it != g_vid_surfaces.end()) surf = it->second; }
+            { tt::SysvScopedLock l(g_vid_map_lock); auto it = g_vid_surfaces.find(hwnd); if (it != g_vid_surfaces.end()) surf = it->second; }
             if (dc && surf) draw_video_to_dc(dc, hwnd, surf);
             ep(hwnd, &ps);
             return 0;
         }
     } else if (msg == 0x0082 /* WM_NCDESTROY */) {
-        tt::ScopedLock l(g_vid_map_lock);
+        tt::SysvScopedLock l(g_vid_map_lock);
         g_vid_surfaces.erase(hwnd);
     }
     auto dp = api<LONG_PTR (WINAPI *)(HWND, UINT, WPARAM, LPARAM), "user32", "DefWindowProcW">();
@@ -550,7 +551,7 @@ WINAPI LONG_PTR mci_video_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 const WCHAR *ensure_mci_video_class()
 {
     {
-        tt::ScopedLock l(g_vid_cls_lock);
+        tt::SysvScopedLock l(g_vid_cls_lock);
         if (g_vid_cls_reg) return kMciVideoCls;
     }
     if (auto reg = api<WORD (WINAPI *)(const MCI_WNDCLASSEXW *), "user32", "RegisterClassExW">()) {
@@ -560,7 +561,7 @@ const WCHAR *ensure_mci_video_class()
         wc.lpfnWndProc = (void *)mci_video_wndproc;
         wc.lpszClassName = kMciVideoCls;
         reg(&wc);
-        tt::ScopedLock l(g_vid_cls_lock);
+        tt::SysvScopedLock l(g_vid_cls_lock);
         g_vid_cls_reg = true;
     }
     return kMciVideoCls;
@@ -569,7 +570,7 @@ const WCHAR *ensure_mci_video_class()
 void bind_video_surface(HWND hwnd, const VideoSurfacePtr &surf)
 {
     if (!hwnd || !surf) return;
-    tt::ScopedLock l(g_vid_map_lock);
+    tt::SysvScopedLock l(g_vid_map_lock);
     auto it = g_vid_surfaces.find(hwnd);
     if (it != g_vid_surfaces.end()) {
         it->second = surf;
@@ -653,7 +654,7 @@ struct VideoDec {
         if (!scratch) return false;
         scratch_sz = (size_t)frame_bytes;
         {
-            tt::ScopedLock l(surf->mu);
+            tt::SysvScopedLock l(surf->mu);
             surf->w = w; surf->h = h;
             surf->src_rc = { 0, 0, w, h };
             surf->dest_rc = { 0, 0, w, h };
@@ -681,7 +682,7 @@ struct VideoDec {
         uint8_t *dst[4] = { scratch, nullptr, nullptr, nullptr };
         int dlines[4] = { (int)stride, 0, 0, 0 };
         av.sws_scale(sws, f->data, f->linesize, 0, f->height, dst, dlines);
-        tt::ScopedLock l(surf->mu);
+        tt::SysvScopedLock l(surf->mu);
         surf->bgra.drop_front(surf->bgra.size());
         if (!surf->bgra.append(scratch, (size_t)frame_bytes)) return;
         surf->has_frame = true;
@@ -730,7 +731,7 @@ struct VideoDec {
 
     bool decode_at(double target_ms)
     {
-        tt::ScopedLock l(mu);
+        tt::SysvScopedLock l(mu);
         if (target_ms < 0.0) target_ms = 0.0;
         if (has_frame && (target_ms < cur_ms - 1.0 || target_ms > cur_ms + 2000.0)) {
             AVStream *st = fc->streams[si];
@@ -839,7 +840,7 @@ struct Device {
     }
     double position()
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (running && !paused) {
             double p = pos_ms + (double)(tt_monotonic_100ns() - started_at) / 10000.0 * speed();
             if (recording && rec_limit_ms <= 0.0) return p;
@@ -1190,7 +1191,7 @@ static WINAPI __attribute__((noinline, cold)) void mci_drain_retired_io_slow(voi
     tt::UnwindUndo rest_u(nullptr, mci_repush_io, /*at_end=*/true);
     MciIoState *list = nullptr;
     {
-        tt::ScopedLock l(mci_io_lock);
+        tt::SysvScopedLock l(mci_io_lock);
         list = retired_io_states;
         __atomic_store_n(&retired_io_states, (MciIoState *)nullptr, __ATOMIC_RELAXED);
         rest_u.held(list);
@@ -1316,7 +1317,7 @@ void wave_play(MciIoState *st)
     auto byte_of = [&](double ms) { uint64_t bpos = (uint64_t)(ms * f->nAvgBytesPerSec / 1000.0); bpos -= bpos % align; return std::min<uint64_t>(bpos, d->data_len); };
     uint64_t cur, end;
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         cur = byte_of(d->pos_ms); end = byte_of(d->to_ms);
         d->started_at = tt_monotonic_100ns();
     }
@@ -1328,7 +1329,7 @@ void wave_play(MciIoState *st)
         if (!changed && !force) return;
         HWND target = nullptr;
         {
-            tt::ScopedLock l(d->lock);
+            tt::SysvScopedLock l(d->lock);
             target = d->child_hwnd ? d->child_hwnd : (d->ext_hwnd ? d->ext_hwnd : d->video_hwnd);
         }
         if (target) blit_video_hwnd(target, d->video_surf);
@@ -1338,7 +1339,7 @@ void wave_play(MciIoState *st)
     DWORD applied = 0xFFFFFFFF;
     while (mem) {
         bool stop;
-        { tt::ScopedLock l(d->lock); stop = d->stop_req; }
+        { tt::SysvScopedLock l(d->lock); stop = d->stop_req; }
         if (stop) break;
         DWORD vol = d->muted ? 0 : (d->vol_l * 65535 / 1000) | (d->vol_r * 65535 / 1000) << 16;   /* set audio / setaudio, at once */
         if (vol != applied) { wvol(wo, vol); applied = vol; }
@@ -1348,7 +1349,7 @@ void wave_play(MciIoState *st)
             if (h.dwFlags & 0x10 /* INQUEUE */) { busy = true; continue; }
             if (h.dwFlags & 2) wunprep(wo, &h, sizeof h);
             if (cur >= end && d->repeat) {
-                tt::ScopedLock l(d->lock);
+                tt::SysvScopedLock l(d->lock);
                 cur = byte_of(d->from_ms);
                 d->src->seek(cur);
                 d->pos_ms = d->from_ms; d->started_at = tt_monotonic_100ns();   /* approximate: earlier buffers may still play */
@@ -1371,7 +1372,7 @@ void wave_play(MciIoState *st)
         if (!busy) {
             if (d->vdec) {
                 double fin_ms = 0;
-                { tt::ScopedLock l(d->lock); fin_ms = d->to_ms; }
+                { tt::SysvScopedLock l(d->lock); fin_ms = d->to_ms; }
                 render_video_at(fin_ms, true);
             }
             break;   /* everything played */
@@ -1401,7 +1402,7 @@ void midi_play(MciIoState *st)
         double from, to, sp;
         size_t n_ev;
         {
-            tt::ScopedLock l(d->lock);
+            tt::SysvScopedLock l(d->lock);
             from = d->pos_ms; to = d->to_ms; sp = d->speed();
             n_ev = d->events.size();
         }
@@ -1409,7 +1410,7 @@ void midi_play(MciIoState *st)
         /* chase: controller, program and pitch state and SysEx before the start, without notes */
         for (; i < n_ev && d->events[i].ms < from; i++) {
             {
-                tt::ScopedLock l(d->lock);
+                tt::SysvScopedLock l(d->lock);
                 if (d->stop_req) break;
             }
             const MidiEv &e = d->events[i];
@@ -1419,7 +1420,7 @@ void midi_play(MciIoState *st)
         uint64_t t0 = tt_monotonic_100ns();
         bool was_muted;
         {
-            tt::ScopedLock l(d->lock);
+            tt::SysvScopedLock l(d->lock);
             d->started_at = t0;
             was_muted = d->muted;
         }
@@ -1429,7 +1430,7 @@ void midi_play(MciIoState *st)
             bool send_notes_off = false, send_ev = false;
             uint64_t when = 0;
             {
-                tt::ScopedLock l(d->lock);
+                tt::SysvScopedLock l(d->lock);
                 if (d->stop_req) break;
                 if (d->muted != was_muted) {
                     was_muted = d->muted;
@@ -1457,7 +1458,7 @@ void midi_play(MciIoState *st)
         }
         /* wait out the end position (the last notes' time) */
         {
-            tt::ScopedLock l(d->lock);
+            tt::SysvScopedLock l(d->lock);
             while (!d->stop_req && !tt_process_only_exiter()) {
                 double now = now_ms();
                 if (now >= to) break;
@@ -1477,7 +1478,7 @@ DWORD WINAPI player(void *arg)
     tt::UnwindUndo io_undo(st, mci_io_unwind, /*at_end=*/true);
     if (d->pcm()) wave_play(st); else midi_play(st);
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         if (d->out == st->dev) d->out = nullptr;
         if (d->out_event == st->ev) d->out_event = nullptr;
         st->d = nullptr;
@@ -1492,7 +1493,7 @@ DWORD WINAPI player(void *arg)
     UINT nid = 0;
     bool orphan = false;
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         bool natural = !d->stop_req;
         d->running = false;
         if (natural) {
@@ -1563,7 +1564,7 @@ DWORD WINAPI recorder_thread(void *arg)
     WAVEHDR_ *hdr = st->hdr;
     uint64_t limit_bytes = 0;
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         if (d->rec_limit_ms > 0 && f && f->nAvgBytesPerSec)
             limit_bytes = (uint64_t)(d->rec_limit_ms * f->nAvgBytesPerSec / 1000.0);
     }
@@ -1577,7 +1578,7 @@ DWORD WINAPI recorder_thread(void *arg)
         wstart(wi);
         for (;;) {
             bool stop = false;
-            { tt::ScopedLock l(d->lock); stop = d->stop_req; }
+            { tt::SysvScopedLock l(d->lock); stop = d->stop_req; }
             if (stop) break;
             wait(ev, 50);
             bool hit_limit = false;
@@ -1586,7 +1587,7 @@ DWORD WINAPI recorder_thread(void *arg)
                 DWORD got = hdr[i].dwBytesRecorded;
                 if (got) {
                     d->cur_level = calc_pcm_level((const BYTE *)hdr[i].lpData, got, f);
-                    tt::ScopedLock l(d->lock);
+                    tt::SysvScopedLock l(d->lock);
                     size_t old = d->rec_buf.size(), need = 0;
                     if (tt::checked_add<size_t>(old, got, &need) &&
                         tt::try_vec_grow(d->rec_buf, need)) {
@@ -1604,7 +1605,7 @@ DWORD WINAPI recorder_thread(void *arg)
         }
     }
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         if (d->out == st->dev) d->out = nullptr;
         if (d->out_event == st->ev) d->out_event = nullptr;
         st->d = nullptr;
@@ -1620,7 +1621,7 @@ DWORD WINAPI recorder_thread(void *arg)
     UINT nid = 0;
     bool orphan = false;
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         d->out = d->out_event = nullptr;
         d->running = false;
         d->recording = false;
@@ -1706,7 +1707,7 @@ MCIERROR start_recorder(Device *d, double limit_ms, MciSlots &slots)
         return MCIERR_OUT_OF_MEMORY;
     }
     st->d = d; st->dev = wi; st->ev = ev; st->kind = 3;
-    tt::ScopedLock l(d->lock);
+    tt::SysvScopedLock l(d->lock);
     d->out = wi;
     d->out_event = ev;
     d->running = true;
@@ -1728,7 +1729,7 @@ MCIERROR start_recorder(Device *d, double limit_ms, MciSlots &slots)
         DWORD err;
         HANDLE th = tt_thread_create_native((void *)recorder_thread, st, &err);
         tt_object *th_obj = th ? tt_handle_get(th, TT_OBJ_THREAD) : nullptr;
-        tt::ScopedLock l2(d->lock);
+        tt::SysvScopedLock l2(d->lock);
         d->starting = false;
         if (!th) {
             d->waiters--;
@@ -1825,13 +1826,13 @@ bool stop_player(Device *d, MciSlots &slots, bool abort_notify = true, tt::Unwin
     for (;;) {
         HANDLE t = nullptr;
         {
-            tt::ScopedLock l(d->lock);
+            tt::SysvScopedLock l(d->lock);
             if (only_gen && d->play_gen != only_gen) return true;
             if (d->stopping || d->starting) {
                 if (tt_process_only_exiter()) return false;
                 l.unlock();
                 CmdUnlock u(lk);
-                tt::ScopedLock l2(d->lock);
+                tt::SysvScopedLock l2(d->lock);
                 while ((d->stopping || d->starting) && (!only_gen || d->play_gen == only_gen) && !tt_process_only_exiter())
                     tt_cond_wait_look(&d->cv, &d->lock);
                 continue;
@@ -1867,7 +1868,7 @@ bool stop_player(Device *d, MciSlots &slots, bool abort_notify = true, tt::Unwin
         UINT nid = 0;
         tt_object *t_obj = nullptr;
         {
-            tt::ScopedLock l(d->lock);
+            tt::SysvScopedLock l(d->lock);
             slots.stop_u.held(nullptr);
             d->thread = nullptr;
             t_obj = d->thread_obj;
@@ -1907,7 +1908,7 @@ MCIERROR start_player(Device *d, MciSlots &slots)
         return MCIERR_OUT_OF_MEMORY;
     }
     st->d = d; st->dev = d->out; st->ev = d->out_event; st->kind = d->pcm() ? 1 : 2;
-    tt::ScopedLock l(d->lock);
+    tt::SysvScopedLock l(d->lock);
     d->running = true; d->paused = false; d->stop_req = false;
     d->started_at = tt_monotonic_100ns();
     d->play_gen++;
@@ -1924,7 +1925,7 @@ MCIERROR start_player(Device *d, MciSlots &slots)
         DWORD err;   /* (native: skips DLL_THREAD_ATTACH/DETACH so FreeLibrary teardown cannot deadlock on loader lock) */
         HANDLE th = tt_thread_create_native((void *)player, st, &err);
         tt_object *th_obj = th ? tt_handle_get(th, TT_OBJ_THREAD) : nullptr;
-        tt::ScopedLock l2(d->lock);
+        tt::SysvScopedLock l2(d->lock);
         d->starting = false;
         if (!th) {
             d->waiters--;
@@ -1957,7 +1958,7 @@ void destroy_hwnd(HWND h)
 {
     if (!h) return;
 #ifdef TT_HAVE_FFMPEG
-    { tt::ScopedLock l(g_vid_map_lock); g_vid_surfaces.erase(h); }
+    { tt::SysvScopedLock l(g_vid_map_lock); g_vid_surfaces.erase(h); }
 #endif
     auto dw = api<BOOL (WINAPI *)(HWND), "user32", "DestroyWindow">();
     if (!dw || !dw(h)) {
@@ -1977,7 +1978,7 @@ void destroy(Device *d, MciSlots &slots, tt::UnwindLock<tt::CallMutex> *lk = nul
 {
     devices.erase(std::remove(devices.begin(), devices.end(), d), devices.end());
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         if (d->closed) return;
         d->closed = true;
         d->waiters++;
@@ -1989,7 +1990,7 @@ void destroy(Device *d, MciSlots &slots, tt::UnwindLock<tt::CallMutex> *lk = nul
     d->video_hwnd = d->ext_hwnd = d->child_hwnd = nullptr;
     bool has_waiters = false;
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         slots.wait_u.held(nullptr);
         d->waiters--;
         has_waiters = d->waiters != 0;
@@ -2052,7 +2053,7 @@ void drain_closed_orphans(void)
     tt::UnwindUndo repush(nullptr, repush_closed_orphans, /*at_end=*/true);
     Device *orphans = nullptr;
     {
-        tt::ScopedLock ol(orphan_lock);
+        tt::SysvScopedLock ol(orphan_lock);
         orphans = closed_orphans;
         __atomic_store_n(&closed_orphans, (Device *)nullptr, __ATOMIC_RELEASE);
         repush.held(orphans);
@@ -2078,10 +2079,10 @@ void drain_closed_orphans(void)
             *hp = nullptr;
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
 #ifdef TT_HAVE_FFMPEG
-            { tt::ScopedLock l(g_vid_map_lock); g_vid_surfaces.erase(h); }
+            { tt::SysvScopedLock l(g_vid_map_lock); g_vid_surfaces.erase(h); }
 #endif
             if (auto *ph = new (std::nothrow) PendingHwnd{ h, nullptr }) {
-                tt::ScopedLock ol(orphan_lock);
+                tt::SysvScopedLock ol(orphan_lock);
                 ph->next = pending_orphan_hwnds;
                 __atomic_store_n(&pending_orphan_hwnds, ph, __ATOMIC_RELEASE);
             }
@@ -2112,7 +2113,7 @@ void drain_closed_orphans_lk(tt::UnwindLock<tt::CallMutex> *lk)
     for (;;) {
         PendingHwnd *ph = nullptr;
         {
-            tt::ScopedLock ol(orphan_lock);
+            tt::SysvScopedLock ol(orphan_lock);
             ph = pending_orphan_hwnds;
             if (ph) __atomic_store_n(&pending_orphan_hwnds, ph->next, __ATOMIC_RELEASE);
         }
@@ -2130,7 +2131,7 @@ void reap(MciSlots &slots, tt::UnwindLock<tt::CallMutex> *lk = nullptr)
     drain_closed_orphans_lk(lk);
     for (;;) {
         Device *hit = nullptr;
-        for (auto *d : devices) { tt::ScopedLock l(d->lock); if (d->zombie && !d->waiters) { hit = d; break; } }
+        for (auto *d : devices) { tt::SysvScopedLock l(d->lock); if (d->zombie && !d->waiters) { hit = d; break; } }
         if (!hit) break;
         destroy(hit, slots, lk);
     }
@@ -2140,7 +2141,7 @@ void reap(MciSlots &slots, tt::UnwindLock<tt::CallMutex> *lk = nullptr)
 bool stop_player_cmd(Device *&d, UINT id, bool abort_notify, MciSlots &slots, tt::UnwindLock<tt::CallMutex> *lk, uint64_t only_gen = 0)
 {
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         if ((only_gen && d->play_gen != only_gen) || (!d->thread && !d->stopping && !d->starting)) return true;
         d->waiters++;
         slots.wait_u.held(d);
@@ -2148,7 +2149,7 @@ bool stop_player_cmd(Device *&d, UINT id, bool abort_notify, MciSlots &slots, tt
     stop_player(d, slots, abort_notify, lk, only_gen);
     bool is_closed, last_waiter;
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         slots.wait_u.held(nullptr);
         d->waiters--;
         is_closed = d->closed;
@@ -2216,7 +2217,7 @@ void notify_done(Device *d, DWORD flags, DWORD_PTR param, MCIERROR r)
     tt_guest_read(&cb, &((const GENERIC_PARMS *)param)->dwCallback, sizeof cb);
     HWND h = (HWND)cb;
     if (d) {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         if (d->notify_pending) { post_notify(d->notify_hwnd, MCI_NOTIFY_SUPERSEDED, d->id); d->notify_pending = false; }
     }
     post_notify(h, MCI_NOTIFY_SUCCESSFUL, d ? d->id : 0);
@@ -2335,7 +2336,7 @@ MCIERROR do_open(DWORD flags, OPEN_PARMS *p, const str &type_in, const str &elem
         }
 #ifdef TT_HAVE_FFMPEG
         if (d->video_surf) {
-            tt::ScopedLock sl(d->video_surf->mu);
+            tt::SysvScopedLock sl(d->video_surf->mu);
             d->video_surf->src_rc = d->src_rc;
             d->video_surf->dest_rc = d->dest_rc;
             d->video_surf->is_child = false;
@@ -2514,21 +2515,21 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             notify = (HWND)cb;
         }
         /* Bump play_gen before dropping cmd_lock so any MCI_WAIT waiter sees superseded immediately. */
-        { tt::ScopedLock l(d->lock); d->play_gen++; pthread_cond_broadcast(&d->cv); }
+        { tt::SysvScopedLock l(d->lock); d->play_gen++; pthread_cond_broadcast(&d->cv); }
         if (!stop_player_cmd(d, id, true, *cx.slots, cx.lk)) return MCIERR_INVALID_DEVICE_ID;
         {
-            tt::ScopedLock l(d->lock);
+            tt::SysvScopedLock l(d->lock);
             d->pos_ms = d->from_ms = from; d->to_ms = to;
             d->repeat = flags & MCI_DGV_PLAY_REPEAT && d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO;
             if ((flags & MCI_NOTIFY) && p) { d->notify_hwnd = notify; d->notify_pending = true; }
         }
         if (MCIERROR r2 = start_player(d, *cx.slots)) {
-            tt::ScopedLock l(d->lock);
+            tt::SysvScopedLock l(d->lock);
             d->notify_pending = false;
             return r2;
         }
         uint64_t gen;
-        { tt::ScopedLock l(d->lock); gen = d->play_gen; }
+        { tt::SysvScopedLock l(d->lock); gen = d->play_gen; }
         if (d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO) {
             HWND show_h = d->ext_hwnd ? d->ext_hwnd : d->video_hwnd;
             d->video_shown = true;
@@ -2545,20 +2546,20 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             /* the wait holds no lock: other threads' MCI calls (stop/close of this device too) go on
              * (bug: cmd_lock was held for the whole play, blocking every other MCI call) */
             {
-                tt::ScopedLock l(d->lock);
+                tt::SysvScopedLock l(d->lock);
                 if (d->play_gen != gen) return 0;   /* superseded while showing video window */
                 d->waiters++;
                 cx.slots->wait_u.held(d);
             }
             {
                 CmdUnlock u(cx.lk);
-                tt::ScopedLock l(d->lock);
+                tt::SysvScopedLock l(d->lock);
                 while (!d->closed && d->play_gen == gen && d->running && !tt_process_only_exiter())
                     tt_cond_wait_look(&d->cv, &d->lock);
             }
             bool is_closed, last_waiter, superseded;
             {
-                tt::ScopedLock l(d->lock);
+                tt::SysvScopedLock l(d->lock);
                 cx.slots->wait_u.held(nullptr);
                 d->waiters--;
                 is_closed = d->closed;
@@ -2576,10 +2577,10 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             }   /* closed meanwhile by another thread */
             if (superseded) return 0;   /* superseded by another play: that one keeps playing (bug: the waiter stopped it) */
             bool z, paused;
-            { tt::ScopedLock l(d->lock); z = d->zombie; paused = d->paused; }
+            { tt::SysvScopedLock l(d->lock); z = d->zombie; paused = d->paused; }
             if (!paused) {
                 if (!stop_player_cmd(d, id, false, *cx.slots, cx.lk, gen)) return 0;
-                { tt::ScopedLock l(d->lock); if (d->play_gen != gen) return 0; z = d->zombie; }
+                { tt::SysvScopedLock l(d->lock); if (d->play_gen != gen) return 0; z = d->zombie; }
             }
             if (z) destroy(d, *cx.slots, cx.lk);
         }
@@ -2590,22 +2591,22 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         if (needs_media) return MCIERR_UNSUPPORTED_FUNCTION;
         if (msg == MCI_PAUSE) {
             bool was = false;
-            { tt::ScopedLock l(d->lock); was = d->running; }
+            { tt::SysvScopedLock l(d->lock); was = d->running; }
             if (was) {
                 if (!stop_player_cmd(d, id, false, *cx.slots, cx.lk)) return MCIERR_INVALID_DEVICE_ID;
-                tt::ScopedLock l(d->lock);
+                tt::SysvScopedLock l(d->lock);
                 d->paused = true;
             }
         } else {
             if (!stop_player_cmd(d, id, true, *cx.slots, cx.lk)) return 0;
-            { tt::ScopedLock l(d->lock); d->paused = false; }
+            { tt::SysvScopedLock l(d->lock); d->paused = false; }
             if (d->auto_open) { destroy(d, *cx.slots, cx.lk); return 0; }
         }
         break;
     case MCI_RESUME: {
         if (needs_media) return MCIERR_UNSUPPORTED_FUNCTION;
         bool p;
-        { tt::ScopedLock l(d->lock); p = d->paused; }
+        { tt::SysvScopedLock l(d->lock); p = d->paused; }
         if (p) if (MCIERROR r2 = start_player(d, *cx.slots)) return r2;
         break;
     }
@@ -2619,7 +2620,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         if (flags & MCI_TO) { DWORD dwTo = 0; tt_guest_read(&dwTo, &p->dwTo, sizeof dwTo); to = to_ms(d, dwTo); if (to > len + 0.5) return MCIERR_OUTOFRANGE; }
         if (!stop_player_cmd(d, id, true, *cx.slots, cx.lk)) return MCIERR_INVALID_DEVICE_ID;
         {
-            tt::ScopedLock l(d->lock);
+            tt::SysvScopedLock l(d->lock);
             d->pos_ms = to; d->paused = false;
         }
 #ifdef TT_HAVE_FFMPEG
@@ -2648,13 +2649,13 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         if (flags & MCI_TO) { DWORD dwTo = 0; tt_guest_read(&dwTo, &p->dwTo, sizeof dwTo); limit_ms = to_ms(d, dwTo); }
         HWND rec_cb = nullptr;
         if ((flags & MCI_NOTIFY) && p) { DWORD_PTR cb = 0; tt_guest_read(&cb, &p->dwCallback, sizeof cb); rec_cb = (HWND)cb; }
-        { tt::ScopedLock l(d->lock); d->play_gen++; pthread_cond_broadcast(&d->cv); }
+        { tt::SysvScopedLock l(d->lock); d->play_gen++; pthread_cond_broadcast(&d->cv); }
         if (!stop_player_cmd(d, id, true, *cx.slots, cx.lk)) return MCIERR_INVALID_DEVICE_ID;
         d->rec_buf.clear();
         d->data_len = 0;
         d->pos_ms = 0;
         if (flags & MCI_NOTIFY) {
-            tt::ScopedLock l(d->lock);
+            tt::SysvScopedLock l(d->lock);
             d->notify_hwnd = rec_cb;
             d->notify_pending = d->notify_hwnd != nullptr;
         }
@@ -2662,20 +2663,20 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         if (flags & MCI_WAIT) {
             uint64_t my_gen;
             {
-                tt::ScopedLock l(d->lock);
+                tt::SysvScopedLock l(d->lock);
                 d->waiters++;
                 my_gen = d->play_gen;
                 cx.slots->wait_u.held(d);
             }
             {
                 CmdUnlock u(cx.lk);
-                tt::ScopedLock l(d->lock);
+                tt::SysvScopedLock l(d->lock);
                 while (!d->closed && d->play_gen == my_gen && d->running && !tt_process_only_exiter())
                     tt_cond_wait_look(&d->cv, &d->lock);
             }
             bool is_closed, last_waiter, superseded;
             {
-                tt::ScopedLock l(d->lock);
+                tt::SysvScopedLock l(d->lock);
                 cx.slots->wait_u.held(nullptr);
                 d->waiters--;
                 is_closed = d->closed;
@@ -2693,10 +2694,10 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             }
             if (superseded) return 0;
             bool z, paused;
-            { tt::ScopedLock l(d->lock); z = d->zombie; paused = d->paused; }
+            { tt::SysvScopedLock l(d->lock); z = d->zombie; paused = d->paused; }
             if (!paused) {
                 if (!stop_player_cmd(d, id, false, *cx.slots, cx.lk, my_gen)) return 0;
-                { tt::ScopedLock l(d->lock); if (d->play_gen != my_gen) return 0; z = d->zombie; }
+                { tt::SysvScopedLock l(d->lock); if (d->play_gen != my_gen) return 0; z = d->zombie; }
             }
             if (z) destroy(d, *cx.slots, cx.lk);
         }
@@ -2746,7 +2747,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         case MCI_STATUS_NUMBER_OF_TRACKS: v = 1; break;
         case MCI_STATUS_CURRENT_TRACK: v = 1; break;
         case MCI_STATUS_MODE: {
-            tt::ScopedLock l(d->lock);
+            tt::SysvScopedLock l(d->lock);
             v = !media && d->devtype != MCI_DEVTYPE_WAVEFORM_AUDIO ? MCI_MODE_STOP : d->paused ? MCI_MODE_PAUSE : d->recording ? MCI_MODE_RECORD : d->running ? MCI_MODE_PLAY : MCI_MODE_STOP;
             break;
         }
@@ -2765,7 +2766,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                 case MCI_WAVE_STATUS_BITSPERSAMPLE: v = f->wBitsPerSample; break;
                 case MCI_WAVE_STATUS_LEVEL: {
                     bool active = false;
-                    { tt::ScopedLock l(d->lock); active = d->running; }
+                    { tt::SysvScopedLock l(d->lock); active = d->running; }
                     if (!active && !api<UINT (WINAPI *)(void), "winmm", "waveInGetNumDevs">()())
                         return MCIERR_WAVE_INPUTSUNSUITABLE;
                     v = d->cur_level.load();
@@ -2881,7 +2882,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             tt_guest_read(&tempo, &p->dwTempo, sizeof tempo);
             if (!tempo || tempo > 10000) return MCIERR_OUTOFRANGE;
             bool was;
-            { tt::ScopedLock l(d->lock); was = d->running && !d->paused; }
+            { tt::SysvScopedLock l(d->lock); was = d->running && !d->paused; }
             if (was && !stop_player_cmd(d, id, false, *cx.slots, cx.lk)) return MCIERR_INVALID_DEVICE_ID;
             d->tempo_bpm = tempo;
             if (was) if (MCIERROR r2 = start_player(d, *cx.slots)) return r2;
@@ -3003,7 +3004,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
 #ifdef TT_HAVE_FFMPEG
             if (d->video_surf) {
                 {
-                    tt::ScopedLock sl(d->video_surf->mu);
+                    tt::SysvScopedLock sl(d->video_surf->mu);
                     d->video_surf->dest_rc = d->dest_rc;
                 }
                 HWND ch = d->child_hwnd;
@@ -3029,7 +3030,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
 #ifdef TT_HAVE_FFMPEG
             if (d->video_surf) {
                 {
-                    tt::ScopedLock sl(d->video_surf->mu);
+                    tt::SysvScopedLock sl(d->video_surf->mu);
                     d->video_surf->src_rc = d->src_rc;
                 }
                 HWND target = d->child_hwnd ? d->child_hwnd : d->video_hwnd;
@@ -3082,7 +3083,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                 if (!d) return MCIERR_INVALID_DEVICE_ID;
                 if (target != d->ext_hwnd) {
                     HWND old_child = nullptr;
-                    { tt::ScopedLock l(d->lock); old_child = d->child_hwnd; d->child_hwnd = nullptr; }
+                    { tt::SysvScopedLock l(d->lock); old_child = d->child_hwnd; d->child_hwnd = nullptr; }
                     HWND def_vh = d->video_hwnd;
                     int vw = d->video_w, vh_px = d->video_h;
                     static const WCHAR kEmpty[] = { 0 };
@@ -3105,7 +3106,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
 #ifdef TT_HAVE_FFMPEG
                         if (new_child && surf) {
                             {
-                                tt::ScopedLock sl(surf->mu);
+                                tt::SysvScopedLock sl(surf->mu);
                                 surf->dest_rc = { 0, 0, vw, vh_px };
                                 surf->is_child = true;
                             }
@@ -3121,7 +3122,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                     }
                     HWND displaced = nullptr;
                     {
-                        tt::ScopedLock l(d->lock);
+                        tt::SysvScopedLock l(d->lock);
                         displaced = d->child_hwnd;
                         d->ext_hwnd = target;
                         d->child_hwnd = new_child;
@@ -3137,7 +3138,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             } else if (d->ext_hwnd) {
                 HWND old_child = nullptr, prev_ext = nullptr;
                 {
-                    tt::ScopedLock l(d->lock);
+                    tt::SysvScopedLock l(d->lock);
                     old_child = d->child_hwnd; d->child_hwnd = nullptr;
                     prev_ext = d->ext_hwnd; d->ext_hwnd = nullptr;
                 }
@@ -3148,7 +3149,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
 #ifdef TT_HAVE_FFMPEG
                 auto surf = d->video_surf;
                 if (surf) {
-                    tt::ScopedLock sl(surf->mu);
+                    tt::SysvScopedLock sl(surf->mu);
                     surf->dest_rc = d->dest_rc;
                     surf->is_child = false;
                 }
@@ -3218,7 +3219,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             if (!stop_player_cmd(d, id, true, *cx.slots, cx.lk)) return MCIERR_INVALID_DEVICE_ID;
             double dst_ms = dst_fr == max_fr ? d->length() : (double)dst_fr * 1000.0 / fps;
             {
-                tt::ScopedLock l(d->lock);
+                tt::SysvScopedLock l(d->lock);
                 d->pos_ms = dst_ms; d->paused = false;
             }
 #ifdef TT_HAVE_FFMPEG

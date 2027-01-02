@@ -32,6 +32,7 @@
 #include <signal.h>
 #include "util/random.h"
 #include "util/rwlock.h"
+#include "util/sysv_lock.h"
 #include "util/byte_lock.h"
 #include "util/nosuspend.h"
 #include "util/handle_rights.h"
@@ -771,7 +772,7 @@ static const char *host_zone_look(void)
     const char *e = getenv("TZ");
     if (!e) e = "";
     {
-        tt::ScopedRdLock l(lock);
+        tt::SysvScopedRdLock l(lock);
         if (known && !strncmp(env, e, sizeof env - 1)) {
             if (e[0]) return e;
             if (ifd >= 0 && wd_etc >= 0 && wd_target >= 0) {
@@ -780,7 +781,7 @@ static const char *host_zone_look(void)
             }
         }
     }
-    tt::ScopedWrLock l(lock);
+    tt::SysvScopedWrLock l(lock);
     if (known && !strncmp(env, e, sizeof env - 1)) {
         if (e[0]) return e;
         if (ifd >= 0 && wd_etc >= 0 && wd_target >= 0) {
@@ -2007,7 +2008,7 @@ static WINAPI BOOL tt_GetConsoleSelectionInfo(void *info)
 {
     TT_LEAF();
     if (!info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    memset(info, 0, 16);                  /* dwFlags = CONSOLE_NO_SELECTION, anchor and rectangle 0 */
+    if (!tt_poke_zero(info, 16)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } /* dwFlags = CONSOLE_NO_SELECTION */
     return TRUE;
 }
 

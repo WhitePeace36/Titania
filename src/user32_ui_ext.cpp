@@ -16,6 +16,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
+#include "util/sysv_lock.h"
 #include <limits.h>
 #include "proclist.h"
 #include <map>
@@ -127,7 +128,7 @@ void uext_prune_dead_legacy_hooks_locked()
 extern "C" void tt_user32_ui_ext_window_destroyed(HWND h)
 {
     if (!h || !__atomic_load_n(&g_uext_hwnd_live, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock l(uext_lock);
+    tt::SysvScopedLock l(uext_lock);
     g_shell_hooks.erase(h);
     g_sys_menus.erase(h);
     g_winnls_enabled.erase(h);
@@ -164,7 +165,7 @@ extern "C" void tt_user32_ui_ext_thread_exit(DWORD tid)
 {
     if (!tid || !__atomic_load_n(&g_uext_tid_live, __ATOMIC_ACQUIRE)) return;
     tid = tt_win_id(tid);   /* (kept as GetCurrentThreadId gives it) */
-    tt::ScopedLock l(uext_lock);
+    tt::SysvScopedLock l(uext_lock);
     g_sys_thread_flags.erase(tid);
     g_msg_queue_size.erase(tid);
     g_touchpad_threads.erase(tid);
@@ -576,7 +577,7 @@ static WINAPI HWND tt_CreateMDIWindowA(LPCSTR lpClassName, LPCSTR lpWindowName, 
 static WINAPI BOOL tt_RegisterShellHookWindow(HWND hwnd)
 {
     if (!tt_window_get(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    tt::ScopedLock l(uext_lock);
+    tt::SysvScopedLock l(uext_lock);
     if (g_shell_hooks.find(hwnd) == g_shell_hooks.end()) {
         if (!tt::try_hash_insert_probe(g_shell_hooks)) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -591,7 +592,7 @@ static WINAPI BOOL tt_RegisterShellHookWindow(HWND hwnd)
 static WINAPI BOOL tt_DeregisterShellHookWindow(HWND hwnd)
 {
     if (!tt_window_get(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    tt::ScopedLock l(uext_lock);
+    tt::SysvScopedLock l(uext_lock);
     BOOL ok = g_shell_hooks.erase(hwnd) ? TRUE : FALSE;
     uext_sync_hwnd_live_locked();
     return ok;
@@ -1403,7 +1404,7 @@ static WINAPI BOOL tt_SetSystemCursor(HCURSOR hcur, DWORD id)
     HCURSOR prev = nullptr;
     bool oom = false;
     {
-        tt::ScopedLock l(uext_lock);
+        tt::SysvScopedLock l(uext_lock);
         auto it = g_sys_cursors.find(id);
         if (it != g_sys_cursors.end()) {
             prev = it->second;
@@ -1483,7 +1484,7 @@ static WINAPI BOOL tt_UserHandleGrantAccess(HANDLE hUserHandle, HANDLE hJob, BOO
         return FALSE;
     }
     bool is_hwnd = (tt_window_get((HWND)hUserHandle) != nullptr);
-    tt::ScopedLock l(uext_lock);
+    tt::SysvScopedLock l(uext_lock);
     if (is_hwnd) {
         if (bGrant) {
             auto it = g_job_hwnd_grants.find(hJob);
@@ -1568,7 +1569,7 @@ static WINAPI LRESULT tt_SendIMEMessageExA(HWND hwnd, LPARAM lParam)
 
 static WINAPI BOOL tt_WINNLSEnableIME(HWND hwnd, BOOL bFlag)
 {
-    tt::ScopedLock l(uext_lock);
+    tt::SysvScopedLock l(uext_lock);
     bool prev = true;
     auto it = g_winnls_enabled.find(hwnd);
     if (it != g_winnls_enabled.end()) {
@@ -1751,7 +1752,7 @@ static WINAPI BOOL tt_DelegateInput(void *a, void *b, void *c, void *d, void *e,
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    tt::ScopedLock l(uext_lock);
+    tt::SysvScopedLock l(uext_lock);
     auto existing = g_delegated_input.find(src);
     if (existing != g_delegated_input.end()) {
         existing->second = dst;
@@ -1782,7 +1783,7 @@ static WINAPI BOOL tt_UndelegateInput(void *a, void *b)
         return FALSE;
     }
     HWND src = (HWND)a;
-    tt::ScopedLock l(uext_lock);
+    tt::SysvScopedLock l(uext_lock);
     auto it = g_delegated_input.find(src);
     if (it != g_delegated_input.end()) {
         if (!b || it->second == (HWND)b) {
@@ -1985,7 +1986,7 @@ static WINAPI void tt_RegisterSystemThread(DWORD flags, DWORD reserved)
     static void *slot_;
     auto pGtid = u_fn<gtid_t>(&slot_, "kernel32", "GetCurrentThreadId");
     DWORD tid = pGtid ? pGtid() : 0;
-    tt::ScopedLock l(uext_lock);
+    tt::SysvScopedLock l(uext_lock);
     DWORD masked = flags & 3u /* RST_DONTATTACHQUEUE | RST_DONTJOURNALATTACH */;
     auto it = g_sys_thread_flags.find(tid);
     if (it != g_sys_thread_flags.end()) it->second = masked;
@@ -2004,7 +2005,7 @@ static WINAPI BOOL tt_RegisterUserApiHook(const void *new_hook)
     if (!tt::try_vec_grow(copy, sz)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     copy.resize(sz);
     if (!tt_peek_copy(copy.data(), new_hook, sz)) return FALSE;
-    tt::ScopedLock l(uext_lock);
+    tt::SysvScopedLock l(uext_lock);
     g_user_api_hook_bytes = std::move(copy);
     g_user_api_hook_set = true;
     return TRUE;
@@ -2048,7 +2049,7 @@ static WINAPI BOOL tt_SetMessageQueue(int cMessagesMax)
     static void *slot_;
     auto pGtid = u_fn<gtid_t>(&slot_, "kernel32", "GetCurrentThreadId");
     DWORD tid = pGtid ? pGtid() : 0;
-    tt::ScopedLock l(uext_lock);
+    tt::SysvScopedLock l(uext_lock);
     int val = cMessagesMax ? cMessagesMax : 8;
     auto it = g_msg_queue_size.find(tid);
     if (it != g_msg_queue_size.end()) {
@@ -2076,7 +2077,7 @@ static WINAPI BOOL tt_SetProcessLaunchForegroundPolicy(DWORD pid, DWORD policy)
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return FALSE;
     }
-    tt::ScopedLock l(uext_lock);
+    tt::SysvScopedLock l(uext_lock);
     if (policy == 0u) {
         g_launch_fg_policy.erase(pid);
         return TRUE;
@@ -2111,7 +2112,7 @@ static WINAPI ULONG_PTR tt_SetSysColorsTemp(const DWORD *pPens, const HBRUSH *pB
         /* Restore previously saved system colors from handle n */
         std::vector<DWORD> saved;
         {
-            tt::ScopedLock l(uext_lock);
+            tt::SysvScopedLock l(uext_lock);
             auto it = g_saved_sys_colors.find(n);
             if (it == g_saved_sys_colors.end()) {
                 tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -2168,7 +2169,7 @@ static WINAPI ULONG_PTR tt_SetSysColorsTemp(const DWORD *pPens, const HBRUSH *pB
     if (pSsc) pSsc((int)n, idx.data(), apply.data());
     ULONG_PTR handle = 0;
     {
-        tt::ScopedLock l(uext_lock);
+        tt::SysvScopedLock l(uext_lock);
         if (tt::try_alloc_probe(sizeof(decltype(g_saved_sys_colors)::value_type) + 64u)) {
             handle = ++g_next_syscolor_handle;
             g_saved_sys_colors.emplace(handle, std::move(backup));
@@ -2185,7 +2186,7 @@ static WINAPI ULONG_PTR tt_SetSysColorsTemp(const DWORD *pPens, const HBRUSH *pB
 static WINAPI BOOL tt_SetSystemMenu(HWND hwnd, HMENU hMenu)
 {
     if (!tt_window_get(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    tt::ScopedLock l(uext_lock);
+    tt::SysvScopedLock l(uext_lock);
     auto it = g_sys_menus.find(hwnd);
     if (it != g_sys_menus.end()) {
         it->second = hMenu;
@@ -2209,7 +2210,7 @@ struct WINDOWCOMPOSITIONATTRIBDATA_ {
 bool tt_user32_get_comp_attr(tt_window *w, DWORD attrib, std::vector<uint8_t> &out)
 {
     if (!w) return false;
-    tt::ScopedLock l(uext_lock);
+    tt::SysvScopedLock l(uext_lock);
     auto wit = g_comp_attrs.find(w->hwnd);
     if (wit == g_comp_attrs.end()) return false;
     auto ait = wit->second.find(attrib);
@@ -2249,7 +2250,7 @@ static WINAPI BOOL tt_SetWindowCompositionAttribute(HWND hwnd, const WINDOWCOMPO
             return FALSE;
         }
     }
-    tt::ScopedLock l(uext_lock);
+    tt::SysvScopedLock l(uext_lock);
     auto wit = g_comp_attrs.find(w->hwnd);
     if (wit == g_comp_attrs.end()) {
         size_t inner_need = sizeof(std::pair<const DWORD, std::vector<uint8_t>>) + 64u + 16u * 3u * sizeof(void *);
@@ -2300,7 +2301,7 @@ static WINAPI BOOL tt_SetWindowStationUser(HANDLE hwinsta, void *luid, void *psi
     DWORD my_pid = pGcpid ? pGcpid() : 0;
     DWORD logon_pid = 0;
     {
-        tt::ScopedLock l(uext_lock);
+        tt::SysvScopedLock l(uext_lock);
         logon_pid = g_logon_pid;
     }
     if (!my_pid || logon_pid != my_pid) {
@@ -2339,7 +2340,7 @@ static WINAPI BOOL tt_SetWindowStationUser(HANDLE hwinsta, void *luid, void *psi
         return FALSE;
     }
     key.assign((const char16_t *)name_buf, klen);
-    tt::ScopedLock l(uext_lock);
+    tt::SysvScopedLock l(uext_lock);
     auto it = g_winsta_users.find(key);
     if (it != g_winsta_users.end()) {
         it->second = winsta_user_rec{ lv.lo, lv.hi, std::move(sid) };
@@ -2364,7 +2365,7 @@ WINAPI HANDLE set_windows_hook_impl(int idHook, void *lpfn, bool wide)
     auto pGtid = u_fn<gtid_t>(&s3, "kernel32", "GetCurrentThreadId");
     if (!pSwh || !pGtid) return nullptr;
     if (__atomic_load_n(&g_uext_tid_live, __ATOMIC_ACQUIRE)) {
-        tt::ScopedLock l(uext_lock);
+        tt::SysvScopedLock l(uext_lock);
         if (!g_legacy_hooks.empty()) {
             uext_prune_dead_legacy_hooks_locked();
             uext_sync_tid_live_locked();
@@ -2375,7 +2376,7 @@ WINAPI HANDLE set_windows_hook_impl(int idHook, void *lpfn, bool wide)
     if (hh) {
         bool oom = false;
         {
-            tt::ScopedLock l(uext_lock);
+            tt::SysvScopedLock l(uext_lock);
             if (!tt::try_vec_grow(g_legacy_hooks, g_legacy_hooks.size() + 1)) {
                 oom = true;
             } else {
@@ -2412,7 +2413,7 @@ static WINAPI BOOL tt_UnhookWindowsHook(int nCode, void *pfnFilterProc)
     for (;;) {
         HANDLE hh = nullptr;
         {
-            tt::ScopedLock l(uext_lock);
+            tt::SysvScopedLock l(uext_lock);
             uext_prune_dead_legacy_hooks_locked();
             for (size_t i = g_legacy_hooks.size(); i > 0; i--) {
                 if (g_legacy_hooks[i - 1].id == nCode && g_legacy_hooks[i - 1].fn == pfnFilterProc) {
@@ -2443,14 +2444,14 @@ static WINAPI BOOL tt_UserClientDllInitialize(HINSTANCE hinst, DWORD reason, voi
     (void)reserved;
     if (reason > 3u) return FALSE;
     if (reason == 1u /* DLL_PROCESS_ATTACH */) {
-        tt::ScopedLock l(uext_lock);
+        tt::SysvScopedLock l(uext_lock);
         g_user32_hinst = hinst;
     } else if (reason == 3u /* DLL_THREAD_DETACH */) {
         typedef DWORD (WINAPI *gtid_t)(void);
         static void *slot_;
         auto pGtid = u_fn<gtid_t>(&slot_, "kernel32", "GetCurrentThreadId");
         DWORD tid = pGtid ? pGtid() : 0;
-        tt::ScopedLock l(uext_lock);
+        tt::SysvScopedLock l(uext_lock);
         g_sys_thread_flags.erase(tid);
         g_msg_queue_size.erase(tid);
         uext_erase_legacy_hooks_tid_locked(tid);
@@ -2505,7 +2506,7 @@ static WINAPI BOOL tt_ConvertToInterceptWindow(HWND hwnd)
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    tt::ScopedLock l(uext_lock);
+    tt::SysvScopedLock l(uext_lock);
     if (fConvert) {
         if (g_intercept_windows.find(hwnd) == g_intercept_windows.end()) {
             if (!tt::try_hash_insert_probe(g_intercept_windows)) {
@@ -2580,7 +2581,7 @@ static WINAPI BOOL tt_RegisterTouchpadCapableThread(BOOL fCapable)
     static void *s_gtid;
     auto pGtid = u_fn<DWORD (WINAPI *)(void)>(&s_gtid, "kernel32", "GetCurrentThreadId");
     DWORD tid = pGtid ? pGtid() : 0;
-    tt::ScopedLock l(uext_lock);
+    tt::SysvScopedLock l(uext_lock);
     if (fCapable) {
         if (g_touchpad_threads.find(tid) == g_touchpad_threads.end()) {
             if (!tt::try_hash_insert_probe(g_touchpad_threads)) {
@@ -2600,7 +2601,7 @@ static WINAPI BOOL tt_RegisterTouchpadCapableWindow(HWND hwnd, BOOL fCapable)
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    tt::ScopedLock l(uext_lock);
+    tt::SysvScopedLock l(uext_lock);
     if (fCapable) {
         if (g_touchpad_windows.find(hwnd) == g_touchpad_windows.end()) {
             if (!tt::try_hash_insert_probe(g_touchpad_windows)) {

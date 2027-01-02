@@ -20,6 +20,7 @@
 #include "util/retire_drain.h"
 #include "util/io_threads.h"
 #include "util/wipe.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <atomic>
 #include <climits>
@@ -1140,7 +1141,7 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
     typedef LONG (WINAPI *cl_t)(HANDLE);
     auto rclose = api<cl_t>("advapi32", "RegCloseKey");
     if (flags & KEYID_DELETE) {   /* the identifier with all its properties; it must exist */
-        tt::ScopedLock lk(keyid_lock);
+        tt::SysvScopedLock lk(keyid_lock);
         keyid_load_one_locked(k);
         auto it = g_keyids.find(k);
         if (it == g_keyids.end()) return fail(ERROR_FILE_NOT_FOUND);
@@ -1150,7 +1151,7 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
         return TRUE;
     }
     if (!data) {   /* one property; an unknown identifier is created empty (Win11 26100) */
-        tt::ScopedLock lk(keyid_lock);
+        tt::SysvScopedLock lk(keyid_lock);
         keyid_load_one_locked(k);
         auto it = g_keyids.find(k);
         if (it != g_keyids.end() && keyid_corrupt(it->second)) return fail(E_FILE_ERROR);
@@ -1245,7 +1246,7 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
     }
 
     {
-        tt::ScopedLock lk(keyid_lock);
+        tt::SysvScopedLock lk(keyid_lock);
         keyid_load_one_locked(k);
         auto it = g_keyids.find(k);
         if (it != g_keyids.end() && keyid_corrupt(it->second)) return fail(E_FILE_ERROR);
@@ -1466,7 +1467,7 @@ static WINAPI BOOL tt_I_CryptCreateLruCache(void *config, void **out)
     bool inserted = false;
     uint64_t my_gen = 0;
     {
-        tt::ScopedLock lk(lru_table_lock);
+        tt::SysvScopedLock lk(lru_table_lock);
         if (tt::try_hash_insert_probe(g_lru_caches)) {
             my_gen = ++g_lru_gen;
             c->gen = my_gen;
@@ -1482,7 +1483,7 @@ static WINAPI BOOL tt_I_CryptCreateLruCache(void *config, void **out)
         lru_cache *drop_c = nullptr;
         lru_entry *detached = nullptr;
         {
-            tt::ScopedLock lk(lru_table_lock);
+            tt::SysvScopedLock lk(lru_table_lock);
             auto it = g_lru_caches.find(c);
             if (it != g_lru_caches.end() && (*it)->gen == my_gen) {
                 g_lru_caches.erase(it);
@@ -1514,7 +1515,7 @@ static WINAPI BOOL tt_I_CryptCreateLruEntry(void *hCache, const BLOB *pIdentifie
     bool ok = false, oom = false;
     uint64_t my_gen = 0;
     {
-        tt::ScopedLock lk(lru_table_lock);
+        tt::SysvScopedLock lk(lru_table_lock);
         auto *c = (lru_cache *)hCache;
         if (g_lru_caches.count(c)) {
             if (!tt::try_hash_insert_probe(g_lru_entries)) {
@@ -1540,7 +1541,7 @@ static WINAPI BOOL tt_I_CryptCreateLruEntry(void *hCache, const BLOB *pIdentifie
     if (!tt_mem_writable(phEntry, sizeof(void *)) || !tt_poke(phEntry, (void *)e)) {
         lru_entry *to_destroy = nullptr;
         {
-            tt::ScopedLock lk(lru_table_lock);
+            tt::SysvScopedLock lk(lru_table_lock);
             auto it = g_lru_entries.find(e);
             if (it != g_lru_entries.end() && !(*it)->dead && (*it)->gen == my_gen) {
                 if (--e->refs <= 0) {
@@ -1569,7 +1570,7 @@ static void *lru_find_internal(void *hCache, const BLOB *pIdentifier, bool add_r
     DWORD key_len = 0;
     if (!lru_peek_key_sbo(pIdentifier, key_sbo, key_heap, &key_ptr, &key_len)) return nullptr;
     const size_t h = lru_hash_bytes(key_ptr, key_len);
-    tt::ScopedLock lk(lru_table_lock);
+    tt::SysvScopedLock lk(lru_table_lock);
     auto *c = (lru_cache *)hCache;
     if (!g_lru_caches.count(c) || !c->buckets || !c->bucket_cap) return nullptr;
     for (lru_entry *e = c->buckets[h & (c->bucket_cap - 1u)]; e; e = e->hash_next) {
@@ -1608,7 +1609,7 @@ static WINAPI void *tt_I_CryptFindLruEntryData(void *hCache, const BLOB *pIdenti
 static WINAPI void tt_I_CryptAddRefLruEntry(void *hEntry)
 {
     if (!hEntry) return;
-    tt::ScopedLock lk(lru_table_lock);
+    tt::SysvScopedLock lk(lru_table_lock);
     auto *e = (lru_entry *)hEntry;
     if (lru_entry_live_locked(e) && e->refs < INT_MAX) e->refs++;
 }
@@ -1618,7 +1619,7 @@ static WINAPI void tt_I_CryptReleaseLruEntry(void *hEntry)
     if (!hEntry) return;
     lru_entry *to_destroy = nullptr;
     {
-        tt::ScopedLock lk(lru_table_lock);
+        tt::SysvScopedLock lk(lru_table_lock);
         auto *e = (lru_entry *)hEntry;
         if (!lru_entry_live_locked(e)) { lk.unlock(); drain_retired_lru_walks(); return; }
         if (--e->refs <= 0) {
@@ -1639,7 +1640,7 @@ static WINAPI BOOL tt_I_CryptInsertLruEntry(void *hEntry, void *pvReserved)
     if (!hEntry) return fail(E_INVALIDARG_);
     lru_entry *evicted = nullptr;
     {
-        tt::ScopedLock lk(lru_table_lock);
+        tt::SysvScopedLock lk(lru_table_lock);
         auto *e = (lru_entry *)hEntry;
         if (!lru_entry_live_locked(e)) return fail(E_INVALIDARG_);
         lru_cache *c = e->cache;
@@ -1664,7 +1665,7 @@ static WINAPI void tt_I_CryptRemoveLruEntry(void *hEntry, DWORD dwFlags, void *p
     if (!hEntry) return;
     lru_entry *to_destroy = nullptr;
     {
-        tt::ScopedLock lk(lru_table_lock);
+        tt::SysvScopedLock lk(lru_table_lock);
         auto *e = (lru_entry *)hEntry;
         if (!lru_entry_live_locked(e) || !e->in_cache) return;
         lru_unlink_locked((e->cache && g_lru_caches.count(e->cache)) ? e->cache : nullptr, e);
@@ -1684,7 +1685,7 @@ static WINAPI void *tt_I_CryptEnumMatchingLruEntries(void *hPrevEntry)
     lru_entry *next = nullptr;
     lru_entry *to_destroy = nullptr;
     {
-        tt::ScopedLock lk(lru_table_lock);
+        tt::SysvScopedLock lk(lru_table_lock);
         auto *prev = (lru_entry *)hPrevEntry;
         if (!lru_entry_live_locked(prev)) return nullptr;
         if (prev->in_cache && prev->cache && g_lru_caches.count(prev->cache)) {
@@ -1712,7 +1713,7 @@ static WINAPI void tt_I_CryptTouchLruEntry(void *hEntry, DWORD dwFlags)
 {
     (void)dwFlags;
     if (!hEntry) return;
-    tt::ScopedLock lk(lru_table_lock);
+    tt::SysvScopedLock lk(lru_table_lock);
     auto *e = (lru_entry *)hEntry;
     if (lru_entry_live_locked(e) && e->in_cache && e->cache && g_lru_caches.count(e->cache))
         lru_touch_locked(e->cache, e);
@@ -1721,7 +1722,7 @@ static WINAPI void tt_I_CryptTouchLruEntry(void *hEntry, DWORD dwFlags)
 static WINAPI void *tt_I_CryptGetLruEntryData(void *hEntry)
 {
     if (!hEntry) return nullptr;
-    tt::ScopedLock lk(lru_table_lock);
+    tt::SysvScopedLock lk(lru_table_lock);
     auto *e = (lru_entry *)hEntry;
     return lru_entry_live_locked(e) ? e->data : nullptr;
 }
@@ -1729,7 +1730,7 @@ static WINAPI void *tt_I_CryptGetLruEntryData(void *hEntry)
 static WINAPI BLOB *tt_I_CryptGetLruEntryIdentifier(void *hEntry)
 {
     if (!hEntry) return nullptr;
-    tt::ScopedLock lk(lru_table_lock);
+    tt::SysvScopedLock lk(lru_table_lock);
     auto *e = (lru_entry *)hEntry;
     return lru_entry_live_locked(e) ? &e->key_blob : nullptr;
 }
@@ -1742,7 +1743,7 @@ static WINAPI DWORD tt_I_CryptFlushLruCache(void *hCache, DWORD dwFlags, void *p
     auto *drain = new (std::nothrow) LruDrain();
     if (!drain) return 0;
     {
-        tt::ScopedLock lk(lru_table_lock);
+        tt::SysvScopedLock lk(lru_table_lock);
         auto *c = (lru_cache *)hCache;
         if (!g_lru_caches.count(c)) { delete drain; return 0; }
         lru_entry **tail = &drain->head;
@@ -1789,7 +1790,7 @@ static WINAPI void *tt_I_CryptFreeLruCache(void *hCache, DWORD dwFlags, void *pv
     auto *drain = new (std::nothrow) LruDrain();
     if (!drain) return nullptr;
     {
-        tt::ScopedLock lk(lru_table_lock);
+        tt::SysvScopedLock lk(lru_table_lock);
         auto *c = (lru_cache *)hCache;
         if (g_lru_caches.erase(c) == 0) { lk.unlock(); delete drain; drain_retired_lru_walks(); return nullptr; }
         lru_detach_cache_locked(c, suppress, pvRemovalContext, &drain->head);
@@ -1842,7 +1843,7 @@ static WINAPI ULONG_PTR tt_I_CryptGetDefaultCryptProv(DWORD algid)
     }
     ULONG_PTR prov = 0;
     {
-        tt::ScopedLock lk(defprov_lock);
+        tt::SysvScopedLock lk(defprov_lock);
         prov = g_default_prov;
     }
     if (!prov) {
@@ -1855,7 +1856,7 @@ static WINAPI ULONG_PTR tt_I_CryptGetDefaultCryptProv(DWORD algid)
         }
         ULONG_PTR redundant = 0;
         {
-            tt::ScopedLock lk(defprov_lock);
+            tt::SysvScopedLock lk(defprov_lock);
             if (!g_default_prov) g_default_prov = fresh;
             else redundant = fresh;
             prov = g_default_prov;
@@ -1894,7 +1895,7 @@ static WINAPI BOOL tt_I_CryptReadTrustedPublisherDWORDValueFromRegistry(const WC
 static WINAPI DWORD tt_I_CryptInstallOssGlobal(ULONG_PTR pglobal, DWORD flags, ULONG_PTR reserved)
 {
     (void)flags; (void)reserved;
-    tt::ScopedLock lk(oss_lock);
+    tt::SysvScopedLock lk(oss_lock);
     if (!tt::try_vec_grow(g_oss_globals, g_oss_globals.size() + 1)) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
@@ -1917,7 +1918,7 @@ static WINAPI DWORD tt_I_CryptInstallAsn1Module(void *pModule, DWORD flags, void
 {
     (void)flags; (void)reserved;
     if (!pModule) return 0;
-    tt::ScopedLock lk(asn1_mod_lock);
+    tt::SysvScopedLock lk(asn1_mod_lock);
     uint64_t gen = g_asn1_mod_gen++;
     if (!g_asn1_mod_free_slots.empty()) {
         size_t i = g_asn1_mod_free_slots.back();
@@ -1962,7 +1963,7 @@ static WINAPI BOOL tt_I_CryptUninstallAsn1Module(DWORD h)
     void *enc = nullptr, *dec = nullptr;
     tt::UnwindUndo rm_u(nullptr, asn1_mod_unremove_plain, /*at_end=*/true);
     {
-        tt::ScopedLock lk(asn1_mod_lock);
+        tt::SysvScopedLock lk(asn1_mod_lock);
         if (h == 0 || h > g_asn1_mods.size() || !g_asn1_mods[h - 1].active || g_asn1_mods[h - 1].removing)
             return fail(E_INVALIDARG_);
         g_asn1_mods[h - 1].removing = true;
@@ -1996,7 +1997,7 @@ static WINAPI void *tt_I_CryptGetAsn1Encoder(DWORD h)
     uint64_t gen = 0;
     tt::UnwindUndo pin_undo(nullptr, asn1_mod_unpin_plain, true);
     {
-        tt::ScopedLock lk(asn1_mod_lock);
+        tt::SysvScopedLock lk(asn1_mod_lock);
         if (h == 0 || h > g_asn1_mods.size() || !g_asn1_mods[h - 1].active || g_asn1_mods[h - 1].removing) {
             tt_set_last_error(E_INVALIDARG_); return nullptr;
         }
@@ -2013,7 +2014,7 @@ static WINAPI void *tt_I_CryptGetAsn1Encoder(DWORD h)
     void *existing = nullptr;
     bool discard = false;
     {
-        tt::ScopedLock lk(asn1_mod_lock);
+        tt::SysvScopedLock lk(asn1_mod_lock);
         auto &slot = g_asn1_mods[h - 1];
         if (slot.pins > 0) slot.pins--;
         if (slot.pins == 0 && slot.removing) pthread_cond_broadcast(&asn1_mod_cv);
@@ -2045,7 +2046,7 @@ static WINAPI void *tt_I_CryptGetAsn1Decoder(DWORD h)
     uint64_t gen = 0;
     tt::UnwindUndo pin_undo(nullptr, asn1_mod_unpin_plain, true);
     {
-        tt::ScopedLock lk(asn1_mod_lock);
+        tt::SysvScopedLock lk(asn1_mod_lock);
         if (h == 0 || h > g_asn1_mods.size() || !g_asn1_mods[h - 1].active || g_asn1_mods[h - 1].removing) {
             tt_set_last_error(E_INVALIDARG_); return nullptr;
         }
@@ -2062,7 +2063,7 @@ static WINAPI void *tt_I_CryptGetAsn1Decoder(DWORD h)
     void *existing = nullptr;
     bool discard = false;
     {
-        tt::ScopedLock lk(asn1_mod_lock);
+        tt::SysvScopedLock lk(asn1_mod_lock);
         auto &slot = g_asn1_mods[h - 1];
         if (slot.pins > 0) slot.pins--;
         if (slot.pins == 0 && slot.removing) pthread_cond_broadcast(&asn1_mod_cv);
@@ -2173,7 +2174,7 @@ static WINAPI BOOL tt_CryptCreateAsyncHandle(DWORD dwFlags, void **phAsync)
     bool pushed = false;
     uint64_t my_gen = 0;
     {
-        tt::ScopedLock lk(g_async_lock);
+        tt::SysvScopedLock lk(g_async_lock);
         if (tt::try_vec_grow(g_async_handles, g_async_handles.size() + 1)) {
             my_gen = ++g_async_gen;
             h->gen = my_gen;
@@ -2188,7 +2189,7 @@ static WINAPI BOOL tt_CryptCreateAsyncHandle(DWORD dwFlags, void **phAsync)
     if (!tt_poke_copy(phAsync, &h, sizeof h)) {
         crypt_async_handle *drop_h = nullptr;
         {
-            tt::ScopedLock lk(g_async_lock);
+            tt::SysvScopedLock lk(g_async_lock);
             for (auto it = g_async_handles.begin(); it != g_async_handles.end(); ++it) {
                 if (*it == h && (*it)->gen == my_gen) {
                     drop_h = *it;
@@ -2237,7 +2238,7 @@ static WINAPI BOOL tt_CryptCloseAsyncHandle(void *hAsync)
 {
     crypt_async_handle *h = nullptr;
     {
-        tt::ScopedLock lk(g_async_lock);
+        tt::SysvScopedLock lk(g_async_lock);
         for (auto it = g_async_handles.begin(); it != g_async_handles.end(); ++it) {
             if (*it == hAsync && (*it)->magic == 0x43595341u) {
                 h = *it;
@@ -2275,10 +2276,10 @@ static WINAPI BOOL tt_CryptSetAsyncParam(void *hAsync, const char *pszParamOid, 
         void *old_found_pv = nullptr;
         bool had_old = false;
         {
-            tt::ScopedLock lk(g_async_lock);
+            tt::SysvScopedLock lk(g_async_lock);
             crypt_async_handle *h = async_find_locked(hAsync);
             if (!h) return fail(E_INVALIDARG_);
-            tt::ScopedLock hlk(h->lock);
+            tt::SysvScopedLock hlk(h->lock);
             for (auto &it : h->params) {
                 if (async_oid_eq(it, is_int, iv, sv)) {
                     old_found_pfn = it.pfn_free;
@@ -2345,10 +2346,10 @@ static WINAPI BOOL tt_CryptGetAsyncParam(void *hAsync, const char *pszParamOid, 
     void *out_fn = nullptr;
     bool found = false;
     {
-        tt::ScopedLock lk(g_async_lock);
+        tt::SysvScopedLock lk(g_async_lock);
         crypt_async_handle *h = async_find_locked(hAsync);
         if (!h) return fail(E_INVALIDARG_);
-        tt::ScopedLock hlk(h->lock);
+        tt::SysvScopedLock hlk(h->lock);
         for (const auto &it : h->params) {
             if (async_oid_eq(it, is_int, iv, sv)) {
                 out_pv = it.pv;
@@ -2864,7 +2865,7 @@ static WINAPI BOOL tt_CryptObjectLocatorInitialize(const void *params, void *cb_
     uintptr_t id = 0;
     bool inserted = false;
     {
-        tt::ScopedLock lk(g_cr26_mu);
+        tt::SysvScopedLock lk(g_cr26_mu);
         if (tt::try_hash_insert_probe(g_locators)) {
             id = g_cr26_next++;
             g_locators.emplace(id, obj);
@@ -2882,7 +2883,7 @@ static WINAPI BOOL tt_CryptObjectLocatorInitialize(const void *params, void *cb_
         (void)tt_poke(out_h, (void *)nullptr);
         ObjLocator *drop = nullptr;
         {
-            tt::ScopedLock lk(g_cr26_mu);
+            tt::SysvScopedLock lk(g_cr26_mu);
             auto it = g_locators.find(id);
             if (it != g_locators.end() && it->second == obj && --it->second->refs <= 0) {
                 drop = it->second;
@@ -2899,7 +2900,7 @@ static WINAPI void tt_CryptObjectLocatorRelease(void *h, void *ctx)
     (void)ctx;
     ObjLocator *obj = nullptr;
     {
-        tt::ScopedLock lk(g_cr26_mu);
+        tt::SysvScopedLock lk(g_cr26_mu);
         auto it = g_locators.find((uintptr_t)h);
         if (it != g_locators.end()) {
             if (--it->second->refs <= 0) { obj = it->second; g_locators.erase(it); }
@@ -3043,7 +3044,7 @@ static WINAPI void *tt_CertOpenServerOcspResponse(const void *chain_ctx, DWORD f
     uintptr_t id = 0;
     bool inserted = false;
     {
-        tt::ScopedLock lk(g_cr26_mu);
+        tt::SysvScopedLock lk(g_cr26_mu);
         if (tt::try_hash_insert_probe(g_ocsp_objs)) {
             id = g_cr26_next++;
             g_ocsp_objs.emplace(id, obj);
@@ -3070,7 +3071,7 @@ static WINAPI void tt_CertCloseServerOcspResponse(void *h, DWORD flags)
     (void)flags;
     ServerOcspObj *obj = nullptr;
     {
-        tt::ScopedLock lk(g_cr26_mu);
+        tt::SysvScopedLock lk(g_cr26_mu);
         auto it = g_ocsp_objs.find((uintptr_t)h);
         if (it != g_ocsp_objs.end()) {
             if (--it->second->refs <= 0) { obj = it->second; g_ocsp_objs.erase(it); }
@@ -3094,7 +3095,7 @@ static WINAPI const void *tt_CertGetServerOcspResponseContext(void *h, DWORD fla
     ServerOcspObj *pinned = nullptr;
     bool found = false;
     {
-        tt::ScopedLock lk(g_cr26_mu);
+        tt::SysvScopedLock lk(g_cr26_mu);
         auto it = g_ocsp_objs.find((uintptr_t)h);
         if (it != g_ocsp_objs.end()) {
             found = true;
@@ -3211,7 +3212,7 @@ static WINAPI const void *tt_CertGetServerOcspResponseContext(void *h, DWORD fla
     bool discard_new = false;
     bool oom = false;
     {
-        tt::ScopedLock lk(g_cr26_mu);
+        tt::SysvScopedLock lk(g_cr26_mu);
         auto it2 = g_ocsp_objs.find((uintptr_t)h);
         if (it2 != g_ocsp_objs.end() && it2->second->cached) {
             ret = it2->second->cached;
@@ -3271,7 +3272,7 @@ static WINAPI BOOL tt_CryptGetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
     bool hit = false, oom = false;
     DWORD err = ERROR_FILE_NOT_FOUND;   /* no such identifier (Win11 26100) */
     {
-        tt::ScopedLock lk(keyid_lock);
+        tt::SysvScopedLock lk(keyid_lock);
         keyid_load_one_locked(k);
         auto it = g_keyids.find(k);
         if (it != g_keyids.end()) {
@@ -3339,7 +3340,7 @@ static WINAPI BOOL tt_CryptEnumKeyIdentifierProperties(const BLOB *key_id, DWORD
         auto &snap = ks->snap;
         DWORD lock_err = 0;
         {
-            tt::ScopedLock lk(keyid_lock);
+            tt::SysvScopedLock lk(keyid_lock);
             auto take = [&](const std::string &hex, const std::vector<keyid_prop> &props) -> bool {
                 std::vector<keyid_prop> sel;
                 for (const auto &p : props) {
@@ -3808,7 +3809,7 @@ static WINAPI BOOL tt_CryptInstallDefaultContext(ULONG_PTR prov, DWORD type, con
     uintptr_t id = 0;
     bool inserted = false;
     {
-        tt::ScopedLock lk(g_cr26_mu);
+        tt::SysvScopedLock lk(g_cr26_mu);
         if (tt::try_hash_insert_probe(g_def_ctxs)) {
             id = g_cr26_next++;
             g_def_ctxs.emplace(id, obj);
@@ -3822,7 +3823,7 @@ static WINAPI BOOL tt_CryptInstallDefaultContext(ULONG_PTR prov, DWORD type, con
     if (out && (!tt_mem_writable(out, sizeof *out) || !tt_poke(out, (void *)id))) {
         DefCtxObj *drop = nullptr;
         {
-            tt::ScopedLock lk(g_cr26_mu);
+            tt::SysvScopedLock lk(g_cr26_mu);
             auto it = g_def_ctxs.find(id);
             if (it != g_def_ctxs.end() && it->second == obj) {
                 drop = it->second;
@@ -3839,7 +3840,7 @@ static WINAPI BOOL tt_CryptUninstallDefaultContext(void *ctx, DWORD flags, void 
     (void)flags; (void)res;
     DefCtxObj *obj = nullptr;
     {
-        tt::ScopedLock lk(g_cr26_mu);
+        tt::SysvScopedLock lk(g_cr26_mu);
         auto it = g_def_ctxs.find((uintptr_t)ctx);
         if (it != g_def_ctxs.end()) { obj = it->second; g_def_ctxs.erase(it); }
     }
@@ -4416,7 +4417,7 @@ static void drain_retired_lru_walks(void)
     }
     lru_entry *elist = nullptr;
     if (__atomic_load_n(&g_lru_retired, __ATOMIC_ACQUIRE) != nullptr) {
-        tt::ScopedLock lk(lru_table_lock);
+        tt::SysvScopedLock lk(lru_table_lock);
         elist = lru_take_retired_locked();
         repush_e.held(elist);
     }
@@ -4477,7 +4478,7 @@ static WINAPI void tt_I_CryptWalkAllLruCacheEntries(void *cache, BOOL (WINAPI *c
         tt_retire_drain_mark(&g_lru_walk_drain_hook);
     }, true);
     {
-        tt::ScopedLock lk(lru_table_lock);
+        tt::SysvScopedLock lk(lru_table_lock);
         auto *c = (lru_cache *)cache;
         if (c && g_lru_caches.count(c) && c->magic == 0x4355524Cu) {
             if (tt::try_vec_grow(walk->snap, c->count)) {
@@ -4517,7 +4518,7 @@ static WINAPI BOOL tt_I_CryptRegisterSmartCardStore(void *store, void *a2, void 
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     if (!store) return fail(ERROR_INVALID_PARAMETER);
-    tt::ScopedLock lk(g_cr26_mu);
+    tt::SysvScopedLock lk(g_cr26_mu);
     if (g_scard_stores.find((uintptr_t)store) == g_scard_stores.end()) {
         if (!tt::try_hash_insert_probe(g_scard_stores)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         g_scard_stores.emplace((uintptr_t)store, std::vector<const CERT_CONTEXT *>{});
@@ -4528,7 +4529,7 @@ static WINAPI BOOL tt_I_CryptUnregisterSmartCardStore(void *store)
 {
     bool ok = false;
     {
-        tt::ScopedLock lk(g_cr26_mu);
+        tt::SysvScopedLock lk(g_cr26_mu);
         ok = g_scard_stores.erase((uintptr_t)store) > 0;
     }
     return ok ? TRUE : fail(ERROR_INVALID_HANDLE);

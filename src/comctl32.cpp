@@ -41,6 +41,7 @@
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
 #include "util/rwlock.h"
+#include "util/sysv_lock.h"
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -2898,7 +2899,7 @@ bool reap_dead_chain(HWND h, WNDPROC_ *orig_out = nullptr)
     bool was_destroyed = false;
     tt::UnwindUndo reap_undo((void *)nullptr, abort_chain_reap, /*at_end=*/true);
     {
-        tt::ScopedRdLock rlk(chains_rw);
+        tt::SysvScopedRdLock rlk(chains_rw);
         if (!chains) return false;
         auto it = chains->find(h);
         if (it == chains->end()) return false;
@@ -2910,7 +2911,7 @@ bool reap_dead_chain(HWND h, WNDPROC_ *orig_out = nullptr)
     {
         tt::NoStop ns;
         {
-            tt::ScopedLock lk(dead->mu);
+            tt::SysvScopedLock lk(dead->mu);
             if (dead->state == CHAIN_DEAD) {
                 was_destroyed = dead->destroyed;
                 dead->state = CHAIN_REAPING;
@@ -2936,8 +2937,8 @@ bool reap_dead_chain(HWND h, WNDPROC_ *orig_out = nullptr)
     {
         tt::NoStop ns;
         {
-            tt::ScopedWrLock wlk(chains_rw);
-            tt::ScopedLock lk(dead->mu);
+            tt::SysvScopedWrLock wlk(chains_rw);
+            tt::SysvScopedLock lk(dead->mu);
             if (restored || dead->destroyed || !dead->procs.empty() || !dorig) {
                 if (chains) {
                     auto it = chains->find(h);
@@ -3037,7 +3038,7 @@ void finish_subclass_call(subclass_chain *c, bool is_ncdestroy, tt::UnwindUndo *
     {
         tt::NoStop ns;
         {
-            tt::ScopedLock lk(c->mu);
+            tt::SysvScopedLock lk(c->mu);
             if (undo) undo->end();
             if (end_undo) end_undo->end();
             if (is_ncdestroy) {
@@ -3071,8 +3072,8 @@ void finish_subclass_call(subclass_chain *c, bool is_ncdestroy, tt::UnwindUndo *
     {
         tt::NoStop ns;
         {
-            tt::ScopedWrLock wlk(chains_rw);
-            tt::ScopedLock lk(c->mu);
+            tt::SysvScopedWrLock wlk(chains_rw);
+            tt::SysvScopedLock lk(c->mu);
             if (restored || c->destroyed) {
                 if (chains) {
                     auto it = chains->find(h);
@@ -3123,7 +3124,7 @@ LRESULT call_chain(subclass_chain *c, HWND h, int level, UINT msg, WPARAM w, LPA
     subclass s = {}; WNDPROC_ original = NULL;
     {
         /* per-window lock only covers the lookup: procedures may send this window more messages */
-        tt::ScopedLock lk(c->mu);
+        tt::SysvScopedLock lk(c->mu);
         original = c->original;
         if (level >= (int)c->procs.size()) level = (int)c->procs.size() - 1;
         while (level >= 0 && c->procs[(size_t)level].removed) level--;
@@ -3156,7 +3157,7 @@ static WINAPI LRESULT subclass_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
             if (cur) { cur_u.held(cur); from_tls = true; }
         }
         if (!cur) {
-            tt::ScopedRdLock rlk(chains_rw);
+            tt::SysvScopedRdLock rlk(chains_rw);
             if (!chains) break;
             auto it = chains->find(h);
             if (it == chains->end()) break;
@@ -3166,7 +3167,7 @@ static WINAPI LRESULT subclass_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
         }
         bool need_reap = false, retry = false;
         {
-            tt::ScopedLock lk(cur->mu);
+            tt::SysvScopedLock lk(cur->mu);
             while (cur->state == CHAIN_INSTALLING && !tt_process_only_exiter()) {
                 cur->waiters++;
                 cur_u.held((void *)((uintptr_t)cur | 1u));
@@ -3247,14 +3248,14 @@ static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
     for (;;) {
         subclass_chain *cur = nullptr;
         {
-            tt::ScopedRdLock rlk(chains_rw);
+            tt::SysvScopedRdLock rlk(chains_rw);
             if (chains) {
                 auto it = chains->find(h);
                 if (it != chains->end()) { cur = it->second; chain_ref(cur); cur_u.held(cur); }
             }
         }
         if (!cur) {
-            tt::ScopedWrLock wlk(chains_rw);
+            tt::SysvScopedWrLock wlk(chains_rw);
             if (!chains) {
                 chains = new (std::nothrow) std::unordered_map<HWND, subclass_chain *>();
                 if (!chains) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -3284,7 +3285,7 @@ static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
         bool need_reap = false, retry = false, done = false;
         BOOL done_ret = FALSE;
         {
-            tt::ScopedLock lk(cur->mu);
+            tt::SysvScopedLock lk(cur->mu);
             while (cur->state != CHAIN_INSTALLED && cur->state != CHAIN_DEAD && cur->state != CHAIN_ERASED && !tt_process_only_exiter()) {
                 cur->waiters++;
                 cur_u.held((void *)((uintptr_t)cur | 1u));
@@ -3351,8 +3352,8 @@ static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
         {
             tt::NoStop ns;
             {
-                tt::ScopedWrLock wlk(chains_rw);
-                tt::ScopedLock lk(fresh->mu);
+                tt::SysvScopedWrLock wlk(chains_rw);
+                tt::SysvScopedLock lk(fresh->mu);
                 if (chains) {
                     auto it = chains->find(h);
                     if (it != chains->end() && it->second == fresh) { drop_map = it->second; chains->erase(it); }
@@ -3369,7 +3370,7 @@ static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
     {
         tt::NoStop ns;
         {
-            tt::ScopedLock lk(fresh->mu);
+            tt::SysvScopedLock lk(fresh->mu);
             fresh->ansi = ansi;
             fresh->original = orig;
             fresh->state = CHAIN_INSTALLED;
@@ -3393,7 +3394,7 @@ static WINAPI BOOL tt_GetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
     for (;;) {
         subclass_chain *cur = nullptr;
         {
-            tt::ScopedRdLock rlk(chains_rw);
+            tt::SysvScopedRdLock rlk(chains_rw);
             if (!chains) return FALSE;
             auto it = chains->find(h);
             if (it == chains->end()) return FALSE;
@@ -3403,7 +3404,7 @@ static WINAPI BOOL tt_GetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
         }
         bool need_reap = false, retry = false;
         {
-            tt::ScopedLock lk(cur->mu);
+            tt::SysvScopedLock lk(cur->mu);
             while (cur->state != CHAIN_INSTALLED && cur->state != CHAIN_DEAD && cur->state != CHAIN_ERASED && !tt_process_only_exiter()) {
                 cur->waiters++;
                 cur_u.held((void *)((uintptr_t)cur | 1u));
@@ -3439,7 +3440,7 @@ static WINAPI BOOL tt_RemoveWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR 
     for (;;) {
         subclass_chain *cur = nullptr;
         {
-            tt::ScopedRdLock rlk(chains_rw);
+            tt::SysvScopedRdLock rlk(chains_rw);
             if (!chains) return FALSE;
             auto it = chains->find(h);
             if (it == chains->end()) return FALSE;
@@ -3449,7 +3450,7 @@ static WINAPI BOOL tt_RemoveWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR 
         }
         bool need_reap = false, retry = false, abort_ret = false;
         {
-            tt::ScopedLock lk(cur->mu);
+            tt::SysvScopedLock lk(cur->mu);
             while (cur->state != CHAIN_INSTALLED && cur->state != CHAIN_DEAD && cur->state != CHAIN_ERASED && !tt_process_only_exiter()) {
                 cur->waiters++;
                 cur_u.held((void *)((uintptr_t)cur | 1u));
@@ -3515,8 +3516,8 @@ static WINAPI BOOL tt_RemoveWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR 
         {
             tt::NoStop ns;
             {
-                tt::ScopedWrLock wlk(chains_rw);
-                tt::ScopedLock lk(c->mu);
+                tt::SysvScopedWrLock wlk(chains_rw);
+                tt::SysvScopedLock lk(c->mu);
                 if (restored || c->destroyed) {
                     if (chains) {
                         auto it = chains->find(h);
@@ -3552,12 +3553,12 @@ static WINAPI LRESULT tt_DefSubclassProc(HWND h, UINT msg, WPARAM w, LPARAM l)
         }
     }
     if (!raw) {
-        tt::ScopedRdLock rlk(chains_rw);
+        tt::SysvScopedRdLock rlk(chains_rw);
         if (chains) {
             auto it = chains->find(h);
             if (it != chains->end()) {
                 subclass_chain *cand = it->second;
-                tt::ScopedLock clk(cand->mu);
+                tt::SysvScopedLock clk(cand->mu);
                 if (cand->state == CHAIN_INSTALLED || cand->state == CHAIN_UNINSTALLING) {
                     raw = cand;
                     chain_ref(raw);
@@ -4426,7 +4427,7 @@ static bool draw_one_dib32(imagelist *p, const image &im, HDC dc, int x, int y, 
     uint32_t *tmp_px = nullptr;
     int tmp_w = 0, tmp_h = 0;
     {
-        tt::ScopedLock l(p->draw_cache.mu);
+        tt::SysvScopedLock l(p->draw_cache.mu);
         tmp_dc = p->draw_cache.tmp_dc; p->draw_cache.tmp_dc = nullptr;
         tmp_dib = p->draw_cache.tmp_dib; p->draw_cache.tmp_dib = nullptr;
         tmp_old = p->draw_cache.tmp_old; p->draw_cache.tmp_old = nullptr;
@@ -4436,7 +4437,7 @@ static bool draw_one_dib32(imagelist *p, const image &im, HDC dc, int x, int y, 
     }
     auto release_tmp = [&]() {
         if (tmp_dc && tmp_dib && tmp_px) {
-            tt::ScopedLock l(p->draw_cache.mu);
+            tt::SysvScopedLock l(p->draw_cache.mu);
             if (!p->draw_cache.tmp_dc) {
                 p->draw_cache.tmp_dc = tmp_dc; p->draw_cache.tmp_dib = tmp_dib;
                 p->draw_cache.tmp_old = tmp_old; p->draw_cache.tmp_px = tmp_px;
@@ -4580,7 +4581,7 @@ static WINAPI void draw_one(imagelist *p, const image &im, HDC dc, int x, int y,
     mb_t const mblt = (mb_t)tt_cached_builtin(&mblt_slot_, "gdi32", "MaskBlt");
     HDC src = nullptr;
     {
-        tt::ScopedLock l(p->draw_cache.mu);
+        tt::SysvScopedLock l(p->draw_cache.mu);
         src = p->draw_cache.src_dc;
         p->draw_cache.src_dc = nullptr;
     }
@@ -4596,7 +4597,7 @@ static WINAPI void draw_one(imagelist *p, const image &im, HDC dc, int x, int y,
     else tblt(dc, x, y, cx, cy, src, sx, ybm, cx, cy, im.key);
     so(src, old);
     {
-        tt::ScopedLock l(p->draw_cache.mu);
+        tt::SysvScopedLock l(p->draw_cache.mu);
         if (!p->draw_cache.src_dc) { p->draw_cache.src_dc = src; src = nullptr; }
     }
     if (src) dd(src);
@@ -4764,7 +4765,7 @@ static WINAPI BOOL tt_ImageList_BeginDrag(void *h, int i, int x, int y)
     tp->images.push_back(im);
     bool busy = false;
     {
-        tt::ScopedLock l(drag_lock);
+        tt::SysvScopedLock l(drag_lock);
         if (drag.active) {
             busy = true;
         } else {
@@ -4826,7 +4827,7 @@ static WINAPI void tt_ImageList_EndDrag(void)
 {
     com_IImageList *old = nullptr;
     {
-        tt::ScopedLock l(drag_lock);
+        tt::SysvScopedLock l(drag_lock);
         old = drag.himl;
         drag = drag_state{};
     }
@@ -5020,7 +5021,7 @@ static void td_state_drop(void *p)
 }
 static bool td_attach_st(HWND h, td_state *st)
 {
-    tt::ScopedLock l(g_td_mu);
+    tt::SysvScopedLock l(g_td_mu);
     if (g_td_map.count(h) || !tt::try_hash_insert_probe(g_td_map)) return false;
     __atomic_add_fetch(&st->refs, 1u, __ATOMIC_RELAXED);
     g_td_map[h] = st;
@@ -5028,7 +5029,7 @@ static bool td_attach_st(HWND h, td_state *st)
 }
 static td_state *td_retain_st(HWND h)
 {
-    tt::ScopedLock l(g_td_mu);
+    tt::SysvScopedLock l(g_td_mu);
     auto it = g_td_map.find(h);
     if (it == g_td_map.end() || !it->second) return nullptr;
     __atomic_add_fetch(&it->second->refs, 1u, __ATOMIC_RELAXED);
@@ -5036,7 +5037,7 @@ static td_state *td_retain_st(HWND h)
 }
 static td_state *td_detach_st(HWND h)
 {
-    tt::ScopedLock l(g_td_mu);
+    tt::SysvScopedLock l(g_td_mu);
     auto it = g_td_map.find(h);
     if (it == g_td_map.end()) return nullptr;
     td_state *st = it->second;
@@ -5924,7 +5925,7 @@ static WINAPI BOOL tt_ImageList_SetDragCursorImage(void *himlDrag, int iDrag, in
 {
     com_IImageList *snap = nullptr;
     {
-        tt::ScopedLock l(drag_lock);
+        tt::SysvScopedLock l(drag_lock);
         if (!drag.active || !drag.himl) return FALSE;
         snap = (com_IImageList *)tt_ImageList_Duplicate(drag.himl);
     }
@@ -5934,7 +5935,7 @@ static WINAPI BOOL tt_ImageList_SetDragCursorImage(void *himlDrag, int iDrag, in
     if (!merged) return FALSE;
     com_IImageList *old = nullptr;
     {
-        tt::ScopedLock l(drag_lock);
+        tt::SysvScopedLock l(drag_lock);
         if (!drag.active) {
             old = merged;
         } else {
@@ -6215,7 +6216,7 @@ WINAPI __attribute__((noinline, cold)) void iml_destroy_cold(com_IImageList *sel
 {
     iml_cb_box *cb = nullptr;
     {
-        tt::ScopedLock l(g_iml_mu);
+        tt::SysvScopedLock l(g_iml_mu);
         if (g_iml_live) g_iml_live->erase(self);
         cb = self->callback;
         self->callback = nullptr;
@@ -6380,7 +6381,7 @@ HRESULT WINAPI iml_GetDragImage(com_IImageList *, POINT *pt, POINT *hot, const G
     int x = 0, y = 0, dx_hot = 0, dy_hot = 0;
     HRESULT hr = E_FAIL;
     {
-        tt::ScopedLock l(drag_lock);
+        tt::SysvScopedLock l(drag_lock);
         if (!drag.active || !drag.himl) return E_FAIL;
         hr = iml_QI(drag.himl, &iid, &out_iface);
         x = drag.x; y = drag.y; dx_hot = drag.dx_hot; dy_hot = drag.dy_hot;
@@ -6452,7 +6453,7 @@ HRESULT WINAPI iml_SetCallback(com_IImageList *s, void *cb_ptr)
     }
     iml_cb_box *old = nullptr;
     {
-        tt::ScopedLock l(g_iml_mu);
+        tt::SysvScopedLock l(g_iml_mu);
         old = s->callback;
         s->callback = nbox;
     }
@@ -6471,7 +6472,7 @@ HRESULT WINAPI iml_GetCallback(com_IImageList *s, const GUID *riid, void **ppv)
     tt::UnwindUndo self_undo(s, [](void *x) { if (x && !tt_unwind_ending) iml_Release(static_cast<com_IImageList *>(x)); });
     iml_cb_box *cur = nullptr;
     {
-        tt::ScopedLock l(g_iml_mu);
+        tt::SysvScopedLock l(g_iml_mu);
         cur = s->callback;
         if (cur) cur->pin();
     }
@@ -7470,7 +7471,7 @@ static uint32_t g_draglist_count = 0;
 extern "C" void tt_comctl32_window_destroyed(HWND h)
 {
     if (!h || __builtin_expect(__atomic_load_n(&g_draglist_count, __ATOMIC_ACQUIRE) == 0, 1)) return;
-    tt::ScopedLock l(g_draglist_lock);
+    tt::SysvScopedLock l(g_draglist_lock);
     if (g_draglists.erase(h))
         __atomic_store_n(&g_draglist_count, (uint32_t)g_draglists.size(), __ATOMIC_RELEASE);
 }
@@ -7484,7 +7485,7 @@ static WINAPI BOOL tt_MakeDragList(HWND hLB)
         static const WCHAR msg[] = { 'c','o','m','m','c','t','r','l','_','D','r','a','g','L','i','s','t','M','s','g',0 };
         pRwm(msg);
     }
-    tt::ScopedLock l(g_draglist_lock);
+    tt::SysvScopedLock l(g_draglist_lock);
     auto it = g_draglists.find(hLB);
     if (it == g_draglists.end()) {
         if (!tt::try_hash_insert_probe(g_draglists)) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
@@ -7709,7 +7710,7 @@ HANDLE mru_create_impl(const void *lpmi_ptr, bool unicode)
     if (m->max_items > 0) mru_load_from_reg(m);
     bool inserted = false;
     {
-        tt::ScopedLock l(g_mru_lock);
+        tt::SysvScopedLock l(g_mru_lock);
         if (tt::try_hash_insert_probe(g_mrus)) {
             g_mrus[(HANDLE)m] = m;
             inserted = true;
@@ -7884,7 +7885,7 @@ int mru_add_string_impl(HANDLE hMRU, const void *str_ptr, bool unicode)
     DWORD saved_err = tt_get_last_error();
     if (!hMRU) { tt_set_last_error(saved_err); return -1; }
     if (!str_ptr) {
-        tt::ScopedLock l(g_mru_lock);
+        tt::SysvScopedLock l(g_mru_lock);
         bool valid = (g_mrus.find(hMRU) != g_mrus.end());
         tt_set_last_error(saved_err);
         return valid ? 0 : -1;
@@ -7914,7 +7915,7 @@ int mru_add_string_impl(HANDLE hMRU, const void *str_ptr, bool unicode)
         bool list_unicode = unicode;
         uint64_t snap_gen = 0;
         {
-            tt::ScopedLock l(g_mru_lock);
+            tt::SysvScopedLock l(g_mru_lock);
             auto it = g_mrus.find(hMRU);
             if (it == g_mrus.end()) { tt_set_last_error(saved_err); return -1; }
             mru_list *m = it->second;
@@ -7929,7 +7930,7 @@ int mru_add_string_impl(HANDLE hMRU, const void *str_ptr, bool unicode)
         size_t found_pos = 0;
         int found_slot = mru_find_match_unlocked(st->cands, cmp_fn, list_unicode, st->sw, st->sa, &found_pos);
 
-        tt::ScopedLock l(g_mru_lock);
+        tt::SysvScopedLock l(g_mru_lock);
         auto it = g_mrus.find(hMRU);
         if (it == g_mrus.end()) { tt_set_last_error(saved_err); return -1; }
         mru_list *m = it->second;
@@ -7991,7 +7992,7 @@ int mru_enum_impl(HANDLE hMRU, int nItem, void *lpData, UINT uLen, bool unicode)
     bool is_binary = false;
     std::vector<BYTE> d;
     {
-        tt::ScopedLock l(g_mru_lock);
+        tt::SysvScopedLock l(g_mru_lock);
         auto it = g_mrus.find(hMRU);
         if (it == g_mrus.end()) return -1;
         mru_list *m = it->second;
@@ -8062,7 +8063,7 @@ int mru_find_string_impl(HANDLE hMRU, const void *str_ptr, int *lpRegNum, bool u
     void *cmp_fn = nullptr;
     bool list_unicode = unicode;
     {
-        tt::ScopedLock l(g_mru_lock);
+        tt::SysvScopedLock l(g_mru_lock);
         auto it = g_mrus.find(hMRU);
         if (it == g_mrus.end()) return -1;
         mru_list *m = it->second;
@@ -8088,7 +8089,7 @@ static WINAPI void tt_FreeMRUList(HANDLE hMRU)
     if (!hMRU) return;
     mru_list *m = nullptr;
     {
-        tt::ScopedLock l(g_mru_lock);
+        tt::SysvScopedLock l(g_mru_lock);
         auto it = g_mrus.find(hMRU);
         if (it == g_mrus.end()) return;
         m = it->second;
@@ -8129,7 +8130,7 @@ static WINAPI int tt_AddMRUData(HANDLE hMRU, const void *lpData, UINT cbData)
         void *cmp_fn = nullptr;
         uint64_t snap_gen = 0;
         {
-            tt::ScopedLock l(g_mru_lock);
+            tt::SysvScopedLock l(g_mru_lock);
             auto it = g_mrus.find(hMRU);
             if (it == g_mrus.end()) return -1;
             mru_list *m = it->second;
@@ -8141,7 +8142,7 @@ static WINAPI int tt_AddMRUData(HANDLE hMRU, const void *lpData, UINT cbData)
         size_t found_pos = 0;
         int found_slot = mru_find_bin_unlocked(st->cands, cmp_fn, cmp_in, cbData, &found_pos);
 
-        tt::ScopedLock l(g_mru_lock);
+        tt::SysvScopedLock l(g_mru_lock);
         auto it = g_mrus.find(hMRU);
         if (it == g_mrus.end()) return -1;
         mru_list *m = it->second;
@@ -8204,7 +8205,7 @@ static WINAPI int tt_FindMRUData(HANDLE hMRU, const void *lpData, UINT cbData, i
 
     void *cmp_fn = nullptr;
     {
-        tt::ScopedLock l(g_mru_lock);
+        tt::SysvScopedLock l(g_mru_lock);
         auto it = g_mrus.find(hMRU);
         if (it == g_mrus.end()) return -1;
         mru_list *m = it->second;
@@ -8221,7 +8222,7 @@ static WINAPI int tt_FindMRUData(HANDLE hMRU, const void *lpData, UINT cbData, i
 static WINAPI BOOL tt_DelMRUString(HANDLE hMRU, int nItem)
 {
     if (!hMRU || nItem < 0) return FALSE;
-    tt::ScopedLock l(g_mru_lock);
+    tt::SysvScopedLock l(g_mru_lock);
     auto it = g_mrus.find(hMRU);
     if (it == g_mrus.end()) return FALSE;
     mru_list *m = it->second;

@@ -31,6 +31,7 @@
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/com_cold.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <atomic>
 #include <climits>
@@ -407,7 +408,7 @@ struct CompletedBoolOp final : IAsyncOpBool_ {
             refs.hold(node, release_com_node<IAsyncCompletedHandler_>);
         }
         {
-            tt::ScopedLock g(mu);
+            tt::SysvScopedLock g(mu);
             if (closed) return RO_E_CLOSED_;
             if (completed_set) return (HRESULT)0x80000018 /* E_ILLEGAL_DELEGATE_ASSIGNMENT */;
             completed_set = true;
@@ -557,7 +558,7 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
         }
         tt::ComBoxNode<tt::IUnknown> *old = nullptr;
         {
-            tt::ScopedLock g(mu);
+            tt::SysvScopedLock g(mu);
             if (closed) return RO_E_CLOSED_;
             old = progress.take();
             if (node) {
@@ -602,7 +603,7 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
             refs.hold(node, release_com_node<IAsyncCompletedHandler_>);
         }
         {
-            tt::ScopedLock g(mu);
+            tt::SysvScopedLock g(mu);
             if (closed) return RO_E_CLOSED_;
             if (completed_set) return (HRESULT)0x80000018;
             completed_set = true;
@@ -751,7 +752,7 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
         }
         tt::ComBoxNode<tt::IUnknown> *old = nullptr;
         {
-            tt::ScopedLock g(mu);
+            tt::SysvScopedLock g(mu);
             if (closed) return RO_E_CLOSED_;
             old = progress.take();
             if (node) {
@@ -796,7 +797,7 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
             refs.hold(node, release_com_node<IAsyncCompletedHandler_>);
         }
         {
-            tt::ScopedLock g(mu);
+            tt::SysvScopedLock g(mu);
             if (closed) return RO_E_CLOSED_;
             if (completed_set) return (HRESULT)0x80000018;
             completed_set = true;
@@ -968,7 +969,7 @@ struct PositionedInputStream final : IInputStream_ {
         tt::ComBoxNode<IStream_> *sh = nullptr;
         uint64_t cur_pos = 0;
         {
-            tt::ScopedLock g(mu);
+            tt::SysvScopedLock g(mu);
             if (closed || !stm) return RO_E_CLOSED_;
             sh = stm.pin();
             cur_pos = pos;
@@ -1021,7 +1022,7 @@ struct PositionedInputStream final : IInputStream_ {
             uint64_t next_pos = cur_pos;
             if (!tt::checked_add(cur_pos, (uint64_t)got, &next_pos)) hr = E_BOUNDS;
             else {
-                tt::ScopedLock g(mu);
+                tt::SysvScopedLock g(mu);
                 pos = next_pos;
             }
         }
@@ -1120,7 +1121,7 @@ struct PositionedOutputStream final : IOutputStream_ {
         tt::ComBoxNode<IStream_> *sh = nullptr;
         uint64_t cur_pos = 0;
         {
-            tt::ScopedLock g(mu);
+            tt::SysvScopedLock g(mu);
             if (closed || !stm) return RO_E_CLOSED_;
             sh = stm.pin();
             cur_pos = pos;
@@ -1174,7 +1175,7 @@ struct PositionedOutputStream final : IOutputStream_ {
             uint64_t next_pos = cur_pos;
             if (!tt::checked_add(cur_pos, (uint64_t)written, &next_pos)) hr = E_BOUNDS;
             else {
-                tt::ScopedLock g(mu);
+                tt::SysvScopedLock g(mu);
                 pos = next_pos;
             }
         }
@@ -1196,7 +1197,7 @@ struct PositionedOutputStream final : IOutputStream_ {
         refs.hold(this);
         tt::ComBoxNode<IStream_> *sh = nullptr;
         {
-            tt::ScopedLock g(mu);
+            tt::SysvScopedLock g(mu);
             if (closed || !stm) return RO_E_CLOSED_;
             sh = stm.pin();
         }
@@ -1331,7 +1332,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
 
     bool publish()
     {
-        tt::ScopedLock g(g_ras_mu);
+        tt::SysvScopedLock g(g_ras_mu);
         auto &m = ras_live_map();
         const void *keys[4] = {
             static_cast<const void *>(static_cast<IRandomAccessStream_ *>(this)),
@@ -1350,7 +1351,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
     }
     void unpublish()
     {
-        tt::ScopedLock g(g_ras_mu);
+        tt::SysvScopedLock g(g_ras_mu);
         auto &m = ras_live_map();
         m.erase(static_cast<const void *>(static_cast<IRandomAccessStream_ *>(this)));
         m.erase(static_cast<const void *>(static_cast<IInputStream_ *>(&input)));
@@ -1372,7 +1373,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         tt::CallRefs refs;
         tt::ComBoxNode<IStream_> *sh = nullptr;
         {
-            tt::ScopedLock g(mu);
+            tt::SysvScopedLock g(mu);
             if (closed || !stm) return nullptr;
             sh = stm.pin();
         }
@@ -1908,7 +1909,7 @@ HRESULT wait_winrt_op(OpT *op)
 /* one of ours, with a reference (live-set lookup + CAS try_addref, no private-IID guest QI round-trip), or null */
 static RandomAccessStreamObj *find_own_ras(const void *ras)
 {
-    tt::ScopedLock g(g_ras_mu);
+    tt::SysvScopedLock g(g_ras_mu);
     auto &m = ras_live_map();
     auto it = m.find(ras);
     return it != m.end() && it->second->try_addref() ? it->second : nullptr;
@@ -2422,7 +2423,7 @@ static WINAPI HRESULT tt_RegisterScaleChangeEvent(HANDLE hEvent, DWORD_PTR *pdwC
     bool ok = false;
     {
         auto &r = scale_reg();
-        tt::ScopedLock g(r.mu);
+        tt::SysvScopedLock g(r.mu);
         if (tt::try_hash_insert_probe(r.events)) {
             cookie = (DWORD_PTR)(r.next_ev_cookie++);
             if (!cookie) cookie = (DWORD_PTR)(r.next_ev_cookie++);
@@ -2439,7 +2440,7 @@ static WINAPI HRESULT tt_RegisterScaleChangeEvent(HANDLE hEvent, DWORD_PTR *pdwC
         tt::Ref drop_obj;
         {
             auto &r = scale_reg();
-            tt::ScopedLock g(r.mu);
+            tt::SysvScopedLock g(r.mu);
             auto it = r.events.find((uintptr_t)cookie);
             if (it != r.events.end()) {
                 drop = it->second.dup_event;
@@ -2460,7 +2461,7 @@ static WINAPI HRESULT tt_UnregisterScaleChangeEvent(DWORD_PTR dwCookie)
     tt::Ref dup_obj;
     {
         auto &r = scale_reg();
-        tt::ScopedLock g(r.mu);
+        tt::SysvScopedLock g(r.mu);
         auto it = r.events.find((uintptr_t)dwCookie);
         if (it == r.events.end()) return E_INVALIDARG;
         dup = it->second.dup_event;
@@ -2480,7 +2481,7 @@ static WINAPI HRESULT tt_RegisterScaleChangeNotifications(int displayDevice, HWN
     DWORD cookie = 0;
     {
         auto &r = scale_reg();
-        tt::ScopedLock g(r.mu);
+        tt::SysvScopedLock g(r.mu);
         if (!tt::try_hash_insert_probe(r.wnds)) return E_OUTOFMEMORY;
         cookie = r.next_wnd_cookie++;
         if (!cookie) cookie = r.next_wnd_cookie++;
@@ -2488,7 +2489,7 @@ static WINAPI HRESULT tt_RegisterScaleChangeNotifications(int displayDevice, HWN
     }
     if (!tt_poke(pdwCookie, cookie)) {
         auto &r = scale_reg();
-        tt::ScopedLock g(r.mu);
+        tt::SysvScopedLock g(r.mu);
         r.wnds.erase(cookie);
         return E_POINTER;
     }
@@ -2500,7 +2501,7 @@ static WINAPI HRESULT tt_RevokeScaleChangeNotifications(int displayDevice, DWORD
     if (displayDevice != 0 && displayDevice != 1) return E_INVALIDARG;
     if (!dwCookie) return E_INVALIDARG;
     auto &r = scale_reg();
-    tt::ScopedLock g(r.mu);
+    tt::SysvScopedLock g(r.mu);
     auto it = r.wnds.find(dwCookie);
     if (it == r.wnds.end() || it->second.device_type != displayDevice) return E_INVALIDARG;
     r.wnds.erase(it);
@@ -2607,7 +2608,7 @@ static WINAPI void tt_RecordFeatureUsage(uint32_t feature_id, uint32_t kind, uin
 {
     if (origin_name) { size_t n = 0; (void)tt_safe_strnlen(origin_name, 1, 512, &n); }
     auto &fs = feature_state();
-    tt::ScopedLock g(fs.mu);
+    tt::SysvScopedLock g(fs.mu);
     auto it = fs.usage.find(feature_id);
     if (it != fs.usage.end()) {
         it->second.total_count += (addend ? addend : 1u);
@@ -2628,7 +2629,7 @@ static WINAPI void tt_SubscribeFeatureStateChangeNotification(HANDLE *subscripti
     bool inserted = false;
     {
         auto &fs = feature_state();
-        tt::ScopedLock g(fs.mu);
+        tt::SysvScopedLock g(fs.mu);
         if (tt::try_hash_insert_probe(fs.subs)) {
             fs.subs.emplace((uintptr_t)sub, sub);
             inserted = true;
@@ -2642,7 +2643,7 @@ static WINAPI void tt_SubscribeFeatureStateChangeNotification(HANDLE *subscripti
         FeatureSub *drop = nullptr;
         {
             auto &fs = feature_state();
-            tt::ScopedLock g(fs.mu);
+            tt::SysvScopedLock g(fs.mu);
             auto it = fs.subs.find((uintptr_t)sub);
             if (it != fs.subs.end()) {
                 drop = it->second;
@@ -2659,7 +2660,7 @@ static WINAPI void tt_UnsubscribeFeatureStateChangeNotification(HANDLE subscript
     FeatureSub *sub = nullptr;
     {
         auto &fs = feature_state();
-        tt::ScopedLock g(fs.mu);
+        tt::SysvScopedLock g(fs.mu);
         auto it = fs.subs.find((uintptr_t)subscription);
         if (it != fs.subs.end()) {
             sub = it->second;
@@ -2685,7 +2686,7 @@ static WINAPI void tt_RecordFeatureError(uint32_t feature_id, const void *error_
         (void)tt_peek_copy(hdr, error_info, sizeof hdr);
     }
     auto &fs = feature_state();
-    tt::ScopedLock g(fs.mu);
+    tt::SysvScopedLock g(fs.mu);
     auto it = fs.usage.find(feature_id);
     if (it != fs.usage.end())
         it->second.error_count++;

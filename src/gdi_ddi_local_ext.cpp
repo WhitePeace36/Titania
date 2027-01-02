@@ -28,6 +28,7 @@
 #include "util/guest_copy.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
+#include "util/sysv_lock.h"
 #include "gdi_internal.h"
 #include "display.h"
 #include "user.h"
@@ -313,7 +314,7 @@ extern "C" void tt_gdi_ddi_local_dc_erase(HDC hdc)
     if (!hdc || (!__atomic_load_n(&g_ddi_has_dc, __ATOMIC_ACQUIRE) &&
                  !__atomic_load_n(&g_ddi_has_obj, __ATOMIC_ACQUIRE)))
         return;
-    tt::ScopedLock l(g_ddi_local_lock);
+    tt::SysvScopedLock l(g_ddi_local_lock);
     g_dc_cache_state.erase(hdc);
     g_dci_initialized.erase(hdc);
     g_obj_assoc.erase((HGDIOBJ)hdc);
@@ -327,7 +328,7 @@ extern "C" void tt_gdi_ddi_local_dc_erase(HDC hdc)
 extern "C" void tt_gdi_ddi_local_obj_erase(HGDIOBJ obj)
 {
     if (!obj || !__atomic_load_n(&g_ddi_has_obj, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock l(g_ddi_local_lock);
+    tt::SysvScopedLock l(g_ddi_local_lock);
     g_obj_assoc.erase(obj);
     g_tracked_handles.erase(obj);
     if (g_obj_assoc.empty() && g_tracked_handles.empty())
@@ -394,7 +395,7 @@ void destroy_dd_surf_km_obj(void *p)
     const gdi_obj *bm_obj = nullptr;
     HGDIOBJ prev = nullptr;
     {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         dc = s->active_dc;
         dc_obj = s->active_dc_obj;
         bm = s->active_bm;
@@ -456,7 +457,7 @@ void prune_stale_gdi_map(std::unordered_map<K, V> &map, int expect_type)
 {
     std::vector<std::pair<K, const gdi_obj *>> snap;
     {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         if (map.size() < MAX_SIDE_MAP_PRUNE_) return;
         snap.reserve(map.size());
         for (const auto &kv : map) snap.push_back({ kv.first, kv.second.obj });
@@ -723,7 +724,7 @@ static WINAPI BOOL tt_GdiEntry1(void *pDirectDrawGlobal, HDC hdc)
     query_monitor_mode(mon, &obj->width, &obj->height, &obj->bpp, &obj->refresh);
     obj->last_uniqueness = query_display_uniqueness();
     {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         obj->gen = ++g_km_gen;
     }
     HANDLE h = alloc_custom_obj(TT_DDRAW_KM_KIND_, obj, destroy_dd_km_obj);
@@ -797,7 +798,7 @@ static WINAPI BOOL tt_GdiEntry2(void *pDirectDrawGlobal, void *pHalInfo,
     DWORD w = 1920, h = 1080, bpp = 32, hz = 60;
     {
         auto *km = static_cast<dd_km_obj *>(o->u.custom.data);
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         w = km->width;
         h = km->height;
         bpp = km->bpp;
@@ -972,7 +973,7 @@ static WINAPI BOOL tt_GdiEntry4(void *pSurfaceLocal, BOOL bPrimarySurface)
     surf->height = h;
     surf->bpp = bpp;
     {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         surf->gen = ++g_km_gen;
         if (!++g_tex_handle_seq) g_tex_handle_seq = 1u;
         surf->texture_handle = g_tex_handle_seq;
@@ -1087,7 +1088,7 @@ static WINAPI HDC tt_GdiEntry7(void *pSurfaceLocal, void *pColorTable)
     bool early_closing = false;
     bool early_busy = false;
     {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         if (surf->closing) {
             early_closing = true;
         } else if (surf->dc_publishing) {
@@ -1119,7 +1120,7 @@ static WINAPI HDC tt_GdiEntry7(void *pSurfaceLocal, void *pColorTable)
         HGDIOBJ stale_bm = nullptr;
         const gdi_obj *stale_bm_obj = nullptr;
         {
-            tt::ScopedLock l(g_ddi_local_lock);
+            tt::SysvScopedLock l(g_ddi_local_lock);
             if (surf->active_dc == existing_dc && surf->active_dc_obj == existing_dc_obj) {
                 stale_bm = surf->active_bm;
                 stale_bm_obj = surf->active_bm_obj;
@@ -1138,7 +1139,7 @@ static WINAPI HDC tt_GdiEntry7(void *pSurfaceLocal, void *pColorTable)
         bool pub_closing = false;
         bool pub_busy = false;
         {
-            tt::ScopedLock l(g_ddi_local_lock);
+            tt::SysvScopedLock l(g_ddi_local_lock);
             if (surf->closing) pub_closing = true;
             else if (surf->dc_publishing || surf->active_dc != nullptr) pub_busy = true;
             else surf->dc_publishing = true;
@@ -1151,7 +1152,7 @@ static WINAPI HDC tt_GdiEntry7(void *pSurfaceLocal, void *pColorTable)
     }
 
     auto clear_publishing = [&]() {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         surf->dc_publishing = false;
     };
 
@@ -1233,7 +1234,7 @@ static WINAPI HDC tt_GdiEntry7(void *pSurfaceLocal, void *pColorTable)
     {
         bool aborted = false;
         {
-            tt::ScopedLock l(g_ddi_local_lock);
+            tt::SysvScopedLock l(g_ddi_local_lock);
             if (surf->closing) {
                 surf->dc_publishing = false;
                 aborted = true;
@@ -1254,7 +1255,7 @@ static WINAPI HDC tt_GdiEntry7(void *pSurfaceLocal, void *pColorTable)
 
     bool closed_during_write = false;
     {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         if (surf->closing) {
             surf->dc_publishing = false;
             closed_during_write = true;
@@ -1308,7 +1309,7 @@ static WINAPI BOOL tt_GdiEntry8(void *pSurfaceLocal)
     bool is_closing = false;
     bool is_publishing = false;
     {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         is_closing = surf->closing;
         is_publishing = surf->dc_publishing;
         if (!is_closing && !is_publishing) {
@@ -1410,7 +1411,7 @@ static WINAPI BOOL tt_GdiEntry10(void *pDirectDrawGlobal, BOOL *pbNewMode)
     auto *km = static_cast<dd_km_obj *>(o->u.custom.data);
     int mon = 0;
     {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         mon = km->monitor;
     }
     DWORD cur_w = 0, cur_h = 0, cur_bpp = 0, cur_hz = 0;
@@ -1419,7 +1420,7 @@ static WINAPI BOOL tt_GdiEntry10(void *pDirectDrawGlobal, BOOL *pbNewMode)
 
     bool changed = false;
     {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         if (cur_uniq != km->last_uniqueness || cur_w != km->width ||
             cur_h != km->height || cur_bpp != km->bpp) {
             changed = true;
@@ -1468,7 +1469,7 @@ static WINAPI BOOL tt_GdiEntry11(void *pSurfaceFrom, void *pSurfaceTo)
     auto *sfrom = static_cast<dd_surf_km_obj *>(ofrom->u.custom.data);
     bool oom = false;
     {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         if (std::find(sfrom->attached.begin(), sfrom->attached.end(), hto) == sfrom->attached.end()) {
             if (!tt::try_vec_grow(sfrom->attached, sfrom->attached.size() + 1)) oom = true;
             else sfrom->attached.push_back(hto);
@@ -1505,7 +1506,7 @@ static WINAPI void tt_GdiEntry12(void *pSurface, void *pSurfaceAttached)
     }
     auto *surf = static_cast<dd_surf_km_obj *>(os->u.custom.data);
     {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         auto it = std::find(surf->attached.begin(), surf->attached.end(), hatt);
         if (it != surf->attached.end()) surf->attached.erase(it);
     }
@@ -1537,7 +1538,7 @@ static WINAPI HANDLE tt_GdiEntry14(void *pDDraw, void *pSurface, BOOL bRelease)
         }
         auto *surf = static_cast<dd_surf_km_obj *>(os->u.custom.data);
         {
-            tt::ScopedLock l(g_ddi_local_lock);
+            tt::SysvScopedLock l(g_ddi_local_lock);
             surf->dx_handle_claimed = (bRelease == FALSE);
         }
         tt_object_release(os);
@@ -1661,7 +1662,7 @@ static WINAPI DWORD tt_GdiEntry16(void *pDDraw, void *pDDSLcl1, void *pDDSLcl2)
     {
         auto *s1 = static_cast<dd_surf_km_obj *>(o1->u.custom.data);
         auto *s2 = static_cast<dd_surf_km_obj *>(o2->u.custom.data);
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         std::swap(s1->texture_handle, s2->texture_handle);
     }
     tt_object_release(o2);
@@ -1967,7 +1968,7 @@ static WINAPI HANDLE tt_GdiWinWatchOpen(HWND hwnd)
     w->last_uniq = query_display_uniqueness();
     w->changed = false;
     {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         w->gen = ++g_km_gen;
     }
     return alloc_custom_obj(TT_WINWATCH_KIND_, w, destroy_winwatch_obj);
@@ -1997,7 +1998,7 @@ static WINAPI BOOL tt_GdiWinWatchDidStatusChange(HANDLE hWW)
     HWND hwnd = nullptr;
     const tt_window *expect_win = nullptr;
     {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         hwnd = w->hwnd;
         expect_win = w->win_obj;
     }
@@ -2013,7 +2014,7 @@ static WINAPI BOOL tt_GdiWinWatchDidStatusChange(HANDLE hWW)
 
     BOOL changed = FALSE;
     {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         if (w->changed ||
             w->last_valid != cur_valid ||
             w->last_visible != cur_vis ||
@@ -2053,7 +2054,7 @@ static WINAPI UINT tt_GdiWinWatchGetClipList(HANDLE hWW, RECT *prc, UINT size, v
     HWND hwnd = nullptr;
     const tt_window *expect_win = nullptr;
     {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         hwnd = w->hwnd;
         expect_win = w->win_obj;
     }
@@ -2107,7 +2108,7 @@ static WINAPI UINT tt_GdiWinWatchGetClipList(HANDLE hWW, RECT *prc, UINT size, v
     }
 
     {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         w->last_rect = wr;
         w->last_visible = vis;
         w->last_valid = true;
@@ -2663,7 +2664,7 @@ static WINAPI BOOL tt_GdiDeleteLocalDC(HDC hdc)
         }
     }
     {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         g_dc_cache_state.erase(hdc);
         g_dci_initialized.erase(hdc);
         g_obj_assoc.erase((HGDIOBJ)hdc);
@@ -2695,7 +2696,7 @@ static WINAPI BOOL tt_GdiDeleteLocalObject(HGDIOBJ hobj)
         is_stock = o->stock;
     }
     if (!is_stock) {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         g_obj_assoc.erase(hobj);
         g_tracked_handles.erase(hobj);
         if (otype == G_DC || otype == G_MEMDC || otype == G_METADC || otype == G_ENHMETADC) {
@@ -2727,7 +2728,7 @@ static WINAPI BOOL tt_GdiReleaseLocalDC(HDC hdc)
         }
     }
     {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         g_dc_cache_state.erase(hdc);
     }
     return TRUE;
@@ -2758,7 +2759,7 @@ static WINAPI BOOL tt_GdiCleanCacheDC(HDC hdc)
     }
     prune_stale_gdi_map(g_dc_cache_state, G_DC);
     {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         g_dc_cache_state.erase(hdc);
     }
     return TRUE;
@@ -2782,7 +2783,7 @@ static WINAPI BOOL tt_GdiAssociateObject(HGDIOBJ hobj, ULONG_PTR hAssoc)
     }
     prune_stale_gdi_map(g_obj_assoc, 0);
     {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         if (hAssoc) {
             auto it = g_obj_assoc.find(hobj);
             if (it == g_obj_assoc.end()) {
@@ -2814,7 +2815,7 @@ static WINAPI BOOL tt_ByeByeGDI(void)
     auto fn = cached_fn<gf_t>(&slot, "gdi32", "GdiFlush");
     if (fn) fn();
     {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         g_dc_cache_state.clear();
         g_dci_initialized.clear();
         g_obj_assoc.clear();
@@ -2932,7 +2933,7 @@ static WINAPI HGDIOBJ tt_GdiTrackHCreate(HGDIOBJ hobj)
     DWORD tid = pGtid ? pGtid() : 0u;
     prune_stale_gdi_map(g_tracked_handles, 0);
     {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         if (!g_tracked_handles.count(hobj) && !tt::try_hash_insert_probe(g_tracked_handles)) {
             l.unlock();
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -2958,7 +2959,7 @@ static WINAPI BOOL tt_GdiTrackHDelete(HGDIOBJ hobj)
     }
     bool removed = false;
     {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         auto it = g_tracked_handles.find(hobj);
         if (it != g_tracked_handles.end()) {
             if (live != nullptr && it->second.obj != live) {
@@ -3022,7 +3023,7 @@ static WINAPI BOOL tt_GdiSetAttrs(HDC hdc)
     }
     prune_stale_gdi_map(g_dc_cache_state, G_DC);
     {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         auto it = g_dc_cache_state.find(hdc);
         if (it == g_dc_cache_state.end()) {
             if (!tt::try_hash_insert_probe(g_dc_cache_state)) {
@@ -3064,7 +3065,7 @@ static WINAPI BOOL tt_GdiSetServerAttr(HDC hdc, void *pAttr)
     }
     prune_stale_gdi_map(g_dc_cache_state, G_DC);
     {
-        tt::ScopedLock l(g_ddi_local_lock);
+        tt::SysvScopedLock l(g_ddi_local_lock);
         auto it = g_dc_cache_state.find(hdc);
         if (it == g_dc_cache_state.end()) {
             if (!tt::try_hash_insert_probe(g_dc_cache_state)) {
@@ -3234,7 +3235,7 @@ static WINAPI void *tt_EngCreateSemaphore(void)
     if (!sp) return nullptr;
     void *h = nullptr;
     {
-        tt::ScopedLock l(g_eng_lock);
+        tt::SysvScopedLock l(g_eng_lock);
         if (tt::try_hash_insert_probe(g_eng_sems)) {
             h = (void *)((++g_eng_sem_seq << 2) | 2u);
             g_eng_sems.emplace(h, std::move(sp));
@@ -3247,7 +3248,7 @@ static WINAPI void tt_EngAcquireSemaphore(void *hsem)
     if (!hsem) return;
     std::shared_ptr<EngSemObj> sp;
     {
-        tt::ScopedLock l(g_eng_lock);
+        tt::SysvScopedLock l(g_eng_lock);
         auto it = g_eng_sems.find(hsem);
         if (it == g_eng_sems.end()) return;
         sp = it->second;
@@ -3260,7 +3261,7 @@ static WINAPI void tt_EngReleaseSemaphore(void *hsem)
     if (!hsem) return;
     std::shared_ptr<EngSemObj> sp;
     {
-        tt::ScopedLock l(g_eng_lock);
+        tt::SysvScopedLock l(g_eng_lock);
         auto it = g_eng_sems.find(hsem);
         if (it == g_eng_sems.end()) return;
         sp = it->second;
@@ -3272,7 +3273,7 @@ static WINAPI void tt_EngDeleteSemaphore(void *hsem)
     if (!hsem) return;
     std::shared_ptr<EngSemObj> sp;
     {
-        tt::ScopedLock l(g_eng_lock);
+        tt::SysvScopedLock l(g_eng_lock);
         auto it = g_eng_sems.find(hsem);
         if (it == g_eng_sems.end()) return;
         sp = std::move(it->second);
@@ -3410,7 +3411,7 @@ static WINAPI HANDLE tt_EngCreateBitmap(SIZE sizl, LONG lWidth, ULONG iFormat, D
     s->pvScan0 = (s->lDelta >= 0) ? s->pvBits : ((BYTE *)s->pvBits + total - (size_t)abs_stride);
     HANDLE h = nullptr;
     {
-        tt::ScopedLock l(g_eng_lock);
+        tt::SysvScopedLock l(g_eng_lock);
         if (tt::try_hash_insert_probe(g_eng_surfs)) {
             h = eng_alloc_handle_locked();
             if (h) { s->hsurf = h; g_eng_surfs.emplace(h, EngSurfRec{ s, owns }); }
@@ -3431,7 +3432,7 @@ static WINAPI HANDLE tt_EngCreateDeviceBitmap(void *dhsurf, SIZE sizl, ULONG iFo
     s->cx = sizl.cx; s->cy = sizl.cy; s->iBitmapFormat = iFormat; s->iType = 3 /* STYPE_DEVBITMAP */;
     HANDLE h = nullptr;
     {
-        tt::ScopedLock l(g_eng_lock);
+        tt::SysvScopedLock l(g_eng_lock);
         if (tt::try_hash_insert_probe(g_eng_surfs)) {
             h = eng_alloc_handle_locked();
             if (h) { s->hsurf = h; g_eng_surfs.emplace(h, EngSurfRec{ s, false }); }
@@ -3449,7 +3450,7 @@ static WINAPI HANDLE tt_EngCreateDeviceSurface(void *dhsurf, SIZE sizl, ULONG iF
     s->cx = sizl.cx; s->cy = sizl.cy; s->iBitmapFormat = iFormat; s->iType = 1 /* STYPE_DEVICE */;
     HANDLE h = nullptr;
     {
-        tt::ScopedLock l(g_eng_lock);
+        tt::SysvScopedLock l(g_eng_lock);
         if (tt::try_hash_insert_probe(g_eng_surfs)) {
             h = eng_alloc_handle_locked();
             if (h) { s->hsurf = h; g_eng_surfs.emplace(h, EngSurfRec{ s, false }); }
@@ -3470,7 +3471,7 @@ static WINAPI BOOL tt_EngDeleteSurface(HANDLE hsurf)
 {
     EngSurfRec rec{ nullptr, false };
     {
-        tt::ScopedLock l(g_eng_lock);
+        tt::SysvScopedLock l(g_eng_lock);
         auto it = g_eng_surfs.find(hsurf);
         if (it == g_eng_surfs.end()) return FALSE;
         rec = it->second;
@@ -3501,7 +3502,7 @@ static WINAPI void *tt_EngCreateClip(void)
     if (!c) return nullptr;
     c->iUniq = 1u; c->iDComplexity = 0 /* DC_TRIVIAL */;
     {
-        tt::ScopedLock l(g_eng_lock);
+        tt::SysvScopedLock l(g_eng_lock);
         if (!tt::try_hash_insert_probe(g_eng_clips)) {
             l.unlock();
             delete c;
@@ -3516,7 +3517,7 @@ static WINAPI void tt_EngDeleteClip(void *pco)
     if (!pco) return;
     EngClipObj *owned = nullptr;
     {
-        tt::ScopedLock l(g_eng_lock);
+        tt::SysvScopedLock l(g_eng_lock);
         g_clip_enum_done.erase(pco);
         auto it = g_eng_clips.find((EngClipObj *)pco);
         if (it != g_eng_clips.end()) {
@@ -3546,7 +3547,7 @@ static WINAPI HANDLE tt_EngCreatePalette(ULONG iMode, ULONG cColors, const ULONG
     p->colors = std::move(colors);
     HANDLE h = nullptr;
     {
-        tt::ScopedLock l(g_eng_lock);
+        tt::SysvScopedLock l(g_eng_lock);
         if (tt::try_hash_insert_probe(g_eng_pals)) {
             h = eng_alloc_handle_locked();
             if (h) g_eng_pals.emplace(h, p);
@@ -3559,7 +3560,7 @@ static WINAPI BOOL tt_EngDeletePalette(HANDLE hpal)
 {
     EngPalObj *p = nullptr;
     {
-        tt::ScopedLock l(g_eng_lock);
+        tt::SysvScopedLock l(g_eng_lock);
         auto it = g_eng_pals.find(hpal);
         if (it == g_eng_pals.end()) return FALSE;
         p = it->second;
@@ -4225,7 +4226,7 @@ static WINAPI ULONG tt_CLIPOBJ_cEnumStart(void *pco, BOOL bAll, ULONG iType, ULO
 {
     (void)bAll; (void)iType; (void)iDir; (void)cLimit;
     if (pco && tt_mem_readable(pco, sizeof(EngClipObj))) {
-        tt::ScopedLock l(g_eng_lock);
+        tt::SysvScopedLock l(g_eng_lock);
         auto it = g_clip_enum_done.find(pco);
         if (it != g_clip_enum_done.end()) it->second = false;
         else if (tt::try_hash_insert_probe(g_clip_enum_done)) g_clip_enum_done.emplace(pco, false);
@@ -4242,7 +4243,7 @@ static WINAPI BOOL tt_CLIPOBJ_bEnum(void *pco, ULONG cj, ULONG *pul)
     if (!tt_peek_copy(&c, pco, sizeof c)) return FALSE;
     bool already_done = false;
     {
-        tt::ScopedLock l(g_eng_lock);
+        tt::SysvScopedLock l(g_eng_lock);
         auto it = g_clip_enum_done.find(pco);
         if (it != g_clip_enum_done.end() && it->second) already_done = true;
         else if (cj >= sizeof(ULONG) + sizeof(RECT)) {
@@ -4367,7 +4368,7 @@ static WINAPI HANDLE tt_DdCreateFullscreenSprite(HDC hdc, COLORREF crKey, HANDLE
     (void)crKey;
     HANDLE h = nullptr;
     {
-        tt::ScopedLock l(g_eng_lock);
+        tt::SysvScopedLock l(g_eng_lock);
         if (!tt::try_hash_insert_probe(g_dd_sprites)) {
             l.unlock();
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -4381,7 +4382,7 @@ static WINAPI HANDLE tt_DdCreateFullscreenSprite(HDC hdc, COLORREF crKey, HANDLE
     bool ok_dc = !phdcSprite || tt_probe_poke_copy(phdcSprite, &hdc, sizeof hdc);
     if (!ok_h || !ok_dc) {
         {
-            tt::ScopedLock l(g_eng_lock);
+            tt::SysvScopedLock l(g_eng_lock);
             g_dd_sprites.erase(h);
         }
         if (phSprite) { HANDLE z = nullptr; (void)tt_probe_poke_copy(phSprite, &z, sizeof z); }
@@ -4394,7 +4395,7 @@ static WINAPI HANDLE tt_DdCreateFullscreenSprite(HDC hdc, COLORREF crKey, HANDLE
 static WINAPI BOOL tt_DdDestroyFullscreenSprite(HDC hdc, HANDLE hSprite)
 {
     (void)hdc;
-    tt::ScopedLock l(g_eng_lock);
+    tt::SysvScopedLock l(g_eng_lock);
     return g_dd_sprites.erase(hSprite) ? TRUE : FALSE;
 }
 static WINAPI BOOL tt_DdNotifyFullscreenSpriteUpdate(HDC hdc, HANDLE hSprite)

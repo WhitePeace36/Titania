@@ -39,6 +39,7 @@
 #include "util/io_threads.h"
 #include "util/try_shared.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include "fingerprint.h"
 #include "ntdll_alpc_internal.h"
 #include "orpc.h"
@@ -201,7 +202,7 @@ static bool rpc_buf_track(void *p)
 {
     if (!p) return true;
     RpcBufShard &sh = rpc_buf_shard(p);
-    tt::ScopedLock l(sh.lock);
+    tt::SysvScopedLock l(sh.lock);
     if (!tt::try_hash_insert_probe(sh.bufs)) return false;
     sh.bufs.insert(p);
     return true;
@@ -212,7 +213,7 @@ static void rpc_buf_free(void *p)
     bool owned = false;
     {
         RpcBufShard &sh = rpc_buf_shard(p);
-        tt::ScopedLock l(sh.lock);
+        tt::SysvScopedLock l(sh.lock);
         owned = sh.bufs.erase(p) > 0;
     }
     if (owned) tt_heap_free(p);
@@ -253,7 +254,7 @@ BindShard &bind_shard(const void *p)
 void *binding_publish(Binding *b)
 {
     BindShard &s = bind_shard(b);
-    tt::ScopedWrLock l(s.lock);
+    tt::SysvScopedWrLock l(s.lock);
     if (!tt::try_hash_insert_probe(s.bindings)) return nullptr;
     s.bindings.insert(b);
     return b;
@@ -274,7 +275,7 @@ void binding_release(Binding *b)
     bool del = false;
     {
         BindShard &s = bind_shard(b);
-        tt::ScopedWrLock l(s.lock);
+        tt::SysvScopedWrLock l(s.lock);
         del = (__atomic_sub_fetch(&b->refs, 1, __ATOMIC_ACQ_REL) == 0);
         if (del) s.bindings.erase(b);
     }
@@ -299,7 +300,7 @@ BindingRef binding_acquire(void *h)
 {
     if (!h) return BindingRef();
     BindShard &s = bind_shard(h);
-    tt::ScopedRdLock l(s.lock);
+    tt::SysvScopedRdLock l(s.lock);
     if (!s.bindings.count(h)) return BindingRef();
     Binding *b = (Binding *)h;
     if (b->server && __atomic_load_n(&b->freed, __ATOMIC_ACQUIRE)) return BindingRef();
@@ -314,7 +315,7 @@ bool binding_free_handle(void *h)
     bool del = false;
     {
         BindShard &s = bind_shard(h);
-        tt::ScopedWrLock l(s.lock);
+        tt::SysvScopedWrLock l(s.lock);
         if (!s.bindings.count(h)) return false;
         b = (Binding *)h;
         if (b->server || b->freed) return false;
@@ -740,7 +741,7 @@ static WINAPI __attribute__((noinline, cold)) void rpc_drain_rundown_assocs_slow
         }
         if (tt_process_is_terminating()) {
             {
-                tt::ScopedLock l(srv_lock);
+                tt::SysvScopedLock l(srv_lock);
                 for (auto &kv : la->ctxs)
                     if (kv.second) g_live_sctx.erase(&kv.second->h);
             }
@@ -813,7 +814,7 @@ static void rpc_drain_retired_sctx(void)
     ConnState *conns = nullptr;
     SCtx *sctxs = nullptr;
     {
-        tt::ScopedLock l(srv_lock);
+        tt::SysvScopedLock l(srv_lock);
         calls = g_retired_calls;
         g_retired_calls = nullptr;
         conns = g_retired_conns;
@@ -847,7 +848,7 @@ static void rpc_drain_retired_sctx(void)
         }
         if (call->published) {
             BindShard &s = bind_shard(&call->binding);
-            tt::ScopedWrLock l(s.lock);
+            tt::SysvScopedWrLock l(s.lock);
             s.bindings.erase(&call->binding);
             call->published = false;
         }
@@ -886,7 +887,7 @@ static void rpc_drain_retired_sctx(void)
         Assoc *a = cs->assoc;
         if (a && !cs->assoc_last) {
             std::string k = assoc_key(a->pid, a->id);
-            tt::ScopedLock l(srv_lock);
+            tt::SysvScopedLock l(srv_lock);
             if (!--a->conns) {
                 if (assocs) assocs->erase(k);
                 cs->assoc_last = true;
@@ -916,7 +917,7 @@ static void rpc_drain_retired_sctx(void)
             }
             if (!spawned) {
                 {
-                    tt::ScopedLock l(srv_lock);
+                    tt::SysvScopedLock l(srv_lock);
                     for (auto &kv : la->ctxs)
                         if (kv.second) g_live_sctx.erase(&kv.second->h);
                     cs->assoc = nullptr;
@@ -996,7 +997,7 @@ static void sctx_release_call(ServerCall *call)
     std::vector<SCtx *> to_del;
     if (tt::try_vec_grow(to_del, call->ctxs.size())) {
         {
-            tt::ScopedLock l(srv_lock);
+            tt::SysvScopedLock l(srv_lock);
             for (CallCtx &e : call->ctxs) {
                 if (e.released) continue;
                 e.released = true;
@@ -1010,7 +1011,7 @@ static void sctx_release_call(ServerCall *call)
     for (CallCtx &e : call->ctxs) {
         SCtx *del = nullptr;
         {
-            tt::ScopedLock l(srv_lock);
+            tt::SysvScopedLock l(srv_lock);
             if (e.released) continue;
             e.released = true;
             if (g_live_sctx.find(&e.s->h) == g_live_sctx.end() || e.s->retired) continue;
@@ -1089,7 +1090,7 @@ bool serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
     }
     tt::UnwindUndo imp_u(call, serve_call_revert_imp, /*at_end=*/false);
     {
-        tt::ScopedRdLock rl(itf_lock);
+        tt::SysvScopedRdLock rl(itf_lock);
         call->itf = find_itf_locked(h.itf, h.vmaj, h.vmin);
         if (call->itf) {
             bool can_listen = (__atomic_load_n(&g_listen_state, __ATOMIC_ACQUIRE) == 1u);
@@ -1117,7 +1118,7 @@ bool serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
     }
     {
         BindShard &s = bind_shard(&call->binding);
-        tt::ScopedWrLock l(s.lock);
+        tt::SysvScopedWrLock l(s.lock);
         if (tt::try_hash_insert_probe(s.bindings)) {
             s.bindings.insert(&call->binding);
             call->published = true;
@@ -1222,14 +1223,14 @@ bool serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
         int rem_itf = __atomic_sub_fetch(call->itf->calls.get(), 1, __ATOMIC_SEQ_CST);
         int rem_all = __atomic_sub_fetch(&active_calls, 1, __ATOMIC_SEQ_CST);
         if ((rem_itf == 0 || rem_all == 0) && __builtin_expect(__atomic_load_n(&srv_waiters, __ATOMIC_SEQ_CST) > 0, 0)) {
-            tt::ScopedLock l(srv_lock);
+            tt::SysvScopedLock l(srv_lock);
             pthread_cond_broadcast(&srv_cond);
         }
     }
     __atomic_store_n(&call->binding.freed, true, __ATOMIC_RELEASE);
     if (call->published) {
         BindShard &s = bind_shard(&call->binding);
-        tt::ScopedWrLock l(s.lock);
+        tt::SysvScopedWrLock l(s.lock);
         s.bindings.erase(&call->binding);
         call->published = false;
     }
@@ -1261,7 +1262,7 @@ void assoc_end(Assoc *a)
     for (auto &k : a->ctxs) list.push_back(k.second);
     a->ctxs.clear();
     {
-        tt::ScopedLock l(srv_lock);
+        tt::SysvScopedLock l(srv_lock);
         for (SCtx *s : list) g_live_sctx.erase(&s->h);
     }
     for (SCtx *s : list) {
@@ -1310,7 +1311,7 @@ DWORD WINAPI conn_thread(void *p)
     Assoc *a = nullptr;
     if (read_all(fd, &hello, sizeof hello) && hello.type == T_HELLO && hello.pid == arg.pid) {
         std::string k = assoc_key(arg.pid, hello.assoc);
-        tt::ScopedLock l(srv_lock);
+        tt::SysvScopedLock l(srv_lock);
         auto it = assocs->find(k);
         if (it == assocs->end()) {
             a = new (std::nothrow) Assoc;
@@ -1393,7 +1394,7 @@ DWORD WINAPI conn_thread(void *p)
     Assoc *end_a = nullptr;
     if (cs->assoc) {
         std::string k = assoc_key(cs->assoc->pid, cs->assoc->id);
-        tt::ScopedLock l(srv_lock);
+        tt::SysvScopedLock l(srv_lock);
         Assoc *aa = cs->assoc;
         cs->assoc = nullptr;
         if (!--aa->conns) {
@@ -1450,7 +1451,7 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in, const vo
     if (ps != PS_TCP && tt_sd_for_new(sd_in, ps == PS_NP ? TT_OBJ_FILE : TT_OBJ_CUSTOM, ps == PS_NP ? 0 : tt_alpc::KIND_PORT_CONN, &sd)) return RPC_S_INVALID_SECURITY_DESC;
     if (!ep_in) {   /* a dynamic endpoint, unless the server has one already */
         {
-            tt::ScopedLock l(srv_lock);
+            tt::SysvScopedLock l(srv_lock);
             if (!srv_init_locked()) return RPC_S_OUT_OF_MEMORY;
             for (const Endpoint &e : *endpoints) if (e.ps == ps) return 0;
         }
@@ -1474,7 +1475,7 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in, const vo
     sockaddr_un sa;
     if (!endpoint_addr(dir, file, &sa)) return RPC_S_CANT_CREATE_ENDPOINT;
     {
-        tt::ScopedLock l(srv_lock);
+        tt::SysvScopedLock l(srv_lock);
         if (!srv_init_locked()) return RPC_S_OUT_OF_MEMORY;
         for (Endpoint &e : *endpoints) if (e.ps == ps && ieq(e.name, ep)) return 0;   /* ours already */
     }
@@ -1506,7 +1507,7 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in, const vo
     if (!arg) { close(fd); unlink(path.c_str()); return RPC_S_OUT_OF_MEMORY; }
     std::string path_copy = path;
     {
-        tt::ScopedLock l(srv_lock);
+        tt::SysvScopedLock l(srv_lock);
         for (Endpoint &e : *endpoints) {
             if (e.ps == ps && ieq(e.name, ep)) {
                 l.unlock();
@@ -1528,7 +1529,7 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in, const vo
     HANDLE t = tt_thread_create_internal(128 << 10, accept_thread, arg, 0, nullptr, &err);
     if (!t) {
         {
-            tt::ScopedLock l(srv_lock);
+            tt::SysvScopedLock l(srv_lock);
             for (auto it = endpoints->begin(); it != endpoints->end(); ++it) {
                 if (it->fd == fd) { endpoints->erase(it); break; }
             }
@@ -1652,7 +1653,7 @@ DWORD resolve_binding(Binding *b, const RPC_INTERFACE_ *itf)
 {
     std::string seq, ep;
     {
-        tt::ScopedLock l(b->lock);
+        tt::SysvScopedLock l(b->lock);
         if (!b->endpoint.empty()) return 0;
         if (!rpc_try_str_assign(seq, b->protseq)) return RPC_S_OUT_OF_MEMORY;
     }
@@ -1675,7 +1676,7 @@ DWORD resolve_binding(Binding *b, const RPC_INTERFACE_ *itf)
     DWORD st = 0;
     if (!found && !ep_lookup(sp.InterfaceId.guid, sp.InterfaceId.ver.major, protseq_of(seq, &st), &ep))
         return EPT_S_NOT_REGISTERED;
-    tt::ScopedLock l(b->lock);
+    tt::SysvScopedLock l(b->lock);
     if (b->endpoint.empty()) b->endpoint = std::move(ep);
     return 0;
 }
@@ -1717,7 +1718,7 @@ static DWORD binding_connection(Binding *b, const RPC_INTERFACE_ *itf, IdleConn 
     if (reused) *reused = false;
     if (DWORD st = resolve_binding(b, itf)) return st;
     {
-        tt::ScopedLock l(b->lock);
+        tt::SysvScopedLock l(b->lock);
         if (!rpc_try_str_assign(protseq, b->protseq) ||
             !rpc_try_str_assign(addr, b->addr) ||
             !rpc_try_str_assign(endpoint, b->endpoint))
@@ -1738,7 +1739,7 @@ static DWORD binding_connection(Binding *b, const RPC_INTERFACE_ *itf, IdleConn 
         if (r < 0 && errno == EINTR) continue;
         close(conn_out->fd);
         *conn_out = {};
-        tt::ScopedLock l(b->lock);
+        tt::SysvScopedLock l(b->lock);
         if (!b->idle.empty()) { *conn_out = b->idle.back(); b->idle.pop_back(); }
     }
     if (conn_out->fd >= 0) return 0;
@@ -1752,7 +1753,7 @@ static void binding_drain_idle(Binding *b)
 {
     std::vector<IdleConn> dead;
     {
-        tt::ScopedLock l(b->lock);
+        tt::SysvScopedLock l(b->lock);
         dead.swap(b->idle);
     }
     for (const IdleConn &c : dead) close(c.fd);
@@ -1806,7 +1807,7 @@ DWORD tt_rpc_send_receive(void *handle, RPC_MESSAGE_ *msg, DWORD *fault)
         if (!p) { close(ic.fd); return RPC_S_OUT_OF_MEMORY; }
         if (plen && !read_all(ic.fd, p, plen)) { tt_heap_free(p); close(ic.fd); return RPC_S_CALL_FAILED; }
         {
-            tt::ScopedLock l(b->lock);
+            tt::SysvScopedLock l(b->lock);
             if (tt::try_vec_grow(b->idle, b->idle.size() + 1u)) b->idle.push_back(ic);
             else close(ic.fd);
         }
@@ -1986,7 +1987,7 @@ void tt_rpc_async_conn_finish(tt_rpc_async_conn *conn, int finish_mode)
     BindingRef ref(b);
     if (fd >= 0) {
         if (finish_mode == 1 && b) {
-            tt::ScopedLock l(b->lock);
+            tt::SysvScopedLock l(b->lock);
             if (tt::try_vec_grow(b->idle, b->idle.size() + 1u)) {
                 b->idle.push_back({ fd, conn->tok_serial, conn->imp_level });
                 fd = -1;
@@ -2021,7 +2022,7 @@ static bool cctx_destroy(void *p)
     if (!p) return false;
     {
         BindShard &s = bind_shard(p);
-        tt::ScopedWrLock l(s.lock);
+        tt::SysvScopedWrLock l(s.lock);
         if (!s.cctx.erase(p)) return false;
     }
     CCtx *c = (CCtx *)p;
@@ -2035,7 +2036,7 @@ void tt_rpc_cctx_marshal(void *ctx, uint8_t *wire)
     uint8_t tmp[20] = {};
     if (ctx) {
         BindShard &s = bind_shard(ctx);
-        tt::ScopedRdLock l(s.lock);
+        tt::SysvScopedRdLock l(s.lock);
         if (s.cctx.count(ctx)) { CCtx *c = (CCtx *)ctx; memcpy(tmp, &c->attr, 4); memcpy(tmp + 4, &c->uuid, 16); }
     }
     (void)tt_poke_copy(wire, tmp, 20);
@@ -2055,7 +2056,7 @@ DWORD tt_rpc_cctx_unmarshal(void **var, void *binding, const uint8_t *wire)
     }
     if (old) {
         BindShard &s = bind_shard(old);
-        tt::ScopedRdLock l(s.lock);
+        tt::SysvScopedRdLock l(s.lock);
         if (s.cctx.count(old) && ((CCtx *)old)->uuid == g) return 0;
     }
     BindingRef b = binding_acquire(binding);
@@ -2064,7 +2065,7 @@ DWORD tt_rpc_cctx_unmarshal(void **var, void *binding, const uint8_t *wire)
     if (!c) return RPC_S_OUT_OF_MEMORY;
     {
         BindShard &s = bind_shard(c);
-        tt::ScopedWrLock l(s.lock);
+        tt::SysvScopedWrLock l(s.lock);
         if (!tt::try_hash_insert_probe(s.cctx)) { delete c; return RPC_S_OUT_OF_MEMORY; }
         __atomic_add_fetch(&b->refs, 1, __ATOMIC_RELAXED);   /* the context handle keeps the association */
         s.cctx.insert(c);
@@ -2110,7 +2111,7 @@ NDR_SCONTEXT_ *tt_rpc_sctx_unmarshal_ex(const uint8_t *wire, bool in, DWORD *sta
         if (!s) { *status = RPC_S_OUT_OF_MEMORY; return nullptr; }
         s->users = 1;
         {
-            tt::ScopedLock l(srv_lock);
+            tt::SysvScopedLock l(srv_lock);
             if (!tt::try_vec_grow(call->ctxs, call->ctxs.size() + 1u) || !tt::try_hash_insert_probe(g_live_sctx)) {
                 delete s;
                 *status = RPC_S_OUT_OF_MEMORY;
@@ -2125,7 +2126,7 @@ NDR_SCONTEXT_ *tt_rpc_sctx_unmarshal_ex(const uint8_t *wire, bool in, DWORD *sta
     bool noserialize = (flags & 0x04u) || (!(flags & 0x02u) && g_dont_serialize_ctx.load(std::memory_order_acquire));
     uint64_t self = tt_fiber_id();
     tt::UnwindUndo wait_u(nullptr, undo_sctx_waiter, /*at_end=*/true);
-    tt::ScopedLock l(srv_lock);
+    tt::SysvScopedLock l(srv_lock);
     for (;;) {   /* looked up again after every wait: the call that had it may have closed it */
         auto it = call->assoc->ctxs.find(g);
         if (it == call->assoc->ctxs.end()) { *status = RPC_X_SS_CONTEXT_MISMATCH; return nullptr; }
@@ -2184,7 +2185,7 @@ NDR_SCONTEXT_ *tt_rpc_sctx_alloc_standalone(void)
     if (!s) return nullptr;
     s->users = 1;
     {
-        tt::ScopedLock l(srv_lock);
+        tt::SysvScopedLock l(srv_lock);
         if (!tt::try_hash_insert_probe(g_live_sctx)) { delete s; return nullptr; }
         g_live_sctx.insert(&s->h);
     }
@@ -2198,7 +2199,7 @@ void tt_rpc_sctx_done(NDR_SCONTEXT_ *h)
     ServerCall *call = current_server_call();
     bool del = false;
     {
-        tt::ScopedLock l(srv_lock);
+        tt::SysvScopedLock l(srv_lock);
         if (g_live_sctx.find(h) == g_live_sctx.end() || s->retired) return;
         CtxHold hold = HOLD_NONE;
         if (call) {
@@ -2228,7 +2229,7 @@ void tt_rpc_sctx_marshal(NDR_SCONTEXT_ *h, uint8_t *wire, void (WINAPI *rundown)
     bool have_uuid = false;
     bool del = false;
     {
-        tt::ScopedLock l(srv_lock);
+        tt::SysvScopedLock l(srv_lock);
         if (g_live_sctx.find(h) == g_live_sctx.end() || s->retired) return;
         CtxHold hold = HOLD_NONE;
         if (call) {
@@ -2445,7 +2446,7 @@ static bool binding_text(Binding *b, std::string *out)
     GUID obj;
     std::string ps, addr, ep, opt;
     {
-        tt::ScopedLock l(b->lock);
+        tt::SysvScopedLock l(b->lock);
         obj = b->object;
         if (!rpc_try_str_assign(ps, b->protseq) ||
             !rpc_try_str_assign(addr, b->addr) ||
@@ -2499,7 +2500,7 @@ static WINAPI LONG tt_RpcBindingCopy(void *src, void **dst)
     Binding *c = new (std::nothrow) Binding;
     if (!c) return RPC_S_OUT_OF_MEMORY;
     {
-        tt::ScopedLock l(b->lock);
+        tt::SysvScopedLock l(b->lock);
         if (!rpc_try_str_assign(c->protseq, b->protseq) ||
             !rpc_try_str_assign(c->addr, b->addr) ||
             !rpc_try_str_assign(c->endpoint, b->endpoint) ||
@@ -2523,7 +2524,7 @@ static WINAPI LONG tt_RpcBindingReset(void *h)
 {
     BindingRef b = binding_acquire(h);
     if (!b || b->server) return RPC_S_INVALID_BINDING;
-    tt::ScopedLock l(b->lock);
+    tt::SysvScopedLock l(b->lock);
     b->endpoint.clear();
     for (const IdleConn &c : b->idle) close(c.fd);
     b->idle.clear();
@@ -2535,7 +2536,7 @@ static WINAPI LONG tt_RpcBindingSetObject(void *h, const GUID *obj)
     if (obj && !tt_peek_copy(&g, obj, sizeof(g))) return RPC_S_INVALID_ARG;
     BindingRef b = binding_acquire(h);
     if (!b) return RPC_S_INVALID_BINDING;
-    tt::ScopedLock l(b->lock);
+    tt::SysvScopedLock l(b->lock);
     b->object = g;
     return 0;
 }
@@ -2547,7 +2548,7 @@ static WINAPI LONG tt_RpcBindingInqObject(void *h, GUID *obj)
     if (!b) return RPC_S_INVALID_BINDING;
     GUID g;
     {
-        tt::ScopedLock l(b->lock);
+        tt::SysvScopedLock l(b->lock);
         g = b->object;
     }
     if (!tt_poke_copy(obj, &g, sizeof(g))) return RPC_S_INVALID_ARG;
@@ -2560,7 +2561,7 @@ static LONG set_auth_info(void *h, std::string princ, ULONG level, ULONG svc, vo
     if (qos && (!tt_peek_copy(&q, qos, sizeof(q)) || q.Version < 1 || q.Version > 5)) return RPC_S_INVALID_ARG;
     BindingRef b = binding_acquire(h);
     if (!b) return RPC_S_INVALID_BINDING;
-    tt::ScopedLock l(b->lock);
+    tt::SysvScopedLock l(b->lock);
     b->has_auth = (svc != 0 && level != 1);   /* RPC_C_AUTHN_NONE / RPC_C_AUTHN_LEVEL_NONE */
     b->auth_princ = std::move(princ);
     b->auth_level = level ? level : 2;   /* RPC_C_AUTHN_LEVEL_CONNECT default */
@@ -2683,7 +2684,7 @@ static WINAPI LONG tt_RpcServerInqBindings(BindingVector **out)
         return RPC_S_INVALID_ARG;
     std::vector<std::pair<std::string, std::string>> eps;
     {
-        tt::ScopedLock l(srv_lock);
+        tt::SysvScopedLock l(srv_lock);
         if (!endpoints || endpoints->empty()) return RPC_S_NO_BINDINGS;
         if (!tt::try_vec_grow(eps, endpoints->size())) return RPC_S_OUT_OF_MEMORY;
         for (const auto &ep : *endpoints) {
@@ -2762,7 +2763,7 @@ static LONG register_if(const RPC_INTERFACE_ *spec, const GUID *mgr, void *epv, 
     entry->calls = tt::try_make_shared<int>(0);
     if (!entry->calls) return RPC_S_OUT_OF_MEMORY;
     entry->sd = std::move(sd);
-    tt::ScopedWrLock wl(itf_lock);
+    tt::SysvScopedWrLock wl(itf_lock);
     if (!itf_init_locked()) return RPC_S_OUT_OF_MEMORY;
     ItfKey key{ sp.InterfaceId.guid, sp.InterfaceId.ver.major };
     auto it = itf_map->find(key);
@@ -2811,7 +2812,7 @@ static WINAPI LONG tt_RpcServerUnregisterIf(const RPC_INTERFACE_ *spec, const GU
     std::vector<std::shared_ptr<int>> gone;
     bool removed = false;
     {
-        tt::ScopedWrLock wl(itf_lock);
+        tt::SysvScopedWrLock wl(itf_lock);
         if (!itf_map) return !spec ? 1716 /* RPC_S_UNKNOWN_MGR_TYPE */ : RPC_S_UNKNOWN_IF;
         if (wait) {
             size_t max_rm = 0;
@@ -2850,7 +2851,7 @@ static WINAPI LONG tt_RpcServerUnregisterIf(const RPC_INTERFACE_ *spec, const GU
     if (!removed) return !spec ? 1716 /* RPC_S_UNKNOWN_MGR_TYPE */ : RPC_S_UNKNOWN_IF;
     if (wait) {
         tt::UnwindUndo sw_u(nullptr, undo_srv_waiter, /*at_end=*/true);
-        tt::ScopedLock l(srv_lock);
+        tt::SysvScopedLock l(srv_lock);
         __atomic_add_fetch(&srv_waiters, 1, __ATOMIC_SEQ_CST);
         sw_u.held((void *)1);
         for (auto &calls : gone)
@@ -2873,7 +2874,7 @@ static WINAPI LONG tt_RpcServerListen(unsigned minthreads, unsigned maxcalls, un
     rpc_drain_rundown_assocs();
     if (!minthreads || !maxcalls || minthreads > maxcalls) return RPC_S_MAX_CALLS_TOO_SMALL_;
     tt::UnwindUndo lw_u(nullptr, undo_listen_waiter, /*at_end=*/true);
-    tt::ScopedLock l(srv_lock);
+    tt::SysvScopedLock l(srv_lock);
     if (!endpoints || endpoints->empty()) return RPC_S_NO_PROTSEQS_REGISTERED;
     /* stopped and nobody waits for the end: it listens again (inferred, RPCS-7); with a waiter that one ends it first */
     if (listening && (!stop_requested || listen_waiters)) return RPC_S_ALREADY_LISTENING;
@@ -2901,11 +2902,11 @@ static WINAPI LONG tt_RpcMgmtStopServerListening(void *h)
 {
     rpc_drain_rundown_assocs();
     if (h) return binding_acquire(h) ? RPC_S_ACCESS_DENIED : RPC_S_INVALID_BINDING;   /* what a Windows server without RpcMgmtSetAuthorizationFn answers */
-    tt::ScopedLock l(srv_lock);
+    tt::SysvScopedLock l(srv_lock);
     if (!listening) return RPC_S_NOT_LISTENING;
     stop_requested = true;
     __atomic_store_n(&g_listen_state, 0u, __ATOMIC_RELEASE);
-    { tt::ScopedWrLock wl(itf_lock); }   /* drain any serve_call that read g_listen_state==1 before incrementing active_calls */
+    { tt::SysvScopedWrLock wl(itf_lock); }   /* drain any serve_call that read g_listen_state==1 before incrementing active_calls */
     pthread_cond_broadcast(&srv_cond);
     return 0;
 }
@@ -2913,7 +2914,7 @@ static WINAPI LONG tt_RpcMgmtWaitServerListen(void)
 {
     rpc_drain_rundown_assocs();
     tt::UnwindUndo lw_u(nullptr, undo_listen_waiter, /*at_end=*/true);
-    tt::ScopedLock l(srv_lock);
+    tt::SysvScopedLock l(srv_lock);
     if (!listening) return RPC_S_NOT_LISTENING;
     listen_waiters++;
     lw_u.held((void *)(uintptr_t)1u);
@@ -2951,7 +2952,7 @@ static WINAPI LONG tt_RpcMgmtIsServerListening(void *h)
                 if (reused && attempt == 0) { binding_drain_idle(b.p); continue; }
                 return RPC_S_SERVER_UNAVAILABLE;
             }
-            tt::ScopedLock l(b->lock);
+            tt::SysvScopedLock l(b->lock);
             if (tt::try_vec_grow(b->idle, b->idle.size() + 1u)) b->idle.push_back(ic);
             else close(ic.fd);
             return (LONG)r.status;
@@ -2990,7 +2991,7 @@ static LONG ep_register(const RPC_INTERFACE_ *spec, BindingVector *v, bool repla
         if (!b) return RPC_S_INVALID_BINDING;
         std::string protseq, endpoint;
         {
-            tt::ScopedLock l(b->lock);
+            tt::SysvScopedLock l(b->lock);
             if (!rpc_try_str_assign(protseq, b->protseq) || !rpc_try_str_assign(endpoint, b->endpoint))
                 return RPC_S_OUT_OF_MEMORY;
         }
@@ -3027,7 +3028,7 @@ static WINAPI LONG tt_RpcEpUnregister(const RPC_INTERFACE_ *spec, BindingVector 
         if (!b) return RPC_S_INVALID_BINDING;
         std::string protseq;
         {
-            tt::ScopedLock l(b->lock);
+            tt::SysvScopedLock l(b->lock);
             if (!rpc_try_str_assign(protseq, b->protseq)) return RPC_S_OUT_OF_MEMORY;
         }
         DWORD st;
@@ -3073,7 +3074,7 @@ LONG tt_rpc_sctx_lock(void *binding, void *user_ctx, bool exclusive)
     LONG rc = 0;
     {
         tt::UnwindUndo wait_u(nullptr, undo_sctx_lock_wait, /*at_end=*/true);
-        tt::ScopedLock l(srv_lock);
+        tt::SysvScopedLock l(srv_lock);
         SCtx *s = nullptr;
         for (size_t i = 0; i < c->ctxs.size(); i++) {
             if (!c->ctxs[i].released && c->ctxs[i].s->h.userContext == user_ctx) { s = c->ctxs[i].s; break; }
@@ -3288,7 +3289,7 @@ LONG tt_rpc_binding_inq_auth(void *h, tt_rpc_auth_snapshot *out)
     if (!out) return RPC_S_INVALID_ARG;
     BindingRef b = binding_acquire(h);
     if (!b) return RPC_S_INVALID_BINDING;
-    tt::ScopedLock l(b->lock);
+    tt::SysvScopedLock l(b->lock);
     if (!b->has_auth) return RPC_S_BINDING_HAS_NO_AUTH;
     memset(out, 0, sizeof *out);
     out->has_auth = true;
@@ -3311,7 +3312,7 @@ LONG tt_rpc_binding_transport_type(void *h, unsigned int *type)
     if (!b) return RPC_S_INVALID_BINDING;
     unsigned int t;
     {
-        tt::ScopedLock l(b->lock);
+        tt::SysvScopedLock l(b->lock);
         if (ieq_lit(b->protseq, "ncalrpc")) t = 4;       /* TRANSPORT_TYPE_LPC */
         else if (ieq_lit(b->protseq, "ncacn_np")) t = 1; /* TRANSPORT_TYPE_CN */
         else if (ieq_lit(b->protseq, "ncacn_http")) t = 3;
@@ -3332,7 +3333,7 @@ LONG tt_rpc_binding_server_from_client(void *client_h, void **server_out)
     Binding *c = new (std::nothrow) Binding;
     if (!c) return RPC_S_OUT_OF_MEMORY;
     {
-        tt::ScopedLock l(b->lock);
+        tt::SysvScopedLock l(b->lock);
         if (!rpc_try_str_assign(c->protseq, b->protseq) || !rpc_try_str_assign(c->addr, b->addr)) {
             delete c;
             return RPC_S_OUT_OF_MEMORY;
@@ -3361,7 +3362,7 @@ LONG tt_rpc_server_inq_if_ids(void **vec_out)
     struct RPC_IF_ID_VECTOR_ { ULONG Count; RPC_IF_ID_ *IfId[1]; };
     std::vector<RPC_IF_ID_> snap;
     {
-        tt::ScopedRdLock rl(itf_lock);
+        tt::SysvScopedRdLock rl(itf_lock);
         size_t n = 0;
         if (itf_map) for (const auto &kv : *itf_map) n += kv.second.size();
         size_t snap_bytes = 0;

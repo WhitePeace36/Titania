@@ -23,6 +23,7 @@
 #include "util/keep_errno.h"
 #include "util/read_once.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include "com.h"
 #include "etw_int.h"
 #include "security_internal.h"
@@ -725,12 +726,12 @@ static bool etl_stage_flush_locked(TraceSession &s)
 static void etl_drain_flushes(TraceSession &s, ULONG64 expected_handle)
 {
     tt::KeepErrno keep;
-    tt::ScopedLock io_lk(s.etl_io_lock);
+    tt::SysvScopedLock io_lk(s.etl_io_lock);
     for (;;) {
         EtlFlushNode *node = nullptr;
         int fd = -1;
         {
-            tt::ScopedLock lock(etw_lock);
+            tt::SysvScopedLock lock(etw_lock);
             if ((expected_handle && s.handle != expected_handle) || s.etl_fd < 0 || !s.etl_flush_head)
                 break;
             node = s.etl_flush_head;
@@ -741,7 +742,7 @@ static void etl_drain_flushes(TraceSession &s, ULONG64 expected_handle)
         }
         bool ok = tt_write_all_fd(fd, node->buf.data(), node->buf.size());
         {
-            tt::ScopedLock lock(etw_lock);
+            tt::SysvScopedLock lock(etw_lock);
             if (ok && (!expected_handle || s.handle == expected_handle) && s.etl_fd == fd)
                 s.buffers_written++;
             if (s.etl_spare.empty() && s.etl_fd == fd && s.active)
@@ -778,12 +779,12 @@ static bool etl_append_event_locked(TraceSession &s, const BufferedEvent &ev)
 static void etl_finish_close(TraceSession &s, ULONG64 expected_handle)
 {
     tt::KeepErrno keep;
-    tt::ScopedLock io_lk(s.etl_io_lock);
+    tt::SysvScopedLock io_lk(s.etl_io_lock);
     for (;;) {
         EtlFlushNode *node = nullptr;
         int fd = -1;
         {
-            tt::ScopedLock lock(etw_lock);
+            tt::SysvScopedLock lock(etw_lock);
             if (s.handle != expected_handle || s.etl_fd < 0 || !s.etl_flush_head) break;
             node = s.etl_flush_head;
             s.etl_flush_head = node->next;
@@ -793,7 +794,7 @@ static void etl_finish_close(TraceSession &s, ULONG64 expected_handle)
         }
         bool ok = tt_write_all_fd(fd, node->buf.data(), node->buf.size());
         if (ok) {
-            tt::ScopedLock lock(etw_lock);
+            tt::SysvScopedLock lock(etw_lock);
             if (s.handle == expected_handle && s.etl_fd == fd) s.buffers_written++;
         }
         delete node;
@@ -801,7 +802,7 @@ static void etl_finish_close(TraceSession &s, ULONG64 expected_handle)
     int fd = -1;
     ULONG bw = 0, lost = 0;
     {
-        tt::ScopedLock lock(etw_lock);
+        tt::SysvScopedLock lock(etw_lock);
         if (s.handle == expected_handle) {
             fd = s.etl_fd;
             bw = s.buffers_written;
@@ -821,7 +822,7 @@ static void etl_finish_close(TraceSession &s, ULONG64 expected_handle)
         close(fd);
     }
     {
-        tt::ScopedLock lock(etw_lock);
+        tt::SysvScopedLock lock(etw_lock);
         if (s.handle == expected_handle) {
             s.etl_fd = -1;
             s.etl_buf.clear();
@@ -938,7 +939,7 @@ std::vector<trace_cb_entry_> trace_cbs;
 
 static void *lookup_trace_cb(const GUID &guid)
 {
-    tt::ScopedLock lock(trace_cb_lock);
+    tt::SysvScopedLock lock(trace_cb_lock);
     for (const auto &e : trace_cbs)
         if (e.guid == guid) return e.cb;
     return nullptr;
@@ -972,7 +973,7 @@ static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
         ProviderSlot &p = providers[c.slot_idx];
         tt::UnwindUndo slot_unwind(nullptr, [](void *slot) { if (slot) { tt_mutex_lock_plain(&etw_lock); callback_done_locked((ProviderSlot *)slot); tt_mutex_unlock_plain(&etw_lock); } }, true);
         {
-            tt::ScopedLock lock(etw_lock);
+            tt::SysvScopedLock lock(etw_lock);
             if (p.tag != c.slot_tag || !p.callback) continue;
             cb = p.callback;
             ctx = p.context;
@@ -1028,7 +1029,7 @@ static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
             delete outer;
         }
 
-        tt::ScopedLock lock(etw_lock);
+        tt::SysvScopedLock lock(etw_lock);
         callback_done_locked(&p);
         slot_unwind.end();
     }
@@ -1350,7 +1351,7 @@ static ULONG register_provider(const GUID *guid, bool classic, void *cb, void *c
     if (!pending_box.v) return ERROR_NOT_ENOUGH_MEMORY;
     std::vector<PendingCallback> &pending = *pending_box.v;
     {
-        tt::ScopedLock lock(etw_lock);
+        tt::SysvScopedLock lock(etw_lock);
         uint32_t tag;
         do { tag = __atomic_add_fetch(&reg_next_tag, 1, __ATOMIC_RELAXED); } while (!tag);
         ULONG slot = MAX_PROVIDERS;
@@ -1420,7 +1421,7 @@ static bool unregister_provider(ULONGLONG h)
     uint32_t idx = (uint32_t)h - 1, tag = (uint32_t)(h >> 32);
     if (idx >= MAX_PROVIDERS || !tag) return false;
     tt_undo_left();
-    tt::ScopedLock lock(etw_lock);
+    tt::SysvScopedLock lock(etw_lock);
     if (providers[idx].tag != tag) return false;
     __atomic_store_n(&providers[idx].tag, 0, __ATOMIC_RELEASE);
     provider_publish_enable_locked(providers[idx], 0, 0, 0, 0);
@@ -1508,7 +1509,7 @@ static ULONG write_event_impl(ULONGLONG h, const etw_event_descriptor *desc, con
     struct FlushTarget { ULONG slot; ULONG64 handle; } flush_list[MAX_SESSIONS];
     ULONG flush_n = 0;
     {
-        tt::ScopedLock lock(etw_lock);
+        tt::SysvScopedLock lock(etw_lock);
         if (providers[idx].tag != tag) return ERROR_INVALID_HANDLE;
         const GUID pguid = providers[idx].guid;
 
@@ -1592,7 +1593,7 @@ static WINAPI __attribute__((noinline, cold)) BOOLEAN provider_enabled_slow_ms(U
     uint32_t idx = 0, tag = 0;
     if (!reg_valid_fast(h, &idx, &tag)) return FALSE;
     ProviderSlot &ps = providers[idx];
-    tt::ScopedLock lock(etw_lock);
+    tt::SysvScopedLock lock(etw_lock);
     if (ps.tag != tag) return FALSE;
     const GUID pguid = ps.guid;
     for (ULONG s = 0; s < MAX_SESSIONS; s++) {
@@ -1683,7 +1684,7 @@ static ULONG start_trace_impl(ULONG64 *h, const std::string &name_u8, void *prop
     ULONG rc = ERROR_SUCCESS;
     long ncpu = log_file.empty() ? 1 : sysconf(_SC_NPROCESSORS_ONLN);
     {
-        tt::ScopedLock lock(etw_lock);
+        tt::SysvScopedLock lock(etw_lock);
         ensure_system_sessions_locked();
         if (find_session_by_name_locked(name_u8)) {
             rc = ERROR_ALREADY_EXISTS;
@@ -1758,8 +1759,8 @@ static ULONG start_trace_impl(ULONG64 *h, const std::string &name_u8, void *prop
             int drop_fd = -1;
             {
                 TraceSession &s = sessions[out_slot];
-                tt::ScopedLock io_lk(s.etl_io_lock);
-                tt::ScopedLock lock(etw_lock);
+                tt::SysvScopedLock io_lk(s.etl_io_lock);
+                tt::SysvScopedLock lock(etw_lock);
                 if (!(s.active && s.handle == out_h && s.etl_fd < 0 && etl_attach_fd_locked(s, fd, ncpu)))
                     drop_fd = fd;
             }
@@ -1793,7 +1794,7 @@ static ULONG control_trace_impl(ULONG64 h, std::string name_u8, bool has_name, v
     ULONG close_slot = MAX_SESSIONS, flush_slot = MAX_SESSIONS;
     ULONG64 close_h = 0, flush_h = 0;
     {
-        tt::ScopedLock lock(etw_lock);
+        tt::SysvScopedLock lock(etw_lock);
         TraceSession *s = h ? find_session_by_handle_locked(h) : find_session_by_name_locked(name_u8);
         if (!s) return ERROR_WMI_INSTANCE_NOT_FOUND;
         if (s->system && code != 0) return ERROR_ACCESS_DENIED;
@@ -1898,7 +1899,7 @@ static ULONG control_trace_impl(ULONG64 h, std::string name_u8, bool has_name, v
     if (close_slot < MAX_SESSIONS) etl_finish_close(sessions[close_slot], close_h);
     if (flush_slot < MAX_SESSIONS) {
         etl_drain_flushes(sessions[flush_slot], flush_h);
-        tt::ScopedLock lock(etw_lock);
+        tt::SysvScopedLock lock(etw_lock);
         TraceSession *s = find_session_by_handle_locked(flush_h);
         rc = s ? write_session_props(*s, props_ptr, wide) : ERROR_WMI_INSTANCE_NOT_FOUND;
     }
@@ -1957,7 +1958,7 @@ static WINAPI ULONG enable_trace_impl(ULONG64 session_h, const GUID *provider, U
     if (!cbs_box.v) return ERROR_NOT_ENOUGH_MEMORY;
     std::vector<PendingCallback> &cbs = *cbs_box.v;
     {
-        tt::ScopedLock lock(etw_lock);
+        tt::SysvScopedLock lock(etw_lock);
         TraceSession *s = find_session_by_handle_locked(session_h);
         if (!s) return ERROR_INVALID_HANDLE;
         if (s->system) return ERROR_ACCESS_DENIED;
@@ -2076,7 +2077,7 @@ static ULONG64 open_trace_impl(etw_trace_logfile *lf, bool wide)
                 return INVALID_PROCESSTRACE;
             }
         }
-        tt::ScopedLock lock(etw_lock);
+        tt::SysvScopedLock lock(etw_lock);
         reap_consumer_slots_locked();
         TraceSession *s = find_session_by_name_locked(lname);
         if (!s) {
@@ -2208,7 +2209,7 @@ static ULONG64 open_trace_impl(etw_trace_logfile *lf, bool wide)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return INVALID_PROCESSTRACE;
     }
-    tt::ScopedLock lock(etw_lock);
+    tt::SysvScopedLock lock(etw_lock);
     reap_consumer_slots_locked();
     size_t slot = consumers.size();
     for (size_t i = 0; i < consumers.size(); i++) {
@@ -2322,7 +2323,7 @@ static std::vector<BYTE> build_etw_acl(const std::vector<EtwAce> &list, bool &ov
 std::vector<tt_etw_provider_info> tt_etw_snapshot_providers(void)
 {
     std::vector<tt_etw_provider_info> out;
-    tt::ScopedLock lock(etw_lock);
+    tt::SysvScopedLock lock(etw_lock);
     for (ULONG i = 0; i < providers_hwm; i++) {
         if (!providers[i].tag) continue;
         bool dup = false;
@@ -2352,7 +2353,7 @@ std::vector<tt_etw_provider_info> tt_etw_snapshot_providers(void)
 
 bool tt_etw_find_provider(const GUID &guid, tt_etw_provider_info *out)
 {
-    tt::ScopedLock lock(etw_lock);
+    tt::SysvScopedLock lock(etw_lock);
     for (ULONG i = 0; i < providers_hwm; i++) {
         if (providers[i].tag && providers[i].guid == guid) {
             if (out) {
@@ -2480,7 +2481,7 @@ static WINAPI ULONG tt_EventSetInformation(ULONGLONG h, int cls, void *info, ULO
             }
             if (tmp != stack_buf) free(tmp);
         }
-        tt::ScopedLock lock(etw_lock);
+        tt::SysvScopedLock lock(etw_lock);
         if (providers[idx].tag != tag) {
             free(copy);
             return ERROR_INVALID_HANDLE;
@@ -2557,7 +2558,7 @@ static WINAPI ULONG tt_UnregisterTraceGuids(ULONG64 h)
 }
 static WINAPI __attribute__((noinline, cold)) ULONG trace_event_slow_ms(ULONG64 logger)
 {
-    tt::ScopedLock lock(etw_lock);
+    tt::SysvScopedLock lock(etw_lock);
     TraceSession *s = find_session_by_handle_locked(logger);
     if (!s) return ERROR_INVALID_HANDLE;
     s->events_written++;
@@ -2693,7 +2694,7 @@ static ULONG query_all_traces_impl(void **props, ULONG count, ULONG *ret, bool w
         base += chunk;
     }
     props = copy;
-    tt::ScopedLock lock(etw_lock);
+    tt::SysvScopedLock lock(etw_lock);
     ensure_system_sessions_locked();
     if (!count) {
         ULONG active = 0;
@@ -2753,7 +2754,7 @@ static WINAPI ULONG tt_EnumerateTraceGuids(etw_trace_guid_properties **arr, ULON
     if (!ret || !tt_mem_writable(ret, sizeof(*ret)) || (count && !arr)) return ERROR_INVALID_PARAMETER;
     std::vector<etw_trace_guid_properties> list;
     {
-        tt::ScopedLock lock(etw_lock);
+        tt::SysvScopedLock lock(etw_lock);
         for (ULONG i = 0; i < providers_hwm; i++) {
             if (!providers[i].tag) continue;
             bool dup = false;
@@ -2808,7 +2809,7 @@ static WINAPI ULONG tt_EnumerateTraceGuidsEx(ULONG cls, void *in, ULONG in_size,
         if (!in || in_size < sizeof target) return ERROR_INVALID_PARAMETER;
         tt_read_once(target, in);
     }
-    tt::ScopedLock lock(etw_lock);
+    tt::SysvScopedLock lock(etw_lock);
     if (cls == 0 /* TraceGuidQueryList */ || cls == 2 /* TraceGuidQueryProcess */) {
         std::vector<GUID> guids;
         for (ULONG i = 0; i < providers_hwm; i++) {
@@ -2887,7 +2888,7 @@ static WINAPI ULONG tt_TraceSetInformation(ULONG64 h, int cls, void *info, ULONG
         snap.resize(len);
         if (!tt_peek_copy(snap.data(), info, len)) return ERROR_NOACCESS;
     }
-    tt::ScopedLock lock(etw_lock);
+    tt::SysvScopedLock lock(etw_lock);
     if (!h) {
         switch (cls) {
         case 5: { /* TraceSampledProfileIntervalInfo */
@@ -2980,7 +2981,7 @@ static WINAPI ULONG tt_TraceQueryInformation(ULONG64 h, int cls, void *info, ULO
         const ULONG need = 8u * sizeof(ULONG);
         if (ret) *ret = need;
         if (!info || len < need) return ERROR_BAD_LENGTH;
-        tt::ScopedLock lock(etw_lock);
+        tt::SysvScopedLock lock(etw_lock);
         TraceSession *s = h ? find_session_by_handle_locked(h) : nullptr;
         if (!s) return ERROR_WMI_INSTANCE_NOT_FOUND;
         ULONG mask[8];
@@ -2991,7 +2992,7 @@ static WINAPI ULONG tt_TraceQueryInformation(ULONG64 h, int cls, void *info, ULO
     case 5: { /* TraceSampledProfileIntervalInfo: exact TRACE_PROFILE_INTERVAL (8 bytes), SessionHandle == 0 */
         if (h) return ERROR_INVALID_PARAMETER;
         ULONG iv = 10000;
-        { tt::ScopedLock lock(etw_lock); iv = g_profile_interval; }
+        { tt::SysvScopedLock lock(etw_lock); iv = g_profile_interval; }
         struct { ULONG source; ULONG interval; } pi = { 0, iv };
         if (ret) *ret = sizeof pi;
         if (!info || len != sizeof pi) return ERROR_BAD_LENGTH;
@@ -3002,7 +3003,7 @@ static WINAPI ULONG tt_TraceQueryInformation(ULONG64 h, int cls, void *info, ULO
         if (h) return ERROR_INVALID_PARAMETER;
         std::vector<ULONG> srcs;
         {
-            tt::ScopedLock lock(etw_lock);
+            tt::SysvScopedLock lock(etw_lock);
             if (!g_profile_sources.empty()) {
                 size_t nb = g_profile_sources.size() * sizeof(ULONG);
                 if (!tt::try_alloc_probe(nb)) return ERROR_NOT_ENOUGH_MEMORY;
@@ -3062,7 +3063,7 @@ static WINAPI ULONG tt_TraceQueryInformation(ULONG64 h, int cls, void *info, ULO
     case 23: { /* TraceStreamCount: exact ULONG (4 bytes) */
         if (!info || len != sizeof(ULONG)) return ERROR_INVALID_PARAMETER;
         if (ret) *ret = 0;
-        tt::ScopedLock lock(etw_lock);
+        tt::SysvScopedLock lock(etw_lock);
         TraceSession *s = h ? find_session_by_handle_locked(h) : nullptr;
         if (!s) return ERROR_INVALID_PARAMETER;
         return tt_poke((ULONG *)info, (ULONG)1) && (!ret || tt_poke(ret, (ULONG)sizeof(ULONG))) ? ERROR_SUCCESS : ERROR_NOACCESS;
@@ -3202,7 +3203,7 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
     if (!batches_box.v || !tt::try_vec_grow(*batches_box.v, count) || !tt::try_vec_grow(ptu->cs, count)) { delete ptu; return ERROR_NOT_ENOUGH_MEMORY; }
     std::vector<ConsumerBatch> &batches = *batches_box.v;
     {
-        tt::ScopedLock lock(etw_lock);
+        tt::SysvScopedLock lock(etw_lock);
         /* Pre-validate ALL handles before draining any session. */
         for (ULONG i = 0; i < count; i++) {
             if (!find_consumer_by_handle_locked(hcopy[i])) { delete ptu; return ERROR_INVALID_HANDLE; }
@@ -3259,7 +3260,7 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
         ULONG bsz = 0;
         uint64_t fsz = 0;
         {
-            tt::ScopedLock lock(etw_lock);
+            tt::SysvScopedLock lock(etw_lock);
             fd = b.consumer->etl_fd >= 0 ? fcntl(b.consumer->etl_fd, F_DUPFD_CLOEXEC, 0) : -1;
             bsz = b.consumer->etl_buf_size;
             fsz = b.consumer->etl_file_size;
@@ -3357,7 +3358,7 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
         bool cancelled = false;
         bool oom = false;
         {
-            tt::ScopedLock lock(etw_lock);
+            tt::SysvScopedLock lock(etw_lock);
             for (;;) {
                 any_events = false;
                 any_rt_active = false;
@@ -3492,7 +3493,7 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
     }
 
     {
-        tt::ScopedLock lock(etw_lock);
+        tt::SysvScopedLock lock(etw_lock);
         for (auto &b : batches) {
             TraceConsumer *c = b.consumer;
             c->logfile_copy.BuffersRead = b.lf.BuffersRead;
@@ -3511,7 +3512,7 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
 static WINAPI ULONG tt_CloseTrace(ULONG64 h)
 {
     tt_undo_left();
-    tt::ScopedLock lock(etw_lock);
+    tt::SysvScopedLock lock(etw_lock);
     reap_consumer_slots_locked();
     TraceConsumer *c = find_consumer_by_handle_locked(h);
     if (!c) return ERROR_INVALID_HANDLE;
@@ -3564,7 +3565,7 @@ static WINAPI ULONG tt_EventAccessControl(GUID *guid, ULONG op, void *sid, ULONG
     std::vector<EtwAce> def_dacl;
     if (op == 2) def_dacl = default_etw_dacl();
 
-    tt::ScopedLock lock(etw_lock);
+    tt::SysvScopedLock lock(etw_lock);
     EtwAclEntry *ent = nullptr;
     for (auto &e : etw_acls) if (e.guid == g) { ent = &e; break; }
     bool created = false;
@@ -3648,7 +3649,7 @@ static WINAPI ULONG tt_EventAccessQuery(GUID *guid, void *buf, ULONG *buf_size)
     std::vector<EtwAce> dacl_aces, sacl_aces;
     bool has_dacl = false, has_sacl = false;
     {
-        tt::ScopedLock lock(etw_lock);
+        tt::SysvScopedLock lock(etw_lock);
         if (guid) {
             for (const auto &e : etw_acls) {
                 if (e.guid == g) {
@@ -3694,7 +3695,7 @@ static WINAPI ULONG tt_EventAccessRemove(GUID *guid)
     if (!tt_mem_readable(guid, sizeof(GUID))) return ERROR_NOACCESS;
     GUID g = {};
     memcpy(&g, guid, sizeof g);
-    tt::ScopedLock lock(etw_lock);
+    tt::SysvScopedLock lock(etw_lock);
     for (auto it = etw_acls.begin(); it != etw_acls.end(); ++it) {
         if (it->guid == g) { etw_acls.erase(it); break; }
     }
@@ -3988,7 +3989,7 @@ NTSTATUS tt_etw_nt_trace_control(ULONG code, const void *in_buf, ULONG in_len,
     ULONG close_slot = MAX_SESSIONS, flush_slot = MAX_SESSIONS;
     ULONG64 close_h = 0, flush_h = 0;
     {
-        tt::ScopedLock lock(etw_lock);
+        tt::SysvScopedLock lock(etw_lock);
         ensure_system_sessions_locked();
         if (code == 1 /* EtwStartLoggerCode */) {
             if (name_u8.empty()) return 0xC000000Du;
@@ -4132,7 +4133,7 @@ NTSTATUS tt_etw_nt_trace_control(ULONG code, const void *in_buf, ULONG in_len,
     if (close_slot < MAX_SESSIONS) etl_finish_close(sessions[close_slot], close_h);
     if (flush_slot < MAX_SESSIONS) {
         etl_drain_flushes(sessions[flush_slot], flush_h);
-        tt::ScopedLock lock(etw_lock);
+        tt::SysvScopedLock lock(etw_lock);
         TraceSession *s = find_session_by_handle_locked(flush_h);
         st = s ? write_out(*s) : 0xC0000296u;
     }
@@ -4150,7 +4151,7 @@ static WINAPI ULONG tt_SetTraceCallback(const GUID *guid, void *cb)
 {
     if (!guid || !cb || !tt_mem_readable(guid, sizeof(*guid)) || !tt_code_callable(cb)) return ERROR_INVALID_PARAMETER;
     GUID g = *guid;
-    tt::ScopedLock lock(trace_cb_lock);
+    tt::SysvScopedLock lock(trace_cb_lock);
     for (auto &e : trace_cbs) {
         if (e.guid == g) { e.cb = cb; return ERROR_SUCCESS; }
     }
@@ -4162,7 +4163,7 @@ static WINAPI ULONG tt_RemoveTraceCallback(const GUID *guid)
 {
     if (!guid || !tt_mem_readable(guid, sizeof(*guid))) return ERROR_INVALID_PARAMETER;
     GUID g = *guid;
-    tt::ScopedLock lock(trace_cb_lock);
+    tt::SysvScopedLock lock(trace_cb_lock);
     for (auto it = trace_cbs.begin(); it != trace_cbs.end(); ++it) {
         if (it->guid == g) { trace_cbs.erase(it); return ERROR_SUCCESS; }
     }
@@ -4196,7 +4197,7 @@ static WINAPI ULONG tt_WmiOpenBlock(GUID *guid, ULONG access, HANDLE *handle)
     }
     uintptr_t v = 0;
     {
-        tt::ScopedLock lock(wmi_block_lock);
+        tt::SysvScopedLock lock(wmi_block_lock);
         if (!tt::try_hash_insert_probe(wmi_blocks)) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return ERROR_NOT_ENOUGH_MEMORY;
@@ -4209,7 +4210,7 @@ static WINAPI ULONG tt_WmiOpenBlock(GUID *guid, ULONG access, HANDLE *handle)
     }
     HANDLE hv = (HANDLE)v;
     if (!tt_probe_poke_copy(handle, &hv, sizeof hv)) {
-        tt::ScopedLock lock(wmi_block_lock);
+        tt::SysvScopedLock lock(wmi_block_lock);
         auto it = wmi_blocks.find(v);
         if (it != wmi_blocks.end() && memcmp(&it->second, &g, sizeof g) == 0) wmi_blocks.erase(it);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -4221,7 +4222,7 @@ static WINAPI ULONG tt_WmiCloseBlock(HANDLE h)
 {
     uintptr_t v = (uintptr_t)h;
     if (!v) return ERROR_INVALID_HANDLE;
-    tt::ScopedLock lock(wmi_block_lock);
+    tt::SysvScopedLock lock(wmi_block_lock);
     return wmi_blocks.erase(v) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
 }
 static WINAPI void tt_WmiFreeBuffer(void *buf) { if (buf) tt_heap_free(buf); }
@@ -4311,7 +4312,7 @@ static ULONG wmi_exec_method_impl(HANDLE h, std::u16string inst_w, ULONG method,
         tt_mutex_unlock_plain(&etw_lock);
     }, /*at_end=*/true);
     {
-        tt::ScopedLock lock(etw_lock);
+        tt::SysvScopedLock lock(etw_lock);
         for (ULONG i = 0; i < providers_hwm; i++) {
             if (providers[i].tag && providers[i].classic && providers[i].guid == g && providers[i].callback) {
                 if (!tt_pin_add(&providers[i])) continue;
@@ -4326,7 +4327,7 @@ static ULONG wmi_exec_method_impl(HANDLE h, std::u16string inst_w, ULONG method,
     }
     if (!slot_ptr || !tt_code_callable(cb)) {
         if (slot_ptr) {
-            tt::ScopedLock lock(etw_lock);
+            tt::SysvScopedLock lock(etw_lock);
             callback_done_locked(slot_ptr);
             slot_unwind.end();
         }
@@ -4341,7 +4342,7 @@ static ULONG wmi_exec_method_impl(HANDLE h, std::u16string inst_w, ULONG method,
     BYTE *buf = nullptr;
     if (!tt::checked_add(data_off, payload_cap, &total_sz) || total_sz > 0xFFFFFFFFu ||
         !(buf = (BYTE *)tt_heap_alloc(total_sz, true))) {
-        tt::ScopedLock lock(etw_lock);
+        tt::SysvScopedLock lock(etw_lock);
         callback_done_locked(slot_ptr);
         slot_unwind.end();
         return ERROR_NOT_ENOUGH_MEMORY;
@@ -4362,7 +4363,7 @@ static ULONG wmi_exec_method_impl(HANDLE h, std::u16string inst_w, ULONG method,
     if (in_sz && !tt_peek_copy(buf + data_off, in_buf, in_sz)) {
         buf_undo.end();
         tt_heap_free(buf);
-        tt::ScopedLock lock(etw_lock);
+        tt::SysvScopedLock lock(etw_lock);
         callback_done_locked(slot_ptr);
         slot_unwind.end();
         return ERROR_NOACCESS;
@@ -4374,7 +4375,7 @@ static ULONG wmi_exec_method_impl(HANDLE h, std::u16string inst_w, ULONG method,
         st = ((etw_wmi_request_t)cb)(9 /* WMI_EXECUTE_METHOD */, ctx, &io_sz, buf);
     }
     {
-        tt::ScopedLock lock(etw_lock);
+        tt::SysvScopedLock lock(etw_lock);
         callback_done_locked(slot_ptr);
         slot_unwind.end();
     }
@@ -4510,7 +4511,7 @@ static std::unordered_map<uintptr_t, uint32_t> g_etw_buf_refs;
 
 static ULONG64 etw_alloc_consumer_slot(bool buffer_stream, std::vector<WCHAR> &&name_w, bool is_logger)
 {
-    tt::ScopedLock lock(etw_lock);
+    tt::SysvScopedLock lock(etw_lock);
     reap_consumer_slots_locked();
     size_t slot = consumers.size();
     for (size_t i = 0; i < consumers.size(); i++) {
@@ -4616,7 +4617,7 @@ static WINAPI ULONG tt_ProcessTraceAddBufferToBufferStream(ULONG64 handle, const
 static WINAPI ULONG tt_ProcessTraceBufferIncrementReference(ULONG64 handle, const void *buf)
 {
     if (!buf || !tt_mem_readable(buf, sizeof(ULONG))) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lock(etw_lock);
+    tt::SysvScopedLock lock(etw_lock);
     TraceConsumer *c = find_consumer_by_handle_locked(handle);
     if (!c)
         return ERROR_INVALID_HANDLE;
@@ -4633,7 +4634,7 @@ static WINAPI ULONG tt_ProcessTraceBufferIncrementReference(ULONG64 handle, cons
 static WINAPI ULONG tt_ProcessTraceBufferDecrementReference(const void *buf)
 {
     if (!buf) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lock(etw_lock);
+    tt::SysvScopedLock lock(etw_lock);
     auto it = g_etw_buf_refs.find((uintptr_t)buf);
     if (it == g_etw_buf_refs.end()) return ERROR_INVALID_PARAMETER;
     if (it->second <= 1u) g_etw_buf_refs.erase(it);
