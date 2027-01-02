@@ -30583,3 +30583,7 @@ tests/test_h85_p3_com1_1440.c          ^test_h85_p3_com1_1440\b
 src/mshtml_dom.cpp                     ^test_h85_p3_com3_1440\b
 src/p4_com_classes.cpp                 ^test_h85_p3_com3_1440\b
 tests/test_h85_p3_com3_1440.c          ^test_h85_p3_com3_1440\b
+src/dshow_classes.cpp                  ^test_h85_p3_com4_1440\b
+src/p2_web_ifaces.cpp                  ^test_h85_p3_com4_1440\b
+src/p2_web_mshtml_classes.cpp          ^test_h85_p3_com4_1440\b
+tests/test_h85_p3_com4_1440.c          ^test_h85_p3_com4_1440\b
