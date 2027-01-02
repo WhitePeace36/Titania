@@ -2034,9 +2034,14 @@ static void notify_children_dpi_msg(tt_window *parent, UINT msg)
     }
     if (pmv2) notify_children_dpi_msg(w, 0x02E2 /* WM_DPICHANGED_BEFOREPARENT */);
     if ((w = tt_window_get(h)) && !w->destroyed) {
-        WPARAM wp = (WPARAM)((new_dpi & 0xFFFFu) | ((new_dpi & 0xFFFFu) << 16));
-        if (!w->thread || w->thread == tt_ensure_thread()) call_wndproc(w, 0x02E0 /* WM_DPICHANGED */, wp, (LPARAM)&suggested);
-        else send_message(h, 0x02E0 /* WM_DPICHANGED */, wp, (LPARAM)&suggested);
+        tt::GuestScratch<RECT> gs;
+        if (gs) {
+            tt::UnwindUndo gs_u(gs.heap ? (void *)gs.get() : nullptr, tt_heap_free);
+            *gs.get() = suggested;
+            WPARAM wp = (WPARAM)((new_dpi & 0xFFFFu) | ((new_dpi & 0xFFFFu) << 16));
+            if (!w->thread || w->thread == tt_ensure_thread()) call_wndproc(w, 0x02E0 /* WM_DPICHANGED */, wp, (LPARAM)gs.get());
+            else send_message(h, 0x02E0 /* WM_DPICHANGED */, wp, (LPARAM)gs.get());
+        }
     }
     if ((w = tt_window_get(h)) && !w->destroyed) {
         if (pmv2) notify_children_dpi_msg(w, 0x02E3 /* WM_DPICHANGED_AFTERPARENT */);

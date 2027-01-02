@@ -1087,86 +1087,105 @@ static WINAPI HWND create_window(DWORD ex, const void *cls_name, const void *tit
     } else {
         if (wcscmp_ci(cls_snap_w, cls_now.name) != 0) cs_cls = (const void *)(uintptr_t)cls_now.atom;
     }
-    CREATESTRUCTW cs = { param, inst, menu, parent, cy, cx, y, x, (LONG)style, title, cs_cls, cs_ex };
-    /* an MDI child's lpCreateParams is a structure with what the program passed, not its parameter itself (Wine
-     * user32:win test_mdi dereferences it) */
-    struct { const void *cls, *title; HANDLE owner; int x, y, cx, cy; DWORD style; LPARAM param; } mdi = { cls_name, title, inst, x0, y0, cx0, cy0, style0, (LPARAM)param };   /* MDICREATESTRUCT */
-    if (ex & 0x40 /* WS_EX_MDICHILD */) cs.lpCreateParams = &mdi;
-    {   /* WH_CBT HCBT_CREATEWND: nonzero cancels the creation */
-        struct { CREATESTRUCTW *lpcs; HWND insert_after; } cbt = { &cs, NULL };
-        if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_CREATEWND_, (WPARAM)w->hwnd, (LPARAM)&cbt, unicode)) {
-            TT_TRACE("CreateWindow cancelled by a CBT hook\n");
+    {
+        struct create_scratch {
+            CREATESTRUCTW cs;
+            struct { const void *cls, *title; HANDLE owner; int x, y, cx, cy; DWORD style; LPARAM param; } mdi;
+            struct { CREATESTRUCTW *lpcs; HWND insert_after; } cbt;
+            MINMAXINFO mmi;
+        };
+        tt::GuestScratch<create_scratch> cbuf;
+        if (!cbuf) {
+            w->in_create = false;
             on_create.end();
             create_teardown::cancel(w, idx, class_menu);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return NULL;
         }
-        pthread_mutex_lock(&win_lock);
-        bool dead = __atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE);
-        if (!dead) { win_link(w); zlist_insert_by_zorder_locked(w); }
-        pthread_mutex_unlock(&win_lock);
-        if (dead) { w->in_create = false; on_create.end(); implicit_attach_detach(w->hwnd); return NULL; }
-        if (w->style == (style & ~WS_VISIBLE)) w->style = norm_style & ~WS_VISIBLE;
-        else w->style &= ~WS_VISIBLE;
-        if (w->exstyle == (cs_ex & ~0x80000u)) w->exstyle = norm_ex;
-        else w->exstyle |= (ex & 0x80000u);
-        if (cbt.insert_after) set_zorder(w, cbt.insert_after);
-    }
-    int w_cx = std::max(cs.cx, 0), w_cy = std::max(cs.cy, 0);
-    if ((norm_style & WS_THICKFRAME) || !(norm_style & (WS_POPUP | WS_CHILD))) {
-        RECT maxr = mr;
-        if (w->parent && tt_is_child(w)) {
-            SIZE pc = parent_client_size(w);
-            maxr = (RECT){ 0, 0, pc.cx, pc.cy };
+        tt::UnwindUndo cbuf_u(cbuf.heap ? (void *)cbuf.get() : nullptr, tt_heap_free);
+        CREATESTRUCTW &cs = cbuf->cs;
+        cs = { param, inst, menu, parent, cy, cx, y, x, (LONG)style, title, cs_cls, cs_ex };
+        /* an MDI child's lpCreateParams is a structure with what the program passed, not its parameter itself (Wine
+         * user32:win test_mdi dereferences it) */
+        cbuf->mdi = { cls_name, title, inst, x0, y0, cx0, cy0, style0, (LPARAM)param };   /* MDICREATESTRUCT */
+        if (ex & 0x40 /* WS_EX_MDICHILD */) cs.lpCreateParams = &cbuf->mdi;
+        {   /* WH_CBT HCBT_CREATEWND: nonzero cancels the creation */
+            cbuf->cbt = { &cs, NULL };
+            if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_CREATEWND_, (WPARAM)w->hwnd, (LPARAM)&cbuf->cbt, unicode)) {
+                TT_TRACE("CreateWindow cancelled by a CBT hook\n");
+                on_create.end();
+                create_teardown::cancel(w, idx, class_menu);
+                return NULL;
+            }
+            pthread_mutex_lock(&win_lock);
+            bool dead = __atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE);
+            if (!dead) { win_link(w); zlist_insert_by_zorder_locked(w); }
+            pthread_mutex_unlock(&win_lock);
+            if (dead) { w->in_create = false; on_create.end(); implicit_attach_detach(w->hwnd); return NULL; }
+            if (w->style == (style & ~WS_VISIBLE)) w->style = norm_style & ~WS_VISIBLE;
+            else w->style &= ~WS_VISIBLE;
+            if (w->exstyle == (cs_ex & ~0x80000u)) w->exstyle = norm_ex;
+            else w->exstyle |= (ex & 0x80000u);
+            if (cbuf->cbt.insert_after) set_zorder(w, cbuf->cbt.insert_after);
         }
-        RECT ins; frame_insets(norm_style, norm_ex, &ins, tt_is_child(w));
-        if (norm_ex & 0x200 /* WS_EX_CLIENTEDGE */) { ins.left += 2; ins.top += 2; ins.right += 2; ins.bottom += 2; }
-        maxr.left -= ins.left; maxr.top -= ins.bottom /* without the caption */; maxr.right += ins.right; maxr.bottom += ins.bottom;
-        MINMAXINFO mmi = {
-            { 0, 0 },
-            { maxr.right - maxr.left, maxr.bottom - maxr.top },
-            { maxr.left, maxr.top },
-            default_min_track(norm_style, norm_ex, ins),
-            { tt_GetSystemMetrics(59 /* SM_CXMAXTRACK */), tt_GetSystemMetrics(60 /* SM_CYMAXTRACK */) }
-        };
-        call_wndproc(w, WM_GETMINMAXINFO, 0, (LPARAM)&mmi);
-        if (!tt_window_get(w->hwnd) || w->destroyed) return NULL;
-        tool_min_track(norm_style, norm_ex, &mmi.ptMinTrackSize);
-        if (w_cx > mmi.ptMaxTrackSize.x) w_cx = mmi.ptMaxTrackSize.x;
-        if (w_cy > mmi.ptMaxTrackSize.y) w_cy = mmi.ptMaxTrackSize.y;
-        if (w_cx < mmi.ptMinTrackSize.x) w_cx = mmi.ptMinTrackSize.x;
-        if (w_cy < mmi.ptMinTrackSize.y) w_cy = mmi.ptMinTrackSize.y;
-    }
-    {
-        int rx = cs.x, ry = cs.y;
-        if (tt_is_child_style(style)) {
-            if (tt_window *pw = tt_window_get(parent); pw && (pw->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */))
-                rx = (pw->client.right - pw->client.left) - rx - w_cx;
+        int w_cx = std::max(cs.cx, 0), w_cy = std::max(cs.cy, 0);
+        if ((norm_style & WS_THICKFRAME) || !(norm_style & (WS_POPUP | WS_CHILD))) {
+            RECT maxr = mr;
+            if (w->parent && tt_is_child(w)) {
+                SIZE pc = parent_client_size(w);
+                maxr = (RECT){ 0, 0, pc.cx, pc.cy };
+            }
+            RECT ins; frame_insets(norm_style, norm_ex, &ins, tt_is_child(w));
+            if (norm_ex & 0x200 /* WS_EX_CLIENTEDGE */) { ins.left += 2; ins.top += 2; ins.right += 2; ins.bottom += 2; }
+            maxr.left -= ins.left; maxr.top -= ins.bottom /* without the caption */; maxr.right += ins.right; maxr.bottom += ins.bottom;
+            MINMAXINFO &mmi = cbuf->mmi;
+            mmi = {
+                { 0, 0 },
+                { maxr.right - maxr.left, maxr.bottom - maxr.top },
+                { maxr.left, maxr.top },
+                default_min_track(norm_style, norm_ex, ins),
+                { tt_GetSystemMetrics(59 /* SM_CXMAXTRACK */), tt_GetSystemMetrics(60 /* SM_CYMAXTRACK */) }
+            };
+            call_wndproc(w, WM_GETMINMAXINFO, 0, (LPARAM)&mmi);
+            if (!tt_window_get(w->hwnd) || w->destroyed) return NULL;
+            tool_min_track(norm_style, norm_ex, &mmi.ptMinTrackSize);
+            if (w_cx > mmi.ptMaxTrackSize.x) w_cx = mmi.ptMaxTrackSize.x;
+            if (w_cy > mmi.ptMaxTrackSize.y) w_cy = mmi.ptMaxTrackSize.y;
+            if (w_cx < mmi.ptMinTrackSize.x) w_cx = mmi.ptMinTrackSize.x;
+            if (w_cy < mmi.ptMinTrackSize.y) w_cy = mmi.ptMinTrackSize.y;
         }
-        LONG rr = (LONG)std::clamp<int64_t>((int64_t)rx + (int64_t)w_cx, INT32_MIN, INT32_MAX);
-        LONG rb = (LONG)std::clamp<int64_t>((int64_t)ry + (int64_t)w_cy, INT32_MIN, INT32_MAX);
-        w->rect = (RECT){ rx, ry, rr, rb };
-        w->normal_rect = w->rect;
-        update_client(w);
-        if (!w->parent && !tt_is_child(w) && !w->message_only && (w->dpi_ctx & 0xfu) == 2u)
-            w->last_dpi = (uint16_t)monitor_dpi_pub(window_monitor(w));
+        {
+            int rx = cs.x, ry = cs.y;
+            if (tt_is_child_style(style)) {
+                if (tt_window *pw = tt_window_get(parent); pw && (pw->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */))
+                    rx = (pw->client.right - pw->client.left) - rx - w_cx;
+            }
+            LONG rr = (LONG)std::clamp<int64_t>((int64_t)rx + (int64_t)w_cx, INT32_MIN, INT32_MAX);
+            LONG rb = (LONG)std::clamp<int64_t>((int64_t)ry + (int64_t)w_cy, INT32_MIN, INT32_MAX);
+            w->rect = (RECT){ rx, ry, rr, rb };
+            w->normal_rect = w->rect;
+            update_client(w);
+            if (!w->parent && !tt_is_child(w) && !w->message_only && (w->dpi_ctx & 0xfu) == 2u)
+                w->last_dpi = (uint16_t)monitor_dpi_pub(window_monitor(w));
+        }
+        /* A refused creation destroys the window as Windows does (review F2: before, the handle was only freed;
+         * children created in WM_CREATE, hot keys, properties and scroll state outlived it, and a reused handle
+         * adopted the orphans) and gives the handle back (bug: the slot stayed taken; 16384 refused creations
+         * and CreateWindow failed for good). */
+        /* the create structure's strings in the procedure's kind (bug: the creating API's) */
+        auto create_msg = [&](UINT m) { tt::KernelCallback kernel; return call_wndproc_from(w, m, 0, (LPARAM)&cs, unicode, MAP_CALL); };
+        if (!create_msg(WM_NCCREATE)) {
+            TT_TRACE("WM_NCCREATE returned FALSE\n");
+            w->in_create = false;
+            on_create.end();
+            destroy_window(w, DESTROY_NCCREATE_FAILED);
+            return NULL;
+        }
+        tt_imm_window_created(w);
+        update_client(w, true);
+        if (!tt_is_child(w) && !w->message_only) tt_set_last_error(0);   /* as Windows (oracle): a top-level window past WM_NCCREATE clears the error, also when WM_CREATE fails */
+        if (create_msg(WM_CREATE) == -1) { w->in_create = false; on_create.end(); destroy_window(w, DESTROY_CREATE_FAILED); return NULL; }
     }
-    /* A refused creation destroys the window as Windows does (review F2: before, the handle was only freed;
-     * children created in WM_CREATE, hot keys, properties and scroll state outlived it, and a reused handle
-     * adopted the orphans) and gives the handle back (bug: the slot stayed taken; 16384 refused creations
-     * and CreateWindow failed for good). */
-    /* the create structure's strings in the procedure's kind (bug: the creating API's) */
-    auto create_msg = [&](UINT m) { tt::KernelCallback kernel; return call_wndproc_from(w, m, 0, (LPARAM)&cs, unicode, MAP_CALL); };
-    if (!create_msg(WM_NCCREATE)) {
-        TT_TRACE("WM_NCCREATE returned FALSE\n");
-        w->in_create = false;
-        on_create.end();
-        destroy_window(w, DESTROY_NCCREATE_FAILED);
-        return NULL;
-    }
-    tt_imm_window_created(w);
-    update_client(w, true);
-    if (!tt_is_child(w) && !w->message_only) tt_set_last_error(0);   /* as Windows (oracle): a top-level window past WM_NCCREATE clears the error, also when WM_CREATE fails */
-    if (create_msg(WM_CREATE) == -1) { w->in_create = false; on_create.end(); destroy_window(w, DESTROY_CREATE_FAILED); return NULL; }
     w->in_create = false;
     on_create.end();
     if (w->destroyed) return NULL;
@@ -2716,8 +2735,16 @@ static bool compute_max_rect(tt_window *w, RECT *out)
                             default_min_track(w->style, w->exstyle, ins),
                             { tt_GetSystemMetrics(59), tt_GetSystemMetrics(60) } };
     }
-    if (!w->thread || w->thread == tt_ensure_thread()) call_wndproc(w, WM_GETMINMAXINFO, 0, (LPARAM)&mmi);
-    else send_message(h, WM_GETMINMAXINFO, 0, (LPARAM)&mmi);
+    {
+        tt::GuestScratch<MINMAXINFO> gmmi;
+        if (gmmi) {
+            tt::UnwindUndo gmmi_u(gmmi.heap ? (void *)gmmi.get() : nullptr, tt_heap_free);
+            *gmmi.get() = mmi;
+            if (!w->thread || w->thread == tt_ensure_thread()) call_wndproc(w, WM_GETMINMAXINFO, 0, (LPARAM)gmmi.get());
+            else send_message(h, WM_GETMINMAXINFO, 0, (LPARAM)gmmi.get());
+            mmi = *gmmi.get();
+        }
+    }
     if (!tt_window_get(h) || w->destroyed) return false;
     *out = (RECT){ mmi.ptMaxPosition.x, mmi.ptMaxPosition.y,
                    mmi.ptMaxPosition.x + mmi.ptMaxSize.x, mmi.ptMaxPosition.y + mmi.ptMaxSize.y };

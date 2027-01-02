@@ -8325,7 +8325,7 @@ TT_COMCTL_WRAP(TextOutWrap, "gdi32", "TextOutW", BOOL,
 /* SendNotify/SendNotifyEx (#341/#342): WM_NOTIFY to hwndTo with the NMHDR filled from hwndFrom (its control ID);
  * hwndFrom == -1 sends hdr as the caller filled it; otherwise hdr may be NULL (a local NMHDR stands in). SendNotifyEx
  * with no hwndTo notifies hwndFrom's parent. Bad pointers answer 0 instead of faulting. */
-static LRESULT send_notify(HWND to, HWND from, UINT code, PNMHDR_ *hdr)
+static inline __attribute__((always_inline)) LRESULT send_notify(HWND to, HWND from, UINT code, PNMHDR_ *hdr)
 {
     typedef LRESULT (WINAPI *send_t)(HWND, UINT, WPARAM, LPARAM);
     typedef int (WINAPI *ctrl_id_t)(HWND);
@@ -8333,17 +8333,22 @@ static LRESULT send_notify(HWND to, HWND from, UINT code, PNMHDR_ *hdr)
     send_t const send_msg = (send_t)tt_cached_builtin(&send_slot_, "user32", "SendMessageW");
     ctrl_id_t const ctrl_id = (ctrl_id_t)tt_cached_builtin(&ctrl_id_slot_, "user32", "GetDlgCtrlID");
     if (!to || !send_msg || !ctrl_id) return 0;
-    PNMHDR_ local = {};
     if (from == (HWND)(LONG_PTR)-1) {
-        if (!hdr || !tt_mem_readable(hdr, sizeof *hdr)) return 0;
-        return send_msg(to, 0x004E /* WM_NOTIFY */, hdr->idFrom, (LPARAM)hdr);
+        PNMHDR_ snap = {};
+        if (!hdr || !tt_peek_copy(&snap, hdr, sizeof snap)) return 0;
+        return send_msg(to, 0x004E /* WM_NOTIFY */, snap.idFrom, (LPARAM)hdr);
     }
-    if (hdr && !tt_mem_writable(hdr, sizeof *hdr)) return 0;
-    PNMHDR_ *nm = hdr ? hdr : &local;
-    nm->hwndFrom = from;
-    nm->idFrom = from ? (UINT_PTR)(UINT)ctrl_id(from) : 0;
-    nm->code = code;
-    return send_msg(to, 0x004E /* WM_NOTIFY */, nm->idFrom, (LPARAM)nm);
+    if (hdr) {
+        if (!tt_mem_writable(hdr, sizeof *hdr)) return 0;
+        PNMHDR_ val = { from, from ? (UINT_PTR)(UINT)ctrl_id(from) : 0, code };
+        if (!tt_poke_copy(hdr, &val, sizeof val)) return 0;
+        return send_msg(to, 0x004E /* WM_NOTIFY */, val.idFrom, (LPARAM)hdr);
+    }
+    tt::GuestScratch<PNMHDR_> local;
+    if (!local) return 0;
+    tt::UnwindUndo local_u(local.heap ? (void *)local.get() : nullptr, tt_heap_free);
+    *local.get() = { from, from ? (UINT_PTR)(UINT)ctrl_id(from) : 0, code };
+    return send_msg(to, 0x004E /* WM_NOTIFY */, local->idFrom, (LPARAM)local.get());
 }
 static WINAPI __attribute__((no_stack_protector)) LRESULT tt_SendNotify(HWND to, HWND from, UINT code, PNMHDR_ *hdr) { return send_notify(to, from, code, hdr); }
 static WINAPI __attribute__((no_stack_protector)) LRESULT tt_SendNotifyEx(HWND to, HWND from, UINT code, PNMHDR_ *hdr, BOOL unicode)

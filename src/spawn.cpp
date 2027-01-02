@@ -1100,7 +1100,10 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
             o->u.process.exited = true;
             o->u.process.wow64 = wow64;
             o->u.process.host = (e->flags & 8u) != 0;
-            if (!img_str.empty()) o->u.process.image = strdup(img_str.c_str());
+            if (!img_str.empty()) {
+                o->u.process.image = strdup(img_str.c_str());
+                if (!o->u.process.image) { tt_object_release(o); o = nullptr; break; }
+            }
             if (!sd_str.empty()) tt_object_sd_import(o, sd_str.c_str());
             process_object_list(o);
             break;
@@ -1123,7 +1126,15 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         o->u.process.pidfd = pfd; o->u.process.status = STILL_ACTIVE_;
         o->u.process.ppid = ppid;
         o->u.process.host = (e->flags & 8u) != 0;
-        if (!img_str.empty()) o->u.process.image = strdup(img_str.c_str());
+        if (!img_str.empty()) {
+            o->u.process.image = strdup(img_str.c_str());
+            if (!o->u.process.image) {
+                if (shfd >= 0) close(shfd);
+                tt_object_release(o);
+                o = nullptr;
+                break;
+            }
+        }
         if (shfd >= 0) {
             struct stat sst;
             tt_spawn_shared sh_hdr;
@@ -5028,7 +5039,10 @@ static HANDLE open_pid(DWORD pid, DWORD access, bool max, bool check, bool inher
     o->u.process.wow64 = wow64;
     o->u.process.host = scope == TT_SCOPE_HOST;
     exit_code_keep(o, std::move(ec));
-    if (!pi.image.empty()) o->u.process.image = strdup(pi.image.c_str());
+    if (!pi.image.empty()) {
+        o->u.process.image = strdup(pi.image.c_str());
+        if (!o->u.process.image) { tt_object_release(o); tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }
+    }
     process_object_list(o);
     monitor_add(o);
     return open_handle(o, access, max, check, inherit);
@@ -7108,7 +7122,10 @@ static tt_object *member_object(pid_t pid)
     o->u.process.pidfd = fd; o->u.process.status = STILL_ACTIVE_; o->u.process.ppid = (pid_t)pi.ppid;
     o->u.process.wow64 = pi.wow64;
     exit_code_keep(o, std::move(ec));
-    if (!pi.image.empty()) o->u.process.image = strdup(pi.image.c_str());
+    if (!pi.image.empty()) {
+        o->u.process.image = strdup(pi.image.c_str());
+        if (!o->u.process.image) { tt_object_release(o); return nullptr; }
+    }
     process_object_list(o);
     monitor_add(o);
     return o;

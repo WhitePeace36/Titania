@@ -885,6 +885,7 @@ HANDLE tt_comm_open(const char *wpath, DWORD access, DWORD flags)
     o->u.file.access = 0x120089u | (wr ? 0x120116u : 0);
     o->u.file.comm = c;
     c->obj = o;
+    if (!o->u.file.path) { comm_ioctl(fd, TIOCNXCL); tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 64 << 10);
     c->th_started = c->wake >= 0 && pthread_create(&c->th, &a, engine, c) == 0;
     pthread_attr_destroy(&a);

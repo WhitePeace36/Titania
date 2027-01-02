@@ -2539,7 +2539,7 @@ static WINAPI BOOL tt_TranslateMDISysAccel(HWND h, void *msg)
 static WINAPI BOOL exit_windows_collect(HWND h, LPARAM lp)
 {
     auto *list = reinterpret_cast<std::vector<HWND> *>(lp);
-    if (tt_window_get(h)) list->push_back(h);
+    if (tt_window_get(h) && tt::try_vec_grow(*list, list->size() + 1u)) list->push_back(h);
     return TRUE;
 }
 static WINAPI BOOL tt_ExitWindowsEx(UINT flags, DWORD reason)
@@ -2556,8 +2556,9 @@ static WINAPI BOOL tt_ExitWindowsEx(UINT flags, DWORD reason)
     }
     U32(BOOL (WINAPI *)(BOOL (WINAPI *)(HWND, LPARAM), LPARAM), EnumWindows);
     U32(LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM, UINT, UINT, DWORD_PTR *), SendMessageTimeoutW);
-    std::vector<HWND> tops;
-    if (EnumWindows_) EnumWindows_(exit_windows_collect, (LPARAM)&tops);
+    tt::BoxVec<HWND> tops;
+    if (!tops.v) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (EnumWindows_) EnumWindows_(exit_windows_collect, (LPARAM)tops.v);
 
     bool force = (flags & 0x04u /* EWX_FORCE */) != 0;
     bool is_logoff = (flags & (0x01u | 0x02u | 0x08u)) == 0;
@@ -2565,18 +2566,19 @@ static WINAPI BOOL tt_ExitWindowsEx(UINT flags, DWORD reason)
                     (force ? (LPARAM)0x40000000u /* ENDSESSION_CRITICAL */ : 0);
 
     if (!force && SendMessageTimeoutW_) {
-        std::vector<HWND> queried;
+        tt::BoxVec<HWND> queried;
+        if (!queried.v) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         tt::GuestScratch<DWORD_PTR> res;
         if (!res) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         tt::UnwindUndo res_undo(res.heap ? res.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
-        for (HWND h : tops) {
+        for (HWND h : *tops.v) {
             if (!tt_window_get(h)) continue;
             *res.get() = 1;
             LRESULT ok = SendMessageTimeoutW_(h, 0x0011 /* WM_QUERYENDSESSION */, 0, end_lp,
                                               0x0002 /* SMTO_ABORTIFHUNG */, 5000, res.get());
-            queried.push_back(h);
+            if (tt::try_vec_grow(*queried.v, queried.v->size() + 1u)) queried.v->push_back(h);
             if (!ok || *res.get() == 0) {
-                for (HWND qh : queried) {
+                for (HWND qh : *queried.v) {
                     if (!tt_window_get(qh)) continue;
                     SendMessageTimeoutW_(qh, 0x0016 /* WM_ENDSESSION */, FALSE, end_lp,
                                          0x0002 /* SMTO_ABORTIFHUNG */, 5000, nullptr);
@@ -2589,7 +2591,7 @@ static WINAPI BOOL tt_ExitWindowsEx(UINT flags, DWORD reason)
         res_undo.end();
     }
     if (SendMessageTimeoutW_) {
-        for (HWND h : tops) {
+        for (HWND h : *tops.v) {
             if (!tt_window_get(h)) continue;
             SendMessageTimeoutW_(h, 0x0016 /* WM_ENDSESSION */, TRUE, end_lp,
                                  0x0002 /* SMTO_ABORTIFHUNG */, 5000, nullptr);

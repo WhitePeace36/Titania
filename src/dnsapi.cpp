@@ -4220,14 +4220,19 @@ WINAPI DWORD mdns_query_worker_thread(void *p)
         tt::UnwindUndo u_cb([&]() { return prev = sd_in_cb_op.get(); }, [](void *x) { sd_in_cb_op.set(x); }, /*at_end=*/false);
         sd_in_cb_op.set(op);
         if (cb && tt_code_callable((const void *)cb)) {
-            DNS_QUERY_RESULT_ qr = {};
-            qr.Version = DNS_QUERY_RESULTS_VERSION1_;
-            qr.QueryStatus = 0;
-            qr.QueryOptions = opts;
-            qr.pQueryRecords = recs;
-            qr.Reserved = nullptr;
-            tt::AppCall app;
-            cb(ctx, h, &qr);
+            tt::GuestScratch<DNS_QUERY_RESULT_> qr;
+            if (qr) {
+                tt::UnwindUndo qr_u(qr.heap ? (void *)qr.get() : nullptr, tt_heap_free);
+                qr->Version = DNS_QUERY_RESULTS_VERSION1_;
+                qr->QueryStatus = 0;
+                qr->QueryOptions = opts;
+                qr->pQueryRecords = recs;
+                qr->Reserved = nullptr;
+                tt::AppCall app;
+                cb(ctx, h, qr.get());
+            } else {
+                free_list(recs);
+            }
         } else {
             free_list(recs);
         }

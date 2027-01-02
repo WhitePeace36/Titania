@@ -8,6 +8,7 @@
 #include "util/rwlock.h"
 #include "util/traced.h"
 #include "util/try_alloc.h"
+#include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include <unordered_map>
 #include <unordered_set>
@@ -21,6 +22,16 @@ void collect_owned_windows(tt_window *owner, std::vector<HWND> &out);
 bool promote_topmost_owner(tt_window *ow, tt_window *topmost);
 }
 extern "C" void tt_user32_send_windowposchanged(tt_window *w, UINT flags);
+static __attribute__((noinline)) void send_wp_changing(tt_window *w, HWND h, WINDOWPOS *wp, bool same_only = false)
+{
+    tt::GuestScratch<WINDOWPOS> gwp;
+    if (!gwp) return;
+    tt::UnwindUndo gwp_u(gwp.heap ? (void *)gwp.get() : nullptr, tt_heap_free);
+    *gwp.get() = *wp;
+    if (same_only || !w->thread || w->thread == tt_ensure_thread()) call_wndproc(w, WM_WINDOWPOSCHANGING, 0, (LPARAM)gwp.get());
+    else send_message(h, WM_WINDOWPOSCHANGING, 0, (LPARAM)gwp.get());
+    *wp = *gwp.get();
+}
 extern "C" void tt_gdi_window_resized(HWND hwnd);
 static struct tt_wl_window *gl_ancestor_wl(tt_window *w)
 {
@@ -753,8 +764,7 @@ static WINAPI __attribute__((noinline)) BOOL set_window_pos_core(HWND h, HWND af
                 RECT owr = tt_rect_load(&ow->rect);
                 WINDOWPOS owp = { oh, NULL, owr.left, owr.top, owr.right - owr.left, owr.bottom - owr.top,
                                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE };
-                if (!ow->thread || ow->thread == tt_ensure_thread()) call_wndproc(ow, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
-                else send_message(oh, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
+                send_wp_changing(ow, oh, &owp);
             }
         }
     };
@@ -783,10 +793,7 @@ static WINAPI __attribute__((noinline)) BOOL set_window_pos_core(HWND h, HWND af
     }
     WINDOWPOS wp = { h, after, x, y, cx, cy, flags };
     if (!skip_changing) {
-        if (!(flags & 0x0400 /* SWP_NOSENDCHANGING */)) {
-            if (!w->thread || w->thread == tt_ensure_thread()) call_wndproc(w, WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
-            else send_message(h, WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
-        }
+        if (!(flags & 0x0400 /* SWP_NOSENDCHANGING */)) send_wp_changing(w, h, &wp);
         if (!tt_window_get(h) || w->destroyed) return TRUE;
         x = wp.x; y = wp.y; cx = wp.cx; cy = wp.cy; flags = wp.flags;
     }
@@ -799,8 +806,7 @@ static WINAPI __attribute__((noinline)) BOOL set_window_pos_core(HWND h, HWND af
                 WINDOWPOS owp = { ow->hwnd, NULL, ow->rect.left, ow->rect.top,
                                   ow->rect.right - ow->rect.left, ow->rect.bottom - ow->rect.top,
                                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE };
-                if (!ow->thread || ow->thread == tt_ensure_thread()) call_wndproc(ow, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
-                else send_message(ow->hwnd, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
+                send_wp_changing(ow, ow->hwnd, &owp);
                 if (!tt_window_get(h) || w->destroyed) return TRUE;
             }
         }
@@ -950,8 +956,7 @@ static WINAPI __attribute__((noinline)) BOOL set_window_pos_core(HWND h, HWND af
             HWND next_own = ow->owner;
             WINDOWPOS owp = { oh, NULL, ow->rect.left, ow->rect.top, ow->rect.right - ow->rect.left, ow->rect.bottom - ow->rect.top,
                               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE };
-            if (!ow->thread || ow->thread == tt_ensure_thread()) call_wndproc(ow, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
-            else send_message(oh, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
+            send_wp_changing(ow, oh, &owp);
             if (!tt_window_get(h) || w->destroyed) return TRUE;
             tt_window *pw = tt_window_get(prev_h);
             if ((ow = tt_window_get(oh)) && !ow->destroyed && pw && !pw->destroyed) {
@@ -1190,8 +1195,7 @@ BOOL tt_user32::end_defer_window_pos_batch(dwp_entry *entries, size_t count)
                     if (tt_window *ow = tt_window_get(oh); ow && !ow->destroyed) {
                         WINDOWPOS owp = { oh, NULL, ow->rect.left, ow->rect.top, ow->rect.right - ow->rect.left, ow->rect.bottom - ow->rect.top,
                                           SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE };
-                        if (!ow->thread || ow->thread == tt_ensure_thread()) call_wndproc(ow, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
-                        else send_message(oh, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
+                        send_wp_changing(ow, oh, &owp);
                     }
                 }
             }
@@ -1200,10 +1204,7 @@ BOOL tt_user32::end_defer_window_pos_batch(dwp_entry *entries, size_t count)
         int x = std::clamp(e.x, -32768, 32767), y = std::clamp(e.y, -32768, 32767);
         int cx = std::clamp(e.cx, 0, 32767), cy = std::clamp(e.cy, 0, 32767);
         WINDOWPOS wp = { h, after, x, y, cx, cy, flags };
-        if (!(flags & 0x0400u /* SWP_NOSENDCHANGING */)) {
-            if (!w->thread || w->thread == tt_ensure_thread()) call_wndproc(w, WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
-            else send_message(h, WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
-        }
+        if (!(flags & 0x0400u /* SWP_NOSENDCHANGING */)) send_wp_changing(w, h, &wp);
         if (!(w = tt_window_get(h)) || w->destroyed) { st[i].skip = true; continue; }
         e.after = wp.hwndInsertAfter; e.x = wp.x; e.y = wp.y; e.cx = wp.cx; e.cy = wp.cy; e.flags = wp.flags;
         if (!(e.flags & SWP_NOZORDER) && !(e.flags & 0x0200u /* SWP_NOOWNERZORDER */) &&
@@ -1214,8 +1215,7 @@ BOOL tt_user32::end_defer_window_pos_batch(dwp_entry *entries, size_t count)
                 WINDOWPOS owp = { ow->hwnd, NULL, ow->rect.left, ow->rect.top,
                                   ow->rect.right - ow->rect.left, ow->rect.bottom - ow->rect.top,
                                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE };
-                if (!ow->thread || ow->thread == tt_ensure_thread()) call_wndproc(ow, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
-                else send_message(ow->hwnd, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
+                send_wp_changing(ow, ow->hwnd, &owp);
                 if (!(w = tt_window_get(h)) || w->destroyed) { st[i].skip = true; continue; }
             }
         }
@@ -1299,8 +1299,7 @@ void tt_set_window_pos_rgn(HWND h, bool redraw)
     if (!w || w->destroyed) return;
     UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | 0x1800u | (redraw ? 0u : (UINT)SWP_NOREDRAW);
     WINDOWPOS wp = { h, NULL, 0, 0, 0, 0, flags };
-    if (!w->thread || w->thread == tt_ensure_thread()) call_wndproc(w, WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
-    else send_message(h, WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
+    send_wp_changing(w, h, &wp);
     if (!(w = tt_window_get(h)) || w->destroyed) return;
     RECT old_rect = tt_rect_load(&w->rect), old_client = tt_rect_load(&w->client);
     WINDOWPOS ncp_wp = { h, wp.hwndInsertAfter, old_rect.left, old_rect.top,
@@ -1739,7 +1738,7 @@ retry:
         WINDOWPOS nwp = { nw->hwnd, NULL, nw->rect.left, nw->rect.top,
                           nw->rect.right - nw->rect.left, nw->rect.bottom - nw->rect.top,
                           SWP_NOMOVE | SWP_NOSIZE };
-        call_wndproc(nw, WM_WINDOWPOSCHANGING, 0, (LPARAM)&nwp);
+        send_wp_changing(nw, nw->hwnd, &nwp, true);
         nw = tt_window_get(nh);
         if (!nw || nw->destroyed || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != nh) return;
         if (nw->owner) {
@@ -1748,7 +1747,7 @@ retry:
                 WINDOWPOS owp = { ow->hwnd, NULL, ow->rect.left, ow->rect.top,
                                   ow->rect.right - ow->rect.left, ow->rect.bottom - ow->rect.top,
                                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE };
-                call_wndproc(ow, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
+                send_wp_changing(ow, ow->hwnd, &owp, true);
                 nw = tt_window_get(nh);
                 if (!nw || nw->destroyed || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != nh) return;
             }
@@ -2584,8 +2583,7 @@ static HWND set_focus_sysv(HWND h)
                     WINDOWPOS twp = { top_h, NULL, top->rect.left, top->rect.top,
                                       top->rect.right - top->rect.left, top->rect.bottom - top->rect.top,
                                       SWP_NOMOVE | SWP_NOSIZE };
-                    if (!top->thread || top->thread == tt_ensure_thread()) call_wndproc(top, WM_WINDOWPOSCHANGING, 0, (LPARAM)&twp);
-                    else send_message(top_h, WM_WINDOWPOSCHANGING, 0, (LPARAM)&twp);
+                    send_wp_changing(top, top_h, &twp);
                     top = tt_window_get(top_h);
                     if (!top || top->destroyed) return NULL;
                 }
@@ -3586,9 +3584,18 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         struct err_guard { DWORD e; ~err_guard() { tt_set_last_error(e); } } eg{ tt_get_last_error() };
         /* a top-level window keeps WS_CLIPSIBLINGS: Windows does not let it be reset (review F4) */
         if (!w->parent && !w->message_only) v |= 0x04000000 /* WS_CLIPSIBLINGS */;
-        struct { DWORD styleOld, styleNew; } ss = { (DWORD)old, (DWORD)v };
+        struct StyleStruct { DWORD styleOld, styleNew; };
+        StyleStruct ss = { (DWORD)old, (DWORD)v };
         /* Windows sends WM_STYLECHANGING and WM_STYLECHANGED also when the value stays (Wine user32/comctl32) */
-        send_message(h, 0x007C /* WM_STYLECHANGING */, (WPARAM)GWL_STYLE, (LPARAM)&ss);
+        {
+            tt::GuestScratch<StyleStruct> gss;
+            if (gss) {
+                tt::UnwindUndo gss_u(gss.heap ? (void *)gss.get() : nullptr, tt_heap_free);
+                *gss.get() = ss;
+                send_message(h, 0x007C /* WM_STYLECHANGING */, (WPARAM)GWL_STYLE, (LPARAM)gss.get());
+                ss = *gss.get();
+            }
+        }
         w = tt_window_get(h);
         if (!w) return old;
         if (!w->parent && !w->message_only) ss.styleNew |= 0x04000000 /* WS_CLIPSIBLINGS */;
@@ -3667,17 +3674,29 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         sync_toplevel(w); embed_sync(w);   /* WS_CHILD under another process's window: embedded now (or no more) */
         if ((changed & (WS_DISABLED | WS_VISIBLE)) || memcmp(&old_client, &cur_client, sizeof old_client)) tt_xembed_relayout();
         if ((w = tt_window_get(h))) {
-            ss.styleOld = (DWORD)old;
-            ss.styleNew = w->style;
-            send_message(h, 0x007D /* WM_STYLECHANGED */, (WPARAM)GWL_STYLE, (LPARAM)&ss);
+            tt::GuestScratch<StyleStruct> gss;
+            if (gss) {
+                tt::UnwindUndo gss_u(gss.heap ? (void *)gss.get() : nullptr, tt_heap_free);
+                *gss.get() = { (DWORD)old, w->style };
+                send_message(h, 0x007D /* WM_STYLECHANGED */, (WPARAM)GWL_STYLE, (LPARAM)gss.get());
+            }
         }
         break;
     }
     case GWL_EXSTYLE: {
         struct err_guard { DWORD e; ~err_guard() { tt_set_last_error(e); } } eg{ tt_get_last_error() };
         DWORD o = w->exstyle;
-        struct { DWORD styleOld, styleNew; } ss = { o, (DWORD)v };
-        send_message(h, 0x007C /* WM_STYLECHANGING */, (WPARAM)GWL_EXSTYLE, (LPARAM)&ss);
+        struct StyleStruct { DWORD styleOld, styleNew; };
+        StyleStruct ss = { o, (DWORD)v };
+        {
+            tt::GuestScratch<StyleStruct> gss;
+            if (gss) {
+                tt::UnwindUndo gss_u(gss.heap ? (void *)gss.get() : nullptr, tt_heap_free);
+                *gss.get() = ss;
+                send_message(h, 0x007C /* WM_STYLECHANGING */, (WPARAM)GWL_EXSTYLE, (LPARAM)gss.get());
+                ss = *gss.get();
+            }
+        }
         w = tt_window_get(h);
         if (!w) return old;
         DWORD cur_o = w->exstyle;
@@ -3726,9 +3745,12 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         tt_layered_exstyle(w, cur_o);
         if (diff & (0x20u /* WS_EX_TRANSPARENT */ | 0x80000u /* WS_EX_LAYERED */)) embed_sync(w);
         if ((w = tt_window_get(h))) {
-            ss.styleOld = cur_o;
-            ss.styleNew = w->exstyle;
-            send_message(h, 0x007D /* WM_STYLECHANGED */, (WPARAM)GWL_EXSTYLE, (LPARAM)&ss);
+            tt::GuestScratch<StyleStruct> gss;
+            if (gss) {
+                tt::UnwindUndo gss_u(gss.heap ? (void *)gss.get() : nullptr, tt_heap_free);
+                *gss.get() = { cur_o, w->exstyle };
+                send_message(h, 0x007D /* WM_STYLECHANGED */, (WPARAM)GWL_EXSTYLE, (LPARAM)gss.get());
+            }
         }
         if (nrb) { eg.e = ERROR_INVALID_PARAMETER; return 0; }
         break;

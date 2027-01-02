@@ -14,6 +14,8 @@
 #include "ui.h"
 #include "controls_ref.h"
 #include "util/filetime.h"
+#include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include <algorithm>
 #include <cstdio>
 #include <vector>
@@ -620,7 +622,7 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 out[1].wYear = (WORD)ey; out[1].wMonth = (WORD)em; out[1].wDay = (WORD)ld;
                 out[1].wDayOfWeek = (WORD)day_of_week(ey, em, ld);
             }
-            memcpy((void *)lp, out, sizeof out);
+            if (!tt_poke_copy((void *)lp, out, sizeof out)) return 0;
         }
         return count;
     }
@@ -628,9 +630,13 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (!(mc_style(m) & MCS_DAYSTATE) || !lp) return FALSE;
         int need = visible_months(m) + 2;
         if (wp != (WPARAM)need) return FALSE;
-        if (!tt_mem_readable((const void *)lp, (size_t)need * sizeof(DWORD))) return FALSE;
-        m->day_states.resize((size_t)need);
-        memcpy(m->day_states.data(), (const void *)lp, (size_t)need * sizeof(DWORD));
+        size_t bytes = (size_t)need * sizeof(DWORD);
+        if (!tt_mem_readable((const void *)lp, bytes)) return FALSE;
+        std::vector<DWORD> tmp;
+        if (!tt::try_vec_grow(tmp, (size_t)need)) return FALSE;
+        tmp.resize((size_t)need);
+        if (!tt_peek_copy(tmp.data(), (const void *)lp, bytes)) return FALSE;
+        m->day_states.swap(tmp);
         invalidate(h);
         return TRUE;
     }
@@ -638,7 +644,7 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (!lp || !tt_mem_writable((void *)lp, sizeof(RECT))) return FALSE;
         compute_metrics(m);
         RECT r = { 0, 0, m->cal_w, m->cal_h + m->today_h };
-        memcpy((void *)lp, &r, sizeof r);
+        if (!tt_poke_copy((void *)lp, &r, sizeof r)) return FALSE;
         return TRUE;
     }
     case 0x100A: {   /* MCM_SETCOLOR */

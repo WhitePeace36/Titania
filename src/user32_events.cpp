@@ -342,8 +342,12 @@ static void move_size_loop(HWND h, int wmsz, LPARAM start_lp)
     if (!top || top != w || (is_resize && !(w->style & 0x00040000 /* WS_THICKFRAME */))) return;
     if (w->maximized || w->fullscreen) return;
     if (hooked(WH_CBT_)) {
-        RECT r = w->rect;   /* (what a hook changes of it has no effect: the compositor places the window) */
-        if (call_hooks(WH_CBT_, HCBT_MOVESIZE_, (WPARAM)h, (LPARAM)&r)) return;
+        tt::GuestScratch<RECT> r;
+        if (r) {
+            tt::UnwindUndo r_u(r.heap ? (void *)r.get() : nullptr, tt_heap_free);
+            *r.get() = w->rect;   /* (what a hook changes of it has no effect: the compositor places the window) */
+            if (call_hooks(WH_CBT_, HCBT_MOVESIZE_, (WPARAM)h, (LPARAM)r.get())) return;
+        }
         w = tt_window_get(h);
         top = top_window(w);
         if (!top || top != w || w->destroyed) return;
@@ -696,8 +700,12 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
     case 0x004D: {   /* WM_KEYF1 */
         struct HelpInfo { UINT cbSize; int iContextType, iCtrlId; HANDLE hItemHandle; DWORD_PTR dwContextId; POINT MousePos; };
         static_assert(sizeof(HelpInfo) == (TT_64 ? 40 : 28), "HELPINFO ABI");
-        HelpInfo hi = { sizeof(HelpInfo), 1 /* HELPINFO_WINDOW */, w ? (int)(intptr_t)w->id : 0, h, 0, cursor_pos_get() };
-        send_message(h, 0x0053 /* WM_HELP */, 0, (LPARAM)&hi);
+        tt::GuestScratch<HelpInfo> hi;
+        if (hi) {
+            tt::UnwindUndo hi_u(hi.heap ? (void *)hi.get() : nullptr, tt_heap_free);
+            *hi.get() = { sizeof(HelpInfo), 1 /* HELPINFO_WINDOW */, w ? (int)(intptr_t)w->id : 0, h, 0, cursor_pos_get() };
+            send_message(h, 0x0053 /* WM_HELP */, 0, (LPARAM)hi.get());
+        }
         return 0;
     }
     case WM_SYSKEYDOWN:
@@ -796,7 +804,15 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
                 MINMAXINFO mmi = { { 0, 0 }, { maxr.right - maxr.left, maxr.bottom - maxr.top }, { maxr.left, maxr.top },
                                    default_min_track(w->style, w->exstyle, max_ins),
                                    { tt_GetSystemMetrics(59 /* SM_CXMAXTRACK */), tt_GetSystemMetrics(60 /* SM_CYMAXTRACK */) } };
-                send_message(h, WM_GETMINMAXINFO, 0, (LPARAM)&mmi);
+                {
+                    tt::GuestScratch<MINMAXINFO> gmmi;
+                    if (gmmi) {
+                        tt::UnwindUndo gmmi_u(gmmi.heap ? (void *)gmmi.get() : nullptr, tt_heap_free);
+                        *gmmi.get() = mmi;
+                        send_message(h, WM_GETMINMAXINFO, 0, (LPARAM)gmmi.get());
+                        mmi = *gmmi.get();
+                    }
+                }
                 if (tt_window *w2 = tt_window_get(h); w2 && !w2->minimized && tt_peek_copy(&pos, (const void *)lp, sizeof pos)) {
                     tool_min_track(w2->style, w2->exstyle, &mmi.ptMinTrackSize);
                     if (pos.cx > mmi.ptMaxTrackSize.x) pos.cx = mmi.ptMaxTrackSize.x;
@@ -1217,8 +1233,15 @@ static bool key_injected[256];   /* down by SendInput: no compositor tells of it
 static void cbt_focus_note(void *h)
 {
     if (!hooked(WH_CBT_) || !tt_window_get((HWND)h)) return;
-    struct { BOOL mouse; HWND active; } a = { FALSE, NULL };
-    call_hooks(WH_CBT_, HCBT_ACTIVATE_, (WPARAM)h, (LPARAM)&a);
+    {
+        struct CbtAct { BOOL mouse; HWND active; };
+        tt::GuestScratch<CbtAct> a;
+        if (a) {
+            tt::UnwindUndo a_u(a.heap ? (void *)a.get() : nullptr, tt_heap_free);
+            *a.get() = { FALSE, NULL };
+            call_hooks(WH_CBT_, HCBT_ACTIVATE_, (WPARAM)h, (LPARAM)a.get());
+        }
+    }
     call_hooks(WH_CBT_, HCBT_SETFOCUS_, (WPARAM)focus_hwnd, 0);
 }
 static tt_window *alive(tt_window *w) { return w && !__atomic_load_n(&w->destroyed, __ATOMIC_SEQ_CST) ? w : NULL; }

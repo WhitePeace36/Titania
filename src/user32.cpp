@@ -8,6 +8,7 @@
 #include "util/guest_copy.h"
 #include "util/keep_errno.h"
 #include "util/try_alloc.h"
+#include "util/unwind_undo.h"
 #include "monitor_list.h"
 #include "nls.h"
 #include <unordered_map>
@@ -1963,26 +1964,38 @@ void tt_user32::update_client(tt_window *w, bool ask, bool use_params,
         if (use_params) {
             RECT prev_r = old_rect ? *old_rect : r;
             RECT prev_c = old_client ? *old_client : tt_rect_load(&w->client);
-            WINDOWPOS local_wp;
-            if (wp) local_wp = *wp;
-            else local_wp = { w->hwnd, NULL, r.left, r.top,
-                              r.right - r.left, r.bottom - r.top,
-                              SWP_NOZORDER | SWP_NOACTIVATE };
-            NCCALCSIZE_PARAMS_ p = {
-                { r, prev_r, { prev_r.left + prev_c.left, prev_r.top + prev_c.top,
-                               prev_r.left + prev_c.right, prev_r.top + prev_c.bottom } },
-                &local_wp
-            };
-            send_message(w->hwnd, WM_NCCALCSIZE, TRUE, (LPARAM)&p);
-            r = p.rgrc[0];
+            struct nc_scratch { NCCALCSIZE_PARAMS_ p; WINDOWPOS wp; };
+            tt::GuestScratch<nc_scratch> ns;
+            if (ns) {
+                tt::UnwindUndo ns_u(ns.heap ? (void *)ns.get() : nullptr, tt_heap_free);
+                if (wp) ns->wp = *wp;
+                else ns->wp = { w->hwnd, NULL, r.left, r.top,
+                                r.right - r.left, r.bottom - r.top,
+                                SWP_NOZORDER | SWP_NOACTIVATE };
+                ns->p = {
+                    { r, prev_r, { prev_r.left + prev_c.left, prev_r.top + prev_c.top,
+                                   prev_r.left + prev_c.right, prev_r.top + prev_c.bottom } },
+                    &ns->wp
+                };
+                send_message(w->hwnd, WM_NCCALCSIZE, TRUE, (LPARAM)&ns->p);
+                r = ns->p.rgrc[0];
+            } else {
+                nc_calc(w, w->style, w->exstyle, &r);
+            }
         } else {
             LONG ox = 0, oy = 0;
             if (tt_is_child(w) && w->parent) {
                 if (tt_window *pw = tt_window_get(w->parent)) client_origin(pw, &ox, &oy);
             }
-            RECT sr = { r.left + ox, r.top + oy, r.right + ox, r.bottom + oy };
-            send_message(w->hwnd, WM_NCCALCSIZE, FALSE, (LPARAM)&sr);
-            r = { sr.left - ox, sr.top - oy, sr.right - ox, sr.bottom - oy };
+            tt::GuestScratch<RECT> sr;
+            if (sr) {
+                tt::UnwindUndo sr_u(sr.heap ? (void *)sr.get() : nullptr, tt_heap_free);
+                *sr.get() = { r.left + ox, r.top + oy, r.right + ox, r.bottom + oy };
+                send_message(w->hwnd, WM_NCCALCSIZE, FALSE, (LPARAM)sr.get());
+                r = { sr->left - ox, sr->top - oy, sr->right - ox, sr->bottom - oy };
+            } else {
+                nc_calc(w, w->style, w->exstyle, &r);
+            }
         }
     } else nc_calc(w, w->style, w->exstyle, &r);
     if (w->destroyed) return;
@@ -2260,11 +2273,14 @@ extern "C" void tt_user32_send_windowposchanged(tt_window *w, UINT flags)
                    w->hwnd, (long)w->rect.left, (long)w->rect.top, (long)w->rect.right, (long)w->rect.bottom,
                    (long)cw, (long)ch, (unsigned)w->style, (int)w->minimized, (int)w->maximized);
     }
-    WINDOWPOS wp = { w->hwnd, NULL, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top, flags };
+    tt::GuestScratch<WINDOWPOS> wp;
+    if (!wp) return;
+    tt::UnwindUndo wp_u(wp.heap ? (void *)wp.get() : nullptr, tt_heap_free);
+    *wp.get() = { w->hwnd, NULL, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top, flags };
     if (!w->thread || w->thread == tt_ensure_thread())
-        call_wndproc(w, WM_WINDOWPOSCHANGED, 0, (LPARAM)&wp);
+        call_wndproc(w, WM_WINDOWPOSCHANGED, 0, (LPARAM)wp.get());
     else
-        send_message(w->hwnd, WM_WINDOWPOSCHANGED, 0, (LPARAM)&wp);
+        send_message(w->hwnd, WM_WINDOWPOSCHANGED, 0, (LPARAM)wp.get());
 }
 
 void tt_user32::send_size_move(tt_window *w)

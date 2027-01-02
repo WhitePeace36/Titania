@@ -1710,10 +1710,12 @@ HANDLE image_handle(int fd)
     std::string path;
     snprintf(lp, sizeof lp, "/proc/self/fd/%d", fd);
     bool have_path = tt_readlink_str(lp, path);
+    char *path_dup = have_path ? strdup(path.c_str()) : NULL;
+    if (have_path && !path_dup) { close(fd); return NULL; }
     tt_object *o = tt_object_new(TT_OBJ_FILE);
-    if (!o) { close(fd); return NULL; }
+    if (!o) { free(path_dup); close(fd); return NULL; }
     o->u.file.fd = fd;
-    o->u.file.path = have_path ? strdup(path.c_str()) : NULL;
+    o->u.file.path = path_dup;
     o->u.file.access = 0x120089;   /* FILE_GENERIC_READ */
     HANDLE h = tt_handle_alloc(o);
     if (!h) tt_object_release(o);

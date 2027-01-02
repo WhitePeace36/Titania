@@ -248,10 +248,13 @@ static LRESULT call_create_hook(tt_hook *h, int code, WPARAM wp, LPARAM lp)
 {
     CBT_CREATEWND_ *c = (CBT_CREATEWND_ *)lp;
     return translate(tt_window_get((HWND)wp), WM_NCCREATE, 0, (LPARAM)c->lpcs, h->unicode, MAP_CALL, [&](UINT, WPARAM, LPARAM cs) {
-        CBT_CREATEWND_ t = { (xl_cs *)cs, c->hwndInsertAfter };
-        LRESULT r = h->fn(code, wp, (LPARAM)&t);
-        c->hwndInsertAfter = t.hwndInsertAfter;
-        if (t.lpcs && t.lpcs != c->lpcs) { c->lpcs->x = t.lpcs->x; c->lpcs->y = t.lpcs->y; c->lpcs->cx = t.lpcs->cx; c->lpcs->cy = t.lpcs->cy; }
+        tt::GuestScratch<CBT_CREATEWND_> t;
+        if (!t) return (LRESULT)0;
+        tt::UnwindUndo t_u(t.heap ? (void *)t.get() : nullptr, tt_heap_free);
+        *t.get() = { (xl_cs *)cs, c->hwndInsertAfter };
+        LRESULT r = h->fn(code, wp, (LPARAM)t.get());
+        c->hwndInsertAfter = t->hwndInsertAfter;
+        if (t->lpcs && t->lpcs != c->lpcs) { c->lpcs->x = t->lpcs->x; c->lpcs->y = t->lpcs->y; c->lpcs->cx = t->lpcs->cx; c->lpcs->cy = t->lpcs->cy; }
         return r;
     });
 }
@@ -262,9 +265,13 @@ static __attribute__((noinline)) LRESULT hook_invoke(tt_hook *h, int code, WPARA
 {
     if (__builtin_expect(hooked(WH_DEBUG_), 0) && h->id != WH_DEBUG_) {
         tt_thread *me = tt_ensure_thread();
-        DEBUGHOOKINFO_ dhi = { tt_win_id(me->tid), h->owner ? tt_win_id(h->owner->tid) : 0, lp, wp, code };
-        LRESULT dbg_r = call_hooks(WH_DEBUG_, 0 /* HC_ACTION */, (WPARAM)h->id, (LPARAM)&dhi, true);
-        if (dbg_r != 0) { hook_put_disarm(h, h_undo); return 0; }
+        tt::GuestScratch<DEBUGHOOKINFO_> dhi;
+        if (dhi) {
+            tt::UnwindUndo dhi_u(dhi.heap ? (void *)dhi.get() : nullptr, tt_heap_free);
+            *dhi.get() = { tt_win_id(me->tid), h->owner ? tt_win_id(h->owner->tid) : 0, lp, wp, code };
+            LRESULT dbg_r = call_hooks(WH_DEBUG_, 0 /* HC_ACTION */, (WPARAM)h->id, (LPARAM)dhi.get(), true);
+            if (dbg_r != 0) { hook_put_disarm(h, h_undo); return 0; }
+        }
     }
     tt_undo_left_below();
     uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
@@ -1064,14 +1071,22 @@ WINAPI __attribute__((noinline)) LRESULT tt_user32::call_wndproc_hooked(tt_windo
     HWND h = w->hwnd;
     bool was_gone = w->destroyed;
     if (hooked(WH_CALLWNDPROC_)) {
-        CWPSTRUCT_ c = { lp, wp, m, h };
-        call_hooks(WH_CALLWNDPROC_, 0 /* HC_ACTION */, !same_thread, (LPARAM)&c);
+        tt::GuestScratch<CWPSTRUCT_> c;
+        if (c) {
+            tt::UnwindUndo c_u(c.heap ? (void *)c.get() : nullptr, tt_heap_free);
+            *c.get() = { lp, wp, m, h };
+            call_hooks(WH_CALLWNDPROC_, 0 /* HC_ACTION */, !same_thread, (LPARAM)c.get());
+        }
         if (w->destroyed && !was_gone) return 0;
     }
     LRESULT r = from ? call_wndproc_from_nohook(w, m, wp, lp, from == 2, slot) : w->proc ? call_proc_in_ctx(w, w->proc, h, m, wp, lp) : 0;
     if (hooked(WH_CALLWNDPROCRET_) && (same_thread || !(tt_user_in_send_message_ex(NULL) & 0x8u /* ISMEX_REPLIED */))) {
-        CWPRETSTRUCT_ c = { r, lp, wp, m, h };
-        call_hooks(WH_CALLWNDPROCRET_, 0, !same_thread, (LPARAM)&c);
+        tt::GuestScratch<CWPRETSTRUCT_> c;
+        if (c) {
+            tt::UnwindUndo c_u(c.heap ? (void *)c.get() : nullptr, tt_heap_free);
+            *c.get() = { r, lp, wp, m, h };
+            call_hooks(WH_CALLWNDPROCRET_, 0, !same_thread, (LPARAM)c.get());
+        }
     }
     return r;
 }
@@ -1080,12 +1095,16 @@ WINAPI __attribute__((noinline)) LRESULT tt_user32::call_wndproc_hooked(tt_windo
 __attribute__((noinline)) bool tt_user32::mouse_hook_eats(const MSG *m, LRESULT ht, bool remove, LPARAM extra, const MSG *orig, bool *queued)
 {
     UINT client = m->message < WM_MOUSEMOVE ? m->message - 0x00A0 + WM_MOUSEMOVE : m->message;   /* WM_NC... -> its client form */
-    MOUSEHOOKSTRUCTEX_ s = { m->pt, m->hwnd, (UINT)ht, (ULONG_PTR)extra, client >= WM_MOUSEWHEEL ? (DWORD)m->wParam & 0xFFFF0000 : 0 };
-    MOUSEHOOKSTRUCTEX_ skipped = s;   /* (the hook may write into its copy) */
+    MOUSEHOOKSTRUCTEX_ init = { m->pt, m->hwnd, (UINT)ht, (ULONG_PTR)extra, client >= WM_MOUSEWHEEL ? (DWORD)m->wParam & 0xFFFF0000 : 0 };
     UINT msg = m->message;
-    if (!call_hooks(WH_MOUSE_, remove ? 0 /* HC_ACTION */ : 3 /* HC_NOREMOVE */, msg, (LPARAM)&s)) return false;
+    tt::GuestScratch<MOUSEHOOKSTRUCTEX_> s;
+    if (!s) return false;
+    tt::UnwindUndo s_u(s.heap ? (void *)s.get() : nullptr, tt_heap_free);
+    *s.get() = init;
+    if (!call_hooks(WH_MOUSE_, remove ? 0 /* HC_ACTION */ : 3 /* HC_NOREMOVE */, msg, (LPARAM)s.get())) return false;
     if (*queued) { drop_input(orig); *queued = false; }   /* Win11: dropped before HCBT_CLICKSKIPPED so CBT doesn't recurse (msg.c:13035) */
-    call_hooks(WH_CBT_, HCBT_CLICKSKIPPED_, msg, (LPARAM)&skipped);
+    *s.get() = init;   /* (the hook may have written into its copy) */
+    call_hooks(WH_CBT_, HCBT_CLICKSKIPPED_, msg, (LPARAM)s.get());
     return true;
 }
 __attribute__((noinline)) bool tt_user32::input_hook_eats(const MSG *m, bool remove, LPARAM extra, const MSG *orig, bool *queued)
@@ -1101,8 +1120,11 @@ __attribute__((noinline)) bool tt_user32::input_hook_eats(const MSG *m, bool rem
 }
 __attribute__((noinline)) TT_NOSP bool tt_user32::cbt_refuses_activation(HWND h, bool mouse)
 {
-    CBTACTIVATESTRUCT_ a = { mouse, active_hwnd };
-    return call_hooks(WH_CBT_, HCBT_ACTIVATE_, (WPARAM)h, (LPARAM)&a) != 0;
+    tt::GuestScratch<CBTACTIVATESTRUCT_> a;
+    if (!a) return false;
+    tt::UnwindUndo a_u(a.heap ? (void *)a.get() : nullptr, tt_heap_free);
+    *a.get() = { mouse, active_hwnd };
+    return call_hooks(WH_CBT_, HCBT_ACTIVATE_, (WPARAM)h, (LPARAM)a.get()) != 0;
 }
 
 /* CallMsgFilter / NtUserCallMsgFilter: WH_SYSMSGFILTER hooks, then (if they return 0) WH_MSGFILTER ones; TRUE when a
@@ -1122,12 +1144,14 @@ static WINAPI __attribute__((noinline, cold)) BOOL call_msg_filter_slow(MSG *msg
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
-    MSG copy;
-    if (!tt_peek_copy(&copy, msg, sizeof copy)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    if (copy.message & ~0x1FFFFu /* WM_MAXIMUM */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::GuestScratch<MSG> copy;
+    if (!copy) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::UnwindUndo copy_u(copy.heap ? (void *)copy.get() : nullptr, tt_heap_free);
+    if (!tt_peek_copy(copy.get(), msg, sizeof *copy.get())) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (copy->message & ~0x1FFFFu /* WM_MAXIMUM */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     code = (WORD)code;   /* Win11 26100: the hooks get the code's low word (CallMsgFilter(m, -1): 0xFFFF) */
-    BOOL r = call_hooks(WH_SYSMSGFILTER_, code, 0, (LPARAM)&copy) != 0 || call_hooks(WH_MSGFILTER_, code, 0, (LPARAM)&copy) != 0;
-    if (write_back && !tt_poke_copy(msg, &copy, sizeof copy)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    BOOL r = call_hooks(WH_SYSMSGFILTER_, code, 0, (LPARAM)copy.get()) != 0 || call_hooks(WH_MSGFILTER_, code, 0, (LPARAM)copy.get()) != 0;
+    if (write_back && !tt_poke_copy(msg, copy.get(), sizeof *copy.get())) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     return r;
 }
 static inline BOOL call_msg_filter_fast(MSG *msg, int code, bool write_back)

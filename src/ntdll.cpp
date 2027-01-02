@@ -9467,6 +9467,7 @@ static WINAPI NTSTATUS_ tt_NtQueryMultipleValueKey(HANDLE k, KEY_VALUE_ENTRY_ *l
                   !tt::try_alloc_probe(tot)))
         return ST_NO_MEMORY;
     std::vector<std::u16string> names;
+    if (count && !tt::try_vec_grow(names, count)) return ST_NO_MEMORY;
     names.resize(count);
     for (ULONG i = 0; i < count; i++) {
         UNICODE_STRING *vn = NULL;
@@ -9477,7 +9478,7 @@ static WINAPI NTSTATUS_ tt_NtQueryMultipleValueKey(HANDLE k, KEY_VALUE_ENTRY_ *l
     extern LONG tt_reg_query_values(HANDLE h, const std::vector<std::u16string> &names, std::vector<DWORD> *types, std::vector<std::vector<uint8_t>> *data);
     std::vector<DWORD> types;
     std::vector<std::vector<uint8_t>> data;
-    if (count) { types.reserve(count); data.reserve(count); }
+    if (count && (!tt::try_vec_grow(types, count) || !tt::try_vec_grow(data, count))) return ST_NO_MEMORY;
     if (LONG e = tt_reg_query_values(k, names, &types, &data)) return reg_status(e);
     uint64_t total = 0, written = 0;
     bool overflow = false;

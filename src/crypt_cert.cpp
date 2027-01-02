@@ -1374,7 +1374,11 @@ static WINAPI const CERT_CONTEXT *tt_CertFindCertificateInStore(void *s, DWORD e
         }
     } else if (cmp == 2 && info == 7 && para) {   /* CERT_FIND_SUBJECT_NAME */
         BLOB b{};
-        if (tt_peek_copy(&b, para, sizeof b) && b.cbData && b.cbData <= 0x100000 && b.pbData && tt_mem_readable(b.pbData, b.cbData)) {
+        if (tt_peek_copy(&b, para, sizeof b) && b.cbData &&
+#if LONG_MAX < UINT32_MAX
+            b.cbData <= (DWORD)LONG_MAX &&
+#endif
+            b.pbData && tt_mem_readable(b.pbData, b.cbData)) {
             tt::TryBuf der;
             if (der.resize(b.cbData) && tt_peek_copy(der.bytes(), b.pbData, b.cbData)) {
                 bool indexed = false;

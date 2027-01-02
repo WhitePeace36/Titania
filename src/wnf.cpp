@@ -468,8 +468,13 @@ DWORD WINAPI watcher(void *)
             pthread_mutex_unlock(&sub_lock);
             wnf_drain_retired_subs();
             if (tt_code_callable((const void *)s->cb)) {
-                tt::AppCall app;
-                s->cb(s->state, stamp, NULL, s->ctx, &pid, sizeof pid);
+                tt::GuestScratch<uint32_t> gpid;
+                if (gpid) {
+                    tt::UnwindUndo pid_u(gpid.heap ? (void *)gpid.get() : nullptr, tt_heap_free);
+                    *gpid.get() = pid;
+                    tt::AppCall app;
+                    s->cb(s->state, stamp, NULL, s->ctx, gpid.get(), sizeof *gpid.get());
+                }
             }
             pthread_mutex_lock(&sub_lock);
             running = nullptr;
