@@ -72,7 +72,7 @@ __declspec(dllimport) BOOL WINAPI WinHttpCloseHandle(void *);
 
 typedef DWORD (WINAPI *PFN_WhRegProxyChange)(ULONGLONG, WH_PROXY_CHANGE_CB, void *, void **);
 typedef DWORD (WINAPI *PFN_WhUnregProxyChange)(void *);
-typedef DWORD (WINAPI *PFN_WhRefreshProxy)(void *, BOOL);
+typedef DWORD (WINAPI *PFN_WhRefreshProxy)(void *, BOOL, void *, void *);
 
 typedef void *(WINAPI *PFN_HttpWebSocketCompleteUpgrade)(HINTERNET, DWORD_PTR);
 typedef DWORD (WINAPI *PFN_HttpWebSocketSend)(HINTERNET, DWORD, void *, DWORD);
@@ -756,7 +756,7 @@ static void test_h14f13_code_callable(void)
         /* Valid callback works, and if an executable page is flipped to NX before firing, notify_proxy_change skips it */
         CHECK(pReg(1, valid_proxy_change_cb, NULL, &reg) == 0 && reg != NULL, "H14F-13 RegProxyChange valid");
         g_proxy_cb_hits = 0;
-        CHECK(pRefresh(NULL, TRUE) == 0 && g_proxy_cb_hits >= 1, "H14F-13 valid proxy change callback fired");
+        CHECK(pRefresh(NULL, TRUE, NULL, NULL) == 0 && g_proxy_cb_hits >= 1, "H14F-13 valid proxy change callback fired");
         pUnreg(reg);
 
         void *rx_page = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
@@ -765,7 +765,7 @@ static void test_h14f13_code_callable(void)
             DWORD oldp = 0;
             CHECK(pReg(1, (WH_PROXY_CHANGE_CB)rx_page, NULL, &reg2) == 0 && reg2 != NULL, "H14F-13 RegProxyChange RWX");
             VirtualProtect(rx_page, 4096, PAGE_READWRITE, &oldp);
-            CHECK(pRefresh(NULL, TRUE) == 0, "H14F-13 flipped-to-NX proxy cb skipped safely");
+            CHECK(pRefresh(NULL, TRUE, NULL, NULL) == 0, "H14F-13 flipped-to-NX proxy cb skipped safely");
             pUnreg(reg2);
             VirtualFree(rx_page, 0, MEM_RELEASE);
         }

@@ -1061,8 +1061,9 @@ static WINAPI ULONG_PTR tt_RtlQueryGroupAffinityEx(const KAFFINITY_EX_ *aff, USH
     return aff->Bitmap[group];
 }
 
-static WINAPI USHORT tt_RtlFirstGroupAffinityEx(const KAFFINITY_EX_ *aff)
+static WINAPI USHORT tt_RtlFirstGroupAffinityEx(const KAFFINITY_EX_ *aff, void *a2)
 {
+    (void)a2;
     if (!aff) return 0xFFFFu;
     for (USHORT i = 0; i < aff->Count; i++) if (aff->Bitmap[i]) return i;
     return 0xFFFFu;
@@ -1165,8 +1166,9 @@ static WINAPI BOOLEAN tt_RtlIsSubsetAffinityEx(const KAFFINITY_EX_ *sub, const K
     return TRUE;
 }
 
-static WINAPI BOOLEAN tt_RtlIsSingleGroupAffinityEx(const KAFFINITY_EX_ *aff)
+static WINAPI BOOLEAN tt_RtlIsSingleGroupAffinityEx(const KAFFINITY_EX_ *aff, void *a2)
 {
+    (void)a2;
     if (!aff) return FALSE;
     ULONG groups = 0;
     for (USHORT i = 0; i < aff->Count; i++) if (aff->Bitmap[i]) groups++;
@@ -1288,22 +1290,23 @@ static WINAPI TT_NOSP BOOLEAN tt_RtlTryAcquirePebLock(void)
     return peb_lock_try_slow_ms();
 }
 
-static WINAPI HANDLE tt_RtlQueryCriticalSectionOwner(const void *cs)
+static WINAPI HANDLE tt_RtlQueryCriticalSectionOwner(const void *cs, BOOLEAN exact)
 {
+    (void)exact;
     if (!cs) return nullptr;
     /* OwningThread is at offsetof(RTL_CRITICAL_SECTION, OwningThread): +16 on x64, +12 on i386 */
-    HANDLE owner = nullptr;
-    memcpy(&owner, (const uint8_t *)cs + (TT_64 ? 16 : 12), sizeof owner);
-    return owner;
+    void *owner = nullptr;
+    if (!tt_peek_ptr((const uint8_t *)cs + (TT_64 ? 16 : 12), &owner)) return nullptr;
+    return (HANDLE)owner;
 }
 
 static WINAPI LONG tt_RtlGetCriticalSectionRecursionCount(const void *cs)
 {
     if (!cs) return 0;
     /* RecursionCount is at offset +12 on x64, +8 on i386 */
-    LONG rc = 0;
-    memcpy(&rc, (const uint8_t *)cs + (TT_64 ? 12 : 8), sizeof rc);
-    return rc;
+    uint32_t rc = 0;
+    if (!tt_peek_u32((const uint8_t *)cs + (TT_64 ? 12 : 8), &rc)) return 0;
+    return (LONG)rc;
 }
 
 struct RTL_CS_ {
@@ -1791,11 +1794,21 @@ static WINAPI NTSTATUS tt_RtlFlsAllocEx(void *cb, ULONG flags, ULONG *idx)
 
 extern "C" WINAPI bool tt_thread_has_teb_ms(void);
 
-static WINAPI ULONG tt_RtlTlsAlloc(void)
+static WINAPI TT_NOSP NTSTATUS tt_RtlTlsAlloc(ULONG *index)
 {
     KeepLastError keep;
+    NTSTATUS pst = 0;
+    if (!index) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(index, sizeof *index, &pst)) return pst;
     PAPI(fn, "kernel32", TlsAlloc, WINAPI DWORD (*TlsAlloc_t)(void));
-    return fn ? fn() : 0xFFFFFFFFu;
+    DWORD idx = fn ? fn() : 0xFFFFFFFFu;
+    if (idx == 0xFFFFFFFFu) return ST_NO_MEMORY;
+    if (!tt_poke_copy(index, &idx, sizeof idx)) {
+        PAPI(ffn, "kernel32", TlsFree, WINAPI BOOL (*TlsFree_t)(DWORD));
+        if (ffn) ffn(idx);
+        return ST_ACCESS_VIOLATION;
+    }
+    return ST_SUCCESS;
 }
 
 static WINAPI BOOLEAN tt_RtlTlsFree(ULONG idx)
@@ -1933,21 +1946,21 @@ static WINAPI NTSTATUS tt_RtlSetFeatureConfigurations(const ULONG64 *prev_stamp,
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlOverwriteFeatureConfigurationBuffer(ULONG cfg_type, const void *buf, ULONG len)
+static WINAPI NTSTATUS tt_RtlOverwriteFeatureConfigurationBuffer(ULONG cfg_type, const void *buf, ULONG len, ULONG flags)
 {
-    (void)cfg_type; (void)buf; (void)len;
+    (void)cfg_type; (void)buf; (void)len; (void)flags;
     tt::ScopedLock l(g_feat_mu);
     g_feat_stamp++;
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlRegisterFeatureConfigurationChangeNotification(void *cb, void *ctx, ULONG64 *stamp, void **reg)
+static WINAPI TT_NOSP NTSTATUS tt_RtlRegisterFeatureConfigurationChangeNotification(void *cb, void *ctx, ULONG64 *stamp, void **reg)
 {
     (void)cb; (void)ctx;
     NTSTATUS pst = 0;
     if (!reg) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(reg, sizeof *reg, &pst)) return pst;
-    bool write_stamp = stamp && tt_probe_write_range(stamp, sizeof *stamp, &pst);
+    if (stamp && !tt_probe_write_range(stamp, sizeof *stamp, &pst)) return pst;
     ULONG64 st_val = 0;
     void *reg_val = nullptr;
     {
@@ -1955,8 +1968,8 @@ static WINAPI NTSTATUS tt_RtlRegisterFeatureConfigurationChangeNotification(void
         st_val = g_feat_stamp;
         reg_val = (void *)((g_feat_sub_next += 4u) | 2u);
     }
-    if (write_stamp) *stamp = st_val;
-    *reg = reg_val;
+    if (stamp && !tt_poke_copy(stamp, &st_val, sizeof st_val)) return ST_ACCESS_VIOLATION;
+    if (!tt_poke_copy(reg, &reg_val, sizeof reg_val)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -1977,11 +1990,11 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlQueryInternalFeatureConfiguration(ULONG id,
 { return tt_RtlQueryFeatureConfiguration(id, type, stamp, cfg); }
 static WINAPI TT_NOSP NTSTATUS tt_RtlQueryAllInternalFeatureConfigurations(ULONG type, ULONG64 *stamp, void *cfgs, SIZE_T *count)
 { return tt_RtlQueryAllFeatureConfigurations(type, stamp, cfgs, count); }
-static WINAPI TT_NOSP NTSTATUS tt_RtlQueryAllInternalRuntimeFeatureConfigurations(ULONG64 *stamp, void *cfgs, SIZE_T *count)
-{ return tt_RtlQueryAllFeatureConfigurations(0, stamp, cfgs, count); }
-static WINAPI TT_NOSP NTSTATUS tt_RtlGetFeatureToggleConfiguration(const void *id, void *out)
+static WINAPI TT_NOSP NTSTATUS tt_RtlQueryAllInternalRuntimeFeatureConfigurations(ULONG64 *stamp, void *cfgs, SIZE_T *count, void *a4, void *a5)
+{ (void)a4; (void)a5; return tt_RtlQueryAllFeatureConfigurations(0, stamp, cfgs, count); }
+static WINAPI TT_NOSP NTSTATUS tt_RtlGetFeatureToggleConfiguration(const void *id, void *out, void *a3, void *a4)
 {
-    (void)id;
+    (void)id; (void)a3; (void)a4;
     if (out) {
         ULONG z = 0;
         if (!tt_poke_copy(out, &z, sizeof z)) return ST_ACCESS_VIOLATION;
@@ -1989,7 +2002,7 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlGetFeatureToggleConfiguration(const void *i
     return ST_NOT_FOUND_P;
 }
 static WINAPI ULONG64 tt_RtlGetFeatureTogglesChangeToken(void) { return tt_RtlQueryFeatureConfigurationChangeStamp(); }
-static WINAPI NTSTATUS tt_RtlNotifyFeatureToggleUsage(const void *id, ULONG flags) { (void)id; (void)flags; return ST_SUCCESS; }
+static WINAPI NTSTATUS tt_RtlNotifyFeatureToggleUsage(const void *id, ULONG flags, void *a3, void *a4) { (void)id; (void)flags; (void)a3; (void)a4; return ST_SUCCESS; }
 static WINAPI BOOLEAN tt_RtlIsFeatureEnabledForEnterprise(ULONG feat_id) { (void)feat_id; return FALSE; }
 
 /* ---- 5. UMS (13) ---- */
@@ -2323,7 +2336,7 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlQueryProcessAvailableCpusCount(HANDLE proc,
     }
     return ST_SUCCESS;
 }
-static WINAPI TT_NOSP NTSTATUS tt_RtlQueryProcessAvailableCpus(HANDLE proc, KAFFINITY_EX_ *aff, ULONG64 obs_seq, ULONG64 *seq)
+static WINAPI TT_NOSP NTSTATUS tt_RtlQueryProcessAvailableCpus(HANDLE proc, KAFFINITY_EX_ *aff, ULONG_PTR obs_seq, ULONG64 *seq)
 {
     (void)obs_seq;
     NTSTATUS pst = 0;
@@ -3212,9 +3225,9 @@ static WINAPI NTSTATUS tt_RtlReportSilentProcessExit(HANDLE proc, NTSTATUS exit_
 { (void)exit_status; return tt_is_pseudo_handle(proc) || tt::handle(proc, 0) ? ST_SUCCESS : ST_INVALID_HANDLE; }
 static WINAPI NTSTATUS tt_RtlReportSqmEscalation(ULONG id, ULONG flags, const void *data, void *a4, void *a5, void *a6)
 { (void)id; (void)flags; (void)data; (void)a4; (void)a5; (void)a6; return ST_SUCCESS; }
-static WINAPI TT_NOSP NTSTATUS tt_RtlWerpReportException(ULONG pid, HANDLE mem_h, ULONG flags, HANDLE *ev)
+static WINAPI TT_NOSP NTSTATUS tt_RtlWerpReportException(ULONG pid, HANDLE mem_h, ULONG flags, HANDLE *ev, void *a5, void *a6)
 {
-    (void)pid; (void)mem_h; (void)flags;
+    (void)pid; (void)mem_h; (void)flags; (void)a5; (void)a6;
     if (ev) {
         HANDLE z = nullptr;
         if (!tt_poke_copy(ev, &z, sizeof z)) return ST_ACCESS_VIOLATION;
@@ -3235,7 +3248,7 @@ static WINAPI TT_NOSP void tt_RtlGuardCheckLongJumpTarget(void *target, BOOLEAN 
         (void)tt_poke_copy(st, &ok, sizeof ok);
     }
 }
-static WINAPI BOOLEAN tt_RtlValidateUserCallTarget(ULONG_PTR target) { return target != 0 ? TRUE : FALSE; }
+static WINAPI BOOLEAN tt_RtlValidateUserCallTarget(ULONG_PTR target, ULONG_PTR flags) { (void)flags; return target != 0 ? TRUE : FALSE; }
 static WINAPI void *tt_RtlGetFunctionTableListHead(void)
 {
     LIST_ENTRY_FT_ *head = __atomic_load_n(&g_func_table_list, __ATOMIC_ACQUIRE);

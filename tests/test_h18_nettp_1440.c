@@ -932,7 +932,7 @@ static void test_h18d10_dnsapi_caps(void)
     typedef void (WINAPI *pfn_SvcFree)(H18_DNS_SVC_INST *);
     typedef H18_DNS_ADDR_ARRAY *(WINAPI *pfn_AddrCreate)(DWORD);
     typedef DWORD (WINAPI *pfn_SetCfgVal)(DWORD, const WCHAR *, const BYTE *, DWORD, DWORD);
-    typedef DWORD (WINAPI *pfn_SetWkProp)(const WCHAR *, DWORD, const void *, DWORD);
+    typedef DWORD (WINAPI *pfn_SetWkProp)(const WCHAR *, DWORD, const void *);
     typedef DWORD (WINAPI *pfn_SetRetry)(DWORD, const DWORD *, void *, void *, void *, void *);
     typedef DWORD (WINAPI *pfn_ResetRetry)(void *, void *, void *, void *);
     typedef DNS_RECORDW *(WINAPI *pfn_Detach)(DNS_RECORDW *);
@@ -1032,8 +1032,8 @@ static void test_h18d10_dnsapi_caps(void)
             pSetCfgVal(9991, L"eth0", NULL, 0, 0);
         }
         if (pSetWkProp) {
-            DWORD st = pSetWkProp(L"1.1.1.1", 1, blob, blen);
-            CHECK(st == 0, "H18D-10 DnsSetWellKnownServerProperty(70000) st=%lu", (unsigned long)st);
+            DWORD st = pSetWkProp(L"1.1.1.1", 1, blob);
+            CHECK(st == 0, "H18D-10 DnsSetWellKnownServerProperty st=%lu", (unsigned long)st);
         }
         free(blob);
     }

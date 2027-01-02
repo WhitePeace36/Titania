@@ -4545,10 +4545,9 @@ static WINAPI LONG tt_I_RpcTransIoCancelled(void *conn, DWORD *nbytes)
     if (nbytes && tt_mem_writable(nbytes, sizeof(DWORD))) *nbytes = 0;
     return RPC_S_OK_LOCAL;
 }
-static WINAPI void *tt_I_RpcTransServerNewConnection(void *addr, unsigned int flags, LONG *st)
+static WINAPI void *tt_I_RpcTransServerNewConnection(void *addr)
 {
-    (void)addr; (void)flags;
-    if (st && tt_mem_writable(st, sizeof(LONG))) *st = RPC_S_CANNOT_SUPPORT;
+    (void)addr;
     return nullptr;
 }
 static WINAPI LONG tt_I_RpcTurnOnEEInfoPropagation(void)

@@ -199,7 +199,7 @@ static void test_ntdll_rtl(void)
     typedef LIST_ENTRY *(WINAPI *RtlGetFunctionTableListHead_t)(void);
     typedef LONG (WINAPI *RtlConnectToSm_t)(const void *, HANDLE, ULONG, HANDLE *);
     typedef LONG (WINAPI *RtlReportExceptionEx_t)(const void *, const void *, ULONG, ULONG64 *, void *);
-    typedef LONG (WINAPI *RtlWerpReportException_t)(ULONG, HANDLE, ULONG, HANDLE *);
+    typedef LONG (WINAPI *RtlWerpReportException_t)(ULONG, HANDLE, ULONG, HANDLE *, void *, void *);
     typedef void (WINAPI *RtlGuardCheckLongJumpTarget_t)(void *, BOOLEAN, LONG *);
 
     RtlGetFunctionTableListHead_t pGetFt = (RtlGetFunctionTableListHead_t)GetProcAddress(nt, "RtlGetFunctionTableListHead");
@@ -240,10 +240,10 @@ static void test_ntdll_rtl(void)
     RtlWerpReportException_t pWerp = (RtlWerpReportException_t)GetProcAddress(nt, "RtlWerpReportException");
     CHECK(pWerp != NULL);
     if (pWerp && ro && na) {
-        CHECK(pWerp(0, NULL, 0, (HANDLE *)ro) == (LONG)0xC0000005u);
-        CHECK(pWerp(0, NULL, 0, (HANDLE *)na) == (LONG)0xC0000005u);
+        CHECK(pWerp(0, NULL, 0, (HANDLE *)ro, NULL, NULL) == (LONG)0xC0000005u);
+        CHECK(pWerp(0, NULL, 0, (HANDLE *)na, NULL, NULL) == (LONG)0xC0000005u);
         HANDLE ev = (HANDLE)(uintptr_t)0x1234;
-        CHECK(pWerp(0, NULL, 0, &ev) == 0 && ev == NULL);
+        CHECK(pWerp(0, NULL, 0, &ev, NULL, NULL) == 0 && ev == NULL);
     }
 
     RtlGuardCheckLongJumpTarget_t pGuard = (RtlGuardCheckLongJumpTarget_t)GetProcAddress(nt, "RtlGuardCheckLongJumpTarget");

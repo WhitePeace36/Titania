@@ -2451,12 +2451,27 @@ public:
         struct UpdateWork {
             std::vector<SnapSlot> snap;
             std::vector<MedBox *> drops;
-            ~UpdateWork() { for (auto *dm : drops) dm->release(); }
+            static void drain(void *p)
+            {
+                auto *w = static_cast<UpdateWork *>(p);
+                if (!w) return;
+                if (!tt_unwind_ending) {
+                    tt::UnwindUndo retry(w, drain);
+                    while (!w->drops.empty()) {
+                        MedBox *dm = w->drops.back();
+                        w->drops.pop_back();
+                        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                        if (dm) dm->release();
+                    }
+                    retry.end();
+                }
+                delete w;
+            }
         };
         auto *uw = new (std::nothrow) UpdateWork();
         if (!uw) return E_OUTOFMEMORY;
         tt::CallRefs refs;
-        refs.hold(uw, [](void *p) { delete static_cast<UpdateWork *>(p); });
+        refs.hold(uw, UpdateWork::drain);
         {
             tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(uw->snap, slots_.size()) || !tt::try_vec_grow(uw->drops, slots_.size()))
@@ -2944,14 +2959,28 @@ public:
         WORD own_scf = 0, stg_scf = 0; DWORD own_stym = 0, stg_stym = 0;
         bool own_is_static = static_picture_fmt(own_clsid, &own_scf, &own_stym);
         bool stg_is_static = static_picture_fmt(stg_clsid, &stg_scf, &stg_stym);
+        struct LoadedSlotsDrain {
+            static void drain(void *p)
+            {
+                auto *v = static_cast<std::vector<CacheSlot> *>(p);
+                if (!v) return;
+                if (!tt_unwind_ending) {
+                    tt::UnwindUndo retry(v, drain);
+                    while (!v->empty()) {
+                        MedBox *mb = v->back().box;
+                        v->pop_back();
+                        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                        if (mb) mb->release();
+                    }
+                    retry.end();
+                }
+                delete v;
+            }
+        };
         auto *loaded = new (std::nothrow) std::vector<CacheSlot>();
         if (!loaded) return E_OUTOFMEMORY;
         tt::CallRefs refs;
-        refs.hold(loaded, [](void *p) {
-            auto *v = static_cast<std::vector<CacheSlot> *>(p);
-            for (auto &s : *v) if (s.box) s.box->release();
-            delete v;
-        });
+        refs.hold(loaded, LoadedSlotsDrain::drain);
         DWORD conn_id = 2;
 
         IEnumSTATSTG *en = nullptr;
@@ -3044,11 +3073,31 @@ public:
             std::vector<MedBox *> drops;
             std::vector<DWORD> old_dconns;
             std::vector<std::tuple<DWORD, FORMATETC_, DWORD>> new_adv;
-            ~PostLoad()
+            static void drain(void *p)
             {
-                if (run_box) run_box->release();
-                for (auto *dm : drops) dm->release();
-                if (old) old->release();
+                auto *w = static_cast<PostLoad *>(p);
+                if (!w) return;
+                if (!tt_unwind_ending) {
+                    tt::UnwindUndo retry(w, drain);
+                    if (UnkBox *rb = w->run_box) {
+                        w->run_box = nullptr;
+                        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                        rb->release();
+                    }
+                    while (!w->drops.empty()) {
+                        MedBox *dm = w->drops.back();
+                        w->drops.pop_back();
+                        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                        if (dm) dm->release();
+                    }
+                    if (UnkBox *o = w->old) {
+                        w->old = nullptr;
+                        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                        o->release();
+                    }
+                    retry.end();
+                }
+                delete w;
             }
         };
         auto *pl = new (std::nothrow) PostLoad();
@@ -3056,7 +3105,7 @@ public:
             nb->release();
             return E_OUTOFMEMORY;
         }
-        refs.hold(pl, [](void *p) { delete static_cast<PostLoad *>(p); });
+        refs.hold(pl, PostLoad::drain);
         bool load_oom = false;
         {
             tt::SysvScopedLock l(lock_);
@@ -3128,12 +3177,27 @@ public:
         struct SaveWork {
             std::vector<SaveItem> items;
             tt::TryBuf payload;
-            ~SaveWork() { for (auto &it : items) if (it.box) it.box->release(); }
+            static void drain(void *p)
+            {
+                auto *w = static_cast<SaveWork *>(p);
+                if (!w) return;
+                if (!tt_unwind_ending) {
+                    tt::UnwindUndo retry(w, drain);
+                    while (!w->items.empty()) {
+                        MedBox *mb = w->items.back().box;
+                        w->items.pop_back();
+                        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                        if (mb) mb->release();
+                    }
+                    retry.end();
+                }
+                delete w;
+            }
         };
         auto *sw = new (std::nothrow) SaveWork();
         if (!sw) return E_OUTOFMEMORY;
         tt::CallRefs refs;
-        refs.hold(sw, [](void *p) { delete static_cast<SaveWork *>(p); });
+        refs.hold(sw, SaveWork::drain);
         GUID cur_clsid;
         {
             tt::SysvScopedLock l(lock_);
@@ -7133,10 +7197,9 @@ static WINAPI HRESULT tt_GetActiveObjectExt(const GUID *rclsid, void *pvReserved
     auto fn = api<HRESULT (WINAPI *)(const GUID *, void *, tt::IUnknown **)>("oleaut32", "GetActiveObject");
     return fn ? fn(rclsid, pvReserved, ppunk) : E_NOTIMPL;
 }
-static WINAPI HRESULT tt_PropVariantChangeType(void *ppropvarDest, const void *propvarSrc, DWORD lcid, USHORT flags, USHORT vt)
+static WINAPI HRESULT tt_PropVariantChangeType(void *ppropvarDest, const void *propvarSrc, int flags, USHORT vt)
 {
-    (void)lcid;
-    auto fn = api<HRESULT (WINAPI *)(void *, const void *, USHORT, USHORT)>("propsys", "PropVariantChangeType");
+    auto fn = api<HRESULT (WINAPI *)(void *, const void *, int, USHORT)>("propsys", "PropVariantChangeType");
     return fn ? fn(ppropvarDest, propvarSrc, flags, vt) : E_NOTIMPL;
 }
 static WINAPI UINT tt_CoGetSystemWow64DirectoryW(WCHAR *lpBuffer, UINT uSize)

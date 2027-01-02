@@ -466,7 +466,7 @@ static void test_h59_av02(void)
     {
         HMODULE dns = LoadLibraryA("dnsapi.dll");
         if (dns) {
-            typedef DWORD (WINAPI *set_t)(const WCHAR *, DWORD, const void *, DWORD);
+            typedef DWORD (WINAPI *set_t)(const WCHAR *, DWORD, const void *);
             typedef DWORD (WINAPI *get_t)(const WCHAR *, DWORD, void **);
             typedef void (WINAPI *free_t)(void *);
             set_t pSet = (set_t)GetProcAddress(dns, "DnsSetWellKnownServerProperty");
@@ -474,7 +474,7 @@ static void test_h59_av02(void)
             free_t pFree = (free_t)GetProcAddress(dns, "DnsApiFree");
             if (pSet && pGet) {
                 DWORD val = 0xCAFEBABEu;
-                CHECK(pSet(L"1.1.1.1", 1, &val, sizeof val) == 0, "DnsSetWellKnownServerProperty");
+                CHECK(pSet(L"1.1.1.1", 1, &val) == 0, "DnsSetWellKnownServerProperty");
                 CHECK(pGet(L"1.1.1.1", 1, (void **)g_ro_page) == ERROR_INVALID_PARAMETER, "DnsGetWellKnownServerProperty(ro)");
                 CHECK(pGet(L"1.1.1.1", 1, (void **)g_na_page) == ERROR_INVALID_PARAMETER, "DnsGetWellKnownServerProperty(na)");
                 void *out = NULL;

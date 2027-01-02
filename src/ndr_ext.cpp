@@ -1440,7 +1440,7 @@ static WINAPI int tt_NdrFullPointerQueryPointer(void *tables, void *ptr, unsigne
         }
     }
     if (oom) raise_rpc(RPC_S_OUT_OF_MEMORY);
-    if (ref_id) *ref_id = out_id;
+    if (ref_id && !tt_poke_copy(ref_id, &out_id, sizeof out_id)) return 1;
     return ret;
 }
 static WINAPI int tt_NdrFullPointerQueryRefId(void *tables, ULONG ref_id, unsigned char query_type, void **pp)
@@ -1471,7 +1471,7 @@ static WINAPI int tt_NdrFullPointerQueryRefId(void *tables, ULONG ref_id, unsign
         }
     }
     if (oom) raise_rpc(RPC_S_OUT_OF_MEMORY);
-    if (pp) *pp = out_p;
+    if (pp && !tt_poke_copy(pp, &out_p, sizeof out_p)) return 1;
     return ret;
 }
 static WINAPI void tt_NdrFullPointerInsertRefId(void *tables, ULONG ref_id, void *ptr)

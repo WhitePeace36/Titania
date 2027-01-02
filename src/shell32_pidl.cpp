@@ -4379,7 +4379,7 @@ static WINAPI HRESULT tt_SHELL32_SHLogILFromFSIL(const void *pidlFS, void **ppid
     }
     return S_OK;
 }
-static WINAPI HRESULT tt_SHELL32_Printjob_GetPidl(const WCHAR *pszPrinter, DWORD jobId, void **ppidl)
+static WINAPI HRESULT tt_SHELL32_Printjob_GetPidl(const WCHAR *pszPrinter, void **ppidl)
 {
     void *null_pidl = nullptr;
     if (!ppidl || !tt_poke_copy(ppidl, &null_pidl, sizeof(null_pidl))) return E_POINTER;
@@ -4387,16 +4387,9 @@ static WINAPI HRESULT tt_SHELL32_Printjob_GetPidl(const WCHAR *pszPrinter, DWORD
     std::u16string prn;
     if (!tt_peek_guest_wstr(pszPrinter, prn, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     if (prn.empty()) return E_INVALIDARG;
-    WCHAR jbuf[32];
-    int n = 0;
-    DWORD tmp = jobId;
-    WCHAR rev[16];
-    do { rev[n++] = (WCHAR)('0' + (tmp % 10u)); tmp /= 10u; } while (tmp && n < 15);
-    int k = 0;
-    jbuf[k++] = '\\';
-    while (n > 0) jbuf[k++] = rev[--n];
-    jbuf[k] = 0;
-    size_t prn_bytes = 0, j_bytes = (size_t)(k + 1) * sizeof(WCHAR), name_bytes = 0, item_cb = 0;
+    DWORD jobId = 0;
+    WCHAR jbuf[4] = { '\\', '0', 0, 0 };
+    size_t prn_bytes = 0, j_bytes = 3u * sizeof(WCHAR), name_bytes = 0, item_cb = 0;
     if (!tt::checked_mul(prn.size(), sizeof(WCHAR), &prn_bytes) ||
         !tt::checked_add(prn_bytes, j_bytes, &name_bytes) ||
         !tt::checked_add(name_bytes, (size_t)6u, &item_cb) ||

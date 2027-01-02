@@ -7807,21 +7807,21 @@ static WINAPI BOOL tt_WTConvertCertCtxToChainInfo(const void *pCert, void *pChai
 }
 
 static WINAPI WVT_HRESULT_ tt_WTLogConfigCiScriptEvent2(const void *pEvent, DWORD dwFlags, const WCHAR *pwszPath,
-                                                        DWORD hrResult, void *pvReserved)
+                                                        DWORD hrResult, void *pvReserved, void *a6, void *a7)
 {
+    (void)a6; (void)a7;
     return tt_WTLogConfigCiScriptEvent(pEvent, dwFlags, pwszPath, hrResult, pvReserved);
 }
 
-static WINAPI WVT_HRESULT_ tt_WTLogSmartAppControlDefenderInfo(const void *pInfo, DWORD dwFlags)
+static WINAPI WVT_HRESULT_ tt_WTLogSmartAppControlDefenderInfo(const void *pInfo, DWORD dwFlags, void *a3)
 {
-    (void)dwFlags;
+    (void)dwFlags; (void)a3;
     if (pInfo && !tt_mem_readable(pInfo, sizeof(DWORD))) return WVT_E_INVALIDARG_;
     return WVT_S_OK_;
 }
 
-static WINAPI BOOL tt_WintrustAddProviderToProcess(const void *pgActionID, void *pProvFuncs)
+static WINAPI BOOL tt_WintrustAddProviderToProcess(const void *pgActionID)
 {
-    (void)pProvFuncs;
     if (!pgActionID || !tt_mem_readable(pgActionID, 16)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;

@@ -335,7 +335,7 @@ static void test_keep_last_error(void)
 
     /* 1. src/ntdll_proc_rtl.cpp: RtlTlsAlloc / RtlTlsSetValue (invalid idx clobbers inner GLE!) / RtlTlsFree */
     if (hnt) {
-        typedef ULONG   (WINAPI *rtl_tls_alloc_t)(void);
+        typedef LONG    (WINAPI *rtl_tls_alloc_t)(ULONG *);
         typedef BOOLEAN (WINAPI *rtl_tls_set_t)(ULONG, void *);
         typedef BOOLEAN (WINAPI *rtl_tls_free_t)(ULONG);
         rtl_tls_alloc_t pAlloc = (rtl_tls_alloc_t)GetProcAddress(hnt, "RtlTlsAlloc");
@@ -344,9 +344,10 @@ static void test_keep_last_error(void)
         CHECK(pAlloc && pSet && pFree, "RtlTls* exports missing");
         if (pAlloc && pSet && pFree) {
             SetLastError(kSentinel);
-            ULONG idx = pAlloc();
-            CHECK(idx != 0xFFFFFFFFu && GetLastError() == kSentinel,
-                  "RtlTlsAlloc idx=%lu gle=0x%08lx", (unsigned long)idx, (unsigned long)GetLastError());
+            ULONG idx = 0xFFFFFFFFu;
+            LONG ast = pAlloc(&idx);
+            CHECK(ast == 0 && idx != 0xFFFFFFFFu && GetLastError() == kSentinel,
+                  "RtlTlsAlloc st=0x%lx idx=%lu gle=0x%08lx", (unsigned long)ast, (unsigned long)idx, (unsigned long)GetLastError());
 
             SetLastError(kSentinel);
             BOOLEAN ok_bad = pSet(0xFFFFFFFEu, (void *)(uintptr_t)0x42);

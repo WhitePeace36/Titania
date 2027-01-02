@@ -590,7 +590,20 @@ void *get_system_himl(int iImageList)
 }
 
 /* ---- IImageList / IImageList2 COM wrapper over HIMAGELIST ---- */
-class ImageListComImpl final : public tt::Com<ImageListComImpl, IImageList2_u32> {
+class ImageListComImpl final : public IImageList2_u32 {
+    LONG refs_ = 1;
+    static uintptr_t TT_COLD_FN __attribute__((no_stack_protector)) destroy_cold(uintptr_t self_raw, uintptr_t)
+    {
+        auto *self = reinterpret_cast<ImageListComImpl *>(self_raw);
+        CbBox *cb = self->cb_;
+        self->cb_ = nullptr;
+        HimlBox *hb = self->himl_box_;
+        self->himl_box_ = nullptr;
+        delete self;
+        if (hb) hb->unpin();
+        if (cb) cb->unpin();
+        return 0;
+    }
     struct CbBox {
         LONG refs = 1;
         tt::IUnknown *ptr;
@@ -704,13 +717,25 @@ public:
             reg_map().erase(static_cast<IImageList2_u32 *>(this));
             reg_map().erase(static_cast<tt::IUnknown *>(this));
         }
-        if (cb_) cb_->unpin();
         if (himl_box_) himl_box_->unpin();
+        if (cb_) cb_->unpin();
         pthread_mutex_destroy(&mu_);
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(destroy_cold, this, 0);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return qi(iid, out, { &IID_IImageList_u32, &IID_IImageList2_u32 });
+        static const GUID *const kIids[] = { &IID_IImageList_u32, &IID_IImageList2_u32 };
+        const GUID *piid = tt_refiid_ptr(iid);
+        HRESULT hr = tt_com_qi_check(piid, out, kIids, 2, true);
+        if (hr != S_OK) return hr;
+        AddRef();
+        return tt_com_qi_publish_ref(out, static_cast<IImageList2_u32 *>(this), static_cast<IImageList2_u32 *>(this));
     }
     HRESULT WINAPI Add(HANDLE hbmImage, HANDLE hbmMask, int *pi) override
     {
@@ -5269,7 +5294,7 @@ static WINAPI HRESULT tt_SHStartNetConnectionDialogW(HWND hwnd, const WCHAR *psz
     (void)hwnd; (void)pszRemoteName; (void)dwType;
     return (HRESULT)0x800704C7u; /* HRESULT_FROM_WIN32(ERROR_CANCELLED) */
 }
-static WINAPI HRESULT tt_SHExecuteErrorMessageBox(HWND, const WCHAR *, const WCHAR *, HRESULT hr) { return hr; }
+static WINAPI HRESULT tt_SHExecuteErrorMessageBox(HWND, const WCHAR *, const WCHAR *, HRESULT hr, void *) { return hr; }
 static WINAPI HRESULT tt_SHELL32_SHOpenWithDialog(HWND hwnd, const void *poainfo)
 {
     auto fn = TT_BUILTIN_FN("shell32", SHOpenWithDialog, HRESULT, HWND, const void *);
@@ -5281,8 +5306,9 @@ static WINAPI HRESULT tt_SHELL32_SHFormatDriveAsync(HWND hwnd, UINT drive, UINT 
     if (drive >= 26u) return E_INVALIDARG;
     return (HRESULT)0x800704C7u; /* HRESULT_FROM_WIN32(ERROR_CANCELLED): never format host disks */
 }
-static WINAPI HRESULT tt_SHELL32_SHLaunchPropSheet(const WCHAR *path, const WCHAR *page)
+static WINAPI HRESULT tt_SHELL32_SHLaunchPropSheet(const WCHAR *path, const WCHAR *page, void *a3)
 {
+    (void)a3;
     return tt_SHObjectProperties(nullptr, 2, path, page) ? S_OK : E_FAIL;
 }
 
@@ -5455,8 +5481,9 @@ static WINAPI HRESULT tt_SHELL32_IconCacheCreate(void)
     g_icon_cache_gen++;
     return S_OK;
 }
-static WINAPI void tt_SHELL32_IconCacheDestroy(void)
+static WINAPI void tt_SHELL32_IconCacheDestroy(void *a1)
 {
+    (void)a1;
     tt::SysvScopedLock l(g_icon_cache_lock);
     g_back_icon_table.clear();
     g_front_icon_table.clear();
@@ -5499,17 +5526,18 @@ static WINAPI DWORD tt_SHELL32_IconCache_ExpandEnvAndSearchPath(const WCHAR *in,
     auto exp = TT_BUILTIN_FN("kernel32", ExpandEnvironmentStringsW, DWORD, const WCHAR *, WCHAR *, DWORD);
     return exp ? exp(in, out, cch) : 0;
 }
-static WINAPI void tt_SHELL32_IconCache_RememberRecentlyExtractedIconsW(const WCHAR *path, int icon_id, HICON *phicons, UINT count)
+static WINAPI void tt_SHELL32_IconCache_RememberRecentlyExtractedIconsW(const WCHAR *path, int icon_id, HICON *phicons, UINT count, void *a5)
 {
+    (void)a5;
     if (!path || !count || (phicons && !tt_mem_readable(phicons, sizeof(HICON)))) return;
     wstr raw;
     if (!safe_read_w(path, raw, 4096) || raw.empty()) return;
     int idx = tt_shfileinfo_cached_index(raw.c_str(), icon_id);
     if (idx >= 0) ic_table_add(g_back_icon_table, raw.c_str(), icon_id, 0, idx);
 }
-static WINAPI int tt_SHELL32_AddToBackIconTable(const WCHAR *path, int icon_id, UINT flags, int idx)
+static WINAPI int tt_SHELL32_AddToBackIconTable(const WCHAR *path, int idx)
 {
-    return ic_table_add(g_back_icon_table, path, icon_id, flags, idx);
+    return ic_table_add(g_back_icon_table, path, 0, 0, idx);
 }
 static WINAPI int tt_SHELL32_AddToFrontIconTable(const WCHAR *path, int icon_id, UINT flags, int idx)
 {

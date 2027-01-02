@@ -721,7 +721,7 @@ static void test_shell32_pidl(void)
     /* SHCreateDefaultPropertiesOp, SHShowManageLibraryUI, SHELL32_Printjob_GetPidl, WinRT StorageItem bridges */
     typedef HRESULT (WINAPI *scdp_t)(IShellItem *, void **);
     typedef HRESULT (WINAPI *ssml_t)(IShellItem *, HWND, const WCHAR *, const WCHAR *, DWORD);
-    typedef HRESULT (WINAPI *pjgp_t)(const WCHAR *, DWORD, void **);
+    typedef HRESULT (WINAPI *pjgp_t)(const WCHAR *, void **);
     typedef HRESULT (WINAPI *gspl_t)(const GUID *, void **);
     typedef HRESULT (WINAPI *csip_t)(const WCHAR *, DWORD, const GUID *, void **);
     typedef HRESULT (WINAPI *csis_t)(IShellItem *, DWORD, const GUID *, void **);
@@ -743,8 +743,8 @@ static void test_shell32_pidl(void)
     }
     if (pPjgp) {
         void *pp = NULL;
-        CHECK(pPjgp(NULL, 1, &pp) == E_INVALIDARG, "Printjob_GetPidl NULL");
-        CHECK(pPjgp(L"PrinterA", 7, &pp) == S_OK && pp != NULL, "Printjob_GetPidl");
+        CHECK(pPjgp(NULL, &pp) == E_INVALIDARG, "Printjob_GetPidl NULL");
+        CHECK(pPjgp(L"PrinterA", &pp) == S_OK && pp != NULL, "Printjob_GetPidl");
         if (pp) CoTaskMemFree(pp);
     }
     if (pGspl) {

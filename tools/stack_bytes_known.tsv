@@ -1,45 +1,6 @@
 # x86 exports that take another number of bytes off the stack than on Windows 11, known and left (tools/audit_abi.py --check-windows-pops)
 # Windows' number is from a walk through its code. This list only gets shorter: repair the export, then take its line out.
 # dll	name	Windows	Titania	why it is left
-advapi32	LsaQueryLocalSystemAccessAll	4	8	prototype not known, Windows by a walk
-advapi32	LsaSetLocalSystemAccess	4	8	prototype not known, Windows by a walk
-combase	InternalCoStdMarshalObject	28	16	prototype not known, Windows by a walk
-dnsapi	CreateSendBlob	4	16	prototype not known, Windows by a walk
-dnsapi	DnsApiOnNetworkChange	8	0	prototype not known, Windows by a walk
-dnsapi	DnsDeleteSettings	8	4	prototype not known, Windows by a walk
-dnsapi	DnsFreeNetworkServers	8	4	prototype not known, Windows by a walk
-dnsapi	DnsFreeZtRules	8	4	prototype not known, Windows by a walk
-dnsapi	DnsFreeZtTrustedServers	8	4	prototype not known, Windows by a walk
-dnsapi	DnsGetCacheRecords	12	16	prototype not known, Windows by a walk
-dnsapi	DnsGetInterfaceSettingsInProc	20	8	prototype not known, Windows by a walk
-dnsapi	DnsGetNetworkServers	24	8	prototype not known, Windows by a walk
-dnsapi	DnsGetProxyInformationEx	28	24	prototype not known, Windows by a walk
-dnsapi	DnsGetWellKnownServers	16	8	prototype not known, Windows by a walk
-dnsapi	DnsGetZtClientCertConfig	16	4	prototype not known, Windows by a walk
-dnsapi	DnsGetZtConfig	12	4	prototype not known, Windows by a walk
-dnsapi	DnsGetZtRules	24	8	prototype not known, Windows by a walk
-dnsapi	DnsGetZtTrustedCa	20	8	prototype not known, Windows by a walk
-dnsapi	DnsGetZtTrustedServers	24	8	prototype not known, Windows by a walk
-dnsapi	DnsIp6AddressToReverseNameW	20	8	prototype not known, Windows by a walk
-dnsapi	DnsIsFlatRecord	16	4	prototype not known, Windows by a walk
-dnsapi	DnsSetWellKnownServerProperty	12	16	prototype not known, Windows by a walk
-dnsapi	DnsSetZtSettings	12	4	prototype not known, Windows by a walk
-dnsapi	DnsStringToAddress	24	20	prototype not known, Windows by a walk
-dnsapi	DnsZtHelperGetSettings	24	4	prototype not known, Windows by a walk
-dnsapi	DnsZtHelperProcessClientCerts	8	4	prototype not known, Windows by a walk
-dnsapi	DnsZtNotifyDnscache	12	0	prototype not known, Windows by a walk
-dnsapi	Dns_CacheServiceInitEx	12	4	prototype not known, Windows by a walk
-dnsapi	Dns_SetRecordsScopeId	12	8	prototype not known, Windows by a walk
-dnsapi	NetInfo_BuildEx	12	8	prototype not known, Windows by a walk
-dnsapi	Query_InProcSetCompletion	4	8	prototype not known, Windows by a walk
-kernel32	BasepCheckWinSaferRestrictions	16	28	import library: 28
-kernel32	BasepFinishPackageActivation	28	12	prototype not known, Windows by a walk
-kernel32	BasepFinishPackageActivationForSxS	24	12	prototype not known, Windows by a walk
-kernel32	BasepGetPackageActivationTokenForFilePath2	12	16	prototype not known, Windows by a walk
-kernel32	BasepGetPackageActivationTokenForSxS2	12	16	prototype not known, Windows by a walk
-kernel32	BasepGetPackageActivationTokenForSxS3	16	20	prototype not known, Windows by a walk
-kernel32	BasepGetPackagedAppInfoForFile	16	12	prototype not known, Windows by a walk
-kernel32	BasepQueryModuleChpeSettings	44	40	import library: 40
 kernel32	RegisterConsoleVDM	36	44	import library: 44
 kernelbase	BaseCheckAppcompatCacheEx	36	24	import library: 24
 kernelbase	BasepCopyFileCallback	8	52	prototype not known, Windows by a walk
@@ -49,26 +10,12 @@ kernelbase	GetHivePath	16	12	prototype not known, Windows by a walk
 kernelbase	GetRegistryExtensionFlags	4	0	prototype not known, Windows by a walk
 kernelbase	OpenRegKey	20	16	prototype not known, Windows by a walk
 kernelbase	ReplaceFileExInternal	32	24	prototype not known, Windows by a walk
-ntdll	RtlFirstGroupAffinityEx	8	4	prototype not known, Windows by a walk
-ntdll	RtlGetFeatureToggleConfiguration	16	8	prototype not known, Windows by a walk
 ntdll	RtlInitializeAffinityEx	4	12	prototype not known, Windows by a walk
-ntdll	RtlIsSingleGroupAffinityEx	8	4	prototype not known, Windows by a walk
-ntdll	RtlNotifyFeatureToggleUsage	16	8	prototype not known, Windows by a walk
-ntdll	RtlOverwriteFeatureConfigurationBuffer	16	12	prototype not known, Windows by a walk
-ntdll	RtlQueryAllInternalRuntimeFeatureConfigurations	20	12	prototype not known, Windows by a walk
-ntdll	RtlQueryCriticalSectionOwner	8	4	import library: 4
-ntdll	RtlQueryProcessAvailableCpus	16	20	prototype not known, Windows by a walk
-ntdll	RtlTlsAlloc	4	0	prototype not known, Windows by a walk
-ntdll	RtlValidateUserCallTarget	8	4	prototype not known, Windows by a walk
-ntdll	RtlWerpReportException	24	16	import library: 16
-rpcrt4	I_RpcTransServerNewConnection	4	12	import library: 12
 rpcrt4	NdrFullPointerInsertRefId	16	12	import library: 12
 rpcrt4	NdrFullPointerQueryPointer	20	16	import library: 16
 rpcrt4	NdrFullPointerQueryRefId	20	16	import library: 16
 shell32	#259	4	0	ordinal: Windows has another argument than Titania knows, or fewer
-shell32	CallFileCopyHook	32	28	prototype not known, Windows by a walk
 shell32	SHCreateCategoryEnum	44	16	prototype not known, Windows by a walk
-shell32	SHELL32_AddToBackIconTable	8	16	prototype not known, Windows by a walk
 shell32	SHELL32_CDBurn_GetLiveFSDiscInfo	12	8	prototype not known, Windows by a walk
 shell32	SHELL32_CDBurn_GetStagingPathOrNormalPath	8	12	prototype not known, Windows by a walk
 shell32	SHELL32_CDBurn_GetTaskInfo	20	12	prototype not known, Windows by a walk
@@ -83,27 +30,8 @@ shell32	SHELL32_CreateConflictInterrupt	20	12	prototype not known, Windows by a 
 shell32	SHELL32_CreateQosRecorder	12	8	prototype not known, Windows by a walk
 shell32	SHELL32_GetAppIDRoot	16	8	prototype not known, Windows by a walk
 shell32	SHELL32_GetRatingBucket	8	4	prototype not known, Windows by a walk
-shell32	SHELL32_IconCacheDestroy	4	0	prototype not known, Windows by a walk
-shell32	SHELL32_IconCache_RememberRecentlyExtractedIconsW	20	16	prototype not known, Windows by a walk
 shell32	SHELL32_NormalizeRating	8	4	prototype not known, Windows by a walk
 shell32	SHELL32_Printers_CreateBindInfo	20	12	prototype not known, Windows by a walk
-shell32	SHELL32_Printjob_GetPidl	8	12	prototype not known, Windows by a walk
-shell32	SHELL32_SHEncryptFile	16	8	prototype not known, Windows by a walk
-shell32	SHELL32_SHLaunchPropSheet	12	8	prototype not known, Windows by a walk
 shell32	SHELL32_SimpleRatingToFilterCondition	12	8	prototype not known, Windows by a walk
-shell32	SHELL32_TryVirtualDiscImageDriveEject	12	8	prototype not known, Windows by a walk
-shell32	SHExecuteErrorMessageBox	20	16	prototype not known, Windows by a walk
 shell32	UsersLibrariesFolderUI_CreateInstance	16	12	prototype not known, Windows by a walk
 ucrtbase	_NLG_Return	12	0	prototype not known, Windows by a walk
-userenv	LoadProfileExtender	4	12	prototype not known, Windows by a walk
-winhttp	WinHttpConnectionOnlyReceive	24	16	prototype not known, Windows by a walk
-winhttp	WinHttpConnectionOnlySend	20	12	prototype not known, Windows by a walk
-winhttp	WinHttpCreateProxyList	20	8	prototype not known, Windows by a walk
-winhttp	WinHttpCreateProxyManager	16	8	prototype not known, Windows by a walk
-winhttp	WinHttpCreateProxyResult	24	8	prototype not known, Windows by a walk
-winhttp	WinHttpRefreshProxySettings	16	8	prototype not known, Windows by a walk
-winhttp	WinHttpResolverGetProxyForUrl	28	16	prototype not known, Windows by a walk
-wintrust	WTLogConfigCiScriptEvent2	28	20	prototype not known, Windows by a walk
-wintrust	WTLogSmartAppControlDefenderInfo	12	8	prototype not known, Windows by a walk
-wintrust	WintrustAddProviderToProcess	4	8	prototype not known, Windows by a walk
-wtsapi32	IsInteractiveUserSession	4	8	prototype not known, Windows by a walk

@@ -815,15 +815,15 @@ static void test_shell32_printjob_pidl(void)
     HMODULE hsh = LoadLibraryA("shell32.dll");
     CHECK(hsh != NULL, "LoadLibrary(shell32.dll)");
     if (!hsh) return;
-    typedef HRESULT (WINAPI *pPrintjobGetPidl)(const WCHAR *, DWORD, void **);
+    typedef HRESULT (WINAPI *pPrintjobGetPidl)(const WCHAR *, void **);
     pPrintjobGetPidl fnPidl = (pPrintjobGetPidl)GetProcAddress(hsh, "SHELL32_Printjob_GetPidl");
     CHECK(fnPidl != NULL, "GetProcAddress(SHELL32_Printjob_GetPidl)");
     if (!fnPidl) return;
 
     void *pidl = NULL;
-    CHECK(fnPidl(L"PrinterA", 42, (void **)g_ro_page) == E_POINTER, "Printjob_GetPidl(ro ppidl)");
-    CHECK(fnPidl(L"PrinterA", 42, (void **)g_na_page) == E_POINTER, "Printjob_GetPidl(na ppidl)");
-    CHECK(fnPidl((const WCHAR *)g_na_page, 42, &pidl) == E_INVALIDARG && pidl == NULL, "Printjob_GetPidl(na printer)");
+    CHECK(fnPidl(L"PrinterA", (void **)g_ro_page) == E_POINTER, "Printjob_GetPidl(ro ppidl)");
+    CHECK(fnPidl(L"PrinterA", (void **)g_na_page) == E_POINTER, "Printjob_GetPidl(na ppidl)");
+    CHECK(fnPidl((const WCHAR *)g_na_page, &pidl) == E_INVALIDARG && pidl == NULL, "Printjob_GetPidl(na printer)");
 
     /* H65-LIM-01: printer name > 256 WCHARs must NOT be truncated! */
     enum { LONG_LEN = 400 };
@@ -831,7 +831,7 @@ static void test_shell32_printjob_pidl(void)
     for (int i = 0; i < LONG_LEN; i++) long_prn[i] = (WCHAR)(L'A' + (i % 26));
     long_prn[LONG_LEN] = 0;
 
-    HRESULT hr = fnPidl(long_prn, 777, &pidl);
+    HRESULT hr = fnPidl(long_prn, &pidl);
     CHECK(hr == S_OK && pidl != NULL, "Printjob_GetPidl(400 WCHARs) hr=0x%08lx", (unsigned long)hr);
     if (SUCCEEDED(hr) && pidl) {
         const uint8_t *b = (const uint8_t *)pidl;
@@ -840,10 +840,10 @@ static void test_shell32_printjob_pidl(void)
         memcpy(&cb, b, 2);
         memcpy(&jid, b + 2, 4);
         const WCHAR *name = (const WCHAR *)(b + 6);
-        size_t expected_len = LONG_LEN + 4; /* "\777" */
+        size_t expected_len = LONG_LEN + 2; /* "\0" */
         uint16_t expected_cb = (uint16_t)(6 + (expected_len + 1) * sizeof(WCHAR));
-        CHECK(cb == expected_cb && jid == 777 && wcslen(name) == expected_len &&
-              wcsncmp(name, long_prn, LONG_LEN) == 0 && wcscmp(name + LONG_LEN, L"\\777") == 0,
+        CHECK(cb == expected_cb && jid == 0 && wcslen(name) == expected_len &&
+              wcsncmp(name, long_prn, LONG_LEN) == 0 && wcscmp(name + LONG_LEN, L"\\0") == 0,
               "Printjob_GetPidl(400 WCHARs) parity cb=%u/%u len=%lu",
               (unsigned)cb, (unsigned)expected_cb, (unsigned long)wcslen(name));
         CoTaskMemFree(pidl);
@@ -854,7 +854,7 @@ static void test_shell32_printjob_pidl(void)
     for (int i = 0; i < 32999; i++) huge_prn[i] = L'X';
     huge_prn[32999] = 0;
     pidl = (void *)(uintptr_t)0x1234;
-    CHECK(fnPidl(huge_prn, 1, &pidl) == E_INVALIDARG && pidl == NULL, "Printjob_GetPidl(>64KiB wire limit)");
+    CHECK(fnPidl(huge_prn, &pidl) == E_INVALIDARG && pidl == NULL, "Printjob_GetPidl(>64KiB wire limit)");
 
     /* Concurrent flip race on ppidl */
     void *race_page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -863,7 +863,7 @@ static void test_shell32_printjob_pidl(void)
         HANDLE th = CreateThread(NULL, 0, flip_prot_thread, &fa, 0, NULL);
         for (int i = 0; i < 100; i++) {
             void **slot = (void **)race_page;
-            HRESULT r = fnPidl(long_prn, (DWORD)i, slot);
+            HRESULT r = fnPidl(long_prn, slot);
             if (r == S_OK) {
                 flip_pause(&fa);
                 if (*slot) { CoTaskMemFree(*slot); *slot = NULL; }

@@ -3359,23 +3359,19 @@ static WINAPI LONG tt_LsaPurgeLocalSystemAccessTable(void)
     return ST_SUCCESS_;
 }
 
-static WINAPI LONG tt_LsaSetLocalSystemAccess(const void *sid, ULONG access)
+static WINAPI LONG tt_LsaSetLocalSystemAccess(const void *sid)
 {
     SaveLastError save_le;
     std::vector<BYTE> key; LONG st = 0;
     if (!probe_sid_bytes(sid, key, &st)) return st;
     tt::SysvScopedLock lk(g_lsa3_lock);
-    if (access == 0) {
-        g_lsa_local_sys_access.erase(key);
+    auto it = g_lsa_local_sys_access.find(key);
+    if (it != g_lsa_local_sys_access.end()) {
+        it->second = 1u;
     } else {
-        auto it = g_lsa_local_sys_access.find(key);
-        if (it != g_lsa_local_sys_access.end()) {
-            it->second = access;
-        } else {
-            if (!tt::try_alloc_probe(sizeof(std::pair<const std::vector<BYTE>, ULONG>) + 64u))
-                return ST_NO_MEMORY_;
-            g_lsa_local_sys_access.emplace(std::move(key), access);
-        }
+        if (!tt::try_alloc_probe(sizeof(std::pair<const std::vector<BYTE>, ULONG>) + 64u))
+            return ST_NO_MEMORY_;
+        g_lsa_local_sys_access.emplace(std::move(key), 1u);
     }
     return ST_SUCCESS_;
 }
@@ -3400,14 +3396,12 @@ static WINAPI LONG tt_LsaQueryLocalSystemAccess(const void *sid, ULONG *access_o
     return ST_SUCCESS_;
 }
 
-static WINAPI LONG tt_LsaQueryLocalSystemAccessAll(ULONG *count_out, void **entries_out)
+static WINAPI LONG tt_LsaQueryLocalSystemAccessAll(void **entries_out)
 {
     SaveLastError save_le;
-    if (!count_out || !entries_out) return ST_INVALID_PARAMETER_;
+    if (!entries_out) return ST_INVALID_PARAMETER_;
     NTSTATUS pst = 0;
-    if (!tt_probe_write_range(count_out, sizeof(ULONG), &pst)) return (LONG)pst;
     if (!tt_probe_write_range(entries_out, sizeof(void *), &pst)) return (LONG)pst;
-    if (!tt_poke(count_out, (ULONG)0)) return ST_ACCESS_VIOLATION_;
     if (!tt_poke(entries_out, (void *)nullptr)) return ST_ACCESS_VIOLATION_;
     std::vector<std::pair<std::vector<BYTE>, ULONG>> snap;
     {
@@ -3446,13 +3440,7 @@ static WINAPI LONG tt_LsaQueryLocalSystemAccessAll(ULONG *count_out, void **entr
         arr[i].Access = snap[i].second;
         p += align8(snap[i].first.size());
     }
-    if (!tt_mem_writable(count_out, sizeof(ULONG)) || !tt_mem_writable(entries_out, sizeof(void *)) ||
-        !tt_poke(count_out, (ULONG)snap.size())) {
-        tt_heap_free(blk);
-        return ST_ACCESS_VIOLATION_;
-    }
-    if (!tt_poke(entries_out, (void *)blk)) {
-        (void)tt_poke(count_out, (ULONG)0);
+    if (!tt_mem_writable(entries_out, sizeof(void *)) || !tt_poke(entries_out, (void *)blk)) {
         tt_heap_free(blk);
         return ST_ACCESS_VIOLATION_;
     }

@@ -244,10 +244,10 @@ static void test_workerfactory_terminate(HMODULE ntdll)
 static void test_proc_rtl_and_cpus(HMODULE ntdll, void *ro)
 {
     typedef NTSTATUS (WINAPI *RtlQueryProcessAvailableCpusCount_t)(HANDLE, ULONG *, ULONG64 *);
-    typedef NTSTATUS (WINAPI *RtlQueryProcessAvailableCpus_t)(HANDLE, KAFFINITY_EX_T *, ULONG64, ULONG64 *);
+    typedef NTSTATUS (WINAPI *RtlQueryProcessAvailableCpus_t)(HANDLE, KAFFINITY_EX_T *, ULONG_PTR, ULONG64 *);
     typedef NTSTATUS (WINAPI *RtlRegisterAvailCpus_t)(HANDLE, void *, void *, void **);
     typedef NTSTATUS (WINAPI *RtlQueryFeatUsageSubs_t)(void *, SIZE_T *);
-    typedef NTSTATUS (WINAPI *RtlGetFeatToggle_t)(const void *, void *);
+    typedef NTSTATUS (WINAPI *RtlGetFeatToggle_t)(const void *, void *, void *, void *);
     typedef NTSTATUS (WINAPI *RtlCreateUmsList_t)(void **);
     typedef NTSTATUS (WINAPI *RtlDeleteUmsList_t)(void *);
     typedef NTSTATUS (WINAPI *RtlDequeueUms_t)(void *, ULONG, void **);
@@ -328,7 +328,7 @@ static void test_proc_rtl_and_cpus(HMODULE ntdll, void *ro)
 
     if (pRegCpus)   CHECK(pRegCpus(GetCurrentProcess(), NULL, NULL, (void **)ro) == STATUS_ACCESS_VIOLATION, "RegAvailCpus ro");
     if (pFeatSubs)  CHECK(pFeatSubs(NULL, (SIZE_T *)ro) == STATUS_ACCESS_VIOLATION, "FeatUsageSubs ro");
-    if (pFeatTog)   CHECK(pFeatTog(NULL, ro) == STATUS_ACCESS_VIOLATION, "FeatToggle ro");
+    if (pFeatTog)   CHECK(pFeatTog(NULL, ro, NULL, NULL) == STATUS_ACCESS_VIOLATION, "FeatToggle ro");
     if (pUmsCrList) {
         CHECK(pUmsCrList((void **)ro) == STATUS_ACCESS_VIOLATION, "CreateUmsList ro");
         void *lst = NULL;

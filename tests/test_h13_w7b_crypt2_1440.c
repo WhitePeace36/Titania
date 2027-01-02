@@ -257,7 +257,7 @@ typedef LONG (WINAPI *pLsaSetQuotasForAccount_t)(HANDLE, T_QUOTA_LIMITS *);
 typedef LONG (WINAPI *pLsaGetQuotasForAccount_t)(HANDLE, T_QUOTA_LIMITS *);
 typedef LONG (WINAPI *pLsaSetSystemAccessAccount_t)(HANDLE, ULONG);
 typedef LONG (WINAPI *pLsaGetSystemAccessAccount_t)(HANDLE, ULONG *);
-typedef LONG (WINAPI *pLsaSetLocalSystemAccess_t)(PSID, ULONG);
+typedef LONG (WINAPI *pLsaSetLocalSystemAccess_t)(PSID);
 typedef LONG (WINAPI *pLsaQueryLocalSystemAccess_t)(PSID, ULONG *);
 typedef LONG (WINAPI *pLsaEnableUserArso_t)(PSID);
 typedef LONG (WINAPI *pLsaIsUserArsoEnabled_t)(PSID, BOOLEAN *);
@@ -272,7 +272,7 @@ static DWORD WINAPI lsa_contender_thread(void *arg)
 {
     struct lsa_contend_ctx *lc = (struct lsa_contend_ctx *)arg;
     while (!InterlockedCompareExchange(&lc->stop, 0, 0)) {
-        lc->pSetLocal(lc->sid, 0x11u);
+        lc->pSetLocal(lc->sid);
     }
     return 0;
 }
@@ -325,7 +325,7 @@ static int run_race_lsa(void)
     qin.TimeLimit = 99999;
     CHECK(pSetQuota(acct, &qin) == 0, "LsaSetQuotasForAccount failed");
     CHECK(pSetSys(acct, 0x25u) == 0, "LsaSetSystemAccessAccount failed");
-    CHECK(pSetLocal(sid, 0x11u) == 0, "LsaSetLocalSystemAccess failed");
+    CHECK(pSetLocal(sid) == 0, "LsaSetLocalSystemAccess failed");
     CHECK(pEnArso(sid) == 0, "LsaEnableUserArso failed");
 
     /* Baseline checks */
@@ -335,7 +335,7 @@ static int run_race_lsa(void)
     ULONG sa = 0, lsa = 0;
     BOOLEAN arso = FALSE;
     CHECK(pGetSys(acct, &sa) == 0 && sa == 0x25u, "LsaGetSystemAccessAccount baseline");
-    CHECK(pQryLocal(sid, &lsa) == 0 && lsa == 0x11u, "LsaQueryLocalSystemAccess baseline");
+    CHECK(pQryLocal(sid, &lsa) == 0 && lsa == 1u, "LsaQueryLocalSystemAccess baseline");
     CHECK(pIsArso(sid, &arso) == 0 && arso == TRUE, "LsaIsUserArsoEnabled baseline");
 
     void *page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);

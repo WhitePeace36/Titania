@@ -2109,10 +2109,10 @@ static WINAPI const WCHAR *tt_StrRStrW(const WCHAR *lpSource, const WCHAR *lpLas
 {
     return str_rstr_impl(lpSource, lpLast, lpSrch);
 }
-static WINAPI int tt_CallFileCopyHook(HWND, UINT, WORD, const WCHAR *, DWORD, const WCHAR *, DWORD) { return 6 /* IDYES */; }
+static WINAPI int tt_CallFileCopyHook(HWND, UINT, WORD, const WCHAR *, DWORD, const WCHAR *, DWORD, void *) { return 6 /* IDYES */; }
 static WINAPI int tt_SHELL32_CallFileCopyHooks(HWND h, UINT f, WORD fl, const WCHAR *s, DWORD sa, const WCHAR *d, DWORD da)
 {
-    return tt_CallFileCopyHook(h, f, fl, s, sa, d, da);
+    return tt_CallFileCopyHook(h, f, fl, s, sa, d, da, nullptr);
 }
 static WINAPI BOOL tt_SHELL32_SHGetUserNameW(WCHAR *buf, DWORD *pcch)
 {
@@ -2124,13 +2124,13 @@ static WINAPI DWORD tt_SHELL32_SHDuplicateEncryptionInfoFile(const WCHAR *src, c
     auto fn = TT_BUILTIN_FN("advapi32", DuplicateEncryptionInfoFile, DWORD, const WCHAR *, const WCHAR *, DWORD, DWORD, void *);
     return fn ? fn(src, dst, disp, attrs, sa) : ERROR_CALL_NOT_IMPLEMENTED;
 }
-static WINAPI BOOL tt_SHELL32_SHEncryptFile(const WCHAR *path, DWORD flags)
+static WINAPI BOOL tt_SHELL32_SHEncryptFile(const WCHAR *path, DWORD flags, void *a3, void *a4)
 {
-    (void)flags;
+    (void)flags; (void)a3; (void)a4;
     auto fn = TT_BUILTIN_FN("advapi32", EncryptFileW, BOOL, const WCHAR *);
     return fn ? fn(path) : FALSE;
 }
-static WINAPI BOOL tt_SHELL32_EncryptDirectory(const WCHAR *path) { return tt_SHELL32_SHEncryptFile(path, 0); }
+static WINAPI BOOL tt_SHELL32_EncryptDirectory(const WCHAR *path) { return tt_SHELL32_SHEncryptFile(path, 0, nullptr, nullptr); }
 static WINAPI DWORD tt_SHELL32_EncryptedFileKeyInfo(const WCHAR *path, DWORD flags, void **ppInfo)
 {
     (void)path; (void)flags;
@@ -2153,9 +2153,9 @@ static WINAPI HRESULT tt_SHELL32_VerifySaferTrust(const WCHAR *path, HANDLE hFil
     if (pdwTrust && tt_mem_writable(pdwTrust, sizeof(*pdwTrust))) *pdwTrust = 0;
     return S_OK;
 }
-static WINAPI HRESULT tt_SHELL32_TryVirtualDiscImageDriveEject(const WCHAR *path, HWND hwnd)
+static WINAPI HRESULT tt_SHELL32_TryVirtualDiscImageDriveEject(const WCHAR *path, HWND hwnd, void *a3)
 {
-    (void)hwnd;
+    (void)hwnd; (void)a3;
     return path ? E_NOTIMPL : E_INVALIDARG;
 }
 static WINAPI HRESULT tt_SHELL32_HandleUnrecognizedFileSystem(HWND, tt::IUnknown *, const WCHAR *, void *) { return S_FALSE; }

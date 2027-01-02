@@ -135,7 +135,7 @@ static void test_class_b(void)
         ULONGLONG stamp = 0x1234;
         void *reg = NULL;
         LONG st = pRegFeat(NULL, NULL, (ULONGLONG *)bad, &reg);
-        CHECK(st == 0 && reg != NULL, "RtlRegisterFeatureConfigurationChangeNotification(bad stamp) st=%#lx", (unsigned long)st);
+        CHECK((ULONG)st == 0xC0000005u && reg == NULL, "RtlRegisterFeatureConfigurationChangeNotification(bad stamp) st=%#lx", (unsigned long)st);
         reg = NULL;
         st = pRegFeat(NULL, NULL, &stamp, &reg);
         CHECK(st == 0 && reg != NULL, "RtlRegisterFeatureConfigurationChangeNotification(valid) st=%#lx", (unsigned long)st);

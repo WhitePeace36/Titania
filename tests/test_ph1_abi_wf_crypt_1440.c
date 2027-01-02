@@ -370,7 +370,7 @@ static void test_xstate_srw_feat(void)
     typedef ULONG64 (WINAPI *fn_get_mask)(void *);
     typedef void (WINAPI *fn_upd_srw)(void *, ULONG);
     typedef LONG (WINAPI *fn_qall)(ULONG, ULONG64 *, void *, SIZE_T *);
-    typedef LONG (WINAPI *fn_qall_rt)(ULONG64 *, void *, SIZE_T *);
+    typedef LONG (WINAPI *fn_qall_rt)(ULONG64 *, void *, SIZE_T *, void *, void *);
     typedef LONG (WINAPI *fn_qint)(ULONG, ULONG, ULONG64 *, void *);
 
     fn_init_ctx       pInitCtx     = (fn_init_ctx)GetProcAddress(k32, "InitializeContext");
@@ -444,7 +444,7 @@ static void test_xstate_srw_feat(void)
         cnt = 99;
         CHECK(pQAllInt(0, &stamp, NULL, &cnt) == 0 && cnt == 0, "RtlQueryAllInternalFeatureConfigurations");
         cnt = 99;
-        CHECK(pQAllRt(&stamp, NULL, &cnt) == 0 && cnt == 0, "RtlQueryAllInternalRuntimeFeatureConfigurations");
+        CHECK(pQAllRt(&stamp, NULL, &cnt, NULL, NULL) == 0 && cnt == 0, "RtlQueryAllInternalRuntimeFeatureConfigurations");
         ULONG cfg[3] = { 0 };
         CHECK((ULONG)pQInt(0x12345678u, 0, &stamp, cfg) == 0xC0000225u /* STATUS_NOT_FOUND */, "RtlQueryInternalFeatureConfiguration not found");
     }

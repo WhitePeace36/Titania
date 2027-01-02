@@ -263,8 +263,8 @@ static void test_lsa_packers(void)
     typedef LONG (WINAPI *pLsaFreeMemory)(void *);
     typedef LONG (WINAPI *pLsaQueryAppliedCAPIDs)(void *, void ***, ULONG *);
     typedef LONG (WINAPI *pLsaQueryCAPs)(void **, ULONG, void **, ULONG *);
-    typedef LONG (WINAPI *pLsaSetLocalSystemAccess)(void *, ULONG);
-    typedef LONG (WINAPI *pLsaQueryLocalSystemAccessAll)(ULONG *, void **);
+    typedef LONG (WINAPI *pLsaSetLocalSystemAccess)(void *);
+    typedef LONG (WINAPI *pLsaQueryLocalSystemAccessAll)(void **);
 
     pLsaFreeMemory fnFree = (pLsaFreeMemory)GetProcAddress(adv, "LsaFreeMemory");
     pLsaQueryAppliedCAPIDs fnQIds = (pLsaQueryAppliedCAPIDs)GetProcAddress(adv, "LsaGetAppliedCAPIDs");
@@ -286,11 +286,11 @@ static void test_lsa_packers(void)
 
     /* Minimal valid SID S-1-5-32-544 (16 bytes) */
     BYTE sid[16] = { 1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 0x02, 0, 0 };
-    st = fnSetLsa(sid, 0x10u);
+    st = fnSetLsa(sid);
     CHECK(st == 0, "SIB-P6-17 LsaSetLocalSystemAccess st=0x%08lx", (unsigned long)st);
-    ULONG cnt = 0; void *entries = NULL;
-    st = fnQAll(&cnt, &entries);
-    CHECK(st == 0 && cnt >= 1 && entries != NULL, "SIB-P6-17 LsaQueryLocalSystemAccessAll st=0x%08lx cnt=%lu", (unsigned long)st, (unsigned long)cnt);
+    void *entries = NULL;
+    st = fnQAll(&entries);
+    CHECK(st == 0 && entries != NULL, "SIB-P6-17 LsaQueryLocalSystemAccessAll st=0x%08lx", (unsigned long)st);
     if (entries) fnFree(entries);
 }
 

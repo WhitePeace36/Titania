@@ -225,13 +225,14 @@ static void test_shell32_ui(void *noaccess_page)
     CHECK(sh32 != NULL, "load shell32.dll for ui");
     if (!sh32) return;
 
+    typedef int  (WINAPI *pAddBackIcon)(LPCWSTR, int);
     typedef int  (WINAPI *pAddIcon)(LPCWSTR, int, UINT, int);
     typedef int  (WINAPI *pLookupIcon)(LPCWSTR, int, UINT);
     typedef void (WINAPI *pPurgeIcon)(int);
     typedef BOOL (WINAPI *pInvokePrnA)(HWND, UINT, LPCSTR, LPCSTR, BOOL);
     typedef BOOL (WINAPI *pInvokePrnW)(HWND, UINT, LPCWSTR, LPCWSTR, BOOL);
 
-    pAddIcon    add_back  = (pAddIcon)GetProcAddress(sh32, "SHELL32_AddToBackIconTable");
+    pAddBackIcon add_back = (pAddBackIcon)GetProcAddress(sh32, "SHELL32_AddToBackIconTable");
     pLookupIcon lkp_back  = (pLookupIcon)GetProcAddress(sh32, "SHELL32_LookupBackIconIndex");
     pAddIcon    add_front = (pAddIcon)GetProcAddress(sh32, "SHELL32_AddToFrontIconTable");
     pLookupIcon lkp_front = (pLookupIcon)GetProcAddress(sh32, "SHELL32_LookupFrontIconIndex");
@@ -246,7 +247,7 @@ static void test_shell32_ui(void *noaccess_page)
         WCHAR path[128];
         for (int i = 0; i < N; i++) {
             swprintf(path, 128, L"C:\\H33_Icons\\Icon_%d.ico", i);
-            int r = add_back(path, i % 7, (UINT)(i % 3), 2000 + i);
+            int r = add_back(path, 2000 + i);
             if (r != 2000 + i) {
                 CHECK(0, "SHELL32_AddToBackIconTable insert failed");
                 break;
@@ -256,7 +257,7 @@ static void test_shell32_ui(void *noaccess_page)
         int all_hit = 1;
         for (int i = 0; i < N; i++) {
             swprintf(path, 128, L"c:\\h33_icons\\icon_%d.ico", i);
-            if (lkp_back(path, i % 7, (UINT)(i % 3)) != 2000 + i) {
+            if (lkp_back(path, 0, 0) != 2000 + i) {
                 all_hit = 0;
                 break;
             }
@@ -264,21 +265,21 @@ static void test_shell32_ui(void *noaccess_page)
         CHECK(all_hit, "all 1500 back icon table entries hit case-insensitively");
 
         /* Update entry 0 and verify */
-        CHECK(add_back(L"C:\\H33_ICONS\\ICON_0.ICO", 0, 0, 9999) == 9999, "update back icon entry 0");
+        CHECK(add_back(L"C:\\H33_ICONS\\ICON_0.ICO", 9999) == 9999, "update back icon entry 0");
         CHECK(lkp_back(L"c:\\h33_icons\\icon_0.ico", 0, 0) == 9999, "lookup updated back icon entry 0");
 
         /* Front table + PurgeSystemIcon */
         CHECK(add_front(L"C:\\H33_Icons\\Front.ico", 1, 0, 7777) == 7777, "add front icon");
-        CHECK(add_back(L"C:\\H33_Icons\\BackPurge.ico", 1, 0, 7777) == 7777, "add back icon for purge");
+        CHECK(add_back(L"C:\\H33_Icons\\BackPurge.ico", 7777) == 7777, "add back icon for purge");
         purge_ic(7777);
         CHECK(lkp_front(L"C:\\H33_Icons\\Front.ico", 1, 0) == -1, "PurgeSystemIcon removes front entry");
-        CHECK(lkp_back(L"C:\\H33_Icons\\BackPurge.ico", 1, 0) == -1, "PurgeSystemIcon removes back entry");
-        CHECK(lkp_back(L"c:\\h33_icons\\icon_1499.ico", 1499 % 7, (UINT)(1499 % 3)) == 2000 + 1499,
+        CHECK(lkp_back(L"C:\\H33_Icons\\BackPurge.ico", 0, 0) == -1, "PurgeSystemIcon removes back entry");
+        CHECK(lkp_back(L"c:\\h33_icons\\icon_1499.ico", 0, 0) == 2000 + 1499,
               "PurgeSystemIcon preserves unrelated entries");
 
         /* Bad string pointers via H33-UNIFY-04 safe_read_w */
         CHECK(lkp_back((LPCWSTR)noaccess_page, 0, 0) == -1, "LookupBackIconIndex PAGE_NOACCESS returns -1");
-        CHECK(add_back((LPCWSTR)noaccess_page, 0, 0, 1) == -1, "AddToBackIconTable PAGE_NOACCESS returns -1");
+        CHECK(add_back((LPCWSTR)noaccess_page, 1) == -1, "AddToBackIconTable PAGE_NOACCESS returns -1");
     }
 
     if (inv_prn_a) {

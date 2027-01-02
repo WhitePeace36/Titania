@@ -3345,11 +3345,9 @@ static WINAPI BOOL tt_WTSActiveSessionExists(BOOL *active)
     *active = TRUE;
     return TRUE;
 }
-static WINAPI BOOL tt_IsInteractiveUserSession(ULONG sid, BOOL *interactive)
+static WINAPI BOOL tt_IsInteractiveUserSession(ULONG sid)
 {
-    if (!interactive || !tt_mem_writable(interactive, sizeof(*interactive))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *interactive = (sid == 1u) ? TRUE : FALSE;
-    return TRUE;
+    return (sid == 1u) ? TRUE : FALSE;
 }
 static WINAPI BOOL tt_QueryActiveSession(ULONG *sid)
 {

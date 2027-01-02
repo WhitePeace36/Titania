@@ -5013,8 +5013,10 @@ static WINAPI __attribute__((noinline)) DWORD tt_WinHttpProtocolReceive(void *s,
     return 0;
 }
 static WINAPI void *tt_WinHttpConnectionOnlyConvert(void *req, DWORD_PTR ctx) { return tt_WinHttpProtocolCompleteUpgrade(req, ctx); }
-static WINAPI DWORD tt_WinHttpConnectionOnlySend(void *s, void *buf, DWORD len) { return tt_WinHttpProtocolSend(s, 0, buf, len); }
-static WINAPI DWORD tt_WinHttpConnectionOnlyReceive(void *s, void *buf, DWORD len, DWORD *got) { return tt_WinHttpProtocolReceive(s, 0, buf, len, got); }
+static WINAPI DWORD tt_WinHttpConnectionOnlySend(void *s, void *buf, DWORD len, void *a4, void *a5)
+{ (void)a4; (void)a5; return tt_WinHttpProtocolSend(s, 0, buf, len); }
+static WINAPI DWORD tt_WinHttpConnectionOnlyReceive(void *s, void *buf, DWORD len, DWORD *got, void *a5, void *a6)
+{ (void)a5; (void)a6; return tt_WinHttpProtocolReceive(s, 0, buf, len, got); }
 static WINAPI DWORD tt_WinHttpGetTunnelSocket(void *req, uintptr_t *out_sock, BYTE **out_buf, DWORD *out_len)
 {
     if ((out_sock && !tt_mem_writable(out_sock, sizeof *out_sock)) ||
@@ -5364,9 +5366,9 @@ static WINAPI DWORD tt_WinHttpUnregisterProxyChangeNotification(void *reg_handle
     pthread_mutex_unlock(&g_wh_ext_mu);
     return removed ? 0 : ERROR_INVALID_PARAMETER;
 }
-static WINAPI DWORD tt_WinHttpRefreshProxySettings(void *session, BOOL force)
+static WINAPI DWORD tt_WinHttpRefreshProxySettings(void *session, BOOL force, void *a3, void *a4)
 {
-    (void)force;
+    (void)force; (void)a3; (void)a4;
     if (session && !get(session, K_SESSION)) return tt_get_last_error();
     pthread_mutex_lock(&g_proxy_settings_mu);
     g_proxy_settings_version++;
@@ -5379,16 +5381,21 @@ static WINAPI DWORD tt_WinHttpSetProxySettingsPerUser(BOOL per_user)
     g_proxy_per_user.store(per_user ? 1 : 0, std::memory_order_release);
     return 0;
 }
-static WINAPI DWORD tt_WinHttpCreateProxyManager(const void *iid, void **out)
+static WINAPI DWORD tt_WinHttpCreateProxyManager(const void *iid, void **out, void *a3, void *a4)
 {
+    (void)a3; (void)a4;
     if (!out || !tt_poke(out, (void *)nullptr)) return (DWORD)0x80004003u; /* E_POINTER */
     if (!iid || !tt_mem_readable(iid, 16)) return (DWORD)0x80070057u; /* E_INVALIDARG */
     return (DWORD)0x80004002u; /* E_NOINTERFACE */
 }
-static WINAPI DWORD tt_WinHttpCreateProxyList(const void *iid, void **out) { return tt_WinHttpCreateProxyManager(iid, out); }
-static WINAPI DWORD tt_WinHttpCreateProxyResult(const void *iid, void **out) { return tt_WinHttpCreateProxyManager(iid, out); }
-static WINAPI DWORD tt_WinHttpResolverGetProxyForUrl(void *resolver, const WCHAR *url, AUTOPROXY_OPTIONS *opts, DWORD_PTR ctx)
+static WINAPI DWORD tt_WinHttpCreateProxyList(const void *iid, void **out, void *a3, void *a4, void *a5)
+{ (void)a5; return tt_WinHttpCreateProxyManager(iid, out, a3, a4); }
+static WINAPI DWORD tt_WinHttpCreateProxyResult(const void *iid, void **out, void *a3, void *a4, void *a5, void *a6)
+{ (void)a5; (void)a6; return tt_WinHttpCreateProxyManager(iid, out, a3, a4); }
+static WINAPI DWORD tt_WinHttpResolverGetProxyForUrl(void *resolver, const WCHAR *url, AUTOPROXY_OPTIONS *opts, DWORD_PTR ctx,
+                                                     void *a5, void *a6, void *a7)
 {
+    (void)a5; (void)a6; (void)a7;
     return tt_WinHttpGetProxyForUrlEx(resolver, url, opts, ctx);
 }
 static WINAPI DWORD tt_WinHttpCreateUiCompatibleProxyString(const PROXY_SETTINGS *settings, WCHAR **out)

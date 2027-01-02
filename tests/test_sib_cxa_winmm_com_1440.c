@@ -392,7 +392,7 @@ static void ntdll_thread_call(void *p)
 /* ---------------- 8. ntdll_proc_rtl (online_cpu_count + RtlTryAcquirePebLock) ---------------- */
 typedef struct { USHORT Count, Size, Reserved; ULONG_PTR Bitmap[20]; } KAFFINITY_EX_;
 typedef LONG (WINAPI *pfn_RtlQueryProcessAvailableCpusCount)(HANDLE, ULONG *, ULONG64 *);
-typedef LONG (WINAPI *pfn_RtlQueryProcessAvailableCpus)(HANDLE, KAFFINITY_EX_ *, ULONG64, ULONG64 *);
+typedef LONG (WINAPI *pfn_RtlQueryProcessAvailableCpus)(HANDLE, KAFFINITY_EX_ *, ULONG_PTR, ULONG64 *);
 typedef BOOLEAN (WINAPI *pfn_RtlTryAcquirePebLock)(void);
 typedef void (WINAPI *pfn_RtlReleasePebLock)(void);
 

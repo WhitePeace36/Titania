@@ -380,12 +380,12 @@ static void WINAPI svc_main(DWORD argc, LPWSTR *argv)
     if (ok) {
         HMODULE ws = LoadLibraryW(L"wtsapi32.dll");
         typedef BOOL (WINAPI *qas_t)(ULONG *);
-        typedef BOOL (WINAPI *iius_t)(ULONG, BOOL *);
+        typedef BOOL (WINAPI *iius_t)(ULONG);
         qas_t qas = ws ? (qas_t)GetProcAddress(ws, "QueryActiveSession") : NULL;
         iius_t iius = ws ? (iius_t)GetProcAddress(ws, "IsInteractiveUserSession") : NULL;
         ULONG asid = 99;
-        BOOL b1 = FALSE, b0 = TRUE;
-        if (!qas || !qas(&asid) || asid != 1 || !iius || !iius(1, &b1) || !b1 || !iius(0, &b0) || b0) {
+        BOOL b1 = iius ? iius(1) : FALSE, b0 = iius ? iius(0) : TRUE;
+        if (!qas || !qas(&asid) || asid != 1 || !iius || !b1 || b0) {
             snprintf(errbuf, sizeof errbuf, "FAIL: winsta S10 asid=%lu b1=%d b0=%d\n", (unsigned long)asid, b1, b0);
             ok = 0;
         }

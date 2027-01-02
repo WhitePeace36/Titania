@@ -133,12 +133,12 @@ static void test_w2a_abi(void)
         }
     }
 
-    /* 4. ole32: PropVariantChangeType@20, IsRoInitializeASTAAllowedInDesktop@4, CoAicGetTokenForCOM@48 */
+    /* 4. ole32: PropVariantChangeType@16, IsRoInitializeASTAAllowedInDesktop@4, CoAicGetTokenForCOM@48 */
     {
         HMODULE m = LoadLibraryA("ole32.dll");
         CHECK(m != NULL, "load ole32");
         if (m) {
-            typedef HRESULT (WINAPI *pPvct_t)(void *, const void *, DWORD, USHORT, USHORT);
+            typedef HRESULT (WINAPI *pPvct_t)(void *, const void *, int, USHORT);
             typedef HRESULT (WINAPI *pAsta_t)(BOOL *);
             typedef HRESULT (WINAPI *pAic_t)(HWND, const WCHAR *, const WCHAR *, const WCHAR *,
                 const WCHAR *, const WCHAR *, DWORD, DWORD, DWORD, DWORD, DWORD, HANDLE *);
@@ -151,7 +151,7 @@ static void test_w2a_abi(void)
                 PropVariantInit(&src); PropVariantInit(&dst);
                 src.vt = VT_I4; src.lVal = 42;
                 HRESULT hr = E_FAIL;
-                CHECK_STDCALL_ESP(hr = fnPv(&dst, &src, 0, 0, VT_UI4), "ole32!PropVariantChangeType@20");
+                CHECK_STDCALL_ESP(hr = fnPv(&dst, &src, 0, VT_UI4), "ole32!PropVariantChangeType@16");
                 CHECK(hr == S_OK && dst.vt == VT_UI4 && dst.ulVal == 42u, "ole32!PropVariantChangeType hr=%#lx", (unsigned long)hr);
                 PropVariantClear(&dst);
             }
@@ -296,7 +296,7 @@ static void test_w2a_abi(void)
         typedef BOOL (WINAPI *p9_t)(void *, void *, void *, USHORT, void *, void *, void *, void *, void *);
         typedef LONG (WINAPI *p6_t)(void *, void *, void *, void *, void *, void *);
         typedef LONG (WINAPI *p8_t)(void *, void *, void *, void *, DWORD, DWORD, DWORD, void *);
-        typedef LONG (WINAPI *p10_t)(void *, DWORD, void *, void *, void *, void *, void *, void *, void *, void *);
+        typedef LONG (WINAPI *p11_t)(void *, DWORD, void *, void *, void *, void *, void *, void *, void *, void *, void *);
         typedef LONG (WINAPI *p12_t)(void *, void *, void *, void *, void *, void *, void *, void *, void *, void *, void *, void *);
         typedef LONG (WINAPI *p15_t)(void *, void *, void *, void *, void *, void *, void *, void *, void *, void *, void *, void *, void *, void *, void *);
         typedef LONG (WINAPI *p18_t)(void *, DWORD, void *, void *, void *, void *, void *, void *, void *, void *, void *, void *, void *, void *, void *, void *, void *, void *);
@@ -313,7 +313,7 @@ static void test_w2a_abi(void)
         p20_t fSxs = (p20_t)(void *)GetProcAddress(k, "BasepConstructSxsCreateProcessMessage");
         p8_t fEnc = (p8_t)(void *)GetProcAddress(k, "BasepSetFileEncryptionCompression");
         p21_t fInv = (p21_t)(void *)GetProcAddress(k, "BasepProcessInvalidImage");
-        p10_t fChpe = (p10_t)(void *)GetProcAddress(k, "BasepQueryModuleChpeSettings");
+        p11_t fChpe = (p11_t)(void *)GetProcAddress(k, "BasepQueryModuleChpeSettings");
         CHECK(fWerDbg && fWerStr && fAcEx && fGetAc && fQAc && fElev && fAppX && fSxs && fEnc && fInv && fChpe,
               "kernel32 internal exports present");
         if (fWerDbg) CHECK_STDCALL_ESP(fWerDbg(NULL, NULL), "WerpGetDebugger@8");
@@ -326,7 +326,7 @@ static void test_w2a_abi(void)
         if (fSxs) CHECK_STDCALL_ESP(fSxs(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL), "BasepConstructSxsCreateProcessMessage@80");
         if (fEnc) CHECK_STDCALL_ESP(fEnc(NULL, NULL, NULL, NULL, 0, 0, 0, NULL), "BasepSetFileEncryptionCompression@32");
         if (fInv) CHECK_STDCALL_ESP(fInv(0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL), "BasepProcessInvalidImage@84");
-        if (fChpe) CHECK_STDCALL_ESP(fChpe(NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL), "BasepQueryModuleChpeSettings@40");
+        if (fChpe) CHECK_STDCALL_ESP(fChpe(NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL), "BasepQueryModuleChpeSettings@44");
     }
 
     /* 11. advapi32: LsaValidateProcUniqueLuid@4 & LsaInvokeTrustScanner@16 */

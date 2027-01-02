@@ -223,12 +223,12 @@ static void test_shell32(void)
     void (WINAPI *pPrnRunA)(HWND, HINSTANCE, const char *, int) = (void *)GetProcAddress(m, "PrintersGetCommand_RunDLLA");
     void (WINAPI *pPrnRunW)(HWND, HINSTANCE, const WCHAR *, int) = (void *)GetProcAddress(m, "PrintersGetCommand_RunDLLW");
     HRESULT (WINAPI *pIcCreate)(void) = (void *)GetProcAddress(m, "SHELL32_IconCacheCreate");
-    void (WINAPI *pIcDestroy)(void) = (void *)GetProcAddress(m, "SHELL32_IconCacheDestroy");
+    void (WINAPI *pIcDestroy)(void *) = (void *)GetProcAddress(m, "SHELL32_IconCacheDestroy");
     void (WINAPI *pIcAssoc)(void) = (void *)GetProcAddress(m, "SHELL32_IconCacheHandleAssociationChanged");
     BOOL (WINAPI *pIcRestore)(BOOL) = (void *)GetProcAddress(m, "SHELL32_IconCacheRestore");
     void (WINAPI *pIcAbout)(void) = (void *)GetProcAddress(m, "SHELL32_IconCache_AboutToExtractIcons");
     void (WINAPI *pIcDone)(void) = (void *)GetProcAddress(m, "SHELL32_IconCache_DoneExtractingIcons");
-    int (WINAPI *pAddBack)(const WCHAR *, int, UINT, int) = (void *)GetProcAddress(m, "SHELL32_AddToBackIconTable");
+    int (WINAPI *pAddBack)(const WCHAR *, int) = (void *)GetProcAddress(m, "SHELL32_AddToBackIconTable");
     int (WINAPI *pAddFront)(const WCHAR *, int, UINT, int) = (void *)GetProcAddress(m, "SHELL32_AddToFrontIconTable");
     int (WINAPI *pLookBack)(const WCHAR *, int, UINT) = (void *)GetProcAddress(m, "SHELL32_LookupBackIconIndex");
     int (WINAPI *pLookFront)(const WCHAR *, int, UINT) = (void *)GetProcAddress(m, "SHELL32_LookupFrontIconIndex");
@@ -276,10 +276,10 @@ static void test_shell32(void)
         pIcDone();
         pIcDone(); /* underflow-safe */
 
-        CHECK(pAddBack(NULL, 0, 0, 5) == -1);
+        CHECK(pAddBack(NULL, 5) == -1);
         CHECK(pLookBack(NULL, 0, 0) == -1);
-        CHECK(pAddBack(L"C:\\Test\\App.exe", 3, 1, 42) == 42);
-        CHECK(pLookBack(L"c:\\test\\app.exe", 3, 1) == 42); /* case-insensitive */
+        CHECK(pAddBack(L"C:\\Test\\App.exe", 42) == 42);
+        CHECK(pLookBack(L"c:\\test\\app.exe", 0, 0) == 42); /* case-insensitive */
         CHECK(pLookBack(L"C:\\Test\\App.exe", 4, 1) == -1);
 
         CHECK(pAddFront(L"C:\\Test\\App.exe", 3, 1, 77) == 77);
@@ -287,7 +287,7 @@ static void test_shell32(void)
         CHECK(pLookFront(L"C:\\Test\\App.exe", 3, 1) == 77);
 
         pPurge(42);
-        CHECK(pLookBack(L"C:\\Test\\App.exe", 3, 1) == -1);
+        CHECK(pLookBack(L"C:\\Test\\App.exe", 0, 0) == -1);
         CHECK(pLookFront(L"C:\\Test\\Other.exe", 0, 0) == -1);
         CHECK(pLookFront(L"C:\\Test\\App.exe", 3, 1) == 77); /* unaffected */
 
@@ -301,7 +301,7 @@ static void test_shell32(void)
             CHECK(idx >= 0);
             CHECK(pLookBack(L"C:\\Windows\\System32\\shell32.dll", 0, 0) == idx);
         }
-        pIcDestroy();
+        pIcDestroy(NULL);
     }
 
     if (pStamp) {
@@ -343,7 +343,7 @@ static void test_shell32(void)
         unsigned a4[4] = { 0, 0, 0, 0 };
         unsigned a3[3] = { 0, 96, 0 };
         CHECK(abi32_esp_drift((const void *)pPrnRunW, a4, 4, 0, NULL) == 0);
-        CHECK(abi32_esp_drift((const void *)pAddBack, a4, 4, 0, NULL) == 0);
+        CHECK(abi32_esp_drift((const void *)pAddBack, a4, 2, 0, NULL) == 0);
         CHECK(abi32_esp_drift((const void *)pDpiSize, a3, 3, 0, NULL) == 0);
     }
 #endif

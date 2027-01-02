@@ -8719,9 +8719,8 @@ static WINAPI DWORD tt_ProcessGroupPolicyCompletedEx(const void *extensionId, UL
     (void)RsopStatus;
     return tt_ProcessGroupPolicyCompleted(extensionId, pAsyncHandle, dwStatus);
 }
-static WINAPI LONG tt_LoadProfileExtender(HANDLE, void *, void **ppv)
+static WINAPI LONG tt_LoadProfileExtender(void *)
 {
-    if (ppv && tt_mem_writable(ppv, sizeof(void *))) *ppv = nullptr;
     return (LONG)0x80004001u; /* E_NOTIMPL */
 }
 static WINAPI LONG tt_UnloadProfileExtender(void *) { return 0; }

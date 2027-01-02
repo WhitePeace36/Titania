@@ -431,8 +431,8 @@ static void test_advapi32_lsa_efs(void *ro_page)
     typedef LONG (WINAPI *pLsaQuerySecObj_t)(HANDLE, DWORD, void **);
     typedef LONG (WINAPI *pLsaQueryDomInfo_t)(HANDLE, int, void **);
     typedef LONG (WINAPI *pLsaGetDevReg_t)(void **);
-    typedef LONG (WINAPI *pLsaSetLocalSys_t)(const void *, ULONG);
-    typedef LONG (WINAPI *pLsaQueryLocalSysAll_t)(ULONG *, void **);
+    typedef LONG (WINAPI *pLsaSetLocalSys_t)(const void *);
+    typedef LONG (WINAPI *pLsaQueryLocalSysAll_t)(void **);
     pLsaEnumPrivs_t pEnumAllPriv = (pLsaEnumPrivs_t)(void *)GetProcAddress(hAdv, "LsaEnumeratePrivileges");
     pLsaLookupPrivVal_t pLookupPriv = (pLsaLookupPrivVal_t)(void *)GetProcAddress(hAdv, "LsaLookupPrivilegeValue");
     pLsaQuerySecObj_t pQuerySec = (pLsaQuerySecObj_t)(void *)GetProcAddress(hAdv, "LsaQuerySecurityObject");
@@ -463,13 +463,11 @@ static void test_advapi32_lsa_efs(void *ro_page)
         CHECK(pGetDevReg((void **)ro_page) == ST_ACCESS_VIOLATION, "LsaGetDeviceRegistrationInfo RO");
         pLsaClose(pol2);
 
-        CHECK(pSetLocalSys(acct_sid, 7) == STATUS_SUCCESS, "LsaSetLocalSystemAccess ok");
-        ULONG lcnt = 0; void *lents = NULL;
-        CHECK(pQueryLocalSysAll((ULONG *)ro_page, &lents) == ST_ACCESS_VIOLATION, "LsaQueryLocalSystemAccessAll RO cnt");
-        CHECK(pQueryLocalSysAll(&lcnt, (void **)ro_page) == ST_ACCESS_VIOLATION, "LsaQueryLocalSystemAccessAll RO ents");
-        CHECK(pQueryLocalSysAll(&lcnt, &lents) == STATUS_SUCCESS && lcnt >= 1 && lents != NULL, "LsaQueryLocalSystemAccessAll ok");
+        CHECK(pSetLocalSys(acct_sid) == STATUS_SUCCESS, "LsaSetLocalSystemAccess ok");
+        void *lents = NULL;
+        CHECK(pQueryLocalSysAll((void **)ro_page) == ST_ACCESS_VIOLATION, "LsaQueryLocalSystemAccessAll RO ents");
+        CHECK(pQueryLocalSysAll(&lents) == STATUS_SUCCESS && lents != NULL, "LsaQueryLocalSystemAccessAll ok");
         if (lents) pLsaFree(lents);
-        CHECK(pSetLocalSys(acct_sid, 0) == STATUS_SUCCESS, "LsaSetLocalSystemAccess clear");
     }
 
     /* EncryptionDisable KeepErrno */

@@ -491,7 +491,7 @@ static void test_msi_script_unwind(void)
 /* ================================================================== 3. WinHTTP proxy-change SEH unwind */
 typedef DWORD (WINAPI *wh_reg_proxy_t)(uint64_t, void (WINAPI *)(uint64_t, void *), void *, void **);
 typedef DWORD (WINAPI *wh_unreg_proxy_t)(void *);
-typedef DWORD (WINAPI *wh_refresh_proxy_t)(void *, BOOL);
+typedef DWORD (WINAPI *wh_refresh_proxy_t)(void *, BOOL, void *, void *);
 
 static volatile LONG g_wh_cb_hits = 0;
 static void WINAPI wh_cb_ok(uint64_t flags, void *ctx)
@@ -506,7 +506,7 @@ static void WINAPI wh_cb_throw(uint64_t flags, void *ctx)
 }
 static void call_wh_refresh(void *a)
 {
-    ((wh_refresh_proxy_t)a)(NULL, TRUE);
+    ((wh_refresh_proxy_t)a)(NULL, TRUE, NULL, NULL);
 }
 
 static void test_winhttp_proxy_unwind(void)
@@ -530,7 +530,7 @@ static void test_winhttp_proxy_unwind(void)
 
     CHECK(pUnreg(r2) == 0, "unreg throwing cb");
     g_wh_cb_hits = 0;
-    CHECK(pRef(NULL, TRUE) == 0 && g_wh_cb_hits == 2, "WinHttpRefreshProxySettings normal hits=%ld", (long)g_wh_cb_hits);
+    CHECK(pRef(NULL, TRUE, NULL, NULL) == 0 && g_wh_cb_hits == 2, "WinHttpRefreshProxySettings normal hits=%ld", (long)g_wh_cb_hits);
     CHECK(pUnreg(r1) == 0 && pUnreg(r3) == 0, "unreg remaining cbs");
 }
 

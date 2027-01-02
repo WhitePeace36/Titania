@@ -318,7 +318,7 @@ static void test_dnsapi_helpers(void)
 
     typedef char *(WINAPI *pfn_std_copy)(const char *, DWORD, DWORD);
     typedef void (WINAPI *pfn_dns_free)(void *, int);
-    typedef BOOL (WINAPI *pfn_str_to_addr)(BYTE *, DWORD *, BOOL *, const char *, DWORD);
+    typedef BOOL (WINAPI *pfn_str_to_addr)(BYTE *, DWORD *, BOOL *, const char *, DWORD, void *);
 
     pfn_std_copy std_copy = (pfn_std_copy)GetProcAddress(hdns, "DnsCreateStandardDnsNameCopy");
     pfn_dns_free dns_free = (pfn_dns_free)GetProcAddress(hdns, "DnsFree");
@@ -347,9 +347,9 @@ static void test_dnsapi_helpers(void)
         BYTE addr[16] = {0};
         DWORD alen = sizeof(addr);
         BOOL v6 = -1;
-        CHECK(str_to_addr(addr, &alen, &v6, "127.0.0.1", 0) == TRUE && alen == 4 && v6 == FALSE,
+        CHECK(str_to_addr(addr, &alen, &v6, "127.0.0.1", 0, NULL) == TRUE && alen == 4 && v6 == FALSE,
               "DnsStringToAddress(127.0.0.1)");
-        CHECK(str_to_addr(addr, &alen, &v6, (const char *)(uintptr_t)0x1234, 0) == FALSE,
+        CHECK(str_to_addr(addr, &alen, &v6, (const char *)(uintptr_t)0x1234, 0, NULL) == FALSE,
               "DnsStringToAddress(bad ptr)");
     }
 }

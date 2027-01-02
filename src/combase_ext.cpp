@@ -600,11 +600,13 @@ static WINAPI void tt_CleanupTlsOleState(void *tls)
     tt_ole_tls_cleanup(tls);
 }
 
-static WINAPI HRESULT tt_InternalCoStdMarshalObject(const GUID *riid, DWORD dest_ctx, void *dest_data, void **out)
+static WINAPI HRESULT tt_InternalCoStdMarshalObject(void *pstm, const GUID *riid, tt::IUnknown *punk,
+                                                   void *server_ctx, DWORD dest_ctx, void *dest_data, DWORD mshlflags)
 {
-    if (!riid || !out) return E_INVALIDARG;
-    return api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, void *, DWORD, void **)>("ole32", "CoGetStandardMarshal")(
-        riid, nullptr, dest_ctx, dest_data, 0, out);
+    (void)server_ctx;
+    if (!pstm || !riid || !punk) return E_INVALIDARG;
+    auto fn = api<HRESULT (WINAPI *)(void *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD)>("ole32", "CoMarshalInterface");
+    return fn ? fn(pstm, riid, punk, dest_ctx, dest_data, mshlflags) : E_NOTIMPL;
 }
 
 /* ================================================================== InternalIrot* */

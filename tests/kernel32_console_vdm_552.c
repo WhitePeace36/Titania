@@ -204,7 +204,7 @@ typedef LONG     (WINAPI *PFN_BasepAllocActCtxBlk)(DWORD, void *, void *, void *
 typedef BOOL     (WINAPI *PFN_BasepAnsiToDynU)(TEST_UNICODE_STRING *, LPCSTR);
 typedef LONG     (WINAPI *PFN_BasepCheckAppCompat)(HANDLE, LPCWSTR, void *, void **);
 typedef LONG     (WINAPI *PFN_BasepCheckBadapp)(HANDLE, LPCWSTR, void *, USHORT, void **, ULONG *, void **, ULONG *, ULONG *, ULONG *, ULONG *, ULONG *, ULONG *, ULONG *);
-typedef LONG     (WINAPI *PFN_BasepCheckWinSafer)(HANDLE, LPCWSTR, HANDLE, void *, void *, void *, void *);
+typedef LONG     (WINAPI *PFN_BasepCheckWinSafer)(HANDLE, LPCWSTR, HANDLE, void *);
 typedef void     (WINAPI *PFN_BasepFreeActCtxBlk)(void *);
 typedef BOOL     (WINAPI *PFN_BasepFreeAppCompatData)(void *, void *, void *);
 typedef HMODULE  (WINAPI *PFN_BasepMapModuleHandle)(HMODULE, BOOL);
@@ -740,7 +740,7 @@ static void test_base_appcompat_wer_callbacks(HMODULE k32, HMODULE ntdll)
     CHECK(GetLastError() == LAST_ERR_SENTINEL);
     CHECK(pChkBad(NULL, L"C:\\app.exe", NULL, 0, (void **)bad_ptr(), NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == STATUS_ACCESS_VIOLATION && GetLastError() == LAST_ERR_SENTINEL);
     SetLastError(LAST_ERR_SENTINEL);
-    CHECK(pChkSafer(NULL, L"C:\\app.exe", NULL, NULL, NULL, NULL, NULL) == STATUS_SUCCESS && GetLastError() == LAST_ERR_SENTINEL);
+    CHECK(pChkSafer(NULL, L"C:\\app.exe", NULL, NULL) == STATUS_SUCCESS && GetLastError() == LAST_ERR_SENTINEL);
     CHECK(pFreeAc(NULL, NULL, NULL));
 
     /* CheckElevation / CheckElevationEnabled / CheckForReadOnlyResource */
@@ -840,7 +840,7 @@ static void test_i386_stdcall_arities(HMODULE k32)
     CHECK(abi32_esp_drift((const void *)k32_fn("BaseCheckRunApp"), a14, 13, 0, &eax) == 0 && eax == 1);
     CHECK(abi32_esp_drift((const void *)k32_fn("BasepCheckBadapp"), a14, 14, 0, &eax) == 0 && eax == 0);
     CHECK(abi32_esp_drift((const void *)k32_fn("BaseQueryModuleData"), a14, 7, 0, &eax) == 0);
-    CHECK(abi32_esp_drift((const void *)k32_fn("BasepCheckWinSaferRestrictions"), a14, 7, 0, &eax) == 0 && eax == 0);
+    CHECK(abi32_esp_drift((const void *)k32_fn("BasepCheckWinSaferRestrictions"), a14, 4, 0, &eax) == 0 && eax == 0);
     CHECK(abi32_esp_drift((const void *)k32_fn("CheckElevation"), a14, 5, 0, &eax) == 0);
     CHECK(abi32_esp_drift((const void *)k32_fn("WerpNotifyLoadStringResourceEx"), a14, 5, 0, &eax) == 0);
     CHECK(abi32_esp_drift((const void *)k32_fn("BaseGenerateAppCompatData"), a14, 6, 0, &eax) == 0);

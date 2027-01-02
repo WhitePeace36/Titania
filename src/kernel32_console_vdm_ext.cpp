@@ -1536,22 +1536,16 @@ static WINAPI NTSTATUS tt_BasepCheckBadapp(HANDLE FileHandle,
     return ST_SUCCESS_K32;
 }
 
-/* 53. BasepCheckWinSaferRestrictions (i386 @28: 7 x 4 bytes) */
+/* 53. BasepCheckWinSaferRestrictions (i386 @16: 4 x 4 bytes) */
 static WINAPI NTSTATUS tt_BasepCheckWinSaferRestrictions(HANDLE TokenHandle,
                                                          const WCHAR *ApplicationName,
                                                          HANDLE FileHandle,
-                                                         void *PackageName,
-                                                         void *Reserved1,
-                                                         void *Reserved2,
-                                                         void *Reserved3)
+                                                         void *PackageName)
 {
     SaveLastError save_le;
     (void)TokenHandle;
     (void)FileHandle;
     (void)PackageName;
-    (void)Reserved1;
-    (void)Reserved2;
-    (void)Reserved3;
 
     if (ApplicationName) {
         std::u16string app;
@@ -2349,14 +2343,16 @@ static WINAPI NTSTATUS tt_BasepSetFileEncryptionCompression(HANDLE hSrc, const W
     (void)hSrc; (void)src; (void)dst; (void)hDst; (void)srcAttr; (void)dstAttr; (void)flags; (void)a8;
     return 0;
 }
-static WINAPI NTSTATUS tt_BasepFinishPackageActivation(HANDLE hProc, HANDLE hThread, void *actInfo)
+static WINAPI NTSTATUS tt_BasepFinishPackageActivation(HANDLE hProc, HANDLE hThread, void *actInfo,
+                                                       void *a4, void *a5, void *a6, void *a7)
 {
-    (void)hProc; (void)hThread; (void)actInfo;
+    (void)hProc; (void)hThread; (void)actInfo; (void)a4; (void)a5; (void)a6; (void)a7;
     return 0;
 }
-static WINAPI NTSTATUS tt_BasepFinishPackageActivationForSxS(HANDLE hProc, HANDLE hThread, void *actInfo)
+static WINAPI NTSTATUS tt_BasepFinishPackageActivationForSxS(HANDLE hProc, HANDLE hThread, void *actInfo,
+                                                             void *a4, void *a5, void *a6)
 {
-    (void)hProc; (void)hThread; (void)actInfo;
+    (void)hProc; (void)hThread; (void)actInfo; (void)a4; (void)a5; (void)a6;
     return 0;
 }
 static WINAPI void tt_BasepFreeActivationTokenInfo(void *info) { (void)info; }
@@ -2389,9 +2385,8 @@ static WINAPI NTSTATUS tt_BasepGetPackageActivationTokenForFilePath(const WCHAR 
     if (outTok && tt_mem_writable(outTok, sizeof(HANDLE))) *outTok = nullptr;
     return (NTSTATUS)0xC0000225; /* STATUS_NOT_FOUND */
 }
-static WINAPI NTSTATUS tt_BasepGetPackageActivationTokenForFilePath2(const WCHAR *path, HANDLE tok, DWORD flags, HANDLE *outTok)
+static WINAPI NTSTATUS tt_BasepGetPackageActivationTokenForFilePath2(const WCHAR *path, HANDLE tok, HANDLE *outTok)
 {
-    (void)flags;
     return tt_BasepGetPackageActivationTokenForFilePath(path, tok, outTok);
 }
 static WINAPI NTSTATUS tt_BasepGetPackageActivationTokenForSxS(void *sxs, HANDLE tok, HANDLE *outTok)
@@ -2400,19 +2395,18 @@ static WINAPI NTSTATUS tt_BasepGetPackageActivationTokenForSxS(void *sxs, HANDLE
     if (outTok && tt_mem_writable(outTok, sizeof(HANDLE))) *outTok = nullptr;
     return (NTSTATUS)0xC0000225;
 }
-static WINAPI NTSTATUS tt_BasepGetPackageActivationTokenForSxS2(void *sxs, HANDLE tok, DWORD flags, HANDLE *outTok)
+static WINAPI NTSTATUS tt_BasepGetPackageActivationTokenForSxS2(void *sxs, HANDLE tok, HANDLE *outTok)
+{
+    return tt_BasepGetPackageActivationTokenForSxS(sxs, tok, outTok);
+}
+static WINAPI NTSTATUS tt_BasepGetPackageActivationTokenForSxS3(void *sxs, HANDLE tok, DWORD flags, HANDLE *outTok)
 {
     (void)flags;
     return tt_BasepGetPackageActivationTokenForSxS(sxs, tok, outTok);
 }
-static WINAPI NTSTATUS tt_BasepGetPackageActivationTokenForSxS3(void *sxs, HANDLE tok, DWORD flags, void *extra, HANDLE *outTok)
+static WINAPI NTSTATUS tt_BasepGetPackagedAppInfoForFile(const WCHAR *path, HANDLE tok, void **outInfo, void *a4)
 {
-    (void)extra;
-    return tt_BasepGetPackageActivationTokenForSxS2(sxs, tok, flags, outTok);
-}
-static WINAPI NTSTATUS tt_BasepGetPackagedAppInfoForFile(const WCHAR *path, HANDLE tok, void **outInfo)
-{
-    (void)path; (void)tok;
+    (void)path; (void)tok; (void)a4;
     if (outInfo && tt_mem_writable(outInfo, sizeof(void *))) *outInfo = nullptr;
     return (NTSTATUS)0xC0000225;
 }
@@ -2436,9 +2430,9 @@ static WINAPI NTSTATUS tt_BasepProcessInvalidImage(NTSTATUS status, HANDLE hTok,
     return status ? status : (NTSTATUS)0xC000007B; /* STATUS_INVALID_IMAGE_FORMAT */
 }
 static WINAPI NTSTATUS tt_BasepQueryModuleChpeSettings(DWORD *flagsOut, DWORD mode, const WCHAR *path, void *info,
-                                                       void *a5, void *a6, void *a7, void *a8, void *a9, void *a10)
+                                                       void *a5, void *a6, void *a7, void *a8, void *a9, void *a10, void *a11)
 {
-    (void)flagsOut; (void)mode; (void)path; (void)info; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; (void)a10;
+    (void)flagsOut; (void)mode; (void)path; (void)info; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; (void)a10; (void)a11;
     return 0;
 }
 static WINAPI LONG tt_BasepReportFault(void *excPtrs, DWORD flags)

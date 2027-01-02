@@ -449,7 +449,7 @@ static void test_wintrust_cat(void)
 typedef LONG (WINAPI *fn_LsaEnableUserArso)(const void *);
 typedef LONG (WINAPI *fn_LsaDisableUserArso)(const void *);
 typedef LONG (WINAPI *fn_LsaIsUserArsoEnabled)(const void *, BOOLEAN *);
-typedef LONG (WINAPI *fn_LsaSetLocalSystemAccess)(const void *, ULONG);
+typedef LONG (WINAPI *fn_LsaSetLocalSystemAccess)(const void *);
 typedef LONG (WINAPI *fn_LsaQueryLocalSystemAccess)(const void *, ULONG *);
 typedef LONG (WINAPI *fn_LsaProfileDeleted)(const void *);
 typedef DWORD (WINAPI *fn_SetLocalRpcIfSec)(void *, void *, DWORD);
@@ -475,8 +475,8 @@ static void test_sid_sd_unify(void)
         CHECK(pIs(sid_ok, &en) == 0 && en == TRUE, "LsaIsUserArsoEnabled TRUE");
         CHECK(pDis(sid_ok) == 0, "LsaDisableUserArso valid");
         CHECK(pIs(sid_ok, &en) == 0 && en == FALSE, "LsaIsUserArsoEnabled FALSE");
-        CHECK(pSetLsa(sid_ok, 0x42) == 0, "LsaSetLocalSystemAccess");
-        CHECK(pQryLsa(sid_ok, &acc) == 0 && acc == 0x42, "LsaQueryLocalSystemAccess");
+        CHECK(pSetLsa(sid_ok) == 0, "LsaSetLocalSystemAccess");
+        CHECK(pQryLsa(sid_ok, &acc) == 0 && acc == 1u, "LsaQueryLocalSystemAccess");
         CHECK(pDel(sid_ok) == 0, "LsaProfileDeleted");
 
         /* NULL SID -> STATUS_INVALID_PARAMETER (0xC000000D) */

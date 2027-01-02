@@ -404,7 +404,7 @@ static void test_ntdll_last_error_and_allocs(void)
     if (!nt) return;
 
     /* SIB-H14D-1: RtlTlsAlloc / RtlTlsFree / RtlTlsSetValue */
-    typedef ULONG   (WINAPI *rtl_tls_alloc_t)(void);
+    typedef LONG    (WINAPI *rtl_tls_alloc_t)(ULONG *);
     typedef BOOLEAN (WINAPI *rtl_tls_free_t)(ULONG);
     typedef BOOLEAN (WINAPI *rtl_tls_set_t)(ULONG, void *);
     rtl_tls_alloc_t pTlsAlloc = (rtl_tls_alloc_t)(void *)GetProcAddress(nt, "RtlTlsAlloc");
@@ -423,10 +423,11 @@ static void test_ntdll_last_error_and_allocs(void)
         CHECK(GetLastError() == 0x13572469u, "RtlTlsSetValue preserved LastError (got 0x%lx)", (unsigned long)GetLastError());
 
         SetLastError(0x1357246Au);
-        ULONG idx = pTlsAlloc();
-        CHECK(idx != 0xFFFFFFFFu, "RtlTlsAlloc succeeded (idx=%lu)", (unsigned long)idx);
+        ULONG idx = 0xFFFFFFFFu;
+        LONG ast = pTlsAlloc(&idx);
+        CHECK(ast == 0 && idx != 0xFFFFFFFFu, "RtlTlsAlloc succeeded (st=0x%lx idx=%lu)", (unsigned long)ast, (unsigned long)idx);
         CHECK(GetLastError() == 0x1357246Au, "RtlTlsAlloc preserved LastError (got 0x%lx)", (unsigned long)GetLastError());
-        if (idx != 0xFFFFFFFFu) {
+        if (ast == 0 && idx != 0xFFFFFFFFu) {
             SetLastError(0x1357246Bu);
             CHECK(pTlsSet(idx, (void *)(uintptr_t)0x55), "RtlTlsSetValue(valid)");
             CHECK(GetLastError() == 0x1357246Bu, "RtlTlsSetValue(valid) preserved LastError");

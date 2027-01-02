@@ -399,7 +399,7 @@ typedef struct {
 } KAFFINITY_EX_;
 
 typedef LONG (NTAPI *pfn_RtlQueryProcessAvailableCpusCount)(HANDLE, ULONG *, ULONG64 *);
-typedef LONG (NTAPI *pfn_RtlQueryProcessAvailableCpus)(HANDLE, KAFFINITY_EX_ *, ULONG64, ULONG64 *);
+typedef LONG (NTAPI *pfn_RtlQueryProcessAvailableCpus)(HANDLE, KAFFINITY_EX_ *, ULONG_PTR, ULONG64 *);
 
 typedef struct {
     pfn_RtlQueryProcessAvailableCpusCount count_fn;

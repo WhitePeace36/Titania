@@ -448,7 +448,7 @@ typedef BOOL  (WINAPI *pHostsOpen_t)(TEST_HOSTS_CTX *);
 typedef BOOL  (WINAPI *pHostsRead_t)(TEST_HOSTS_CTX *);
 typedef void  (WINAPI *pHostsClose_t)(TEST_HOSTS_CTX *);
 typedef DWORD (WINAPI *pDnsSetCfgVal_t)(DWORD, const WCHAR *, const BYTE *, DWORD, DWORD);
-typedef DWORD (WINAPI *pDnsSetWkProp_t)(const WCHAR *, DWORD, const void *, DWORD);
+typedef DWORD (WINAPI *pDnsSetWkProp_t)(const WCHAR *, DWORD, const void *);
 typedef DWORD (WINAPI *pDnsSetRetry_t)(DWORD, const DWORD *, void *, void *, void *, void *);
 typedef DWORD (WINAPI *pDnsSetNrpt_t)(const void *, const WCHAR *, BOOL);
 typedef DWORD (WINAPI *pDhcpv6IsEn_t)(WCHAR *, BOOL *);
@@ -507,7 +507,7 @@ static void run_race_once(void *p)
     } else if (a->which == 6) {
         a->fn_setcfg(1, NULL, a->page, 16, 0);
     } else if (a->which == 7) {
-        a->fn_setwk(L"1.1.1.1", 1, a->page, 16);
+        a->fn_setwk(L"1.1.1.1", 1, a->page);
     } else if (a->which == 8) {
         a->fn_setret(4, (const DWORD *)a->page, NULL, NULL, NULL, NULL);
     } else if (a->which == 9) {
@@ -551,8 +551,8 @@ static void test_h13s_11_off_lock_races(void)
           "NetLocalGroupSetInfo invalid name perr=%lu", (unsigned long)perr);
     CHECK(fn_setcfg(1, NULL, page, 0x40000000u, 0) == ERROR_INVALID_PARAMETER,
           "DnsSetConfigValue(len=0x40000000) must return ERROR_INVALID_PARAMETER");
-    CHECK(fn_setwk(L"1.1.1.1", 1, page, 0x40000000u) == ERROR_INVALID_PARAMETER,
-          "DnsSetWellKnownServerProperty(len=0x40000000) must return ERROR_INVALID_PARAMETER");
+    CHECK(fn_setwk(L"1.1.1.1", 1, (const void *)(uintptr_t)0x10) == ERROR_INVALID_PARAMETER,
+          "DnsSetWellKnownServerProperty(bad ptr) must return ERROR_INVALID_PARAMETER");
 
     TEST_HOSTS_CTX *hctx = (TEST_HOSTS_CTX *)page;
     BOOL hopen = fn_ho(hctx);
