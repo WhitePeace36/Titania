@@ -105,6 +105,7 @@ struct Pad {
     uint32_t id = 0;                 /* connection id for the joystick API (src/joystick.h) */
     int absval[ABS_CNT] = {};
     std::bitset<KEY_CNT> down;
+    uint8_t down_bits[KEY_CNT / 8 + 1] = {};
     uint8_t ffbits[FF_CNT / 8 + 1] = {};
     int ff_max = 0;
     int synth_ff_next = 0;
@@ -198,6 +199,7 @@ uint8_t xi_filter_active;
 uint8_t xi_filter_has_file;            /* 1 if xi.filter->file is non-empty */
 uint64_t xi_filter_want_gen;           /* latest filter_watch_gen published under xi.lock */
 uint64_t xi_filter_watched_gen;        /* filter_watch_gen armed in input_thread's inotify watch (0 = unwatched) */
+alignas(64) uint64_t g_joy_hotplug_gen = 0;   /* bumped under xi.lock on visible pad add/remove/filter change and at start() end */
 void publish_key_masks()   /* xi.lock held */
 {
     uint8_t sm = 0, km = 0;
@@ -456,7 +458,11 @@ void find_axes(Pad &p)
 
 void apply(Pad &p, int type, int code, int v, std::vector<tt_joy_event> *staged = nullptr)
 {
-    if (type == EV_KEY && code >= 0 && code < KEY_CNT) p.down.set((size_t)code, v != 0);
+    if (type == EV_KEY && code >= 0 && code < KEY_CNT) {
+        p.down.set((size_t)code, v != 0);
+        if (v) p.down_bits[code / 8] |= (uint8_t)(1u << (code % 8));
+        else p.down_bits[code / 8] &= (uint8_t)~(1u << (code % 8));
+    }
     else if (type == EV_ABS && code >= 0 && code < ABS_CNT) p.absval[code] = v;
     else return;
     if (p.id && !p.hidden) {
@@ -1062,11 +1068,13 @@ void publish_filter_meta_locked()   /* xi.lock held */
 }
 void apply_filter_locked(const tt_si_policy &pol, std::shared_ptr<const tt_si_source> src, RumbleJobs &rjobs)   /* xi.lock held */
 {
+    bool vis_changed = false;
     for (Pad *p : xi.pads) {
         p->slot_prio = pad_prio(*p, pol);
         bool hide = tt_si_device_hidden(pol, TT_SI_EVDEV, p->vendor, p->product, p->name.c_str(), true);
         if (hide && !p->hidden) {
             p->hidden = true;
+            vis_changed = true;
             stop_pad_rumble_locked(*p, rjobs);
             if (p->slot >= 0) {
                 int s = p->slot;
@@ -1081,6 +1089,7 @@ void apply_filter_locked(const tt_si_policy &pol, std::shared_ptr<const tt_si_so
     }
     auto unhide_pad = [&](Pad *p) {
         p->hidden = false;
+        vis_changed = true;
         p->ks_down = pad_ks_bits(p->cur);
         p->ks_rep_bit = -1;
         assign_slot_locked(p, rjobs);
@@ -1114,6 +1123,7 @@ void apply_filter_locked(const tt_si_policy &pol, std::shared_ptr<const tt_si_so
     }
     xi.filter = std::move(src);
     publish_filter_meta_locked();
+    if (vis_changed) __atomic_add_fetch(&g_joy_hotplug_gen, 1, __ATOMIC_RELEASE);
 }
 /* Non-COMDAT Steam Input source snapshot/check (avoids COMDAT tt_si_source::now tt_peek_table relocs). */
 static bool xinput_si_read_env(void **env, void **version)
@@ -1289,7 +1299,10 @@ void open_device(const std::string &path,
         if (p->slot >= 0) publish(p->slot);   /* commit publishes only a change */
         xi.pads.push_back(p);
         publish_filter_meta_locked();
-        if (!p->hidden) notify(*p, TT_JOY_ADDED, p->keys.test(BTN_GAMEPAD) ? 1 : 0, 0);   /* code: a gamepad (raw input usage 5) */
+        if (!p->hidden) {
+            notify(*p, TT_JOY_ADDED, p->keys.test(BTN_GAMEPAD) ? 1 : 0, 0);   /* code: a gamepad (raw input usage 5) */
+            __atomic_add_fetch(&g_joy_hotplug_gen, 1, __ATOMIC_RELEASE);
+        }
     }
     if (!rjobs.empty()) { if (!hand_to_motors(rjobs)) run_rumble_jobs(rjobs); }
     TT_TRACE("xinput: %s \"%s\" (%04x:%04x%s%s) -> user %d\n", path.c_str(), p->name.c_str(), p->vendor, p->product,
@@ -1332,6 +1345,7 @@ Pad *close_device(Pad *p)   /* xi.lock held */
         if (xi.pads[i] == p) { xi.pads[i] = xi.pads.back(); xi.pads.pop_back(); break; }
     if (xi.pads.empty()) __atomic_store_n(&xi_filter_active, 0, __ATOMIC_RELEASE);
     p->closed = true;
+    if (!p->hidden) __atomic_add_fetch(&g_joy_hotplug_gen, 1, __ATOMIC_RELEASE);
     pthread_cond_broadcast(&xi.bat_cond);
     return !p->ff_pins ? p : nullptr;   /* else the last force feedback call in flight frees it */
 }
@@ -1589,7 +1603,7 @@ void start()
     const char *off = getenv("TITANIA_XINPUT");
     xi.xinput_off = off && !strcmp(off, "0");
     const char *joy = getenv("TITANIA_JOYSTICK");
-    if (joy && !strcmp(joy, "0")) return;
+    if (joy && !strcmp(joy, "0")) { __atomic_add_fetch(&g_joy_hotplug_gen, 1, __ATOMIC_RELEASE); return; }
     xi.dir = tt_joy_dev_dir();
     xi.ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (xi.ino >= 0 && (xi.dir_wd = inotify_add_watch(xi.ino, xi.dir.c_str(), IN_CREATE | IN_ATTRIB | IN_MOVED_TO)) < 0) {
@@ -1601,6 +1615,7 @@ void start()
     pthread_t th;
     if (pthread_create(&th, nullptr, input_thread, nullptr)) { if (xi.wake >= 0) close(xi.wake); xi.wake = -1; }   /* rumble then written directly */
     else pthread_detach(th);
+    __atomic_add_fetch(&g_joy_hotplug_gen, 1, __ATOMIC_RELEASE);
 }
 
 inline __attribute__((always_inline)) bool filter_env_stale()
@@ -2381,6 +2396,17 @@ bool tt_joy_info_of(uint32_t id, tt_joy_info *out)
         return p != nullptr;
     });
 }
+static WINAPI __attribute__((noinline, cold)) void sync_filter_file_slow()
+{
+    with_filtered_lock([] {});
+}
+uint64_t WINAPI TT_NOSP tt_joy_hotplug_gen(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&xi_started, __ATOMIC_ACQUIRE), 0)) start_slow();
+    if (__builtin_expect(filter_env_stale(), 0)) refresh_filter_slow();
+    if (__builtin_expect(__atomic_load_n(&xi_filter_has_file, __ATOMIC_ACQUIRE) != 0, 0)) sync_filter_file_slow();
+    return __atomic_load_n(&g_joy_hotplug_gen, __ATOMIC_ACQUIRE);
+}
 bool tt_joy_state(uint32_t id, int *abs, uint8_t *keys)
 {
     if (__builtin_expect(filter_env_stale(), 0)) refresh_filter(false);
@@ -2388,9 +2414,28 @@ bool tt_joy_state(uint32_t id, int *abs, uint8_t *keys)
     Pad *p = by_id_locked(id);
     if (p) {
         if (abs) memcpy(abs, p->absval, sizeof p->absval);
-        if (keys) { memset(keys, 0, KEY_CNT / 8 + 1); for (int k = 0; k < KEY_CNT; k++) if (p->down.test((size_t)k)) keys[k / 8] |= (uint8_t)(1 << (k % 8)); }
+        if (keys) memcpy(keys, p->down_bits, sizeof p->down_bits);
     }
     return p != nullptr;
+}
+bool WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns")))
+tt_joy_state_ms(uint32_t id, int *abs, uint8_t *keys)
+{
+    if (__builtin_expect(filter_env_stale(), 0)) refresh_filter_slow();
+    tt::ScopedLock lk(xi.lock);
+    Pad *p = nullptr;
+    for (size_t i = 0, n = xi.pads.size(); i < n; i++) {
+        Pad *q = xi.pads[i];
+        if (q->id == id) { p = q->hidden ? nullptr : q; break; }
+    }
+    if (!p) return false;
+    if (abs) {
+        for (size_t i = 0; i < ABS_CNT; i++) abs[i] = p->absval[i];
+    }
+    if (keys) {
+        for (size_t i = 0; i < KEY_CNT / 8 + 1; i++) keys[i] = p->down_bits[i];
+    }
+    return true;
 }
 void tt_joy_listen(tt_joy_listener fn, void *ctx)
 {

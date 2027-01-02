@@ -7390,15 +7390,8 @@ static std::shared_ptr<kmt_resource_obj> kmt_lookup_global_resource(kmt_state *s
     return res;
 }
 
-static WINAPI NTSTATUS tt_D3DKMTQueryResourceInfo(void *p)
+static WINAPI __attribute__((noinline)) NTSTATUS kmt_query_resource_info_impl(void *p, KMT_QUERYRESOURCEINFO &d)
 {
-    if (!p) return KMT_STATUS_INVALID_PARAMETER;
-    NTSTATUS pst = 0;
-    if (!kmt_probe_write(p, sizeof(KMT_QUERYRESOURCEINFO), &pst)) return pst;
-    KMT_QUERYRESOURCEINFO d;
-    if (!tt_peek_copy(&d, p, sizeof d)) return KMT_STATUS_INVALID_PARAMETER;
-    if (!is_kmt_global(d.hGlobalShare)) return KMT_STATUS_INVALID_PARAMETER;
-
     kmt_state *st = kmt();
     if (!st) return KMT_STATUS_NO_MEMORY;
     bool dev_ok = false;
@@ -7423,14 +7416,19 @@ static WINAPI NTSTATUS tt_D3DKMTQueryResourceInfo(void *p)
     return err;
 }
 
-static WINAPI NTSTATUS tt_D3DKMTQueryResourceInfoFromNtHandle(void *p)
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTQueryResourceInfo(void *p)
 {
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
     NTSTATUS pst = 0;
-    if (!kmt_probe_write(p, sizeof(KMT_QUERYRESOURCEINFOFROMNTHANDLE), &pst)) return pst;
-    KMT_QUERYRESOURCEINFOFROMNTHANDLE d;
+    if (!kmt_probe_write(p, sizeof(KMT_QUERYRESOURCEINFO), &pst)) return pst;
+    KMT_QUERYRESOURCEINFO d;
     if (!tt_peek_copy(&d, p, sizeof d)) return KMT_STATUS_INVALID_PARAMETER;
+    if (!is_kmt_global(d.hGlobalShare)) return KMT_STATUS_INVALID_PARAMETER;
+    return kmt_query_resource_info_impl(p, d);
+}
 
+static WINAPI __attribute__((noinline)) NTSTATUS kmt_query_resource_info_nt_impl(void *p, KMT_QUERYRESOURCEINFOFROMNTHANDLE &d)
+{
     {
         kmt_state *st = kmt();
         if (!st) return KMT_STATUS_NO_MEMORY;
@@ -7450,6 +7448,16 @@ static WINAPI NTSTATUS tt_D3DKMTQueryResourceInfoFromNtHandle(void *p)
         if (!tt_poke_copy(p, &d, sizeof d)) return KMT_STATUS_ACCESS_VIOLATION;
     }
     return err;
+}
+
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTQueryResourceInfoFromNtHandle(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!kmt_probe_write(p, sizeof(KMT_QUERYRESOURCEINFOFROMNTHANDLE), &pst)) return pst;
+    KMT_QUERYRESOURCEINFOFROMNTHANDLE d;
+    if (!tt_peek_copy(&d, p, sizeof d)) return KMT_STATUS_INVALID_PARAMETER;
+    return kmt_query_resource_info_nt_impl(p, d);
 }
 
 static NTSTATUS kmt_open_resource_common(UINT hDevice, const std::shared_ptr<kmt_resource_obj> &res,

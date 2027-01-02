@@ -59,6 +59,7 @@ pthread_cond_t wake;
 pthread_once_t wake_once = PTHREAD_ONCE_INIT;
 UINT sync_id = 0;   /* the TIME_KILL_SYNCHRONOUS timer whose callback runs */
 uint64_t sync_fid = 0;   /* per-fiber ID of the in-flight TIME_KILL_SYNCHRONOUS callback */
+UINT sync_waiters = 0;   /* active timeKillEvent waiters on sync_done (lock held) */
 pthread_cond_t sync_done = PTHREAD_COND_INITIALIZER;
 MmTimer timers[MAX_TIMERS];
 UINT created = 0;
@@ -144,7 +145,7 @@ static void timer_fire_unwind(void *p)
         if (g_firing.sync && sync_id == g_firing.id) {
             sync_id = 0;
             sync_fid = 0;
-            pthread_cond_broadcast(&sync_done);
+            if (sync_waiters > 0) pthread_cond_broadcast(&sync_done);
         }
         if (!(g_firing.flags & TIME_PERIODIC)) {
             if (!g_firing.fn) {
@@ -265,7 +266,7 @@ DWORD WINAPI timer_thread(void *)
             tt::SysvScopedLock l(lock);
             fire_undo.held(nullptr);
             g_firing = {};
-            if (sync) { sync_id = 0; sync_fid = 0; pthread_cond_broadcast(&sync_done); }
+            if (sync) { sync_id = 0; sync_fid = 0; if (sync_waiters > 0) pthread_cond_broadcast(&sync_done); }
             if (bad_cb && slot->id == t.id) {
                 drop_period = slot->period;
                 slot->id = 0; slot->period = 0; slot->firing = false;
@@ -296,6 +297,13 @@ template <class F> bool with_timer_lock(bool try_only, F &&fn)
     struct TryRelease { ~TryRelease() { pthread_mutex_unlock(&lock); } } rel;
     fn();
     return true;
+}
+
+static void sync_waiter_unwind(void *p)
+{
+    if (!p) return;
+    tt::PlainLock l(lock);
+    if (sync_waiters) sync_waiters--;
 }
 
 }   // namespace
@@ -365,9 +373,16 @@ static WINAPI UINT tt_timeKillEvent(UINT id)
     period_ref(period, false);
     if (flags & TIME_KILL_SYNCHRONOUS) {
         uint64_t self_fid = tt_fiber_id();
+        tt::UnwindUndo wait_undo(nullptr, sync_waiter_unwind, /*at_end=*/true);
         tt::SysvScopedLock l(lock);
-        while (sync_id == id && sync_fid != self_fid && !tt_process_only_exiter())
-            tt_cond_wait_look(&sync_done, &lock);
+        if (sync_id == id && sync_fid != self_fid && !tt_process_only_exiter()) {
+            sync_waiters++;
+            wait_undo.held((void *)1);
+            while (sync_id == id && sync_fid != self_fid && !tt_process_only_exiter())
+                tt_cond_wait_look(&sync_done, &lock);
+            sync_waiters--;
+            wait_undo.end();
+        }
     }
     return TIMERR_NOERROR;
 }

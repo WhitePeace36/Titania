@@ -39,6 +39,7 @@ int tt_joy_list(tt_joy_info *out, int max);
 struct tt_joy_list_buf {
     std::unique_ptr<tt_joy_info[]> data;
     int n = 0;
+    bool oom = false;
     explicit tt_joy_list_buf(int max = 0)
     {
         if (max < 0) return;
@@ -47,7 +48,7 @@ struct tt_joy_list_buf {
         for (int attempt = 0; attempt < 4; attempt++) {
             if (max > 0 && cap > max) cap = max;
             std::unique_ptr<tt_joy_info[]> buf(new (std::nothrow) tt_joy_info[(size_t)cap]);
-            if (!buf) return;
+            if (!buf) { oom = true; return; }
             int got = tt_joy_list(buf.get(), cap);
             if (got <= 0) return;
             if (got <= cap || (max > 0 && cap >= max) || attempt == 3) {
@@ -62,8 +63,11 @@ struct tt_joy_list_buf {
 };
 #endif
 bool tt_joy_info_of(uint32_t id, tt_joy_info *out);
+/* monotonic generation counter bumped whenever visible controllers are added, removed, or filtered; 0-spill WINAPI */
+uint64_t WINAPI tt_joy_hotplug_gen(void);
 /* current raw values: abs[ABS_CNT] and key bits; false once the device is gone */
 bool tt_joy_state(uint32_t id, int *abs, uint8_t *keys);
+bool WINAPI tt_joy_state_ms(uint32_t id, int *abs, uint8_t *keys);
 
 /* type EV_KEY / EV_ABS / EV_SYN (SYN_REPORT), TT_JOY_ADDED when a device connects (after the listener
  * registered; code 1 if it is a gamepad, BTN_GAMEPAD), or -1 when the device disconnects */

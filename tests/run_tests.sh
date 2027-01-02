@@ -11706,6 +11706,39 @@ run "test_h88_p3_com38_1440 (Bug Hunt 88 P3 COM38 H84-AV-12 Part 38 + H87-PRF-06
 run "test_h88_p3_com33_1440 (Bug Hunt 88 P3 COM33 H84-AV-12 Part 33 + H87-PRF-06: fault-safe COM/export out-params, multi-out non-clobber, rollback, zero ref leaks, SysvScopedLock & XMM6-15 across taskschd, taskschd_engine, taskschd_model & shell32_pidl)" "TEST_H88_P3_COM33_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null prlimit --core=1 ../titania test_h88_p3_com33_1440.exe
 run "test_h88_p3_com37_1440 (Bug Hunt 88 P3 COM37 H84-AV-12 + H87-PRF-06: fault-safe COM/export out-params, multi-out non-clobber, zero ref/CoTaskMem leaks, SysvScopedLock DPA/DSA destroy & XMM6-15 across atl, dpa & p3_nobuiltin_b)" "TEST_H88_P3_COM37_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null prlimit --core=1 ../titania test_h88_p3_com37_1440.exe
 run "test_h89_p2_perf2_1440 (Bug Hunt 89 P2 perf2: H89-PRF-03/05/06/07 BB0=10 XMM6-15 spill elimination across heap, display, loader, gdi, gdi_text + XMM6-15 preservation)" "TEST_H89_P2_PERF2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null prlimit --core=1 ../titania test_h89_p2_perf2_1440.exe
+run "test_h89_p1_perf1_1440 (Bug Hunt 89 P1+P2 Perf Batch 1: H89-PRF-01 winmm_joy 0-spill & hotplug gen cache, H89-PRF-02 qsort/qsort_s 0-spill, H89-PRF-12 dinput hotplug retry & D3DKMTQueryResourceInfo*, H89-PRF-13 winmm_timer sync_waiters)" "TEST_H89_P1_PERF1_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "kill \$P 2>/dev/null; rm -rf \"\$D\"" EXIT; mkdir -p "$D/input"; FAKE_PAD_32='$PAD32' python3 -I -c "
+import os, struct, sys, time
+d = sys.argv[1]
+ev_fmt = \"iiHHi\" if os.environ.get(\"FAKE_PAD_32\") else \"llHHi\"
+hdr = \"TITANIA-PAD 1\\nname H89 Test Stick\\nid 046d c215\\nkey 0x120 0x121\\nabs 0 -32768 32767\\nabs 1 -32768 32767\\nabs 16 -1 1\\nabs 17 -1 1\\nend\\n\"
+def send(f, *evs):
+    f.write(b\"\".join(struct.pack(ev_fmt, 0, 0, t, c, v) for t, c, v in evs) + struct.pack(ev_fmt, 0, 0, 0, 0, 0))
+def run_pad(node, evs, wait_file):
+    p = os.path.join(d, \"input\", node)
+    os.mkfifo(p)
+    open(os.path.join(d, \"ready\"), \"w\").close()
+    end = time.time() + 15
+    while True:
+        try:
+            fd = os.open(p, os.O_WRONLY | os.O_NONBLOCK); break
+        except OSError:
+            if time.time() > end: sys.exit(1)
+            time.sleep(0.02)
+    os.set_blocking(fd, True)
+    f = os.fdopen(fd, \"wb\", buffering=0)
+    f.write(hdr.encode())
+    send(f, *evs)
+    while time.time() < end and not os.path.exists(os.path.join(d, wait_file)):
+        time.sleep(0.02)
+    f.close()
+    try: os.unlink(p)
+    except OSError: pass
+run_pad(\"event0\", [(3, 0, 32767), (3, 1, -32768), (3, 16, 1), (3, 17, 0), (1, 0x120, 1)], \"unplug\")
+end = time.time() + 15
+while time.time() < end and not os.path.exists(os.path.join(d, \"replug\")):
+    time.sleep(0.02)
+run_pad(\"event1\", [(3, 0, -32768), (3, 1, 0), (1, 0x121, 1)], \"done\")
+" "$D" & P=$!; i=0; until [ -f "$D/ready" ] || [ $i -ge 200 ]; do sleep 0.02; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_INPUT_DIR="$D/input" prlimit --core=1 ../titania test_h89_p1_perf1_1440.exe pad "Z:$D"; R=$?; : >"$D/done"; kill $P 2>/dev/null; wait $P 2>/dev/null; exit $R'
 run "test_bodycam_p33_1440 (Bodycam Pass 33: builtin_view_fill init_block base, mapview_wrap rbx==0, clean Wine DOS stub, tt_sud_unwrap_caller ntdll.so .Lsvc_dispatch, TITANIA_EOS_DIAG=2 read-watchpoint probe)" "TEST_BODYCAM_P33_1440 OK" python3 -I -c '
 import os, re, shutil, signal, subprocess, sys, tempfile
 signal.signal(signal.SIGINT, signal.SIG_DFL)

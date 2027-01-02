@@ -688,6 +688,8 @@ struct Device {
     DWORD ff_gain = 10000; bool autocenter = true; bool actuators = true; bool paused = false;
     std::vector<Effect *> effects;            /* not referenced: effects remove themselves */
     std::string place; int nth = 0;           /* JOY: joy_place(), and how many like it there were before this one (constant) */
+    mutable uint64_t find_miss_gen = 0;       /* JOY: tt_joy_hotplug_gen() when find_joy last missed (skip retry allocs until hotplug) */
+    mutable uint32_t find_miss_id = 0;        /* JOY: d.joy_id corresponding to find_miss_gen */
     DWORD number = 0;                         /* JOY: DIPROP_JOYSTICKID as last seen */
     bool xbox_pad = false;                    /* JOY: Windows Xbox 5-axis/10-button layout (CTL-103) */
     int lt_code = -1, rt_code = -1;
@@ -1057,18 +1059,28 @@ ff_stops Device::stop_effects_locked()
 bool Device::find_joy(tt_joy_info *out) const
 {
     uint32_t cur = __atomic_load_n(&d.joy_id, __ATOMIC_RELAXED);
+    uint64_t gen = tt_joy_hotplug_gen();
+    if (__builtin_expect(gen && __atomic_load_n(&find_miss_gen, __ATOMIC_ACQUIRE) == gen &&
+                         __atomic_load_n(&find_miss_id, __ATOMIC_RELAXED) == cur, 0))
+        return false;
     if (tt_joy_info_of(cur, out)) return true;
     tt_joy_list_buf js;
+    if (js.oom) return false;
     int n = js.n;
     std::string jp;
+    auto record_miss = [&] {
+        __atomic_store_n(&find_miss_id, cur, __ATOMIC_RELAXED);
+        __atomic_store_n(&find_miss_gen, gen, __ATOMIC_RELEASE);
+    };
     if (!place.empty()) {
         int before = 0;
         for (int i = 0; i < n; i++)
             if (joy_product(js[i]) == d.product.d1 && joy_place(js[i], jp) && jp == place && before++ == nth) { *out = js[i]; return true; }
+        record_miss();
         return false;
     }
     /* virtual pad without uniq (uinput/Steam Input): take the sole matching virtual pad connected after ours went */
-    if (n <= 0) return false;
+    if (n <= 0) { record_miss(); return false; }
     std::unique_ptr<uint8_t[]> cand(new (std::nothrow) uint8_t[(size_t)n]());
     if (!cand) return false;
     for (int i = 0; i < n; i++)
@@ -1085,12 +1097,14 @@ bool Device::find_joy(tt_joy_info *out) const
         }
     }
     if (matches == 1) { *out = js[best]; return true; }
+    record_miss();
     return false;
 }
 /* plugged in again: it knows nothing of the effects that were downloaded before */
 void Device::joy_returned_locked(uint32_t joy)
 {
     __atomic_store_n(&d.joy_id, joy, __ATOMIC_RELAXED);
+    __atomic_store_n(&find_miss_gen, 0, __ATOMIC_RELEASE);
     for (Effect *e : effects) { e->ff_id = -1; e->playing = false; e->has_pause = false; e->paused_at = 0; }
     paused = false; actuators = true;
 }

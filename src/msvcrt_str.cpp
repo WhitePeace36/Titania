@@ -1052,7 +1052,7 @@ template <crt_dll D> static CDECL int tt__wputenv_s(const WCHAR *n, const WCHAR 
 /* qsort/bsearch with ms_abi comparators */
 typedef int (CDECL *cmp_fn)(const void *, const void *);
 typedef int (CDECL *cmp_s_fn)(void *, const void *, const void *);
-static void qs_swap(char *a, char *b, size_t sz)
+static CDECL TT_NOSP void qs_swap(char *a, char *b, size_t sz)
 {
     if (a == b) return;
     for (; sz >= 8; sz -= 8, a += 8, b += 8) { uint64_t x, y; memcpy(&x, a, 8); memcpy(&y, b, 8); memcpy(a, &y, 8); memcpy(b, &x, 8); }
@@ -1062,9 +1062,14 @@ static void qs_swap(char *a, char *b, size_t sz)
  * stable; Wine's test_qsort_s lists the comparisons). Selection sort up to 8 elements, otherwise median of three
  * and a partition that leaves the pivot's equals out; the larger part waits on the stack. No allocation and no
  * state of its own: the comparator may leave by longjmp. cmp(a, b) calls the program. */
-template <class Cmp> static inline void qs_sort(char *base, size_t n, size_t sz, Cmp cmp)
+template <bool HasCtx, class Fn>
+static CDECL TT_NOSP void qs_sort(char *base, size_t n, size_t sz, Fn f, void *ctx)
 {
     if (n < 2) return;
+    auto cmp = [&](const void *x, const void *y) -> int {
+        if constexpr (HasCtx) return f(ctx, x, y);
+        else return f(x, y);
+    };
     struct { char *lo, *hi; } stack[8 * sizeof(size_t)];
     int depth = 0;
     char *lo = base, *hi = base + (n - 1) * sz;
@@ -1114,12 +1119,12 @@ template <crt_dll D> static __attribute__((always_inline)) inline bool qs_args_o
 }
 TT_SEH_PASS_API(void, tt_qsort, (void *b, size_t n, size_t sz, cmp_fn f))
 {
-    if (qs_args_ok<CRT_MSVCRT>(b, n, sz, f)) qs_sort((char *)b, n, sz, [f](const void *x, const void *y) { return f(x, y); });
+    if (qs_args_ok<CRT_MSVCRT>(b, n, sz, f)) qs_sort<false>((char *)b, n, sz, f, nullptr);
 }
 template <crt_dll D> static CDECL void ucrt_qsort(void *b, size_t n, size_t sz, cmp_fn f) { if (qs_args_ok<D>(b, n, sz, f)) tt_qsort(b, n, sz, f); }
 TT_SEH_PASS_API(void, tt_qsort_s, (void *b, size_t n, size_t sz, cmp_s_fn f, void *ctx))
 {
-    if (b || !n ? qs_args_ok<CRT_MSVCRT>(b, n, sz, f) : qs_args_ok<CRT_SHARED>(b, n, sz, f)) qs_sort((char *)b, n, sz, [f, ctx](const void *x, const void *y) { return f(ctx, x, y); });
+    if (b || !n ? qs_args_ok<CRT_MSVCRT>(b, n, sz, f) : qs_args_ok<CRT_SHARED>(b, n, sz, f)) qs_sort<true>((char *)b, n, sz, f, ctx);
 }
 template <crt_dll D> static CDECL void ucrt_qsort_s(void *b, size_t n, size_t sz, cmp_s_fn f, void *ctx) { if (b || !n ? qs_args_ok<D>(b, n, sz, f) : qs_args_ok<CRT_SHARED>(b, n, sz, f)) tt_qsort_s(b, n, sz, f, ctx); }   /* no array: no recording */
 TT_SEH_PASS_API(void *, tt_bsearch, (const void *k, const void *b, size_t n, size_t sz, cmp_fn f))

@@ -31492,3 +31492,13 @@ src/dsound_capture.cpp                 ^test_h88_p3_com35_1440\b
 src/mmdevapi.cpp                       ^test_h88_p3_com35_1440\b
 src/netprofm.cpp                       ^test_h88_p3_com35_1440\b
 tests/test_h88_p3_com35_1440.c         ^test_h88_p3_com35_1440\b
+
+# test_h89_p1_perf1_1440: Bug Hunt 89 P1+P2 Perf Batch 1 (H89-PRF-01/02/12/13)
+src/winmm_joy.cpp                      ^test_h89_p1_perf1_1440\b
+src/xinput.cpp                         ^test_h89_p1_perf1_1440\b
+src/joystick.h                         ^test_h89_p1_perf1_1440\b
+src/msvcrt_str.cpp                     ^test_h89_p1_perf1_1440\b
+src/dinput.cpp                         ^test_h89_p1_perf1_1440\b
+src/d3dkmt.cpp                         ^test_h89_p1_perf1_1440\b
+src/winmm_timer.cpp                    ^test_h89_p1_perf1_1440\b
+tests/test_h89_p1_perf1_1440.c         ^test_h89_p1_perf1_1440\b
