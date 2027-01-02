@@ -360,7 +360,7 @@ WINAPI SHORT tt_user32::tt_GetKeyState(int vk)
     }
     return get_key_state_slow(vk);
 }
-static WINAPI __attribute__((noinline, cold)) BOOL get_keyboard_state_noqueue(BYTE *s)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) BOOL get_keyboard_state_noqueue(BYTE *s)
 {
     BYTE tmp[256];
     for (int i = 0; i < 256; i++) tmp[i] = __atomic_load_n(&key_state[i], __ATOMIC_RELAXED) & 1;

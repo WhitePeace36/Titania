@@ -60,6 +60,10 @@
 
 extern bool tt_file_apis_oem;
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 namespace {
 
 typedef LONG HRESULT;
@@ -396,7 +400,7 @@ static WINAPI BOOL tt_RegisterConsoleOS2(BOOL fOs2Register)
 }
 
 /* 10. RegisterConsoleVDM (i386 @44: 11 x 4 bytes) */
-static WINAPI BOOL tt_RegisterConsoleVDM(DWORD dwRegisterFlags,
+static WINAPI TT_NOSP BOOL tt_RegisterConsoleVDM(DWORD dwRegisterFlags,
                                          HANDLE hStartHardwareEvent,
                                          HANDLE hEndHardwareEvent,
                                          HANDLE hErrorHardwareEvent,
@@ -946,7 +950,7 @@ static WINAPI BOOL tt_SetVDMCurrentDirectories(DWORD cch, const char *lpszBuffer
 }
 
 /* 33. VDMConsoleOperation (i386 @8) */
-static WINAPI BOOL tt_VDMConsoleOperation(DWORD iFunction, void *lpData)
+static WINAPI TT_NOSP BOOL tt_VDMConsoleOperation(DWORD iFunction, void *lpData)
 {
     if (iFunction == 0 || iFunction > 8u) {
         tt_set_last_error(ERR_INVALID_PARAM_K32);
@@ -1149,7 +1153,7 @@ static WINAPI NTSTATUS tt_BaseCleanupAppcompatCache(void)
 }
 
 /* 41. BaseFormatTimeOut (i386 @8) */
-static WINAPI int64_t *tt_BaseFormatTimeOut(int64_t *Timeout, DWORD dwMilliseconds)
+static WINAPI TT_NOSP int64_t *tt_BaseFormatTimeOut(int64_t *Timeout, DWORD dwMilliseconds)
 {
     if (dwMilliseconds == 0xFFFFFFFFu) { /* INFINITE */
         return nullptr;
@@ -1271,7 +1275,7 @@ static WINAPI DWORD tt_BaseSetLastNTError(NTSTATUS Status)
 }
 
 /* 47. BaseVerifyUnicodeString (i386 @4) */
-static WINAPI BOOL tt_BaseVerifyUnicodeString(const UNICODE_STRING *String)
+static WINAPI TT_NOSP BOOL tt_BaseVerifyUnicodeString(const UNICODE_STRING *String)
 {
     if (!String) {
         tt_set_last_error(ERR_INVALID_PARAM_K32);
@@ -1658,7 +1662,7 @@ static WINAPI DWORD tt_CheckElevation(const WCHAR *ApplicationName,
 }
 
 /* 58. CheckElevationEnabled (i386 @4: returns Win32 error code, preserves LastError) */
-static WINAPI DWORD tt_CheckElevationEnabled(BOOL *pResult)
+static WINAPI TT_NOSP DWORD tt_CheckElevationEnabled(BOOL *pResult)
 {
     SaveLastError save_le;
     if (!pResult) return ERR_INVALID_PARAM_K32;

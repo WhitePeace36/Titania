@@ -99,7 +99,7 @@ static inline WCHAR upcase_w(WCHAR c)
     return tt_upcase16(c);
 }
 
-[[gnu::noinline]] static WINAPI bool probe_acl_snap(const ACL_ *acl, bool write, ACL_ *hdr_out, NTSTATUS *st)
+[[gnu::noinline]] static WINAPI TT_NOSP bool probe_acl_snap(const ACL_ *acl, bool write, ACL_ *hdr_out, NTSTATUS *st)
 {
     if (!acl) { *st = ST_INVALID_ACL; return false; }
     if (write ? !tt_probe_write_range((void *)acl, sizeof(ACL_), st)
@@ -627,7 +627,7 @@ static WINAPI TT_NOSP BOOLEAN tt_RtlEqualLuid(const LUID_ *a, const LUID_ *b)
     return (va.lo == vb.lo && va.hi == vb.hi) ? TRUE : FALSE;
 }
 
-static WINAPI void tt_RtlCopyLuidAndAttributesArray(ULONG count, const LUID_ATTR_ *src, LUID_ATTR_ *dst)
+static WINAPI TT_NOSP void tt_RtlCopyLuidAndAttributesArray(ULONG count, const LUID_ATTR_ *src, LUID_ATTR_ *dst)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!count || !src || !dst) return;
@@ -692,7 +692,7 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlCreateAcl(ACL_ *acl, DWORD len, DWORD rev)
     return ST_SUCCESS;
 }
 
-static WINAPI BOOLEAN tt_RtlValidAcl(const ACL_ *acl)
+static WINAPI TT_NOSP BOOLEAN tt_RtlValidAcl(const ACL_ *acl)
 {
     NTSTATUS st = ST_SUCCESS;
     ACL_ h;
@@ -1081,7 +1081,7 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlGetDaclSecurityDescriptor(const SD_ *sd, BO
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlSetDaclSecurityDescriptor(SD_ *sd, BOOLEAN present, ACL_ *dacl, BOOLEAN defaulted)
+static WINAPI TT_NOSP NTSTATUS tt_RtlSetDaclSecurityDescriptor(SD_ *sd, BOOLEAN present, ACL_ *dacl, BOOLEAN defaulted)
 {
     if (!sd) return ST_INVALID_PARAMETER;
     SD_ cur = {};
@@ -1121,7 +1121,7 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlGetSaclSecurityDescriptor(const SD_ *sd, BO
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlSetSaclSecurityDescriptor(SD_ *sd, BOOLEAN present, ACL_ *sacl, BOOLEAN defaulted)
+static WINAPI TT_NOSP NTSTATUS tt_RtlSetSaclSecurityDescriptor(SD_ *sd, BOOLEAN present, ACL_ *sacl, BOOLEAN defaulted)
 {
     if (!sd) return ST_INVALID_PARAMETER;
     SD_ cur = {};

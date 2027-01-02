@@ -1951,20 +1951,23 @@ static WINAPI TT_NOSP BOOL tt_SetWorldTransform(HDC h, const XFORM_ *x)
 }
 /* an offset term: a zero offset adds nothing, even through an INF/NaN factor (Win11 CombineTransform) */
 static inline double off_term(double d, double m) { return d ? d * m : 0; }
-static inline gdi_xform mul(const gdi_xform &a, const gdi_xform &b)   /* a then b */
+static WINAPI __attribute__((noinline, cold)) TT_NOSP void mul_xform_general_ms(gdi_xform *__restrict r, const gdi_xform *__restrict a, const gdi_xform *__restrict b)
 {
-    gdi_xform r;
-    if (!a.m12 && !a.m21 && !b.m12 && !b.m21) {   /* two scales: Windows' fast path, the off-diagonal stays +0 */
-        r.m11 = a.m11 * b.m11; r.m12 = 0; r.m21 = 0; r.m22 = a.m22 * b.m22;
-        r.dx = off_term(a.dx, b.m11) + b.dx; r.dy = off_term(a.dy, b.m22) + b.dy;
-        return r;
-    }
-    r.m11 = a.m11 * b.m11 + a.m12 * b.m21; r.m12 = a.m11 * b.m12 + a.m12 * b.m22;
-    r.m21 = a.m21 * b.m11 + a.m22 * b.m21; r.m22 = a.m21 * b.m12 + a.m22 * b.m22;
-    r.dx = off_term(a.dx, b.m11) + off_term(a.dy, b.m21) + b.dx; r.dy = off_term(a.dx, b.m12) + off_term(a.dy, b.m22) + b.dy;
-    return r;
+    r->m11 = a->m11 * b->m11 + a->m12 * b->m21; r->m12 = a->m11 * b->m12 + a->m12 * b->m22;
+    r->m21 = a->m21 * b->m11 + a->m22 * b->m21; r->m22 = a->m21 * b->m12 + a->m22 * b->m22;
+    r->dx = off_term(a->dx, b->m11) + off_term(a->dy, b->m21) + b->dx;
+    r->dy = off_term(a->dx, b->m12) + off_term(a->dy, b->m22) + b->dy;
 }
-static WINAPI BOOL tt_ModifyWorldTransform(HDC h, const XFORM_ *x, DWORD mode)
+static WINAPI __attribute__((noinline)) TT_NOSP void mul_xform_ms(gdi_xform *__restrict r, const gdi_xform *__restrict a, const gdi_xform *__restrict b)   /* a then b */
+{
+    if (__builtin_expect(!a->m12 && !a->m21 && !b->m12 && !b->m21, 1)) {   /* two scales: Windows' fast path, the off-diagonal stays +0 */
+        r->m11 = a->m11 * b->m11; r->m12 = 0; r->m21 = 0; r->m22 = a->m22 * b->m22;
+        r->dx = off_term(a->dx, b->m11) + b->dx; r->dy = off_term(a->dy, b->m22) + b->dy;
+        return;
+    }
+    mul_xform_general_ms(r, a, b);
+}
+static WINAPI TT_NOSP BOOL tt_ModifyWorldTransform(HDC h, const XFORM_ *x, DWORD mode)
 {
     if (mode < 1 || mode > 4) return FALSE;
     float f[6];
@@ -1975,8 +1978,8 @@ static WINAPI BOOL tt_ModifyWorldTransform(HDC h, const XFORM_ *x, DWORD mode)
         dc->s.world = gdi_xform();                                                                                        /* MWT_IDENTITY */
     } else {
         gdi_xform t = { f[0], f[1], f[2], f[3], f[4], f[5] };
-        if (mode == 2) { gdi_xform r = mul(t, dc->s.world); if (!valid_xform(r)) return FALSE; dc->s.world = r; }         /* MWT_LEFTMULTIPLY */
-        else if (mode == 3) { gdi_xform r = mul(dc->s.world, t); if (!valid_xform(r)) return FALSE; dc->s.world = r; }    /* MWT_RIGHTMULTIPLY */
+        if (mode == 2) { gdi_xform r; mul_xform_ms(&r, &t, &dc->s.world); if (!valid_xform(r)) return FALSE; dc->s.world = r; }         /* MWT_LEFTMULTIPLY */
+        else if (mode == 3) { gdi_xform r; mul_xform_ms(&r, &dc->s.world, &t); if (!valid_xform(r)) return FALSE; dc->s.world = r; }    /* MWT_RIGHTMULTIPLY */
         else { if (!valid_xform(t)) return FALSE; dc->s.world = t; }                                                      /* MWT_SET */
     }
     dc_fast_publish(dc);
@@ -1999,10 +2002,12 @@ static WINAPI __attribute__((noinline)) TT_NOSP BOOL combine_transform_scale(XFO
     r.eDy = (float)(off_term(sa->eDy, bm22) + (double)sb->eDy);
     return tt_poke_copy(out, &r, sizeof r) ? TRUE : FALSE;
 }
-static WINAPI __attribute__((noinline)) BOOL combine_transform_slow(XFORM_ *out, const XFORM_ *sa, const XFORM_ *sb)
+static WINAPI __attribute__((noinline)) TT_NOSP BOOL combine_transform_slow(XFORM_ *out, const XFORM_ *sa, const XFORM_ *sb)
 {
-    gdi_xform r = mul({ sa->eM11, sa->eM12, sa->eM21, sa->eM22, sa->eDx, sa->eDy },
-                      { sb->eM11, sb->eM12, sb->eM21, sb->eM22, sb->eDx, sb->eDy });
+    gdi_xform a = { sa->eM11, sa->eM12, sa->eM21, sa->eM22, sa->eDx, sa->eDy };
+    gdi_xform b = { sb->eM11, sb->eM12, sb->eM21, sb->eM22, sb->eDx, sb->eDy };
+    gdi_xform r;
+    mul_xform_ms(&r, &a, &b);
     XFORM_ res = { (float)r.m11, (float)r.m12, (float)r.m21, (float)r.m22, (float)r.dx, (float)r.dy };
     return tt_poke_copy(out, &res, sizeof res) ? TRUE : FALSE;
 }
@@ -2766,7 +2771,8 @@ static WINAPI TT_NOSP UINT tt_GetSystemPaletteEntries(HDC h, UINT start, UINT n,
     (void)h;   /* filled in for any handle, as Windows does */
     UINT count = start < 256u ? (n < 256u - start ? n : 256u - start) : 0u;
     if (!out || !count) return 0;
-    if (!tt_mem_writable(out, (size_t)count * sizeof(DWORD))) return 0;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, (size_t)count * sizeof(DWORD), &pst)) return 0;
     DWORD def20[20];
     bool have = false;
     HGDIOBJ sp = __atomic_load_n(&stock[15], __ATOMIC_ACQUIRE);
@@ -2775,7 +2781,8 @@ static WINAPI TT_NOSP UINT tt_GetSystemPaletteEntries(HDC h, UINT start, UINT n,
         if (__builtin_expect((bool)sg, 1)) {
             gdi_palette *def = static_cast<gdi_palette *>(gdi_get_shared(sp, G_PAL));
             if (def && def->entries.size() >= 20) {
-                for (UINT i = 0; i < 20; i++) def20[i] = def->entries[i] & 0xFFFFFFu;
+                const DWORD *e = def->entries.data();
+                for (UINT i = 0; i < 20; i++) def20[i] = e[i] & 0xFFFFFFu;
                 have = true;
             }
         }

@@ -1674,7 +1674,7 @@ public:
     }
 };
 
-HRESULT WINAPI HwndFragmentTearOff::QueryInterface(const GUID &iid, void **out) { return owner->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP HwndFragmentTearOff::QueryInterface(const GUID &iid, void **out) { return owner->QueryInterface(iid, out); }
 ULONG WINAPI HwndFragmentTearOff::AddRef() { return owner->AddRef(); }
 ULONG WINAPI HwndFragmentTearOff::Release() { return owner->Release(); }
 
@@ -4749,7 +4749,7 @@ class ComElement final : public tt::Com<ComElement, IUIAutomationElement9_> {
     void *hnode_ = nullptr;
     bool is_v8_ = false;
 
-    HRESULT get_bstr_prop(int pid, BSTR *out)
+    TT_NOSP HRESULT get_bstr_prop(int pid, BSTR *out)
     {
         if (!tt::com_clear(out)) return E_POINTER;
         VARIANT v = {};
@@ -4765,7 +4765,7 @@ class ComElement final : public tt::Com<ComElement, IUIAutomationElement9_> {
         if (!uia_poke(out, empty)) { tt_SysFreeString(empty); return E_POINTER; }
         return S_OK;
     }
-    HRESULT get_int_prop(int pid, int *out, int defv = 0)
+    TT_NOSP HRESULT get_int_prop(int pid, int *out, int defv = 0)
     {
         if (!uia_poke(out, defv)) return E_POINTER;
         VARIANT v = {};
@@ -4777,7 +4777,7 @@ class ComElement final : public tt::Com<ComElement, IUIAutomationElement9_> {
         tt_VariantClear(&v);
         return ok ? S_OK : E_POINTER;
     }
-    HRESULT get_bool_prop(int pid, BOOL *out, BOOL defv = FALSE)
+    TT_NOSP HRESULT get_bool_prop(int pid, BOOL *out, BOOL defv = FALSE)
     {
         if (!uia_poke(out, defv)) return E_POINTER;
         VARIANT v = {};
@@ -5084,22 +5084,22 @@ public:
         if (!tt::com_clear(c)) return E_POINTER;
         return tt::com_publish_owned(c, new (std::nothrow) ComElementArray({}));
     }
-    HRESULT WINAPI get_CurrentProcessId(int *r) override { return get_int_prop(PROP_ProcessId, r); }
-    HRESULT WINAPI get_CurrentControlType(int *r) override { return get_int_prop(PROP_ControlType, r, CT_Custom); }
-    HRESULT WINAPI get_CurrentLocalizedControlType(BSTR *r) override { return get_bstr_prop(PROP_LocalizedControlType, r); }
-    HRESULT WINAPI get_CurrentName(BSTR *r) override { return get_bstr_prop(PROP_Name, r); }
-    HRESULT WINAPI get_CurrentAcceleratorKey(BSTR *r) override { return get_bstr_prop(PROP_AcceleratorKey, r); }
-    HRESULT WINAPI get_CurrentAccessKey(BSTR *r) override { return get_bstr_prop(PROP_AccessKey, r); }
-    HRESULT WINAPI get_CurrentHasKeyboardFocus(BOOL *r) override { return get_bool_prop(PROP_HasKeyboardFocus, r); }
-    HRESULT WINAPI get_CurrentIsKeyboardFocusable(BOOL *r) override { return get_bool_prop(PROP_IsKeyboardFocusable, r); }
-    HRESULT WINAPI get_CurrentIsEnabled(BOOL *r) override { return get_bool_prop(PROP_IsEnabled, r, TRUE); }
-    HRESULT WINAPI get_CurrentAutomationId(BSTR *r) override { return get_bstr_prop(PROP_AutomationId, r); }
-    HRESULT WINAPI get_CurrentClassName(BSTR *r) override { return get_bstr_prop(PROP_ClassName, r); }
-    HRESULT WINAPI get_CurrentHelpText(BSTR *r) override { return get_bstr_prop(PROP_HelpText, r); }
-    HRESULT WINAPI get_CurrentCulture(int *r) override { return get_int_prop(PROP_Culture, r); }
-    HRESULT WINAPI get_CurrentIsControlElement(BOOL *r) override { return get_bool_prop(PROP_IsControlElement, r, TRUE); }
-    HRESULT WINAPI get_CurrentIsContentElement(BOOL *r) override { return get_bool_prop(PROP_IsContentElement, r, TRUE); }
-    HRESULT WINAPI get_CurrentIsPassword(BOOL *r) override { return get_bool_prop(PROP_IsPassword, r); }
+    HRESULT WINAPI TT_NOSP get_CurrentProcessId(int *r) override { return get_int_prop(PROP_ProcessId, r); }
+    HRESULT WINAPI TT_NOSP get_CurrentControlType(int *r) override { return get_int_prop(PROP_ControlType, r, CT_Custom); }
+    HRESULT WINAPI TT_NOSP get_CurrentLocalizedControlType(BSTR *r) override { return get_bstr_prop(PROP_LocalizedControlType, r); }
+    HRESULT WINAPI TT_NOSP get_CurrentName(BSTR *r) override { return get_bstr_prop(PROP_Name, r); }
+    HRESULT WINAPI TT_NOSP get_CurrentAcceleratorKey(BSTR *r) override { return get_bstr_prop(PROP_AcceleratorKey, r); }
+    HRESULT WINAPI TT_NOSP get_CurrentAccessKey(BSTR *r) override { return get_bstr_prop(PROP_AccessKey, r); }
+    HRESULT WINAPI TT_NOSP get_CurrentHasKeyboardFocus(BOOL *r) override { return get_bool_prop(PROP_HasKeyboardFocus, r); }
+    HRESULT WINAPI TT_NOSP get_CurrentIsKeyboardFocusable(BOOL *r) override { return get_bool_prop(PROP_IsKeyboardFocusable, r); }
+    HRESULT WINAPI TT_NOSP get_CurrentIsEnabled(BOOL *r) override { return get_bool_prop(PROP_IsEnabled, r, TRUE); }
+    HRESULT WINAPI TT_NOSP get_CurrentAutomationId(BSTR *r) override { return get_bstr_prop(PROP_AutomationId, r); }
+    HRESULT WINAPI TT_NOSP get_CurrentClassName(BSTR *r) override { return get_bstr_prop(PROP_ClassName, r); }
+    HRESULT WINAPI TT_NOSP get_CurrentHelpText(BSTR *r) override { return get_bstr_prop(PROP_HelpText, r); }
+    HRESULT WINAPI TT_NOSP get_CurrentCulture(int *r) override { return get_int_prop(PROP_Culture, r); }
+    HRESULT WINAPI TT_NOSP get_CurrentIsControlElement(BOOL *r) override { return get_bool_prop(PROP_IsControlElement, r, TRUE); }
+    HRESULT WINAPI TT_NOSP get_CurrentIsContentElement(BOOL *r) override { return get_bool_prop(PROP_IsContentElement, r, TRUE); }
+    HRESULT WINAPI TT_NOSP get_CurrentIsPassword(BOOL *r) override { return get_bool_prop(PROP_IsPassword, r); }
     HRESULT WINAPI get_CurrentNativeWindowHandle(void **r) override
     {
         if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
@@ -5109,12 +5109,12 @@ public:
         if (!uia_poke(r, res)) return E_POINTER;
         return hr;
     }
-    HRESULT WINAPI get_CurrentItemType(BSTR *r) override { return get_bstr_prop(PROP_ItemType, r); }
-    HRESULT WINAPI get_CurrentIsOffscreen(BOOL *r) override { return get_bool_prop(PROP_IsOffscreen, r); }
-    HRESULT WINAPI get_CurrentOrientation(int *r) override { return get_int_prop(PROP_Orientation, r); }
-    HRESULT WINAPI get_CurrentFrameworkId(BSTR *r) override { return get_bstr_prop(PROP_FrameworkId, r); }
-    HRESULT WINAPI get_CurrentIsRequiredForForm(BOOL *r) override { return get_bool_prop(PROP_IsRequiredForForm, r); }
-    HRESULT WINAPI get_CurrentItemStatus(BSTR *r) override { return get_bstr_prop(PROP_ItemStatus, r); }
+    HRESULT WINAPI TT_NOSP get_CurrentItemType(BSTR *r) override { return get_bstr_prop(PROP_ItemType, r); }
+    HRESULT WINAPI TT_NOSP get_CurrentIsOffscreen(BOOL *r) override { return get_bool_prop(PROP_IsOffscreen, r); }
+    HRESULT WINAPI TT_NOSP get_CurrentOrientation(int *r) override { return get_int_prop(PROP_Orientation, r); }
+    HRESULT WINAPI TT_NOSP get_CurrentFrameworkId(BSTR *r) override { return get_bstr_prop(PROP_FrameworkId, r); }
+    HRESULT WINAPI TT_NOSP get_CurrentIsRequiredForForm(BOOL *r) override { return get_bool_prop(PROP_IsRequiredForForm, r); }
+    HRESULT WINAPI TT_NOSP get_CurrentItemStatus(BSTR *r) override { return get_bstr_prop(PROP_ItemStatus, r); }
     HRESULT WINAPI get_CurrentBoundingRectangle(RECT *r) override
     {
         if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
@@ -5159,9 +5159,9 @@ public:
         if (res) return tt::com_publish_guest_owned(r, res);
         return S_OK;
     }
-    HRESULT WINAPI get_CurrentAriaRole(BSTR *r) override { return get_bstr_prop(PROP_AriaRole, r); }
-    HRESULT WINAPI get_CurrentAriaProperties(BSTR *r) override { return get_bstr_prop(PROP_AriaProperties, r); }
-    HRESULT WINAPI get_CurrentIsDataValidForForm(BOOL *r) override { return get_bool_prop(PROP_IsDataValidForForm, r, TRUE); }
+    HRESULT WINAPI TT_NOSP get_CurrentAriaRole(BSTR *r) override { return get_bstr_prop(PROP_AriaRole, r); }
+    HRESULT WINAPI TT_NOSP get_CurrentAriaProperties(BSTR *r) override { return get_bstr_prop(PROP_AriaProperties, r); }
+    HRESULT WINAPI TT_NOSP get_CurrentIsDataValidForForm(BOOL *r) override { return get_bool_prop(PROP_IsDataValidForForm, r, TRUE); }
     WINAPI HRESULT get_elem_array_prop(int pid, IUIAutomationElementArray_ **r)
     {
         if (!tt::com_clear(r)) return E_POINTER;
@@ -5187,40 +5187,40 @@ public:
     HRESULT WINAPI get_CurrentControllerFor(IUIAutomationElementArray_ **r) override { return get_elem_array_prop(30104, r); }
     HRESULT WINAPI get_CurrentDescribedBy(IUIAutomationElementArray_ **r) override { return get_elem_array_prop(30105, r); }
     HRESULT WINAPI get_CurrentFlowsTo(IUIAutomationElementArray_ **r) override { return get_elem_array_prop(30106, r); }
-    HRESULT WINAPI get_CurrentProviderDescription(BSTR *r) override { return get_bstr_prop(PROP_ProviderDescription, r); }
+    HRESULT WINAPI TT_NOSP get_CurrentProviderDescription(BSTR *r) override { return get_bstr_prop(PROP_ProviderDescription, r); }
     /* Cached getters delegate to Current */
-    HRESULT WINAPI get_CachedProcessId(int *r) override { return get_CurrentProcessId(r); }
-    HRESULT WINAPI get_CachedControlType(int *r) override { return get_CurrentControlType(r); }
-    HRESULT WINAPI get_CachedLocalizedControlType(BSTR *r) override { return get_CurrentLocalizedControlType(r); }
-    HRESULT WINAPI get_CachedName(BSTR *r) override { return get_CurrentName(r); }
-    HRESULT WINAPI get_CachedAcceleratorKey(BSTR *r) override { return get_CurrentAcceleratorKey(r); }
-    HRESULT WINAPI get_CachedAccessKey(BSTR *r) override { return get_CurrentAccessKey(r); }
-    HRESULT WINAPI get_CachedHasKeyboardFocus(BOOL *r) override { return get_CurrentHasKeyboardFocus(r); }
-    HRESULT WINAPI get_CachedIsKeyboardFocusable(BOOL *r) override { return get_CurrentIsKeyboardFocusable(r); }
-    HRESULT WINAPI get_CachedIsEnabled(BOOL *r) override { return get_CurrentIsEnabled(r); }
-    HRESULT WINAPI get_CachedAutomationId(BSTR *r) override { return get_CurrentAutomationId(r); }
-    HRESULT WINAPI get_CachedClassName(BSTR *r) override { return get_CurrentClassName(r); }
-    HRESULT WINAPI get_CachedHelpText(BSTR *r) override { return get_CurrentHelpText(r); }
-    HRESULT WINAPI get_CachedCulture(int *r) override { return get_CurrentCulture(r); }
-    HRESULT WINAPI get_CachedIsControlElement(BOOL *r) override { return get_CurrentIsControlElement(r); }
-    HRESULT WINAPI get_CachedIsContentElement(BOOL *r) override { return get_CurrentIsContentElement(r); }
-    HRESULT WINAPI get_CachedIsPassword(BOOL *r) override { return get_CurrentIsPassword(r); }
+    HRESULT WINAPI TT_NOSP get_CachedProcessId(int *r) override { return get_CurrentProcessId(r); }
+    HRESULT WINAPI TT_NOSP get_CachedControlType(int *r) override { return get_CurrentControlType(r); }
+    HRESULT WINAPI TT_NOSP get_CachedLocalizedControlType(BSTR *r) override { return get_CurrentLocalizedControlType(r); }
+    HRESULT WINAPI TT_NOSP get_CachedName(BSTR *r) override { return get_CurrentName(r); }
+    HRESULT WINAPI TT_NOSP get_CachedAcceleratorKey(BSTR *r) override { return get_CurrentAcceleratorKey(r); }
+    HRESULT WINAPI TT_NOSP get_CachedAccessKey(BSTR *r) override { return get_CurrentAccessKey(r); }
+    HRESULT WINAPI TT_NOSP get_CachedHasKeyboardFocus(BOOL *r) override { return get_CurrentHasKeyboardFocus(r); }
+    HRESULT WINAPI TT_NOSP get_CachedIsKeyboardFocusable(BOOL *r) override { return get_CurrentIsKeyboardFocusable(r); }
+    HRESULT WINAPI TT_NOSP get_CachedIsEnabled(BOOL *r) override { return get_CurrentIsEnabled(r); }
+    HRESULT WINAPI TT_NOSP get_CachedAutomationId(BSTR *r) override { return get_CurrentAutomationId(r); }
+    HRESULT WINAPI TT_NOSP get_CachedClassName(BSTR *r) override { return get_CurrentClassName(r); }
+    HRESULT WINAPI TT_NOSP get_CachedHelpText(BSTR *r) override { return get_CurrentHelpText(r); }
+    HRESULT WINAPI TT_NOSP get_CachedCulture(int *r) override { return get_CurrentCulture(r); }
+    HRESULT WINAPI TT_NOSP get_CachedIsControlElement(BOOL *r) override { return get_CurrentIsControlElement(r); }
+    HRESULT WINAPI TT_NOSP get_CachedIsContentElement(BOOL *r) override { return get_CurrentIsContentElement(r); }
+    HRESULT WINAPI TT_NOSP get_CachedIsPassword(BOOL *r) override { return get_CurrentIsPassword(r); }
     HRESULT WINAPI get_CachedNativeWindowHandle(void **r) override { return get_CurrentNativeWindowHandle(r); }
-    HRESULT WINAPI get_CachedItemType(BSTR *r) override { return get_CurrentItemType(r); }
-    HRESULT WINAPI get_CachedIsOffscreen(BOOL *r) override { return get_CurrentIsOffscreen(r); }
-    HRESULT WINAPI get_CachedOrientation(int *r) override { return get_CurrentOrientation(r); }
-    HRESULT WINAPI get_CachedFrameworkId(BSTR *r) override { return get_CurrentFrameworkId(r); }
-    HRESULT WINAPI get_CachedIsRequiredForForm(BOOL *r) override { return get_CurrentIsRequiredForForm(r); }
-    HRESULT WINAPI get_CachedItemStatus(BSTR *r) override { return get_CurrentItemStatus(r); }
+    HRESULT WINAPI TT_NOSP get_CachedItemType(BSTR *r) override { return get_CurrentItemType(r); }
+    HRESULT WINAPI TT_NOSP get_CachedIsOffscreen(BOOL *r) override { return get_CurrentIsOffscreen(r); }
+    HRESULT WINAPI TT_NOSP get_CachedOrientation(int *r) override { return get_CurrentOrientation(r); }
+    HRESULT WINAPI TT_NOSP get_CachedFrameworkId(BSTR *r) override { return get_CurrentFrameworkId(r); }
+    HRESULT WINAPI TT_NOSP get_CachedIsRequiredForForm(BOOL *r) override { return get_CurrentIsRequiredForForm(r); }
+    HRESULT WINAPI TT_NOSP get_CachedItemStatus(BSTR *r) override { return get_CurrentItemStatus(r); }
     HRESULT WINAPI get_CachedBoundingRectangle(RECT *r) override { return get_CurrentBoundingRectangle(r); }
     HRESULT WINAPI get_CachedLabeledBy(IUIAutomationElement_ **r) override { return get_CurrentLabeledBy(r); }
-    HRESULT WINAPI get_CachedAriaRole(BSTR *r) override { return get_CurrentAriaRole(r); }
-    HRESULT WINAPI get_CachedAriaProperties(BSTR *r) override { return get_CurrentAriaProperties(r); }
-    HRESULT WINAPI get_CachedIsDataValidForForm(BOOL *r) override { return get_CurrentIsDataValidForForm(r); }
+    HRESULT WINAPI TT_NOSP get_CachedAriaRole(BSTR *r) override { return get_CurrentAriaRole(r); }
+    HRESULT WINAPI TT_NOSP get_CachedAriaProperties(BSTR *r) override { return get_CurrentAriaProperties(r); }
+    HRESULT WINAPI TT_NOSP get_CachedIsDataValidForForm(BOOL *r) override { return get_CurrentIsDataValidForForm(r); }
     HRESULT WINAPI get_CachedControllerFor(IUIAutomationElementArray_ **r) override { return get_CurrentControllerFor(r); }
     HRESULT WINAPI get_CachedDescribedBy(IUIAutomationElementArray_ **r) override { return get_CurrentDescribedBy(r); }
     HRESULT WINAPI get_CachedFlowsTo(IUIAutomationElementArray_ **r) override { return get_CurrentFlowsTo(r); }
-    HRESULT WINAPI get_CachedProviderDescription(BSTR *r) override { return get_CurrentProviderDescription(r); }
+    HRESULT WINAPI TT_NOSP get_CachedProviderDescription(BSTR *r) override { return get_CurrentProviderDescription(r); }
     HRESULT WINAPI GetClickablePoint(POINT *pt, BOOL *got) override
     {
         if (!pt || !got || !tt_mem_writable(pt, sizeof *pt) || !tt_mem_writable(got, sizeof *got)) return E_POINTER;
@@ -5237,10 +5237,10 @@ public:
         return S_OK;
     }
     /* IUIAutomationElement2 methods */
-    HRESULT WINAPI get_CurrentOptimizeForVisualContent(BOOL *r) override { return get_bool_prop(30111 /* UIA_OptimizeForVisualContentPropertyId */, r, FALSE); }
-    HRESULT WINAPI get_CachedOptimizeForVisualContent(BOOL *r) override { return get_CurrentOptimizeForVisualContent(r); }
-    HRESULT WINAPI get_CurrentLiveSetting(int *r) override { return get_int_prop(30135 /* UIA_LiveSettingPropertyId */, r, 0); }
-    HRESULT WINAPI get_CachedLiveSetting(int *r) override { return get_CurrentLiveSetting(r); }
+    HRESULT WINAPI TT_NOSP get_CurrentOptimizeForVisualContent(BOOL *r) override { return get_bool_prop(30111 /* UIA_OptimizeForVisualContentPropertyId */, r, FALSE); }
+    HRESULT WINAPI TT_NOSP get_CachedOptimizeForVisualContent(BOOL *r) override { return get_CurrentOptimizeForVisualContent(r); }
+    HRESULT WINAPI TT_NOSP get_CurrentLiveSetting(int *r) override { return get_int_prop(30135 /* UIA_LiveSettingPropertyId */, r, 0); }
+    HRESULT WINAPI TT_NOSP get_CachedLiveSetting(int *r) override { return get_CurrentLiveSetting(r); }
     HRESULT WINAPI get_CurrentFlowsFrom(IUIAutomationElementArray_ **r) override
     {
         return get_elem_array_prop(30148 /* UIA_FlowsFromPropertyId */, r);
@@ -5275,12 +5275,12 @@ public:
         }
         return hr;
     }
-    HRESULT WINAPI get_CurrentIsPeripheral(BOOL *r) override { return get_bool_prop(30150, r, FALSE); }
-    HRESULT WINAPI get_CachedIsPeripheral(BOOL *r) override { return get_CurrentIsPeripheral(r); }
+    HRESULT WINAPI TT_NOSP get_CurrentIsPeripheral(BOOL *r) override { return get_bool_prop(30150, r, FALSE); }
+    HRESULT WINAPI TT_NOSP get_CachedIsPeripheral(BOOL *r) override { return get_CurrentIsPeripheral(r); }
     /* IUIAutomationElement4 methods */
-    HRESULT WINAPI get_CurrentPositionInSet(int *r) override { return get_int_prop(30152, r, 0); }
-    HRESULT WINAPI get_CurrentSizeOfSet(int *r) override { return get_int_prop(30153, r, 0); }
-    HRESULT WINAPI get_CurrentLevel(int *r) override { return get_int_prop(30154, r, 0); }
+    HRESULT WINAPI TT_NOSP get_CurrentPositionInSet(int *r) override { return get_int_prop(30152, r, 0); }
+    HRESULT WINAPI TT_NOSP get_CurrentSizeOfSet(int *r) override { return get_int_prop(30153, r, 0); }
+    HRESULT WINAPI TT_NOSP get_CurrentLevel(int *r) override { return get_int_prop(30154, r, 0); }
     HRESULT WINAPI get_CurrentAnnotationTypes(SAFEARRAY **r) override
     {
         if (!tt::com_clear(r)) return E_POINTER;
@@ -5299,19 +5299,19 @@ public:
         return S_OK;
     }
     HRESULT WINAPI get_CurrentAnnotationObjects(IUIAutomationElementArray_ **r) override { return get_elem_array_prop(30156, r); }
-    HRESULT WINAPI get_CachedPositionInSet(int *r) override { return get_CurrentPositionInSet(r); }
-    HRESULT WINAPI get_CachedSizeOfSet(int *r) override { return get_CurrentSizeOfSet(r); }
-    HRESULT WINAPI get_CachedLevel(int *r) override { return get_CurrentLevel(r); }
+    HRESULT WINAPI TT_NOSP get_CachedPositionInSet(int *r) override { return get_CurrentPositionInSet(r); }
+    HRESULT WINAPI TT_NOSP get_CachedSizeOfSet(int *r) override { return get_CurrentSizeOfSet(r); }
+    HRESULT WINAPI TT_NOSP get_CachedLevel(int *r) override { return get_CurrentLevel(r); }
     HRESULT WINAPI get_CachedAnnotationTypes(SAFEARRAY **r) override { return get_CurrentAnnotationTypes(r); }
     HRESULT WINAPI get_CachedAnnotationObjects(IUIAutomationElementArray_ **r) override { return get_CurrentAnnotationObjects(r); }
     /* IUIAutomationElement5 methods */
-    HRESULT WINAPI get_CurrentLandmarkType(int *r) override { return get_int_prop(30157, r, 0); }
-    HRESULT WINAPI get_CurrentLocalizedLandmarkType(BSTR *r) override { return get_bstr_prop(30158, r); }
-    HRESULT WINAPI get_CachedLandmarkType(int *r) override { return get_CurrentLandmarkType(r); }
-    HRESULT WINAPI get_CachedLocalizedLandmarkType(BSTR *r) override { return get_CurrentLocalizedLandmarkType(r); }
+    HRESULT WINAPI TT_NOSP get_CurrentLandmarkType(int *r) override { return get_int_prop(30157, r, 0); }
+    HRESULT WINAPI TT_NOSP get_CurrentLocalizedLandmarkType(BSTR *r) override { return get_bstr_prop(30158, r); }
+    HRESULT WINAPI TT_NOSP get_CachedLandmarkType(int *r) override { return get_CurrentLandmarkType(r); }
+    HRESULT WINAPI TT_NOSP get_CachedLocalizedLandmarkType(BSTR *r) override { return get_CurrentLocalizedLandmarkType(r); }
     /* IUIAutomationElement6 methods */
-    HRESULT WINAPI get_CurrentFullDescription(BSTR *r) override { return get_bstr_prop(30159, r); }
-    HRESULT WINAPI get_CachedFullDescription(BSTR *r) override { return get_CurrentFullDescription(r); }
+    HRESULT WINAPI TT_NOSP get_CurrentFullDescription(BSTR *r) override { return get_bstr_prop(30159, r); }
+    HRESULT WINAPI TT_NOSP get_CachedFullDescription(BSTR *r) override { return get_CurrentFullDescription(r); }
     /* IUIAutomationElement7 methods */
     HRESULT WINAPI FindFirstWithOptions(int scope, IUIAutomationCondition_ *cond, int traversalOptions,
                                         IUIAutomationElement_ *root, IUIAutomationElement_ **found) override
@@ -5403,11 +5403,11 @@ public:
         return hr;
     }
     /* IUIAutomationElement8 methods */
-    HRESULT WINAPI get_CurrentHeadingLevel(int *r) override { return get_int_prop(30173, r, 80050); }
-    HRESULT WINAPI get_CachedHeadingLevel(int *r) override { return get_CurrentHeadingLevel(r); }
+    HRESULT WINAPI TT_NOSP get_CurrentHeadingLevel(int *r) override { return get_int_prop(30173, r, 80050); }
+    HRESULT WINAPI TT_NOSP get_CachedHeadingLevel(int *r) override { return get_CurrentHeadingLevel(r); }
     /* IUIAutomationElement9 methods */
-    HRESULT WINAPI get_CurrentIsDialog(BOOL *r) override { return get_bool_prop(30174, r, FALSE); }
-    HRESULT WINAPI get_CachedIsDialog(BOOL *r) override { return get_CurrentIsDialog(r); }
+    HRESULT WINAPI TT_NOSP get_CurrentIsDialog(BOOL *r) override { return get_bool_prop(30174, r, FALSE); }
+    HRESULT WINAPI TT_NOSP get_CachedIsDialog(BOOL *r) override { return get_CurrentIsDialog(r); }
 };
 
 static IUIAutomationElement_ *make_com_element_from_node(void *hnode, bool is_v8)

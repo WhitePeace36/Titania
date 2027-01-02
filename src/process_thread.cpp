@@ -73,12 +73,14 @@ void tt_thread_boost_erase(uint64_t serial)
     nt_prio_erase_serial(serial);
 }
 /* the CPUs Windows reports: fixed at the first query (tt_ncpus follows the current affinity, which we change) */
+static DWORD_PTR s_system_mask;
 static DWORD_PTR system_mask(void)
 {
-    static DWORD_PTR m;
-    if (!__atomic_load_n(&m, __ATOMIC_ACQUIRE)) {
+    DWORD_PTR m = __atomic_load_n(&s_system_mask, __ATOMIC_ACQUIRE);
+    if (!m) {
         int n = tt_ncpus();
-        __atomic_store_n(&m, n >= (int)(8 * sizeof(DWORD_PTR)) ? ~(DWORD_PTR)0 : (((DWORD_PTR)1 << n) - 1), __ATOMIC_RELEASE);
+        m = n >= (int)(8 * sizeof(DWORD_PTR)) ? ~(DWORD_PTR)0 : (((DWORD_PTR)1 << n) - 1);
+        __atomic_store_n(&s_system_mask, m, __ATOMIC_RELEASE);
     }
     return m;
 }
@@ -646,7 +648,7 @@ static __attribute__((noinline)) DWORD get_priority_class_via_nt(void *fn, HANDL
     if (st < 0) { tt_set_last_nt_error(st); return 0; }
     return (sc->cls >= 1 && sc->cls < 7) ? nt_classes[sc->cls] : 0x20u;
 }
-static WINAPI DWORD tt_GetPriorityClass(HANDLE h)
+static WINAPI __attribute__((noinline, cold)) DWORD get_priority_class_slow_ms(HANDLE h)
 {
     static void *s_qip;
     if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) return get_priority_class_via_nt(fn, h);
@@ -655,6 +657,14 @@ static WINAPI DWORD tt_GetPriorityClass(HANDLE h)
     if (!tt_rights_any(rights, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
     if (self) return page_class(tt_proc_page_self());
     return remote_class(h);
+}
+static WINAPI TT_NOSP DWORD tt_GetPriorityClass(HANDLE h)
+{
+    if (__builtin_expect(!__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE) && h == (HANDLE)(LONG_PTR)-1, 1)) {
+        if (tt_proc_page *p = __atomic_load_n(&tt_proc_page_ptr, __ATOMIC_ACQUIRE))
+            return page_class(p);
+    }
+    return get_priority_class_slow_ms(h);
 }
 LONG tt_thread_set_affinity(tt_thread *t, ULONG_PTR m)
 {
@@ -832,7 +842,7 @@ static __attribute__((noinline)) BOOL get_proc_affinity_via_nt(void *fn, HANDLE 
     DWORD_PTR proc = (aff & sys) ? (aff & sys) : sys;
     return write_proc_affinity_out(pm, sm, proc, sys);
 }
-static WINAPI BOOL tt_GetProcessAffinityMask(HANDLE h, DWORD_PTR *pm, DWORD_PTR *sm)
+static WINAPI __attribute__((noinline, cold)) BOOL get_proc_affinity_slow_ms(HANDLE h, DWORD_PTR *pm, DWORD_PTR *sm)
 {
     static void *s_qip;
     if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) return get_proc_affinity_via_nt(fn, h, pm, sm);
@@ -852,6 +862,24 @@ static WINAPI BOOL tt_GetProcessAffinityMask(HANDLE h, DWORD_PTR *pm, DWORD_PTR 
     }
     /* Win11 26100 kernelbase!GetProcessAffinityMask writes *pm and *sm directly after NtQueryInformationProcess, raising AV on bad pointers. */
     return write_proc_affinity_out(pm, sm, proc, sys);
+}
+static WINAPI TT_NOSP BOOL tt_GetProcessAffinityMask(HANDLE h, DWORD_PTR *pm, DWORD_PTR *sm)
+{
+    DWORD_PTR sys = __atomic_load_n(&s_system_mask, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(sys != 0 && !__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE) &&
+                         h == (HANDLE)(LONG_PTR)-1 && pm != nullptr && sm != nullptr, 1)) {
+        NTSTATUS pst = 0;
+        DWORD_PTR m = __atomic_load_n(&proc_affinity, __ATOMIC_RELAXED);
+        DWORD_PTR proc = m ? m : sys;
+        if (__builtin_expect(tt_probe_write_range(pm, sizeof *pm, &pst) &&
+                             tt_probe_write_range(sm, sizeof *sm, &pst) &&
+                             tt_poke_copy(pm, &proc, sizeof proc) &&
+                             tt_poke_copy(sm, &sys, sizeof sys), 1))
+            return TRUE;
+        tt_raise_guest_fault(true);
+        return FALSE;
+    }
+    return get_proc_affinity_slow_ms(h, pm, sm);
 }
 /* Windows yields only when another thread is ready to run (on this processor for SwitchToThread):
  * otherwise NtYieldExecution returns STATUS_NO_YIELD_PERFORMED and SwitchToThread FALSE.
@@ -1448,7 +1476,16 @@ static __attribute__((noinline)) BOOL is_wow64_proc_via_nt(void *fn, HANDLE h, B
     }
     return write_wow64_out(w, peb ? TRUE : FALSE);
 }
-static WINAPI BOOL tt_IsWow64Process(HANDLE h, BOOL *w)
+static WINAPI __attribute__((noinline, cold)) BOOL write_wow64_fault_ms(BOOL *w, BOOL v, NTSTATUS pst, bool poked)
+{
+    if (poked || pst == (NTSTATUS)0x80000001) {
+        tt_raise_guest_fault(true);
+        return write_wow64_out(w, v);
+    }
+    tt_raise_av(true, (const void *)tt_peek_fault_addr);
+    return FALSE;
+}
+static WINAPI __attribute__((noinline, cold)) BOOL is_wow64_process_slow_ms(HANDLE h, BOOL *w)
 {
     if (!h) {
         return write_wow64_out(w, FALSE);   /* Win11 26100 (S129-WO-08): NULL handle succeeds with FALSE on both x64 and x86 */
@@ -1467,6 +1504,19 @@ static WINAPI BOOL tt_IsWow64Process(HANDLE h, BOOL *w)
         if (r < 0) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
     }
     return write_wow64_out(w, r ? TRUE : FALSE);
+}
+static WINAPI TT_NOSP BOOL tt_IsWow64Process(HANDLE h, BOOL *w)
+{
+    if (__builtin_expect(!h || (!__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE) && h == (HANDLE)(LONG_PTR)-1), 1)) {
+        BOOL v = (!h || TT_64) ? FALSE : TRUE;
+        NTSTATUS pst = 0;
+        if (__builtin_expect(!tt_probe_write_range(w, sizeof *w, &pst), 0))
+            return write_wow64_fault_ms(w, v, pst, false);
+        if (__builtin_expect(tt_poke_copy(w, &v, sizeof v), 1))
+            return TRUE;
+        return write_wow64_fault_ms(w, v, 0, true);
+    }
+    return is_wow64_process_slow_ms(h, w);
 }
 
 int tt_exit_signal;   /* the console control default handler: end by this signal after the cleanup */

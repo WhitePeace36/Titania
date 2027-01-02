@@ -144,7 +144,7 @@ static WINAPI TT_NOSP GpStatus tt_GdipGetLineRect(GpBrush *b, GpRectF *r)
     if (!is_line(b) || !tt_poke_copy(r, &b->rect, sizeof(*r))) return InvalidParameter;
     return Ok;
 }
-static WINAPI GpStatus tt_GdipGetLineRectI(GpBrush *b, GpRect *r)
+static WINAPI TT_NOSP GpStatus tt_GdipGetLineRectI(GpBrush *b, GpRect *r)
 {
     if (!b || !r) return InvalidParameter;
     if (!is_line(b)) return InvalidParameter;
@@ -847,7 +847,7 @@ static WINAPI GpStatus tt_GdipBeginContainer(GpGraphics *g, const GpRectF *dst, 
     if (gp_has_meta(g) && meta_is_emfplus(g)) meta_rec_state(g, 0x4027, *state, unit, dst, src);
     return Ok;
 }
-static WINAPI GpStatus tt_GdipBeginContainerI(GpGraphics *g, const GpRect *dst, const GpRect *src, INT unit, UINT *state)
+static WINAPI TT_NOSP GpStatus tt_GdipBeginContainerI(GpGraphics *g, const GpRect *dst, const GpRect *src, INT unit, UINT *state)
 {
     if (!g || !dst || !src || unit < UnitPixel || unit > UnitMillimeter || !state) return InvalidParameter;
     GpRectF d{ (REAL)dst->X, (REAL)dst->Y, (REAL)dst->Width, (REAL)dst->Height }, s{ (REAL)src->X, (REAL)src->Y, (REAL)src->Width, (REAL)src->Height };

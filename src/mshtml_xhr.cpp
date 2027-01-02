@@ -28,6 +28,10 @@ void tt_http_cancel_plain(tt_http_req *r); /* http.cpp: plain-lock cancel for at
 #include <climits>
 #include <cstdlib>
 #include <cstring>
+
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include <deque>
 #include <memory>
 #include <new>
@@ -185,7 +189,7 @@ public:
     HRESULT WINAPI GetTypeComp(ITypeComp **p) override { if (p) (void)tt_probe_out_ptr(reinterpret_cast<void **>(p)); return E_NOTIMPL; }
     HRESULT WINAPI GetFuncDesc(UINT, FUNCDESC **p) override { if (p) (void)tt_probe_out_ptr(reinterpret_cast<void **>(p)); return E_NOTIMPL; }
     HRESULT WINAPI GetVarDesc(UINT, VARDESC **p) override { if (p) (void)tt_probe_out_ptr(reinterpret_cast<void **>(p)); return E_NOTIMPL; }
-    HRESULT WINAPI GetNames(MEMBERID, BSTR *, UINT, UINT *pc) override { if (pc) { UINT z = 0; (void)tt_probe_poke_copy(pc, &z, sizeof(z)); } return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetNames(MEMBERID, BSTR *, UINT, UINT *pc) override { if (pc) { UINT z = 0; (void)tt_probe_poke_copy(pc, &z, sizeof(z)); } return E_NOTIMPL; }
     HRESULT WINAPI GetRefTypeOfImplType(UINT, HREFTYPE *) override { return E_NOTIMPL; }
     HRESULT WINAPI GetImplTypeFlags(UINT, INT *) override { return E_NOTIMPL; }
     HRESULT WINAPI GetIDsOfNames(WCHAR **, UINT, MEMBERID *) override { return E_NOTIMPL; }
@@ -196,7 +200,7 @@ public:
     HRESULT WINAPI AddressOfMember(MEMBERID, int, void **p) override { if (p) (void)tt_probe_out_ptr(p); return E_NOTIMPL; }
     HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **p) override { if (p) (void)tt_probe_out_ptr(p); return E_NOTIMPL; }
     HRESULT WINAPI GetMops(MEMBERID, BSTR *p) override { if (p) (void)tt_probe_out_ptr(reinterpret_cast<void **>(p)); return E_NOTIMPL; }
-    HRESULT WINAPI GetContainingTypeLib(ITypeLib **p, UINT *i) override
+    HRESULT WINAPI TT_NOSP GetContainingTypeLib(ITypeLib **p, UINT *i) override
     {
         if (p) (void)tt_probe_out_ptr(reinterpret_cast<void **>(p));
         if (i) { UINT z = 0; (void)tt_probe_poke_copy(i, &z, sizeof(z)); }
@@ -1594,7 +1598,7 @@ class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
     struct Xhr2Sub final : public IHTMLXMLHttpRequest2_x {
         HtmlXhrObj *o_;
         explicit Xhr2Sub(HtmlXhrObj *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return o_->GetTypeInfoCount(n); }
@@ -1621,7 +1625,7 @@ class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
     struct DispExSub final : public IDispatchEx_x {
         HtmlXhrObj *o_;
         explicit DispExSub(HtmlXhrObj *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return o_->GetTypeInfoCount(n); }
@@ -1856,7 +1860,7 @@ public:
         }
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
         GUID giid{};
@@ -2610,7 +2614,7 @@ public:
     {
         if (host_) host_->host_addref();
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
         GUID giid{};
@@ -2703,7 +2707,7 @@ class HtmlXdrObj final : public IHTMLXDomainRequest_x {
     struct DispExSub final : public IDispatchEx_x {
         HtmlXdrObj *o_;
         explicit DispExSub(HtmlXdrObj *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return o_->GetTypeInfoCount(n); }
@@ -2954,7 +2958,7 @@ public:
         }
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
         GUID giid{};
@@ -3276,7 +3280,7 @@ public:
     {
         if (host_) host_->host_addref();
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
         GUID giid{};

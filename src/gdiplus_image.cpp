@@ -22,6 +22,10 @@
 #include "util/unwind_undo.h"
 #include <new>
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 namespace {
 struct PropertyItem_ { UINT id; ULONG length; WORD type; void *value; };
 
@@ -585,7 +589,7 @@ static const GpProp *find_prop(const GpImage *img, UINT id)
     for (const GpProp &p : img->props) if (p.id == id) return &p;
     return nullptr;
 }
-static WINAPI GpStatus tt_GdipGetPropertyCount(GpImage *img, UINT *n)
+static WINAPI TT_NOSP GpStatus tt_GdipGetPropertyCount(GpImage *img, UINT *n)
 {
     if (!img || !n) return InvalidParameter;
     UINT cnt = (UINT)img->props.size();
@@ -600,7 +604,7 @@ static WINAPI GpStatus tt_GdipGetPropertyIdList(GpImage *img, UINT n, UINT *list
     for (UINT i = 0; i < n; i++) if (!tt_poke(list + i, img->props[i].id)) return InvalidParameter;
     return Ok;
 }
-static WINAPI GpStatus tt_GdipGetPropertyItemSize(GpImage *img, UINT id, UINT *size)
+static WINAPI TT_NOSP GpStatus tt_GdipGetPropertyItemSize(GpImage *img, UINT id, UINT *size)
 {
     if (!img || !size) return InvalidParameter;
     if (img->type != ImageTypeBitmap) return NotImplemented;
@@ -622,7 +626,7 @@ static WINAPI GpStatus tt_GdipGetPropertyItem(GpImage *img, UINT id, UINT size, 
     if (!p->v.empty() && !tt_poke_copy(item + 1, p->v.data(), p->v.size())) return InvalidParameter;
     return Ok;
 }
-static WINAPI GpStatus tt_GdipGetPropertySize(GpImage *img, UINT *size, UINT *n)
+static WINAPI TT_NOSP GpStatus tt_GdipGetPropertySize(GpImage *img, UINT *size, UINT *n)
 {
     if (!img || !size || !n) return InvalidParameter;
     if (img->type != ImageTypeBitmap) return NotImplemented;
@@ -1208,7 +1212,7 @@ static WINAPI GpStatus tt_GdipInitializePalette(UINT *pal, INT type, INT desired
 /* ================================================================== histograms */
 enum { HistogramFormatARGB, HistogramFormatPARGB, HistogramFormatRGB, HistogramFormatGray, HistogramFormatB,
        HistogramFormatG, HistogramFormatR, HistogramFormatA };
-static WINAPI GpStatus tt_GdipBitmapGetHistogramSize(INT, UINT *n)
+static WINAPI TT_NOSP GpStatus tt_GdipBitmapGetHistogramSize(INT, UINT *n)
 {
     if (!n) return InvalidParameter;
     UINT cnt = 256;

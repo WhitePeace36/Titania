@@ -29,6 +29,10 @@
 
 using namespace ttwmi;
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 namespace ttwbemdisp {
 
 using tt::StackGuid;
@@ -1299,7 +1303,7 @@ public:
         if (SUCCEEDED(hr) && !wb_poke_var(val, tmp)) { tt_VariantClear(&tmp); return WBEM_E_INVALID_PARAMETER; }
         return hr;
     }
-    HRESULT WINAPI put_Value(VARIANT *val) override
+    HRESULT WINAPI TT_NOSP put_Value(VARIANT *val) override
     {
         VARIANT tmp;
         if (!val || !tt_probe_peek_copy(&tmp, val, sizeof tmp)) return WBEM_E_INVALID_PARAMETER;
@@ -1574,7 +1578,7 @@ public:
         if (SUCCEEDED(hr) && !wb_poke_var(val, tmp)) { tt_VariantClear(&tmp); return E_POINTER; }
         return hr;
     }
-    HRESULT WINAPI put_Value(VARIANT *val) override
+    HRESULT WINAPI TT_NOSP put_Value(VARIANT *val) override
     {
         VARIANT tmp;
         if (!val || !tt_probe_peek_copy(&tmp, val, sizeof tmp)) return WBEM_E_INVALID_PARAMETER;
@@ -1787,7 +1791,7 @@ public:
         if (SUCCEEDED(hr) && !wb_poke_var(val, tmp)) { tt_VariantClear(&tmp); return WBEM_E_INVALID_PARAMETER; }
         return hr;
     }
-    HRESULT WINAPI put_Value(VARIANT *val) override
+    HRESULT WINAPI TT_NOSP put_Value(VARIANT *val) override
     {
         VARIANT tmp;
         if (!val || !tt_probe_peek_copy(&tmp, val, sizeof tmp)) return WBEM_E_INVALID_PARAMETER;
@@ -1809,7 +1813,7 @@ public:
         }
         return hr;
     }
-    HRESULT WINAPI get_Origin(BSTR *origin) override
+    HRESULT WINAPI TT_NOSP get_Origin(BSTR *origin) override
     {
         if (!tt::com_clear(origin)) return E_POINTER;
         BSTR b = nullptr;
@@ -2801,7 +2805,7 @@ public:
     ~SWbemObject() { unpublish(); pthread_mutex_destroy(&dyn_lock_); }
     IWbemClassObject *inner() const { return obj_; }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt::com_clear(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
@@ -3100,7 +3104,7 @@ public:
         c->Release();
         return tt::com_publish_owned(out, res);
     }
-    HRESULT WINAPI GetObjectText_(LONG flags, BSTR *text) override
+    HRESULT WINAPI TT_NOSP GetObjectText_(LONG flags, BSTR *text) override
     {
         if (!tt::com_clear(text)) return E_POINTER;
         BSTR b = nullptr;
@@ -3217,7 +3221,7 @@ public:
         if (!tt::com_clear(name)) return E_POINTER;
         return wb_poke_bstr(name, tt_SysAllocString(name_));
     }
-    HRESULT WINAPI get_Origin(BSTR *origin) override
+    HRESULT WINAPI TT_NOSP get_Origin(BSTR *origin) override
     {
         if (!tt::com_clear(origin)) return E_POINTER;
         BSTR b = nullptr;

@@ -31782,3 +31782,17 @@ tests/test_h91_p1_dlk2_1440.c          ^test_h91_p1_dlk2_1440\b
 src/process_env.cpp                    ^test_h91_p1_perf1_1440\b
 src/rtl_env.cpp                        ^test_h91_p1_perf1_1440\b
 tests/test_h91_p1_perf1_1440.c         ^test_h91_p1_perf1_1440\b
+# test_h91_p1_perf4_1440: Bug Hunt 91 P1+P2 Perf4 (H91-PRF-06 pure-scf TT_NOSP batch + GetSystemPaletteEntries, H91-PRF-14 process_thread fast paths)
+src/gdi_dc.cpp                         ^test_h91_p1_perf4_1440\b
+src/user32_input.cpp                   ^test_h91_p1_perf4_1440\b
+src/gdiplus_brush.cpp                  ^test_h91_p1_perf4_1440\b
+src/gdiplus_image.cpp                  ^test_h91_p1_perf4_1440\b
+src/gdiplus_metafile.cpp               ^test_h91_p1_perf4_1440\b
+src/ntdll_sec_ext.cpp                  ^test_h91_p1_perf4_1440\b
+src/ntdll_sec_syscalls.cpp             ^test_h91_p1_perf4_1440\b
+src/kernel32_console_vdm_ext.cpp       ^test_h91_p1_perf4_1440\b
+src/uiautomation.cpp                   ^test_h91_p1_perf4_1440\b
+src/mshtml_xhr.cpp                     ^test_h91_p1_perf4_1440\b
+src/wbemdisp.cpp                       ^test_h91_p1_perf4_1440\b
+src/process_thread.cpp                 ^test_h91_p1_perf4_1440\b
+tests/test_h91_p1_perf4_1440.c         ^test_h91_p1_perf4_1440\b

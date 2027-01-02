@@ -27,6 +27,10 @@
 
 using namespace gp;
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 namespace {
 struct RECTL_ { LONG left, top, right, bottom; };
 struct METAFILEPICT_ { LONG mm, xExt, yExt; HANDLE hMF; };
@@ -2204,7 +2208,7 @@ static WINAPI GpStatus tt_GdipGetMetafileHeaderFromStream(IStream_ *s, MetafileH
     if (!tt_mem_writable(h, sizeof(*h)) || !tt_poke_copy(h, &hdr, sizeof(*h))) return InvalidParameter;
     return Ok;
 }
-static WINAPI GpStatus tt_GdipGetHemfFromMetafile(GpImage *img, HANDLE *out)
+static WINAPI TT_NOSP GpStatus tt_GdipGetHemfFromMetafile(GpImage *img, HANDLE *out)
 {
     GpMeta *m = meta_of(img);
     if (!m || !out || !m->emf) return InvalidParameter;
