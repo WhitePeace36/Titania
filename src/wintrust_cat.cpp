@@ -2567,7 +2567,15 @@ static WINAPI LONG tt_FindCertsByIssuer(CERT_CHAIN_ *pCertChains, DWORD *pcbCert
             }
 
             MatchedCertChain mc;
-            mc.cert_der.assign(c->pbCertEncoded, c->pbCertEncoded + c->cbCertEncoded);
+            if (c->cbCertEncoded && c->pbCertEncoded) {
+                if (!tt::try_vec_grow(mc.cert_der, c->cbCertEncoded)) {
+                    for (const CERT_CONTEXT *cc : certs) cert_free(cc);
+                    store_close(hstore);
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return (LONG)0x8007000Eu /* E_OUTOFMEMORY */;
+                }
+                mc.cert_der.assign(c->pbCertEncoded, c->pbCertEncoded + c->cbCertEncoded);
+            }
             if (fn_get_prop) {
                 DWORD ksz = 0;
                 if (fn_get_prop(c, 2 /* CERT_KEY_PROV_INFO_PROP_ID */, nullptr, &ksz) && ksz >= sizeof(KEY_PROV_INFO)) {
@@ -2595,6 +2603,12 @@ static WINAPI LONG tt_FindCertsByIssuer(CERT_CHAIN_ *pCertChains, DWORD *pcbCert
                 }
             }
             if (dwKeySpec != 0 && (!mc.has_kpi || mc.key_spec != dwKeySpec)) continue;
+            if (!tt::try_vec_grow(matches, matches.size() + 1u)) {
+                for (const CERT_CONTEXT *cc : certs) cert_free(cc);
+                store_close(hstore);
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return (LONG)0x8007000Eu /* E_OUTOFMEMORY */;
+            }
             matches.push_back(std::move(mc));
         }
         for (const CERT_CONTEXT *c : certs) cert_free(c);

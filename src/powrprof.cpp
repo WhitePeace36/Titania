@@ -1822,8 +1822,10 @@ static WINAPI DWORD tt_PowerDuplicateScheme(HANDLE root, const GUID *src, GUID *
 static WINAPI DWORD tt_PowerImportPowerScheme(HANDLE root, const WCHAR *path, GUID **dst_out)
 {
     if (root || !path || !dst_out || !tt_mem_writable(dst_out, sizeof(GUID *))) return ERROR_INVALID_PARAMETER;
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(path, 4096, &n) || !n) return ERROR_INVALID_PARAMETER;
+    std::u16string ps;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(path, ps, false, &oom)) return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+    if (ps.empty()) return ERROR_INVALID_PARAMETER;
     return tt_PowerDuplicateScheme(nullptr, &GUID_BALANCED, dst_out);
 }
 static WINAPI DWORD tt_PowerRestoreDefaultPowerSchemes(void)
@@ -2299,8 +2301,10 @@ static WINAPI DWORD tt_PowerWriteSecurityDescriptor(DWORD access_flags, const GU
     (void)access_flags;
     if (power_guid && !tt_mem_readable(power_guid, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
     if (!sddl) return ERROR_INVALID_PARAMETER;
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(sddl, 4096, &n) || !n) return ERROR_INVALID_PARAMETER;
+    std::u16string ss;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(sddl, ss, false, &oom)) return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+    if (ss.empty()) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_PowerReadSettingAttributes(const GUID *sub, const GUID *setting)

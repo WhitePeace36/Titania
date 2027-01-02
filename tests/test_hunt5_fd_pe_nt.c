@@ -64,7 +64,7 @@ typedef NTSTATUS (WINAPI *pNtQueryInformationByName_t)(OBJECT_ATTRIBUTES_ *, IO_
 typedef NTSTATUS (WINAPI *pNtQuerySection_t)(HANDLE, ULONG, void *, SIZE_T, SIZE_T *);
 typedef void (WINAPI *pRtlCopyUnicodeString_t)(UNICODE_STRING_ *, const UNICODE_STRING_ *);
 typedef SIZE_T (WINAPI *pRtlSizeOfAffinityEx_t)(USHORT);
-typedef void (WINAPI *pRtlInitializeAffinityEx_t)(KAFFINITY_EX_ *, USHORT, BOOLEAN);
+typedef void (WINAPI *pRtlInitializeAffinityEx_t)(KAFFINITY_EX_ *);
 typedef void (WINAPI *pRtlAddGroupAffinityEx_t)(KAFFINITY_EX_ *, USHORT, ULONG_PTR);
 typedef USHORT (WINAPI *pRtlGetCurrentThreadPrimaryGroup_t)(void);
 typedef ULONG (WINAPI *pRtlGetConsoleSessionForegroundProcessId_t)(void);
@@ -276,26 +276,19 @@ static void test_ntdll_hotpaths(HMODULE ntdll)
     CHECK(dst.Length == 0, "RtlCopyUnicodeString NULL src");
     pCopy(NULL, &src);
 
-    /* RtlInitializeAffinityEx */
+    /* RtlInitializeAffinityEx (Win11 1-arg @4) */
     KAFFINITY_EX_ aff;
     memset(&aff, 0xCC, sizeof(aff));
-    pInitAff(&aff, 4, TRUE);
-    CHECK(aff.Count == 1 && aff.Size == 4 && aff.Reserved == 0 &&
-          aff.Bitmap[0] == 0 && aff.Bitmap[1] == 0 && aff.Bitmap[2] == 0 && aff.Bitmap[3] == 0,
-          "RtlInitializeAffinityEx zero_init=TRUE");
+    pInitAff(&aff);
+    CHECK(aff.Count == 1 && aff.Size == 1 && aff.Reserved == 0 &&
+          aff.Bitmap[0] == 0 && aff.Bitmap[1] == (ULONG_PTR)0xCCCCCCCCCCCCCCCCULL,
+          "RtlInitializeAffinityEx 1-arg init preserves Bitmap[1]");
+    pAddAff(&aff, 0, 0xAA);
+    CHECK(aff.Count == 1 && aff.Bitmap[0] == 0xAA, "RtlAddGroupAffinityEx group 0");
+    aff.Size = 4;
     pAddAff(&aff, 2, 0x55);
-    CHECK(aff.Count == 3 && aff.Bitmap[2] == 0x55, "RtlAddGroupAffinityEx group 2");
-
-    memset(&aff, 0xDD, sizeof(aff));
-    pInitAff(&aff, 4, FALSE);
-    CHECK(aff.Count == 1 && aff.Size == 4 && aff.Bitmap[0] == 0 &&
-          aff.Bitmap[1] == (ULONG_PTR)0xDDDDDDDDDDDDDDDDULL,
-          "RtlInitializeAffinityEx zero_init=FALSE preserves Bitmap[1]");
-
-    memset(&aff, 0xEE, sizeof(aff));
-    pInitAff(&aff, 0, TRUE);
-    CHECK(aff.Count == 1 && aff.Size == 1 && aff.Bitmap[0] == 0, "RtlInitializeAffinityEx max_groups=0");
-    pInitAff(NULL, 4, TRUE);
+    CHECK(aff.Count == 3 && aff.Bitmap[1] == 0 && aff.Bitmap[2] == 0x55, "RtlAddGroupAffinityEx group 2");
+    pInitAff(NULL);
 
     /* RtlGetCurrentThreadPrimaryGroup & RtlGetConsoleSessionForegroundProcessId */
     CHECK(pGrp() == 0, "RtlGetCurrentThreadPrimaryGroup == 0");

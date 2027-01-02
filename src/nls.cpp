@@ -20,6 +20,7 @@
 #include "util/code_ptr.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/tls_pointer.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -45,6 +46,7 @@
 #include <unicode/ustring.h>
 #include <unicode/utrans.h>
 #include <atomic>
+#include <climits>
 #include <limits>
 #include <memory>
 #include <new>
@@ -4324,15 +4326,25 @@ static WINAPI __attribute__((noinline, cold)) BOOL get_string_type_ex_a_slow(DWO
     bool ok = false;
     unsigned cp = lcid_ansi_cp(lcid, &ok);
     if (!ok) return FALSE;
+    std::string snap;
+    const char *src = s;
     if (n < 0) {
-        size_t sl = 0;
-        if (!tt_safe_cstrnlen(s, 0x1000000, &sl)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        n = (int)sl + 1;
+        bool oom = false;
+        if (!tt_peek_guest_astr(s, snap, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (snap.size() >= (size_t)INT_MAX) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        src = snap.c_str();
+        n = (int)snap.size() + 1;
     } else if (nls_probe_a(s, n) < 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    int wn = tt_mb_to_utf16(cp, s, n, nullptr, 0);
+    int wn = tt_mb_to_utf16(cp, src, n, nullptr, 0);
     if (wn <= 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     WCHAR wstack[256];
     std::vector<WCHAR> wheap;
@@ -4342,7 +4354,7 @@ static WINAPI __attribute__((noinline, cold)) BOOL get_string_type_ex_a_slow(DWO
         wheap.resize((size_t)wn);
         wbuf = wheap.data();
     }
-    int got = tt_mb_to_utf16(cp, s, n, wbuf, wn);
+    int got = tt_mb_to_utf16(cp, src, n, wbuf, wn);
     if (got <= 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return tt_GetStringTypeW(type, wbuf, got, out);
 }

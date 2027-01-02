@@ -73,7 +73,7 @@ static HANDLE activate_cc6_ctx(char *mpath, size_t msz, ULONG_PTR *cookie)
 static void test_link_window_comctl32_load(HMODULE sh32)
 {
     typedef BOOL (WINAPI *reg_fn)(void);
-    typedef BOOL (WINAPI *unreg_fn)(void);
+    typedef BOOL (WINAPI *unreg_fn)(HINSTANCE);
     reg_fn reg;
     unreg_fn unreg;
     HMODULE cc_v5, cc;
@@ -115,7 +115,7 @@ static void test_link_window_comctl32_load(HMODULE sh32)
         DestroyWindow(hl);
     }
     if (parent) DestroyWindow(parent);
-    if (unreg) unreg();
+    if (unreg) unreg(sh32);
     if (hctx != INVALID_HANDLE_VALUE) { DeactivateActCtx(0, cookie); ReleaseActCtx(hctx); }
     DeleteFileA(mpath);
 }

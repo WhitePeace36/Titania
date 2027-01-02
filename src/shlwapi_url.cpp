@@ -925,49 +925,97 @@ template <class C> static int url_compare(const C *a, const C *b, BOOL ignore_sl
 }
 static WINAPI int tt_UrlCompareA(const char *a, const char *b, BOOL i)
 {
-    size_t la = 0, lb = 0;
-    if (!a || !b || !tt_safe_cstrnlen(a, 0x100000, &la) || !tt_safe_cstrnlen(b, 0x100000, &lb)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    std::string sa, sb;
+    bool oom = false;
+    if (!a || !b || !tt_peek_guest_astr(a, sa, false, &oom) || !tt_peek_guest_astr(b, sb, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return 0;
     }
-    return url_compare(a, b, i);
+    return url_compare(sa.c_str(), sb.c_str(), i);
 }
-static WINAPI int tt_UrlCompareW(const WCHAR *a, const WCHAR *b, BOOL i)
+static WINAPI TT_NOSP int tt_UrlCompareW(const WCHAR *a, const WCHAR *b, BOOL i)
 {
     if (!a || !b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -2; }
-    return url_compare(a, b, i);
+    size_t la = 0, lb = 0;
+    uint16_t ca = 0, cb = 0;
+    for (;;) {
+        if (!tt_peek_u16(a + la, &ca)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -2; }
+        if (!ca) break;
+        la++;
+    }
+    for (;;) {
+        if (!tt_peek_u16(b + lb, &cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -2; }
+        if (!cb) break;
+        lb++;
+    }
+    if (i) {
+        if (la && tt_peek_u16(a + la - 1, &ca) && ca == '/') la--;
+        if (lb && tt_peek_u16(b + lb - 1, &cb) && cb == '/') lb--;
+    }
+    for (size_t k = 0; k < la && k < lb; k++) {
+        if (!tt_peek_u16(a + k, &ca) || !tt_peek_u16(b + k, &cb)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return -2;
+        }
+        if (ca != cb) return ca < cb ? -1 : 1;
+    }
+    return la < lb ? -1 : la > lb ? 1 : 0;
 }
 static WINAPI HRESULT tt_UrlCreateFromPathW(const WCHAR *p, WCHAR *o, DWORD *n, DWORD r)
 {
     (void)r;
-    if (!p || !o || !n || !*n) return E_INVALIDARG;
+    if (!p || !o || !n) return E_INVALIDARG;
+    DWORD cap = 0;
+    if (!tt_peek_u32(n, &cap)) return E_POINTER;
+    if (!cap) return E_INVALIDARG;
+    std::u16string in;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(p, in, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
     wstr s;
-    HRESULT hr = create_from_path(p, s);
+    HRESULT hr = create_from_path((const WCHAR *)in.c_str(), s);
     return out_str(s, o, n, hr);
 }
 static WINAPI HRESULT tt_UrlCreateFromPathA(const char *p, char *o, DWORD *n, DWORD r)
 {
     (void)r;
-    if (!p || !o || !n || !*n) return E_INVALIDARG;
-    if (*n > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
+    if (!p || !o || !n) return E_INVALIDARG;
+    DWORD cap = 0;
+    if (!tt_peek_u32(n, &cap)) return E_POINTER;
+    if (!cap) return E_INVALIDARG;
+    if (cap > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
+    std::string in;
+    bool oom = false;
+    if (!tt_peek_guest_astr(p, in, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
     wstr s;
-    HRESULT hr = create_from_path(to_w(p).c_str(), s);   /* '\\' can be the second byte of a character */
+    HRESULT hr = create_from_path(to_w(in.c_str()).c_str(), s);   /* '\\' can be the second byte of a character */
     return out_str(to_a(s.c_str()), o, n, hr);
 }
 static WINAPI HRESULT tt_PathCreateFromUrlW(const WCHAR *u, WCHAR *o, DWORD *n, DWORD r)
 {
     (void)r;
-    if (!u || !o || !n || !*n) return E_INVALIDARG;
+    if (!u || !o || !n) return E_INVALIDARG;
+    DWORD cap = 0;
+    if (!tt_peek_u32(n, &cap)) return E_POINTER;
+    if (!cap) return E_INVALIDARG;
+    std::u16string in;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(u, in, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
     wstr s;
-    HRESULT hr = path_from_url(u, s);
+    HRESULT hr = path_from_url((const WCHAR *)in.c_str(), s);
     return hr == S_OK ? out_str(s, o, n, S_OK) : hr;
 }
 static WINAPI HRESULT tt_PathCreateFromUrlA(const char *u, char *o, DWORD *n, DWORD r)
 {
     (void)r;
-    if (!u || !o || !n || !*n) return E_INVALIDARG;
+    if (!u || !o || !n) return E_INVALIDARG;
+    DWORD cap = 0;
+    if (!tt_peek_u32(n, &cap)) return E_POINTER;
+    if (!cap) return E_INVALIDARG;
+    std::string in;
+    bool oom = false;
+    if (!tt_peek_guest_astr(u, in, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
     std::string s;
-    HRESULT hr = path_from_url(u, s);
+    HRESULT hr = path_from_url(in.c_str(), s);
     return hr == S_OK ? out_str(s, o, n, S_OK) : hr;
 }
 /* PathCreateFromUrlAlloc: the path in LocalAlloc'd memory */

@@ -41,6 +41,7 @@
 #include "util/crc32.h"
 #include "util/drive_links.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/mb_tail.h"
 #include "util/try_alloc.h"
 #include "util/unflocked_mmap.h"
@@ -10181,12 +10182,14 @@ static WINAPI __attribute__((noinline)) LONG reg_set_value_a_ms(HANDLE k, LPCSTR
 {
     TT_REG_CALL_ARGS(str_ok(sub) && str_ok(d));
     if (t != REG_SZ || !d) return ERROR_INVALID_PARAMETER;
-    size_t dl = 0;
-    if (!tt_safe_cstrnlen(d, 0x1000000, &dl)) return ERROR_NOACCESS;
+    std::string dv;
+    bool oom = false;
+    if (!tt_peek_guest_astr(d, dv, false, &oom)) return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS;
+    if (dv.size() >= (size_t)UINT32_MAX) return ERROR_NO_SYSTEM_RESOURCES;
     u16 s = from_a(sub);
     HANDLE h; LONG r = open_key(k, sub ? s.c_str() : nullptr, true, &h, nullptr, false, KEY_SET); if (r) return r;
     tt::Ref ko = tt::handle(h, TT_OBJ_KEY);
-    r = set_value(h, nullptr, t, (const BYTE *)d, (DWORD)dl + 1, true);
+    r = set_value(h, nullptr, t, (const BYTE *)dv.c_str(), (DWORD)(dv.size() + 1), true);
     if (ko) tt_handle_close_if(h, ko.get());
     return r;
 }

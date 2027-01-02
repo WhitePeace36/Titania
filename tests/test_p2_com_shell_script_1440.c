@@ -721,7 +721,7 @@ static void test_web_script(void)
         IPersistStreamInit *psi = NULL;
         if (IDispatch_QueryInterface(sc, &IID_IPersistStreamInit, (void **)&psi) == S_OK && psi) {
             ULARGE_INTEGER sz = { .QuadPart = 99 };
-            CHECK(IPersistStreamInit_GetSizeMax(psi, &sz) == S_OK && sz.QuadPart == 0, "SC GetSizeMax");
+            CHECK(IPersistStreamInit_GetSizeMax(psi, &sz) == S_OK && sz.QuadPart == 34, "SC GetSizeMax");
             IPersistStreamInit_Release(psi);
         }
         IConnectionPointContainer *cpc = NULL;

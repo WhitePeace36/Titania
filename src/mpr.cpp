@@ -2426,7 +2426,16 @@ static WINAPI UINT tt_WNetEnumCachedPasswords(LPSTR pbPrefix, WORD cbPrefix, BYT
     bool snap_oom = false;
     {
         std::string prefix;
-        if (cbPrefix > 0) prefix.assign(pbPrefix, cbPrefix);
+        if (cbPrefix > 0) {
+            if (!tt::try_str_reset_resize(prefix, cbPrefix)) {
+                delete state;
+                return wnet_ret(WN_OUT_OF_MEMORY_);
+            }
+            if (!tt_peek_copy(&prefix[0], pbPrefix, cbPrefix)) {
+                delete state;
+                return wnet_ret(WN_BAD_POINTER_);
+            }
+        }
         auto &st = mpr_state();
         tt::SysvScopedLock lk(st.mu);
         for (const auto &kv : st.pw_cache) {

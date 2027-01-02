@@ -393,7 +393,7 @@ static void test_shell32(void)
     BOOL (WINAPI *init_restricted)(const void *, const WCHAR *) = (void *)ord(shell32, 244);
     BOOL (WINAPI *is_temp)(const WCHAR *) = (void *)ord(shell32, 714);
     BOOL (WINAPI *link_reg)(void) = (void *)ord(shell32, 258);
-    BOOL (WINAPI *link_unreg)(void) = (void *)ord(shell32, 259);
+    BOOL (WINAPI *link_unreg)(HINSTANCE) = (void *)ord(shell32, 259);
     CHECK(get_drive && chdir_ex && init_restricted && is_temp && link_reg && link_unreg);
     if (!get_drive || !chdir_ex || !init_restricted || !is_temp || !link_reg || !link_unreg) return;
 
@@ -434,8 +434,8 @@ static void test_shell32(void)
     CHECK(link_reg());
     CHECK(GetClassInfoExW(NULL, L"Link Window", &wc));
     CHECK(link_reg());   /* already there: TRUE */
-    CHECK(link_unreg());
-    CHECK(!link_unreg());
+    CHECK(link_unreg(shell32));
+    CHECK(!link_unreg(shell32));
 }
 
 /* ------------------------------------------------------------ 7. uxtheme */
@@ -471,7 +471,7 @@ static void test_i386_arity(void)
         { &shlwapi, 265, NULL, 2 }, { &shlwapi, 279, NULL, 3 }, { &shlwapi, 363, NULL, 4 }, { &shlwapi, 291, NULL, 7 },
         { &shlwapi, 292, NULL, 7 },
         { &comctl32, 382, NULL, 1 }, { &comctl32, 414, NULL, 2 },
-        { &shell32, 244, NULL, 2 }, { &shell32, 258, NULL, 0 }, { &shell32, 259, NULL, 0 }, { &shell32, 714, NULL, 1 },
+        { &shell32, 244, NULL, 2 }, { &shell32, 258, NULL, 0 }, { &shell32, 259, NULL, 1 }, { &shell32, 714, NULL, 1 },
         { &shell32, 0, "SheGetCurDrive", 0 }, { &shell32, 0, "SheChangeDirExA", 1 },
         { &uxtheme, 1, NULL, 0 }, { &uxtheme, 29, NULL, 1 }, { &uxtheme, 104, NULL, 0 },
         { &oleaut32, 0, "SysAddRefString", 1 }, { &oleaut32, 0, "SysReleaseString", 1 },

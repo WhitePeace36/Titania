@@ -235,9 +235,9 @@ static void test_class_b(void)
         HDC hdc = CreateCompatibleDC(NULL);
         HANDLE hs = NULL;
         HDC hsd = NULL;
+        SetLastError(0);
         HANDLE sp = pDdCreate(hdc, 0, (HANDLE *)bad, &hsd);
-        CHECK(sp != NULL && hsd == hdc, "DdCreateFullscreenSprite(bad phSprite)");
-        if (sp) CHECK(pDdDestroy(hdc, sp), "DdDestroyFullscreenSprite(1)");
+        CHECK(sp == NULL && GetLastError() == ERROR_NOACCESS, "DdCreateFullscreenSprite(bad phSprite) err=%lu", (unsigned long)GetLastError());
         sp = pDdCreate(hdc, 0, &hs, &hsd);
         CHECK(sp != NULL && hs == sp && hsd == hdc, "DdCreateFullscreenSprite(valid)");
         if (sp) CHECK(pDdDestroy(hdc, sp), "DdDestroyFullscreenSprite(2)");

@@ -1014,19 +1014,11 @@ static WINAPI SIZE_T tt_RtlSizeOfAffinityEx(USHORT max_groups)
     return offsetof(KAFFINITY_EX_, Bitmap) + (SIZE_T)g * sizeof(ULONG_PTR);
 }
 
-static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns")))
-void tt_RtlInitializeAffinityEx(KAFFINITY_EX_ *aff, USHORT max_groups, BOOLEAN zero_init)
+static WINAPI TT_NOSP void tt_RtlInitializeAffinityEx(KAFFINITY_EX_ *aff)
 {
     if (!aff) return;
-    USHORT g = max_groups ? max_groups : 1u;
-    aff->Count = 1;
-    aff->Size = g;
-    aff->Reserved = 0;
-    if (zero_init) {
-        for (USHORT i = 0; i < g; i++) aff->Bitmap[i] = 0;
-    } else {
-        aff->Bitmap[0] = 0;
-    }
+    KAFFINITY_EX_ init = { 1, 1, 0, { 0 } };
+    (void)tt_poke_copy(aff, &init, sizeof init);
 }
 
 static WINAPI void tt_RtlAddGroupAffinityEx(KAFFINITY_EX_ *aff, USHORT group, ULONG_PTR mask)

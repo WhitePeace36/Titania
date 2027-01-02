@@ -5590,7 +5590,7 @@ static WINAPI INT tt_bcp_collen(HANDLE hdbc, LONG cbData, INT idxServerCol)
 
 static WINAPI INT tt_bcp_columns(HANDLE hdbc, INT nColumns)
 {
-    if (!hdbc || nColumns < 1 || nColumns > 4096) return BCP_FAIL;
+    if (!hdbc || nColumns < 1) return BCP_FAIL;
     tt::SysvScopedLock lk(g_bcp_lock);
     auto it = g_bcp_sessions.find(hdbc);
     if (it == g_bcp_sessions.end()) return BCP_FAIL;

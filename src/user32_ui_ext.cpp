@@ -973,9 +973,11 @@ static WINAPI BOOL tt_DrawCaptionTempW(HWND hwnd, HDC hdc, const RECT *rect, HFO
 
 static WINAPI BOOL tt_DrawCaptionTempA(HWND hwnd, HDC hdc, const RECT *rect, HFONT hFont, HICON hIcon, LPCSTR str, UINT uFlags)
 {
+    std::string snap;
     if (str) {
-        size_t slen = 0;
-        if (!tt_safe_cstrnlen(str, 0x100000u, &slen)) {
+        bool oom = false;
+        if (!tt_peek_guest_astr(str, snap, false, &oom)) {
+            if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
             /* Match Win26100: invalid HDC fails with ERROR_INVALID_HANDLE before touching str */
             typedef DWORD (WINAPI *got_t)(HGDIOBJ);
             static void *s_got;
@@ -985,7 +987,7 @@ static WINAPI BOOL tt_DrawCaptionTempA(HWND hwnd, HDC hdc, const RECT *rect, HFO
             return FALSE;
         }
     }
-    std::u16string w = str ? acp_to_u16(str) : u"";
+    std::u16string w = str ? acp_to_u16(snap.c_str()) : u"";
     return tt_DrawCaptionTempW(hwnd, hdc, rect, hFont, hIcon, str ? (LPCWSTR)w.c_str() : nullptr, uFlags);
 }
 

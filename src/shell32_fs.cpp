@@ -1980,10 +1980,10 @@ static WINAPI BOOL tt_LinkWindow_RegisterClass(void)
     if (reg(&wc)) return TRUE;
     return tt_get_last_error() == 1410 /* ERROR_CLASS_ALREADY_EXISTS */;
 }
-static WINAPI BOOL tt_LinkWindow_UnregisterClass(void)
+static WINAPI BOOL tt_LinkWindow_UnregisterClass(HINSTANCE hinst)
 {
     auto unreg = TT_BUILTIN_FN("user32", UnregisterClassW, BOOL, const WCHAR *, HINSTANCE);
-    return unreg ? unreg(k_link_window, shell32_module()) : FALSE;
+    return unreg ? unreg(k_link_window, hinst ? hinst : shell32_module()) : FALSE;
 }
 static WINAPI HRESULT tt_SHCoCreateInstanceWorker(const WCHAR *pszCLSID, const GUID *pclsid, tt::IUnknown *pUnkOuter,
     const GUID *riid, void **ppv)

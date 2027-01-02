@@ -812,8 +812,9 @@ static WINAPI HANDLE tt_NtGdiCreatePaletteInternal(const W32_LOGPALETTE *palette
         return nullptr;
     }
     size_t copy_bytes = sizeof(WORD) * 2 + (size_t)pal_num * sizeof(W32_PALETTEENTRY);
-    std::vector<BYTE> snap(copy_bytes);
-    memcpy(snap.data(), palette, copy_bytes);
+    tt::TryBuf snap;
+    if (!snap.resize(copy_bytes)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    if (!w32_peek_copy_st(snap.data(), palette, copy_bytes, nullptr)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
     auto *lp = (W32_LOGPALETTE *)snap.data();
     lp->palVersion = pal_ver;
     lp->palNumEntries = pal_num;
@@ -3981,7 +3982,7 @@ static WINAPI BOOL tt_NtUserPostQuitMessage(INT exit_code)
     return TRUE;
 }
 
-static WINAPI LONG tt_NtUserQueryDisplayConfig(UINT32 flags, UINT32 *paths_count, void *paths,
+static WINAPI TT_NOSP LONG tt_NtUserQueryDisplayConfig(UINT32 flags, UINT32 *paths_count, void *paths,
     UINT32 *modes_count, void *modes W32_X64_ONLY(UINT32 *topology_id))
 {
 #if !TT_64
@@ -3991,10 +3992,13 @@ static WINAPI LONG tt_NtUserQueryDisplayConfig(UINT32 flags, UINT32 *paths_count
         !w32_probe_w(modes_count, sizeof(UINT32)))
         return ERROR_INVALID_PARAMETER;
     if (topology_id && !w32_probe_w(topology_id, sizeof(UINT32))) return ERROR_INVALID_PARAMETER;
-    size_t pb = 0, mb = 0;
-    if (paths && *paths_count && (!w32_mul_ok(*paths_count, 72u, &pb) || !w32_probe_w(paths, pb)))
+    UINT32 pc = 0, mc = 0;
+    if (!tt_peek_u32(paths_count, &pc) || !tt_peek_u32(modes_count, &mc))
         return ERROR_NOACCESS;
-    if (modes && *modes_count && (!w32_mul_ok(*modes_count, 64u, &mb) || !w32_probe_w(modes, mb)))
+    size_t pb = 0, mb = 0;
+    if (paths && pc && (!w32_mul_ok(pc, 72u, &pb) || !w32_probe_w(paths, pb)))
+        return ERROR_NOACCESS;
+    if (modes && mc && (!w32_mul_ok(mc, 64u, &mb) || !w32_probe_w(modes, mb)))
         return ERROR_NOACCESS;
     W32_FN(LONG, "user32", QueryDisplayConfig, UINT32, UINT32 *, void *, UINT32 *, void *, UINT32 *);
     return fn ? fn(flags, paths_count, paths, modes_count, modes, topology_id) : ERROR_NOT_SUPPORTED;

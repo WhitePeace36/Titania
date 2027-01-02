@@ -12823,52 +12823,43 @@ static BOOL cookie_domain_legal(const WCHAR *domain, size_t dl, const WCHAR *ful
 }
 static WINAPI BOOL tt_IsDomainLegalCookieDomainW(const WCHAR *domain, const WCHAR *full)
 {
-    size_t dl = 0, fl = 0;
-    if (!domain || !full || !tt_safe_cwcsnlen(domain, 0x10000, &dl) || !tt_safe_cwcsnlen(full, 0x10000, &fl)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    std::u16string wd, wf;
+    bool oom = false;
+    if (!domain || !full || !tt_peek_guest_wstr(domain, wd, false, &oom) || !tt_peek_guest_wstr(full, wf, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::vector<WCHAR> wd, wf;
-    if (!tt::try_vec_grow(wd, dl + 1) || !tt::try_vec_grow(wf, fl + 1)) {
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return FALSE;
-    }
-    wd.resize(dl + 1, 0);
-    wf.resize(fl + 1, 0);
-    if ((dl && !tt_peek_copy(wd.data(), domain, dl * sizeof(WCHAR))) ||
-        (fl && !tt_peek_copy(wf.data(), full, fl * sizeof(WCHAR)))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    return cookie_domain_legal(wd.data(), dl, wf.data(), fl);
+    return cookie_domain_legal((const WCHAR *)wd.c_str(), wd.size(), (const WCHAR *)wf.c_str(), wf.size());
 }
 /* #116 (noname; older wininet spelt it "IsDomainlegalCookieDomainA"): the ANSI form */
 static WINAPI BOOL tt_IsDomainlegalCookieDomainA(const char *domain, const char *full)
 {
-    size_t dl = 0, fl = 0;
-    if (!domain || !full || !tt_safe_cstrnlen(domain, 0x10000, &dl) || !tt_safe_cstrnlen(full, 0x10000, &fl)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
     std::string sd, sf;
-    if (!tt::try_str_reset_resize(sd, dl) || !tt::try_str_reset_resize(sf, fl)) {
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    bool oom = false;
+    if (!domain || !full || !tt_peek_guest_astr(domain, sd, false, &oom) || !tt_peek_guest_astr(full, sf, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if ((dl && !tt_peek_copy(&sd[0], domain, dl)) || (fl && !tt_peek_copy(&sf[0], full, fl))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    if (sd.size() > (size_t)INT_MAX || sf.size() > (size_t)INT_MAX) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
     auto m2w = TT_BUILTIN_FN("kernel32", MultiByteToWideChar, int, UINT, DWORD, const char *, int, WCHAR *, int);
+    int nd_need = sd.empty() || !m2w ? 0 : m2w(0 /* CP_ACP */, 0, sd.data(), (int)sd.size(), nullptr, 0);
+    int nf_need = sf.empty() || !m2w ? 0 : m2w(0 /* CP_ACP */, 0, sf.data(), (int)sf.size(), nullptr, 0);
+    if (nd_need < 0 || nf_need < 0) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     std::vector<WCHAR> wd, wf;
-    if (!tt::try_vec_grow(wd, dl + 1) || !tt::try_vec_grow(wf, fl + 1)) {
+    if (!tt::try_vec_grow(wd, (size_t)nd_need + 1) || !tt::try_vec_grow(wf, (size_t)nf_need + 1)) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
-    wd.resize(dl + 1, 0);
-    wf.resize(fl + 1, 0);
-    int nd = dl && m2w ? m2w(0 /* CP_ACP */, 0, sd.data(), (int)dl, wd.data(), (int)dl) : 0;
-    int nf = fl && m2w ? m2w(0 /* CP_ACP */, 0, sf.data(), (int)fl, wf.data(), (int)fl) : 0;
+    wd.resize((size_t)nd_need + 1, 0);
+    wf.resize((size_t)nf_need + 1, 0);
+    int nd = nd_need && m2w ? m2w(0 /* CP_ACP */, 0, sd.data(), (int)sd.size(), wd.data(), nd_need) : 0;
+    int nf = nf_need && m2w ? m2w(0 /* CP_ACP */, 0, sf.data(), (int)sf.size(), wf.data(), nf_need) : 0;
     return cookie_domain_legal(wd.data(), (size_t)nd, wf.data(), (size_t)nf);
 }
 

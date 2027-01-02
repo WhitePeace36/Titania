@@ -3086,7 +3086,15 @@ bool computed_prop(context *c, DWORD id, std::vector<BYTE> &v, DWORD *err_out)
     case 28: {
         if (d->type != CT_CERT) return false;
         CERT_INFO *ci = (CERT_INFO *)d->info;
-        std::vector<BYTE> b(ci->Issuer.pbData, ci->Issuer.pbData + ci->Issuer.cbData); b.insert(b.end(), ci->SerialNumber.pbData, ci->SerialNumber.pbData + ci->SerialNumber.cbData);
+        size_t n1 = ci->Issuer.cbData, n2 = ci->SerialNumber.cbData, tot = 0;
+        std::vector<BYTE> b;
+        if (__builtin_add_overflow(n1, n2, &tot) || !tt::try_vec_grow(b, tot)) {
+            *err_out = ERROR_NOT_ENOUGH_MEMORY;
+            return false;
+        }
+        b.resize(tot);
+        if (n1) memcpy(b.data(), ci->Issuer.pbData, n1);
+        if (n2) memcpy(b.data() + n1, ci->SerialNumber.pbData, n2);
         md_of(b.data(), b.size(), EVP_md5(), v);
         break;
     }

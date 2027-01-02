@@ -4783,16 +4783,39 @@ static WINAPI HANDLE tt_SetupDiOpenClassRegKeyExA(const GUID *c, DWORD a, DWORD 
 }
 static WINAPI HANDLE tt_SetupDiOpenClassRegKey(const GUID *c, DWORD a) { return open_class_reg_key(c, a, 1, ""); }
 
-static BOOL build_class_info_list(DWORD flags, GUID *list, DWORD cap, DWORD *req, const std::string &machine)
+static BOOL poke_class_str(const std::string &val, void *out, DWORD need, bool wide, DWORD bad_err)
+{
+    if (wide) {
+        std::vector<WCHAR> tmp;
+        if (!tt::try_vec_grow(tmp, need)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        tmp.resize(need);
+        put_w(val, tmp.data(), need);
+        if (!tt_poke_copy(out, tmp.data(), (size_t)need * sizeof(WCHAR))) { tt_set_last_error(bad_err); return FALSE; }
+    } else {
+        std::vector<char> tmp;
+        if (!tt::try_vec_grow(tmp, need)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        tmp.resize(need);
+        put_a(val, tmp.data(), need);
+        if (!tt_poke_copy(out, tmp.data(), (size_t)need)) { tt_set_last_error(bad_err); return FALSE; }
+    }
+    return TRUE;
+}
+
+static BOOL build_class_info_list(DWORD flags, GUID *list, DWORD cap, DWORD *req, const std::string *machine)
 {
     (void)flags;
-    if (!is_local_machine(machine)) { tt_set_last_error(ERROR_INVALID_MACHINENAME); return FALSE; }
+    if (machine && !is_local_machine(*machine)) { tt_set_last_error(ERROR_INVALID_MACHINENAME); return FALSE; }
     if (!req || !tt_mem_writable(req, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (cap && (!list || !tt_mem_writable(list, std::min<size_t>(cap, 65536) * sizeof(GUID)))) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+    if (cap && !list) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     DWORD n = (DWORD)(sizeof classes / sizeof classes[0]);
-    *req = n;
+    if (!tt_poke(req, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (cap < n) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    for (DWORD i = 0; i < n; i++) store_guid(&list[i], classes[i].guid);
+    for (DWORD i = 0; i < n; i++) {
+        if (!tt_poke_copy(&list[i], &classes[i].guid, sizeof(GUID))) {
+            tt_set_last_error(ERROR_INVALID_USER_BUFFER);
+            return FALSE;
+        }
+    }
     tt_set_last_error(0);
     return TRUE;
 }
@@ -4801,26 +4824,30 @@ static WINAPI BOOL tt_SetupDiBuildClassInfoListExW(DWORD f, GUID *l, DWORD c, DW
     if (res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string ms;
     if (!safe_probe_opt_wstr(m, ms)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return build_class_info_list(f, l, c, r, ms);
+    return build_class_info_list(f, l, c, r, &ms);
 }
 static WINAPI BOOL tt_SetupDiBuildClassInfoListExA(DWORD f, GUID *l, DWORD c, DWORD *r, const char *m, void *res)
 {
     if (res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string ms;
     if (!safe_probe_opt_astr(m, ms)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return build_class_info_list(f, l, c, r, ms);
+    return build_class_info_list(f, l, c, r, &ms);
 }
-static WINAPI BOOL tt_SetupDiBuildClassInfoList(DWORD f, GUID *l, DWORD c, DWORD *r) { return build_class_info_list(f, l, c, r, ""); }
+static WINAPI BOOL tt_SetupDiBuildClassInfoList(DWORD f, GUID *l, DWORD c, DWORD *r) { return build_class_info_list(f, l, c, r, nullptr); }
 
 static BOOL class_guids_from_name(const std::string &name, GUID *out, DWORD size, DWORD *req, const std::string &machine)
 {
     if (!is_local_machine(machine)) { tt_set_last_error(ERROR_INVALID_MACHINENAME); return FALSE; }
     if (!req || !tt_mem_writable(req, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (size && (!out || !tt_mem_writable(out, std::min<size_t>(size, 65536) * sizeof(GUID)))) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+    if (size && !out) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     auto gs = lookup_class_guids_by_name(name);
     DWORD n = (DWORD)gs.size();
-    for (DWORD i = 0; i < n && i < size && out; i++) store_guid(&out[i], gs[i]);
-    *req = n;
+    DWORD w = std::min(size, n);
+    if (w && !tt_poke_copy(out, gs.data(), (size_t)w * sizeof(GUID))) {
+        tt_set_last_error(ERROR_INVALID_USER_BUFFER);
+        return FALSE;
+    }
+    if (!tt_poke_copy(req, &n, sizeof n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (n > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     tt_set_last_error(0);
     return TRUE;
@@ -4846,17 +4873,16 @@ static BOOL class_str_from_guid(const GUID *g, void *out, DWORD size, DWORD *req
 {
     if (!is_local_machine(machine)) { tt_set_last_error(ERROR_INVALID_MACHINENAME); return FALSE; }
     if (!g) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
-    if (!tt_mem_readable(g, sizeof(GUID))) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
+    GUID gg{};
+    if (!tt_peek_copy(&gg, g, sizeof(GUID))) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
     if (!out && size) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     if (req && !tt_mem_writable(req, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
-    if (out && size && !tt_mem_writable(out, std::min<size_t>(size, 65536) * (wide ? sizeof(WCHAR) : 1))) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
-    GUID gg = load_guid(g);
     std::string val;
     if (lookup_class_name(gg, desc, val)) {
         DWORD need = wide ? put_w(val, NULL, 0) : put_a(val, NULL, 0);
-        if (req) *req = need;
+        if (req && !tt_poke_copy(req, &need, sizeof need)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
         if (!out || size < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        if (wide) put_w(val, (WCHAR *)out, size); else put_a(val, (char *)out, size);
+        if (!poke_class_str(val, out, need, wide, ERROR_INVALID_USER_BUFFER)) return FALSE;
         tt_set_last_error(0);
         return TRUE;
     }
@@ -4973,8 +4999,7 @@ static BOOL get_inf_class_common(const WCHAR *inf_name, GUID *cls_guid, void *cl
     bool oom = false;
     if (!inf_name || !tt_peek_guest_wstr(inf_name, inf_s, false, &oom) ||
         (cls_guid && !tt_mem_writable(cls_guid, sizeof(GUID))) ||
-        (req && !tt_mem_writable(req, sizeof(DWORD))) ||
-        (cls_name && cls_size && !tt_mem_writable(cls_name, std::min<size_t>(cls_size, 65536) * (wide ? sizeof(WCHAR) : 1)))) {
+        (req && !tt_mem_writable(req, sizeof(DWORD)))) {
         tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -4984,13 +5009,11 @@ static BOOL get_inf_class_common(const WCHAR *inf_name, GUID *cls_guid, void *cl
     bool has_guid = false;
     if (!read_inf_class_info((const WCHAR *)inf_s.c_str(), nullptr, g, name, has_guid)) return FALSE;
     if (!cls_guid || (!cls_name && cls_size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    store_guid(cls_guid, g);
+    if (!tt_poke_copy(cls_guid, &g, sizeof g)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD need = wide ? put_w(name, NULL, 0) : put_a(name, NULL, 0);
-    if (req) *req = need;
+    if (req && !tt_poke_copy(req, &need, sizeof need)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!cls_name || cls_size < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (wide) put_w(name, (WCHAR *)cls_name, cls_size);
-    else put_a(name, (char *)cls_name, cls_size);
-    return TRUE;
+    return poke_class_str(name, cls_name, need, wide, ERROR_INVALID_PARAMETER);
 }
 static WINAPI BOOL tt_SetupDiGetINFClassW(const WCHAR *inf, GUID *g, WCHAR *n, DWORD s, DWORD *r)
 { return get_inf_class_common(inf, g, n, s, r, true); }

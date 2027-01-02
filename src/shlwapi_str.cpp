@@ -607,20 +607,36 @@ static WINAPI HRESULT tt_StrRetToBSTR(STRRET_ *sr, const void *pidl, WCHAR **out
 }
 
 /* SHAnsiToAnsi / SHUnicodeToUnicode: StrCpyN, returning chars written with NUL, or 0 on truncation */
-static WINAPI DWORD tt_SHAnsiToAnsi(const char *s, char *d, int n)
+static WINAPI TT_NOSP DWORD tt_SHAnsiToAnsi(const char *s, char *d, int n)
 {
     if (!d || n <= 0) return 0;
-    if (!s) { *d = 0; return 1; }
-    size_t len = slen(s);
-    cpyn(d, s, n);
+    char z = 0;
+    if (!s) return tt_poke_copy(d, &z, 1) ? 1 : 0;
+    size_t len = 0;
+    uint8_t ch = 0;
+    while (len < (size_t)n) {
+        if (!tt_peek_u8(s + len, &ch)) return 0;
+        if (!ch) break;
+        len++;
+    }
+    size_t copy = len < (size_t)n ? len : (size_t)(n - 1);
+    if ((copy && !tt_copy_guest(d, s, copy)) || !tt_poke_copy(d + copy, &z, 1)) return 0;
     return len >= (size_t)n ? 0 : (DWORD)(len + 1);
 }
-static WINAPI DWORD tt_SHUnicodeToUnicode(const WCHAR *s, WCHAR *d, int n)
+static WINAPI TT_NOSP DWORD tt_SHUnicodeToUnicode(const WCHAR *s, WCHAR *d, int n)
 {
     if (!d || n <= 0) return 0;
-    if (!s) { *d = 0; return 1; }
-    size_t len = slen(s);
-    cpyn(d, s, n);
+    WCHAR z = 0;
+    if (!s) return tt_poke_copy(d, &z, sizeof z) ? 1 : 0;
+    size_t len = 0;
+    uint16_t ch = 0;
+    while (len < (size_t)n) {
+        if (!tt_peek_u16(s + len, &ch)) return 0;
+        if (!ch) break;
+        len++;
+    }
+    size_t copy = len < (size_t)n ? len : (size_t)(n - 1);
+    if ((copy && !tt_copy_guest(d, s, copy * sizeof(WCHAR))) || !tt_poke_copy(d + copy, &z, sizeof z)) return 0;
     return len >= (size_t)n ? 0 : (DWORD)(len + 1);
 }
 /* SHAnsiToUnicode(CP) / SHUnicodeToAnsi(CP): converted and cut to the buffer at a character
@@ -628,49 +644,96 @@ static WINAPI DWORD tt_SHUnicodeToUnicode(const WCHAR *s, WCHAR *d, int n)
 static WINAPI int tt_SHAnsiToUnicodeCP(UINT cp, const char *s, WCHAR *d, int n)
 {
     if (!d || n <= 0) return 0;
-    *d = 0;
+    WCHAR z = 0;
+    if (!tt_poke_copy(d, &z, sizeof z)) return 0;
     if (!s) return 1;
+    std::string in;
+    if (!tt_peek_guest_astr(s, in)) return 0;
     auto mb2wc = SHL_API("kernel32", MultiByteToWideChar, int, UINT, DWORD, const char *, int, WCHAR *, int);
-    int r = mb2wc(cp, 0, s, -1, d, n);
-    if (r) return r;
-    int need = mb2wc(cp, 0, s, -1, nullptr, 0);
-    if (need <= 0) { *d = 0; return 0; }
+    int need = mb2wc(cp, 0, in.c_str(), -1, nullptr, 0);
+    if (need <= 0) return 0;
     size_t bytes = 0;
-    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &bytes)) { *d = 0; return 0; }
+    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &bytes)) return 0;
     WCHAR *t = (WCHAR *)malloc(bytes);
-    if (!t) { *d = 0; return 0; }
-    int got = mb2wc(cp, 0, s, -1, t, need);
-    if (got <= 0) { free(t); *d = 0; return 0; }
+    if (!t) return 0;
+    int got = mb2wc(cp, 0, in.c_str(), -1, t, need);
+    if (got <= 0) { free(t); return 0; }
     if (got > need) got = need;
+    if (got <= n) {
+        bool ok = tt_poke_copy(d, t, (size_t)got * sizeof(WCHAR));
+        free(t);
+        return ok ? got : 0;
+    }
     int k = n - 1;
     if (got - 1 < k) k = got - 1;
     if (k > 0 && k < got - 1 && t[(size_t)k - 1] >= 0xD800 && t[(size_t)k - 1] <= 0xDBFF) k--;   /* keep surrogate pairs whole */
-    put(d, t, (size_t)k, (size_t)n);
+    bool ok = (!k || tt_poke_copy(d, t, (size_t)k * sizeof(WCHAR))) && tt_poke_copy(d + k, &z, sizeof z);
     free(t);
-    return k + 1;
+    return ok ? k + 1 : 0;
 }
 static WINAPI int tt_SHAnsiToUnicode(const char *s, WCHAR *d, int n) { return tt_SHAnsiToUnicodeCP(0 /* CP_ACP */, s, d, n); }
-static WINAPI int tt_SHUnicodeToAnsiCP(UINT cp, const WCHAR *s, char *d, int n)
+static WINAPI TT_NOSP int tt_SHUnicodeToAnsiCP(UINT cp, const WCHAR *s, char *d, int n)
 {
     if (!d || n <= 0) return 0;
-    *d = 0;
+    char z = 0;
+    if (!tt_poke_copy(d, &z, 1)) return 0;
     if (!s) return 1;
+    size_t slen_w = 0;
+    uint16_t ch = 0;
+    for (;;) {
+        if (!tt_peek_u16(s + slen_w, &ch)) return 0;
+        if (!ch) break;
+        slen_w++;
+    }
+    auto lalloc = SHL_API("kernel32", LocalAlloc, void *, UINT, SIZE_T);
+    auto lfree  = SHL_API("kernel32", LocalFree, void *, void *);
+    WCHAR sstack[256];
+    WCHAR *sw = sstack;
+    if (slen_w >= 256) {
+        size_t sbytes = 0;
+        if (!tt::checked_mul(slen_w + 1, sizeof(WCHAR), &sbytes) || !lalloc) return 0;
+        sw = (WCHAR *)lalloc(0, sbytes);
+        if (!sw) return 0;
+    }
+    if (slen_w && !tt_peek_copy(sw, s, slen_w * sizeof(WCHAR))) {
+        if (sw != sstack && lfree) lfree(sw);
+        return 0;
+    }
+    sw[slen_w] = 0;
+    slen_w = slen(sw);
+
     auto wc2mb = SHL_API("kernel32", WideCharToMultiByte, int, UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
-    int r = wc2mb(cp, 0, s, -1, d, n, nullptr, nullptr);
-    if (r) return r;
-    *d = 0;                                          /* the failed call may have written part of it */
+    int need = wc2mb(cp, 0, sw, -1, nullptr, 0, nullptr, nullptr);
+    char dstack[512];
+    if (need > 0 && need <= n) {
+        char *tmp = need <= 512 ? dstack : (lalloc ? (char *)lalloc(0, (SIZE_T)need) : nullptr);
+        int ret = 0;
+        if (tmp) {
+            int r = wc2mb(cp, 0, sw, -1, tmp, need, nullptr, nullptr);
+            if (r > 0 && tt_poke_copy(d, tmp, (size_t)r)) ret = r;
+            if (tmp != dstack && lfree) lfree(tmp);
+        }
+        if (sw != sstack && lfree) lfree(sw);
+        return ret;
+    }
     /* the longest prefix of whole characters (surrogate pairs together) that fits with the NUL */
     size_t k = 0;
     int bytes = 0;
-    while (s[k]) {
-        int units = s[k] >= 0xD800 && s[k] <= 0xDBFF && s[k + 1] >= 0xDC00 && s[k + 1] <= 0xDFFF ? 2 : 1;
-        int b = wc2mb(cp, 0, s + k, units, nullptr, 0, nullptr, nullptr);
+    while (k < slen_w) {
+        int units = sw[k] >= 0xD800 && sw[k] <= 0xDBFF && k + 1 < slen_w && sw[k + 1] >= 0xDC00 && sw[k + 1] <= 0xDFFF ? 2 : 1;
+        int b = wc2mb(cp, 0, sw + k, units, nullptr, 0, nullptr, nullptr);
         if (b <= 0 || bytes + b > n - 1) break;
         bytes += b; k += (size_t)units;
     }
-    if (bytes) wc2mb(cp, 0, s, (int)k, d, bytes, nullptr, nullptr);
-    d[bytes] = 0;
-    return bytes + 1;
+    bool ok = true;
+    if (bytes) {
+        char *tmp = bytes <= 512 ? dstack : (lalloc ? (char *)lalloc(0, (SIZE_T)bytes) : nullptr);
+        if (!tmp || wc2mb(cp, 0, sw, (int)k, tmp, bytes, nullptr, nullptr) <= 0 || !tt_poke_copy(d, tmp, (size_t)bytes))
+            ok = false;
+        if (tmp && tmp != dstack && lfree) lfree(tmp);
+    }
+    if (sw != sstack && lfree) lfree(sw);
+    return ok && tt_poke_copy(d + bytes, &z, 1) ? bytes + 1 : 0;
 }
 static WINAPI int tt_SHUnicodeToAnsi(const WCHAR *s, char *d, int n) { return tt_SHUnicodeToAnsiCP(0, s, d, n); }
 /* DoesStringRoundTrip: whether the text survives the trip through the ANSI code page */

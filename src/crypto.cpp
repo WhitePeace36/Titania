@@ -3621,8 +3621,8 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_encapsulate_ms(void *hK
     if (dwFlags != 0 || !pcbSecretKey || !capi_probe_writable_ptr(pcbSecretKey, sizeof(ULONG)) ||
         !pcbCipherText || !capi_probe_writable_ptr(pcbCipherText, sizeof(ULONG)))
         return ST_INVALID_PARAMETER;
-    if (cbSecretKey && (!pbSecretKey || !tt_mem_writable(pbSecretKey, cbSecretKey))) return ST_INVALID_PARAMETER;
-    if (cbCipherText && (!pbCipherText || !tt_mem_writable(pbCipherText, cbCipherText))) return ST_INVALID_PARAMETER;
+    if (pbSecretKey && cbSecretKey && !tt_mem_writable(pbSecretKey, cbSecretKey)) return ST_INVALID_PARAMETER;
+    if (pbCipherText && cbCipherText && !tt_mem_writable(pbCipherText, cbCipherText)) return ST_INVALID_PARAMETER;
     if (!ak || ak->kind != AK_MLKEM) return ST_NOT_SUPPORTED;
     if (!ak->finalized || !ak->pk) return ST_INVALID_HANDLE;
     int ps = ak->mlkem_set ? ak->mlkem_set : mlkem_ps_from_pkey(ak->pk);
@@ -3683,7 +3683,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_decapsulate_ms(void *hK
     if (!ak && !sk) return ST_INVALID_HANDLE;
     if (dwFlags != 0 || !pcbSecretKey || !capi_probe_writable_ptr(pcbSecretKey, sizeof(ULONG))) return ST_INVALID_PARAMETER;
     if (cbCipherText && (!pbCipherText || !tt_mem_readable(pbCipherText, cbCipherText))) return ST_INVALID_PARAMETER;
-    if (cbSecretKey && (!pbSecretKey || !tt_mem_writable(pbSecretKey, cbSecretKey))) return ST_INVALID_PARAMETER;
+    if (pbSecretKey && cbSecretKey && !tt_mem_writable(pbSecretKey, cbSecretKey)) return ST_INVALID_PARAMETER;
     if (!ak || ak->kind != AK_MLKEM) return ST_NOT_SUPPORTED;
     if (!ak->finalized || !ak->pk) return ST_INVALID_HANDLE;
     if (!ak->priv) return ST_INVALID_PARAMETER;
@@ -3739,8 +3739,8 @@ static WINAPI __attribute__((noinline)) LONG ncrypt_encapsulate_ms(ULONG_PTR hKe
     if (dwFlags != 0 || !pcbSecretKey || !capi_probe_writable_ptr(pcbSecretKey, sizeof(DWORD)) ||
         !pcbCipherText || !capi_probe_writable_ptr(pcbCipherText, sizeof(DWORD)))
         return NTE_INVALID_PARAMETER__;
-    if (cbSecretKey && (!pbSecretKey || !tt_mem_writable(pbSecretKey, cbSecretKey))) return NTE_INVALID_PARAMETER__;
-    if (cbCipherText && (!pbCipherText || !tt_mem_writable(pbCipherText, cbCipherText))) return NTE_INVALID_PARAMETER__;
+    if (pbSecretKey && cbSecretKey && !tt_mem_writable(pbSecretKey, cbSecretKey)) return NTE_INVALID_PARAMETER__;
+    if (pbCipherText && cbCipherText && !tt_mem_writable(pbCipherText, cbCipherText)) return NTE_INVALID_PARAMETER__;
     if (!k->finalized) return NTE_BAD_KEY_STATE___;
     if (!k->k || k->k->kind != AK_MLKEM) return NTE_NOT_SUPPORTED__;
     ULONG ss_r = 0, ct_r = 0;
@@ -3767,7 +3767,7 @@ static WINAPI __attribute__((noinline)) LONG ncrypt_decapsulate_ms(ULONG_PTR hKe
     if (!k) return NTE_INVALID_HANDLE__;
     if (dwFlags != 0 || !pcbSecretKey || !capi_probe_writable_ptr(pcbSecretKey, sizeof(DWORD))) return NTE_INVALID_PARAMETER__;
     if (cbCipherText && (!pbCipherText || !tt_mem_readable(pbCipherText, cbCipherText))) return NTE_INVALID_PARAMETER__;
-    if (cbSecretKey && (!pbSecretKey || !tt_mem_writable(pbSecretKey, cbSecretKey))) return NTE_INVALID_PARAMETER__;
+    if (pbSecretKey && cbSecretKey && !tt_mem_writable(pbSecretKey, cbSecretKey)) return NTE_INVALID_PARAMETER__;
     if (!k->finalized) return NTE_BAD_KEY_STATE___;
     if (!k->k || k->k->kind != AK_MLKEM) return NTE_NOT_SUPPORTED__;
     ULONG ss_r = 0;

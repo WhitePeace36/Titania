@@ -33437,12 +33437,11 @@ class ScriptControlObj final : public IScriptControl_ {
         }
         HRESULT WINAPI GetSizeMax(uint64_t *pcb) override
         {
-            if (!pcb || !tt_mem_writable(pcb, sizeof(uint64_t))) return E_POINTER;
+            if (!pcb) return E_POINTER;
             pthread_mutex_lock(&p_->mu_);
             uint64_t sz = (uint64_t)sizeof(Header) + (uint64_t)p_->language_.size() * sizeof(char16_t);
             pthread_mutex_unlock(&p_->mu_);
-            memcpy(pcb, &sz, sizeof(sz));
-            return S_OK;
+            return tt_poke_copy(pcb, &sz, sizeof(sz)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI InitNew() override
         {

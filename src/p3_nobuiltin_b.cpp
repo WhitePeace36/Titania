@@ -183,6 +183,7 @@ static constexpr DWORD SC_NTE_BAD_TYPE       = 0x8009000Au;
 static constexpr DWORD SC_NTE_BAD_KEY_STATE  = 0x8009000Bu;
 static constexpr DWORD SC_NTE_BAD_HASH_STATE = 0x8009000Cu;
 static constexpr DWORD SC_NTE_NO_KEY         = 0x8009000Du;
+static constexpr DWORD SC_NTE_NO_MEMORY      = 0x8009000Eu;
 static constexpr DWORD SC_NTE_EXISTS         = 0x8009000Fu;
 static constexpr DWORD SC_NTE_NOT_FOUND_     = 0x80090011u;
 static constexpr DWORD SC_NTE_BAD_KEYSET     = 0x80090016u;
@@ -1462,7 +1463,9 @@ static WINAPI BOOL tt_sc_CPExportKey(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR 
         if (!(k->flags & SC_CRYPT_EXPORTABLE) && dwBlobType == SC_BLOB_PLAINTEXTKEY)
             return sc_fail(SC_NTE_BAD_KEY_STATE);
         DWORD klen = (DWORD)k->key_bytes.size();
-        blob.resize(sizeof(ScPublicKeyStruc) + sizeof(DWORD) + klen);
+        size_t total = sizeof(ScPublicKeyStruc) + sizeof(DWORD) + (size_t)klen;
+        if (!tt::try_vec_grow(blob, total)) return sc_fail(SC_NTE_NO_MEMORY);
+        blob.resize(total);
         ScPublicKeyStruc hdr{ (BYTE)dwBlobType, SC_CUR_BLOB_VER, 0, k->algid };
         memcpy(blob.data(), &hdr, sizeof(hdr));
         memcpy(blob.data() + sizeof(hdr), &klen, sizeof(DWORD));
@@ -1480,13 +1483,20 @@ static WINAPI BOOL tt_sc_CPExportKey(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR 
         bool ok = EVP_PKEY_encrypt_init(ectx) > 0 &&
                   EVP_PKEY_CTX_set_rsa_padding(ectx, RSA_PKCS1_PADDING) > 0 &&
                   EVP_PKEY_encrypt(ectx, nullptr, &out_len, k->key_bytes.data(), k->key_bytes.size()) > 0;
-        std::vector<BYTE> enc(ok ? out_len : 0);
-        if (ok) ok = EVP_PKEY_encrypt(ectx, enc.data(), &out_len, k->key_bytes.data(), k->key_bytes.size()) > 0;
+        std::vector<BYTE> enc;
+        if (ok) {
+            if (!tt::try_vec_grow(enc, out_len)) { EVP_PKEY_CTX_free(ectx); return sc_fail(SC_NTE_NO_MEMORY); }
+            enc.resize(out_len);
+            ok = EVP_PKEY_encrypt(ectx, enc.data(), &out_len, k->key_bytes.data(), k->key_bytes.size()) > 0;
+        }
         EVP_PKEY_CTX_free(ectx);
         if (!ok) return sc_fail(SC_NTE_FAIL);
+        if (out_len > enc.size() && !tt::try_vec_grow(enc, out_len)) return sc_fail(SC_NTE_NO_MEMORY);
         enc.resize(out_len);
         std::reverse(enc.begin(), enc.end());
-        blob.resize(sizeof(ScPublicKeyStruc) + sizeof(DWORD) + enc.size());
+        size_t total = sizeof(ScPublicKeyStruc) + sizeof(DWORD) + enc.size();
+        if (!tt::try_vec_grow(blob, total)) return sc_fail(SC_NTE_NO_MEMORY);
+        blob.resize(total);
         ScPublicKeyStruc hdr{ SC_BLOB_SIMPLE, SC_CUR_BLOB_VER, 0, k->algid };
         memcpy(blob.data(), &hdr, sizeof(hdr));
         DWORD wrap_alg = pub->algid;
@@ -1509,7 +1519,9 @@ static WINAPI BOOL tt_sc_CPExportKey(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR 
         size_t mod_bytes = (bitlen + 7u) / 8u;
         DWORD pubexp = (DWORD)BN_get_word(e);
         if (dwBlobType == SC_BLOB_PUBLICKEY) {
-            blob.resize(sizeof(ScPublicKeyStruc) + sizeof(ScRsaPubKey) + mod_bytes);
+            size_t total = sizeof(ScPublicKeyStruc) + sizeof(ScRsaPubKey) + mod_bytes;
+            if (!tt::try_vec_grow(blob, total)) { BN_free(n); BN_free(e); return sc_fail(SC_NTE_NO_MEMORY); }
+            blob.resize(total);
             ScPublicKeyStruc hdr{ SC_BLOB_PUBLICKEY, SC_CUR_BLOB_VER, 0, k->algid };
             ScRsaPubKey rpk{ 0x31415352u /* "RSA1" */, bitlen, pubexp };
             memcpy(blob.data(), &hdr, sizeof(hdr));
@@ -1528,6 +1540,8 @@ static WINAPI BOOL tt_sc_CPExportKey(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR 
                   EVP_PKEY_get_bn_param(k->pkey, OSSL_PKEY_PARAM_RSA_COEFFICIENT1, &iq);
         size_t half = mod_bytes / 2u;
         size_t total = sizeof(ScPublicKeyStruc) + sizeof(ScRsaPubKey) + mod_bytes * 2u + half * 5u;
+        bool oom = false;
+        if (ok && !tt::try_vec_grow(blob, total)) { ok = false; oom = true; }
         if (ok) {
             blob.resize(total);
             ScPublicKeyStruc hdr{ SC_BLOB_PRIVATEKEY, SC_CUR_BLOB_VER, 0, k->algid };
@@ -1547,7 +1561,7 @@ static WINAPI BOOL tt_sc_CPExportKey(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR 
         BN_clear_free(dp); BN_clear_free(dq); BN_clear_free(iq);
         if (!ok) {
             if (!blob.empty()) explicit_bzero(blob.data(), blob.size());
-            return sc_fail(SC_NTE_FAIL);
+            return sc_fail(oom ? SC_NTE_NO_MEMORY : SC_NTE_FAIL);
         }
         BOOL r = sc_copy_param_out(blob.data(), (DWORD)blob.size(), pbData, pdwDataLen);
         explicit_bzero(blob.data(), blob.size());
