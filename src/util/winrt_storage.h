@@ -6,6 +6,7 @@
 #include "winrt.h"
 #include "guest_copy.h"
 #include "guest_probe.h"
+#include "poke_rollback.h"
 #include "box_vec.h"
 #include "call_refs.h"
 #include "com_box.h"
@@ -283,20 +284,20 @@ static inline HRESULT tt_winrt_iter_get_many(pthread_mutex_t &mu, size_t &idx,
     }
     size_t copy_bytes = take * sizeof(void *);
     uint32_t cnt = (uint32_t)take;
-    bool ok = tt_mem_writable(actual, sizeof(*actual)) && tt_mem_writable(out, copy_bytes);
-    bool wrote_out = false;
+    bool ok = tt_probe_poke_copy(actual, &cnt, sizeof(cnt));
+    bool attempted_out = false;
     if (ok) {
+        attempted_out = true;
         ok = tt_probe_poke_copy(out, staged.v->data(), copy_bytes);
-        wrote_out = ok;
     }
-    if (ok) ok = tt_probe_poke_copy(actual, &cnt, sizeof(cnt));
     if (ok) {
         refs.give(rb);
         delete rb;
         refs.give(staged.v);
         return S_OK;
     }
-    if (wrote_out) (void)tt_poke_zero(out, copy_bytes);
+    (void)tt_probe_poke_copy(actual, &zero, sizeof(zero));
+    if (attempted_out) tt_poke_zero_rollback(out, copy_bytes);
     refs.undo(rb);
     refs.undo(staged.v);
     return E_POINTER;
@@ -330,21 +331,20 @@ static inline HRESULT tt_winrt_vec_get_many(const std::vector<tt::IInspectable *
     }
     size_t copy_bytes = take * sizeof(void *);
     uint32_t cnt = (uint32_t)take;
-    bool ok = tt_mem_writable(actual, sizeof(*actual)) &&
-              tt_mem_writable(out, bounds_err ? bytes : copy_bytes);
-    bool wrote_out = false;
+    bool ok = tt_probe_poke_copy(actual, &cnt, sizeof(cnt));
     if (ok && bounds_err && bytes > copy_bytes)
         ok = tt_poke_zero((uint8_t *)out + copy_bytes, bytes - copy_bytes);
+    bool attempted_out = false;
     if (ok) {
+        attempted_out = true;
         ok = tt_probe_poke_copy(out, staged.v->data(), copy_bytes);
-        wrote_out = ok;
     }
-    if (ok) ok = tt_probe_poke_copy(actual, &cnt, sizeof(cnt));
     if (ok) {
         refs.give(staged.v);
         return S_OK;
     }
-    if (wrote_out) (void)tt_poke_zero(out, copy_bytes);
+    (void)tt_probe_poke_copy(actual, &zero, sizeof(zero));
+    if (attempted_out) tt_poke_zero_rollback(out, copy_bytes);
     refs.undo(staged.v);
     return E_POINTER;
 }

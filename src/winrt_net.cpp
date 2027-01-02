@@ -25,6 +25,7 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/poke_rollback.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <arpa/inet.h>
@@ -803,11 +804,12 @@ public:
     HRESULT WINAPI GetMany(UINT32 start, UINT32 cap, IInspectable **out, UINT32 *n) override
     {
         if (!wn_poke_u32(n, 0u)) return E_POINTER;
+        if (start > items.size()) return E_BOUNDS;
         size_t cap_bytes = 0;
         if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &cap_bytes) ||
                     !tt_mem_writable(out, cap_bytes) || !tt_poke_zero(out, cap_bytes)))
             return E_POINTER;
-        if (start > items.size()) return E_BOUNDS;
+        if (!cap || start == items.size()) return S_OK;
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
@@ -822,9 +824,10 @@ public:
             if (!staged->push_back(item)) return E_OUTOFMEMORY;
         }
         size_t k_bytes = (size_t)k * sizeof(*out);
-        if (k && !tt_probe_poke_copy(out, staged->buf.data(), k_bytes)) return E_POINTER;
-        if (!wn_poke_u32(n, k)) {
-            if (k) tt_poke_zero(out, k_bytes);
+        if (!wn_poke_u32(n, k)) return E_POINTER;
+        if (k && !tt_probe_poke_copy(out, staged->buf.data(), k_bytes)) {
+            (void)wn_poke_u32(n, 0u);
+            tt_poke_zero_rollback(out, k_bytes);
             return E_POINTER;
         }
         for (size_t j = 0; j < staged->size(); j++) refs.give((*staged)[j]);
@@ -894,18 +897,47 @@ HRESULT WINAPI ObjIterator::GetMany(UINT32 cap, IInspectable **out, UINT32 *n)
     if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &cap_bytes) ||
                 !tt_mem_writable(out, cap_bytes) || !tt_poke_zero(out, cap_bytes)))
         return E_POINTER;
+    if (!cap) return S_OK;
+    struct IterRollback {
+        pthread_mutex_t *mu;
+        UINT32 *idx;
+        UINT32 start;
+        UINT32 end;
+        bool active;
+        static void rollback(void *p)
+        {
+            auto *r = static_cast<IterRollback *>(p);
+            if (!r) return;
+            if (!tt_unwind_ending && r->active) {
+                tt::SysvScopedLock lk(*r->mu);
+                if (*r->idx == r->end) *r->idx = r->start;
+            }
+            delete r;
+        }
+    };
     tt::CallRefs refs;
     AddRef();
     refs.hold(this);
     auto *staged = new (std::nothrow) TryPtrs();
-    if (!staged) return E_OUTOFMEMORY;
+    auto *rb = new (std::nothrow) IterRollback{ &lock_, &i_, 0, 0, false };
+    if (!staged || !rb) { delete staged; delete rb; return E_OUTOFMEMORY; }
     refs.hold(staged, [](void *p) { delete static_cast<TryPtrs *>(p); });
+    refs.hold(rb, IterRollback::rollback);
     UINT32 start = 0, k = 0;
     {
         tt::SysvScopedLock l(lock_);
         start = i_;
         UINT32 avail = i_ < v_->items.size() ? (UINT32)(v_->items.size() - i_) : 0;
         k = cap < avail ? cap : avail;
+        i_ = start + k;
+        rb->start = start;
+        rb->end = start + k;
+        rb->active = (k > 0);
+    }
+    if (!k) {
+        refs.give(rb);
+        delete rb;
+        return S_OK;
     }
     for (UINT32 j = 0; j < k; j++) {
         IInspectable *item = v_->items[(size_t)start + j];
@@ -914,15 +946,14 @@ HRESULT WINAPI ObjIterator::GetMany(UINT32 cap, IInspectable **out, UINT32 *n)
         if (!staged->push_back(item)) return E_OUTOFMEMORY;
     }
     size_t k_bytes = (size_t)k * sizeof(*out);
-    if (k && !tt_probe_poke_copy(out, staged->buf.data(), k_bytes)) return E_POINTER;
-    if (!wn_poke_u32(n, k)) {
-        if (k) tt_poke_zero(out, k_bytes);
+    if (!wn_poke_u32(n, k)) return E_POINTER;
+    if (!tt_probe_poke_copy(out, staged->buf.data(), k_bytes)) {
+        (void)wn_poke_u32(n, 0u);
+        tt_poke_zero_rollback(out, k_bytes);
         return E_POINTER;
     }
-    {
-        tt::SysvScopedLock l(lock_);
-        if (i_ == start) i_ = start + k;
-    }
+    refs.give(rb);
+    delete rb;
     for (size_t j = 0; j < staged->size(); j++) refs.give((*staged)[j]);
     return S_OK;
 }
@@ -997,11 +1028,11 @@ public:
     HRESULT WINAPI GetMany(UINT32 start, UINT32 cap, HSTRING *out, UINT32 *n) override
     {
         if (!wn_poke_u32(n, 0u)) return E_POINTER;
+        if (start > items.size()) return E_BOUNDS;
         size_t cap_bytes = 0;
         if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &cap_bytes) ||
                     !tt_mem_writable(out, cap_bytes) || !tt_poke_zero(out, cap_bytes)))
             return E_POINTER;
-        if (start > items.size()) return E_BOUNDS;
         size_t avail = items.size() - (size_t)start;
         UINT32 count = (size_t)cap < avail ? cap : (UINT32)avail;
         if (!count) return S_OK;
@@ -1017,12 +1048,13 @@ public:
             staged.push_back(h);
         }
         size_t k_bytes = (size_t)count * sizeof(*out);
-        if (!tt_probe_poke_copy(out, staged.data(), k_bytes)) {
+        if (!wn_poke_u32(n, count)) {
             for (HSTRING s : staged) tt_hstring_delete(s);
             return E_POINTER;
         }
-        if (!wn_poke_u32(n, count)) {
-            tt_poke_zero(out, k_bytes);
+        if (!tt_probe_poke_copy(out, staged.data(), k_bytes)) {
+            (void)wn_poke_u32(n, 0u);
+            tt_poke_zero_rollback(out, k_bytes);
             for (HSTRING s : staged) tt_hstring_delete(s);
             return E_POINTER;
         }
@@ -1071,38 +1103,47 @@ HRESULT WINAPI StrIterator::GetMany(UINT32 cap, HSTRING *out, UINT32 *n)
     if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &cap_bytes) ||
                 !tt_mem_writable(out, cap_bytes) || !tt_poke_zero(out, cap_bytes)))
         return E_POINTER;
+    if (!cap) return S_OK;
     UINT32 start = 0, count = 0;
     {
         tt::SysvScopedLock l(lock_);
+        start = i_;
         UINT32 avail = i_ < v_->items.size() ? (UINT32)(v_->items.size() - i_) : 0;
         count = cap < avail ? cap : avail;
-        start = i_;
+        i_ = start + count;
     }
     if (!count) return S_OK;
+    auto rollback_idx = [&]() {
+        tt::SysvScopedLock l(lock_);
+        if (i_ == start + count) i_ = start;
+    };
     std::vector<HSTRING> hs;
-    if (!tt::try_vec_grow(hs, count)) return E_OUTOFMEMORY;
+    if (!tt::try_vec_grow(hs, count)) {
+        rollback_idx();
+        return E_OUTOFMEMORY;
+    }
     for (UINT32 k = 0; k < count; k++) {
         HSTRING h = nullptr;
         HRESULT hr = tt_hstring_create(v_->items[(size_t)start + k].c_str(), &h);
         if (hr < 0) {
             for (HSTRING s : hs) tt_hstring_delete(s);
+            rollback_idx();
             return hr;
         }
         hs.push_back(h);
     }
     size_t k_bytes = (size_t)count * sizeof(*out);
-    if (!tt_probe_poke_copy(out, hs.data(), k_bytes)) {
-        for (HSTRING s : hs) tt_hstring_delete(s);
-        return E_POINTER;
-    }
     if (!wn_poke_u32(n, count)) {
-        tt_poke_zero(out, k_bytes);
         for (HSTRING s : hs) tt_hstring_delete(s);
+        rollback_idx();
         return E_POINTER;
     }
-    {
-        tt::SysvScopedLock l(lock_);
-        if (i_ == start) i_ = start + count;
+    if (!tt_probe_poke_copy(out, hs.data(), k_bytes)) {
+        (void)wn_poke_u32(n, 0u);
+        tt_poke_zero_rollback(out, k_bytes);
+        for (HSTRING s : hs) tt_hstring_delete(s);
+        rollback_idx();
+        return E_POINTER;
     }
     return S_OK;
 }

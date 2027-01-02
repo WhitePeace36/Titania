@@ -28,6 +28,7 @@
 #include "util/keep_errno.h"
 #include "util/time64.h"
 #include "util/guest_probe.h"
+#include "util/poke_rollback.h"
 #include "util/peek_len.h"
 #include "util/plain_lock.h"
 #include "util/proc_numbers.h"
@@ -5526,16 +5527,17 @@ public:
                 }
                 staged.push_back(co);
             }
-            bool wrote = tt_mem_writable(objs, arr_bytes) && tt_mem_writable(returned, sizeof(*returned)) &&
-                         tt_poke_copy(objs, staged.data(), arr_bytes);
-            if (wrote && !wmi_poke_u32(returned, (ULONG)take)) {
-                tt_poke_zero(objs, arr_bytes);
-                wrote = false;
+            bool ok = wmi_poke_u32(returned, (ULONG)take);
+            bool attempted_out = false;
+            if (ok) {
+                attempted_out = true;
+                ok = tt_poke_copy(objs, staged.data(), arr_bytes);
             }
-            if (!wrote) {
+            if (!ok) {
+                (void)wmi_poke_u32(returned, 0);
+                if (attempted_out) tt_poke_zero_rollback(objs, arr_bytes);
                 for (IWbemClassObject *p : staged) p->Release();
                 rollback_pos();
-                (void)wmi_poke_u32(returned, 0);
                 return WBEM_E_INVALID_PARAMETER;
             }
         } else {
@@ -8717,17 +8719,18 @@ public:
             st->added[i] = did ? 1u : 0u;
             st->nraw = (size_t)(i + 1);
         }
-        bool wrote = tt_mem_writable(objs, arr_bytes) && tt_mem_writable(returned, sizeof(*returned)) &&
-                     tt_poke_copy(objs, st->raw, arr_bytes);
-        if (wrote && !wmi_poke_u32(returned, n)) {
-            tt_poke_zero(objs, arr_bytes);
-            wrote = false;
+        bool ok = wmi_poke_u32(returned, n);
+        bool attempted_out = false;
+        if (ok) {
+            attempted_out = true;
+            ok = tt_poke_copy(objs, st->raw, arr_bytes);
         }
         HRESULT hr = S_OK;
-        if (wrote) {
+        if (ok) {
             st->nraw = 0; /* ownership transferred to caller */
         } else {
             (void)wmi_poke_u32(returned, 0);
+            if (attempted_out) tt_poke_zero_rollback(objs, arr_bytes);
             hr = WBEM_E_INVALID_PARAMETER;
         }
         st->drain();

@@ -18,6 +18,7 @@
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/poke_rollback.h"
 #include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -262,20 +263,26 @@ public:
         for (size_t k = 0; k < todo; k++) {
             Item *el = new (std::nothrow) Elem(l_[pos_ + k]);
             if (!el) {
-                for (Item *p : tmp) p->Release();
-                if (n) (void)tt_poke_zero(out, (size_t)n * sizeof(Item *));
                 if (fetched) (void)tt::com_poke_u32_ms(fetched, 0u);
+                if (n) tt_poke_zero_rollback(out, (size_t)n * sizeof(Item *));
+                for (Item *p : tmp) p->Release();
                 return E_OUTOFMEMORY;
             }
             tmp.push_back(el);
         }
-        bool ok = true;
-        if (todo && !tt_poke_copy(out, tmp.data(), todo * sizeof(Item *))) ok = false;
-        if (ok && todo < (size_t)n && !tt_poke_zero(out + todo, ((size_t)n - todo) * sizeof(Item *))) ok = false;
-        if (ok && fetched && !tt::com_poke_u32_ms(fetched, (uint32_t)todo)) ok = false;
+        bool ok = !fetched || tt::com_poke_u32_ms(fetched, (uint32_t)todo);
+        bool wrote_out = false;
+        if (ok && todo) {
+            wrote_out = true;
+            ok = tt_poke_copy(out, tmp.data(), todo * sizeof(Item *));
+        }
+        if (ok && todo < (size_t)n) {
+            wrote_out = true;
+            ok = tt_poke_zero(out + todo, ((size_t)n - todo) * sizeof(Item *));
+        }
         if (!ok) {
-            if (n) (void)tt_poke_zero(out, (size_t)n * sizeof(Item *));
             if (fetched) (void)tt::com_poke_u32_ms(fetched, 0u);
+            if (wrote_out && n) tt_poke_zero_rollback(out, (size_t)n * sizeof(Item *));
             for (Item *p : tmp) p->Release();
             return E_POINTER;
         }
@@ -602,11 +609,18 @@ struct ConnSnapEnum final : tt::Com<ConnSnapEnum, IEnumBase<CONNECTDATA_>> {
         const ULONG left = (ULONG)items.size() - base, todo = n < left ? n : left;
         if (!tt_probe_write_array(out, todo, sizeof(CONNECTDATA_)) || (got && !tt_mem_writable(got, sizeof *got)))
             return E_POINTER;
+        if (!todo) {
+            if (got && !tt::com_poke_u32_ms(got, 0u)) return E_POINTER;
+            return n == 0 ? S_OK : S_FALSE;
+        }
+        const size_t out_bytes = (size_t)todo * sizeof(CONNECTDATA_);
         struct Rollback {
             ConnSnapEnum *self;
             ULONG base;
             ULONG count;
             ULONG rel_idx;
+            CONNECTDATA_ *staged;
+            ~Rollback() { free(staged); }
             void drain()
             {
                 while (rel_idx < count) {
@@ -628,31 +642,30 @@ struct ConnSnapEnum final : tt::Com<ConnSnapEnum, IEnumBase<CONNECTDATA_>> {
                 if (self && !tt_unwind_ending) self->Release();
             }
         };
-        auto *rb = new (std::nothrow) Rollback{ this, base, 0, 0 };
-        if (!rb) return E_OUTOFMEMORY;
+        auto *staged = static_cast<CONNECTDATA_ *>(calloc(todo, sizeof(CONNECTDATA_)));
+        if (!staged) return E_OUTOFMEMORY;
+        auto *rb = new (std::nothrow) Rollback{ this, base, 0, 0, staged };
+        if (!rb) { free(staged); return E_OUTOFMEMORY; }
         this->AddRef();
         tt::UnwindUndo undo(rb, Rollback::cleanup, false);
-        auto fail_rollback = [&](HRESULT hr) -> HRESULT {
-            ULONG wrote = rb->count;
+        auto fail_rollback = [&](HRESULT hr, bool wipe_out) -> HRESULT {
+            if (got) (void)tt::com_poke_u32_ms(got, 0u);
+            if (wipe_out) tt_poke_zero_rollback(out, out_bytes);
             rb->drain();
             undo.end();
             delete rb;
-            if (wrote) (void)tt_poke_zero(out, (size_t)wrote * sizeof(CONNECTDATA_));
-            if (got) (void)tt::com_poke_u32_ms(got, 0u);
             this->Release();
             return hr;
         };
         for (ULONG k = 0; k < todo; k++) {
             const Entry &e = items[rb->base + k];
-            if (!tt::com_addref_safe(e.box->ptr)) return fail_rollback((HRESULT)0x8000FFFF /* E_UNEXPECTED */);
+            if (!tt::com_addref_safe(e.box->ptr)) return fail_rollback((HRESULT)0x8000FFFF /* E_UNEXPECTED */, false);
+            rb->staged[k].unk = e.box->ptr;
+            rb->staged[k].cookie = e.cookie;
             rb->count++;
-            CONNECTDATA_ cd;
-            memset(&cd, 0, sizeof(cd));
-            cd.unk = e.box->ptr;
-            cd.cookie = e.cookie;
-            if (!tt_poke_copy(out + k, &cd, sizeof(cd))) return fail_rollback(E_POINTER);
         }
-        if (got && !tt::com_poke_u32_ms(got, rb->count)) return fail_rollback(E_POINTER);
+        if (got && !tt::com_poke_u32_ms(got, rb->count)) return fail_rollback(E_POINTER, false);
+        if (!tt_poke_copy(out, rb->staged, out_bytes)) return fail_rollback(E_POINTER, true);
         undo.end();
         const ULONG next_at = rb->base + rb->count;
         const HRESULT hr = rb->count == n ? S_OK : S_FALSE;

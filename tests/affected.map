@@ -31641,3 +31641,13 @@ src/xinput.cpp                         ^test_h90_p1_perf4_1440\b
 src/wgi.cpp                            ^test_h90_p1_perf4_1440\b
 src/ntdll_proc_rtl.cpp                 ^test_h90_p1_perf4_1440\b
 tests/test_h90_p1_perf4_1440.c         ^test_h90_p1_perf4_1440\b
+# test_h90_p1_av2_1440: Bug Hunt 90 P1 H90-AV-04 + P2 H90-AV-09 (multi-page COM/HSTRING rollback wipe, E_BOUNDS non-clobber, concurrent iterator non-duplication)
+src/util/poke_rollback.h               ^test_h90_p1_av2_1440\b
+src/netprofm.cpp                       ^test_h90_p1_av2_1440\b
+src/snap_enum.h                        ^test_h90_p1_av2_1440\b
+src/util/winrt_storage.h               ^test_h90_p1_av2_1440\b
+src/winrt_net.cpp                      ^test_h90_p1_av2_1440\b
+src/windows_storage.cpp                ^test_h90_p1_av2_1440\b
+src/wmi.cpp                            ^test_h90_p1_av2_1440\b
+src/d3dcompiler.cpp                    ^test_h90_p1_av2_1440\b
+tests/test_h90_p1_av2_1440.c           ^test_h90_p1_av2_1440\b

@@ -2740,12 +2740,16 @@ struct AccessListEntryIterObj final : IIterator_AccessListEntry_ws {
             rollback_idx();
             return hr;
         }
-        bool ok = !n || tt_poke_copy(out, staged, (size_t)n * sizeof(AccessListEntry_ws));
-        if (ok && !tt::com_poke_u32_ms(actual, n)) {
-            if (n) (void)tt_poke_zero(out, (size_t)n * sizeof(AccessListEntry_ws));
-            ok = false;
+        size_t copy_bytes = (size_t)n * sizeof(AccessListEntry_ws);
+        bool ok = tt::com_poke_u32_ms(actual, n);
+        bool attempted_out = false;
+        if (ok && n) {
+            attempted_out = true;
+            ok = tt_poke_copy(out, staged, copy_bytes);
         }
         if (!ok) {
+            (void)tt::com_poke_u32_ms(actual, 0u);
+            if (attempted_out) tt_poke_zero_rollback(out, copy_bytes);
             for (uint32_t k = 0; k < n; ++k) {
                 if (staged[k].Metadata) tt_hstring_delete(staged[k].Metadata);
                 if (staged[k].Token) tt_hstring_delete(staged[k].Token);
@@ -2831,13 +2835,11 @@ struct AccessListEntryViewObj final : IVectorView_AccessListEntry_ws {
     HRESULT WINAPI GetMany(uint32_t start, uint32_t cap, AccessListEntry_ws *out, uint32_t *actual) override
     {
         if (!tt::com_poke_u32_ms(actual, 0u)) return E_POINTER;
-        if (cap) {
-            size_t bytes = 0;
-            if (!out || !tt::checked_mul((size_t)cap, sizeof(AccessListEntry_ws), &bytes) ||
-                !tt_mem_writable(out, bytes) || !tt_poke_zero(out, bytes))
-                return E_POINTER;
-        }
         if (start > items.size()) return (HRESULT)0x8000000Bu /* E_BOUNDS */;
+        size_t bytes = 0;
+        if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(AccessListEntry_ws), &bytes) ||
+                    !tt_mem_writable(out, bytes) || !tt_poke_zero(out, bytes)))
+            return E_POINTER;
         if (!cap || start == items.size()) return S_OK;
         size_t take = std::min((size_t)cap, items.size() - (size_t)start);
         std::vector<AccessListEntry_ws> staged;
@@ -2864,12 +2866,14 @@ struct AccessListEntryViewObj final : IVectorView_AccessListEntry_ws {
             staged.push_back(e);
         }
         uint32_t n = (uint32_t)staged.size();
-        if (n && !tt_poke_copy(out, staged.data(), (size_t)n * sizeof(AccessListEntry_ws))) {
+        size_t copy_bytes = (size_t)n * sizeof(AccessListEntry_ws);
+        if (!tt::com_poke_u32_ms(actual, n)) {
             free_staged();
             return E_POINTER;
         }
-        if (!tt::com_poke_u32_ms(actual, n)) {
-            if (n) (void)tt_poke_zero(out, (size_t)n * sizeof(AccessListEntry_ws));
+        if (n && !tt_poke_copy(out, staged.data(), copy_bytes)) {
+            (void)tt::com_poke_u32_ms(actual, 0u);
+            tt_poke_zero_rollback(out, copy_bytes);
             free_staged();
             return E_POINTER;
         }

@@ -2,10 +2,13 @@
 #pragma once
 #include "com.h"
 #include "oleauto.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/poke_rollback.h"
+#include "util/try_alloc.h"
 #include <new>
 #include <string.h>
 #include <vector>
@@ -85,10 +88,15 @@ template <class Item> struct SnapEnum final : IEnumBase<Item> {
         /* only what is written is probed (a short buffer for the last items is fine), before any reference is taken */
         if (!tt_probe_write_array(out, todo, sizeof(Item)) || (got && !tt_mem_writable(got, sizeof *got)))
             return E_POINTER;
+        if (!todo) {
+            if (got) { ULONG zero = 0; if (!tt_probe_poke_copy(got, &zero, sizeof zero)) return E_POINTER; }
+            return n == 0 ? S_OK : S_FALSE;
+        }
+        tt::BoxVec<Item> staged;
+        if (!staged.v || !tt::try_vec_grow(*staged.v, todo)) return E_OUTOFMEMORY;
         tt::CallRefs refs;
         this->AddRef();
         refs.hold(this, [](void *p) { static_cast<SnapEnum *>(p)->Release(); });
-        ULONG done = 0;
         for (ULONG k = 0; k < todo; k++) {
             const Item &x = items[base + k];
             if (auto *u = unk_of(x)) {
@@ -98,18 +106,20 @@ template <class Item> struct SnapEnum final : IEnumBase<Item> {
                 }
                 refs.hold(u, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
             }
-            if (!tt_probe_poke_copy(out + k, &x, sizeof(Item))) {
-                if (got) { ULONG zero = 0; (void)tt_probe_poke_copy(got, &zero, sizeof zero); }
-                return E_POINTER;
-            }
-            done++;
+            staged.v->push_back(x);
         }
-        if (got && !tt_probe_poke_copy(got, &done, sizeof done)) return E_POINTER;
-        for (ULONG k = 0; k < done; k++)
-            if (auto *u = unk_of(items[base + k])) refs.give(u);
-        const ULONG next_at = base + done;
+        const size_t out_bytes = (size_t)todo * sizeof(Item);
+        if (got && !tt_probe_poke_copy(got, &todo, sizeof todo)) return E_POINTER;
+        if (!tt_poke_copy(out, staged.v->data(), out_bytes)) {
+            if (got) { ULONG zero = 0; (void)tt_probe_poke_copy(got, &zero, sizeof zero); }
+            tt_poke_zero_rollback(out, out_bytes);
+            return E_POINTER;
+        }
+        for (ULONG k = 0; k < todo; k++)
+            if (auto *u = unk_of((*staged.v)[k])) refs.give(u);
+        const ULONG next_at = base + todo;
         at = next_at <= (ULONG)items.size() ? next_at : (ULONG)items.size();
-        return done == n ? S_OK : S_FALSE;
+        return todo == n ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG n) override
     {

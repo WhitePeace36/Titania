@@ -31,6 +31,7 @@
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/poke_rollback.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -2175,16 +2176,13 @@ static WINAPI HRESULT tt_D3DDecompressShaders(const void *src_data, SIZE_T src_d
             return hr;
         }
     }
-    if (total_shaders && !tt_mem_writable(total_shaders, sizeof(*total_shaders))) {
+    if (total_shaders && !tt::com_poke_u32_ms(total_shaders, count)) {
         for (size_t i = 0; i < want_n; i++) if (out_blobs[i]) out_blobs[i]->Release();
         return E_INVALIDARG_;
     }
     if (!tt_poke_copy(shaders, out_blobs.get(), out_bytes)) {
-        for (size_t i = 0; i < want_n; i++) if (out_blobs[i]) out_blobs[i]->Release();
-        return E_INVALIDARG_;
-    }
-    if (total_shaders && !tt::com_poke_u32_ms(total_shaders, count)) {
-        tt_poke_zero(shaders, out_bytes);
+        if (total_shaders) (void)tt::com_poke_u32_ms(total_shaders, 0u);
+        tt_poke_zero_rollback(shaders, out_bytes);
         for (size_t i = 0; i < want_n; i++) if (out_blobs[i]) out_blobs[i]->Release();
         return E_INVALIDARG_;
     }
