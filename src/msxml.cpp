@@ -8942,8 +8942,9 @@ static void msx_com_ext_func(xmlXPathParserContextPtr pctxt, int nargs)
         }
     }
     for (xmlXPathObjectPtr o : raw_args) if (o) xmlXPathFreeObject(o);
-    raw_args.clear();
+    std::vector<xmlXPathObjectPtr>().swap(raw_args);
     BSTR bm = bstr8n(mname);
+    std::string().swap(mname);
     if (!bm) { xmlXPathErr(pctxt, XPATH_MEMORY_ERROR); return; }
     refs.hold(bm, free_bstr_safe);
     WCHAR *nm = bm;

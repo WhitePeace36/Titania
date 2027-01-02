@@ -20376,8 +20376,9 @@ public:
         pthread_mutex_unlock(&mu_);
         if (!s || !tt_probe_com_slots(s, {})) return E_INVALIDARG;
         if (fid == SPDFID_WaveFormatEx_ && !w) return E_INVALIDARG;
-        std::vector<uint8_t> blob;
-        if (w && !read_wfx_blob(w, &blob)) return E_INVALIDARG;
+        tt::BoxVec<uint8_t> blob;
+        if (!blob.v) return E_OUTOFMEMORY;
+        if (w && !read_wfx_blob(w, blob.v)) return E_INVALIDARG;
         { tt::AppCall app; s->AddRef(); }
         ComBox<IStream_> nb = adopt_com(s), drop;
         if (!nb) return E_OUTOFMEMORY;
@@ -20389,7 +20390,7 @@ public:
         }
         base_stream_ = std::move(nb);
         fmt_id_ = fid;
-        wfx_blob_ = std::move(blob);
+        wfx_blob_ = std::move(*blob.v);
         state_ = State::Open;
         pthread_mutex_unlock(&mu_);
         return S_OK;

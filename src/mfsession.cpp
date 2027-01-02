@@ -2023,19 +2023,20 @@ public:
                 if (saved_out) { trefs.undo(saved_out); saved_out = nullptr; }
                 if (direct_only) { restore_optional_chain(); return MF_E_INVALIDMEDIATYPE; }
                 /* Enumerate ALL input available types of `t` (so input_enum_complete is set!) */
-                std::vector<IMFMediaType_ *> mft_ins;
+                tt::BoxVec<IMFMediaType_ *> mft_ins;
+                if (!mft_ins.v) { restore_optional_chain(); return E_OUTOFMEMORY; }
                 for (DWORD i = 0; i < 64; i++) {
                     IMFMediaType_ *avail = nullptr;
                     HRESULT ahr;
                     { tt::AppCall app; ahr = t->GetInputAvailableType(in, i, &avail); }
                     if (ahr < 0 || !avail) break;
                     trefs.hold(avail, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
-                    if (!tt::try_vec_grow(mft_ins, mft_ins.size() + 1u)) { restore_optional_chain(); return E_OUTOFMEMORY; }
-                    mft_ins.push_back(avail);
+                    if (!tt::try_vec_grow(*mft_ins.v, mft_ins.v->size() + 1u)) { restore_optional_chain(); return E_OUTOFMEMORY; }
+                    mft_ins.v->push_back(avail);
                 }
                 Node *last_ins = up;
                 IMFMediaType_ *final_mt = nullptr;
-                hr = resolve_transforms(ctx, up, up_out, type, down, in, allow_dec, allow_conv, mft_ins, nullptr, t, nullptr, &last_ins, &final_mt);
+                hr = resolve_transforms(ctx, up, up_out, type, down, in, allow_dec, allow_conv, *mft_ins.v, nullptr, t, nullptr, &last_ins, &final_mt);
                 if (final_mt) trefs.hold(final_mt, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
                 if (hr < 0) { restore_optional_chain(); return hr; }
                 prev_before_down = last_ins;
@@ -5601,24 +5602,34 @@ public:
                 }
             }
             for (auto &b : branches_) {
-                std::vector<IMFSample_ *> early;
-                while (!b.early.empty()) {
-                    IMFSample_ *x = b.early.front();
-                    b.early.pop_front();
-                    if (tt::try_vec_grow(early, early.size() + 1u)) early.push_back(x);
-                    else { if (b.source_pending) b.source_pending--; tt::com_release_safe(x); }
+                {
+                    auto *early = !b.early.empty() ? new (std::nothrow) std::vector<IMFSample_ *>() : nullptr;
+                    tt::UnwindUndo early_u(early, Branch::drain_samples_vec);
+                    while (!b.early.empty()) {
+                        IMFSample_ *x = b.early.front();
+                        b.early.pop_front();
+                        if (early && tt::try_vec_grow(*early, early->size() + 1u)) early->push_back(x);
+                        else { if (b.source_pending) b.source_pending--; tt::com_release_safe(x); }
+                    }
+                    bool eos = b.early_eos;
+                    b.early_eos = false;
+                    if (seek_) b.reset();
+                    b.trim_pos = start_pos_;
+                    b.trim_active = b.has_markin && has_start_pos_ && start_pos_ > 0;
+                    if (early) {
+                        for (IMFSample_ *&slot : *early) {
+                            IMFSample_ *x = slot;
+                            slot = nullptr;
+                            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                            if (b.source_pending) b.source_pending--;
+                            if (tt::try_deque_push_ok(b.queued)) b.queued.push_back(x);
+                            else tt::com_release_safe(x);
+                        }
+                        early_u.end();
+                        delete early;
+                    }
+                    if (eos) { b.source_eos = true; b.source_pending = 0; }
                 }
-                bool eos = b.early_eos;
-                b.early_eos = false;
-                if (seek_) b.reset();
-                b.trim_pos = start_pos_;
-                b.trim_active = b.has_markin && has_start_pos_ && start_pos_ > 0;
-                for (auto *x : early) {
-                    if (b.source_pending) b.source_pending--;
-                    if (tt::try_deque_push_ok(b.queued)) b.queued.push_back(x);
-                    else tt::com_release_safe(x);
-                }
-                if (eos) { b.source_eos = true; b.source_pending = 0; }
                 if (seek_ && b.sink) {
                     { tt::AppCall app; b.sink->Flush(); }
                 }

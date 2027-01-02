@@ -1658,6 +1658,8 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
         if (q.QueryRoutine) {
             if (!tt_code_callable((const void *)q.QueryRoutine)) return ST_ACCESS_VIOLATION;
             if ((q.Flags & RTL_QREG_NOEXPAND) || (type != 2 && type != 7)) {
+                std::u16string().swap(def_w);
+                std::vector<WCHAR>().swap(def_msz);
                 void *cb_data = (void *)data;
                 BYTE *gcopy = nullptr;
                 struct GCopyGuard { BYTE **p; ~GCopyGuard() { if (*p) tt_heap_free(*p); } } gc_guard{ &gcopy };
@@ -1678,6 +1680,8 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
                 WCHAR *raw = nullptr;
                 ULONG need = 0;
                 NTSTATUS est = expand_reg_str(snap_data ? snap_data : data, dlen, &raw, &need);
+                std::u16string().swap(def_w);
+                std::vector<WCHAR>().swap(def_msz);
                 if (est != ST_SUCCESS) return est;
                 struct RawGuard { WCHAR *p; ~RawGuard() { if (p) tt_heap_free(p); } } rg{ raw };
                 tt::UnwindUndo tmp_undo(raw, tt_heap_free);
@@ -1686,6 +1690,8 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
                 tmp_undo.end();
                 return r;
             }
+            std::u16string().swap(def_w);
+            std::vector<WCHAR>().swap(def_msz);
             /* REG_MULTI_SZ expanded into individual REG_SZ callbacks (require trailing NUL word) */
             ULONG off = 0;
             while (off + 4 <= dlen) {
@@ -1783,16 +1789,19 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
             }
             if (count == 0 && (q.Flags & RTL_QREG_REQUIRED)) { ret = ST_OBJECT_NAME_NOT_FOUND; break; }
         } else {
-            std::u16string vname;
-            NTSTATUS pst = ST_SUCCESS;
-            if (!probe_guest_wstr(q.Name, vname, &pst)) { ret = pst; break; }
-            if (vname.size() > 32767u) { ret = ST_INVALID_PARAMETER; break; }
-            UNICODE_STRING vn = make_ustr((USHORT)(vname.size() * 2), (USHORT)(vname.size() * 2), (WCHAR *)vname.c_str());
-            ULONG need = 0;
-            NTSTATUS qs = tt_nt_query_value_key_internal(h, &vn, 1 /* KeyValueFullInformation */, buf, (ULONG)buf_cap, &need);
-            if (qs == ST_BUFFER_OVERFLOW || qs == ST_BUFFER_TOO_SMALL) {
-                if (!ensure_buf(need)) { ret = ST_NO_MEMORY; break; }
-                qs = tt_nt_query_value_key_internal(h, &vn, 1, buf, (ULONG)buf_cap, &need);
+            NTSTATUS qs = ST_SUCCESS;
+            {
+                std::u16string vname;
+                NTSTATUS pst = ST_SUCCESS;
+                if (!probe_guest_wstr(q.Name, vname, &pst)) { ret = pst; break; }
+                if (vname.size() > 32767u) { ret = ST_INVALID_PARAMETER; break; }
+                UNICODE_STRING vn = make_ustr((USHORT)(vname.size() * 2), (USHORT)(vname.size() * 2), (WCHAR *)vname.c_str());
+                ULONG need = 0;
+                qs = tt_nt_query_value_key_internal(h, &vn, 1 /* KeyValueFullInformation */, buf, (ULONG)buf_cap, &need);
+                if (qs == ST_BUFFER_OVERFLOW || qs == ST_BUFFER_TOO_SMALL) {
+                    if (!ensure_buf(need)) { ret = ST_NO_MEMORY; break; }
+                    qs = tt_nt_query_value_key_internal(h, &vn, 1, buf, (ULONG)buf_cap, &need);
+                }
             }
             if (qs != ST_SUCCESS) {
                 ULONG def_type = q.DefaultType & 0xFFFFFFu;
@@ -1806,7 +1815,12 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
             } else {
                 NTSTATUS rs = report_val(buf, q);
                 if (rs != ST_SUCCESS && rs != ST_BUFFER_TOO_SMALL) { ret = rs; break; }
-                if (q.Flags & RTL_QREG_DELETE) tt_nt_delete_value_key_internal(h, &vn);
+                if (q.Flags & RTL_QREG_DELETE) {
+                    ULONG nlen = 0;
+                    memcpy(&nlen, buf + 16, 4);
+                    UNICODE_STRING vn = make_ustr((USHORT)nlen, (USHORT)nlen, (WCHAR *)(buf + 20));
+                    tt_nt_delete_value_key_internal(h, &vn);
+                }
             }
         }
     }

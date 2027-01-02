@@ -29772,8 +29772,9 @@ public:
             ComBox<IActiveScriptSite_> notify;
             ComBox<ScriptDispatchObj> old_gd;
             ComBox<ScriptDispatchObj> next_gd;
-            std::vector<ScriptNamedItem> dropped_items;
-            std::vector<ComBox<ScriptDispatchObj>> dropped_cds;
+            tt::BoxVec<ScriptNamedItem> dropped_items;
+            tt::BoxVec<ComBox<ScriptDispatchObj>> dropped_cds;
+            if (!dropped_items.v || !dropped_cds.v) return E_OUTOFMEMORY;
             auto reset_named_items_locked = [&]() -> bool {
                 std::vector<QueuedScript> next_pending;
                 if (!tt::try_vec_grow(next_pending, persistent_scripts_.size())) return false;
@@ -29800,8 +29801,8 @@ public:
                 }
                 std::vector<ScriptNamedItem> kept;
                 if (!tt::try_vec_grow(kept, n_kept) ||
-                    !tt::try_vec_grow(dropped_items, dropped_items.size() + n_drop) ||
-                    !tt::try_vec_grow(dropped_cds, dropped_cds.size() + n_cd))
+                    !tt::try_vec_grow(*dropped_items.v, dropped_items.v->size() + n_drop) ||
+                    !tt::try_vec_grow(*dropped_cds.v, dropped_cds.v->size() + n_cd))
                     return false;
                 for (auto &ps : persistent_scripts_) {
                     if (ps.detached_on_uninit) ps.detached = true;
@@ -29809,11 +29810,11 @@ public:
                 pending_scripts_.swap(next_pending);
                 for (auto &ni : rt_->named_items) {
                     if (ni.flags & 0x40u /* SCRIPTITEM_PERSISTENT */) {
-                        if (ni.code_disp) { ComBox<ScriptDispatchObj> cd; cd.swap(ni.code_disp); dropped_cds.push_back(std::move(cd)); }
+                        if (ni.code_disp) { ComBox<ScriptDispatchObj> cd; cd.swap(ni.code_disp); dropped_cds.v->push_back(std::move(cd)); }
                         ni.dispid_cache.clear();
                         kept.push_back(std::move(ni));
                     } else {
-                        dropped_items.push_back(std::move(ni));
+                        dropped_items.v->push_back(std::move(ni));
                     }
                 }
                 rt_->named_items.swap(kept);
@@ -29839,8 +29840,14 @@ public:
                 }
                 pthread_mutex_unlock(&rt_->mu);
                 pthread_mutex_unlock(&mu_);
-                for (auto &cd : dropped_cds) if (cd) cd->ptr->clear_props();
-                for (auto &it : dropped_items) if (it.code_disp) it.code_disp->ptr->clear_props();
+                {
+                    tt::CallRefs drop_refs;
+                    for (auto &it : *dropped_items.v) if (it.unk) pin_box(drop_refs, it.unk);
+                    for (auto &cd : *dropped_cds.v) if (cd) cd->ptr->clear_props();
+                    std::vector<ComBox<ScriptDispatchObj>>().swap(*dropped_cds.v);
+                    for (auto &it : *dropped_items.v) if (it.code_disp) it.code_disp->ptr->clear_props();
+                    std::vector<ScriptNamedItem>().swap(*dropped_items.v);
+                }
                 if (!has_site) return E_UNEXPECTED_;
                 return reset_ok ? S_OK : E_OUTOFMEMORY;
             }
@@ -29883,13 +29890,20 @@ public:
             pthread_mutex_unlock(&mu_);
 
             auto *notify_p = pin_box(refs, notify);
-            for (auto &cd : dropped_cds) if (cd) cd->ptr->clear_props();
-            dropped_cds.clear();
-            for (auto &it : dropped_items) if (it.code_disp) it.code_disp->ptr->clear_props();
-            dropped_items.clear();
-            old_gd.reset();
-            if (!rt_->is_vbscript) script_collect_garbage(rt_);
-            next_gd.reset();
+            {
+                tt::CallRefs drop_refs;
+                pin_box(drop_refs, next_gd);
+                for (auto &it : *dropped_items.v) if (it.unk) pin_box(drop_refs, it.unk);
+                {
+                    tt::CallRefs old_gd_refs;
+                    pin_box(old_gd_refs, old_gd);
+                    for (auto &cd : *dropped_cds.v) if (cd) cd->ptr->clear_props();
+                    std::vector<ComBox<ScriptDispatchObj>>().swap(*dropped_cds.v);
+                    for (auto &it : *dropped_items.v) if (it.code_disp) it.code_disp->ptr->clear_props();
+                    std::vector<ScriptNamedItem>().swap(*dropped_items.v);
+                }
+                if (!rt_->is_vbscript) script_collect_garbage(rt_);
+            }
             if (prev_state != 5 && notify_p && probe_com_vtable(notify_p, 11)) {
                 tt::AppCall app;
                 if (prev_state == 2 /* CONNECTED */)

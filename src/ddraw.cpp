@@ -2929,7 +2929,11 @@ void surface_free_one(Surface *s, std::vector<std::pair<Surface *, int>> *out_ch
 {
     surface_unreg(s);
     DirectDraw *d = s->dd;
-    std::vector<std::pair<Surface *, int>> explicit_children;
+    SurfReleaseCleanup *local = nullptr;
+    auto ensure_local = [&]() -> SurfReleaseCleanup * {
+        if (!local) local = surf_cleanup_alloc();
+        return local;
+    };
     for (size_t i = 0; i < s->attached.size(); i++)
         if (s->attached_ver[i]) {
             Surface *c = s->attached[i];
@@ -2937,15 +2941,11 @@ void surface_free_one(Surface *s, std::vector<std::pair<Surface *, int>> *out_ch
             bool was_flip_link = !(c->desc.caps.dwCaps & DDSCAPS_ZBUFFER);
             c->parents.erase(std::remove(c->parents.begin(), c->parents.end(), s), c->parents.end());
             if (was_flip_link) clear_manual_flip_caps_if_unlinked(c);
-            if (out_children) {
-                if (tt::try_vec_grow(*out_children, out_children->size() + 1))
-                    out_children->push_back({ c, cver });
-            } else if (tt::try_vec_grow(explicit_children, explicit_children.size() + 1)) {
-                explicit_children.push_back({ c, cver });
-            }
+            auto *dst = out_children ? out_children : (ensure_local() ? &local->children : nullptr);
+            if (dst && tt::try_vec_grow(*dst, dst->size() + 1))
+                dst->push_back({ c, cver });
         }
     s->attached.clear(); s->attached_ver.clear();
-    if (!out_children) for (const auto &c : explicit_children) surf_release_impl(c.first, c.second);
     bool s_is_flip_child = !(s->desc.caps.dwCaps & DDSCAPS_ZBUFFER);
     for (Surface *p : s->parents) {
         detach_from(p, s);        /* an explicitly attached surface going away */
@@ -2953,25 +2953,22 @@ void surface_free_one(Surface *s, std::vector<std::pair<Surface *, int>> *out_ch
     }
     s->parents.clear();
     if (s->pal) {
-        if (out_pals) {
-            if (tt::try_vec_grow(*out_pals, out_pals->size() + 1)) out_pals->push_back(s->pal);
-        } else {
-            palette_release(s->pal);
-        }
+        auto *dst = out_pals ? out_pals : (ensure_local() ? &local->pals : nullptr);
+        if (dst && tt::try_vec_grow(*dst, dst->size() + 1)) dst->push_back(s->pal);
         s->pal = nullptr;
     }
     if (s->clip) s->clip->Release();
     storage_release(s->st);
     for (PrivData &p : s->priv) if (p.unk) {
-        if (out_unks) {
-            if (tt::try_vec_grow(*out_unks, out_unks->size() + 1)) out_unks->push_back(p.unk);
-        } else if (!tt_unwind_ending && tt_probe_com_slots(p.unk, { 2 }, false)) { tt::AppCall app; p.unk->Release(); }
+        auto *dst = out_unks ? out_unks : (ensure_local() ? &local->unks : nullptr);
+        if (dst && tt::try_vec_grow(*dst, dst->size() + 1)) dst->push_back(p.unk);
     }
     d->surfaces.erase(std::remove(d->surfaces.begin(), d->surfaces.end(), s), d->surfaces.end());
     if (d->primary == s) { d->primary = nullptr; d->gdi_surface = nullptr; }
     else if (d->gdi_surface == s) d->gdi_surface = d->primary;
     delete s;
     dd_internal_release(d);
+    if (local) surf_release_cleanup_drain(local);
 }
 void surface_destroy(Surface *root, std::vector<std::pair<Surface *, int>> &out_children,
                      std::vector<Palette *> &out_pals, std::vector<tt::IUnknown *> &out_unks)
