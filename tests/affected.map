@@ -31577,3 +31577,8 @@ src/d2d1_geom.cpp                      ^test_h89_p3_com45_1440\b
 src/d2d1_svg.cpp                       ^test_h89_p3_com45_1440\b
 src/d2d1_list.cpp                      ^test_h89_p3_com45_1440\b
 tests/test_h89_p3_com45_1440.c         ^test_h89_p3_com45_1440\b
+# test_h89_p3_com46_1440: Bug Hunt 89 P3 COM46 (H84-AV-12 Wave 46 + H87-PRF-06)
+src/ole32_ole.cpp                      ^test_h89_p3_com46_1440\b
+src/shelllink.cpp                      ^test_h89_p3_com46_1440\b
+src/shlwapi_misc.cpp                   ^test_h89_p3_com46_1440\b
+tests/test_h89_p3_com46_1440.c         ^test_h89_p3_com46_1440\b

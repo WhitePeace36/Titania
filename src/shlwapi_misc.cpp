@@ -9,6 +9,7 @@
 #include "util/k32_alloc.h"
 #include "util/com_slots.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/call_refs.h"
 #include "util/env_expand.h"
 #include "util/guest_copy.h"
@@ -16,6 +17,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
+#include "util/sysv_lock.h"
 
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
@@ -63,18 +65,14 @@ constexpr DWORD CTF_INSIST_ = 0x1, CTF_THREAD_REF_ = 0x2, CTF_PROCESS_REF_ = 0x4
 
 HRESULT get_thread_ref(IUnknown **out)
 {
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     IUnknown *p = thread_ref;
     if (!p || !tt::com_addref_safe(p)) return E_NOINTERFACE;
-    if (!tt_poke_copy(out, &p, sizeof p)) {
-        tt::com_release_safe(p);
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish_guest_owned(out, p);
 }
 HRESULT get_process_ref(IUnknown **out)
 {
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     tt::UnwindUndo pin_undo(nullptr, [](void *arg) {
         if (!arg) return;
         tt::PlainLock l(g_pref_mu);
@@ -84,7 +82,7 @@ HRESULT get_process_ref(IUnknown **out)
     }, /*at_end=*/true);
     IUnknown *p = nullptr;
     {
-        tt::ScopedLock l(g_pref_mu);
+        tt::SysvScopedLock l(g_pref_mu);
         p = g_process_ref;
         if (!p) return E_FAIL;
         if (!tt_pin_add(&g_process_ref)) return E_OUTOFMEMORY;
@@ -93,18 +91,14 @@ HRESULT get_process_ref(IUnknown **out)
     }
     bool ok = tt::com_addref_safe(p);
     {
-        tt::ScopedLock l(g_pref_mu);
+        tt::SysvScopedLock l(g_pref_mu);
         tt_pin_drop(&g_process_ref);
         --g_pref_readers;
         if (g_pref_waiters) pthread_cond_broadcast(&g_pref_cv);
         pin_undo.end();
     }
     if (!ok) return E_FAIL;
-    if (!tt_poke_copy(out, &p, sizeof p)) {
-        tt::com_release_safe(p);
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish_guest_owned(out, p);
 }
 
 struct ThreadStart { DWORD (WINAPI *proc)(void *); DWORD (WINAPI *sync)(void *); void *data; HANDLE ready; DWORD flags; IUnknown *tref, *pref; HMODULE free_mod; };
@@ -159,7 +153,12 @@ static WINAPI HANDLE tt_SHAllocShared(const void *data, DWORD size, DWORD pid)
     SharedHeader *h = (SharedHeader *)K32(MapViewOfFile, void *, HANDLE, DWORD, DWORD, DWORD, size_t)(m, FILE_MAP_ALL_ACCESS_, 0, 0, 0);
     if (!h) { K32(CloseHandle, BOOL, HANDLE)(m); return nullptr; }
     h->size = size;
-    if (data && size) memcpy(h + 1, data, size);
+    h->pad = 0;
+    if (data && size && !tt_peek_copy(h + 1, data, size)) {
+        K32(UnmapViewOfFile, BOOL, const void *)(h);
+        K32(CloseHandle, BOOL, HANDLE)(m);
+        return nullptr;
+    }
     K32(UnmapViewOfFile, BOOL, const void *)(h);
     HANDLE r = map_handle(m, cur_pid(), pid, FILE_MAP_ALL_ACCESS_, DUPLICATE_SAME_ACCESS_);
     K32(CloseHandle, BOOL, HANDLE)(m);   /* bug: closed only through DUPLICATE_CLOSE_SOURCE, so a bad pid leaked it */
@@ -176,7 +175,7 @@ static WINAPI void *tt_SHLockShared(HANDLE m, DWORD pid)
     void *user_ptr = (void *)(h + 1);
     bool tracked = false;
     {
-        tt::ScopedLock l(g_sh_views_lock);
+        tt::SysvScopedLock l(g_sh_views_lock);
         if (g_sh_locked_views.find(user_ptr) != g_sh_locked_views.end() ||
             tt::try_hash_insert_probe(g_sh_locked_views)) {
             g_sh_locked_views.insert(user_ptr);
@@ -217,32 +216,40 @@ static WINAPI HANDLE tt_SHMapHandle(HANDLE h, DWORD from, DWORD to, DWORD access
 /* FDSA: a small array of fixed-size blocks in caller memory that moves to its own (LocalAlloc)
  * buffer when it has to grow (flags bit 0) */
 struct FDSA_info_ { DWORD num_items; void *mem; DWORD blocks_alloced; BYTE inc, block_size, flags; };
-static WINAPI BOOL tt_FDSA_Initialize(DWORD block_size, DWORD inc, FDSA_info_ *info, void *mem, DWORD init_blocks)
+static WINAPI TT_NOSP BOOL tt_FDSA_Initialize(DWORD block_size, DWORD inc, FDSA_info_ *info, void *mem, DWORD init_blocks)
 {
     if (!info || !tt_mem_writable(info, sizeof(*info))) return FALSE;
-    info->num_items = 0;
-    info->mem = mem;
-    info->blocks_alloced = init_blocks;
-    info->inc = (BYTE)(inc ? inc : 1);
-    info->block_size = (BYTE)block_size;
-    info->flags = 0;
-    return TRUE;
+    FDSA_info_ init;
+    memset(&init, 0, sizeof init);
+    init.num_items = 0;
+    init.mem = mem;
+    init.blocks_alloced = init_blocks;
+    init.inc = (BYTE)(inc ? inc : 1);
+    init.block_size = (BYTE)block_size;
+    init.flags = 0;
+    return tt_poke_copy(info, &init, sizeof init) ? TRUE : FALSE;
 }
-static WINAPI BOOL tt_FDSA_Destroy(FDSA_info_ *info)
+static WINAPI TT_NOSP BOOL tt_FDSA_Destroy(FDSA_info_ *info)
 {
-    if (!info || !tt_mem_readable(info, sizeof(*info)) || !(info->flags & 1)) return TRUE;
-    tt_LocalFree(info->mem);
+    FDSA_info_ snap;
+    if (!info || !tt_peek_copy(&snap, info, sizeof snap) || !(snap.flags & 1)) return TRUE;
+    tt_LocalFree(snap.mem);
     return FALSE;
 }
 static WINAPI DWORD tt_FDSA_InsertItem(FDSA_info_ *info, DWORD where, const void *block)
 {
-    if (!info || !block || !tt_mem_writable(info, sizeof(*info))) return (DWORD)-1;
-    FDSA_info_ snap = *info;
+    if (!info || !block) return (DWORD)-1;
+    FDSA_info_ snap;
+    memset(&snap, 0, sizeof snap);
+    if (!tt_mem_writable(info, sizeof(*info)) || !tt_peek_copy(&snap, info, sizeof snap)) return (DWORD)-1;
     size_t bs = snap.block_size;
-    if (bs && !tt_mem_readable(block, bs)) return (DWORD)-1;
+    BYTE blk_snap[256];
+    if (bs && !tt_peek_copy(blk_snap, block, bs)) return (DWORD)-1;
     DWORD new_count = 0;
     if (!tt::checked_add(snap.num_items, (DWORD)1, &new_count)) return (DWORD)-1;
     if (where > snap.num_items) where = snap.num_items;
+    void *old_owned = nullptr;
+    BYTE *new_mem = nullptr;
     if (snap.num_items >= snap.blocks_alloced) {
         DWORD step = snap.inc ? snap.inc : 1;
         DWORD blocks = 0;
@@ -253,41 +260,59 @@ static WINAPI DWORD tt_FDSA_InsertItem(FDSA_info_ *info, DWORD where, const void
             !tt::checked_mul((size_t)snap.num_items, bs, &copy_bytes))
             return (DWORD)-1;
         if (copy_bytes && (!snap.mem || !tt_mem_readable(snap.mem, copy_bytes))) return (DWORD)-1;
-        BYTE *mem = (BYTE *)tt_local_alloc(alloc_total, true);
-        if (!mem) return (DWORD)-1;
-        if (copy_bytes) memcpy(mem, snap.mem, copy_bytes);
-        if (snap.flags & 1) tt_LocalFree(snap.mem);
-        snap.mem = mem;
+        new_mem = (BYTE *)tt_local_alloc(alloc_total, true);
+        if (!new_mem) return (DWORD)-1;
+        if (copy_bytes && !tt_peek_copy(new_mem, snap.mem, copy_bytes)) {
+            tt_LocalFree(new_mem);
+            return (DWORD)-1;
+        }
+        if (snap.flags & 1) old_owned = snap.mem;
+        snap.mem = new_mem;
         snap.blocks_alloced = blocks;
         snap.flags |= 1;
-        info->mem = mem;
-        info->blocks_alloced = blocks;
-        info->flags = snap.flags;
     }
     size_t need_bytes = 0;
-    if (!tt::checked_mul((size_t)new_count, bs, &need_bytes)) return (DWORD)-1;
-    if (need_bytes && (!snap.mem || !tt_mem_writable(snap.mem, need_bytes))) return (DWORD)-1;
+    if (!tt::checked_mul((size_t)new_count, bs, &need_bytes)) {
+        if (new_mem) tt_LocalFree(new_mem);
+        return (DWORD)-1;
+    }
+    if (!new_mem && need_bytes && (!snap.mem || !tt_mem_writable(snap.mem, need_bytes))) return (DWORD)-1;
     BYTE *m = (BYTE *)snap.mem;
     if (bs) {
-        memmove(m + (size_t)(where + 1) * bs, m + (size_t)where * bs, (size_t)(snap.num_items - where) * bs);
-        memcpy(m + (size_t)where * bs, block, bs);
+        size_t tail = (size_t)(snap.num_items - where) * bs;
+        if (new_mem) {
+            if (tail) memmove(m + (size_t)(where + 1) * bs, m + (size_t)where * bs, tail);
+            memcpy(m + (size_t)where * bs, blk_snap, bs);
+        } else {
+            if (tail && !tt_copy_guest(m + (size_t)(where + 1) * bs, m + (size_t)where * bs, tail)) return (DWORD)-1;
+            if (!tt_poke_copy(m + (size_t)where * bs, blk_snap, bs)) return (DWORD)-1;
+        }
     }
-    info->num_items = new_count;
+    snap.num_items = new_count;
+    if (!tt_poke_copy(info, &snap, sizeof snap)) {
+        if (new_mem) tt_LocalFree(new_mem);
+        return (DWORD)-1;
+    }
+    if (old_owned) tt_LocalFree(old_owned);
     return where;
 }
-static WINAPI BOOL tt_FDSA_DeleteItem(FDSA_info_ *info, DWORD where)
+static WINAPI TT_NOSP BOOL tt_FDSA_DeleteItem(FDSA_info_ *info, DWORD where)
 {
-    if (!info || !tt_mem_writable(info, sizeof(*info))) return FALSE;
-    FDSA_info_ snap = *info;
+    if (!info) return FALSE;
+    FDSA_info_ snap;
+    memset(&snap, 0, sizeof snap);
+    if (!tt_mem_writable(info, sizeof(*info)) || !tt_peek_copy(&snap, info, sizeof snap)) return FALSE;
     if (where >= snap.num_items) return FALSE;
     size_t bs = snap.block_size;
     size_t total_bytes = 0;
     if (!tt::checked_mul((size_t)snap.num_items, bs, &total_bytes)) return FALSE;
     if (total_bytes && (!snap.mem || !tt_mem_writable(snap.mem, total_bytes))) return FALSE;
     BYTE *m = (BYTE *)snap.mem;
-    if (bs) memmove(m + (size_t)where * bs, m + (size_t)(where + 1) * bs, (size_t)(snap.num_items - where - 1) * bs);
-    info->num_items = snap.num_items - 1;
-    return TRUE;
+    if (bs) {
+        size_t tail = (size_t)(snap.num_items - where - 1) * bs;
+        if (tail && !tt_copy_guest(m + (size_t)where * bs, m + (size_t)(where + 1) * bs, tail)) return FALSE;
+    }
+    return tt::com_poke_u32_ms(&info->num_items, snap.num_items - 1) ? TRUE : FALSE;
 }
 
 static WINAPI void *tt_SHInterlockedCompareExchange(void **dest, void *xchg, void *compare)
@@ -301,21 +326,43 @@ static WINAPI void *tt_SHInterlockedCompareExchange(void **dest, void *xchg, voi
 static WINAPI HANDLE tt_SHGlobalCounterCreateNamedW(const WCHAR *name, DWORD initial)
 {
     wstr n = (const WCHAR *)u"shell.";
-    if (name) n += name;
+    if (name) {
+        std::u16string tmp;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(name, tmp, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
+            return nullptr;
+        }
+        if (!tt::try_str_reserve(n, n.size() + tmp.size())) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        n.append(reinterpret_cast<const WCHAR *>(tmp.data()), tmp.size());
+    }
     HANDLE h = K32(CreateSemaphoreW, HANDLE, void *, LONG, LONG, const WCHAR *)(nullptr, (LONG)initial, 0x7FFFFFFF, name ? n.c_str() : nullptr);
     return h;
 }
 static WINAPI HANDLE tt_SHGlobalCounterCreateNamedA(const char *name, DWORD initial)
 {
-    wstr w = to_w(name);
+    wstr w;
+    if (name) {
+        std::string tmp;
+        bool oom = false;
+        if (!tt_peek_guest_astr(name, tmp, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
+            return nullptr;
+        }
+        w = to_w(tmp.c_str());
+    }
     return tt_SHGlobalCounterCreateNamedW(name ? w.c_str() : nullptr, initial);
 }
 static WINAPI HANDLE tt_SHGlobalCounterCreate(const GUID *g)
 {
-    if (!g) return nullptr;
+    GUID snap{};
+    if (!tt_probe_read_guid(g, &snap)) return nullptr;
     char s[40];
-    snprintf(s, sizeof s, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", (unsigned)g->d1, g->d2, g->d3, g->d4[0], g->d4[1],
-             g->d4[2], g->d4[3], g->d4[4], g->d4[5], g->d4[6], g->d4[7]);
+    snprintf(s, sizeof s, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", (unsigned)snap.d1, snap.d2, snap.d3, snap.d4[0], snap.d4[1],
+             snap.d4[2], snap.d4[3], snap.d4[4], snap.d4[5], snap.d4[6], snap.d4[7]);
     wstr w = to_w(s);
     return tt_SHGlobalCounterCreateNamedW(w.c_str(), 0);
 }
@@ -391,13 +438,14 @@ namespace {
 struct ThreadRef final : IUnknown {
     LONG *count;
     explicit ThreadRef(LONG *c) : count(c) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_IUnknown) { AddRef(); *out = this; return S_OK; }
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (g == IID_IUnknown) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<IUnknown *>(this), static_cast<IUnknown *>(this));
+        }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(count, 1, __ATOMIC_ACQ_REL); }
@@ -409,14 +457,24 @@ struct ThreadRef final : IUnknown {
     }
 };
 } // namespace
-static WINAPI HRESULT tt_SHCreateThreadRef(LONG *count, IUnknown **out)
+static WINAPI TT_NOSP HRESULT tt_SHCreateThreadRef(LONG *count, IUnknown **out)
 {
-    if (!count || !out || !tt_mem_writable(count, sizeof(*count)) || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    *out = nullptr;
+    if (!count || !out) return E_INVALIDARG;
+    if (!tt_mem_writable(count, sizeof(*count)) || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+    if (!tt::com_clear(out)) return E_POINTER;
+    LONG prev_count = 0;
+    bool have_prev = tt_peek_copy(&prev_count, count, sizeof prev_count);
     ThreadRef *r = new (std::nothrow) ThreadRef(count);
     if (!r) return E_OUTOFMEMORY;
-    *count = 1;
-    *out = r;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(count), 1u)) {
+        delete r;
+        return E_POINTER;
+    }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IUnknown *>(r))) {
+        if (have_prev) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(count), static_cast<uint32_t>(prev_count));
+        delete r;
+        return E_POINTER;
+    }
     return S_OK;
 }
 /* SHGetThreadRef: the calling thread's reference, AddRef'd */
@@ -453,7 +511,7 @@ static WINAPI void tt_SetProcessReference(IUnknown *obj)
         tt::PlainLock l(g_pref_mu);
         if (g_pref_waiters) g_pref_waiters--;
     }, /*at_end=*/true);
-    tt::ScopedLock l(g_pref_mu);
+    tt::SysvScopedLock l(g_pref_mu);
     IUnknown *prev = g_process_ref;
     g_process_ref = obj;
     if (!prev || prev == obj) return;
@@ -476,8 +534,7 @@ static WINAPI BOOL tt_SHQueueUserWorkItem(DWORD (WINAPI *proc)(void *), void *ct
 {
     (void)prio; (void)tag; (void)module;
     if (id) {
-        if (!tt_mem_writable(id, sizeof(*id))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        *id = 0;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(id), nullptr)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
     /* TPS_EXECUTEIO 0x20 -> WT_EXECUTEINIOTHREAD 0x1, TPS_LONGEXECTIME 0x8 -> WT_EXECUTELONGFUNCTION 0x10 */
     ULONG wt = (flags & 0x20 ? 0x1u : 0) | (flags & 0x8 ? 0x10u : 0);
@@ -618,23 +675,28 @@ static HRESULT accept_languages(wstr &out, bool &from_reg)
 }
 template <class C> static HRESULT put_accept_languages(const std::basic_string<C> &l, bool from_reg, C *buf, DWORD cap, DWORD *len)
 {
-    if (!buf) { *len = (DWORD)l.size() + 1; return S_OK; }
+    if (!buf) return tt::com_poke_u32_ms(len, (DWORD)l.size() + 1) ? S_OK : E_POINTER;
     size_t write_chars = std::min<size_t>(l.size() + 1, (size_t)cap);
-    if (!tt_mem_writable(buf, write_chars * sizeof(C))) return E_INVALIDARG;
+    if (!tt_mem_writable(buf, write_chars * sizeof(C)) || !tt_mem_writable(len, sizeof *len)) return E_INVALIDARG;
+    size_t copy_n = l.size() < (size_t)cap ? l.size() : (size_t)cap - 1;
+    auto poke_str = [&]() -> bool {
+        if (copy_n == l.size()) return tt_poke_copy(buf, l.c_str(), (copy_n + 1) * sizeof(C));
+        C nul = 0;
+        return (!copy_n || tt_poke_copy(buf, l.data(), copy_n * sizeof(C))) && tt_poke_copy(buf + copy_n, &nul, sizeof nul);
+    };
     if (l.size() >= cap) {
-        put(buf, l.c_str(), l.size(), cap);
+        if (!poke_str()) return E_POINTER;
         if (from_reg) return (HRESULT)0x800700EA;   /* HRESULT_FROM_WIN32(ERROR_MORE_DATA) */
-        *len = 0;
+        if (!tt::com_poke_u32_ms(len, 0u)) return E_POINTER;
         return (HRESULT)0x8007010A;                 /* HRESULT_FROM_WIN32(ERROR_CANNOT_COPY) */
     }
-    put(buf, l.c_str(), l.size(), cap);
-    *len = (DWORD)l.size();
-    return S_OK;
+    if (!poke_str()) return E_POINTER;
+    return tt::com_poke_u32_ms(len, (DWORD)l.size()) ? S_OK : E_POINTER;
 }
 static WINAPI HRESULT tt_GetAcceptLanguagesW(WCHAR *buf, DWORD *len)
 {
-    if (!len || !tt_mem_writable(len, sizeof(*len))) return E_INVALIDARG;
-    DWORD cap = *len;
+    DWORD cap = 0;
+    if (!len || !tt_peek_copy(&cap, len, sizeof cap) || !tt_mem_writable(len, sizeof(*len))) return E_INVALIDARG;
     if (buf && cap > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     wstr l; bool reg;
     if (accept_languages(l, reg)) return E_FAIL;
@@ -649,8 +711,8 @@ static WINAPI HRESULT tt_GetAcceptLanguagesW(WCHAR *buf, DWORD *len)
 }
 static WINAPI HRESULT tt_GetAcceptLanguagesA(char *buf, DWORD *len)
 {
-    if (!len || !tt_mem_writable(len, sizeof(*len))) return E_INVALIDARG;
-    DWORD cap = *len;
+    DWORD cap = 0;
+    if (!len || !tt_peek_copy(&cap, len, sizeof cap) || !tt_mem_writable(len, sizeof(*len))) return E_INVALIDARG;
     if (buf && cap > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     wstr l; bool reg;
     if (accept_languages(l, reg)) return E_FAIL;
@@ -696,8 +758,19 @@ struct IShellFolder_ord404 {
 static WINAPI HRESULT tt_IShellFolder_EnumObjects(IShellFolder_ord404 *psf, HWND hwnd, DWORD flags, void **ppenum)
 {
     if (!tt_probe_com_slots(psf, {4}, false)) return E_INVALIDARG;
-    tt::AppCall app;
-    return psf->EnumObjects(hwnd, flags, ppenum);
+    if (!tt::com_clear(ppenum)) return E_POINTER;
+    tt::GuestScratch<void *> out_tmp;
+    if (!out_tmp) return E_OUTOFMEMORY;
+    *out_tmp.get() = nullptr;
+    tt::UnwindUndo tmp_u(out_tmp.heap ? (void *)out_tmp.get() : nullptr,
+                         [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); });
+    HRESULT hr;
+    { tt::AppCall app; hr = psf->EnumObjects(hwnd, flags, out_tmp.get()); }
+    void *res = *out_tmp.get();
+    tmp_u.end();
+    if (hr < 0) return hr;
+    HRESULT phr = tt::com_publish_guest_owned(ppenum, res);
+    return phr < 0 ? phr : hr;
 }
 struct SHELL_USER_SID_ { BYTE auth[6]; DWORD group_id, user_id; };
 struct SHELL_USER_PERMISSION_ {
