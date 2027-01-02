@@ -364,34 +364,67 @@ struct ItemRef {
     wic_item it;
     explicit ItemRef(const wic_item &x) : it(x) {}
     void retain() { refs.fetch_add(1, std::memory_order_relaxed); }
+    [[gnu::noinline]] static void clear_and_delete(void *p)
+    {
+        ItemRef *self = static_cast<ItemRef *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(self, clear_and_delete);
+            PROPVARIANT tmp;
+            if (self->it.schema.vt != VT_EMPTY) {
+                tmp = self->it.schema;
+                memset(&self->it.schema, 0, sizeof(tmp));
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                wic_pv_clear(&tmp);
+            }
+            if (self->it.id.vt != VT_EMPTY) {
+                tmp = self->it.id;
+                memset(&self->it.id, 0, sizeof(tmp));
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                wic_pv_clear(&tmp);
+            }
+            if (self->it.value.vt != VT_EMPTY) {
+                tmp = self->it.value;
+                memset(&self->it.value, 0, sizeof(tmp));
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                wic_pv_clear(&tmp);
+            }
+            retry.end();
+        }
+        delete self;
+    }
     void release()
     {
-        if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            wic_item dead = it;
-            delete this;
-            wic_pv_clear(&dead.schema);
-            wic_pv_clear(&dead.id);
-            wic_pv_clear(&dead.value);
-        }
+        if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1)
+            clear_and_delete(this);
     }
 };
+[[gnu::noinline]] static void drain_item_refs_vec(void *p)
+{
+    auto *v = static_cast<std::vector<ItemRef *> *>(p);
+    if (!v) return;
+    if (!tt_unwind_ending && !v->empty()) {
+        tt::UnwindUndo retry(v, drain_item_refs_vec);
+        while (!v->empty()) {
+            ItemRef *r = v->back();
+            v->pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (r) r->release();
+        }
+        retry.end();
+    }
+    delete v;
+}
 static void release_item_refs(std::vector<ItemRef *> &list)
 {
     if (list.empty()) return;
     auto *heap = new (std::nothrow) std::vector<ItemRef *>();
     if (heap) {
         heap->swap(list);
-        tt::UnwindUndo undo(heap, [](void *p) {
-            auto *v = (std::vector<ItemRef *> *)p;
-            while (!v->empty()) { ItemRef *r = v->back(); v->pop_back(); r->release(); }
-            delete v;
-        });
-        while (!heap->empty()) { ItemRef *r = heap->back(); heap->pop_back(); r->release(); }
-        undo.end();
-        delete heap;
+        drain_item_refs_vec(heap);
         return;
     }
-    while (!list.empty()) { ItemRef *r = list.back(); list.pop_back(); r->release(); }
+    while (!list.empty()) { ItemRef *r = list.back(); list.pop_back(); if (r) r->release(); }
 }
 static bool push_item_ref(std::vector<ItemRef *> &dst, const wic_item &it)
 {
@@ -637,14 +670,10 @@ public:
         if (FAILED(rhr)) return rhr;
         auto *fresh_heap = new (std::nothrow) std::vector<ItemRef *>();
         if (!fresh_heap) return E_OUTOFMEMORY;
-        tt::UnwindUndo fresh_undo(fresh_heap, [](void *p) {
-            auto *v = (std::vector<ItemRef *> *)p;
-            while (!v->empty()) { ItemRef *r = v->back(); v->pop_back(); r->release(); }
-            delete v;
-        });
+        tt::UnwindUndo fresh_undo(fresh_heap, drain_item_refs_vec);
         struct FreshGuard {
             std::vector<ItemRef *> *p; tt::UnwindUndo &u;
-            ~FreshGuard() { u.end(); if (p) { release_item_refs(*p); delete p; } }
+            ~FreshGuard() { u.end(); if (p) drain_item_refs_vec(p); }
         } fresh_guard{ fresh_heap, fresh_undo };
         auto &fresh = *fresh_heap;
         const BYTE *p = (const BYTE *)buf_heap->data(); size_t n = buf_heap->size();
@@ -948,7 +977,14 @@ public:
     }
     HRESULT serialize_items(DWORD opts, tt::TryBuf &out, uint32_t base_off = 0)
     {
-        std::vector<ItemRef *> snap;
+        auto *snap_heap = new (std::nothrow) std::vector<ItemRef *>();
+        if (!snap_heap) return E_OUTOFMEMORY;
+        tt::UnwindUndo snap_undo(snap_heap, drain_item_refs_vec);
+        struct SnapDrop {
+            std::vector<ItemRef *> *p; tt::UnwindUndo &u;
+            ~SnapDrop() { u.end(); if (p) drain_item_refs_vec(p); }
+        } drop{ snap_heap, snap_undo };
+        auto &snap = *snap_heap;
         GUID cur_fmt;
         {
             tt::SysvScopedLock l(mu);
@@ -956,10 +992,6 @@ public:
             if (!tt::try_vec_grow(snap, items.size())) return E_OUTOFMEMORY;
             for (ItemRef *r : items) { r->retain(); snap.push_back(r); }
         }
-        struct SnapDrop {
-            std::vector<ItemRef *> &v;
-            ~SnapDrop() { release_item_refs(v); }
-        } drop{ snap };
         bool le = !(opts & 1u); /* WICPersistOptionBigEndian = 1 */
         auto find_by_name = [&](const char *name) -> const PROPVARIANT * {
             for (const ItemRef *r : snap) if (pv_id_eq_ascii(r->it.id, name)) return &r->it.value;
@@ -1051,8 +1083,12 @@ public:
             else { tiff_hdr[4] = 0; tiff_hdr[5] = 0; tiff_hdr[6] = 0; tiff_hdr[7] = 8; }
             if (const PROPVARIANT *subv = find_by_u2(0); subv && subv->vt == VT_UNKNOWN && subv->punkVal) {
                 IWICPersistStream_ *sps = nullptr;
-                HRESULT hr;
-                { GUID giid = IID_IWICPersistStream; asm volatile("" : "+m"(giid)); tt::AppCall app; hr = static_cast<tt::IUnknown *>(subv->punkVal)->QueryInterface(giid, (void **)&sps); }
+                HRESULT hr = E_NOINTERFACE;
+                if (tt_probe_com_slots(subv->punkVal, { 0 })) {
+                    GUID giid = IID_IWICPersistStream; asm volatile("" : "+m"(giid));
+                    tt::AppCall app;
+                    hr = static_cast<tt::IUnknown *>(subv->punkVal)->QueryInterface(giid, (void **)&sps);
+                }
                 if (SUCCEEDED(hr) && sps) {
                     tt::UnwindUndo su(sps, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
                     IStream_ *mem = nullptr;
@@ -1061,7 +1097,7 @@ public:
                     if (fn_csohg && SUCCEEDED(fn_csohg(nullptr, TRUE, (void **)&mem)) && mem) {
                         tt::UnwindUndo mu2(mem, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
                         HRESULT whr = tt_istream_write_exact(mem, tiff_hdr, 8);
-                        if (SUCCEEDED(whr)) {
+                        if (SUCCEEDED(whr) && tt_probe_com_slots(sps, { 9 })) {
                             HRESULT shr;
                             { tt::AppCall app; shr = sps->SaveEx(mem, opts, FALSE); }
                             if (SUCCEEDED(shr)) {

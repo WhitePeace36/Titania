@@ -6629,7 +6629,17 @@ public:
                 if (k > max_k) k = max_k;
                 src = stack_tmp;
             }
-            if (!tt_peek_copy(src, p, k)) return;   /* fault-safe copy without dropping tt_nosuspend under dev_lock_ */
+            if (!tt_peek_copy(src, p, k)) {
+                {
+                    tt::NoStop ns;
+                    dev_l.entry.held(nullptr);
+                    pthread_mutex_unlock(&dev_lock_);
+                }
+                tt_raise_guest_fault(false);
+                dev_l.entry.lock(&dev_lock_, &dev_lock_, false);
+                if (__atomic_load_n(&gen_, __ATOMIC_RELAXED) != sample_gen_ || !buf_) return;
+                continue;
+            }
             void *p1, *p2; DWORD n1, n2;
             if (buf_->Lock(write_, k, &p1, &n1, &p2, &n2, 0) < 0) return;
             DWORD c1 = n1 < k ? n1 : k;
@@ -6649,14 +6659,15 @@ public:
             }
         }
     }
-    void write_wo_pooled(const BYTE *src, DWORD n)
+    /* Returns true if reading the guest sample faulted (caller raises outside dev_lock_). */
+    bool write_wo_pooled(const BYTE *src, DWORD n)
     {
         reclaim(false);
         if (!hdrs_) {
-            if (!tt::try_alloc_probe(512u + 16u * sizeof(void *))) return;
+            if (!tt::try_alloc_probe(512u + 16u * sizeof(void *))) return false;
             hdrs_.emplace();
         }
-        if (!tt::try_deque_push_ok(*hdrs_)) return;
+        if (!tt::try_deque_push_ok(*hdrs_)) return false;
         WAVEHDR_ *h = nullptr;
         size_t best_i = (size_t)-1;
         size_t best_cap = SIZE_MAX;
@@ -6672,39 +6683,51 @@ public:
             was_prepared = true;
         } else {
             size_t total = 0;
-            if (!tt::checked_add(sizeof(WAVEHDR_), (size_t)n, &total)) return;
+            if (!tt::checked_add(sizeof(WAVEHDR_), (size_t)n, &total)) return false;
             h = (WAVEHDR_ *)tt_heap_alloc(total, false);
-            if (!h) return;
+            if (!h) return false;
             memset(h, 0, sizeof *h);
             h->lpData = (char *)(h + 1);
             h->dwUser = (DWORD_PTR)n;
         }
         if (!tt_peek_copy(h->lpData, src, n)) {
+            uintptr_t faddr = tt_peek_fault_addr;
+            int fvm = tt_peek_fault_vm;
             if (was_prepared) pool_return_hdr(mm_, wo_, hdr_pool_, h);
             else tt_heap_free(h);
-            return;
+            tt_peek_fault_addr = faddr;
+            tt_peek_fault_vm = fvm;
+            return true;
         }
         h->dwBufferLength = n;
         if (!was_prepared) {
-            if (mm_.waveOutPrepareHeader(wo_, h, sizeof *h)) { tt_heap_free(h); return; }
+            if (mm_.waveOutPrepareHeader(wo_, h, sizeof *h)) { tt_heap_free(h); return false; }
         } else {
             h->dwFlags &= ~1u /* WHDR_DONE */;
         }
         if (mm_.waveOutWrite(wo_, h, sizeof *h)) {
             pool_return_hdr(mm_, wo_, hdr_pool_, h);
-            return;
+            return false;
         }
         hdrs_->push_back(h);
         queued_ += n;
+        return false;
     }
     void render(const SampleSnap &snap) override
     {
         if (!snap.have_ptr || !snap.ptr || snap.actual <= 0) return;
         DWORD n = (DWORD)snap.actual;
         if (!dsound_) {
-            tt::SysvScopedLock l(dev_lock_);
-            if (wo_) write_wo_pooled(snap.ptr, n);
-            return;
+            for (;;) {
+                bool faulted = false;
+                {
+                    tt::SysvScopedLock l(dev_lock_);
+                    if (wo_) faulted = write_wo_pooled(snap.ptr, n);
+                }
+                if (!faulted) return;
+                tt_raise_guest_fault(false);
+                if (__atomic_load_n(&gen_, __ATOMIC_RELAXED) != sample_gen_) return;
+            }
         }
         tt::UnwindLock l(dev_lock_);
         if (buf_) write_ds(snap.ptr, n, l);

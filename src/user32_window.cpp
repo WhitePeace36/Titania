@@ -1072,12 +1072,15 @@ static WINAPI HWND create_window(DWORD ex, const void *cls_name, const void *tit
             tt_xwin_free(ch);
         }
     };
+    tt::UnwindUndo on_create_flag((void *)w->hwnd, [](void *p) {
+        if (tt_window *cw = tt_window_get((HWND)p)) cw->in_create = false;
+    }, /*at_end=*/true);
     tt::UnwindUndo on_create((void *)w->hwnd, [](void *p) {
+        if (tt_unwind_ending) return;
         HWND ch = (HWND)p;
         tt_window *cw = tt_window_get(ch);
         if (!cw) return;
         cw->in_create = false;
-        if (tt_unwind_ending) return;
         if (__atomic_load_n(&cw->destroyed, __ATOMIC_ACQUIRE)) return;
         bool linked = false;
         pthread_mutex_lock(&win_lock);
@@ -1085,7 +1088,8 @@ static WINAPI HWND create_window(DWORD ex, const void *cls_name, const void *tit
         pthread_mutex_unlock(&win_lock);
         if (linked) destroy_window(cw, DESTROY_QUIET);
         else create_teardown::cancel(cw, hwnd_index(ch), NULL);
-    }, /*at_end=*/true);
+    });
+    auto end_create = [&]() { on_create.end(); on_create_flag.end(); };
     w->in_create = true;
     { extern void tt_scroll_forget(HWND); tt_scroll_forget(w->hwnd); }   /* clear stale state; DefWindowProc(WM_NCCREATE) initializes WS_*SCROLL */
     const void *cs_cls = cls_name;
@@ -1104,7 +1108,7 @@ static WINAPI HWND create_window(DWORD ex, const void *cls_name, const void *tit
         tt::GuestScratch<create_scratch> cbuf;
         if (!cbuf) {
             w->in_create = false;
-            on_create.end();
+            end_create();
             create_teardown::cancel(w, idx, class_menu);
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return NULL;
@@ -1120,7 +1124,7 @@ static WINAPI HWND create_window(DWORD ex, const void *cls_name, const void *tit
             cbuf->cbt = { &cs, NULL };
             if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_CREATEWND_, (WPARAM)w->hwnd, (LPARAM)&cbuf->cbt, unicode)) {
                 TT_TRACE("CreateWindow cancelled by a CBT hook\n");
-                on_create.end();
+                end_create();
                 create_teardown::cancel(w, idx, class_menu);
                 return NULL;
             }
@@ -1128,7 +1132,7 @@ static WINAPI HWND create_window(DWORD ex, const void *cls_name, const void *tit
             bool dead = __atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE);
             if (!dead) { win_link(w); zlist_insert_by_zorder_locked(w); }
             pthread_mutex_unlock(&win_lock);
-            if (dead) { w->in_create = false; on_create.end(); implicit_attach_detach(w->hwnd); return NULL; }
+            if (dead) { w->in_create = false; end_create(); implicit_attach_detach(w->hwnd); return NULL; }
             if (w->style == (style & ~WS_VISIBLE)) w->style = norm_style & ~WS_VISIBLE;
             else w->style &= ~WS_VISIBLE;
             if (w->exstyle == (cs_ex & ~0x80000u)) w->exstyle = norm_ex;
@@ -1184,17 +1188,17 @@ static WINAPI HWND create_window(DWORD ex, const void *cls_name, const void *tit
         if (!create_msg(WM_NCCREATE)) {
             TT_TRACE("WM_NCCREATE returned FALSE\n");
             w->in_create = false;
-            on_create.end();
+            end_create();
             destroy_window(w, DESTROY_NCCREATE_FAILED);
             return NULL;
         }
         tt_imm_window_created(w);
         update_client(w, true);
         if (!tt_is_child(w) && !w->message_only) tt_set_last_error(0);   /* as Windows (oracle): a top-level window past WM_NCCREATE clears the error, also when WM_CREATE fails */
-        if (create_msg(WM_CREATE) == -1) { w->in_create = false; on_create.end(); destroy_window(w, DESTROY_CREATE_FAILED); return NULL; }
+        if (create_msg(WM_CREATE) == -1) { w->in_create = false; end_create(); destroy_window(w, DESTROY_CREATE_FAILED); return NULL; }
     }
     w->in_create = false;
-    on_create.end();
+    end_create();
     if (w->destroyed) return NULL;
     bool is_menu   = !wcscmp_ci(cls->name, (const WCHAR *)u"#32768");
     bool is_tip    = !wcscmp_ci(cls->name, (const WCHAR *)u"tooltips_class32");

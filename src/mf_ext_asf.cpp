@@ -4171,23 +4171,51 @@ public:
         if (!ok) { tt::com_release_safe(ptr); return E_POINTER; }
         return S_OK;
     }
+    [[gnu::noinline]] static void drain_shutdown_streams(void *p)
+    {
+        auto *v = static_cast<std::vector<AsfStreamSink *> *>(p);
+        if (!v) return;
+        if (!tt_unwind_ending && !v->empty()) {
+            tt::UnwindUndo retry(v, drain_shutdown_streams);
+            while (!v->empty()) {
+                AsfStreamSink *s = v->back();
+                v->pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (s) s->shutdown();
+            }
+            retry.end();
+        }
+        delete v;
+    }
     HRESULT WINAPI Shutdown() override
     {
-        std::vector<AsfStreamSink *> streams;
+        auto *streams = new (std::nothrow) std::vector<AsfStreamSink *>();
         ObjRef<IMFPresentationClock_> *clock = nullptr;
+        bool have_streams = false;
         {
             tt::SysvScopedLock l(lock_);
-            if (shut_) return MF_E_SHUTDOWN;
+            if (shut_) { l.unlock(); delete streams; return MF_E_SHUTDOWN; }
             shut_ = true;
             pthread_cond_broadcast(&idle_);
-            streams = streams_;   /* AsfSink still owns them until ~AsfSink */
+            have_streams = !streams_.empty();
+            if (streams && have_streams && tt::try_vec_grow(*streams, streams_.size())) {
+                /* Push in reverse so pop_back() shuts streams down in forward order. */
+                for (size_t i = streams_.size(); i--;) streams->push_back(streams_[i]);
+            }
             clock = clock_;
             clock_ = nullptr;
         }
-        if (!streams.empty() || clock) {
+        if (streams && streams->empty()) { delete streams; streams = nullptr; }
+        if (have_streams || clock) {
             tt::SelfPin<AsfSink> self_pin(this);
             tt::UnwindUndo c_undo(clock, drop_clock_ref);
-            for (AsfStreamSink *s : streams) s->shutdown();
+            if (streams) {
+                drain_shutdown_streams(streams);
+                streams = nullptr;
+            } else if (have_streams) {
+                /* OOM fallback: streams_ is immutable once shut_ == true while self_pin holds this. */
+                for (AsfStreamSink *s : streams_) s->shutdown();
+            }
             if (clock) {
                 { tt::AppCall app; clock->ptr->RemoveClockStateSink(&clock_sink_); }
                 c_undo.end();

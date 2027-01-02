@@ -951,8 +951,8 @@ static void test_output_pin_dtor(void)
                 } else {
                     sgf = NULL;
                     CHECK(g_seh_caught == TEST_SEH_CODE, "R1#7 ~OutputPin Decommit SEH caught");
-                    CHECK(alloc2.refs == 1 && tip2.memin_releases >= 1 && tip2.refs == tip_before - 1,
-                          "R1#7 ~OutputPin Decommit SEH must release both alloc_ and input_ (alloc=%ld memin_rel=%ld tip=%ld/%ld)",
+                    CHECK(alloc2.refs == 1 && tip2.memin_releases >= 1 && tip2.refs == 1 && tip2.refs == tip_before - 2,
+                          "R1#7 ~OutputPin Decommit SEH must release alloc_, input_, and peer_ (alloc=%ld memin_rel=%ld tip=%ld/%ld)",
                           (long)alloc2.refs, (long)tip2.memin_releases, (long)tip2.refs, (long)tip_before);
                 }
             }

@@ -31446,3 +31446,10 @@ tests/test_h88_p3_com36_1440.c         ^test_h88_p3_com36_1440\b
 # test_h88_p3_com34_1440: Bug Hunt 88 P3 COM34 (H84-AV-12 Part 34 + H87-PRF-06: dshow_classes)
 src/dshow_classes.cpp                  ^test_h88_p3_com34_1440\b
 tests/test_h88_p3_com34_1440.c         ^test_h88_p3_com34_1440\b
+# test_h89_p1_dlk1_1440: Bug Hunt 89 P1 Deadlock & SEH-Unwind Batch 1 (H89-DLK-01..05, H89-DLK-12)
+src/user32_window.cpp                  ^test_h89_p1_dlk1_1440\b
+src/wic_meta.cpp                       ^test_h89_p1_dlk1_1440\b
+src/mf_ext_asf.cpp                     ^test_h89_p1_dlk1_1440\b
+src/dshow_render.cpp                   ^(test_h89_p1_dlk1_1440|test_h13_w4a_dshow_cut_1440)\b
+tests/test_h89_p1_dlk1_1440.c          ^test_h89_p1_dlk1_1440\b
+tests/test_h14g_dshow_1440.c           ^test_h14g_dshow_1440\b
