@@ -31349,3 +31349,7 @@ src/display.cpp                        ^test_h88_p2_perf1_1440\b
 src/user32_input.cpp                   ^test_h88_p2_perf1_1440\b
 src/user32_geom.cpp                    ^test_h88_p2_perf1_1440\b
 tests/test_h88_p2_perf1_1440.c         ^test_h88_p2_perf1_1440\b
+src/ole32_storage.cpp                  ^test_h88_p3_com25_1440\b
+src/ole32_propset.cpp                  ^test_h88_p3_com25_1440\b
+src/ole32_moniker.cpp                  ^test_h88_p3_com25_1440\b
+tests/test_h88_p3_com25_1440.c         ^test_h88_p3_com25_1440\b

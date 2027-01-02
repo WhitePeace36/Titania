@@ -22,6 +22,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_cold.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -783,33 +784,26 @@ public:
         if (!buf) return cfb::STG_E_INVALIDPOINTER;
         if (got && !tt_mem_writable(got, sizeof(*got))) return cfb::STG_E_INVALIDPOINTER;
         if (n && !tt_mem_writable(buf, 1)) return cfb::STG_E_INVALIDPOINTER;
+        HRESULT err = S_OK;
         size_t avail = 0;
         {
             Lock l(doc);
-            if (!valid()) {
-                if (got && !tt_poke(got, (ULONG)0)) return cfb::STG_E_INVALIDPOINTER;
-                return cfb::STG_E_REVERTED;
+            if (!valid()) err = cfb::STG_E_REVERTED;
+            else if (!can_read(mode)) err = cfb::STG_E_ACCESSDENIED;
+            else if (n) {
+                cfb::Info in;
+                e.tree->info(e.node, in);
+                avail = in.size > pos ? (size_t)std::min<uint64_t>(n, in.size - pos) : 0;
             }
-            if (!can_read(mode)) {
-                if (got && !tt_poke(got, (ULONG)0)) return cfb::STG_E_INVALIDPOINTER;
-                return cfb::STG_E_ACCESSDENIED;
-            }
-            if (!n) {
-                if (got && !tt_poke(got, (ULONG)0)) return cfb::STG_E_INVALIDPOINTER;
-                return S_OK;
-            }
-            cfb::Info in;
-            e.tree->info(e.node, in);
-            avail = in.size > pos ? (size_t)std::min<uint64_t>(n, in.size - pos) : 0;
         }
-        if (!avail) {
-            if (got && !tt_poke(got, (ULONG)0)) return cfb::STG_E_INVALIDPOINTER;
-            return S_OK;
+        if (err < 0 || !avail) {
+            if (got && !tt::com_poke_u32_ms(got, 0)) return cfb::STG_E_INVALIDPOINTER;
+            return err;
         }
         if (!tt_mem_writable(buf, avail)) return cfb::STG_E_INVALIDPOINTER;
         tt::TryBuf chunk;
         if (!chunk.resize(std::min<size_t>(avail, 65536))) return cfb::STG_E_INSUFFICIENTMEMORY;
-        if (got && !tt_poke(got, (ULONG)0)) return cfb::STG_E_INVALIDPOINTER;
+        if (got && !tt::com_poke_u32_ms(got, 0)) return cfb::STG_E_INVALIDPOINTER;
         size_t total = 0;
         while (total < avail) {
             size_t want = std::min<size_t>(avail - total, chunk.size());
@@ -827,7 +821,7 @@ public:
             total += k;
             if (k < want) break;
         }
-        if (got && !tt_poke(got, (ULONG)total)) return cfb::STG_E_INVALIDPOINTER;
+        if (got && !tt::com_poke_u32_ms(got, (ULONG)total)) return cfb::STG_E_INVALIDPOINTER;
         return S_OK;
     }
     HRESULT WINAPI Write(const void *buf, ULONG n, ULONG *put) override
@@ -836,21 +830,18 @@ public:
         if (put && !tt_mem_writable(put, sizeof(*put))) return cfb::STG_E_INVALIDPOINTER;
         if (n && !tt_mem_readable(buf, n)) return cfb::STG_E_INVALIDPOINTER;
         if (!n) {
-            Lock l(doc);
-            if (!valid()) {
-                if (put && !tt_poke(put, (ULONG)0)) return cfb::STG_E_INVALIDPOINTER;
-                return cfb::STG_E_REVERTED;
+            HRESULT err = S_OK;
+            {
+                Lock l(doc);
+                if (!valid()) err = cfb::STG_E_REVERTED;
+                else if (!can_write(mode)) err = cfb::STG_E_ACCESSDENIED;
             }
-            if (!can_write(mode)) {
-                if (put && !tt_poke(put, (ULONG)0)) return cfb::STG_E_INVALIDPOINTER;
-                return cfb::STG_E_ACCESSDENIED;
-            }
-            if (put && !tt_poke(put, (ULONG)0)) return cfb::STG_E_INVALIDPOINTER;
-            return S_OK;
+            if (put && !tt::com_poke_u32_ms(put, 0)) return cfb::STG_E_INVALIDPOINTER;
+            return err;
         }
         tt::TryBuf chunk;
         if (!chunk.resize(std::min<size_t>(n, 65536))) return cfb::STG_E_INSUFFICIENTMEMORY;
-        if (put && !tt_poke(put, (ULONG)0)) return cfb::STG_E_INVALIDPOINTER;
+        if (put && !tt::com_poke_u32_ms(put, 0)) return cfb::STG_E_INVALIDPOINTER;
         size_t total = 0;
         while (total < n) {
             size_t want = std::min<size_t>(n - total, chunk.size());
@@ -866,7 +857,7 @@ public:
             }
             total += want;
         }
-        if (put && !tt_poke(put, (ULONG)total)) return cfb::STG_E_INVALIDPOINTER;
+        if (put && !tt::com_poke_u32_ms(put, (ULONG)total)) return cfb::STG_E_INVALIDPOINTER;
         return S_OK;
     }
     HRESULT WINAPI Seek(int64_t move, DWORD origin, uint64_t *newpos) override
@@ -1412,6 +1403,7 @@ public:
     HRESULT create_storage(const ustr &nm, DWORD m, IStorage **out)
     {
         Storage *s = nullptr;
+        uint32_t created_n = 0, created_gen = 0;
         {
             Lock l(doc);
             if (doc->simple) return cfb::STG_E_INVALIDFUNCTION;
@@ -1421,9 +1413,17 @@ public:
             if ((hr = create_elem(nm, m, cfb::T_STORAGE, &n)) < 0) return hr;
             s = Storage::create(doc, child(n), m & ~STGM_CREATE, false);
             if (!s) { vt->destroy(n); return cfb::STG_E_INSUFFICIENTMEMORY; }
-            if (!s->publish()) { s->Release(); vt->destroy(n); return cfb::STG_E_INSUFFICIENTMEMORY; }
+            created_n = n;
+            created_gen = vt->gen(n);
         }
-        if (!tt_poke(out, static_cast<IStorage *>(s))) { s->Release(); return cfb::STG_E_INVALIDPOINTER; }
+        /* Publish and any rollback Release() strictly off Doc::lock (destroy re-acquires Doc::lock). */
+        if (!s->publish()) {
+            s->Release();
+            Lock l(doc);
+            if (valid() && vt->alive(created_n, created_gen)) vt->destroy(created_n);
+            return cfb::STG_E_INSUFFICIENTMEMORY;
+        }
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IStorage *>(s))) { s->Release(); return cfb::STG_E_INVALIDPOINTER; }
         return S_OK;
     }
     HRESULT WINAPI OpenStorage(const WCHAR *name, IStorage *priority, DWORD m, SNB exclude, DWORD r, IStorage **out) override
@@ -1454,9 +1454,9 @@ public:
             s = Storage::create(doc, child(n), m, false);
             if (!s) return cfb::STG_E_INSUFFICIENTMEMORY;
             if (!excl.empty()) s->apply_exclude(excl);
-            if (!s->publish()) { s->Release(); return cfb::STG_E_INSUFFICIENTMEMORY; }
         }
-        if (!tt_poke(out, static_cast<IStorage *>(s))) { s->Release(); return cfb::STG_E_INVALIDPOINTER; }
+        if (!s->publish()) { s->Release(); return cfb::STG_E_INSUFFICIENTMEMORY; }
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IStorage *>(s))) { s->Release(); return cfb::STG_E_INVALIDPOINTER; }
         return S_OK;
     }
     /* snbExclude: the named elements open empty */
@@ -2070,9 +2070,9 @@ public:
     }
     HRESULT WINAPI SetElementTimes(const WCHAR *name, const FILETIME_ *c, const FILETIME_ *a, const FILETIME_ *m) override
     {
-        (void)a;
-        FILETIME_ cf{}, mf{};
+        FILETIME_ cf{}, af{}, mf{};
         if (c && !tt_peek_copy(&cf, c, sizeof(cf))) return cfb::STG_E_INVALIDPOINTER;
+        if (a && !tt_peek_copy(&af, a, sizeof(af))) return cfb::STG_E_INVALIDPOINTER;
         if (m && !tt_peek_copy(&mf, m, sizeof(mf))) return cfb::STG_E_INVALIDPOINTER;
         ustr nm;
         if (name && !read_wstr_safe(name, nm)) return cfb::STG_E_INVALIDPOINTER;
@@ -2216,11 +2216,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumSTATSTG }); }
     HRESULT WINAPI Next(ULONG n, STATSTG *out, ULONG *fetched) override
     {
-        ULONG zero = 0;
-        if (fetched && (!tt_mem_writable(fetched, sizeof(*fetched)) || !tt_probe_poke_copy(fetched, &zero, sizeof(zero))))
-            return cfb::STG_E_INVALIDPOINTER;
         if (!out || (n != 1 && !fetched)) return cfb::STG_E_INVALIDPOINTER;
+        if (fetched && !tt_mem_writable(fetched, sizeof(*fetched))) return cfb::STG_E_INVALIDPOINTER;
         if (n && !tt_probe_write_array(out, n, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
+        if (fetched && !tt::com_poke_u32_ms(fetched, 0)) return cfb::STG_E_INVALIDPOINTER;
         std::vector<cfb::Info> found;   /* out is written without the lock: it may fault */
         cfb::ustr orig_last;
         bool orig_started = false;
@@ -2282,7 +2281,7 @@ public:
             STATSTG z = {};
             if (!tt_probe_poke_copy(out + k, &z, sizeof(z))) { rollback(); return cfb::STG_E_INVALIDPOINTER; }
         }
-        if (fetched && !tt_probe_poke_copy(fetched, &k, sizeof(k))) { rollback(); return cfb::STG_E_INVALIDPOINTER; }
+        if (fetched && !tt::com_poke_u32_ms(fetched, k)) { rollback(); return cfb::STG_E_INVALIDPOINTER; }
         return k == n ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG n) override
@@ -2307,20 +2306,18 @@ public:
     }
     HRESULT WINAPI Clone(IEnumSTATSTG **out) override
     {
-        IEnumSTATSTG *z = nullptr;
-        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_probe_poke_copy(out, &z, sizeof(z)))
-            return cfb::STG_E_INVALIDPOINTER;
+        if (!out || !tt::com_clear(out)) return cfb::STG_E_INVALIDPOINTER;
         StatEnum *e = nullptr;
+        bool ok_reserve = true;
         {
             Lock l(stg->doc);   /* (last) */
             e = new (std::nothrow) StatEnum(stg);
             if (!e) return cfb::STG_E_INSUFFICIENTMEMORY;
-            if (!tt::try_str_reserve(e->last, last.size())) { e->Release(); return cfb::STG_E_INSUFFICIENTMEMORY; }
-            e->last = last;
-            e->started = started;
+            if (!tt::try_str_reserve(e->last, last.size())) ok_reserve = false;
+            else { e->last = last; e->started = started; }
         }
-        IEnumSTATSTG *res = e;
-        if (!tt_probe_poke_copy(out, &res, sizeof(res))) { e->Release(); return cfb::STG_E_INVALIDPOINTER; }
+        if (!ok_reserve) { e->Release(); return cfb::STG_E_INSUFFICIENTMEMORY; }
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<IEnumSTATSTG *>(e))) { e->Release(); return cfb::STG_E_INVALIDPOINTER; }
         return S_OK;
     }
 };

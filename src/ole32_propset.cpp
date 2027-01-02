@@ -20,6 +20,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_cold.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
@@ -327,29 +328,38 @@ bool elem_probe_readable(USHORT vt, const void *s, int depth = 0)
     if (depth > PV_MAX_DEPTH) return false;
     switch (vt) {
     case VT_LPSTR: {
-        const char *x = *(char *const *)s;
+        const char *x = nullptr;
+        if (!tt_peek_ptr(s, (void **)&x)) return false;
         size_t n = 0;
         return !x || tt_peek_len(x, &n);
     }
     case VT_LPWSTR: {
-        const WCHAR *x = *(WCHAR *const *)s;
+        const WCHAR *x = nullptr;
+        if (!tt_peek_ptr(s, (void **)&x)) return false;
         size_t n = 0;
         return !x || tt_peek_len(x, &n);
     }
     case VT_BSTR: {
-        const WCHAR *x = *(WCHAR *const *)s;
+        const WCHAR *x = nullptr;
+        if (!tt_peek_ptr(s, (void **)&x)) return false;
         if (!x) return true;
-        if ((uintptr_t)x < 4 || !tt_mem_readable((const BYTE *)x - 4, 4)) return false;
-        UINT blen = bstr_len(x);
+        uint32_t blen_bytes = 0;
+        if ((uintptr_t)x < 4 || !tt_peek_u32((const BYTE *)x - 4, &blen_bytes)) return false;
+        size_t blen = blen_bytes / sizeof(WCHAR);
         size_t bytes = 0;
-        if (!tt::checked_mul((size_t)blen, sizeof(WCHAR), &bytes)) return false;
+        if (!tt::checked_mul(blen, sizeof(WCHAR), &bytes)) return false;
         return !blen || tt_mem_readable(x, bytes);
     }
     case VT_CF_: {
-        const CLIPDATA_ *c = (const CLIPDATA_ *)s;
-        return !c->pClipData || c->cbSize <= 4 || tt_mem_readable(c->pClipData, c->cbSize - 4);
+        CLIPDATA_ c{};
+        if (!tt_peek_copy(&c, s, sizeof(c))) return false;
+        return !c.pClipData || c.cbSize <= 4 || tt_mem_readable(c.pClipData, c.cbSize - 4);
     }
-    case VT_VARIANT: return pv_probe_readable(*(const PV *)s, depth);
+    case VT_VARIANT: {
+        PV sub{};
+        if (!tt_peek_copy(&sub, s, sizeof(sub))) return false;
+        return pv_probe_readable(sub, depth);
+    }
     default: return true;
     }
 }
@@ -422,14 +432,17 @@ HRESULT elem_copy(USHORT vt, void *d, const void *s, int depth)
         const WCHAR *x = nullptr;
         if (!tt_peek_ptr(s, (void **)&x)) return E_INVALIDARG;
         if (!x) { *(WCHAR **)d = nullptr; return S_OK; }
-        if ((uintptr_t)x < 4 || !tt_mem_readable((const BYTE *)x - 4, 4)) return E_INVALIDARG;
-        UINT n = bstr_len(x);
+        uint32_t blen_bytes = 0;
+        if ((uintptr_t)x < 4 || !tt_peek_u32((const BYTE *)x - 4, &blen_bytes)) return E_INVALIDARG;
+        UINT n = blen_bytes / sizeof(WCHAR);
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes)) return E_OUTOFMEMORY;
         if (bytes && !tt_mem_readable(x, bytes)) return E_INVALIDARG;
-        WCHAR *b = tt_alloc_bstr(x, n);
+        WCHAR *b = tt_alloc_bstr(nullptr, n);
+        if (!b) { *(WCHAR **)d = nullptr; return E_OUTOFMEMORY; }
+        if (bytes && !tt_peek_copy(b, x, bytes)) { bstr_free(b); *(WCHAR **)d = nullptr; return E_INVALIDARG; }
         *(WCHAR **)d = b;
-        return !b ? E_OUTOFMEMORY : S_OK;
+        return S_OK;
     }
     case VT_CF_: {
         CLIPDATA_ src;
@@ -938,11 +951,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumSTATPROPSTG }); }
     HRESULT WINAPI Next(ULONG n, STATPROPSTG_ *out, ULONG *fetched) override
     {
-        ULONG zero = 0;
-        if (fetched && (!tt_mem_writable(fetched, sizeof(*fetched)) || !tt_probe_poke_copy(fetched, &zero, sizeof(zero))))
-            return E_POINTER;
         if (!out || (n != 1 && !fetched)) return E_INVALIDARG;
+        if (fetched && !tt_mem_writable(fetched, sizeof(*fetched))) return E_POINTER;
         if (n && !tt_probe_write_array(out, n, sizeof(*out))) return E_POINTER;
+        if (fetched && !tt::com_poke_u32_ms(fetched, 0)) return E_POINTER;
         ULONG avail = (ULONG)std::min<size_t>(n, items->size() - at);
         std::vector<WCHAR *> allocs;
         auto rollback = [&]() {
@@ -963,7 +975,7 @@ public:
             STATPROPSTG_ st = { ws, it.id, it.vt };
             if (!tt_probe_poke_copy(out + k, &st, sizeof(st))) { rollback(); return E_POINTER; }
         }
-        if (fetched && !tt_probe_poke_copy(fetched, &k, sizeof(k))) { rollback(); return E_POINTER; }
+        if (fetched && !tt::com_poke_u32_ms(fetched, k)) { rollback(); return E_POINTER; }
         at += k;
         return k == n ? S_OK : S_FALSE;
     }
@@ -972,14 +984,11 @@ public:
     HRESULT WINAPI Clone(IEnumSTATPROPSTG_ **out) override
     {
         if (!out) return E_INVALIDARG;
-        IEnumSTATPROPSTG_ *z = nullptr;
-        if (!tt_mem_writable(out, sizeof(*out)) || !tt_probe_poke_copy(out, &z, sizeof(z))) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         PropEnum *e = new (std::nothrow) PropEnum();
         if (!e) return E_OUTOFMEMORY;
         e->items = items; e->at = at;
-        IEnumSTATPROPSTG_ *res = e;
-        if (!tt_probe_poke_copy(out, &res, sizeof(res))) { e->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, e);
     }
 };
 
@@ -1500,7 +1509,7 @@ public:
         if (!try_resize_vec(out, n)) return E_OUTOFMEMORY;
         for (ULONG i = 0; i < n; i++) {
             PROPSPEC_ ps{};
-            memcpy(&ps, &spec[i], sizeof ps);
+            if (!tt_peek_copy(&ps, &spec[i], sizeof ps)) return E_POINTER;
             out[i].kind = ps.ulKind;
             if (ps.ulKind == PRSPEC_PROPID) {
                 out[i].propid = ps.propid;
@@ -1994,27 +2003,25 @@ public:
     HRESULT WINAPI Enum(IEnumSTATPROPSTG_ **out) override
     {
         if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IEnumSTATPROPSTG_ *)nullptr)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         tt::CallRefs self_refs;
         AddRef();
         self_refs.hold(static_cast<PropStg *>(this));
         if (reverted()) return cfb::STG_E_REVERTED;
-        PropEnum *e = nullptr;
+        auto items = tt::try_make_shared<std::vector<PropEnum::Item>>();
+        if (!items) return E_OUTOFMEMORY;
         {
             tt::CallLock l(&lock);
-            auto items = tt::try_make_shared<std::vector<PropEnum::Item>>();
-            if (!items) return E_OUTOFMEMORY;
-            e = new (std::nothrow) PropEnum();
-            if (!e) return E_OUTOFMEMORY;
-            e->items = std::move(items);
-            if (!tt::try_vec_grow(*e->items, props.size())) { e->Release(); return E_OUTOFMEMORY; }
+            if (!tt::try_vec_grow(*items, props.size())) return E_OUTOFMEMORY;
             for (auto &p : props) {
                 auto it = names.find(p.first);
-                e->items->push_back({ it == names.end() ? ustr() : it->second, it != names.end(), p.first, p.second->v.vt });
+                items->push_back({ it == names.end() ? ustr() : it->second, it != names.end(), p.first, p.second->v.vt });
             }
         }
-        if (!tt_poke(out, static_cast<IEnumSTATPROPSTG_ *>(e))) { e->Release(); return E_POINTER; }
-        return S_OK;
+        PropEnum *e = new (std::nothrow) PropEnum();
+        if (!e) return E_OUTOFMEMORY;
+        e->items = std::move(items);
+        return tt::com_publish_owned(out, e);
     }
     HRESULT WINAPI SetTimes(const FILETIME_ *c, const FILETIME_ *a, const FILETIME_ *m) override
     {
@@ -2026,39 +2033,30 @@ public:
         AddRef();
         self_refs.hold(static_cast<PropStg *>(this));
         if (reverted()) return cfb::STG_E_REVERTED;
-        FILETIME_ *gft = nullptr;
-        if (c || a || m) {
-            gft = (FILETIME_ *)tt_heap_alloc(3 * sizeof(FILETIME_), false);
-            if (!gft) return E_OUTOFMEMORY;
-            gft[0] = cv; gft[1] = av; gft[2] = mv;
-        }
+        if (!writable()) return cfb::STG_E_ACCESSDENIED;
+        /* Win11 26100 (S150-RP-22): simple property sets have no timestamps; SetTimes is a no-op returning S_OK. */
+        if (!holder || (!c && !a && !m)) return S_OK;
+        if (!tt_probe_com_slots(holder, {14}, false)) return E_POINTER;
+        FILETIME_ *gft = (FILETIME_ *)tt_heap_alloc(3 * sizeof(FILETIME_), false);
+        if (!gft) return E_OUTOFMEMORY;
+        gft[0] = cv; gft[1] = av; gft[2] = mv;
         tt::UnwindUndo gft_u(gft, tt_heap_free);
-        HRESULT res = S_OK;
-        {
-            tt::CallLock l(&lock);
-            if (!writable()) res = cfb::STG_E_ACCESSDENIED;
-            /* Win11 26100 (S150-RP-22): simple property sets have no timestamps; SetTimes is a no-op returning S_OK. */
-            else if (holder && (c || a || m)) {
-                if (!tt_probe_com_slots(holder, {14}, false)) res = E_POINTER;
-                else {
-                    { tt::CallOut app; res = holder->SetElementTimes(nullptr, c ? &gft[0] : nullptr, a ? &gft[1] : nullptr, m ? &gft[2] : nullptr); }
-                    if (res >= 0) {
-                        if (c) { ctime = cv; have_ctime = true; }
-                        if (a) { atime = av; have_atime = true; }
-                        if (m) { mtime = mv; have_mtime = true; }
-                    }
-                }
-            }
-        }
+        HRESULT res;
+        { tt::CallOut app; res = holder->SetElementTimes(nullptr, c ? &gft[0] : nullptr, a ? &gft[1] : nullptr, m ? &gft[2] : nullptr); }
         gft_u.end();
-        if (gft) tt_heap_free(gft);
+        tt_heap_free(gft);
+        if (res >= 0) {
+            tt::CallLock l(&lock);
+            if (c) { ctime = cv; have_ctime = true; }
+            if (a) { atime = av; have_atime = true; }
+            if (m) { mtime = mv; have_mtime = true; }
+        }
         return res;
     }
     HRESULT WINAPI SetClass(const GUID &c) override
     {
-        const GUID *pc = tt_refiid_ptr(c);
-        if (!pc || !tt_mem_readable(pc, sizeof(GUID))) return E_POINTER;
-        GUID g{}; memcpy(&g, pc, sizeof g);
+        GUID g{};
+        if (!tt_probe_guid_ref(c, &g)) return E_POINTER;
         tt::CallRefs self_refs;
         AddRef();
         self_refs.hold(static_cast<PropStg *>(this));
@@ -2081,29 +2079,37 @@ public:
         self_refs.hold(static_cast<PropStg *>(this));
         STATSTG sst = {};
         if (reverted(&sst)) return cfb::STG_E_REVERTED;
-        auto *hst = static_cast<STATSTG *>(tt_heap_alloc(sizeof(STATSTG), true));
-        tt::UnwindUndo hst_u(hst, tt_heap_free);
+        bool has_holder_times = false;
+        FILETIME_ h_ctime = {}, h_atime = {}, h_mtime = {};
+        if (holder && tt_probe_com_slots(holder, {17}, false)) {
+            auto *hst = static_cast<STATSTG *>(tt_heap_alloc(sizeof(STATSTG), true));
+            if (hst) {
+                tt::UnwindUndo hst_u(hst, tt_heap_free);
+                HRESULT hhr;
+                { tt::CallOut app; hhr = holder->Stat(hst, STATFLAG_NONAME); }
+                if (hhr >= 0) {
+                    has_holder_times = true;
+                    h_ctime = hst->ctime; h_atime = hst->atime; h_mtime = hst->mtime;
+                }
+                hst_u.end();
+                tt_heap_free(hst);
+            }
+        }
         STATPROPSETSTG_ local = {};
         {
             tt::CallLock l(&lock);
             local.fmtid = fmtid; local.clsid = clsid;
             local.grfFlags = (cp == CP_UNICODE ? 0u : (DWORD)PROPSETFLAG_ANSI) | (flags & (PROPSETFLAG_NONSIMPLE | PROPSETFLAG_CASE_SENSITIVE));
             local.dwOSVersion = osver;
-            if (holder && tt_probe_com_slots(holder, {17}, false)) {
-                if (hst) {
-                    HRESULT hhr;
-                    { tt::CallOut app; hhr = holder->Stat(hst, STATFLAG_NONAME); }
-                    if (hhr >= 0) { local.ctime = hst->ctime; local.atime = hst->atime; local.mtime = hst->mtime; }
-                }
-            } else {
+            if (has_holder_times) {
+                local.ctime = h_ctime; local.atime = h_atime; local.mtime = h_mtime;
+            } else if (!holder) {
                 local.ctime = sst.ctime; local.atime = sst.atime; local.mtime = sst.mtime;
             }
             if (have_ctime) local.ctime = ctime;
             if (have_atime) local.atime = atime;
             if (have_mtime) local.mtime = mtime;
         }
-        hst_u.end();
-        if (hst) tt_heap_free(hst);
         return tt_poke_copy(st, &local, sizeof local) ? S_OK : E_POINTER;
     }
 };
@@ -2149,17 +2155,16 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumSTATPROPSETSTG }); }
     HRESULT WINAPI TT_NOSP Next(ULONG n, STATPROPSETSTG_ *out, ULONG *fetched) override
     {
-        ULONG zero = 0;
-        if (fetched && (!tt_mem_writable(fetched, sizeof(*fetched)) || !tt_probe_poke_copy(fetched, &zero, sizeof(zero))))
-            return E_POINTER;
         if (!out || (n != 1 && !fetched)) return E_INVALIDARG;
+        if (fetched && !tt_mem_writable(fetched, sizeof(*fetched))) return E_POINTER;
         if (n && !tt_probe_write_array(out, n, sizeof(*out))) return E_POINTER;
+        if (fetched && !tt::com_poke_u32_ms(fetched, 0)) return E_POINTER;
         ULONG k = 0;
         for (; k < n && at + k < items->size(); k++) {
             const STATPROPSETSTG_ &st = (*items)[at + k];
             if (!tt_probe_poke_copy(out + k, &st, sizeof(st))) return E_POINTER;
         }
-        if (fetched && !tt_probe_poke_copy(fetched, &k, sizeof(k))) return E_POINTER;
+        if (fetched && !tt::com_poke_u32_ms(fetched, k)) return E_POINTER;
         at += k;
         return k == n ? S_OK : S_FALSE;
     }
@@ -2168,14 +2173,11 @@ public:
     HRESULT WINAPI Clone(IEnumSTATPROPSETSTG_ **out) override
     {
         if (!out) return E_INVALIDARG;
-        IEnumSTATPROPSETSTG_ *z = nullptr;
-        if (!tt_mem_writable(out, sizeof(*out)) || !tt_probe_poke_copy(out, &z, sizeof(z))) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         SetEnum *e = new (std::nothrow) SetEnum();
         if (!e) return E_OUTOFMEMORY;
         e->items = items; e->at = at;
-        IEnumSTATPROPSETSTG_ *res = e;
-        if (!tt_probe_poke_copy(out, &res, sizeof(res))) { e->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, e);
     }
 };
 
